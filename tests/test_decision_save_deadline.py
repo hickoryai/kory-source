@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import socket
 import sqlite3
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -18,6 +20,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 
+from mira.db.postgres import pin_socket
 from mira.registry import Actor, mcp, save_budget, set_registry
 from mira.registry import db as registry_db
 from mira.registry import service as registry_service
@@ -109,6 +112,19 @@ every_backend = pytest.mark.parametrize("setup", BACKENDS, indirect=True)
 servers = pytest.mark.parametrize("setup", SERVERS, indirect=True)
 
 
+@pytest.fixture(autouse=True)
+def written_lines() -> Iterator[None]:
+    """No line of one test is left for the next."""
+    yield
+    assert save_budget.flush(5)
+
+
+@pytest.fixture
+def short_commit(monkeypatch) -> None:
+    for module in (save_budget, registry_service, registry_db):
+        monkeypatch.setattr(module, "COMMIT_SECONDS", 1.0)
+
+
 @pytest.fixture
 def short(monkeypatch) -> None:
     monkeypatch.setattr(save_budget, "RECORD_SECONDS", 0.6)
@@ -149,6 +165,7 @@ def _text(result: dict) -> str:
 
 
 def _lines(capsys) -> list[dict]:
+    assert save_budget.flush(5)
     found = [
         line for line in capsys.readouterr().out.splitlines() if save_budget.SAVE_EVENT in line
     ]
@@ -177,6 +194,14 @@ def _settle() -> None:
     for _ in range(pool._max_workers):
         pool.submit(barrier.wait, 15)
     barrier.wait(15)
+
+
+def _lock_is_free(reg: Registry, seconds: float) -> bool:
+    """Whether a save lets go of the shared connection within ``seconds``."""
+    if not reg.db._lock.acquire(timeout=seconds):
+        return False
+    reg.db._lock.release()
+    return True
 
 
 async def _times_out(capsys) -> dict:
@@ -390,6 +415,7 @@ class Proxy:
         self.url = urlunsplit(parts._replace(netloc=f"{user}@127.0.0.1:{port}"))
         self.mode = ""
         self.seen = 0
+        self.silent = False
         self.sockets: list[socket.socket] = [self.listener]
         threading.Thread(target=self._accept, daemon=True).start()
 
@@ -399,6 +425,9 @@ class Proxy:
                 client, _ = self.listener.accept()
             except OSError:
                 return
+            if self.silent:
+                self.sockets.append(client)
+                continue
             server = socket.create_connection(self.server)
             self.sockets += [client, server]
             state = {"mute": False}
@@ -429,8 +458,172 @@ class Proxy:
             with suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
 
+    def go_silent(self) -> None:
+        """Drop every connection, and accept new ones without ever answering."""
+        self.silent = True
+        for sock in self.sockets[1:]:
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
     def close(self) -> None:
         for sock in self.sockets:
+            sock.close()
+
+
+@pytest.fixture
+def proxied(setup) -> Iterator[tuple[Proxy, Registry]]:
+    """The registry, on a connection that passes through a proxy."""
+    proxy = Proxy(setup.target["url"])
+    reg = Registry(RegistryDB(url=proxy.url))
+    set_registry(reg)
+    try:
+        yield proxy, reg
+    finally:
+        set_registry(setup.reg)
+        reg.db.close()
+        proxy.close()
+
+
+def _stall_commit(monkeypatch, proxy: Proxy) -> threading.Event:
+    """The next save's COMMIT gets no answer. The event is set once it is claimed."""
+    claim, claimed = SaveBudget.claim, threading.Event()
+
+    def then_stall(self):
+        monkeypatch.setattr(SaveBudget, "claim", claim)
+        claim(self)
+        proxy.mode = "stall before the server"
+        claimed.set()
+
+    monkeypatch.setattr(SaveBudget, "claim", then_stall)
+    return claimed
+
+
+@servers
+async def test_a_stalled_commit_ends_its_own_limit_after_the_claim(
+    setup, proxied, short_commit, capsys, monkeypatch
+):
+    proxy, _ = proxied
+    _stall_commit(monkeypatch, proxy)
+    began = time.monotonic()
+    result = await _save()
+    # Not the 15 seconds the save still had to reach its COMMIT.
+    assert 0.9 < time.monotonic() - began < 5
+    assert "Could not confirm this save" in _text(result)
+    [line] = _lines(capsys)
+    assert line["outcome"] == "unconfirmed"
+    assert (await _save(_fields("Another decision")))["isError"] is False
+
+
+@servers
+async def test_a_caller_that_leaves_during_the_commit_does_not_keep_the_connection(
+    setup, proxied, short_commit, monkeypatch
+):
+    proxy, reg = proxied
+    claimed = _stall_commit(monkeypatch, proxy)
+    task = asyncio.create_task(reg.put_object(_fields(), AGENT))
+    assert await asyncio.to_thread(claimed.wait, 10)
+    while not proxy.seen:
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    began = time.monotonic()
+    assert (await _save(_fields("Another decision")))["isError"] is False
+    assert time.monotonic() - began < 5
+    assert setup.titles() == ["Another decision"]
+
+
+@servers
+@pytest.mark.parametrize("tool", ["put_decision", "put_work"])
+async def test_a_server_that_accepts_and_says_nothing_does_not_keep_the_worker(
+    setup, proxied, short, tool
+):
+    proxy, reg = proxied
+    work = {"ticket": "ABC-1", "title": "Build the queue", "repo": "acme/widgets"}
+    # An existing work item is read outside a transaction.
+    assert (await _call("put_work", work))["isError"] is False
+    proxy.go_silent()
+    result = await _call(tool, work if tool == "put_work" else _fields())
+    assert _text(result) == TIMED_OUT
+    # The shortest time a reconnect gets is 2 seconds; the proxy stays silent.
+    assert await asyncio.to_thread(_lock_is_free, reg, 6)
+    proxy.silent = False
+    assert (await _save(_fields("Another decision")))["isError"] is False
+
+
+@pytest.mark.parametrize("setup", SERVERS[:1], indirect=True)
+async def test_a_postgres_commit_has_its_own_limit(setup, monkeypatch):
+    claim, seen = SaveBudget.claim, []
+
+    def look(self):
+        seen.extend(setup.reg.db._conn.execute("SHOW statement_timeout").fetchone())
+        claim(self)
+
+    monkeypatch.setattr(SaveBudget, "claim", look)
+    assert (await _save())["isError"] is False
+    assert seen == ["5s"]
+
+
+@pytest.mark.parametrize("setup", SERVERS[1:], indirect=True)
+async def test_mysql_session_settings_survive_a_save_and_a_lookup(setup):
+    with setup.reg.db._conn.raw.cursor() as cur:
+        cur.execute(
+            "SET SESSION innodb_lock_wait_timeout = 41, SESSION lock_wait_timeout = 42, "
+            "SESSION max_execution_time = 43000"
+        )
+    work = {"ticket": "ABC-1", "title": "Build the queue", "repo": "acme/widgets"}
+    for name, args in (("put_decision", _fields()), ("put_work", work), ("put_work", work)):
+        assert (await _call(name, args))["isError"] is False
+        assert setup.settings() == [(41, 42, 43000)]
+
+
+async def test_a_sqlite_commit_waits_for_a_reader_only_within_its_limit(tmp_path, short_commit):
+    path = str(tmp_path / "registry.db")
+    reg = Registry(RegistryDB(path=path))
+    reg.db.execute("PRAGMA journal_mode=DELETE")
+    normal = reg.db.execute("PRAGMA busy_timeout")
+    set_registry(reg)
+    reader = sqlite3.connect(path, isolation_level=None)
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM registry_decisions").fetchone()
+        began = time.monotonic()
+        assert "Could not confirm this save" in _text(await _save())
+        assert await asyncio.to_thread(_lock_is_free, reg, 5)
+        assert time.monotonic() - began < 5
+        assert reg.db.execute("PRAGMA busy_timeout") == normal
+        reader.execute("ROLLBACK")
+        assert reg.db.execute("SELECT COUNT(*) FROM registry_decisions") == [(0,)]
+    finally:
+        reader.close()
+        set_registry(None)
+        reg.db.close()
+
+
+def test_a_cut_never_reaches_a_socket_that_reused_the_descriptor():
+    class Connection:
+        def __init__(self, sock: socket.socket) -> None:
+            self.fileno = sock.fileno
+
+    ours, server = socket.socketpair()
+    save = SaveBudget()
+    save.hold(pin_socket(Connection(ours)))
+    number = ours.fileno()
+    ours.close()
+    other, peer = socket.socketpair()
+    try:
+        # Force the reuse the system could make at any moment.
+        if other.fileno() != number:
+            os.dup2(other.fileno(), number)
+        save.cut()
+        assert server.recv(1) == b""
+        other.sendall(b"x")
+        assert peer.recv(1) == b"x"
+        assert save.release() is True
+    finally:
+        if other.fileno() != number:
+            os.close(number)
+        for sock in (other, peer, server):
             sock.close()
 
 
@@ -621,6 +814,37 @@ async def test_each_outcome_writes_one_line_without_wording(setup, capsys, monke
     with pytest.raises(RuntimeError):
         await _save(_fields("Secret two"))
     assert [line["outcome"] for line in _lines(capsys)] == ["error"]
+
+
+async def test_a_blocked_stdout_delays_no_reply(tmp_path, monkeypatch):
+    blocked, release, written = threading.Event(), threading.Event(), []
+
+    class Pipe:
+        def write(self, text):
+            written.append(text)
+
+        def flush(self):
+            blocked.set()
+            assert release.wait(20)
+
+    reg = Registry(RegistryDB(path=str(tmp_path / "registry.db")))
+    set_registry(reg)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "stdout", Pipe())
+            try:
+                assert (await _save())["isError"] is False
+                assert await asyncio.to_thread(blocked.wait, 10)
+                assert (await _save(_fields("Another decision")))["isError"] is False
+                assert (await _call("get_live_decisions", {}))["isError"] is False
+                assert len(written) == 1
+            finally:
+                release.set()
+                assert save_budget.flush(5)
+        assert [json.loads(line)["outcome"] for line in written] == ["saved", "saved"]
+    finally:
+        set_registry(None)
+        reg.db.close()
 
 
 async def test_the_line_names_the_trace(tmp_path, capsys, monkeypatch):

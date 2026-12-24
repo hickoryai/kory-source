@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import socket
 from collections.abc import Callable
 from contextlib import suppress
@@ -40,16 +39,19 @@ def connect(url: str, *, timeout: int | None = None, connect_timeout: int | None
         return psycopg.connect(url, autocommit=True, **kwargs)
 
 
-def cut_socket(conn: Any) -> None:
-    """Shut down ``conn``'s socket from another thread, so a stalled call on it fails.
+def pin_socket(conn: Any) -> socket.socket | None:
+    """A duplicate of ``conn``'s socket, or None when the connection is closed.
 
-    The connection object itself is not safe to close while a thread uses it.
+    Another thread can shut it down to make a stalled call on ``conn`` fail; the
+    connection object itself is not safe to close while a thread uses it. Only
+    the thread that uses ``conn`` may call this, so the descriptor is still its own.
     """
-    with suppress(Exception):
+    try:
         raw = getattr(conn, "raw", None)
         fd = conn.fileno() if raw is None else raw._sock.fileno()
-        with socket.socket(fileno=os.dup(fd)) as sock:
-            sock.shutdown(socket.SHUT_RDWR)
+        return socket.fromfd(fd, socket.AF_INET, socket.SOCK_STREAM)
+    except Exception:
+        return None
 
 
 def reconnect(url: str, conn: Any | None, *, connect_timeout: int | None = None) -> Any:

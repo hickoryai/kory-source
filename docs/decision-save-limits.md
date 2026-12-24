@@ -10,7 +10,7 @@ constants in `src/mira/registry/save_budget.py` and `service.py`, not settings.
 | Part | Limit |
 |---|---|
 | Queue, connection, database locks and writes, up to the COMMIT | 15 s |
-| A COMMIT already sent | 5 s |
+| A COMMIT, from the moment it is sent | 5 s |
 | The conflict check, or reading a new work item back | 2 s |
 | Building the reply | 2 s |
 
@@ -23,19 +23,22 @@ few seconds has a cause to find; the timing line below shows in which step.
 |---|---|
 | A record | It is stored. If the check failed or was slow, the background recheck finishes it. If the reply was slow, failed or over the size limit, it holds only the id and the check status. |
 | `The save timed out. Nothing was saved. Retry.` | It is not stored and never will be. |
-| `Could not confirm this save. Read <id> first. …` | COMMIT was sent and the database did not confirm it. Read the id before sending the decision again. A repeat with the same `quote` returns the first record; a repeat without one can store a second. |
+| `Could not confirm this save. Read <id> first. …` | COMMIT was sent and the database did not confirm it. Read the id before sending the decision again. A repeat with a `quote` returns the first record only if the writer, evidence, record fields and attachments are the same too. A repeat that changes one of them, or has no `quote`, can store a second. |
 
 Just before COMMIT the worker and the waiting request compete for one switch.
 Only one gets it, so a save cannot both time out and commit.
 
 On Postgres the limits are `SET LOCAL` and end with the transaction. On MySQL and
-SQLite they are set and taken back while the save holds the shared connection. A
-server connection whose COMMIT stalled or failed, or whose limits cannot be taken
-back, is closed, and the next statement opens a new one.
+SQLite they are set while the save holds the shared connection, and the earlier
+values are put back before it lets go. A server connection whose COMMIT stalled or
+failed, or whose limits cannot be taken back, is closed, and the next statement
+opens a new one. This also happens when the caller has disconnected. A save that
+must reconnect opens the connection, login included, within its own time limit.
 
 ## `decision_save`: one line per `put_decision`
 
-Each call writes one JSON object on stdout:
+Each call writes one JSON object on stdout. A separate thread writes it, so a
+blocked stdout never delays a reply. While 1,000 lines wait, new ones are dropped.
 
 ```json
 {"event":"decision_save","trace_id":"77","outcome":"saved","total_seconds":0.231,"queue_seconds":0.0,"connection_seconds":0.0,"db_lock_seconds":0.0,"writes_seconds":0.003,"commit_seconds":0.008,"check_seconds":0.017,"reply_seconds":0.004}

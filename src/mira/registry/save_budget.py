@@ -19,12 +19,16 @@ holds numbers, the outcome and the trace id, never a decision's text or id.
 
 from __future__ import annotations
 
+import atexit
 import json
 import logging
+import queue
+import socket
 import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from typing import Any
 
 from mira.registry.model import RegistryError
@@ -84,8 +88,10 @@ class SaveBudget:
         self.deadline = self.started + RECORD_SECONDS
         self._state = _OPEN
         self._claimed_at = 0.0
-        # Closes the socket of the connection this save holds, while it holds it.
-        self._cut: Callable[[], None] | None = None
+        # Called on the worker's thread once it has claimed the commit.
+        self.on_claim: Callable[[], object] | None = None
+        # Our own duplicate of the socket this save's connection uses.
+        self._socket: socket.socket | None = None
         self._was_cut = False
         # The new record's id, and what the worker returns once it is stored.
         self.object_id = ""
@@ -129,6 +135,10 @@ class SaveBudget:
                 raise SaveTimedOut()
             self._state, self._claimed_at = _COMMITTING, now
         self.step("commit")
+        if self.on_claim is not None:
+            # The event loop may be closed. The commit goes on without it.
+            with suppress(RuntimeError):
+                self.on_claim()
 
     def abandon(self) -> bool:
         """The request gives up. False when the worker already claimed the commit."""
@@ -155,26 +165,38 @@ class SaveBudget:
 
     # ── the connection this save holds ────────────────────────────────
 
-    def hold(self, cut: Callable[[], None]) -> None:
+    def hold(self, sock: socket.socket | None) -> None:
+        """The worker now uses the connection behind ``sock``, a duplicate this owns.
+
+        A duplicate, because the worker may close the connection at any moment and
+        the system may then give its descriptor to an unrelated socket.
+        """
         with self._lock:
-            self._cut, self._was_cut = cut, False
+            self._drop_socket()
+            self._socket, self._was_cut = sock, False
 
     def release(self) -> bool:
         """The worker is about to free the connection. True when it was cut."""
         with self._lock:
-            self._cut = None
+            self._drop_socket()
             return self._was_cut
 
+    def _drop_socket(self) -> None:
+        if self._socket is not None:
+            self._socket.close()
+            self._socket = None
+
     def cut(self) -> None:
-        """Break a stalled statement or COMMIT by closing its socket.
+        """Break a stalled statement or COMMIT by shutting down its socket.
 
         Does nothing once the save released the connection: another writer may
         hold it then.
         """
         with self._lock:
-            if self._cut is not None:
+            if self._socket is not None:
                 self._was_cut = True
-                self._cut()
+                with suppress(OSError):
+                    self._socket.shutdown(socket.SHUT_RDWR)
 
     # ── step times ────────────────────────────────────────────────────
 
@@ -213,10 +235,53 @@ class SaveBudget:
         }
 
 
+# Lines waiting for stdout. A reader that stops reading blocks the writer thread
+# only; past this many lines, new ones are dropped rather than kept in memory.
+_lines: queue.Queue[str | threading.Event] = queue.Queue(maxsize=1000)
+_writer: threading.Thread | None = None
+_writer_lock = threading.Lock()
+
+
 def emit(save: SaveBudget) -> None:
-    """Write the save's one line. A failed write is swallowed."""
+    """Hand the save's one line to the writer thread. Never waits for stdout."""
     try:
-        sys.stdout.write(json.dumps(save.line(), separators=(",", ":")) + "\n")
-        sys.stdout.flush()
+        _lines.put_nowait(json.dumps(save.line(), separators=(",", ":")) + "\n")
+        _start_writer()
     except Exception:
         logger.debug("%s line not written", SAVE_EVENT, exc_info=True)
+
+
+def flush(timeout: float = 1.0) -> bool:
+    """Wait until the lines handed over so far are written. False when out of time."""
+    if _lines.empty() and _writer is None:
+        return True
+    done = threading.Event()
+    try:
+        _lines.put_nowait(done)
+    except queue.Full:
+        return False
+    return done.wait(timeout)
+
+
+def _start_writer() -> None:
+    global _writer
+    with _writer_lock:
+        if _writer is None:
+            atexit.register(flush)
+        # A forked process has no copy of the thread.
+        if _writer is None or not _writer.is_alive():
+            _writer = threading.Thread(target=_write_lines, name=SAVE_EVENT, daemon=True)
+            _writer.start()
+
+
+def _write_lines() -> None:
+    while True:
+        line = _lines.get()
+        if isinstance(line, threading.Event):
+            line.set()
+            continue
+        try:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        except Exception:
+            logger.debug("%s line not written", SAVE_EVENT, exc_info=True)

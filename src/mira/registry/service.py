@@ -1646,28 +1646,44 @@ class Registry:
 
         The worker leaves the HTTP event loop free. When time is up, the save is
         given up (it rolls back, or never starts) unless its COMMIT was already
-        sent. That one gets ``COMMIT_SECONDS`` more before it is cut off.
+        sent. A COMMIT is cut off ``COMMIT_SECONDS`` after its claim, whenever
+        that was and whether or not the caller is still there.
         """
+        loop = asyncio.get_running_loop()
+        claimed = loop.create_future()
+
+        def wake() -> None:
+            if not claimed.done():
+                claimed.set_result(None)
+
+        save.on_claim = partial(loop.call_soon_threadsafe, wake)
         save.step("queue")
         record = partial(self._record_object, save, *args)
         future = _decision_db_executor.submit(copy_context().run, record)
         result = asyncio.wrap_future(future)
         result.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         try:
-            done, _ = await asyncio.wait({result}, timeout=save.remaining())
-            if not done and save.abandon():
-                raise SaveTimedOut()
-            if not done:
-                done, _ = await asyncio.wait({result}, timeout=save.commit_remaining())
+            await asyncio.wait(
+                {result, claimed},
+                timeout=save.remaining(),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not result.done():
+                if save.abandon():
+                    raise SaveTimedOut()
+                await asyncio.wait({result}, timeout=save.commit_remaining())
         except BaseException:
-            # Out of time, or the caller is gone. Nobody will learn the id, so the
-            # save must not commit either way.
+            # Out of time, or the caller is gone. Nobody will learn the id, so a
+            # save that has not sent its COMMIT must not send it.
             if save.abandon():
                 future.cancel()
                 # Its waits end by themselves; a dead socket needs help.
-                asyncio.get_running_loop().call_later(COMMIT_SECONDS, save.cut)
+                loop.call_later(COMMIT_SECONDS, save.cut)
+            else:
+                # A stalled COMMIT would keep the connection every write shares.
+                loop.call_later(save.commit_remaining(), save.cut)
             raise
-        if done:
+        if result.done():
             error = result.exception()
             if error is None:
                 return result.result()

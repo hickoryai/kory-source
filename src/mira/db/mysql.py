@@ -42,7 +42,9 @@ import datetime as dt
 import functools
 import hashlib
 import re
+import socket
 import threading
+import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -74,6 +76,7 @@ DUPLICATE_KEY = 1062
 LOST_CONNECTION = frozenset({0, 2006, 2013, 2055})
 
 _LOCK_PREFIX = "mira:"
+_WAIT_SETTINGS = ("innodb_lock_wait_timeout", "lock_wait_timeout", "max_execution_time")
 _SESSION_READ_ONLY = "SET SESSION TRANSACTION READ ONLY"
 _TEXT_TYPES = frozenset({"TEXT", "LONGTEXT"})
 
@@ -201,7 +204,7 @@ def connect(
         # Let the server report its statement deadline before the socket closes.
         kwargs.update(connect_timeout=timeout, read_timeout=timeout + 2, write_timeout=timeout + 2)
     elif connect_timeout is not None:
-        kwargs.update(connect_timeout=connect_timeout)
+        return MySQLConnection(_connect_within(kwargs, connect_timeout))
     raw = pymysql.connect(**kwargs)
     try:
         check_server(raw.get_server_info())
@@ -211,6 +214,59 @@ def connect(
             raw.close()
         raise
     return MySQLConnection(raw)
+
+
+def _connect_within(kwargs: dict[str, Any], seconds: float) -> Any:
+    """Connect, log in and apply the session settings, all within ``seconds``.
+
+    PyMySQL's ``connect_timeout`` ends with the TCP connection: a server that
+    accepts it and then says nothing would hold the caller for ever. Later
+    statements on the connection have no limit from here.
+    """
+    import pymysql
+
+    deadline = time.monotonic() + seconds
+    address = kwargs["host"], kwargs["port"]
+    try:
+        sock = socket.create_connection(address, seconds)
+    except OSError as exc:
+        raise pymysql.err.OperationalError(
+            2003, f"Can't connect to MySQL server on {address[0]!r} ({exc})"
+        ) from exc
+    # As PyMySQL sets them on a socket it opens itself.
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    raw = pymysql.Connection(**kwargs, defer_connect=True)
+    with _shut_down_after(sock, deadline - time.monotonic()):
+        try:
+            raw.connect(sock)
+            check_server(raw.get_server_info())
+            _configure_session(raw)
+        except BaseException:
+            with suppress(Exception):
+                raw.close()
+            raise
+    return raw
+
+
+@contextmanager
+def _shut_down_after(sock: socket.socket, seconds: float) -> Iterator[None]:
+    """Shut ``sock`` down if the block is still running after ``seconds``."""
+
+    def shut_down() -> None:
+        with suppress(OSError):
+            pinned.shutdown(socket.SHUT_RDWR)
+
+    # A duplicate: TLS replaces the socket object, and a failure closes it.
+    with sock.dup() as pinned:
+        timer = threading.Timer(max(0.0, seconds), shut_down)
+        timer.daemon = True
+        timer.start()
+        try:
+            yield
+        finally:
+            timer.cancel()
+            timer.join()
 
 
 def _configure_session(raw: Any, *, read_only: bool = False) -> None:
@@ -335,27 +391,34 @@ class MySQLConnection:
         self._closed = False
         # Longest wait for a named lock, in seconds; -1 waits without limit.
         self.lock_wait = -1
+        self._waits_limited = False
+        # False: a statement that finds the connection lost raises, so the owner
+        # can open a new one within its own time limit.
+        self.reconnects = True
 
     def limit_waits(self, seconds: int) -> None:
         """End lock waits and reads after ``seconds``, until ``unlimit_waits``.
 
         These are session settings: MySQL has none that end with a transaction.
+        The session keeps its own values in user variables until then.
         """
-        self.lock_wait = seconds
+        limits = (seconds, seconds, seconds * 1000)
+        sets = [f"SESSION {name} = {n}" for name, n in zip(_WAIT_SETTINGS, limits, strict=True)]
+        if not self._waits_limited:
+            sets = [f"@mira_{name} = @@SESSION.{name}" for name in _WAIT_SETTINGS] + sets
         with self.raw.cursor() as cur:
-            cur.execute(
-                f"SET SESSION innodb_lock_wait_timeout = {seconds}, "
-                f"SESSION lock_wait_timeout = {seconds}, "
-                f"SESSION max_execution_time = {seconds * 1000}"
-            )
+            cur.execute("SET " + ", ".join(sets))
+        self.lock_wait, self._waits_limited = seconds, True
 
     def unlimit_waits(self) -> None:
-        self.lock_wait = -1
+        """Give the session back the values it had. Nothing to do without limits."""
+        if not self._waits_limited:
+            return
         with self.raw.cursor() as cur:
             cur.execute(
-                "SET SESSION innodb_lock_wait_timeout = DEFAULT, "
-                "SESSION lock_wait_timeout = DEFAULT, SESSION max_execution_time = DEFAULT"
+                "SET " + ", ".join(f"SESSION {name} = @mira_{name}" for name in _WAIT_SETTINGS)
             )
+        self.lock_wait, self._waits_limited = -1, False
 
     def can_reconnect(self) -> bool:
         return not (self._closed or self._in_transaction or self._session_locks)
@@ -484,6 +547,8 @@ class MySQLCursor:
                         conn._session_locks = 0
                     # No outer layer may reconnect and retry either.
                     exc.no_reconnect = True  # type: ignore[attr-defined]
+                    raise
+                if not conn.reconnects:
                     raise
                 conn.reconnect()
                 self._execute_steps(steps, bound)

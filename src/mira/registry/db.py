@@ -391,7 +391,7 @@ class RegistryDB:
             save.step("writes")
             save.check()
             self._save = save
-            save.hold(self._cut_save)
+            self._hold_connection(save)
             broken = False
             try:
                 yield
@@ -405,21 +405,27 @@ class RegistryDB:
                 raise
             finally:
                 self._save = None
-                if self.mysql and not broken:
-                    try:
-                        self._conn.unlimit_waits()
-                    except Exception:
-                        broken = True
+                if self.mysql:
+                    self._conn.reconnects = True
+                    if not broken:
+                        try:
+                            self._conn.unlimit_waits()
+                        except Exception:
+                            broken = True
                 if (save.release() or broken) and self.server:
                     self._discard()
         finally:
             self._lock.release()
 
-    def _cut_save(self) -> None:
+    def _hold_connection(self, save: SaveBudget) -> None:
+        """Let ``save`` cut the connection it now uses."""
         if self.server:
-            from mira.db.postgres import cut_socket
+            from mira.db.postgres import pin_socket
 
-            cut_socket(self._conn)
+            save.hold(pin_socket(self._conn))
+        if self.mysql:
+            # Only ``_reconnect`` knows this save's time limit.
+            self._conn.reconnects = False
 
     def _discard(self) -> None:
         self._discarded = True
@@ -435,11 +441,13 @@ class RegistryDB:
             self._conn = reconnect(self._url or "", self._conn)
         else:
             save.check()
+            save.hold(None)
             self._conn = reconnect(
                 self._url or "",
                 self._conn,
                 connect_timeout=max(2, math.ceil(save.remaining())),
             )
+            self._hold_connection(save)
         if self._read_only:
             self._conn.execute(_READ_ONLY)
         self._discarded = False
@@ -471,8 +479,8 @@ class RegistryDB:
         if self._save is None:
             return
         self._save.check()
-        if self.postgres and self._limit < COMMIT_SECONDS:
-            # Do not let a nearly spent limit cancel the COMMIT itself.
+        if self.postgres and self._limit != COMMIT_SECONDS:
+            # The COMMIT has its own limit, not what is left of the writes' one.
             self._set_limit(COMMIT_SECONDS)
         self._save.claim()
 
@@ -683,7 +691,16 @@ class RegistryDB:
     def _commit_sqlite(self) -> None:
         save = self._save
         try:
-            self._conn.execute("COMMIT")
+            if save is None:
+                self._conn.execute("COMMIT")
+            else:
+                # Without WAL, another process's read makes a COMMIT wait.
+                wait = math.ceil(save.commit_remaining() * 1000)
+                self._conn.execute(f"PRAGMA busy_timeout={wait}")
+                try:
+                    self._conn.execute("COMMIT")
+                finally:
+                    self._conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_MS}")
         except Exception as exc:
             if save is None:
                 raise
