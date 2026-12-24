@@ -125,7 +125,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   this lock waited on the connection that all other work of the process shares,
   so check-ins, stream messages and reads waited too. Now a save waits half a
   second for a lock (one second on MySQL), lets the others go first and tries
-  again. A request that cannot save in time answers "busy" and changes nothing;
+  again. A save that cannot finish in time answers "busy" and changes nothing;
   a GitHub event or background job tries until it is saved. Imports and saves no
   longer exclude each other on PostgreSQL, streams have a database connection of
   their own, and a log line tells when stream polls wait too long. Switching a

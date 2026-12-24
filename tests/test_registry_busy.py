@@ -378,6 +378,81 @@ async def test_a_merge_held_up_halfway_still_reaches_every_ticket(server):
     assert {server.reg.get(i)["realization"] for i in followers} <= MERGED
 
 
+def _batch(*names: str) -> list[dict]:
+    """Imported decisions, each linked to the first."""
+    return [
+        {
+            "source_id": name,
+            "source_version": 1,
+            "kind": "decision",
+            "title": f"Decision {name}",
+            "body": f"Keep {name}.",
+            "repo": "example/app",
+            "links": [{"type": "derived_from", "target_source_id": names[0]}] if i else [],
+        }
+        for i, name in enumerate(names)
+    ]
+
+
+def _wait_at_most(monkeypatch, seconds: float) -> None:
+    patience = busy.patience
+    monkeypatch.setattr(busy, "patience", lambda _: patience(seconds))
+
+
+@contextmanager
+def _last_item_held(server, items: list[dict]) -> Iterator[Callable[[], None]]:
+    """The last item is stored already, and an import holds its row."""
+    [last] = server.reg.import_items("notes", [{**items[-1], "links": []}], IMPORTER)
+    items[-1].update(source_version=2, title="A newer title")
+
+    def hold() -> None:
+        server.job.db.execute(
+            "UPDATE registry_decisions SET updated_at = updated_at + 1 WHERE id = ?",
+            (last["object_id"],),
+        )
+
+    with _open_transaction(server.job.db, hold) as commit:
+        yield commit
+
+
+@servers
+def test_each_item_of_a_long_batch_can_wait_for_a_lock(server, monkeypatch):
+    """The time that the earlier items took does not count against the last one."""
+    items = _batch("a", "b", "c", "d")
+    upsert, tries, left = server.reg._upsert_import, [], []
+    with _last_item_held(server, items) as commit:
+
+        def slow(source: str, item: dict, *args: Any) -> Any:
+            if item is not items[-1]:
+                time.sleep(0.7)
+            else:
+                left.append(busy._until.get() - time.monotonic())
+                if tries:
+                    commit()
+                tries.append(1)
+            return upsert(source, item, *args)
+
+        monkeypatch.setattr(server.reg, "_upsert_import", slow)
+        results = server.reg.import_items("notes", items, IMPORTER)
+    assert len(tries) == 2
+    assert left[0] > busy.REQUEST_SECONDS - 1  # the others took over two seconds
+    assert [r["outcome"] for r in results] == ["created"] * 3 + ["updated"]
+    assert {r["sync_status"] for r in results} == {"synced"}
+
+
+@servers
+def test_a_batch_that_gives_up_links_what_it_stored(server, monkeypatch):
+    _wait_at_most(monkeypatch, 0.2)
+    items = _batch("a", "b", "c")
+    with _last_item_held(server, items), pytest.raises(RegistryBusy):
+        server.reg.import_items("notes", items, IMPORTER)
+    stored = server.reg.by_source("notes", "b", "decision")
+    assert stored["sync_status"] == "synced"
+    assert len(server.reg.relationships(stored["id"], direction="out")) == 1
+    again = server.reg.import_items("notes", items, IMPORTER)
+    assert [r["outcome"] for r in again] == ["unchanged", "unchanged", "updated"]
+
+
 @servers
 def test_a_request_gives_up_in_time_and_says_so(server):
     with _open_transaction(

@@ -52,7 +52,7 @@ from mira.registry.authority import (
     check_symmetric,
     pair_key,
 )
-from mira.registry.busy import REQUEST_SECONDS, RegistryBusy, Retry, patience, retried
+from mira.registry.busy import RegistryBusy, Retry, patience, retried
 from mira.registry.conflicts import (
     MAX_CANDIDATES,
     RECHECK_JUDGE_TIMEOUT_SECONDS,
@@ -4552,7 +4552,6 @@ class Registry:
             "LOWER(repo) = ? AND branch = ? AND status = 'recorded'", (repo.lower(), branch)
         )
 
-    @patience(REQUEST_SECONDS)
     def on_push(self, repo: str, branch: str) -> list[str]:
         changed = []
         for listed in self._on_branch(repo, branch):
@@ -4579,7 +4578,6 @@ class Registry:
             and obj["kind"] in CLAIM_KINDS
         )
 
-    @patience(REQUEST_SECONDS)
     def on_pull_request(
         self,
         repo: str,
@@ -6643,7 +6641,6 @@ class Registry:
 
     # ── import seam ───────────────────────────────────────
 
-    @patience(REQUEST_SECONDS)
     def import_items(
         self,
         source_system: str,
@@ -6667,11 +6664,16 @@ class Registry:
         An item with links is written as ``pending_links`` and only marked
         ``synced`` once its links are in, so a crash between the two passes is
         retried by the next run instead of being skipped as unchanged.
+
+        Each item has its own time to wait for a held lock. When one runs out of
+        it, the items stored before it get their links and ``RegistryBusy`` is
+        raised; sending the batch again goes on from there.
         """
         if not source_system or ":" in source_system:
             raise RegistryError("source_system is required and may not contain ':'")
         results: list[dict] = []
         touched: list[tuple[dict, dict]] = []
+        gave_up: RegistryBusy | None = None
         for item in items:
             try:
                 try:
@@ -6682,6 +6684,11 @@ class Registry:
                     outcome, obj = self._import_item(
                         source_system, item, actor, status, basis, corpus
                     )
+            except RegistryBusy as exc:
+                if self.db.held_by_this_thread:
+                    raise  # the caller's transaction, and every item in it, is undone
+                gave_up = exc
+                break
             except RegistryError as exc:
                 results.append(
                     {"source_id": item.get("source_id"), "outcome": "error", "error": str(exc)}
@@ -6708,6 +6715,8 @@ class Registry:
         if any(r.get("outcome") == "created" for r in results):
             # Comments that arrived before their parent attach to it now.
             _split.fill_comment_parents(self.db)
+        if gave_up is not None:
+            raise gave_up
         return results
 
     @retried()
@@ -6997,7 +7006,6 @@ class Registry:
                     found[sid] = oid
         return found
 
-    @patience(REQUEST_SECONDS)
     def reconcile_import_links(
         self, source_system: str, items: list[dict], actor: Actor
     ) -> list[dict]:
@@ -7286,7 +7294,6 @@ class Registry:
 
     # ── mirrored comments ─────────────────────────────────
 
-    @patience(REQUEST_SECONDS)
     def import_comments(
         self, source_system: str, comments: list[dict], *, corpus_id: str = ""
     ) -> list[dict]:
