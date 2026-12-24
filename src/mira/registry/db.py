@@ -663,8 +663,12 @@ class RegistryDB:
         if "pg_advisory" in sql and self._depth and self._save is not None:
             save = self._save
             previous = save.step("db_lock")
+            # Left set when the wait fails, so the log can name who holds it.
+            save.lock_wait = (sql, tuple(params))
             try:
-                return self._run_traced(sql, params)
+                result = self._run_traced(sql, params)
+                save.lock_wait = None
+                return result
             finally:
                 save.step(previous)
         return self._run_traced(sql, params)
@@ -865,6 +869,10 @@ class RegistryDB:
                     save.confirm()
                 return
             except Exception as exc:
+                if self.postgres and getattr(self._conn, "broken", False):
+                    # The server ended the session, as it does with a transaction
+                    # left idle. ``cursor()`` on it raises before any retry can run.
+                    self._discarded = True
                 if save is not None and save.committing:
                     raise SaveUnconfirmed(save.object_id) from exc
                 if (

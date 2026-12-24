@@ -36,7 +36,7 @@ from typing import Any, TypeVar
 
 from mira.exceptions import LLMError
 from mira.registry import access as _access
-from mira.registry import decision_evidence, jev, jev_records, plain_text
+from mira.registry import blockers, decision_evidence, jev, jev_records, plain_text
 from mira.registry import readable_words as _readable_words
 from mira.registry import recheck_state as _recheck_state
 from mira.registry import search_rank as _search_rank
@@ -1642,9 +1642,13 @@ class Registry:
         save = save or SaveBudget()
         kind = str(fields.get("kind") or "decision")
         kind = "decision" if kind in LEGACY_CLAIM_KINDS else kind
-        obj, ignored, existing = await self._record_in_time(
-            save, kind, fields, actor, evidence, access
-        )
+        try:
+            obj, ignored, existing = await self._record_in_time(
+                save, kind, fields, actor, evidence, access
+            )
+        except SaveTimedOut:
+            blockers.log_later(self.db, save.lock_wait)
+            raise
         save.outcome = "existing" if existing else "saved"
         judgments: list[dict] = []
         check_reason = ""

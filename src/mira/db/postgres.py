@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import socket
+import threading
 from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
@@ -16,6 +17,11 @@ from mira.db.url import backend
 from mira.tracing import datadog
 
 logger = logging.getLogger(__name__)
+
+# PostgreSQL ends a session that sits this long inside a transaction without
+# sending a statement, which frees every lock the transaction holds. A client
+# that stopped running would otherwise hold them until its socket is noticed.
+IDLE_IN_TRANSACTION_SECONDS = 60
 
 
 def connect(url: str, *, timeout: int | None = None, connect_timeout: int | None = None) -> Any:
@@ -36,7 +42,41 @@ def connect(url: str, *, timeout: int | None = None, connect_timeout: int | None
 
         limit = timeout if timeout is not None else connect_timeout
         kwargs = {} if limit is None else {"connect_timeout": limit}
-        return psycopg.connect(url, autocommit=True, **kwargs)
+        conn = psycopg.connect(url, autocommit=True, **kwargs)
+        try:
+            _limit_idle_transactions(conn, limit)
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+
+def _limit_idle_transactions(conn: Any, seconds: float | None) -> None:
+    """Set the idle-in-transaction limit of ``conn``'s session, within ``seconds``.
+
+    Sent as a statement, not a startup option: a connection pooler may refuse one,
+    and it would replace the options the URL already carries.
+    """
+    sock = None if seconds is None else pin_socket(conn)
+    timer = None
+    if sock is not None and seconds is not None:
+        # A server that stops answering here must not outlast the caller's limit.
+        timer = threading.Timer(seconds, _shut_down, (sock,))
+        timer.daemon = True
+        timer.start()
+    try:
+        conn.execute(f"SET idle_in_transaction_session_timeout = '{IDLE_IN_TRANSACTION_SECONDS}s'")
+    finally:
+        if timer is not None:
+            timer.cancel()
+            timer.join()
+        if sock is not None:
+            sock.close()
+
+
+def _shut_down(sock: socket.socket) -> None:
+    with suppress(OSError):
+        sock.shutdown(socket.SHUT_RDWR)
 
 
 def pin_socket(conn: Any) -> socket.socket | None:

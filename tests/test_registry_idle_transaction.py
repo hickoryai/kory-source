@@ -1,0 +1,117 @@
+"""An abandoned transaction cannot keep its locks, and a stuck save names its holder."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+import time
+from collections.abc import Iterator
+from types import SimpleNamespace
+
+import pytest
+
+from mira.db import postgres
+from mira.registry import Actor, blockers, save_budget
+from mira.registry.db import RegistryDB
+from mira.registry.repository_scope import _OWNERSHIP_LOCK
+from mira.registry.save_budget import SaveTimedOut
+from mira.registry.service import Registry
+from tests import registry_policy as rp
+from tests.server_db import fresh_database
+from tests.test_decision_registry import claim
+
+AGENT = Actor("agent", rp.READER_SUB, model="m")
+
+
+@pytest.fixture
+def server(monkeypatch) -> Iterator[SimpleNamespace]:
+    """A Postgres registry whose sessions may sit idle in a transaction for 2 s."""
+    monkeypatch.setattr(postgres, "IDLE_IN_TRANSACTION_SECONDS", 2)
+    with fresh_database("postgres") as url, rp.policy():
+        reg = Registry(RegistryDB(url=url))
+        try:
+            yield SimpleNamespace(url=url, reg=reg)
+        finally:
+            reg.db.close()
+
+
+def _save(reg: Registry, title: str) -> dict:
+    return asyncio.run(reg.put_object(claim(title=title), AGENT))["object"]
+
+
+def _wait_for_lines() -> None:
+    for thread in threading.enumerate():
+        if thread.name == "save-blockers":
+            thread.join(10)
+
+
+def _lines(caplog) -> list[str]:
+    _wait_for_lines()
+    return [r.getMessage() for r in caplog.records if r.name == blockers.logger.name]
+
+
+def _pid(conn) -> int:
+    return conn.info.backend_pid
+
+
+def test_every_app_connection_limits_idle_transactions() -> None:
+    with fresh_database("postgres") as url:
+        for opened in (postgres.connect(url), postgres.connect(url, connect_timeout=5)):
+            with opened as conn:
+                [limit] = conn.execute("SHOW idle_in_transaction_session_timeout").fetchone()
+                assert limit == "1min"
+
+
+def test_an_abandoned_lock_is_freed_and_the_next_save_is_stored(server, monkeypatch, caplog):
+    monkeypatch.setattr(save_budget, "RECORD_SECONDS", 0.5)
+    holder = postgres.connect(server.url)
+    holder.execute("BEGIN")
+    holder.execute("SELECT pg_advisory_xact_lock(%s)", (_OWNERSHIP_LOCK,))
+    abandoned = time.monotonic()
+
+    with caplog.at_level(logging.WARNING), pytest.raises(SaveTimedOut):
+        _save(server.reg, "private title")
+    [line] = _lines(caplog)
+    assert f"session={_pid(holder)} " in line
+    assert "state=idle in transaction" in line
+    assert "private" not in line and str(_OWNERSHIP_LOCK) not in line
+
+    time.sleep(max(0.0, abandoned + 3 - time.monotonic()))
+    monkeypatch.setattr(save_budget, "RECORD_SECONDS", 15.0)
+    saved = _save(server.reg, "next")
+    assert server.reg.get(saved["id"])["title"] == "next"
+    holder.close()
+
+
+def test_a_save_waiting_for_the_shared_connection_names_who_blocks_it(server, monkeypatch, caplog):
+    monkeypatch.setattr(save_budget, "RECORD_SECONDS", 0.5)
+    holder = postgres.connect(server.url)
+    holder.execute("BEGIN")
+    holder.execute("LOCK TABLE registry_comments IN ACCESS EXCLUSIVE MODE")
+    writer = threading.Thread(target=server.reg.db.execute, args=("DELETE FROM registry_comments",))
+    writer.start()
+    try:
+        time.sleep(0.3)
+        with caplog.at_level(logging.WARNING), pytest.raises(SaveTimedOut):
+            _save(server.reg, "one")
+        [line] = _lines(caplog)
+        assert f"session={_pid(holder)} " in line
+        assert "registry_comments" not in line
+    finally:
+        holder.close()
+        writer.join(10)
+
+
+@pytest.mark.parametrize("then", ["read", "transaction"])
+def test_a_connection_ended_for_sitting_idle_is_replaced(server, then):
+    db = server.reg.db
+    with pytest.raises(Exception, match="idle-in-transaction"), db.transaction():
+        db.execute("SELECT 1")
+        time.sleep(3)
+        db.execute("SELECT 1")
+    if then == "read":
+        assert db.execute("SELECT 1") == [(1,)]
+    else:
+        with db.transaction():
+            assert db.execute("SELECT 1") == [(1,)]

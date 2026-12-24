@@ -120,6 +120,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **An abandoned database session no longer keeps its locks.** PostgreSQL now
+  ends a session of this app that sits idle inside a transaction for 60 seconds,
+  and the app opens a new connection in its place. The GitHub and repository
+  history imports read GitHub and Git before they open a transaction. A Linear
+  ticket edit still holds its transaction while it talks to Linear; one that
+  takes over 60 seconds there fails here, and the next sync copies the ticket.
+  When a save times out on PostgreSQL, one log line names the blocking session's
+  process id, transaction age and state. MySQL has neither.
 - **A long import no longer silences open streams or other saves.** An import of
   one long transcript kept a lock for many minutes. The first save that needed
   this lock waited on the connection that all other work of the process shares,

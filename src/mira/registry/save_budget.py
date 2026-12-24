@@ -101,6 +101,8 @@ class SaveBudget:
         self.object_id = ""
         self.record: Any = None
         self.outcome = "error"
+        # The advisory lock this save is waiting for: its statement and values.
+        self.lock_wait: tuple[str, tuple] | None = None
         self._times: dict[str, float] = {}
         self._step, self._step_at = "", self.started
         self._worker_timing = True
