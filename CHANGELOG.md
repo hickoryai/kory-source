@@ -68,6 +68,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   stores wrote to the same connection under separate locks, so startup could fail
   with `cannot start a transaction within a transaction`. PostgreSQL and MySQL
   were not affected.
+- **A failed decision check no longer repeats the whole review.** When it is the
+  only required check of a gate review that did not finish, the retry keeps the
+  finished review and repeats only that check. The limits are unchanged: after
+  30 seconds, after 60 seconds, then the review is skipped as incomplete. A
+  posted 5/5 from another review no longer cancels a review that waits for this
+  retry. See `docs/review-pipeline.md`.
 - **The shared pull request waiter notices a push between two polls and a closed
   pull request.** `wait-for-pr-feedback.sh` now ends with `sha-changed` when the
   head differs from the last poll, and with `closed` when the pull request was

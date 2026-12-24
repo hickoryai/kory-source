@@ -141,6 +141,10 @@ An incomplete pass shows
 frozen head and failure reason in the review log and when results are saved
 for posting retries.
 An unchecked gate uses the existing required-check retry and status handling.
+When the decision check is the only required check that did not finish, the
+retry keeps the finished review and repeats only that check, after 30 seconds
+and then after 60 seconds. If no attempt finishes, the review is skipped and is
+not posted. Any other failure repeats the whole review.
 Existing Blockers still report failure. An unchecked opinion review continues
 to post its other findings.
 
