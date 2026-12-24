@@ -1227,3 +1227,16 @@ API answers, docs, redirects and errors keep their own headers.
   dashboard's catch-all page route, named by `mira.dashboard.route_timing`.
 - `src/mira/registry/__init__.py`: `install` adds it. No upstream file changes.
 - `tests/test_shell_cache.py` (new): with and without a base path.
+
+## Session renewals off the shared lock (HAI-16455)
+
+A renewal waited for every registry write in its process, and for the ownership
+lock of a save in any process.
+
+- `src/mira/registry/agent_network.py`: `renew_alone`, one conditional update on
+  a connection of its own; the single-session read checks the deadline.
+- `src/mira/registry/mcp.py`: renewals and their replies run on two threads of
+  their own.
+- `src/mira/registry/__init__.py`: the job that cleans up expired sessions.
+- `src/mira/registry/db.py`: `sibling`, a second connection that skips the
+  schema step. No upstream file and no schema changes.

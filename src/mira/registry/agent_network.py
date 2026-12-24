@@ -72,6 +72,11 @@ MAX_QUEUED_PER_SENDER = 500
 DELIVERY_BATCH = 50
 RETENTION_SECONDS = 7 * 24 * 3600.0
 PRUNE_INTERVAL_SECONDS = 600.0
+# How often each process's background job runs ``expire_stale``.
+CLEANUP_INTERVAL_SECONDS = 10.0
+# The same job closes the renewals' own connection once unused for this long, so
+# an instance that gets no renewals holds no extra database connection.
+RENEWALS_IDLE_SECONDS = 10.0
 # An ordinary caller-chosen address stays bound to its principal for
 # good, so a saved destination never reaches someone else. An address the
 # server issued is recorded as such and normally deleted this long after its session
@@ -359,6 +364,12 @@ class AgentNetwork:
         self.notifier = notifier
         self._pruned_at = 0.0
         self._workstations: Any = None
+        # Set by the clean-up job once it has finished a pass here. Until then,
+        # and wherever the job does not run, every renewal cleans up itself.
+        self.cleanup_job_running = False
+        self._own_renewals: AgentNetwork | None = None
+        self._own_renewals_lock = threading.Lock()
+        self._own_renewals_used = 0.0
 
     @property
     def workstations(self) -> Any:
@@ -868,12 +879,129 @@ class AgentNetwork:
             raise SessionEnded("this session ended; register the same address again")
         return row
 
-    def renew(self, actor: Actor, args: dict) -> dict:
-        """Extend the session and refresh any metadata field that is present."""
-        self.expire_stale()
+    def _renewals(self) -> AgentNetwork | None:
+        """The same directory over one more connection, used only by ``renew_alone``.
+
+        ``None`` when renewals must take the shared lock: on SQLite, whose
+        writers share one file lock anyway, while the clean-up job is not
+        running, and when the connection cannot be opened.
+        """
+        if not self.db.server or not self.cleanup_job_running:
+            return None
+        with self._own_renewals_lock:
+            self._own_renewals_used = time.monotonic()
+            if self._own_renewals is None:
+                try:
+                    db = self.db.sibling()
+                except Exception as exc:
+                    logger.warning(
+                        "Agent renewals use the shared connection; opening their own failed: %s",
+                        type(exc).__name__,
+                    )
+                    return None
+                self._own_renewals = AgentNetwork(
+                    db, clock=self.clock, members=self.members, notifier=self.notifier
+                )
+            return self._own_renewals
+
+    def close_renewals(self, *, idle_for: float = 0.0) -> None:
+        """Close the renewals' own connection. The next renewal opens a new one."""
+        with self._own_renewals_lock:
+            if time.monotonic() - self._own_renewals_used < idle_for:
+                return
+            own, self._own_renewals = self._own_renewals, None
+        if own is not None:
+            own.db.close_quietly()
+
+    @staticmethod
+    def _renewed_fields(args: dict) -> dict:
         changes = {name: _text(args, name) for name in METADATA_FIELDS if name in args}
         if changes.get("parent_session"):
             changes["parent_session"] = _address(changes["parent_session"], "parent_session")
+        return changes
+
+    @staticmethod
+    def _renewed(row: dict, expires: float, workstation_id: str, launch: str) -> dict:
+        return {
+            "session_id": row["id"],
+            "epoch": int(row["epoch"]),
+            "expires_at": expires,
+            "renew_within_seconds": RENEW_INTERVAL_SECONDS,
+            "workstation_id": workstation_id,
+            "launch_request": launch,
+        }
+
+    def renew_alone(self, actor: Actor, args: dict) -> dict | None:
+        """Renew without the network lock, the ownership lock or the shared connection.
+
+        ``None`` when this renewal needs them (call ``renew``): it changes the
+        repository, its platform, the workstation link or the start request.
+        Otherwise one UPDATE both checks and extends the session, so a close, a
+        newer registration or an expiry that lands first leaves it no row.
+        """
+        own = self._renewals()
+        if own is None:
+            return None
+        changes = self._renewed_fields(args)
+        row = own.bound(actor, args.get("session_id"), args.get("lease"))
+        if not own._links_unchanged(row, args, changes):
+            return None
+        changes.pop("repo", None)
+        now = self.clock()
+        expires = now + SESSION_TTL_SECONDS
+        assignments = "".join(f", {name} = ?" for name in changes)
+        if not own.db.execute_rowcount(
+            f"UPDATE registry_agent_sessions SET renewed_at = ?, expires_at = ?{assignments} "
+            "WHERE id = ? AND principal = ? AND lease_sha256 = ? AND status = 'live' "
+            "AND expires_at > ?",
+            (
+                now,
+                expires,
+                *changes.values(),
+                row["id"],
+                row["principal"],
+                row["lease_sha256"],
+                now,
+            ),
+        ):
+            # Lost to one of those: read again for the same refusal as always.
+            own.bound(actor, args.get("session_id"), args.get("lease"))
+            return None
+        return self._renewed(row, expires, row["workstation_id"], row["launch_request"])
+
+    def _links_unchanged(self, row: dict, args: dict, changes: dict) -> bool:
+        """Whether a renewal keeps the stored repository, platform, workstation and start."""
+        from mira.registry.repository_scope import bind_endpoint
+
+        if "repo" in changes or "repo_platform" in args:
+            if changes.get("repo", row["repo"]) != row["repo"]:
+                return False
+            platform = _text(args, "repo_platform") or row["repo_platform"]
+            if bind_endpoint(row["repo"], platform) != row["repo_platform"]:
+                return False
+        workstation_id = row["workstation_id"]
+        if "workstation_association" in args:
+            found = self.workstations.verified_workstation(
+                args["workstation_association"], current_id=workstation_id
+            )
+            if found != workstation_id:
+                return False
+        if "launch_request" in args:
+            launch = self.workstations.verified_launch(
+                args["launch_request"], workstation_id, row["id"]
+            )
+            if launch != row["launch_request"]:
+                return False
+            # A start that has not recorded this session yet still has to.
+            if launch and self.workstations._get_request(launch)["session_id"] != row["id"]:
+                return False
+        return True
+
+    def renew(self, actor: Actor, args: dict) -> dict:
+        """Extend the session and refresh any metadata field that is present."""
+        if not self.cleanup_job_running:
+            self.expire_stale()
+        changes = self._renewed_fields(args)
         from mira.registry.repository_scope import bind_endpoint, ownership_transaction
 
         with self._locked(), ownership_transaction(self.db):
@@ -900,14 +1028,7 @@ class AgentNetwork:
             expires = self._extend(row, changes)
             if launch and "launch_request" in changes:
                 self.workstations.bind_launch(launch, row["id"])
-        return {
-            "session_id": row["id"],
-            "epoch": int(row["epoch"]),
-            "expires_at": expires,
-            "renew_within_seconds": RENEW_INTERVAL_SECONDS,
-            "workstation_id": workstation_id,
-            "launch_request": launch,
-        }
+        return self._renewed(row, expires, workstation_id, launch)
 
     def _extend(self, row: dict, changes: dict | None = None) -> float:
         """Renew a session already bound under the lock; returns its new expiry."""
@@ -1011,7 +1132,12 @@ class AgentNetwork:
 
         self.expire_stale()
         row = self._get_session(_address(session_id))
-        if row is None or row["status"] != "live" or not record_visible(row):
+        if (
+            row is None
+            or row["status"] != "live"
+            or row["expires_at"] <= self.clock()
+            or not record_visible(row)
+        ):
             raise NotFound(f"no live agent session {session_id}")
         row = {**row, "owner": claimed_owner(row, self.members())}
         decision = self.decide(viewer, row)
@@ -1590,13 +1716,26 @@ VERIFIED_WORKSTATION_TOOLS = [
 ]
 
 
-def call_tool(name: str, args: dict, actor: Actor) -> dict:
+RENEW_TOOL = "renew_agent_session"
+
+
+def _refuse_workstation_links(args: dict, actor: Actor) -> None:
     if actor.verified_workstation and _WORKSTATION_LINK_FIELDS.intersection(args):
         raise Forbidden("verified workstation messaging cannot link workstations or launches")
+
+
+def renew_alone(args: dict, actor: Actor) -> dict | None:
+    """``AgentNetwork.renew_alone`` for the MCP tool: ``None`` means call ``call_tool``."""
+    _refuse_workstation_links(args, actor)
+    return get_network().renew_alone(actor, args)
+
+
+def call_tool(name: str, args: dict, actor: Actor) -> dict:
+    _refuse_workstation_links(args, actor)
     net = get_network()
     if name == "register_agent_session":
         return net.register(actor, args)
-    if name == "renew_agent_session":
+    if name == RENEW_TOOL:
         return net.renew(actor, args)
     if name == "close_agent_session":
         return net.close(actor, args)

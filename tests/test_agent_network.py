@@ -2911,3 +2911,331 @@ def test_verified_workstation_token_only_allows_messaging_calls(
     source.ok(token, "close_agent_session", session_id=reg["session_id"], lease=reg["lease"])
 
     refused_by_mcp(source, workstation_messaging(aud=AGENT_MESSAGING_STREAM_AUDIENCE), "tools/call")
+
+
+# ── renewals off the shared lock, and the clean-up job (HAI-16455) ─────
+
+
+def _server_net(url: str, clock: Clock) -> AgentNetwork:
+    return AgentNetwork(
+        RegistryDB(url=url), clock=clock, members=lambda: {"o@example.com"}, notifier=Notifier()
+    )
+
+
+def _close(*nets: AgentNetwork) -> None:
+    for net in nets:
+        net.close_renewals()
+        net.db.close()
+
+
+def _in_thread(call) -> tuple[threading.Thread, dict]:
+    outcome: dict = {}
+
+    def run() -> None:
+        try:
+            outcome["value"] = call()
+        except Exception as exc:  # noqa: BLE001
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, outcome
+
+
+RENEWER = Actor("agent", "agent-r", "example-model-1", owner="o@example.com")
+
+
+@pytest.mark.parametrize("kind", SERVERS)
+def test_a_renewal_does_not_wait_for_a_save_or_for_clean_up_in_two_processes(kind):
+    from mira.registry.repository_scope import ownership_transaction
+
+    with fresh_database(kind) as url:
+        clock = Clock()
+        net, other = _server_net(url, clock), _server_net(url, clock)
+        release = threading.Event()
+        try:
+            stale = net.register(RENEWER, {"session_id": "stale"})
+            clock.now += SESSION_TTL_SECONDS - 1
+            live = net.register(RENEWER, {"session_id": "live", "repo": "example/repo"})
+            clock.now += 2  # "stale" is past its deadline, "live" is not
+            args = {"session_id": "live", "lease": live["lease"], "task": "next"}
+            assert net.renew_alone(RENEWER, args) is None  # no job yet: the locked path
+            net.cleanup_job_running = True
+
+            held = threading.Event()
+
+            def first_clean_up() -> None:
+                # A clean-up that has written but not committed, inside a save's locks.
+                with other._locked(), ownership_transaction(other.db):
+                    other.expire_stale()
+                    held.set()
+                    release.wait(30)
+
+            first, _ = _in_thread(first_clean_up)
+            assert held.wait(10)
+            # The second process's clean-up waits, holding this process's connection.
+            second, cleaned = _in_thread(net.expire_stale)
+            time.sleep(0.2)
+            assert second.is_alive()
+
+            renewal, renewed = _in_thread(lambda: net.renew_alone(RENEWER, args))
+            renewal.join(10)
+            assert not renewal.is_alive() and "error" not in renewed, renewed
+            assert renewed["value"]["expires_at"] == clock.now + SESSION_TTL_SECONDS
+            assert second.is_alive()  # both locks were still held
+
+            release.set()
+            first.join(10)
+            second.join(10)
+            assert "error" not in cleaned, cleaned
+            assert net._get_session("live")["task"] == "next"
+            assert net._get_session("stale")["status"] == "expired"
+            with pytest.raises(agent_network.SessionEnded):
+                net.renew_alone(RENEWER, {"session_id": "stale", "lease": stale["lease"]})
+        finally:
+            release.set()
+            _close(net, other)
+
+
+@pytest.mark.parametrize("kind", SERVERS)
+def test_a_renewal_alone_refuses_what_the_locked_one_refuses(kind):
+    with fresh_database(kind) as url:
+        clock = Clock()
+        net = _server_net(url, clock)
+        net.cleanup_job_running = True
+        try:
+            old = net.register(RENEWER, {"session_id": "s"})
+            args = {"session_id": "s", "lease": old["lease"]}
+            stranger = Actor("agent", "agent-x", "example-model-1", owner="o@example.com")
+            with pytest.raises(agent_network.NotFound):
+                net.renew_alone(stranger, args)
+            # A close, a newer registration or a clean-up that lands between the
+            # read and the UPDATE wins: the renewal changes nothing.
+            own = net._renewals()
+            real = own.db.execute_rowcount
+
+            def after(land):
+                def racing(sql, params=()):
+                    own.db.execute_rowcount = real
+                    land()
+                    return real(sql, params)
+
+                own.db.execute_rowcount = racing
+
+            new: dict = {}
+            after(lambda: new.update(net.register(RENEWER, {"session_id": "s"})))
+            with pytest.raises(agent_network.SessionFenced):
+                net.renew_alone(RENEWER, args)
+            args["lease"] = new["lease"]
+            after(lambda: net.close(RENEWER, args))
+            with pytest.raises(agent_network.SessionEnded):
+                net.renew_alone(RENEWER, args)
+            assert net._get_session("s")["status"] == "closed"
+
+            args["lease"] = net.register(RENEWER, {"session_id": "s"})["lease"]
+            deadline = net._get_session("s")["expires_at"]
+
+            def expire() -> None:
+                clock.now += SESSION_TTL_SECONDS
+                net.expire_stale()
+                clock.now -= SESSION_TTL_SECONDS
+
+            after(expire)
+            with pytest.raises(agent_network.SessionEnded):
+                net.renew_alone(RENEWER, args)
+
+            # Past the deadline with no clean-up at all: still refused.
+            args["lease"] = net.register(RENEWER, {"session_id": "s"})["lease"]
+            clock.now = deadline
+            with pytest.raises(agent_network.SessionEnded):
+                net.renew_alone(RENEWER, args)
+            assert net._get_session("s")["status"] == "live"
+            with pytest.raises(agent_network.NotFound):
+                net.session(RENEWER, "gone")
+        finally:
+            _close(net)
+
+
+@pytest.mark.parametrize("kind", SERVERS)
+def test_only_a_changed_link_takes_the_locked_renewal(kind):
+    with fresh_database(kind) as url:
+        net = _server_net(url, Clock())
+        net.cleanup_job_running = True
+        try:
+            got = net.register(
+                RENEWER, {"session_id": "s", "repo": "example/repo", "repo_platform": "github"}
+            )
+            args = {"session_id": "s", "lease": got["lease"]}
+            same = {"repo": "example/repo", "launch_request": "", "workstation_association": ""}
+            assert net.renew_alone(RENEWER, {**args, **same, "ticket": "EX-1"})
+            row = net._get_session("s")
+            assert (row["ticket"], row["repo_platform"]) == ("EX-1", "github")
+            for changed in ({"repo": "example/other"}, {"repo": ""}, {"repo_platform": "gitlab"}):
+                assert net.renew_alone(RENEWER, {**args, **changed}) is None
+            moved = net.renew(RENEWER, {**args, "repo": "example/other"})
+            assert moved["session_id"] == "s"
+            assert net._get_session("s")["repo"] == "example/other"
+        finally:
+            _close(net)
+
+
+@pytest.mark.parametrize("kind", SERVERS)
+def test_a_renewal_whose_connection_cannot_open_takes_the_locked_path(kind, monkeypatch, caplog):
+    with fresh_database(kind) as url:
+        net = _server_net(url, Clock())
+        net.cleanup_job_running = True
+        try:
+            got = net.register(RENEWER, {"session_id": "s"})
+            args = {"session_id": "s", "lease": got["lease"]}
+
+            def refuse(self):
+                raise OSError("no more connections")
+
+            monkeypatch.setattr(RegistryDB, "sibling", refuse)
+            assert net.renew_alone(RENEWER, args) is None
+            assert "opening their own failed" in caplog.text
+            assert net.renew(RENEWER, args)["session_id"] == "s"
+        finally:
+            _close(net)
+
+
+@pytest.mark.parametrize("kind", SERVERS)
+def test_renewals_answer_while_every_shared_thread_waits_for_a_save(source, kind):
+    """Through ``/mcp``: the tool call and its reply use only the renewals' own threads."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    with fresh_database(kind) as url:
+        reg = Registry(RegistryDB(url=url), judge=ScriptedJudge(), clock=source.clock)
+        net = AgentNetwork(reg.db, clock=source.clock, members=source.net.members)
+        reg._agent_network = net  # type: ignore[attr-defined]
+        set_registry(reg)
+        net.cleanup_job_running = True
+        try:
+            got = net.register(RENEWER, {"session_id": "s"})
+            args = {"session_id": "s", "lease": got["lease"]}
+
+            async def scenario() -> dict:
+                import asyncio
+
+                loop = asyncio.get_running_loop()
+                pool = ThreadPoolExecutor(2)
+                loop.set_default_executor(pool)
+                held, release = threading.Event(), threading.Event()
+
+                def save() -> None:
+                    with reg.db.transaction():
+                        held.set()
+                        release.wait(30)
+
+                saving = asyncio.create_task(asyncio.to_thread(save))
+                while not held.is_set():
+                    await asyncio.sleep(0.01)
+                waiting = [
+                    asyncio.create_task(asyncio.to_thread(net.org_allows_all)) for _ in range(5)
+                ]
+                try:
+                    async with asyncio.timeout(10):
+                        return await mcp.handle_message(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "method": "tools/call",
+                                "params": {"name": "renew_agent_session", "arguments": args},
+                            },
+                            RENEWER,
+                        )
+                finally:
+                    release.set()
+                    await asyncio.gather(saving, *waiting)
+
+            reply = anyio.run(scenario)
+            assert reply["result"]["structuredContent"]["session_id"] == "s", reply
+        finally:
+            _close(net)
+
+
+@pytest.mark.parametrize("kind", SERVERS)
+def test_the_renewals_hold_one_connection_only_while_they_are_used(kind):
+    with fresh_database(kind) as url:
+        net = _server_net(url, Clock())
+        net.cleanup_job_running = True
+        try:
+            got = net.register(RENEWER, {"session_id": "s"})
+            args = {"session_id": "s", "lease": got["lease"]}
+            assert net._own_renewals is None  # opened by the first renewal
+            net.renew_alone(RENEWER, args)
+            own = net._own_renewals
+            net.renew_alone(RENEWER, args)
+            net.close_renewals(idle_for=60)
+            assert net._own_renewals is own  # in use: kept, and never a second one
+            net.close_renewals(idle_for=0)
+            assert net._own_renewals is None
+            with pytest.raises(Exception, match="(?i)closed"):
+                own.db.execute("SELECT 1")
+            assert net.renew_alone(RENEWER, args)["session_id"] == "s"
+        finally:
+            _close(net)
+
+
+def test_the_single_session_page_checks_the_deadline_itself(source, monkeypatch):
+    source.net.register(RENEWER, {"session_id": "s"})
+    source.clock.now += SESSION_TTL_SECONDS
+    monkeypatch.setattr(source.net, "expire_stale", lambda **k: None)
+    with pytest.raises(agent_network.NotFound):
+        source.net.session(RENEWER, "s")
+
+
+async def test_the_clean_up_job_logs_a_failure_keeps_running_and_hands_back(
+    source, monkeypatch, caplog
+):
+    """Renewals clean up themselves until a pass succeeds, and again once the job ends."""
+    import asyncio
+
+    import mira.registry as registry_pkg
+
+    net, passes, real = source.net, [], source.net.expire_stale
+
+    def flaky(**kwargs) -> None:
+        passes.append(net.cleanup_job_running)
+        if len(passes) in (1, 3):
+            raise RuntimeError("database went away")
+        real(**kwargs)
+
+    got = net.register(RENEWER, {"session_id": "quiet"})
+    net.register(RENEWER, {"session_id": "renewing"})
+    source.clock.now += SESSION_TTL_SECONDS
+    monkeypatch.setattr(net, "expire_stale", flaky)
+    job = asyncio.create_task(registry_pkg._agent_cleanup_loop(0.01))
+    try:
+        async with asyncio.timeout(10):
+            while len(passes) < 5:
+                await asyncio.sleep(0.01)
+        assert passes[:3] == [False, False, True]  # one failure does not hand clean-up back
+        assert caplog.text.count("Agent session clean-up failed: database went away") == 2
+        # Nobody renewed or called anything: the job alone ended the session.
+        assert net._get_session("quiet")["status"] == "expired"
+        assert net.cleanup_job_running
+    finally:
+        job.cancel()
+        await asyncio.gather(job, return_exceptions=True)
+    assert not net.cleanup_job_running
+    calls = len(passes)
+    with pytest.raises(agent_network.SessionEnded):
+        net.renew(RENEWER, {"session_id": "quiet", "lease": got["lease"]})
+    assert len(passes) == calls + 1
+
+
+async def test_the_server_jobs_start_the_clean_up_before_their_first_delay(source, monkeypatch):
+    import asyncio
+
+    import mira.registry as registry_pkg
+
+    jobs = asyncio.create_task(registry_pkg._run_jobs(3600.0, 3600.0))
+    try:
+        async with asyncio.timeout(20):
+            while not source.net.cleanup_job_running:
+                await asyncio.sleep(0.01)
+    finally:
+        jobs.cancel()
+        await asyncio.gather(jobs, return_exceptions=True)
+    assert not source.net.cleanup_job_running

@@ -50,6 +50,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Renewing an agent session no longer waits behind other registry writes.** On
+  PostgreSQL and MySQL a renewal uses its own database connection and threads,
+  and takes no shared lock unless it changes the repository, workstation link or
+  start request. Expired sessions are now cleaned up by a job every 10 seconds,
+  not by each renewal. Allow one more database connection for each server
+  process that handles renewals. See `docs/agent-network.md`.
 - **A new tab opens the current dashboard after a release.** The page shell now
   carries `Cache-Control: no-cache`, so a browser asks the server before it
   reuses a saved copy. A tab that is already open still needs a reload.

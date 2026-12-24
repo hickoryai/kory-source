@@ -146,13 +146,29 @@ used for permissions is resolved again against the current accounts.
 - **Expiry.** A session that is neither renewed nor streaming for 90 seconds
   leaves the live list. Its unacknowledged messages expire with the reason
   "the recipient session ended". Register the same address to come back.
+  Renewing, receiving and being messaged check the deadline themselves, so an
+  expired session is refused even before clean-up marks it.
+- **Clean-up.** Each server process ends expired sessions and messages every 10
+  seconds in a background job, also when nobody calls. A failed pass is logged
+  as `Agent session clean-up failed` and the next one runs. Registering,
+  listing, sending, receiving and reading a message status still clean up first.
+  A renewal does so only while the job has not finished a pass in that process.
 - **Ownership.** Another principal cannot register an address someone else
   holds, including a token with the same `sub` but a different `kind`.
-- **Consistency.** Registration, renewal, close, delivery, acknowledgement,
+- **Consistency.** Registration, close, delivery, acknowledgement,
   sends and settings writes each check and write under one database lock
   shared by every instance, so a replaced lease never closes, drains or
   acknowledges its replacement's inbox, and a send racing a close is either
   refused or expired by it.
+- **Renewal does not wait for that lock.** On PostgreSQL and MySQL a renewal is
+  one conditional update: the address, principal and lease must still match, the
+  session must be live and its deadline must not have passed. A close, a newer
+  registration or an expiry that lands first wins. It uses one database
+  connection of its own per process, opened by the first renewal and closed
+  after about 10 to 20 seconds without one, so a long save does not delay it. A
+  renewal that changes the repository, its platform, the workstation link or
+  the start request still takes the lock, as every renewal does on SQLite.
+  Traces tag the call `mira.kind` `renew_alone` or `renew_locked`.
 - **Retention.** Finished messages are deleted 7 days after they were sent.
   An ended session's details (task, repository, workstation and the other
   metadata) are cleared 7 days after it ends. An address the caller chose,
@@ -173,7 +189,7 @@ used for permissions is resolved again against the current accounts.
   without an ID can leave another reservation even after the session ends.
 - **Keeping 100 addresses free.** Registration accounts for the incoming
   mailbox and periodic cleanup checks all principals after expiring sessions
-  and pruning old messages. Ordinary renewals and idle stream renewals also
+  and pruning old messages. The clean-up job and idle stream renewals also
   trigger due cleanup. Below 100 free slots, cleanup releases the oldest
   ended server-issued reservations first, breaking ties by address. It stops
   at 100 free slots or when no eligible reservations remain. This can shorten
