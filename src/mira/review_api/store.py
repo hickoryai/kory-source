@@ -25,7 +25,6 @@ shares the database can accept the answer.
 from __future__ import annotations
 
 import json
-import threading
 import time
 import uuid
 from collections.abc import Iterator
@@ -158,7 +157,6 @@ class ReviewWork:
 class ReviewJobStore:
     def __init__(self, db: AppDatabase) -> None:
         self._db = db
-        self._lock = threading.Lock()
         with self._cursor() as cur:
             for statement in SCHEMA.split(";"):
                 if statement.strip():
@@ -215,7 +213,9 @@ class ReviewJobStore:
         if self._db._backend == "sqlite":
             conn = self._db._sqlite_conn
             assert conn is not None
-            with self._lock:
+            # Every store on this connection must hold the same lock: a transaction
+            # belongs to the connection, not to the store that opened it.
+            with self._db._sqlite_lock:
                 cur = conn.cursor()
                 try:
                     yield cur
