@@ -36,6 +36,7 @@ from typing import Any, TypeVar
 from mira.exceptions import LLMError
 from mira.registry import access as _access
 from mira.registry import decision_evidence, jev, jev_records, plain_text
+from mira.registry import recheck_state as _recheck_state
 from mira.registry import search_rank as _search_rank
 from mira.registry import search_words as _search_words
 from mira.registry import split as _split
@@ -60,6 +61,7 @@ from mira.registry.conflicts import (
     background_judging_enabled,
     defers_from_write,
     judge_for_write,
+    judge_of_public,
 )
 from mira.registry.db import SEARCH_SECONDS, RegistryDB, is_unique_violation
 from mira.registry.decision_evidence import Evidence
@@ -166,11 +168,10 @@ QUEUED = "queued"
 # One older than this was never saved (a failed save or an error), so the
 # recheck takes it like a queued one.
 STALE_PENDING_SECONDS = 60.0
-# The background recheck judges one candidate at a time per process, on its own
-# slot, and never on a write slot.
-_recheck_slot = BoundedSemaphore(1)
 RECHECK_BATCH = 20
-RECHECK_BACKOFF_SECONDS = 3600.0
+# This many candidates in a row without an answer end a recheck pass: the seat
+# is down or its queue is full, and more calls would only add to it.
+RECHECK_STOP_AFTER = 3
 # Unfinished checks worth judging again. ``disabled`` and ``candidate_limit``
 # would end the same way on every pass. A blank reason is a row saved before
 # reasons were stored.
@@ -184,8 +185,6 @@ RECHECK_REASONS = (
 )
 _RECHECK_STATUSES = ("not_run", "partial", "failed")
 RECHECK_ACTOR = Actor("agent", "conflict-recheck")
-# Record id -> monotonic time before which the recheck leaves it alone.
-_recheck_skip_until: dict[str, float] = {}
 # Writes waiting for a registry snapshot must leave the shared executor free
 # for unrelated HTTP and MCP work.
 _decision_db_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="decision-db")
@@ -304,20 +303,38 @@ def _wake_recheck() -> None:
     wake_recheck()
 
 
-class _AdmittedRecord:
-    """Admits every judgment of a recheck record that was already admitted.
+# The outcome of a recheck call that was refused before it reached the judge.
+_NOT_ADMITTED = "not_admitted"
 
-    The recheck checks for foreground work before it starts a record, never
-    between that record's candidates. A record cut short there would throw
-    away verdicts it already paid a model turn for, and the next pass would
-    ask again. Writes do not wait on it: they use their own slots.
-    """
 
-    def acquire(self, blocking: bool = False) -> bool:
-        return True
+@dataclass
+class _RecheckPass:
+    """One background pass: its lease, and why it stopped early (blank if it did not)."""
 
-    def release(self) -> None:
-        pass
+    owner: str
+    stopped: str = ""
+    unanswered: int = 0
+
+
+async def _finish_in_thread(func: Callable[..., _T], *args: Any) -> _T:
+    """Run ``func`` in a thread. A cancelled caller still waits for it to end."""
+    work = asyncio.create_task(asyncio.to_thread(func, *args))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        await asyncio.wait([work])
+        raise
+
+
+def _same_statement(before: dict, now: dict) -> bool:
+    """Whether a judged record still says the same, in the same status and corpus."""
+    fields = ("status", "corpus_id", "kind", "title", "summary", "body")
+    return all(before[field] == now[field] for field in fields)
+
+
+def _same_check(before: dict, now: dict) -> bool:
+    """``_same_statement``, and nobody else settled the record's check meanwhile."""
+    return _same_statement(before, now) and before["conflict_check"] == now["conflict_check"]
 
 
 # Who made a claim, for the dashboard filter. A person is a human author at the
@@ -2644,76 +2661,80 @@ class Registry:
         return saved, judgments, reason
 
     async def _judge_write_candidates(
-        self,
-        obj: dict,
-        candidates: list[dict],
-        judgments: list[dict],
-        *,
-        slots: Any = None,
-        refused: str = "capacity_exhausted",
-        db_call: Callable[..., Any] = _decision_db_call,
-        timeout: float | None = None,
+        self, obj: dict, candidates: list[dict], judgments: list[dict]
     ) -> str:
-        """Judge ``candidates`` in order, one admission from ``slots`` each.
-
-        Writes use the shared write slots. The background recheck passes a gate
-        that admits every candidate of a record it already started.
-        Each judgment may take ``timeout`` seconds; a write's default comes from
-        ``WRITE_JUDGE_TIMEOUT_SECONDS`` and the recheck passes its own budget.
-        """
-        budget = WRITE_JUDGE_TIMEOUT_SECONDS if timeout is None else timeout
+        """Judge a write's ``candidates`` in order, one write slot each, until one fails."""
         assert self.judge is not None
         judge = judge_for_write(self.judge)
-        slots = _write_judge_slots if slots is None else slots
-        object_id = obj["id"]
-        reason = ""
         for cand in candidates:
-            if not slots.acquire(blocking=False):
-                reason = refused
+            if not _write_judge_slots.acquire(blocking=False):
+                reason = "capacity_exhausted"
                 logger.info("Registry conflict judge count=0 outcome=%s duration_s=0", reason)
-                break
-            started = time.monotonic()
-            outcome = "cancelled"
+                return reason
             try:
-                await db_call(
-                    self._record_prompt, str(obj.get("session") or ""), object_id, cand["id"]
+                judgment, reason = await self._judge_candidate(
+                    obj, cand, judge, WRITE_JUDGE_TIMEOUT_SECONDS, _decision_db_call
                 )
-                async with asyncio.timeout(budget):
-                    verdict = await judge(obj, cand)
-                # Write responses have always omitted the model's confidence.
-                judgments.append(
-                    {
-                        "existing_id": cand["id"],
-                        "existing_title": cand["title"],
-                        **{
-                            key: verdict[key]
-                            for key in ("relation", "new_clause", "existing_clause")
-                        },
-                    }
-                )
-                jev_records.judged(self, object_id, cand, verdict["relation"])
-                outcome = "ok"
-            except ServerJudgeDisabled:
-                reason = outcome = "disabled"
-            except TimeoutError:
-                reason = outcome = "timeout"
-            except (UnreadableJudgment, KeyError, TypeError):
-                reason = outcome = "unreadable_answer"
-            except LLMError as exc:
-                reason = outcome = _JUDGE_ERROR_REASONS.get(exc.code, "judge_error")
-            except Exception:
-                reason = outcome = "judge_error"
             finally:
-                slots.release()
-                logger.info(
-                    "Registry conflict judge count=%d outcome=%s duration_s=%.3f",
-                    int(outcome not in {"disabled", "no_model_available"}),
-                    outcome,
-                    time.monotonic() - started,
-                )
-            if reason:
-                break
-        return reason
+                _write_judge_slots.release()
+            if judgment is None:
+                return reason
+            judgments.append(judgment)
+        return ""
+
+    async def _judge_candidate(
+        self,
+        obj: dict,
+        cand: dict,
+        judge: Judge,
+        timeout: float,
+        db_call: Callable[..., Any],
+        admit: Callable[[], bool] | None = None,
+    ) -> tuple[dict | None, str]:
+        """One judgment by ``judge``, or None and the reason there is none.
+
+        ``admit`` records the call itself, or returns False to refuse it.
+        """
+        object_id = obj["id"]
+        judgment: dict | None = None
+        reason = ""
+        started = time.monotonic()
+        outcome = "cancelled"
+        try:
+            if admit is None:
+                session = str(obj.get("session") or "")
+                await db_call(self._record_prompt, session, object_id, cand["id"])
+            elif not await db_call(admit):
+                reason = outcome = _NOT_ADMITTED
+                return None, reason
+            async with asyncio.timeout(timeout):
+                verdict = await judge(obj, cand)
+            # Write responses have always omitted the model's confidence.
+            judgment = {
+                "existing_id": cand["id"],
+                "existing_title": cand["title"],
+                **{key: verdict[key] for key in ("relation", "new_clause", "existing_clause")},
+            }
+            jev_records.judged(self, object_id, cand, verdict["relation"])
+            outcome = "ok"
+        except ServerJudgeDisabled:
+            reason = outcome = "disabled"
+        except TimeoutError:
+            reason = outcome = "timeout"
+        except (UnreadableJudgment, KeyError, TypeError):
+            reason = outcome = "unreadable_answer"
+        except LLMError as exc:
+            reason = outcome = _JUDGE_ERROR_REASONS.get(exc.code, "judge_error")
+        except Exception:
+            reason = outcome = "judge_error"
+        finally:
+            logger.info(
+                "Registry conflict judge count=%d outcome=%s duration_s=%.3f",
+                int(outcome not in {"disabled", "no_model_available", _NOT_ADMITTED}),
+                outcome,
+                time.monotonic() - started,
+            )
+        return (None, reason) if reason else (judgment, "")
 
     def _save_conflict_check(
         self,
@@ -2725,36 +2746,44 @@ class Registry:
         reason: str = "",
         expect: Callable[[dict], bool] | None = None,
         overrun: tuple[str, str] = ("pending", QUEUED),
+        finish: Callable[[], None] | None = None,
     ) -> dict | None:
         """Save the verdicts' ``conflicts_with`` links, then the check and its reason.
 
         With ``expect``, nothing is saved (and None returned) unless the current
-        row still passes it, read under the decision's lock.
+        row still passes it, read under the decision's lock. ``finish`` runs in
+        the same transaction, after the check is saved.
         """
         with self._object_lock(object_id):
             if expect is not None and not expect(self.get(object_id)):
                 return None
             for judgment in judgments:
-                if judgment["relation"] != "none":
-                    self._add_rel(
-                        object_id,
-                        judgment["existing_id"],
-                        "conflicts_with",
-                        actor,
-                        status="active",
-                        relation=judgment["relation"],
-                        new_clause=judgment["new_clause"],
-                        existing_clause=judgment["existing_clause"],
-                    )
+                self._link_conflict(object_id, judgment, actor)
             if time.monotonic() >= deadline:
                 # The write ran out of time: the recheck judges it again.
                 status, reason = overrun
             saved = self._set_conflict_check(object_id, status, reason)
+            if finish is not None:
+                finish()
         # Ticket realization depends on the saved check. Follow after releasing
         # this decision's lock because the ticket can also update other decisions.
         if saved["ticket"] and object_id in self.follow_tickets_of([object_id], repo=saved["repo"]):
             return self.get(object_id)
         return saved
+
+    def _link_conflict(self, object_id: str, judgment: dict, actor: Actor) -> None:
+        """The ``conflicts_with`` link of a verdict that found a conflict."""
+        if judgment["relation"] != "none":
+            self._add_rel(
+                object_id,
+                judgment["existing_id"],
+                "conflicts_with",
+                actor,
+                status="active",
+                relation=judgment["relation"],
+                new_clause=judgment["new_clause"],
+                existing_clause=judgment["existing_clause"],
+            )
 
     def _set_conflict_check(self, object_id: str, value: str, reason: str = "") -> dict:
         """Write only the check result onto the current row (the judge may take a while)."""
@@ -2776,131 +2805,386 @@ class Registry:
 
     # ── background conflict recheck ───────────────────────────────────
 
-    def _recheck_queue(self, limit: int) -> list[dict]:
-        """Live decisions whose check did not finish for a retryable reason, oldest first."""
-        now = time.monotonic()
-        for oid in [k for k, until in _recheck_skip_until.items() if until <= now]:
-            _recheck_skip_until.pop(oid, None)
-        skipped = set(_recheck_skip_until)
+    def _unfinished_check(self) -> tuple[str, tuple]:
+        """SQL true for a live decision whose check the recheck still has to finish."""
         checks = ", ".join("?" for _ in _RECHECK_STATUSES)
         reasons = ", ".join("?" for _ in RECHECK_REASONS)
         # A write's ``pending`` with blank reason may still be in flight; only
         # ``queued`` marks a check the write handed over.
-        rows = self.db.execute(
-            f"SELECT id FROM registry_decisions WHERE {_LIVE} "  # noqa: S608
+        return (
+            f"{_LIVE} "
             f"AND ((conflict_check IN ({checks}) AND conflict_check_reason IN ({reasons})) "
             "OR (conflict_check = 'pending' AND conflict_check_reason = ?) "
             "OR (conflict_check = 'pending' AND conflict_check_reason = '' "
-            "AND updated_at < ?)) "
-            # Fresh writes first, so a backlog of retries never delays them.
-            "ORDER BY CASE WHEN conflict_check = 'pending' THEN 0 ELSE 1 END, "
-            "created_at, id LIMIT ?",
+            "AND updated_at < ?))",
             (
                 *_RECHECK_STATUSES,
                 *RECHECK_REASONS,
                 QUEUED,
                 self.clock() - STALE_PENDING_SECONDS,
-                limit + len(skipped),
             ),
         )
-        ids = [r[0] for r in rows if r[0] not in skipped][:limit]
-        found = []
-        for oid in ids:
-            obj = self._get_direct(oid)
-            if obj is not None:
-                found.append(obj)
-        return found
+
+    def _recheck_queue(self, limit: int) -> list[str]:
+        """Unfinished decisions that are due: fresh writes first, then oldest first."""
+        where, params = self._unfinished_check()
+        rows = self.db.execute(
+            f"SELECT id FROM registry_decisions WHERE {where} "  # noqa: S608
+            "AND NOT EXISTS (SELECT 1 FROM registry_conflict_rechecks r "
+            "WHERE r.object_id = registry_decisions.id AND r.retry_at > ?) "
+            # Fresh writes first, so a backlog of retries never delays them.
+            "ORDER BY CASE WHEN conflict_check = 'pending' THEN 0 ELSE 1 END, "
+            "created_at, id LIMIT ?",
+            (*params, self.clock(), limit),
+        )
+        return [r[0] for r in rows]
+
+    def _recheck_waiting(self) -> int:
+        """Every unfinished decision, due or not."""
+        where, params = self._unfinished_check()
+        rows = self.db.execute(
+            f"SELECT COUNT(*) FROM registry_decisions WHERE {where}",  # noqa: S608
+            params,
+        )
+        return int(rows[0][0])
 
     async def recheck_conflicts(self, limit: int = RECHECK_BATCH) -> dict:
-        """Judge again decisions whose write-time check was skipped or cut short.
+        """Judge the candidates that a decision's conflict check left unanswered.
 
-        Each record is compared only with candidates its own corpus may read,
-        through the same judge and save path as a write. The pass takes no write
-        judge slot. Before each record it yields, leaving the rest for the next
-        pass, if a write is judging or a search is reading. A record it started
-        is judged against all its candidates and saved before it yields. A
-        record whose retry does not finish is left alone for
-        ``RECHECK_BACKOFF_SECONDS``.
+        Each record is compared only with candidates its own corpus may read.
+        Every verdict is saved as it lands, and a later pass asks only what has
+        no verdict yet. A database lease allows one pass at a time across all
+        servers, with one judgment open. A pass stops, and says why in
+        ``stopped``, when a write is judging or a search is reading, when the
+        hourly call limit is reached, when several candidates in a row got no
+        answer, or when no model can be reached.
         """
-        counts: dict[str, Any] = {"pending": 0, "judged": 0, "still_pending": 0, "yielded": False}
+        counts: dict[str, Any] = {
+            "picked": 0,
+            "finished": 0,
+            "over_cap": 0,
+            "unfinished": 0,
+            "waiting": 0,
+            "stopped": "",
+        }
         if self.judge is None or not self.db.can_write:
             return counts
-        if not _recheck_slot.acquire(blocking=False):
-            return counts
+        claim = asyncio.create_task(asyncio.to_thread(_recheck_state.claim_lease, self.db))
         try:
-            queue = await asyncio.to_thread(self._recheck_queue, limit)
-            counts["pending"] = len(queue)
-            for obj in queue:
-                if _foreground_busy():
-                    counts["yielded"] = True
+            owner = await asyncio.shield(claim)
+        except asyncio.CancelledError:
+            # The claim still runs in its thread: free what it gets.
+            if late := await claim:
+                await asyncio.to_thread(_recheck_state.release_lease, self.db, late)
+            raise
+        if owner is None:
+            counts["stopped"] = "other_pass"
+            counts["waiting"] = await asyncio.to_thread(self._recheck_waiting)
+            self._log_recheck(counts)
+            return counts
+        run = _RecheckPass(owner)
+        try:
+            await asyncio.to_thread(self._sweep_rechecks, run)
+            for object_id in await asyncio.to_thread(self._recheck_queue, limit):
+                if await self._recheck_must_stop(run):
                     break
-                outcome = await self._recheck_one(obj)
-                if outcome == "done":
-                    counts["judged"] += 1
-                elif outcome == "pending":
-                    counts["still_pending"] += 1
+                counts["picked"] += 1
+                outcome = await self._recheck_one(object_id, run)
+                if outcome in counts:
+                    counts[outcome] += 1
+                # At the hourly limit, a record with saved verdicts can still finish.
+                if run.stopped not in ("", "hourly_limit"):
+                    break
+            counts["waiting"] = await asyncio.to_thread(self._recheck_waiting)
         finally:
-            _recheck_slot.release()
-        if counts["pending"]:
-            logger.info(
-                "Registry conflict recheck pending=%d judged=%d still_pending=%d yielded=%s",
-                counts["pending"],
-                counts["judged"],
-                counts["still_pending"],
-                counts["yielded"],
-            )
+            await asyncio.to_thread(_recheck_state.release_lease, self.db, owner)
+        counts["stopped"] = run.stopped
+        self._log_recheck(counts)
         return counts
 
-    async def _recheck_one(self, obj: dict) -> str:
-        """``done``, ``pending`` (judged, still unfinished) or ``skipped``."""
-        object_id = obj["id"]
+    @staticmethod
+    def _log_recheck(counts: dict[str, Any]) -> None:
+        if counts["picked"] or counts["waiting"]:
+            logger.info(
+                "Registry conflict recheck picked=%d finished=%d over_cap=%d unfinished=%d "
+                "waiting=%d stopped=%s",
+                counts["picked"],
+                counts["finished"],
+                counts["over_cap"],
+                counts["unfinished"],
+                counts["waiting"],
+                counts["stopped"] or "no",
+            )
+
+    async def _recheck_must_stop(self, run: _RecheckPass, *, judging: bool = False) -> bool:
+        """Checked before every record, and with ``judging`` before every judge call.
+
+        Sets ``run.stopped`` when it must not go on. Only a judge call needs
+        room under the hourly limit.
+        """
+        if _foreground_busy():
+            run.stopped = "foreground"
+            return True
+        if not await asyncio.to_thread(self._holds_lease, run):
+            return True
+        if judging and await asyncio.to_thread(_recheck_state.limit_reached, self.db):
+            run.stopped = "hourly_limit"
+            return True
+        return False
+
+    def _judge_inputs(self, obj: dict, candidates: list[dict]) -> dict[str, str]:
+        """Each candidate's digest of what the judge would read for it now."""
+        assert self.judge is not None
+        rows = [obj, *candidates]
+        if judge_of_public(judge_for_write(self.judge)) is not None:
+            rows = _wording.public_records(self.db, rows)
+        return {row["id"]: _recheck_state.input_hash(rows[0], row) for row in rows[1:]}
+
+    def _recheck_start(self, object_id: str) -> dict | None:
+        """The record, unless its check was settled since the pass chose it."""
+        obj = self._get_direct(object_id)
+        where, params = self._unfinished_check()
+        due = self.db.execute(
+            f"SELECT 1 FROM registry_decisions WHERE id = ? AND {where}",  # noqa: S608
+            (object_id, *params),
+        )
+        return obj if due else None
+
+    def _holds_lease(self, run: _RecheckPass) -> bool:
+        """Renew the pass's lease, or stop the pass because another one took it over.
+
+        Inside a transaction the renewal locks the lease until the commit, so no
+        other pass can take over between this check and the writes that follow.
+        """
+        if _recheck_state.renew_lease(self.db, run.owner):
+            return True
+        run.stopped = "lease_lost"
+        return False
+
+    def _sweep_rechecks(self, run: _RecheckPass) -> None:
+        """Drop the rows of settled records, unless another pass took over."""
+        with self.db.transaction():
+            if self._holds_lease(run):
+                _recheck_state.sweep(self.db, *self._unfinished_check())
+
+    def _prepare_pair(self, obj: dict, cand: dict) -> tuple[Judge, str] | None:
+        """A judge for this one pair and the digest of exactly what it will read.
+
+        None when either record changed since it was looked up.
+        """
+        if not self._pair_unchanged(obj, cand):
+            return None
+        assert self.judge is not None
+        judge = judge_for_write(self.judge)
+        inner = judge_of_public(judge)
+        if inner is None:
+            return judge, _recheck_state.input_hash(obj, cand)
+        new, existing = _wording.public_records(self.db, [obj, cand])
+
+        async def judge_these(_new: dict, _existing: dict) -> dict:
+            return await inner(new, existing)
+
+        return judge_these, _recheck_state.input_hash(new, existing)
+
+    def _pair_unchanged(self, obj: dict, cand: dict) -> bool:
+        record, candidate = self._get_direct(obj["id"]), self._get_direct(cand["id"])
+        return (
+            record is not None
+            and candidate is not None
+            and _same_check(obj, record)
+            and _same_statement(cand, candidate)
+        )
+
+    def _hold_rows(self, ids: Iterable[str]) -> bool:
+        """Lock these decisions' rows until the commit. False when one is gone or in use.
+
+        A row lock stops every writer, also an import that takes no
+        ``_object_lock``. It never waits: a save can hold one of these rows and
+        want the other, so waiting here could deadlock with it. SQLite allows
+        one writer at a time and needs no lock.
+        """
+        wanted = sorted(set(ids))
+        if not self.db.server or not wanted:
+            return True
+        marks = ", ".join("?" for _ in wanted)
+        rows = self.db.execute(
+            f"SELECT id FROM registry_decisions WHERE id IN ({marks}) "  # noqa: S608
+            "ORDER BY id FOR UPDATE SKIP LOCKED",
+            wanted,
+        )
+        return len(rows) == len(wanted)
+
+    def _still_reads(self, obj: dict, cand: dict, digest: str) -> bool:
+        """Whether the judge would read the same text for this pair now, and until the commit."""
+        return (
+            self._hold_rows((obj["id"], cand["id"]))
+            and self._pair_unchanged(obj, cand)
+            and self._judge_inputs(obj, [cand])[cand["id"]] == digest
+        )
+
+    def _admit_call(self, run: _RecheckPass, obj: dict, cand: dict, digest: str) -> bool:
+        """Record one judge call, unless it must not start any more.
+
+        The last check before the text leaves: the lease, the hourly limit, the
+        pair and foreground work are read in the transaction that records the
+        call. The pair is locked, so an edit or a corpus move lands before this
+        check, which then refuses the call, or after the call was recorded.
+        """
+        with self.db.transaction():
+            if not self._holds_lease(run):
+                return False
+            if _recheck_state.limit_reached(self.db):
+                run.stopped = "hourly_limit"
+                return False
+            if not self._still_reads(obj, cand, digest):
+                return False
+            if _foreground_busy():
+                run.stopped = "foreground"
+                return False
+            self._record_prompt(str(obj.get("session") or ""), obj["id"], cand["id"])
+        return True
+
+    @staticmethod
+    def _recheck_access(obj: dict) -> AccessContext:
+        """What the record's own corpus may read."""
         corpus = str(obj.get("corpus_id") or "")
-        access = AccessContext(
+        return AccessContext(
             principal=RECHECK_ACTOR.sub,
             purpose="read",
             corpus_ids=frozenset({corpus}) if corpus else frozenset(),
         )
+
+    async def _recheck_one(self, object_id: str, run: _RecheckPass) -> str:
+        """``finished``, ``over_cap``, ``unfinished``, or ``skipped`` (due again at once)."""
+        obj = await asyncio.to_thread(self._recheck_start, object_id)
+        if obj is None:
+            return "skipped"
+        kept = await asyncio.to_thread(_recheck_state.verdicts, self.db, object_id)
+        if run.stopped == "hourly_limit" and not kept:
+            # It would need a call, so do not search its candidates for nothing.
+            return "skipped"
         candidates, remainder = await self._conflict_candidates_async(
-            obj, access, asyncio.to_thread
+            obj, self._recheck_access(obj), asyncio.to_thread
         )
-        judgments: list[dict] = []
+        inputs = await asyncio.to_thread(self._judge_inputs, obj, candidates)
+        answered = {
+            cand["id"]: inputs[cand["id"]]
+            for cand in candidates
+            if kept.get(cand["id"], ("",))[0] == inputs[cand["id"]]
+        }
         reason = ""
-        if candidates:
-            reason = await self._judge_write_candidates(
+        for cand in candidates:
+            if cand["id"] in answered:
+                continue
+            if await self._recheck_must_stop(run, judging=True):
+                return "unfinished" if reason else "skipped"
+            pair = await asyncio.to_thread(self._prepare_pair, obj, cand)
+            if pair is None:
+                # One of the two changed meanwhile: look both up again.
+                return "unfinished" if reason else "skipped"
+            judge, digest = pair
+            judgment, failed = await self._judge_candidate(
                 obj,
-                candidates,
-                judgments,
-                slots=_AdmittedRecord(),
-                db_call=asyncio.to_thread,
-                timeout=RECHECK_JUDGE_TIMEOUT_SECONDS,
+                cand,
+                judge,
+                RECHECK_JUDGE_TIMEOUT_SECONDS,
+                asyncio.to_thread,
+                partial(self._admit_call, run, obj, cand, digest),
             )
-        status, reason = _check_status(reason, bool(judgments), remainder)
-        revision, check = obj["decision_revision"], obj["conflict_check"]
-
-        def unchanged(row: dict) -> bool:
-            return (
-                row["status"] in LIVE_STATUSES
-                and row["decision_revision"] == revision
-                and row["conflict_check"] == check
-            )
-
+            if failed == _NOT_ADMITTED:
+                return "unfinished" if reason else "skipped"
+            if judgment is not None:
+                run.unanswered = 0
+                if not await _finish_in_thread(
+                    self._keep_verdict, run, obj, cand, judgment, digest
+                ):
+                    return "unfinished" if reason else "skipped"
+                answered[cand["id"]] = digest
+                continue
+            # At once, so that neither a crash nor any way out of this turn lets
+            # the next pass ask the same slow candidate first.
+            if failed in RECHECK_REASONS and not await _finish_in_thread(
+                self._put_off, run, object_id, bool(reason)
+            ):
+                return "unfinished"
+            reason = reason or failed
+            run.unanswered += 1
+            if failed in ("disabled", "no_model_available"):
+                run.stopped = failed
+            elif run.unanswered >= RECHECK_STOP_AFTER:
+                run.stopped = f"repeated_{failed}"
+            if run.stopped:
+                break
+        status, reason = _check_status(reason, bool(answered), remainder)
+        retried = reason in RECHECK_REASONS and status != "done"
         saved = await asyncio.to_thread(
             self._save_conflict_check,
             object_id,
             RECHECK_ACTOR,
-            judgments,
+            [],
             status,
             float("inf"),
             reason,
-            unchanged,
+            lambda now: self._holds_lease(run) and self._answers_hold(obj, answered, now),
+            # With the status, so that no later pass's rows can be deleted.
+            finish=None if retried else partial(_recheck_state.forget, self.db, object_id),
         )
+        if retried:
+            return "unfinished"
         if saved is None:
             return "skipped"
-        if status == "done":
-            _recheck_skip_until.pop(object_id, None)
-            return "done"
-        _recheck_skip_until[object_id] = time.monotonic() + RECHECK_BACKOFF_SECONDS
-        return "pending"
+        return {"": "finished", "candidate_limit": "over_cap"}.get(reason, "unfinished")
+
+    def _answers_hold(self, obj: dict, answered: dict[str, str], now: dict) -> bool:
+        """Whether every verdict still fits what both records say, until the commit.
+
+        Not when a candidate left the live records or the record's corpus.
+        """
+        from mira.registry.repository_scope import try_ownership_lock
+
+        # Saving the check needs the ownership lock too. A save holds that lock
+        # when it asks for a row, or for this record's lock, so waiting for it
+        # here could deadlock. When it is taken, the next pass finishes the check.
+        if not try_ownership_lock(self.db) or not self._hold_rows((now["id"], *answered)):
+            return False
+        now = self.get(now["id"])
+        if not _same_check(obj, now):
+            return False
+        access = self._recheck_access(now)
+        current = [self._get_direct(candidate_id) for candidate_id in answered]
+        live = [
+            c
+            for c in current
+            if c is not None and c["status"] in LIVE_STATUSES and _access.visible(c, access)
+        ]
+        return self._judge_inputs(now, live) == answered
+
+    def _put_off(self, run: _RecheckPass, object_id: str, same_turn: bool) -> bool:
+        """Save a failed record's retry time, unless another pass took over."""
+        with self.db.transaction():
+            if not self._holds_lease(run):
+                return False
+            _recheck_state.put_off(self.db, object_id, self.clock(), same_turn=same_turn)
+        return True
+
+    def _keep_verdict(
+        self, run: _RecheckPass, obj: dict, cand: dict, judgment: dict, digest: str
+    ) -> bool:
+        """Save one verdict and its conflict link.
+
+        Not when either record or its public wording changed, or when another
+        pass took over.
+        """
+        with self._object_lock(obj["id"]):
+            if not self._holds_lease(run) or not self._still_reads(obj, cand, digest):
+                return False
+            # A "none" leaves an older link of this pair open on purpose: a clean
+            # verdict never removes a conflict link, only a person clears it.
+            self._link_conflict(obj["id"], judgment, RECHECK_ACTOR)
+            _recheck_state.keep_verdict(
+                self.db, obj["id"], cand["id"], digest, judgment["relation"], self.clock()
+            )
+        return True
 
     def unresolved(self, obj: dict, access: Any = _UNFILTERED) -> list[str]:
         """Open conflicts on this live record. A merge with any is ``merged_with_conflict``.
@@ -2966,10 +3250,12 @@ class Registry:
         ]
 
     def _record_prompt(self, session: str, object_id: str, candidate_id: str) -> None:
+        # The hourly limit counts every server's calls, so one clock times them all.
+        now = _recheck_state.database_time(self.db)
         self.db.execute(
             "INSERT INTO registry_conflict_prompts "
             "(id, session, object_id, candidate_id, created_at) VALUES (?, ?, ?, ?, ?)",
-            (new_id("prm_"), session, object_id, candidate_id, self.clock()),
+            (new_id("prm_"), session, object_id, candidate_id, now),
         )
 
     def _record_answer(self, object_id: str, session: str, choice: str, actor: Actor) -> None:

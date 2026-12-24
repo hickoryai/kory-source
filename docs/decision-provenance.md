@@ -227,35 +227,77 @@ The reason is stored with the record in `registry_decisions.conflict_check_reaso
 ### Background conflict recheck
 
 A background pass runs every 5 minutes, starting after the registry jobs' startup
-delay, as soon as a write queues its check, and again 5 seconds after a pass that
-yielded. It judges the live decisions whose check is `pending` with `queued`, then
-those whose check is `not_run`, `partial` or `failed` for `capacity_exhausted`,
-`timeout`, `no_model_available`, `judge_error` or `unreadable_answer`, oldest
-first within each group, up to 20 per pass. It also takes a `pending` record with
-an empty reason that has not changed for a minute: a write whose own save failed.
-Each judgment may take 45 seconds, about twice the measured worker p99. The seat
-call stays open 15 seconds longer. A worker answer that arrives in that window is
-kept for two hours, and the record's next retry reuses it instead of asking again. It never retries `disabled` or
-`candidate_limit`, because those would end the same way again. Rows saved before
-reasons were stored have an empty reason. They are retried once and then keep the
-reason that retry saves.
+delay, as soon as a write queues its check, 5 seconds after a pass that yielded,
+and a minute after one that stopped because the seat did not answer. It judges the
+live decisions whose check is `pending` with `queued`, then those whose check is
+`not_run`, `partial` or `failed` for `capacity_exhausted`, `timeout`,
+`no_model_available`, `judge_error` or `unreadable_answer`, oldest first within each
+group, up to 20 per pass. It also takes a `pending` record with an empty reason that
+has not changed for a minute: a write whose own save failed. It never retries
+`disabled` or `candidate_limit`, because those would end the same way again. Rows
+saved before reasons were stored have an empty reason and are retried too.
 
 - It runs only on a writable registry with judging enabled: the worker flag
   `MIRA_REGISTRY_WORKER_CONFLICT_CHECKS=1`, server execution with server conflict
   checks on, or a configured review provider other than Kory. Otherwise it does
   nothing.
-- It uses the write path's candidate lookup, judge and save. It compares a record
-  only with candidates that the record's own corpus may read, and records the links
-  it adds as made by `conflict-recheck`.
-- It judges one candidate at a time per process, on its own slot, and never uses a
-  write judge slot. Before each record and each judgment it checks whether a
-  decision write is judging or a decision search is reading. If either is, the pass
-  stops and saves nothing for the current record. The rest waits for the next pass.
-  Its database work runs off the decision-write threads.
-- A record that changed while it was being judged is left as it is. If a retry does
-  not finish, the process leaves that record alone for one hour.
-- A pass that finds work logs one line:
-  `Registry conflict recheck pending=N judged=N still_pending=N yielded=bool`.
+- It compares a record only with candidates that the record's own corpus may read,
+  and records the links it adds as made by `conflict-recheck`.
+- **Each verdict is saved as it lands**, with its conflict link in the same
+  transaction. A candidate that times out or gets an unusable answer costs only
+  itself: the pass goes on, and a later pass asks only what has no verdict yet. That
+  retry comes after 5 minutes, then every hour. The check is `done` once every
+  candidate has a verdict.
+- **A kept verdict counts while the judge would read the same text.** It is stored
+  under a digest of the judge's instructions and both statements. An edit to either
+  record asks again; a merge or another status-only change does not. A candidate that
+  is no longer live leaves the list. A verdict that is used again never touches its
+  link, so a conflict a person answered stays answered.
+- **One pass runs at a time across all servers**, with one judgment open. It holds a
+  3-minute lease in `registry_sync_state` and renews it before each candidate, so a
+  crashed server's lease runs out. The database's clock times it, so a server whose
+  own clock is wrong cannot take it early. Every save and cleanup renews it in the
+  same transaction: a pass that lost its lease changes nothing and ends as
+  `lease_lost`. The lease, the limit, both records and foreground work are checked
+  once more in the transaction that records a call, right before the judge is asked.
+- **A verdict is saved only about the text it was given.** Both records' rows stay
+  locked from that check until the verdict, or the finished check, is saved. The pass
+  does not wait for a save that is in the way: it leaves the record for the next pass.
+- **It starts no judgment once all servers together made 300 calls in the last hour**
+  (`RECHECK_CALLS_PER_HOUR`), timed by the database's clock too. A record whose
+  verdicts are all saved still finishes. One with no saved verdict waits without a
+  candidate search. The calls of a write's own in-process judge count, but the limit
+  never holds a write back.
+- Before every candidate it checks whether a decision write is judging or a decision
+  search is reading, and yields if so. Nothing already judged is lost. The record goes
+  on in the next pass, unless one of its candidates already failed in this one: then
+  it waits for its retry time like any other failure.
+- Each judgment may take 45 seconds, about twice the measured worker p99. The seat
+  call stays open 15 seconds longer to be claimed, and 60 seconds from its claim. A
+  worker answer that arrives in that window is kept for two hours, and the retry
+  reuses it instead of asking again.
+- A record that changed while it was being judged is left as it is for the next pass.
+
+A pass that finds work, due or not, logs one line:
+
+```
+Registry conflict recheck picked=20 finished=3 over_cap=15 unfinished=2 waiting=41 stopped=no
+```
+
+| Field | Meaning |
+|---|---|
+| `picked` | Records this pass started. |
+| `finished` | Every candidate has a verdict; the check is `done`. |
+| `over_cap` | All 8 candidates have a verdict and more records matched. The check stays `partial` with `candidate_limit` and leaves the queue. |
+| `unfinished` | A candidate got no verdict. |
+| `waiting` | Every record still in the queue after the pass, including those waiting for their retry time. |
+| `stopped` | `no`, or why the pass ended early: `foreground`, `hourly_limit`, `repeated_timeout` (three candidates in a row; `repeated_` with another reason for other failures), `no_model_available`, `disabled`, `lease_lost`, or `other_pass` (another server's pass is running). |
+
+Migration `039_conflict_rechecks` adds `registry_conflict_verdicts` and
+`registry_conflict_rechecks`. They hold ids, digests, relations and times, never
+decision wording. A record's rows go when its check finishes. Every pass first
+deletes the rows of records that are no longer live and unfinished, which covers a
+record that was superseded, retired or answered by a person.
 
 ### Owner corrections
 
