@@ -62,6 +62,13 @@ from mira.tracing.review_usage import token_fields
 logger = logging.getLogger(__name__)
 
 POLL_SECONDS = 2.0
+# One request for work may take this long in all before the worker asks again.
+POLL_TIMEOUT = 90.0
+# The service keeps a thread of its shared pool on a poll until its database
+# answers, even after the worker has left. After this many unanswered polls in
+# a row the next one waits as long as a model call, so a long stall cannot fill
+# that pool.
+SHORT_POLLS = 2
 _DETAIL_CHARS = 500
 WORKER_HEADER = "X-Kory-Source-Worker"
 ASSOCIATION_HEADER = "X-Kory-Source-Workstation-Association"
@@ -275,6 +282,7 @@ async def run_worker(
     outages = _Outages() if pause_on_outage else None
     active: dict[str, asyncio.Task[None]] = {}
     import_ids: set[str] = set()
+    unanswered = 0
     try:
         while True:
             try:
@@ -304,18 +312,37 @@ async def run_worker(
                     poll["claim"] = False
                 if places is not None:
                     poll.update(places.poll_fields())
-                response = await http.post(
-                    f"{source}/api/auto-review/work",
-                    headers={
-                        **_source_headers(worker),
-                        **(association.headers() if association else {}),
-                    },
-                    json=poll,
-                    # The tokens go to the configured service and nowhere else.
-                    follow_redirects=False,
-                )
+                asked = time.monotonic()
+                try:
+                    # A total limit. The client's own limit is per read, and an
+                    # in-process client has none. Running calls are other tasks.
+                    async with asyncio.timeout(
+                        POLL_TIMEOUT if unanswered < SHORT_POLLS else CALL_TIMEOUT
+                    ):
+                        response = await http.post(
+                            f"{source}/api/auto-review/work",
+                            headers={
+                                **_source_headers(worker),
+                                **(association.headers() if association else {}),
+                            },
+                            json=poll,
+                            # The tokens go to the configured service and nowhere else.
+                            follow_redirects=False,
+                        )
+                except (TimeoutError, httpx.ReadTimeout):
+                    unanswered += 1
+                    logger.warning(
+                        "seat worker poll unanswered seconds=%.1f active=%d in_a_row=%d",
+                        time.monotonic() - asked,
+                        len(active),
+                        unanswered,
+                    )
+                    await asyncio.sleep(POLL_SECONDS)
+                    continue
                 if response.status_code != 204:
                     response.raise_for_status()
+                unanswered = 0
+                if response.status_code != 204:
                     item = response.json()
                     work_id = item["work_id"]
                     if work_id not in active:

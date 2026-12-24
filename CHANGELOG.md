@@ -128,6 +128,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The review worker asks for work again soon after a lost answer.** Each
+  request for work now has its own 90-second limit instead of the 31-minute limit
+  of a model call. Calls already running continue. After two unanswered requests
+  in a row the next one waits up to 31 minutes, so a long database stall cannot
+  use up the threads the service shares between requests.
 - **An abandoned database session no longer keeps its locks.** PostgreSQL now
   ends a session of this app that sits idle inside a transaction for 60 seconds,
   and the app opens a new connection in its place. The GitHub and repository
