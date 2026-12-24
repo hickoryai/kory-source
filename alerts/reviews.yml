@@ -1,0 +1,64 @@
+# Late, queued, slow or blocked reviews. The numbers are log-based counters of the
+# ``review_queue`` and ``review_finished`` lines (docs/review-queue-metrics.md). The
+# queue counters add at most one a minute, so they read as minutes.
+
+review_late:
+  name: Kory Source review not posted after 40 minutes
+  priority: 2
+  query: >-
+    max(last_10m):default_zero(sum:gcp.logging.user.kory_source_review_late_minutes{project_id:${PROJECT_ID}} by {project_id}.fill(zero).rollup(sum,60)) / sum:gcp.logging.user.kory_source_review_queue_lines{project_id:${PROJECT_ID}} by {project_id}.fill(null).rollup(sum,60) > 0
+  critical: 0
+  on_missing_data: show_and_notify_no_data
+  evaluation_delay: 300
+  message: |-
+    {{#is_alert}}A Kory Source review is still not posted 40 minutes after it was queued. It may be waiting, running or stuck. Check first: the newest review_queue line in the kory-source Cloud Run stdout log. A high oldest_call_wait_seconds means no worker picks up the work; otherwise the review itself is slow or stuck.{{/is_alert}}
+    {{#is_no_data}}Kory Source has written no review queue numbers for 10 minutes, so late reviews cannot be seen. Check first: that the kory-source service is up, that automatic reviews are on, and that review_queue lines reach its stdout log.{{/is_no_data}}
+  signal: kory_source_review_late
+
+review_queue_depth:
+  name: Kory Source review queue is deep
+  priority: 3
+  query: >-
+    sum(last_10m):default_zero(sum:gcp.logging.user.kory_source_review_deep_queue_minutes{project_id:${PROJECT_ID}}.as_count()) >= 8
+  critical: 8
+  on_missing_data: default
+  evaluation_delay: 300
+  message: >-
+    Over 20 model calls or over 10 reviews waited in {{value}} of the last 10 minutes. Check first: waiting_calls and queued_reviews in the review_queue lines of the kory-source Cloud Run stdout log, then whether the review box is picking up work.
+  signal: kory_source_review_queue_depth
+
+review_slow_pickup:
+  name: Kory Source review work waits over 5 minutes
+  priority: 3
+  query: >-
+    sum(last_10m):default_zero(sum:gcp.logging.user.kory_source_review_slow_pickup_minutes{project_id:${PROJECT_ID}}.as_count()) > 0
+  critical: 0
+  on_missing_data: default
+  evaluation_delay: 300
+  message: >-
+    A Kory Source review's model call waited over 5 minutes for a worker, in {{value}} of the last 10 minutes. Check first: oldest_call_wait_seconds in the review_queue lines of the kory-source Cloud Run stdout log, then whether the review box is running and has free slots.
+  signal: kory_source_review_slow_pickup
+
+review_slow_run:
+  name: Kory Source reviews run over 30 minutes
+  priority: 3
+  query: >-
+    sum(last_1h):(default_zero(sum:gcp.logging.user.kory_source_reviews_posted_slow{project_id:${PROJECT_ID}}.as_count()) / sum:gcp.logging.user.kory_source_reviews_posted{project_id:${PROJECT_ID}}.as_count()) * is_greater(default_zero(sum:gcp.logging.user.kory_source_reviews_posted_slow{project_id:${PROJECT_ID}}.as_count()), 2) > 0.25
+  critical: 0.25
+  on_missing_data: default
+  evaluation_delay: 300
+  message: >-
+    A {{value}} share of the Kory Source reviews posted in the last hour ran over 30 minutes, and there were at least 3 of them. Check first: run_seconds in the review_finished lines of the kory-source Cloud Run stdout log, by role.
+  signal: kory_source_review_slow_run
+
+review_worker_blocked:
+  name: Kory Source review worker is blocked
+  priority: 2
+  query: >-
+    sum(last_6m):is_greater(default_zero(sum:gcp.logging.user.kory_source_review_failed_polls{project_id:${PROJECT_ID}}.fill(zero).rollup(sum,60)), 4) >= 5
+  critical: 5
+  on_missing_data: default
+  evaluation_delay: 300
+  message: >-
+    Kory Source reviews are blocked: the review box's requests for work have kept failing for 5 minutes. Two causes are known: one oversized response that fails each time it is handed out, or model accounts at their limit. It may be neither. Check first: the error next to the failed POST /api/auto-review/work requests in the kory-source Cloud Run log.
+  signal: kory_source_review_worker_blocked

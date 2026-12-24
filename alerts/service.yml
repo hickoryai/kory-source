@@ -1,0 +1,15 @@
+# The service itself.
+
+server_errors:
+  name: Cloud Run 5xx responses — Kory Source
+  priority: 2
+  query: >-
+    sum(last_15m):default_zero(sum:gcp.run.request_count{project_id:${PROJECT_ID} AND response_code_class:5xx AND service_name:kory-source} by {service_name}.as_count()) > 20
+  critical: 20
+  critical_recovery: 12
+  evaluation_delay: 900
+  require_full_window: true
+  notify_owner: false
+  message: >-
+    Kory Source is failing: more than 20 Cloud Run 5xx on {{service_name.name}} in the last 15m. Reviews, ship gates and agent decision reads stall while it is down. Check first: the kory-source Cloud Run revision status and instance lifecycle lines (container killed on signal 9 means memory; a crash loop restarts every few minutes), then the latest deploy.
+  signal: cloud_run_5xx

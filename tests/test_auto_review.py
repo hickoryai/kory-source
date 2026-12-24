@@ -2482,38 +2482,20 @@ async def test_server_error_after_review_landed_adopts_it(
     assert provider.find_calls[-1] == review_preamble(HEAD, "gate")
 
 
-async def test_unchecked_decisions_retry_a_failed_gate_status_without_posting_a_review(
+async def test_an_unchecked_review_posts_as_the_main_review_and_passes_its_status(
     db: AppDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from mira.auto_review.result_codec import load_result
-    from mira.registry.review_decisions import UNCHECKED
-
     monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
     monkeypatch.setattr("mira.registry.review_decisions.get_registry", lambda **kwargs: None)
     store = _store(db)
     job = _gate_running(store)
     provider = _FlakyProvider([])
-    post_status = AsyncMock(side_effect=[_server_error(503), None])
-    provider.post_commit_status = post_status
 
     await _execute(store, job, monkeypatch, provider)
-    deferred = store.get(job.id)
-    assert deferred.error_code == "post_transient"
-    persisted = load_result(deferred.retry_result_json)
-    assert persisted is not None and persisted.required_check_incomplete
-    assert persisted.decisions_section == UNCHECKED
-    assert persisted.decision_review.reason == "no_registry"
-
-    _backoff_over(store, job.id)
-    again = store.claim_next("worker-b", lease_seconds=60, deadline_seconds=60)
-    assert again is not None and again.id == job.id
-    second = await _execute(store, again, monkeypatch, provider)
-    assert second.snapshot_calls == 0
-    assert provider.post_calls == 0
-    assert [call.args[1:4] for call in post_status.await_args_list] == [
-        (HEAD, "error", "Required decision check incomplete: no verdict after retries")
-    ] * 2
-    assert store.get(job.id).seat_retry_count == 1
+    row = store.get(job.id)
+    assert (row.state, row.required_check_incomplete, row.seat_retry_count) == ("posted", 0, 0)
+    assert provider.post_calls == 1
+    assert provider.statuses == ["success"]
 
 
 async def test_retry_adopts_review_that_appeared_after_the_failure(

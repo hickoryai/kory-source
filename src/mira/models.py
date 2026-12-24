@@ -423,10 +423,6 @@ class DecisionReviewReceipt:
     head_sha: str
     outcome: Literal["checked", "unchecked"]
     reason: str = ""
-    # The only required check of this review that did not finish.
-    only_incomplete: bool = False
-    # Saved with a queued review that needs this pass again and nothing else.
-    recheck: bool = False
 
 
 @dataclass

@@ -32,6 +32,7 @@ from mira.registry.access import AccessContext, CorpusPolicy
 from mira.registry.attribution import Attribution, normalize_model
 from mira.registry.authority import AUTHORITY_POLICY_VERSION
 from mira.registry.model import NotFound, RegistryError
+from mira.registry.service import _IN_BATCH
 from mira.tracing import datadog
 
 REVISION_COLS = (
@@ -60,6 +61,42 @@ REVISION_COLS = (
     "corpus_id",
     "policy_version",
     "import_run_id",
+)
+QUOTE_COLS = (
+    "id",
+    "decision_revision",
+    "evidence_id",
+    "evidence_role",
+    "quote",
+    "quote_start",
+    "quote_end",
+    "section",
+    "stated_or_inferred",
+    "confidence",
+    "confidence_reason",
+    "extraction_run_id",
+    "corpus_id",
+)
+ANCHOR_COLS = (
+    "id",
+    "evidence_id",
+    "repository",
+    "observed_commit",
+    "path",
+    "qualified_name",
+    "symbol_kind",
+    "anchor_id",
+    "line_start",
+    "line_end",
+    "heading",
+    "fingerprint",
+    "resolution_method",
+    "resolution_status",
+    "resolution_confidence",
+    "resolved_commit",
+    "resolved_path",
+    "resolved_qualified_name",
+    "corpus_id",
 )
 ATTRIBUTION_COLS = (
     "attribution_id",
@@ -373,9 +410,11 @@ class ProvenanceStore:
             "WHERE evidence_id = ?",
             (evidence_id,),
         )
-        if not rows:
-            return None
-        rev = dict(zip(REVISION_COLS, rows[0], strict=True))
+        return self._revision(rows[0]) if rows else None
+
+    @staticmethod
+    def _revision(row: Iterable[Any]) -> dict:
+        rev = dict(zip(REVISION_COLS, row, strict=True))
         rev["source_labels"] = _load(rev["source_labels"]) or {}
         rev["payload"] = _load(rev["payload"]) or {}
         return rev
@@ -593,48 +632,17 @@ class ProvenanceStore:
 
     def evidence_for(self, object_id: str, access: AccessContext | None) -> dict:
         """Everything recorded about one decision, for a caller allowed to see it."""
-        obj = self.registry.get_visible(object_id, access)
-        object_id = obj["id"]
-        quotes = self._rows(
-            "SELECT id, decision_revision, evidence_id, evidence_role, quote, quote_start, "
-            "quote_end, section, stated_or_inferred, confidence, confidence_reason, "
-            "extraction_run_id, corpus_id FROM registry_decision_evidence WHERE object_id = ? "
-            "ORDER BY decision_revision, created_at, id",
-            (object_id,),
-            (
-                "id",
-                "decision_revision",
-                "evidence_id",
-                "evidence_role",
-                "quote",
-                "quote_start",
-                "quote_end",
-                "section",
-                "stated_or_inferred",
-                "confidence",
-                "confidence_reason",
-                "extraction_run_id",
-                "corpus_id",
-            ),
-            access,
-        )
-        evidence_ids = list(dict.fromkeys(q["evidence_id"] for q in quotes))
-        revisions = []
-        for eid in evidence_ids:
-            try:
-                revisions.append(self.source_revision(eid, access))
-            except NotFound:
-                continue
-        visible_ids = {r["evidence_id"] for r in revisions}
-        quotes = [quote for quote in quotes if quote["evidence_id"] in visible_ids]
-        evidence_ids = [eid for eid in evidence_ids if eid in visible_ids]
-        attributions = self.attributions(object_id, evidence_ids, access)
+        object_id = str(object_id or "")
+        found = self.evidence_for_many([object_id], access)
+        if object_id not in found:
+            raise NotFound(f"no registry object {object_id}")
+        evidence = found[object_id]
         versions = self._rows(
             "SELECT revision, claim_text, scope, basis, effective_from, effective_to, "
             "approval_status, approval_evidence, realization, realization_evidence, "
             "authority_tier, authority_reasons, authority_policy_version, corpus_id "
             "FROM registry_decision_versions WHERE object_id = ? ORDER BY revision",
-            (object_id,),
+            (evidence["object_id"],),
             (
                 "revision",
                 "claim_text",
@@ -656,27 +664,143 @@ class ProvenanceStore:
         for v in versions:
             for key in ("approval_evidence", "realization_evidence", "authority_reasons"):
                 v[key] = _load(v[key]) or []
-        anchors = self.anchor_evidence(object_id, access)
+        return {**evidence, "versions": versions}
+
+    def evidence_for_many(
+        self, object_ids: Iterable[str], access: AccessContext | None
+    ) -> dict[str, dict]:
+        """``evidence_for`` without the versions, for many decisions in batched reads.
+
+        Keyed by the id each was asked by, in that order. A decision the caller
+        may not see is left out.
+        """
+        asked = list(dict.fromkeys(object_ids))
+        found = self.registry._get_many(asked)
+        objs = {i: found[i] for i in asked if i in found and _access.visible(found[i], access)}
+        ids = list(dict.fromkeys(obj["id"] for obj in objs.values()))
+        quotes = self._rows_of(
+            "registry_decision_evidence",
+            QUOTE_COLS,
+            ids,
+            "decision_revision, created_at, id",
+            access,
+        )
+        revisions = self._source_revisions(
+            (q["evidence_id"] for rows in quotes.values() for q in rows), access
+        )
+        quotes = {
+            i: [q for q in rows if q["evidence_id"] in revisions] for i, rows in quotes.items()
+        }
+        cited = {
+            i: list(dict.fromkeys(q["evidence_id"] for q in rows)) for i, rows in quotes.items()
+        }
+        attributions = self._attributions_of(cited, access)
+        anchors = self._rows_of(
+            "registry_anchor_evidence",
+            ANCHOR_COLS,
+            ids,
+            "observed_commit, path, line_start",
+            access,
+        )
         return {
-            "object_id": object_id,
-            "legacy": not quotes,
-            "legacy_projection": self.legacy_projection(obj) if not quotes else None,
-            "quotes": quotes,
-            "revisions": revisions,
-            "attributions": attributions,
-            "versions": versions,
-            "anchors": anchors,
+            asked_id: {
+                "object_id": obj["id"],
+                "legacy": not quotes[obj["id"]],
+                "legacy_projection": None if quotes[obj["id"]] else self.legacy_projection(obj),
+                "quotes": quotes[obj["id"]],
+                "revisions": [revisions[e] for e in cited[obj["id"]]],
+                "attributions": attributions[obj["id"]],
+                "anchors": anchors[obj["id"]],
+            }
+            for asked_id, obj in objs.items()
         }
 
+    def _rows_of(
+        self,
+        table: str,
+        cols: tuple[str, ...],
+        object_ids: list[str],
+        order: str,
+        access: AccessContext | None,
+    ) -> dict[str, list[dict]]:
+        """The readable rows of ``table`` for each of ``object_ids``, each list in ``order``."""
+        out: dict[str, list[dict]] = {i: [] for i in object_ids}
+        for start in range(0, len(object_ids), _IN_BATCH):
+            batch = object_ids[start : start + _IN_BATCH]
+            marks = ", ".join("?" for _ in batch)
+            for row in self._rows(
+                f"SELECT object_id, {', '.join(cols)} FROM {table} "
+                f"WHERE object_id IN ({marks}) ORDER BY {order}",
+                batch,
+                ("object_id", *cols),
+                access,
+            ):
+                out[row.pop("object_id")].append(row)
+        return out
+
+    def _source_revisions(
+        self, evidence_ids: Iterable[str], access: AccessContext | None
+    ) -> dict[str, dict]:
+        """``source_revision`` of many ids; the ones the caller may not read are left out."""
+        ids = list(dict.fromkeys(evidence_ids))
+        out: dict[str, dict] = {}
+        for start in range(0, len(ids), _IN_BATCH):
+            batch = ids[start : start + _IN_BATCH]
+            marks = ", ".join("?" for _ in batch)
+            for row in self.db.execute(
+                f"SELECT {', '.join(REVISION_COLS)} FROM registry_source_revisions "
+                f"WHERE evidence_id IN ({marks})",
+                batch,
+            ):
+                rev = self._revision(row)
+                if self._revision_readable(rev, access):
+                    out[rev["evidence_id"]] = rev
+        return out
+
+    def _attributions_of(
+        self, cited: dict[str, list[str]], access: AccessContext | None
+    ) -> dict[str, list[dict]]:
+        """``attributions`` of many decisions, given the readable evidence each cites.
+
+        A decision's own rows and the shared ones on its evidence come from one
+        query, so the database orders them together, as it does for one decision.
+        """
+        out: dict[str, list[dict]] = {i: [] for i in cited}
+        batch: list[str] = []
+        evidence: dict[str, list[str]] = {}
+
+        def read() -> None:
+            for row in self.attributions(batch, list(evidence), access):
+                if row["object_id"]:
+                    out[row["object_id"]].append(row)
+                    continue
+                for object_id in evidence[row["evidence_id"]]:
+                    out[object_id].append(dict(row))
+
+        for object_id, evidence_ids in cited.items():
+            # A batch ends before a decision that would take it over the limit,
+            # never inside one.
+            size = len(evidence.keys() | set(evidence_ids))
+            if batch and (len(batch) >= _IN_BATCH or size > _IN_BATCH):
+                read()
+                batch, evidence = [], {}
+            batch.append(object_id)
+            for evidence_id in evidence_ids:
+                evidence.setdefault(evidence_id, []).append(object_id)
+        if batch:
+            read()
+        return out
+
     def attributions(
-        self, object_id: str, evidence_ids: list[str], access: AccessContext | None
+        self, object_ids: str | list[str], evidence_ids: list[str], access: AccessContext | None
     ) -> list[dict]:
-        if not evidence_ids:
-            where, params = "object_id = ?", [object_id]
-        else:
+        """Rows about these decisions, and rows about no decision on this evidence."""
+        ids = [object_ids] if isinstance(object_ids, str) else object_ids
+        where, params = f"object_id IN ({', '.join('?' for _ in ids)})", list(ids)
+        if evidence_ids:
             marks = ", ".join("?" for _ in evidence_ids)
-            where = f"(object_id = ? OR (object_id = '' AND evidence_id IN ({marks})))"
-            params = [object_id, *evidence_ids]
+            where = f"({where} OR (object_id = '' AND evidence_id IN ({marks})))"
+            params += evidence_ids
         rows = self._rows(
             f"SELECT {', '.join(ATTRIBUTION_COLS)} FROM registry_attributions WHERE {where} "
             "ORDER BY role, evidence_id, attribution_id",
@@ -770,36 +894,6 @@ class ProvenanceStore:
         rows = self.source_rows(keys, access)
         return {key: summarize_agent(rows.get(key, [])) for key in keys}
 
-    def anchor_evidence(self, object_id: str, access: AccessContext | None) -> list[dict]:
-        cols = (
-            "id",
-            "evidence_id",
-            "repository",
-            "observed_commit",
-            "path",
-            "qualified_name",
-            "symbol_kind",
-            "anchor_id",
-            "line_start",
-            "line_end",
-            "heading",
-            "fingerprint",
-            "resolution_method",
-            "resolution_status",
-            "resolution_confidence",
-            "resolved_commit",
-            "resolved_path",
-            "resolved_qualified_name",
-            "corpus_id",
-        )
-        return self._rows(
-            f"SELECT {', '.join(cols)} FROM registry_anchor_evidence WHERE object_id = ? "
-            "ORDER BY observed_commit, path, line_start",
-            (object_id,),
-            cols,
-            access,
-        )
-
     def relationship_evidence(self, relationship_id: str, access: AccessContext | None) -> list:
         cols = (
             "id",
@@ -857,21 +951,17 @@ class ProvenanceStore:
         return out
 
     def source_revision(self, evidence_id: str, access: AccessContext | None) -> dict:
-        from mira.registry.repository_scope import record_visible
-
         rev = self.revision(evidence_id)
-        if (
-            rev is None
-            or not self._readable(rev["corpus_id"], access)
-            or not record_visible(
-                {
-                    **rev,
-                    "repo": rev["repository"],
-                }
-            )
-        ):
+        if rev is None or not self._revision_readable(rev, access):
             raise NotFound(f"no source evidence {evidence_id}")
         return rev
+
+    def _revision_readable(self, rev: dict, access: AccessContext | None) -> bool:
+        from mira.registry.repository_scope import record_visible
+
+        return self._readable(rev["corpus_id"], access) and record_visible(
+            {**rev, "repo": rev["repository"]}
+        )
 
     @staticmethod
     def legacy_projection(obj: dict) -> dict:

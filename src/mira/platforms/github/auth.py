@@ -75,6 +75,17 @@ class GitHubAppAuth:
         }
         return jwt.encode(payload, self._private_key, algorithm="RS256")
 
+    def app_headers(self) -> dict[str, str]:
+        """Headers for a request made as the App itself."""
+        return {
+            "Authorization": f"Bearer {self._generate_jwt()}",
+            "Accept": "application/vnd.github+json",
+        }
+
+    def forget_installation_token(self, installation_id: int) -> None:
+        """Mint a new token next time. A token keeps the permissions it was made with."""
+        self._token_cache.pop(installation_id, None)
+
     async def get_installation_token(self, installation_id: int) -> str:
         """Get an installation access token, using cache when possible."""
         cached = self._token_cache.get(installation_id)

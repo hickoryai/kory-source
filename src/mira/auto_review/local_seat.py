@@ -366,6 +366,38 @@ def _number(value: Any) -> float | int | None:
     return value if value == value and value not in (float("inf"), float("-inf")) else None
 
 
+_TOKEN_KEYS = {
+    "input_tokens": ("input_tokens", "inputTokens", "prompt_tokens"),
+    "output_tokens": ("output_tokens", "outputTokens", "completion_tokens"),
+    "cached_tokens": ("cached_read_tokens", "cachedReadTokens", "cache_read_input_tokens"),
+    "cache_write": ("cached_write_tokens", "cachedWriteTokens", "cache_creation_input_tokens"),
+}
+
+
+def reply_usage(reply: Any) -> dict[str, int]:
+    """The token counts on a finished ``session/prompt``, or {} when it has none.
+
+    The router reports one turn: in ``usage``, or in ``_meta.usage`` from an
+    older agent. Text written to the cache was sent as new input, so it counts
+    as input. Text read from the cache is reported on its own.
+    """
+    if not isinstance(reply, dict):
+        return {}
+    meta = reply.get("_meta")
+    for usage in (reply.get("usage"), meta.get("usage") if isinstance(meta, dict) else None):
+        if not isinstance(usage, dict):
+            continue
+        found: dict[str, int] = {}
+        for name, keys in _TOKEN_KEYS.items():
+            values = [n for key in keys if (n := _number(usage.get(key))) is not None and n >= 0]
+            if values:
+                found[name] = int(values[0])
+        if "input_tokens" in found and "output_tokens" in found:
+            found["input_tokens"] += found.pop("cache_write", 0)
+            return found
+    return {}
+
+
 @dataclass
 class _Turn:
     raw: str = ""
@@ -764,12 +796,16 @@ class LocalSeat:
         return str(session_id), resolution
 
     @staticmethod
-    async def _prompt(conn: AcpConnection, session_id: str, prompt: str, timeout: float) -> None:
-        await conn.request(
+    async def _prompt(
+        conn: AcpConnection, session_id: str, prompt: str, timeout: float, turn: _Turn
+    ) -> None:
+        reply = await conn.request(
             "session/prompt",
             {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]},
             timeout,
         )
+        if tokens := reply_usage(reply):
+            turn.usage = {**(turn.usage or {}), **tokens}
 
     @staticmethod
     def _finish(
@@ -844,7 +880,7 @@ class LocalSeat:
                 session_id, resolution = await self._start_session(conn, workdir, requested, pinned)
                 if not session_id:
                     return self._no_session(requested)
-                await self._prompt(conn, session_id, prompt, timeout)
+                await self._prompt(conn, session_id, prompt, timeout, turn)
                 return self._finish(requested, pinned, turn, resolution)
             except RouterError as exc:
                 return _router_error(exc, requested)
@@ -931,7 +967,7 @@ class LocalSeat:
                     session.busy = True
                     self._disarm(session)
                     session.conn.turn = turn
-                    await self._prompt(session.conn, session.session_id, prompt, timeout)
+                    await self._prompt(session.conn, session.session_id, prompt, timeout, turn)
                     if session.closed:
                         return stamp(_closed(requested))
                     result = self._finish(

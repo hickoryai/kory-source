@@ -37,6 +37,7 @@ from mira.auto_review.queue_metrics import QueueSnapshot
 from mira.auto_review.reviewer_routing import prompt_models, router_line_cut
 from mira.dashboard.db import AppDatabase
 from mira.tracing import datadog
+from mira.tracing.review_usage import ReviewUsage
 
 if TYPE_CHECKING:
     from mira.registry.worker_pool import ReviewPool
@@ -93,6 +94,30 @@ class StatusFinding(NamedTuple):
     gate_warnings: int
     status: str
     comment_synced: int
+
+
+class ReviewedCommit(NamedTuple):
+    """One commit with review rounds, in every pull request that holds it."""
+
+    owner: str
+    repo: str
+    head_sha: str
+    pr_numbers: tuple[int, ...]
+    installation_id: int
+    # A round is queued or running.
+    live: bool
+    active_at: float
+
+
+class StoredCheck(NamedTuple):
+    """What the GitHub check of one commit last showed."""
+
+    check_run_id: int
+    # Both are empty from the start of a write until GitHub confirms it.
+    posted_state: str
+    posted_digest: str
+    attempts: int
+    retry_at: float
 
 
 # Standalone decision judgments have no pull request or kept conversation.
@@ -241,6 +266,10 @@ CREATE TABLE IF NOT EXISTS auto_review_authors (
     request_id TEXT PRIMARY KEY,
     author TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS auto_review_usage (
+    request_id TEXT PRIMARY KEY,
+    usage_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS auto_review_handbacks (
     request_id TEXT NOT NULL,
     workstation TEXT NOT NULL,
@@ -281,6 +310,18 @@ CREATE TABLE IF NOT EXISTS auto_review_publication_locks (
     lock_key TEXT PRIMARY KEY,
     holder TEXT NOT NULL,
     expires_at DOUBLE PRECISION NOT NULL
+);
+CREATE TABLE IF NOT EXISTS auto_review_checks (
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    check_run_id BIGINT NOT NULL DEFAULT 0,
+    posted_state TEXT NOT NULL DEFAULT '',
+    posted_digest TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    retry_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    updated_at DOUBLE PRECISION NOT NULL,
+    UNIQUE (owner, repo, head_sha)
 );
 """
 
@@ -338,7 +379,7 @@ _REQUEST_HISTORY = (
 _WORK_COLUMNS = (
     "id, request_id, state, prompt, model, timeout_seconds, conversation_id, close, "
     "priority, created_at, deadline_at, text, actual_model, error_code, conversation_json, "
-    "failure_reason, model_resolution_json, claim_id, room_wait_until"
+    "failure_reason, model_resolution_json, claim_id, room_wait_until, usage_json"
 )
 
 
@@ -464,6 +505,8 @@ class AutoReviewWork:
     claim_id: str = ""
     # Until when the call waits only for a workstation's accounts to have room.
     room_wait_until: float = 0
+    # The token counts the model reported, or "".
+    usage_json: str = ""
 
     @property
     def is_close(self) -> bool:
@@ -1304,6 +1347,7 @@ class AutoReviewStore:
             ("claim_id", "claim_id TEXT NOT NULL DEFAULT ''"),
             ("room_wait_until", "room_wait_until DOUBLE PRECISION NOT NULL DEFAULT 0"),
             ("hand_backs", "hand_backs INTEGER NOT NULL DEFAULT 0"),
+            ("usage_json", "usage_json TEXT NOT NULL DEFAULT ''"),
         )
         if self._db._backend == "sqlite":
             cur.execute("PRAGMA table_info(auto_review_work)")
@@ -1605,8 +1649,42 @@ class AutoReviewStore:
                         started_at=float(started),
                         finished_at=float(finished),
                     )
+                    self.publish_usage(request_id, role=str(role), outcome=str(state))
         except Exception:
             logger.debug("review_finished line skipped", exc_info=True)
+
+    def add_usage(self, request_id: str, usage: ReviewUsage) -> None:
+        """Add one attempt's model use to its review. Never raises."""
+        try:
+            with self._cursor() as cur:
+                cur.execute(
+                    "SELECT usage_json FROM auto_review_usage WHERE request_id = ?", (request_id,)
+                )
+                row = cur.fetchone()
+                total = ReviewUsage.loads(row[0]) if row else ReviewUsage()
+                total.add(usage)
+                cur.execute(
+                    "INSERT INTO auto_review_usage (request_id, usage_json) VALUES (?, ?) "
+                    "ON CONFLICT (request_id) DO UPDATE SET usage_json = excluded.usage_json",
+                    (request_id, total.dumps()),
+                )
+        except Exception:
+            logger.warning("review usage not saved request=%s", request_id, exc_info=True)
+
+    def publish_usage(self, request_id: str, *, role: str, outcome: str) -> None:
+        """Write what an ended review used, once. A review that called no model writes none."""
+        try:
+            with self._cursor() as cur:
+                cur.execute(
+                    "SELECT usage_json FROM auto_review_usage WHERE request_id = ?", (request_id,)
+                )
+                row = cur.fetchone()
+                cur.execute("DELETE FROM auto_review_usage WHERE request_id = ?", (request_id,))
+                mine = row is not None and cur.rowcount == 1
+            if mine:
+                queue_metrics.review_usage(ReviewUsage.loads(row[0]), role=role, outcome=outcome)
+        except Exception:
+            logger.warning("review usage not published request=%s", request_id, exc_info=True)
 
     def claim_queue_minute(self, holder: str, now: float) -> bool:
         """True for the one instance that logs the review line this clock minute.
@@ -1829,14 +1907,8 @@ class AutoReviewStore:
                 (now, now, req.id, req.lease_owner),
             )
 
-    def retry_seat_failure(
-        self, req: AutoReviewRequest, reason: str, *, result_json: str = ""
-    ) -> None:
-        """Defer a failed seat attempt under its current lease, or record exhaustion.
-
-        ``result_json`` is a finished review whose decision check alone is
-        repeated. Without it, the retry reviews the head again.
-        """
+    def retry_seat_failure(self, req: AutoReviewRequest, reason: str) -> None:
+        """Defer a failed seat attempt under its current lease, or record exhaustion."""
         if req.seat_retry_count >= len(SEAT_RETRY_DELAYS):
             self.mark_skipped(
                 req.id,
@@ -1852,14 +1924,13 @@ class AutoReviewStore:
                 "UPDATE auto_review_requests SET state = 'queued', "
                 "seat_retry_count = seat_retry_count + 1, error_code = ?, error_message = ?, "
                 "lease_owner = '', lease_expires_at = 0, started_at = 0, finished_at = 0, "
-                "retry_result_json = ?, verify_pending_post = 0, "
+                "retry_result_json = '', verify_pending_post = 0, "
                 "post_attempts = 0, post_retry_since = 0, "
                 "retry_at = ?, updated_at = ? WHERE id = ? AND state = 'running' "
                 "AND posted_review_id = '' AND lease_owner = ? AND seat_retry_count = ?",
                 (
                     PROVIDER_ERROR_CODE,
                     reason[:1000],
-                    result_json,
                     now + SEAT_RETRY_DELAYS[req.seat_retry_count],
                     now,
                     req.id,
@@ -2094,7 +2165,7 @@ class AutoReviewStore:
                 )
             cur.execute(
                 f"INSERT INTO auto_review_work ({_WORK_COLUMNS}) VALUES "
-                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 astuple(work),
             )
         return work_id
@@ -2644,6 +2715,7 @@ class AutoReviewStore:
         failure_reason: object = None,
         conversation: dict[str, Any] | None = None,
         resolution: dict[str, Any] | None = None,
+        usage: dict[str, int] | None = None,
         state: str = "",
         worker: str = "",
         claim_id: str | None = None,
@@ -2670,8 +2742,8 @@ class AutoReviewStore:
         with self._cursor() as cur:
             cur.execute(
                 "UPDATE auto_review_work SET state = ?, text = ?, actual_model = ?, "
-                "error_code = ?, conversation_json = ?, failure_reason = ?, model_resolution_json = ? "
-                "WHERE id = ? AND state = 'pending' "
+                "error_code = ?, conversation_json = ?, failure_reason = ?, model_resolution_json = ?, "
+                "usage_json = ? WHERE id = ? AND state = 'pending' "
                 "AND deadline_at >= ? AND ((claim_owner = '' AND ? = 0) OR claim_owner = ?) "
                 "AND (? = 0 OR (claim_id = ? AND claim_id <> '')) "
                 f"AND {_WORK_ACTIVE}",
@@ -2683,6 +2755,7 @@ class AutoReviewStore:
                     payload,
                     reason,
                     json.dumps(resolution) if resolution else "",
+                    json.dumps(usage) if usage else "",
                     work_id,
                     now_ok,
                     int(claim_id is not None),
@@ -2981,4 +3054,160 @@ class AutoReviewStore:
             cur.execute(
                 "DELETE FROM auto_review_publication_locks WHERE lock_key = ? AND holder = ?",
                 (lock_key, holder),
+            )
+
+    # ── GitHub checks ─────────────────────────────────────────────────
+
+    def commits_for_checks(
+        self, since: float, final_states: tuple[str, ...], *, unfinished: bool, now: float
+    ) -> list[ReviewedCommit]:
+        """GitHub commits whose check may be out of date.
+
+        A pull request counts when one of its reviews or findings changed after
+        ``since``, or a failed check write on it is due again. ``unfinished``
+        adds each pull request with a live review or a check that is not final.
+        Of those pull requests, a commit is returned when it changed after
+        ``since`` itself, is live, or has a check that is not final.
+        """
+        open_check = f"posted_state NOT IN ({', '.join('?' for _ in final_states)})"
+        with self._cursor() as cur:
+            wanted: set[tuple[str, str, int]] = set()
+            cur.execute(
+                "SELECT DISTINCT owner, repo, pr_number FROM auto_review_requests "
+                "WHERE platform = 'github' AND (updated_at >= ? "
+                "OR (? = 1 AND state IN ('queued', 'running')))",
+                (since, int(unfinished)),
+            )
+            wanted.update((o, r, int(n)) for o, r, n in cur.fetchall())
+            cur.execute(
+                "SELECT DISTINCT owner, repo, pr_number FROM auto_review_dispositions "
+                "WHERE updated_at >= ?",
+                (since,),
+            )
+            wanted.update((o, r, int(n)) for o, r, n in cur.fetchall())
+            cur.execute(
+                "SELECT DISTINCT r.owner, r.repo, r.pr_number FROM auto_review_checks AS c "  # noqa: S608
+                "JOIN auto_review_requests AS r ON r.owner = c.owner AND r.repo = c.repo "
+                f"AND r.head_sha = c.head_sha WHERE r.platform = 'github' AND c.{open_check} "
+                "AND c.retry_at <= ? AND (? = 1 OR c.attempts > 0)",
+                (*final_states, now, int(unfinished)),
+            )
+            wanted.update((o, r, int(n)) for o, r, n in cur.fetchall())
+
+            by_repo: dict[tuple[str, str], list[int]] = {}
+            for owner, repo, number in wanted:
+                by_repo.setdefault((owner, repo), []).append(number)
+            found: list[ReviewedCommit] = []
+            for (owner, repo), numbers in by_repo.items():
+                heads: set[str] = set()
+                for offset in range(0, len(numbers), _IDS_PER_STATEMENT):
+                    chunk = numbers[offset : offset + _IDS_PER_STATEMENT]
+                    marks = ", ".join("?" for _ in chunk)
+                    here = f"owner = ? AND repo = ? AND pr_number IN ({marks})"
+                    cur.execute(
+                        "SELECT head_sha FROM auto_review_requests "  # noqa: S608
+                        f"WHERE platform = 'github' AND {here} "
+                        "AND (updated_at >= ? OR state IN ('queued', 'running')) "
+                        "UNION SELECT head_sha FROM auto_review_dispositions "
+                        f"WHERE {here} AND updated_at >= ? "
+                        "UNION SELECT c.head_sha FROM auto_review_checks AS c "
+                        "JOIN auto_review_requests AS r ON r.owner = c.owner "
+                        "AND r.repo = c.repo AND r.head_sha = c.head_sha "
+                        "WHERE r.platform = 'github' AND r.owner = ? AND r.repo = ? "
+                        f"AND r.pr_number IN ({marks}) AND c.{open_check}",
+                        (
+                            *(owner, repo, *chunk, since),
+                            *(owner, repo, *chunk, since),
+                            *(owner, repo, *chunk, *final_states),
+                        ),
+                    )
+                    heads.update(str(row[0]) for row in cur.fetchall())
+                found += self._reviewed_commits(cur, owner, repo, sorted(heads))
+        return found
+
+    @staticmethod
+    def _reviewed_commits(
+        cur: Any, owner: str, repo: str, heads: list[str]
+    ) -> list[ReviewedCommit]:
+        rounds: dict[str, list[tuple[int, int, int, float]]] = {}
+        settled: dict[str, float] = {}
+        for offset in range(0, len(heads), _IDS_PER_STATEMENT):
+            chunk = heads[offset : offset + _IDS_PER_STATEMENT]
+            marks = ", ".join("?" for _ in chunk)
+            cur.execute(
+                "SELECT head_sha, pr_number, MAX(installation_id), "  # noqa: S608
+                "MAX(CASE WHEN state IN ('queued', 'running') THEN 1 ELSE 0 END), "
+                "MAX(updated_at) FROM auto_review_requests WHERE platform = 'github' "
+                f"AND owner = ? AND repo = ? AND head_sha IN ({marks}) "
+                "GROUP BY head_sha, pr_number",
+                (owner, repo, *chunk),
+            )
+            for sha, number, installation, live, updated in cur.fetchall():
+                rounds.setdefault(str(sha), []).append(
+                    (int(number), int(installation), int(live), float(updated))
+                )
+            cur.execute(
+                "SELECT head_sha, MAX(updated_at) FROM auto_review_dispositions "  # noqa: S608
+                f"WHERE owner = ? AND repo = ? AND head_sha IN ({marks}) GROUP BY head_sha",
+                (owner, repo, *chunk),
+            )
+            settled.update((str(sha), float(updated)) for sha, updated in cur.fetchall())
+        return [
+            ReviewedCommit(
+                owner,
+                repo,
+                sha,
+                tuple(sorted(row[0] for row in rows)),
+                max(row[1] for row in rows),
+                any(row[2] for row in rows),
+                max(settled.get(sha, 0.0), *(row[3] for row in rows)),
+            )
+            for sha, rows in rounds.items()
+        ]
+
+    def stored_checks(self, owner: str, repo: str, heads: list[str]) -> dict[str, StoredCheck]:
+        found: dict[str, StoredCheck] = {}
+        with self._cursor() as cur:
+            for offset in range(0, len(heads), _IDS_PER_STATEMENT):
+                chunk = heads[offset : offset + _IDS_PER_STATEMENT]
+                cur.execute(
+                    f"SELECT head_sha, {', '.join(StoredCheck._fields)} "  # noqa: S608
+                    "FROM auto_review_checks WHERE owner = ? AND repo = ? "
+                    f"AND head_sha IN ({', '.join('?' for _ in chunk)})",
+                    (owner, repo, *chunk),
+                )
+                found.update((str(row[0]), StoredCheck(*row[1:])) for row in cur.fetchall())
+        return found
+
+    def begin_check(self, owner: str, repo: str, head_sha: str) -> None:
+        """Forget what the check shows, before a write whose outcome may be lost."""
+        with self._cursor() as cur:
+            cur.execute(
+                "INSERT INTO auto_review_checks (owner, repo, head_sha, updated_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT (owner, repo, head_sha) DO UPDATE SET "
+                "posted_state = '', posted_digest = '', updated_at = excluded.updated_at",
+                (owner, repo, head_sha, time.time()),
+            )
+
+    def record_check(
+        self, owner: str, repo: str, head_sha: str, check_run_id: int, state: str, digest: str
+    ) -> None:
+        """Store what GitHub confirmed the check shows."""
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_checks SET check_run_id = ?, posted_state = ?, "
+                "posted_digest = ?, attempts = 0, retry_at = 0, updated_at = ? "
+                "WHERE owner = ? AND repo = ? AND head_sha = ?",
+                (check_run_id, state, digest, time.time(), owner, repo, head_sha),
+            )
+
+    def defer_check(
+        self, owner: str, repo: str, head_sha: str, attempts: int, retry_at: float
+    ) -> None:
+        """Try a failed check write again at ``retry_at``."""
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_checks SET attempts = ?, retry_at = ?, updated_at = ? "
+                "WHERE owner = ? AND repo = ? AND head_sha = ?",
+                (attempts, retry_at, time.time(), owner, repo, head_sha),
             )

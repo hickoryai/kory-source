@@ -51,12 +51,50 @@ commit from stored records. It never starts a review or calls GitHub.
 A posted 5/5 review of any role settles the commit, unless the latest gate
 review still has a Blocker. Otherwise the gate review settles it. `roles` holds
 each role's own state, and `settled_by` names the role that decided. A review
-whose required decision check did not finish is `skipped`, never `passed`.
+whose required repository rule did not finish is `skipped`, never `passed`. An
+unfinished decision check does not change the state: the review says
+`Decisions were not checked.` and is settled by its other findings.
 Blockers that a recorded decision settled are not counted. A `null` count means
 the stored records cannot confirm the number.
 
 `mira.auto_review.status.review_statuses` holds this rule. Use it for every
 display of a review state. It also accepts a named older commit.
+
+## The check on GitHub
+
+When the GitHub App has the **Checks: write** permission, each reviewed commit
+carries one check named `Kory Source review`. Other tools find it by that exact
+name. `mira.auto_review.review_check` takes the state from `review_statuses`:
+
+| Review state | Check |
+| --- | --- |
+| `queued`, `waiting` | Queued |
+| `reviewing`, `retrying` | In progress |
+| `passed` | Success |
+| `blockers` | Failure |
+| `skipped` | Action required |
+| `superseded` | Neutral |
+| `none` | No check |
+
+- **It corrects itself.** The executor compares each commit's state with what
+  the check last showed (`auto_review_checks`) and writes only a difference. This
+  runs every 5 seconds in the background, and a full comparison runs every 5
+  minutes and after a restart. A review never waits for it.
+- **One instance writes.** An instance that a newer release has replaced stops
+  before its next write (see "Releases and shutdowns"). Another one takes over
+  when the writer stops, or after 60 seconds of silence.
+- **A failed write is retried** after 10 seconds, then at growing intervals up to
+  one hour. A GitHub rate limit pauses every write for that installation.
+- **A new check needs recent activity.** A commit without a check gets one only
+  while its review is live or changed in the last 24 hours. An existing check is
+  updated at any age.
+- **Pull requests that share a commit share its check.** It shows the first of
+  these that applies: `blockers`, `skipped`, `reviewing`, `retrying`, `waiting`,
+  `queued`, `passed`, `superseded`.
+- **A repository disabled in Kory Source gets no new check.** One that is already
+  open is still finished.
+- **If GitHub refuses to change a check,** that check becomes neutral and a new
+  one with the same name takes over. Both steps are logged.
 
 ## How many review calls run at once
 
@@ -140,13 +178,28 @@ An incomplete pass shows
 `Decisions were not checked.` The outcome record includes the package revision,
 frozen head and failure reason in the review log and when results are saved
 for posting retries.
-An unchecked gate uses the existing required-check retry and status handling.
-When the decision check is the only required check that did not finish, the
-retry keeps the finished review and repeats only that check, after 30 seconds
-and then after 60 seconds. If no attempt finishes, the review is skipped and is
-not posted. Any other failure repeats the whole review.
-Existing Blockers still report failure. An unchecked opinion review continues
-to post its other findings.
+
+**An unfinished check never holds a review back.** The gate review tries the
+check up to three times inside one time limit, then posts with its own score and
+findings and counts as the gate review. A Blocker in the code still blocks. So
+does a conflict with an earlier decision that the check had already proved
+before it stopped.
+
+**What the check reads.** `get_context` lists the decisions that apply as pages
+of 20 short rows: first those linked to the changed files, then those that share
+a concept, then the company-wide ones, with people's records first in each
+group. `get_decision_chain` gives a full record. The check is complete only
+after every person's live record in all three groups was listed. An answer given
+before that is sent back.
+
+**Limits.** All text sent to the model in one check, with every resend, may
+total twice the first prompt plus a fixed amount. Near the limit the model is
+told to finish. Past it, the check ends as unchecked.
+
+| Variable | Default | Use |
+| --- | --- | --- |
+| `KORY_SOURCE_DECISION_CHECK_SECONDS` | `600` | Time for the check, with its retries |
+| `KORY_SOURCE_DECISION_CHECK_EXTRA_BYTES` | `400000` | Bytes it may send beyond twice its first prompt |
 
 ## Finishing: `mira/core/review_finish.py`
 

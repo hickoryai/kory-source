@@ -124,11 +124,13 @@ from mira.exceptions import (
     NonRetriableLLMError,
     ResponseParseError,
     ReviewOutputExhausted,
+    SendBudgetExceeded,
 )
 from mira.legacy_names import env as kory_env
 from mira.legacy_names import is_kory_provider
 from mira.llm.kory_model import ModelResolution, stable_selector, verified_resolution
 from mira.llm.stable_model import unsupported_default
+from mira.tracing.review_usage import note_resend
 
 logger = logging.getLogger(__name__)
 
@@ -188,6 +190,37 @@ _REOPEN_CODES = frozenset(
     }
 )
 _CLOSE_TIMEOUT_SECONDS = 30
+
+
+class SendBudget:
+    """The most text one transcript may send to a model, resends included.
+
+    The limit is twice the first prompt plus ``extra`` bytes, so one resend after
+    a lost session fits. A call over it is refused before it is sent.
+    """
+
+    def __init__(self, extra: int) -> None:
+        self.extra = extra
+        self.limit = 0  # set by the first call
+        self.sent = 0
+
+    @property
+    def left(self) -> int:
+        return self.limit - self.sent
+
+    def charge(self, prompt: str) -> None:
+        size = len(prompt.encode("utf-8", "surrogatepass"))
+        if not self.limit:
+            self.limit = 2 * size + self.extra
+        if size > self.left:
+            raise SendBudgetExceeded(
+                f"{size} bytes to send, {self.left} left of {self.limit} allowed"
+            )
+        self.sent += size
+
+
+# The budget of the calls made in this context. None is no limit.
+send_budget: ContextVar[SendBudget | None] = ContextVar("mira_send_budget", default=None)
 
 
 @dataclass
@@ -600,8 +633,12 @@ class KoryProvider:
         return f"{line}\n{prompt}"
 
     async def _post_once(self, prompt: str, requested: str) -> dict[str, Any]:
+        prompt = self._prompt_with_skill_line(prompt)
+        budget = send_budget.get()
+        if budget is not None:
+            budget.charge(prompt)
         body = {
-            "prompt": self._prompt_with_skill_line(prompt),
+            "prompt": prompt,
             "model": requested,
             "priority": self._priority(),
             "timeout_seconds": self.config.kory_timeout_seconds,
@@ -653,6 +690,7 @@ class KoryProvider:
                         attempts,
                     )
                     await self._sleep(0.2 * attempts)
+                    note_resend()
                     continue
                 raise self._fail(
                     exc.kind,
@@ -958,7 +996,8 @@ class KoryProvider:
                 rejected=(actual, raw or "", exc),
             )
             calls, skipped = [("submit_review", json.loads(answer))], []
-        if any(name.startswith("submit_") for name, _ in calls):
+        if any(name.startswith("submit_") and name != _DECISION_SUBMIT for name, _ in calls):
+            # The decision check can refuse an answer, so it ends its own session.
             await self.end_agentic(messages)
         if skipped:
             logger.info("router agentic batch: %d lookup(s) not run", len(skipped))
@@ -1108,6 +1147,8 @@ class KoryProvider:
         )
         self._conversations.append(conv)
         prompt = self._agentic_prompt(messages, specs)
+        if _prior_tool_calls(messages):
+            note_resend()
         try:
             raw, usage, actual = await self._in_conversation(conv, "new", prompt)
         except BaseException:
@@ -1121,6 +1162,7 @@ class KoryProvider:
     ) -> tuple[str, dict[str, Any] | None, str, str]:
         """One step of a transcript whose reopened session was lost: all of it, one-shot."""
         prompt = self._agentic_prompt(messages, specs)
+        note_resend()
         try:
             raw, usage, actual = await self._in_conversation(conv, "unkept", prompt)
         except BaseException:

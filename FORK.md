@@ -1225,6 +1225,14 @@ request loop and serializes poller write stages. The registry question stages
 and review preparation emit fixed-name spans, and the loop watchdog records a
 bounded stack sample without local values when a stall crosses the threshold.
 
+## GitHub check for each review (HAI-16341)
+
+- `src/mira/auto_review/review_check.py` (new): maps `review_statuses` to one
+  check run per commit and publishes differences from the executor loop.
+- `src/mira/auto_review/store.py`: one additive table, `auto_review_checks`.
+- `src/mira/platforms/github/auth.py`: `app_headers` for requests as the App, and
+  `forget_installation_token`, because a token keeps its old permissions.
+
 ## Base path (HAI-16149)
 
 An optional `BASE_PATH` lets one image run under a URL prefix such as

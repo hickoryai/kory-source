@@ -1,0 +1,67 @@
+# What reviews send to and get from their models. The numbers come from Kory
+# Source itself (src/mira/tracing/review_usage.py).
+
+review_tokens_typical:
+  name: Kory Source reviews typically use over 300,000 input tokens
+  priority: 3
+  # The median is over the limit exactly when more than half the reviews are.
+  # Percentiles of a distribution are off in some Datadog organizations.
+  query: >-
+    sum(last_1h):(default_zero(sum:kory_source.review.high_input{env:${ENV} AND role:gate AND outcome:posted}.as_count())
+    / sum:kory_source.review.count{env:${ENV} AND role:gate AND outcome:posted}.as_count())
+    * is_greater(default_zero(sum:kory_source.review.count{env:${ENV} AND role:gate AND outcome:posted}.as_count()), 4)
+    > 0.5
+  critical: 0.5
+  on_missing_data: default
+  evaluation_delay: 60
+  message: >-
+    A {{value}} share of the last hour's main reviews each used over 300,000 input
+    tokens, so the median is over it, and there were at least 5 reviews. The model
+    accounts will run out. Check first: the review_usage lines in the service's log.
+    High lookup_bytes means the lookups grew. High resends means model sessions are
+    being lost.
+
+review_tokens_single:
+  name: Kory Source review used over 1,000,000 input tokens
+  priority: 3
+  query: "max(last_10m):max:kory_source.review.input_tokens{env:${ENV}} by {role} > 1000000"
+  critical: 1000000
+  on_missing_data: resolve
+  evaluation_delay: 60
+  message: >-
+    One {{role.name}} review used {{value}} input tokens. Check first: its review_usage
+    line in the service's log. High lookup_bytes means large lookups, high resends means
+    lost model sessions, and neither means a very large change.
+
+review_tokens_missing:
+  name: Kory Source reviews post without token numbers
+  priority: 3
+  # Two reviews, because one at the edge of the window can show in only one source.
+  query: >-
+    sum(last_1h):is_greater(default_zero(sum:gcp.logging.user.kory_source_reviews_posted{project_id:${PROJECT_ID}}.as_count()), 1)
+    * (1 - is_greater(default_zero(count:kory_source.review.input_tokens{env:${ENV}}.as_count()), 0))
+    > 0
+  critical: 0
+  on_missing_data: default
+  evaluation_delay: 300
+  message: >-
+    Reviews posted in the last hour, but no token numbers arrived, so the other token
+    alerts are blind. Check first: that MIRA_DATADOG_TRACING is on, and that the service
+    can reach the Datadog Agent on UDP port 8125.
+
+review_decisions_unchecked:
+  name: Kory Source reviews post with decisions unchecked
+  priority: 2
+  query: >-
+    sum(last_1h):(default_zero(sum:kory_source.review.count{env:${ENV} AND role:gate AND outcome:posted AND NOT decisions:checked}.as_count())
+    / sum:kory_source.review.count{env:${ENV} AND role:gate AND outcome:posted}.as_count())
+    * is_greater(default_zero(sum:kory_source.review.count{env:${ENV} AND role:gate AND outcome:posted}.as_count()), 3)
+    > 0.25
+  critical: 0.25
+  on_missing_data: default
+  evaluation_delay: 60
+  message: >-
+    A {{value}} share of the last hour's main reviews posted without a finished decision
+    check, and there were at least 4 reviews. Pull requests can merge against an earlier
+    decision that nobody saw. Check first: the reason in the "decision pass" lines of the
+    service's log.

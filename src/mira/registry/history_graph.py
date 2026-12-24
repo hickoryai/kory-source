@@ -18,13 +18,12 @@ directions:
 
 from __future__ import annotations
 
-from collections import deque
 from typing import Any
 
 from mira.registry import access as _access
 from mira.registry.access import AccessContext
 from mira.registry.authority import pair_key, topological_history
-from mira.registry.model import ANCESTRY_TYPES, SYMMETRIC_TYPES, NotFound
+from mira.registry.model import ANCESTRY_TYPES, SYMMETRIC_TYPES
 
 DECISION_RELATIONS = (
     "supersedes",
@@ -52,6 +51,26 @@ NODE_FIELDS = (
 )
 
 
+def _links_of(registry: Any, ids: list[str]) -> dict[str, list[dict]]:
+    """``Registry.relationships`` of many ids, each list in the same order."""
+    from mira.registry.service import _IN_BATCH, _REL_COLS
+
+    out: dict[str, list[dict]] = {i: [] for i in ids}
+    for start in range(0, len(ids), _IN_BATCH):
+        batch = ids[start : start + _IN_BATCH]
+        wanted = set(batch)
+        marks = ", ".join("?" for _ in batch)
+        for row in registry.db.execute(
+            f"SELECT {', '.join(_REL_COLS)} FROM registry_relationships "
+            f"WHERE (source_id IN ({marks}) OR target_id IN ({marks})) ORDER BY created_at, id",
+            [*batch, *batch],
+        ):
+            rel = dict(zip(_REL_COLS, row, strict=True))
+            for end in {rel["source_id"], rel["target_id"]} & wanted:
+                out[end].append(rel)
+    return out
+
+
 def walk(
     registry: Any,
     start: list[str],
@@ -66,34 +85,41 @@ def walk(
     depth: dict[str, int] = {}
     hidden = 0
     truncated: list[str] = []
-    queue: deque[str] = deque()
+    # Every record read so far, or None for one that is absent or not visible.
+    seen: dict[str, dict | None] = {}
+
+    def read(ids: list[str]) -> None:
+        new = [i for i in dict.fromkeys(ids) if i not in seen]
+        found = registry._get_many(new) if new else {}
+        for i in new:
+            obj = found.get(i)
+            seen[i] = obj if obj is not None and _access.visible(obj, access) else None
+
+    read(start)
     for oid in start:
-        try:
-            obj = registry.get_visible(oid, access)
-        except NotFound:
+        obj = seen[oid]
+        if obj is None:
             continue
         nodes[oid] = {k: obj.get(k) for k in NODE_FIELDS}
         depth[oid] = 0
-        queue.append(oid)
-    expanded: set[str] = set()
-    while queue:
-        node = queue.popleft()
-        if node in expanded:
-            continue
-        expanded.add(node)
-        if depth[node] >= max_depth:
-            truncated.append(f"depth limit {max_depth} at {node}")
-            continue
-        for rel in registry.relationships(node):
-            if rel["type"] not in types:
-                continue
-            other = rel["target_id"] if rel["source_id"] == node else rel["source_id"]
-            try:
-                other_obj = registry.get(other)
-            except NotFound:
-                hidden += 1
-                continue
-            if not _access.visible(other_obj, access):
+    # One level at a time, in the order the nodes were found, so a level's links
+    # and the records they lead to are each read in one batch.
+    level = list(nodes)
+    while level:
+        if depth[level[0]] >= max_depth:
+            truncated += [f"depth limit {max_depth} at {node}" for node in level]
+            break
+        links = [
+            (node, rel, rel["target_id"] if rel["source_id"] == node else rel["source_id"])
+            for node, rels in _links_of(registry, level).items()
+            for rel in rels
+            if rel["type"] in types
+        ]
+        read([other for _, _, other in links])
+        level = []
+        for node, rel, other in links:
+            other_obj = seen[other]
+            if other_obj is None:
                 hidden += 1
                 continue
             key = pair_key(rel["source_id"], rel["target_id"], rel["type"]) or rel["id"]
@@ -116,7 +142,7 @@ def walk(
                     continue
                 nodes[other] = {k: other_obj.get(k) for k in NODE_FIELDS}
                 depth[other] = depth[node] + 1
-                queue.append(other)
+                level.append(other)
     ancestry = [
         (e["source_id"], e["target_id"])
         for e in edges.values()
