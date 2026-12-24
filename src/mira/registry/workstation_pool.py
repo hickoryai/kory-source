@@ -205,30 +205,36 @@ def parse_report(value: Any) -> dict:
 def store_report(service: Workstations, workstation_id: str, report: dict, now: float) -> None:
     """Under the lock: replace the workstation's last report. Keeps its reserve.
 
-    The same reading sent again keeps the time it first arrived, and an older
-    one never replaces it, so a workstation whose clock runs ahead cannot make
-    old numbers look new. A time that is not ahead is always taken: it shows the
-    reading's age, and the clock may have been corrected.
+    A reading dated ahead of this server's clock is saved only when it is newer
+    than every one before it, so a workstation whose clock ran ahead cannot make
+    old numbers look new, even after a corrected reading. A time that is not
+    ahead is always taken: it shows the reading's age, and the clock may have
+    been corrected. The same reading sent again keeps the time it first arrived.
     """
-    _, saved, first_received_at = _saved(service, workstation_id)
-    if saved:
-        saved_read_at = json.loads(saved)["read_at"]
-        if now < report["read_at"] < saved_read_at:
-            return
-        if report["read_at"] == saved_read_at:
-            now = first_received_at
+    rows = service.db.execute(
+        "SELECT read_at, received_at, ahead_read_at FROM registry_workstation_pools "
+        "WHERE workstation_id = ?",
+        (workstation_id,),
+    )
+    saved_read_at, first_received_at, ahead_read_at = rows[0] if rows else (0, 0, 0)
+    latest = max(saved_read_at, ahead_read_at)
+    if now < report["read_at"] <= latest:
+        return
+    if report["read_at"] == saved_read_at:
+        now = first_received_at
     service.db.execute(
         "INSERT INTO registry_workstation_pools "
-        "(workstation_id, reserve_percent, report_json, read_at, received_at) "
-        "VALUES (?, ?, ?, ?, ?) ON CONFLICT (workstation_id) DO UPDATE SET "
+        "(workstation_id, reserve_percent, report_json, read_at, received_at, ahead_read_at) "
+        "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (workstation_id) DO UPDATE SET "
         "report_json = excluded.report_json, read_at = excluded.read_at, "
-        "received_at = excluded.received_at",
+        "received_at = excluded.received_at, ahead_read_at = excluded.ahead_read_at",
         (
             workstation_id,
             DEFAULT_RESERVE_PERCENT,
             json.dumps(report, separators=(",", ":")),
             report["read_at"],
             now,
+            max(latest, report["read_at"]),
         ),
     )
 
