@@ -241,7 +241,7 @@ async def test_a_save_waiting_for_the_connection_stores_nothing(setup, short, ca
     network = AgentNetwork(setup.reg.db)
 
     def hold(held, release):
-        # What a session renewal holds, on the connection saves share with it.
+        # What other agent-network writes hold, on the connection saves share.
         with network._locked():
             held.set()
             release.wait(20)

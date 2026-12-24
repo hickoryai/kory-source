@@ -51,7 +51,7 @@ blocked stdout never delays a reply. While 1,000 lines wait, new ones are droppe
 | `outcome` | `saved`, `existing` (a repeat of a stored save), `timed_out`, `unconfirmed`, `refused` (invalid or not allowed) or `error`. |
 | `total_seconds` | From the start of the tool call to its reply. |
 | `queue_seconds` | Waiting for a save worker. |
-| `connection_seconds` | Waiting for the write connection that all registry writes in this process share, session renewals included. |
+| `connection_seconds` | Waiting for the write connection that all registry writes in this process share. On Postgres and MySQL most session renewals use their own. |
 | `db_lock_seconds` | Waiting for a named lock (Postgres, MySQL) or for the write lock of the file (SQLite). |
 | `writes_seconds` | Everything else before the COMMIT. A wait for a row lock counts here: the database does not report it apart. |
 | `commit_seconds`, `check_seconds`, `reply_seconds` | The steps after it. |
