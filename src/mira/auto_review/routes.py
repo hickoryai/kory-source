@@ -300,10 +300,17 @@ def _next_work(
     imports = _import_store() if import_capacity and not worker.personal else None
     # Read before any claim, so a review call ends only a turn that came before it.
     turn = (_db().get_setting(IMPORT_TURN_SETTING) or "") if imports is not None else ""
-    if imports is not None and not turn and _import_overdue(imports):
-        # This poll claims no review call, so renew the ones in flight here.
-        store.claim_work(worker.id, exclude, claim=False)
-        if (item := _claim_import(imports, turn)) is not None:
+    if imports is not None and not turn:
+        item = None
+        try:
+            if _import_overdue(imports):
+                # This poll claims no review call, so renew the ones in flight here.
+                store.claim_work(worker.id, exclude, claim=False)
+                item = _claim_import(imports, turn)
+        except Exception:
+            # A busy or unreachable registry must not stop the reviews.
+            logger.warning("could not look for an overdue import", exc_info=True)
+        if item is not None:
             return JSONResponse(item)
     # Otherwise review work this worker is not already running comes first.
     # In-flight review rows stay pending until answered, so the worker's own

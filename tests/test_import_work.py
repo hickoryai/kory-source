@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from mira.auto_review import routes
 from mira.auto_review.store import AutoReviewStore
 from mira.llm.kory import RouterTransportError
+from mira.registry.busy import RegistryBusy
 from mira.registry.db import RegistryDB
 from mira.registry.decision_llm import EXTRACTOR, DecisionClassifier
 from mira.registry.import_work import ImportWorkStore
@@ -540,6 +541,18 @@ async def test_a_poll_that_missed_another_import_sends_the_review(queue, busy, m
     row = busy.imports.get(second)
     assert (row["state"], row["attempt"]) == ("pending", 0)
     assert await busy.poll(review) == f"{second}:1"
+
+
+@pytest.mark.parametrize("step", ["admitted", "claim"])
+async def test_a_busy_registry_does_not_hold_a_review(queue, busy, monkeypatch, step):
+    _age(busy.imports, enqueue(queue), 300)
+    review = busy.review()
+
+    def refuse(*_):
+        raise RegistryBusy
+
+    monkeypatch.setattr(busy.imports, step, refuse)
+    assert await busy.poll() == review
 
 
 async def test_an_overdue_import_keeps_the_claims_on_running_reviews(queue, busy):
