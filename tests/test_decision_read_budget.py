@@ -14,7 +14,7 @@ from contextlib import ExitStack
 
 import pytest
 
-from mira.registry import Actor, mcp, mcp_limits, search_rank, search_words, set_registry
+from mira.registry import Actor, jev, mcp, mcp_limits, search_rank, search_words, set_registry
 from mira.registry import service as registry_service
 from mira.registry.db import RegistryDB
 from mira.registry.service import Registry
@@ -30,6 +30,9 @@ CORPUS_SIZE = 20_000
 SEARCH_BUDGET = 1.0
 TICKET_READ_BUDGET = 0.5
 ID_READ_BUDGET = 0.2
+# What a caller waits for a lookup beside its save, and what Jev took at its 95th percentile.
+SAVE_LOOKUP_BUDGET = 2.0
+JEV_SECONDS = 0.234
 LONG_QUERY = (
     "decision searches and reads by id must return within a firm budget every time for agents"
 )
@@ -169,9 +172,29 @@ VIEWERS = {
 }
 
 
-def _candidates(reg: Registry, terms: list[str], readable: str, params: list, cap: int):
-    _, stale = search_words.scope_counts(reg.db, "1=1", [])
-    return search_words.candidates(reg.db, terms, "1=1", [], readable, params, cap, stale=stale)
+def _candidates(
+    reg: Registry,
+    terms: list[str],
+    readable: str,
+    params: list,
+    cap: int,
+    *,
+    where: str = "1=1",
+    wide: bool = True,
+):
+    total, stale, hidden = search_words.scope_counts(reg.db, where, [], readable, params)
+    return search_words.candidates(
+        reg.db,
+        terms,
+        where,
+        [],
+        readable,
+        params,
+        cap,
+        stale=stale,
+        total=total if wide else 0,
+        hidden=hidden,
+    )
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -183,18 +206,18 @@ def test_one_read_counts_the_scope_and_finds_a_stale_row_in_it(
         reg = _registry(stack, backend, tmp_path)
         row_id = corpus.seed(reg, fillers=50)["gate"]
         total = reg.db.execute("SELECT COUNT(*) FROM registry_decisions")[0][0]
-        assert search_words.scope_counts(reg.db, "1=1", []) == (total, False)
-        assert search_words.scope_counts(reg.db, "1=0", []) == (0, False)
+        assert search_words.scope_counts(reg.db, "1=1", []) == (total, False, 0)
+        assert search_words.scope_counts(reg.db, "1=0", []) == (0, False, 0)
         if cause == "changed":
             reg.db.execute(
                 "UPDATE registry_decisions SET updated_at = updated_at + 1 WHERE id = ?", (row_id,)
             )
         else:
             reg.db.execute(f"DELETE FROM {search_words.DOCS} WHERE object_id = ?", (row_id,))
-        assert search_words.scope_counts(reg.db, "1=1", []) == (total, True)
-        assert search_words.scope_counts(reg.db, "id = ?", [row_id]) == (1, True)
+        assert search_words.scope_counts(reg.db, "1=1", []) == (total, True, 0)
+        assert search_words.scope_counts(reg.db, "id = ?", [row_id]) == (1, True, 0)
         # A stale row outside the scope does not slow a search that cannot return it.
-        assert search_words.scope_counts(reg.db, "id <> ?", [row_id]) == (total - 1, False)
+        assert search_words.scope_counts(reg.db, "id <> ?", [row_id]) == (total - 1, False, 0)
         # A search reads its scope's freshness and size once.
         counts, read = [], search_words.scope_counts
         monkeypatch.setattr(
@@ -253,10 +276,12 @@ def test_candidates_are_exactly_the_best_readable_matches(backend, terms, tmp_pa
             readable, params = registry_service._search_words_readable(viewer)
             # A small cap leaves most matches unread.
             for cap in (1, 7, 60, 1000):
-                got = _candidates(reg, wanted, readable, params, cap)
-                assert [
-                    (r["id"], r["hits"], sorted(r["words"]), sorted(r["title_words"])) for r in got
-                ] == _expected(reg, wanted, viewer, cap), (name, cap)
+                for wide in (True, False):
+                    got = _candidates(reg, wanted, readable, params, cap, wide=wide)
+                    assert [
+                        (r["id"], r["hits"], sorted(r["words"]), sorted(r["title_words"]))
+                        for r in got
+                    ] == _expected(reg, wanted, viewer, cap), (name, cap, wide)
 
 
 def test_matches_in_readable_decisions_come_from_the_word_index_alone(tmp_path, monkeypatch):
@@ -282,6 +307,40 @@ def test_matches_in_readable_decisions_come_from_the_word_index_alone(tmp_path, 
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
+def test_a_wide_scope_and_a_narrow_one_rank_the_same_way(backend, tmp_path, monkeypatch):
+    """The counts of a wide scope come from the index alone, before the scope is applied."""
+    with ExitStack() as stack:
+        reg = _registry(stack, backend, tmp_path)
+        ids = corpus.seed(reg, fillers=120)
+        # The best matches are out of scope, so the first read of a wide scope runs short.
+        reg.db.execute(
+            "UPDATE registry_decisions SET status = 'superseded' WHERE title LIKE ?", ("%page%",)
+        )
+        reg.db.execute(
+            "UPDATE registry_decisions SET updated_at = updated_at + 1 WHERE id = ?", (ids["gate"],)
+        )
+        modes = []
+        read = search_words._top_matches
+        monkeypatch.setattr(
+            search_words,
+            "_top_matches",
+            lambda *a, **k: modes.append(k["wide"]) or read(*a, **k),
+        )
+        terms = ["page", "owner", "show", "review", "audit"]
+        for where in ("status = 'recorded'", "status = 'recorded' AND ticket = 'ENG-1'"):
+            for viewer in VIEWERS.values():
+                readable, params = registry_service._search_words_readable(viewer)
+                for cap in (1, 5, 40, 1000):
+                    got, plain = (
+                        _candidates(reg, terms, readable, params, cap, where=where, wide=wide)
+                        for wide in (True, False)
+                    )
+                    assert got == plain, (where, cap)
+        # Both ways ran, and a short wide read went on to the plain one.
+        assert True in modes and any(a and not b for a, b in zip(modes, modes[1:], strict=False))
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize(("ahead", "chunk"), [(2, 1), (2, 500), (10, 4)])
 def test_hidden_words_near_the_top_never_push_out_a_readable_match(
     backend, ahead, chunk, tmp_path, monkeypatch
@@ -302,9 +361,10 @@ def test_hidden_words_near_the_top_never_push_out_a_readable_match(
         reads = []
         read = search_words._top_matches
         monkeypatch.setattr(
-            search_words, "_top_matches", lambda *a: reads.append(a[-1]) or read(*a)
+            search_words, "_top_matches", lambda *a, **k: reads.append(a[-1]) or read(*a, **k)
         )
         monkeypatch.setattr(search_words, "_READ_AHEAD", ahead)
+        monkeypatch.setattr(search_words, "_READ_AHEAD_FEW_HIDDEN", ahead)
         monkeypatch.setattr(search_words, "_CHUNK", chunk)
         terms, caps = ["quokka", "zeppelin", "lantern"], (3, 5, 9, 50)
         for name, viewer in VIEWERS.items():
@@ -438,6 +498,39 @@ def big_reg(big):
     set_registry(None)
 
 
+@pytest.fixture(scope="module", params=BACKENDS)
+def big_on(request, big):
+    """The same corpus on each configured database: ``(backend, registry, ids)``."""
+    source, ids = big
+    if request.param == "sqlite":
+        yield request.param, source, ids
+        return
+    with fresh_database(request.param) as url:
+        reg = Registry(RegistryDB(url=url))
+        for table in ("registry_decisions", search_words.WORDS, search_words.DOCS):
+            _copy_rows(source.db, reg.db, table)
+            verb = "ANALYZE" if reg.db.postgres else "ANALYZE TABLE"
+            reg.db.execute(f"{verb} {table}")
+        assert search_words.ready(reg.db)
+        yield request.param, reg, ids
+        reg.db.close()
+
+
+def _copy_rows(source: RegistryDB, target: RegistryDB, table: str) -> None:
+    columns = [row[1] for row in source.execute(f"PRAGMA table_info({table})")]
+    names = ", ".join(columns)
+    rows = source.execute(f"SELECT {names} FROM {table}")
+    size = 20_000 // len(columns)
+    with target.transaction():
+        for start in range(0, len(rows), size):
+            batch = rows[start : start + size]
+            row = f"({', '.join('?' for _ in columns)})"
+            target.execute(
+                f"INSERT INTO {table} ({names}) VALUES {', '.join(row for _ in batch)}",
+                [value for values in batch for value in values],
+            )
+
+
 def _worst(seconds_of, runs: int = 3) -> float:
     worst = 0.0
     for _ in range(runs):
@@ -452,6 +545,49 @@ def test_a_twelve_word_search_answers_within_its_budget(big_reg):
     assert reg.db.execute("SELECT COUNT(*) FROM registry_decisions")[0][0] >= CORPUS_SIZE
     assert len(LONG_QUERY.split()) >= 12
     assert _worst(lambda: _search(LONG_QUERY, limit=10)) < SEARCH_BUDGET
+
+
+@pytest.mark.parametrize("words", [15, 20, 25])
+def test_a_long_topic_answers_beside_a_save_with_jev_on(big_on, monkeypatch, words):
+    """The whole search: the first read, Jev, and the second read that places its picks."""
+    backend, reg, ids = big_on
+    # A deployment that agents save to runs on a server; SQLite only has to answer at all.
+    budget = SAVE_LOOKUP_BUDGET if backend == "postgres" else registry_service.SEARCH_SECONDS
+    set_registry(reg)
+    topic = " ".join(corpus._FILLER_WORDS[:words])
+    assert len(search_rank.query_terms(topic)) == words
+    calls = []
+
+    def scores(token, state, instruction, texts, timeout):
+        time.sleep(JEV_SECONDS)
+        calls.append(len(texts))
+        return [0.9 if i in (13, 15) else 0.1 for i in range(len(texts))]
+
+    monkeypatch.setattr(jev, "key", lambda: "test-key")
+    monkeypatch.setattr(jev, "request_scores", scores)
+    writing, stop = threading.Event(), threading.Event()
+
+    def saves():
+        # Hold the write connection as saves do, without changing the shared corpus.
+        while not stop.is_set():
+            with reg.db.transaction():
+                reg.db.execute("UPDATE registry_decisions SET pr = pr WHERE id = ?", (ids["gate"],))
+                writing.set()
+                time.sleep(0.02)
+
+    thread = threading.Thread(target=saves)
+    thread.start()
+    found: list[list[str]] = []
+    try:
+        assert writing.wait(5)
+        with rp.policy():
+            assert _worst(lambda: found.append(_search(topic, limit=5))) < budget
+    finally:
+        stop.set()
+        thread.join()
+        set_registry(None)
+    assert len(calls) == len(found) == 3
+    assert len(found[0]) == 5 and found[0] == found[1] == found[2]
 
 
 def test_current_text_is_searchable_with_stale_or_missing_postings_at_corpus_size(big_reg):

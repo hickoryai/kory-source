@@ -59,6 +59,9 @@ _MAX_BITS = 62
 # Times the wanted matches read at first, to find that many readable ones, and
 # how many of those are checked at a time.
 _READ_AHEAD = 10
+# The same when at most this share of the scope is hidden from the viewer.
+_READ_AHEAD_FEW_HIDDEN = 2
+_FEW_HIDDEN = 0.2
 _CHUNK = 500
 # Decisions reindexed per statement batch, and index rows per INSERT.
 _BATCH = 100
@@ -229,19 +232,27 @@ def catch_up(db: Any, *, budget_seconds: float = 20.0, now: float | None = None)
     return {"indexed": indexed, "pending": more, "total": int(total[0][0]) if total else 0}
 
 
-def scope_counts(db: Any, where: str, params: Sequence[Any]) -> tuple[int, bool]:
-    """How many decisions are in scope, and whether any has no current index rows.
+def scope_counts(
+    db: Any,
+    where: str,
+    params: Sequence[Any],
+    readable: str = EVERYTHING,
+    readable_params: Sequence[Any] = (),
+) -> tuple[int, bool, int]:
+    """How many decisions are in scope, whether any has no current index rows, and
+    how many have original wording the viewer may not read (see ``candidates``).
 
-    One read answers both. Asked alone, with a LIMIT, whether a stale row exists
+    One read answers all three. Asked alone, with a LIMIT, whether a stale row exists
     makes PostgreSQL look each decision up in turn, and usually there is none.
     """
-    [(total, current)] = db.execute(
-        "SELECT COUNT(*), COUNT(s.object_id) FROM "  # noqa: S608
-        f"(SELECT id, updated_at FROM registry_decisions WHERE {where}) d "
+    [(total, current, may_read)] = db.execute(
+        "SELECT COUNT(*), COUNT(s.object_id), COUNT(d.may_read) FROM "  # noqa: S608
+        f"(SELECT id, updated_at, CASE WHEN {readable} THEN 1 END AS may_read "
+        f"FROM registry_decisions WHERE {where}) d "
         f"LEFT JOIN {DOCS} s ON s.object_id = d.id AND s.updated_at = d.updated_at",
-        params,
+        [*readable_params, *params],
     )
-    return int(total), int(current) < int(total)
+    return int(total), int(current) < int(total), int(total) - int(may_read)
 
 
 def candidates(
@@ -254,6 +265,8 @@ def candidates(
     cap: int,
     *,
     stale: bool,
+    total: int = 0,
+    hidden: int = 0,
 ) -> list[dict]:
     """The best-matching decisions in scope, with the words that matched.
 
@@ -262,14 +275,22 @@ def candidates(
     may read. The decisions that match the most query stems in text the viewer
     may read come first, up to ``cap``. ``stale`` is from ``scope_counts``, read
     in the same snapshot: usually every decision's index rows are current, and
-    knowing that saves testing it on each match. Each comes back as a dict with ``id``,
+    knowing that saves testing it on each match. ``total`` and ``hidden`` are from
+    there too. They pick the faster read and never change the answer. Each comes
+    back as a dict with ``id``,
     ``words`` (readable words that match a stem), ``title_words`` (those in a
     title), ``person``, ``confidence`` and ``created_at``.
     """
     if not terms:
         return []
     test = (readable, readable_params)
-    top, found = _best_matches(db, terms, test, (where, params, stale), cap)
+    wide = total > 0 and total * 2 >= _indexed_decisions(db)
+    ahead = 1 if readable == EVERYTHING else _READ_AHEAD
+    if wide and hidden <= total * _FEW_HIDDEN:
+        ahead = min(ahead, _READ_AHEAD_FEW_HIDDEN)
+    top, found = _best_matches(
+        db, terms, test, (where, params, stale), cap, wide=wide, limit=ahead * cap
+    )
     hits = {row[0]: row[1] for row in top}
     found.update(_details(db, [i for i in hits if i not in found], terms, test))
     for object_id, count in hits.items():
@@ -285,8 +306,13 @@ def candidates(
     )
 
 
+def _indexed_decisions(db: Any) -> int:
+    [(count,)] = db.execute(f"SELECT COUNT(*) FROM {DOCS}")  # noqa: S608
+    return int(count)
+
+
 def _best_matches(
-    db: Any, terms: Sequence[str], test: tuple, scope: tuple, cap: int
+    db: Any, terms: Sequence[str], test: tuple, scope: tuple, cap: int, *, wide: bool, limit: int
 ) -> tuple[list[tuple], dict[str, dict]]:
     """The best ``cap`` matches, and the details read on the way.
 
@@ -296,13 +322,16 @@ def _best_matches(
     decisions. Counted the same way, a decision with hidden wording gets at
     least its true count. So walk the matches in that order, count the hidden
     ones exactly, and stop when no later one can still be among the best.
+
+    ``wide`` says the scope holds most decisions. Then the first read looks up only
+    the decisions that match the most stems, not every match (``_top_matches``).
     """
     ranges = [word_range(term) for term in terms]
     details: dict[str, dict] = {}
     best: list[tuple] = []
-    done, limit = 0, cap if test[0] == EVERYTHING else _READ_AHEAD * cap
+    done = 0
     while True:
-        rows = _top_matches(db, terms, test, scope, limit)
+        rows, more = _top_matches(db, terms, test, scope, limit, wide=wide)
         while done < len(rows):
             if len(best) == cap and _match_order(best[-1]) <= _match_order(rows[done]):
                 return best, details
@@ -319,8 +348,10 @@ def _best_matches(
                     best.append((row[0], count, *row[2:]))
             best = nsmallest(cap, best, key=_match_order)
         settled = len(best) == cap and _match_order(best[-1]) <= _match_order(rows[-1])
-        if len(rows) < limit or settled:
+        if settled or not more:
             return best, details
+        # The scope or hidden wording took too many of the best: read every match.
+        wide = False
         limit *= _READ_AHEAD
 
 
@@ -375,11 +406,20 @@ def _match_order(row: tuple) -> tuple:
 
 
 def _top_matches(
-    db: Any, terms: Sequence[str], test: tuple, scope: tuple, limit: int
-) -> list[tuple]:
+    db: Any, terms: Sequence[str], test: tuple, scope: tuple, limit: int, *, wide: bool
+) -> tuple[list[tuple], bool]:
     """``(id, stems matched, confidence, created_at, readable)`` of the best matches.
 
-    A word counts wherever the decision has it, readable or not.
+    A word counts wherever the decision has it, readable or not. Also returns
+    whether there may be more matches after these.
+
+    A topic of 20 words matches most decisions several times over, and looking
+    each one up took longer than counting its words. The word index alone says how
+    many stems a decision matches, which is what the order starts with. So with
+    ``wide`` the index rows are grouped first, and only the decisions that match as
+    many stems as the ``limit``-th best are looked up. All others match fewer, so
+    they come later. A narrow scope drops most matches, so there the scope is
+    applied before the grouping.
     """
     readable, readable_params = test
     where, params, stale = scope
@@ -391,8 +431,27 @@ def _top_matches(
         "WHERE word >= ? AND word <= ?"
         for i in range(len(terms))
     )
+    union_params = [v for term in terms for v in word_range(term)]
     matched = "BIT_OR(m.term)" if bits else "COUNT(DISTINCT m.term)"
     hits = " + ".join(f"((g.matched >> {i}) & 1)" for i in range(len(terms)))
+    hits = hits if bits else "g.matched"
+    may_read = f"CASE WHEN {readable} THEN 1 ELSE 0 END"
+    if wide:
+        current = f"AND EXISTS ({_CURRENT_DOC}) " if stale else ""
+        rows = db.execute(
+            f"WITH counted AS (SELECT g.object_id, {hits} AS hits FROM "  # noqa: S608
+            f"(SELECT m.object_id, {matched} AS matched FROM ({union}) m GROUP BY m.object_id) g) "
+            f"SELECT c.object_id, c.hits, confidence, created_at, {may_read} AS may_read, "
+            "(SELECT COUNT(*) FROM counted) AS counted "
+            "FROM counted c JOIN registry_decisions ON registry_decisions.id = c.object_id "
+            "WHERE c.hits >= (SELECT MIN(t.hits) FROM "
+            "(SELECT hits FROM counted ORDER BY hits DESC LIMIT ?) t) "
+            f"AND ({where}) {current}"
+            "ORDER BY c.hits DESC, confidence DESC, created_at DESC, c.object_id LIMIT ?",
+            [*union_params, *readable_params, limit, *params, limit],
+        )
+        # Every match was looked up when there are no more than ``limit`` of them.
+        return [row[:5] for row in rows], not rows or int(rows[0][5]) > limit
     current = ""
     if stale:
         # After the grouping: inside it, planners take the updated_at match for
@@ -401,23 +460,19 @@ def _top_matches(
             f"WHERE EXISTS (SELECT 1 FROM {DOCS} s WHERE s.object_id = g.object_id "
             "AND s.updated_at = g.updated_at) "
         )
-    return db.execute(
-        f"SELECT g.object_id, {hits if bits else 'g.matched'} AS hits, g.confidence, "  # noqa: S608
+    rows = db.execute(
+        f"SELECT g.object_id, {hits} AS hits, g.confidence, "  # noqa: S608
         f"g.created_at, g.may_read FROM (SELECT m.object_id, {matched} AS matched, "
-        f"MAX(CASE WHEN {readable} THEN 1 ELSE 0 END) AS may_read, "
+        f"MAX({may_read}) AS may_read, "
         "MAX(registry_decisions.confidence) AS confidence, "
         "MAX(registry_decisions.created_at) AS created_at, "
         "MAX(registry_decisions.updated_at) AS updated_at "
         f"FROM ({union}) m JOIN registry_decisions ON registry_decisions.id = m.object_id "
         f"WHERE ({where}) GROUP BY m.object_id) g {current}"
         "ORDER BY hits DESC, g.confidence DESC, g.created_at DESC, g.object_id LIMIT ?",
-        [
-            *readable_params,
-            *(v for term in terms for v in word_range(term)),
-            *params,
-            limit,
-        ],
+        [*readable_params, *union_params, *params, limit],
     )
+    return rows, len(rows) == limit
 
 
 def _candidate_order(row: dict) -> tuple:

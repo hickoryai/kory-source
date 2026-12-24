@@ -5241,7 +5241,9 @@ class Registry:
         """
         readable, readable_params = _search_words_readable(viewer)
         timer = _search_words.Timer()
-        total, stale = _search_words.scope_counts(self.db, where, params)
+        total, stale, hidden = _search_words.scope_counts(
+            self.db, where, params, readable, readable_params
+        )
         timer.mark("count")
         found = _search_words.candidates(
             self.db,
@@ -5252,6 +5254,8 @@ class Registry:
             readable_params,
             _search_rank.CANDIDATE_CAP,
             stale=stale,
+            total=total,
+            hidden=hidden,
         )
         timer.mark("candidates")
         rows = [

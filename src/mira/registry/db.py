@@ -33,6 +33,10 @@ from mira.tracing import datadog
 _READ_ONLY = "SET default_transaction_read_only = on"
 SEARCH_SECONDS = 5
 SEARCH_STATEMENT_MS = 3000
+# Memory for each sort or grouping of a search on Postgres. A topic of 15 words or
+# more groups about 11 MB of matches at 76,000 decisions; the server default of
+# 4 MB writes them to disk and reads them back.
+SEARCH_WORK_MEM_MB = 16
 # Idle read connections kept for decision reads, per registry.
 READER_POOL_SIZE = 4
 # An idle server connection older than this is checked with ``SELECT 1``
@@ -281,6 +285,12 @@ class RegistryDB:
                 if search_deadline is not None:
                     if self.postgres:
                         self._conn.execute(f"SET statement_timeout = {SEARCH_STATEMENT_MS}")
+                        # Never lowers a server's own larger setting.
+                        self._conn.execute(
+                            f"SELECT set_config('work_mem', '{SEARCH_WORK_MEM_MB}MB', false) "
+                            "WHERE pg_size_bytes(current_setting('work_mem')) "
+                            f"< {SEARCH_WORK_MEM_MB} * 1024 * 1024"
+                        )
                     else:
                         self._conn.execute(
                             f"SET SESSION max_execution_time = {SEARCH_STATEMENT_MS}"
