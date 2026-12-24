@@ -2269,6 +2269,145 @@ async def test_worker_runs_every_call_at_once_without_duplicate_dispatch(
         assert not client.is_closed
 
 
+def _worker_env(monkeypatch: pytest.MonkeyPatch, poll_timeout: float) -> None:
+    monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW", "1")
+    monkeypatch.setenv("KORY_SOURCE_URL", "https://source.test")
+    monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW_TOKEN", "test-secret")
+    monkeypatch.setattr("mira.auto_review.worker.POLL_SECONDS", 0.01)
+    monkeypatch.setattr("mira.auto_review.worker.POLL_TIMEOUT", poll_timeout, raising=False)
+
+
+async def _stop(worker: asyncio.Task) -> None:
+    worker.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await worker
+
+
+async def test_worker_gets_a_call_back_after_its_answer_is_lost(db, monkeypatch):
+    store = _store(db)
+    job = _running(store, role="gate")
+    work_id = store.create_work(job.id, prompt="review this", model="", timeout_seconds=30)
+    _worker_env(monkeypatch, 1.0)
+    service = ASGITransport(app=_api(db))
+    lost = asyncio.Event()
+    offers, relayed = [], []
+    finish = asyncio.Event()
+
+    async def handle(request: Request) -> Response:
+        response = await service.handle_async_request(request)
+        await response.aread()
+        if request.url.path == "/api/auto-review/work" and response.status_code == 200:
+            offers.append(json.loads(response.content)["work_id"])
+            if not lost.is_set():
+                lost.set()
+                await asyncio.Event().wait()
+        return Response(response.status_code, content=response.content)
+
+    async def complete(body, timeout):
+        relayed.append(body["prompt"])
+        await finish.wait()
+        return 200, {"text": "review", "actual_model": ROUTEABLE_MODEL}
+
+    other = {"Authorization": "Bearer test-secret", "X-Kory-Source-Worker": "seat-b"}
+
+    async def other_poll() -> int:
+        async with AsyncClient(transport=service, base_url="https://source.test") as seat_b:
+            path = "/api/auto-review/work"
+            return (await seat_b.post(path, headers=other, json={})).status_code
+
+    async def until(done) -> None:
+        async with asyncio.timeout(10):
+            while not done():
+                await asyncio.sleep(0.01)
+
+    async with AsyncClient(transport=MockTransport(handle)) as client:
+        worker = asyncio.create_task(run_worker(client=client, complete=complete, worker="seat-a"))
+        try:
+            await asyncio.wait_for(lost.wait(), 10)
+            assert relayed == []
+            assert await other_poll() == 204
+            await until(lambda: relayed)
+            assert await other_poll() == 204
+            finish.set()
+            await until(lambda: store.get_work(work_id).state == "answered")
+        finally:
+            await _stop(worker)
+    assert offers == [work_id, work_id]
+    assert len(relayed) == 1
+    assert store.get_work(work_id).text == "review"
+
+
+async def test_running_call_outlives_an_unanswered_poll(monkeypatch, caplog):
+    _worker_env(monkeypatch, 0.05)
+    monkeypatch.setenv("KORY_SOURCE_WORKER_REVIEW_LIMIT", "2")
+    excluded, answers = [], []
+    asked_again, answered = asyncio.Event(), asyncio.Event()
+
+    async def handle(request: Request) -> Response:
+        if request.url.path == "/api/auto-review/work":
+            excluded.append(json.loads(request.content)["exclude"])
+            if len(excluded) == 1:
+                item = {"work_id": "call", "request_id": "review", "timeout_seconds": 30}
+                return Response(200, json={**item, "body": {"prompt": "private prompt"}})
+            if len(excluded) == 2:
+                await asyncio.Event().wait()
+            asked_again.set()
+            return Response(204)
+        if request.url.path == "/api/agent/llm-complete":
+            await asked_again.wait()
+            return Response(200, json={"text": "review", "actual_model": ROUTEABLE_MODEL})
+        answers.append(json.loads(request.content))
+        answered.set()
+        return Response(200, json={})
+
+    async with AsyncClient(transport=MockTransport(handle)) as client:
+        worker = asyncio.create_task(run_worker(client=client))
+        try:
+            await asyncio.wait_for(answered.wait(), 5)
+        finally:
+            await _stop(worker)
+    assert excluded[:3] == [[], ["call"], ["call"]]
+    assert [answer["text"] for answer in answers] == ["review"]
+    [record] = [r for r in caplog.records if "poll unanswered" in r.getMessage()]
+    seconds, active, in_a_row = record.args
+    assert seconds >= 0.04 and (active, in_a_row) == (1, 1)
+    assert record.exc_info is None
+    for private in ("test-secret", "source.test", "private prompt"):
+        assert private not in record.getMessage()
+
+
+async def test_only_two_unanswered_polls_in_a_row_are_short(monkeypatch):
+    _worker_env(monkeypatch, 0.05)
+    monkeypatch.setattr("mira.auto_review.worker.CALL_TIMEOUT", 0.2)
+    # An error reply leaves the count alone. A successful answer resets it.
+    replies = [None, None, None, 500, None, 204, None, None, None]
+    limits = []
+    done = asyncio.Event()
+    timeout = asyncio.timeout
+
+    def record(delay):
+        limits.append(delay)
+        return timeout(delay)
+
+    async def handle(request: Request) -> Response:
+        if not replies:
+            done.set()
+        status = replies.pop(0) if replies else None
+        if status is None:
+            await asyncio.Event().wait()
+        return Response(status)
+
+    monkeypatch.setattr(asyncio, "timeout", record)
+    async with AsyncClient(transport=MockTransport(handle)) as client:
+        worker = asyncio.create_task(run_worker(client=client))
+        try:
+            await asyncio.wait_for(done.wait(), 10)
+        finally:
+            await _stop(worker)
+    short, long = 0.05, 0.2
+    assert limits[:9] == [short, short, long, long, long, long, short, short, long]
+
+
 async def test_poll_excludes_in_flight_work_without_mutating_it(
     db: AppDatabase,
     monkeypatch: pytest.MonkeyPatch,
