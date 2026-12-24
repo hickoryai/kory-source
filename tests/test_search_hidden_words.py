@@ -257,20 +257,20 @@ def test_one_readers_answer_is_never_given_to_another(make):
     typist = READERS["typist"]
     for viewer, titles in [(typist, ["Gauge B", "Kept"]), (OTHER, []), (NOBODY, [])] * 2:
         assert sorted(ranked(reg, "zeppelin", viewer)[0]) == titles
-    # "Gauge B" hides words from some readers, so each reader has their own answer.
-    assert set(kept(reg).readers) == {
-        (v.identities, "dec_000000000001") for v in (typist, OTHER, NOBODY)
-    }
+    # Whoever typed the words has an answer apart from everyone else's.
+    assert set(kept(reg).own) == {(typist.identities, "dec_000000000001")}
+    answers = {entry[2] for entry in kept(reg).shared.values()}
+    assert "zeppelin" in repr(kept(reg).own) and "zeppelin" not in repr(answers)
 
 
 def test_kept_answers_hold_no_hidden_word(make):
     reg = make([("Gauge B", "So {said}."), ("Gauge C", 'Pat: "{said}".'), ("Gauge D", "Zeppelin.")])
     for viewer in (OTHER, NOBODY):
         ranked(reg, "gauge zeppelin", viewer)
-    answers = [entry[2] for entry in kept(reg).readers.values()]
-    assert len(answers) == 4 and None not in answers
-    assert {entry[2] for entry in kept(reg).clear.values()} == {None}
-    everything = repr([list(kept(reg).readers.items()), list(kept(reg).clear.items())])
+    answers = [entry[2] for entry in kept(reg).shared.values()]
+    assert None in answers and len(set(answers)) > 1
+    everything = repr(list(kept(reg).shared.items()))
+    assert not kept(reg).own
     assert not any(word in everything for word in ("zeppelin", "lantern", "kettles"))
 
 
@@ -288,9 +288,9 @@ def test_kept_answers_are_bounded_and_reused(make, monkeypatch):
     # A full rebuild that finds the same private wording keeps every answer.
     wording._install(reg.db, wording._full_build(reg.db))
     assert ranked(reg, "gauge", OTHER) == first and len(scrubs) == 30
-    monkeypatch.setattr(readable_words, "KEPT", 10)
+    monkeypatch.setattr(readable_words, "KEPT_SHARED", 10)
     assert ranked(reg, "gauge", OTHER) == first
-    assert len(kept(reg).readers) == 10
+    assert len(kept(reg).shared) == 10
 
 
 CHANGES = {
@@ -322,30 +322,51 @@ def test_a_change_is_noticed_by_the_next_search(make, change, instance):
     assert ranked(reg, "bucket", OTHER)[0] == []
 
 
-def test_a_change_during_a_read_keeps_no_answer(make, monkeypatch):
-    reg = make([("Gauge B", "So {said}.")])
-    reader = readable_words.Reader(reg.db, OTHER)
-    scrub = wording.Redactor.searchable
+def typed_during_a_read(reg, monkeypatch, *, halfway: bool) -> None:
+    """Read a record while someone's typed copy of its words is saved."""
+    check = wording.Redactor.hides_nothing
 
     def slow(self, info):
-        add(reg, 9000, "Typed", ELSE, wording_source=HAND_TYPED, typed_by="lee@example.com")
-        wording.hand_index(reg.db, OTHER)
-        monkeypatch.setattr(wording.Redactor, "searchable", scrub)
-        return scrub(self, info)
+        monkeypatch.setattr(wording.Redactor, "hides_nothing", check)
+        answer = check(self, info)
+        assert answer
+        CHANGES["private wording"](reg)
+        if halfway:
+            # The new wording is being counted: some of its runs are in already.
+            state = wording._INDEX[reg.db]
+            state._count(tuple(ELSE.split()[:6]), "lee@example.com", 1)
+        else:
+            wording.hand_index(reg.db, OTHER)
+        return answer
 
-    monkeypatch.setattr(wording.Redactor, "searchable", slow)
-    reader.words(["dec_000000000001"])
-    assert not kept(reg).readers and not kept(reg).clear
+    monkeypatch.setattr(wording.Redactor, "hides_nothing", slow)
+    readable_words.Reader(reg.db, OTHER).words(["dec_000000000001", "dec_000000000002"])
 
 
-def checks(monkeypatch, field: str = "title") -> list[str]:
+def test_an_answer_made_during_a_change_is_not_used_after_it(make, monkeypatch):
+    reg = make([("Gauge A", f"So {ELSE}."), ("Gauge B", "Plain.")])
+    typed_during_a_read(reg, monkeypatch, halfway=False)
+    seen = checks(monkeypatch)
+    assert ranked(reg, "bucket", OTHER)[0] == []
+    ranked(reg, "gauge", OTHER)
+    # The one the change cannot touch is still kept.
+    assert "Gauge A" in seen and "Gauge B" not in seen
+
+
+def test_nothing_is_kept_while_a_change_is_half_made(make, monkeypatch):
+    reg = make([("Gauge A", f"So {ELSE}."), ("Gauge B", "Plain.")])
+    typed_during_a_read(reg, monkeypatch, halfway=True)
+    assert not kept(reg).shared and not kept(reg).own
+
+
+def checks(monkeypatch) -> list[str]:
     """The records checked for hidden words from now on."""
     seen = []
     check = wording.Redactor.hides_nothing
     monkeypatch.setattr(
         wording.Redactor,
         "hides_nothing",
-        lambda self, info: seen.append(getattr(info, field)) or check(self, info),
+        lambda self, info: seen.append(info.title) or check(self, info),
     )
     return seen
 
@@ -364,6 +385,7 @@ def test_new_private_wording_rechecks_only_records_that_share_its_words(make, mo
 
 
 def test_changes_too_old_to_know_recheck_everything(make, monkeypatch):
+    monkeypatch.setattr(wording, "_CHANGES", 3)
     reg = make([("Gauge A", "Plain.")])
     ranked(reg, "gauge", OTHER)
     state = wording._INDEX[reg.db]
@@ -378,23 +400,40 @@ def test_changes_too_old_to_know_recheck_everything(make, monkeypatch):
     assert seen == ["Gauge A"]
 
 
-def test_one_check_serves_every_reader_when_nothing_is_hidden(make, monkeypatch):
+def test_one_check_serves_every_reader(make, monkeypatch):
     reg = make([(f"Gauge {i}", "Plain.") for i in range(5)] + [("Gauge B", "So {said}.")])
     seen = checks(monkeypatch)
     for viewer in READERS.values():
         assert len(ranked(reg, "gauge", viewer)[0]) == 6
-    assert sorted(seen) == [*(f"Gauge {i}" for i in range(5)), *["Gauge B"] * 3]
+    assert sorted(seen) == [*(f"Gauge {i}" for i in range(5)), "Gauge B"]
 
 
 def test_a_started_server_has_checked_every_record(make, monkeypatch):
     reg = make([*corpus(3), *FILLER])
     readable_words.warm(reg.db)
-    clear = set(kept(reg).clear)
-    assert len(clear) > 100 and not kept(reg).readers
-    seen = checks(monkeypatch, "id")
-    for query in ("zeppelin", "gauge release", "filler 7"):
-        ranked(reg, query, OTHER, limit=200)
-    assert seen and not clear & set(seen)
+    assert set(kept(reg).shared) == {r["id"] for r in reg._select("1 = 1", [])}
+    seen = checks(monkeypatch)
+    for viewer in READERS.values():
+        for query in ("zeppelin", "gauge release", "filler 7"):
+            assert ranked(reg, query, viewer, limit=200)[0]
+    assert not seen
+
+
+def test_the_background_check_notices_a_change_between_batches(make, monkeypatch):
+    reg = make([("Gauge A", f"So {ELSE}."), ("Gauge B", "Plain."), ("Gauge C", "Plain.")])
+    monkeypatch.setattr(readable_words, "_WARM_BATCH", 1)
+    pauses = []
+
+    def pause(_):
+        pauses.append(1)
+        if len(pauses) == 3:
+            CHANGES["private wording"](reg)
+
+    monkeypatch.setattr(readable_words.time, "sleep", pause)
+    readable_words.warm(reg.db)
+    assert len(pauses) == 4
+    monkeypatch.undo()
+    assert ranked(reg, "bucket", OTHER)[0] == []
 
 
 @pytest.mark.parametrize("seed", range(3))

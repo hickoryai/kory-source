@@ -357,7 +357,7 @@ _HAND_ROWS = (
 _INDEX_TTL = 300.0
 _INDEX_REFRESH = 240.0
 # Changes to the private wording remembered, so kept answers they cannot touch stay.
-_CHANGES = 64
+_CHANGES = 500
 _STAMP_SQL = (
     "SELECT COUNT(*), COALESCE(MAX(updated_at), 0), COALESCE(SUM(LENGTH(typed_by) "
     "+ LENGTH(wording_source) + LENGTH(title) + LENGTH(summary) + LENGTH(body) "
@@ -480,17 +480,34 @@ class HandRuns:
         held = self._runs.get(run)  # type: ignore[call-overload]
         return bool(held) and any(not self._viewer.typed(who) for who in held)
 
-    def current(self, mark: int) -> bool:
-        """Whether the index still holds exactly what it did at ``mark``."""
-        return self._state.mark == mark
+    def follows(self, mark: int) -> bool:
+        """Whether every run that changed since ``mark`` is known.
 
-    def changed_since(self, mark: int) -> frozenset | None:
+        An answer made at ``mark`` while such a change arrived may have seen
+        part of it. That is safe to keep with ``mark``: the next reader looks
+        for the changed runs in the record, and makes the answer again if it
+        holds one. A half-made change is not known yet, so then this is false.
+        """
+        return self._state.changed(mark, self._state.mark) is not None
+
+    def changed_since(self, mark: int) -> ChangedRuns | None:
         """Every run whose holders may differ from what they were at ``mark``."""
-        return self._state.changed(mark, self.mark)
+        runs = self._state.changed(mark, self.mark)
+        return None if runs is None else ChangedRuns(runs)
 
     def may_hold(self, runs: Iterable[tuple[str, ...]]) -> bool:
         """False only when none of ``runs`` is anyone's private wording."""
         return not self._runs.keys().isdisjoint(runs)
+
+    def for_nobody(self) -> HandRuns:
+        """The same runs, at the same mark, for a reader who typed none of them."""
+        runs = HandRuns(self._state, NOBODY)
+        runs.mark = self.mark
+        return runs
+
+    def typists(self, runs: Iterable[tuple[str, ...]]) -> set[str]:
+        """Everyone who typed one of ``runs``."""
+        return {who for run in runs for who in self._runs.get(run) or ()}
 
     def items(self) -> list[tuple[int, HandRuns]]:
         return [(COPIED_RUN, self)]
@@ -973,11 +990,23 @@ def _public_texts(info: _Info) -> list[str]:
     return texts
 
 
-def shares_run(info: _Info, runs: frozenset) -> bool:
-    """Whether any of these ``COPIED_RUN`` word runs is in the texts others are shown."""
-    return bool(runs) and not runs.isdisjoint(
-        _runs_of(_norms(" ".join(_public_texts(info))), COPIED_RUN)
-    )
+class ChangedRuns:
+    """``COPIED_RUN`` word runs that changed, to look for in many records."""
+
+    def __init__(self, runs: frozenset) -> None:
+        self.runs = runs
+        # One word of each run, the longest as the likeliest to be rare. A text
+        # with none of them holds none of the runs.
+        self._marks = {max(run, key=len) for run in runs}
+
+    def touch(self, info: _Info) -> bool:
+        """Whether any of the runs is in the texts others are shown."""
+        if not self.runs:
+            return False
+        words = _norms(" ".join(_public_texts(info)))
+        return not self._marks.isdisjoint(words) and not self.runs.isdisjoint(
+            _runs_of(words, COPIED_RUN)
+        )
 
 
 class Redactor:
@@ -1109,6 +1138,14 @@ class Redactor:
         # Every copy that ``scrub`` hides is at least MIN_WORDS words long.
         runs = set(_runs_of(words, MIN_WORDS)) if hidden else set()
         return all(runs.isdisjoint(_runs_of(_norms(t), MIN_WORDS)) for t in hidden)
+
+    def typists(self, info: _Info) -> frozenset[str]:
+        """Whose words may be in this record. Every other reader is shown the same text."""
+        words = _norms(" ".join(_public_texts(info)))
+        found = self.index.typists(_runs_of(words, COPIED_RUN))
+        found.update(who for _, who in info.hidden)
+        found.add(info.typed_by)
+        return frozenset(found)
 
     # The public view of one record: what anyone may read.
     def _info(self, object_id: str, row: Mapping[str, Any] | None = None) -> _Info:

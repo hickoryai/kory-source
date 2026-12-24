@@ -10,16 +10,16 @@ Hiding is slow and few decisions hide anything, so a cheap one-sided test
 clears most of them, and ``wording.Redactor`` decides the rest. There is one
 hiding rule, and it lives in ``wording``.
 
-Answers are kept in memory. A decision that hides nothing from anyone has one
-answer for every reader. Any other has one for each reader: the words that
-reader may read, never a hidden word. An answer is used only while the
-decision's text and the texts linked to it are what they were, and no private
-wording that changed since shares a word run with the decision. Each search
-brings the private wording up to date from the database first
-(``wording.hand_index``).
+Answers are kept in memory, one for each decision that serves every reader who
+typed none of the words in it. Someone who did has an answer of their own. An
+answer is ``None`` (nothing is hidden) or the words those readers may read:
+never a hidden word. It is used only while the decision's text and the texts
+linked to it are what they were, and no private wording that changed since
+shares a word run with the decision. Each search brings the private wording up
+to date from the database first (``wording.hand_index``).
 
 A server that starts goes through every decision once in the background
-(``warm``), so the searches after a release find the first kind of answer kept.
+(``warm``), so the searches after a release find most answers kept.
 """
 
 from __future__ import annotations
@@ -38,10 +38,10 @@ from mira.registry import wording as _wording
 logger = logging.getLogger(__name__)
 
 _WORD = re.compile(r"[a-z0-9]+")
-# Answers kept for each database, the most recently used ones: decisions that
-# hide nothing from anyone, and what one reader may read of any other.
-KEPT_CLEAR = 100_000
-KEPT = 20_000
+# Answers kept for each database, the most recently used ones: those that serve
+# many readers, and those of one reader whose own words are in the decision.
+KEPT_SHARED = 100_000
+KEPT_OWN = 20_000
 _WARM_BATCH = 250
 
 # A decision's readable words: those in a title, and all of them.
@@ -49,11 +49,15 @@ Words = tuple[str, str]
 
 
 class _Kept:
-    """The kept answers of one database. An entry is ``(mark, text, answer)``."""
+    """The kept answers of one database.
+
+    An entry is ``(mark, text, answer, typists)``: the private wording and the
+    texts it was made from, and whose words may be in the decision.
+    """
 
     def __init__(self) -> None:
-        self.clear: OrderedDict[str, tuple] = OrderedDict()
-        self.readers: OrderedDict[tuple, tuple] = OrderedDict()
+        self.shared: OrderedDict[str, tuple] = OrderedDict()
+        self.own: OrderedDict[tuple, tuple] = OrderedDict()
 
 
 _LOCK = threading.Lock()
@@ -72,12 +76,14 @@ class Reader:
     rows, so it must not be brought up to date from inside an older snapshot.
     """
 
-    def __init__(self, db: Any, viewer: _wording.Viewer) -> None:
+    def __init__(
+        self, db: Any, viewer: _wording.Viewer, runs: _wording.HandRuns | None = None
+    ) -> None:
         self.db = db
         self.viewer = viewer
-        self.runs = _wording.hand_index(db, viewer)
+        self.runs = runs or _wording.hand_index(db, viewer)
         self.mark = self.runs.mark
-        self._changed: dict[int, frozenset | None] = {}
+        self._changed: dict[int, _wording.ChangedRuns | None] = {}
 
     def recount(self, rows: list[dict]) -> list[dict]:
         """``search_words`` candidates with only the words this reader may read."""
@@ -97,37 +103,47 @@ class Reader:
 
     def words(self, ids: Iterable[str]) -> dict[str, Words | None]:
         """Each decision's readable words, or ``None`` when nothing in it is hidden."""
-        redactor = _wording.Redactor(self.db, self.viewer, index=self.runs)
-        infos = redactor.load(ids)
-        who = self.viewer.identities
+        nobody = _wording.Redactor(self.db, _wording.NOBODY, index=self.runs.for_nobody())
+        infos = nobody.load(ids)
         with _LOCK:
             kept = _KEPT.setdefault(self._key(), _Kept())
-            known = {i: kept.clear.get(i) or kept.readers.get((who, i)) for i in infos}
-        used = {}
+            known = {i: kept.shared.get(i) for i in infos}
+        shared: dict[str, tuple] = {}
+        mine: dict[str, Any] = {}
         for object_id, info in infos.items():
-            text = redactor.fingerprint(info)
+            text = nobody.fingerprint(info)
             entry = self._current(known[object_id], info, text)
             if entry is None:
-                answer = None
-                if not redactor.hides_nothing(info):
-                    titles, texts = redactor.searchable(info)
-                    answer = (_distinct(titles), _distinct([*titles, *texts]))
-                entry = (self.mark, text, answer)
-            used[object_id] = entry
-        self._keep(kept, used)
-        return {object_id: entry[2] for object_id, entry in used.items()}
-
-    def check(self, ids: Iterable[str]) -> None:
-        """Keep an answer for each decision that hides nothing from anyone."""
-        redactor = _wording.Redactor(self.db, self.viewer, index=self.runs)
-        used = {
-            object_id: (self.mark, redactor.fingerprint(info), None)
-            for object_id, info in redactor.load(ids).items()
-            if redactor.hides_nothing(info)
-        }
+                if nobody.hides_nothing(info):
+                    entry = (self.mark, text, None, frozenset())
+                else:
+                    entry = (self.mark, text, _answer(nobody, info), nobody.typists(info))
+            shared[object_id] = entry
+            if any(self.viewer.typed(who) for who in entry[3]):
+                mine[object_id] = info
+        out = {object_id: entry[2] for object_id, entry in shared.items()}
+        own = self._own(kept, mine, shared) if mine else {}
+        out.update((object_id, entry[2]) for (_, object_id), entry in own.items())
         with _LOCK:
-            kept = _KEPT.setdefault(self._key(), _Kept())
-        self._keep(kept, used)
+            if self.runs.follows(self.mark):
+                _store(kept.shared, shared, KEPT_SHARED)
+                _store(kept.own, own, KEPT_OWN)
+        return out
+
+    def _own(self, kept: _Kept, infos: dict[str, Any], shared: dict[str, tuple]) -> dict:
+        """Answers for decisions that hold this reader's own words."""
+        redactor = _wording.Redactor(self.db, self.viewer, index=self.runs)
+        who = self.viewer.identities
+        with _LOCK:
+            known = {i: kept.own.get((who, i)) for i in infos}
+        out = {}
+        for object_id, info in infos.items():
+            _, text, _, typists = shared[object_id]
+            entry = self._current(known[object_id], info, text)
+            if entry is None:
+                entry = (self.mark, text, _answer(redactor, info), typists)
+            out[(who, object_id)] = entry
+        return out
 
     def _key(self) -> Any:
         return getattr(self.db, "wording_cache_key", None) or self.db
@@ -141,28 +157,22 @@ class Reader:
         if entry[0] not in self._changed:
             self._changed[entry[0]] = self.runs.changed_since(entry[0])
         changed = self._changed[entry[0]]
-        if changed is None or _wording.shares_run(info, changed):
+        if changed is None or changed.touch(info):
             return None
-        return (self.mark, text, entry[2])
+        return (self.mark, *entry[1:])
 
-    def _keep(self, kept: _Kept, used: dict[str, tuple]) -> None:
-        who = self.viewer.identities
-        with _LOCK:
-            # A change while this ran may have been seen in part: keep nothing.
-            if not self.runs.current(self.mark):
-                return
-            for object_id, entry in used.items():
-                if entry[2] is None:
-                    kept.clear[object_id] = entry
-                    kept.clear.move_to_end(object_id)
-                    kept.readers.pop((who, object_id), None)
-                else:
-                    kept.readers[(who, object_id)] = entry
-                    kept.readers.move_to_end((who, object_id))
-                    kept.clear.pop(object_id, None)
-            for answers, most in ((kept.clear, KEPT_CLEAR), (kept.readers, KEPT)):
-                while len(answers) > most:
-                    answers.popitem(last=False)
+
+def _answer(redactor: _wording.Redactor, info: Any) -> Words:
+    titles, texts = redactor.searchable(info)
+    return _distinct(titles), _distinct([*titles, *texts])
+
+
+def _store(answers: OrderedDict, used: dict, most: int) -> None:
+    for key, entry in used.items():
+        answers[key] = entry
+        answers.move_to_end(key)
+    while len(answers) > most:
+        answers.popitem(last=False)
 
 
 def warm(db: Any) -> None:
@@ -171,13 +181,18 @@ def warm(db: Any) -> None:
         ids = [
             row[0]
             for row in reader.execute(
-                "SELECT id FROM registry_decisions ORDER BY created_at DESC LIMIT ?", (KEPT_CLEAR,)
+                "SELECT id FROM registry_decisions ORDER BY created_at DESC LIMIT ?", (KEPT_SHARED,)
             )
         ]
+    runs = None
     for start in range(0, len(ids), _WARM_BATCH):
         began = time.monotonic()
         with db.reader() as reader:
-            Reader(reader, _wording.NOBODY).check(ids[start : start + _WARM_BATCH])
+            # The answers say which private wording they are from, and a search
+            # looks at what changed since, so it need not be read for each batch.
+            if runs is None or not runs.follows(runs.mark):
+                runs = _wording.hand_index(reader, _wording.NOBODY)
+            Reader(reader, _wording.NOBODY, runs).words(ids[start : start + _WARM_BATCH])
         time.sleep(time.monotonic() - began)
 
 

@@ -107,8 +107,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reader's results, add one, or make a page claim there were more. Results,
   order, counts and paging now depend only on what that reader may read, in the
   MCP searches and on the Decisions page. Searches take somewhat longer for
-  about a minute after a restart, while the server checks which decisions hide
-  nothing. A review's own searches keep their matches and order. See `docs/decision-search.md`.
+  about a minute after a restart, while the server prepares what each decision
+  shows. A review's own searches keep their matches and order. See `docs/decision-search.md`.
 - **Open streams and waiting reviews no longer slow every other request.** Each
   open agent or workstation stream, and each review call waiting for a seat, polls
   the database. The polls queued for one connection on the threads that all
