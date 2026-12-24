@@ -20,6 +20,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 
+from mira.db import mysql
 from mira.db.postgres import pin_socket
 from mira.registry import Actor, mcp, save_budget, set_registry
 from mira.registry import db as registry_db
@@ -577,6 +578,49 @@ async def test_mysql_session_settings_survive_a_save_and_a_lookup(setup):
         assert setup.settings() == [(41, 42, 43000)]
 
 
+@pytest.fixture
+def unanswering() -> Iterator[tuple[str, int]]:
+    """An address that drops every connection attempt: its accept queue is full."""
+    with ExitStack() as stack:
+        server = stack.enter_context(socket.socket())
+        server.bind(("127.0.0.1", 0))
+        server.listen(0)
+        for _ in range(4):
+            client = stack.enter_context(socket.socket())
+            client.setblocking(False)
+            client.connect_ex(server.getsockname())
+        yield server.getsockname()
+
+
+def _resolve_to(monkeypatch, *addresses: tuple[str, int]) -> None:
+    found = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", address) for address in addresses]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_, **__: found)
+
+
+@pytest.mark.parametrize("setup", SERVERS[1:], indirect=True)
+def test_a_mysql_address_that_never_answers_leaves_time_for_the_next(
+    setup, unanswering, monkeypatch
+):
+    parts = urlsplit(setup.target["url"])
+    _resolve_to(monkeypatch, unanswering, (parts.hostname, parts.port))
+    began = time.monotonic()
+    conn = mysql.connect(setup.target["url"], connect_timeout=4)
+    try:
+        assert 1.5 < time.monotonic() - began < 4
+        assert conn.execute("SELECT 1").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_mysql_addresses_that_never_answer_share_one_limit(unanswering, monkeypatch):
+    pymysql = pytest.importorskip("pymysql")
+    _resolve_to(monkeypatch, unanswering, unanswering, unanswering)
+    began = time.monotonic()
+    with pytest.raises(pymysql.err.OperationalError, match="Can't connect"):
+        mysql.connect("mysql://root@db.example.com/registry", connect_timeout=1)
+    assert 0.8 < time.monotonic() - began < 2
+
+
 async def test_a_sqlite_commit_waits_for_a_reader_only_within_its_limit(tmp_path, short_commit):
     path = str(tmp_path / "registry.db")
     reg = Registry(RegistryDB(path=path))
@@ -852,6 +896,19 @@ async def test_the_line_names_the_trace(tmp_path, capsys, monkeypatch):
     save_budget.emit(SaveBudget())
     [line] = _lines(capsys)
     assert line["trace_id"] == "77"
+
+
+@pytest.mark.parametrize(
+    ("value", "written"),
+    [(None, 1), ("", 1), ("on", 1), ("off", 0), ("0", 0), (" False ", 0), ("no", 0)],
+)
+def test_the_line_is_on_unless_the_switch_turns_it_off(capsys, monkeypatch, value, written):
+    if value is None:
+        monkeypatch.delenv(save_budget.LOG_SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(save_budget.LOG_SWITCH, value)
+    save_budget.emit(SaveBudget())
+    assert len(_lines(capsys)) == written
 
 
 def test_the_limits_leave_time_before_a_thirty_second_gateway():

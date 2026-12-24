@@ -226,12 +226,11 @@ def _connect_within(kwargs: dict[str, Any], seconds: float) -> Any:
     import pymysql
 
     deadline = time.monotonic() + seconds
-    address = kwargs["host"], kwargs["port"]
     try:
-        sock = socket.create_connection(address, seconds)
+        sock = _open_socket(kwargs["host"], kwargs["port"], deadline)
     except OSError as exc:
         raise pymysql.err.OperationalError(
-            2003, f"Can't connect to MySQL server on {address[0]!r} ({exc})"
+            2003, f"Can't connect to MySQL server on {kwargs['host']!r} ({exc})"
         ) from exc
     # As PyMySQL sets them on a socket it opens itself.
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -247,6 +246,35 @@ def _connect_within(kwargs: dict[str, Any], seconds: float) -> Any:
                 raw.close()
             raise
     return raw
+
+
+def _open_socket(host: str, port: int, deadline: float) -> socket.socket:
+    """Connect to the first address of ``host`` that answers before ``deadline``.
+
+    ``socket.create_connection`` gives each address the whole timeout. Here an
+    address gets an equal share of the time left, so one that never answers
+    leaves the next enough to connect and log in.
+    """
+    addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    error: OSError = TimeoutError("timed out")
+    for tried, (family, kind, proto, _, address) in enumerate(addresses):
+        share = (deadline - time.monotonic()) / (len(addresses) - tried)
+        if share <= 0:
+            break
+        try:
+            sock = socket.socket(family, kind, proto)
+        except OSError as exc:  # An address family this machine does not have.
+            error = exc
+            continue
+        try:
+            sock.settimeout(share)
+            sock.connect(address)
+            sock.settimeout(None)  # The caller limits the login.
+            return sock
+        except OSError as exc:
+            sock.close()
+            error = exc
+    raise error
 
 
 @contextmanager

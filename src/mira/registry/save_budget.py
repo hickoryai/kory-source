@@ -14,7 +14,8 @@ record, because nobody can then know whether it was stored.
 
 The budget also times each step. ``put_decision`` writes them as one JSON line
 on stdout (:func:`emit`), which a log collector can turn into a metric. The line
-holds numbers, the outcome and the trace id, never a decision's text or id.
+holds numbers, the outcome and the trace id, never a decision's text or id. It is
+on unless ``KORY_SOURCE_DECISION_SAVE_LOG`` turns it off.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from __future__ import annotations
 import atexit
 import json
 import logging
+import os
 import queue
 import socket
 import sys
@@ -45,6 +47,8 @@ READ_BACK_SECONDS = 2.0
 REPLY_SECONDS = 2.0
 
 SAVE_EVENT = "decision_save"
+LOG_SWITCH = "KORY_SOURCE_DECISION_SAVE_LOG"
+LOG_OFF = ("off", "0", "false", "no")
 STEPS = ("queue", "connection", "db_lock", "writes", "commit", "check", "reply")
 OUTCOMES = ("saved", "existing", "timed_out", "unconfirmed", "refused", "error")
 SAVE_FIELDS = (
@@ -244,6 +248,8 @@ _writer_lock = threading.Lock()
 
 def emit(save: SaveBudget) -> None:
     """Hand the save's one line to the writer thread. Never waits for stdout."""
+    if os.environ.get(LOG_SWITCH, "").strip().lower() in LOG_OFF:
+        return
     try:
         _lines.put_nowait(json.dumps(save.line(), separators=(",", ":")) + "\n")
         _start_writer()

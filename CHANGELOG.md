@@ -90,7 +90,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   stored. A stored save always answers with its id, even when its check or reply
   is slow or fails. When the database does not confirm a commit, the answer says
   so and names the id to read first. Each `put_decision` also writes one
-  `decision_save` JSON line with the time of every step. See
+  `decision_save` JSON line with the time of every step;
+  `KORY_SOURCE_DECISION_SAVE_LOG=off` stops the line. See
   `docs/decision-save-limits.md`.
 - **Decision reads no longer load source text they do not use.** To decide whose
   words it may show, a decision search or read by id loaded the full stored text

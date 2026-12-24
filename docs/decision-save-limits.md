@@ -39,6 +39,8 @@ must reconnect opens the connection, login included, within its own time limit.
 
 Each call writes one JSON object on stdout. A separate thread writes it, so a
 blocked stdout never delays a reply. While 1,000 lines wait, new ones are dropped.
+The line is on by default. Set `KORY_SOURCE_DECISION_SAVE_LOG` to `off`, `0`,
+`false` or `no` and restart the server to stop it. The time limits stay.
 
 ```json
 {"event":"decision_save","trace_id":"77","outcome":"saved","total_seconds":0.231,"queue_seconds":0.0,"connection_seconds":0.0,"db_lock_seconds":0.0,"writes_seconds":0.003,"commit_seconds":0.008,"check_seconds":0.017,"reply_seconds":0.004}
