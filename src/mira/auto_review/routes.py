@@ -27,6 +27,7 @@ from mira.auto_review.reviewer_routing import prompt_models
 from mira.auto_review.store import IMPORT_TURN_SETTING, AutoReviewStore, AutoReviewWork
 from mira.dashboard.auth import ASSOCIATION_HEADER
 from mira.llm.kory_model import resolution_fields
+from mira.registry import busy
 from mira.tracing.review_usage import token_fields
 
 if TYPE_CHECKING:
@@ -39,6 +40,8 @@ router = APIRouter(prefix="/api/auto-review", tags=["auto-review"])
 
 # An import request that has waited this long goes ahead of the next review call.
 IMPORT_WAIT_SECONDS = 120
+# How long a poll may wait for a held lock to undo an import claim.
+PUT_BACK_SECONDS = 2.0
 
 WORK_ERRORS = ("seat_exhausted", "workstation_outage", "model_mismatch", "timeout")
 # A seat worker names itself here on every poll and answer. The first worker
@@ -263,15 +266,28 @@ def poll_work_query(
 
 
 def _import_overdue(imports: ImportWorkStore) -> bool:
-    """Whether an admitted import has waited past ``IMPORT_WAIT_SECONDS``."""
+    """Whether an admitted import has waited past ``IMPORT_WAIT_SECONDS``.
+
+    One whose worker was lost stays leased until ``claim`` queues its retry.
+    """
     now = time.time()
     overdue = imports.db.execute(
-        "SELECT id FROM registry_import_work "
-        "WHERE state = 'pending' AND created_at <= ? AND deadline_at > ?",
-        (now - IMPORT_WAIT_SECONDS, now),
+        "SELECT id FROM registry_import_work WHERE (state = 'pending' "
+        "OR (state = 'leased' AND lease_until <= ? AND attempt < 2)) "
+        "AND created_at <= ? AND deadline_at > ?",
+        (now, now - IMPORT_WAIT_SECONDS, now),
     )
     rows = (imports.get(work_id) for (work_id,) in overdue)
     return any(row is not None and imports.admitted(row) for row in rows)
+
+
+def _put_back(imports: ImportWorkStore, work_id: str) -> None:
+    """Undo an import claim. If that fails, the claim ends with its lease."""
+    try:
+        with busy.patience(PUT_BACK_SECONDS):
+            imports.hand_back(work_id)
+    except Exception:
+        logger.warning("import %s was not sent and keeps its lease", work_id, exc_info=True)
 
 
 def _claim_import(imports: ImportWorkStore, turn: str) -> dict | None:
@@ -282,11 +298,15 @@ def _claim_import(imports: ImportWorkStore, turn: str) -> dict | None:
     # An import records its turn before its worker sees it, and only one is out at
     # a time. So a new turn here means another instance sent one since this poll
     # began, and a review call may be due first.
-    if (_db().get_setting(IMPORT_TURN_SETTING) or "") not in ("", turn):
-        imports.hand_back(item["work_id"])
-        return None
-    _db().set_setting(IMPORT_TURN_SETTING, item["work_id"])
-    return item
+    try:
+        if (_db().get_setting(IMPORT_TURN_SETTING) or "") in ("", turn):
+            _db().set_setting(IMPORT_TURN_SETTING, item["work_id"])
+            return item
+    except Exception:
+        _put_back(imports, item["work_id"])
+        raise
+    _put_back(imports, item["work_id"])
+    return None
 
 
 def _next_work(
@@ -309,7 +329,7 @@ def _next_work(
                 item = _claim_import(imports, turn)
         except Exception:
             # A busy or unreachable registry must not stop the reviews.
-            logger.warning("could not look for an overdue import", exc_info=True)
+            logger.warning("could not send an overdue import", exc_info=True)
         if item is not None:
             return JSONResponse(item)
     # Otherwise review work this worker is not already running comes first.

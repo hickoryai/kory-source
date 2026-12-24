@@ -555,6 +555,35 @@ async def test_a_busy_registry_does_not_hold_a_review(queue, busy, monkeypatch, 
     assert await busy.poll() == review
 
 
+async def test_an_import_whose_turn_cannot_be_recorded_is_put_back(queue, busy, monkeypatch):
+    work_id = enqueue(queue)
+    _age(busy.imports, work_id, 300)
+    review = busy.review()
+
+    def refuse(*_):
+        raise RuntimeError("settings are read-only")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(busy.reviews._db, "set_setting", refuse)
+        assert await busy.poll() == review
+    row = busy.imports.get(work_id)
+    assert (row["state"], row["attempt"]) == ("pending", 0)
+    assert await busy.poll(review) == f"{work_id}:1"
+
+
+async def test_an_import_whose_worker_was_lost_is_overdue_too(queue, busy):
+    work_id = enqueue(queue)
+    _age(busy.imports, work_id, 300)
+    assert await busy.poll() == f"{work_id}:1"
+    first = busy.review()
+    assert await busy.poll() == first
+    busy.review()
+    busy.imports.db.execute(
+        "UPDATE registry_import_work SET lease_until = 1 WHERE id = ?", (work_id,)
+    )
+    assert await busy.poll(first) == f"{work_id}:2"
+
+
 async def test_an_overdue_import_keeps_the_claims_on_running_reviews(queue, busy):
     running = busy.review()
     assert await busy.poll() == running
