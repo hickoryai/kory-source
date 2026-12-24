@@ -556,7 +556,7 @@ def _two_required_and_a_blocker() -> ReviewResult:
             6,
             False,
             True,
-            ("error", "Required decision check incomplete: no verdict after retries"),
+            ("error", "Required review check incomplete: no verdict after retries"),
         ),
         (True, 6, False, False, None),
         (True, 0, True, True, ("failure", "1 blocker(s), 0 warning(s)")),
@@ -794,7 +794,7 @@ async def test_incomplete_gate_defers_a_failed_status_write_before_skipping(db, 
     )
     assert store.get(job.id).error_code == SEAT_RETRY_EXHAUSTED_CODE
     assert github.statuses == [
-        (HEAD, "error", "Required decision check incomplete: no verdict after retries")
+        (HEAD, "error", "Required review check incomplete: no verdict after retries")
     ]
     assert not github.reviews
 
@@ -861,7 +861,7 @@ async def test_t6_a_live_owner_decision_resolves_that_finding_for_that_head(
     assert not _gate_counts_it(edited)
     assert github.replies[-1][0] == 100 and github.replies[-1][1].startswith("Accepted")
     expected = (
-        ("error", "Required decision check incomplete: no verdict after retries")
+        ("error", "Required review check incomplete: no verdict after retries")
         if incomplete
         else ("success", "No blockers")
     )

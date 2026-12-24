@@ -51,7 +51,9 @@ commit from stored records. It never starts a review or calls GitHub.
 A posted 5/5 review of any role settles the commit, unless the latest gate
 review still has a Blocker. Otherwise the gate review settles it. `roles` holds
 each role's own state, and `settled_by` names the role that decided. A review
-whose required decision check did not finish is `skipped`, never `passed`.
+whose required repository rule did not finish is `skipped`, never `passed`. An
+unfinished decision check does not change the state: the review says
+`Decisions were not checked.` and is settled by its other findings.
 Blockers that a recorded decision settled are not counted. A `null` count means
 the stored records cannot confirm the number.
 
@@ -140,13 +142,28 @@ An incomplete pass shows
 `Decisions were not checked.` The outcome record includes the package revision,
 frozen head and failure reason in the review log and when results are saved
 for posting retries.
-An unchecked gate uses the existing required-check retry and status handling.
-When the decision check is the only required check that did not finish, the
-retry keeps the finished review and repeats only that check, after 30 seconds
-and then after 60 seconds. If no attempt finishes, the review is skipped and is
-not posted. Any other failure repeats the whole review.
-Existing Blockers still report failure. An unchecked opinion review continues
-to post its other findings.
+
+**An unfinished check never holds a review back.** The gate review tries the
+check up to three times inside one time limit, then posts with its own score and
+findings and counts as the gate review. A Blocker in the code still blocks. So
+does a conflict with an earlier decision that the check had already proved
+before it stopped.
+
+**What the check reads.** `get_context` lists the decisions that apply as pages
+of 20 short rows: first those linked to the changed files, then those that share
+a concept, then the company-wide ones, with people's records first in each
+group. `get_decision_chain` gives a full record. The check is complete only
+after every person's live record in all three groups was listed. An answer given
+before that is sent back.
+
+**Limits.** All text sent to the model in one check, with every resend, may
+total twice the first prompt plus a fixed amount. Near the limit the model is
+told to finish. Past it, the check ends as unchecked.
+
+| Variable | Default | Use |
+| --- | --- | --- |
+| `KORY_SOURCE_DECISION_CHECK_SECONDS` | `600` | Time for the check, with its retries |
+| `KORY_SOURCE_DECISION_CHECK_EXTRA_BYTES` | `400000` | Bytes it may send beyond twice its first prompt |
 
 ## Finishing: `mira/core/review_finish.py`
 

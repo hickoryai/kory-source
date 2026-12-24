@@ -68,7 +68,12 @@ class _Relay:
 def _registry(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
     registry = MagicMock()
-    registry.context_for_paths.return_value = {"items": [{"id": "dec_example", "title": "Rule"}]}
+    registry.context_groups.return_value = {
+        "linked": [{"id": "dec_example", "title": "Rule"}],
+        "concepts": [],
+        "company": [],
+    }
+    registry.unresolved.return_value = []
     monkeypatch.setattr(
         "mira.registry.review_decisions.get_registry", lambda create=False: registry
     )
@@ -85,7 +90,9 @@ def _registry(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-async def _review(relay: _Relay, *, conversations: bool = True) -> ReviewResult:
+async def _review(
+    relay: _Relay, *, conversations: bool = True, required: bool = False
+) -> ReviewResult:
     meta = PullMeta(
         owner="acme",
         repo="demo",
@@ -109,7 +116,7 @@ async def _review(relay: _Relay, *, conversations: bool = True) -> ReviewResult:
     engine = MagicMock()
     engine.llm = KoryProvider(config, transport=relay, relay=False)
     result = ReviewResult(summary="s")
-    await attach_review_decisions(engine, None, snapshot, DIFF, result)
+    await attach_review_decisions(engine, None, snapshot, DIFF, result, required=required)
     return result
 
 
@@ -144,13 +151,11 @@ async def test_the_second_ask_is_a_short_turn_on_the_same_session() -> None:
     assert "+new line" not in again and "dec_example" not in again
 
 
-async def test_repeated_unusable_replies_leave_the_required_check_incomplete() -> None:
+async def test_repeated_unusable_replies_leave_decisions_unchecked() -> None:
     relay = _Relay([NARRATION] * (MAX_REASKS + 5))
     result = await _review(relay)
-    assert result.decision_review == DecisionReviewReceipt(
-        "v1", HEAD, "unchecked", "no_submission", only_incomplete=True
-    )
-    assert result.required_check_incomplete
+    assert result.decision_review == DecisionReviewReceipt("v1", HEAD, "unchecked", "no_submission")
+    assert not result.required_check_incomplete
     assert len(relay.prompts) == 1 + MAX_REASKS
     assert relay.closes == [relay.prompts[0]["conversation_id"]]
 
@@ -159,7 +164,7 @@ async def test_a_second_ask_does_not_replace_the_registry_evidence() -> None:
     result = await _review(_Relay([NARRATION, SUBMISSION]))
     assert result.decision_review is not None
     assert result.decision_review.reason == "missing_registry_evidence"
-    assert result.required_check_incomplete
+    assert not result.required_check_incomplete
 
 
 async def test_tools_and_format_come_before_evidence_that_reads_line_by_line() -> None:
@@ -170,4 +175,4 @@ async def test_tools_and_format_come_before_evidence_that_reads_line_by_line() -
     assert first.index("### `submit_decisions`") < evidence
     assert first.index("## Required output") < evidence < first.rindex("## Required output")
     assert '\n    "+new line",\n' in first
-    assert '\n      "id": "dec_example",\n' in second
+    assert '\n{"group": "linked", "id": "dec_example", ' in second

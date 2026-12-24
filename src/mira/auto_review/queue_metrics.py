@@ -11,7 +11,8 @@ Logging, which reads it as ``jsonPayload``) can turn into a metric:
 
 ``REVIEW_QUEUE_FIELDS`` and ``REVIEW_FINISHED_FIELDS`` are the contract a
 log-based metric filters on. Change them only together with whatever reads
-them, and with ``docs/review-queue-metrics.md``.
+them, and with ``docs/review-queue-metrics.md``. A finished review also writes
+one ``review_usage`` line (``mira.tracing.review_usage``).
 
 The lines hold numbers, the reviewer role and the outcome. They never name a
 repository, a pull request, a person or a request. A failed write is swallowed.
@@ -24,6 +25,8 @@ import logging
 import sys
 from dataclasses import asdict, dataclass
 from typing import Any
+
+from mira.tracing.review_usage import ReviewUsage, publish
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +56,11 @@ class QueueSnapshot:
     oldest_review_age_seconds: float
     waiting_calls: int
     oldest_call_wait_seconds: float
+
+
+def review_usage(usage: ReviewUsage, *, role: str, outcome: str) -> None:
+    """Write what one ended review sent to and got from its models, and send its metrics."""
+    _emit(publish(usage, role=role, outcome=outcome))
 
 
 def _emit(record: dict[str, Any]) -> None:

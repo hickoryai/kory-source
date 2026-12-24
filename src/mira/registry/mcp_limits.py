@@ -38,7 +38,7 @@ HEAVY_TOOLS = frozenset(
 )
 
 
-def _positive_int(env: str, default: int) -> int:
+def positive_int(env: str, default: int) -> int:
     raw = os.environ.get(env, "").strip()
     if not raw:
         return default
@@ -53,11 +53,11 @@ def _positive_int(env: str, default: int) -> int:
 
 
 def max_response_bytes() -> int:
-    return _positive_int(MAX_RESPONSE_BYTES_ENV, DEFAULT_MAX_RESPONSE_BYTES)
+    return positive_int(MAX_RESPONSE_BYTES_ENV, DEFAULT_MAX_RESPONSE_BYTES)
 
 
 def max_heavy_calls() -> int:
-    return _positive_int(MAX_HEAVY_CALLS_ENV, DEFAULT_MAX_HEAVY_CALLS)
+    return positive_int(MAX_HEAVY_CALLS_ENV, DEFAULT_MAX_HEAVY_CALLS)
 
 
 class HeavySlots:

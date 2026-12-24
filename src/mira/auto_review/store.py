@@ -37,6 +37,7 @@ from mira.auto_review.queue_metrics import QueueSnapshot
 from mira.auto_review.reviewer_routing import prompt_models, router_line_cut
 from mira.dashboard.db import AppDatabase
 from mira.tracing import datadog
+from mira.tracing.review_usage import ReviewUsage
 
 if TYPE_CHECKING:
     from mira.registry.worker_pool import ReviewPool
@@ -241,6 +242,10 @@ CREATE TABLE IF NOT EXISTS auto_review_authors (
     request_id TEXT PRIMARY KEY,
     author TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS auto_review_usage (
+    request_id TEXT PRIMARY KEY,
+    usage_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS auto_review_handbacks (
     request_id TEXT NOT NULL,
     workstation TEXT NOT NULL,
@@ -338,7 +343,7 @@ _REQUEST_HISTORY = (
 _WORK_COLUMNS = (
     "id, request_id, state, prompt, model, timeout_seconds, conversation_id, close, "
     "priority, created_at, deadline_at, text, actual_model, error_code, conversation_json, "
-    "failure_reason, model_resolution_json, claim_id, room_wait_until"
+    "failure_reason, model_resolution_json, claim_id, room_wait_until, usage_json"
 )
 
 
@@ -464,6 +469,8 @@ class AutoReviewWork:
     claim_id: str = ""
     # Until when the call waits only for a workstation's accounts to have room.
     room_wait_until: float = 0
+    # The token counts the model reported, or "".
+    usage_json: str = ""
 
     @property
     def is_close(self) -> bool:
@@ -1304,6 +1311,7 @@ class AutoReviewStore:
             ("claim_id", "claim_id TEXT NOT NULL DEFAULT ''"),
             ("room_wait_until", "room_wait_until DOUBLE PRECISION NOT NULL DEFAULT 0"),
             ("hand_backs", "hand_backs INTEGER NOT NULL DEFAULT 0"),
+            ("usage_json", "usage_json TEXT NOT NULL DEFAULT ''"),
         )
         if self._db._backend == "sqlite":
             cur.execute("PRAGMA table_info(auto_review_work)")
@@ -1605,8 +1613,42 @@ class AutoReviewStore:
                         started_at=float(started),
                         finished_at=float(finished),
                     )
+                    self.publish_usage(request_id, role=str(role), outcome=str(state))
         except Exception:
             logger.debug("review_finished line skipped", exc_info=True)
+
+    def add_usage(self, request_id: str, usage: ReviewUsage) -> None:
+        """Add one attempt's model use to its review. Never raises."""
+        try:
+            with self._cursor() as cur:
+                cur.execute(
+                    "SELECT usage_json FROM auto_review_usage WHERE request_id = ?", (request_id,)
+                )
+                row = cur.fetchone()
+                total = ReviewUsage.loads(row[0]) if row else ReviewUsage()
+                total.add(usage)
+                cur.execute(
+                    "INSERT INTO auto_review_usage (request_id, usage_json) VALUES (?, ?) "
+                    "ON CONFLICT (request_id) DO UPDATE SET usage_json = excluded.usage_json",
+                    (request_id, total.dumps()),
+                )
+        except Exception:
+            logger.warning("review usage not saved request=%s", request_id, exc_info=True)
+
+    def publish_usage(self, request_id: str, *, role: str, outcome: str) -> None:
+        """Write what an ended review used, once. A review that called no model writes none."""
+        try:
+            with self._cursor() as cur:
+                cur.execute(
+                    "SELECT usage_json FROM auto_review_usage WHERE request_id = ?", (request_id,)
+                )
+                row = cur.fetchone()
+                cur.execute("DELETE FROM auto_review_usage WHERE request_id = ?", (request_id,))
+                mine = row is not None and cur.rowcount == 1
+            if mine:
+                queue_metrics.review_usage(ReviewUsage.loads(row[0]), role=role, outcome=outcome)
+        except Exception:
+            logger.warning("review usage not published request=%s", request_id, exc_info=True)
 
     def claim_queue_minute(self, holder: str, now: float) -> bool:
         """True for the one instance that logs the review line this clock minute.
@@ -1829,14 +1871,8 @@ class AutoReviewStore:
                 (now, now, req.id, req.lease_owner),
             )
 
-    def retry_seat_failure(
-        self, req: AutoReviewRequest, reason: str, *, result_json: str = ""
-    ) -> None:
-        """Defer a failed seat attempt under its current lease, or record exhaustion.
-
-        ``result_json`` is a finished review whose decision check alone is
-        repeated. Without it, the retry reviews the head again.
-        """
+    def retry_seat_failure(self, req: AutoReviewRequest, reason: str) -> None:
+        """Defer a failed seat attempt under its current lease, or record exhaustion."""
         if req.seat_retry_count >= len(SEAT_RETRY_DELAYS):
             self.mark_skipped(
                 req.id,
@@ -1852,14 +1888,13 @@ class AutoReviewStore:
                 "UPDATE auto_review_requests SET state = 'queued', "
                 "seat_retry_count = seat_retry_count + 1, error_code = ?, error_message = ?, "
                 "lease_owner = '', lease_expires_at = 0, started_at = 0, finished_at = 0, "
-                "retry_result_json = ?, verify_pending_post = 0, "
+                "retry_result_json = '', verify_pending_post = 0, "
                 "post_attempts = 0, post_retry_since = 0, "
                 "retry_at = ?, updated_at = ? WHERE id = ? AND state = 'running' "
                 "AND posted_review_id = '' AND lease_owner = ? AND seat_retry_count = ?",
                 (
                     PROVIDER_ERROR_CODE,
                     reason[:1000],
-                    result_json,
                     now + SEAT_RETRY_DELAYS[req.seat_retry_count],
                     now,
                     req.id,
@@ -2094,7 +2129,7 @@ class AutoReviewStore:
                 )
             cur.execute(
                 f"INSERT INTO auto_review_work ({_WORK_COLUMNS}) VALUES "
-                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 astuple(work),
             )
         return work_id
@@ -2644,6 +2679,7 @@ class AutoReviewStore:
         failure_reason: object = None,
         conversation: dict[str, Any] | None = None,
         resolution: dict[str, Any] | None = None,
+        usage: dict[str, int] | None = None,
         state: str = "",
         worker: str = "",
         claim_id: str | None = None,
@@ -2670,8 +2706,8 @@ class AutoReviewStore:
         with self._cursor() as cur:
             cur.execute(
                 "UPDATE auto_review_work SET state = ?, text = ?, actual_model = ?, "
-                "error_code = ?, conversation_json = ?, failure_reason = ?, model_resolution_json = ? "
-                "WHERE id = ? AND state = 'pending' "
+                "error_code = ?, conversation_json = ?, failure_reason = ?, model_resolution_json = ?, "
+                "usage_json = ? WHERE id = ? AND state = 'pending' "
                 "AND deadline_at >= ? AND ((claim_owner = '' AND ? = 0) OR claim_owner = ?) "
                 "AND (? = 0 OR (claim_id = ? AND claim_id <> '')) "
                 f"AND {_WORK_ACTIVE}",
@@ -2683,6 +2719,7 @@ class AutoReviewStore:
                     payload,
                     reason,
                     json.dumps(resolution) if resolution else "",
+                    json.dumps(usage) if usage else "",
                     work_id,
                     now_ok,
                     int(claim_id is not None),

@@ -617,6 +617,7 @@ class _Reader:
 class _Seat:
     def __init__(self, replies: list[dict[str, Any]]) -> None:
         self.replies = list(replies)
+        self.script = list(replies)
         self.prompts: list[str] = []
         self.tools: list[list[dict[str, Any]]] = []
         self.message_ids: list[int] = []
@@ -627,6 +628,9 @@ class _Seat:
     async def complete_agentic(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
     ) -> dict[str, Any]:
+        if self.calls and len(messages) == 2:
+            # Another attempt at the check: the same answers again.
+            self.replies = list(self.script)
         self.calls += 1
         self.transcript = messages
         self.message_ids.append(id(messages))
@@ -747,8 +751,16 @@ def _registry() -> MagicMock:
     registry = MagicMock()
     registry.search_page.return_value = ([{"id": "reg_human"}], False)
     registry.chain.return_value = []
-    registry.context_for_paths.return_value = []
+    registry.context_groups.return_value = {"linked": [], "concepts": [], "company": []}
+    registry.unresolved.return_value = []
     return registry
+
+
+def _pad_context(monkeypatch: pytest.MonkeyPatch, padding: str) -> None:
+    """Make each get_context answer hold ``padding``."""
+    monkeypatch.setattr(
+        review_decisions, "_context_text", lambda _payload: json.dumps({"items": [padding]})
+    )
 
 
 @pytest.mark.parametrize(
@@ -768,7 +780,7 @@ async def test_review_decision_reads_and_presentation_leave_the_loop(
     def read(arguments):
         assert arguments == args
         worker_threads.append(threading.get_ident())
-        return {"items": []}
+        return {"page": 1, "items": []}
 
     def present(db, payload):
         worker_threads.append(threading.get_ident())
@@ -778,7 +790,7 @@ async def test_review_decision_reads_and_presentation_leave_the_loop(
     monkeypatch.setattr(reads, method, read)
     monkeypatch.setattr("mira.registry.review_decisions.present", present)
 
-    assert json.loads(await reads.execute(name, args)) == {"items": []}
+    assert json.loads(await reads.execute(name, args))["items"] == []
     assert len(worker_threads) == 2
     assert all(thread != loop_thread for thread in worker_threads)
 
@@ -815,12 +827,11 @@ def _assert_unchecked(
     result: ReviewResult, seat: _Seat, reason: str, *, called: bool = False
 ) -> None:
     assert result.decisions_section == UNCHECKED
-    assert result.decision_review == DecisionReviewReceipt(
-        "v1", HEAD, "unchecked", reason, only_incomplete=True
-    )
+    assert result.decision_review == DecisionReviewReceipt("v1", HEAD, "unchecked", reason)
     body = _review_body(result, HEAD, "gate")
-    assert result.required_check_incomplete
-    assert body.index(f"Reviewed head `{HEAD}`\nRole: incomplete") < body.index(UNCHECKED)
+    # It is the main review, with no verdict on decisions.
+    assert not result.required_check_incomplete
+    assert body.index(f"Reviewed head `{HEAD}`\nRole: gate") < body.index(UNCHECKED)
     assert result.summary in body
     assert "## Decisions" not in body
     if not called:
@@ -1184,12 +1195,11 @@ async def test_the_pass_does_not_call_put_decision(monkeypatch: pytest.MonkeyPat
     assert registry.search_page.call_args.kwargs["statuses"] is None
     registry.chain.assert_called_once()
     assert registry.chain.call_args.args[0] == "reg_human"
-    registry.context_for_paths.assert_called_once()
-    assert registry.context_for_paths.call_args.args[0] == "acme/demo"
-    assert list(registry.context_for_paths.call_args.args[1]) == ["app/policy.py", "app/store.py"]
-    assert "work_id" not in registry.context_for_paths.call_args.kwargs
-    assert "ticket" not in registry.context_for_paths.call_args.kwargs
-    assert registry.context_for_paths.call_args.kwargs["include_agent_records"] is True
+    registry.context_groups.assert_called_once()
+    assert registry.context_groups.call_args.args[0] == "acme/demo"
+    assert list(registry.context_groups.call_args.args[1]) == ["app/policy.py", "app/store.py"]
+    assert "work_id" not in registry.context_groups.call_args.kwargs
+    assert "ticket" not in registry.context_groups.call_args.kwargs
     tool_messages = [message for message in seat.transcript if message["role"] == "tool"]
     assert json.loads(tool_messages[1]["content"]) == {"error": "ExpectedFrozenPullRequest"}
     assert json.loads(tool_messages[-1]["content"]) == {"error": "UnknownTool"}
@@ -1292,7 +1302,7 @@ async def test_step_cap_posts_the_unchecked_line(monkeypatch: pytest.MonkeyPatch
     seat = _Seat([lookup for _index in range(MAX_STEPS + 5)])
     result, _reader = await _run(_files(), seat)
     _assert_unchecked(result, seat, "step_cap", called=True)
-    assert seat.calls == MAX_STEPS
+    assert seat.calls == MAX_STEPS  # not tried again
     assert registry.chain.call_count == MAX_STEPS
     assert seat.ended == [seat.message_ids[0]]
 
@@ -1326,7 +1336,7 @@ async def test_repository_read_failures_keep_the_baseline_and_model_failures_are
     seat = _BadSeat([])
     failed, _reader = await _run(_files(), seat)
     _assert_unchecked(failed, seat, "model_failure", called=True)
-    assert seat.calls == 1
+    assert seat.calls == review_decisions.MAX_ATTEMPTS
 
 
 async def test_clean_submission_without_registry_reads_is_unchecked(
@@ -1352,7 +1362,6 @@ async def test_scoped_context_alone_is_unchecked(
     result, _reader = await _run({}, seat)
     frozen_registry_evidence.assert_not_awaited()
     _assert_unchecked(result, seat, "missing_frozen_evidence", called=True)
-    assert result.required_check_incomplete
 
 
 async def test_invalid_tool_arguments_allow_a_retry(frozen_registry_evidence: AsyncMock) -> None:
@@ -1384,7 +1393,7 @@ async def test_an_oversized_answer_is_refused_and_is_not_evidence(
 ) -> None:
     registry = _registry()
     padding = "é" * 1_000  # 2,000 bytes
-    registry.context_for_paths.return_value = {"items": [padding]}
+    _pad_context(monkeypatch, padding)
     frozen_registry_evidence.return_value = {
         **frozen_registry_evidence.return_value,
         "findings": [padding],
@@ -1409,13 +1418,12 @@ async def test_a_check_whose_evidence_was_refused_stays_unchecked(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     registry = _registry()
-    registry.context_for_paths.return_value = {"items": ["x" * 20_000]}
+    _pad_context(monkeypatch, "x" * 20_000)
     _patch_registry(monkeypatch, registry)
     monkeypatch.setenv("MIRA_MCP_MAX_RESPONSE_BYTES", "10000")
     seat = _Seat([_lookups(), _submit(review([]))])
     result, _reader = await _run({}, seat)
     _assert_unchecked(result, seat, "missing_registry_evidence", called=True)
-    assert result.required_check_incomplete
 
 
 class _SeatWorker:
@@ -1504,7 +1512,9 @@ async def _run_large_batch(
     registry.chain.side_effect = lambda decision_id, _access: [
         {"id": decision_id, "body": "x" * record_bytes}
     ]
-    registry.context_for_paths.return_value = {"items": ["x" * context_bytes]}
+    _pad_context(monkeypatch, "x" * context_bytes)
+    # This check reads more than the text limit allows by default.
+    monkeypatch.setenv(review_decisions.EXTRA_BYTES_ENV, "100000000")
     _patch_registry(monkeypatch, registry)
     store = AutoReviewStore(AppDatabase(url="", admin_password="admin"))
     row, _ = store.enqueue(
@@ -1533,7 +1543,9 @@ async def _run_large_batch(
 
     answering = asyncio.create_task(worker.run())
     try:
-        await attach_review_decisions(engine, _Reader({}), _snapshot(), DIFF, result)
+        await attach_review_decisions(
+            engine, _Reader({}), _snapshot(), DIFF, result, required=False
+        )
     finally:
         answering.cancel()
     return result, worker, store.work_for_request(row.id)
@@ -1607,11 +1619,9 @@ async def test_a_lost_session_replays_its_transcript_or_stays_unchecked(
         ("failed", "prompt_too_large", "")
     ]
     assert work[-1].id == refused[0].id or work[-1].is_close
-    assert result.decision_review == DecisionReviewReceipt(
-        "v1", HEAD, "unchecked", "model_failure", only_incomplete=True
-    )
+    assert result.decision_review == DecisionReviewReceipt("v1", HEAD, "unchecked", "model_failure")
     assert result.decisions_section == UNCHECKED
-    assert result.required_check_incomplete
+    assert not result.required_check_incomplete
 
 
 @pytest.mark.parametrize(
@@ -1654,7 +1664,7 @@ async def test_submitting_without_a_deferred_required_lookup_stays_unchecked(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     registry = _registry()
-    registry.context_for_paths.return_value = {"items": ["x" * 20_000]}
+    _pad_context(monkeypatch, "x" * 20_000)
     _patch_registry(monkeypatch, registry)
     monkeypatch.setattr("mira.auto_review.store.MAX_SEAT_BODY_BYTES", 256 * 1024 + 10_000)
     seat = _Seat([_lookups(), _submit(review([]))])
@@ -1694,7 +1704,7 @@ async def test_failed_registry_read_is_unchecked(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     registry = _registry()
-    registry.context_for_paths.side_effect = RuntimeError("database unavailable")
+    registry.context_groups.side_effect = RuntimeError("database unavailable")
     _patch_registry(monkeypatch, registry)
     seat = _review_seat(review([]))
     result, _reader = await _run({}, seat)
@@ -1731,50 +1741,50 @@ async def test_invalid_rows_do_not_print_no_decision_changes(
         (
             "contradiction-claims-approval",
             review([contradiction(approval="human")]),
-            "error",
-            "Required decision check incomplete: no verdict after retries",
+            "unchecked",
+            "No blockers",
         ),
         (
             "extrapolates-claims-approval",
             review([{"verdict": "extrapolates", "approval": "human"}]),
-            "error",
-            "Required decision check incomplete: no verdict after retries",
+            "unchecked",
+            "No blockers",
         ),
         (
             "extrapolated-without-approval-claims-approval",
             review([{"verdict": "extrapolated-without-approval", "approval": "human"}]),
-            "error",
-            "Required decision check incomplete: no verdict after retries",
+            "unchecked",
+            "No blockers",
         ),
         (
             "changed-without-rows",
             review([], decision_changes=True),
-            "error",
-            "Required decision check incomplete: no verdict after retries",
+            "unchecked",
+            "No blockers",
         ),
         (
             "wrong-change-flag",
             review([contradiction()], decision_changes=False),
-            "error",
-            "Required decision check incomplete: no verdict after retries",
+            "unchecked",
+            "1 blocker(s), 0 warning(s)",
         ),
         (
             "approval-verdict-without-human-approval",
             review([{"verdict": "changed-with-approval", "approval": "none"}]),
-            "error",
-            "Required decision check incomplete: no verdict after retries",
+            "unchecked",
+            "No blockers",
         ),
         (
             "missing-registry",
             review([]),
-            "error",
-            "Required decision check incomplete: no verdict after retries",
+            "unchecked",
+            "No blockers",
         ),
         (
             "broken-package",
             review([]),
-            "error",
-            "Required decision check incomplete: no verdict after retries",
+            "unchecked",
+            "No blockers",
         ),
     ],
     ids=lambda val: val if isinstance(val, str) and " " not in val else None,
@@ -1800,7 +1810,13 @@ async def test_gate_publishes_decision_review_status_after_result_round_trip(
     monkeypatch.setattr(review_decisions, "_print", rendered)
     seat = _review_seat(payload)
     result, _reader = await _run({}, seat)
-    if state == "error":
+    if kind == "wrong-change-flag":
+        # The conflict it named still blocks.
+        assert result.decision_review.reason == "invalid_submission"
+        assert result.decisions_section.startswith(UNCHECKED)
+        state = "failure"
+    elif state == "unchecked":
+        state = "success"
         reasons = {"missing-registry": "no_registry", "broken-package": "invalid_package"}
         _assert_unchecked(
             result, seat, reasons.get(kind, "invalid_submission"), called=kind not in reasons
@@ -1873,9 +1889,9 @@ async def test_replay_uses_real_scoped_registry_without_explanation_access(
                     if msg["role"] == "tool"
                 }
                 assert tools_by_id["explain_pr_decisions"] == {"error": "AccessDenied"}
-                [earlier] = tools_by_id["get_context"]
+                [earlier] = tools_by_id["get_context"]["items"]
                 assert earlier["id"] == decision_id
-                assert earlier["body"] == HUMAN
+                assert earlier["title"] == HUMAN
                 self.replies.append(_submit(review([contradiction(decision_id=earlier["id"])])))
             return await super().complete_agentic(messages, tools)
 

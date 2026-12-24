@@ -60,7 +60,7 @@ def jev_wrapping_secret(monkeypatch):
 def clean_decision_review(monkeypatch: pytest.MonkeyPatch) -> None:
     """Supply a completed decision pass to tests of the other review stages."""
 
-    async def attach(engine, reader, snapshot, diff_text, result):
+    async def attach(engine, reader, snapshot, diff_text, result, run):
         result.decisions_section = "## Decisions\n\nNo decision changes."
 
     monkeypatch.setattr("mira.registry.review_decisions._attach", attach)
@@ -176,3 +176,9 @@ def fake_history_classifier(monkeypatch):
         "default_classifier",
         lambda registry, *, corpus_id: LegacyFixtureClassifier(corpus_id),
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_decision_check_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unfinished decision check is tried again at once."""
+    monkeypatch.setattr("mira.registry.review_decisions.RETRY_DELAY_SECONDS", 0.0)
