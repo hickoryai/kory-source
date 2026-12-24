@@ -1342,3 +1342,17 @@ unreviewed.
 - `src/mira/platforms/github/webhook.py`: `_auto_review_status` calls
   `enqueue_head`.
 - `src/mira/review_api/snapshot.py`: `recent_open_pulls`. No schema changes.
+
+## Roadmap foundation (HAI-16527)
+
+Roadmaps, their states and their read routes, in the `registry` package.
+
+- `src/mira/registry/roadmap_state.py`, `roadmap_import.py`, `roadmap_read.py`,
+  `roadmap_api.py` (new) and `migrations/040_roadmap.sql` (`roadmap_*` tables).
+- `src/mira/registry/model.py`: `reaches`, the cycle walk that `blocks` links and
+  roadmap needs share. `service.py` calls it.
+- `src/mira/registry/__init__.py`: mounts the routes; the hourly job writes
+  snapshots.
+- `ui/mira/src/pages/roadmap.tsx` (new), its menu entry and route.
+
+No upstream file changes.

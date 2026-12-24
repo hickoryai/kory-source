@@ -517,6 +517,8 @@ async def _run_registry_jobs(registry: Any, interval: float, initial_delay: floa
                     agent_rules = await _stage(
                         "sync_agent_rules", sync_configured, registry, trigger="hourly"
                     )
+                    # Last, so that it can never stop another job.
+                    await _stage("roadmap_snapshots", _roadmap_snapshots, registry)
                 for run in agent_rules:
                     if run.get("status") not in ("unchanged", None):
                         logger.info("AGENTS.md rule sync: %s", run)
@@ -528,6 +530,17 @@ async def _run_registry_jobs(registry: Any, interval: float, initial_delay: floa
     finally:
         recheck_task.cancel()
         search_words_task.cancel()
+
+
+def _roadmap_snapshots(registry: Any) -> int:
+    """Today's and this week's roadmap state, for "what changed since"."""
+    from mira.registry.roadmap_read import write_snapshots
+
+    try:
+        return write_snapshots(registry.db, registry.clock())
+    except Exception as exc:
+        logger.warning("Roadmap snapshots failed: %s", type(exc).__name__)
+        return 0
 
 
 def _known_repos() -> list[tuple[str, str, str]]:
@@ -557,6 +570,7 @@ def install(app: Any) -> None:
     from mira.registry.merge_api import router as merge_router
     from mira.registry.process_map_api import router as process_map_router
     from mira.registry.process_map_api import work_router as process_map_work_router
+    from mira.registry.roadmap_api import router as roadmap_router
     from mira.registry.shell_cache import ShellRevalidationMiddleware
     from mira.registry.slack_events import router as slack_events_router
     from mira.registry.ticket_api import router as ticket_router
@@ -576,6 +590,7 @@ def install(app: Any) -> None:
     app.include_router(router)
     app.include_router(process_map_router)
     app.include_router(process_map_work_router)
+    app.include_router(roadmap_router)
     app.include_router(mcp_router)
     app.include_router(agent_stream_router)
     app.include_router(workstation_stream_router)

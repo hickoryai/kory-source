@@ -359,6 +359,30 @@ def _place_a_decision_on_a_job(w) -> None:
         actor="admin@example.com",
         dry_run=False,
     )
+    _roadmap_on_the_same_ticket(reg)
+
+
+def _roadmap_on_the_same_ticket(reg) -> None:
+    """A roadmap whose one deliverable is worked on by that ticket."""
+    from mira.registry import roadmap_import
+
+    item = {
+        "key": "dl-shelf",
+        "kind": "deliverable",
+        "title": "Shared shelf list",
+        "date": "2031-05-16",
+        "milestone": "M1",
+        "work": ["ACM-1"],
+    }
+    roadmap = {
+        "format": roadmap_import.FORMAT,
+        "roadmap": {"key": "library", "name": "River Libraries"},
+        "initiatives": [
+            {"key": "desk", "name": "Quick front desk", "owner": "pat@example.com", "items": [item]}
+        ],
+        "milestones": [{"key": "M1", "name": "Borrow at any branch", "date": "2031-05-16"}],
+    }
+    roadmap_import.load(reg.db, [roadmap], actor="operator:test", dry_run=False)
 
 
 def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
@@ -367,6 +391,40 @@ def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
     return {
         ("GET", "/api/registry/queue"): [("/api/registry/queue", None)],
         ("GET", obj): [(f"{obj}?q={CANARY}", None), (f"{obj}?q=release", None), (obj, None)],
+        ("GET", "/api/registry/roadmaps"): [("/api/registry/roadmaps", None)],
+        ("GET", "/api/registry/roadmaps/{key}/today"): [
+            ("/api/registry/roadmaps/library/today", None)
+        ],
+        ("GET", "/api/registry/roadmaps/{key}/overview"): [
+            ("/api/registry/roadmaps/library/overview", None)
+        ],
+        ("GET", "/api/registry/roadmaps/{key}/initiatives"): [
+            ("/api/registry/roadmaps/library/initiatives", None)
+        ],
+        ("GET", "/api/registry/roadmaps/{key}/initiatives/{initiative}"): [
+            ("/api/registry/roadmaps/library/initiatives/desk", None)
+        ],
+        ("GET", "/api/registry/roadmaps/{key}/milestones"): [
+            ("/api/registry/roadmaps/library/milestones", None)
+        ],
+        ("GET", "/api/registry/roadmaps/{key}/milestones/{milestone}"): [
+            ("/api/registry/roadmaps/library/milestones/M1", None)
+        ],
+        ("GET", "/api/registry/roadmaps/{key}/items/{item}/packet"): [
+            ("/api/registry/roadmaps/library/items/dl-shelf/packet", None)
+        ],
+        ("GET", "/api/registry/roadmaps/{key}/calendar"): [
+            ("/api/registry/roadmaps/library/calendar", None)
+        ],
+        ("GET", "/api/registry/roadmaps/{key}/graph"): [
+            ("/api/registry/roadmaps/library/graph", None)
+        ],
+        ("GET", "/api/registry/roadmaps/{key}/team"): [
+            ("/api/registry/roadmaps/library/team", None)
+        ],
+        ("GET", "/api/registry/roadmaps/{key}/people/{person}"): [
+            ("/api/registry/roadmaps/library/people/pat@example.com", None)
+        ],
         ("GET", "/api/registry/decision-counts"): [("/api/registry/decision-counts", None)],
         ("GET", "/api/registry/decision-jobs"): [("/api/registry/decision-jobs?ids=x", None)],
         ("GET", obj + "/{object_id}"): [(f"{obj}/{h}", None), (f"{obj}/{b}", None)],
