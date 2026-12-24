@@ -287,9 +287,26 @@ Kory Source hands out one prompt at a time.
 | Grok, Antigravity (`agy`) | tested with fixtures only | not proved | not proved |
 | kory CLI 1.55.0 | no, it sends its hooks no tool result | not proved | not proved |
 
-A session that the kory router runs may get no judge: `delegate_task` lends only models
-cheaper than the session's own. The report then says `not checked`. The result line is the
-agent's own statement, and Kory Source cannot prove who judged a prompt.
+**Which kory router sessions get a judge.** `delegate_task` lends only a model that the
+router ranks cheaper than the session's own, from the planning and implementation pools of
+its planner. A model hint does not change that. The reply `started` means queued: a refusal
+comes with the result, so start one judge and wait for its answer before you start more.
+
+| Session model | A separate judge |
+|---|---|
+| Claude Opus 5.6 | no. Refused each time: no cheaper model in the pools |
+| Any model ranked no dearer than Opus 5.6 | no, by the same rule. Not tried |
+| GPT-6.2 Sol, ranked above Opus | the rule allows an Opus judge. Not tried, the account was at its limit |
+| Claude Fable 5.2, ranked above Opus | the rule allows an Opus judge. Not proved yet |
+
+A worker that builds cannot be moved to Fable to get a judge: Kory Code refuses Fable for
+such a worker. A model whose account is at its limit falls back to another model, and that
+model's row then applies. With no judge, the report says `not checked`.
+
+The result line is the agent's own statement, and Kory Source cannot prove who judged a
+prompt.
+
+**Results with a real judge:** not run yet.
 
 ## Guard
 
