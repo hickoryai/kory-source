@@ -124,9 +124,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ends a session of this app that sits idle inside a transaction for 60 seconds,
   and the app opens a new connection in its place. The GitHub and repository
   history imports read GitHub and Git before they open a transaction. A Linear
-  ticket edit still holds its transaction while it talks to Linear; one that
-  takes over 60 seconds there fails here, and the next sync copies the ticket.
-  When a save times out on PostgreSQL, one log line names the blocking session's
+  ticket edit holds its transaction while it talks to Linear, so its read now
+  ends after 30 seconds and its write after 20. When a save times out on PostgreSQL, one log line names the blocking session's
   process id, transaction age and state. MySQL has neither.
 - **A long import no longer silences open streams or other saves.** An import of
   one long transcript kept a lock for many minutes. The first save that needed

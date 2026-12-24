@@ -1324,5 +1324,7 @@ socket was noticed, and a save that timed out said nothing about who held it up.
 - `src/mira/registry/blockers.py` (new): the log line of a save that timed out.
   `service.py` calls it, and `save_budget.py` keeps the lock being waited for.
 - `src/mira/registry/github_history.py` and `repository_history.py`: GitHub and
-  Git are read before the page's transaction opens. No upstream file and no
-  schema changes.
+  Git are read before the page's transaction opens.
+- `src/mira/registry/linear.py`: the two Linear calls of a ticket edit, made
+  inside its transaction, end by wall clock. No upstream file and no schema
+  changes.

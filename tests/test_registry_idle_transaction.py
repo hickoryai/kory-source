@@ -3,23 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from mira.db import postgres
 from mira.registry import Actor, blockers, save_budget
+from mira.registry import linear as lin
 from mira.registry.db import RegistryDB
+from mira.registry.model import SourceWriteFailed
 from mira.registry.repository_scope import _OWNERSHIP_LOCK
 from mira.registry.save_budget import SaveTimedOut
 from mira.registry.service import Registry
 from tests import registry_policy as rp
 from tests.server_db import fresh_database
 from tests.test_decision_registry import claim
+from tests.test_work_edit_and_speed import CTX, PERSON, linear_work
 
 AGENT = Actor("agent", rp.READER_SUB, model="m")
 
@@ -115,3 +120,75 @@ def test_a_connection_ended_for_sitting_idle_is_replaced(server, then):
     else:
         with db.transaction():
             assert db.execute("SELECT 1") == [(1,)]
+
+
+# ── a ticket edit waits for Linear inside its transaction ───────────────
+
+
+def _linear_edit(reg: Registry, delays: dict[str, float]) -> tuple[dict, list[str], Callable]:
+    """A ticket copied from Linear, the calls made to it, and an edit of its text."""
+    work = linear_work(reg, "LIN-1")
+    sent: list[str] = []
+    issue = {"id": "uuid-LIN-1", "title": work["title"], "description": work["body"]}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        kind = "write" if body["query"].lstrip().startswith("mutation") else "read"
+        sent.append(kind)
+        time.sleep(delays.get(kind, 0))
+        if kind == "read":
+            return httpx.Response(200, json={"data": {"issue": issue}})
+        issue["description"] = body["variables"]["input"]["description"]
+        return httpx.Response(
+            200, json={"data": {"issueUpdate": {"success": True, "issue": issue}}}
+        )
+
+    writer = lin.LinearIssueWriter(
+        "lin_test_key", http=httpx.Client(transport=httpx.MockTransport(handler))
+    )
+
+    def edit() -> dict:
+        return reg.edit_work_text(
+            work["id"],
+            title=work["title"],
+            text="New text",
+            base_title=work["title"],
+            base_text=work["body"],
+            actor=PERSON,
+            access=CTX,
+            linear=writer,
+        )
+
+    return work, sent, edit
+
+
+def test_the_linear_limits_add_up_to_less_than_the_idle_limit():
+    assert lin.EDIT_READ_SECONDS + lin.EDIT_WRITE_SECONDS <= 50
+    assert postgres.IDLE_IN_TRANSACTION_SECONDS >= 60
+
+
+@pytest.fixture
+def short_linear(monkeypatch) -> None:
+    """Both limits together stay under the 2 s these sessions may sit idle."""
+    monkeypatch.setattr(lin, "EDIT_READ_SECONDS", 0.8)
+    monkeypatch.setattr(lin, "EDIT_WRITE_SECONDS", 0.8)
+
+
+def test_the_slowest_linear_edit_that_passes_keeps_its_history(server, short_linear):
+    work, sent, edit = _linear_edit(server.reg, {"read": 0.6, "write": 0.6})
+    assert edit()["body"] == "New text"
+    assert sent == ["read", "write"]
+    assert len(server.reg.work_edits(work["id"])) == 1
+
+
+@pytest.mark.parametrize("slow", ["read", "write"])
+def test_a_linear_call_that_would_outlast_the_session_is_given_up(server, short_linear, slow):
+    work, sent, edit = _linear_edit(server.reg, {slow: 4})
+    started = time.monotonic()
+    with pytest.raises(SourceWriteFailed, match="did not answer in time"):
+        edit()
+    assert time.monotonic() - started < 2
+    assert sent == (["read"] if slow == "read" else ["read", "write"])
+    # The transaction was still alive: nothing was ended, and the next write works.
+    assert server.reg.get(work["id"])["body"] == work["body"]
+    assert _save(server.reg, "next")["title"] == "next"

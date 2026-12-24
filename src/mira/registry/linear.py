@@ -57,10 +57,15 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future
+from contextvars import copy_context
 from datetime import datetime
+from functools import partial
+from typing import Any
 from uuid import uuid4
 
 import httpx
@@ -467,6 +472,31 @@ EDIT_TIMEOUT_SECONDS = 15.0
 # The edit holds its ticket's lock while it talks to Linear, so the pre-read's
 # backoff (exponential, or Linear's Retry-After) waits at most this long a try.
 EDIT_RETRY_WAIT_CAP_SECONDS = 2.0
+# Wall-clock limits of the whole pre-read, its retries included, and of the write.
+# The client's own timeouts bound one socket operation, not a call. The database
+# ends a session left idle in the edit's transaction (``IDLE_IN_TRANSACTION_SECONDS``),
+# and a write Linear then accepted would have no history row here, so the two
+# must add up to well under that.
+EDIT_READ_SECONDS = 30.0
+EDIT_WRITE_SECONDS = 20.0
+
+
+def _answer_within(seconds: float, call: Callable[[], Any]) -> Any:
+    """``call``'s result, or ``TimeoutError`` after ``seconds``.
+
+    The call keeps running on its own thread; its answer is then dropped.
+    """
+    answer: Future = Future()
+    context = copy_context()
+
+    def run() -> None:
+        try:
+            answer.set_result(context.run(call))
+        except BaseException as exc:  # noqa: BLE001 - raised to the waiting caller
+            answer.set_exception(exc)
+
+    threading.Thread(target=run, name="linear-edit", daemon=True).start()
+    return answer.result(timeout=seconds)
 
 
 def _issue_text(node: dict | None) -> dict:
@@ -521,7 +551,13 @@ class LinearIssueWriter:
 
     def issue_text(self, issue_id: str) -> dict:
         """``{"title", "description"}`` as Linear holds them now."""
-        data = self._reader.query(ISSUE_TEXT_QUERY, {"id": issue_id})
+        try:
+            data = _answer_within(
+                EDIT_READ_SECONDS,
+                partial(self._reader.query, ISSUE_TEXT_QUERY, {"id": issue_id}),
+            )
+        except TimeoutError:
+            raise LinearError("Linear did not answer in time") from None
         if not data.get("issue"):
             raise LinearError(f"Linear has no issue {issue_id}")
         return _issue_text(data["issue"])
@@ -537,13 +573,19 @@ class LinearIssueWriter:
             update["description"] = description
         if not update:
             raise LinearError("nothing to write")
+        send = partial(
+            self._http.post,
+            self._endpoint,
+            headers=self._headers,
+            json={"query": ISSUE_TEXT_UPDATE, "variables": {"id": issue_id, "input": update}},
+            timeout=EDIT_TIMEOUT_SECONDS,
+        )
         try:
-            resp = self._http.post(
-                self._endpoint,
-                headers=self._headers,
-                json={"query": ISSUE_TEXT_UPDATE, "variables": {"id": issue_id, "input": update}},
-                timeout=EDIT_TIMEOUT_SECONDS,
-            )
+            resp = _answer_within(EDIT_WRITE_SECONDS, send)
+        except TimeoutError:
+            raise LinearError(
+                "Linear did not answer in time; check the ticket there before saving again"
+            ) from None
         except httpx.TimeoutException:
             raise LinearError("Linear did not answer in time; nothing was saved") from None
         except httpx.TransportError as exc:
