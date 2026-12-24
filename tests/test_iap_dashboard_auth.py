@@ -532,7 +532,7 @@ def test_failed_user_delete_keeps_the_user_and_its_emails(backend, tmp_path):
         # A row that still refers to the user makes the server refuse its delete.
         run(
             db,
-            "CREATE TABLE user_holds (user_id INTEGER NOT NULL, "
+            "CREATE TABLE IF NOT EXISTS user_holds (user_id INTEGER NOT NULL, "
             "FOREIGN KEY (user_id) REFERENCES users(id))",
         )
         run(db, f"INSERT INTO user_holds (user_id) VALUES ({user.id})")
@@ -542,7 +542,7 @@ def test_failed_user_delete_keeps_the_user_and_its_emails(backend, tmp_path):
         emails = run(db, "SELECT email FROM google_emails WHERE google_sub = '9001'")
         assert {row[0] for row in emails} == {"old@example.com", "new@example.com"}
         assert db.iap_user("9002", "new@example.com", True) is None
-        run(db, "DROP TABLE user_holds")
+        run(db, "DELETE FROM user_holds")
         db.delete_user(user.id)
         assert run(db, "SELECT email FROM google_emails WHERE google_sub = '9001'") == []
         assert user.id not in {u.id for u in db.list_users()}
