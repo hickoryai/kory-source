@@ -1200,6 +1200,41 @@ def test_a_cut_title_hides_what_its_text_hides(world, last, shown, field):
     assert mine["title"] == mine["plain_title"] == title
 
 
+@pytest.mark.parametrize("title", ["Release note: Always store amber gau", "Gauge storage"])
+def test_a_stored_plain_title_hides_what_its_text_hides(world, title):
+    """A stored plain title is shown before the title, so it follows the same rule."""
+    reg = world["reg"]
+    _said_by_the_typist(world)
+    cut = "Release note: Always store"
+    oid = _bot_row(reg, title=title, plain_title=cut, body=NOTE)
+    other, typist = Viewer(frozenset({OTHER})), Viewer(frozenset({TYPIST}))
+    [seen] = present(reg.db, [dict(reg.get(oid))], other)
+    assert seen["plain_title"] == f"Release note: {HIDDEN}"
+    assert seen["plain_title_written"] is True
+    assert wording.public_titles(reg.db, [oid]) == {oid: seen["plain_title"]}
+    assert reg.search_count("always", viewer=other) == 0
+    [mine] = present(reg.db, [dict(reg.get(oid))], typist)
+    assert mine["plain_title"] == cut
+    # With nothing readable left, the usual stand-in shows.
+    bare = _bot_row(reg, title=title, plain_title="Always store", body=SAID)
+    [seen] = present(reg.db, [dict(reg.get(bare))], other)
+    assert seen["plain_title"] == "A decision recorded on January 15, 2027"
+    assert seen["plain_title_written"] is False
+
+
+def test_hidden_parts_past_the_title_are_not_searched():
+    words = wording._start_of("Release note: Always sto", NOTE)
+    start = NOTE.index(SAID)
+
+    def spans():
+        yield start, start + len(SAID)
+        yield len(NOTE), len(NOTE) + 5
+        raise AssertionError("read past the first hidden part beyond the title")
+
+    assert wording._spans_in_start(words, spans()) == [(start, len("Release note: Always sto"))]
+    assert wording._spans_in_start([], spans()) == []
+
+
 def test_a_title_cut_inside_a_quotation_hides_its_start(world):
     reg = world["reg"]
     text = 'The note says "keep all of the copper kettles warm" and more.'
@@ -1289,14 +1324,12 @@ def test_each_written_plain_field_is_scrubbed_once(world, monkeypatch):
         reg, title="Rule", body="Weekly.", plain_title="Release rule", plain_summary=TYPED
     )
     calls = []
-    plain = wording.Redactor._plain
+    spans = wording._hidden_spans
     monkeypatch.setattr(
-        wording.Redactor,
-        "_plain",
-        lambda self, info, text: calls.append(text) or plain(self, info, text),
+        wording, "_hidden_spans", lambda text, *a: calls.append(text) or spans(text, *a)
     )
     [seen] = present(reg.db, [dict(reg.get(oid))], Viewer(frozenset({OTHER})))
-    assert calls == ["Release rule", TYPED]
+    assert [calls.count(text) for text in ("Release rule", TYPED)] == [1, 1]
     assert (seen["plain_title_written"], seen["plain_summary_written"]) == (True, False)
     assert seen["plain_summary"] == PLACEHOLDER_SUMMARY
 

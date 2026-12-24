@@ -36,10 +36,10 @@ scrubbed text: hidden markers and any punctuation around them. The `title`,
 
 Imports cut a title from the start of the text at a fixed length. A person's
 words cut short, or a quotation with no closing mark, no longer match on their
-own. So a bot's title that is the start of its own `summary` or `body` also
-hides whatever that text hides at the same place. The rest of the title stays,
-including a cut word that the full text shows. Search does not match the hidden
-part.
+own. So a bot's title or stored plain title that is the start of its own
+`summary` or `body` also hides whatever that text hides at the same place. The
+rest of the title stays, including a cut word that the full text shows. Search
+does not match the hidden part.
 
 Every presented decision also carries `plain_title_written` and
 `plain_summary_written`. Each is false when no plain text is stored, or when

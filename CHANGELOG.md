@@ -78,7 +78,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A cut-off title no longer shows part of a person's hidden words.** A bot's
   title that is the start of its own text now hides whatever that text hides at
   the same place: half a word, a few whole words, or the start of a quotation.
-  Search does not match them. See `docs/decision-wording.md`.
+  A stored plain title follows the same rule. Search does not match them. See `docs/decision-wording.md`.
 - **A decision whose words are all hidden shows neutral text.** Its plain title
   and plain summary were only the hidden marker, and its wording was reported as
   visible. They now show the usual placeholders, also for a title that is just

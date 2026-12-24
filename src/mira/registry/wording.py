@@ -252,9 +252,17 @@ def _start_of(title: str, text: str) -> _Start:
 
 
 def _spans_in_start(words: _Start, spans: Spans) -> Spans:
-    """Where ``spans`` of a text fall in the title that ``words`` lines up with it."""
+    """Where ``spans`` of a text fall in the title that ``words`` lines up with it.
+
+    ``spans`` are in order, so the first one past the title ends the search.
+    """
     out: Spans = []
+    if not words:
+        return out
+    _, last, size = words[-1]
     for begin, end in spans:
+        if begin >= last + size:
+            break
         held = [
             (at + max(begin - source, 0), at + min(end - source, size))
             for at, source, size in words
@@ -995,7 +1003,7 @@ class Redactor:
         return scrub(text, hidden, self.index)
 
     def _scrub_title(self, info: _Info, title: Any) -> Any:
-        """A bot's title, also hiding what its own summary or body hides at the same place.
+        """A bot's title or plain title, also hiding what its own text hides at the same place.
 
         Imports cut a title from the text at a fixed length. A person's words
         cut short, or a quotation with no closing mark, no longer match, so
@@ -1017,7 +1025,10 @@ class Redactor:
     def _title(self, info: _Info) -> tuple[str, bool]:
         """The plain title to show, and whether it is a written one (not a stand-in)."""
         if info.plain_title:
-            shown = self._plain(info, info.plain_title)
+            if info.wording_source == BOT_STEERING:
+                shown = self._scrub_title(info, info.plain_title)
+            else:
+                shown = self._plain(info, info.plain_title)
             if written(info.plain_title, shown):
                 return shown, True
         elif info.wording_source != HAND_TYPED:
