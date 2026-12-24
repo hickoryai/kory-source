@@ -14,6 +14,10 @@ constants in `src/mira/registry/save_budget.py` and `service.py`, not settings.
 | The conflict check, or reading a new work item back | 2 s |
 | Building the reply | 2 s |
 
+With a seat judge a decision save does no check of its own: the check is queued in
+the same COMMIT, and `check_seconds` is close to 0. See
+[Decision provenance](decision-provenance.md).
+
 The limits are a safety net, not a speed target. A save that takes more than a
 few seconds has a cause to find; the timing line below shows in which step.
 

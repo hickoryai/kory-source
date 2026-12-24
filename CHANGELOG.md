@@ -84,6 +84,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **A decision save no longer waits for its conflict check.** With a seat judge, the
+  save queues the check in the same commit as the record and answers `pending`. The
+  background recheck looks up the candidates and records any conflict. A stop right
+  after the commit loses no check. With an in-process judge, nothing changes. See
+  `docs/decision-provenance.md`.
 - **A ship no longer waits for a reviewer that is up but posts nothing.** `ship-pr`
   could skip a missing review only when Kory Source failed its health check. It
   now also counts stalled reviews as an outage: no gate or 5/5 review on any pull

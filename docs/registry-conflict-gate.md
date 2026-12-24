@@ -59,7 +59,7 @@ Response `structuredContent`:
 
 `pending_checks` lists this session's live records whose conflict check has
 not finished. A decision write returns before a seat judge answers, and the
-background recheck records the verdict within seconds to a minute. A conflict it
+background recheck records the verdict, usually within minutes. A conflict it
 finds appears in `conflicts` then. A hook that must not push before every check
 finished polls until `pending_checks` is empty.
 

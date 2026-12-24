@@ -188,16 +188,20 @@ Deployments that use a local server seat can enable
 `MIRA_REGISTRY_SERVER_CONFLICT_CHECKS=1` alongside
 `MIRA_REVIEW_API_SERVER_EXECUTION=1`. Worker mode takes precedence when enabled.
 A decision write never waits on a seat model turn. When the worker or a
-reachable server seat is the judge, the write does not call it: it saves
-`conflict_check: pending` with reason `queued` and wakes the background
-recheck, which judges the record within seconds and records any conflict on
-it. A judge that runs in-process (a configured review provider other than
+reachable server seat is the judge, the write leaves the whole check, candidate
+lookup included, to the background recheck. It stores `conflict_check: pending`
+with reason `queued` in the same commit as the record, so a stop right after the
+commit loses no check. Then it wakes the recheck and answers. The recheck records
+any conflict on the record, usually within minutes. A record with no candidates is
+`pending` too until the recheck reaches it. `pending` describes only the check: the
+record itself is final. `none` is the value of a record that is never checked, such
+as a work item. A judge that runs in-process (a configured review provider other than
 Kory, or a running review job's seat) gets 1.5 seconds in total; what it does
 not finish is queued the same way. A write is queued only when the recheck can
 reach a model. Otherwise a timed-out write saves `partial` or `failed` with
 `timeout`, as before, and a seat that is switched off or not configured fails
-at once with its reason. The whole write-time check, including
-candidate lookup and the save, ends within two seconds. Each check covers up to
+at once with its reason. Where the write checks its own record, the whole check,
+including candidate lookup and the save, ends within two seconds. Each check covers up to
 eight candidates, one at a time. The write-time judge admits up to two
 simultaneous calls per process and skips additional calls immediately.
 Standalone seat calls have no retries. Service logs record call count, outcome

@@ -204,8 +204,8 @@ TOOLS = [
         "person typed or picked in this session and the sessions that spawned it. With "
         "quote and source, it checks only that pair. Returns at once with any conflict "
         "already judged, with the quoted clause on each side. When conflict_check is "
-        "pending, a background check records conflicts on the decision within about a "
-        "minute: read the decision again or call session_conflicts.",
+        "pending, the record is saved and a background check records conflicts on it, "
+        "usually within minutes: read the decision again or call session_conflicts.",
         {
             "title": _STR,
             "summary": _STR,

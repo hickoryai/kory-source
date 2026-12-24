@@ -164,7 +164,8 @@ _write_judge_slots = BoundedSemaphore(2)
 _WRITE_CHECK_SECONDS = 2.0
 _WRITE_CHECK_SAVE_SECONDS = 0.5
 QUEUED = "queued"
-# A write's own ``pending`` (blank reason) lasts at most ``_WRITE_CHECK_SECONDS``.
+# A ``pending`` with a blank reason is a write still checking its own record. It
+# lasts at most ``_WRITE_CHECK_SECONDS``.
 # One older than this was never saved (a failed save or an error), so the
 # recheck takes it like a queued one.
 STALE_PENDING_SECONDS = 60.0
@@ -1842,6 +1843,12 @@ class Registry:
                 private.append(said.quote)
             obj.update(plain_text.validate(fields, private=private))
         self._write(obj, insert=True, require_visible_repo=True)
+        if kind in CLAIM_KINDS and self._recheck_judges_writes():
+            # Committed with the record, so a stop after the COMMIT loses no check.
+            self.db.execute(
+                "UPDATE registry_decisions SET conflict_check_reason = ? WHERE id = ?",
+                (QUEUED, obj["id"]),
+            )
         self._record_writer(obj, actor, evidence)
         self._attach_concepts(obj["id"], fields.get("concepts") or [], actor)
         for anchor in fields.get("anchors") or []:
@@ -2581,11 +2588,21 @@ class Registry:
     ) -> tuple[dict, list[dict], str]:
         """The write-time check. It never waits on a seat model turn.
 
-        An in-process judge gets ``WRITE_JUDGE_TIMEOUT_SECONDS`` in total. A seat
-        judge is not called. Anything left unjudged is saved ``pending`` with
-        reason ``queued``, and the background recheck, woken now, records the
-        verdicts on the decision.
+        With a seat judge the whole check is the background recheck's: the record
+        was stored ``pending`` with reason ``queued``, so this only wakes it. An
+        in-process judge gets ``WRITE_JUDGE_TIMEOUT_SECONDS`` in total, and what
+        it leaves unjudged is queued the same way.
         """
+        if self._recheck_judges_writes():
+            _wake_recheck()
+            if obj["ticket"]:
+                # Its ticket's pull request may be open or merged already. The end
+                # of the check follows it too, so nothing is lost if this never runs.
+                _decision_db_executor.submit(
+                    copy_context().run,
+                    partial(self.follow_tickets_of, [obj["id"]], repo=obj["repo"]),
+                )
+            return obj, [], QUEUED
         deadline = time.monotonic() + _WRITE_CHECK_SECONDS
         object_id = obj["id"]
         judgments: list[dict] = []
@@ -2615,8 +2632,6 @@ class Registry:
                     logger.info(
                         "Registry conflict judge count=0 outcome=no_model_available duration_s=0"
                     )
-                elif candidates and self.judge is not None and defers_from_write(self.judge):
-                    reason = QUEUED
                 elif candidates:
                     reason = await self._judge_write_candidates(obj, candidates, judgments)
                     if reason == "timeout":
@@ -2659,6 +2674,10 @@ class Registry:
         if reason == QUEUED:
             _wake_recheck()
         return saved, judgments, reason
+
+    def _recheck_judges_writes(self) -> bool:
+        """Whether a write leaves its whole conflict check to the background recheck."""
+        return self.judge is not None and defers_from_write(self.judge)
 
     async def _judge_write_candidates(
         self, obj: dict, candidates: list[dict], judgments: list[dict]

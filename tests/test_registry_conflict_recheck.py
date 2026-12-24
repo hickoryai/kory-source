@@ -373,6 +373,99 @@ async def test_write_never_calls_a_seat_judge(db, monkeypatch):
     assert reg.get(written["object"]["id"])["conflict_check"] == "done"
 
 
+def _seat(monkeypatch, judge) -> object:
+    """The judge of a deployment whose review worker answers conflict checks."""
+    from mira.registry import conflicts
+
+    monkeypatch.setenv(conflicts._WORKER_FLAG, "1")
+    monkeypatch.setattr(conflicts, "_WORKER_WRITE_JUDGE", judge)
+    return conflicts.requester_judge()
+
+
+async def test_a_seat_judged_save_answers_while_the_lookup_is_stuck(db, monkeypatch):
+    """HAI-16458: the save leaves the candidate lookup to the recheck."""
+    from mira import registry as registry_pkg
+
+    woken: list[bool] = []
+    monkeypatch.setattr(registry_pkg, "wake_recheck", lambda: woken.append(True))
+    reg, judge, old_id = await _registry(db)
+    reg.judge = _seat(monkeypatch, judge)
+    lookup = reg._lexical_conflict_candidates
+    looked_up = threading.Event()
+    release = threading.Event()
+
+    def stuck(*args):
+        looked_up.set()
+        release.wait(10)
+        return lookup(*args)
+
+    monkeypatch.setattr(reg, "_lexical_conflict_candidates", stuck)
+    try:
+        written = await reg.put_object({**FIELDS, "title": NEW}, AGENT)
+        assert not looked_up.is_set()
+    finally:
+        release.set()
+    new_id = written["object"]["id"]
+    assert (written["conflict_check"], written["conflict_check_reason"]) == ("pending", "queued")
+    assert written["conflicts"] == written["judgments"] == []
+    assert woken == [True]
+    assert reg.session_conflicts(FIELDS["session"])["pending_checks"] == [new_id]
+
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    session = reg.session_conflicts(FIELDS["session"])
+    assert session["pending_checks"] == []
+    assert session["unresolved"] is True
+    assert [c["existing_id"] for c in session["conflicts"]] == [old_id]
+
+
+async def test_a_stop_right_after_the_commit_loses_no_check(db, monkeypatch):
+    """The commit that stores the record also queues its check."""
+    reg, judge, old_id = await _registry(db)
+    reg.judge = seat = _seat(monkeypatch, judge)
+
+    async def stopped(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(reg, "check_conflicts", stopped)
+    with pytest.raises(asyncio.CancelledError):
+        await reg.put_object({**FIELDS, "title": NEW}, AGENT)
+
+    # The next process finds it at once, not after ``STALE_PENDING_SECONDS``.
+    after = Registry(db, judge=seat)
+    ((new_id,),) = db.execute("SELECT id FROM registry_decisions WHERE title = ?", (NEW,))
+    assert after.get(new_id)["conflict_check"] == "pending"
+    assert after.conflict_check_reason(new_id) == "queued"
+    assert await after.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert [link["target_id"] for link in after._open_conflicts(new_id)] == [old_id]
+
+
+async def test_a_seat_judged_save_with_no_candidates_ends_done(db, monkeypatch):
+    judge = Judge()
+    reg = Registry(db, judge=_seat(monkeypatch, judge))
+    written = await reg.put_object({**FIELDS, "title": NEW}, AGENT)
+    assert written["conflict_check"] == "pending"
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert judge.calls == []
+    assert reg.get(written["object"]["id"])["conflict_check"] == "done"
+
+
+async def test_a_seat_judged_save_still_follows_its_tickets_pull_request(db, monkeypatch):
+    """Before its check ends, which can take long while the seat is down."""
+    reg = Registry(db, judge=_seat(monkeypatch, Judge()))
+    followed: list[tuple] = []
+    done = threading.Event()
+
+    def follow(ids, *, repo=""):
+        followed.append((list(ids), repo))
+        done.set()
+        return []
+
+    monkeypatch.setattr(reg, "follow_tickets_of", follow)
+    written = await reg.put_object({**FIELDS, "ticket": "ABC-1", "title": NEW}, AGENT)
+    assert await asyncio.to_thread(done.wait, 10)
+    assert followed == [([written["object"]["id"]], FIELDS["repo"])]
+
+
 async def test_queued_checks_are_rechecked_before_older_retries(db):
     reg, judge, _ = await _registry(db)
     older = await _skipped_write(reg, "Only the upper shelf holds twelve widgets.")

@@ -1132,7 +1132,12 @@ async def test_put_decision_conflict_check_outside_review_job(
         },
         Actor("human", "person@example.com"),
     )
-    assert old["conflict_check"] == "done"
+    if deferred:
+        # Nothing to compare it with, but the write leaves finding that out too.
+        assert old["conflict_check"] == "pending"
+        assert (await registry.recheck_conflicts())["finished"] == 1
+    assert registry.get(old["object"]["id"])["conflict_check"] == "done"
+    assert prompts == []
     owner = Actor("human", "person@example.com")
     protected = registry._blank("decision", owner)
     protected.update(
@@ -1576,6 +1581,8 @@ async def test_standalone_decision_uses_review_worker_with_default_model_config(
         },
         Actor("human", "person@example.com"),
     )
+    # It has no candidates, so its queued check ends without a call.
+    assert (await reg.recheck_conflicts())["finished"] == 1
     app = create_app(app_auth=None, webhook_secret="", bot_name="example")
     headers = {
         "Authorization": "Bearer test-review-worker-token",
