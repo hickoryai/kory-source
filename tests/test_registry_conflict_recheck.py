@@ -779,7 +779,7 @@ async def test_the_hourly_limit_stops_the_pass_and_says_so(db, monkeypatch, capl
     assert len(judge.calls) == 2
     assert "finished=0" in caplog.text and "waiting=1 stopped=hourly_limit" in caplog.text
 
-    _later(reg, 3601)
+    db.execute("UPDATE registry_conflict_prompts SET created_at = created_at - 3601")
     assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
     assert sorted(judge.calls) == sorted(old)
     assert reg.get(new)["conflict_check"] == "done"
@@ -828,6 +828,27 @@ async def test_a_server_with_a_fast_clock_cannot_take_over_a_running_pass(db):
     assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
     assert during == [_counts(waiting=1, stopped="other_pass")]
     assert second.judge.calls == []
+
+
+@pytest.mark.parametrize("ahead", [7200, -7200])
+async def test_a_server_with_a_wrong_clock_keeps_the_shared_hourly_limit(db, monkeypatch, ahead):
+    monkeypatch.setattr(recheck_state, "RECHECK_CALLS_PER_HOUR", 2)
+    reg, _, _ = await _many(db, 3)
+    wrong = Registry(db, judge=Scripted(), clock=lambda: time.time() + ahead)
+    limited = _counts(picked=1, waiting=1, stopped="hourly_limit")
+    reg.judge = Scripted()
+    assert await reg.recheck_conflicts() == limited
+    assert len(reg.judge.calls) == 2
+    assert await wrong.recheck_conflicts() == limited
+    assert wrong.judge.calls == []
+
+    # Its own calls count for the other servers, and only for an hour.
+    db.execute("DELETE FROM registry_conflict_prompts")
+    wrong._record_prompt("", "dec_a", "dec_b")
+    monkeypatch.setattr(recheck_state, "RECHECK_CALLS_PER_HOUR", 1)
+    assert recheck_state.limit_reached(db)
+    db.execute("UPDATE registry_conflict_prompts SET created_at = created_at - 3601")
+    assert not recheck_state.limit_reached(db)
 
 
 async def test_an_unreachable_seat_stops_after_one_call(db):
@@ -1306,11 +1327,28 @@ async def test_a_record_with_every_verdict_saved_finishes_at_the_hourly_limit(db
     assert calls
 
     # The older record still needs a call, so it waits and does not hold up the other.
+    # The newest has no verdict either: at the limit its candidates are not searched.
     reg._set_conflict_check(unanswered, "pending", "queued")
+    reg.judge = None
+    newest = (await reg.put_object({**FIELDS, "title": "Never a shelf rule."}, AGENT))["object"][
+        "id"
+    ]
+    reg.judge = judge
+    reg._set_conflict_check(newest, "pending", "queued")
+    assert reg._recheck_queue(20) == [unanswered, answered, newest]
+    searched: list[str] = []
+    search = reg._conflict_candidates_async
+
+    async def count_searches(obj, *args):
+        searched.append(obj["id"])
+        return await search(obj, *args)
+
+    monkeypatch.setattr(reg, "_conflict_candidates_async", count_searches)
     monkeypatch.setattr(recheck_state, "RECHECK_CALLS_PER_HOUR", 0)
     assert await reg.recheck_conflicts() == _counts(
-        picked=2, finished=1, waiting=1, stopped="hourly_limit"
+        picked=3, finished=1, waiting=2, stopped="hourly_limit"
     )
+    assert searched == [unanswered, answered]
     assert len(judge.calls) == calls
     assert reg.get(answered)["conflict_check"] == "done"
     assert reg.get(unanswered)["conflict_check"] == "pending"

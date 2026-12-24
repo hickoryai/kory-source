@@ -32,18 +32,23 @@ RECHECK_BACKOFF_SECONDS = 3600.0
 def _database_now(db: Any) -> str:
     """SQL for seconds since 1970 on the database's clock, which every server shares.
 
-    A lease timed by the servers' own clocks could be taken over early by one
-    whose clock runs ahead.
+    By the servers' own clocks, one that runs ahead could take a lease early, or
+    count no calls in the last hour.
     """
     if not db.server:
         return "((julianday('now') - 2440587.5) * 86400.0)"
     return f"EXTRACT(EPOCH FROM {'NOW(6)' if db.mysql else 'clock_timestamp()'})"
 
 
+def database_time(db: Any) -> float:
+    """Seconds since 1970 on the database's clock."""
+    return float(db.execute(f"SELECT {_database_now(db)}")[0][0])  # noqa: S608
+
+
 def claim_lease(db: Any) -> str | None:
     """The new lease owner, or None while another pass holds an unexpired lease."""
     owner = uuid4().hex
-    now = float(db.execute(f"SELECT {_database_now(db)}")[0][0])  # noqa: S608
+    now = database_time(db)
     if db.mysql:
         won = upsert_sync_state_if(
             db,
@@ -81,10 +86,11 @@ def release_lease(db: Any, owner: str) -> None:
     )
 
 
-def limit_reached(db: Any, now: float) -> bool:
+def limit_reached(db: Any) -> bool:
     """Whether the last hour already holds ``RECHECK_CALLS_PER_HOUR`` judge calls."""
     rows = db.execute(
-        "SELECT COUNT(*) FROM registry_conflict_prompts WHERE created_at > ?", (now - 3600.0,)
+        "SELECT COUNT(*) FROM registry_conflict_prompts WHERE created_at > ?",
+        (database_time(db) - 3600.0,),
     )
     return int(rows[0][0]) >= RECHECK_CALLS_PER_HOUR
 

@@ -264,9 +264,10 @@ saved before reasons were stored have an empty reason and are retried too.
   locked from that check until the verdict, or the finished check, is saved. The pass
   does not wait for a save that is in the way: it leaves the record for the next pass.
 - **It starts no judgment once all servers together made 300 calls in the last hour**
-  (`RECHECK_CALLS_PER_HOUR`). A record that needs no further call still finishes. The
-  calls of a write's own in-process judge count, but the limit never holds a write
-  back.
+  (`RECHECK_CALLS_PER_HOUR`), timed by the database's clock too. A record whose
+  verdicts are all saved still finishes. One with no saved verdict waits without a
+  candidate search. The calls of a write's own in-process judge count, but the limit
+  never holds a write back.
 - Before every candidate it checks whether a decision write is judging or a decision
   search is reading, and yields if so. Nothing already judged is lost. The record goes
   on in the next pass, unless one of its candidates already failed in this one: then

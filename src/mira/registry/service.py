@@ -2892,7 +2892,7 @@ class Registry:
                 outcome = await self._recheck_one(object_id, run)
                 if outcome in counts:
                     counts[outcome] += 1
-                # At the hourly limit, a record that needs no call can still finish.
+                # At the hourly limit, a record with saved verdicts can still finish.
                 if run.stopped not in ("", "hourly_limit"):
                     break
             counts["waiting"] = await asyncio.to_thread(self._recheck_waiting)
@@ -2927,7 +2927,7 @@ class Registry:
             return True
         if not await asyncio.to_thread(self._holds_lease, run):
             return True
-        if judging and await asyncio.to_thread(_recheck_state.limit_reached, self.db, self.clock()):
+        if judging and await asyncio.to_thread(_recheck_state.limit_reached, self.db):
             run.stopped = "hourly_limit"
             return True
         return False
@@ -3033,7 +3033,7 @@ class Registry:
         with self.db.transaction():
             if not self._holds_lease(run):
                 return False
-            if _recheck_state.limit_reached(self.db, self.clock()):
+            if _recheck_state.limit_reached(self.db):
                 run.stopped = "hourly_limit"
                 return False
             if not self._still_reads(obj, cand, digest):
@@ -3059,11 +3059,14 @@ class Registry:
         obj = await asyncio.to_thread(self._recheck_start, object_id)
         if obj is None:
             return "skipped"
+        kept = await asyncio.to_thread(_recheck_state.verdicts, self.db, object_id)
+        if run.stopped == "hourly_limit" and not kept:
+            # It would need a call, so do not search its candidates for nothing.
+            return "skipped"
         candidates, remainder = await self._conflict_candidates_async(
             obj, self._recheck_access(obj), asyncio.to_thread
         )
         inputs = await asyncio.to_thread(self._judge_inputs, obj, candidates)
-        kept = await asyncio.to_thread(_recheck_state.verdicts, self.db, object_id)
         answered = {
             cand["id"]: inputs[cand["id"]]
             for cand in candidates
@@ -3247,10 +3250,12 @@ class Registry:
         ]
 
     def _record_prompt(self, session: str, object_id: str, candidate_id: str) -> None:
+        # The hourly limit counts every server's calls, so one clock times them all.
+        now = _recheck_state.database_time(self.db)
         self.db.execute(
             "INSERT INTO registry_conflict_prompts "
             "(id, session, object_id, candidate_id, created_at) VALUES (?, ?, ?, ?, ?)",
-            (new_id("prm_"), session, object_id, candidate_id, self.clock()),
+            (new_id("prm_"), session, object_id, candidate_id, now),
         )
 
     def _record_answer(self, object_id: str, session: str, choice: str, actor: Actor) -> None:

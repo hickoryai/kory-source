@@ -298,6 +298,21 @@ def test_rewrites():
     )
 
 
+def test_the_conflict_rechecks_clock_and_row_lock():
+    assert one("SELECT EXTRACT(EPOCH FROM NOW(6))").sql == "SELECT UNIX_TIMESTAMP(NOW(6))"
+    renew = (
+        "UPDATE registry_sync_state SET updated_at = {} "
+        "WHERE source_system = %s AND stream = %s AND after_cursor = %s"
+    )
+    assert one(renew.format("EXTRACT(EPOCH FROM NOW(6))")).sql == renew.format(
+        "UNIX_TIMESTAMP(NOW(6))"
+    )
+    hold = (
+        "SELECT id FROM registry_decisions WHERE id IN (%s, %s) ORDER BY id FOR UPDATE SKIP LOCKED"
+    )
+    assert one(hold).sql == hold
+
+
 def test_reserved_columns_are_quoted_but_keywords_and_literals_are_not():
     step = one(
         "INSERT INTO settings (key, value) VALUES (%s, 'key signal') "
