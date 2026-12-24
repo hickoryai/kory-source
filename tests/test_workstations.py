@@ -1285,17 +1285,28 @@ def test_admin_lookup_failure_leaves_the_stream_and_pending_requests_intact(sour
 
 
 @pytest.mark.parametrize("stream", [True, False])
-def test_claim_expires_without_a_browser(source, people, stream):
+def test_claim_expires_without_a_browser(source, people, monkeypatch, stream):
     tok = box_token(source)
     box = register_box(source, tok)
     service = source.net.workstations
+    # One poll reads the clock more than once. A jump between two reads closes the
+    # silent stream before the claim is overdue, and then nothing expires it.
+    between_polls = threading.Lock()
+    stream_poll = service.stream_poll
+
+    def whole_poll(*args):
+        with between_polls:
+            return stream_poll(*args)
+
+    monkeypatch.setattr(service, "stream_poll", whole_poll)
     with open_box(source, tok, box) as ws:
         ready(ws)
         checkin(ws)
         rid = submit(people["owner"], box).json()["id"]
         assert claim(ws, rid)["ok"]
         if stream:
-            source.clock.now += UNCONFIRMED_AFTER_SECONDS + 1
+            with between_polls:
+                source.clock.now += UNCONFIRMED_AFTER_SECONDS + 1
             eventually(lambda: service._get_request(rid)["status"] == "unconfirmed")
     if not stream:
         source.clock.now += UNCONFIRMED_AFTER_SECONDS + 1

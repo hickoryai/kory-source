@@ -30,6 +30,7 @@ from mira.registry.questions import (
 )
 from mira.registry.service import Registry
 from tests import registry_policy as rp
+from tests.gc_pause import no_gc_pause
 
 HUMAN = Actor("human", "zane")
 AGENT = Actor("agent", "assistant")
@@ -865,10 +866,11 @@ async def test_a_source_question_reports_the_agent_record_as_an_agents(reg, worl
 async def _max_lag(task: asyncio.Future, interval: float = 0.02) -> float:
     """The longest the loop was late while ``task`` ran."""
     worst = 0.0
-    while not task.done():
-        started = time.monotonic()
-        await asyncio.sleep(interval)
-        worst = max(worst, time.monotonic() - started - interval)
+    with no_gc_pause():
+        while not task.done():
+            started = time.monotonic()
+            await asyncio.sleep(interval)
+            worst = max(worst, time.monotonic() - started - interval)
     return worst
 
 

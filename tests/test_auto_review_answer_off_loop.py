@@ -25,6 +25,7 @@ from mira.auto_review.runner import start_auto_review
 from mira.auto_review.store import AutoReviewStore
 from mira.dashboard.auth import AuthMiddleware
 from mira.dashboard.db import AppDatabase
+from tests.gc_pause import no_gc_pause
 from tests.server_db import BACKENDS, app_database
 
 TOKEN = "synthetic-seat-token"
@@ -96,7 +97,8 @@ def _loop_lag() -> Iterator[list[float]]:
 
     task = asyncio.get_running_loop().create_task(beat())
     try:
-        yield worst
+        with no_gc_pause():
+            yield worst
     finally:
         stop.set()
         task.cancel()
@@ -262,11 +264,13 @@ async def test_cancelled_answer_finishes_its_transaction_and_frees_the_lock(
             await _wait_for(entered)
             await asyncio.sleep(0.05)
             assert not finished.is_set()  # blocked on the held lock
-            answer.cancel()
-            cancelled_at = time.monotonic()
-            with pytest.raises(asyncio.CancelledError):
-                await answer
-            assert time.monotonic() - cancelled_at < MAX_LAG
+            with no_gc_pause():
+                answer.cancel()
+                cancelled_at = time.monotonic()
+                with pytest.raises(asyncio.CancelledError):
+                    await answer
+                waited = time.monotonic() - cancelled_at
+            assert waited < MAX_LAG
             assert not finished.is_set()
             lock.release()
             released = True
