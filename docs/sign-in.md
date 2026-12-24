@@ -77,7 +77,80 @@ dashboard and API on the same origin. `/health` stays at the root.
 
 ## Identity-Aware Proxy
 
-`AUTH_PROVIDER=iap` is reserved and fails closed. Kory Source does not
-currently implement IAP dashboard login. Reserved settings are
-`AUTH_IAP_AUDIENCE` for the IAP JWT audience and
-`AUTH_IAP_ALLOWED_DOMAINS` for permitted Workspace domains.
+Put the dashboard behind Google Cloud Identity-Aware Proxy (IAP) and let IAP
+sign people in with their Google accounts. Kory Source shows no sign-in page
+of its own.
+
+| Variable | Value |
+| --- | --- |
+| `AUTH_PROVIDER` | `iap` |
+| `AUTH_IAP_AUDIENCE` | The IAP JWT audience, such as `/projects/123456789/global/backendServices/987654321` |
+| `AUTH_ADMIN_EMAILS` | Optional comma-separated addresses that receive dashboard admin access |
+
+IAP's access policy decides who reaches the dashboard. Grant access there, to
+Google accounts or groups. `AUTH_IAP_ALLOWED_DOMAINS` is not supported: if it
+is set, sign-in is unavailable, so that nobody relies on a second gate that
+restricts nothing.
+
+The audience comes from the IAP-protected resource. For a backend service it
+is `/projects/PROJECT_NUMBER/global/backendServices/SERVICE_ID`; for App
+Engine it is `/projects/PROJECT_NUMBER/apps/PROJECT_ID`. Use the value Google
+Cloud shows for your resource. A missing or malformed audience makes sign-in
+unavailable.
+
+On every dashboard API request Kory Source verifies the
+`x-goog-iap-jwt-assertion` header: an ES256 signature from Google's IAP keys,
+the issuer `https://cloud.google.com/iap`, the exact configured audience, the
+issue and expiry times (allowing 30 seconds of clock difference), a Google
+account subject and an email. Kory Source
+fetches the IAP keys in the background and refreshes them when Google's
+`Cache-Control` expiry passes, as it does for Google sign-in. A request without
+a valid assertion is refused. Kory Source never falls back to a session cookie
+or to IAP's unsigned `x-goog-authenticated-user-*` headers, so a request that
+reaches Kory Source without passing through IAP is refused.
+
+IAP also signs requests that another site makes the browser send. A request
+that changes something is therefore refused with `403` unless it carries
+`X-Requested-With: XMLHttpRequest`, which the dashboard always sends and
+another site cannot. Scripts that write through IAP must send it too.
+
+Only Google accounts are accepted. An IAP subject is
+`accounts.google.com:` followed by the Google account ID, the same ID Google
+sign-in reports. A user who signed in with Google before keeps the same
+dashboard user. Otherwise accounts are bound as for Google sign-in: the first
+request binds the Google account to the dashboard user whose username is the
+email, creating it if needed, and a different Google account that presents the
+same email is refused, even if that account already has a dashboard user of its
+own. If a Google account's address changes, its dashboard user keeps both the
+old and the new address, and neither passes to another Google account until an
+admin deletes that dashboard user. Identities from other sources, such as Identity
+Platform, are refused.
+
+Admin access follows `AUTH_ADMIN_EMAILS` on every request. Kory Source records
+an IAP user's last sign-in time at most once every ten minutes. To remove a
+person's access, remove it in IAP; deleting the dashboard user does not stop a
+person IAP still admits from signing in again.
+
+The dashboard asks IAP to answer an expired IAP session with `401` rather than
+a redirect: it sends `X-Requested-With: XMLHttpRequest` on its requests. On
+that `401` it reloads the current page once, which takes the browser through
+IAP's sign-in and back. The failed request is not sent again. If requests still
+fail within a minute, the dashboard stops reloading and says the sign-in could
+not be confirmed. "Try again" there ends this site's IAP session, so the person
+can choose another Google account. While the server cannot be reached, is still
+starting or cannot say how to sign in, the page waits and asks again.
+
+Sign out sends the browser to `/?gcp-iap-mode=CLEAR_LOGIN_COOKIE` under the
+configured base path. That ends only this site's IAP session; the Google
+account and other sites stay signed in, and Google shows its account picker
+on the next visit. It does the same when the sign-out request
+fails, for example because the IAP session has already expired or the server
+does not answer.
+
+Health checks, MCP, webhooks, review API tokens, the auto-review worker and the
+workstations that poll for review work with their own association token keep
+their own authentication. If IAP fronts those paths too, configure IAP so
+they still reach Kory Source.
+
+To roll back, set `AUTH_PROVIDER` to `google` or `password`. Users sign in
+again, and Google users keep their dashboard users.

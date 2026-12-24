@@ -217,6 +217,10 @@ The seat worker reads its host from `KORY_SOURCE_WORKER_HOST`. Leave that variab
 unset and logs, operator steps, and the admin switch stay generic
 ("the workstation with the logged-in router account pool"). Set it only in the
 worker process environment.
+Set `KORY_CODE_ROOT` there too, to the data folder of the relay on that machine, and
+the worker names its workstation when it polls, so the service can rank it by that
+workstation's room. There is no default: unset, the worker names none. See
+`docs/worker-pool.md`.
 `mira index-repos` requires one or more explicit `--repo owner/repo` arguments
 (or `--repo owner/repo=/checkout` for local rename detection). A deployment that
 relied on a built-in list sets `MIRA_INDEX_REPOS="owner/one owner/two"` instead;

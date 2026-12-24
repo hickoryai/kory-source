@@ -26,6 +26,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Matches show their repository, and `judgment_status` tells unjudged matches, no
   match and a failed search apart. Without `judge`, a question with paths is
   unchanged. See `docs/source-questions.md`.
+- **A seat worker can name its workstation.** Set `KORY_CODE_ROOT` in the seat
+  worker's environment to the relay's data folder. Each poll then carries the
+  workstation's short-lived association token beside the shared one, so a
+  dedicated workstation's reading ranks that worker. Unset, nothing changes.
 - **Agents page status filter, accounts and personal reserve.** The page opens on
   online workstations; choose Inactive or All to see the rest. The gear on a
   workstation, for its owner and administrators, shows how much of each coding
@@ -375,6 +379,21 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   every link or section it left unread. Reviews print stale or unavailable
   rules and coverage gaps. Budgets: `MIRA_REPOSITORY_RULE_CHARS` and
   `MIRA_REPOSITORY_RULE_LINK_CHARS`. See `docs/repository-rules.md`.
+
+- **The dashboard can sign in through Google Identity-Aware Proxy.** With
+  `AUTH_PROVIDER=iap` and `AUTH_IAP_AUDIENCE`, Kory Source verifies IAP's
+  signed assertion on every dashboard API request (ES256, Google's rotating
+  IAP keys, the exact audience) and shows no sign-in page of its own. Only
+  Google accounts are accepted, and an account that already signed in with
+  Google keeps its dashboard user. `AUTH_ADMIN_EMAILS` still grants admin.
+  Session cookies and IAP's unsigned identity headers are never accepted in
+  place of the assertion. When IAP's session expires the page reloads once
+  through IAP; a failed write is not sent again. Writes that another site
+  makes the browser send are refused. A Google account keeps every address it
+  has signed in with. Deleting the dashboard user releases its addresses.
+  Sign out ends only this site's IAP session. Password stays the default, and
+  health checks, MCP, webhooks and API tokens are unchanged. See
+  "Identity-Aware Proxy" in `docs/sign-in.md`.
 
 - **Every request writes a route timing line.** The server prints one JSON
   line to stdout per HTTP request (`event` `route_timing`, with `route` as the
