@@ -90,6 +90,8 @@ the Kory Source repository, not here.
 - Say that a rule is saved only after `put_decision` succeeds. If it fails or is
   not available, keep the memory file and say in one plain line that the Kory
   Source save failed.
+- Before you offer `Create EPIC` or file a ticket, check the exact text with the
+  Kory Source `check_text_decisions` tool. A hook refuses text with no clean check.
 - Do not edit or delete the installed files. If a session starts with a report
   that they are missing or old, tell the person.
 <!-- kory-source:end -->
