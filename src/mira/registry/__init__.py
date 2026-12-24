@@ -269,6 +269,9 @@ async def _recheck_conflicts_once() -> dict | None:
 
 # A pass that yielded to a write or search tries again this soon.
 RECHECK_YIELD_RETRY_SECONDS = 5.0
+# One that stopped because the seat did not answer goes on, with other records,
+# after this.
+RECHECK_UNANSWERED_RETRY_SECONDS = 60.0
 # The running loop's wake-up, set by a decision write that queued its check.
 _recheck_wake: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
 
@@ -287,7 +290,7 @@ async def _recheck_conflicts_loop(interval: float = RECHECK_INTERVAL_SECONDS) ->
     """Re-judge queued, skipped or cut-short decision conflict checks.
 
     A pass runs every ``interval``, as soon as a write queues its check, and
-    again shortly after a pass that yielded to foreground work.
+    again shortly after a pass that yielded or got no answers.
     """
     global _recheck_wake
     event = asyncio.Event()
@@ -299,8 +302,11 @@ async def _recheck_conflicts_loop(interval: float = RECHECK_INTERVAL_SECONDS) ->
             try:
                 with _job("conflict_recheck"):
                     counts = await _recheck_conflicts_once()
-                if counts and counts.get("yielded"):
+                stopped = counts["stopped"] if counts else ""
+                if stopped == "foreground":
                     wait = min(interval, RECHECK_YIELD_RETRY_SECONDS)
+                elif stopped.startswith("repeated_"):
+                    wait = min(interval, RECHECK_UNANSWERED_RETRY_SECONDS)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

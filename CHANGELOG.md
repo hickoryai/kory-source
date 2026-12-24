@@ -50,6 +50,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The background conflict check keeps what it already judged.** One timeout used
+  to end a decision's check and drop every "no conflict" verdict, so the next try
+  asked all of them again. Each verdict is now saved as it lands, the check goes on
+  past a timeout, and a retry asks only the candidates still open (migration 036).
+  Retry times and the one-at-a-time limit are in the database, so they survive a
+  restart and hold across servers. At most 300 calls run in an hour. The log line now
+  counts finished, over-the-cap and waiting decisions apart, and says why a pass
+  stopped. See `docs/decision-provenance.md`.
 - **A new tab opens the current dashboard after a release.** The page shell now
   carries `Cache-Control: no-cache`, so a browser asks the server before it
   reuses a saved copy. A tab that is already open still needs a reload.

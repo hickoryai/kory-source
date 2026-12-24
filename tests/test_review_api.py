@@ -1573,7 +1573,7 @@ async def test_standalone_decision_uses_review_worker_with_default_model_config(
                     )
                     break
             counts = await recheck
-            assert counts["judged"] == 1
+            assert counts["finished"] == 1
             assert response.status_code == 200
             assert store.get_work(item["work_id"]) is None
     finally:
