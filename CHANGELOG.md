@@ -25,6 +25,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   workstation reports its accounts in its check-in (migration 035).
   `KORY_SOURCE_DEDICATED_WORKSTATIONS` names pools that have no reserve. See
   `docs/worker-pool-headroom.md`.
+- **Kory Code agents cannot work in a scratch copy of a repository.** In a Kory Code
+  session, the shared hooks refuse a command that copies a repository into a
+  temporary folder, and edits in such a copy. The refusal says how to move the
+  session to the right checkout. See `docs/shared-tooling.md`.
 - **Agents can see where a review stands.** The read-only MCP tool
   `get_review_status` takes a repository and up to 100 pull requests. It
   returns each one's state, reviewer roles, start time, attempt, reason, next

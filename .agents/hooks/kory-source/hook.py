@@ -2,10 +2,10 @@
 """The one entry point of the shared Kory Source hooks: ``hook.py <event> [client]``.
 
 Every agent CLI runs this file from its own settings, with the event's JSON on
-stdin. ``guard`` checks a tool call before it runs. ``saved_rules`` checks a turn
-before it ends. ``text_checks`` holds an unchecked plan or ticket. An error in
-``text_checks`` refuses the offer or filing it looked at. Any other error lets the
-agent go on. Codex sends the same JSON as Claude Code, so
+stdin. ``guard`` and ``scratch_copies`` check a tool call before it runs.
+``saved_rules`` checks a turn before it ends. ``text_checks`` holds an unchecked plan
+or ticket. An error in ``text_checks`` refuses the offer or filing it looked at. Any
+other error lets the agent go on. Codex sends the same JSON as Claude Code, so
 its settings name it where the difference matters.
 """
 
@@ -139,6 +139,10 @@ def run(event: str, data: dict, client: str = "") -> int:
         import guard
 
         reason = guard.check(payload, str(ROOT))
+        if not reason:
+            import scratch_copies
+
+            reason = scratch_copies.check(payload, str(ROOT))
         return _deny(payload.client, reason) if reason else 0
     import saved_rules
 
