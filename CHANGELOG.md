@@ -109,10 +109,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `put_decision` save only on a server named `kory`, `kory-source` or `kory_source`; any
   server's tool of that name used to count. A clean plan or ticket check counts only for
   its kind and its ticket. The edit guard reads where a patch says it applies, so it judges
-  the lines that change. A damaged entry in `installed.json` is reported at session start.
+  the lines that change, and bytes that are not UTF-8 no longer switch it off for a settings
+  file or `AGENTS.md`. A damaged entry in `installed.json` is reported at session start.
   See `docs/shared-tooling.md`.
 - **The pull request waiter no longer misses Blockers or trusts a draft's checks.**
-  Blockers of a `Role: incomplete` review of the head now count and wake it. A pull request
+  Blockers of a `Role: incomplete` review of the head now count and wake it. So do inline
+  Blockers when the review list cannot be read. A pull request
   that becomes ready during a poll needs a new poll. Only the Kory Source app counts for
   the gate, and only an owner, member or collaborator can answer an opinion finding.
 - **A review of the changes since a reviewed head compares the two commits.** After a

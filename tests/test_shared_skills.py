@@ -657,6 +657,24 @@ def test_a_blocker_of_an_incomplete_review_counts(shell, ship):
         assert ship.wait(shell).startswith(f"FEEDBACK {verdict} "), submitted
 
 
+@pytest.mark.parametrize("answer", [{"fail": ["reviews"]}, {"reviews": {"message": "error"}}])
+@pytest.mark.parametrize("role", ["gate", "incomplete"])
+def test_an_unreadable_review_list_hides_no_blocker(shell, ship, role, answer):
+    ship.state["comments"] = [ship.finding("🛑 Blocker — must fix before merge", role)]
+    ship.state |= answer
+    line = ship.wait(shell)
+    assert line.startswith("FEEDBACK kory ") and "kory_blockers=1" in line
+    # The read is still not complete, so nothing in it can let a ship go on.
+    for unread in ({"message": "error"}, []):
+        told = ship.report("--report", "--incomplete", reviews=unread)
+        assert "kory_blockers=1" in told and "kory_wake=1 kory_wait=open" in told
+        assert "blocker a.py:3 Title" in told
+    ship.state["comments"] = [ship.finding("⚠️ Warning", role)]
+    assert "kory_head=unreadable" in ship.wait(shell)
+    ship.state["comments"] = []
+    assert "kory_head=unreadable kory_blockers=0" in ship.wait(shell)
+
+
 def test_only_the_kory_source_app_counts_for_the_gate(ship):
     ship.state["comments"] = [ship.finding("🛑 Blocker — must fix before merge")]
     ship.state["reviews"] = [ship.review("Confidence: 5/5\n")]

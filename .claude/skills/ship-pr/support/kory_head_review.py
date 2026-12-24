@@ -439,8 +439,12 @@ def classify(
         "kory_ack": "",
         "findings": [],
     }
-    if reviews is None or comments is None or not sha:
+    if reviews is None and comments is None or not sha:
         return _apply_gate_switch(unreadable)
+    if reviews is None or comments is None:
+        # One list is unreadable. A Blocker in the other one still counts.
+        read = classify(reviews or [], comments or [], sha, head_time, now, since)
+        return apply_incomplete(read)
 
     review_hit = any(_of_this_head(item, sha) for item in reviews if isinstance(item, dict))
     own = [item for item in comments if isinstance(item, dict) and _of_this_head(item, sha)]
@@ -513,6 +517,8 @@ def apply_incomplete(result: dict) -> dict:
     """
     out = dict(result)
     out["kory_wait"] = "open"
+    if out["kory_head"] == "absent":
+        out["kory_head"] = "unreadable"  # A gate review may be in the part that was not read.
     if out["kory_blockers"] == 0:
         out["kory_head"] = "unreadable"
         out["kory_wake"] = 0

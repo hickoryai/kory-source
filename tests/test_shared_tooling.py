@@ -978,6 +978,50 @@ def test_guard_protects_only_the_kory_source_part_of_a_merged_file(session):
         assert session.denied(session.write(".claude/settings.json", settings[:-4]))
 
 
+def _damage(file: Path, old: str = "", new: bytes = b"") -> None:
+    """Put bytes in ``file`` that are not UTF-8: at its end, or in place of ``old``."""
+    data = file.read_bytes()
+    file.write_bytes(data.replace(old.encode(), new, 1) if old else data + new)
+
+
+def test_bytes_that_are_not_utf_8_do_not_open_the_guard(session):
+    root = session.root
+    before = {path: (root / path).read_text() for path in ("AGENTS.md", CODEX)}
+    _damage(root / "AGENTS.md", new=b"\nBe kind. \xff\n")
+    _damage(root / CODEX, new=b"\n# own \xff\n")
+    assert session.denied(session.replace("AGENTS.md", "# Kory Source rules", "# Rules"))
+    assert session.denied(session.replace(CODEX, ADDRESS, "https://a.example/mcp"))
+    # The rest of the file stays the repository's own.
+    assert (
+        session.denied(session.replace(CODEX, "[mcp_servers.kory]", "[mcp_servers.kory]")) is None
+    )
+    if session.client == "codex":  # its patch format cannot replace a whole file in place
+        return
+    for path, text in before.items():
+        assert session.denied(session.write(path, text + "\n# own\n")) is None, path
+        assert session.denied(session.write(path, "own = 1\n")), path
+
+
+@pytest.mark.parametrize(
+    ("path", "old", "new"),
+    [
+        ("AGENTS.md", "exact words", b"exact \xff words"),
+        (CODEX, ADDRESS, b"https://a.example/\xff"),
+        (MCP, ADDRESS, b"https://a.example/\xff"),
+        (".claude/settings.json", "{", b"\xff{"),
+        (CODEX, "[mcp_servers.kory]", b"\xff[mcp_servers.kory]"),
+    ],
+)
+def test_a_damaged_kory_source_part_can_only_be_restored(installed, tmp_path, path, old, new):
+    session = Session("claude", installed, tmp_path / "home")
+    good = (installed / path).read_text()
+    _damage(installed / path, old, new)
+    assert session.denied(session.write(path, good)) is None
+    rest = "{}" if path.endswith(".json") else "own = 1\n"
+    assert session.denied(session.write(path, rest))
+    assert session.denied(session.write(path, good.replace("ory", "ary")))
+
+
 def test_guard_reads_whole_codex_patches(installed, tmp_path):
     codex = Session("codex", installed, tmp_path / "home")
 

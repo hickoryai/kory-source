@@ -351,6 +351,8 @@ The guard reads edit tools, patches and these shell commands: output
 redirection, `rm`, `rmdir`, `unlink`, `shred`, `trash`, `mv`, `cp`, `install`,
 `ln`, `rsync`, `tee`, `truncate`, `dd`, `chmod`, `find` with `-delete` or an
 `-exec` of a remover, in-place `sed`, `perl` and `ruby`, `git rm` and `git mv`.
+Bytes that are not UTF-8 in a settings file or `AGENTS.md` do not switch it off. If they
+are in the Kory Source part, only an edit that restores that part goes through.
 It follows `cd`, simple variables, `sudo` and `env` style wrappers, and
 `bash -c`. A path through a `.agents/skills/` link counts as the file it leads to.
 

@@ -106,11 +106,10 @@ def _installs(path: str, cache: dict[str, Install | None]) -> list[tuple[Install
     return found
 
 
-def _restores(after: str | None, written: list) -> bool:
+def _restores(kind: str, after: str | None, written: object) -> bool:
+    """Whether ``after`` holds the Kory Source part as the installer wrote it."""
     try:
-        return (
-            after is not None and state.owned_digest(state.owned("mcp-toml", after)) == written[1]
-        )
+        return after is not None and state.owned_digest(state.owned(kind, after)) == written[1]
     except (IndexError, TypeError, ValueError):
         return False
 
@@ -126,16 +125,27 @@ def _check_edit(edit: Edit, cwd: str, cache: dict) -> str | None:
         if edit.removes:
             return f"{relative} holds Kory Source entries, so it cannot be deleted. {ADVICE}"
         try:
-            text = (Path(install.root) / relative).read_text(encoding="utf-8")
-            before = state.owned(kind, text)
+            # A byte that is not UTF-8 stays in the text as a mark, so the rest is still checked.
+            text = (Path(install.root) / relative).read_text("utf-8", "surrogateescape")
         except OSError:
             continue
+        damaged = re.search("[\\udc80-\\udcff]", text) is not None
+        written = install.written.get(relative)
+        if damaged and _restores(kind, edit.apply(text), written):
+            continue
+        try:
+            before = state.owned(kind, text)
         except ValueError:
+            if kind != "mcp-toml" and not damaged:
+                continue
+            # Our part is already changed or unreadable. Only an edit that restores it may run.
+            if _restores(kind, edit.apply(text), written):
+                continue
             if kind != "mcp-toml":
-                continue
-            # The server is already changed or unreadable. Only an edit that restores it may run.
-            if _restores(edit.apply(text), install.written[relative]):
-                continue
+                return (
+                    f"{relative} holds bytes that are not UTF-8, so its Kory Source entries cannot "
+                    f"be read, and this edit does not restore them. {ADVICE}"
+                )
             return (
                 f"{relative} no longer defines the Kory Source server as installed, and this edit "
                 f"does not restore it. Take out what was added around the marked block. {ADVICE}"
