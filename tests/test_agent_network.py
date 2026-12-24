@@ -2502,11 +2502,19 @@ def test_verified_workstation_obeys_existing_communication_policy(source, workst
     def denied(sender, to):
         assert "not granted" in source.err(sender, "send_agent_message", to=to, body="hello")
 
+    # No saved settings: the team default covers the machine in both directions.
+    assert "shared@example.com" not in source.members
+    source.ok(teammate, "send_agent_message", to=address, body="team default")
+    source.ok(machine, "send_agent_message", to="peer-session", body="team default")
+
+    # Each side's own saved opt-out closes only its own direction.
+    source.net.set_preferences("teammate@example.com", allow_team=False, grants=[])
+    denied(machine, "peer-session")
+    source.ok(teammate, "send_agent_message", to=address, body="team default")
+    source.net.set_preferences("teammate@example.com", allow_team=True, grants=[])
+    source.net.set_preferences("shared@example.com", allow_team=False, grants=[])
     denied(teammate, address)
-    denied(machine, "peer-session")
-    source.net.set_preferences("shared@example.com", allow_team=True, grants=[])
-    source.ok(teammate, "send_agent_message", to=address, body="team setting")
-    denied(machine, "peer-session")
+    source.ok(machine, "send_agent_message", to="peer-session", body="team setting")
 
     source.net.set_preferences(
         "shared@example.com", allow_team=False, grants=["teammate@example.com"]
@@ -2529,6 +2537,69 @@ def test_verified_workstation_obeys_existing_communication_policy(source, workst
     denied(machine, "peer-session")
 
 
+@pytest.mark.parametrize("setting", ["unsaved", "team off", "team on", "grant", "organization"])
+@pytest.mark.parametrize(
+    ("sender", "recipient", "by_default", "when_team_on"),
+    [
+        ("member", "machine", True, True),
+        ("machine", "member", True, True),
+        ("same-owner token", "member", False, False),
+        ("member", "same-owner token", False, True),
+        ("machine", "other machine", False, True),
+        ("outsider", "machine", False, False),
+    ],
+)
+def test_verified_workstation_team_access_matches_in_the_directory_and_on_send(
+    source, workstation_messaging, sender, recipient, by_default, when_team_on, setting
+):
+    """Only the verified machine counts as a team member, and every view agrees."""
+    machine_owner = "shared@example.com"
+    source.members.add("member@example.com")
+    callers = {
+        "member": ("member@example.com", source.token("human", "member@example.com")),
+        "outsider": ("outsider@example.com", source.token("human", "outsider@example.com")),
+        "machine": (machine_owner, workstation_messaging()),
+        "other machine": (
+            "other@example.com",
+            workstation_messaging(sub="other-machine", owner="other@example.com"),
+        ),
+        # An ordinary token that names the machine's owner and even its ``sub``.
+        "same-owner token": (
+            machine_owner,
+            source.token("agent", "example-machine", owner=machine_owner),
+        ),
+    }
+    person, token = callers[sender]
+    owner, recipient_token = callers[recipient]
+    address = register(source, recipient_token)["session_id"]
+    if sender == "machine":
+        register(source, token)  # a pinned session registers before it can send
+
+    if setting != "unsaved":
+        grants = [person] if setting == "grant" else []
+        source.net.set_preferences(owner, allow_team=setting == "team on", grants=grants)
+    source.net.set_org_allows_all(setting == "organization", by="admin")
+    allowed, reason = {
+        "unsaved": (by_default, "team"),
+        "team off": (False, ""),
+        "team on": (when_team_on, "team"),
+        "grant": (True, "grant"),
+        "organization": (True, "organization"),
+    }[setting]
+
+    listed = {row["id"]: row for row in source.ok(token, "find_agent_sessions")["items"]}
+    assert listed[address]["can_message"] is allowed
+    actor, _ = auth.verify_mcp_header(f"Bearer {token}")
+    detail = source.net.session(actor, address)
+    assert detail["can_message"] is allowed
+    assert detail["access"] == (reason if allowed else "denied")
+    if allowed:
+        source.ok(token, "send_agent_message", to=address, body="hello")
+    else:
+        assert "not granted" in source.err(token, "send_agent_message", to=address, body="hello")
+    assert machine_owner not in source.members  # messaging creates no account
+
+
 def test_verified_workstation_uses_the_exact_signed_owner(source, workstation_messaging):
     source.members.add("Shared@Example.com")
     machine = workstation_messaging()
@@ -2540,6 +2611,11 @@ def test_verified_workstation_uses_the_exact_signed_owner(source, workstation_me
         ("peer-session", "Shared@Example.com"),
         (address, "shared@example.com"),
     }
+    # They reach each other as team members, never as one owner: opting out closes it.
+    source.ok(machine, "send_agent_message", to="peer-session", body="team default")
+    source.ok(lookalike, "send_agent_message", to=address, body="team default")
+    for person in ("Shared@Example.com", "shared@example.com"):
+        source.net.set_preferences(person, allow_team=False, grants=[])
     assert "not granted" in source.err(machine, "send_agent_message", to="peer-session", body="hi")
     assert "not granted" in source.err(lookalike, "send_agent_message", to=address, body="hi")
 
