@@ -622,10 +622,10 @@ class QuestionService:
                     }
                 )
         out: dict[str, dict] = {}
+        objs = self.registry._get_many(found)
         for oid, info in found.items():
-            try:
-                obj = self.registry.get_visible(oid, access)
-            except NotFound:
+            obj = objs.get(oid)
+            if obj is None or not _access.visible(obj, access):
                 continue
             if obj["kind"] in CLAIM_KINDS and obj["status"] not in ("rejected",):
                 info["anchors"] = anchors.get(oid, [])
@@ -948,11 +948,7 @@ class QuestionService:
 
     def _citations(self, ids: Iterable[str], access) -> dict[str, dict]:
         out: dict[str, dict] = {}
-        for oid in dict.fromkeys(ids):
-            try:
-                ev = self.store.evidence_for(oid, access)
-            except NotFound:
-                continue
+        for oid, ev in self.store.evidence_for_many(ids, access).items():
             source_roles = [
                 a for a in ev["attributions"] if a["role"] not in ("importer", "extractor")
             ]
