@@ -105,13 +105,18 @@ reader's matches, their order, the count or whether there are more pages. The
 marker's own words do not match either. The person who typed the words still
 finds copies of them.
 
-Most decisions hide nothing, and a quick test clears those. The rest go through
-the same hiding code as every answer. What it leaves is kept in memory for each
-reader and decision (`mira.registry.readable_words`): only words that reader may
-read, or a note that nothing is hidden. It is used again only while the record,
-its linked texts and all private wording are unchanged, whichever server
-instance wrote them. So the first broad search after a person's wording is
-saved, or after a restart, is slower than the ones that follow.
+Most decisions hide nothing from anyone, and a quick test clears those once for
+every reader. The rest go through the same hiding code as every answer. What it
+leaves, only words that reader may read, is kept in memory for each reader and
+decision (`mira.registry.readable_words`). An answer is used again only while
+the record and its linked texts are unchanged, and only if no private wording
+that changed since shares six words in a row with the record. Every search first
+brings the private wording up to date from the database, whichever server
+instance wrote it.
+
+A server that starts runs the quick test on every decision in the background,
+newest first, on its own thread and for at most about half of one core. Until it
+finishes, a search checks for itself the decisions not reached yet and is slower.
 
 A review's own searches (its decision check and its prompt tool) are the
 exception. They find the same matches, in the order that counts all words, so

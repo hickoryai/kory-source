@@ -10,17 +10,24 @@ Hiding is slow and few decisions hide anything, so a cheap one-sided test
 clears most of them, and ``wording.Redactor`` decides the rest. There is one
 hiding rule, and it lives in ``wording``.
 
-Answers are kept in memory, one per reader and decision. An answer is either
-``None`` (nothing is hidden) or the words that reader may read: never a hidden
-word. It is used only while the decision's text, the texts linked to it and
-every person's private wording are what they were (``HandRuns.mark``, brought
-up to date from the database by each search).
+Answers are kept in memory. A decision that hides nothing from anyone has one
+answer for every reader. Any other has one for each reader: the words that
+reader may read, never a hidden word. An answer is used only while the
+decision's text and the texts linked to it are what they were, and no private
+wording that changed since shares a word run with the decision. Each search
+brings the private wording up to date from the database first
+(``wording.hand_index``).
+
+A server that starts goes through every decision once in the background
+(``warm``), so the searches after a release find the first kind of answer kept.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
+import time
 import weakref
 from collections import OrderedDict
 from collections.abc import Iterable
@@ -28,14 +35,29 @@ from typing import Any
 
 from mira.registry import wording as _wording
 
+logger = logging.getLogger(__name__)
+
 _WORD = re.compile(r"[a-z0-9]+")
-# Answers kept for each database, the most recently used ones.
+# Answers kept for each database, the most recently used ones: decisions that
+# hide nothing from anyone, and what one reader may read of any other.
+KEPT_CLEAR = 100_000
 KEPT = 20_000
+_WARM_BATCH = 250
 
 # A decision's readable words: those in a title, and all of them.
 Words = tuple[str, str]
+
+
+class _Kept:
+    """The kept answers of one database. An entry is ``(mark, text, answer)``."""
+
+    def __init__(self) -> None:
+        self.clear: OrderedDict[str, tuple] = OrderedDict()
+        self.readers: OrderedDict[tuple, tuple] = OrderedDict()
+
+
 _LOCK = threading.Lock()
-_KEPT: weakref.WeakKeyDictionary[Any, OrderedDict] = weakref.WeakKeyDictionary()
+_KEPT: weakref.WeakKeyDictionary[Any, _Kept] = weakref.WeakKeyDictionary()
 
 
 def _distinct(texts: Iterable[str]) -> str:
@@ -55,6 +77,7 @@ class Reader:
         self.viewer = viewer
         self.runs = _wording.hand_index(db, viewer)
         self.mark = self.runs.mark
+        self._changed: dict[int, frozenset | None] = {}
 
     def recount(self, rows: list[dict]) -> list[dict]:
         """``search_words`` candidates with only the words this reader may read."""
@@ -76,33 +99,95 @@ class Reader:
         """Each decision's readable words, or ``None`` when nothing in it is hidden."""
         redactor = _wording.Redactor(self.db, self.viewer, index=self.runs)
         infos = redactor.load(ids)
-        key = getattr(self.db, "wording_cache_key", None) or self.db
+        who = self.viewer.identities
         with _LOCK:
-            kept = _KEPT.setdefault(key, OrderedDict())
-            known = {i: kept.get((self.viewer.identities, i)) for i in infos}
-        out: dict[str, Words | None] = {}
-        fresh = {}
+            kept = _KEPT.setdefault(self._key(), _Kept())
+            known = {i: kept.clear.get(i) or kept.readers.get((who, i)) for i in infos}
+        used = {}
         for object_id, info in infos.items():
-            state = (self.mark, redactor.fingerprint(info))
-            entry = known[object_id]
-            if entry is None or entry[0] != state:
-                shown = redactor.searchable(info)
-                answer = (
-                    None
-                    if shown is None
-                    else (_distinct(shown[0]), _distinct([*shown[0], *shown[1]]))
-                )
-                entry = (state, answer)
-                fresh[object_id] = entry
-            out[object_id] = entry[1]
+            text = redactor.fingerprint(info)
+            entry = self._current(known[object_id], info, text)
+            if entry is None:
+                answer = None
+                if not redactor.hides_nothing(info):
+                    titles, texts = redactor.searchable(info)
+                    answer = (_distinct(titles), _distinct([*titles, *texts]))
+                entry = (self.mark, text, answer)
+            used[object_id] = entry
+        self._keep(kept, used)
+        return {object_id: entry[2] for object_id, entry in used.items()}
+
+    def check(self, ids: Iterable[str]) -> None:
+        """Keep an answer for each decision that hides nothing from anyone."""
+        redactor = _wording.Redactor(self.db, self.viewer, index=self.runs)
+        used = {
+            object_id: (self.mark, redactor.fingerprint(info), None)
+            for object_id, info in redactor.load(ids).items()
+            if redactor.hides_nothing(info)
+        }
+        with _LOCK:
+            kept = _KEPT.setdefault(self._key(), _Kept())
+        self._keep(kept, used)
+
+    def _key(self) -> Any:
+        return getattr(self.db, "wording_cache_key", None) or self.db
+
+    def _current(self, entry: tuple | None, info: Any, text: int) -> tuple | None:
+        """``entry`` if it still holds, as of the private wording this reader has."""
+        if entry is None or entry[1] != text:
+            return None
+        if entry[0] == self.mark:
+            return entry
+        if entry[0] not in self._changed:
+            self._changed[entry[0]] = self.runs.changed_since(entry[0])
+        changed = self._changed[entry[0]]
+        if changed is None or _wording.shares_run(info, changed):
+            return None
+        return (self.mark, text, entry[2])
+
+    def _keep(self, kept: _Kept, used: dict[str, tuple]) -> None:
+        who = self.viewer.identities
         with _LOCK:
             # A change while this ran may have been seen in part: keep nothing.
-            if self.runs.current(self.mark):
-                for object_id, entry in fresh.items():
-                    kept[(self.viewer.identities, object_id)] = entry
-            for object_id in infos:
-                if (self.viewer.identities, object_id) in kept:
-                    kept.move_to_end((self.viewer.identities, object_id))
-            while len(kept) > KEPT:
-                kept.popitem(last=False)
-        return out
+            if not self.runs.current(self.mark):
+                return
+            for object_id, entry in used.items():
+                if entry[2] is None:
+                    kept.clear[object_id] = entry
+                    kept.clear.move_to_end(object_id)
+                    kept.readers.pop((who, object_id), None)
+                else:
+                    kept.readers[(who, object_id)] = entry
+                    kept.readers.move_to_end((who, object_id))
+                    kept.clear.pop(object_id, None)
+            for answers, most in ((kept.clear, KEPT_CLEAR), (kept.readers, KEPT)):
+                while len(answers) > most:
+                    answers.popitem(last=False)
+
+
+def warm(db: Any) -> None:
+    """Check every decision once, newest first, using at most about half of one core."""
+    with db.reader() as reader:
+        ids = [
+            row[0]
+            for row in reader.execute(
+                "SELECT id FROM registry_decisions ORDER BY created_at DESC LIMIT ?", (KEPT_CLEAR,)
+            )
+        ]
+    for start in range(0, len(ids), _WARM_BATCH):
+        began = time.monotonic()
+        with db.reader() as reader:
+            Reader(reader, _wording.NOBODY).check(ids[start : start + _WARM_BATCH])
+        time.sleep(time.monotonic() - began)
+
+
+def warm_in_background(db: Any) -> None:
+    """``warm`` on a thread of its own, so it never takes one that requests share."""
+
+    def run() -> None:
+        try:
+            warm(db)
+        except Exception:  # noqa: BLE001 - a search checks what this did not reach
+            logger.info("Stopped checking decisions for hidden words early", exc_info=True)
+
+    threading.Thread(target=run, name="readable-words", daemon=True).start()

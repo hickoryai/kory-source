@@ -248,7 +248,7 @@ def test_the_ranking_equals_one_made_from_what_the_reader_is_shown(make, monkeyp
 # ── the kept answers ─────────────────────────────────────────────────
 
 
-def kept(reg: Registry) -> dict:
+def kept(reg: Registry) -> readable_words._Kept:
     return readable_words._KEPT[getattr(reg.db, "wording_cache_key", None) or reg.db]
 
 
@@ -257,16 +257,21 @@ def test_one_readers_answer_is_never_given_to_another(make):
     typist = READERS["typist"]
     for viewer, titles in [(typist, ["Gauge B", "Kept"]), (OTHER, []), (NOBODY, [])] * 2:
         assert sorted(ranked(reg, "zeppelin", viewer)[0]) == titles
-    assert {key[0] for key in kept(reg)} == {v.identities for v in (typist, OTHER, NOBODY)}
+    # "Gauge B" hides words from some readers, so each reader has their own answer.
+    assert set(kept(reg).readers) == {
+        (v.identities, "dec_000000000001") for v in (typist, OTHER, NOBODY)
+    }
 
 
 def test_kept_answers_hold_no_hidden_word(make):
     reg = make([("Gauge B", "So {said}."), ("Gauge C", 'Pat: "{said}".'), ("Gauge D", "Zeppelin.")])
     for viewer in (OTHER, NOBODY):
         ranked(reg, "gauge zeppelin", viewer)
-    answers = [answer for _, answer in kept(reg).values()]
-    assert None in answers and len(set(answers)) > 1
-    assert not any(word in repr(answers) for word in ("zeppelin", "lantern", "kettles"))
+    answers = [entry[2] for entry in kept(reg).readers.values()]
+    assert len(answers) == 4 and None not in answers
+    assert {entry[2] for entry in kept(reg).clear.values()} == {None}
+    everything = repr([list(kept(reg).readers.items()), list(kept(reg).clear.items())])
+    assert not any(word in everything for word in ("zeppelin", "lantern", "kettles"))
 
 
 def test_kept_answers_are_bounded_and_reused(make, monkeypatch):
@@ -285,7 +290,7 @@ def test_kept_answers_are_bounded_and_reused(make, monkeypatch):
     assert ranked(reg, "gauge", OTHER) == first and len(scrubs) == 30
     monkeypatch.setattr(readable_words, "KEPT", 10)
     assert ranked(reg, "gauge", OTHER) == first
-    assert len(kept(reg)) == 10
+    assert len(kept(reg).readers) == 10
 
 
 CHANGES = {
@@ -330,7 +335,103 @@ def test_a_change_during_a_read_keeps_no_answer(make, monkeypatch):
 
     monkeypatch.setattr(wording.Redactor, "searchable", slow)
     reader.words(["dec_000000000001"])
-    assert not kept(reg)
+    assert not kept(reg).readers and not kept(reg).clear
+
+
+def checks(monkeypatch, field: str = "title") -> list[str]:
+    """The records checked for hidden words from now on."""
+    seen = []
+    check = wording.Redactor.hides_nothing
+    monkeypatch.setattr(
+        wording.Redactor,
+        "hides_nothing",
+        lambda self, info: seen.append(getattr(info, field)) or check(self, info),
+    )
+    return seen
+
+
+def test_new_private_wording_rechecks_only_records_that_share_its_words(make, monkeypatch):
+    reg = make([("Gauge A", "Plain."), ("Gauge B", f"So {ELSE}."), ("Gauge C", "So {said}.")])
+    ranked(reg, "gauge", OTHER)
+    seen = checks(monkeypatch)
+    CHANGES["private wording"](reg)
+    assert ranked(reg, "bucket", OTHER)[0] == []
+    ranked(reg, "gauge", OTHER)
+    assert set(seen) == {"Gauge B", "Typed"}
+    # Taking the wording away again brings the match back.
+    reg.db.execute("DELETE FROM registry_decisions WHERE title = 'Typed'")
+    assert ranked(reg, "bucket", OTHER)[0] == ["Gauge B"]
+
+
+def test_changes_too_old_to_know_recheck_everything(make, monkeypatch):
+    reg = make([("Gauge A", "Plain.")])
+    ranked(reg, "gauge", OTHER)
+    state = wording._INDEX[reg.db]
+    before = state.mark
+    for i in range(wording._CHANGES + 1):
+        words = " ".join(f"word{i}n{n}" for n in range(8))
+        add(reg, 9000 + i, "Typed", words, wording_source=HAND_TYPED, typed_by=TYPIST)
+        wording.hand_index(reg.db, OTHER)
+    assert state.changed(before, state.mark) is None
+    seen = checks(monkeypatch)
+    ranked(reg, "gauge", OTHER)
+    assert seen == ["Gauge A"]
+
+
+def test_one_check_serves_every_reader_when_nothing_is_hidden(make, monkeypatch):
+    reg = make([(f"Gauge {i}", "Plain.") for i in range(5)] + [("Gauge B", "So {said}.")])
+    seen = checks(monkeypatch)
+    for viewer in READERS.values():
+        assert len(ranked(reg, "gauge", viewer)[0]) == 6
+    assert sorted(seen) == [*(f"Gauge {i}" for i in range(5)), *["Gauge B"] * 3]
+
+
+def test_a_started_server_has_checked_every_record(make, monkeypatch):
+    reg = make([*corpus(3), *FILLER])
+    readable_words.warm(reg.db)
+    clear = set(kept(reg).clear)
+    assert len(clear) > 100 and not kept(reg).readers
+    seen = checks(monkeypatch, "id")
+    for query in ("zeppelin", "gauge release", "filler 7"):
+        ranked(reg, query, OTHER, limit=200)
+    assert seen and not clear & set(seen)
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_kept_answers_equal_fresh_ones_after_any_changes(make, seed):
+    rng = random.Random(seed)
+    rows = corpus(seed)
+    reg = make(rows)
+    ids = [f"dec_{i:012x}" for i in range(len(rows) + 1)]
+    typed: list[str] = []
+    for step in range(12):
+        if typed and rng.random() < 0.35:
+            gone = typed.pop(rng.randrange(len(typed)))
+            reg.db.execute("DELETE FROM registry_decisions WHERE id = ?", (gone,))
+        else:
+            # Part of a record's text, so it becomes private for some reader.
+            words = rng.choice(rows)[1].replace("{said}", SAID).split()
+            start = rng.randrange(max(1, len(words) - 6))
+            text, who = " ".join(words[start : start + 8]), rng.choice([TYPIST, "sam@example.com"])
+            number = 9000 + step
+            typed.append(add(reg, number, "Typed", text, wording_source=HAND_TYPED, typed_by=who))
+        for viewer in rng.sample(list(READERS.values()), 2):
+            some = rng.sample(ids, 60)
+            old = readable_words.Reader(reg.db, viewer).words(some)
+            saved = readable_words._KEPT.pop(reg.db)
+            assert old == readable_words.Reader(reg.db, viewer).words(some)
+            readable_words._KEPT[reg.db] = saved
+
+
+# ── the quick tests agree with the slow ones ─────────────────────────
+
+
+def test_quick_words_equal_the_placed_ones():
+    rng = random.Random(1)
+    alphabet = [*map(chr, range(128)), *"éßİıſ’“”—\u00a0\u2028ﬁ٣"]
+    for _ in range(20_000):
+        text = "".join(rng.choices(alphabet, k=20))
+        assert wording._norms(text) == [t[2] for t in wording._tokens(text)], repr(text)
 
 
 # ── judges keep every candidate ──────────────────────────────────────

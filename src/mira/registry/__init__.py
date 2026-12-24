@@ -419,9 +419,15 @@ async def _run_registry_jobs(registry: Any, interval: float, initial_delay: floa
     if registry is not None:
         # The wording index every decision read scrubs against; built once now
         # so the first person to open a decision does not wait for it.
+        # Then which decisions hide nothing, on a thread of its own.
+        from mira.registry.readable_words import warm_in_background
         from mira.registry.wording import warm_index
 
-        warm_task = asyncio.create_task(asyncio.to_thread(warm_index, registry.db))
+        def warm() -> None:
+            warm_index(registry.db)
+            warm_in_background(registry.db)
+
+        warm_task = asyncio.create_task(asyncio.to_thread(warm))
         warm_task.add_done_callback(
             lambda t: (
                 logger.warning("Building the wording index at startup failed: %s", t.exception())
