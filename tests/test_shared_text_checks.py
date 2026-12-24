@@ -75,9 +75,11 @@ class Agent(Session):
         }.get(self.client, {})
         self.fire("PostToolUse", **tool, **result, **extra)
 
-    def submit(self, text: str, value: dict | None = None, job: str = JOB) -> None:
+    def submit(self, text: str, value: dict | None = None, job: str = JOB, **more) -> None:
+        """``more`` replaces the kind and the ticket. A text with a heading is a plan here."""
+        context = {"kind": "plan" if text.startswith("#") else "ticket", "ticket": "ENG-1"} | more
         running = {"id": job, "state": "running", "pending_work": [], "decision_check": None}
-        tool = self._server_tool("check_text_decisions", {"text": text, "session": "s"})
+        tool = self._server_tool("check_text_decisions", {"text": text, "session": "s"} | context)
         self._finish(tool, value or running)
 
     def finish(self, check: dict, job: str = JOB, **page) -> None:
@@ -85,8 +87,15 @@ class Agent(Session):
         value = {"id": job, "state": "succeeded", "decision_check": check}
         self._finish(tool, value | {"next_result_offset": None} | page)
 
-    def check(self, text: str, check: dict | None = None, job: str = JOB, **page) -> None:
-        self.submit(text, job=job)
+    def check(
+        self,
+        text: str,
+        check: dict | None = None,
+        job: str = JOB,
+        about: dict | None = None,
+        **page,
+    ) -> None:
+        self.submit(text, job=job, **(about or {}))
         self.finish(check or checked(), job, **page)
 
     def ask(self, question: str, *labels: str, **more) -> dict:
@@ -182,6 +191,54 @@ def test_a_clean_check_lets_the_exact_text_through_with_no_question(reader):
     for name, call in filing_calls(reader).items():
         assert reader.denied(call) is None, name
     assert reader.denied(reader.post({"title": TITLE, "body": BODY + " And Friday."}))
+
+
+def test_a_check_counts_only_for_its_kind(reader):
+    """The same words can be a plan and a ticket, and each is compared in another way."""
+    for kind in ({"kind": "plan"}, {"kind": None}):  # A check with no kind is of a plan.
+        reader.check(TICKET, about=kind)
+        assert reader.denied(reader.post({"title": TITLE, "body": BODY}))
+    reader.check(TICKET)
+    assert reader.denied(reader.post({"title": TITLE, "body": BODY})) is None
+    reader.check(PLAN, about={"kind": "ticket"})
+    assert reader.denied(reader.offer())
+    reader.check(PLAN)
+    assert reader.denied(reader.offer()) is None
+
+
+def test_a_check_counts_only_for_the_ticket_it_named(reader):
+    child = {"title": TITLE, "body": BODY}
+    query = 'mutation { issueCreate(input: {title: "T", description: "B", parentId: "%s"}) { id } }'
+
+    def calls(parent: str) -> list[dict]:
+        text = f"linear issue create -t '{TITLE}' -d '{BODY}'"
+        return [
+            reader.post(child | {"parentId": parent}),
+            reader.post({"parentId": parent, "children": [child]}),
+            reader.shell(f"{text} --parent {parent}"),
+            reader.shell(f"{text} -p {parent}"),
+            reader.shell(f"{text} -p{parent}"),
+            reader.shell(f"linear api '{query % parent}'"),
+        ]
+
+    reader.check(TICKET)
+    reader.check("T\n\nB", job="txt_" + "b" * 32)
+    for call in calls("ENG-2"):
+        assert reader.denied(call), call
+    # The names of the ticket differ in case, or the request has only Linear's own id for it.
+    for parent in ("eng-1", "0b1c2d3e-0000-4000-8000-000000000000"):
+        for call in calls(parent):
+            assert reader.denied(call) is None, call
+
+
+def test_a_clean_check_for_another_ticket_does_not_clear_a_finding(reader):
+    scope = checked(contradictions=[finding("unrequested", "Send it on Monday.")])
+    reader.check(TICKET, scope)
+    reader.check(TICKET, job="txt_" + "b" * 32, about={"ticket": "ENG-2"})
+    child = {"title": TITLE, "body": BODY}
+    assert "does not ask for" in reader.denied(reader.post(child))
+    assert reader.denied(reader.post(child | {"parentId": "ENG-1"}))
+    assert reader.denied(reader.post(child | {"parentId": "ENG-2"})) is None
 
 
 def test_another_session_s_check_does_not_count(reader, installed, tmp_path):  # noqa: F811
@@ -814,7 +871,7 @@ def test_no_text_of_a_ticket_is_left_out(claude):
 
 
 def test_a_heading_in_a_ticket_title_is_not_a_plan_heading(claude):
-    claude.check("Do it.")
+    claude.check("Do it.", about={"kind": "plan"})
     assert claude.denied(claude.post({"title": "# Plan to approve", "body": "Do it."}))
     asked = claude.ask("## Plan to approve\n\nDo it.", "Create EPIC", "Refine the plan")
     assert claude.denied(asked) is None

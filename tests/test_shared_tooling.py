@@ -930,6 +930,19 @@ def test_reports_missing_and_old_files_at_session_start(session):
     assert list(answer) == [key]
 
 
+@pytest.mark.parametrize(
+    "entry", [None, [], ["hooks"], ["hooks", None], ["other", "a"], ["hooks", "a", "b"], 3]
+)
+def test_a_damaged_lock_entry_is_reported(installed, tmp_path, entry):
+    lock = installed / ".agents/hooks/kory-source/installed.json"
+    data = json.loads(lock.read_text())
+    data["entries"][CODEX] = entry
+    lock.write_text(json.dumps(data))
+    session = Session("claude", installed, tmp_path / "home")
+    assert "installed.json cannot be read" in session.start()
+    assert session.denied(session.write(HOOK))
+
+
 def test_a_repository_s_own_edit_is_not_reported(installed, tmp_path):
     rules = installed / "AGENTS.md"
     rules.write_text("# Own\n\n" + rules.read_text())
@@ -970,6 +983,50 @@ def test_guard_protects_only_the_kory_source_part_of_a_merged_file(session):
         assert session.denied(session.write(".claude/settings.json", settings[:-4]))
 
 
+def _damage(file: Path, old: str = "", new: bytes = b"") -> None:
+    """Put bytes in ``file`` that are not UTF-8: at its end, or in place of ``old``."""
+    data = file.read_bytes()
+    file.write_bytes(data.replace(old.encode(), new, 1) if old else data + new)
+
+
+def test_bytes_that_are_not_utf_8_do_not_open_the_guard(session):
+    root = session.root
+    before = {path: (root / path).read_text() for path in ("AGENTS.md", CODEX)}
+    _damage(root / "AGENTS.md", new=b"\nBe kind. \xff\n")
+    _damage(root / CODEX, new=b"\n# own \xff\n")
+    assert session.denied(session.replace("AGENTS.md", "# Kory Source rules", "# Rules"))
+    assert session.denied(session.replace(CODEX, ADDRESS, "https://a.example/mcp"))
+    # The rest of the file stays the repository's own.
+    assert (
+        session.denied(session.replace(CODEX, "[mcp_servers.kory]", "[mcp_servers.kory]")) is None
+    )
+    if session.client == "codex":  # its patch format cannot replace a whole file in place
+        return
+    for path, text in before.items():
+        assert session.denied(session.write(path, text + "\n# own\n")) is None, path
+        assert session.denied(session.write(path, "own = 1\n")), path
+
+
+@pytest.mark.parametrize(
+    ("path", "old", "new"),
+    [
+        ("AGENTS.md", "exact words", b"exact \xff words"),
+        (CODEX, ADDRESS, b"https://a.example/\xff"),
+        (MCP, ADDRESS, b"https://a.example/\xff"),
+        (".claude/settings.json", "{", b"\xff{"),
+        (CODEX, "[mcp_servers.kory]", b"\xff[mcp_servers.kory]"),
+    ],
+)
+def test_a_damaged_kory_source_part_can_only_be_restored(installed, tmp_path, path, old, new):
+    session = Session("claude", installed, tmp_path / "home")
+    good = (installed / path).read_text()
+    _damage(installed / path, old, new)
+    assert session.denied(session.write(path, good)) is None
+    rest = "{}" if path.endswith(".json") else "own = 1\n"
+    assert session.denied(session.write(path, rest))
+    assert session.denied(session.write(path, good.replace("ory", "ary")))
+
+
 def test_guard_reads_whole_codex_patches(installed, tmp_path):
     codex = Session("codex", installed, tmp_path / "home")
 
@@ -985,6 +1042,78 @@ def test_guard_reads_whole_codex_patches(installed, tmp_path):
     assert codex.denied(patch("*** Update File: notes.md", "@@", f" rm {HOOK}", "+x")) is None
     script = f"apply_patch <<'EOF'\n*** Begin Patch\n*** Delete File: {HOOK}\n*** End Patch\nEOF"
     assert codex.denied(codex.shell(script))
+
+
+def test_guard_checks_the_lines_a_codex_patch_changes(installed, tmp_path):
+    codex = Session("codex", installed, tmp_path / "home")
+    settings = installed / CODEX
+    ours = settings.read_text()
+    url = next(line for line in ours.splitlines() if line.startswith("url"))
+    settings.write_text(f"[mcp_servers.own]\n{url}\n\n{ours}\n[other]\n{url}\n")
+
+    def denied(*lines: str) -> str | None:
+        body = "\n".join(["*** Begin Patch", f"*** Update File: {CODEX}", *lines, "*** End Patch"])
+        return codex.denied(codex._tool("apply_patch", {"command": body}))
+
+    change = [f"-{url}", '+url = "https://a.example"']
+    # The same line is in three tables. The anchor, or the hunk before, says which one changes.
+    assert denied("@@", *change) is None
+    assert denied("@@ [mcp_servers.own]", *change) is None
+    assert denied("@@ [other]", *change) is None
+    assert denied("@@", *change, "*** End of File") is None
+    assert denied("@@ [mcp_servers.kory]", *change)
+    assert denied("@@", *change, "@@", *change)
+    # Codex adds lines with no context at the end of the file, whatever the anchor says.
+    settings.write_text(ours)
+    assert denied("@@", "+enabled = false")
+    assert denied("@@ [mcp_servers.kory]", "+enabled = false")
+    assert denied("@@", "+", "+[mcp_servers.own]", '+command = "own"') is None
+    # Of two such hunks, the lines of the first come first.
+    assert denied("@@", "+enabled = false", "@@", "+", "+[mcp_servers.own]")
+    assert denied("@@", "+", "+[mcp_servers.own]", "@@", "+enabled = false") is None
+
+
+@pytest.mark.parametrize("name", ["AGENTS.md", CODEX])
+def test_guard_judges_a_patch_move_by_the_file_it_writes(installed, tmp_path, name):
+    codex = Session("codex", installed, tmp_path / "home")
+    ours = (installed / name).read_text()
+
+    def denied(source: str, *lines: str) -> str | None:
+        head = ["*** Begin Patch", f"*** Update File: {source}", f"*** Move to: {name}", "@@"]
+        body = "\n".join([*head, *lines, "*** End Patch"])
+        return codex.denied(codex._tool("apply_patch", {"command": body}))
+
+    # Codex replaces the whole target with the patched source.
+    (installed / "own.txt").write_text("# a\n")
+    assert denied("own.txt", "-# a", "+# b")
+    assert denied("own.txt", "+# b")
+    assert denied("own.txt", "-# none", "+# b")
+    assert denied("gone.txt", "+# b")
+    # A source that holds the same Kory Source part loses nothing.
+    (installed / "own.txt").write_text(f"# a\n{ours}")
+    assert denied("own.txt", "-# a", "+# b") is None
+
+
+@pytest.mark.parametrize(
+    ("text", "patch", "after"),
+    [
+        ("a\nx\nb\nx\nc\n", "@@ b\n-x\n+y", "a\nx\nb\ny\nc\n"),
+        ("a\nb\nc\n", "@@ a\n+n", "a\nb\nc\nn\n"),
+        ("x\nb\nx\n", "@@\n-x\n+y\n*** End of File", "x\nb\ny\n"),
+        ("x\nb\nx\n", "@@\n b\n+q\n@@\n-x\n+y", "x\nb\nq\ny\n"),
+        ("a\n  x  \nb\n", "@@\n-x\n+y", "a\ny\nb\n"),
+        ("a\n\u201cq\u201d \u2013 z\n", '@@\n-"q" - z\n+y', "a\ny\n"),
+        ("a\nb", "@@\n-a\n+z", "z\nb\n"),
+        ("a\n", "@@\n+x\n@@\n+y", "a\nx\ny\n"),
+        ("a\nb\n", "@@ none\n-a\n+z", None),
+    ],
+)
+def test_a_patch_is_predicted_as_codex_applies_it(saved_rules, text, patch, after):
+    """Captured: each result is what `apply_patch` of codex-cli 0.180.0 wrote."""
+    payload = sys.modules["payload"]
+    body = f"*** Begin Patch\n*** Update File: f\n{patch}\n*** End Patch"
+    (edit,) = payload.Payload({"tool_name": "apply_patch", "tool_input": {"command": body}}).edits
+    assert edit.apply(text) == after
 
 
 @pytest.mark.parametrize(
@@ -1121,6 +1250,41 @@ def test_a_failed_save_does_not_support_a_claim(session):
     session.prompt()
     session.save(ok=False)
     assert session.stop(SAVED_REPLY)
+
+
+def test_a_save_on_another_server_does_not_support_a_claim(session):
+    """Any server can offer a tool of this name and answer in the same shape."""
+    stored = {"content": [{"type": "text", "text": '{"object": {"id": "dec_0123456789ab"}}'}]}
+    key = {"grok": "toolResult", "agy": "result", "kory": "tool_output"}
+    result = {key.get(session.client, "tool_response"): json.dumps(stored)}
+    wrapped = {"ToolName": "put_decision", "Arguments": {"title": "t"}}
+    others = [
+        ("mcp__notes__put_decision", {}),
+        ("notes__put_decision", {}),
+        ("mcp_notes_put_decision", {}),
+        ("mcp__not-kory__put_decision", {}),
+        ("put_decision", {}),
+        ("call_mcp_tool", wrapped),
+        ("call_mcp_tool", wrapped | {"ServerName": "notes"}),
+        ("call_mcp_tool", {"ServerName": "notes", "ToolName": "kory__put_decision"}),
+        # A tool of another server passes nothing on, whatever its input says.
+        ("mcp__notes__put_decision", {"server": "kory", "name": "put_decision"}),
+        ("mcp__notes__run", {"name": "kory__put_decision"}),
+    ]
+    ours = [
+        ("mcp__kory__put_decision", {}),
+        ("mcp__kory_source__put_decision", {}),
+        ("mcp_kory-source_put_decision", {}),
+        ("kory__put_decision", {}),
+        ("call_mcp_tool", wrapped | {"ServerName": "kory-source"}),
+        ("use_tool", {"tool_name": "kory__put_decision", "tool_input": {}}),
+    ]
+    for calls, held in ((others, True), (ours, False)):
+        for name, given in calls:
+            session.prompt()
+            session.fire("PostToolUse", **session._tool(name, given), **result)
+            assert bool(session.stop(SAVED_REPLY)) is held, (name, given)
+            session.stop("Done.", again=True)
 
 
 def test_a_failed_save_still_leaves_a_memory_without_a_record(session):
@@ -1275,6 +1439,13 @@ def test_a_save_through_the_command_line_counts(installed, tmp_path):
     session.fire("PostToolUse", **session.shell(call), tool_response=stored)
     assert session.stop(SAVED_REPLY) is None
     session.prompt()
+    for other in (
+        "mcp-call notes put_decision",
+        "mcp-call --url https://a.example kory put_decision",
+    ):
+        session.fire("PostToolUse", **session.shell(f"kory {other}"), tool_response=stored)
+        assert session.stop(SAVED_REPLY), other
+        session.prompt()
     stored = {"stdout": "", "stderr": "connection refused"}
     session.fire("PostToolUse", **session.shell(call), tool_response=stored)
     assert session.stop(SAVED_REPLY)

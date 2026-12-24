@@ -12,7 +12,7 @@ unchecked text by itself.
 A worker's plan report is never refused. The agent is only told when the report's
 ``Plan check:`` line is missing or is not what the check said.
 
-State holds hashes, job ids, verdicts and decision ids, never plan or ticket text.
+State holds hashes, kinds, ticket and job ids, verdicts and decision ids, never plan or ticket text.
 A judge's prompt is the one exception. It is in a private file of its own until
 the check is over, so that a separate judge reads the exact words.
 """
@@ -33,15 +33,12 @@ from posixpath import normpath
 from urllib.parse import unquote
 
 from payload import Payload
-from saved_rules import _open, _state_folder
+from saved_rules import KORY, WRAPPERS, _open, _state_folder
 from shell_commands import SHELLS, UNKNOWN, Run, Unreadable, runs, scripts
 
 _CHECK = r"(check_text_decisions|complete_text_decision_check)"
-# Any server can offer a tool of this name, so the name must say that it is Kory's.
-_KORY = r"(?:claude_ai_)?kory(?:[-_]source)?"
-_KORY_CHECK = re.compile(rf"(?:mcp__?)?{_KORY}__?{_CHECK}", re.I)
-# Only these client tools pass a call on to a server, and only these ask the owner.
-_WRAPPERS = {"call_mcp_tool", "use_tool"}
+_KORY_CHECK = re.compile(rf"(?:mcp__?)?{KORY}__?{_CHECK}", re.I)
+# Only these client tools ask the owner.
 _ASKERS = {"askuserquestion", "request_user_input", "ask_user_question", "ask_question"}
 _JOB = re.compile(r"txt_[0-9a-f]{8,64}")
 _WORK = re.compile(r"wrk_[0-9a-f]+_(?:[0-9a-f]+|s|r)")
@@ -92,6 +89,7 @@ _NAMES = (
 _CURL_HARMLESS = re.compile(
     rf"(?:(?:{_NAMES})(?=[\s=:]|$)|(?:--(?:{_NAMES})|-[HuAbEksSfLm])(?=\s|$))"
 )
+_TICKET = re.compile(r"[A-Z][A-Z0-9]*-[0-9]+", re.I)
 _TICKET_WORDS = ("createEpic", "title", "body", "description", "children", "epic")
 
 HOW_TO_CHECK = (
@@ -120,6 +118,27 @@ def _clean(text: str) -> str:
 
 def digest(text: str) -> str:
     return hashlib.sha256(_clean(text).encode("utf-8", "replace")).hexdigest()
+
+
+def ticket_id(value: object) -> str:
+    """The ticket ``value`` names, or "" when it names none that a check could name too."""
+    value = value.strip() if isinstance(value, str) else ""
+    return value.upper() if _TICKET.fullmatch(value) else ""
+
+
+def _about(checks: dict, texts: list[str], kind: str, ticket: str = "") -> list[dict]:
+    """The checks of one of ``texts`` as this ``kind``, for ``ticket`` when it is known.
+
+    Without a known ticket, a finding for any ticket comes before a clean check for another.
+    """
+    keys = {digest(text) for text in texts}
+    found = []
+    for key, check in checks.items():
+        of, _, rest = key.partition(":")
+        named, _, text = rest.rpartition(":")
+        if text in keys and of == kind and (not ticket or named == ticket):
+            found.append(check)
+    return sorted(found, key=lambda check: check.get("verdict") != "failed")
 
 
 def ticket_text(title: object, body: object) -> str:
@@ -165,7 +184,7 @@ def _check_call(payload: Payload) -> tuple[str, dict] | None:
     """The check tool this call used and what it was given, also through a wrapper tool."""
     if found := _KORY_CHECK.fullmatch(payload.tool):
         return found.group(1).lower(), payload.input
-    if payload.tool not in _WRAPPERS:
+    if payload.tool not in WRAPPERS:
         return None
     named = _get(payload.input, "toolname", "tool_name", "name")
     server = _get(payload.input, "servername", "server_name", "server")
@@ -174,7 +193,7 @@ def _check_call(payload: Payload) -> tuple[str, dict] | None:
         return None
     found = _KORY_CHECK.fullmatch(named)
     if server is not None:
-        ours = isinstance(server, str) and re.fullmatch(_KORY, server, re.I)
+        ours = isinstance(server, str) and re.fullmatch(KORY, server, re.I)
         found = (found or re.fullmatch(_CHECK, named)) if ours else None
     return (found.group(1).lower(), given) if found else None
 
@@ -283,7 +302,8 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
         if tool == "check_text_decisions":
             if not isinstance(text, str) or not text.strip():
                 return
-            key = digest(text)
+            kind = str(given.get("kind") or "plan").strip().lower()
+            key = f"{kind}:{ticket_id(given.get('ticket'))}:{digest(text)}"
             if job:
                 # Only the newest job speaks for a text. A late page of an older one is dropped.
                 for old_job in [name for name, of in jobs.items() if of == key and name != job]:
@@ -465,8 +485,7 @@ def _lacks(payload: Payload, text: str) -> str | None:
         return "it has no `## Plan to approve` heading above the plan, so its result cannot be compared."
     with _open(payload.session) as session:
         checks = session.get("checks", {})
-    known = [checks[key] for key in map(digest, _forms(plan)) if key in checks]
-    check = next((c for c in known if c.get("verdict") == "failed"), known[0] if known else {})
+    check = next(iter(_about(checks, _forms(plan), "plan")), {})
     was = _SAID.get(check.get("verdict", ""), "not checked")
     if said != was:
         return f"its line says `{said}`, but for this exact text the last check here says `{was}`."
@@ -688,10 +707,14 @@ def _plans(payload: Payload, question: Question, only: bool) -> list[tuple[str, 
 
 
 # --- Which tickets does a shell command file? ----------------------------------
-def _entries(body: dict) -> list[tuple[str, str]]:
-    """The name and checked text of each ticket in one request to the tickets route."""
+# The name, the checked text and the parent ticket, which is "" when the request names none.
+Filed = tuple[str, str, str]
 
-    def one(data: object) -> tuple[str, str]:
+
+def _entries(body: dict) -> list[Filed]:
+    """The name, checked text and parent of each ticket in one request to the tickets route."""
+
+    def one(data: object) -> Filed:
         if not isinstance(data, dict):
             raise Unreadable("a ticket in it is not an object")
         words, more = data.get("body"), data.get("description")
@@ -699,7 +722,8 @@ def _entries(body: dict) -> list[tuple[str, str]]:
             raise Unreadable("a ticket in it has a body and a different description")
         words = words or more
         text = ticket_text(data.get("title"), words)
-        return str(data["title"]).strip(), text
+        parent = ticket_id(data.get("parentId")) or ticket_id(body.get("parentId"))
+        return str(data["title"]).strip(), text, parent
 
     children = body.get("children")
     if children is not None and not isinstance(children, list):
@@ -711,7 +735,7 @@ def _entries(body: dict) -> list[tuple[str, str]]:
     return epic + [one(child) for child in children or []]
 
 
-def _request(raw: str, route: str) -> list[tuple[str, str]]:
+def _request(raw: str, route: str) -> list[Filed]:
     try:
         body = json.loads(raw)
     except ValueError:
@@ -769,7 +793,7 @@ def _several(run: Run) -> bool:
     return False
 
 
-def _hidden(run: Run, data: list[tuple[str, str]], config: bool) -> list[tuple[str, str]]:
+def _hidden(run: Run, data: list[tuple[str, str]], config: bool) -> list[Filed]:
     """What ``curl`` files when only the shell knows its URL: nothing, unless its body could."""
     why = "its URL is built by the shell"
     split = _several(run) or any(name == "--json" for name, _ in data)
@@ -803,7 +827,7 @@ def _config_sends(run: Run, path: str) -> bool:
     return not all(_CURL_HARMLESS.match(line) for line in lines if line and line[0] != "#")
 
 
-def _curl(run: Run) -> list[tuple[str, str]]:
+def _curl(run: Run) -> list[Filed]:
     """What one ``curl`` posts to a ticket route."""
     urls, data, method, unread, config = [], [], "", False, False
     configs = []
@@ -897,7 +921,7 @@ def _graphql(tokens: list[tuple[str, str]], names: dict) -> object:
     return None  # A number, a name or true: never a title or a body.
 
 
-def _linear_api(run: Run, words: list[str]) -> list[tuple[str, str]]:
+def _linear_api(run: Run, words: list[str]) -> list[Filed]:
     query, names = "", {}
     args = iter(words)
     for arg in args:
@@ -940,16 +964,16 @@ def _linear_api(run: Run, words: list[str]) -> list[tuple[str, str]]:
             if not isinstance(issue, dict) or issue.get("descriptionData"):
                 raise Unreadable("the mutation's title and description cannot be read")
             text = ticket_text(issue.get("title"), issue.get("description"))
-            found.append((str(issue["title"]).strip(), text))
+            found.append((str(issue["title"]).strip(), text, ticket_id(issue.get("parentId"))))
     if calls and not found:
         raise Unreadable("the mutation cannot be read")
     return found
 
 
-def _linear_create(run: Run, words: list[str]) -> list[tuple[str, str]]:
+def _linear_create(run: Run, words: list[str]) -> list[Filed]:
     if {"-h", "--help"} & set(words):
         return []
-    title = body = None
+    title = body = parent = None
     args = iter(words)
     for arg in args:
         name, given, value = arg.partition("=")
@@ -959,13 +983,17 @@ def _linear_create(run: Run, words: list[str]) -> list[tuple[str, str]]:
                 title = value
             else:
                 body = run.file(value) if name.endswith("-file") else value
+        elif name in ("-p", "--parent"):
+            parent = value if given else next(args, "")
+        elif re.match(r"-p\S", arg):
+            parent = arg[2:]
         elif re.match(r"-[td]\S", arg):
             title, body = (arg[2:], body) if arg[1] == "t" else (title, arg[2:])
-    return [(str(title).strip(), ticket_text(title, body))]
+    return [(str(title).strip(), ticket_text(title, body), ticket_id(parent))]
 
 
-def filings(command: str, cwd: str) -> list[tuple[str, str]]:
-    """The name and text of every ticket ``command`` files. Raises when one cannot be read."""
+def filings(command: str, cwd: str) -> list[Filed]:
+    """The name, text and parent of every ticket ``command`` files. Raises when one cannot be read."""
     found = []
     for run in runs(command, cwd):
         name, words = os.path.basename(run.words[0]), run.words[1:]
@@ -1035,18 +1063,16 @@ def _refusal(action: str, open_texts: list[tuple[str, str, dict]], client: str) 
     return "\n".join(lines)
 
 
-def _open_texts(
-    payload: Payload, texts: list[tuple[str, str]], picks: bool, plan: bool = True
-) -> list:
-    """The texts that may not go on, each with its last check."""
+def _open_texts(payload: Payload, texts: list, picks: bool, plan: bool = True) -> list:
+    """The texts that may not go on, each with its last check as a plan or as a ticket."""
     if not payload.session:
-        return [(name, text, {}) for name, text in texts]
+        return [(row[0], row[1], {}) for row in texts]
     with _open(payload.session) as session:
         checks, picked = session.get("checks", {}), session.get("picked", [])
     found = []
-    for name, text in texts:
+    for name, text, *parent in texts:
         forms = _forms(text) if plan else [text]  # A ticket's title is part of its text.
-        known = [checks.get(digest(form), {}) for form in forms]
+        known = _about(checks, forms, "plan" if plan else "ticket", *parent)
         bad = next((check for check in known if check.get("verdict") == "failed"), None)
         if bad is None and any(check.get("verdict") == "clean" for check in known):
             continue

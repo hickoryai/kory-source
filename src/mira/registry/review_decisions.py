@@ -1269,11 +1269,9 @@ def _better_chooser(current: str, incoming: str) -> str:
     def rank(label: str) -> int:
         if not label:
             return 0
-        if label in {"the coding agent", _AGENT_AUTHOR} or label.startswith(
-            ("the coding agent (", _UNNAMED_PERSON)
-        ):
+        if label in {"the coding agent", _AGENT_AUTHOR} or label.startswith(_UNNAMED_PERSON):
             return 1
-        return 2
+        return 2 if label.startswith("the coding agent (") else 3
 
     return incoming if rank(incoming) > rank(current) else current
 
