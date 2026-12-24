@@ -1337,7 +1337,8 @@ unreviewed.
 - `src/mira/auto_review/missed_pushes.py` (new): the sweep. The executor in
   `src/mira/auto_review/runner.py` starts it.
 - `src/mira/auto_review/store.py`: `enqueue_head`, which the GitHub webhook and
-  the sweep share, `heads_on_record`, and the `only_after` guard of `enqueue`.
+  the sweep share, and `heads_on_record`. `enqueue_head` queues all roles in one
+  transaction, so the insert of `enqueue` moved to `_enqueue`.
 - `src/mira/platforms/github/webhook.py`: `_auto_review_status` calls
   `enqueue_head`.
 - `src/mira/review_api/snapshot.py`: `recent_open_pulls`. No schema changes.

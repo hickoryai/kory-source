@@ -271,6 +271,31 @@ async def test_one_failing_pull_request_does_not_stop_the_others(store, github, 
     assert _states(store, MISSED) == _queued(has_posted=False)
 
 
+async def test_a_commit_queued_halfway_is_queued_whole_by_the_next_sweep(
+    store, github, sweep, monkeypatch, caplog
+):
+    _push(store, OLD)
+    github.pull(MISSED)
+    insert, roles = store._enqueue, []
+
+    def fail_second(cur, **row):
+        roles.append(row["role"])
+        if len(roles) == 2:
+            raise RuntimeError("database went away")
+        return insert(cur, **row)
+
+    monkeypatch.setattr(store, "_enqueue", fail_second)
+    await sweep.run()
+    assert "missed push sweep skipped example/project#7" in caplog.text
+    assert len(roles) == 2
+    assert not _states(store, MISSED)
+    # The older commit keeps its place until the new one is queued.
+    assert _states(store, OLD) == _queued(has_posted=False)
+
+    await sweep.run()
+    assert _states(store, MISSED) == _queued(has_posted=False)
+
+
 async def test_one_instance_sweeps_at_a_time(store, github, sweep):
     await sweep.run()
     other = _sweep(store, github, "two")
