@@ -96,6 +96,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Open streams and waiting reviews no longer slow every other request.** Each
+  open agent or workstation stream, and each review call waiting for a seat, polls
+  the database. The polls queued for one connection on the threads that all
+  requests share, so ticket reads and checks waited for a thread. Each kind of
+  poll now has two threads of its own. Poll rates, message order and answers are
+  unchanged. An MCP call that takes over 3 seconds, or is refused as busy, writes
+  one `mcp_call` JSON line with the time of each step;
+  `KORY_SOURCE_DECISION_SAVE_LOG=off` stops it too. See
+  `docs/decision-save-limits.md`.
 - **Review jobs and automatic reviews share one SQLite lock.** On SQLite the two
   stores wrote to the same connection under separate locks, so startup could fail
   with `cannot start a transaction within a transaction`. PostgreSQL and MySQL

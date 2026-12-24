@@ -247,14 +247,19 @@ _writer_lock = threading.Lock()
 
 
 def emit(save: SaveBudget) -> None:
-    """Hand the save's one line to the writer thread. Never waits for stdout."""
+    """Hand the save's one line to the writer thread."""
+    write(save.line)
+
+
+def write(make: Callable[[], dict[str, Any]]) -> None:
+    """Hand the line ``make`` returns to the writer thread. Never waits for stdout."""
     if os.environ.get(LOG_SWITCH, "").strip().lower() in LOG_OFF:
         return
     try:
-        _lines.put_nowait(json.dumps(save.line(), separators=(",", ":")) + "\n")
+        _lines.put_nowait(json.dumps(make(), separators=(",", ":")) + "\n")
         _start_writer()
     except Exception:
-        logger.debug("%s line not written", SAVE_EVENT, exc_info=True)
+        logger.debug("timing line not written", exc_info=True)
 
 
 def flush(timeout: float = 1.0) -> bool:
@@ -290,4 +295,4 @@ def _write_lines() -> None:
             sys.stdout.write(line)
             sys.stdout.flush()
         except Exception:
-            logger.debug("%s line not written", SAVE_EVENT, exc_info=True)
+            logger.debug("timing line not written", exc_info=True)

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from mira.db.url import backend, is_server
+from mira.registry import call_timing
 from mira.registry.model import RegistryError
 from mira.registry.save_budget import (
     COMMIT_SECONDS,
@@ -368,7 +369,7 @@ class RegistryDB:
     def _locked(self) -> Iterator[None]:
         """Hold the connection lock. A wait for another thread is traced."""
         if not self._lock.acquire(blocking=False):
-            with datadog.span("mira.db.lock_wait"):
+            with call_timing.step("connection_wait"), datadog.span("mira.db.lock_wait"):
                 self._lock.acquire()
         try:
             yield
@@ -502,7 +503,10 @@ class RegistryDB:
         deadline use a different connection from the same bounded idle pool.
         A caller with separate admission slots can use an unpooled connection.
         """
-        with datadog.span("mira.db.reader_checkout", tags={"mira.pooled": pooled}):
+        with (
+            call_timing.step("connection_wait"),
+            datadog.span("mira.db.reader_checkout", tags={"mira.pooled": pooled}),
+        ):
             reader = self._checkout_reader(deadline, pooled=pooled)
         healthy = False
         try:
@@ -610,7 +614,7 @@ class RegistryDB:
         return self._run_locked(sql, params)
 
     def _run_locked(self, sql: str, params: tuple | list) -> tuple[list[tuple], int]:
-        with self._locked():
+        with self._locked(), call_timing.step("database"):
             self.check_search_deadline()
             if self._discarded:
                 self._reconnect()
