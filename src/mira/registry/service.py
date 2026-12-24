@@ -5247,7 +5247,9 @@ class Registry:
         """
         readable, readable_params = _search_words_readable(viewer)
         timer = _search_words.Timer()
-        total, stale = _search_words.scope_counts(self.db, where, params)
+        total, stale, hidden = _search_words.scope_counts(
+            self.db, where, params, readable, readable_params
+        )
         timer.mark("count")
         found = _search_words.candidates(
             self.db,
@@ -5258,6 +5260,8 @@ class Registry:
             readable_params,
             _search_rank.CANDIDATE_CAP,
             stale=stale,
+            total=total,
+            hidden=hidden,
             recount=reader.recount if reader else None,
         )
         timer.mark("candidates")
@@ -5291,7 +5295,7 @@ class Registry:
         by_hits, hit_params = order
         mine = set(viewer.identities) if viewer is not None else None
 
-        def top(limit: int) -> list:
+        def top(limit: int) -> tuple[list, bool]:
             # The SQL order counts the stems each record holds, hidden or not.
             rows = self.db.execute(
                 "SELECT id, 0, confidence, created_at, title, summary, body, plain_title, "
@@ -5299,7 +5303,8 @@ class Registry:
                 f"FROM registry_decisions WHERE {where} {by_hits} LIMIT ?",  # noqa: S608
                 [*params, *hit_params, limit],
             )
-            return [(row[0], _held(terms, _scanned_text(row, mine)[1]), *row[2:]) for row in rows]
+            found = [(row[0], _held(terms, _scanned_text(row, mine)[1]), *row[2:]) for row in rows]
+            return found, len(rows) == limit
 
         def read(rows: Sequence[Sequence[Any]]) -> list[dict]:
             shown = reader.words([row[0] for row in rows]) if reader else {}
@@ -5321,9 +5326,9 @@ class Registry:
                     )
             return found
 
-        best = _search_words.best_matches(
-            top, read, _search_rank.CANDIDATE_CAP, exact=reader is None
-        )
+        # With nothing hidden the first counts are true, so no more than the cap are needed.
+        cap = _search_rank.CANDIDATE_CAP
+        best = _search_words.best_matches(top, read, cap, cap if reader is None else None)
         candidates = [
             _search_rank.Candidate(**{k: v for k, v in row.items() if k != "hits"}) for row in best
         ]

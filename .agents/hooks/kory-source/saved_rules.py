@@ -19,6 +19,7 @@ import json
 import os
 import re
 import time
+from bisect import bisect_left
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -85,18 +86,117 @@ _FAILED_SAVE = re.compile(
     re.I,
 )
 
+_CLOSERS = {'"': '"', "'": "'", "“": "”", "‘": "’", "«": "»"}
+_MARKS = "\"“”'‘’«»"
+_MASK = {ord(mark): 0xE000 + at for at, mark in enumerate(_MARKS)}
+_UNMASK = {masked: mark for mark, masked in _MASK.items()}
+# An apostrophe that stands for dropped characters: '90s, 'twas. It closes nothing, and opens a
+# quotation only when that ends after a sentence: '90 seconds passed. I saved your rule.'
+_DROPPED = re.compile(r"(?<!\w)['‘’](?:\d\ds?|tis|twas|twere|til|em)(?![\w'’])", re.I)
+
+
+def _mask_code(line: str) -> str:
+    """``line`` with the quote marks inside inline code masked.
+
+    A code span ends at the next run of backticks as long as the run that opened it.
+    """
+    runs = [found.span() for found in re.finditer(r"`+", line)]
+    closing: dict[int, list[int]] = {}
+    for start, end in runs:
+        closing.setdefault(end - start, []).append(start)
+    parts, at = [], 0
+    for start, end in runs:
+        if start < at:
+            continue
+        slash = start
+        while slash > at and line[slash - 1] == "\\":
+            slash -= 1
+        if (start - slash) % 2:
+            start += 1  # An escaped backtick opens nothing.
+        same = closing.get(end - start, [])
+        following = bisect_left(same, end)
+        if start == end or following == len(same):
+            continue
+        close = same[following]
+        parts += [line[at:end], line[end:close].translate(_MASK)]
+        at = close
+        # Step over the closing run, so it cannot open a span.
+        parts.append(line[at : at + end - start])
+        at += end - start
+    return "".join([*parts, line[at:]])
+
+
+def _hide_quoted_line(line: str) -> str:
+    """One line for ``_hide_quoted``. Reads each character a fixed number of times."""
+    line = _mask_code(line)
+    size = len(line)
+    dropped = {found.start() for found in _DROPPED.finditer(line)}
+
+    def word(at: int) -> bool:
+        return 0 <= at < size and (line[at].isalnum() or line[at] == "_")
+
+    def opens(at: int) -> bool:
+        if word(at - 1) or (at and line[at - 1] in "\"“‘'"):
+            return False
+        return line[at] not in "\"'" or (at + 1 < size and not line[at + 1].isspace())
+
+    def closes(at: int) -> bool:
+        if word(at + 1) or (at + 1 < size and line[at + 1] in "\"”’'"):
+            return False
+        return line[at] not in "\"'" or not line[at - 1].isspace()
+
+    escaped, slashes = [], 0
+    for char in line:
+        escaped.append(slashes % 2 == 1)
+        slashes = slashes + 1 if char == "\\" else 0
+
+    # From the right, so the nearest closing mark is known at each opening one. An escaped mark
+    # pairs only with an escaped one, so it is plain content inside an ordinary quotation.
+    ends: dict[int, int] = {}
+    nearest: dict[tuple[str, bool], int] = {}
+    for at in range(size - 1, -1, -1):
+        char = line[at]
+        if char in _CLOSERS and opens(at):
+            end = nearest.get((_CLOSERS[char], escaped[at]))
+            if end is not None and closes(end) and (at not in dropped or line[end - 1] in ".!?…"):
+                ends[at] = end
+        inside_word = at in dropped or (word(at - 1) and word(at + 1))
+        if char in '"”»' or (char in "'’" and not inside_word):
+            nearest[char, escaped[at]] = at
+
+    parts, done = [], 0
+    for at in sorted(ends):
+        if at < done:
+            continue
+        inner = line[at + 1 : ends[at]].strip()
+        hidden = "x" * (ends[at] + 1 - at) if re.search(r"\s", inner) else inner
+        parts += [line[done:at], hidden]
+        done = ends[at] + 1
+    return "".join([*parts, line[done:]]).translate(_UNMASK)
+
+
+def _hide_quoted(text: str) -> str:
+    """``text`` with each phrase between quote marks on one line as one meaningless word.
+
+    That word is as long as the phrase, so a "not" before the phrase comes no closer to a claim
+    after it. A single quoted word stays: ``I "saved" your rule`` is a claim. A mark inside a
+    word (I've) or after a digit (27") opens nothing, and neither does one inside inline code.
+    """
+    return "\n".join(_hide_quoted_line(line) for line in text.split("\n"))
+
 
 def claims_saved_rule(reply: str) -> bool:
     """Whether ``reply`` tells the person that a rule or memory was saved.
 
-    Code blocks and quotes are skipped. So is a reply that says the Kory Source
-    save failed, because it is honest about it.
+    Code blocks, block quotes and phrases in quote marks are skipped. Inline code is not.
+    So is a reply that says the Kory Source save failed, because it is honest about it.
     """
     text = re.sub(r"(?ms)^\s*(```|~~~).*?^\s*\1[^\n]*$", "", reply)
     lines = [line for line in text.splitlines() if not line.lstrip().startswith(">")]
-    text = "\n".join(lines).replace("**", "").replace("`", "")
-    if _FAILED_SAVE.search(text):
+    text = "\n".join(lines).replace("**", "")
+    if _FAILED_SAVE.search(text.replace("`", "")):
         return False
+    text = _hide_quoted(text).replace("`", "")
     for sentence in re.split(r"(?<=[.!?;:])\s+|\n+|,\s+(?=but\b)", text):
         for pattern in _CLAIMS:
             found = pattern.search(sentence)
