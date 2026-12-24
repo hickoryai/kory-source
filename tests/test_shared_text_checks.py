@@ -217,6 +217,7 @@ def test_a_check_counts_only_for_the_ticket_it_named(reader):
             reader.post({"parentId": parent, "children": [child]}),
             reader.shell(f"{text} --parent {parent}"),
             reader.shell(f"{text} -p {parent}"),
+            reader.shell(f"{text} -p{parent}"),
             reader.shell(f"linear api '{query % parent}'"),
         ]
 

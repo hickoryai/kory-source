@@ -116,7 +116,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Blockers of a `Role: incomplete` review of the head now count and wake it. So do inline
   Blockers when the review list cannot be read. A pull request
   that becomes ready during a poll needs a new poll. Only the Kory Source app counts for
-  the gate, and only an owner, member or collaborator can answer an opinion finding.
+  the gate (`KORY_SOURCE_APP_LOGIN` names a deployment's own app), and only an owner, member or collaborator can answer an opinion finding.
 - **A review of the changes since a reviewed head compares the two commits.** After a
   rebase it left out files that only the reviewed head had. `diff.mjs --pr` with no number
   now fails instead of reviewing the branch, and a merged decision note keeps the name of

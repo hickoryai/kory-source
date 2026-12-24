@@ -986,6 +986,8 @@ def _linear_create(run: Run, words: list[str]) -> list[Filed]:
                 body = run.file(value) if name.endswith("-file") else value
         elif name in ("-p", "--parent"):
             parent = value if given else next(args, "")
+        elif re.match(r"-p\S", arg):
+            parent = arg[2:]
         elif re.match(r"-[td]\S", arg):
             title, body = (arg[2:], body) if arg[1] == "t" else (title, arg[2:])
     return [(str(title).strip(), ticket_text(title, body), ticket_id(parent))]

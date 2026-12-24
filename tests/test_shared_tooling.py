@@ -1063,6 +1063,9 @@ def test_guard_checks_the_lines_a_codex_patch_changes(installed, tmp_path):
     assert denied("@@", "+enabled = false")
     assert denied("@@ [mcp_servers.kory]", "+enabled = false")
     assert denied("@@", "+", "+[mcp_servers.own]", '+command = "own"') is None
+    # Of two such hunks, the lines of the first come first.
+    assert denied("@@", "+enabled = false", "@@", "+", "+[mcp_servers.own]")
+    assert denied("@@", "+", "+[mcp_servers.own]", "@@", "+enabled = false") is None
 
 
 @pytest.mark.parametrize(
@@ -1075,6 +1078,7 @@ def test_guard_checks_the_lines_a_codex_patch_changes(installed, tmp_path):
         ("a\n  x  \nb\n", "@@\n-x\n+y", "a\ny\nb\n"),
         ("a\n\u201cq\u201d \u2013 z\n", '@@\n-"q" - z\n+y', "a\ny\n"),
         ("a\nb", "@@\n-a\n+z", "z\nb\n"),
+        ("a\n", "@@\n+x\n@@\n+y", "a\nx\ny\n"),
         ("a\nb\n", "@@ none\n-a\n+z", None),
     ],
 )

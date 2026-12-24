@@ -38,6 +38,8 @@ short prefix or a set `line` is not the test: `line` can be empty on a live comm
 - An incomplete review (`Role: incomplete`) is not a gate review, so keep waiting for one. Its
   Blockers count until a later gate review of this sha.
 - Only `kory-source[bot]` itself counts. Another account that quotes the label does not.
+  If your deployment has its own GitHub App, set `KORY_SOURCE_APP_LOGIN` to that app's full
+  login, such as `example-reviewer[bot]`. Then only that login counts.
 - An opinion review, or a review with no role line, does not count unless the 5/5 rule
   applies. Do not wait for an opinion review that is still running.
 - A review posted while the PR was a draft still counts after it is marked ready.

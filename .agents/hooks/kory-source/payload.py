@@ -85,7 +85,8 @@ def _apply_hunks(text: str, hunks: list[Hunk]) -> str | None:
             return None
         changes.append((at, len(old), new))
         start = at + len(old)
-    for at, size, new in sorted(changes, key=lambda change: change[0], reverse=True):
+    # Codex sorts by position and applies from the back, so at one position the last goes first.
+    for at, size, new in reversed(sorted(changes, key=lambda change: change[0])):
         lines[at : at + size] = new
     if not lines or lines[-1]:
         lines.append("")

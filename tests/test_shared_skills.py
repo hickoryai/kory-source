@@ -690,6 +690,16 @@ def test_only_the_kory_source_app_counts_for_the_gate(ship):
             assert ship.report(*args).startswith("kory_head=absent kory_blockers=0 "), login
 
 
+def test_a_deployment_can_name_its_own_app_for_the_gate(ship, monkeypatch):
+    monkeypatch.setenv("KORY_SOURCE_APP_LOGIN", "Example-Reviewer[bot]")
+    ship.state["comments"] = [ship.finding("🛑 Blocker — must fix before merge")]
+    ship.state["reviews"] = [ship.review()]
+    assert ship.report().startswith("kory_head=absent kory_blockers=0 ")
+    for item in ship.state["reviews"] + ship.state["comments"]:
+        item["user"] = {"login": "example-reviewer[bot]", "type": "Bot"}
+    assert ship.report().startswith("kory_head=present kory_blockers=1 ")
+
+
 def test_only_people_of_the_repository_can_answer_a_finding(ship):
     ship.state["reviews"] = [ship.review(role="opinion")]
     found = ship.finding("⚠️ Warning", "opinion") | {"pull_request_review_id": 1}
