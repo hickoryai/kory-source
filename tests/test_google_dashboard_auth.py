@@ -145,8 +145,12 @@ def test_incomplete_or_unsupported_provider_fails_closed(db, monkeypatch, provid
     monkeypatch.setenv("AUTH_PROVIDER", provider)
     client = make_client(db)
     assert client.get("/api/auth/config").json()["configured"] is False
-    assert client.post("/api/auth/google", json={"credential": "unused"}).status_code == 503
-    assert client.post("/api/auth/login").status_code == (404 if provider == "google" else 503)
+    google_status = 404 if provider == "iap" else 503
+    assert client.post("/api/auth/google", json={"credential": "unused"}).status_code == (
+        google_status
+    )
+    assert client.post("/api/auth/login").status_code == (503 if provider == "custom" else 404)
+    assert client.get("/api/auth/me").status_code in {401, 503}
     for path in ("/health", "/mcp", "/webhook/github"):
         assert client.get(path).status_code == 200
 

@@ -952,7 +952,7 @@ def test_decision_cursor_skips_hidden_matches_across_sql_batches(world, monkeypa
         assert bool(page["next_cursor"]) is page["has_more"]
         arguments["cursor"] = page["next_cursor"]
         if page_number == 0:
-            assert [len(batch) for batch in selections] == [200, 200]
+            assert [len(batch) for batch in selections] == [14, 200, 186]
             discarded = set().union(*selections)
         else:
             assert len(selections) == 1
@@ -1148,17 +1148,150 @@ def test_a_title_cut_inside_a_word_of_a_hidden_text_is_neutral(world):
     assert hidden["wording"]["visible"] is False
     # Punctuation alone in the other field is nothing to read.
     assert seen(title=cut, summary="...", body=TYPED)["title"] == HIDDEN
-    # One readable word in the text, and the record stays as it is.
+    # One readable word in the text keeps the text, but not the scrap in the title.
     partly = seen(title=cut, body=f"{TYPED} Weekly.")
-    assert partly["plain_title"] == f"{HIDDEN} o"
+    assert partly["title"] == HIDDEN
+    assert partly["plain_title"] == "A decision recorded on January 15, 2027"
     assert partly["plain_summary"] == partly["wording"]["text"] == f"{HIDDEN} Weekly."
     assert partly["wording"]["visible"] is True
     # The same when only the summary is readable.
-    assert seen(title=cut, summary="Weekly.", body=TYPED)["plain_title"] == f"{HIDDEN} o"
+    assert seen(title=cut, summary="Weekly.", body=TYPED)["title"] == HIDDEN
     # A title with words of its own is no scrap, and neither is a written plain title.
     own = seen(title=f"Release rule: {TYPED}", body=TYPED)
     assert own["plain_title"] == f"Release rule: {HIDDEN}"
     assert seen(title=cut, body=TYPED, plain_title="Release rule")["plain_title"] == "Release rule"
+
+
+SAID = "Always store amber gauges beside thermoregulators near the northern window"
+NOTE = f"Release note: {SAID}. Weekly checks follow."
+
+
+def _said_by_the_typist(world) -> None:
+    world["reg"].db.execute(
+        "UPDATE registry_decisions SET body = ?, updated_at = updated_at + 1 WHERE id = ?",
+        (SAID, world["spare"]),
+    )
+
+
+@pytest.mark.parametrize(
+    ("last", "shown"),
+    [
+        ("near the nor", f"Release note: {HIDDEN}"),  # inside a private word
+        ("amber gauges", f"Release note: {HIDDEN}"),  # too few private words to match
+        ("Alw", f"Release note: {HIDDEN}"),
+        ("northern window", f"Release note: {HIDDEN}"),  # exactly at the end
+        ("window. Weekly che", f"Release note: {HIDDEN} Weekly che"),  # inside a readable word
+        ("Release no", "Release no"),  # before any private word
+    ],
+)
+@pytest.mark.parametrize("field", ["body", "summary"])
+def test_a_cut_title_hides_what_its_text_hides(world, last, shown, field):
+    """HAI-16469: the start of a text shows no private word the text itself hides."""
+    reg = world["reg"]
+    _said_by_the_typist(world)
+    title = NOTE[: NOTE.index(last) + len(last)]
+    # The text may wrap where the title has a space.
+    oid = _bot_row(reg, title=title, **{field: NOTE.replace(" ", "\n ", 3)})
+    [seen] = present(reg.db, [dict(reg.get(oid))], Viewer(frozenset({OTHER})))
+    assert seen["title"] == seen["plain_title"] == shown
+    assert wording.public_titles(reg.db, [oid]) == {oid: shown}
+    assert seen["wording"]["visible"] is True and "Weekly checks" in seen[field]
+    [mine] = present(reg.db, [dict(reg.get(oid))], Viewer(frozenset({TYPIST})))
+    assert mine["title"] == mine["plain_title"] == title
+
+
+@pytest.mark.parametrize("title", ["Release note: Always store amber gau", "Gauge storage"])
+def test_a_stored_plain_title_hides_what_its_text_hides(world, title):
+    """A stored plain title is shown before the title, so it follows the same rule."""
+    reg = world["reg"]
+    _said_by_the_typist(world)
+    cut = "Release note: Always store"
+    oid = _bot_row(reg, title=title, plain_title=cut, body=NOTE)
+    other, typist = Viewer(frozenset({OTHER})), Viewer(frozenset({TYPIST}))
+    [seen] = present(reg.db, [dict(reg.get(oid))], other)
+    assert seen["plain_title"] == f"Release note: {HIDDEN}"
+    assert seen["plain_title_written"] is True
+    assert wording.public_titles(reg.db, [oid]) == {oid: seen["plain_title"]}
+    assert reg.search_count("always", viewer=other) == 0
+    [mine] = present(reg.db, [dict(reg.get(oid))], typist)
+    assert mine["plain_title"] == cut
+    # With nothing readable left, the usual stand-in shows.
+    bare = _bot_row(reg, title=title, plain_title="Always store", body=SAID)
+    [seen] = present(reg.db, [dict(reg.get(bare))], other)
+    assert seen["plain_title"] == "A decision recorded on January 15, 2027"
+    assert seen["plain_title_written"] is False
+
+
+def test_hidden_parts_past_the_title_are_not_searched():
+    words = wording._start_of("Release note: Always sto", NOTE)
+    start = NOTE.index(SAID)
+
+    def spans():
+        yield start, start + len(SAID)
+        yield len(NOTE), len(NOTE) + 5
+        raise AssertionError("read past the first hidden part beyond the title")
+
+    assert wording._spans_in_start(words, spans()) == [(start, len("Release note: Always sto"))]
+    assert wording._spans_in_start([], spans()) == []
+
+
+def test_a_title_cut_inside_a_quotation_hides_its_start(world):
+    reg = world["reg"]
+    text = 'The note says "keep all of the copper kettles warm" and more.'
+    oid = _bot_row(reg, title=text[: text.index("copp") + 4], body=text)
+    [seen] = present(reg.db, [dict(reg.get(oid))], Viewer(frozenset({OTHER})))
+    assert seen["title"] == f"The note says {HIDDEN}"
+
+
+def test_a_title_starting_both_texts_hides_what_either_hides(world):
+    reg = world["reg"]
+    _said_by_the_typist(world)
+    title = "Release note: Always store amber"
+    oid = _bot_row(reg, title=title, summary=f"{title} paint.", body=NOTE)
+    [seen] = present(reg.db, [dict(reg.get(oid))], Viewer(frozenset({OTHER})))
+    assert seen["title"] == f"Release note: {HIDDEN}"
+
+
+def test_other_titles_do_not_change(world):
+    reg = world["reg"]
+    _said_by_the_typist(world)
+    other = Viewer(frozenset({OTHER}))
+    for title, body in (
+        ("Store amber gauges", NOTE),  # not the start of its text
+        ("Release notes: Always store", NOTE),
+        ("Weekly checks fol", "Weekly checks follow the usual list."),  # nothing hidden
+        ("Weekly  checks\nfol", "Weekly checks follow the usual list."),
+    ):
+        [seen] = present(reg.db, [dict(reg.get(_bot_row(reg, title=title, body=body)))], other)
+        assert seen["title"] == seen["plain_title"] == title
+
+
+def test_search_never_matches_the_scrap_of_a_cut_title(world):
+    reg = world["reg"]
+    _said_by_the_typist(world)
+    other, typist = Viewer(frozenset({OTHER})), Viewer(frozenset({TYPIST}))
+    oid = _bot_row(reg, title="Release note: Always store amber gau", body=NOTE)
+    for word in ("gau", "amber"):
+        assert reg.search_count(word, viewer=other) == 0
+        assert reg.search_page(word, viewer=other) == ([], False)
+        found, _ = reg.search_page(word, viewer=typist)
+        assert oid in {row["id"] for row in found}
+    found, _ = reg.search_page("release", viewer=other)
+    assert oid in {row["id"] for row in found}
+
+
+def test_a_cut_title_adds_no_second_scrub_of_a_text(world, monkeypatch):
+    reg = world["reg"]
+    _said_by_the_typist(world)
+    title = "Release note: Always store amber gau"
+    oid = _bot_row(reg, title=title, body=NOTE)
+    calls = []
+    spans = wording._hidden_spans
+    monkeypatch.setattr(
+        wording, "_hidden_spans", lambda text, *a: calls.append(text) or spans(text, *a)
+    )
+    present(reg.db, [dict(reg.get(oid))], Viewer(frozenset({OTHER})))
+    assert sorted(filter(None, calls)) == sorted([title, NOTE])
 
 
 def test_a_cut_title_too_short_to_match_is_neutral_and_not_searchable(world):
@@ -1191,14 +1324,12 @@ def test_each_written_plain_field_is_scrubbed_once(world, monkeypatch):
         reg, title="Rule", body="Weekly.", plain_title="Release rule", plain_summary=TYPED
     )
     calls = []
-    plain = wording.Redactor._plain
+    spans = wording._hidden_spans
     monkeypatch.setattr(
-        wording.Redactor,
-        "_plain",
-        lambda self, info, text: calls.append(text) or plain(self, info, text),
+        wording, "_hidden_spans", lambda text, *a: calls.append(text) or spans(text, *a)
     )
     [seen] = present(reg.db, [dict(reg.get(oid))], Viewer(frozenset({OTHER})))
-    assert calls == ["Release rule", TYPED]
+    assert [calls.count(text) for text in ("Release rule", TYPED)] == [1, 1]
     assert (seen["plain_title_written"], seen["plain_summary_written"]) == (True, False)
     assert seen["plain_summary"] == PLACEHOLDER_SUMMARY
 
@@ -1231,6 +1362,43 @@ def test_search_never_matches_a_placeholder(world, match):
     )
     found, _ = reg.search_page("decision", match=match, viewer=other)
     assert [row["id"] for row in found] == [world["hand"]]
+
+
+@pytest.mark.parametrize("match", ["all", "any"])
+def test_search_never_matches_the_hidden_marker(world, match):
+    """HAI-16479: a marker word that the hidden quote also holds must not confirm it."""
+    reg = world["reg"]
+    other, typist = Viewer(frozenset({OTHER})), Viewer(frozenset({TYPIST}))
+    said = "Always store the exact amber gauge beside hidden thermoregulators"
+    reg.db.execute(
+        "UPDATE registry_decisions SET body = ?, updated_at = updated_at + 1 WHERE id = ?",
+        (said, world["spare"]),
+    )
+    quoted = f'Pat said "{said}". Review placement weekly.'
+    oid = _bot_row(
+        reg, title="Gauge rule", body=quoted, plain_title="Gauge rule", plain_summary=quoted
+    )
+    [seen] = present(reg.db, [dict(reg.get(oid))], other)
+    assert HIDDEN in seen["body"] and HIDDEN in seen["plain_summary"]
+    assert seen["plain_summary_written"] is True
+    _, client = _client(reg)
+
+    def ranked(word: str) -> list[str]:
+        result = _tool(client, _token(OTHER), "search_decisions", {"query": word})
+        assert result["isError"] is False
+        return [row["id"] for row in result["structuredContent"]["items"]]
+
+    for word in ("exact", "hidden"):
+        assert reg.search_count(word, match=match, viewer=other) == 0
+        assert reg.search_page(word, match=match, viewer=other) == ([], False)
+        assert ranked(word) == []
+        # The person still finds their own record.
+        found, _ = reg.search_page(word, match=match, viewer=typist)
+        assert world["spare"] in {row["id"] for row in found}
+    # A readable word next to the marker still matches.
+    assert reg.search_count("placement", match=match, viewer=other) == 1
+    found, _ = reg.search_page("placement", match=match, viewer=other)
+    assert [row["id"] for row in found] == ranked("placement") == [oid]
 
 
 def test_written_ignores_hidden_markers_and_punctuation():

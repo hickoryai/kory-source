@@ -147,7 +147,9 @@ async def test_the_second_ask_is_a_short_turn_on_the_same_session() -> None:
 async def test_repeated_unusable_replies_leave_the_required_check_incomplete() -> None:
     relay = _Relay([NARRATION] * (MAX_REASKS + 5))
     result = await _review(relay)
-    assert result.decision_review == DecisionReviewReceipt("v1", HEAD, "unchecked", "no_submission")
+    assert result.decision_review == DecisionReviewReceipt(
+        "v1", HEAD, "unchecked", "no_submission", only_incomplete=True
+    )
     assert result.required_check_incomplete
     assert len(relay.prompts) == 1 + MAX_REASKS
     assert relay.closes == [relay.prompts[0]["conversation_id"]]

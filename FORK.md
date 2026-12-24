@@ -711,10 +711,13 @@ does not enforce it.
 ## Dashboard sign-in and branding
 
 The dashboard's deployment-configured sign-in uses
-`src/mira/dashboard/google_auth.py`, with routing, session checks and identity
+`src/mira/dashboard/google_auth.py` and, for Identity-Aware Proxy (HAI-15680),
+`src/mira/dashboard/iap_auth.py`, with routing, session checks and identity
 storage in `src/mira/dashboard/auth.py` and `src/mira/dashboard/db.py`.
 `docs/sign-in.md` documents the provider settings and
-`tests/test_google_dashboard_auth.py` covers sign-in. The browser branding
+`tests/test_google_dashboard_auth.py` and `tests/test_iap_dashboard_auth.py`
+cover sign-in. Dashboard requests go through `apiFetch` in
+`ui/mira/src/lib/api/http.ts`, which handles IAP session expiry. The browser branding
 uses the Kory assets in `ui/mira/public/`, visible text and sign-in under
 `ui/mira/src/`, and metadata in `ui/mira/index.html`. The OpenAPI titles live
 in `src/mira/dashboard/api.py` and `src/mira/platforms/server.py`.

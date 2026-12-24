@@ -8,6 +8,7 @@ and translates it (``mira.db.mysql``).
 
 from __future__ import annotations
 
+import math
 import os
 import sqlite3
 import threading
@@ -19,6 +20,12 @@ from typing import Any
 
 from mira.db.url import backend, is_server
 from mira.registry.model import RegistryError
+from mira.registry.save_budget import (
+    COMMIT_SECONDS,
+    SaveBudget,
+    SaveTimedOut,
+    SaveUnconfirmed,
+)
 from mira.tracing import datadog
 
 # Postgres syntax; the MySQL connection translates it.
@@ -30,6 +37,7 @@ READER_POOL_SIZE = 4
 # An idle server connection older than this is checked with ``SELECT 1``
 # before reuse; one that fails is replaced.
 READER_PING_AFTER_SECONDS = 30.0
+_SQLITE_BUSY_MS = 30_000
 
 
 class DecisionSearchTimeout(RegistryError):
@@ -231,6 +239,12 @@ class RegistryDB:
     mysql = False
     _read_only = False
     _snapshot = False
+    # The save that holds the connection, and when its limits were last set.
+    _save: SaveBudget | None = None
+    _limit = 0.0
+    _limit_at = 0.0
+    # The connection was given up: open a new one before the next statement.
+    _discarded = False
 
     def __init__(
         self,
@@ -289,7 +303,7 @@ class RegistryDB:
                 isolation_level=None,
                 timeout=30.0,
             )
-            self._conn.execute("PRAGMA busy_timeout=30000")
+            self._conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_MS}")
             if search_deadline is not None:
                 self._conn.execute(f"PRAGMA busy_timeout={SEARCH_STATEMENT_MS}")
                 # Reads the current deadline, so a pooled reader honours each use's own.
@@ -360,6 +374,116 @@ class RegistryDB:
             yield
         finally:
             self._lock.release()
+
+    # ── limits of one save ────────────────────────────────────────────
+
+    @contextmanager
+    def save_limits(self, save: SaveBudget) -> Iterator[None]:
+        """Hold the connection for ``save``; every wait inside ends by its deadline.
+
+        The limits are gone when the block ends. A connection whose limits cannot
+        be taken back, or whose COMMIT stalled or failed, is discarded, so the next
+        writer never inherits either.
+        """
+        save.step("connection")
+        if not self._lock.acquire(timeout=save.remaining()):
+            raise SaveTimedOut()
+        try:
+            save.step("writes")
+            save.check()
+            self._save = save
+            self._hold_connection(save)
+            broken = False
+            try:
+                yield
+            except (SaveTimedOut, SaveUnconfirmed) as exc:
+                broken = isinstance(exc, SaveUnconfirmed)
+                raise
+            except Exception as exc:
+                if save.expired:
+                    # The database ended a wait at the limit set for this save.
+                    raise SaveTimedOut() from exc
+                raise
+            finally:
+                self._save = None
+                if self.mysql:
+                    self._conn.reconnects = True
+                    if not broken:
+                        try:
+                            self._conn.unlimit_waits()
+                        except Exception:
+                            broken = True
+                if (save.release() or broken) and self.server:
+                    self._discard()
+        finally:
+            self._lock.release()
+
+    def _hold_connection(self, save: SaveBudget) -> None:
+        """Let ``save`` cut the connection it now uses."""
+        if self.server:
+            from mira.db.postgres import pin_socket
+
+            save.hold(pin_socket(self._conn))
+        if self.mysql:
+            # Only ``_reconnect`` knows this save's time limit.
+            self._conn.reconnects = False
+
+    def _discard(self) -> None:
+        self._discarded = True
+        with suppress(Exception):
+            self._conn.close()
+
+    def _reconnect(self) -> None:
+        """Replace a dead server connection. A save connects within its own limit."""
+        from mira.db.postgres import reconnect
+
+        save = self._save
+        if save is None:
+            self._conn = reconnect(self._url or "", self._conn)
+        else:
+            save.check()
+            save.hold(None)
+            self._conn = reconnect(
+                self._url or "",
+                self._conn,
+                connect_timeout=max(2, math.ceil(save.remaining())),
+            )
+            self._hold_connection(save)
+        if self._read_only:
+            self._conn.execute(_READ_ONLY)
+        self._discarded = False
+
+    def _limit_statements(self, *, begin: bool = False) -> None:
+        """Give the save's next statement no more than the time that is left.
+
+        Renewed at most once a second. One second is the least, so a statement can
+        outlive the deadline by that much; its save still cannot commit.
+        """
+        save = self._save
+        if save is None:
+            return
+        save.check()
+        now = time.monotonic()
+        if begin or now - self._limit_at >= 1.0:
+            self._set_limit(max(1.0, save.remaining()))
+
+    def _set_limit(self, seconds: float) -> None:
+        self._limit, self._limit_at = seconds, time.monotonic()
+        if self.postgres:
+            # Also ends lock waits. SET LOCAL ends with the transaction.
+            self._conn.execute(f"SET LOCAL statement_timeout = {math.ceil(seconds * 1000)}")
+        elif self.mysql:
+            self._conn.limit_waits(math.ceil(seconds))
+
+    def _claim_commit(self) -> None:
+        """Take the save's right to commit, as the last act inside its transaction."""
+        if self._save is None:
+            return
+        self._save.check()
+        if self.postgres and self._limit != COMMIT_SECONDS:
+            # The COMMIT has its own limit, not what is left of the writes' one.
+            self._set_limit(COMMIT_SECONDS)
+        self._save.claim()
 
     def check_search_deadline(self) -> None:
         if self.search_deadline is not None and time.monotonic() >= self.search_deadline:
@@ -468,6 +592,17 @@ class RegistryDB:
         return self._run(sql, params)[1]
 
     def _run(self, sql: str, params: tuple | list) -> tuple[list[tuple], int]:
+        # Only the thread that holds the connection sees its own save here.
+        if "pg_advisory" in sql and self._depth and self._save is not None:
+            save = self._save
+            previous = save.step("db_lock")
+            try:
+                return self._run_traced(sql, params)
+            finally:
+                save.step(previous)
+        return self._run_traced(sql, params)
+
+    def _run_traced(self, sql: str, params: tuple | list) -> tuple[list[tuple], int]:
         if "pg_advisory" in sql and datadog.enabled():
             # The statement returns when the lock is granted: its time is the wait.
             with datadog.span("mira.db.advisory_lock"):
@@ -477,6 +612,13 @@ class RegistryDB:
     def _run_locked(self, sql: str, params: tuple | list) -> tuple[list[tuple], int]:
         with self._locked():
             self.check_search_deadline()
+            if self._discarded:
+                self._reconnect()
+            if self._save is not None:
+                if self._depth and self.server:
+                    self._limit_statements()
+                else:
+                    self._save.check()
             if self.server and (self._depth or self.search_deadline is not None):
                 # Inside a transaction a reconnect would silently drop the
                 # statements already run, so a dropped connection raises instead.
@@ -485,12 +627,10 @@ class RegistryDB:
                     rows = [tuple(r) for r in cur.fetchall()] if cur.description else []
                     return rows, getattr(cur, "rowcount", -1)
             if self.server:
-                from mira.db.postgres import ReconnectingCursor, reconnect
+                from mira.db.postgres import ReconnectingCursor
 
                 def _reopen() -> Any:
-                    self._conn = reconnect(self._url or "", self._conn)
-                    if self._read_only:
-                        self._conn.execute(_READ_ONLY)
+                    self._reconnect()
                     return self._conn
 
                 with ReconnectingCursor(self._conn.cursor(), on_reconnect=_reopen) as cur:
@@ -526,17 +666,55 @@ class RegistryDB:
                     finally:
                         self._depth, self._snapshot = 0, False
                 return
-            self._conn.execute("BEGIN" if snapshot else "BEGIN IMMEDIATE")
+            if self._save is not None:
+                self._begin_sqlite_save(self._save)
+            else:
+                self._conn.execute("BEGIN" if snapshot else "BEGIN IMMEDIATE")
             self._depth, self._snapshot = 1, snapshot
             try:
                 yield
+                self._claim_commit()
             except BaseException:
                 self._conn.execute("ROLLBACK")
                 raise
             else:
-                self._conn.execute("COMMIT")
+                self._commit_sqlite()
             finally:
                 self._depth, self._snapshot = 0, False
+
+    def _begin_sqlite_save(self, save: SaveBudget) -> None:
+        """BEGIN for a save: wait for another process's write only until its deadline."""
+        previous = save.step("db_lock")
+        try:
+            wait = math.ceil(save.remaining() * 1000)
+            self._conn.execute(f"PRAGMA busy_timeout={wait}")
+            self._conn.execute("BEGIN IMMEDIATE")
+        finally:
+            self._conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_MS}")
+            save.step(previous)
+
+    def _commit_sqlite(self) -> None:
+        save = self._save
+        try:
+            if save is None:
+                self._conn.execute("COMMIT")
+            else:
+                # Without WAL, another process's read makes a COMMIT wait.
+                wait = math.ceil(save.commit_remaining() * 1000)
+                self._conn.execute(f"PRAGMA busy_timeout={wait}")
+                try:
+                    self._conn.execute("COMMIT")
+                finally:
+                    self._conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_MS}")
+        except Exception as exc:
+            if save is None:
+                raise
+            if self._conn.in_transaction:
+                # Refused, not lost: take it back so nothing can commit it later.
+                self._conn.execute("ROLLBACK")
+            raise SaveUnconfirmed(save.object_id) from exc
+        if save is not None:
+            save.confirm()
 
     @contextmanager
     def _server_transaction(self, *, snapshot: bool = False) -> Iterator[None]:
@@ -547,11 +725,14 @@ class RegistryDB:
         failure after the body starts still raises: reconnecting there would
         drop statements already run.
         """
-        from mira.db.postgres import is_lost_connection, reconnect
+        from mira.db.postgres import is_lost_connection
 
+        save = self._save
         for attempt in range(2):
             started = False
             try:
+                if self._discarded:
+                    self._reconnect()
                 txn = (
                     self._conn.transaction(snapshot=snapshot)
                     if self.mysql
@@ -562,20 +743,25 @@ class RegistryDB:
                         self._conn.execute(
                             "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
                         )
+                    self._limit_statements(begin=True)
                     started = True
                     yield
+                    self._claim_commit()
+                if save is not None:
+                    save.confirm()
                 return
             except Exception as exc:
+                if save is not None and save.committing:
+                    raise SaveUnconfirmed(save.object_id) from exc
                 if (
-                    attempt
+                    isinstance(exc, SaveTimedOut)
+                    or attempt
                     or started
                     or self.search_deadline is not None
                     or not is_lost_connection(exc)
                 ):
                     raise
-                self._conn = reconnect(self._url or "", self._conn)
-                if self._read_only:
-                    self._conn.execute(_READ_ONLY)
+                self._reconnect()
 
     @contextmanager
     def import_lock(self, key: int) -> Iterator[bool]:

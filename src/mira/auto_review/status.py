@@ -363,7 +363,8 @@ def _attempts(row: StatusRow) -> tuple[int, int]:
     met both can run more often than either limit alone allows.
     """
     # The final interruption is counted when the review is skipped, not run.
-    interruptions = min(row.interrupt_count, MAX_INTERRUPTIONS - 1)
+    # A shutdown gives one back before its requeue counts one, so it can be -1.
+    interruptions = max(0, min(row.interrupt_count, MAX_INTERRUPTIONS - 1))
     attempt = 1 + interruptions + row.seat_retry_count
     left = min(
         MAX_INTERRUPTIONS - 1 - interruptions,

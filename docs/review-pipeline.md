@@ -141,6 +141,10 @@ An incomplete pass shows
 frozen head and failure reason in the review log and when results are saved
 for posting retries.
 An unchecked gate uses the existing required-check retry and status handling.
+When the decision check is the only required check that did not finish, the
+retry keeps the finished review and repeats only that check, after 30 seconds
+and then after 60 seconds. If no attempt finishes, the review is skipped and is
+not posted. Any other failure repeats the whole review.
 Existing Blockers still report failure. An unchecked opinion review continues
 to post its other findings.
 
@@ -219,3 +223,41 @@ conversation comment, not a review, and is outside this route.
 than once, when a provider's `post_review` builds
 body text, or when anything other than `review_finish.py` applies the
 confidence ceiling.
+
+## Releases and shutdowns
+
+Each instance that runs automatic reviews keeps a row in `auto_review_runners`
+with its release and start time. The release is the image version, plus the
+Cloud Run revision (`K_REVISION`) when there is one.
+
+- **A replaced instance takes no new reviews.** It is replaced while an instance
+  of another release that started later was seen in the last 60 seconds. It
+  finishes the reviews it already runs. Copies of the same release all take
+  reviews.
+- **Start order decides, not the version number.** A rollback that starts an
+  older version therefore takes over. If the rollback only sends traffic to an
+  older instance that is still running, the newer one keeps taking reviews until
+  it stops. Then the older one resumes.
+- **Every time comes from the database clock.** For an equal start time, the
+  instance with the larger id counts as the later one.
+- **If the newest instance stops, an older one resumes at once.** If it dies
+  without a clean stop, that takes about 60 seconds.
+
+An orderly shutdown does not count toward the limit of three interruptions. A
+crash, an out-of-memory kill or a frozen process never reaches the shutdown
+code, so its lease lapses and that counts. A review that a shutdown stops starts
+again from the beginning.
+
+Allow at least 10 seconds between the stop signal and the kill. That is Cloud
+Run's fixed limit and Docker's default. The server waits up to 5 seconds for
+open connections, then up to 2.5 seconds for reviews to stop. The rest is for
+database writes.
+
+Shutdown writes one text log line for each review that must start again:
+
+```text
+auto review requeued at shutdown request=ar_0123 ran_seconds=1412
+```
+
+Count the lines that share a `request` to see how often releases restarted one
+review. No limit stops that.

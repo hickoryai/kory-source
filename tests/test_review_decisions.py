@@ -815,7 +815,9 @@ def _assert_unchecked(
     result: ReviewResult, seat: _Seat, reason: str, *, called: bool = False
 ) -> None:
     assert result.decisions_section == UNCHECKED
-    assert result.decision_review == DecisionReviewReceipt("v1", HEAD, "unchecked", reason)
+    assert result.decision_review == DecisionReviewReceipt(
+        "v1", HEAD, "unchecked", reason, only_incomplete=True
+    )
     body = _review_body(result, HEAD, "gate")
     assert result.required_check_incomplete
     assert body.index(f"Reviewed head `{HEAD}`\nRole: incomplete") < body.index(UNCHECKED)
@@ -1605,7 +1607,9 @@ async def test_a_lost_session_replays_its_transcript_or_stays_unchecked(
         ("failed", "prompt_too_large", "")
     ]
     assert work[-1].id == refused[0].id or work[-1].is_close
-    assert result.decision_review == DecisionReviewReceipt("v1", HEAD, "unchecked", "model_failure")
+    assert result.decision_review == DecisionReviewReceipt(
+        "v1", HEAD, "unchecked", "model_failure", only_incomplete=True
+    )
     assert result.decisions_section == UNCHECKED
     assert result.required_check_incomplete
 

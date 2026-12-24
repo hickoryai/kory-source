@@ -7,7 +7,11 @@ programs. The Grok, agy and kory CLI ones follow the shapes in test_shared_tooli
 from __future__ import annotations
 
 import json
+import os
 import shlex
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -929,3 +933,241 @@ def test_the_state_holds_no_text(claude):
     state = "".join(p.read_text() for p in Path(claude.home, ".local").rglob("*.json"))
     assert "dec_0123456789ab" in state
     assert "report" not in state and "Monday" not in state
+
+
+# --- The judge's prompt files -------------------------------------------------------------
+
+PROMPT = "Compare the text.\n\n" + json.dumps(
+    {"decisions": {"dec_1": "Only “blue” buttons.\n$HOME"}}
+)
+
+
+def prompts(agent: Agent) -> list[Path]:
+    folder = agent.home / ".local/state/kory-source-hooks/judge-prompts"
+    return sorted(folder.iterdir()) if folder.is_dir() else []
+
+
+def note(done) -> str:
+    """What the hook tells the agent after a call. It must never refuse one."""
+    assert done.returncode == 0 and not done.stderr
+    if not done.stdout:
+        return ""
+    answer = json.loads(done.stdout)
+    assert "decision" not in answer
+    return json.dumps(answer, ensure_ascii=False)
+
+
+def hand_out(agent: Agent, work: str = "wrk_0_0", job: str = JOB, text: str = PLAN) -> str:
+    """A check that hands out one prompt. Returns what the agent is told."""
+    item = {"work_id": work, "prompt": PROMPT, "model": "auto"}
+    value = {"id": job, "state": "running", "pending_work": [item], "decision_check": None}
+    told = []
+    fire = agent.fire
+    agent.fire = lambda *a, **k: told.append(fire(*a, **k)) or told[-1]  # type: ignore[method-assign]
+    try:
+        agent.submit(text, value, job)
+    finally:
+        del agent.fire
+    return note(told[-1])
+
+
+def test_a_judge_prompt_is_saved_exactly_and_privately(reader):
+    old = os.umask(0)  # The mode must come from the hook, not from a careful umask.
+    try:
+        told = hand_out(reader)
+    finally:
+        os.umask(old)
+    [file] = prompts(reader)
+    assert file.read_text() == PROMPT
+    assert file.stat().st_mode & 0o777 == 0o600
+    assert file.parent.stat().st_mode & 0o777 == 0o700
+    assert str(file) in told and "separate" in told
+    assert "blue" not in told
+    state = [p for p in (reader.home / ".local").rglob("*") if p.is_file() and p != file]
+    assert not any("blue" in p.read_text() for p in state)
+
+
+def test_the_next_prompt_replaces_the_answered_one(claude):
+    hand_out(claude)
+    hand_out(claude, "wrk_0_1")
+    assert [file.name.endswith("wrk_0_1.txt") for file in prompts(claude)] == [True]
+
+
+@pytest.mark.parametrize("end", ["ends", "unfinished", "fails", "error", "abandoned", "replaced"])
+def test_a_prompt_file_is_deleted_when_its_check_is_over(reader, end):
+    hand_out(reader)
+    other = Agent(reader.client, reader.root, reader.home, session="s-2")
+    hand_out(other, job="txt_" + "d" * 32)
+    assert len(prompts(reader)) == 2
+    given = {"job_id": JOB, "answers": []}
+    if end == "ends":
+        reader.finish(checked())
+    elif end == "unfinished":
+        reader.finish(NOT_RUN)
+    elif end == "fails":
+        reader._finish(
+            reader._server_tool("complete_text_decision_check", given), {"error": "no such check"}
+        )
+    elif end == "error":
+        tool = reader._server_tool("complete_text_decision_check", given)
+        reader.fire("PostToolUse", **tool, error="service unavailable")
+    elif end == "abandoned":
+        reader.fire("Stop")
+    else:
+        reader.submit(PLAN, job="txt_" + "b" * 32)
+    # Another session's check goes on.
+    assert ["d" * 32 in file.name for file in prompts(reader)] == [True]
+
+
+@pytest.mark.parametrize("event", ["SessionStart", "PostToolUse", "Stop"])
+def test_any_session_deletes_a_prompt_left_for_two_hours(claude, event):
+    hand_out(claude)
+    [file] = prompts(claude)
+    other = Agent("claude", claude.root, claude.home, session="s-2")
+    fields = other.shell("ls") if event == "PostToolUse" else {}
+    os.utime(file, (time.time() - 7000,) * 2)
+    other.fire(event, **fields)
+    assert prompts(claude) == [file]
+    os.utime(file, (time.time() - 7300,) * 2)
+    other.fire(event, **fields)
+    assert prompts(claude) == []
+
+
+@pytest.mark.parametrize("place", ["checkout", "published", "open", "link"])
+def test_no_prompt_is_saved_where_others_could_read_it(claude, monkeypatch, place):
+    folder = claude.home / ".local/state/kory-source-hooks/judge-prompts"
+    if place == "checkout":
+        (claude.home / ".git").mkdir()
+    elif place == "published":
+        home = claude.home
+        monkeypatch.setattr(
+            claude, "fire", lambda *a, **k: Session.fire(claude, *a, **k), raising=False
+        )
+        config = claude.root / HOOK
+        config.write_text(
+            config.read_text().replace(
+                "sys.dont_write_bytecode = True",
+                f"sys.dont_write_bytecode = True\nimport os\nos.environ['KORY_CODE_ROOT'] = {str(home)!r}",
+            )
+        )
+    elif place == "open":
+        folder.mkdir(parents=True)
+        folder.chmod(0o755)
+    else:
+        (claude.home / "elsewhere").mkdir(mode=0o700)
+        folder.parent.mkdir(parents=True)
+        folder.symlink_to(claude.home / "elsewhere")
+    told = hand_out(claude)
+    assert not list(claude.home.rglob("*wrk_*"))
+    assert "not saved" in told and "blue" not in told
+    # The check itself still counts.
+    claude.finish(checked())
+    assert claude.denied(claude.offer()) is None
+
+
+# --- A worker's plan report ---------------------------------------------------------------
+
+REPORT = "http://127.0.0.1:${PORT}/api/agent/report"
+CLEAN = "Plan check: clean, 3 of 3 decisions compared"
+FOUND = checked(contradictions=[finding("reverses", "Add the monthly report.")])
+
+
+def send(agent: Agent, line: str, plan: str = PLAN, command: str = "") -> str:
+    """Report a plan. Returns what the hook tells the agent."""
+    file = agent.root / "report.json"
+    file.write_text(json.dumps({"summary": f"{line}\n\n## Plan to approve\n{plan}"}))
+    tool = agent.shell(command or f'curl -s -X POST "{REPORT}" -d @{file}')
+    assert agent.denied(tool) is None
+    return note(agent.fire("PostToolUse", **tool))
+
+
+def test_a_report_with_no_result_is_noted_and_never_refused(agent):
+    told = send(agent, "Here is my plan.")
+    assert "no `Plan check:` line" in told
+
+
+def test_a_true_result_needs_no_note(reader):
+    reader.check(PLAN)
+    assert send(reader, CLEAN) == ""
+    reader.check(PLAN, FOUND, job="txt_" + "b" * 32)
+    assert send(reader, "Plan check: findings, 3 of 3 decisions compared") == ""
+
+
+def test_a_check_with_no_judge_is_reported_as_not_checked_with_its_reason(reader):
+    """The check started and handed out a prompt, and nobody could judge it."""
+    hand_out(reader)
+    told = send(reader, "Plan check: not checked, none compared")
+    assert "reason" in told
+    line = "Plan check: not checked, none compared: this session has no separate judge"
+    assert send(reader, line) == ""
+    assert "not checked" in send(reader, CLEAN)
+    assert reader.denied(reader.offer())  # What needs a clean check still does.
+
+
+@pytest.mark.parametrize(
+    ("check", "line", "said"),
+    [
+        (None, CLEAN, "not checked"),
+        (NOT_RUN, CLEAN, "not checked"),
+        (FOUND, CLEAN, "findings"),
+        (FOUND, "Plan check: not checked, none compared: no judge", "findings"),
+        (checked(), "Plan check: clean, 3 of 4 decisions compared", "3 of 3"),
+        (checked(), "Plan check: clean", "3 of 3"),
+    ],
+)
+def test_a_result_the_hook_did_not_see_is_noted(reader, check, line, said):
+    if check:
+        reader.check(PLAN, check)
+    told = send(reader, line)
+    assert said in told and "dec_" not in told and "monthly" not in told
+
+
+def test_a_result_of_an_older_plan_is_noted(claude):
+    claude.check(PLAN)
+    assert "not checked" in send(claude, CLEAN, PLAN + "\n3. Add a yearly report.")
+
+
+def test_a_report_that_cannot_be_read_is_noted(claude):
+    told = send(claude, CLEAN, command=f'curl "{REPORT}" -d "$(jq -n --arg summary "$S" .)"')
+    assert "cannot read" in told
+
+
+def test_a_report_file_written_by_the_same_command_is_read(claude):
+    claude.check(PLAN)
+    file = claude.root / "report.json"
+    command = f'jq -n --rawfile summary r.md . > {file}; curl "{REPORT}" -d @{file}'
+    assert send(claude, CLEAN, command=command) == ""
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"""curl "{REPORT}" -d '{{"summary": "Ready: https://github.com/o/r/pull/7"}}'""",
+        f'S="Ready: https://github.com/o/r/pull/7"; curl "{REPORT}" -d "$(jq -n --arg s "$S" .)"',
+        "curl http://127.0.0.1/api/agent/long-run -d '{}'",
+        "grep -rn /api/agent/report docs",
+    ],
+)
+def test_other_reports_and_commands_get_no_note(claude, command):
+    assert send(claude, CLEAN, command=command) == ""
+
+
+def test_the_kory_cli_without_results_is_only_asked_for_the_line(installed, tmp_path):  # noqa: F811
+    kory = Agent("kory", installed, tmp_path / "home")
+    kory.check(PLAN)
+    assert send(kory, CLEAN) == ""
+
+
+def test_a_fault_in_the_text_checks_leaves_the_saved_rule_check(claude):
+    (claude.root / HOOK).parent.joinpath("text_checks.py").write_text("not python\n")
+    fields = {"last_assistant_message": "I've recorded this as a standing rule."}
+    done = subprocess.run(
+        [sys.executable, str(claude.root / HOOK), "Stop"],
+        input=json.dumps({"session_id": "s-1", "hook_event_name": "Stop"} | fields),
+        capture_output=True,
+        text=True,
+        env={"PATH": os.environ["PATH"], "HOME": str(claude.home)},
+        cwd=claude.root,
+        timeout=30,
+    )
+    assert json.loads(done.stdout)["decision"] == "block"
