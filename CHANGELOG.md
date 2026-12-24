@@ -128,6 +128,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **An abandoned database session no longer keeps its locks.** PostgreSQL now
+  ends a session of this app that sits idle inside a transaction for 60 seconds,
+  and the app opens a new connection in its place. The GitHub and repository
+  history imports read GitHub and Git before they open a transaction. A Linear
+  ticket edit holds its transaction while it talks to Linear, so its read now
+  ends after 30 seconds and its write after 20. When a save times out on
+  PostgreSQL, one log line names the blocking session's process id,
+  transaction age and state. MySQL has neither.
 - **Decision searches no longer stall every few minutes.** The server keeps an
   index of people's private wording and built all of it again every four to five
   minutes. That kept it busy for most of a second, so a search beside a save

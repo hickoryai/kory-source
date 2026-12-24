@@ -1173,11 +1173,20 @@ class RepositoryHistoryImporter:
                 done.add(key)
                 run["next_checkpoint"] = {**(run.get("checkpoint") or {}), "done": sorted(done)}
                 try:
+                    # Git runs before the page's transaction opens: a slow command
+                    # inside it would leave the database session idle with its locks.
+                    origins = [
+                        {} if kind == "log" else self._origins(sha, path, text, candidates)
+                        for sha, _, text, _, candidates in kept
+                    ]
+                    current = "" if kind == "log" else self.reader.show(frozen, path) or ""
                     with self.runs.page(run, self.access) as counts:
                         counts.update(self._stat_delta())
                         counts[f"units_read_{kind}"] += 1
                         counts.update(observations)
-                        for sha, old_path, text, commit, candidates in kept:
+                        for (sha, old_path, text, commit, candidates), origin in zip(
+                            kept, origins, strict=True
+                        ):
                             if kind == "log":
                                 self._log_record(run, commit, candidates, counts)
                             else:
@@ -1193,9 +1202,10 @@ class RepositoryHistoryImporter:
                                     counts,
                                     identity=identity,
                                     candidates=candidates,
+                                    origins=origin,
                                 )
                         if kind != "log":
-                            self._retire_gone(frozen, kind, path, counts)
+                            self._retire_gone(current, kind, path, counts)
                     self._mark_stats_flushed()
                     units_read[kind] += 1
                     if self.max_units and sum(units_read.values()) >= self.max_units:
@@ -1560,7 +1570,14 @@ class RepositoryHistoryImporter:
             "classification_skips"
         ] = records
 
-    def _file_record(self, run, sha, path, text, commit, counts, *, identity, candidates):
+    def _origins(self, sha: str, path: str, text: str, candidates) -> dict[int, dict]:
+        """The commit that wrote the first line of each candidate passage."""
+        if not candidates:
+            return {}
+        lines = {text.count("\n", 0, c.start) + 1 for c in candidates}
+        return self.reader.blame_many(sha, path, lines)
+
+    def _file_record(self, run, sha, path, text, commit, counts, *, identity, candidates, origins):
         from mira.index.extract import extract_symbols
 
         kind = file_kind(path)
@@ -1596,11 +1613,6 @@ class RepositoryHistoryImporter:
         def line_of(offset: int) -> int:
             return bisect_right(newlines, offset - 1) + 1
 
-        origins = (
-            self.reader.blame_many(sha, path, {line_of(c.start) for c in candidates})
-            if candidates
-            else {}
-        )
         for cand in candidates:
             line = line_of(cand.start)
             line_end = line_of(max(cand.start, cand.end - 1))
@@ -1653,13 +1665,12 @@ class RepositoryHistoryImporter:
                 identity=f"{identity}:{cand.section}" if kind == "data" else identity,
             )
 
-    def _retire_gone(self, frozen, kind, path, counts):
-        """Retire the file's records whose passage is not in the file at ``frozen``.
+    def _retire_gone(self, text, kind, path, counts):
+        """Retire the file's records whose passage is not in ``text``, the file now.
 
         History is read so an old passage keeps its evidence. Its record must
         not stay live once the file no longer says it, or no longer exists.
         """
-        text = self.reader.show(frozen, path) or ""
         changed = self.registry.follow_text(
             SOURCE_SYSTEM,
             "git_markdown" if kind == "md" else "git_source_file",

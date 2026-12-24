@@ -280,8 +280,9 @@ class GitHubHistoryImporter:
                         continue
                     done[key] = version
                     run["next_checkpoint"] = {"since": since, "done": dict(done)}
+                    listings = self._listings(repo, pr["number"])
                     with self.runs.page(run, self.access) as counts:
-                        self._pull(repo, pr, run, counts)
+                        self._pull(repo, pr, run, counts, listings)
                     # Counts only pull requests read in this call, so a resumed
                     # run always moves past the ones it already stored.
                     seen += 1
@@ -339,8 +340,9 @@ class GitHubHistoryImporter:
                         # Evidence and the advanced checkpoint commit together.
                         done.add(pr["number"])
                         run["next_checkpoint"] = {"page": page, "done": sorted(done)}
+                        listings = self._listings(repo, pr["number"])
                         with self.runs.page(run, self.access) as counts:
-                            self._pull(repo, pr, run, counts)
+                            self._pull(repo, pr, run, counts, listings)
                     if self.max_pulls and seen >= self.max_pulls:
                         complete = False
                         errors.append(f"stopped at max_pulls={self.max_pulls}; resumable")
@@ -362,7 +364,31 @@ class GitHubHistoryImporter:
 
     # one pull request
 
-    def _pull(self, repo: str, pr: dict, run: dict, counts: Counter[str]) -> None:
+    def _listings(self, repo: str, number: int) -> tuple[list, list, list]:
+        """Every issue comment, review and review comment of one pull request.
+
+        Read before the page's transaction opens: a slow GitHub answer inside it
+        would leave the database session idle while it holds its locks.
+        """
+        paths = (
+            f"/repos/{repo}/issues/{number}/comments",
+            f"/repos/{repo}/pulls/{number}/reviews",
+            f"/repos/{repo}/pulls/{number}/comments",
+        )
+        comments, reviews, inline = (
+            [item for _, items in self.client.pages(path) for item in items] for path in paths
+        )
+        return comments, reviews, inline
+
+    def _pull(
+        self,
+        repo: str,
+        pr: dict,
+        run: dict,
+        counts: Counter[str],
+        listings: tuple[list, list, list],
+    ) -> None:
+        comments, reviews, inline = listings
         number = pr["number"]
         base = (pr.get("base") or {}).get("sha") or ""
         head = (pr.get("head") or {}).get("sha") or ""
@@ -397,102 +423,99 @@ class GitHubHistoryImporter:
             withdrawn=withdrawn,
         )
         listed: set[str] = set()
-        for _, comments in self.client.pages(f"/repos/{repo}/issues/{number}/comments"):
-            for c in comments:
-                listed.add(f"{repo}#{number}/comment/{c['id']}")
-                self._record(
-                    run,
-                    counts,
-                    repo,
-                    SourceRevision(
-                        SOURCE_SYSTEM,
-                        "github_issue_comment",
-                        f"{repo}#{number}/comment/{c['id']}",
-                        c.get("body") or "",
-                        parent_source_id=f"{repo}#{number}",
-                        source_url=c.get("html_url") or "",
-                        source_labels={"user": _labels(c.get("user"))},
-                        source_version=c.get("updated_at") or "",
-                        source_created_at=to_epoch(c.get("created_at")),
-                        source_updated_at=to_epoch(c.get("updated_at")),
-                        repository=repo,
-                    ),
-                    c.get("user"),
-                    withdrawn=withdrawn,
-                )
+        for c in comments:
+            listed.add(f"{repo}#{number}/comment/{c['id']}")
+            self._record(
+                run,
+                counts,
+                repo,
+                SourceRevision(
+                    SOURCE_SYSTEM,
+                    "github_issue_comment",
+                    f"{repo}#{number}/comment/{c['id']}",
+                    c.get("body") or "",
+                    parent_source_id=f"{repo}#{number}",
+                    source_url=c.get("html_url") or "",
+                    source_labels={"user": _labels(c.get("user"))},
+                    source_version=c.get("updated_at") or "",
+                    source_created_at=to_epoch(c.get("created_at")),
+                    source_updated_at=to_epoch(c.get("updated_at")),
+                    repository=repo,
+                ),
+                c.get("user"),
+                withdrawn=withdrawn,
+            )
         self._retire_absent(run, counts, repo, number, "github_issue_comment", listed)
         listed = set()
-        for _, reviews in self.client.pages(f"/repos/{repo}/pulls/{number}/reviews"):
-            for r in reviews:
-                listed.add(f"{repo}#{number}/review/{r['id']}")
-                self._record(
-                    run,
-                    counts,
-                    repo,
-                    SourceRevision(
-                        SOURCE_SYSTEM,
-                        "github_review",
-                        f"{repo}#{number}/review/{r['id']}",
-                        r.get("body") or "",
-                        parent_source_id=f"{repo}#{number}",
-                        source_url=r.get("html_url") or "",
-                        source_labels={
-                            "state": r.get("state"),
-                            "user": _labels(r.get("user")),
-                        },
-                        source_version=r.get("submitted_at") or "",
-                        source_created_at=to_epoch(r.get("submitted_at")),
-                        repository=repo,
-                        commit_sha=r.get("commit_id") or "",
-                    ),
-                    r.get("user"),
-                    reviewer=True,
-                    withdrawn=withdrawn,
-                )
+        for r in reviews:
+            listed.add(f"{repo}#{number}/review/{r['id']}")
+            self._record(
+                run,
+                counts,
+                repo,
+                SourceRevision(
+                    SOURCE_SYSTEM,
+                    "github_review",
+                    f"{repo}#{number}/review/{r['id']}",
+                    r.get("body") or "",
+                    parent_source_id=f"{repo}#{number}",
+                    source_url=r.get("html_url") or "",
+                    source_labels={
+                        "state": r.get("state"),
+                        "user": _labels(r.get("user")),
+                    },
+                    source_version=r.get("submitted_at") or "",
+                    source_created_at=to_epoch(r.get("submitted_at")),
+                    repository=repo,
+                    commit_sha=r.get("commit_id") or "",
+                ),
+                r.get("user"),
+                reviewer=True,
+                withdrawn=withdrawn,
+            )
         self._retire_absent(run, counts, repo, number, "github_review", listed)
         listed = set()
-        for _, inline in self.client.pages(f"/repos/{repo}/pulls/{number}/comments"):
-            for c in inline:
-                listed.add(f"{repo}#{number}/review_comment/{c['id']}")
-                commit = c.get("commit_id") or ""
-                anchor = {
-                    "repository": repo,
-                    "observed_commit": commit,
-                    "path": c.get("path") or "",
-                    "line_start": int(c.get("line") or c.get("original_line") or 0),
-                    "line_end": int(c.get("line") or c.get("original_line") or 0),
-                    "resolution_method": "github_review_comment",
-                    "resolution_status": "path_only",
-                    "resolution_confidence": "medium",
-                }
-                self._record(
-                    run,
-                    counts,
-                    repo,
-                    SourceRevision(
-                        SOURCE_SYSTEM,
-                        "github_review_comment",
-                        f"{repo}#{number}/review_comment/{c['id']}",
-                        c.get("body") or "",
-                        parent_source_id=f"{repo}#{number}",
-                        source_url=c.get("html_url") or "",
-                        source_labels={
-                            "path": c.get("path"),
-                            "line": c.get("line"),
-                            "original_commit_id": c.get("original_commit_id"),
-                            "in_reply_to_id": c.get("in_reply_to_id"),
-                            "user": _labels(c.get("user")),
-                        },
-                        source_version=c.get("updated_at") or "",
-                        source_created_at=to_epoch(c.get("created_at")),
-                        source_updated_at=to_epoch(c.get("updated_at")),
-                        repository=repo,
-                        commit_sha=commit,
-                    ),
-                    c.get("user"),
-                    anchor=anchor if anchor["path"] else None,
-                    withdrawn=withdrawn,
-                )
+        for c in inline:
+            listed.add(f"{repo}#{number}/review_comment/{c['id']}")
+            commit = c.get("commit_id") or ""
+            anchor = {
+                "repository": repo,
+                "observed_commit": commit,
+                "path": c.get("path") or "",
+                "line_start": int(c.get("line") or c.get("original_line") or 0),
+                "line_end": int(c.get("line") or c.get("original_line") or 0),
+                "resolution_method": "github_review_comment",
+                "resolution_status": "path_only",
+                "resolution_confidence": "medium",
+            }
+            self._record(
+                run,
+                counts,
+                repo,
+                SourceRevision(
+                    SOURCE_SYSTEM,
+                    "github_review_comment",
+                    f"{repo}#{number}/review_comment/{c['id']}",
+                    c.get("body") or "",
+                    parent_source_id=f"{repo}#{number}",
+                    source_url=c.get("html_url") or "",
+                    source_labels={
+                        "path": c.get("path"),
+                        "line": c.get("line"),
+                        "original_commit_id": c.get("original_commit_id"),
+                        "in_reply_to_id": c.get("in_reply_to_id"),
+                        "user": _labels(c.get("user")),
+                    },
+                    source_version=c.get("updated_at") or "",
+                    source_created_at=to_epoch(c.get("created_at")),
+                    source_updated_at=to_epoch(c.get("updated_at")),
+                    repository=repo,
+                    commit_sha=commit,
+                ),
+                c.get("user"),
+                anchor=anchor if anchor["path"] else None,
+                withdrawn=withdrawn,
+            )
         self._retire_absent(run, counts, repo, number, "github_review_comment", listed)
 
     def _retire_absent(

@@ -1312,3 +1312,19 @@ call of its process needs.
   transcript that lost a deadlock stored again.
 - `src/mira/db/postgres.py`: a refused lock is not a lost connection.
   `src/mira/db/mysql.py`: the same limits and errors on MySQL. No schema changes.
+
+## Abandoned transactions and save blockers (HAI-16520)
+
+A database session that stopped inside a transaction kept its locks until its
+socket was noticed, and a save that timed out said nothing about who held it up.
+
+- `src/mira/db/postgres.py`: every PostgreSQL connection limits how long it may
+  sit idle in a transaction. `src/mira/registry/db.py` replaces one the server
+  ended for that.
+- `src/mira/registry/blockers.py` (new): the log line of a save that timed out.
+  `service.py` calls it, and `save_budget.py` keeps the lock being waited for.
+- `src/mira/registry/github_history.py` and `repository_history.py`: GitHub and
+  Git are read before the page's transaction opens.
+- `src/mira/registry/linear.py`: the two Linear calls of a ticket edit, made
+  inside its transaction, end by wall clock. No upstream file and no schema
+  changes.

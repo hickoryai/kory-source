@@ -1009,3 +1009,37 @@ def test_a_passage_rewritten_in_a_file_is_retired_and_the_kept_one_stays(reg, ch
     now = design()
     assert now["Registry rows carry a corpus id."] == ("recorded", "")
     assert now["Merges are realization only."] == ("retired", "source_retired")
+
+
+# ── outside calls stay out of write transactions (HAI-16520) ────────────
+
+
+def test_github_is_read_outside_a_transaction(reg, fake):
+    # A wait for GitHub inside one would leave the database session idle.
+    inside: list[bool] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        inside.append(reg.db.in_transaction)
+        return fake.handler(request)
+
+    client = GitHubReadClient("ghp_test", http=httpx.Client(transport=httpx.MockTransport(handler)))
+    GitHubHistoryImporter(reg, client, access=rp.operator(), repos=[REPO]).run(apply=True)
+    assert _decisions(reg)
+    assert inside and not any(inside)
+
+
+def test_git_is_read_outside_a_transaction(reg, checkout, monkeypatch):
+    repo, shas = checkout
+    real = GitReader.git
+    inside: list[tuple[str, bool]] = []
+
+    def git(self, *args, **kwargs):
+        inside.append((args[0], reg.db.in_transaction))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(GitReader, "git", git)
+    RepositoryHistoryImporter(
+        reg, GitReader(repo), repo=REPO, access=rp.operator(), commit=shas[1]
+    ).run(apply=True)
+    assert {"blame", "show"} <= {name for name, _ in inside}
+    assert not [name for name, held in inside if held]
