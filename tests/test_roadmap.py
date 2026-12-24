@@ -714,3 +714,74 @@ def test_the_behind_filter_includes_off_track(reg):
     assert view.rm.track("desk").word == "Off track"
     found = roadmap_read.initiatives(view, {}, "behind", "")
     assert "desk" in [i["key"] for g in found["groups"] for i in g["initiatives"]]
+
+
+def test_new_this_week_counts_only_what_due_in_use_counts(reg):
+    load(reg)
+    NOW[0] = at("2031-04-17")
+    roadmap_read.write_snapshots(reg.db, NOW[0])
+    facts(reg)
+    early = row_id(reg, "cp-weekend")  # in use, though not due until July
+    reg.db.execute(
+        "UPDATE roadmap_items SET shipped_at = ? WHERE id = ?", [at("2031-04-18"), early]
+    )
+    add(reg, "user_tests", item_id=early, result="pass", tested_at=at("2031-04-18"))
+    add(reg, "proofs", item_id=early, seen_at=at("2031-04-19"), met=1, used_by="1 shop")
+    NOW[0] = at("2031-04-20")
+    answer = client(reg).get("/api/registry/roadmaps/library/overview").json()["answers"]
+    assert answer["due_in_use"]["in_use"] == 1
+    assert answer["due_in_use"]["new_this_week"] == 1
+
+
+def test_a_reload_removes_the_values_the_file_no_longer_lists(reg):
+    load(reg)
+    reg.db.execute(
+        "INSERT INTO roadmap_measure_values (id, initiative_id, measured_on, measured_value, "
+        "source, origin, recorded_at) SELECT 'rdv_feed', initiative_id, '2031-03-01', 10, "
+        "'Feed', 'feed', recorded_at FROM roadmap_measure_values"
+    )
+    changed = files()
+    desk = changed[1]["initiatives"][0]["initiatives"][0]
+    desk["measure"]["values"] = [{"on": "2031-04-01", "value": 30}]
+    report = load(reg, changed)[1]
+    assert report["counts"]["values"] == {"added": 1, "changed": 0, "removed": 1, "kept": 1}
+    stored = reg.db.execute("SELECT measured_on FROM roadmap_measure_values ORDER BY 1")
+    assert [r[0] for r in stored] == ["2031-03-01", "2031-04-01"]
+    del desk["measure"]["values"]
+    assert load(reg, changed)[1]["counts"]["values"]["removed"] == 1
+    assert count(reg, "measure_values") == 1  # the feed's value stays
+
+
+@pytest.mark.parametrize("number", [float("nan"), float("inf"), -float("inf"), 10**400])
+@pytest.mark.parametrize("field", ["start", "target", "value"])
+def test_a_number_that_cannot_be_stored_is_refused(field, number):
+    library = files()[1]
+    measure = library["initiatives"][0]["initiatives"][0]["measure"]
+    (measure["values"][0] if field == "value" else measure)[field] = number
+    with pytest.raises(RegistryError, match="finite number"):
+        roadmap_import.parse_file(library)
+
+
+@pytest.mark.parametrize(("origin", "left"), [("file", 0), ("person", 1)])
+def test_a_kept_item_loses_the_conflict_note_the_file_made(reg, origin, left):
+    load(reg)
+    holds = row_id(reg, "dl-holds")
+    reg.db.execute(
+        "UPDATE roadmap_conflict_notes SET origin = ? WHERE item_id = ?", [origin, holds]
+    )
+    reg.db.execute(
+        "INSERT INTO roadmap_date_moves (id, subject_id, from_on, to_on, moved_by, moved_at) "
+        "VALUES ('t_move', ?, '2031-08-01', '2031-09-01', 'operator:test', ?)",
+        [holds, reg.clock()],
+    )
+    changed = files()
+    for top in changed[1]["initiatives"]:
+        for initiative in top.get("initiatives", []):
+            initiative["items"] = [i for i in initiative["items"] if i["key"] != "dl-holds"]
+    for milestone in changed[1]["milestones"]:
+        for step in milestone.get("journey", []):
+            step["items"] = [k for k in step.get("items", []) if k != "dl-holds"]
+    changed[1]["conflicts"] = []
+    report = load(reg, changed)[1]
+    assert report["kept_items"] == ["dl-holds"]
+    assert one(reg, "SELECT COUNT(*) FROM roadmap_conflict_notes WHERE item_id = ?", holds) == left

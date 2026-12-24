@@ -543,3 +543,21 @@ def test_the_chain_stays_fast_when_needs_fan_in():
             if n:
                 needs += [rs.Need(f"{below}{n - 1}", f"{side}{n}") for below in "ab"]
     assert len(roadmap(*items, milestones=[ms], needs=needs).chain("M1")) == 40
+
+
+@pytest.mark.parametrize("status", ["waiting", "new_system", ""])
+def test_a_shipped_item_gets_no_planning_row(status):
+    made = item(
+        shipped_on=ago(1),
+        brief=rs.Brief(status=status, drafted_on=ago(4)),
+        conversations=[rs.Conversation(role="lead", planned_on=ago(3))],
+    )
+    kinds = [r["type"] for r in roadmap(made).needs_you() if r.get("item")]
+    assert kinds == ["User test to run"]
+
+
+def test_a_shipped_item_gets_no_planning_row_before_the_start():
+    shipped = item(kind=rs.DELIVERABLE, shipped_on=ago(1), proposed=True)
+    made = roadmap(shipped, starts_on=date(2031, 1, 1), initiatives=[initiative()])
+    kinds = {r["type"] for r in made.needs_you()}
+    assert not kinds & {"Briefs", "Proof", "Dates", "First due"}

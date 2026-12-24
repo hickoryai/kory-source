@@ -82,6 +82,9 @@ The load file can also carry a written conflict.
   changed item or initiative owner is kept in history.
 - A row that the file no longer lists is removed. A row with history is kept and
   named in `kept_items`, `kept_initiatives` or `kept_milestones`.
+  A measure value the file stops listing is removed too, so keep every value
+  the file should still count. A kept item loses the conflict note the file
+  made.
 - `removed_needs` names each item of another roadmap that needed a removed item.
 - `work_not_found` and `map_jobs_not_found` name links whose other end is not in
   the registry yet. The links are stored and apply when it arrives.

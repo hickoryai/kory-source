@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import sys
 import time
@@ -101,7 +102,13 @@ def _date(value: Any, where: str, *, required: bool = False) -> str:
 def _number(value: Any, where: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise RegistryError(f"{where} must be a number")
-    return float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        number = math.inf
+    if not math.isfinite(number):
+        raise RegistryError(f"{where} must be a finite number")
+    return number
 
 
 def _flag(value: Any, where: str) -> int:
@@ -617,6 +624,15 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
                     counts["values"]["kept"] += 1
                 continue
             _upsert(db, "roadmap_measure_values", "rdv", row, values, counts["values"])
+        listed = {value["on"] for value in measure["values"]}
+        for on, row in stored.items():
+            if on in listed:
+                continue
+            if row["origin"] != "file":
+                counts["values"]["kept"] += 1
+                continue
+            _delete(db, "roadmap_measure_values", "id", row["id"])
+            counts["values"]["removed"] += 1
         _sync_links(
             db,
             "roadmap_map_links",
@@ -715,6 +731,16 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
         if _has_history(db, row):
             report["kept_items"].append(key)
             holding.add(row["initiative_id"])
+            # The file can no longer name this item, so no later load could clear its note.
+            if db.execute(
+                "SELECT 1 FROM roadmap_conflict_notes WHERE item_id = ? AND origin = 'file'",
+                [row["id"]],
+            ):
+                db.execute(
+                    "DELETE FROM roadmap_conflict_notes WHERE item_id = ? AND origin = 'file'",
+                    [row["id"]],
+                )
+                counts["conflicts"]["removed"] += 1
             continue
         # Another roadmap may be waiting for this item: say which of its items.
         for road, other in db.execute(

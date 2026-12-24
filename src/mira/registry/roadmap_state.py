@@ -838,7 +838,8 @@ class Roadmap:
         rows: list[dict] = []
         leaves = self.leaf_initiatives()
         parents = [i for i in self.initiatives.values() if self.children.get(i.key)]
-        deliverables = [o for o in self.items.values() if o.kind == DELIVERABLE]
+        unshipped = [o for o in self.items.values() if not self.state(o.key).shipped]
+        deliverables = [o for o in unshipped if o.kind == DELIVERABLE]
 
         def add(kind: str, n: int, title: str, detail: str = "") -> None:
             if n:
@@ -856,12 +857,12 @@ class Roadmap:
         add("Briefs", n, f"Write a brief for {plural(n, 'deliverable')}", "needed before building")
         n = sum(1 for o in deliverables if not o.brief.proof_check)
         add("Proof", n, f"Define a proof check for {plural(n, 'deliverable')}")
-        n = sum(1 for o in self.items.values() if o.proposed)
+        n = sum(1 for o in unshipped if o.proposed)
         add("Dates", n, f"Agree {plural(n, 'proposed date')}", "marked with a ?")
         for c in self.conflicts():
             rows.append(self._item_row("Conflict", c["item"], c["text"]))
-        if self.items:
-            first = min(self.items.values(), key=lambda o: (o.due_on, o.order))
+        if unshipped:
+            first = min(unshipped, key=lambda o: (o.due_on, o.order))
             ini = self.initiatives.get(first.initiative)
             rows.append(
                 self._row(
@@ -899,7 +900,7 @@ class Roadmap:
                     )
         by_date = sorted(states, key=lambda p: (p[0].due_on, p[0].order))
         for o, z in by_date:
-            if z.brief == "new_system":
+            if z.brief == "new_system" and not z.shipped:
                 days = (today - o.brief.drafted_on).days if o.brief.drafted_on else None
                 row = self._item_row("New system proposed", o.key, o.brief.proposes, days=days)
                 rows.append(row | {"owner": self.leader})
@@ -907,7 +908,7 @@ class Roadmap:
             rows.append(self._item_row("Conflict", c["item"], c["text"]))
         for o, z in by_date:
             talks_held = all(c.held_on and c.held_on <= today for c in o.conversations)
-            if z.brief == "waiting" and talks_held:
+            if z.brief == "waiting" and talks_held and not z.shipped:
                 days = (today - o.brief.drafted_on).days if o.brief.drafted_on else None
                 rows.append(
                     self._item_row("Brief to approve", o.key, f"due {self.date_text(o)}", days=days)
@@ -958,7 +959,7 @@ class Roadmap:
                     )
                 )
         for o, z in by_date:
-            if z.brief != "approved" and o.due_on >= today:
+            if z.brief != "approved" and o.due_on >= today and not z.shipped:
                 open_talks = [c for c in o.conversations if not (c.held_on and c.held_on <= today)]
                 talk = next((c for c in open_talks if c.planned_on and c.planned_on <= today), None)
                 if talk is None and z.brief == "waiting":

@@ -463,9 +463,12 @@ class View:
             "next": rm.next_action(key),
         }
 
+    def due(self, keys: list[str]) -> list[str]:
+        return [k for k in keys if self.rm.all_items[k].due_on <= self.today]
+
     def step_counts(self, keys: list[str]) -> dict:
         states = [self.rm.state(k) for k in keys]
-        due = [k for k in keys if self.rm.all_items[k].due_on <= self.today]
+        due = self.due(keys)
         return {
             "total": len(keys),
             "due": len(due),
@@ -844,10 +847,10 @@ def overview(view: View, fleet: dict) -> dict:
     leaves = [i.key for i in rm.leaf_initiatives()]
     targets = [rm.target(k).word for k in leaves]
     tracks = [rm.track(k).word for k in leaves]
-    counts = view.step_counts([k for top in rm.children.get("", []) for k in rm.counted(top)])
-    newly = sum(
-        1 for r in changed["rows"] if r["type"] == "In use" and r.get("item_kind") == rs.CHECKPOINT
-    )
+    steps = [k for top in rm.children.get("", []) for k in rm.counted(top)]
+    counts = view.step_counts(steps)
+    due_in_use = {k for k in view.due(steps) if rm.state(k).live}
+    newly = sum(1 for r in changed["rows"] if r["type"] == "In use" and r.get("item") in due_in_use)
     nxt = rm.next_milestone()
     return {
         **_head(view),
