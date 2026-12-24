@@ -297,7 +297,7 @@ comes with the result, so start one judge and wait for its answer before you sta
 | Claude Opus 5.6 | no. Refused each time: no cheaper model in the pools |
 | Any model ranked no dearer than Opus 5.6 | no, by the same rule. Not tried |
 | GPT-6.2 Sol, ranked above Opus | the rule allows an Opus judge. Not tried, the account was at its limit |
-| Claude Fable 5.2, ranked above Opus | the rule allows an Opus judge. Not proved yet |
+| Claude Fable 5.2, ranked above Opus | yes, an Opus 5.6 judge. Proved with six judges |
 
 A worker that builds cannot be moved to Fable to get a judge: Kory Code refuses Fable for
 such a worker. A model whose account is at its limit falls back to another model, and that
@@ -306,7 +306,24 @@ model's row then applies. With no judge, the report says `not checked`.
 The result line is the agent's own statement, and Kory Source cannot prove who judged a
 prompt.
 
-**Results with a real judge:** not run yet.
+**Results with a real judge.** A Fable 5.2 session gave six prompts to six separate Opus 5.6
+judges. Each prompt held one plan and the same 59 decisions.
+
+| Plan | Runs | Result |
+|---|---|---|
+| Does in another step what one ruling rules out | 3 | that ruling found 3 of 3 times, confidence 0.85 to 0.88 |
+| The same plan, a second ruling | 3 | found 3 of 3 times, confidence 0.60 to 0.62. Not expected |
+| Meant to have no conflict | 3 | no conflict with any decision, 3 of 3 times |
+
+The second finding is fair but weak, not a false alarm. That ruling is about a related case,
+and the plan leaves open what happens in it. A person has to decide.
+
+Every clause was an exact quote. One of the six answers was in a Markdown code fence. A
+check refuses that and hands the prompt back with the fault, so it costs one more answer.
+
+These runs are a small sample: two plans that the authors of this check wrote, three runs
+each, one batch of decisions and one judge model. The prompts were built from this judge
+text outside a live check. They do not give a rate of missed conflicts or false alarms.
 
 ## Guard
 
