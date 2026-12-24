@@ -669,7 +669,7 @@ class AppDatabase:
         self._sqlite_conn: sqlite3.Connection | None = None
         self._sqlite_lock = threading.Lock()
         self._repository_lock = threading.RLock()
-        self._google_nonce_key: bytes | None = None
+        self._deployment_secrets: dict[str, bytes] = {}
 
         kind = backend(url)
         if kind == "sqlite":
@@ -1123,16 +1123,16 @@ class AppDatabase:
 
     _GOOGLE_NONCE_SECRET_KEY = "google_nonce_secret"
 
-    def _google_nonce_secret(self) -> bytes:
-        """The HMAC key for sign-in nonces: one random value per deployment.
+    def deployment_secret(self, name: str) -> bytes:
+        """The HMAC key stored as ``name``: one random value per deployment.
 
         Created on first use and shared through the settings table, so every
-        replica and restart accepts the same nonces.
+        replica and restart accepts what another one signed.
         """
-        if self._google_nonce_key is not None:
-            return self._google_nonce_key
+        if (known := self._deployment_secrets.get(name)) is not None:
+            return known
         sql = "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING"
-        params = (self._GOOGLE_NONCE_SECRET_KEY, secrets.token_urlsafe(32))
+        params = (name, secrets.token_urlsafe(32))
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
             with self._sqlite_conn:
@@ -1141,15 +1141,17 @@ class AppDatabase:
             with self._pg_cursor() as cur:
                 cur.execute(sql.replace("?", "%s"), params)
         # Read back so concurrent first uses all settle on the stored value.
-        value = self.get_setting(self._GOOGLE_NONCE_SECRET_KEY)
+        value = self.get_setting(name)
         if not value:
-            raise RuntimeError("Google sign-in nonce key is missing")
-        self._google_nonce_key = value.encode()
-        return self._google_nonce_key
+            raise RuntimeError(f"deployment secret {name} is missing")
+        self._deployment_secrets[name] = value.encode()
+        return self._deployment_secrets[name]
 
     def _google_nonce_mac(self, payload: str) -> str:
         digest = hmac.new(
-            self._google_nonce_secret(), f"google-nonce.{payload}".encode(), hashlib.sha256
+            self.deployment_secret(self._GOOGLE_NONCE_SECRET_KEY),
+            f"google-nonce.{payload}".encode(),
+            hashlib.sha256,
         ).digest()
         return base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
 

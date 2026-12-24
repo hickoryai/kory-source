@@ -18,6 +18,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   dedicated workstation takes one ticket for each free checkout, and any other
   takes one once its owner allows it. Unset, dispatch works as before (migration
   036). See `docs/worker-pool.md`.
+- **An agent can judge a question's decision matches and get a cited answer.**
+  With `judge: true` and a `repo`, `ask_source_question` returns up to 8 matches
+  as a task. The agent judges them on its own seat and calls again with exact
+  quotes. Only a person's record can give the verdict `conflict`. With `judge`, a
+  question with paths gets the search too, so a ruling is found whatever paths it names.
+  Matches show their repository, and `judgment_status` tells unjudged matches, no
+  match and a failed search apart. Without `judge`, a question with paths is
+  unchanged. See `docs/source-questions.md`.
 - **A seat worker can name its workstation.** Set `KORY_CODE_ROOT` in the seat
   worker's environment to the relay's data folder. Each poll then carries the
   workstation's short-lived association token beside the shared one, so a

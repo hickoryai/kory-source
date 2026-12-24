@@ -252,6 +252,25 @@ class QuestionService:
 
     # ── entry points ──────────────────────────────────────────────────
 
+    @staticmethod
+    def resolve(
+        question: str, repo: str | None, pr_number: int | None
+    ) -> tuple[str | None, int | None]:
+        """The repository and pull request a question is about, also from its own words."""
+        ref = _PR_REF.search(question)
+        if pr_number is None and ref:
+            return repo or ref["repo"], int(ref["num"])
+        return repo, pr_number
+
+    @staticmethod
+    def reads_history(
+        question: str, repo: str | None, pr_number: int | None, paths: Any, symbols: Any
+    ) -> bool:
+        """Whether ``ask`` answers a resolved question from these paths' or symbols' history."""
+        if not repo or not (paths or symbols):
+            return False
+        return pr_number is None or _OVERRIDE_Q.search(question) is None
+
     async def ask(
         self,
         question: str,
@@ -265,17 +284,14 @@ class QuestionService:
     ) -> dict:
         self._require(access)
         question = (question or "").strip()
-        ref = _PR_REF.search(question)
-        if pr_number is None and ref:
-            pr_number = int(ref["num"])
-            repo = repo or ref["repo"]
+        repo, pr_number = self.resolve(question, repo, pr_number)
         if pr_number is not None and (_OVERRIDE_Q.search(question) or not (paths or symbols)):
             if not repo:
                 return self._needs("repo (owner/name) for that pull request")
             out = await self.explain_pr_decisions(repo, int(pr_number), access)
             out["question"] = question
             return out
-        if (paths or symbols) and repo:
+        if repo and self.reads_history(question, repo, pr_number, paths, symbols):
             budget = _Budget(QUESTION_SECONDS)
             try:
                 return await self._off_loop(

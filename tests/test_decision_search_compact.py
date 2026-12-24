@@ -412,14 +412,15 @@ def test_a_free_text_question_gets_short_matches(reg, client):
     answer = ok(client, "ask_source_question", {"question": "history imports never expire"})
     assert answer["kind"] == "needs_context"
     assert ids["expiry"] in [row["id"] for row in answer["matches"][:3]]
-    assert all(set(row) == SHORT_FIELDS for row in answer["matches"])
+    assert all(set(row) == SHORT_FIELDS | {"repo"} for row in answer["matches"])
+    assert answer["detail"] == "short"
 
 
 def test_a_question_with_no_words_gets_no_arbitrary_matches(reg, client):
     corpus.seed(reg, fillers=5)
     answer = ok(client, "ask_source_question", {"question": "???"})
     assert answer["kind"] == "needs_context"
-    assert "matches" not in answer
+    assert (answer["judgment_status"], answer["matches"]) == ("no_match", [])
 
 
 def test_a_failed_match_lookup_still_answers_needs_context(reg, client, monkeypatch):
@@ -434,7 +435,7 @@ def test_a_failed_match_lookup_still_answers_needs_context(reg, client, monkeypa
     monkeypatch.setattr(mcp, "_decision_search", broken)
     answer = ok(client, "ask_source_question", {"question": "history imports never expire"})
     assert answer["kind"] == "needs_context"
-    assert "matches" not in answer
+    assert answer["judgment_status"] == "search_failed" and "matches" not in answer
 
 
 def test_a_cited_answer_is_short_and_full_on_request():
