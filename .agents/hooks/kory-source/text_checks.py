@@ -33,13 +33,12 @@ from posixpath import normpath
 from urllib.parse import unquote
 
 from payload import Payload
-from saved_rules import KORY, _open, _state_folder
+from saved_rules import KORY, WRAPPERS, _open, _state_folder
 from shell_commands import SHELLS, UNKNOWN, Run, Unreadable, runs, scripts
 
 _CHECK = r"(check_text_decisions|complete_text_decision_check)"
 _KORY_CHECK = re.compile(rf"(?:mcp__?)?{KORY}__?{_CHECK}", re.I)
-# Only these client tools pass a call on to a server, and only these ask the owner.
-_WRAPPERS = {"call_mcp_tool", "use_tool"}
+# Only these client tools ask the owner.
 _ASKERS = {"askuserquestion", "request_user_input", "ask_user_question", "ask_question"}
 _JOB = re.compile(r"txt_[0-9a-f]{8,64}")
 _WORK = re.compile(r"wrk_[0-9a-f]+_(?:[0-9a-f]+|s|r)")
@@ -185,7 +184,7 @@ def _check_call(payload: Payload) -> tuple[str, dict] | None:
     """The check tool this call used and what it was given, also through a wrapper tool."""
     if found := _KORY_CHECK.fullmatch(payload.tool):
         return found.group(1).lower(), payload.input
-    if payload.tool not in _WRAPPERS:
+    if payload.tool not in WRAPPERS:
         return None
     named = _get(payload.input, "toolname", "tool_name", "name")
     server = _get(payload.input, "servername", "server_name", "server")

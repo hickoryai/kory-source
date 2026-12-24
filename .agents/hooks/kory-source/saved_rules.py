@@ -37,6 +37,8 @@ _INDEXES = ("MEMORY.md", "hub-*.md")
 # Any server can offer a tool of this name, so the name must say that it is Kory's.
 KORY = r"(?:claude_ai_)?kory(?:[-_]source)?"
 _SAVE_TOOL = re.compile(rf"(?:mcp__?)?{KORY}__?put_decision", re.I)
+# Only these client tools pass a call on to the server and tool that their input names.
+WRAPPERS = {"call_mcp_tool", "use_tool"}
 _RECORD_ID = re.compile(r'"id"\s*:\s*"(?:dec|reg)_[0-9a-f]+"')
 _NAMED = re.compile(r"Memory file:[ \t]*(\S[^\n]*?\.(?:md|txt|json))\b")
 
@@ -205,7 +207,8 @@ def save_arguments(payload: Payload) -> str | None:
     if _SAVE_TOOL.fullmatch(payload.tool):
         return _strings(payload.input)
     # A client may call every MCP tool through one tool that takes the name as input.
-    given = {key.lower().replace("_", ""): value for key, value in payload.input.items()}
+    wrapped = payload.input if payload.tool in WRAPPERS else {}
+    given = {key.lower().replace("_", ""): value for key, value in wrapped.items()}
     name = next((given[key] for key in ("toolname", "name") if key in given), None)
     server = next((given[key] for key in ("servername", "server") if key in given), None)
     if isinstance(name, str) and (server is None or _is_kory(server)):

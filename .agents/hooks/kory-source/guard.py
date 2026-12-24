@@ -114,8 +114,27 @@ def _restores(kind: str, after: str | None, written: object) -> bool:
         return False
 
 
+def _full(path: str, cwd: str) -> str:
+    return os.path.join(cwd, os.path.expanduser(path.replace("file://", "", 1)))
+
+
+def _read(path: str | Path) -> str:
+    # A byte that is not UTF-8 stays in the text as a mark, so the rest is still checked.
+    return Path(path).read_text("utf-8", "surrogateescape")
+
+
+def _after(edit: Edit, text: str, cwd: str) -> str | None:
+    """What ``edit`` leaves in a file that holds ``text``, or None when it cannot be worked out."""
+    if edit.source is None:
+        return edit.apply(text)
+    try:
+        return edit.apply(_read(_full(edit.source, cwd)))
+    except OSError:
+        return None
+
+
 def _check_edit(edit: Edit, cwd: str, cache: dict) -> str | None:
-    path = os.path.join(cwd, os.path.expanduser(edit.path.replace("file://", "", 1)))
+    path = _full(edit.path, cwd)
     for install, relative in _installs(path, cache):
         if install.owns(relative):
             return f"{relative} is a shared Kory Source file. {ADVICE}"
@@ -125,13 +144,13 @@ def _check_edit(edit: Edit, cwd: str, cache: dict) -> str | None:
         if edit.removes:
             return f"{relative} holds Kory Source entries, so it cannot be deleted. {ADVICE}"
         try:
-            # A byte that is not UTF-8 stays in the text as a mark, so the rest is still checked.
-            text = (Path(install.root) / relative).read_text("utf-8", "surrogateescape")
+            text = _read(Path(install.root) / relative)
         except OSError:
             continue
         damaged = re.search("[\\udc80-\\udcff]", text) is not None
         written = install.written.get(relative)
-        if damaged and _restores(kind, edit.apply(text), written):
+        after = _after(edit, text, cwd)
+        if damaged and _restores(kind, after, written):
             continue
         try:
             before = state.owned(kind, text)
@@ -139,7 +158,7 @@ def _check_edit(edit: Edit, cwd: str, cache: dict) -> str | None:
             if kind != "mcp-toml" and not damaged:
                 continue
             # Our part is already changed or unreadable. Only an edit that restores it may run.
-            if _restores(kind, edit.apply(text), written):
+            if _restores(kind, after, written):
                 continue
             if kind != "mcp-toml":
                 return (
@@ -152,12 +171,12 @@ def _check_edit(edit: Edit, cwd: str, cache: dict) -> str | None:
             )
         if before is None:
             continue
-        after = edit.apply(text)
         if after is None:
             # The edit does not match the file as read here, so judge it by the text it replaces.
+            # A move replaces all of the file.
             marks = [state.HOOK_MARK, state.BEGIN, state.END]
             marks += [state.SERVER] if kind.startswith("mcp-") else []
-            kept = not any(m in edit.replaced for m in marks)
+            kept = edit.source is None and not any(m in edit.replaced for m in marks)
         else:
             try:
                 kept = state.owned(kind, after) == before

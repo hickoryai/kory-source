@@ -86,7 +86,8 @@ def _apply_hunks(text: str, hunks: list[Hunk]) -> str | None:
         changes.append((at, len(old), new))
         start = at + len(old)
     # Codex sorts by position and applies from the back, so at one position the last goes first.
-    for at, size, new in reversed(sorted(changes, key=lambda change: change[0])):
+    changes.sort(key=lambda change: change[0])
+    for at, size, new in reversed(changes):
         lines[at : at + size] = new
     if not lines or lines[-1]:
         lines.append("")
@@ -96,7 +97,8 @@ def _apply_hunks(text: str, hunks: list[Hunk]) -> str | None:
 class Edit:
     """One file an edit tool changes. ``content`` replaces it.
 
-    ``replacements`` or the ``hunks`` of a patch change parts of it.
+    ``replacements`` or the ``hunks`` of a patch change parts of it. A patch that moves a
+    file changes the text of ``source`` and writes the whole result to ``path``.
     """
 
     def __init__(self, path: str, content: str | None = None, replacements: list | None = None):
@@ -104,6 +106,7 @@ class Edit:
         self.content = content
         self.replacements: list[tuple[str, str, bool]] = replacements or []
         self.hunks: list[Hunk] = []
+        self.source: str | None = None
 
     @property
     def removes(self) -> bool:
@@ -259,6 +262,7 @@ def _patched(patch: str) -> list[Edit]:
             edits.append(Edit(found.group(2)))
         elif found := _PATCH_MOVE.match(line):
             # The old path goes away and the new one is written.
+            edits[-1].source = edits[-1].path
             edits.insert(-1, Edit(edits[-1].path))
             edits[-1].path = found.group(1)
         elif line.startswith(("@@", "*** ")):

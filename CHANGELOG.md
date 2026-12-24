@@ -109,7 +109,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `put_decision` save only on a server named `kory`, `kory-source` or `kory_source`; any
   server's tool of that name used to count. A clean plan or ticket check counts only for
   its kind and its ticket. The edit guard reads where a patch says it applies, so it judges
-  the lines that change, and bytes that are not UTF-8 no longer switch it off for a settings
+  the lines that change, judges a move by the file it writes, and bytes that are not UTF-8 no longer switch it off for a settings
   file or `AGENTS.md`. A damaged entry in `installed.json` is reported at session start.
   See `docs/shared-tooling.md`.
 - **The pull request waiter no longer misses Blockers or trusts a draft's checks.**

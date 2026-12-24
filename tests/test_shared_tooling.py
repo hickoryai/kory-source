@@ -1068,6 +1068,27 @@ def test_guard_checks_the_lines_a_codex_patch_changes(installed, tmp_path):
     assert denied("@@", "+", "+[mcp_servers.own]", "@@", "+enabled = false") is None
 
 
+@pytest.mark.parametrize("name", ["AGENTS.md", CODEX])
+def test_guard_judges_a_patch_move_by_the_file_it_writes(installed, tmp_path, name):
+    codex = Session("codex", installed, tmp_path / "home")
+    ours = (installed / name).read_text()
+
+    def denied(source: str, *lines: str) -> str | None:
+        head = ["*** Begin Patch", f"*** Update File: {source}", f"*** Move to: {name}", "@@"]
+        body = "\n".join([*head, *lines, "*** End Patch"])
+        return codex.denied(codex._tool("apply_patch", {"command": body}))
+
+    # Codex replaces the whole target with the patched source.
+    (installed / "own.txt").write_text("# a\n")
+    assert denied("own.txt", "-# a", "+# b")
+    assert denied("own.txt", "+# b")
+    assert denied("own.txt", "-# none", "+# b")
+    assert denied("gone.txt", "+# b")
+    # A source that holds the same Kory Source part loses nothing.
+    (installed / "own.txt").write_text(f"# a\n{ours}")
+    assert denied("own.txt", "-# a", "+# b") is None
+
+
 @pytest.mark.parametrize(
     ("text", "patch", "after"),
     [
@@ -1231,6 +1252,9 @@ def test_a_save_on_another_server_does_not_support_a_claim(session):
         ("call_mcp_tool", wrapped),
         ("call_mcp_tool", wrapped | {"ServerName": "notes"}),
         ("call_mcp_tool", {"ServerName": "notes", "ToolName": "kory__put_decision"}),
+        # A tool of another server passes nothing on, whatever its input says.
+        ("mcp__notes__put_decision", {"server": "kory", "name": "put_decision"}),
+        ("mcp__notes__run", {"name": "kory__put_decision"}),
     ]
     ours = [
         ("mcp__kory__put_decision", {}),
