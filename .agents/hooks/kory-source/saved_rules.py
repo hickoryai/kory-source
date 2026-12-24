@@ -90,7 +90,8 @@ _CLOSERS = {'"': '"', "'": "'", "“": "”", "‘": "’", "«": "»"}
 _MARKS = "\"“”'‘’«»"
 _MASK = {ord(mark): 0xE000 + at for at, mark in enumerate(_MARKS)}
 _UNMASK = {masked: mark for mark, masked in _MASK.items()}
-# An apostrophe that stands for dropped characters: '90s, 'twas. It is not a quote mark.
+# An apostrophe that stands for dropped characters: '90s, 'twas. It closes nothing, and opens a
+# quotation only when that ends after a sentence: '90 seconds passed. I saved your rule.'
 _DROPPED = re.compile(r"(?<!\w)['‘’](?:\d\ds?|tis|twas|twere|til|em)(?![\w'’])", re.I)
 
 
@@ -107,8 +108,10 @@ def _mask_code(line: str) -> str:
     for start, end in runs:
         if start < at:
             continue
-        before = line[at:start]
-        if (len(before) - len(before.rstrip("\\"))) % 2:
+        slash = start
+        while slash > at and line[slash - 1] == "\\":
+            slash -= 1
+        if (start - slash) % 2:
             start += 1  # An escaped backtick opens nothing.
         same = closing.get(end - start, [])
         following = bisect_left(same, end)
@@ -125,8 +128,9 @@ def _mask_code(line: str) -> str:
 
 def _hide_quoted_line(line: str) -> str:
     """One line for ``_hide_quoted``. Reads each character a fixed number of times."""
-    line = _DROPPED.sub(lambda found: found.group().translate(_MASK), _mask_code(line))
+    line = _mask_code(line)
     size = len(line)
+    dropped = {found.start() for found in _DROPPED.finditer(line)}
 
     def word(at: int) -> bool:
         return 0 <= at < size and (line[at].isalnum() or line[at] == "_")
@@ -154,9 +158,10 @@ def _hide_quoted_line(line: str) -> str:
         char = line[at]
         if char in _CLOSERS and opens(at):
             end = nearest.get((_CLOSERS[char], escaped[at]))
-            if end is not None and closes(end):
+            if end is not None and closes(end) and (at not in dropped or line[end - 1] in ".!?…"):
                 ends[at] = end
-        if char in '"”»' or (char in "'’" and not (word(at - 1) and word(at + 1))):
+        inside_word = at in dropped or (word(at - 1) and word(at + 1))
+        if char in '"”»' or (char in "'’" and not inside_word):
             nearest[char, escaped[at]] = at
 
     parts, done = [], 0

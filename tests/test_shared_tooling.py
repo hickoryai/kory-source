@@ -1381,9 +1381,10 @@ def saved_rules():
         "'Twas quick. I saved your rule for the users' team.",
         # Escaped marks stay inside their quotation, and the claim after it counts.
         r'Example: "I saved your rule as \"no squash\"." I also saved your rule.',
-        # Quotes that never close. A slow scan would run for minutes here.
-        "«" * 100_000 + " I saved your rule.",
-        "“ ‘" * 50_000 + " I saved your rule.",
+        # Marks that never close. A scan that restarts at each one is very slow here.
+        pytest.param("«" * 100_000 + " I saved your rule.", id="unclosed guillemets"),
+        pytest.param("“ ‘" * 50_000 + " I saved your rule.", id="unclosed curly quotes"),
+        pytest.param(r"\` " * 400_000 + " I saved your rule.", id="escaped backticks"),
     ],
 )
 def test_claims(saved_rules, reply):
@@ -1418,6 +1419,8 @@ def test_claims(saved_rules, reply):
         r'Example: "I saved your rule as \"no squash\"."',
         r"The log has \"I saved your rule\" in it.",
         "The '90s test sends 'I saved your rule' and expects a hold.",
+        "The test sends '90 seconds passed. I saved your rule.' and expects a hold.",
+        "The test sends ‘'Twas quick. I saved your rule.’ and expects a hold.",
         # An honest report may quote the error.
         'Your rule is saved to memory, but Kory Source said "the save failed".',
     ],
