@@ -221,6 +221,18 @@ def test_stems_do_not_become_broad_prefixes():
     assert search_rank.rank(rows, search_rank.query_terms("series"), total=2) == ["rel"]
 
 
+def test_a_word_counts_for_every_stem_it_starts_with():
+    """ "important" matches both "import" and "importan", each at its own weight."""
+    rows = [
+        search_rank.Candidate("both", "important", "", False, 0, 0),
+        search_rank.Candidate("body", "", "important", False, 0, 0),
+        search_rank.Candidate("one", "imports", "", False, 0, 0),
+        search_rank.Candidate("none", "reimport", "unimportant", False, 0, 0),
+    ]
+    assert search_rank.rank(rows, ["import", "importan"], total=100)[:2] == ["both", "body"]
+    assert "none" not in search_rank.rank(rows, ["import", "importan"], total=100)
+
+
 def test_one_common_word_alone_does_not_qualify():
     common = [search_rank.Candidate(f"c{i}", "Page", "page footer", False, 1, 1) for i in range(60)]
     target = search_rank.Candidate("t", "Page titles link", "page titles link", False, 1, 1)

@@ -71,9 +71,18 @@ stems in text the reader may read. One read of the word index alone counts
 every match. That is exact for a decision whose wording the reader may read and
 at least the true count for one with hidden wording. So the search walks the
 matches in that order, counts the hidden ones exactly, and stops when no later
-one can still be among the best. The service then ranks them in Python from
-their matching words, the same way on SQLite, Postgres and MySQL. Cursors work
-as before. If the ranked results change between pages, restart the search.
+one can still be among the best. On Postgres, when the scope holds at least half
+of the indexed decisions, the matches are counted per decision first, and only
+the decisions that match as many stems as the last one needed are looked up. A
+topic of 20 words matches most decisions, and looking each one up took longer
+than counting its words. A narrower scope is applied before the counting, and so
+is every scope on SQLite and MySQL, where that is faster. Both ways give the
+same results in the same order. On Postgres a search connection may use 16 MB
+for each sort or grouping (`work_mem`), or the server's own setting if that is
+larger, so that these counts stay out of temporary files. The service then ranks
+them in Python from their matching words, the same way on SQLite, Postgres and
+MySQL. Cursors work as before. If the ranked results change between pages,
+restart the search.
 
 Every write of a decision's text reindexes it in the same transaction. The
 registry jobs check every minute for decisions the index does not have, or
@@ -148,6 +157,11 @@ code before a change.
 synthetic corpus: a 12-word search under one second, a ticket-filtered read
 under half a second, and a read of ten ids under 0.2 seconds, including while
 another thread holds a write transaction on the registry connection.
+
+A topic of 15, 20 and 25 words is timed through the whole search with Jev on: the
+first read, a simulated Jev delay of 234 ms, and the second read, while another
+thread writes. On Postgres each must answer inside the two seconds that a caller
+waits for a lookup beside a save.
 
 ## Jev records
 
