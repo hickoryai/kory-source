@@ -50,6 +50,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A decision save answers in time, or stores nothing.** A save could wait
+  without limit, so a caller that stopped waiting was told it failed although it
+  was stored later. `put_decision`, and `put_work` for a new work item, now
+  answer within about 24 seconds. A save that answers "timed out" is never
+  stored. A stored save always answers with its id, even when its check or reply
+  is slow or fails. When the database does not confirm a commit, the answer says
+  so and names the id to read first. Each `put_decision` also writes one
+  `decision_save` JSON line with the time of every step. See
+  `docs/decision-save-limits.md`.
 - **A new tab opens the current dashboard after a release.** The page shell now
   carries `Cache-Control: no-cache`, so a browser asks the server before it
   reuses a saved copy. A tab that is already open still needs a reload.

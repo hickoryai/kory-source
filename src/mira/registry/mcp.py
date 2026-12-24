@@ -73,6 +73,13 @@ from mira.registry.pair_comparisons import (
     get_pair_comparisons,
     save_pair_comparison,
 )
+from mira.registry.save_budget import (
+    REPLY_SECONDS,
+    SaveBudget,
+    SaveTimedOut,
+    SaveUnconfirmed,
+    emit,
+)
 from mira.registry.search_cursor import decode_cursor as _decode_cursor
 from mira.registry.search_cursor import encode_cursor as _encode_cursor
 from mira.registry.service import compact_work
@@ -964,6 +971,7 @@ async def _call_tool(
     *,
     bytes_left: Callable[[dict], int] | None = None,
     present_work: bool = False,
+    save: SaveBudget | None = None,
 ) -> Any:
     from mira.registry import get_registry
 
@@ -1038,7 +1046,7 @@ async def _call_tool(
         )
         return _Presented(answer)
     if name == "put_decision":
-        return await reg.put_object(args, actor, evidence=evidence, access=access)
+        return await reg.put_object(args, actor, evidence=evidence, access=access, save=save)
     if name in _TEXT_CHECK_TOOLS:
         from mira.registry import text_checks
 
@@ -1120,7 +1128,7 @@ async def _call_tool(
     if name == "put_work":
         if args.get("id"):
             return await asyncio.to_thread(reg.update_work, args["id"], args, actor, access)
-        written = await reg.put_object({**args, "kind": "work"}, actor, access=access)
+        written = await reg.put_object({**args, "kind": "work"}, actor, access=access, save=save)
         work = written["object"]
         return {**work, "existing": True} if written.get("existing") else work
     if name == "link_work":
@@ -1220,10 +1228,59 @@ def _tool_evidence(name: str, params: Any, actor: Actor, claims: dict | None) ->
     return owner
 
 
+def _saved_without_text(name: str, payload: dict) -> dict:
+    """The answer for a stored record whose full reply was not ready in time.
+
+    Only its id and check status: nothing here was checked for private wording.
+    """
+    if name == "put_work":
+        return {"id": payload["id"]}
+    record = payload["object"]
+    check = {"conflict_check": payload["conflict_check"]}
+    if payload.get("conflict_check_reason"):
+        check["conflict_check_reason"] = payload["conflict_check_reason"]
+    return {"object": {"id": record["id"]}, **check}
+
+
+async def _present_saved(name: str, payload: dict, actor: Actor, save: SaveBudget) -> dict:
+    """Present a stored record. It is saved, so a slow or failed reply is no error."""
+    save.request_step("reply")
+    try:
+        async with asyncio.timeout(REPLY_SECONDS):
+            return await asyncio.to_thread(_present, payload, actor)
+    except Exception as exc:
+        logger.warning("%s reply sent without its text: %s", name, type(exc).__name__)
+        return _saved_without_text(name, payload)
+
+
 async def _call_tool_reply(
     msg_id: Any, name: str, params: dict, actor: Actor, claims: dict | None, limit: int
 ) -> dict:
     """Run one ``tools/call`` and build its JSON-RPC reply."""
+    save = SaveBudget()
+    if name != "put_decision":
+        return await _tool_reply(msg_id, name, params, actor, claims, limit, save)
+    try:
+        return await _tool_reply(msg_id, name, params, actor, claims, limit, save)
+    finally:
+        emit(save)
+
+
+def _refused_outcome(exc: Exception) -> str:
+    if isinstance(exc, SaveTimedOut):
+        return "timed_out"
+    return "unconfirmed" if isinstance(exc, SaveUnconfirmed) else "refused"
+
+
+async def _tool_reply(
+    msg_id: Any,
+    name: str,
+    params: dict,
+    actor: Actor,
+    claims: dict | None,
+    limit: int,
+    save: SaveBudget,
+) -> dict:
 
     if name in ticket_tools.TOOL_NAMES:
         return await _ticket_tool_reply(msg_id, name, params.get("arguments", {}), actor, claims)
@@ -1245,9 +1302,12 @@ async def _call_tool_reply(
             value = await _call_tool(name, args, actor, evidence, bytes_left=bytes_left)
         elif name == "get_context" and (args.get("work_id") or args.get("ticket")):
             value = await _call_tool(name, args, actor, evidence, present_work=True)
+        elif name in ("put_decision", "put_work"):
+            value = await _call_tool(name, args, actor, evidence, save=save)
         else:
             value = await _call_tool(name, args, actor, evidence)
     except (RegistryError, KeyError, ValueError) as exc:
+        save.outcome = _refused_outcome(exc)
         if isinstance(exc, AccessDenied):
             text = "not found"  # uniform: says nothing about what exists
         elif isinstance(exc, RegistryError):
@@ -1268,6 +1328,12 @@ async def _call_tool_reply(
             return await _context_reply(msg_id, args, payload, actor, claims, limit)
         return _tool_success(msg_id, payload)
     payload = value if isinstance(value, dict) else {"items": value}
+    if name == "put_decision" or (name == "put_work" and not args.get("id")):
+        shown = await _present_saved(name, payload, actor, save)
+        # An answer over the size limit would become an error; the record is stored.
+        return _tool_success(
+            msg_id, shown if bytes_left(shown) >= 0 else _saved_without_text(name, payload)
+        )
     if name == "get_context":
         from mira.registry import freshness, get_registry
 

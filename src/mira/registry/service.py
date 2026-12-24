@@ -87,6 +87,13 @@ from mira.registry.model import (
     compute_confidence,
     normalize_status,
 )
+from mira.registry.save_budget import (
+    COMMIT_SECONDS,
+    READ_BACK_SECONDS,
+    SaveBudget,
+    SaveTimedOut,
+    SaveUnconfirmed,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1581,6 +1588,7 @@ class Registry:
         *,
         evidence: Evidence | None = None,
         access: AccessContext | None = None,
+        save: SaveBudget | None = None,
     ) -> dict:
         """Record an object as what happened. Claims run the conflict check against
         people's records at write time and keep any conflict found with the record.
@@ -1588,28 +1596,38 @@ class Registry:
         An agent's claim is labelled at write time: a person's when its quote
         matches what that person said (``decision_evidence.attribute``), else
         the agent's. The label never comes from the body.
+
+        The write ends within ``save``'s limits: ``SaveTimedOut`` means nothing
+        was or will be stored. Once it is stored this returns the record, even
+        if the check fails or a later step is slow.
         """
+        save = save or SaveBudget()
         kind = str(fields.get("kind") or "decision")
         kind = "decision" if kind in LEGACY_CLAIM_KINDS else kind
-        if kind in CLAIM_KINDS:
-            # A write waiting for the registry connection must leave the HTTP
-            # event loop available.
-            obj, ignored, existing = await _decision_db_call(
-                self._record_object, kind, fields, actor, evidence, access
-            )
-            judgments: list[dict]
-            if existing:
-                # A retry of a stored write: its check already ran or is queued.
-                judgments, check_reason = [], ""
-            else:
-                obj, judgments, check_reason = await self.check_conflicts(obj, actor, access=access)
-        else:
-            obj, ignored, existing = await _decision_db_call(
-                self._record_object, kind, fields, actor, evidence, access
-            )
-            if not existing:
-                obj = await _decision_db_call(self.get, obj["id"])
-            judgments, check_reason = [], ""
+        obj, ignored, existing = await self._record_in_time(
+            save, kind, fields, actor, evidence, access
+        )
+        save.outcome = "existing" if existing else "saved"
+        judgments: list[dict] = []
+        check_reason = ""
+        # A retry of a stored write needs neither: its check ran or is queued.
+        if not existing:
+            save.request_step("check")
+            try:
+                if kind in CLAIM_KINDS:
+                    obj, judgments, check_reason = await self.check_conflicts(
+                        obj, actor, access=access
+                    )
+                else:
+                    async with asyncio.timeout(READ_BACK_SECONDS):
+                        obj = await _decision_db_call(self.get, obj["id"])
+            except Exception as exc:
+                # The record is stored, so its caller must not be told otherwise.
+                # A claim stays ``pending`` and the background recheck takes it.
+                # Only the type: a database error can quote the record's text.
+                logger.warning(
+                    "%s is saved; its check did not finish: %s", obj["id"], type(exc).__name__
+                )
         result = {
             "object": obj,
             "conflict_check": obj["conflict_check"],
@@ -1623,8 +1641,47 @@ class Registry:
             result["conflict_check_reason"] = check_reason
         return result
 
+    async def _record_in_time(self, save: SaveBudget, *args: Any) -> tuple[dict, list[str], bool]:
+        """Run ``_record_object`` on a worker and answer by the save's deadline.
+
+        The worker leaves the HTTP event loop free. When time is up, the save is
+        given up (it rolls back, or never starts) unless its COMMIT was already
+        sent. That one gets ``COMMIT_SECONDS`` more before it is cut off.
+        """
+        save.step("queue")
+        record = partial(self._record_object, save, *args)
+        future = _decision_db_executor.submit(copy_context().run, record)
+        result = asyncio.wrap_future(future)
+        result.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        try:
+            done, _ = await asyncio.wait({result}, timeout=save.remaining())
+            if not done and save.abandon():
+                raise SaveTimedOut()
+            if not done:
+                done, _ = await asyncio.wait({result}, timeout=save.commit_remaining())
+        except BaseException:
+            # Out of time, or the caller is gone. Nobody will learn the id, so the
+            # save must not commit either way.
+            if save.abandon():
+                future.cancel()
+                # Its waits end by themselves; a dead socket needs help.
+                asyncio.get_running_loop().call_later(COMMIT_SECONDS, save.cut)
+            raise
+        if done:
+            error = result.exception()
+            if error is None:
+                return result.result()
+            if not (save.committed and save.record):
+                raise error
+        else:
+            save.cut()
+            if not (save.committed and save.record):
+                raise SaveUnconfirmed(save.object_id)
+        return save.record
+
     def _record_object(
         self,
+        save: SaveBudget,
         kind: str,
         fields: dict,
         actor: Actor,
@@ -1650,11 +1707,12 @@ class Registry:
             if not key:
                 raise RegistryError("work needs a ticket (such as ABC-123); its ticket is its id")
             unused = sorted(k for k in fields if k != "kind")
-            existing = self._resolved(key)
-            if existing is not None:
-                # One work item per ticket: putting it again returns the one there.
-                # A key its ticket has left still names that ticket's work.
-                return self.get_visible(existing["id"], access), unused, True
+            with self.db.save_limits(save):
+                existing = self._resolved(key)
+                if existing is not None:
+                    # One work item per ticket: putting it again returns the one there.
+                    # A key its ticket has left still names that ticket's work.
+                    return self.get_visible(existing["id"], access), unused, True
             obj = self._blank(kind, actor, object_id=key)
         else:
             obj = self._blank(kind, actor)
@@ -1675,20 +1733,23 @@ class Registry:
         if obj["basis"] not in _CALLER_BASES:
             raise RegistryError(f"basis must be one of {', '.join(_CALLER_BASES)}")
         key = _write_key(fields, obj, actor, evidence) if kind in CLAIM_KINDS else ""
+        save.object_id = obj["id"]
         if not key:
-            try:
-                # The record and who wrote it are saved together, or neither is.
-                with self.db.transaction():
-                    new = self._store_new(kind, fields, actor, evidence, access, obj)
-            except Exception as exc:
-                if kind != "work" or self.db.in_transaction or not is_unique_violation(exc):
-                    raise
-                # Another caller created this ticket's work after the read above.
-                return self.get_visible(obj["id"], access), unused, True
+            with self.db.save_limits(save):
+                try:
+                    # The record and who wrote it are saved together, or neither is.
+                    with self.db.transaction():
+                        new = self._store_new(kind, fields, actor, evidence, access, obj)
+                        save.record = new, ignored, False
+                except Exception as exc:
+                    if kind != "work" or self.db.in_transaction or not is_unique_violation(exc):
+                        raise
+                    # Another caller created this ticket's work after the read above.
+                    return self.get_visible(obj["id"], access), unused, True
             return new, ignored, False
         # Claim the key and save the decision and its provenance atomically.
         # The unique key also serializes competing writes on other connections.
-        with self.db.transaction():
+        with self.db.save_limits(save), self.db.transaction():
             claimed = self.db.execute_rowcount(
                 "INSERT INTO registry_write_keys (key_sha256, object_id, created_at) "
                 "VALUES (?, ?, ?) ON CONFLICT (key_sha256) DO NOTHING",
@@ -1698,8 +1759,11 @@ class Registry:
                 [(object_id,)] = self.db.execute(
                     "SELECT object_id FROM registry_write_keys WHERE key_sha256 = ?", (key,)
                 )
-                return self.get_visible(object_id, access), ignored, True
+                save.object_id = object_id
+                save.record = self.get_visible(object_id, access), ignored, True
+                return save.record
             stored_obj = self._store_new(kind, fields, actor, evidence, access, obj)
+            save.record = stored_obj, ignored, False
         return stored_obj, ignored, False
 
     def _store_new(

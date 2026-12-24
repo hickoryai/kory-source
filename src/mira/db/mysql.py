@@ -190,7 +190,9 @@ def tls_settings(query: dict[str, str]) -> TLS | str | None:
     )
 
 
-def connect(url: str, *, timeout: int | None = None) -> MySQLConnection:
+def connect(
+    url: str, *, timeout: int | None = None, connect_timeout: int | None = None
+) -> MySQLConnection:
     """Open an autocommit connection with the session settings applied."""
     import pymysql
 
@@ -198,6 +200,8 @@ def connect(url: str, *, timeout: int | None = None) -> MySQLConnection:
     if timeout is not None:
         # Let the server report its statement deadline before the socket closes.
         kwargs.update(connect_timeout=timeout, read_timeout=timeout + 2, write_timeout=timeout + 2)
+    elif connect_timeout is not None:
+        kwargs.update(connect_timeout=connect_timeout)
     raw = pymysql.connect(**kwargs)
     try:
         check_server(raw.get_server_info())
@@ -329,6 +333,29 @@ class MySQLConnection:
         self._read_only = False
         self._session_locks = 0
         self._closed = False
+        # Longest wait for a named lock, in seconds; -1 waits without limit.
+        self.lock_wait = -1
+
+    def limit_waits(self, seconds: int) -> None:
+        """End lock waits and reads after ``seconds``, until ``unlimit_waits``.
+
+        These are session settings: MySQL has none that end with a transaction.
+        """
+        self.lock_wait = seconds
+        with self.raw.cursor() as cur:
+            cur.execute(
+                f"SET SESSION innodb_lock_wait_timeout = {seconds}, "
+                f"SESSION lock_wait_timeout = {seconds}, "
+                f"SESSION max_execution_time = {seconds * 1000}"
+            )
+
+    def unlimit_waits(self) -> None:
+        self.lock_wait = -1
+        with self.raw.cursor() as cur:
+            cur.execute(
+                "SET SESSION innodb_lock_wait_timeout = DEFAULT, "
+                "SESSION lock_wait_timeout = DEFAULT, SESSION max_execution_time = DEFAULT"
+            )
 
     def can_reconnect(self) -> bool:
         return not (self._closed or self._in_transaction or self._session_locks)
@@ -384,8 +411,12 @@ class MySQLConnection:
             try:
                 yield
             except BaseException:
-                with suppress(Exception):
+                try:
                     self.raw.rollback()
+                except Exception:
+                    # The next BEGIN on this session would commit what is open.
+                    with suppress(Exception):
+                        self.raw.close()
                 raise
             else:
                 self.raw.commit()
@@ -547,7 +578,7 @@ class MySQLCursor:
             self._rows = [(got == 1,)]
             self.rowcount = 1
             return
-        cur.execute("SELECT GET_LOCK(%s, -1)", (name,))
+        cur.execute(f"SELECT GET_LOCK(%s, {self.connection.lock_wait:d})", (name,))
         (got,) = cur.fetchone()
         if got != 1:
             raise RuntimeError(f"could not take MySQL lock {name}")
