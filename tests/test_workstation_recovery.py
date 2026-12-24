@@ -304,6 +304,19 @@ def test_concurrent_completions_only_rotate_once(source, people, gateway):
     assert sorted(reply.status_code for reply in responses) == [200, 403]
 
 
+def test_recovery_closes_the_registration_key(source, people, gateway):
+    token = box_token(source)
+    key = "k" * 43
+    box = register_box(source, token, registration_key=key)
+    recovered = complete(source, box, gateway, challenge(source, box, gateway)).json()
+    replay = register_box(source, token, registration_key=key)
+    assert replay["workstation_id"] == box["workstation_id"]
+    assert replay["registration"] == "closed" and "secret" not in replay
+    # The replay left the recovered credentials alone.
+    with open_box(source, token, recovered) as ws:
+        ready(ws)
+
+
 def test_expired_challenge_cannot_rotate_credentials(source, people, gateway):
     box = register_box(source, box_token(source))
     nonce = challenge(source, box, gateway)
