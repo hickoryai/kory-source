@@ -28,7 +28,7 @@ from mira.registry.conflicts import _quotes_statement
 from mira.registry.model import CONFLICT_RELATIONS, LIVE_STATUSES, Actor, RegistryError
 from mira.registry.repository_scope import app_db
 from mira.registry.service import is_person_record
-from mira.registry.wording import HIDDEN
+from mira.registry.wording import HIDDEN, PLACEHOLDER_SUMMARY, placeholder_title
 
 logger = logging.getLogger(__name__)
 
@@ -134,13 +134,15 @@ def match_row(row: dict) -> dict:
 def statement(row: dict) -> str:
     """Everything the reader may see of a decision's wording, each text once.
 
-    ``row`` is already presented to the reader (``wording.present``).
+    ``row`` is already presented to the reader (``wording.present``). The
+    placeholders for wording that is missing or hidden are ours, not the decision's.
     """
+    stand_ins = {"", PLACEHOLDER_SUMMARY, placeholder_title(row)}
     texts = (
         str(row.get(key) or "").strip()
         for key in ("title", "summary", "body", "plain_title", "plain_summary")
     )
-    return "\n".join(dict.fromkeys(text for text in texts if text))
+    return "\n".join(dict.fromkeys(text for text in texts if text not in stand_ins))
 
 
 def _version(row: dict) -> str:
@@ -296,6 +298,8 @@ def _fault(judgment: dict, question: str, text: str) -> str:
     relation = judgment.get("relation")
     if relation not in RELATIONS:
         return f"relation must be one of {', '.join(RELATIONS)}"
+    if not text.replace(HIDDEN, "").strip():
+        return "the decision has no wording the caller may read"
     if relation == "unrelated":
         return ""
     clause = judgment.get("decision_clause")

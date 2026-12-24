@@ -635,6 +635,36 @@ def test_private_wording_stays_out_of_the_task_and_cannot_be_quoted(reg, client)
     assert answer(client, first["judge_task"], against(oid))["verdict"] == "conflict"
 
 
+@pytest.mark.parametrize(
+    ("missing", "clause"),
+    [
+        ("plain_title", "A decision recorded on"),
+        ("plain_summary", "A plain summary has not been written yet."),
+    ],
+)
+def test_a_placeholder_is_not_the_decisions_wording(reg, client, missing, clause):  # noqa: F811
+    oid = add(reg, RULING, **{missing: ""})
+    task = ask(client, repo=REPO, judge=True)["judge_task"]
+    assert task["decisions"][0]["statement"] == RULING
+    out = answer(client, task, against(oid, clause))
+    assert (out["decisions"], out["judgment_status"]) == ([], "unjudged")
+    assert answer(client, task, against(oid))["verdict"] == "conflict"
+
+
+@pytest.mark.parametrize("relation", question_judgments.RELATIONS)
+def test_a_decision_with_no_readable_wording_cannot_be_judged(relation):
+    row = {
+        "decided_at": 1_800_000_000.0,
+        "title": question_judgments.placeholder_title({"decided_at": 1_800_000_000.0}),
+        "summary": question_judgments.PLACEHOLDER_SUMMARY,
+        "body": question_judgments.HIDDEN,
+    }
+    text = question_judgments.statement(row)
+    assert text == question_judgments.HIDDEN
+    fault = question_judgments._fault(against("dec_x", relation=relation), QUESTION, text)
+    assert "no wording" in fault
+
+
 def test_a_caller_without_corpus_access_is_refused_before_any_search(reg, client, monkeypatch):  # noqa: F811
     add(reg, RULING)
     monkeypatch.setattr(mcp, "_bounded_decision_search", None)
