@@ -137,8 +137,8 @@ that `401` it reloads the current page once, which takes the browser through
 IAP's sign-in and back. The failed request is not sent again. If requests still
 fail within a minute, the dashboard stops reloading and says the sign-in could
 not be confirmed. "Try again" there ends this site's IAP session, so the person
-can choose another Google account. While the server cannot be reached or is
-still starting, the page waits and asks again.
+can choose another Google account. While the server cannot be reached, is still
+starting or cannot say how to sign in, the page waits and asks again.
 
 Sign out sends the browser to `/?gcp-iap-mode=CLEAR_LOGIN_COOKIE` under the
 configured base path. That ends only this site's IAP session; the Google

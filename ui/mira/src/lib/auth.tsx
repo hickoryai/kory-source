@@ -18,7 +18,8 @@ export interface AuthUser {
 interface AuthContextType {
   user: AuthUser | null
   loading: boolean
-  /** The deployment's sign-in provider, once known. */
+  /** The deployment's sign-in settings. Known whenever `loading` is false. */
+  config: AuthConfig | null
   provider: AuthConfig["provider"] | null
   login: (username: string, password: string) => Promise<string | null>
   loginWithGoogle: (credential: string, nonce: string) => Promise<string | null>
@@ -65,34 +66,29 @@ function isSameSite(url: string): boolean {
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null)
   const [loading, setLoading] = useState(true)
-  const [provider, setProvider] = useState<AuthConfig["provider"] | null>(null)
+  const [config, setConfig] = useState<AuthConfig | null>(null)
+  const provider = config?.provider ?? null
 
   useEffect(() => {
     let active = true
     let retry: number | undefined
-    let providerRetry: number | undefined
-    const loadProvider = async () => {
-      const config = await loadAuthConfig()
-      if (!active) return
-      setProvider(config.provider)
-      if (config === CONFIG_NOT_FETCHED) {
-        providerRetry = window.setTimeout(() => void loadProvider(), SESSION_RETRY_MS)
-      }
-    }
     const check = async () => {
-      const res = await apiFetch("/api/auth/me").catch(() => null)
-      if (active && (!res || res.status >= 500)) {
-        // Behind IAP a server that is still starting is not a refused sign-in.
-        // Keep this page and ask again, because the sign-in page only offers
-        // to end the IAP session. Ask again too when the sign-in settings
-        // cannot be fetched either, since this may be IAP.
-        const config = await loadAuthConfig()
-        const iap = config.provider === "iap" && config.configured
-        if (active && (iap || config === CONFIG_NOT_FETCHED)) {
-          retry = window.setTimeout(() => void check(), SESSION_RETRY_MS)
-          return
-        }
+      const [res, loaded] = await Promise.all([
+        apiFetch("/api/auth/me").catch(() => null),
+        loadAuthConfig(),
+      ])
+      if (!active) return
+      // Keep loading until the sign-in settings are known, because both the
+      // sign-in page and Sign out depend on them. Behind IAP a server that is
+      // still starting is not a refused sign-in either, and the sign-in page
+      // there only offers to end the IAP session.
+      const unanswered = !res || res.status >= 500
+      const iap = loaded.provider === "iap" && loaded.configured
+      if (loaded === CONFIG_NOT_FETCHED || (unanswered && iap)) {
+        retry = window.setTimeout(() => void check(), SESSION_RETRY_MS)
+        return
       }
+      setConfig(loaded)
       const data = res?.ok ? await res.json().catch(() => null) : null
       if (!active) return
       if (data && data.id) {
@@ -101,12 +97,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       setLoading(false)
     }
-    void loadProvider()
     void check()
     return () => {
       active = false
       window.clearTimeout(retry)
-      window.clearTimeout(providerRetry)
     }
   }, [])
 
@@ -138,7 +132,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // The IAP session outlives a failed sign-out, whether it expired, the
     // account was refused or the server did not answer. The next page load
     // would sign the person back in, so go straight to IAP's sign-out.
-    if (!res?.ok && (provider === "iap" || (await loadAuthConfig()).provider === "iap")) {
+    if (!res?.ok && provider === "iap") {
       leaveForIapSignOut()
       return
     }
@@ -156,7 +150,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   return (
-    <AuthContext.Provider value={{ user, loading, provider, login, loginWithGoogle, logout }}>
+    <AuthContext.Provider value={{ user, loading, config, provider, login, loginWithGoogle, logout }}>
       {children}
     </AuthContext.Provider>
   )

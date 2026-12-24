@@ -85,10 +85,11 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at REAL NOT NULL DEFAULT 0
 );
 
--- Every email an IAP user has signed in with. The first account keeps it.
+-- Every email a Google account has presented through IAP. The first account
+-- keeps it. Claimed before the user exists, so keyed by Google account ID.
 CREATE TABLE IF NOT EXISTS google_emails (
     email TEXT PRIMARY KEY,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE
+    google_sub TEXT NOT NULL
 );
 
 -- Spent Google sign-in nonces (SHA-256 hashes), kept until they expire.
@@ -321,7 +322,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 
 CREATE TABLE IF NOT EXISTS google_emails (
     email TEXT PRIMARY KEY,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE
+    google_sub TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS google_nonces (
@@ -1001,8 +1002,8 @@ class AppDatabase:
         account, or a password account already bound to another subject, is not
         taken over: the result is ``None``.
 
-        ``claim_email`` also records ``email`` as this account's own, and
-        returns ``None`` if it already belongs to another Google account.
+        An email claimed by another Google account is refused, whichever account
+        presents it. ``claim_email`` also claims an unclaimed one.
         """
         for _ in range(2):
             try:
@@ -1028,7 +1029,7 @@ class AppDatabase:
         """
         sql = (
             "SELECT u.id, u.username, u.is_admin, u.theme, u.last_login_at "
-            "FROM users u JOIN google_emails e ON e.user_id = u.id "
+            "FROM users u JOIN google_emails e ON e.google_sub = u.google_sub "
             "WHERE u.google_sub = ? AND e.email = ?"
         )
         if self._backend == "sqlite":
@@ -1067,25 +1068,24 @@ class AppDatabase:
                     "SELECT id, username, theme FROM users WHERE google_sub = ?", (subject,)
                 ).fetchone()
 
-            def email_owner() -> Any:
-                return execute(
-                    "SELECT u.google_sub FROM google_emails e JOIN users u ON u.id = e.user_id "
-                    "WHERE e.email = ?",
-                    (email,),
-                ).fetchone()
-
             if claim_email:
                 # Accounts older than google_emails own the email they are named by.
-                owner = (
-                    email_owner()
-                    or execute(
-                        "SELECT google_sub FROM users "
-                        "WHERE username = ? AND google_sub IS NOT NULL",
-                        (email,),
-                    ).fetchone()
-                )
-                if owner is not None and owner[0] != subject:
-                    return None
+                named = execute(
+                    "SELECT google_sub FROM users WHERE username = ?", (email,)
+                ).fetchone()
+                if named is None or named[0] in (None, subject):
+                    execute(
+                        "INSERT INTO google_emails (email, google_sub) VALUES (?, ?) "
+                        "ON CONFLICT(email) DO NOTHING",
+                        (email, subject),
+                    )
+            # Settle who owns the email before changing any user, so that a
+            # refused account leaves nothing behind.
+            owner = execute(
+                "SELECT google_sub FROM google_emails WHERE email = ?", (email,)
+            ).fetchone()
+            if owner[0] != subject if owner else claim_email:
+                return None
             row = find_subject()
             if row is None:
                 existing = execute(
@@ -1105,16 +1105,6 @@ class AppDatabase:
                     )
                 row = find_subject()
                 if row is None:
-                    return None
-            if claim_email:
-                execute(
-                    "INSERT INTO google_emails (email, user_id) VALUES (?, ?) "
-                    "ON CONFLICT(email) DO NOTHING",
-                    (email, row[0]),
-                )
-                # A concurrent request from another account can claim it first.
-                owner = email_owner()
-                if owner is None or owner[0] != subject:
                     return None
             execute(
                 "UPDATE users SET is_admin = ?, last_login_at = ? WHERE id = ?",
@@ -1353,13 +1343,21 @@ class AppDatabase:
             ]
 
     def delete_user(self, user_id: int) -> None:
+        """Delete a user and release the emails its Google account claimed."""
+        emails = (
+            "DELETE FROM google_emails "
+            "WHERE google_sub = (SELECT google_sub FROM users WHERE id = ?)"
+        )
+        user = "DELETE FROM users WHERE id = ?"
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
-            self._sqlite_conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+            self._sqlite_conn.execute(emails, (user_id,))
+            self._sqlite_conn.execute(user, (user_id,))
             self._sqlite_conn.commit()
         else:
             with self._pg_cursor() as cur:
-                cur.execute("DELETE FROM users WHERE id = %s", (user_id,))
+                cur.execute(emails.replace("?", "%s"), (user_id,))
+                cur.execute(user.replace("?", "%s"), (user_id,))
 
     def delete_session(self, token: str) -> None:
         if self._backend == "sqlite":

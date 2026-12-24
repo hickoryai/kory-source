@@ -9,7 +9,7 @@ import {
   CardTitle,
 } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
-import { leaveForIapSignOut, loadAuthConfig, type AuthConfig } from "@/lib/api/http"
+import { leaveForIapSignOut } from "@/lib/api/http"
 import { useAuth } from "@/lib/auth"
 import { withBase } from "@/lib/base-path"
 import {
@@ -22,10 +22,9 @@ import { useDocumentTitle } from "@/lib/hooks"
 
 export function LoginPage() {
   useDocumentTitle("Sign in")
-  const { user, loading, login, loginWithGoogle } = useAuth()
+  const { user, loading, config, login, loginWithGoogle } = useAuth()
   const pendingCredential = useRef<ReturnType<typeof consumeSharedCredential> | null>(null)
   const resumed = useRef(false)
-  const [config, setConfig] = useState<AuthConfig>()
   const [username, setUsername] = useState("")
   const [password, setPassword] = useState("")
   const [error, setError] = useState<string | null>(null)
@@ -59,16 +58,6 @@ export function LoginPage() {
       setError("Start Google sign-in again from this page.")
     }
   }, [config, loading, submitGoogle, user])
-
-  useEffect(() => {
-    let active = true
-    void loadAuthConfig().then((loaded) => {
-      if (active) setConfig(loaded)
-    })
-    return () => {
-      active = false
-    }
-  }, [])
 
   if (user) {
     return <Navigate to="/" replace />

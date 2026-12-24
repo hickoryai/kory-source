@@ -455,24 +455,32 @@ def test_renamed_account_keeps_both_emails(backend, tmp_path):
                 assert db.iap_user(subject, email, True) is None
         assert "new@example.com" not in {user.username for user in db.list_users()}
         assert {user.id: user.is_admin for user in db.list_users()}[member.id] is False
+        # Nor after going back to Google sign-in.
+        assert db.google_user("7003", "new@example.com", True) is None
+        assert len(db.list_users()) == 3  # the default admin and these two
         # Deleting the user releases its addresses.
         db.delete_user(google.id)
         assert db.iap_user("7003", "new@example.com", False) is not None
 
 
-def test_email_claimed_by_a_concurrent_request_is_refused(db):
-    first = db.iap_user("8001", "first@example.com", False)
-    second = db.iap_user("8002", "second@example.com", False)
-    assert first is not None and second is not None
-    # The first account's claim lands after the second's ownership check.
+def test_losing_a_concurrent_claim_changes_no_user(db):
+    winner = db.iap_user("8001", "first@example.com", False)
+    existing = db.create_user("shared@example.com", "password")
+    assert winner is not None
+    before = db.list_users()
+    # Another request claims the address just before this one's claim lands.
     db._sqlite_conn.execute(
-        "CREATE TRIGGER race BEFORE INSERT ON google_emails "
-        f"WHEN NEW.user_id = {second.id} BEGIN "
-        f"INSERT INTO google_emails VALUES (NEW.email, {first.id}); END"
+        "CREATE TRIGGER race BEFORE INSERT ON google_emails WHEN NEW.google_sub != '8001' "
+        "BEGIN INSERT INTO google_emails VALUES (NEW.email, '8001'); END"
     )
+    # Neither a new user nor a binding to the unbound one is left behind.
+    assert db.iap_user("8002", "new@example.com", True) is None
     assert db.iap_user("8002", "shared@example.com", True) is None
-    assert {user.id: user.is_admin for user in db.list_users()}[second.id] is False
-    assert db.iap_user("8001", "shared@example.com", False) is not None
+    assert db.list_users() == before
+    db._sqlite_conn.execute("DROP TRIGGER race")
+    db.delete_user(winner.id)
+    bound = db.iap_user("8002", "shared@example.com", False)
+    assert bound is not None and bound.id == existing.id
 
 
 def test_sources_and_docs_are_organization_neutral():

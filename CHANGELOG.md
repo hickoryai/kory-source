@@ -323,7 +323,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   place of the assertion. When IAP's session expires the page reloads once
   through IAP; a failed write is not sent again. Writes that another site
   makes the browser send are refused. A Google account keeps every address it
-  has signed in with, so a reassigned address never passes to another account.
+  has signed in with. Deleting the dashboard user releases its addresses.
   Sign out ends only this site's IAP session. Password stays the default, and
   health checks, MCP, webhooks and API tokens are unchanged. See
   "Identity-Aware Proxy" in `docs/sign-in.md`.

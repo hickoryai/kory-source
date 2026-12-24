@@ -147,8 +147,7 @@ it.each([
     )
     render(<AuthProvider><Session /></AuthProvider>)
     await act(() => vi.advanceTimersByTimeAsync(5_000))
-    const waiting = route === "/api/auth/" ? "loading" : "signed in unavailable"
-    expect(screen.getByText(waiting)).toBeTruthy()
+    expect(screen.getByText("loading")).toBeTruthy()
     outage = false
     await act(() => vi.advanceTimersByTimeAsync(2_000))
     expect(screen.getByText("signed in iap")).toBeTruthy()
