@@ -303,6 +303,10 @@ def _wake_recheck() -> None:
     wake_recheck()
 
 
+# The outcome of a recheck call that was refused before it reached the judge.
+_NOT_ADMITTED = "not_admitted"
+
+
 @dataclass
 class _RecheckPass:
     """One background pass: its lease, and why it stopped early (blank if it did not)."""
@@ -2679,16 +2683,30 @@ class Registry:
         return ""
 
     async def _judge_candidate(
-        self, obj: dict, cand: dict, judge: Judge, timeout: float, db_call: Callable[..., Any]
+        self,
+        obj: dict,
+        cand: dict,
+        judge: Judge,
+        timeout: float,
+        db_call: Callable[..., Any],
+        admit: Callable[[], bool] | None = None,
     ) -> tuple[dict | None, str]:
-        """One judgment by ``judge``, or None and the reason there is none."""
+        """One judgment by ``judge``, or None and the reason there is none.
+
+        ``admit`` records the call itself, or returns False to refuse it.
+        """
         object_id = obj["id"]
         judgment: dict | None = None
         reason = ""
         started = time.monotonic()
         outcome = "cancelled"
         try:
-            await db_call(self._record_prompt, str(obj.get("session") or ""), object_id, cand["id"])
+            if admit is None:
+                session = str(obj.get("session") or "")
+                await db_call(self._record_prompt, session, object_id, cand["id"])
+            elif not await db_call(admit):
+                reason = outcome = _NOT_ADMITTED
+                return None, reason
             async with asyncio.timeout(timeout):
                 verdict = await judge(obj, cand)
             # Write responses have always omitted the model's confidence.
@@ -2712,7 +2730,7 @@ class Registry:
         finally:
             logger.info(
                 "Registry conflict judge count=%d outcome=%s duration_s=%.3f",
-                int(outcome not in {"disabled", "no_model_available"}),
+                int(outcome not in {"disabled", "no_model_available", _NOT_ADMITTED}),
                 outcome,
                 time.monotonic() - started,
             )
@@ -2728,11 +2746,13 @@ class Registry:
         reason: str = "",
         expect: Callable[[dict], bool] | None = None,
         overrun: tuple[str, str] = ("pending", QUEUED),
+        finish: Callable[[], None] | None = None,
     ) -> dict | None:
         """Save the verdicts' ``conflicts_with`` links, then the check and its reason.
 
         With ``expect``, nothing is saved (and None returned) unless the current
-        row still passes it, read under the decision's lock.
+        row still passes it, read under the decision's lock. ``finish`` runs in
+        the same transaction, after the check is saved.
         """
         with self._object_lock(object_id):
             if expect is not None and not expect(self.get(object_id)):
@@ -2743,6 +2763,8 @@ class Registry:
                 # The write ran out of time: the recheck judges it again.
                 status, reason = overrun
             saved = self._set_conflict_check(object_id, status, reason)
+            if finish is not None:
+                finish()
         # Ticket realization depends on the saved check. Follow after releasing
         # this decision's lock because the ticket can also update other decisions.
         if saved["ticket"] and object_id in self.follow_tickets_of([object_id], repo=saved["repo"]):
@@ -2864,7 +2886,7 @@ class Registry:
             return counts
         run = _RecheckPass(owner)
         try:
-            await asyncio.to_thread(_recheck_state.sweep, self.db, *self._unfinished_check())
+            await asyncio.to_thread(self._sweep_rechecks, run)
             for object_id in await asyncio.to_thread(self._recheck_queue, limit):
                 if await self._recheck_must_stop(run):
                     break
@@ -2934,6 +2956,12 @@ class Registry:
         run.stopped = "lease_lost"
         return False
 
+    def _sweep_rechecks(self, run: _RecheckPass) -> None:
+        """Drop the rows of settled records, unless another pass took over."""
+        with self.db.transaction():
+            if self._holds_lease(run):
+                _recheck_state.sweep(self.db, *self._unfinished_check())
+
     def _prepare_pair(self, obj: dict, cand: dict) -> tuple[Judge, str] | None:
         """A judge for this one pair and the digest of exactly what it will read.
 
@@ -2962,19 +2990,47 @@ class Registry:
             and _same_statement(cand, candidate)
         )
 
+    def _still_reads(self, obj: dict, cand: dict, digest: str) -> bool:
+        """Whether the judge would read the same text for this pair now."""
+        return (
+            self._pair_unchanged(obj, cand)
+            and self._judge_inputs(obj, [cand])[cand["id"]] == digest
+        )
+
+    def _admit_call(self, run: _RecheckPass, obj: dict, cand: dict, digest: str) -> bool:
+        """Record one judge call, unless it must not start any more.
+
+        The last check before the text leaves: the lease, the hourly limit and
+        the pair are read in the transaction that records the call.
+        """
+        with self.db.transaction():
+            if not self._holds_lease(run):
+                return False
+            if _recheck_state.limit_reached(self.db, self.clock()):
+                run.stopped = "hourly_limit"
+                return False
+            if not self._still_reads(obj, cand, digest):
+                return False
+            self._record_prompt(str(obj.get("session") or ""), obj["id"], cand["id"])
+        return True
+
+    @staticmethod
+    def _recheck_access(obj: dict) -> AccessContext:
+        """What the record's own corpus may read."""
+        corpus = str(obj.get("corpus_id") or "")
+        return AccessContext(
+            principal=RECHECK_ACTOR.sub,
+            purpose="read",
+            corpus_ids=frozenset({corpus}) if corpus else frozenset(),
+        )
+
     async def _recheck_one(self, object_id: str, run: _RecheckPass) -> str:
         """``finished``, ``over_cap``, ``unfinished``, or ``skipped`` (due again at once)."""
         obj = await asyncio.to_thread(self._recheck_start, object_id)
         if obj is None:
             return "skipped"
-        corpus = str(obj.get("corpus_id") or "")
-        access = AccessContext(
-            principal=RECHECK_ACTOR.sub,
-            purpose="read",
-            corpus_ids=frozenset({corpus}) if corpus else frozenset(),
-        )
         candidates, remainder = await self._conflict_candidates_async(
-            obj, access, asyncio.to_thread
+            obj, self._recheck_access(obj), asyncio.to_thread
         )
         inputs = await asyncio.to_thread(self._judge_inputs, obj, candidates)
         kept = await asyncio.to_thread(_recheck_state.verdicts, self.db, object_id)
@@ -2993,13 +3049,17 @@ class Registry:
             if pair is None:
                 # One of the two changed meanwhile: look both up again.
                 return "unfinished" if reason else "skipped"
-            # Preparing may have waited for the database: ask only while still the owner.
-            if not await asyncio.to_thread(self._holds_lease, run):
-                return "unfinished" if reason else "skipped"
             judge, digest = pair
             judgment, failed = await self._judge_candidate(
-                obj, cand, judge, RECHECK_JUDGE_TIMEOUT_SECONDS, asyncio.to_thread
+                obj,
+                cand,
+                judge,
+                RECHECK_JUDGE_TIMEOUT_SECONDS,
+                asyncio.to_thread,
+                partial(self._admit_call, run, obj, cand, digest),
             )
+            if failed == _NOT_ADMITTED:
+                return "unfinished" if reason else "skipped"
             if judgment is not None:
                 run.unanswered = 0
                 if not await _finish_in_thread(
@@ -3023,6 +3083,7 @@ class Registry:
             if run.stopped:
                 break
         status, reason = _check_status(reason, bool(answered), remainder)
+        retried = reason in RECHECK_REASONS and status != "done"
         saved = await asyncio.to_thread(
             self._save_conflict_check,
             object_id,
@@ -3032,20 +3093,29 @@ class Registry:
             float("inf"),
             reason,
             lambda now: self._holds_lease(run) and self._answers_hold(obj, answered, now),
+            # With the status, so that no later pass's rows can be deleted.
+            finish=None if retried else partial(_recheck_state.forget, self.db, object_id),
         )
-        if reason in RECHECK_REASONS and status != "done":
+        if retried:
             return "unfinished"
         if saved is None:
             return "skipped"
-        await asyncio.to_thread(_recheck_state.forget, self.db, object_id)
         return {"": "finished", "candidate_limit": "over_cap"}.get(reason, "unfinished")
 
     def _answers_hold(self, obj: dict, answered: dict[str, str], now: dict) -> bool:
-        """Whether every verdict still fits what both records say, under the record's lock."""
+        """Whether every verdict still fits what both records say, under the record's lock.
+
+        Not when a candidate left the live records or the record's corpus.
+        """
         if not _same_check(obj, now):
             return False
+        access = self._recheck_access(now)
         current = [self._get_direct(candidate_id) for candidate_id in answered]
-        live = [c for c in current if c is not None and c["status"] in LIVE_STATUSES]
+        live = [
+            c
+            for c in current
+            if c is not None and c["status"] in LIVE_STATUSES and _access.visible(c, access)
+        ]
         return self._judge_inputs(now, live) == answered
 
     def _put_off(self, run: _RecheckPass, object_id: str, same_turn: bool) -> bool:
@@ -3061,11 +3131,14 @@ class Registry:
     ) -> bool:
         """Save one verdict and its conflict link.
 
-        Not when either record changed, or when another pass took over.
+        Not when either record or its public wording changed, or when another
+        pass took over.
         """
         with self._object_lock(obj["id"]):
-            if not self._holds_lease(run) or not self._pair_unchanged(obj, cand):
+            if not self._holds_lease(run) or not self._still_reads(obj, cand, digest):
                 return False
+            # A "none" leaves an older link of this pair open on purpose: a clean
+            # verdict never removes a conflict link, only a person clears it.
             self._link_conflict(obj["id"], judgment, RECHECK_ACTOR)
             _recheck_state.keep_verdict(
                 self.db, obj["id"], cand["id"], digest, judgment["relation"], self.clock()

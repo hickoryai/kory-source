@@ -255,8 +255,10 @@ saved before reasons were stored have an empty reason and are retried too.
   link, so a conflict a person answered stays answered.
 - **One pass runs at a time across all servers**, with one judgment open. It holds a
   3-minute lease in `registry_sync_state` and renews it before each candidate, so a
-  crashed server's lease runs out. Every save renews it in the same transaction: a
-  pass that lost its lease saves nothing and ends as `lease_lost`. It starts no
+  crashed server's lease runs out. Every save and cleanup renews it in the same
+  transaction: a pass that lost its lease changes nothing and ends as `lease_lost`.
+  The lease, the limit and both records are checked once more in the transaction
+  that records a call, right before the judge is asked. It starts no
   judgment once all servers together made 300 calls in the last hour
   (`RECHECK_CALLS_PER_HOUR`). The calls of a write's own in-process judge count, but
   the limit never holds a write back.
