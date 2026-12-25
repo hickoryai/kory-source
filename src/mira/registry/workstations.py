@@ -778,6 +778,22 @@ class Workstations:
 
     # ── directory ─────────────────────────────────────────────────────
 
+    def machine_links(self, members: set[str]) -> dict[str, tuple[str, str]]:
+        """Each recovered machine's workstation id and owner, keyed by the machine's digest.
+
+        Recovery wrote the binding after checking the machine's signed identity
+        and its owner (``workstation_recovery.py``). A machine that never
+        completed recovery is not here.
+        """
+        return {
+            machine: (workstation_id, self._owner({"owner_claim": claim}, members))
+            for machine, workstation_id, claim in self.db.execute(
+                "SELECT b.machine_sha256, w.id, w.owner_claim "
+                "FROM registry_workstation_recovery_bindings b "
+                "JOIN registry_workstations w ON w.id = b.workstation_id"
+            )
+        }
+
     def directory(self, viewer: str, *, is_admin: bool) -> list[dict]:
         """Every registered workstation, with whether ``viewer`` may start a session on it.
 

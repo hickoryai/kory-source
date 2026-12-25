@@ -45,6 +45,12 @@ connection and its offers. The original workstation record and its persisted
 session links are retained. Reconnect with the new secret and check in again.
 The new connection can reconcile starts already claimed before recovery.
 
+Source also uses the binding to list a machine once. Sessions that a gateway
+signs for the same machine and owner appear under this workstation in the
+Agents directory. This needs the messaging credential's `sub` to be the same
+string as the recovery assertion's `machine`. See
+[Verified shared workstations](agent-network.md#verified-shared-workstations).
+
 Keep assertions, challenges, and secrets out of logs and URLs. Source sends
 responses with `Cache-Control: no-store`. If the completion response is lost,
 start again from the challenge step using fresh assertions. The successful
