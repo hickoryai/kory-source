@@ -568,6 +568,8 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
     names = {"HOME": home, "TMPDIR": temp, **(names or {}), "PWD": cwd}
     found: list[Step] = []
     folders = {(): cwd}
+    # By subshell, as ``folders``: the folder before this one, and the list of ``pushd``.
+    pasts: dict[tuple[int, ...], tuple[str, tuple[str, ...]]] = {(): (UNKNOWN, ())}
     starts: dict[int, str] = {}  # Where a group starts, which is where its redirects open.
     for command in parse(text, names):
         group = command.group
@@ -591,9 +593,17 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
         inner: list[Step] = []
         if name in ("cd", "pushd", "popd"):
             to = (_plain(words[1:]) or [home])[0]
-            turns = len(words) == 1 or any(w[:1] in ("-", "+") for w in words[1:])
-            if name == "popd" or "-" in words[1:] or name == "pushd" and turns:
-                to = UNKNOWN  # The shell's own list of folders decides.
+            last, stack = pasts[group]
+            if name == "cd":
+                to = last if "-" in words[1:] else to
+            elif any(w[:1] in ("-", "+") for w in words[1:]):
+                to, stack = UNKNOWN, ()  # It turns the list, or changes only the list.
+            elif name == "pushd" and len(words) > 1:
+                stack = (folders[group], *stack)
+            else:
+                to, rest = (stack or (UNKNOWN,))[0], stack[1:]
+                stack = (folders[group], *rest) if name == "pushd" else rest
+            pasts[command.group] = (folders[group], stack)
             # An unknown folder may be anywhere, not only below this one.
             to = to if to.startswith(UNKNOWN) else os.path.join(folder, to)
             folders[command.group] = to
