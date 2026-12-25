@@ -557,15 +557,23 @@ def _prose(text: str) -> Iterator[tuple[int, str, bool]]:
 
 def _split(field: str) -> tuple[list[tuple[str, str, bool]], list[str]]:
     """Each shown text with its name and whether a line ends it, and the parts around them."""
-    marks = list(_SHOWN.finditer(field))
-    stops = [mark.start() for mark in marks[1:]] + [len(field)]
-    shown, around = [], [field[: marks[0].start()] if marks else field]
-    for mark, stop in zip(marks, stops):  # noqa: B905 - Python 3.9 has no strict
-        text = field[mark.end() : stop]
-        ends = ((at, line) for at, line, prose in _prose(text) if prose and _END.fullmatch(line))
-        at, line = next(ends, (len(text), ""))
-        shown.append((mark.group(1), _clean(text[:at]), bool(line)))
-        around.append(text[at + len(line) :])
+    shown: list[tuple[str, str, bool]] = []
+    around = []
+    name, start = "", 0
+    for at, line, prose in _prose(field):
+        mark = _SHOWN.match(line) if prose else None
+        if not mark and not (name and prose and _END.fullmatch(line)):
+            continue
+        part = field[start:at]
+        if name:
+            shown.append((name, _clean(part), not mark))
+        else:
+            around.append(part)
+        name, start = mark.group(1) if mark else "", at + len(line)
+    if name:
+        shown.append((name, _clean(field[start:]), False))
+    else:
+        around.append(field[start:])
     return shown, around
 
 

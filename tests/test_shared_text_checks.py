@@ -548,6 +548,17 @@ def test_an_end_line_that_is_part_of_the_ticket_does_not_end_it(claude):
     assert claude.denied(claude.post({"title": TITLE, "body": body})) is None
 
 
+def test_an_example_card_in_a_code_block_is_part_of_the_ticket(claude):
+    example = "```md\n### Not checked: Example\nExample\n\n### End of text\n```"
+    body = f"{BODY}\n\n{example}\n\n## Limits\n\nChange no other page."
+    card = f"File it?\n\n### Not checked: {TITLE}\n{TITLE}\n\n{body}"
+    asked = claude.ask(card, "Do not file", "File as shown")
+    claude.answer(asked, "File as shown")
+    assert claude.denied(claude.post({"title": TITLE, "body": BODY}))
+    assert claude.denied(claude.post({"title": "Example", "body": ""}))
+    assert claude.denied(claude.post({"title": TITLE, "body": body})) is None
+
+
 def test_a_title_that_looks_like_a_note_stays(claude):
     title = QUOTES.splitlines()[0]
     asked = claude.ask(f"### Not checked: x\n{title}\n\n{QUOTES}", "Do not file", "File as shown")
