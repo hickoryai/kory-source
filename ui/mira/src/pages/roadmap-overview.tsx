@@ -432,7 +432,7 @@ function Answers({ over, person }: { over: Overview; person: string }) {
         small={
           join([
             goals.below > 0 && `${goals.below} below target`,
-            goals.no_measure > 0 && `${goals.no_measure} have no measure`,
+            goals.no_measure > 0 && `${goals.no_measure} ${goals.no_measure === 1 ? "has" : "have"} no measure`,
             goals.not_started > 0 && `${goals.not_started} not started`,
           ]) || (goals.total ? "every measured goal is on its line" : "no initiative")
         }
