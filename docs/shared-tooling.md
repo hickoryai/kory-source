@@ -222,7 +222,8 @@ question that shows every text in full in the question itself, each under its ow
 anything else follows it, end it with the line `### End of text`. Only notes on recorded
 decisions, `Owner said: "[<title>](<link>)" -> <reason>`, need no end line: when they are
 the last lines under a text, the pick counts for the text with them and without them.
-Inside a code block, neither line has a meaning. The owner's pick of
+Inside a code block, none of these lines has a meaning. The hook refuses a question in
+which a code block that is never closed hides one of them. The owner's pick of
 `Create EPIC` or `File as shown` lets the agent file those exact texts. That
 option must be neither first nor recommended, because some clients answer for an
 absent owner with the first or the recommended option.

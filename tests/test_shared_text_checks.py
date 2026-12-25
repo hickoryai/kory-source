@@ -566,9 +566,12 @@ def test_an_example_card_in_a_code_block_is_part_of_the_ticket(claude):
         "1. ~~~\n   make\n   ~~~",
         "> ```\n> make\n> ```",
         "- a\n  - b\n\n      ```\n      make\n      ```",
-        "```sh\nmake",
+        "- ```sh\n  make",
+        "> ~~~\n> make",
+        "```sh\n- ```\n    ```\n> ```\n~~~\n``\n````",
+        "```sh\nmake\n```\n- a\n\n  ```\n  make\n  ```",
     ],
-    ids=["list", "number", "quote", "nested", "never closed"],
+    ids=["list", "number", "quote", "nested", "list end", "quote end", "inner", "two"],
 )
 def test_a_code_block_does_not_hide_the_next_text(claude, code):
     body = f"{BODY}\n\n{code}"
@@ -579,6 +582,21 @@ def test_a_code_block_does_not_hide_the_next_text(claude, code):
     claude.answer(claude.ask(card, "Do not file", "File as shown"), "File as shown")
     assert claude.denied(claude.post({"title": TITLE, "body": body})) is None
     assert claude.denied(claude.post({"title": "Other", "body": "More."})) is None
+
+
+@pytest.mark.parametrize(
+    "code", ["```sh\nmake", "- ```sh\n  make\n```", "```sh\n- ```", "      ```\n   ~~~"]
+)
+def test_a_card_line_in_an_unclosed_code_block_is_refused_before_the_pick(claude, code):
+    """The owner would see the line as code, so what the pick covers is not clear."""
+    other = "### Not checked: Other\nOther\n\nMore."
+    card = f"File both?\n\n{SHOWN}\n\n{code}\n\n{other}"
+    asked = claude.ask(card, "Do not file", "File as shown")
+    assert "never closed" in claude.denied(asked)
+    claude.answer(asked, "File as shown")
+    assert claude.denied(claude.post({"title": "Other", "body": "More."}))
+    alone = claude.ask(f"File it?\n\n{SHOWN}\n\n{code}", "Do not file", "File as shown")
+    assert claude.denied(alone) is None
 
 
 def test_a_title_that_looks_like_a_note_stays(claude):
