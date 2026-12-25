@@ -853,12 +853,15 @@ def test_a_claim_under_the_former_key_cannot_lease_a_second_item(queue):
     try:
         with former.transaction():
             former.execute("SELECT pg_advisory_xact_lock(?)", (1282_5002,))
+            # A real claim's lease ends later; an expired one would be taken back.
             former.execute(
-                "UPDATE registry_import_work SET state = 'leased', attempt = 1 WHERE id = ?",
-                (taken,),
+                "UPDATE registry_import_work SET state = 'leased', attempt = 1, lease_until = ? "
+                "WHERE id = ?",
+                (time.time() + 60, taken),
             )
             claimer.start()
-            # It cannot see the open lease; the index makes its update wait.
+            # It cannot see the open lease, and it waits for this transaction:
+            # PostgreSQL at the index, MySQL at the locked row or the index.
             claimer.join(1)
             assert claimer.is_alive()
         claimer.join(20)
@@ -873,8 +876,17 @@ def test_the_lease_index_migration_returns_extra_leases(queue):
     store, _ = queue
     ids = sorted([enqueue(queue), enqueue(queue, prompt="second")])
     (migration,) = [m for m in available() if m.name == "one_import_lease"]
-    drop = "DROP INDEX registry_import_work_one_lease"
-    store.db.execute(drop + (" ON registry_import_work" if store.db.mysql else ""))
+    if store.db.mysql:
+        # There the index is a generated column and two indexes; drop all three.
+        with store.db._conn.raw.cursor() as cur:
+            cur.execute(
+                "ALTER TABLE registry_import_work "
+                "DROP INDEX registry_import_work_one_lease, "
+                "DROP INDEX registry_import_work_one_lease_lookup, "
+                "DROP COLUMN mira_ux_registry_import_work_one_lease"
+            )
+    else:
+        store.db.execute("DROP INDEX registry_import_work_one_lease")
     store.db.execute("UPDATE registry_import_work SET state = 'leased'")
     for _ in range(2):
         for statement in migration.statements():
