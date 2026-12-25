@@ -1301,6 +1301,28 @@ def test_a_report_that_was_read_is_judged_next_to_one_that_was_not(claude, other
         assert why in said
 
 
+@pytest.mark.parametrize(
+    ("more", "config", "sent"),
+    [
+        ("-K more.cfg", 'header = "X-Agent: a"', True),
+        ("-K more.cfg", 'next\nurl = "http://127.0.0.1/api/agent/report"\ndata = "@b"', False),
+        ("-K more.cfg", 'data = "@b"', False),
+        ("--next -K more.cfg", 'header = "X-Agent: a"', False),
+    ],
+)
+def test_a_config_file_cannot_add_to_a_true_report_next_to_it(claude, more, config, sent):
+    claude.check(PLAN)
+    (claude.root / "more.cfg").write_text(config + "\n")
+    tool = report(
+        claude,
+        f"{CLEAN}\n\n## Plan to approve\n{PLAN}",
+        f'curl "{REPORT}" -d @{claude.root / "report.json"} {more}',
+    )
+    why = claude.denied(tool) or ""
+    assert ("because it cannot be read" in why) is not sent
+    assert bool(why) is not sent
+
+
 def test_the_note_after_a_send_names_a_false_line_next_to_an_unread_report(claude):
     body = claude.root / "body"
     body.write_text(json.dumps({"summary": f"{CLEAN}\n\n## Plan to approve\n{PLAN}"}))

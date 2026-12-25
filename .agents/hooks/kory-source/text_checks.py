@@ -449,6 +449,7 @@ def _reported(command: str, cwd: str, sent: bool) -> tuple[list[str], str]:
             try:
                 if route:
                     found.append(_summary(run))
+                    _refuse_config(run, _curl_parts(run))
                 else:
                     _refuse_hidden_route(run)
             except Unreadable as exc:
