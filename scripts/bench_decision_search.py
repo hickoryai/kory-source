@@ -17,9 +17,9 @@ digest of the ranked ids, and the machine's load. Run it on two versions to comp
 equal digests mean equal results in the same order. It then runs four searches at
 once, which share one interpreter as they do on a server: topics nobody asked before,
 then the same ones again. Last it times one batch of the background check. It exits
-with 1 when a search whose answers are all kept reads more than ``--max-kb`` of text,
-which does not depend on the load: checking 1,000 decisions by reading them takes
-about 7 MB.
+with 1 when a topic of one of the lengths times out, or when a search whose answers
+are all kept reads more than ``--max-kb`` of text, which does not depend on the load:
+checking 1,000 decisions by reading them takes about 7 MB.
 Every id and text is generated.
 """
 
@@ -331,10 +331,12 @@ def measure(url: str, runs: int, reader_name: str, max_kb: int) -> int:
     wording.warm_index(db)
     print(f"{Path(mira.__file__).parent}; load {os.getloadavg()[0]:.0f} on {os.cpu_count()} cores")
     most = 0
+    unfinished: list[int] = []
     for length in LENGTHS:
         terms = search_rank.query_terms(" ".join(TOPIC[:length]))
         if timed_out(terms):
             print(f"{length:>2} words: timed out")
+            unfinished.append(length)
             continue
         times: dict[str, list[float]] = {}
         for _ in range(runs):
@@ -394,10 +396,11 @@ def measure(url: str, runs: int, reader_name: str, max_kb: int) -> int:
             print(f"stamps of the 250 {name}: {(time.perf_counter() - started) * 1000:.0f} ms")
     print(f"load {os.getloadavg()[0]:.0f}")
     db.close()
+    if unfinished:
+        print(f"FAILED: searches of {', '.join(map(str, unfinished))} words timed out")
     if most > max_kb:
         print(f"FAILED: a search read {most} KB of text; at most {max_kb} KB is allowed")
-        return 1
-    return 0
+    return int(bool(unfinished) or most > max_kb)
 
 
 def main() -> int:
