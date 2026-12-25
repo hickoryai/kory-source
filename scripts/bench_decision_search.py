@@ -15,7 +15,8 @@ relationships. A benchmark without those links cannot see what reading them cost
 the median and the slowest time of each step, the statements and kilobytes read, a
 digest of the ranked ids, and the machine's load. Run it on two versions to compare:
 equal digests mean equal results in the same order. It then runs four searches at
-once, which share one interpreter as they do on a server. It exits with 1 when a
+once, which share one interpreter as they do on a server: topics nobody asked before,
+then the same ones again. Last it times one batch of the background check. It exits with 1 when a
 search whose answers are all kept reads more than ``--max-kb`` of text, which does
 not depend on the load: checking 1,000 decisions by reading them takes about 7 MB.
 Every id and text is generated.
@@ -44,6 +45,10 @@ TOPIC = (  # noqa: SIM905 - one word list reads better than forty strings
 ).split()
 LENGTHS = (5, 10, 15, 20, 25)
 AT_ONCE = 4
+# The older part of the decisions was imported, this many from each source. The import
+# also wrote an attribution to the source for each one.
+IMPORTED = 0.45
+FROM_ONE_SOURCE = 5_000
 PEOPLE = [f"person{i}@example.com" for i in range(12)]
 
 
@@ -158,20 +163,40 @@ def _fill_shard(url: str, start: int, stop: int, total: int) -> int:
             add(WORDS, object_id, word, *places)
         add(DOCS, object_id, at)
         evidence = [f"evd_{n:012x}{k}" for k in range(2)]
+        first = n % FROM_ONE_SOURCE == 0
+        if n < total * IMPORTED:
+            evidence[0] = f"evd_import{n // FROM_ONE_SOURCE:06x}"
+            add(
+                "registry_attributions",
+                *(f"{object_id}-extractor", evidence[0], object_id, "extractor"),
+                *("automation", "importer", CORPUS),
+            )
         for k, eid in enumerate(evidence):
             digest = hashlib.sha256(eid.encode()).hexdigest()
-            add(
-                "registry_source_revisions",
-                *(eid, "github", "review_comment", eid, '{"repo": "example"}', text(300, 700)),
-                *(digest, digest, CORPUS, "1"),
-            )
+            shared = eid.startswith("evd_import")
+            if first or not shared:
+                add(
+                    "registry_source_revisions",
+                    *(eid, "github", "review_comment", eid, '{"repo": "example"}', text(300, 700)),
+                    *(digest, digest, CORPUS, "1"),
+                )
             quote = text(15, 60)
             add(
                 "registry_decision_evidence",
-                *(f"{eid}-q", object_id, eid, "supports", quote, 0, len(quote), "", "stated"),
+                *(
+                    f"{object_id}-q{k}",
+                    object_id,
+                    eid,
+                    "supports",
+                    quote,
+                    0,
+                    len(quote),
+                    "",
+                    "stated",
+                ),
                 CORPUS,
             )
-            for role in ("decision_author", "source_account"):
+            for role in ("decision_author", "source_account") if first or not shared else ():
                 # One source in ten is a person's.
                 kind = "human" if (n + k) % 10 == 0 else "agent"
                 add(
@@ -180,7 +205,7 @@ def _fill_shard(url: str, start: int, stop: int, total: int) -> int:
                 )
         add(
             "registry_decision_versions",
-            *(object_id, 1, row["title"], "approved", json.dumps(evidence[:1])),
+            *(object_id, 1, row["title"], "approved", json.dumps(evidence[1:])),
             *(row["authority_tier"], "1", CORPUS),
         )
         other = f"dec_{rng.randrange(total):012x}"
@@ -259,7 +284,7 @@ def measure(url: str, runs: int, reader_name: str, max_kb: int) -> int:
     import mira
     from mira.registry import search_rank, search_words, wording
     from mira.registry.access import DENIED
-    from mira.registry.db import RegistryDB
+    from mira.registry.db import DecisionSearchTimeout, RegistryDB
     from mira.registry.service import Registry
 
     registry_policy.install(registry_policy.manifest())
@@ -293,6 +318,13 @@ def measure(url: str, runs: int, reader_name: str, max_kb: int) -> int:
                 )
                 return reader._indexed_ranked_ids(terms, where, params, viewer, *extra)
 
+    def timed_out(terms: list[str]) -> bool:
+        try:
+            search(terms)
+        except DecisionSearchTimeout:
+            return True
+        return False
+
     # As on a server that has started. The first search of each topic, not timed, keeps
     # the answers that ``readable_words.warm`` would.
     wording.warm_index(db)
@@ -300,7 +332,9 @@ def measure(url: str, runs: int, reader_name: str, max_kb: int) -> int:
     most = 0
     for length in LENGTHS:
         terms = search_rank.query_terms(" ".join(TOPIC[:length]))
-        search(terms)
+        if timed_out(terms):
+            print(f"{length:>2} words: timed out")
+            continue
         times: dict[str, list[float]] = {}
         for _ in range(runs):
             meter.seconds, meter.statements, meter.bytes = {}, 0, 0
@@ -320,17 +354,43 @@ def measure(url: str, runs: int, reader_name: str, max_kb: int) -> int:
         )
         most = max(most, meter.bytes // 1024)
 
-    def timed(_: int) -> float:
+    # Topics nobody asked before on a server that has checked no decision yet, which is
+    # the worst case, then the same topics again. Each search has its own topic.
+    rng = random.Random(7)
+    topics = [
+        search_rank.query_terms(" ".join(rng.sample(TOPIC, rng.choice(LENGTHS))))
+        for _ in range(AT_ONCE * runs)
+    ]
+
+    def timed(terms: list[str]) -> float | None:
         started = time.perf_counter()
-        search(terms)
+        try:
+            search(terms)
+        except DecisionSearchTimeout:
+            return None
         return (time.perf_counter() - started) * 1000
 
-    with ThreadPoolExecutor(AT_ONCE) as pool:
-        spent = sorted(pool.map(timed, range(AT_ONCE * runs)))
-    print(
-        f"{AT_ONCE} at once, {length} words: whole {statistics.median(spent):.0f} "
-        f"({spent[-1]:.0f}) ms"
-    )
+    for name in ("first time", "repeat"):
+        if name == "first time" and readable_words:
+            readable_words._KEPT.clear()
+        with ThreadPoolExecutor(AT_ONCE) as pool:
+            spent = list(pool.map(timed, topics))
+        done = sorted(v for v in spent if v is not None)
+        middle = f"{statistics.median(done):.0f} ({done[-1]:.0f}) ms" if done else "none finished"
+        print(f"{AT_ONCE} at once, {name}: whole {middle}; {len(spent) - len(done)} timed out")
+
+    if hasattr(wording, "text_stamps"):
+        # What the background check asks for each batch, newest and oldest decisions.
+        for name, order in (("newest", "DESC"), ("oldest", "ASC")):
+            ids = [
+                row[0]
+                for row in db.execute(
+                    f"SELECT id FROM registry_decisions ORDER BY created_at {order} LIMIT 250"  # noqa: S608
+                )
+            ]
+            started = time.perf_counter()
+            wording.text_stamps(db, ids)
+            print(f"stamps of the 250 {name}: {(time.perf_counter() - started) * 1000:.0f} ms")
     print(f"load {os.getloadavg()[0]:.0f}")
     db.close()
     if most > max_kb:
@@ -344,7 +404,7 @@ def main() -> int:
     parser.add_argument("command", choices=("fill", "time"))
     parser.add_argument("url")
     parser.add_argument("--src", default=str(ROOT / "src"), help="directory that holds mira")
-    parser.add_argument("--records", type=int, default=78_000)
+    parser.add_argument("--records", type=int, default=130_000)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--reader", default="", help="who searches, such as person1@example.com")
