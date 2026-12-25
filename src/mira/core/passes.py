@@ -169,7 +169,8 @@ async def _agentic_steps(
                     args = {}
                 lookups += 1
                 tool_result = await executor.execute(name, args)  # type: ignore[attr-defined]
-                review_usage.note_lookup(name, tool_result)
+                if not msg.get("reused"):
+                    review_usage.note_lookup(name, tool_result)
             convo.append(
                 {
                     "role": "tool",

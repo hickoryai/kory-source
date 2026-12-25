@@ -11,6 +11,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Roadmap Overview and Initiatives.** The Roadmap page shows Today, four
   answers, a timeline, the company initiative table, fleets, a filtered
   initiative list, a side panel and a page per initiative.
+- **A review that runs again keeps the answers it already has.** After a model
+  failure or a release, the next run of the same request reuses its saved model
+  answers and asks only for the rest. A new commit, a new request, an unusable
+  answer and the decision check always ask the model. The new column
+  `auto_review_work.replay_key` is added at startup. See
+  `docs/review-pipeline.md`.
 - **Roadmap data, states and read API.** Roadmaps with nested initiatives, dated
   checkpoints and deliverables, milestones and needs load from a file
   (`python -m mira.registry.roadmap_import`, with `--dry-run`). One state

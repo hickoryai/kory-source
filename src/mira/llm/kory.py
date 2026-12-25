@@ -81,6 +81,13 @@ Public interface for later callers (indexing relink, reviews, the benchmark):
   as a ``bad_response`` entry after the ``ok`` transport entry.
   Every transport entry (``ok`` or a failure state) carries ``wall_s``:
   seconds from the first attempt to the outcome, retries included.
+* ``saved_answers`` is a context variable holding the answers an earlier run of
+  the same review request saved. A call whose model and full text match one takes
+  it instead of asking. For an agentic step the full text is the whole
+  transcript, whatever part of it a kept session would be sent. The call is
+  logged as ``ok`` with ``attempts: 0`` and ``session: "saved_answer"``, and adds
+  no usage. An answer is offered for a later run only after it passed every check
+  and could be parsed.
 * A final structured answer (``complete_with_tools``, ``review``,
   ``walkthrough``, and an agentic ``submit_*`` call) is the JSON object that
   ends the reply, bare or in a closing json fence, and it must carry the
@@ -104,15 +111,17 @@ only untraced opt-out. Tests inject ``tracer`` and ``transport``.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import time
 import uuid
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, ClassVar
 from urllib.parse import urlparse
 
@@ -221,6 +230,90 @@ class SendBudget:
 
 # The budget of the calls made in this context. None is no limit.
 send_budget: ContextVar[SendBudget | None] = ContextVar("mira_send_budget", default=None)
+
+
+@dataclass(frozen=True)
+class SavedAnswer:
+    """One usable answer of an earlier run, under the key of its question."""
+
+    key: str
+    text: str
+    actual_model: str
+
+
+class SavedAnswers:
+    """What earlier runs of one review request already answered.
+
+    ``keep`` stores the key of an accepted answer: (work id, key). ``excluded``
+    says whether the review may not use a model now.
+    """
+
+    def __init__(
+        self,
+        answers: Iterable[SavedAnswer] = (),
+        *,
+        keep: Callable[[str, str], None],
+        excluded: Callable[[str], bool],
+    ) -> None:
+        self._answers: dict[str, list[SavedAnswer]] = {}
+        for answer in answers:
+            self._answers.setdefault(answer.key, []).append(answer)
+        self._keep = keep
+        self._excluded = excluded
+        self._resumed: set[int] = set()
+        self.reused = 0
+        self.asked = 0
+
+    def take(self, key: str) -> SavedAnswer | None:
+        """The oldest usable answer to this question. Each is given once."""
+        waiting = self._answers.get(key, [])
+        for index, answer in enumerate(waiting):
+            if not self._excluded(answer.actual_model):
+                self.reused += 1
+                return waiting.pop(index)
+        self.asked += 1
+        return None
+
+    async def keep(self, work_id: str, key: str) -> None:
+        """Offer an accepted answer to a later run. A failed write only loses that."""
+        try:
+            await asyncio.to_thread(self._keep, work_id, key)
+        except Exception:
+            logger.warning("answer not kept for a later run work=%s", work_id, exc_info=True)
+
+    def note_step(self, messages: list, reused: bool) -> None:
+        """Remember whether a transcript's last step came from an earlier run."""
+        (self._resumed.add if reused else self._resumed.discard)(id(messages))
+
+    def resumes(self, messages: list) -> bool:
+        return id(messages) in self._resumed
+
+
+# Set around the parts of a review that may use an earlier run's answers.
+saved_answers: ContextVar[SavedAnswers | None] = ContextVar("mira_saved_answers", default=None)
+
+
+def answer_key(model: str, text: str) -> str:
+    """Names one question: the requested model and all the text, no routing line."""
+    return hashlib.sha256(json.dumps([model, text]).encode()).hexdigest()
+
+
+@dataclass
+class _Answer:
+    """One reply, and where it is stored."""
+
+    raw: str
+    usage: dict[str, Any] | None
+    actual: str
+    prompt: str  # what was sent, or the full text of a reused answer
+    key: str = ""
+    work_id: str = ""
+    reused: bool = False
+
+
+# The stored call that answered the current completion. The transport's payload
+# names it; a list, so that a tracer running the call in its own task fills it.
+_answered_by: ContextVar[list[str] | None] = ContextVar("mira_kory_answered_by", default=None)
 
 
 @dataclass
@@ -507,6 +600,7 @@ class KoryProvider:
         prompt: str,
         schema: dict | None = None,
         *,
+        tool_name: str = "",
         gate_review: bool = False,
         rejected: tuple[str, str, LLMError] | None = None,
     ) -> str:
@@ -534,11 +628,13 @@ class KoryProvider:
                 raw: str | None = None
                 actual = "unknown"
                 try:
-                    raw, usage, actual = await self._generate_reply(current)
-                    self._account(current, raw, usage)
+                    given = await self._saved_or_asked(current, partial(self._one_shot, current))
+                    raw, actual = given.raw, given.actual
                     answer = self._final_answer(raw, schema)
                     if route is not None:
                         _validate_gate_review(json.loads(answer), schema or {})
+                    if _readable(tool_name, answer, schema):
+                        await self._keep(given)
                     return answer
                 except LLMError as exc:
                     if isinstance(exc, _RouterCompletionError):
@@ -760,6 +856,9 @@ class KoryProvider:
                         wall_s=wall(),
                     )
                 bound.actual_model = actual
+            answered_by = _answered_by.get()
+            if answered_by is not None and payload.get("work_id"):
+                answered_by.append(str(payload["work_id"]))
             self._record(
                 state="ok",
                 requested=requested,
@@ -818,6 +917,45 @@ class KoryProvider:
         text = str(traced.get("text") or "") if isinstance(traced, dict) else str(traced)
         actual = str(traced.get("model") or "unknown") if isinstance(traced, dict) else "unknown"
         return text, usage if isinstance(usage, dict) else None, actual
+
+    async def _one_shot(self, prompt: str) -> tuple[str, dict[str, Any] | None, str, str]:
+        return (*await self._generate_reply(prompt), prompt)
+
+    async def _saved_or_asked(
+        self,
+        text: str,
+        ask: Callable[[], Awaitable[tuple[str, dict[str, Any] | None, str, str]]],
+    ) -> _Answer:
+        """An earlier run's answer to ``text``, or a new one from ``ask``, accounted for.
+
+        ``ask`` returns (reply, usage, model, prompt sent).
+        """
+        saved = saved_answers.get()
+        requested = self._requested_model()
+        key = answer_key(requested, text) if saved is not None else ""
+        if saved is not None and (found := saved.take(key)) is not None:
+            self._record(
+                state="ok",
+                requested=requested,
+                actual=found.actual_model,
+                attempts=0,
+                session="saved_answer",
+            )
+            return _Answer(found.text, None, found.actual_model, text, key, reused=True)
+        answered_by: list[str] = []
+        token = _answered_by.set(answered_by)
+        try:
+            raw, usage, actual, prompt = await ask()
+        finally:
+            _answered_by.reset(token)
+        self._account(prompt, raw, usage)
+        return _Answer(raw, usage, actual, prompt, key, answered_by[-1] if answered_by else "")
+
+    async def _keep(self, answer: _Answer) -> None:
+        """Let a later run of this request use an answer that was accepted."""
+        saved = saved_answers.get()
+        if saved is not None and answer.work_id and not answer.reused:
+            await saved.keep(answer.work_id, answer.key)
 
     def _account(self, prompt: str, result: str, usage: dict[str, Any] | None) -> None:
         prompt_tokens = usage.get("input_tokens") if usage else None
@@ -910,9 +1048,9 @@ class KoryProvider:
         prompt = self._messages_prompt(messages)
         if json_mode:
             prompt += "\n\n## Required output\nReturn ONLY one valid JSON object. No markdown fences or explanatory text."
-        raw, usage = await self._generate(prompt)
-        result = self._checked_json(raw) if json_mode else raw
-        self._account(prompt, result, usage)
+        reply = await self._saved_or_asked(prompt, partial(self._one_shot, prompt))
+        result = self._checked_json(reply.raw) if json_mode else reply.raw
+        await self._keep(reply)
         return result
 
     async def complete_with_tools(
@@ -925,6 +1063,7 @@ class KoryProvider:
         return await self._final_json(
             self._tool_prompt(messages, tools),
             tool.get("parameters"),
+            tool_name=str(tool.get("name") or ""),
             gate_review=tool.get("name") == "submit_review",
         )
 
@@ -950,14 +1089,27 @@ class KoryProvider:
         recover = review_recovery_route.get() is not None and "submit_review" in specs
         raw: str | None = None
         actual = "unknown"
+        saved = saved_answers.get()
+        reused = False
         try:
             if self.config.kory_conversations:
-                raw, usage, actual, prompt = await self._conversation_turn(messages, specs)
+                # Only a saved answer needs the whole transcript here.
+                text = self._agentic_prompt(messages, specs) if saved is not None else ""
+                ask = partial(self._conversation_turn, messages, specs)
             else:
-                prompt = self._agentic_prompt(messages, specs)
-                raw, usage, actual = await self._generate_reply(prompt)
-            self._account(prompt, raw, usage)
+                text = self._agentic_prompt(messages, specs)
+                ask = partial(self._one_shot, text)
+            reply = await self._saved_or_asked(text, ask)
+            raw, actual, reused = reply.raw, reply.actual, reply.reused
+            if saved is not None:
+                saved.note_step(messages, reused)
             calls, skipped = self._agentic_step(raw, specs)
+            if all(
+                not name.startswith("submit_")
+                or _readable(name, json.dumps(arguments), specs[name]["parameters"])
+                for name, arguments in calls
+            ):
+                await self._keep(reply)
         except LLMError as exc:
             if isinstance(exc, _RouterCompletionError):
                 if not recover or exc.code not in _INVALID_OUTPUT_CODES:
@@ -992,6 +1144,7 @@ class KoryProvider:
             answer = await self._final_json(
                 self._tool_prompt(messages, [tool]),
                 submit["parameters"],
+                tool_name="submit_review",
                 gate_review=True,
                 rejected=(actual, raw or "", exc),
             )
@@ -1005,6 +1158,8 @@ class KoryProvider:
         return {
             "role": "assistant",
             "content": _skipped_note(skipped),
+            # An earlier run already counted what these lookups return.
+            **({"reused": True} if reused else {}),
             "tool_calls": [
                 {
                     "id": f"router_call_{first + offset}",
@@ -1147,7 +1302,8 @@ class KoryProvider:
         )
         self._conversations.append(conv)
         prompt = self._agentic_prompt(messages, specs)
-        if _prior_tool_calls(messages):
+        saved = saved_answers.get()
+        if _prior_tool_calls(messages) and not (saved is not None and saved.resumes(messages)):
             note_resend()
         try:
             raw, usage, actual = await self._in_conversation(conv, "new", prompt)
@@ -1417,6 +1573,22 @@ def _validate_gate_review(arguments: dict, schema: dict) -> None:
         parse_llm_response(json.dumps(arguments))
     except ResponseParseError as exc:
         raise LLMError("kory_bad_response", detail="invalid review fields") from exc
+
+
+def _readable(name: str, answer: str, schema: dict | None) -> bool:
+    """Whether the review can parse this final answer. A later run asks again if not."""
+    from mira.llm.response_parser import parse_walkthrough_response
+
+    try:
+        if name == "submit_review":
+            arguments = json.loads(answer)
+            _validate_gate_review(arguments, schema or {})
+            return "comments" in arguments
+        if name == "submit_walkthrough":
+            parse_walkthrough_response(answer)
+    except Exception:
+        return False
+    return True
 
 
 def _tool_specs(tools: list[dict]) -> dict[str, dict]:

@@ -319,15 +319,40 @@ Cloud Run revision (`K_REVISION`) when there is one.
 
 An orderly shutdown does not count toward the limit of three interruptions. A
 crash, an out-of-memory kill or a frozen process never reaches the shutdown
-code, so its lease lapses and that counts. A review that a shutdown stops starts
-again from the beginning.
+code, so its lease lapses and that counts. A review that a shutdown stops runs
+again and keeps the answers it already has.
 
 Allow at least 10 seconds between the stop signal and the kill. That is Cloud
 Run's fixed limit and Docker's default. The server waits up to 5 seconds for
 open connections, then up to 2.5 seconds for reviews to stop. The rest is for
 database writes.
 
-Shutdown writes one text log line for each review that must start again:
+### What a review keeps when it runs again
+
+A model failure, a shutdown or a lapsed lease puts a review back on the queue
+under the same request. Its next run uses the model answers that request already
+saved and asks only for the rest.
+
+- **Same request only.** A new commit or a new review request reuses nothing.
+- **Same question only.** `auto_review_work.replay_key` is a hash of the
+  requested model and the full text. For a review with lookups, that text is the
+  whole transcript. A release that changes a prompt makes that call run again.
+- **Usable answers only.** A failed answer, one from the wrong model or a lost
+  session, or one that the review could not read is asked for again. So is a call
+  that was in flight at the shutdown.
+- **Each answer is used once in a run,** and never when the routing line now
+  excludes the company that gave it.
+- **The decision check never reuses an answer.** It runs in full each time.
+
+Reused answers go through the same checks as new ones, and the footer names their
+models. They add no tokens, model calls or lookup bytes to `review_usage`. Each
+run logs its counts:
+
+```text
+auto review answers request=ar_0123 reused=6 asked=2
+```
+
+Shutdown writes one text log line for each review that must run again:
 
 ```text
 auto review requeued at shutdown request=ar_0123 ran_seconds=1412
