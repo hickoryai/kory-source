@@ -1308,9 +1308,13 @@ def test_a_report_that_was_read_is_judged_next_to_one_that_was_not(claude, other
         ("-K more.cfg", 'next\nurl = "http://127.0.0.1/api/agent/report"\ndata = "@b"', False),
         ("-K more.cfg", 'data = "@b"', False),
         ("--next -K more.cfg", 'header = "X-Agent: a"', False),
+        (f'--next -X POST "{REPORT}" -T b', "", False),
+        (f'--next "{REPORT}" --expand-data @b', "", False),
+        (f'-K more.cfg --next "{REPORT}" -T b', 'header = "X-Agent: a"', False),
+        ("--expand-data @b", "", False),
     ],
 )
-def test_a_config_file_cannot_add_to_a_true_report_next_to_it(claude, more, config, sent):
+def test_nothing_unread_can_be_added_to_a_true_report_next_to_it(claude, more, config, sent):
     claude.check(PLAN)
     (claude.root / "more.cfg").write_text(config + "\n")
     tool = report(
