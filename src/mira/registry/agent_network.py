@@ -432,6 +432,7 @@ class AgentNetwork:
             "workstation": row["workstation"],
             # The registered workstation this session proved it runs on ("" when
             # it sent no association: it is then listed under the name it reports).
+            # The directory fills it for a recovered machine (`_with_workstation`).
             "workstation_id": row["workstation_id"],
             "launch_request": row["launch_request"],
             "repo": row["repo"],
@@ -1161,6 +1162,24 @@ class AgentNetwork:
         )
         return [self._session_row(r) for r in rows]
 
+    @staticmethod
+    def _with_workstation(row: dict, links: dict[str, tuple[str, str]], members: set[str]) -> dict:
+        """The row, with the registered workstation its signed machine recovered.
+
+        Only for reading the directory: the stored row keeps no link, so ticket
+        dispatch and start requests see the session as before. The signed
+        machine decides, never a reported name, and the session's signed owner
+        must also be the workstation's owner.
+        """
+        if row["workstation_id"] or not _is_workstation_principal(row["principal"]):
+            return row
+        _, machine, owner = json.loads(row["principal"])
+        digest = hashlib.sha256(machine.encode("utf-8")).hexdigest()
+        workstation_id, workstation_owner = links.get(digest, ("", ""))
+        if not workstation_id or resolve_person(owner, members) != workstation_owner:
+            return row
+        return {**row, "workstation_id": workstation_id}
+
     def find(self, sender: Actor, args: dict | None = None) -> dict:
         """Live sessions in this organization, each with whether ``sender`` may message it."""
         args = args or {}
@@ -1171,6 +1190,7 @@ class AgentNetwork:
         members = self.members()
         resolved_filter = resolve_person(owner_filter, members)
         policy = self._policy_snapshot()
+        links = self.workstations.machine_links(members)
         items = []
         for row in self.live_sessions():
             row = {**row, "owner": claimed_owner(row, members)}
@@ -1190,7 +1210,7 @@ class AgentNetwork:
             decision = self.decide(sender, row, org=org, members=members, policy=policy)
             items.append(
                 {
-                    **self.public_session(row),
+                    **self.public_session(self._with_workstation(row, links, members)),
                     **self.messaging(row, decision.allowed),
                     "can_message": decision.allowed and not int(row["listed_only"]),
                 }
@@ -1210,10 +1230,12 @@ class AgentNetwork:
             or not record_visible(row)
         ):
             raise NotFound(f"no live agent session {session_id}")
-        row = {**row, "owner": claimed_owner(row, self.members())}
+        members = self.members()
+        row = {**row, "owner": claimed_owner(row, members)}
         decision = self.decide(viewer, row)
+        links = self.workstations.machine_links(members)
         return {
-            **self.public_session(row),
+            **self.public_session(self._with_workstation(row, links, members)),
             **self.messaging(row, decision.allowed),
             "can_message": decision.allowed and not int(row["listed_only"]),
             "access": decision.reason,

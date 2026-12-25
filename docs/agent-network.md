@@ -92,6 +92,18 @@ Ordinary credentials cannot take over or send from these addresses.
 Messages sent by verified workstation agents include
 `sender.verified_workstation: true`.
 
+The Agents page and `find_agent_sessions` list these sessions under the
+machine's registered workstation once that workstation has completed
+[recovery](workstation-recovery.md) from the same machine. Source compares the
+signed `sub` with the machine that recovery verified, and the signed `owner`
+with the workstation's owner. It never compares display names. The link is
+worked out on each read, so sessions already live join without registering
+again. It is not stored on the session: ticket dispatch and start requests do
+not use it, and the registration and renewal replies still return
+`workstation_id: ""`. A machine whose workstation has never completed recovery
+has no verified link, so its sessions stay in an unverified group beside the
+registered workstation.
+
 These addresses use the existing per-principal limit and 100-free-slot
 cleanup. Source removes the oldest eligible ended reservations under
 pressure and protects live addresses and addresses still referenced by
@@ -387,9 +399,10 @@ Everything here is optional for existing clients. A session that sends no
 association still registers and is listed under the workstation name it
 reports, or under "Unknown workstation". Such a group is unverified: it has no
 owner of its own and cannot start sessions. A session is listed under a
-registered workstation only when Source verified its association; a matching
-name never merges the two, so during a rollout one machine can appear as a
-registered workstation and as an unverified group.
+registered workstation only when Source verified its association, or when it
+runs on a [verified machine](#verified-shared-workstations) that recovered that
+workstation. A matching name never merges the two, so during a rollout one
+machine can appear as a registered workstation and as an unverified group.
 
 ### Identity and rights
 

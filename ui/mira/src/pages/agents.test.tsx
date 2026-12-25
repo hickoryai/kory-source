@@ -217,6 +217,22 @@ describe("grouping", () => {
     expect(startBlockedReason(groups[2])).toContain("cannot verify")
   })
 
+  it("lists a machine once when Source links its sessions to its workstation", () => {
+    const entries = (workstation_id: string) =>
+      buildGroups(
+        [MINE],
+        ["one", "two"].map((id) =>
+          session({ id, workstation: "devbox", workstation_id })
+        )
+      ).map((g) => [g.key, g.sessions.map((s) => s.id)])
+    expect(entries("w-mine")).toEqual([["ws:w-mine", ["one", "two"]]])
+    // Without the link the same machine is a registered entry and a reported one.
+    expect(entries("")).toEqual([
+      ["ws:w-mine", []],
+      ["box:devbox", ["one", "two"]],
+    ])
+  })
+
   it("reads the code and message of a refused request", () => {
     const refused = new Error(
       'API error 409: {"detail":{"code":"capacity_exhausted","message":"no slot"}}'
