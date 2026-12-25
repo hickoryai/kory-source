@@ -613,10 +613,12 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
             if name == "cd":
                 if "-" in words[1:]:
                     to = back = last
-            elif any(w[:1] in ("-", "+") for w in words[1:]) or len(words) == 1 and not stack:
-                to = UNKNOWN  # It turns the list, changes only the list, or fails.
+            elif any(w[:1] in ("-", "+") for w in words[1:]):
+                to = UNKNOWN  # It turns the list, or changes only the list.
             elif name == "pushd" and len(words) > 1:
                 stack = (here, *stack)
+            elif len(words) > 1 or not stack:
+                to = UNKNOWN  # It fails.
             else:
                 to = back = stack[0]
                 stack = (here, *stack[1:]) if name == "pushd" else stack[1:]
