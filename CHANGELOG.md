@@ -26,7 +26,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A shared machine's own account can own its workstation.** An owner with no
   dashboard account can recover its workstation and take dispatched tickets
   there, once the gateway has signed an agent session for the same machine and
-  owner. Anyone else without an account is still refused (migration 042). See
+  owner. Anyone else without an account is still refused (migration 043). See
   `docs/workstation-recovery.md`.
 - **A dedicated workstation always takes tickets.** It needs no Ticket execution
   switch, and the Agents page shows it as always on. Personal workstations keep
