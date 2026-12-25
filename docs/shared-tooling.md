@@ -150,6 +150,23 @@ through a wrapper tool that names the server or through `kory mcp-call`. A
 A decision that covers a memory file names it in its body, on a line
 `Memory file: <file name>`.
 
+An interrupted turn sends no turn end, so its save must not support a claim in the
+next turn. The check drops such a save when a later event of the main agent has
+another `prompt_id`. A client that sends no such id keeps today's gap: a false claim
+in the turn after an interrupted save is not held.
+
+| Client | What it sends | False claim after an interrupted save |
+|---|---|---|
+| Claude Code 2.1.358, `claude -p` | a `prompt_id` on every event. It is new for each prompt, and stays the same for a message or a finished background task in the middle of a turn | held |
+| Claude Code, interactive terminal | not measured. If a message in the middle of a turn had a new id there, a true claim after it would be held once | held if it sends the same ids |
+| Codex 0.180.0 | a `turn_id` with each new prompt. Its other events are not measured | not held |
+| kory CLI 1.55.0 | no id of a prompt or turn | not held |
+| Grok 1.0.116, Antigravity (`agy`) 1.5.28 | not measured | not held |
+
+A save by a subagent is not tied to a prompt, because a background subagent can
+finish after its turn, and a reply that reports its save is true. So a false claim
+after an interrupted turn in which a subagent saved is not held either.
+
 The check reads the reply with English patterns. It can miss an unusual wording,
 and it can hold a turn that made no such claim. That costs one extra reply. It
 sees memory files that an agent's tool call wrote, not notes a CLI saves by

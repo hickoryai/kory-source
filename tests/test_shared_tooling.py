@@ -89,6 +89,7 @@ class Session:
 
     def __init__(self, client: str, root: Path, home: Path, session: str = "s-1"):
         self.client, self.root, self.home, self.id = client, root, home, session
+        self.ids: dict = {}  # Sent with every event: a prompt id, and an agent id for a subagent.
         home.mkdir(exist_ok=True)
 
     def start(self) -> str:
@@ -109,7 +110,7 @@ class Session:
             base = {"session_id": self.id, "event": event, "working_dir": str(self.root)}
         done = subprocess.run(
             [sys.executable, str(self.root / HOOK), event, *args],
-            input=json.dumps(base | fields),
+            input=json.dumps(base | self.ids | fields),
             capture_output=True,
             text=True,
             env=env,
@@ -1318,6 +1319,86 @@ def test_each_turn_needs_its_own_save_and_each_version_its_own_record(session):
     session.prompt()
     session.memory(text="Score by risk.\n")
     assert "scoring-pr-scope.md" in session.stop("Done.")
+
+
+def _interrupted_save(session: Session, body: str = "Score by scope.") -> None:
+    """A turn that saved a decision and that the person interrupted: no ``Stop`` is sent."""
+    session.ids = {"prompt_id": "p-1"}
+    session.prompt()
+    session.save(body)
+    session.ids = {"prompt_id": "p-2"}
+    session.prompt()
+
+
+@pytest.fixture
+def claude(installed, tmp_path):
+    return Session("claude", installed, tmp_path / "home")
+
+
+def test_a_save_in_an_interrupted_turn_does_not_support_a_later_claim(claude):
+    _interrupted_save(claude)
+    assert "The reply claims" in claude.stop(SAVED_REPLY)
+
+
+def test_a_new_save_after_an_interrupted_one_supports_a_claim(claude):
+    _interrupted_save(claude)
+    claude.save()
+    assert claude.stop(SAVED_REPLY) is None
+
+
+def test_a_message_during_the_turn_keeps_its_save(claude):
+    """Captured: a message or a finished background task mid-turn comes under the same id."""
+    claude.ids = {"prompt_id": "p-1"}
+    claude.prompt()
+    claude.save()
+    claude.prompt()
+    assert claude.stop(SAVED_REPLY) is None
+
+
+def test_a_save_after_a_hold_supports_the_claim(claude):
+    _interrupted_save(claude)
+    assert claude.stop(SAVED_REPLY)
+    claude.save()
+    assert claude.stop(SAVED_REPLY, again=True) is None
+    # That turn ended, so its save supports nothing later.
+    claude.ids = {"prompt_id": "p-3"}
+    claude.prompt()
+    assert claude.stop(SAVED_REPLY)
+
+
+@pytest.mark.parametrize("ended", [True, False])
+def test_a_save_by_a_subagent_supports_a_claim(claude, ended):
+    """Captured: a subagent sends the id of the prompt that started it, also after that turn."""
+    claude.ids = {"prompt_id": "p-1"}
+    claude.prompt()
+    if ended:
+        assert claude.stop("Started.") is None
+    claude.ids = {"prompt_id": "p-1", "agent_id": "a-1"}
+    claude.save()
+    claude.ids = {"prompt_id": "p-2" if ended else "p-1"}
+    claude.prompt()
+    assert claude.stop(SAVED_REPLY) is None
+
+
+def test_a_subagent_save_outlives_an_interrupted_one(claude):
+    claude.ids = {"prompt_id": "p-1", "agent_id": "a-1"}
+    claude.save()
+    _interrupted_save(claude)
+    assert claude.stop(SAVED_REPLY) is None
+
+
+def test_a_file_named_by_an_interrupted_save_needs_its_own_record(claude):
+    _interrupted_save(claude, "Memory file: scoring-pr-scope.md")
+    claude.memory()
+    assert "scoring-pr-scope.md" in claude.stop("Done.")
+
+
+def test_a_client_that_sends_no_prompt_id_keeps_an_interrupted_save(session):
+    """Nothing tells its new prompt from a message in the same turn, so no claim is held."""
+    session.prompt()
+    session.save()
+    session.prompt()
+    assert session.stop(SAVED_REPLY) is None
 
 
 def test_a_save_that_names_another_file_does_not_cover_a_memory(session):

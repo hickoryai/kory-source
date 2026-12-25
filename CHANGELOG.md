@@ -149,6 +149,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A false "I saved your rule" is held after an interrupted turn.** In Claude
+  Code, a save from a turn the person interrupted no longer supports a claim in
+  the next turn. A client that sends no `prompt_id` works as before. See
+  `docs/shared-tooling.md`.
 - **A decision search reads each cited source once.** To learn that a kept answer
   still holds, a search on PostgreSQL looked up a cited source again for every
   decision that quotes it. An import leaves an attribution on its source for each
