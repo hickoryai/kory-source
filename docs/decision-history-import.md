@@ -147,7 +147,8 @@ stays live for want of a person's click:
   Everyone else is refused, except admins.
 - **Retiring a decision restores the one it replaced.** The link becomes
   `withdrawn` and the earlier decision is `recorded` again, with a `restored`
-  lifecycle event. It stays as it is if it was itself retired, or while another
+  lifecycle event. Its conflict check runs again, because nothing recorded in
+  the meantime was compared with it. It stays as it is if it was itself retired, or while another
   decision still replaces it.
 - **Expiry recovery.** An earlier release rejected agent records with reason
   `expired` after 14 days. The service recovers every such row on its own, in

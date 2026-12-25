@@ -238,6 +238,48 @@ def test_a_restored_decision_can_be_replaced_again(reg):
     assert [n["id"] for n in reg.chain(old)] == [old, two]
 
 
+async def test_a_restored_decision_is_checked_against_what_came_meanwhile(reg, monkeypatch):
+    woken = []
+    monkeypatch.setattr(
+        "mira.registry.service._wake_recheck",
+        lambda: woken.append(reg.db.in_transaction),
+    )
+
+    async def record(title: str) -> str:
+        fields = {"kind": "decision", "title": title, "repo": REPO, "session": "s", "branch": "b"}
+        return (await reg.put_object(fields, OWNER))["object"]["id"]
+
+    old = await record("Every shelf holds twelve widgets")
+    new = await record("Every shelf holds twenty widgets")
+    reg.supersede(new, old, OWNER)
+    meanwhile = await record("Only the lower shelf holds twelve widgets")
+    assert not reg.relationships(meanwhile, direction="out")
+
+    async def judge(mine: dict, existing: dict) -> dict:
+        clauses = {"new_clause": mine["title"], "existing_clause": existing["title"]}
+        return {"relation": "narrows", "confidence": 0.9, **clauses}
+
+    reg.judge = judge
+    woken.clear()
+    reg.retire(new, OWNER)
+
+    assert reg.get(old)["conflict_check"] == "pending"
+    assert reg.conflict_check_reason(old) == "queued"
+    assert woken == [False]  # after the commit
+    await reg.recheck_conflicts()
+    assert reg.get(old)["conflict_check"] == "done"
+    links = reg.relationships(old, direction="out", type="conflicts_with")
+    assert [r["target_id"] for r in links] == [meanwhile]
+
+
+def test_with_no_judge_a_restored_decision_says_its_check_did_not_run(reg):
+    old, new = put(reg, "Ship weekly", OTHER), put(reg, "Ship daily", OWNER)
+    reg.supersede(new, old, OWNER)
+    reg.retire(new, OWNER)
+    assert reg.get(old)["conflict_check"] == "not_run"
+    assert reg.conflict_check_reason(old) == "no_model_available"
+
+
 # ── the page ───────────────────────────────────────────────────────
 
 

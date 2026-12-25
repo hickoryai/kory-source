@@ -4092,8 +4092,11 @@ class Registry:
             )
             self._write(obj)
             self._lifecycle(obj, "retired", actor)
-            self._restore_replaced(object_id, actor)
-            return self.get(object_id)
+            restored = self._restore_replaced(object_id, actor)
+            retired = self.get(object_id)
+        if restored:
+            _wake_recheck()
+        return retired
 
     def may_retire(self, obj: dict, actor: Actor, *, admin: bool = False) -> bool:
         """Whether ``actor`` may retire ``obj``: its owner, or an admin.
@@ -4141,13 +4144,18 @@ class Registry:
             )
         return frozenset(who for owner in owners if (who := _wording.identity(owner)))
 
-    def _restore_replaced(self, object_id: str, actor: Actor) -> None:
+    def _restore_replaced(self, object_id: str, actor: Actor) -> bool:
         """Make the decisions the just-retired ``object_id`` replaced apply again.
 
         Each active link to one is marked ``withdrawn``, so it stays as history.
         A decision that was itself retired stays retired. One that another
         record still replaces stays superseded until that one is retired too.
+
+        Nothing recorded while a decision was replaced was compared with it, so
+        a restored one goes back to the background conflict recheck. Returns
+        whether any was restored; the caller wakes the recheck after the commit.
         """
+        restored = False
         links = [
             r
             for type in ANCESTRY_TYPES
@@ -4155,7 +4163,9 @@ class Registry:
             if r["status"] == "active"
         ]
         if not links:
-            return
+            return False
+        can_queue = background_judging_enabled(self.judge)
+        check = ("pending", QUEUED) if can_queue else ("not_run", "no_model_available")
         # Held to the end of the transaction: of two replacements retired at once,
         # the second sees the first one's retirement.
         with self._ancestry_guard():
@@ -4170,6 +4180,9 @@ class Registry:
                     old.update(status="recorded", status_reason="")
                     self._write(old)
                     self._lifecycle(old, "restored", actor, labels={"via_retired": object_id})
+                    self._set_conflict_check(old_id, *check)
+                    restored = True
+        return restored
 
     def _still_replaced(self, object_id: str) -> bool:
         """Whether an active link from a record nobody retired replaces ``object_id``."""
