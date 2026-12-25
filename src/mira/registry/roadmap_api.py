@@ -120,7 +120,12 @@ def milestones(key: str, request: Request) -> dict:
 
 @router.get("/{key}/milestones/{milestone}")
 def milestone(key: str, milestone: str, request: Request) -> dict:
-    return _view(request, key, lambda v: roadmap_read.milestone_page(v, milestone))
+    fleet, access = _fleet(request), _access(request)
+    return _view(
+        request,
+        key,
+        lambda v: roadmap_read.milestone_page(v, milestone, v.readable_fleet(fleet, access)),
+    )
 
 
 @router.get("/{key}/items/{item}/packet")

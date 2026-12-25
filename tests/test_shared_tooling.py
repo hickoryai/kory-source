@@ -89,6 +89,7 @@ class Session:
 
     def __init__(self, client: str, root: Path, home: Path, session: str = "s-1"):
         self.client, self.root, self.home, self.id = client, root, home, session
+        self.ids: dict = {}  # Sent with every event: a prompt id, and an agent id for a subagent.
         home.mkdir(exist_ok=True)
 
     def start(self) -> str:
@@ -109,7 +110,7 @@ class Session:
             base = {"session_id": self.id, "event": event, "working_dir": str(self.root)}
         done = subprocess.run(
             [sys.executable, str(self.root / HOOK), event, *args],
-            input=json.dumps(base | fields),
+            input=json.dumps(base | self.ids | fields),
             capture_output=True,
             text=True,
             env=env,
@@ -1186,6 +1187,25 @@ def test_a_patch_is_predicted_as_codex_applies_it(saved_rules, text, patch, afte
         "cd .agents && pushd /tmp && (popd && rm -rf hooks)",
         "env -u FOO rm AGENTS.md",
         "env --unset FOO -u BAR A=b rm AGENTS.md",
+        "chmod --reference=/etc/shadow .agents/hooks/kory-source/hook.py",
+        "chmod --reference /etc/shadow .agents/hooks/kory-source/hook.py",
+        "chmod .agents/hooks/kory-source/hook.py --reference /etc/shadow",
+        "chmod --ref=/etc/shadow -- .agents/hooks/kory-source/hook.py",
+        "chmod -R --reference=/etc/shadow .agents/hooks/kory-source/hook.py",
+        "env -C .agents/hooks/kory-source rm hook.py",
+        "env -C.agents/hooks/kory-source rm hook.py",
+        "env --chdir .agents/hooks/kory-source rm hook.py",
+        "env --chdir=.agents/hooks/kory-source rm hook.py",
+        "env --chd=.agents/hooks/kory-source rm hook.py",
+        "env -iC .agents/hooks/kory-source A=b chmod 000 hook.py",
+        "env -C .agents/hooks/kory-source tee hook.py < /dev/null",
+        "env -C /tmp -C .agents/hooks/kory-source rm hook.py",
+        "sudo env -C .agents env -C hooks rm -rf kory-source",
+        "env -C .agents/hooks/kory-source sh -c 'rm hook.py'",
+        "env -C .agents/hooks sh -c 'cd kory-source && rm hook.py'",
+        "env -C /tmp true && rm AGENTS.md",
+        "env -C /tmp true > AGENTS.md",
+        'env -C "$BUILD" rm .agents/hooks/kory-source/hook.py',
         "find .agents -name '*.py' -delete",
         "find . -name AGENTS.md -exec rm {} +",
         "git rm -r .agents",
@@ -1209,6 +1229,12 @@ def test_guard_blocks_known_shell_mutations(installed, tmp_path, command):
         ("chmod a -w", ["a"]),
         ("chmod -022 a", ["a"]),
         ("chmod -- -w a", ["a"]),
+        ("chmod --reference=f a b", ["a", "b"]),
+        ("chmod --reference f a b", ["a", "b"]),
+        ("chmod a --reference f b", ["a", "b"]),
+        ("chmod --ref f -R -- a -b", ["a", "-b"]),
+        ("chmod --recursive 755 a", ["a"]),
+        ("chmod 755 -- --reference=f", ["--reference=f"]),
     ],
 )
 def test_a_chmod_mode_is_never_taken_as_a_file(saved_rules, command, paths):
@@ -1236,6 +1262,14 @@ def test_a_chmod_mode_is_never_taken_as_a_file(saved_rules, command, paths):
         "cd .agents && cd /tmp && cd - && rm own.json",
         "cd /tmp && cd - && rm notes.md /tmp/AGENTS.md",
         "env -u FOO rm notes.md",
+        "chmod --reference=AGENTS.md notes.md",
+        "chmod --reference AGENTS.md notes.md",
+        "env -C .agents/hooks/kory-source cat hook.py",
+        "env -C /tmp rm AGENTS.md",
+        "env --chdir=/tmp rm AGENTS.md",
+        "env -C /tmp sh -c 'rm AGENTS.md'",
+        "env -C .agents/hooks/kory-source true && rm hook.py",
+        "env -C .agents/hooks/kory-source echo > hook.py",
         "cp hooks.txt .agents/",
         "sed -n 1,5p AGENTS.md 2>/dev/null",
         "sed 's/a/b/' AGENTS.md > /tmp/out.md",
@@ -1383,6 +1417,86 @@ def test_each_turn_needs_its_own_save_and_each_version_its_own_record(session):
     session.prompt()
     session.memory(text="Score by risk.\n")
     assert "scoring-pr-scope.md" in session.stop("Done.")
+
+
+def _interrupted_save(session: Session, body: str = "Score by scope.") -> None:
+    """A turn that saved a decision and that the person interrupted: no ``Stop`` is sent."""
+    session.ids = {"prompt_id": "p-1"}
+    session.prompt()
+    session.save(body)
+    session.ids = {"prompt_id": "p-2"}
+    session.prompt()
+
+
+@pytest.fixture
+def claude(installed, tmp_path):
+    return Session("claude", installed, tmp_path / "home")
+
+
+def test_a_save_in_an_interrupted_turn_does_not_support_a_later_claim(claude):
+    _interrupted_save(claude)
+    assert "The reply claims" in claude.stop(SAVED_REPLY)
+
+
+def test_a_new_save_after_an_interrupted_one_supports_a_claim(claude):
+    _interrupted_save(claude)
+    claude.save()
+    assert claude.stop(SAVED_REPLY) is None
+
+
+def test_a_message_during_the_turn_keeps_its_save(claude):
+    """Captured: a message or a finished background task mid-turn comes under the same id."""
+    claude.ids = {"prompt_id": "p-1"}
+    claude.prompt()
+    claude.save()
+    claude.prompt()
+    assert claude.stop(SAVED_REPLY) is None
+
+
+def test_a_save_after_a_hold_supports_the_claim(claude):
+    _interrupted_save(claude)
+    assert claude.stop(SAVED_REPLY)
+    claude.save()
+    assert claude.stop(SAVED_REPLY, again=True) is None
+    # That turn ended, so its save supports nothing later.
+    claude.ids = {"prompt_id": "p-3"}
+    claude.prompt()
+    assert claude.stop(SAVED_REPLY)
+
+
+@pytest.mark.parametrize("ended", [True, False])
+def test_a_save_by_a_subagent_supports_a_claim(claude, ended):
+    """Captured: a subagent sends the id of the prompt that started it, also after that turn."""
+    claude.ids = {"prompt_id": "p-1"}
+    claude.prompt()
+    if ended:
+        assert claude.stop("Started.") is None
+    claude.ids = {"prompt_id": "p-1", "agent_id": "a-1"}
+    claude.save()
+    claude.ids = {"prompt_id": "p-2" if ended else "p-1"}
+    claude.prompt()
+    assert claude.stop(SAVED_REPLY) is None
+
+
+def test_a_subagent_save_outlives_an_interrupted_one(claude):
+    claude.ids = {"prompt_id": "p-1", "agent_id": "a-1"}
+    claude.save()
+    _interrupted_save(claude)
+    assert claude.stop(SAVED_REPLY) is None
+
+
+def test_a_file_named_by_an_interrupted_save_needs_its_own_record(claude):
+    _interrupted_save(claude, "Memory file: scoring-pr-scope.md")
+    claude.memory()
+    assert "scoring-pr-scope.md" in claude.stop("Done.")
+
+
+def test_a_client_that_sends_no_prompt_id_keeps_an_interrupted_save(session):
+    """Nothing tells its new prompt from a message in the same turn, so no claim is held."""
+    session.prompt()
+    session.save()
+    session.prompt()
+    assert session.stop(SAVED_REPLY) is None
 
 
 def test_a_save_that_names_another_file_does_not_cover_a_memory(session):

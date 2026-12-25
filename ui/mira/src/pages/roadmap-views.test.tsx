@@ -39,7 +39,7 @@ const MILESTONE: Milestone = {
   key: "M1", name: "Borrow at any branch", summary: "", date: "2031-05-16", proposed: false, days_left: 26,
   deliverables: 2, in_use: 0, forecast: "2031-05-23",
   track: { word: "Off track", fact: "forecast 7 days past May 16" }, target: { word: "No measure", fact: "none" },
-  decision: null,
+  decision: null, briefs_approved: 0, steps: [],
 }
 
 const DESK: Initiative = {

@@ -25,6 +25,8 @@ export interface RoadmapActions {
   pick: (value: string) => void
   open: (initiative: string) => void
   view: (name: ViewName, extra?: Record<string, string>) => void
+  /** Open the work packet of an item; "roadmap/item" names another roadmap's. */
+  packet: (item: string) => void
 }
 
 export const RoadmapContext = createContext<RoadmapActions | null>(null)

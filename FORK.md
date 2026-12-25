@@ -1376,6 +1376,23 @@ A review that went back to the queue asked its models for everything again.
 - `src/mira/core/passes.py`: a lookup that an earlier run counted is not counted
   again.
 
+## Roadmap changes (HAI-16532)
+
+The Milestones view, the work packet page and the agent tools that change a
+roadmap.
+
+- `src/mira/registry/roadmap_write.py`, `roadmap_tools.py` and
+  `migrations/043_roadmap_actions.sql` (new): `roadmap_events` and additive
+  columns on `roadmap_briefs`, `roadmap_initiatives` and `roadmap_user_tests`.
+- `src/mira/registry/mcp.py`: lists and dispatches the roadmap tools.
+- `src/mira/registry/roadmap_read.py`, `roadmap_state.py`, `roadmap_import.py`,
+  `roadmap_api.py`: packet history and versions, sent-back briefs, and a reload
+  that keeps what a tool changed.
+- `ui/mira/src/pages/roadmap-{actions,milestones,packet}.tsx`,
+  `roadmap-chat.ts` and `roadmap-packet.css` (new).
+
+No upstream file changes.
+
 ## Roadmap Calendar, Graph and Team (HAI-16533)
 
 - `ui/mira/src/pages/roadmap-{calendar,graph,team}.tsx`, `roadmap-graph-layout.ts`,

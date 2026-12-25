@@ -1275,6 +1275,17 @@ def test_mcp_tools_and_put_decision(mcp_client, reg):
         "get_map_job",
         "search_map",
         "place_work",
+        "get_roadmap",
+        "get_roadmap_milestone",
+        "get_work_packet",
+        "set_roadmap_owner",
+        "move_roadmap_date",
+        "edit_work_packet",
+        "review_work_brief",
+        "review_new_system",
+        "record_user_test",
+        "record_milestone_decision",
+        "set_roadmap_measure",
     }
     res = rpc(
         mcp_client,
