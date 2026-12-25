@@ -198,6 +198,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The server keeps answering while the review runner and sign-in read the
+  database.** Claiming a review, running and posting it, checking a dashboard
+  request's sign-in and the decision resolution sweep now read and write in
+  threads. GitHub reads load the TLS certificates once instead of for each
+  request. A server stopped in the middle of a claim still requeues that review,
+  so it is neither lost nor run twice.
 - **A false "I saved your rule" is held after an interrupted turn.** In Claude
   Code, a save from a turn the person interrupted no longer supports a claim in
   the next turn. A client that sends no `prompt_id` works as before. See

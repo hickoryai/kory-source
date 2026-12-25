@@ -413,7 +413,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if self.provider != session_provider:
             return JSONResponse(status_code=401, content={"error": "Sign in again"})
 
-        user = self.db.validate_session(token)
+        user = await asyncio.to_thread(self.db.validate_session, token)
         if not user:
             return JSONResponse(status_code=401, content={"error": "Session expired"})
 
@@ -433,6 +433,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if not assertion:
             return JSONResponse(status_code=401, content={"error": "Not authenticated"})
         try:
+            # Reads only the signing keys in memory; a background thread fetches them.
             subject, email, is_admin = self.iap.identity(assertion)
         except jwt.PyJWKClientConnectionError:
             return JSONResponse(status_code=503, content={"error": "Sign-in is unavailable"})
@@ -446,7 +447,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
             and request.headers.get("x-requested-with") != "XMLHttpRequest"
         ):
             return JSONResponse(status_code=403, content={"error": "Cross-site request refused"})
-        user = self.db.iap_user(subject, email, is_admin)
+        user = await asyncio.to_thread(self.db.iap_user, subject, email, is_admin)
         if user is None:
             return JSONResponse(
                 status_code=403,

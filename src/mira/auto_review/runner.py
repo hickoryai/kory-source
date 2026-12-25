@@ -67,6 +67,7 @@ from mira.auto_review.store import (
 )
 from mira.db import naming
 from mira.exceptions import LLMError, MiraError
+from mira.off_loop import finish
 from mira.registry.review_decisions import attach_review_decisions, without_decision_pass
 from mira.review_api.snapshot import (
     FrozenSnapshot,
@@ -90,6 +91,8 @@ RUNNER_BEAT_SECONDS = 10.0
 # Then their heads are requeued anyway. The platform may allow only 10 seconds
 # after the stop signal, and the web server takes up to 5 of them first.
 STOP_CLEANUP_SECONDS = 2.0
+# Before that, a claim already sent to the database gets this long to land.
+STOP_CLAIM_SECONDS = 0.5
 STOP_EXIT_SECONDS = 0.5
 DEADLINE_SECONDS = 3 * 60 * 60
 POLL_SECONDS = 2.0
@@ -421,11 +424,21 @@ async def execute_request(
     on_request_changed: Callable[[AutoReviewRequest], None] | None = None,
 ) -> None:
     """Review one running head and post it only if that head is still current."""
-    current = store.get(req.id)
+
+    def advance(request_id: str, head_sha: str) -> AutoReviewRequest | None:
+        moved = store.advance(request_id, head_sha)
+        # Named in the same step: a cancellation during it must requeue the new head.
+        if moved is not None and on_request_changed is not None:
+            on_request_changed(moved)
+        return moved
+
+    current = await finish(store.get, req.id)
     if current is None or current.state != "running" or current.lease_owner != req.lease_owner:
         return
-    if not store.repository_allows(current):
-        store.mark_skipped(req.id, "repository_disabled", "The repository was disabled.")
+    if not await finish(store.repository_allows, current):
+        await finish(
+            store.mark_skipped, req.id, "repository_disabled", "The repository was disabled."
+        )
         return
     started = time.monotonic()
     logger.info(
@@ -448,7 +461,7 @@ async def execute_request(
             if live is None or live.head_sha == req.head_sha:
                 fetch_started = time.monotonic()
                 snapshot = await capture(reader, req)
-                await asyncio.to_thread(store.set_author, req.id, snapshot.meta.author)
+                await finish(store.set_author, req.id, snapshot.meta.author)
         except Exception as exc:
             if not (
                 current.seat_retry_count or current.verify_pending_post or current.retry_result_json
@@ -460,10 +473,11 @@ async def execute_request(
                 raise
             # A retry keeps its saved review and its pending-post check instead
             # of being skipped because GitHub could not be read this time.
-            _defer_retry_fetch(store, current, exc)
+            await finish(_defer_retry_fetch, store, current, exc)
             return
         if live is not None and live.head_sha != req.head_sha:
-            store.enqueue(
+            await finish(
+                store.enqueue,
                 platform=req.platform,
                 owner=req.owner,
                 repo=req.repo,
@@ -475,12 +489,12 @@ async def execute_request(
                 role=role,
                 skill=req.skill,
             )
-            store.supersede_running(req)
+            await finish(store.supersede_running, req)
             return
         logger.info(
             "auto review snapshot request=%s seconds=%.3f", req.id, time.monotonic() - fetch_started
         )
-        fresh = store.get(req.id)
+        fresh = await finish(store.get, req.id)
         if fresh is None or fresh.state != "running" or fresh.lease_owner != req.lease_owner:
             return
         from mira.core.engine import _restrict_diff_to_paths
@@ -497,7 +511,8 @@ async def execute_request(
         diff_text = snapshot.diff_text
         comparison_base = snapshot.merge_base_sha
         reviewing_delta = False
-        prior = store.latest_posted_head(
+        prior = await finish(
+            store.latest_posted_head,
             req.platform,
             req.owner,
             req.repo,
@@ -513,7 +528,7 @@ async def execute_request(
             except SnapshotError as exc:
                 logger.info("auto review full fallback request=%s reason=%s", req.id, exc.code)
         while True:
-            posted_reviews = store.posted_reviews(req)
+            posted_reviews = await finish(store.posted_reviews, req)
             history_unavailable = False
             try:
                 detected = commit_companies(await reader.pull_commits(snapshot.meta))
@@ -556,7 +571,7 @@ async def execute_request(
             posting_deadline = time.monotonic() + POST_RETRY_TIMEOUT_SECONDS
             advanced = False
             for attempt in range(POST_RETRY_MAX_ATTEMPTS):
-                fresh = store.get(req.id)
+                fresh = await finish(store.get, req.id)
                 if (
                     fresh is None
                     or fresh.state != "running"
@@ -575,18 +590,24 @@ async def execute_request(
                     )
                 if time.monotonic() >= posting_deadline:
                     break
-                if paused(store._db):
-                    store.mark_skipped(req.id, "paused", "auto review was paused before posting")
+                if await finish(paused, store._db):
+                    await finish(
+                        store.mark_skipped,
+                        req.id,
+                        "paused",
+                        "auto review was paused before posting",
+                    )
                     return
                 meta = await reader.get_pull(req.pr_number)
                 if req.id.startswith("ar_manual_") and (
                     meta.state != "open" or meta.head_sha != req.head_sha
                 ):
-                    store.supersede_running(req)
+                    await finish(store.supersede_running, req)
                     return
                 if meta.head_sha != snapshot.meta.head_sha:
                     latest = await reader.freeze(meta)
-                    store.enqueue(
+                    await finish(
+                        store.enqueue,
                         platform=req.platform,
                         owner=req.owner,
                         repo=req.repo,
@@ -618,7 +639,7 @@ async def execute_request(
                         logger.info(
                             "auto review full fallback request=%s reason=%s", req.id, exc.code
                         )
-                    next_req = store.advance(req.id, meta.head_sha)
+                    next_req = await finish(advance, req.id, meta.head_sha)
                     if next_req is None:
                         # Another push can supersede the captured target while
                         # its diff is being fetched. Keep the finished result
@@ -632,17 +653,15 @@ async def execute_request(
                         meta.head_sha,
                         carried is not None,
                     )
-                    store.publish_usage(req.id, role=role, outcome="superseded")
+                    await finish(store.publish_usage, req.id, role=role, outcome="superseded")
                     req = next_req
-                    if on_request_changed is not None:
-                        on_request_changed(req)
                     snapshot = latest
                     diff_text = next_diff_text
                     comparison_base = next_comparison_base
                     reviewing_delta = next_reviewing_delta
                     advanced = True
                     break
-                store.supersede_queued_except(fresh, meta.head_sha)
+                await finish(store.supersede_queued_except, fresh, meta.head_sha)
                 try:
                     if poster is None:
                         posted = await post_if_current(
@@ -682,7 +701,8 @@ async def execute_request(
                 # Re-read after backoff if a push raced posting preparation.
                 # The attempt and wall-clock budgets also cover failed adoption.
             if not advanced:
-                store.mark_skipped(
+                await finish(
+                    store.mark_skipped,
                     req.id,
                     "post_retry_exhausted",
                     f"Posting or head adoption refused within {POST_RETRY_MAX_ATTEMPTS} attempts "
@@ -690,10 +710,10 @@ async def execute_request(
                 )
                 return
     except asyncio.CancelledError:
-        store.requeue_unposted(req.id, lease_owner=req.lease_owner)
+        await finish(store.requeue_unposted, req.id, lease_owner=req.lease_owner)
         raise
     except SnapshotError as exc:
-        store.mark_skipped(req.id, exc.code, str(exc), lease_owner=req.lease_owner)
+        await finish(store.mark_skipped, req.id, exc.code, str(exc), lease_owner=req.lease_owner)
     except Exception as exc:
         logger.exception("auto review %s failed", req.id)
         if (
@@ -701,7 +721,8 @@ async def execute_request(
             and isinstance(exc, LLMError)
             and exc.code in {"kory_bad_response", "kory_empty_response"}
         ):
-            store.mark_skipped(
+            await finish(
+                store.mark_skipped,
                 req.id,
                 REVIEW_OUTPUT_INVALID_CODE,
                 exc.safe_message,
@@ -710,21 +731,31 @@ async def execute_request(
             )
         elif seat_failure := _provider_outage_code(exc, seat_only=True):
             message = exc.safe_message if isinstance(exc, MiraError) else type(exc).__name__
-            store.retry_seat_failure(req, f"{seat_failure}: {message}")
+            await finish(store.retry_seat_failure, req, f"{seat_failure}: {message}")
         elif _provider_outage(exc):
             message = exc.safe_message if isinstance(exc, MiraError) else type(exc).__name__
-            store.mark_skipped(req.id, PROVIDER_ERROR_CODE, message, lease_owner=req.lease_owner)
+            await finish(
+                store.mark_skipped,
+                req.id,
+                PROVIDER_ERROR_CODE,
+                message,
+                lease_owner=req.lease_owner,
+            )
         else:
-            store.mark_skipped(
-                req.id, "review_failed", "review_failed", lease_owner=req.lease_owner
+            await finish(
+                store.mark_skipped,
+                req.id,
+                "review_failed",
+                "review_failed",
+                lease_owner=req.lease_owner,
             )
     finally:
         review_routing_context.reset(routing_token)
         review_recovery_route.reset(recovery_token)
         review_skill_line.reset(skill_token)
-        final = store.get(req.id)
+        final = await finish(store.get, req.id)
         if final is not None and final.state == "superseded":
-            store.publish_usage(req.id, role=role, outcome=final.state)
+            await finish(store.publish_usage, req.id, role=role, outcome=final.state)
         logger.info(
             "auto review finished request=%s seconds=%.3f state=%s",
             req.id,
@@ -897,11 +928,11 @@ async def _review(
         )
         if result.decision_review is not None:
             usage.decisions = result.decision_review.outcome
-        return None if _write_blocked(store, req, provider) else result
+        return None if await finish(_write_blocked, store, req, provider) else result
     finally:
         review_usage.current.reset(counting)
         # Saved before the review can end, which is when its use is published.
-        store.add_usage(req.id, usage)
+        await finish(store.add_usage, req.id, usage)
         # Close before checking the head: cleanup can itself take a seat call.
         await _close_seats(engine)
 
@@ -966,6 +997,8 @@ class AutoReviewExecutor:
         self._loop_task: asyncio.Task[None] | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._stopping = False
+        self._claiming: asyncio.Future[AutoReviewRequest | None] | None = None
+        self._claim_abandoned = False
         self._next_sweep = 0.0
         self._logged_minute = 0
         self._checks = ReviewCheckPublisher(store, self.worker_id)
@@ -986,13 +1019,17 @@ class AutoReviewExecutor:
         """Requeue the running reviews, then leave the list of live executors.
 
         No step may keep a later one from running, and the waits are bounded,
-        because the platform kills the process soon after the stop signal.
+        because the platform kills the process soon after the stop signal. The
+        store calls stay on the event loop: no request is open any more, and a
+        full thread pool must not delay them.
         """
         self._stopping = True
         if self._loop_task is not None:
             self._loop_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._loop_task
+        # First, so that a head claimed just now is requeued with the others below.
+        await self._settle_claim()
         running: list[tuple[str, float]] = []
         try:
             running = self.store.forgive_shutdown(self.worker_id)
@@ -1037,7 +1074,10 @@ class AutoReviewExecutor:
         )
 
     def _may_claim(self) -> bool:
-        """False while a newer release runs. A failed check keeps the last answer."""
+        """False while a newer release runs. A failed check keeps the last answer.
+
+        Runs in the claim thread only.
+        """
         try:
             now = time.monotonic()
             if now >= self._next_beat:
@@ -1060,6 +1100,40 @@ class AutoReviewExecutor:
             )
         return not replaced
 
+    async def _next_job(self) -> AutoReviewRequest | None:
+        """Claim one head off the event loop.
+
+        A cancellation stops the wait, not the thread, and can also drop a job
+        already claimed. ``stop`` waits for the claim, then requeues its head.
+        """
+        self._claiming = asyncio.ensure_future(poll_threads.review_claim(self._claim))
+        return await asyncio.shield(self._claiming)
+
+    def _claim(self) -> AutoReviewRequest | None:
+        """In the claim thread: the newest head, unless this executor may not claim."""
+        if self._stopping or not self._may_claim() or self._stopping:
+            return None
+        job = self.store.claim_next(
+            self.worker_id,
+            lease_seconds=LEASE_SECONDS,
+            deadline_seconds=DEADLINE_SECONDS,
+            # Only a gate review publishes the commit status.
+            keep_gate=commit_status_enabled(),
+        )
+        if job is not None and self._claim_abandoned:
+            # ``stop`` no longer waits, so nothing else gives this head back.
+            self.store.requeue_unposted(job.id, lease_owner=self.worker_id)
+            return None
+        return job
+
+    async def _settle_claim(self) -> None:
+        """Let a claim in flight reach the database, for a bounded time."""
+        if self._claiming is None or self._claiming.done():
+            return
+        await asyncio.wait({self._claiming}, timeout=STOP_CLAIM_SECONDS)
+        # A claim that lands later gives its head back itself.
+        self._claim_abandoned = not self._claiming.done()
+
     @naming.as_job("auto-review")
     async def _loop(self) -> None:
         while not self._stopping:
@@ -1069,16 +1143,7 @@ class AutoReviewExecutor:
                     self.store.interrupt_expired, grace_seconds=ROLLOUT_GRACE_SECONDS
                 )
                 # Every claimable head starts now. Reviews have no concurrency cap.
-                while self._may_claim():
-                    job = self.store.claim_next(
-                        self.worker_id,
-                        lease_seconds=LEASE_SECONDS,
-                        deadline_seconds=DEADLINE_SECONDS,
-                        # Only a gate review publishes the commit status.
-                        keep_gate=commit_status_enabled(),
-                    )
-                    if job is None:
-                        break
+                while (job := await self._next_job()) is not None:
                     task = asyncio.create_task(self._run(job))
                     self._tasks.add(task)
                     task.add_done_callback(self._finished)
@@ -1168,7 +1233,8 @@ class AutoReviewExecutor:
                         self.store, job, self.reader_factory, on_request_changed=request_changed
                     )
         except TimeoutError:
-            self.store.mark_skipped(
+            await finish(
+                self.store.mark_skipped,
                 job.id,
                 "deadline_exceeded",
                 "the review did not finish in time",
@@ -1176,11 +1242,12 @@ class AutoReviewExecutor:
                 unposted_only=True,
             )
         except asyncio.CancelledError:
-            self.store.requeue_unposted(job.id, lease_owner=self.worker_id)
+            await finish(self.store.requeue_unposted, job.id, lease_owner=self.worker_id)
             raise
         except Exception:
             logger.exception("auto review executor crashed on %s", job.id)
-            self.store.mark_skipped(
+            await finish(
+                self.store.mark_skipped,
                 job.id,
                 "internal_error",
                 "internal_error",
@@ -1194,7 +1261,7 @@ class AutoReviewExecutor:
             # A reservation left without an outcome no longer has a writer.
             # Expire it now so the sweep verifies GitHub without waiting out
             # the lease the heartbeat last renewed.
-            self.store.expire_pending_lease(job.id, self.worker_id)
+            await finish(self.store.expire_pending_lease, job.id, self.worker_id)
 
 
 def _reader_factory(app_auth: Any) -> ReaderFactory:
@@ -1203,7 +1270,7 @@ def _reader_factory(app_auth: Any) -> ReaderFactory:
     from mira.dashboard.api import _app_db
 
     async def factory(owner: str, repo: str, installation_id: int) -> SnapshotReader:
-        record = _app_db.get_repo(owner, repo, platform="github")
+        record = await asyncio.to_thread(_app_db.get_repo, owner, repo, platform="github")
         install = installation_id or (record.installation_id if record else 0)
         if not install:
             raise SnapshotError(
