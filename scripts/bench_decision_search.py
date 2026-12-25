@@ -16,7 +16,9 @@ the median and the slowest time of each step, the statements and kilobytes read,
 digest of the ranked ids, and the machine's load. Run it on two versions to compare:
 equal digests mean equal results in the same order. It then runs four searches at
 once, which share one interpreter as they do on a server: topics nobody asked before,
-then the same ones again. Last it times one batch of the background check. It exits
+then the same ones again. Then it asks new topics while ``SAVERS`` threads save decisions,
+which this changes in the database. Every line gives the median and the slowest time of
+the count and of the whole search. Last it times one batch of the background check. It exits
 with 1 when a topic of one of the lengths times out, or when a search whose answers
 are all kept reads more than ``--max-kb`` of text, which does not depend on the load:
 checking 1,000 decisions by reading them takes about 7 MB.
@@ -32,6 +34,7 @@ import os
 import random
 import statistics
 import sys
+import threading
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from itertools import accumulate
@@ -46,6 +49,7 @@ TOPIC = (  # noqa: SIM905 - one word list reads better than forty strings
 ).split()
 LENGTHS = (5, 10, 15, 20, 25)
 AT_ONCE = 4
+SAVERS = 2
 # The older part of the decisions was imported, this many from each source. The import
 # also wrote an attribution to the source for each one.
 IMPORTED = 0.45
@@ -294,8 +298,20 @@ def measure(url: str, runs: int, reader_name: str, max_kb: int) -> int:
     viewer = wording.Viewer(frozenset({reader_name} if reader_name else ()))
     meter = _Meter()
     meter.count(RegistryDB)
-    for name in ("candidates", "_top_matches", "_details"):
+    for name in ("scope_counts", "candidates", "_top_matches", "_details"):
         meter.wrap(search_words, name)
+    # Every count's milliseconds, kept apart because searches run at the same time.
+    counted: list[float] = []
+    count = search_words.scope_counts
+
+    def scope_counts(*args: object) -> tuple:
+        started = time.perf_counter()
+        try:
+            return count(*args)
+        finally:
+            counted.append((time.perf_counter() - started) * 1000)
+
+    search_words.scope_counts = scope_counts
     try:
         from mira.registry import readable_words
     except ImportError:  # a version that did not check each reader's words
@@ -373,14 +389,56 @@ def measure(url: str, runs: int, reader_name: str, max_kb: int) -> int:
             return None
         return (time.perf_counter() - started) * 1000
 
-    for name in ("first time", "repeat"):
+    ended = threading.Event()
+    saved: list[float] = []
+
+    def save(seed: int) -> None:
+        """Save one decision after another, as fast as the database takes them."""
+        order = random.Random(seed)
+        own = Registry(db.sibling())
+        try:
+            while not ended.is_set():
+                record = own.get(f"dec_{order.randrange(records):012x}")
+                record["summary"] = f"{record['summary'][:200]} {order.choice(TOPIC)}"
+                started = time.perf_counter()
+                with own.db.transaction():
+                    own._write(record)
+                saved.append((time.perf_counter() - started) * 1000)
+        finally:
+            own.db.close()
+
+    records = int(db.execute("SELECT COUNT(*) FROM registry_decisions")[0][0])
+    fresh = [rng.sample(terms, len(terms)) for terms in topics]
+    for name, asked in (("first time", topics), ("repeat", topics), ("saves running", fresh)):
         if name == "first time" and readable_words:
             readable_words._KEPT.clear()
-        with ThreadPoolExecutor(AT_ONCE) as pool:
-            spent = list(pool.map(timed, topics))
+        counted.clear()
+        saving = [
+            threading.Thread(target=save, args=(seed,))
+            for seed in range(SAVERS if name == "saves running" else 0)
+        ]
+        began = time.perf_counter()
+        for thread in saving:
+            thread.start()
+        try:
+            with ThreadPoolExecutor(AT_ONCE) as pool:
+                spent = list(pool.map(timed, asked))
+        finally:
+            ended.set()
+            for thread in saving:
+                thread.join()
+        took = time.perf_counter() - began
         done = sorted(v for v in spent if v is not None)
         middle = f"{statistics.median(done):.0f} ({done[-1]:.0f}) ms" if done else "none finished"
-        print(f"{AT_ONCE} at once, {name}: whole {middle}; {len(spent) - len(done)} timed out")
+        print(
+            f"{AT_ONCE} at once, {name}: count {statistics.median(counted):.0f} "
+            f"({max(counted):.0f}) ms, whole {middle}; {len(spent) - len(done)} timed out"
+        )
+        if saved:
+            print(
+                f"  {len(saved)} saves, {len(saved) / took:.0f} a second: "
+                f"{statistics.median(saved):.0f} ({max(saved):.0f}) ms each"
+            )
 
     if hasattr(wording, "text_stamps"):
         # What the background check asks for each batch, newest and oldest decisions.

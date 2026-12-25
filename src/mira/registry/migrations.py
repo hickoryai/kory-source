@@ -77,7 +77,28 @@ def _search_words_on_empty(db: Any) -> None:
     search_words.mark_ready(db, 0.0)
 
 
-STEPS: dict[int, Callable[[Any], None]] = {20: _search_words_on_empty}
+def _search_count_indexes(db: Any) -> None:
+    """The indexes that a wide search's count reads (migration 043).
+
+    MySQL has no index-only count over these text columns and keeps the join.
+    A registry with no records has nothing to fill, so it counts this way at once.
+    """
+    from mira.registry import search_words
+
+    if db.mysql:
+        return
+    for statement in search_words.COUNT_INDEXES:
+        db.execute(statement)
+    for table in ("registry_decisions", "registry_objects"):
+        if db.execute(f"SELECT 1 FROM {table} LIMIT 1"):  # noqa: S608 - fixed names
+            return
+    search_words.mark_filled(db, 0.0)
+
+
+STEPS: dict[int, Callable[[Any], None]] = {
+    20: _search_words_on_empty,
+    43: _search_count_indexes,
+}
 _FILE = re.compile(r"^(?P<version>\d{3})_(?P<name>[a-z0-9_]+)\.sql$")
 
 
