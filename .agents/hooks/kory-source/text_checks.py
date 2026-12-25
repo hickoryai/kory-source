@@ -9,8 +9,9 @@ A text that could not be checked may be filed only when the owner saw all of it,
 marked as not checked, and picked the option that files it. An agent never files
 unchecked text by itself.
 
-A worker's plan report is never refused. The agent is only told when the report's
-``Plan check:`` line is missing or is not what the check said.
+A worker's plan report is held too, when its ``Plan check:`` line is missing, gives no
+reason for ``not checked``, or is not what the check said. A true ``findings`` or ``not
+checked`` line is sent, so that the plan can reach the owner.
 
 State holds hashes, kinds, ticket and job ids, verdicts and decision ids, never plan or ticket text.
 A judge's prompt is the one exception. It is in a private file of its own until
@@ -45,6 +46,8 @@ _WORK = re.compile(r"wrk_[0-9a-f]+_(?:[0-9a-f]+|s|r)")
 _PROMPT_SECONDS = 2 * 60 * 60  # As long as Kory Source keeps a check nobody continues.
 _REPORT = re.compile(r"/api/agent/report/?(?:[?#].*)?$")
 _RESULT = re.compile(r"^\W*Plan check:[ \t]*(clean|findings|not checked)\b([^\n]*)", re.I | re.M)
+# A plan's marks as a command holds them, where a line break can be an escape.
+_NAMES_PLAN = re.compile(r"#[ \t]+Plan to approve\b|\bPlan check:", re.I)
 _COUNTS = re.compile(r"(\d+) of (\d+)")
 _SAID = {"clean": "clean", "failed": "findings"}
 # Claude Code gives a hook only this message when a result is too large to show.
@@ -53,6 +56,7 @@ _OFFER = "create epic"
 _FILE = "file as shown"
 _SHOWN = re.compile(r"^#{1,6}[ \t]+Not checked:[ \t]*(\S.*?)[ \t]*$", re.I | re.M)
 _PLAN = re.compile(r"^#{1,6}[ \t]+Plan to approve\b[^\n]*$", re.I | re.M)
+_PLAN_LINE = re.compile(r"^\W*Plan check:", re.I | re.M)
 _PREVIEW = re.compile(r"\?preview=([\w-]+)/(\w[\w.-]*\.md)\b")
 _PLAN_FILE = re.compile(r"(?<![\w./~-])((?:~?/|\.{1,2}/)?[\w.-]+(?:/[\w.-]+)*\.md)\b")
 # A relay can answer for an owner who is away, and says so.
@@ -420,13 +424,23 @@ def _kept(session: str) -> set[str]:
 
 
 # --- A worker's plan report ------------------------------------------------------------------
-def _reported(command: str, cwd: str) -> list[str]:
-    """The text of each report ``command`` sent. Raises when one cannot be read."""
+def _reported(command: str, cwd: str, sent: bool) -> list[str]:
+    """The text of each report in ``command``. Raises when one cannot be read.
+
+    Once it was ``sent``, its files are as curl read them.
+    """
     found = []
+    hidden = ""
     for run in runs(command, cwd):
-        if os.path.basename(run.words[0]) != "curl" or not any(map(_REPORT.search, run.words)):
+        name = os.path.basename(run.words[0])
+        route = any(map(_REPORT.search, run.words))
+        if name in _SEND_CLIENTS and route:
+            hidden = f"`{name}` is not read here: use `curl`"
+        if name == "curl" and not route and any(UNKNOWN in word for word in run.words):
+            hidden = "its URL is built by the shell"
+        if name != "curl" or not route:
             continue
-        run.settled = True  # The command is over, so its files are as curl read them.
+        run.settled = run.settled or sent
         bodies = []
         args = iter(run.words[1:])
         for arg in args:
@@ -442,16 +456,60 @@ def _reported(command: str, cwd: str) -> list[str]:
         if not isinstance(summary, str) or UNKNOWN in summary:
             raise Unreadable("its summary is built by the shell")
         found.append(summary)
+    if any(_SENDS.search(text) and "/api/agent/report" in text for text in scripts(command)):
+        hidden = "a script sends it: use `curl`"
+    if hidden and not found:
+        raise Unreadable(hidden)
     return found
 
 
+def _is_plan(text: str) -> bool:
+    return bool(_PLAN.search(text) or _PLAN_LINE.search(text))
+
+
+def _names_plan(command: str, folder: str) -> bool:
+    """Whether a report that cannot be read is a plan, by its command or a file that one names."""
+    if _NAMES_PLAN.search(command):
+        return True
+    for name in dict.fromkeys(_PLAN_FILE.findall(command)):
+        with contextlib.suppress(Unreadable):
+            if _is_plan(_read(name, folder)):
+                return True
+    return False
+
+
+def _refuse_report(payload: Payload, cwd: str) -> str | None:
+    """Why a plan report must not be sent as it is. Any other report goes on."""
+    command = payload.command or ""
+    if "/api/agent/report" not in command:
+        return None
+    folder = payload.command_cwd or cwd
+    try:
+        reports = _reported(command, folder, sent=False)
+    except Unreadable as exc:
+        if not _names_plan(command, folder):
+            return None
+        return (
+            f"This plan report is refused, because it cannot be read: {exc}. Write the request to "
+            "a file first. Then send that file in a command of its own with `curl -d @<file>`."
+        )
+    wrong = [why for text in reports if _is_plan(text) and (why := _lacks(payload, text))]
+    if not wrong:
+        return None
+    return (
+        f"This plan report is refused: {' '.join(wrong)} See `Check your own plan` in the "
+        "`create-plan` skill, correct the report and send it again. A true `findings` line, or "
+        "`not checked` with its reason, is sent."
+    )
+
+
 def _report_note(payload: Payload, cwd: str) -> str | None:
-    """What a plan report lacks. A report that links a pull request is not a plan."""
+    """What a sent report lacks if it is a plan. One that links a pull request is not a plan."""
     command = payload.command or ""
     if "/api/agent/report" not in command or re.search(r"/pull/\d", command):
         return None
     try:
-        reports = _reported(command, payload.command_cwd or cwd)
+        reports = _reported(command, payload.command_cwd or cwd, sent=True)
     except Unreadable as exc:
         return (
             f"Kory Source cannot read this report: {exc}. If it is a plan, make sure that it has a "
@@ -472,19 +530,28 @@ def _report_note(payload: Payload, cwd: str) -> str | None:
 
 
 def _lacks(payload: Payload, text: str) -> str | None:
-    line = _RESULT.search(text)
+    heading = _PLAN.search(text)
+    # A line inside the plan is the plan's own text, not the report's result.
+    line = _RESULT.search(text[: heading.start()] if heading else text)
     if not line:
-        return "it has no `Plan check:` line, so nobody can see whether it was checked."
+        return (
+            "it has no `Plan check:` line above the plan that says `clean`, `findings` or `not "
+            "checked`, so nobody can see whether it was checked."
+        )
     said, rest = line.group(1).lower(), line.group(2)
     if said == "not checked" and not re.search(r"[:;(,.-]\s*(?!none compared)[A-Za-z]", rest):
         return "its `Plan check: not checked` line gives no reason."
-    if payload.client == "kory" and payload.result is None:
+    checks = {}
+    if payload.session:
+        with _open(payload.session) as session:
+            checks = session.get("checks", {})
+    if payload.client == "kory" and payload.result is None and not checks:
         return None  # An older kory CLI gives its hooks no result to compare with.
     plan = _headed(text)
     if not plan:
+        if said == "not checked":
+            return None
         return "it has no `## Plan to approve` heading above the plan, so its result cannot be compared."
-    with _open(payload.session) as session:
-        checks = session.get("checks", {})
     check = next(iter(_about(checks, _forms(plan), "plan")), {})
     was = _SAID.get(check.get("verdict", ""), "not checked")
     if said != was:
@@ -1129,10 +1196,12 @@ def _check_offer(payload: Payload, question: Question, action: str, only: bool) 
 
 
 def refuse(payload: Payload, cwd: str) -> str | None:
-    """Why this offer or filing must not go on, or None."""
+    """Why this offer, filing or plan report must not go on, or None."""
     command = payload.command
     if command is None:
         return _check_questions(payload)
+    if reason := _refuse_report(payload, cwd):
+        return reason
     try:
         texts = filings(command, payload.command_cwd or cwd)
     except Unreadable as exc:

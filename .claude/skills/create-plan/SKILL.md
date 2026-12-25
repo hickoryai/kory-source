@@ -97,8 +97,10 @@ handoff question, such as at a plan checkpoint.
 8. Write the request to a file and send it with `curl -d @<file>`, so that the
    hook can read it.
 
-The hook tells you when the line is missing or is not what the check said. It
-refuses nothing here. Whoever approves the plan settles the findings. Kory Source
+The hook refuses the report when the line is missing, gives no reason for
+`not checked`, or is not what the check said, and when it cannot read a plan
+report. Correct the report and send it again. It sends a true `findings` or
+`not checked` line. Whoever approves the plan settles the findings. Kory Source
 cannot prove who judged a prompt, so say so if anything but a separate delegate did.
 
 ## Hand off

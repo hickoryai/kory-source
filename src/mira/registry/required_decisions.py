@@ -1,11 +1,12 @@
 """Findings that need a person's decision block the merge.
 
 A reviewer finding marked ``decision_required``, and a decision row that
-contradicts an earlier decision with no approval, is one kind of finding: a
-Blocker at the reviewer's own confidence. It is never turned into a note,
-whatever its wording or its draft badge. Its posted text never opens a line
-with ``HUMAN ATTENTION:``, a legacy decision-row title or the FYI line, so a
-merge gate that reads Blocker badges counts it.
+contradicts an earlier decision or adds behavior nobody asked for, with no
+person's approval, is one kind of finding: a Blocker at the reviewer's own
+confidence. It is never turned into a note, whatever its wording or its draft
+badge. Its posted text never opens a line with ``HUMAN ATTENTION:``, a legacy
+decision-row title or the FYI line, so a merge gate that reads Blocker badges
+counts it.
 
 Each one has a disposition bound to the reviewed head:
 
