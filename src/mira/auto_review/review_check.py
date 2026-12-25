@@ -26,6 +26,7 @@ import httpx
 
 from mira.auto_review.status import ReviewState, ReviewStatus, review_statuses
 from mira.auto_review.store import AutoReviewStore, ReviewedCommit, StoredCheck
+from mira.db import naming
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +194,7 @@ class ReviewCheckPublisher:
         except Exception:
             logger.warning("review check lock not released", exc_info=True)
 
+    @naming.as_job("review-checks")
     async def run(self, auth: Any) -> None:
         try:
             if await self._is_publisher() and time.monotonic() >= self._write_from:

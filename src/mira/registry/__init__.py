@@ -15,6 +15,7 @@ import threading
 import time
 from typing import Any
 
+from mira.db import naming
 from mira.registry import busy
 from mira.registry.db import RegistryDB, default_location
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
@@ -234,6 +235,7 @@ def _job(name: str) -> Any:
     return datadog.span("mira.registry.jobs", resource=name, detached=True)
 
 
+@naming.as_job("search-words")
 async def _search_words_loop(interval: float = SEARCH_WORDS_INTERVAL_SECONDS) -> None:
     """Keep the word index complete: rows copied or written by an older release."""
     while True:
@@ -265,6 +267,7 @@ def _clean_up_agents() -> Any:
     return net
 
 
+@naming.as_job("agent-cleanup")
 async def _agent_cleanup_loop(interval: float | None = None) -> None:
     """Clean up the agent network even when nobody calls it.
 
@@ -292,6 +295,7 @@ async def _agent_cleanup_loop(interval: float | None = None) -> None:
             net.cleanup_job_running = False
 
 
+@naming.as_job("registry-split")
 async def _split_after_startup(registry: Any) -> None:
     """The split's first pass, then the startup jobs again over the rows it copied."""
     if registry is None:
@@ -339,6 +343,7 @@ def wake_recheck() -> None:
         loop.call_soon_threadsafe(event.set)
 
 
+@naming.as_job("conflict-recheck")
 async def _recheck_conflicts_loop(interval: float = RECHECK_INTERVAL_SECONDS) -> None:
     """Re-judge queued, skipped or cut-short decision conflict checks.
 
@@ -374,6 +379,7 @@ async def _recheck_conflicts_loop(interval: float = RECHECK_INTERVAL_SECONDS) ->
             _recheck_wake = None
 
 
+@naming.as_job("registry-jobs")
 async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> None:
     """Create the registry at startup; then hourly: recover records the former
     expiry rejected, mirror learned rules and AGENTS.md rules. Repository rule

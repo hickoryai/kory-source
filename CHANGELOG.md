@@ -15,8 +15,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   starts nothing. `KORY_SOURCE_WORKER_TICKETS=0` stops it.
 - **A ticket that cannot start no longer holds up newer ones.** A workstation that
   gives a ticket back is offered the next one and waits before it gets that ticket
-  again: one minute, and up to 30 after failed launches in a row (migration 042).
+  again: one minute, and up to 30 after failed launches in a row (migration 043).
   See `docs/ticket-dispatch.md`.
+- **A database lock holder can be found.** Every server connection is named
+  `kory:<process>:<job>` (`application_name` on PostgreSQL, the `program_name`
+  connection attribute on MySQL), and a PostgreSQL write transaction carries the
+  job that runs it. Each server write transaction logs one line when it opens
+  and one when it ends, with its database session id, job, duration and result.
+  The lines are on by default; `KORY_SOURCE_WRITE_LOG=off` stops them.
+- **Import claims and supersede checks no longer block each other.** They shared
+  one database lock key. A unique index now also keeps one import item leased at
+  a time (migration 042). A release before 042 cannot start on a database that
+  has it, as with every migration.
 - **Roadmap Overview and Initiatives.** The Roadmap page shows Today, four
   answers, a timeline, the company initiative table, fleets, a filtered
   initiative list, a side panel and a page per initiative.
@@ -164,6 +174,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A false "I saved your rule" is held after an interrupted turn.** In Claude
+  Code, a save from a turn the person interrupted no longer supports a claim in
+  the next turn. A client that sends no `prompt_id` works as before. See
+  `docs/shared-tooling.md`.
+- **The shared hooks read `chmod --reference` and `env -C`.** Every file after
+  `chmod --reference=FILE` is now checked, not only those after the first. A
+  command behind `env -C DIR` or `env --chdir DIR` is read in that folder.
+- **The shared hooks read four more command forms.** They now see a copy made with
+  `cp -r -f`, a `chmod` mode that starts with a dash such as `-r`, and a command
+  behind `env -u NAME`. They follow `cd -`, `popd` and a `pushd` with no folder to
+  the folder the command came from. Where that is not certain, the end of the path
+  is compared with this repository.
 - **A decision search reads each cited source once.** To learn that a kept answer
   still holds, a search on PostgreSQL looked up a cited source again for every
   decision that quotes it. An import leaves an attribution on its source for each

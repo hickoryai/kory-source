@@ -24,13 +24,20 @@ _OPENS, _CLOSES = set(_BLOCKS), set(_BLOCKS.values())
 _WRAPPERS = {"sudo", "env", "command", "nohup", "nice", "timeout", "exec", "builtin", "xargs"}
 _WRAPPER_VALUES = {
     "sudo": {"-u", "-g"},
+    "env": {"-u", "--unset"},
     "nice": {"-n"},
     "timeout": {"-s", "-k"},
     "xargs": {"-I", "-n", "-P", "-L", "-d"},
 }
+# The folder ``env`` runs its command in: -CDIR, -C DIR, --chdir=DIR or --chdir DIR. GNU takes
+# the start of a long name too.
+_ENV_FOLDER = re.compile(r"-[iv0]*C(?P<short>.*)|--c(?:h(?:d(?:ir?)?)?)?(?P<long>=.*)?", re.S)
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 _INTERPRETER = re.compile(r"(?:python|pypy|node|deno|bun|ruby|perl|php|uv)[\d.]*")
 _REMOVERS = {"rm", "rmdir", "unlink", "shred", "trash"}
+# A mode such as -r or -022, also after options in one word. ``_plain`` drops it as an option.
+_DASH_MODE = re.compile(r"-[RcfvhHLP]*[rwxXstugoa,+=0-7]")
+_REFERENCE = re.compile(r"--ref(?:e(?:r(?:e(?:n(?:ce?)?)?)?)?)?(=.*)?", re.S)
 _COPIERS = {"cp", "install", "ln", "rsync"}
 _ROOT_COMMAND = "git rev-parse --show-toplevel"
 
@@ -331,14 +338,22 @@ def parse(text: str, names: dict[str, str]) -> list[Command]:
     return _Reader(text, names).read()
 
 
-def _unwrap(words: list[str]) -> list[str]:
+def _unwrap(words: list[str], folder: str = "") -> tuple[list[str], str]:
+    """A command without its wrappers, and the folder it runs in when the shell is in ``folder``."""
     while words and (name := os.path.basename(words[0])) in _WRAPPERS:
-        words = words[1:]
+        words, start = words[1:], folder
         while words and (words[0].startswith("-") or _ASSIGN.fullmatch(words[0])):
-            words = words[2 if words[0] in _WRAPPER_VALUES.get(name, ()) else 1 :]
+            size = 2 if words[0] in _WRAPPER_VALUES.get(name, ()) else 1
+            if name == "env" and (into := _ENV_FOLDER.fullmatch(words[0])):
+                to = into["short"] or (into["long"] or "")[1:]
+                if not into["short"] and into["long"] is None:
+                    to, size = "".join(words[1:2]), 2
+                # The last one counts. An unknown folder may be anywhere, not only below this one.
+                folder = to if to.startswith(UNKNOWN) else os.path.join(start, to)
+            words = words[size:]
         if name == "timeout":
             words = words[1:]
-    return words
+    return words, folder
 
 
 def _plain(args: list[str]) -> list[str]:
@@ -377,6 +392,22 @@ def _find(args: list[str]) -> list[tuple[str, str]]:
     return [("find:" + "\n".join(names), start) for start in args[:stop] or ["."]]
 
 
+def _chmod(args: list[str]) -> list[str]:
+    """The files of a ``chmod``: all its arguments but the mode, which may be ``--reference``."""
+    cut = args.index("--") if "--" in args else len(args)
+    options, has_mode = [], False
+    left = iter(args[:cut])
+    for word in left:
+        if found := _REFERENCE.fullmatch(word):
+            has_mode = True
+            if found[1] is None:
+                next(left, None)  # The file whose mode it takes.
+        else:
+            has_mode = has_mode or bool(_DASH_MODE.match(word))
+            options.append(word)
+    return _plain(options + args[cut:])[0 if has_mode else 1 :]
+
+
 def _operations(words: list[str]) -> list[tuple[str, str]]:
     name, args = os.path.basename(words[0]), words[1:]
     if name in _REMOVERS:
@@ -401,7 +432,7 @@ def _operations(words: list[str]) -> list[tuple[str, str]]:
     if name == "dd":
         return [("write", a[3:]) for a in args if a.startswith("of=")]
     if name == "chmod":
-        return [("chmod", a) for a in _plain(args)[1:]]
+        return [("chmod", a) for a in _chmod(args)]
     if name == "find":
         return _find(args)
     if name == "git" and args[:1] == ["rm"]:
@@ -415,7 +446,7 @@ def scripts(text: str, depth: int = 0) -> list[str]:
     """The words and input of each interpreter ``text`` runs. Such a program can write by itself."""
     found: list[str] = []
     for command in parse(text, {"HOME": os.path.expanduser("~")}):
-        words = _unwrap(command.words)
+        words, _ = _unwrap(command.words)
         name = os.path.basename(words[0]) if words else ""
         if _INTERPRETER.fullmatch(name):
             found.append("\n".join([*words, command.stdin]))
@@ -472,13 +503,17 @@ class _Folders:
     def __init__(self, cwd: str):
         # By subshell: its folder, whether this list of commands moved, and whether it might not.
         self.known: dict[tuple[int, ...], tuple[str, bool, bool]] = {(): (cwd, False, False)}
+        # By subshell: its last move may not have run. A move to an unknown folder did run.
+        self.lost: dict[tuple[int, ...], bool] = {(): False}
 
     def _step(self, group: tuple[int, ...], operator: str, depth: int) -> None:
         """Take the operator before a command into account."""
         folder, moved, maybe = self.known[group]
         if operator not in ("&&", "|", "|&"):
             # Another list starts. "a && cd b" may not have moved, and "cd b && c &" did not.
-            folder = UNKNOWN if maybe or moved and operator == "&" else folder
+            lost = maybe or moved and operator == "&"
+            folder = UNKNOWN if lost else folder
+            self.lost[group] = self.lost[group] or lost
             # Inside a block, the list around the block goes on.
             moved = moved and (operator == "||" or depth > 0)
             maybe = False
@@ -494,25 +529,33 @@ class _Folders:
             )
             self._step(around, command.outer, command.depth)
             self.known[group] = (self.known[around][0], False, False)
+            self.lost[group] = self.lost[around]
         return self.known[group][0]
 
-    def move(self, command: Command, words: list[str]) -> None:
+    def move(self, command: Command, words: list[str], back: str | None = None) -> None:
+        """Follow a ``cd``, ``pushd`` or ``popd``. ``back`` is the folder it returns to, if known."""
         folder = self.known[command.group][0]
         name, plain = os.path.basename(words[0]), _plain(words[1:])
         to = "".join(plain[:1])
         dashed = any(w[:1] == "-" for w in words[1:])
-        if name == "popd" or to == "-" or name == "pushd" and (dashed or to[:1] in ("", "+")):
+        lost = name == "popd" or to == "-" or name == "pushd" and (dashed or to[:1] in ("", "+"))
+        if lost:
             to = UNKNOWN  # The shell's own list of folders decides.
         # The shell refuses two folders or an unknown option, and stays where it is.
         flags = words[1 : words.index("--") if "--" in words else None]
         wrong = [w for w in flags if w[:1] == "-" and not re.fullmatch(r"-[LPe@]+", w)]
-        to = UNKNOWN if wrong or len(plain) > 1 else to or os.path.expanduser("~")
+        lost = lost or bool(wrong) or len(plain) > 1
+        to = UNKNOWN if lost else to or os.path.expanduser("~")
+        if back is not None:
+            to, lost = back, False
         pipe = ("|", "|&")
         if command.in_block or command.before in ("||", *pipe) or command.after in ("&", *pipe):
-            to = UNKNOWN
-            folder = ""
+            to, lost = UNKNOWN, True
         maybe = command.before == "&&"
-        self.known[command.group] = (os.path.join(folder, to), True, maybe)
+        # An unknown folder may be anywhere, not only below this one.
+        to = to if to.startswith(UNKNOWN) else os.path.join(folder, to)
+        self.known[command.group] = (to, True, maybe)
+        self.lost[command.group] = lost
 
 
 def runs(text: str, cwd: str, depth: int = 0) -> list[Run]:
@@ -524,7 +567,7 @@ def runs(text: str, cwd: str, depth: int = 0) -> list[Run]:
     for command in parse(text, {"HOME": os.path.expanduser("~"), "PWD": cwd}):
         folder = folders.enter(command)
         settled = settled and all(path == "/dev/null" for _, path in command.writes)
-        words = _unwrap(command.words)
+        words, inside = _unwrap(command.words, folder)
         if not words:
             continue
         name = os.path.basename(words[0])
@@ -533,12 +576,12 @@ def runs(text: str, cwd: str, depth: int = 0) -> list[Run]:
         elif name in SHELLS | {"eval"} and depth < 4:
             flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
             script = command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])
-            inner = runs(" ".join(words[1:]) if name == "eval" else script, folder, depth + 1)
+            inner = runs(" ".join(words[1:]) if name == "eval" else script, inside, depth + 1)
             for run in inner:
                 run.settled = run.settled and settled
             found += inner
         else:
-            found.append(Run(words, command.stdin, folder, settled, quoted))
+            found.append(Run(words, command.stdin, inside, settled, quoted))
         writes = name == "curl" and any(re.match(r"-[a-zA-Z]*[oO]|--(?:out|rem)", w) for w in words)
         settled = settled and (name in _READERS or name == "curl" and not writes)
     return found
@@ -547,9 +590,10 @@ def runs(text: str, cwd: str, depth: int = 0) -> list[Run]:
 class Step:
     """One simple command, without its wrappers, and the folder it runs in."""
 
-    def __init__(self, words: list[str], command: Command, folder: str):
-        self.words, self.folder = words, folder
-        self.writes = command.writes
+    def __init__(self, words: list[str], command: Command, folder: str, inside: str):
+        self.words, self.folder = words, inside
+        # The shell opens the redirects in its own folder, not in the one of ``env -C``.
+        self.writes = [(mode, path, folder) for mode, path in command.writes]
         self.output = [(path, folder) for path in command.output]  # Where its output goes.
         self.source, self.pipe = command.source, command.pipe
         self.input = (command.input, folder)  # The file it reads, empty if there is none.
@@ -563,6 +607,10 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
     names = {"HOME": home, "TMPDIR": temp, **(names or {}), "PWD": cwd}
     found: list[Step] = []
     folders = {(): cwd}
+    certain = _Folders(cwd)
+    # By subshell, as ``folders``: the folder before this one, and the list of ``pushd``.
+    # Both are lost once a change of folder may not have run.
+    pasts: dict[tuple[int, ...], tuple[str, tuple[str, ...]]] = {(): (UNKNOWN, ())}
     starts: dict[int, str] = {}  # Where a group starts, which is where its redirects open.
     for command in parse(text, names):
         group = command.group
@@ -575,8 +623,9 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
                 while near not in folders:
                     near = near[:-1]
                 starts[id(by)] = folders[near]
-        words = _unwrap(command.words)
-        this = Step(words, command, folder)
+        here = certain.enter(command)
+        words, inside = _unwrap(command.words, folder)
+        this = Step(words, command, folder, inside)
         if command.onto and not command.output:
             this.output = [(path, starts[id(command.onto)]) for path in command.onto.output]
         if command.fed:
@@ -584,8 +633,24 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
         found.append(this)
         name = os.path.basename(words[0]) if words else ""
         inner: list[Step] = []
-        if name in ("cd", "pushd"):
+        if name in ("cd", "pushd", "popd"):
             to = (_plain(words[1:]) or [home])[0]
+            last, stack = (UNKNOWN, ()) if certain.lost[command.group] else pasts[group]
+            back = None
+            if name == "cd":
+                if "-" in words[1:]:
+                    to = back = last
+            elif any(w[:1] in ("-", "+") for w in words[1:]):
+                to = UNKNOWN  # It turns the list, or changes only the list.
+            elif name == "pushd" and len(words) > 1:
+                stack = (here, *stack)
+            elif len(words) > 1 or not stack:
+                to = UNKNOWN  # It fails.
+            else:
+                to = back = stack[0]
+                stack = (here, *stack[1:]) if name == "pushd" else stack[1:]
+            pasts[command.group] = (here, stack)
+            certain.move(command, words, back)
             # An unknown folder may be anywhere, not only below this one.
             to = to if to.startswith(UNKNOWN) else os.path.join(folder, to)
             folders[command.group] = to
@@ -594,7 +659,7 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
         elif name in SHELLS and depth < 4:
             flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
             script = command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])
-            inner = steps(script, folder, names, depth + 1)
+            inner = steps(script, inside, names, depth + 1)
         for step in inner:
             step.sure = step.sure and this.sure
             if not step.source:
@@ -607,7 +672,7 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
 
 def step_operations(step: Step) -> list[tuple[str, str, str]]:
     """Every ``(mode, path, folder)`` of one command. See ``operations``."""
-    found = [(mode, path, step.folder) for mode, path in step.writes]
+    found = list(step.writes)
     here, words = step.folder, step.words
     if not words:
         return found

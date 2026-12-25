@@ -65,6 +65,7 @@ from mira.auto_review.store import (
     AutoReviewStore,
     AutoReviewWork,
 )
+from mira.db import naming
 from mira.exceptions import LLMError, MiraError
 from mira.registry.review_decisions import attach_review_decisions, without_decision_pass
 from mira.review_api.snapshot import (
@@ -1059,6 +1060,7 @@ class AutoReviewExecutor:
             )
         return not replaced
 
+    @naming.as_job("auto-review")
     async def _loop(self) -> None:
         while not self._stopping:
             await self._log_queue()
