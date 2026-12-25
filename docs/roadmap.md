@@ -22,7 +22,7 @@ view, count, verdict and list.
 |---|---|
 | To come | None of the states below. |
 | Briefed | The brief is approved. |
-| Building | Briefed, work packet parts 1 to 5 are Ready, and linked work is in progress or in review. |
+| Building | Briefed, work packet parts 1 to 5 are Ready, and linked work is under way (below). |
 | Shipped | It has a shipped time. |
 | In use | Shipped, the user test passed, and a proof that meets its level is 30 days old or less. |
 | Met | In use, and the initiative's measure is at target. |
@@ -185,8 +185,53 @@ The hourly registry job writes one row per day and per week for each roadmap.
 "Changed since" compares today's facts with the last daily row on or before the
 asked day. Before the first such row, `changes.available` is `false`.
 
+## Signals from agent work
+
+An item is named `roadmap-key/item-key`. Its work is:
+
+1. the tickets in the load file's `work` list;
+2. any ticket whose body has a line `Roadmap-Item: roadmap-key/item-key`;
+3. the child work of those (`link_work` `parent_of`, or the Linear parent);
+4. the ticket of a session that registered with that `roadmap_item`. This link
+   stays after the session ends, and a load keeps it.
+
+Its pull requests are those whose head branch holds one of those ticket keys,
+whose body has the `Roadmap-Item:` line, or that a session naming the item
+reported in `pr`. One that neither has reported yet is not counted. They arrive from the GitHub App webhook and from
+`observe-merge`. A pull request from a fork is ignored by the webhook. Pull
+requests that closed before this release are not read.
+
+**Under way** is any of: linked work in progress or in review, a live session on
+the item, a linked pull request that is open, or one merged and not yet released.
+
+**Shipped** needs at least one linked pull request, and every linked pull request
+that was not closed unmerged merged and reported released. A ticket's state is
+not a condition. The shipped time is the last release time. It is written once
+and not cleared, so with several pull requests an item ships when all that are
+linked so far are released. The rule is `released_at` in `roadmap_state.py`.
+
+These signals never record a user test, a proof or a measured value, so they
+never set In use or Met.
+
+### Reporting a release
+
+    POST /api/registry/observe-deploy
+    Authorization: Bearer <token from POST /api/registry/token>
+
+    {"repo": "example/library",
+     "commit_shas": ["<full 40 or 64 hex SHA>"],
+     "deployed_at": "2031-05-16T10:00:00Z"}
+
+Call it when a production release is live. `commit_shas` lists the commits in
+the release, 1 to 1000 per request. A pull request is released when its merge
+commit is listed, so a merge reported with a short `merge_sha` never matches.
+The sign-in rule is that of `observe-merge`: a token whose `repos` claim covers
+`repo`. `deployed_at` must be a time that has passed. **Whoever holds an agent API key for a repository can report a release
+of it.** A repeated report changes nothing. The answer is
+`{"commits": n, "pull_requests": n, "shipped_items": n}`: what was new.
+
 ## Facts that nothing writes yet
 
-Shipped times, briefs, proofs, user tests and work packet content have tables and
-are read by the state function. No route or tool writes them in this release.
-Until one does, a loaded item reads To come, or Late after its date.
+Briefs, proofs, user tests and work packet content have tables and are read by
+the state function. No route or tool writes them in this release, so until one
+does no item reads Briefed, Building, In use or Met.

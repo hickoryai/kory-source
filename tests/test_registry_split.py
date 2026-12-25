@@ -59,7 +59,7 @@ def _undo_016(db: RegistryDB) -> None:
         "registry_agent_sessions",
     ):
         db.execute(f"ALTER TABLE {table} DROP COLUMN repo_platform")
-    for column in ("workstation_id", "launch_request", "listed_only", "moved_to"):
+    for column in ("workstation_id", "launch_request", "listed_only", "moved_to", "roadmap_item"):
         db.execute(f"ALTER TABLE registry_agent_sessions DROP COLUMN {column}")
 
     db.execute("ALTER TABLE map_work_links DROP COLUMN on_behalf_of")

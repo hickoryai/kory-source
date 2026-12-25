@@ -50,6 +50,8 @@ PART_NAMES = (
     "Rollout and proof",
 )
 
+PULL_OPEN, PULL_MERGED, PULL_CLOSED = "open", "merged", "closed"
+
 PROOF_DAYS = 30  # proof older than this falls back to shipped
 UNUSED_DAYS = 14  # shipped and unused longer than this needs someone
 OFF_TRACK_DAYS = 14  # late longer than this is off track
@@ -132,6 +134,36 @@ class Brief:
     proposes: str = ""
 
 
+@dataclass(frozen=True)
+class Pull:
+    """A linked pull request. ``deployed_at`` 0 means no release has reported it."""
+
+    state: str
+    deployed_at: float = 0.0
+
+
+def released_at(pulls: Sequence[Pull]) -> float:
+    """When linked work shipped, or 0. The one Shipped rule.
+
+    At least one pull request, and every one not closed unmerged is merged and
+    released. A ticket's state is not a condition. A merge alone never ships.
+    """
+    counted = [p for p in pulls if p.state != PULL_CLOSED]
+    if not counted or any(p.state != PULL_MERGED or not p.deployed_at for p in counted):
+        return 0.0
+    return max(p.deployed_at for p in counted)
+
+
+def in_flight(ticket: bool, session: bool, pulls: Sequence[Pull]) -> bool:
+    """Whether linked work is under way: a ticket in progress or review, a live
+    session, or a pull request that is open or merged and not yet released."""
+    return (
+        ticket
+        or session
+        or any(p.state == PULL_OPEN or p.state == PULL_MERGED and not p.deployed_at for p in pulls)
+    )
+
+
 @dataclass
 class Item:
     key: str
@@ -145,7 +177,7 @@ class Item:
     exit_sentence: str = ""
     milestone: str = ""
     shipped_on: date | None = None
-    in_flight: bool = False  # linked work is in progress or in review
+    in_flight: bool = False  # linked work is under way (``in_flight``)
     brief: Brief = field(default_factory=Brief)
     conversations: list[Conversation] = field(default_factory=list)
     requirements: dict = field(default_factory=dict)  # part 2 content

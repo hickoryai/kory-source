@@ -597,6 +597,7 @@ def test_migrations_apply_on_a_database_already_at_026(tmp_path):
         conn.execute("ALTER TABLE registry_ticket_assignments DROP COLUMN started_at")
         conn.execute("ALTER TABLE registry_workstation_pools DROP COLUMN ahead_read_at")
         conn.execute("ALTER TABLE roadmap_items DROP COLUMN file_proposed")
+        conn.execute("ALTER TABLE registry_agent_sessions DROP COLUMN roadmap_item")
         for column in ("file_proposed", "decided_question", "decided_result"):
             conn.execute(f"ALTER TABLE roadmap_milestones DROP COLUMN {column}")
     db = RegistryDB(path=str(path))
