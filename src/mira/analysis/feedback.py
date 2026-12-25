@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -196,6 +197,20 @@ def learnable_review(event, config):
     return not event.own_comment and not is_own_review(event.actor, "")
 
 
+def _learnable_feedback(store: IndexStore, config) -> tuple[list, list]:
+    """The human and the bot comments that rules may be learned from."""
+    events = [
+        e
+        for e in store.list_all_feedback()
+        if e.signal in ("human_review", "bot_review") and learnable_review(e, config)
+    ]
+    kinds = [(e, review_event_kind(e, config)) for e in events]
+    return (
+        [e for e, kind in kinds if kind == "human_review"],
+        [e for e, kind in kinds if kind == "bot_review"],
+    )
+
+
 async def human_verdict(llm, rule_text, human_events):
     """Return verified evidence IDs supporting/contradicting a rule's topic.
 
@@ -247,15 +262,15 @@ async def synthesize_from_human_reviews(store: IndexStore, llm) -> int:
     import hashlib
 
     from mira.config import load_config
+    from mira.index.pg_store import PgIndexStore
 
     config = load_config().feedback
-    events = [
-        e
-        for e in store.list_all_feedback()
-        if e.signal in ("human_review", "bot_review") and learnable_review(e, config)
-    ]
-    humans = [e for e in events if review_event_kind(e, config) == "human_review"]
-    bots = [e for e in events if review_event_kind(e, config) == "bot_review"]
+    # Every recorded comment is read and classified, which can take seconds. Only
+    # a server store may leave its thread: SQLite answers in the one that opened it.
+    if isinstance(store, PgIndexStore):
+        humans, bots = await asyncio.to_thread(_learnable_feedback, store, config)
+    else:
+        humans, bots = _learnable_feedback(store, config)
     groups = [
         ("human", humans, config.human_weight),
         ("acted_bot", [e for e in bots if e.human_acted], config.acted_bot_weight),

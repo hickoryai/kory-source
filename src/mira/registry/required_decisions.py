@@ -1206,10 +1206,12 @@ async def reconcile_resolutions(store: Any, provider_for: Any, *, limit: int = 2
     ``provider_for(installation_id)`` returns a GitHub writer. Returns how many
     due records became fully published. Never raises.
     """
+    import asyncio
+
     from mira.models import PRInfo
 
     try:
-        rows = store.unpublished_resolutions(limit=limit)
+        rows = await asyncio.to_thread(store.unpublished_resolutions, limit=limit)
     except Exception:
         logger.warning("unpublished resolutions not read", exc_info=True)
         return 0
@@ -1218,7 +1220,7 @@ async def reconcile_resolutions(store: Any, provider_for: Any, *, limit: int = 2
         heads.setdefault((row.owner, row.repo, row.pr_number, row.head_sha), row)
     # Heads a writer marked after it lost its hold mid-write.
     try:
-        dirty = store.dirty_publications(limit=limit)
+        dirty = await asyncio.to_thread(store.dirty_publications, limit=limit)
     except Exception:
         dirty = []
     for lock_key in dirty:
@@ -1226,17 +1228,18 @@ async def reconcile_resolutions(store: Any, provider_for: Any, *, limit: int = 2
         if parsed is None:
             continue
         owner, repo, number, head = parsed
-        any_row = next(iter(store.dispositions_for_head(owner, repo, number, head)), None)
+        on_head = await asyncio.to_thread(store.dispositions_for_head, owner, repo, number, head)
+        any_row = next(iter(on_head), None)
         if any_row is not None:
             heads.setdefault((owner, repo, number, head), any_row)
     published = 0
     for (owner, repo, number, head), row in heads.items():
         try:
             # The head's stored GitHub installation; a review-API record has none.
-            installation = max(
-                (r.installation_id for r in store.dispositions_for_head(owner, repo, number, head)),
-                default=row.installation_id,
+            on_head = await asyncio.to_thread(
+                store.dispositions_for_head, owner, repo, number, head
             )
+            installation = max((r.installation_id for r in on_head), default=row.installation_id)
             provider = provider_for(installation)
             pr_info = PRInfo(
                 title="",
@@ -1252,6 +1255,6 @@ async def reconcile_resolutions(store: Any, provider_for: Any, *, limit: int = 2
         except Exception:
             logger.warning("resolutions on %s not published", head, exc_info=True)
     for row in rows:
-        if _state(store, row) == PUBLISHED:
+        if await asyncio.to_thread(_state, store, row) == PUBLISHED:
             published += 1
     return published
