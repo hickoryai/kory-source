@@ -285,9 +285,9 @@ class _Places:
 
     def holds_source(self, path: str, folder: str) -> bool:
         """Whether ``path`` is a folder with files that a real repository tracks."""
-        if UNKNOWN in path or UNKNOWN in folder:
-            return False
         full = os.path.join(folder, os.path.expanduser(path))
+        if UNKNOWN in full:
+            return False
         for each in glob.glob(full) if _GLOB.search(full) else [full]:
             each = os.path.realpath(each)
             if not os.path.isdir(each) or self.toy(each):
@@ -482,10 +482,10 @@ class _Reading:
 
     def worktree(self, repo: str, folder: str, config: list[tuple[str, str]]) -> str:
         """The folder that ``core.worktree`` names, if it is not the repository's own."""
-        if UNKNOWN in folder or UNKNOWN in repo:
-            return ""
-        at = ("-C", folder, *(("--git-dir", repo) if repo != "." else ()))
         set_here = [value for key, value in config if key.lower() == "core.worktree"]
+        if UNKNOWN in folder or UNKNOWN in repo:
+            return "".join(value for value in set_here[-1:] if os.path.isabs(value))
+        at = ("-C", folder, *(("--git-dir", repo) if repo != "." else ()))
         told = None if set_here else _ask(*at, "config", "--get", "core.worktree")
         named = set_here[-1] if set_here else told.stdout.strip("\n") if told else ""
         if not named:
@@ -602,7 +602,8 @@ class _Reading:
             args = [w for a in args for w in ([a[:-1], "-t"] if last.fullmatch(a) else [a])]
         if not any(re.match(r"-[A-Za-z]*[rRa]|--(?:recursive|archive)$", a) for a in args):
             return None
-        named = _operands(args, {"-e", "--exclude", "--include", "--filter", "-f"})
+        rsync = {"-e", "--exclude", "--include", "--filter", "-f"}
+        named = _operands(args, {"-S", "--suffix"} if name == "cp" else rsync)
         into = _values(args, "-t", "--target-directory") if name == "cp" else []
         if into:
             named = [*(n for n in named if n != into[0]), into[0]]

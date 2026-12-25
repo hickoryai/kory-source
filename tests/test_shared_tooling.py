@@ -1149,6 +1149,20 @@ def test_a_patch_is_predicted_as_codex_applies_it(saved_rules, text, patch, afte
         "truncate -s 0 AGENTS.md",
         "dd if=/dev/null of=AGENTS.md",
         "chmod 000 .agents/hooks/kory-source/hook.py",
+        "chmod -r .agents/hooks/kory-source/hook.py",
+        "chmod -Rr .agents/hooks/kory-source/hook.py",
+        "chmod -v -rwx README.md .agents/hooks/kory-source/hook.py",
+        "chmod -- -r .agents/hooks/kory-source/hook.py",
+        "cd /tmp && cd - && rm .agents/hooks/kory-source/hook.py",
+        "cd /tmp && cd - && rm $PWD/AGENTS.md",
+        "pushd /tmp && popd && rm .agents/hooks/kory-source/hook.py",
+        "pushd /tmp && popd && rm $PWD/AGENTS.md",
+        "pushd /tmp && pushd && rm AGENTS.md",
+        "pushd /tmp && pushd +1 && rm AGENTS.md",
+        "pushd /tmp && pushd -0 && rm AGENTS.md",
+        "cd /tmp && cd - && cd $PWD/.agents && rm -rf hooks",
+        "env -u FOO rm AGENTS.md",
+        "env --unset FOO -u BAR A=b rm AGENTS.md",
         "find .agents -name '*.py' -delete",
         "find . -name AGENTS.md -exec rm {} +",
         "git rm -r .agents",
@@ -1162,6 +1176,24 @@ def test_guard_blocks_known_shell_mutations(installed, tmp_path, command):
 
 
 @pytest.mark.parametrize(
+    ("command", "paths"),
+    [
+        ("chmod 644 a b", ["a", "b"]),
+        ("chmod -R 755 dir", ["dir"]),
+        ("chmod -R -- 755 dir", ["dir"]),
+        ("chmod -r a b", ["a", "b"]),
+        ("chmod -R -x dir", ["dir"]),
+        ("chmod a -w", ["a"]),
+        ("chmod -022 a", ["a"]),
+        ("chmod -- -w a", ["a"]),
+    ],
+)
+def test_a_chmod_mode_is_never_taken_as_a_file(saved_rules, command, paths):
+    found = saved_rules.operations(command, "/r")
+    assert found == [("chmod", path, "/r") for path in paths]
+
+
+@pytest.mark.parametrize(
     "command",
     [
         "cat AGENTS.md",
@@ -1171,6 +1203,12 @@ def test_guard_blocks_known_shell_mutations(installed, tmp_path, command):
         "echo 'own rule' >> AGENTS.md",
         "rm -rf build node_modules",
         "rm .agents/own.json",
+        "chmod -r notes.md",
+        "chmod -R 755 build",
+        "cd && rm AGENTS.md",
+        "pushd /tmp && rm AGENTS.md",
+        "cd /tmp && cd - && rm notes.md /tmp/AGENTS.md",
+        "env -u FOO rm notes.md",
         "cp hooks.txt .agents/",
         "sed -n 1,5p AGENTS.md 2>/dev/null",
         "sed 's/a/b/' AGENTS.md > /tmp/out.md",

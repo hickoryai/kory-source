@@ -24,6 +24,7 @@ _OPENS, _CLOSES = set(_BLOCKS), set(_BLOCKS.values())
 _WRAPPERS = {"sudo", "env", "command", "nohup", "nice", "timeout", "exec", "builtin", "xargs"}
 _WRAPPER_VALUES = {
     "sudo": {"-u", "-g"},
+    "env": {"-u", "--unset"},
     "nice": {"-n"},
     "timeout": {"-s", "-k"},
     "xargs": {"-I", "-n", "-P", "-L", "-d"},
@@ -31,6 +32,8 @@ _WRAPPER_VALUES = {
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 _INTERPRETER = re.compile(r"(?:python|pypy|node|deno|bun|ruby|perl|php|uv)[\d.]*")
 _REMOVERS = {"rm", "rmdir", "unlink", "shred", "trash"}
+# A mode such as -r or -022, also after options in one word. ``_plain`` drops it as an option.
+_DASH_MODE = re.compile(r"-[RcfvhHLP]*[rwxXstugoa,+=0-7]")
 _COPIERS = {"cp", "install", "ln", "rsync"}
 _ROOT_COMMAND = "git rev-parse --show-toplevel"
 
@@ -401,7 +404,9 @@ def _operations(words: list[str]) -> list[tuple[str, str]]:
     if name == "dd":
         return [("write", a[3:]) for a in args if a.startswith("of=")]
     if name == "chmod":
-        return [("chmod", a) for a in _plain(args)[1:]]
+        options = args[: args.index("--")] if "--" in args else args
+        dashed = any(map(_DASH_MODE.match, options))
+        return [("chmod", a) for a in _plain(args)[0 if dashed else 1 :]]
     if name == "find":
         return _find(args)
     if name == "git" and args[:1] == ["rm"]:
@@ -584,8 +589,11 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
         found.append(this)
         name = os.path.basename(words[0]) if words else ""
         inner: list[Step] = []
-        if name in ("cd", "pushd"):
+        if name in ("cd", "pushd", "popd"):
             to = (_plain(words[1:]) or [home])[0]
+            turns = len(words) == 1 or any(w[:1] in ("-", "+") for w in words[1:])
+            if name == "popd" or "-" in words[1:] or name == "pushd" and turns:
+                to = UNKNOWN  # The shell's own list of folders decides.
             # An unknown folder may be anywhere, not only below this one.
             to = to if to.startswith(UNKNOWN) else os.path.join(folder, to)
             folders[command.group] = to

@@ -149,6 +149,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The shared hooks read four more command forms.** They now see a copy made with
+  `cp -r -f`, a `chmod` mode that starts with a dash such as `-r`, and a command
+  behind `env -u NAME`. After `cd -`, `popd`, or a `pushd` that turns the list of
+  folders, the folder counts as unknown, so a relative path is compared with this
+  repository.
 - **A verified machine is listed once on the Agents page.** Sessions a gateway
   signs for a machine now appear under the registered workstation that machine
   recovered, not in a second group with the machine's name. The signed machine

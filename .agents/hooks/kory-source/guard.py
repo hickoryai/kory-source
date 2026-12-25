@@ -195,7 +195,7 @@ def _check_command(command: str, cwd: str, cache: dict) -> str | None:
     root = here[0][0].root if here else None
     for mode, raw, folder in operations(command, cwd, root):
         for path in _braces(raw):
-            if UNKNOWN in path or UNKNOWN in folder:
+            if UNKNOWN in os.path.join(folder, path):
                 # Only the end of the path is known. Compare that part with this repository.
                 known = path.rsplit(UNKNOWN, 1)[-1].strip("/")
                 targets = [(i, os.path.normpath(known)) for i, _ in here if known]
