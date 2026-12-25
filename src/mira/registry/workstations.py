@@ -318,12 +318,12 @@ class Workstations:
         """Whether ``owner``, this workstation's owner, may take tickets on it.
 
         A dashboard account may. So may a verified machine's own account, which
-        recovery recorded on the binding (``workstation_recovery.py``), unless a
-        dashboard account of that name was removed.
+        recovery recorded on the binding (``workstation_recovery.py``), unless the
+        name is a person's.
         """
         return owner in members or bool(
             owner
-            and not self.was_removed(owner)
+            and not self.is_persons_name(owner, members)
             and self.db.execute(
                 "SELECT 1 FROM registry_workstation_recovery_bindings "
                 "WHERE workstation_id = ? AND machine_owner = 1",
@@ -343,6 +343,15 @@ class Workstations:
                 "ON CONFLICT (person) DO UPDATE SET removed_at = excluded.removed_at",
                 (username.strip().casefold(), self.clock()),
             )
+
+    def is_persons_name(self, owner: str, members: set[str]) -> bool:
+        """Whether ``owner``, in any case, names a dashboard account, now or before.
+
+        Such a name is never a machine's own account. A name that matches two
+        accounts by case resolves to neither, so it is not itself in ``members``.
+        """
+        folded = owner.strip().casefold()
+        return any(m.casefold() == folded for m in members) or self.was_removed(owner)
 
     def was_removed(self, owner: str) -> bool:
         """Whether a dashboard account with this name, in any case, was ever removed."""

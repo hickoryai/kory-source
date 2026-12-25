@@ -58,6 +58,10 @@ recovery. Source keeps an ended session for 90 days. The first recovery saves
 the machine and the workstation together, and later recoveries of that pair
 need no session.
 
+A name that matches a dashboard account in another letter case is never a
+machine's own account. This matters when two accounts differ only by case: a
+third spelling names neither of them, and Source refuses it.
+
 Removing a dashboard account ends this for good. Source records the name when an
 administrator deletes the account, and never accepts that name, in any letter
 case, as a machine's own account. That covers recovery and ticket dispatch,

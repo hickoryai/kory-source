@@ -586,6 +586,28 @@ def test_removing_the_dashboard_account_a_machine_gained_closes_its_workstation(
     recover(source, boxes[second], gateway, owner=second, machine=OTHER_MACHINE)
 
 
+def test_a_name_two_accounts_share_by_case_is_not_a_machine_account(
+    source, people, gateway, machine_token
+):
+    box = register_box(source, box_token(source, owner=MACHINE_ACCOUNT))
+    wid = box["workstation_id"]
+    register(source, machine_token("one", owner=MACHINE_ACCOUNT))
+    spellings = {MACHINE_ACCOUNT.title(), MACHINE_ACCOUNT.upper()}
+    # Two accounts match the owner, so it resolves to neither.
+    source.members.update(spellings)
+    assert refused(source, box, gateway, owner=MACHINE_ACCOUNT)
+    assert bindings(source) == []
+    # The same holds for a binding saved before those accounts existed.
+    source.members.difference_update(spellings)
+    recover(source, box, gateway, owner=MACHINE_ACCOUNT)
+    accepts = source.net.workstations.accepts_owner
+    assert accepts(wid, MACHINE_ACCOUNT, source.members)
+    source.members.update(spellings)
+    assert refused(source, box, gateway, owner=MACHINE_ACCOUNT)
+    assert not accepts(wid, MACHINE_ACCOUNT, source.members)
+    assert bindings(source) == [(wid, 1, 1)]
+
+
 def test_an_account_whose_removal_cannot_be_recorded_stays(source, people, monkeypatch):
     def fail(service, username):
         raise RuntimeError("synthetic failure")

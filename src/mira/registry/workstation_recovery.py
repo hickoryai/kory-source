@@ -153,10 +153,10 @@ def _recover(
             raise refused
         version = binding[0][2] if binding else 0
         machine_owner = owner not in current_members
-        # A removed member does not become a machine's own account. The binding
-        # also catches one whose account was removed before removals were recorded.
+        # A person, removed or not, does not become a machine's own account. The
+        # binding also catches one removed before removals were recorded.
         if machine_owner and (
-            service.was_removed(owner)
+            service.is_persons_name(owner, current_members)
             # The saved machine and owner stand on their own after the first recovery.
             or not (binding[0][3] if binding else _is_machine_account(service, proof))
         ):
