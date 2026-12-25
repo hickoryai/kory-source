@@ -55,6 +55,7 @@ from typing import Any
 from mira.registry import access as _access
 from mira.registry import call_timing
 from mira.registry.access import AccessContext, AccessDenied
+from mira.registry.answer_copy import SharedRow, json_sizes
 from mira.registry.db import DecisionSearchTimeout
 from mira.registry.history_graph import walk
 from mira.registry.imports import ImportRuns
@@ -115,33 +116,52 @@ class QuestionTimeout(Exception):
 
 
 class _Budget:
-    """A question's deadline, and the time each stage took (for the log)."""
+    """A question's deadline, and for the log the time of each stage and the answer's size."""
 
-    def __init__(self, seconds: float) -> None:
+    def __init__(self, seconds: float, running: str = "") -> None:
         self.started = time.monotonic()
         self.deadline = self.started + seconds
         self.stage = "snapshot"
         self.stages: dict[str, float] = {}
+        self.answer_bytes: int | None = None
         self._mark = self.started
+        self._running = running
 
     def remaining(self) -> float:
         return max(0.0, self.deadline - time.monotonic())
 
     def check(self, stage: str) -> None:
+        if stage != self._running:
+            self._leave()
+            self._running = stage
         self.stage = stage
+        self.expire()
+
+    def expire(self) -> None:
+        """Raise once the deadline has passed. Starts and ends no stage."""
         if time.monotonic() > self.deadline:
-            raise QuestionTimeout(stage)
+            raise QuestionTimeout(self.stage)
+
+    def _leave(self) -> None:
+        """Count the time since the last stage ended for the one that ran."""
+        now = time.monotonic()
+        if self._running:
+            self.stages[self._running] = self.stages.get(self._running, 0.0) + now - self._mark
+        self._mark, self._running = now, ""
 
     def done(self, stage: str) -> None:
-        now = time.monotonic()
-        self.stages[stage] = self.stages.get(stage, 0.0) + now - self._mark
-        self._mark = now
-        self.check(stage)
+        self.stage = self._running = stage
+        self._leave()
+        self.expire()
 
     def summary(self) -> str:
-        total = time.monotonic() - self.started
-        parts = ", ".join(f"{k} {v:.2f}s" for k, v in self.stages.copy().items())
-        return f"{total:.2f}s ({parts})"
+        now = time.monotonic()
+        running, mark = self._running, self._mark
+        parts = [f"{k} {v:.2f}s" for k, v in self.stages.copy().items()]
+        if running:
+            parts.append(f"{running} {now - mark:.2f}s unfinished")
+        size = "unknown" if self.answer_bytes is None else f"{self.answer_bytes} bytes"
+        return f"{now - self.started:.2f}s ({', '.join(parts)}; answer {size})"
 
 
 class CitationError(RegistryError):
@@ -223,6 +243,7 @@ class QuestionService:
                 if self.present_answer is not None:
                     with span("mira.registry.question_stage", resource="presentation"):
                         budget.check("presentation")
+                        budget.answer_bytes = json_sizes(result)[0]
                         result = self.present_answer(reader, result)
                         budget.done("presentation")
                 return result
@@ -244,7 +265,7 @@ class QuestionService:
         try:
             async with asyncio.timeout(budget.remaining()):
                 result = await pending
-            budget.check(budget.stage)
+            budget.expire()
             return result
         except (TimeoutError, DecisionSearchTimeout) as exc:
             raise QuestionTimeout(budget.stage) from exc
@@ -327,7 +348,7 @@ class QuestionService:
         policy = _access.current_policy()
         if policy is None or not policy.admits_repository(repo):
             raise AccessDenied()
-        budget = _Budget(QUESTION_SECONDS)
+        budget = _Budget(QUESTION_SECONDS, running="snapshot")
         try:
             with span("mira.registry.question_stage", resource="snapshot"):
                 async with asyncio.timeout(budget.remaining()):
@@ -533,6 +554,7 @@ class QuestionService:
                 "read_only": True,
             }
             answer["narrative"] = render_narrative(answer, self._public_titles(answer))
+            budget.done("citations")
         return answer
 
     # ── helpers ───────────────────────────────────────────────────────
@@ -948,6 +970,23 @@ class QuestionService:
 
     def _citations(self, ids: Iterable[str], access) -> dict[str, dict]:
         out: dict[str, dict] = {}
+        # One source can back many decisions and carry thousands of attributions.
+        # Each is one row in the answer, however many decisions it is listed under.
+        attributed: dict[str, SharedRow] = {}
+        revisions: dict[str, SharedRow] = {}
+
+        def attribution(row: dict) -> SharedRow:
+            key = row["attribution_id"]
+            if key not in attributed:
+                attributed[key] = SharedRow(_attr_view(row))
+            return attributed[key]
+
+        def revision(row: dict) -> SharedRow:
+            key = row["evidence_id"]
+            if key not in revisions:
+                revisions[key] = SharedRow({k: row.get(k) for k in _REVISION_VIEW})
+            return revisions[key]
+
         for oid, ev in self.store.evidence_for_many(ids, access).items():
             source_roles = [
                 a for a in ev["attributions"] if a["role"] not in ("importer", "extractor")
@@ -963,27 +1002,10 @@ class QuestionService:
                     }
                     for q in ev["quotes"]
                 ],
-                "revisions": [
-                    {
-                        k: r.get(k)
-                        for k in (
-                            "evidence_id",
-                            "source_type",
-                            "source_url",
-                            "source_version",
-                            "source_created_at",
-                            "commit_sha",
-                            "base_sha",
-                            "head_sha",
-                            "content_sha256",
-                            "import_run_id",
-                        )
-                    }
-                    for r in ev["revisions"]
-                ],
-                "attribution": [_attr_view(a) for a in source_roles],
+                "revisions": [revision(r) for r in ev["revisions"]],
+                "attribution": [attribution(a) for a in source_roles],
                 "provenance": [
-                    _attr_view(a)
+                    attribution(a)
                     for a in ev["attributions"]
                     if a["role"] in ("importer", "extractor")
                 ],
@@ -992,6 +1014,20 @@ class QuestionService:
                 "anchors": ev["anchors"],
             }
         return out
+
+
+_REVISION_VIEW = (
+    "evidence_id",
+    "source_type",
+    "source_url",
+    "source_version",
+    "source_created_at",
+    "commit_sha",
+    "base_sha",
+    "head_sha",
+    "content_sha256",
+    "import_run_id",
+)
 
 
 def _attr_view(a: dict) -> dict:
