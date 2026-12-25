@@ -14,10 +14,11 @@ from mira.auto_review import routes
 from mira.auto_review.store import AutoReviewStore
 from mira.llm.kory import RouterTransportError
 from mira.registry.busy import RegistryBusy
-from mira.registry.db import RegistryDB
+from mira.registry.db import RegistryDB, is_unique_violation
 from mira.registry.decision_llm import EXTRACTOR, DecisionClassifier
 from mira.registry.import_work import ImportWorkStore
 from mira.registry.imports import ImportRuns
+from mira.registry.migrations import available
 from mira.registry.service import Registry
 from tests import registry_policy as rp
 from tests.server_db import SERVERS, app_database, server_url
@@ -819,3 +820,67 @@ def test_concurrent_claims_have_one_winner(queue):
     finally:
         for w in workers:
             w.db.close()
+
+
+@pytest.mark.parametrize("queue", SERVERS, indirect=True)
+def test_a_claim_and_an_ancestry_check_do_not_block_each_other(queue):
+    store, _ = queue
+    other = Registry(RegistryDB(url=store.db._url, migrate_schema=False))
+    other.db.limit_lock_waits(0.5)
+    try:
+        work_id = enqueue(queue)
+        with store.registry._ancestry_guard():
+            item = ImportWorkStore(other).claim()
+        assert item["work_id"] == f"{work_id}:1"
+        store.hand_back(item["work_id"])
+        with store.db.transaction():
+            assert store.claim()
+            with other._ancestry_guard():
+                pass
+    finally:
+        other.db.close()
+
+
+@pytest.mark.parametrize("queue", SERVERS, indirect=True)
+def test_a_claim_under_the_former_key_cannot_lease_a_second_item(queue):
+    """A release from before the claim had its own key runs beside this one."""
+    store, _ = queue
+    enqueue(queue)
+    taken = enqueue(queue, prompt="second")
+    former = RegistryDB(url=store.db._url, migrate_schema=False)
+    claimed: list = []
+    claimer = threading.Thread(target=lambda: claimed.append(store.claim()))
+    try:
+        with former.transaction():
+            former.execute("SELECT pg_advisory_xact_lock(?)", (1282_5002,))
+            former.execute(
+                "UPDATE registry_import_work SET state = 'leased', attempt = 1 WHERE id = ?",
+                (taken,),
+            )
+            claimer.start()
+            # It cannot see the open lease; the index makes its update wait.
+            claimer.join(1)
+            assert claimer.is_alive()
+        claimer.join(20)
+        assert claimed == [None]
+        rows = store.db.execute("SELECT id FROM registry_import_work WHERE state = 'leased'")
+        assert [r[0] for r in rows] == [taken]
+    finally:
+        former.close()
+
+
+def test_the_lease_index_migration_returns_extra_leases(queue):
+    store, _ = queue
+    ids = sorted([enqueue(queue), enqueue(queue, prompt="second")])
+    (migration,) = [m for m in available() if m.name == "one_import_lease"]
+    drop = "DROP INDEX registry_import_work_one_lease"
+    store.db.execute(drop + (" ON registry_import_work" if store.db.mysql else ""))
+    store.db.execute("UPDATE registry_import_work SET state = 'leased'")
+    for _ in range(2):
+        for statement in migration.statements():
+            store.db.execute(statement)
+    rows = store.db.execute("SELECT id, state FROM registry_import_work ORDER BY id")
+    assert rows == [(ids[0], "leased"), (ids[1], "pending")]
+    with pytest.raises(Exception) as refused:
+        store.db.execute("UPDATE registry_import_work SET state = 'leased'")
+    assert is_unique_violation(refused.value)
