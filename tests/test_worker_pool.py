@@ -1212,6 +1212,8 @@ def seat(tmp_path, monkeypatch):
     monkeypatch.setenv("KORY_SOURCE_URL", "https://source.test")
     monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW_TOKEN", TOKEN)
     monkeypatch.setenv("KORY_CODE_ROOT", str(tmp_path))
+    # These tests count polls. tests/test_auto_review_tickets.py covers the ticket requests.
+    monkeypatch.setenv("KORY_SOURCE_WORKER_TICKETS", "0")
     monkeypatch.setattr(seat_worker, "POLL_SECONDS", 0)
     path = tmp_path / "workstation" / "association.json"
     path.parent.mkdir()

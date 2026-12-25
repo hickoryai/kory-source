@@ -159,7 +159,8 @@ def _undo_016(conn: Any) -> None:
     conn.execute("ALTER TABLE map_work_links DROP COLUMN on_behalf_of")
     conn.execute("ALTER TABLE map_raci DROP COLUMN letters")
     conn.execute("ALTER TABLE registry_jev_calls DROP COLUMN after_first_ms")
-    conn.execute("ALTER TABLE registry_ticket_assignments DROP COLUMN started_at")
+    for column in ("started_at", "released_by", "release_count", "retry_at"):
+        conn.execute(f"ALTER TABLE registry_ticket_assignments DROP COLUMN {column}")
     conn.execute("ALTER TABLE registry_workstation_pools DROP COLUMN ahead_read_at")
     conn.execute("ALTER TABLE roadmap_items DROP COLUMN file_proposed")
     for column in ("file_proposed", "decided_question", "decided_result"):

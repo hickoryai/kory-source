@@ -594,7 +594,8 @@ def test_migrations_apply_on_a_database_already_at_026(tmp_path):
         ):
             conn.execute(f"DROP TABLE {table}")
         conn.execute("ALTER TABLE registry_jev_calls DROP COLUMN after_first_ms")
-        conn.execute("ALTER TABLE registry_ticket_assignments DROP COLUMN started_at")
+        for column in ("started_at", "released_by", "release_count", "retry_at"):
+            conn.execute(f"ALTER TABLE registry_ticket_assignments DROP COLUMN {column}")
         conn.execute("ALTER TABLE registry_workstation_pools DROP COLUMN ahead_read_at")
         conn.execute("ALTER TABLE roadmap_items DROP COLUMN file_proposed")
         for column in ("file_proposed", "decided_question", "decided_result"):
