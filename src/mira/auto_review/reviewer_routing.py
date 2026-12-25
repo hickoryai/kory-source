@@ -57,6 +57,21 @@ def prompt_models(prompt: str, model: str) -> tuple[str, ...]:
     return ()
 
 
+def line_excludes(line: str, model: str) -> bool:
+    """Whether a router line rules out the company that served ``model``.
+
+    A model of unknown company is ruled out by any exclusion, because nothing
+    shows that it is allowed.
+    """
+    match = _ROUTER_LINE.match(line)
+    for directive in match[1].split(",") if match else ():
+        key, _, value = directive.strip().partition("=")
+        if key == "exclude" and value:
+            company = served_company(model)
+            return not company or f"{company}*" in value.split("|")
+    return False
+
+
 def router_line_cut(head: str) -> bool:
     """Whether the start of a prompt ends inside its router line."""
     head = head.lstrip()

@@ -195,12 +195,13 @@ def _check_command(command: str, cwd: str, cache: dict) -> str | None:
     root = here[0][0].root if here else None
     for mode, raw, folder in operations(command, cwd, root):
         for path in _braces(raw):
-            if UNKNOWN in path or UNKNOWN in folder:
-                # Only the end of the path is known. Compare that part with this repository.
-                known = path.rsplit(UNKNOWN, 1)[-1].strip("/")
-                targets = [(i, os.path.normpath(known)) for i, _ in here if known]
+            full = os.path.join(folder, path)
+            if UNKNOWN in full:
+                # Only the end of the path is known. Compare that part with this repository,
+                # with and without the known end of the folder.
+                ends = {text.rsplit(UNKNOWN, 1)[-1].strip("/") for text in (path, full)}
+                targets = [(i, os.path.normpath(end)) for i, _ in here for end in ends if end]
             else:
-                full = os.path.join(folder, path)
                 fixed = _GLOB.split(full, maxsplit=1)[0] if _GLOB.search(full) else full
                 targets = [
                     (install, os.path.relpath(os.path.normpath(full), install.root))

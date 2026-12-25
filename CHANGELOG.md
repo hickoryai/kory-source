@@ -16,6 +16,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Roadmap Overview and Initiatives.** The Roadmap page shows Today, four
   answers, a timeline, the company initiative table, fleets, a filtered
   initiative list, a side panel and a page per initiative.
+- **A review that runs again keeps the answers it already has.** After a model
+  failure or a release, the next run of the same request reuses its saved model
+  answers and asks only for the rest. A new commit, a new request, an unusable
+  answer and the decision check always ask the model. The new column
+  `auto_review_work.replay_key` is added at startup. See
+  `docs/review-pipeline.md`.
 - **Roadmap data, states and read API.** Roadmaps with nested initiatives, dated
   checkpoints and deliverables, milestones and needs load from a file
   (`python -m mira.registry.roadmap_import`, with `--dry-run`). One state
@@ -154,6 +160,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The shared hooks read four more command forms.** They now see a copy made with
+  `cp -r -f`, a `chmod` mode that starts with a dash such as `-r`, and a command
+  behind `env -u NAME`. They follow `cd -`, `popd` and a `pushd` with no folder to
+  the folder the command came from. Where that is not certain, the end of the path
+  is compared with this repository.
 - **A decision search reads each cited source once.** To learn that a kept answer
   still holds, a search on PostgreSQL looked up a cited source again for every
   decision that quotes it. An import leaves an attribution on its source for each

@@ -1374,3 +1374,17 @@ Roadmaps, their states and their read routes, in the `registry` package.
   (HAI-16528).
 
 No upstream file changes.
+
+## Keep finished answers when a review runs again (HAI-16541)
+
+A review that went back to the queue asked its models for everything again.
+
+- `src/mira/llm/kory.py`: `SavedAnswers` and `answer_key`. A call takes a saved
+  answer to the same question before it asks.
+- `src/mira/auto_review/store.py`: the `replay_key` column of `auto_review_work`,
+  `keep_answer` and `kept_answers`.
+- `src/mira/auto_review/runner.py`: `_review` supplies the saved answers and logs
+  the counts. The decision check runs without them.
+- `src/mira/auto_review/reviewer_routing.py`: `line_excludes`.
+- `src/mira/core/passes.py`: a lookup that an earlier run counted is not counted
+  again.
