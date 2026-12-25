@@ -13,6 +13,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   assigned to that workstation. The relay claims and starts them. A slow ticket
   delays no other ticket and no review. A relay that is not set up for tickets
   starts nothing. `KORY_SOURCE_WORKER_TICKETS=0` stops it.
+- **A ticket assigned to a shared machine starts.** Dispatch now accepts a live
+  session of the verified machine that recovered the assigned workstation, for
+  the same owner. Before, such a session was refused at its first prompt. See
+  `docs/ticket-dispatch.md`.
 - **A ticket that cannot start no longer holds up newer ones.** A workstation that
   gives a ticket back is offered the next one and waits before it gets that ticket
   again: one minute, and up to 30 after failed launches in a row (migration 045).

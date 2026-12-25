@@ -312,6 +312,22 @@ checks for other work even when the original matches. Policy checks leave the
 assignment untouched. An unknown start outcome holds the claim until the
 worker reconciles it using the receipt contract below.
 
+### A shared machine's sessions
+
+A session on a [verified shared workstation](agent-network.md#verified-shared-workstations)
+registers as the machine and stores no workstation ID. Source finds its
+workstation through the link that [recovery](workstation-recovery.md) saved: the
+signed machine must be the one that recovered that workstation, and the signed
+owner must be the workstation's owner. A reported workstation name is never used.
+A machine that has not completed recovery has no link, so its sessions are refused.
+
+The first prompt, the `started` receipt and the message that wakes a stalled
+session use this link. Progress reports compare the claim, not the session. For
+these sessions, `registration_sub` and `registration_owner` name either the
+machine and its owner, or the worker that signed in for this call and its owner.
+Any other name is refused. Every other check is the same as for a personal
+workstation, whose sessions must still be named by their own registering agent.
+
 ## The worker asks, the relay claims
 
 On a workstation with a relay, the relay is the only one that claims a ticket. It

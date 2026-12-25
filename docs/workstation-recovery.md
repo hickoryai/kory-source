@@ -82,7 +82,8 @@ The new connection can reconcile starts already claimed before recovery.
 
 Source also uses the binding to list a machine once. Sessions that a gateway
 signs for the same machine and owner appear under this workstation in the
-Agents directory. This needs the messaging credential's `sub` to be the same
+Agents directory, and can
+[run the tickets it holds](ticket-dispatch.md#a-shared-machines-sessions). This needs the messaging credential's `sub` to be the same
 string as the recovery assertion's `machine`. See
 [Verified shared workstations](agent-network.md#verified-shared-workstations).
 

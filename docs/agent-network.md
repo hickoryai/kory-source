@@ -98,9 +98,10 @@ machine's registered workstation once that workstation has completed
 signed `sub` with the machine that recovery verified, and the signed `owner`
 with the workstation's owner. It never compares display names. The link is
 worked out on each read, so sessions already live join without registering
-again. It is not stored on the session: ticket dispatch and start requests do
-not use it, and the registration and renewal replies still return
-`workstation_id: ""`. A machine whose workstation has never completed recovery
+again. [Ticket dispatch](ticket-dispatch.md#a-shared-machines-sessions) uses the
+same link for the tickets that workstation holds. The link is not stored on the
+session: start requests do not use it, and the registration and renewal replies
+still return `workstation_id: ""`. A machine whose workstation has never completed recovery
 has no verified link, so its sessions stay in an unverified group beside the
 registered workstation.
 
@@ -129,7 +130,8 @@ workstation may be able to send as another session on that machine.
 These credentials grant only the messaging operations above. Dashboard
 access, conversation history, workstation registration and recovery, remote
 starts, and ticket dispatch require their own authorization. A session
-registered with them does let the machine's own account, with the separate
+registered with them runs a ticket only when a separate dispatch credential
+claimed that ticket for the machine's workstation. A session registered with them does let the machine's own account, with the separate
 recovery assertion, [recover its own workstation](workstation-recovery.md#who-may-recover)
 without a dashboard account.
 
