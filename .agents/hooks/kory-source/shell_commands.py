@@ -213,7 +213,10 @@ class _Reader:
         return self.names.get(found.group(1) or found.group(2), UNKNOWN)
 
     def made(self, commands: list[Command]) -> str:
-        """The folder that ``$(mktemp -d)`` prints, as far as it is known."""
+        """The path that ``$(mktemp)`` prints, as far as it is known.
+
+        A caller that gives the name ``MADE/`` a mark finds that mark in each path made here.
+        """
         words = commands[-1].words if commands else []
         if words[:1] != ["mktemp"] or "TMPDIR" not in self.names:
             return UNKNOWN
@@ -226,6 +229,8 @@ class _Reader:
             elif re.fullmatch(r"-[a-z]*t|--tmpdir(?:=.*)?", word):
                 folder = word.partition("=")[2] or self.names["TMPDIR"]
         name = name or "mktemp"
+        if not any(re.fullmatch(r"-[a-oq-z]*u[a-z]*|--dry-run", word) for word in words[1:]):
+            name += self.names.get("MADE/", "")  # With -u it only prints a name.
         return name if name.startswith(("/", UNKNOWN)) else os.path.join(folder, name)
 
     def word(self) -> str:

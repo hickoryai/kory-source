@@ -426,12 +426,12 @@ no `.git` only by its `.agents/hooks` or `.agents/skills` folder.
 
 Sessions on one machine that all write `/tmp/body.md` publish each other's text. So the
 hooks refuse a `gh pr` or `gh issue` command whose `--body-file` (`-F`) is a file other
-sessions can write too, in every client. `gh api -F body=@<file>` and a file sent with
-`--body-file - < <file>` count the same.
+sessions can write too, in every client. `gh api` with `--input <file>`
+or `-F body=@<file>`, and a file sent with `--body-file - < <file>`, count the same.
 
 Accepted:
 
-- a path with the session's id in one of its names. The skills use
+- a file in a folder named `kory-session-<session id>` or `<session id>`. The skills use
   `${TMPDIR:-/tmp}/kory-session-<session id>`. The id is `KORY_CODE_SESSION_ID`, or the
   session id that the client sends to its hooks, so a plain CLI session has one too;
 - a file that `mktemp` makes in the same command;
@@ -441,7 +441,7 @@ Everything else is refused, such as `/tmp/body.md` or a file in the home folder.
 prints the folder to use.
 
 This checks a path, nothing more. It does not see `--body "$(cat /tmp/body.md)"`, a pipe
-into `gh`, `gh api --input`, a script that runs `gh`, or a path that only the shell knows.
+into `gh`, a script that runs `gh`, or a path that only the shell knows.
 
 ### Report at session start
 

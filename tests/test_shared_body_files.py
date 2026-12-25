@@ -85,6 +85,22 @@ def test_every_client_refuses_the_shared_file_and_accepts_the_session_folder(fir
         "gh pr create --body-file /tmp/kory-session-other/body.md",
         "gh pr create --body-file /tmp/kory-session-abc-1234/body.md",
         "gh pr create --body-file /tmp/kory-session-abc-123/../body.md",
+        "gh pr create --body-file /tmp/kory-session-abc-123-other/body.md",
+        "gh pr create --body-file /tmp/body-abc-123.md",
+        "gh pr create --body-file /tmp/mktemp/body.md",
+        "gh pr create --body-file /tmp/body.XXXXXX",
+        "f=$(mktemp -u); gh pr create --body-file $f",
+        'd=$(mktemp -d); gh pr create --body-file "$d/../body.md"',
+        "gh pr create -F=/tmp/body.md",
+        "gh pr create -dF=/tmp/body.md",
+        "gh pr review 7 -rF /tmp/body.md",
+        "gh pr merge 7 -sF /tmp/body.md",
+        "gh pr create -F notes/body.md --body-file /tmp/body.md",
+        "gh api repos/acme/app/pulls/7 -F=body=@/tmp/body.md",
+        "gh api repos/acme/app/pulls/7 -iF body=@/tmp/body.md",
+        "gh api repos/acme/app/pulls/7 --input /tmp/body.json",
+        "gh api repos/acme/app/pulls/7 --input=/tmp/body.json",
+        "gh api repos/acme/app/pulls/7 --input - < /tmp/body.json",
     ],
 )
 def test_refuses_a_file_that_other_sessions_can_write(fire, command):
@@ -102,6 +118,12 @@ def test_refuses_a_file_that_other_sessions_can_write(fire, command):
         "echo x | gh pr create --body-file -",
         "gh pr create --body-file - <<'EOF'\nSee /tmp/body.md\nEOF",
         "gh pr create --body 'Use --body-file /tmp/body.md'",
+        "gh pr create --title -F/tmp/body.md --body x",
+        "gh pr create -t --body-file=/tmp/body.md -b x",
+        "gh pr create -F /tmp/body.md --body-file notes/body.md",
+        "gh pr comment 7 -b x -- -F /tmp/body.md",
+        f"gh api repos/acme/app/pulls/7 --input {OWN}/body.json",
+        "gh api repos/acme/app/pulls/7 -f body=@/tmp/body.md",
         "gh api repos/acme/app/pulls -F page=2",
         "cat /tmp/body.md; gh pr view 7",
         "echo gh pr create --body-file /tmp/body.md",
@@ -109,6 +131,11 @@ def test_refuses_a_file_that_other_sessions_can_write(fire, command):
 )
 def test_accepts_the_sessions_own_text(fire, command):
     assert fire(command) is None
+
+
+def test_a_longer_session_id_has_its_own_folder(fire):
+    command = f"gh pr create --body-file {OWN}-other/body.md"
+    assert fire(command, session="abc-123-other") is None
 
 
 def test_a_kory_code_session_uses_its_kory_code_id(fire):

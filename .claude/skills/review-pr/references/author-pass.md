@@ -36,10 +36,10 @@ The script writes `author-self-review/<sha>.json` in the git directory, so it is
 
 Push only after the record exists.
 
-On the first open, `gh pr create --draft --body-file <session-folder>/body.md` includes this section in the description for this commit. Pass the path unquoted. `<session-folder>` is [this session's own folder](../../ship-pr/references/repository.md#session-folder). Then post the same text once:
+On the first open, `gh pr create --draft --body-file <session-folder>/body.md` includes this section in the description for this commit. In Kory Code, write that path out in full and unquoted, because its hook reads the command without a shell. Everywhere else, quote it. `<session-folder>` is [this session's own folder](../../ship-pr/references/repository.md#session-folder). Then post the same text once:
 
 ```bash
-gh pr comment <n> --body-file <session-folder>/author-review.md
+gh pr comment <n> --body-file "<session-folder>/author-review.md"
 ```
 
 The comment is the author's own review. It is not the Kory Source gate and it is not an independent review. Its first line is `🤖 **Author self-review**`, so it reads as agent-written.
