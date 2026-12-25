@@ -313,16 +313,31 @@ def test_a_linear_failure_stores_nothing(reg, linear_ticket, fault):
     assert reg.work_edits(work["id"]) == []
 
 
-@pytest.mark.parametrize("error", [httpx.ConnectTimeout, httpx.PoolTimeout])
-def test_a_write_that_never_left_says_nothing_was_saved(error):
+def _failed_write(error: type[httpx.TransportError]) -> str:
+    """The message for a ticket write that fails with ``error``."""
+
     def handler(request):
-        raise error("timed out", request=request)
+        raise error("synthetic failure", request=request)
 
     writer = lin.LinearIssueWriter(
         "lin_test_key", http=httpx.Client(transport=httpx.MockTransport(handler))
     )
-    with pytest.raises(lin.LinearError, match="nothing was saved"):
+    with pytest.raises(lin.LinearError) as err:
         writer.update_issue_text("uuid-LIN-1", title="T")
+    return str(err.value)
+
+
+@pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout])
+def test_a_write_that_never_left_says_nothing_was_saved(error):
+    assert "nothing was saved" in _failed_write(error)
+
+
+@pytest.mark.parametrize("error", [httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError])
+def test_a_connection_lost_during_a_write_says_to_check_the_ticket(error):
+    message = _failed_write(error)
+    assert "the edit may have been saved" in message
+    assert "check the ticket there" in message
+    assert "nothing was saved" not in message
 
 
 def test_text_changed_in_linear_writes_nothing_and_shows_linear_text(reg, linear_ticket):
