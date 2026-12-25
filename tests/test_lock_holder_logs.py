@@ -5,13 +5,14 @@ from __future__ import annotations
 import logging
 import re
 import sys
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from mira.dashboard.route_timing import JobMiddleware
-from mira.db import mysql, naming
+from mira.db import mysql, naming, write_log
 from mira.db.postgres import connect
 from mira.db.write_log import write_transaction
 from mira.registry.db import RegistryDB
@@ -145,3 +146,12 @@ def test_other_stores_log_their_write_transactions(postgres_url, caplog):
         conn.close()
     opened, ended = _lines(caplog)
     assert "job=api-review" in opened and ended.endswith("result=committed")
+
+
+@pytest.mark.parametrize(("value", "lines"), [("off", 0), ("0", 0), (" No ", 0), ("", 2)])
+def test_the_write_lines_have_a_switch(monkeypatch, caplog, value, lines):
+    monkeypatch.setenv(write_log.LOG_SWITCH, value)
+    conn = SimpleNamespace(info=SimpleNamespace(backend_pid=7))
+    with caplog.at_level(logging.INFO, logger=WRITE_LOG):
+        write_log.WriteLog(conn).ended("committed")
+    assert len(_lines(caplog)) == lines

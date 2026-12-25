@@ -13,6 +13,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   connection attribute on MySQL), and a PostgreSQL write transaction carries the
   job that runs it. Each server write transaction logs one line when it opens
   and one when it ends, with its database session id, job, duration and result.
+  The lines are on by default; `KORY_SOURCE_WRITE_LOG=off` stops them.
 - **Import claims and supersede checks no longer block each other.** They shared
   one database lock key. A unique index now also keeps one import item leased at
   a time (migration 041). A release before 041 cannot start on a database that
