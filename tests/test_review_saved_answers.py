@@ -464,8 +464,14 @@ async def test_an_existing_database_gains_the_column(store) -> None:
     job = _running(store)
     async with _seated(store, lambda _prompt: "answer"):
         payload = await seat_transport(store, job.id)({"body": {"prompt": "p"}, "timeout": 30})
-    with store._cursor() as cur:
-        cur.execute("ALTER TABLE auto_review_work DROP COLUMN replay_key")
+    drop = "ALTER TABLE auto_review_work DROP COLUMN replay_key"
+    if store._db._backend == "mysql":
+        # The app never drops a column, so its MySQL layer refuses to translate one.
+        with store._db._pg_conn.raw.cursor() as cur:
+            cur.execute(drop)
+    else:
+        with store._cursor() as cur:
+            cur.execute(drop)
     upgraded = AutoReviewStore(store._db)
     [work] = upgraded.work_for_request(job.id)
     assert (work.id, work.text) == (payload["work_id"], "answer")
