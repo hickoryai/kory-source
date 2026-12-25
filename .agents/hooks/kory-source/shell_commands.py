@@ -501,7 +501,8 @@ class _Folders:
             self.known[group] = (self.known[around][0], False, False)
         return self.known[group][0]
 
-    def move(self, command: Command, words: list[str]) -> None:
+    def move(self, command: Command, words: list[str], back: str = "") -> None:
+        """Follow a ``cd``, ``pushd`` or ``popd``. ``back`` is the folder it returns to."""
         folder = self.known[command.group][0]
         name, plain = os.path.basename(words[0]), _plain(words[1:])
         to = "".join(plain[:1])
@@ -511,7 +512,7 @@ class _Folders:
         # The shell refuses two folders or an unknown option, and stays where it is.
         flags = words[1 : words.index("--") if "--" in words else None]
         wrong = [w for w in flags if w[:1] == "-" and not re.fullmatch(r"-[LPe@]+", w)]
-        to = UNKNOWN if wrong or len(plain) > 1 else to or os.path.expanduser("~")
+        to = back or (UNKNOWN if wrong or len(plain) > 1 else to or os.path.expanduser("~"))
         pipe = ("|", "|&")
         if command.in_block or command.before in ("||", *pipe) or command.after in ("&", *pipe):
             to = UNKNOWN
@@ -568,7 +569,9 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
     names = {"HOME": home, "TMPDIR": temp, **(names or {}), "PWD": cwd}
     found: list[Step] = []
     folders = {(): cwd}
+    certain = _Folders(cwd)
     # By subshell, as ``folders``: the folder before this one, and the list of ``pushd``.
+    # Both are lost once a change of folder may not have run.
     pasts: dict[tuple[int, ...], tuple[str, tuple[str, ...]]] = {(): (UNKNOWN, ())}
     starts: dict[int, str] = {}  # Where a group starts, which is where its redirects open.
     for command in parse(text, names):
@@ -582,6 +585,7 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
                 while near not in folders:
                     near = near[:-1]
                 starts[id(by)] = folders[near]
+        here = certain.enter(command)
         words = _unwrap(command.words)
         this = Step(words, command, folder)
         if command.onto and not command.output:
@@ -593,17 +597,20 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
         inner: list[Step] = []
         if name in ("cd", "pushd", "popd"):
             to = (_plain(words[1:]) or [home])[0]
-            last, stack = pasts[group]
+            last, stack = (UNKNOWN, ()) if UNKNOWN in here else pasts[group]
+            back = ""
             if name == "cd":
-                to = last if "-" in words[1:] else to
+                back = last if "-" in words[1:] else ""
             elif any(w[:1] in ("-", "+") for w in words[1:]):
-                to, stack = UNKNOWN, ()  # It turns the list, or changes only the list.
+                back = UNKNOWN  # It turns the list, or changes only the list.
             elif name == "pushd" and len(words) > 1:
-                stack = (folders[group], *stack)
+                stack = (here, *stack)
             else:
-                to, rest = (stack or (UNKNOWN,))[0], stack[1:]
-                stack = (folders[group], *rest) if name == "pushd" else rest
-            pasts[command.group] = (folders[group], stack)
+                back, rest = (stack or (UNKNOWN,))[0], stack[1:]
+                stack = (here, *rest) if name == "pushd" else rest
+            pasts[command.group] = (here, stack)
+            certain.move(command, words, back)
+            to = back or to
             # An unknown folder may be anywhere, not only below this one.
             to = to if to.startswith(UNKNOWN) else os.path.join(folder, to)
             folders[command.group] = to
