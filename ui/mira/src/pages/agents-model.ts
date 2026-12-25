@@ -296,7 +296,12 @@ export function ticketRepositories(
       label: r.label || r.key,
       enabled: enabled.has(r.key.toLowerCase()),
     }))
-    .filter((r) => !eligible || r.enabled || eligible.includes(r.key))
+    .filter(
+      (r) =>
+        r.enabled ||
+        (!workstation.ticket_execution?.always_on &&
+          (!eligible || eligible.includes(r.key)))
+    )
   const listed = new Set(out.map((r) => r.key))
   for (const key of [...enabled].sort()) {
     if (!listed.has(key)) out.push({ key, label: key, enabled: true })

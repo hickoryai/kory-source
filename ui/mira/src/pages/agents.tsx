@@ -739,6 +739,7 @@ function TicketDialog({
   const repositories = ticketRepositories(workstation)
   const canEnable = Boolean(execution?.can_enable)
   const canRevoke = Boolean(execution?.can_revoke)
+  const alwaysOn = Boolean(execution?.always_on)
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent
@@ -752,13 +753,22 @@ function TicketDialog({
             <Breakable text={workstation.owner} />
           </DialogDescription>
         </DialogHeader>
-        <p className="text-muted-foreground">
-          The ticket dispatcher may start sessions on this workstation only for
-          repositories enabled here. Every repository is off until enabled.
-        </p>
+        {alwaysOn ? (
+          <p className="rounded-lg border p-3 text-sm">
+            Dedicated pool, always takes tickets
+          </p>
+        ) : (
+          <p className="text-muted-foreground">
+            The ticket dispatcher may start sessions on this workstation only
+            for repositories enabled here. Every repository is off until
+            enabled.
+          </p>
+        )}
         {repositories.length === 0 ? (
           <p className="text-muted-foreground">
-            This workstation has not listed any repositories you can see.
+            {alwaysOn
+              ? "This workstation has not listed any repository set up for tickets."
+              : "This workstation has not listed any repositories you can see."}
           </p>
         ) : (
           <ul aria-label="Repositories" className="divide-y rounded-md border">
@@ -774,7 +784,7 @@ function TicketDialog({
                     {r.label}
                   </span>
                   <Badge variant={r.enabled ? "secondary" : "outline"}>
-                    {r.enabled ? "Enabled" : "Off"}
+                    {alwaysOn ? "Always on" : r.enabled ? "Enabled" : "Off"}
                   </Badge>
                   {allowed && (
                     <Button
@@ -794,7 +804,7 @@ function TicketDialog({
           </ul>
         )}
         <div aria-live="polite" className="space-y-1">
-          {!canEnable && !canRevoke && (
+          {!alwaysOn && !canEnable && !canRevoke && (
             <p className="text-muted-foreground">
               You can view this setting but not change it.
             </p>
@@ -938,9 +948,11 @@ function WorkstationGroup({
   const w = group.workstation
   const execution = w?.ticket_execution
   const enabledCount = execution?.repositories.length ?? 0
-  const ticketSummary = enabledCount
-    ? `Ticket execution on for ${enabledCount} ${enabledCount === 1 ? "repository" : "repositories"}`
-    : "Ticket execution off"
+  const ticketSummary = execution?.always_on
+    ? "Dedicated pool, always takes tickets"
+    : enabledCount
+      ? `Ticket execution on for ${enabledCount} ${enabledCount === 1 ? "repository" : "repositories"}`
+      : "Ticket execution off"
   return (
     <section
       data-group={group.key}
@@ -988,7 +1000,9 @@ function WorkstationGroup({
               <Badge variant="destructive">Start failed</Badge>
             )}
             <Badge variant={status.variant}>{status.label}</Badge>
-            {enabledCount > 0 && <Badge variant="outline">Takes tickets</Badge>}
+            {(execution?.always_on || enabledCount > 0) && (
+              <Badge variant="outline">Takes tickets</Badge>
+            )}
             {status.note && (
               <span
                 className="text-xs text-muted-foreground"

@@ -490,8 +490,11 @@ def test_a_machines_own_account_recovers_its_workstation(
         )
     recover(source, box, gateway, owner=MACHINE_ACCOUNT)
     assert bindings(source) == [(wid, 1, 1)]
+    # Later recoveries of the same pair need no session record.
+    source.reg.db.execute("DELETE FROM registry_agent_sessions")
     recover(source, box, gateway, owner=MACHINE_ACCOUNT)
     assert bindings(source) == [(wid, 2, 1)]
+    assert refused(source, box, gateway, owner=MACHINE_ACCOUNT, machine=OTHER_MACHINE)
 
     register(source, token)
     assert listed_ids(source, people["owner"], token) == {agent["session_id"]: wid}
@@ -589,8 +592,10 @@ def test_an_account_whose_removal_cannot_be_recorded_stays(source, people, monke
 
     with monkeypatch.context() as patch:
         patch.setattr(Workstations, "record_removed_account", fail)
-        with pytest.raises(RuntimeError, match="synthetic failure"):
-            remove_account(source, people, OWNER)
+        user_id = next(u.id for u in source.db.list_users() if u.username == OWNER)
+        reply = people["admin"].delete(f"/api/auth/users/{user_id}")
+        assert reply.status_code == 503
+        assert reply.json() == {"error": "The account was not removed. Try again shortly."}
     assert OWNER in [u.username for u in source.db.list_users()]
     remove_account(source, people, OWNER)
     assert source.net.workstations.was_removed(OWNER)

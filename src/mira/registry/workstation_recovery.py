@@ -157,8 +157,8 @@ def _recover(
         # also catches one whose account was removed before removals were recorded.
         if machine_owner and (
             service.was_removed(owner)
-            or (binding and not binding[0][3])
-            or not _is_machine_account(service, proof)
+            # The saved machine and owner stand on their own after the first recovery.
+            or not (binding[0][3] if binding else _is_machine_account(service, proof))
         ):
             raise refused
         db.execute(

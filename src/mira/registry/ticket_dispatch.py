@@ -248,10 +248,16 @@ class TicketDispatch:
             "AND repository = ? AND owner = ?",
             (box["id"], repository, owner),
         )
-        return grants[0] if grants else None
+        if grants:
+            return grants[0]
+        if box["id"] in dedicated_workstations():
+            # Always on, for every repository. A claim saves this id and is
+            # compared with it later, so it is the same on every call.
+            return owner, uuid.uuid5(uuid.NAMESPACE_URL, f"dedicated:{box['id']}").hex
+        return None
 
     def _listed(self, workstation_id: str) -> bool:
-        """Whether this box may take tickets once its owner allows it.
+        """Whether this box may take tickets. A personal one also needs its owner's switch.
 
         With a dedicated pool configured, every registered box may. Without one,
         only the boxes in ``KORY_SOURCE_TICKET_WORKSTATIONS``.
@@ -273,6 +279,21 @@ class TicketDispatch:
         is_owner = bool(owner and user == owner)
         if not (is_owner or is_admin):
             return None
+        eligible = [
+            repo
+            for repo in sorted(self.config.repositories)
+            if self._repo_allowed(repo) and self._advertises(box, repo)
+        ]
+        if box["id"] in dedicated_workstations():
+            # No switch. It is off only for an owner Source refuses.
+            accepted = self.boxes.accepts_owner(box["id"], owner, self.net.members())
+            return {
+                "always_on": accepted,
+                "can_enable": False,
+                "can_revoke": False,
+                "repositories": eligible if accepted else [],
+                "eligible_repositories": eligible,
+            }
         rows = self.db.execute(
             "SELECT repository FROM registry_ticket_authorizations "
             "WHERE workstation_id = ? ORDER BY repository",
@@ -281,14 +302,11 @@ class TicketDispatch:
         if not rows and not self._listed(box["id"]):
             return None
         return {
+            "always_on": False,
             "can_enable": is_owner and self._listed(box["id"]),
             "can_revoke": True,
             "repositories": [repo for (repo,) in rows],
-            "eligible_repositories": [
-                repo
-                for repo in sorted(self.config.repositories)
-                if self._repo_allowed(repo) and self._advertises(box, repo)
-            ],
+            "eligible_repositories": eligible,
         }
 
     def authorize(
@@ -300,6 +318,8 @@ class TicketDispatch:
             if box is None:
                 raise NotFound("Unknown workstation")
             access = self.authorization(box, user, is_admin)
+            if access and workstation_id in dedicated_workstations():
+                raise RegistryError("A dedicated workstation has no ticket execution switch")
             if access is None or (enabled and not access["can_enable"]):
                 raise Forbidden("Only the workstation owner can enable ticket execution")
             if enabled:
@@ -320,6 +340,7 @@ class TicketDispatch:
                     (workstation_id, repository),
                 )
             return self.authorization(box, user, is_admin) or {
+                "always_on": False,
                 "can_enable": False,
                 "can_revoke": True,
                 "repositories": [],
@@ -598,10 +619,14 @@ class TicketDispatch:
 
     def _pool_candidate(self, row: dict) -> tuple[str, str, str] | None:
         grants = {}
-        for (workstation_id,) in self.db.execute(
-            "SELECT workstation_id FROM registry_ticket_authorizations WHERE repository = ?",
-            (row["repository"],),
-        ):
+        switched_on = {
+            workstation_id
+            for (workstation_id,) in self.db.execute(
+                "SELECT workstation_id FROM registry_ticket_authorizations WHERE repository = ?",
+                (row["repository"],),
+            )
+        }
+        for workstation_id in dedicated_workstations() | switched_on:
             grant = self._eligible_grant(workstation_id, row)
             if grant and self._free_checkout(workstation_id):
                 grants[workstation_id] = grant

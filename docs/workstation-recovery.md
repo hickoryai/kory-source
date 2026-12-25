@@ -54,7 +54,9 @@ either of these:
 
 No setting is needed. A machine's account is refused until one such session has
 registered, so start one agent session on the machine before its first
-recovery. Source keeps an ended session for 90 days.
+recovery. Source keeps an ended session for 90 days. The first recovery saves
+the machine and the workstation together, and later recoveries of that pair
+need no session.
 
 Removing a dashboard account ends this for good. Source records the name when an
 administrator deletes the account, and never accepts that name, in any letter

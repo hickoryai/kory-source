@@ -1361,6 +1361,51 @@ describe("ticket dispatcher", () => {
     await waitFor(() => expect(document.activeElement).toBe(control))
   })
 
+  it("shows a dedicated workstation as always taking tickets, with no switch", async () => {
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({
+        workstations: [
+          workstation({
+            repositories: TWO_REPOS,
+            dedicated: true,
+            ticket_execution: {
+              always_on: true,
+              can_enable: false,
+              can_revoke: false,
+              repositories: ["example/service"],
+              eligible_repositories: ["example/service"],
+            },
+          }),
+        ],
+      })
+    )
+    page()
+    const region = await screen.findByRole("region", {
+      name: "Workstation devbox",
+    })
+    expect(region.textContent).toContain("Takes tickets")
+    const control = within(region).getByRole("button", {
+      name: "Ticket execution on devbox",
+    })
+    expect(control.getAttribute("title")).toBe(
+      "Dedicated pool, always takes tickets"
+    )
+    fireEvent.click(control)
+    const dialog = await screen.findByRole("dialog", {
+      name: "Ticket execution",
+    })
+    within(dialog).getByText("Dedicated pool, always takes tickets")
+    const listed = within(dialog).getAllByRole("listitem")
+    expect(listed.map((row) => row.textContent)).toEqual([
+      "example/serviceAlways on",
+    ])
+    expect(
+      within(dialog).queryByRole("button", { name: /Enable|Revoke/ })
+    ).toBeNull()
+    expect(dialog.textContent).not.toContain("off until enabled")
+    expect(dialog.textContent).not.toContain("not change it")
+  })
+
   it("shows a refused change and only the actions the viewer may take", async () => {
     vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
       directory({

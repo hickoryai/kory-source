@@ -13,7 +13,7 @@ import pytest
 from mira.registry import set_registry, ticket_api, workstation_recovery
 from mira.registry.agent_network import AgentNetwork, session_principal
 from mira.registry.db import RegistryDB
-from mira.registry.model import Actor, Forbidden, NotFound, TicketDispatchBinding
+from mira.registry.model import Actor, Forbidden, NotFound, RegistryError, TicketDispatchBinding
 from mira.registry.service import Registry
 from mira.registry.ticket_dispatch import (
     REPORT_FRESH_SECONDS,
@@ -912,7 +912,6 @@ def pooled(network, monkeypatch):
     dedicated, a, b = connect(net, free=3), connect(net, free=3), connect(net, owner=OTHER, free=3)
     monkeypatch.setenv("KORY_SOURCE_DEDICATED_WORKSTATIONS", dedicated["workstation_id"])
     service = dispatch(net, Evidence())
-    authorize(service, dedicated)
     authorize(service, a)
     authorize(service, b, user=OTHER)
     return net, service, dedicated, a, b
@@ -1030,6 +1029,50 @@ def test_the_ticket_switch_is_on_every_owned_box_once_a_pool_is_named(pooled):
     assert service.authorization(row, "admin", True)["can_enable"] is False
 
 
+def test_a_dedicated_box_always_takes_tickets_without_a_switch(pooled, monkeypatch):
+    net, service, dedicated, a, b = pooled
+    wid = dedicated["workstation_id"]
+    box = net.workstations._get(wid)
+    assert service.authorization(box, OWNER, False) == {
+        "always_on": True,
+        "can_enable": False,
+        "can_revoke": False,
+        "repositories": [REPO],
+        "eligible_repositories": [REPO],
+    }
+    for enabled in (True, False):
+        with pytest.raises(RegistryError, match="no ticket execution switch"):
+            authorize(service, dedicated, enabled=enabled)
+    # The authorization a claim saved still matches when the session launches.
+    claim = service.claim(queue(service)["id"], wid)
+    ids = (claim["id"], wid, claim["claim_id"])
+    assert claim["launch_allowed"] and claim["authorization_id"]
+    assert service.launch_policy(*ids, privileged=False)["allowed"]
+    start(service, claim, dedicated)
+    # A repository that the box offers, but dispatch is not configured for.
+    checkin(net, dedicated, repo="example/unconfigured")
+    assert service.authorization(net.workstations._get(wid), OWNER, False)["repositories"] == []
+    # The administrator's pause stops it like any other box.
+    checkin(net, dedicated, free=3)
+    waiting = queue(service, 2)
+    assert services_offers(service, dedicated) == [[waiting["id"]]]
+    service.switch(True)
+    assert services_offers(service, dedicated) == [[]]
+    service.switch(False)
+    # Outside the pool it is a personal box again, and off.
+    monkeypatch.setenv("KORY_SOURCE_DEDICATED_WORKSTATIONS", a["workstation_id"])
+    assert services_offers(service, dedicated) == [[]]
+
+
+def test_a_dedicated_box_of_a_removed_member_takes_no_tickets(pooled):
+    net, service, dedicated, a, b = pooled
+    queue(service)
+    net.members = lambda: {"admin"}
+    assert services_offers(service, dedicated) == [[]]
+    shown = service.authorization(net.workstations._get(dedicated["workstation_id"]), "admin", True)
+    assert not shown["always_on"] and shown["repositories"] == []
+
+
 # ── a shared machine's own account ──────────────────────────────────────
 
 MACHINE_ACCOUNT = "shared-machine"  # not a dashboard account
@@ -1083,8 +1126,9 @@ def test_only_a_recovered_machine_account_takes_tickets_without_a_dashboard_acco
             f"{machine['workstation_id']},{person['workstation_id']}",
         )
     service = dispatch(net, Evidence(), person, machine)
-    grant_row(net, machine, MACHINE_ACCOUNT)
-    grant_row(net, person, "no-account")
+    if not dedicated:
+        grant_row(net, machine, MACHINE_ACCOUNT)
+        grant_row(net, person, "no-account")
     row = queue(service)
     # Before recovery neither owner is accepted.
     assert services_offers(service, person, machine) == [[], []]

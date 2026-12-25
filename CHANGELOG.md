@@ -28,6 +28,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   there, once the gateway has signed an agent session for the same machine and
   owner. Anyone else without an account is still refused (migration 041). See
   `docs/workstation-recovery.md`.
+- **A dedicated workstation always takes tickets.** It needs no Ticket execution
+  switch, and the Agents page shows it as always on. Personal workstations keep
+  their owner's switch. See `docs/ticket-dispatch.md`.
 - **Roadmap Overview and Initiatives.** The Roadmap page shows Today, four
   answers, a timeline, the company initiative table, fleets, a filtered
   initiative list, a side panel and a page per initiative.

@@ -286,7 +286,14 @@ def create_auth_router(db: AppDatabase) -> APIRouter:
         removed = next((u.username for u in db.list_users() if u.id == user_id), "")
         if removed:
             # Before the removal: if this fails, the account stays and can be removed again.
-            _record_removed_account(removed)
+            try:
+                _record_removed_account(removed)
+            except Exception:
+                logger.exception("Could not record a removed account")
+                return JSONResponse(
+                    status_code=503,
+                    content={"error": "The account was not removed. Try again shortly."},
+                )
         db.delete_user(user_id)
         return {"ok": True}
 
