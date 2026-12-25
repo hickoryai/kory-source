@@ -4,7 +4,8 @@ A trusted gateway can recover a lost workstation secret using the original
 workstation ID. Before each request, the gateway authenticates the current
 owner, verifies organization membership, and verifies the machine's stable
 cloud identity. Source checks the signed identity against the current
-workstation owner and its own current account list.
+workstation owner, and accepts that owner as described under
+[Who may recover](#who-may-recover).
 
 Set these values at runtime on each Source instance that accepts recovery.
 
@@ -38,6 +39,30 @@ Include exactly these claims.
    machine. Source returns the registration fields `workstation_id`, `name`,
    `owner`, `checkin_interval_seconds`, `inactive_after_seconds`,
    `stream_path`, and the new `secret`.
+
+## Who may recover
+
+The signed `owner` must always be the workstation's owner. Source then accepts
+either of these:
+
+- The owner has a dashboard account on this instance.
+- The owner is a shared machine's own account, with no dashboard account.
+  Source must already hold an agent session, live or ended, that the gateway
+  signed as a [verified shared workstation](agent-network.md#verified-shared-workstations)
+  with `sub` equal to the assertion's `machine` and exactly the same `owner`.
+  An ordinary session that names that machine or owner does not count.
+
+No setting is needed. A machine's account is refused until one such session has
+registered, so start one agent session on the machine before its first
+recovery. Source keeps an ended session for 90 days.
+
+Source records which of the two admitted the owner. Once a workstation was
+recovered by a dashboard account, removing that account stops recovery, even if
+the gateway also signed sessions for the same machine and owner. If the member
+never completed a recovery, Source has no record that the account existed, so
+the gateway must stop signing for a removed member.
+
+## Result
 
 Successful completion binds the verified machine to this workstation if
 unbound, rotates the secret and association signing key, and revokes the old

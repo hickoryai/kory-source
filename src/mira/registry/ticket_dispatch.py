@@ -239,8 +239,9 @@ class TicketDispatch:
         )
 
     def _grant(self, box: dict, repository: str) -> tuple[str, str] | None:
-        owner = self.boxes._owner(box)
-        if not owner or owner not in self.net.members():
+        members = self.net.members()
+        owner = self.boxes._owner(box, members)
+        if not self.boxes.accepts_owner(box["id"], owner, members):
             return None
         grants = self.db.execute(
             "SELECT owner, id FROM registry_ticket_authorizations WHERE workstation_id = ? "
@@ -644,8 +645,8 @@ class TicketDispatch:
             or not box
             or not self.boxes._connected(box, self.net.clock())
             or box["connection_id"] != binding.connection_id
-            or owner not in members
             or owner != self.boxes._owner(box, members)
+            or not self.boxes.accepts_owner(workstation_id, owner, members)
         ):
             raise Forbidden("A live, verified workstation and owner binding is required")
         return owner

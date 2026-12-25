@@ -23,6 +23,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   one database lock key. A unique index now also keeps one import item leased at
   a time (migration 042). A release before 042 cannot start on a database that
   has it, as with every migration.
+- **A shared machine's own account can own its workstation.** An owner with no
+  dashboard account can recover its workstation and take dispatched tickets
+  there, once the gateway has signed an agent session for the same machine and
+  owner. Anyone else without an account is still refused (migration 041). See
+  `docs/workstation-recovery.md`.
 - **Roadmap Overview and Initiatives.** The Roadmap page shows Today, four
   answers, a timeline, the company initiative table, fleets, a filtered
   initiative list, a side panel and a page per initiative.

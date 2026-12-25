@@ -15,9 +15,14 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from mira.registry.agent_network import get_network, resolve_person
+from mira.registry.agent_network import (
+    get_network,
+    principal_key,
+    resolve_person,
+    session_principal,
+)
 from mira.registry.auth import AuthError, _bearer_token
-from mira.registry.model import Forbidden
+from mira.registry.model import Actor, Forbidden
 from mira.registry.workstations import _sha, notify_key
 from mira.review_api.tokens import transport_allowed
 
@@ -44,6 +49,8 @@ _CLAIMS = {*_IDENTITY, "aud", "workstation_id", "purpose", "jti", "iat", "exp"}
 class RecoveryProof:
     owner: str
     machine_sha256: str
+    # What a session the gateway signs for this machine and owner is stored under.
+    machine_principal: str
     principal_sha256: str
     jti_sha256: str
     issued_at: int
@@ -93,10 +100,29 @@ def _verify(authorization: str, purpose: str, workstation_id: str, challenge: st
     return RecoveryProof(
         owner=claims["owner"],
         machine_sha256=_sha(claims["machine"]),
+        machine_principal=session_principal(
+            Actor("agent", claims["machine"], owner=claims["owner"], verified_workstation=True)
+        ),
         principal_sha256=_sha(json.dumps([claims[n] for n in _IDENTITY])),
         jti_sha256=_sha(claims["jti"]),
         issued_at=claims["iat"],
         expires_at=claims["exp"],
+    )
+
+
+def _is_machine_account(service: Workstations, proof: RecoveryProof) -> bool:
+    """Whether the gateway already signed a session for this machine and this owner.
+
+    Only a token with ``verified_workstation: true`` stores that principal, so an
+    ordinary token that names the same machine or owner does not count. The
+    session may have ended.
+    """
+    return bool(
+        service.db.execute(
+            "SELECT 1 FROM registry_agent_sessions "
+            "WHERE principal_key = ? AND principal = ? LIMIT 1",
+            (principal_key(proof.machine_principal), proof.machine_principal),
+        )
     )
 
 
@@ -114,10 +140,10 @@ def _recover(
         load_members = service.net.members
         current_members = load_members()
         owner = service._owner(row, current_members)
-        if owner not in current_members or resolve_person(proof.owner, current_members) != owner:
+        if not owner or resolve_person(proof.owner, current_members) != owner:
             raise refused
         binding = db.execute(
-            "SELECT workstation_id, machine_sha256, credential_version "
+            "SELECT workstation_id, machine_sha256, credential_version, machine_owner "
             "FROM registry_workstation_recovery_bindings "
             "WHERE workstation_id = ? OR machine_sha256 = ?",
             (workstation_id, proof.machine_sha256),
@@ -126,6 +152,13 @@ def _recover(
         if binding and (len(binding) != 1 or binding[0][:2] != expected_binding):
             raise refused
         version = binding[0][2] if binding else 0
+        machine_owner = owner not in current_members
+        # A binding made for a dashboard account needs one still: a removed
+        # member does not become a machine's own account.
+        if machine_owner and (
+            (binding and not binding[0][3]) or not _is_machine_account(service, proof)
+        ):
+            raise refused
         db.execute(
             "DELETE FROM registry_workstation_recovery_assertions WHERE expires_at <= ?", (now,)
         )
@@ -174,15 +207,16 @@ def _recover(
             raise refused
         if binding:
             db.execute(
-                "UPDATE registry_workstation_recovery_bindings SET credential_version = ? "
-                "WHERE workstation_id = ?",
-                (version + 1, workstation_id),
+                "UPDATE registry_workstation_recovery_bindings SET credential_version = ?, "
+                "machine_owner = ? WHERE workstation_id = ?",
+                (version + 1, int(machine_owner), workstation_id),
             )
         else:
             db.execute(
                 "INSERT INTO registry_workstation_recovery_bindings "
-                "(workstation_id, machine_sha256, credential_version) VALUES (?, ?, 1)",
-                expected_binding,
+                "(workstation_id, machine_sha256, credential_version, machine_owner) "
+                "VALUES (?, ?, 1, ?)",
+                (*expected_binding, int(machine_owner)),
             )
         db.execute(
             "DELETE FROM registry_workstation_recovery_challenges WHERE workstation_id = ?",

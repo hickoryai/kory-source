@@ -37,6 +37,13 @@ check in with repository availability and checkout capacity. Pending starts and
 active assignments count against the dispatch capacity, even while the worker
 is recovering a session.
 
+The owner needs a dashboard account, with one exception: a shared machine's own
+account, on the workstation it
+[recovered without one](workstation-recovery.md#who-may-recover). Any other owner
+without an account, or whose account was removed, is refused. Only a signed-in
+owner can turn ticket execution on, so an account that cannot sign in cannot do
+it for its own workstation.
+
 A workstation can also report how much of its coding accounts' plans is used, and
 its owner can set a personal reserve. See
 [Worker pool headroom](worker-pool-headroom.md).
