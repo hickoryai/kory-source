@@ -27,7 +27,7 @@ rows an older release wrote during a rolling deploy) by comparing
 pass completes, searches use the former scan (:func:`ready`). After that,
 searches read current text for any rows that still need indexing.
 
-``registry_decisions.search_indexed_at`` (migration 043) repeats that time on the
+``registry_decisions.search_indexed_at`` (migration 045) repeats that time on the
 decision's own row. A partial index holds the rows where it differs from
 ``updated_at``, so a search learns in one lookup that nothing is stale and counts
 its scope from an index alone (:func:`scope_counts`). MySQL keeps the join.
@@ -288,18 +288,29 @@ def _fill_batch(db: Any) -> int:
 
     One statement tests that and writes it. It skips a row that a save holds: the
     save records its own. Returns how many rows it wrote.
+
+    The test for current index rows is outside the inner read. Inside it, PostgreSQL
+    joins and sorts every remaining decision again for each batch.
     """
     skip = " FOR UPDATE SKIP LOCKED" if db.postgres else ""
     return db.execute_rowcount(
         "UPDATE registry_decisions SET search_indexed_at = updated_at WHERE id IN ("  # noqa: S608
-        f"SELECT id FROM registry_decisions WHERE {_STALE} AND EXISTS ({_CURRENT_DOC}) "
-        f"ORDER BY id LIMIT ?{skip})",
+        f"SELECT id FROM registry_decisions WHERE {_STALE} ORDER BY id LIMIT ?{skip}) "
+        f"AND EXISTS ({_CURRENT_DOC})",
         (_FILL_BATCH,),
     )
 
 
 def _any_stale(db: Any) -> bool:
-    return bool(db.execute(f"SELECT 1 FROM registry_decisions WHERE {_STALE} LIMIT 1"))  # noqa: S608
+    """Whether any decision's index rows are not known to be current.
+
+    PostgreSQL expects most rows to match this predicate. Without the order it then
+    expects a scan of the table to meet one at once, and reads all of it for none.
+    Only the partial index gives the order without a sort or a look at every row.
+    """
+    return bool(
+        db.execute(f"SELECT 1 FROM registry_decisions WHERE {_STALE} ORDER BY id LIMIT 1")  # noqa: S608
+    )
 
 
 def _vacuum(db: Any) -> None:

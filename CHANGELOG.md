@@ -26,6 +26,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a month, a quarter or a year. The Graph shows which deliverables need which and
   the path that decides a date. Team and fleets shows each person's initiatives,
   boxes and live agent sessions, and gives each person their own section.
+- **Wide decision searches no longer join every decision to count them.** The new
+  column `registry_decisions.search_indexed_at` and two indexes (migration 045) let
+  a search count its scope from an index, with the same results in the same order.
+  The registry jobs fill the column in the background after the upgrade. During the
+  fill, and until each server has checked the decisions again, searches can be
+  slower. The `Decision word search` log line shows `joined=0` or `joined=1`. MySQL
+  counts as before. See `docs/decision-search.md`.
 - **A database lock holder can be found.** Every server connection is named
   `kory:<process>:<job>` (`application_name` on PostgreSQL, the `program_name`
   connection attribute on MySQL), and a PostgreSQL write transaction carries the

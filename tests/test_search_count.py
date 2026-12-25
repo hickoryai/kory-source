@@ -232,8 +232,34 @@ def test_the_count_and_the_stale_test_read_only_their_indexes(reg, disabled, mon
             assert f"Index Only Scan using registry_decisions_{index}" in plan, plan
 
 
+@pytest.mark.parametrize("reg", [POSTGRES], indirect=True)
+def test_the_stale_test_never_scans_the_table_after_many_saves(reg, monkeypatch):
+    """With the planner's own choice, on a table that no vacuum has visited since."""
+    columns = [
+        row[0]
+        for row in reg.db.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = 'registry_decisions'"
+        )
+    ]
+    picked = ", ".join("'copy_' || n" if c == "id" else c for c in columns)
+    reg.db.execute("ALTER TABLE registry_decisions SET (autovacuum_enabled = off)")
+    reg.db.execute(
+        f"INSERT INTO registry_decisions ({', '.join(columns)}) SELECT {picked} "  # noqa: S608
+        "FROM registry_decisions, generate_series(1, 20000) AS n WHERE id = ?",
+        (FIRST,),
+    )
+    reg.db.execute("UPDATE registry_decisions SET updated_at = updated_at + 1")
+    reg.db.execute("UPDATE registry_decisions SET search_indexed_at = updated_at")
+    reg.db.execute("ANALYZE registry_decisions")
+    seen = _sql(monkeypatch)
+    assert not search_words._any_stale(reg.db)
+    [sql] = seen
+    assert "using registry_decisions_search_stale" in str(reg.db.execute("EXPLAIN " + sql))
+
+
 def _unfill(reg: Registry) -> None:
-    """As after migration 043 on a registry with records."""
+    """As after migration 045 on a registry with records."""
     reg.db.execute("UPDATE registry_decisions SET search_indexed_at = -1")
     reg.db.execute("DELETE FROM registry_split_state WHERE name = ?", (search_words.FILLED,))
     search_words._filled_cache.clear()
