@@ -512,6 +512,18 @@ def test_one_pick_files_the_shown_text_wherever_it_is(reader, card):
 
 def test_only_the_owner_s_quotes_at_the_end_can_be_left_out(claude):
     """Any other part may be a limit the owner relied on."""
+    for limit in (
+        "Owner said: change no other page.",
+        QUOTES.replace(" -> not about this", ""),
+        f"    {QUOTES.splitlines()[0]}",
+        f"```\n{QUOTES}\n```",
+    ):
+        body = f"{BODY}\n\n{limit}"
+        card = f"File it?\n\n### Not checked: {TITLE}\n{TITLE}\n\n{body}"
+        asked = claude.ask(card, "Do not file", "File as shown")
+        claude.answer(asked, "File as shown")
+        assert claude.denied(claude.post({"title": TITLE, "body": BODY})), limit
+        assert claude.denied(claude.post({"title": TITLE, "body": body})) is None, limit
     body = f"{BODY}\n\n{QUOTES}\n\n## Limits\n\nChange no other page."
     card = f"File it?\n\n### Not checked: {TITLE}\n{TITLE}\n\n{body}"
     asked = claude.ask(card, "Do not file", "File as shown")
@@ -525,6 +537,28 @@ def test_quotes_that_are_part_of_the_ticket_can_be_filed(claude):
     asked = claude.ask(f"File it?\n\n{SHOWN}\n\n{QUOTES}", "Do not file", "File as shown")
     claude.answer(asked, "File as shown")
     assert claude.denied(claude.post({"title": TITLE, "body": f"{BODY}\n\n{QUOTES}"})) is None
+
+
+def test_an_end_line_that_is_part_of_the_ticket_does_not_end_it(claude):
+    body = f"{BODY}\n\n````md\n```\n### End of text\n````\n\n## End of text\n\nMore."
+    card = f"### Not checked: {TITLE}\n{TITLE}\n\n{body}\n\n### End of text\n\nOne worker starts."
+    asked = claude.ask(card, "Do not file", "File as shown")
+    claude.answer(asked, "File as shown")
+    assert claude.denied(claude.post({"title": TITLE, "body": BODY}))
+    assert claude.denied(claude.post({"title": TITLE, "body": body})) is None
+
+
+def test_a_title_that_looks_like_a_note_stays(claude):
+    title = QUOTES.splitlines()[0]
+    asked = claude.ask(f"### Not checked: x\n{title}\n\n{QUOTES}", "Do not file", "File as shown")
+    claude.answer(asked, "File as shown")
+    assert claude.denied(claude.post({"title": title, "body": ""})) is None
+
+
+def test_a_checked_plan_above_a_shown_ticket_is_read_alone(claude):
+    claude.check(PLAN)
+    text = f"## Plan to approve\n{PLAN}\n\n{SHOWN}\n\n### End of text\n\nOne worker starts."
+    assert claude.denied(claude.ask(text, "Refine the plan", "Create EPIC")) is None
 
 
 def test_a_plan_named_after_the_end_line_still_needs_its_check(claude):

@@ -214,9 +214,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   request. A server stopped in the middle of a claim still requeues that review,
   so it is neither lost nor run twice.
 - **One tap on a filing card files the ticket.** The shared hook read everything
-  under a `Not checked` line as the ticket's text, so a card with the owner's
-  quotes below the text approved a text nobody would file. Such quotes no longer
-  matter, and a line `### End of text` lets any other lines follow. A pick still
+  under a `Not checked` line as the ticket's text, so a card with notes
+  on the owner's decisions below it approved a text nobody would file. Such notes no
+  longer matter, and a line `### End of text` lets any other lines follow. A pick still
   files only text the card showed. See `docs/shared-tooling.md`.
 - **A false "I saved your rule" is held after an interrupted turn.** In Claude
   Code, a save from a turn the person interrupted no longer supports a claim in

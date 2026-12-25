@@ -52,10 +52,14 @@ _SAVED_TO = re.compile(r"[Oo]utput has been saved to (/[^\n]+?\.(?:txt|json))\.?
 _OFFER = "create epic"
 _FILE = "file as shown"
 _SHOWN = re.compile(r"^#{1,6}[ \t]+Not checked:[ \t]*(\S.*?)[ \t]*$", re.I | re.M)
-# What ends a shown text when the question goes on: this line, or quotes of the owner that
-# run to the end of the block. Anything else could be a part of the text.
-_END = re.compile(r"^#{1,6}[ \t]+End of text[ \t\r]*$", re.I | re.M)
-_QUOTES = re.compile(r"(?:^[ \t]*(?:[-*>][ \t]+)?Owner said:[^\n]*\n\s*)+\Z", re.I | re.M)
+# What ends a shown text when the question goes on: this line, or notes on the owner's recorded
+# decisions, each a quoted link and why it does not answer the question. Other lines could be
+# a part of the text. Neither counts in a code block.
+_END = re.compile(r"###[ \t]+End of text\s*", re.I)
+_NOTE = re.compile(
+    r' {0,3}(?:[-*>][ \t]+)?Owner said:[ \t]*"\[.+\]\(\S+\)"[ \t]*(?:->|→)[ \t]*\S.*', re.I
+)
+_FENCE = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})(.*)", re.S)
 _PLAN = re.compile(r"^#{1,6}[ \t]+Plan to approve\b[^\n]*$", re.I | re.M)
 _PREVIEW = re.compile(r"\?preview=([\w-]+)/(\w[\w.-]*\.md)\b")
 _PLAN_FILE = re.compile(r"(?<![\w./~-])((?:~?/|\.{1,2}/)?[\w.-]+(?:/[\w.-]+)*\.md)\b")
@@ -538,38 +542,57 @@ def _label(label: str) -> str:
     return re.sub(r"\s*\(recommended\)\s*$", "", label.strip(), flags=re.I).casefold()
 
 
-def _sections(field: str) -> Iterator[tuple[str, int, int, bool]]:
-    """The name, start and end of each shown text, and whether an ``End of text`` line ends it."""
+def _prose(text: str) -> Iterator[tuple[int, str, bool]]:
+    """The start of each line of ``text``, the line, and whether it is outside fenced code."""
+    at, fence = 0, ""
+    for line in text.splitlines(keepends=True):
+        mark = _FENCE.match(line)
+        yield at, line, not fence and not mark
+        at += len(line)
+        if mark and not fence:
+            fence = mark.group(1)
+        elif mark and mark.group(1).startswith(fence) and not mark.group(2).strip():
+            fence = ""
+
+
+def _split(field: str) -> tuple[list[tuple[str, str, bool]], list[str]]:
+    """Each shown text with its name and whether a line ends it, and the parts around them."""
     marks = list(_SHOWN.finditer(field))
     stops = [mark.start() for mark in marks[1:]] + [len(field)]
+    shown, around = [], [field[: marks[0].start()] if marks else field]
     for mark, stop in zip(marks, stops):  # noqa: B905 - Python 3.9 has no strict
-        end = _END.search(field, mark.end(), stop)
-        yield mark.group(1), mark.end(), end.start() if end else stop, bool(end)
+        text = field[mark.end() : stop]
+        ends = ((at, line) for at, line, prose in _prose(text) if prose and _END.fullmatch(line))
+        at, line = next(ends, (len(text), ""))
+        shown.append((mark.group(1), _clean(text[:at]), bool(line)))
+        around.append(text[at + len(line) :])
+    return shown, around
+
+
+def _without_notes(text: str) -> str:
+    """``text`` without the notes on decisions that are its last lines. Its first line stays."""
+    lines = list(_prose(text))
+    end = len(text)
+    for at, line, prose in reversed(lines[1:]):
+        if line.strip():
+            if not prose or not _NOTE.fullmatch(line.rstrip()):
+                break
+            end = at
+    return _clean(text[:end])
 
 
 def _blocks(field: str) -> list[tuple[str, str]]:
     """Each text ``field`` shows under its own ``Not checked`` line.
 
-    Quotes of the owner at the end can belong to the text or to the question. The owner saw
+    Notes on decisions at the end can belong to the text or to the question. The owner saw
     the text both ways, so it counts with and without them, and in no other form.
     """
     found = []
-    for name, start, stop, ended in _sections(field):
-        text = _clean(field[start:stop])
+    for name, text, ended in _split(field)[0]:
         found.append((name, text))
-        quotes = None if ended else _QUOTES.search(text + "\n")
-        if quotes and (rest := _clean(text[: quotes.start()])):
+        if not ended and (rest := _without_notes(text)) != text:
             found.append((name, rest))
     return found
-
-
-def _around(field: str) -> str:
-    """``field`` without the texts it shows as not checked."""
-    parts, at = [], 0
-    for _, start, stop, _ in _sections(field):
-        parts.append(_SHOWN.sub("", field[at:start]))
-        at = stop
-    return "".join([*parts, field[at:]])
 
 
 def questions(payload: Payload) -> list[Question]:
@@ -721,7 +744,7 @@ def _plans(payload: Payload, question: Question, only: bool) -> list[tuple[str, 
     the ``only`` offer. A reply does not say which of two offers it is for. A file that only
     the text of a plan names is not a plan.
     """
-    fields = [_around(field) for field in question.fields]
+    fields = [part for field in question.fields for part in _split(field)[1]]
     inline = [("the plan", plan) for field in fields if (plan := _headed(field))]
     fields = [_PLAN.split(field, maxsplit=1)[0] for field in fields]
     folder = payload.cwd or os.getcwd()
