@@ -85,6 +85,7 @@ def events(road) -> list[tuple]:
         (agent("stranger@example.com"), "names no person"),
         (agent(""), "names no person"),
         (agent(SPONSOR, session=""), "names no agent session"),
+        (Actor("human", "pat", owner=SPONSOR, session="sess-1"), "only an agent token"),
     ],
 )
 def test_a_change_needs_a_person_of_the_roadmap_and_a_session(road, actor, message):

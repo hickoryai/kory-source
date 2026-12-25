@@ -103,6 +103,10 @@ routes.
 
 ### Who may change what
 
+Only a token of kind `agent` can change a roadmap; any other is refused. Reads
+are open as before. A gateway that wraps these tools must sign Roadmap writes as
+`kind=agent` with the `owner` and `session` claims.
+
 A change is made for the person in the agent token's verified `owner` claim.
 That email address must be the `id` of one of the roadmap's people, ignoring
 case, so a roadmap that agents change uses email addresses as ids. The token

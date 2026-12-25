@@ -1,9 +1,9 @@
 """The Roadmap's write actions.
 
-Every change is made by an agent for one person: the verified ``owner`` claim of
-its token, matched to a person of that roadmap. A name passed as an argument
-grants nothing, and neither does a dashboard admin. Each change runs in one
-transaction under the loader's lock, names the version it read, and writes one
+Every change is made by an agent for one person, on a token of kind ``agent``:
+the token's verified ``owner`` claim, matched to a person of that roadmap. A name
+passed as an argument grants nothing, and neither does a dashboard admin. Each
+change runs in one transaction under the loader's lock, names the version it read, and writes one
 ``roadmap_events`` row.
 
 "Owner side" of an item is its owner, then the sponsor of its company
@@ -113,6 +113,8 @@ class _Change:
     ) -> None:
         self.view, self.db, self.rm, self.now = view, view.db, view.rm, now
         self.actor = actor
+        if actor.kind != "agent":
+            raise Forbidden("only an agent token can change a roadmap")
         claim = actor.owner.strip().casefold()
         self.person = next((p for p in view.people if claim and p.casefold() == claim), "")
         if not self.person:
