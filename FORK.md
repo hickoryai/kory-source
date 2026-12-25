@@ -1347,7 +1347,7 @@ unreviewed.
 
 Proof of use and measured values sent to the Roadmap.
 
-- `src/mira/registry/roadmap_feed.py` and `migrations/046_roadmap_feed.sql`
+- `src/mira/registry/roadmap_feed.py` and `migrations/047_roadmap_feed.sql`
   (new).
 - `roadmap_read.py`, `roadmap_write.py`, `roadmap_import.py`, `roadmap_tools.py`,
   `mcp.py` and `__init__.py` call it or read its columns.
