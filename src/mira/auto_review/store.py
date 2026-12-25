@@ -36,6 +36,7 @@ from mira.auto_review.diagnostics import validated_failure_reason
 from mira.auto_review.queue_metrics import QueueSnapshot
 from mira.auto_review.reviewer_routing import prompt_models, router_line_cut
 from mira.dashboard.db import AppDatabase
+from mira.db.write_log import write_transaction
 from mira.tracing import datadog
 from mira.tracing.review_usage import ReviewUsage
 
@@ -882,7 +883,7 @@ class AutoReviewStore:
 
             with (
                 closing(mysql.connect(self._db._url)) as db,
-                db.transaction(),
+                write_transaction(db),
                 db.cursor() as cursor,
             ):
                 cursor.lock_for_transaction(key)
@@ -891,7 +892,7 @@ class AutoReviewStore:
 
         from mira.db.postgres import connect
 
-        with closing(connect(self._db._url)) as conn, conn.transaction(), conn.cursor() as cur:
+        with closing(connect(self._db._url)) as conn, write_transaction(conn), conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (key,))
             yield _PgCursor(cur)
 
@@ -1656,7 +1657,7 @@ class AutoReviewStore:
 
         from mira.db.postgres import connect
 
-        with closing(connect(self._db._url)) as conn, conn.transaction(), conn.cursor() as cur:
+        with closing(connect(self._db._url)) as conn, write_transaction(conn), conn.cursor() as cur:
             cur.execute("LOCK TABLE auto_review_requests IN ACCESS EXCLUSIVE MODE")
             keys = self._postgres_queue_keys(cur)
             expected = f"UNIQUE ({_HEAD_ROLE_KEY})"
@@ -1690,7 +1691,7 @@ class AutoReviewStore:
 
         with (
             closing(mysql.connect(self._db._url)) as conn,
-            conn.transaction(),
+            write_transaction(conn),
             conn.cursor() as cur,
         ):
             cur.lock_for_transaction("auto_review_requests:restore_key")

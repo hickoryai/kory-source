@@ -23,6 +23,7 @@ from typing import Any
 
 from mira.core.repository_control import RepositoryControl, RepositoryKey
 from mira.db.url import backend
+from mira.db.write_log import write_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -1361,7 +1362,7 @@ class AppDatabase:
 
         # Its own connection: other threads share the main one, and a reconnect
         # there could release the emails without deleting the user.
-        with closing(connect(self._url)) as conn, conn.transaction():
+        with closing(connect(self._url)) as conn, write_transaction(conn):
             conn.execute(emails.replace("?", "%s"), (user_id,))
             conn.execute(user.replace("?", "%s"), (user_id,))
 
@@ -1442,7 +1443,7 @@ class AppDatabase:
 
             # connect() uses the MySQL adapter when appropriate. The adapter
             # translates the advisory lock and releases it with the transaction.
-            with closing(connect(self._url)) as conn, conn.transaction(), conn.cursor() as cur:
+            with closing(connect(self._url)) as conn, write_transaction(conn), conn.cursor() as cur:
                 cur.execute("SELECT pg_advisory_xact_lock(hashtext('repository_controls'))")
 
                 def execute(sql: str, values: tuple = ()) -> Any:
@@ -3003,7 +3004,7 @@ class AppDatabase:
                 return copy(conn.execute)
         with self._pg_lock:
             server = self._live_pg_conn()
-            with server.transaction(), server.cursor() as cur:
+            with write_transaction(server), server.cursor() as cur:
                 cur.execute("SELECT pg_advisory_xact_lock(hashtext('relationship_import'))")
 
                 def run(sql: str, params: tuple = ()) -> Any:

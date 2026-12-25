@@ -20,7 +20,9 @@ from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
+from mira.db import naming
 from mira.db.url import backend, is_server
+from mira.db.write_log import WriteLog, name_transaction
 from mira.registry import busy, call_timing
 from mira.registry.busy import RegistryBusy
 from mira.registry.model import RegistryError
@@ -58,8 +60,9 @@ SCHEMA_WAIT_SECONDS = 30.0
 # PostgreSQL 17 added ``transaction_timeout``; an older server has no such row in
 # ``pg_settings``, so only its statements are limited.
 _LIMIT_HOLD = (
-    "SELECT set_config(name, CASE name WHEN 'statement_timeout' THEN %s ELSE %s END, true) "
-    "FROM pg_settings WHERE name IN ('statement_timeout', 'transaction_timeout')"
+    "SELECT set_config(name, CASE name WHEN 'statement_timeout' THEN %s "
+    "WHEN 'transaction_timeout' THEN %s ELSE %s END, true) FROM pg_settings "
+    "WHERE name IN ('statement_timeout', 'transaction_timeout', 'application_name')"
 )
 _CREATE_INDEX = re.compile(r"\s*CREATE (?:UNIQUE )?INDEX IF NOT EXISTS (\w+)")
 
@@ -628,7 +631,12 @@ class RegistryDB:
             statement = min(WRITE_HOLD_SECONDS, self._statement_limit or WRITE_HOLD_SECONDS)
             self._conn.execute(
                 _LIMIT_HOLD,
-                (str(math.ceil(statement * 1000)), str(math.ceil(WRITE_HOLD_SECONDS * 1000))),
+                (
+                    str(math.ceil(statement * 1000)),
+                    str(math.ceil(WRITE_HOLD_SECONDS * 1000)),
+                    # A shared connection shows the job that holds its locks.
+                    naming.connection_name(),
+                ),
             )
 
     def _limit_to_hold(self) -> None:
@@ -972,7 +980,8 @@ class RegistryDB:
 
         save = self._save
         for attempt in range(2):
-            started = False
+            started = committed = False
+            log: WriteLog | None = None
             try:
                 if self._discarded:
                     self._reconnect()
@@ -988,12 +997,17 @@ class RegistryDB:
                         )
                     if bounded and not snapshot:
                         self._start_hold()
+                    elif not snapshot and self.postgres:
+                        name_transaction(self._conn)
                     self._limit_statements(begin=True)
+                    if not snapshot:
+                        log = WriteLog(self._conn)
                     started = True
                     yield
                     self._check_hold()
                     self._claim_commit()
                     self._committing = True
+                committed = True
                 if save is not None:
                     save.confirm()
                 return
@@ -1022,6 +1036,9 @@ class RegistryDB:
                     raise
                 self._reconnect()
             finally:
+                if log is not None:
+                    failed = "commit_failed" if self._committing else "rolled_back"
+                    log.ended("committed" if committed else failed)
                 self._held_until = None
                 self._committing = False
 

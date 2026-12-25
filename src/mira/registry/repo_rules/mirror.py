@@ -40,6 +40,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from mira.db import naming
 from mira.registry.repo_rules import resolve
 from mira.registry.repo_rules.resolve import RuleSet, TreeEntry
 
@@ -455,6 +456,7 @@ def on_push(
         logger.warning("Rule sync on push skipped: %s", type(exc).__name__)
 
 
+@naming.as_job("rules-sync")
 async def run_forever(interval: float = SYNC_INTERVAL_SECONDS, first_delay: float = 60.0) -> None:
     """The hourly sync of every registered GitHub repository."""
     await asyncio.sleep(first_delay)

@@ -323,7 +323,7 @@ def set_measure(c: _Change, args: dict) -> dict:
     if old == new:
         return {"changed": False, "version": c.version}
     values: dict = dict(new)
-    # A row from before migration 042 has no file baseline: what it held is the file's.
+    # A row from before migration 043 has no file baseline: what it held is the file's.
     if not c.stored("roadmap_initiatives", ("file_measure_json",), row_id)["file_measure_json"]:
         values["file_measure_json"] = json.dumps(old, sort_keys=True)
     c.update("roadmap_initiatives", row_id, values)

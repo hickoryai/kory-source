@@ -35,6 +35,16 @@ failed, or whose limits cannot be taken back, is closed, and the next statement
 opens a new one. This also happens when the caller has disconnected. A save that
 must reconnect opens the connection, login included, within its own time limit.
 
+## Finding what holds a lock
+
+Each server connection is named `kory:<process>:<job>`: `application_name` on
+PostgreSQL, the `program_name` connection attribute on MySQL
+(`performance_schema.session_connect_attrs`). Each server write transaction also
+logs one line when it opens and one when it ends, with its database session id,
+job, duration and result. The lines are on by default. Set
+`KORY_SOURCE_WRITE_LOG` to `off`, `0`, `false` or `no` and restart the server to
+stop them. Connection names stay.
+
 ## `decision_save`: one line per `put_decision`
 
 Each call writes one JSON object on stdout. A separate thread writes it, so a

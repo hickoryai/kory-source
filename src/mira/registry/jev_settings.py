@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from fastapi import FastAPI
 
+from mira.db import naming
 from mira.registry.db import RegistryDB
 
 logger = logging.getLogger(__name__)
@@ -224,6 +225,7 @@ def load(*, initialize: bool) -> bool:
     return True
 
 
+@naming.as_job("jev-settings")
 async def refresh_forever(initialized: bool) -> None:
     while True:
         await asyncio.sleep(REFRESH_SECONDS)

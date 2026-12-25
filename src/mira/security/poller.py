@@ -19,6 +19,7 @@ from contextvars import copy_context
 from typing import Any, TypeVar
 
 from mira.core.repository_control import RepositoryKey, repository_work_allowed
+from mira.db import naming
 from mira.db.url import is_server
 from mira.index.manifests import _is_lockfile_path
 from mira.security.osv import (
@@ -359,6 +360,7 @@ def _chunk(items: Iterable, size: int) -> list[list]:
 # ── Background loop ──
 
 
+@naming.as_job("vuln-poller")
 async def run_forever() -> None:
     """Run poll_org_wide() forever on a fixed interval. Started by the
     FastAPI lifespan in webhooks.py."""
