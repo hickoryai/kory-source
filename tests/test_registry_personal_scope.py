@@ -945,7 +945,39 @@ def test_a_person_known_by_two_names_keeps_the_one_the_page_and_agents_share(wor
     assert reg.decision_owners(reg.get(oid)) == {OWNER}
 
 
+def test_the_files_page_lists_decisions_in_a_fixed_order(world, monkeypatch):
+    """A database picks its own order otherwise, and a hidden row can change that."""
+    reg = world["reg"]
+    for n in range(6):
+        put(reg, f"Same file {n}", anchors=[{"path": "src/app.py", "qualified_name": "run"}])
+    execute = RegistryDB.execute
+
+    def picks_an_order(self, sql, params=()):
+        rows = execute(self, sql, params)
+        return rows if "ORDER BY" in sql or "FROM registry_anchors a" not in sql else rows[::-1]
+
+    before = reg.anchor_index(theirs())
+    monkeypatch.setattr(RegistryDB, "execute", picks_an_order)
+    assert reg.anchor_index(theirs()) == before
+
+
 # ── the migration ───────────────────────────────────────────────────────
+
+
+def _run_as_written(db: RegistryDB, *statements: str) -> None:
+    """Run schema changes that ``RegistryDB`` does not translate for MySQL."""
+    if not db.mysql:
+        for statement in statements:
+            db.execute(statement)
+        return
+    import pymysql
+
+    from mira.db.mysql import connect_kwargs
+
+    with closing(pymysql.connect(**connect_kwargs(db._url))) as conn, conn.cursor() as cur:
+        cur.execute("SET SESSION lock_wait_timeout = 20")
+        for statement in statements:
+            cur.execute(statement)
 
 
 def test_the_migration_changes_no_stored_scope(world):
@@ -956,9 +988,26 @@ def test_the_migration_changes_no_stored_scope(world):
     before = {t: db.execute(read.format(t)) for t in tables}
     assert {row[1] for rows in before.values() for row in rows} == {"org", "repo"}
     db.execute("DELETE FROM registry_schema_migrations WHERE version >= 47")
-    for table in tables:
-        db.execute(f"ALTER TABLE {table} DROP COLUMN scope_owner")
+    _run_as_written(
+        db,
+        *(
+            f"DROP INDEX registry_decisions_search_{name}"
+            for name in ("scope", "stale")
+            if not db.mysql
+        ),
+        *(f"ALTER TABLE {table} DROP COLUMN scope_owner" for table in tables),
+    )
+    if not db.mysql:
+        # As migration 046 left it: a count index that does not know the new column.
+        db.execute("CREATE INDEX registry_decisions_search_scope ON registry_decisions (scope)")
     migrations.migrate(db)
+    if not db.mysql:
+        catalog = (
+            "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?"
+            if db.postgres
+            else "SELECT sql FROM sqlite_master WHERE name = ?"
+        )
+        assert "scope_owner" in db.execute(catalog, ("registry_decisions_search_scope",))[0][0]
     assert {t: db.execute(read.format(t)) for t in tables} == before
     for table in tables:
         assert db.execute(f"SELECT COUNT(*) FROM {table} WHERE scope_owner <> ''") == [(0,)]

@@ -67,7 +67,7 @@ _STALE = "search_indexed_at <> updated_at"
 # wording read, so that the count never visits the table.
 _COUNTED = (
     *("status", "corpus_id", "source_system", "wording_source", "typed_by"),
-    *("repo", "scope", "repo_platform", "source_id"),
+    *("repo", "scope", "scope_owner", "repo_platform", "source_id"),
 )
 # PostgreSQL refuses an index row of more than 2,704 bytes, and so the save of its
 # decision. No rule limits these texts, so the index leaves out a decision where they

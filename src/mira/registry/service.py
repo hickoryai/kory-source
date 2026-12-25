@@ -6644,7 +6644,9 @@ class Registry:
                 for row in self.db.execute(
                     "SELECT a.repo, a.path, a.qualified_name, a.symbol_kind, a.anchor_id, a.repo_platform, "
                     f"a.object_id, o.title, o.status FROM registry_anchors a "
-                    f"JOIN {_tables.table(kind)} o ON o.id = a.object_id WHERE {pred} AND {anchor_pred}",
+                    f"JOIN {_tables.table(kind)} o ON o.id = a.object_id WHERE {pred} AND {anchor_pred} "
+                    # Without an order, a record this reader may not see can change it.
+                    "ORDER BY a.object_id",
                     [*params, *anchor_params],
                 )
             ]
