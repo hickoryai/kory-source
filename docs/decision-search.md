@@ -97,7 +97,9 @@ stale. `registry_decisions.search_indexed_at` holds the `updated_at` that the in
 rows were made from. A small index holds only the rows where the two differ, so one
 lookup shows that nothing is stale, and the counts then come from a second index
 without reading the table. If any row may be stale, the search joins every decision
-in scope to its index row instead. Both ways give the same numbers, read in the
+in scope to its index row instead. It also does so while any decision has a
+repository, source id and other scope fields of more than 600 characters together,
+because PostgreSQL limits the size of an index row. Both ways give the same numbers, read in the
 search's own snapshot, and nothing is remembered between searches. The log line has
 `joined=1` when the join ran and `joined=0` when it did not. MySQL always joins.
 

@@ -29,8 +29,9 @@ searches read current text for any rows that still need indexing.
 
 ``registry_decisions.search_indexed_at`` (migration 046) repeats that time on the
 decision's own row. A partial index holds the rows where it differs from
-``updated_at``, so a search learns in one lookup that nothing is stale and counts
-its scope from an index alone (:func:`scope_counts`). MySQL keeps the join.
+``updated_at``, and any too long for the count's index, so a search learns in one
+lookup that nothing is stale and counts its scope from an index alone
+(:func:`scope_counts`). MySQL keeps the join.
 Only the registry jobs notice index rows that someone deletes by hand.
 """
 
@@ -60,17 +61,26 @@ _CURRENT_DOC = (
 READY = "search_words_ready_at"
 # State row there once ``search_indexed_at`` has been filled and the table vacuumed.
 FILLED = "search_indexed_filled_at"
-# A decision whose index rows are not known to be current. The partial index below
-# has the same predicate, so PostgreSQL can use it.
+# A decision whose index rows are not known to be current.
 _STALE = "search_indexed_at <> updated_at"
-# The first holds every column that a search's scope, its repository filter and the
-# test for readable wording read, so that the count never visits the table.
+# Every column that a search's scope, its repository filter and the test for readable
+# wording read, so that the count never visits the table.
+_COUNTED = (
+    *("status", "corpus_id", "source_system", "wording_source", "typed_by"),
+    *("repo", "scope", "repo_platform", "source_id"),
+)
+# PostgreSQL refuses an index row of more than 2,704 bytes, and so the save of its
+# decision. No rule limits these texts, so the index leaves out a decision where they
+# are longer than this together: 600 characters are 2,400 bytes at most.
+_FITS = f"{' + '.join(f'LENGTH({name})' for name in _COUNTED)} <= 600"
+# A decision that the count index cannot answer for. ``scope_counts`` joins if there is one.
+_NOT_COUNTED = f"({_STALE} OR NOT ({_FITS}))"
+# The predicates are word for word the ones the queries use, so PostgreSQL can use both.
 COUNT_INDEXES = (
     "CREATE INDEX IF NOT EXISTS registry_decisions_search_scope ON registry_decisions "
-    "(status, corpus_id, source_system, wording_source, typed_by, repo, scope, "
-    "repo_platform, source_id)",
+    f"({', '.join(_COUNTED)}) WHERE {_FITS}",
     "CREATE INDEX IF NOT EXISTS registry_decisions_search_stale ON registry_decisions (id) "
-    f"WHERE {_STALE}",
+    f"WHERE {_NOT_COUNTED}",
 )
 # Longer tokens (digests, encoded blobs) are not words anyone searches for.
 MAX_WORD = 48
@@ -302,15 +312,15 @@ def _fill_batch(db: Any) -> int:
     )
 
 
-def _any_stale(db: Any) -> bool:
-    """Whether any decision's index rows are not known to be current.
+def _any(db: Any, predicate: str) -> bool:
+    """Whether any decision is ``_STALE``, or ``_NOT_COUNTED``.
 
     PostgreSQL expects most rows to match this predicate. Without the order it then
     expects a scan of the table to meet one at once, and reads all of it for none.
     Only the partial index gives the order without a sort or a look at every row.
     """
     return bool(
-        db.execute(f"SELECT 1 FROM registry_decisions WHERE {_STALE} ORDER BY id LIMIT 1")  # noqa: S608
+        db.execute(f"SELECT 1 FROM registry_decisions WHERE {predicate} ORDER BY id LIMIT 1")  # noqa: S608
     )
 
 
@@ -357,7 +367,7 @@ def catch_up(db: Any, *, budget_seconds: float = 20.0, now: float | None = None)
             marked += count
             if count < _FILL_BATCH:
                 # A row that a save held is left for the next pass.
-                if not filled(db) and not _any_stale(db):
+                if not filled(db) and not _any(db, _STALE):
                     _vacuum(db)
                     mark_filled(db, time.time() if now is None else now)
                 break
@@ -383,17 +393,18 @@ def scope_counts(
     how many have original wording the viewer may not read (see ``candidates``).
 
     Usually no decision at all is stale. One lookup in a partial index tells that, and
-    then an index alone answers the rest. If any may be stale, or before the first fill,
-    one read joins the index rows and answers all three. Run both statements in one
-    snapshot. ``timer`` logs which way it went, as ``joined``.
+    then an index alone answers the rest. If any may be stale or has too long a source
+    id or name for that index, or before the first fill, one read joins the index rows
+    and answers all three. Run both statements in one snapshot. ``timer`` logs which way
+    it went, as ``joined``.
     """
-    joined = not filled(db) or _any_stale(db)
+    joined = not filled(db) or _any(db, _NOT_COUNTED)
     if timer is not None:
         timer.add(joined=int(joined))
     if not joined:
         [(total, may_read)] = db.execute(
             f"SELECT COUNT(*), COUNT(CASE WHEN {readable} THEN 1 END) "  # noqa: S608
-            f"FROM registry_decisions WHERE {where}",
+            f"FROM registry_decisions WHERE ({where}) AND {_FITS}",
             [*readable_params, *params],
         )
         return int(total), False, int(total) - int(may_read)

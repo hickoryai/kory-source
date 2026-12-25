@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import threading
 from contextlib import closing
 
@@ -232,8 +233,47 @@ def test_the_count_and_the_stale_test_read_only_their_indexes(reg, disabled, mon
             assert f"Index Only Scan using registry_decisions_{index}" in plan, plan
 
 
+@pytest.mark.parametrize("reg", [b for b in BACKENDS if b.id != "mysql"], indirect=True)
+def test_a_value_too_long_for_an_index_row_stops_no_save_and_no_upgrade(reg, monkeypatch):
+    # Random text, which PostgreSQL cannot compress to fit.
+    long = random.Random(1).randbytes(6000).hex()
+    before = _answers(reg)
+    _change(reg, FIRST, source_id=long)
+    for name in ("scope", "stale"):
+        reg.db.execute(f"DROP INDEX registry_decisions_search_{name}")
+    migrations._search_count_indexes(reg.db)
+    seen = _sql(monkeypatch)
+    assert _answers(reg) == before
+    assert any(JOIN in sql for sql in seen)
+    # The fill and the jobs treat it as any other decision.
+    _unfill(reg)
+    search_words.catch_up(reg.db)
+    assert search_words.filled(reg.db) and not _missing(reg)
+    assert _answers(reg) == before
+    # Without it, searches count from the index again.
+    _change(reg, FIRST, source_id="short")
+    seen.clear()
+    assert _answers(reg) == before
+    assert not any(JOIN in sql for sql in seen)
+
+
 @pytest.mark.parametrize("reg", [POSTGRES], indirect=True)
-def test_the_stale_test_never_scans_the_table_after_many_saves(reg, monkeypatch):
+def test_the_longest_row_in_the_count_index_fits_there(reg):
+    longest = random.Random(1).choices([chr(c) for c in range(0x20000, 0x2A000)], k=600)
+    others = "LENGTH(status) + LENGTH(repo) + LENGTH(scope) + LENGTH(corpus_id)"
+    [(used,)] = reg.db.execute(
+        f"SELECT {others} + LENGTH(wording_source) FROM registry_decisions WHERE id = ?",  # noqa: S608
+        (FIRST,),
+    )
+    _change(reg, FIRST, typed_by="", source_id="".join(longest[used:]))
+    assert not search_words._any(reg.db, search_words._NOT_COUNTED)
+    _change(reg, FIRST, typed_by="", source_id="".join(longest[used - 1 :]))
+    assert search_words._any(reg.db, search_words._NOT_COUNTED)
+
+
+@pytest.mark.parametrize("predicate", [search_words._STALE, search_words._NOT_COUNTED])
+@pytest.mark.parametrize("reg", [POSTGRES], indirect=True)
+def test_the_stale_test_never_scans_the_table_after_many_saves(reg, predicate, monkeypatch):
     """With the planner's own choice, on a table that no vacuum has visited since."""
     columns = [
         row[0]
@@ -253,7 +293,7 @@ def test_the_stale_test_never_scans_the_table_after_many_saves(reg, monkeypatch)
     reg.db.execute("UPDATE registry_decisions SET search_indexed_at = updated_at")
     reg.db.execute("ANALYZE registry_decisions")
     seen = _sql(monkeypatch)
-    assert not search_words._any_stale(reg.db)
+    assert not search_words._any(reg.db, predicate)
     [sql] = seen
     assert "using registry_decisions_search_stale" in str(reg.db.execute("EXPLAIN " + sql))
 

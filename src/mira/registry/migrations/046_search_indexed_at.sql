@@ -7,5 +7,7 @@
 --
 -- This migration's data step builds two indexes, on PostgreSQL and SQLite only:
 -- one of the rows where the two times differ, and one that covers the count of a
--- search's scope. MySQL keeps the join.
+-- search's scope. A decision whose scope fields are too long for the second is in
+-- the first instead, so no value can stop this migration or a save. MySQL keeps
+-- the join.
 ALTER TABLE registry_decisions ADD COLUMN search_indexed_at DOUBLE PRECISION NOT NULL DEFAULT -1;
