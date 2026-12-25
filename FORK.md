@@ -1349,7 +1349,7 @@ Roadmaps, their states and their read routes, in the `registry` package.
 
 - `src/mira/registry/roadmap_state.py`, `roadmap_import.py`, `roadmap_read.py`,
   `roadmap_api.py` (new) and `migrations/040_roadmap.sql` (`roadmap_*` tables).
-- `migrations/041_roadmap_reload.sql` (new): three additive columns, so a reload
+- `migrations/041_roadmap_reload.sql` (new): four additive columns, so a reload
   keeps a cleared `proposed` mark and ties a decision result to its question.
 - `src/mira/registry/model.py`: `reaches`, the cycle walk that `blocks` links and
   roadmap needs share. `service.py` calls it.
