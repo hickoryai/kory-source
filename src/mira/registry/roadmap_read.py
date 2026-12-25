@@ -161,14 +161,15 @@ class View:
                 summary=m["summary"],
                 decision_question=m["question"],
                 decision_owner=m["decider"],
-                decision_result=m["result"],
+                # An answer to an earlier question does not settle this one.
+                decision_result=m["result"] if m["answered"] in ("", m["question"]) else "",
                 journey=json.loads(m["journey"]),
                 order=m["order"],
             )
             for m in _rows(
                 db,
                 "SELECT milestone_key, name, summary, due_on, proposed, journey_json, "
-                "decision_question, decision_owner, decision_result, sort_order "
+                "decision_question, decision_owner, decision_result, decided_question, sort_order "
                 "FROM roadmap_milestones WHERE dropped = 0 AND roadmap_id IN ({marks})",
                 [self.id],
                 (
@@ -181,6 +182,7 @@ class View:
                     "question",
                     "decider",
                     "result",
+                    "answered",
                     "order",
                 ),
             )
@@ -439,13 +441,20 @@ class View:
                         for p in proofs.get(row_id, [])
                         if p["at"]
                     ],
-                    tests=[
-                        rs.UserTest(
-                            self._on(t["at"]), t["result"] == "pass", t["tester"], t["note"]
-                        )
-                        for t in sorted(tests.get(row_id, []), key=lambda t: t["at"])
-                        if t["at"]
-                    ],
+                    tests=sorted(
+                        (
+                            rs.UserTest(
+                                self._on(t["at"]),
+                                t["result"] == "pass",
+                                t["tester"],
+                                t["note"],
+                                t["at"],
+                            )
+                            for t in tests.get(row_id, [])
+                            if t["at"]
+                        ),
+                        key=rs.test_order,
+                    ),
                     moves=[
                         (self._on(m["at"]), _required(m["from"]), _required(m["to"]))
                         for m in sorted(moves.get(row_id, []), key=lambda m: m["at"])

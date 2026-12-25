@@ -154,6 +154,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   recovered, not in a second group with the machine's name. The signed machine
   and owner must both match. A workstation that never completed recovery has no
   verified link and is listed as before. See `docs/agent-network.md`.
+- **A roadmap reload no longer undoes changes made in place.** A cleared
+  `proposed` mark stays cleared until the file's own flag changes, and a stored
+  decision result no longer settles a changed question (migration 041). User
+  tests of one day are read in one order.
 - **A lost Linear connection no longer reads as a failed save.** When the
   connection drops after a ticket edit was sent, the answer now says the edit may
   have been saved and to check the ticket in Linear. A connection that was never
