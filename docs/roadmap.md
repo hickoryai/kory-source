@@ -131,6 +131,8 @@ and neither does being a dashboard admin.
 - Text that holds `[hidden]` is refused: saving it would lose the real text.
 - A `decision_id` must be a decision the caller can read.
 - Editing approved content clears its approval.
+- Recording a milestone decision result stores the question it answers and
+  clears `decided_result`, so the same answer to a changed question counts.
 - A brief that proposes a new system waits for the leader. Once approved, it
   waits for approval as a brief. A proposal that waits can only be dropped by the
   leader.

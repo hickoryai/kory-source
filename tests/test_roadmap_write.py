@@ -312,8 +312,12 @@ def test_a_milestone_decision_records_the_question_it_answers(road):
     changed[1]["milestones"][0]["decision"]["question"] = "Drop the stamps?"
     load(road, changed)
     assert shown() is None
+    # The same answer again, now to the new question: it counts.
     decide(LEADER, "Keep them")
     assert shown() == "Keep them"
+    assert road.db.execute(
+        "SELECT decided_question, decided_result FROM roadmap_milestones WHERE milestone_key = 'M1'"
+    ) == [("Drop the stamps?", "")]
     with pytest.raises(RegistryError, match="no decision"):
         version = call(road, "get_roadmap_milestone", KIM, milestone="M2")["version"]
         args = {"milestone": "M2", "result": "Go", "version": version}
