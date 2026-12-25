@@ -421,21 +421,20 @@ def measure(url: str, runs: int, reader_name: str, max_kb: int) -> int:
             readable_words._KEPT.clear()
         counted.clear()
         ended.clear()
-        saving = [
-            threading.Thread(target=save, args=(seed,))
-            for seed in range(SAVERS if name == "saves running" else 0)
-        ]
         began = time.perf_counter()
-        for thread in saving:
-            thread.start()
-        try:
-            with ThreadPoolExecutor(AT_ONCE) as pool:
-                spent = list(pool.map(timed, asked))
-        finally:
-            ended.set()
-            for thread in saving:
-                thread.join()
+        with ThreadPoolExecutor(SAVERS) as savers:
+            saving = [
+                savers.submit(save, seed)
+                for seed in range(SAVERS if name == "saves running" else 0)
+            ]
+            try:
+                with ThreadPoolExecutor(AT_ONCE) as pool:
+                    spent = list(pool.map(timed, asked))
+            finally:
+                ended.set()
         took = time.perf_counter() - began
+        for saver in saving:
+            saver.result()  # a saver that failed ends the run, with no figures printed
         done = sorted(v for v in spent if v is not None)
         middle = f"{statistics.median(done):.0f} ({done[-1]:.0f}) ms" if done else "none finished"
         print(
