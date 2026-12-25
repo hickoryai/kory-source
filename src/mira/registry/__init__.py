@@ -452,8 +452,11 @@ async def _run_registry_jobs(registry: Any, interval: float, initial_delay: floa
         # The wording index every decision read scrubs against; built once now
         # so the first person to open a decision does not wait for it.
         # Then which decisions hide nothing, on a thread of its own.
+        from mira.registry.live_indexes import build_in_background
         from mira.registry.readable_words import warm_in_background
         from mira.registry.wording import warm_index
+
+        build_in_background(registry.db)
 
         def warm() -> None:
             warm_index(registry.db)

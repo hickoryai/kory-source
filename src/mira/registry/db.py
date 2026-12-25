@@ -297,6 +297,9 @@ class RegistryDB:
                             "WHERE pg_size_bytes(current_setting('work_mem')) "
                             f"< {SEARCH_WORK_MEM_MB} * 1024 * 1024"
                         )
+                        # After ten runs PostgreSQL may reuse one plan for every
+                        # repository. That plan reads a whole index for a small one.
+                        self._conn.execute("SET plan_cache_mode = force_custom_plan")
                     else:
                         self._conn.execute(
                             f"SET SESSION max_execution_time = {SEARCH_STATEMENT_MS}"

@@ -101,6 +101,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   batch that has waited 120 seconds goes ahead of the next review call. A waiting
   review call then goes out before another batch can go ahead. See
   `docs/decision-history-import.md`.
+- **A wide decision search reads its first rows from an index.** Every such search
+  starts with the newest, most trusted decisions, and the database sorted most of
+  the table to find them. Results and order are the same. PostgreSQL builds the
+  index after startup while saves and searches go on, and a build that was cut
+  short is replaced by another running server or at the next start. It first adds
+  statistics on the repository name, so a search in a small repository keeps its
+  former, faster plan. MySQL and SQLite would not use the index, so they are
+  unchanged.
 - **A ship no longer waits for a reviewer that is up but posts nothing.** `ship-pr`
   could skip a missing review only when Kory Source failed its health check. It
   now also counts stalled reviews as an outage: no gate or 5/5 review on any pull
