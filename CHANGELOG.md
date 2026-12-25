@@ -8,11 +8,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Child tickets count on their parent's Roadmap item.** A ticket filed under
+  an item's ticket, at any depth, counts on that item unless it has its own link
+  to an item. The work packet shows done and open counts, names the parent of
+  each inherited ticket and marks those created after the link was made
+  (migration 047). See `docs/roadmap.md`.
 - **The review worker hands assigned tickets to the relay.** With `KORY_CODE_ROOT`
   set, it asks the relay on its machine every 20 seconds to take the tickets
   assigned to that workstation. The relay claims and starts them. A slow ticket
   delays no other ticket and no review. A relay that is not set up for tickets
   starts nothing. `KORY_SOURCE_WORKER_TICKETS=0` stops it.
+- **A ticket assigned to a shared machine starts.** Dispatch now accepts a live
+  session of the verified machine that recovered the assigned workstation, for
+  the same owner. Before, such a session was refused at its first prompt. See
+  `docs/ticket-dispatch.md`.
 - **A ticket that cannot start no longer holds up newer ones.** A workstation that
   gives a ticket back is offered the next one and waits before it gets that ticket
   again: one minute, and up to 30 after failed launches in a row (migration 045).
@@ -21,7 +30,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Only its owner, their agents and dashboard admins can read a Personal one, and
   nobody else can tell that it exists, also not from a count. The Decisions page
   labels and filters by scope, and the owner or an admin can correct it. The new
-  column `scope_owner` is added by migration 047, which changes no stored scope.
+  column `scope_owner` is added by migration 048, which changes no stored scope.
   See `docs/decision-scope.md`.
 - **Roadmap milestones, work packets and write actions.** The Roadmap page gets
   the Milestones view and a work packet page, with prepared chat messages for
@@ -204,6 +213,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The server keeps answering while the review runner and sign-in read the
+  database.** Claiming a review, running and posting it, checking a dashboard
+  request's sign-in and the decision resolution sweep now read and write in
+  threads. GitHub reads load the TLS certificates once instead of for each
+  request. A server stopped in the middle of a claim still requeues that review,
+  so it is neither lost nor run twice.
 - **A false "I saved your rule" is held after an interrupted turn.** In Claude
   Code, a save from a turn the person interrupted no longer supports a claim in
   the next turn. A client that sends no `prompt_id` works as before. See

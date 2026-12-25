@@ -1117,7 +1117,9 @@ class AppDatabase:
 
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
-            with self._sqlite_conn:
+            # First sign-ins arrive in parallel threads, and they share one connection:
+            # without the lock, one that fails rolls back another's account.
+            with self._sqlite_lock, self._sqlite_conn:
                 return resolve(self._sqlite_conn.cursor(), "?")
         with self._pg_cursor() as cur:
             return resolve(cur, "%s")

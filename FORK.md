@@ -888,7 +888,7 @@ contract is in `docs/decision-scope.md`. The change stays inside the fork-owned
 file is edited.
 
 - `src/mira/registry/access.py`: the one rule, in SQL and in Python.
-- `src/mira/registry/migrations/047_personal_scope.sql` (new): one additive
+- `src/mira/registry/migrations/048_personal_scope.sql` (new): one additive
   column per record table.
 - `src/mira/registry/service.py`: writes set the owner, conflict checks keep
   Personal and shared decisions apart, and `set_scope` corrects a scope.
@@ -1361,6 +1361,15 @@ unreviewed.
   `enqueue_head`.
 - `src/mira/review_api/snapshot.py`: `recent_open_pulls`. No schema changes.
 
+## Roadmap child tickets (HAI-16592)
+
+A child of a linked ticket counts on that item.
+
+- `src/mira/registry/roadmap_inherit.py` and
+  `migrations/047_roadmap_link_time.sql` (new):
+  `roadmap_work_links.linked_at`.
+- `roadmap_read.py`, `roadmap_import.py` and the work packet page call or show it.
+
 ## Roadmap foundation (HAI-16527)
 
 Roadmaps, their states and their read routes, in the `registry` package.
@@ -1419,3 +1428,21 @@ No upstream file changes.
 - `roadmap_read.py` and `roadmap_api.py`: the graph counts live sessions per box,
   team counts briefs due within 60 days, and a person's section adds their next
   items. No migration and no write.
+
+## Database work off the event loop (HAI-16657)
+
+The review runner and dashboard sign-in read the database in threads, so a slow
+read no longer stops every other request.
+
+- `src/mira/off_loop.py` (new): `finish` runs one step in a thread and holds a
+  cancellation until the step has ended.
+- `src/mira/poll_threads.py`: one thread for the runner's claims.
+- `src/mira/auto_review/runner.py`, `poster.py`: every store call of a claim, a
+  review and its post. `AutoReviewExecutor.stop` waits up to
+  `STOP_CLAIM_SECONDS` for a claim in flight before it requeues its reviews.
+- `src/mira/registry/required_decisions.py`: the reads of the resolution sweep.
+- `src/mira/review_api/snapshot.py`: GitHub readers share one TLS context.
+
+Upstream files: `src/mira/dashboard/auth.py` (the middleware's two reads),
+`src/mira/dashboard/db.py` (a lock around a SQLite account write) and
+`src/mira/analysis/feedback.py` (the comment read on a server database).
