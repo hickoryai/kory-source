@@ -42,6 +42,15 @@ function SessionRow({ row, items, className }: { row: BoxRow; items: Map<string,
       </div>
     )
   const item = itemOf(row.session, items)
+  const linked = row.session.items[0]
+  if (!item && linked)
+    return (
+      <Pick value={`item:${linked}`} className={className}>
+        <span>{row.label}</span>
+        <Glyph name="any" />
+        <span className="cut">Linked work</span>
+      </Pick>
+    )
   if (!item)
     return (
       <div className={className}>
@@ -251,10 +260,17 @@ const shippedLately = (items: ViewItem[], asOf: string) =>
 
 const inUse = (i: ViewItem) => i.state === "in_use" || i.state === "met"
 
-function Section({ data, onPerson, onBack }: { data: PersonData; onPerson: (person: string) => void; onBack: () => void }) {
+interface SectionProps {
+  data: PersonData
+  /** Every item of the roadmap: a session can work on someone else's. */
+  all: Map<string, ViewItem>
+  onPerson: (person: string) => void
+  onBack: () => void
+}
+
+function Section({ data, all, onPerson, onBack }: SectionProps) {
   const { asOf, started, people, view, pick } = useRoadmap()
   const name = data.person.name
-  const items = new Map(data.items.map((i) => [i.key, i]))
   const shipped = shippedLately(data.items, asOf)
   const needs = data.needs_you
   const types = [...new Set(needs.map((n) => n.type))]
@@ -373,7 +389,7 @@ function Section({ data, onPerson, onBack }: { data: PersonData; onPerson: (pers
           </div>
           <div className="in">
             {rows.map((row) => (
-              <SessionRow key={row.id} row={row} items={items} className="dr bx1" />
+              <SessionRow key={row.id} row={row} items={all} className="dr bx1" />
             ))}
             {!rows.length && <p className="quiet">No box is registered and no session is live.</p>}
           </div>
@@ -414,6 +430,7 @@ export function PersonSection({
   onBack: () => void
 }) {
   const found = useStamped(`person|${roadmap}|${person}`, () => roadmapViewsApi.person(roadmap, person))
+  const { items } = useItems(roadmap)
   if (found.failed)
     return (
       <>
@@ -426,7 +443,7 @@ export function PersonSection({
       </>
     )
   if (!found.value) return <p className="quiet">Loading…</p>
-  return <Section data={found.value} onPerson={onPerson} onBack={onBack} />
+  return <Section data={found.value} all={items} onPerson={onPerson} onBack={onBack} />
 }
 
 function Fact({ name, value }: { name: string; value: React.ReactNode }) {
@@ -439,8 +456,8 @@ function Fact({ name, value }: { name: string; value: React.ReactNode }) {
 }
 
 /** The content of the person panel: now, what they own and what agents work on. */
-export function PersonContent({ data, onOpen }: { data: PersonData; onOpen: () => void }) {
-  const items = new Map(data.items.map((i) => [i.key, i]))
+export function PersonContent({ roadmap, data, onOpen }: { roadmap: string; data: PersonData; onOpen: () => void }) {
+  const { items } = useItems(roadmap)
   const working = data.sessions.flatMap((s) => s.items.map((k) => items.get(k)).filter((i) => !!i).map((item) => ({ s, item: item! })))
   return (
     <>

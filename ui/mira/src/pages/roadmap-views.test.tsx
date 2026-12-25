@@ -153,6 +153,11 @@ describe("Calendar", () => {
     expect(within(panel()).getByText("2 items")).toBeTruthy()
   })
 
+  it("survives a step count no date can hold", async () => {
+    mount("/roadmap?view=cal&off=1000000000000")
+    expect(await screen.findByRole("button", { name: "Previous" })).toBeTruthy()
+  })
+
   it("stops the arrows where nothing is dated", async () => {
     mount("/roadmap?view=cal&off=-2")
     const previous = await screen.findByRole("button", { name: "Previous" })
@@ -205,6 +210,13 @@ describe("Team and fleets", () => {
     expect(await screen.findByText("Pat's section")).toBeTruthy()
     expect(screen.getByTitle("1 of 5 parts are ready")).toBeTruthy()
     expect(screen.getByText("Assign an owner")).toBeTruthy()
+  })
+
+  it("shows a section's session on an item someone else owns", async () => {
+    mount("/roadmap?view=team&who=pat@example.com")
+    const other = { ...PERSON, items: [], next_items: [] }
+    vi.mocked(roadmapViewsApi.person).mockResolvedValue(other)
+    expect(await screen.findByText("Cards printed")).toBeTruthy()
   })
 
   it("keeps one row for a box with no session and one for a machine that is not registered", () => {

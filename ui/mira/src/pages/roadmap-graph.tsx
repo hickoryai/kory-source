@@ -215,7 +215,12 @@ export function GraphView({ roadmap, chosen, onChoose }: { roadmap: string; chos
                 </span>
               )
             })}
-            {!path.length && (picked || focus ? "Every deliverable is shipped. Nothing is holding this milestone." : "No milestone is coming.")}
+            {!path.length &&
+              (!focus
+                ? "No milestone is coming."
+                : focus.deliverables
+                  ? "Every deliverable is shipped. Nothing is holding this milestone."
+                  : "No deliverable is linked to this milestone.")}
             {path.length > 0 && started && focus?.date && focus.forecast
               ? `. Forecast ${fmt(focus.forecast, asOf)}, ${
                   focus.forecast > focus.date ? `after ${fmt(focus.date, asOf)}` : "on or before its date"

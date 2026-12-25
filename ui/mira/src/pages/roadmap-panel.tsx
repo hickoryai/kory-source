@@ -444,7 +444,7 @@ function WhoPanel({ roadmap, id, stamp, onClose }: { roadmap: string; id: string
       title={found.value.person.name}
       onClose={onClose}
     >
-      <PersonContent data={found.value} onOpen={() => view("team", { who: id })} />
+      <PersonContent roadmap={roadmap} data={found.value} onOpen={() => view("team", { who: id })} />
     </Shell>
   )
 }

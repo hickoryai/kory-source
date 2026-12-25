@@ -65,7 +65,8 @@ export function RoadmapPage() {
   const sort = SORTS.find((s) => s === params.get("sort")) ?? "plan"
 
   const scale = SCALES.find(([s]) => s === params.get("cal"))?.[0] ?? "month"
-  const off = Math.trunc(Number(params.get("off"))) || 0
+  // Bounded, so a hand-typed address cannot ask for a date that does not exist.
+  const off = Math.max(-500, Math.min(500, Math.trunc(Number(params.get("off"))) || 0))
   const graphed = params.get("gf") ?? ""
   const who = view === "team" ? (params.get("who") ?? "") : ""
   const needsList = view === "init" && !open
