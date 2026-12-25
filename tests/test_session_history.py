@@ -1623,11 +1623,11 @@ def sliced(request, tmp_path, monkeypatch):
         registry = Registry(RegistryDB(**where))
         provider = FakeProvider()
 
-        def importer():
+        def importer(of=bundle):
             classifier = DecisionClassifier(
                 registry, corpus_id=rp.CORPUS, model="test/pinned", provider=provider
             )
-            return _importer(registry, bundle, classifier)
+            return _importer(registry, of, classifier)
 
         try:
             yield registry, provider, importer
@@ -1722,6 +1722,40 @@ def test_a_count_from_another_candidate_list_starts_over_without_duplicates(slic
     assert len(seen) == 3
     assert len(_bodies(registry)) == 3
     assert registry.db.execute("SELECT COUNT(*) FROM registry_decision_evidence") == [(3,)]
+    assert _markers(registry) == []
+
+
+def _grown(tmp_path):
+    """The sliced transcript with one more decision at its end, in a new bundle."""
+    transcript = tmp_path / "sessions" / "long.jsonl"
+    event = json.loads(transcript.read_text())
+    event["content"] += "\n\nWe decided to use the fourth layout because it fits."
+    transcript.write_text(json.dumps(event) + "\n")
+    return _bundle(tmp_path / "grown", transcript.parent)
+
+
+def test_a_grown_transcript_clears_the_count_of_its_cut_revision(sliced, monkeypatch, tmp_path):
+    registry, _, importer = sliced
+    _cut_after_one(monkeypatch, importer)
+    importer(_grown(tmp_path)).run(apply=True)
+    assert _markers(registry) == []
+    assert len(_bodies(registry)) == 4
+
+
+def test_a_replayed_older_bundle_keeps_the_count_of_a_longer_revision(
+    sliced, monkeypatch, tmp_path
+):
+    registry, _, importer = sliced
+    grown = _grown(tmp_path)
+    _cut_after_one(monkeypatch, lambda: importer(grown))
+    importer().run(apply=True)
+    assert _markers(registry) == [(1.0,)]
+    resumed = importer(grown)
+    seen = _stored(monkeypatch, resumed)
+    resumed.run(apply=True)
+    # The older bundle finished the first three, so only the fourth is left.
+    assert [q.split()[5] for q in seen] == ["fourth"]
+    assert len(_bodies(registry)) == 4
     assert _markers(registry) == []
 
 

@@ -1157,10 +1157,29 @@ class SessionHistoryImporter:
             if index + 1 < len(candidates) and time.monotonic() - started >= SLICE_SECONDS:
                 record_cursor(self.registry, PARTIAL, eid, watermark=index + 1, cursor=listed)
                 return False
-        self.registry.db.execute(
-            "DELETE FROM registry_sync_state WHERE source_system = ? AND stream = ?", (PARTIAL, eid)
-        )
+        for finished in [eid, *self._covered(rev, eid)]:
+            self.registry.db.execute(
+                "DELETE FROM registry_sync_state WHERE source_system = ? AND stream = ?",
+                (PARTIAL, finished),
+            )
         return True
+
+    def _covered(self, rev: SourceRevision, eid: str) -> list[str]:
+        """Unfinished older revisions of this source whose whole text ``rev`` holds.
+
+        Only those: a longer revision, imported in part before an older bundle
+        is replayed, still has candidates to store.
+        """
+        others = tuple(stream for stream in self._partial() if stream != eid)
+        if not others:
+            return []
+        marks = ", ".join("?" for _ in others)
+        rows = self.registry.db.execute(
+            "SELECT evidence_id, original_text FROM registry_source_revisions "  # noqa: S608
+            f"WHERE source_system = ? AND source_id = ? AND evidence_id IN ({marks})",
+            (rev.source_system, rev.source_id, *others),
+        )
+        return [older for older, text in rows if rev.original_text.startswith(text)]
 
     def _record_candidate(
         self, run: dict, file: BundleFile, eid: str, candidate: Any, counts: Counter[str]
