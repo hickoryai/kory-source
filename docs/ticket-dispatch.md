@@ -29,13 +29,22 @@ Supply these settings at runtime.
 | `KORY_SOURCE_TICKET_LINEAR_CREATE_KEY` | Linear credential that may read, create and update issues in the mapped teams. Only shared files update jobs use it. |
 | `KORY_SOURCE_AUTO_REVIEW_TOKEN` | Existing review worker bearer. |
 
-The owner authorizes ticket execution by repository on the workstation's Agents
+A dedicated workstation always takes tickets, for every repository above that it
+advertises. It has no switch, and nobody has to sign in for it.
+
+On a personal workstation, the owner authorizes ticket execution by repository on the workstation's Agents
 bar. Owners and administrators can revoke it. Enabling it again creates a new
 authorization after revocation. Existing claims stay bound to the original
 authorization. A workstation must keep its registration stream connected and
 check in with repository availability and checkout capacity. Pending starts and
 active assignments count against the dispatch capacity, even while the worker
 is recovering a session.
+
+The owner needs a dashboard account, with one exception: a shared machine's own
+account, on the workstation it
+[recovered without one](workstation-recovery.md#who-may-recover). Any other owner
+without an account, or whose account was removed, is refused, on a dedicated
+workstation too.
 
 A workstation can also report how much of its coding accounts' plans is used, and
 its owner can set a personal reserve. See
@@ -45,9 +54,9 @@ its owner can set a personal reserve. See
 
 **With `KORY_SOURCE_DEDICATED_WORKSTATIONS` set**, a ticket goes to the
 workstation with the most overall room, by the rules in
-[Worker pool](worker-pool.md). Every registered workstation can take tickets
-once its owner turns on Ticket execution, so the switch is on each one and
-`KORY_SOURCE_TICKET_WORKSTATIONS` is not used.
+[Worker pool](worker-pool.md). A dedicated workstation always can. Any other
+registered workstation can once its owner turns on Ticket execution, so the
+switch is on each of those. `KORY_SOURCE_TICKET_WORKSTATIONS` is not used.
 
 - A dedicated workstation takes one ticket for each free checkout it reports. A
   ticket counts until a check-in after its session started.
