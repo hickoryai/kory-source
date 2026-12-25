@@ -59,7 +59,8 @@ _END = re.compile(r"###[ \t]+End of text\s*", re.I)
 _NOTE = re.compile(
     r' {0,3}(?:[-*>][ \t]+)?Owner said:[ \t]*"\[.+\]\(\S+\)"[ \t]*(?:->|→)[ \t]*\S.*', re.I
 )
-_FENCE = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})(.*)", re.S)
+# A code block can start on the line of a list item or a quote.
+_FENCE = re.compile(r"(?:[ \t>]|[-*+][ \t]|\d{1,9}[.)][ \t])*(`{3,}(?=[^`]*$)|~{3,})(.*)", re.S)
 _PLAN = re.compile(r"^#{1,6}[ \t]+Plan to approve\b[^\n]*$", re.I | re.M)
 _PREVIEW = re.compile(r"\?preview=([\w-]+)/(\w[\w.-]*\.md)\b")
 _PLAN_FILE = re.compile(r"(?<![\w./~-])((?:~?/|\.{1,2}/)?[\w.-]+(?:/[\w.-]+)*\.md)\b")
@@ -543,16 +544,30 @@ def _label(label: str) -> str:
 
 
 def _prose(text: str) -> Iterator[tuple[int, str, bool]]:
-    """The start of each line of ``text``, the line, and whether it is outside fenced code."""
-    at, fence = 0, ""
-    for line in text.splitlines(keepends=True):
-        mark = _FENCE.match(line)
-        yield at, line, not fence and not mark
-        at += len(line)
-        if mark and not fence:
+    """The start of each line of ``text``, the line, and whether it is outside fenced code.
+
+    A fence that nothing closes is an ordinary line, so it cannot hide the rest of a card.
+    """
+    lines = text.splitlines(keepends=True)
+    marks = [_FENCE.match(line) for line in lines]
+    unclosed: dict[str, int] = {}  # The shortest fence of each kind that nothing closes.
+    at, code_to = 0, -1
+    for n, line in enumerate(lines):
+        if n > code_to and (mark := marks[n]):
             fence = mark.group(1)
-        elif mark and mark.group(1).startswith(fence) and not mark.group(2).strip():
-            fence = ""
+            if len(fence) < unclosed.get(fence[0], len(fence) + 1):
+                closing = (
+                    m
+                    for m in range(n + 1, len(lines))
+                    if (end := marks[m])
+                    and end.group(1).startswith(fence)
+                    and not end.group(2).strip()
+                )
+                code_to = next(closing, -1)
+                if code_to < 0:
+                    unclosed[fence[0]] = len(fence)
+        yield at, line, n > code_to
+        at += len(line)
 
 
 def _split(field: str) -> tuple[list[tuple[str, str, bool]], list[str]]:

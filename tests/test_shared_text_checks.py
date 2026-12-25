@@ -559,6 +559,28 @@ def test_an_example_card_in_a_code_block_is_part_of_the_ticket(claude):
     assert claude.denied(claude.post({"title": TITLE, "body": body})) is None
 
 
+@pytest.mark.parametrize(
+    "code",
+    [
+        "- ```sh\n  make\n  ```",
+        "1. ~~~\n   make\n   ~~~",
+        "> ```\n> make\n> ```",
+        "- a\n  - b\n\n      ```\n      make\n      ```",
+        "```sh\nmake",
+    ],
+    ids=["list", "number", "quote", "nested", "never closed"],
+)
+def test_a_code_block_does_not_hide_the_next_text(claude, code):
+    body = f"{BODY}\n\n{code}"
+    card = (
+        f"File both?\n\n### Not checked: {TITLE}\n{TITLE}\n\n{body}\n\n"
+        "### Not checked: Other\nOther\n\nMore.\n\n### End of text\n\nOne worker starts."
+    )
+    claude.answer(claude.ask(card, "Do not file", "File as shown"), "File as shown")
+    assert claude.denied(claude.post({"title": TITLE, "body": body})) is None
+    assert claude.denied(claude.post({"title": "Other", "body": "More."})) is None
+
+
 def test_a_title_that_looks_like_a_note_stays(claude):
     title = QUOTES.splitlines()[0]
     asked = claude.ask(f"### Not checked: x\n{title}\n\n{QUOTES}", "Do not file", "File as shown")
