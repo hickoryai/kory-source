@@ -214,7 +214,28 @@ def _index_search_words(registry: Any) -> dict | None:
             done.get("total", 0),
             "more pending" if done.get("pending") else "complete",
         )
+    if done.get("filled"):
+        logger.info(
+            "Decision index times: %d filled in %.1fs, %s",
+            done["filled"],
+            time.monotonic() - started,
+            "more pending" if done.get("pending") else "complete",
+        )
     return done
+
+
+def _warm_after_fill(registry: Any) -> bool:
+    """Check decisions for hidden words again once the index times are filled.
+
+    The fill writes every decision's row, which discards the answers kept about it
+    (``readable_words``). Any server may have run it. Returns whether that is done.
+    """
+    from mira.registry import readable_words, search_words
+
+    if registry is None or not search_words.filled(registry.db):
+        return False
+    readable_words.warm_in_background(registry.db)
+    return True
 
 
 async def _stage(name: str, fn: Any, *args: Any, **kwargs: Any) -> Any:
@@ -236,13 +257,21 @@ def _job(name: str) -> Any:
 
 
 @naming.as_job("search-words")
-async def _search_words_loop(interval: float = SEARCH_WORDS_INTERVAL_SECONDS) -> None:
-    """Keep the word index complete: rows copied or written by an older release."""
+async def _search_words_loop(
+    interval: float = SEARCH_WORDS_INTERVAL_SECONDS, *, warm_again: bool = False
+) -> None:
+    """Keep the word index complete: rows copied or written by an older release.
+
+    ``warm_again``: this server's first check for hidden words began before the
+    index times were filled (``_warm_after_fill``).
+    """
     while True:
         try:
             registry = get_registry(create=False)
             with _job("search_words"):
                 done = await asyncio.to_thread(_index_search_words, registry)
+            if warm_again:
+                warm_again = not await asyncio.to_thread(_warm_after_fill, registry)
             # A long backfill continues at once; a complete index waits.
             if done and done.get("pending") and not done.get("locked"):
                 await asyncio.sleep(1.0)
@@ -454,7 +483,12 @@ async def _run_registry_jobs(registry: Any, interval: float, initial_delay: floa
             else None
         )
     )
+    warm_again = False
     if registry is not None:
+        # Only PostgreSQL keeps answers by row version, which the fill changes.
+        from mira.registry.search_words import filled
+
+        warm_again = registry.db.postgres and not await asyncio.to_thread(filled, registry.db)
         # The wording index every decision read scrubs against; built once now
         # so the first person to open a decision does not wait for it.
         # Then which decisions hide nothing, on a thread of its own.
@@ -490,7 +524,7 @@ async def _run_registry_jobs(registry: Any, interval: float, initial_delay: floa
     except Exception as exc:
         logger.warning("Refreshing registry confidence at startup failed: %s", exc)
     await asyncio.sleep(initial_delay)
-    search_words_task = asyncio.create_task(_search_words_loop())
+    search_words_task = asyncio.create_task(_search_words_loop(warm_again=warm_again))
     search_words_task.add_done_callback(
         lambda t: (
             logger.warning("Decision word index stopped: %s", t.exception())
