@@ -1253,6 +1253,54 @@ def test_a_plan_report_that_cannot_be_read_is_refused(claude, way):
     assert "curl -d @<file>" in why
 
 
+@pytest.mark.parametrize(
+    "other",
+    [
+        'curl "http://127.0.0.1:${PORT}/api/agent/status" -H "X-Agent: $ID" -d "{}"',
+        'curl -H "X-Agent: $ID" https://example.com/hook -d "{}"',
+        'curl "$BASE/health" -d "{}"',
+        'curl "$OTHER"',
+    ],
+)
+def test_a_true_report_next_to_an_unrelated_request_is_sent(claude, other):
+    claude.check(PLAN)
+    send_it = f'curl "{REPORT}" -d @{claude.root / "report.json"}'
+    for command in (f"{other}; {send_it}", f"{send_it}; {other}"):
+        assert send(claude, CLEAN, command=command) == ""
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        'curl "$URL" -d @body',
+        'curl "http://127.0.0.1/api/agent/$ROUTE" -d @body',
+        f'curl "{REPORT}" -d "$(jq -n .)"',
+        f'wget --post-file body "{REPORT}"',
+    ],
+)
+def test_a_report_that_was_read_is_judged_next_to_one_that_was_not(claude, other):
+    """The name of the file does not say what is in it, so only the text that was read can."""
+    body = claude.root / "body"
+    command = f'curl "{REPORT}" -d @body; {other}'
+    for line, why in (
+        (CLEAN, "the last check here says `not checked`"),
+        ("Plan check: not checked: the tool is missing", "because it cannot be read"),
+    ):
+        body.write_text(json.dumps({"summary": f"{line}\n\n## Plan to approve\n{PLAN}"}))
+        said = claude.denied(claude.shell(command)) or ""
+        assert said.startswith("This plan report is refused")
+        assert why in said
+
+
+def test_the_note_after_a_send_names_a_false_line_next_to_an_unread_report(claude):
+    body = claude.root / "body"
+    body.write_text(json.dumps({"summary": f"{CLEAN}\n\n## Plan to approve\n{PLAN}"}))
+    tool = claude.shell(f'curl "{REPORT}" -d @body; curl "{REPORT}" -d "$(jq -n .)"')
+    told = note(claude.fire("PostToolUse", **tool))
+    assert "last check here says `not checked`" in told
+    assert "cannot read" in told
+
+
 def test_a_report_that_may_be_no_plan_is_sent_and_noted(claude):
     told = send(claude, CLEAN, command=f'curl "{REPORT}" -d "$(jq -n --arg summary "$S" .)"')
     assert "cannot read" in told

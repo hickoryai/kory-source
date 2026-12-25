@@ -31,6 +31,7 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 from posixpath import normpath
+from typing import NamedTuple
 from urllib.parse import unquote
 
 from payload import Payload
@@ -430,43 +431,45 @@ def _kept(session: str) -> set[str]:
 
 
 # --- A worker's plan report ------------------------------------------------------------------
-def _reported(command: str, cwd: str, sent: bool) -> list[str]:
-    """The text of each report in ``command``. Raises when one cannot be read.
+def _reported(command: str, cwd: str, sent: bool) -> tuple[list[str], str]:
+    """The text of each report in ``command``, and why one more cannot be read, or "".
 
     Once it was ``sent``, its files are as curl read them.
     """
-    found = []
-    hidden = ""
-    for run in runs(command, cwd):
-        name = os.path.basename(run.words[0])
-        route = any(map(_REPORT.search, run.words))
-        if name in _SEND_CLIENTS and route:
-            hidden = f"`{name}` is not read here: use `curl`"
-        if name == "curl" and not route and any(UNKNOWN in word for word in run.words):
-            hidden = "its URL is built by the shell"
-        if name != "curl" or not route:
-            continue
-        run.settled = run.settled or sent
-        bodies = []
-        args = iter(run.words[1:])
-        for arg in args:
-            name, given, value = arg.partition("=")
-            if name == "--json" or name.startswith("--data"):
-                bodies.append((name, value if given else next(args, "")))
-            elif arg.startswith("-d"):
-                bodies.append(("--data", arg[2:] or next(args, "")))
-        if len(bodies) != 1:
-            raise Unreadable("it has no single JSON body")
-        body = _loaded(_sent(run, *bodies[0]))
-        summary = _get(body, "summary")
-        if not isinstance(summary, str) or UNKNOWN in summary:
-            raise Unreadable("its summary is built by the shell")
-        found.append(summary)
-    if any(_SENDS.search(text) and "/api/agent/report" in text for text in scripts(command)):
-        hidden = "a script sends it: use `curl`"
-    if hidden:  # Also next to a report that was read.
-        raise Unreadable(hidden)
-    return found
+    found, hidden = [], ""
+    try:
+        for run in runs(command, cwd):
+            name = os.path.basename(run.words[0])
+            route = any(map(_REPORT.search, run.words))
+            if name in _SEND_CLIENTS and route:
+                hidden = f"`{name}` is not read here: use `curl`"
+            elif name == "curl" and route:
+                run.settled = run.settled or sent
+                try:
+                    found.append(_summary(run))
+                except Unreadable as exc:
+                    hidden = str(exc)
+            elif name == "curl":
+                given = _curl_parts(run)
+                sends = given.data or given.unread
+                if sends and any(_could_be(_url_path(u), "/api/agent/report") for u in given.urls):
+                    hidden = "its URL is built by the shell"
+        if any(_SENDS.search(text) and "/api/agent/report" in text for text in scripts(command)):
+            hidden = "a script sends it: use `curl`"
+    except Unreadable as exc:
+        hidden = str(exc)
+    return found, hidden
+
+
+def _summary(run: Run) -> str:
+    """The text of the one report that this ``curl`` sends."""
+    data = _curl_parts(run).data
+    if len(data) != 1:
+        raise Unreadable("it has no single JSON body")
+    summary = _get(_loaded(_sent(run, *data[0])), "summary")
+    if not isinstance(summary, str) or UNKNOWN in summary:
+        raise Unreadable("its summary is built by the shell")
+    return summary
 
 
 def _is_plan(text: str) -> bool:
@@ -491,18 +494,16 @@ def _refuse_report(payload: Payload, cwd: str) -> str | None:
     if "/api/agent/report" not in command:
         return None
     folder = payload.command_cwd or cwd
-    try:
-        reports = _reported(command, folder, sent=False)
-    except Unreadable as exc:
-        if not _names_plan(command, folder):
+    reports, hidden = _reported(command, folder, sent=False)
+    plans = [text for text in reports if _is_plan(text)]
+    wrong = [why for text in plans if (why := _lacks(payload, text))]
+    if not wrong:
+        if not hidden or not (plans or _names_plan(command, folder)):
             return None
         return (
-            f"This plan report is refused, because it cannot be read: {exc}. Write the request to "
-            "a file first. Then send that file in a command of its own with `curl -d @<file>`."
+            f"This plan report is refused, because it cannot be read: {hidden}. Write the request "
+            "to a file first. Then send that file in a command of its own with `curl -d @<file>`."
         )
-    wrong = [why for text in reports if _is_plan(text) and (why := _lacks(payload, text))]
-    if not wrong:
-        return None
     return (
         f"This plan report is refused: {' '.join(wrong)} See `Check your own plan` in the "
         "`create-plan` skill, correct the report and send it again. A true `findings` line, or "
@@ -515,25 +516,25 @@ def _report_note(payload: Payload, cwd: str) -> str | None:
     command = payload.command or ""
     if "/api/agent/report" not in command or re.search(r"/pull/\d", command):
         return None
-    try:
-        reports = _reported(command, payload.command_cwd or cwd, sent=True)
-    except Unreadable as exc:
-        return (
-            f"Kory Source cannot read this report: {exc}. If it is a plan, make sure that it has a "
-            "`Plan check:` line. Next time, write the request to a file and send it with "
-            "`curl -d @<file>`. Nothing was refused."
-        )
-    notes = [
+    reports, hidden = _reported(command, payload.command_cwd or cwd, sent=True)
+    lacks = [
         why
         for text in reports
         if not re.search(r"/pull/\d", text) and (why := _lacks(payload, text))
     ]
-    if not notes:
-        return None
-    return (
-        f"If this report is a plan: {' '.join(notes)} See `Check your own plan` in the "
-        "`create-plan` skill, then report it again. Nothing was refused."
-    )
+    notes = []
+    if lacks:
+        notes.append(
+            f"If this report is a plan: {' '.join(lacks)} See `Check your own plan` in the "
+            "`create-plan` skill, then report it again."
+        )
+    if hidden:
+        notes.append(
+            f"Kory Source cannot read this report: {hidden}. If it is a plan, make sure that it "
+            "has a `Plan check:` line. Next time, write the request to a file and send it with "
+            "`curl -d @<file>`."
+        )
+    return " ".join([*notes, "Nothing was refused."]) if notes else None
 
 
 def _lacks(payload: Payload, text: str) -> str | None:
@@ -830,22 +831,29 @@ def _request(raw: str, route: str) -> list[Filed]:
     return _entries(body)
 
 
-def _route(url: str) -> tuple[str, bool]:
-    """The ticket route ``url`` names, or "", and whether the shell could still make it one."""
+def _url_path(url: str) -> str:
+    """The path of ``url``. It starts with ``UNKNOWN`` when the shell builds its host."""
     url = re.sub(r"\{[^{}]*\}", UNKNOWN, url)  # curl fills in {a,b} itself.
     scheme, mark, rest = url.partition("://")
     host, slash, path = (rest if mark else scheme).partition("/")
     path = unquote(re.split(r"[?#]", slash + path)[0])
     path = re.sub(r"\[[^\[\]]*\]", UNKNOWN, path)
     path = normpath(path) if path else ""
+    return (UNKNOWN if UNKNOWN in host else "") + path
+
+
+def _could_be(path: str, *routes: str) -> bool:
+    """Whether the shell could still make ``path`` one of ``routes``."""
+    pattern = ".*".join(map(re.escape, path.split(UNKNOWN)))
+    return UNKNOWN in path and any(re.fullmatch(pattern, route) for route in routes)
+
+
+def _route(url: str) -> tuple[str, bool]:
+    """The ticket route ``url`` names, or "", and whether the shell could still make it one."""
+    path = _url_path(url)
     if found := _ROUTE.search(path):
         return found.group(1), False
-    whole = (UNKNOWN if UNKNOWN in host else "") + path
-    if UNKNOWN not in whole:
-        return "", False
-    pattern = ".*".join(map(re.escape, whole.split(UNKNOWN)))
-    ends = ("/api/agent/ticket", "/api/agent/tickets", "/api/agent/tickets/")
-    return "", any(re.fullmatch(pattern, end) for end in ends)
+    return "", _could_be(path, "/api/agent/ticket", "/api/agent/tickets", "/api/agent/tickets/")
 
 
 def _sent(run: Run, name: str, value: str) -> str:
@@ -902,8 +910,17 @@ def _config_sends(run: Run, path: str) -> bool:
     return not all(_CURL_HARMLESS.match(line) for line in lines if line and line[0] != "#")
 
 
-def _curl(run: Run) -> list[Filed]:
-    """What one ``curl`` posts to a ticket route."""
+class CurlParts(NamedTuple):
+    urls: list[str]
+    data: list[tuple[str, str]]
+    method: str
+    unread: bool  # It sends something that is not read here, such as a form.
+    config: bool
+    configs: list[str]
+
+
+def _curl_parts(run: Run) -> CurlParts:
+    """What the options of one ``curl`` say."""
     urls, data, method, unread, config = [], [], "", False, False
     configs = []
     args = iter(run.words[1:])
@@ -939,6 +956,12 @@ def _curl(run: Run) -> list[Filed]:
                     break
         else:
             urls.append(arg)
+    return CurlParts(urls, data, method, unread, config, configs)
+
+
+def _curl(run: Run) -> list[Filed]:
+    """What one ``curl`` posts to a ticket route."""
+    urls, data, method, unread, config, configs = _curl_parts(run)
     later = configs and _several(run)
     if config and not urls or later or any(_config_sends(run, path) for path in configs):
         raise Unreadable("its URL or body is in a config file")
