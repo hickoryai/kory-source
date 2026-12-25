@@ -7,6 +7,7 @@ call for a head that already posted returns the existing review id.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -369,8 +370,12 @@ async def post_if_current(
                 await publish_gate_status(provider, pr_info, result, head_sha, raise_transient=True)
             except Exception as exc:
                 await finish(_defer, store, existing, result, exc)
-        await finish(store.cancel_post, existing.id, lease_owner=existing.lease_owner)
-        await finish(store.retry_seat_failure, existing, REQUIRED_CHECK_INCOMPLETE)
+
+        def retry_later() -> None:
+            store.cancel_post(existing.id, lease_owner=existing.lease_owner)
+            store.retry_seat_failure(existing, REQUIRED_CHECK_INCOMPLETE)
+
+        await finish(retry_later)
         return None
     try:
         adopted = await find_posted_review(
@@ -463,24 +468,35 @@ async def post_if_current(
                 rendered.confidence,
             )
         await finish(_defer, store, existing, result, exc)
-    if not await finish(
-        _mark_posted,
-        store,
-        existing,
-        pr_info,
-        result,
-        review_id,
-        routing,
-        lines_changed,
-        rendered.confidence,
-    ):
-        return None
-    if role == "gate" and await finish(store.repository_allows, existing):
-        await publish_gate_status(provider, pr_info, result, head_sha)
-    # Recorded after the first gate status, so a citation's refreshed status
-    # (which needs this record) always follows it.
-    if posted:
-        await finish(_record_required, store, existing, pr_info, result, head_sha, role, posted[0])
+    marked = recorded = False
+
+    def record() -> None:
+        nonlocal recorded
+        if marked and posted and not recorded:
+            recorded = True
+            _record_required(store, existing, pr_info, result, head_sha, role, posted[0])
+
+    def mark() -> bool:
+        nonlocal marked
+        marked = _mark_posted(
+            store, existing, pr_info, result, review_id, routing, lines_changed, rendered.confidence
+        )
+        if role != "gate":
+            record()
+        return marked
+
+    try:
+        if not await finish(mark):
+            return None
+        if role == "gate" and await finish(store.repository_allows, existing):
+            await publish_gate_status(provider, pr_info, result, head_sha)
+        # Recorded after the first gate status, so a citation's refreshed status
+        # (which needs this record) always follows it.
+        await finish(record)
+    except asyncio.CancelledError:
+        # A posted head is never posted again, so nothing later would record these.
+        await finish(record)
+        raise
     return review_id
 
 

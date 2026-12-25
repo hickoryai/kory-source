@@ -476,20 +476,7 @@ async def execute_request(
             await finish(_defer_retry_fetch, store, current, exc)
             return
         if live is not None and live.head_sha != req.head_sha:
-            await finish(
-                store.enqueue,
-                platform=req.platform,
-                owner=req.owner,
-                repo=req.repo,
-                pr_number=req.pr_number,
-                head_sha=live.head_sha,
-                base_sha=live.base_sha,
-                installation_id=req.installation_id,
-                title=live.title,
-                role=role,
-                skill=req.skill,
-            )
-            await finish(store.supersede_running, req)
+            await finish(_make_way, store, req, live, role)
             return
         logger.info(
             "auto review snapshot request=%s seconds=%.3f", req.id, time.monotonic() - fetch_started
@@ -753,15 +740,38 @@ async def execute_request(
         review_routing_context.reset(routing_token)
         review_recovery_route.reset(recovery_token)
         review_skill_line.reset(skill_token)
-        final = await finish(store.get, req.id)
-        if final is not None and final.state == "superseded":
-            await finish(store.publish_usage, req.id, role=role, outcome=final.state)
+        final = await finish(_final_state, store, req.id, role)
         logger.info(
             "auto review finished request=%s seconds=%.3f state=%s",
             req.id,
             time.monotonic() - started,
             final.state if final else "missing",
         )
+
+
+def _make_way(store: AutoReviewStore, req: AutoReviewRequest, live: Any, role: str) -> None:
+    """Queue the pull request's newer head and end the run of the old one, as one step."""
+    store.enqueue(
+        platform=req.platform,
+        owner=req.owner,
+        repo=req.repo,
+        pr_number=req.pr_number,
+        head_sha=live.head_sha,
+        base_sha=live.base_sha,
+        installation_id=req.installation_id,
+        title=live.title,
+        role=role,
+        skill=req.skill,
+    )
+    store.supersede_running(req)
+
+
+def _final_state(store: AutoReviewStore, request_id: str, role: str) -> AutoReviewRequest | None:
+    """The ended review's row. Publishes what a superseded one used."""
+    final = store.get(request_id)
+    if final is not None and final.state == "superseded":
+        store.publish_usage(request_id, role=role, outcome=final.state)
+    return final
 
 
 def _defer_retry_fetch(store: AutoReviewStore, row: AutoReviewRequest, exc: Exception) -> None:

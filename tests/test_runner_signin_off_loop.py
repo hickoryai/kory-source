@@ -23,7 +23,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from mira.auto_review import runner
+from mira.auto_review import poster, runner
 from mira.auto_review.runner import AutoReviewExecutor
 from mira.auto_review.store import AutoReviewStore
 from mira.dashboard.auth import SESSION_COOKIE, AuthMiddleware, create_auth_router
@@ -437,6 +437,68 @@ async def test_cancel_while_moving_to_a_newer_head_requeues_the_newer_head(
         await asyncio.wait_for(task, 5)
     after = store.get(newer.id)
     assert (after.state, after.lease_owner) == ("queued", "")
+
+
+@pytest.mark.parametrize(
+    ("role", "cut"), [("opinion", "mark"), ("gate", "mark"), ("gate", "status")]
+)
+async def test_cancel_after_posting_still_records_the_required_findings_once(
+    store, monkeypatch, role, cut
+) -> None:
+    """A posted head is never posted again, so no later run could record them."""
+    row, _ = store.enqueue(
+        platform="github",
+        owner="example",
+        repo="project",
+        pr_number=1,
+        head_sha=HEAD,
+        base_sha=BASE,
+        installation_id=1,
+        role=role,
+    )
+    job = store.claim_next("worker", lease_seconds=60, deadline_seconds=60)
+    recorded: list[str] = []
+    monkeypatch.setattr(
+        poster, "_record_required", lambda _store, existing, *_args: recorded.append(existing.id)
+    )
+    in_status = asyncio.Event()
+
+    async def status(*_args: Any, **_kwargs: Any) -> None:
+        assert recorded == []  # the first status comes before the record
+        in_status.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(poster, "publish_gate_status", status)
+    gate = Gate(monkeypatch, store, "mark_posted", after=True)
+    github = SimpleNamespace(
+        post_review=AsyncMock(return_value=[]),
+        find_review_with_marker=AsyncMock(return_value=None),
+        last_review_id=77,
+    )
+    pr_info = PRInfo(
+        title="change",
+        description="",
+        base_branch="main",
+        head_branch="feature",
+        url="https://github.com/example/project/pull/1",
+        number=1,
+        owner="example",
+        repo="project",
+    )
+    task = asyncio.create_task(
+        poster.post_if_current(store, job.id, github, pr_info, ReviewResult(), HEAD)
+    )
+    await gate.reached()
+    if cut == "status":
+        gate.release.set()
+        await asyncio.wait_for(in_status.wait(), 5)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    gate.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+    assert store.get(row.id).state == "posted"
+    assert recorded == [row.id]
 
 
 async def test_finish_waits_for_its_step_through_repeated_cancels() -> None:

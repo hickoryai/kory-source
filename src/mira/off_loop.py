@@ -4,6 +4,9 @@
 thread goes on. Code that handles the cancellation could then act on a row the
 thread is still about to change. ``finish`` waits for the step first, so a
 cancelled caller sees the same database state as if the step ran on the loop.
+
+A cancellation can still land between two steps. Steps that belong together, such
+as marking a review posted and recording its findings, go in one ``fn``.
 """
 
 from __future__ import annotations
