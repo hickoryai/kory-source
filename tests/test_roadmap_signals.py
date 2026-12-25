@@ -247,3 +247,27 @@ def test_a_switched_off_repository_is_not_named_in_the_packet(lib, monkeypatch):
     monkeypatch.setattr(roadmap_read, "record_visible", lambda obj, disabled=None: False)
     assert all(not t["pull_requests"] for t in packet()["tickets"])
     assert state(lib).state == roadmap_state.BUILDING
+
+
+def test_a_session_that_changes_items_leaves_the_old_work_behind(lib):
+    net = AgentNetwork(lib.db, clock=lib.clock)
+    who = Actor("agent", "box-1", owner="pat@example.com")
+    first = {"ticket": TICKET, "repo": REPO, "pr": "#7", "roadmap_item": NAME}
+    said = net.register(who, first)
+    held = {"session_id": said["session_id"], "lease": said["lease"]}
+    net.renew(who, {**held, "roadmap_item": "library/dl-shelf"})
+    pull(lib, branch="tidy")
+    assert TICKET.lower() not in view_of(lib).work["dl-shelf"]
+    assert view_of(lib).pulls["dl-shelf"] == []
+
+
+def test_a_full_merge_sha_replaces_a_reported_short_one(lib):
+    link(lib)
+    pull(lib)
+    observe_merge(
+        {"repo": REPO, "target_branch": "main", "merge_sha": SHA[:7], "pr_number": 7},
+        registry=lib,
+    )
+    merge(lib)
+    deploy(lib, SHA)
+    assert shipped_at(lib) == at("2031-04-19")

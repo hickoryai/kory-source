@@ -287,6 +287,8 @@ def test_a_release_report_counts_what_is_new(server, reg, keys_file):  # noqa: F
         ({"commit_shas": ["abc1234"]}, 400),
         ({"commit_shas": [MERGE] * 1001}, 400),
         ({"deployed_at": "yesterday"}, 400),
+        ({"deployed_at": "1970-01-01T00:00:00Z"}, 400),
+        ({"deployed_at": "9999-12-31T23:59:59Z"}, 400),
     ],
 )
 def test_a_release_report_is_refused(server, reg, keys_file, changes, status):  # noqa: F811

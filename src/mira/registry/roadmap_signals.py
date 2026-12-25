@@ -100,6 +100,8 @@ def _works(db: RegistryDB, items: dict[str, str]) -> dict[str, set[str]]:
 
 def links(db: RegistryDB, items: dict[str, str], now: float) -> dict[str, Links]:
     """What is linked to each item. ``items`` is item row id -> its name."""
+    if not items:
+        return {}
     works = _works(db, items)
     every = set().union(*works.values()) if works else set()
     status = _work_status_sql("w.")
@@ -122,16 +124,18 @@ def links(db: RegistryDB, items: dict[str, str], now: float) -> dict[str, Links]
             (kind,),
         ):
             refs.setdefault((kind, ref), set()).add((repo, int(number)))
-    wanted = set().union(*refs.values()) if refs else set()
-    repos = {repo for repo, _ in wanted}
+    wanted: dict[str, set[int]] = {}
+    for repo, number in set().union(*refs.values()) if refs else ():
+        wanted.setdefault(repo, set()).add(number)
     pulls: dict[tuple[str, int], dict] = {}
-    for repo, number, url, state, deployed_at in _select(
-        db,
-        "SELECT repo, pr_number, url, state, deployed_at FROM roadmap_pull_requests "
-        "WHERE repo IN ({marks})",
-        repos,
-    ):
-        if (repo, int(number)) in wanted:
+    for repo, numbers in wanted.items():
+        for number, url, state, deployed_at in _select(
+            db,
+            "SELECT pr_number, url, state, deployed_at FROM roadmap_pull_requests "
+            "WHERE repo = ? AND pr_number IN ({marks})",
+            numbers,
+            (repo,),
+        ):
             pulls[repo, int(number)] = {
                 "repo": repo,
                 "number": int(number),
@@ -140,14 +144,16 @@ def links(db: RegistryDB, items: dict[str, str], now: float) -> dict[str, Links]
                 "deployed_at": deployed_at,
                 "works": set(),
             }
-    # Every work item a pull request names, linked here or not: a reader's rules apply to all.
-    for repo, ref, number in _select(
-        db,
-        "SELECT repo, ref, pr_number FROM roadmap_pr_refs WHERE kind = 'work' AND repo IN ({marks})",
-        repos,
-    ):
-        if (repo, int(number)) in pulls:
-            pulls[repo, int(number)]["works"].add(ref)
+        # Every work item a pull request names, linked here or not: a reader's rules apply to all.
+        for ref, number in _select(
+            db,
+            "SELECT ref, pr_number FROM roadmap_pr_refs "
+            "WHERE kind = 'work' AND repo = ? AND pr_number IN ({marks})",
+            numbers,
+            (repo,),
+        ):
+            if (repo, int(number)) in pulls:
+                pulls[repo, int(number)]["works"].add(ref)
 
     live = db.execute(
         "SELECT ticket, roadmap_item FROM registry_agent_sessions "
@@ -253,6 +259,16 @@ def _store_pull(
             f"updated_at = ? WHERE {where} AND state <> ?",
             [state, merge_sha.lower(), merged_at, now, repo, number, rs.PULL_MERGED],
         )
+        # A merge report may have given a short SHA, which no release matches.
+        sha = merge_sha.lower()
+        held = db.execute(
+            f"SELECT merge_sha FROM roadmap_pull_requests WHERE {where}", [repo, number]
+        )  # noqa: S608
+        if len(sha) > len(held[0][0]) and sha.startswith(held[0][0]):
+            db.execute(
+                f"UPDATE roadmap_pull_requests SET merge_sha = ? WHERE {where} AND deployed_at = 0",  # noqa: S608
+                [sha, repo, number],
+            )
         return
     held = (
         [rs.PULL_MERGED]

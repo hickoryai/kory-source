@@ -1133,7 +1133,11 @@ class AgentNetwork:
             if launch and "launch_request" in changes:
                 self.workstations.bind_launch(launch, row["id"])
         if {"roadmap_item", "ticket", "pr"} & changes.keys():
-            self._note_roadmap_item({**row, **changes})
+            said = {**row, **changes}
+            if row["roadmap_item"] and said["roadmap_item"] != row["roadmap_item"]:
+                # The stored ticket and pull request belong to the item it left.
+                said |= {name: changes.get(name, "") for name in ("ticket", "pr")}
+            self._note_roadmap_item(said)
         return self._renewed(row, expires, workstation_id, launch)
 
     def _extend(self, row: dict, changes: dict | None = None) -> float:

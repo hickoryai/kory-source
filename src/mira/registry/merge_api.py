@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -43,6 +44,7 @@ _SHA = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _FULL_SHA = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 OBSERVE_DEPLOY_PATH = "/api/registry/observe-deploy"
 MAX_DEPLOY_COMMITS = 1000
+MAX_CLOCK_SKEW_SECONDS = 300
 
 router = APIRouter()
 
@@ -162,6 +164,9 @@ def _deploy_payload(body: Any) -> dict[str, Any] | str:
     deployed_at = merge_time(given) if isinstance(given, str) and "T" in given else None
     if deployed_at is None:
         return "deployed_at must be an ISO-8601 time"
+    # Stored once and never corrected; 0 would read as "not released".
+    if not 0 < deployed_at <= time.time() + MAX_CLOCK_SKEW_SECONDS:
+        return "deployed_at must be a time that has passed"
     return {"repo": repo, "commit_shas": shas, "deployed_at": deployed_at}
 
 

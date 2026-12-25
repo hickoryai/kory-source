@@ -197,7 +197,7 @@ An item is named `roadmap-key/item-key`. Its work is:
 
 Its pull requests are those whose head branch holds one of those ticket keys,
 whose body has the `Roadmap-Item:` line, or that a session naming the item
-reported in `pr`. They arrive from the GitHub App webhook and from
+reported in `pr`. One that neither has reported yet is not counted. They arrive from the GitHub App webhook and from
 `observe-merge`. A pull request from a fork is ignored by the webhook. Pull
 requests that closed before this release are not read.
 
@@ -226,7 +226,7 @@ Call it when a production release is live. `commit_shas` lists the commits in
 the release, 1 to 1000 per request. A pull request is released when its merge
 commit is listed, so a merge reported with a short `merge_sha` never matches.
 The sign-in rule is that of `observe-merge`: a token whose `repos` claim covers
-`repo`. **Whoever holds an agent API key for a repository can report a release
+`repo`. `deployed_at` must be a time that has passed. **Whoever holds an agent API key for a repository can report a release
 of it.** A repeated report changes nothing. The answer is
 `{"commits": n, "pull_requests": n, "shipped_items": n}`: what was new.
 
