@@ -57,6 +57,17 @@ MCP callers with access to the repository can use `get_review_status` with
 `repo` and up to 100 `pr_numbers`. It answers for each pull request's newest
 commit from stored records. It never starts a review or calls GitHub.
 
+Two kinds of caller may ask, only while the
+[corpus policy](decision-provenance.md#corpus-access-boundary) is active and only
+for a repository it lists:
+
+- A `registry-jwt` reader in that policy.
+- A shared machine's own account, once the machine has
+  [recovered its workstation](workstation-recovery.md#review-status). It needs no
+  entry in the policy and gets nothing else from it.
+
+Everyone else gets `not found`.
+
 | State | Meaning |
 | --- | --- |
 | `none` | No review is on record |

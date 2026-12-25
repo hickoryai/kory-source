@@ -1046,6 +1046,16 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
     return value.payload if isinstance(value, (_DecisionPage, _Presented)) else value
 
 
+def _is_machine_account(actor: Actor) -> bool:
+    """Whether the signed ``owner`` is a recovered shared machine's own account.
+
+    Only for ``get_review_status``, on a call the gateway signed (``gateway_call``).
+    """
+    return actor.kind == "agent" and agent_network.get_network().workstations.is_machine_account(
+        actor.owner
+    )
+
+
 async def _call_tool(
     name: str,
     args: dict,
@@ -1055,6 +1065,7 @@ async def _call_tool(
     bytes_left: Callable[[dict], int] | None = None,
     present_work: bool = False,
     save: SaveBudget | None = None,
+    gateway_call: bool = False,
 ) -> Any:
     from mira.registry import get_registry
 
@@ -1105,7 +1116,10 @@ async def _call_tool(
     if name == "get_review_status":
         from mira.auto_review.requests import status_from_mcp
 
-        return _Presented(await status_from_mcp(args, access))
+        async def machine_account() -> bool:
+            return gateway_call and await _on_thread(_is_machine_account, actor)
+
+        return _Presented(await status_from_mcp(args, access, machine_account=machine_account))
     if name == "explain_pr_decisions":
         from mira.registry.questions import QuestionService
 
@@ -1369,6 +1383,12 @@ async def _tool_reply(
             value = await _call_tool(name, args, actor, evidence, present_work=True)
         elif name in ("put_decision", "put_work"):
             value = await _call_tool(name, args, actor, evidence, save=save)
+        elif name == "get_review_status":
+            # A repository-scoped token is never the gateway's.
+            signed = "repos" not in (claims or {}) and ticket_tools.proves_call(
+                (claims or {}).get("gateway_proof"), name, args
+            )
+            value = await _call_tool(name, args, actor, evidence, gateway_call=signed)
         else:
             value = await _call_tool(name, args, actor, evidence)
     except (RegistryError, RegistryBusy, KeyError, ValueError) as exc:
