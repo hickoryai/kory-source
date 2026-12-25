@@ -259,6 +259,44 @@ def test_plain_http_to_a_remote_host_is_refused(server, keys_file):  # noqa: F81
     assert report(plain, token).status_code == 403
 
 
+# ── POST /api/registry/observe-deploy ───────────────────────────────────
+
+
+def release(client, token: str, **changes):
+    body = {"repo": REPO, "commit_shas": [MERGE], "deployed_at": "2026-01-15T10:00:00Z"}
+    return client.post(
+        "/api/registry/observe-deploy",
+        json={**body, **changes},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+
+def test_a_release_report_counts_what_is_new(server, reg, keys_file):  # noqa: F811
+    token = scoped_token(server)
+    first = release(server, token)
+    assert first.status_code == 200, first.text
+    assert first.json() == {"commits": 1, "pull_requests": 0, "shipped_items": 0}
+    assert release(server, token).json()["commits"] == 0
+
+
+@pytest.mark.parametrize(
+    ("changes", "status"),
+    [
+        ({"repo": "example/other"}, 403),
+        ({"commit_shas": []}, 400),
+        ({"commit_shas": ["abc1234"]}, 400),
+        ({"commit_shas": [MERGE] * 1001}, 400),
+        ({"deployed_at": "yesterday"}, 400),
+    ],
+)
+def test_a_release_report_is_refused(server, reg, keys_file, changes, status):  # noqa: F811
+    assert release(server, scoped_token(server), **changes).status_code == status
+
+
+def test_a_release_report_needs_a_token(server, reg, keys_file):  # noqa: F811
+    assert release(server, "not-a-token").status_code == 401
+
+
 # ── mira registry observe-merge ─────────────────────────────────────────
 
 

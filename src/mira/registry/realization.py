@@ -78,6 +78,8 @@ def observe_github(event: str, payload: dict[str, Any], registry: Any = None) ->
 
             request_shared_updates(payload)
             return changed
+        if event == "pull_request" and payload.get("action") in (*_PR_ACTIONS, "edited"):
+            _roadmap_pull(registry, repo, payload)
         if event == "pull_request" and payload.get("action") in _PR_ACTIONS:
             pr = payload.get("pull_request") or {}
             head = pr.get("head") or {}
@@ -101,6 +103,36 @@ def observe_github(event: str, payload: dict[str, Any], registry: Any = None) ->
     return []
 
 
+def _roadmap_pull(registry: Any, repo: str, payload: dict[str, Any]) -> None:
+    """Keep the pull request for the Roadmap. One from a fork is ignored. Never raises."""
+    from mira.registry import roadmap_signals
+
+    pr = payload.get("pull_request") or {}
+    head = pr.get("head") or {}
+    head_repo = (head.get("repo") or {}).get("full_name") or ""
+    number = pr.get("number")
+    if not repo or head_repo.lower() != repo.lower() or not isinstance(number, int):
+        return
+    merged = bool(pr.get("merged"))
+    closed = pr.get("state") == "closed" or payload.get("action") == "closed"
+    try:
+        roadmap_signals.observe_pull(
+            registry.db,
+            registry.clock(),
+            repo,
+            number,
+            action=payload.get("action") or "",
+            state="merged" if merged else "closed" if closed else "open",
+            url=pr.get("html_url") or "",
+            branch=head.get("ref") or "",
+            body=pr.get("body") or "",
+            merge_sha=(pr.get("merge_commit_sha") or "") if merged else "",
+            merged_at=merge_time(pr.get("merged_at")),
+        )
+    except Exception as exc:
+        logger.warning("Roadmap skipped a pull request event: %s", type(exc).__name__)
+
+
 def observe_merge(payload: dict[str, Any], registry: Any = None) -> dict[str, Any]:
     """Apply one CI-reported merge (``POST /api/registry/observe-merge``).
 
@@ -118,6 +150,21 @@ def observe_merge(payload: dict[str, Any], registry: Any = None) -> dict[str, An
         session_ids=payload.get("session_ids") or (),
         merged_at=payload.get("merged_at"),
     )
+    if payload.get("pr_number"):
+        from mira.registry import roadmap_signals
+
+        try:
+            roadmap_signals.observe_merge(
+                registry.db,
+                registry.clock(),
+                payload["repo"],
+                payload["pr_number"],
+                merge_sha=payload["merge_sha"],
+                merged_at=payload.get("merged_at"),
+                session_ids=payload.get("session_ids") or (),
+            )
+        except Exception as exc:  # The merge is applied; only the Roadmap misses it.
+            logger.warning("Roadmap skipped a reported merge: %s", type(exc).__name__)
     logger.info(
         "Registry merge observed: %s %s -> %s at %s (pr %s): %d changed by %s",
         payload["repo"],

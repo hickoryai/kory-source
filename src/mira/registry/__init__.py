@@ -538,7 +538,12 @@ async def _run_registry_jobs(registry: Any, interval: float, initial_delay: floa
 def _roadmap_snapshots(registry: Any) -> int:
     """Today's and this week's roadmap state, for "what changed since"."""
     from mira.registry.roadmap_read import write_snapshots
+    from mira.registry.roadmap_signals import settle
 
+    try:
+        settle(registry.db, registry.clock())
+    except Exception as exc:
+        logger.warning("Roadmap shipped facts failed: %s", type(exc).__name__)
     try:
         return write_snapshots(registry.db, registry.clock())
     except Exception as exc:

@@ -1,0 +1,249 @@
+"""What sets Building and Shipped: sessions, pull requests, tickets and releases.
+
+Run on every database the registry supports. Everything here is made up."""
+
+# ruff: noqa: F811 - helpers take the imported ``reg`` fixture's value by its name
+
+from __future__ import annotations
+
+import pytest
+
+from mira.registry import Actor, roadmap_read, roadmap_signals, roadmap_state
+from mira.registry.agent_network import AgentNetwork
+from mira.registry.realization import observe_github, observe_merge
+from tests.registry_policy import reader
+from tests.test_roadmap import (  # noqa: F401 - ``reg`` is a fixture
+    NOW,
+    add,
+    at,
+    load,
+    reg,
+    row_id,
+    view_of,
+    work,
+)
+
+REPO = "example/library"
+ITEM = "cp-cards"
+NAME = f"library/{ITEM}"
+TICKET = "LIB-900"
+SHA, SHA2 = "a" * 40, "b" * 40
+
+
+def briefed(reg, key: str = ITEM) -> None:
+    """An approved brief with work packet parts 1 to 5 ready."""
+    item = row_id(reg, key)
+    then = at("2031-03-01")
+    add(reg, "briefs", item_id=item, status="approved", approved_at=then)
+    talk = '{"conversations": [{"role": "r", "topic": "t", "held_on": "2031-03-01"}]}'
+    approved = '{"approved_at": "2031-03-01", "ready_at": "2031-03-01", "requirements": ["x"]}'
+    for part, content in ((1, talk), (2, approved), (5, approved)):
+        add(reg, "packet_parts", item_id=item, part=part, content_json=content, updated_at=then)
+    reg.db.execute(
+        "UPDATE roadmap_briefs SET builds_on = 'the list', lives_at = 'the desk', "
+        "look = 'as now', result = 'r', journey = 'j', proof_check = 'p', proof_level = 'l', "
+        "outcome_check = 'o' WHERE item_id = ?",
+        [item],
+    )
+
+
+@pytest.fixture
+def lib(reg):  # noqa: F811
+    load(reg)
+    briefed(reg)
+    assert state(reg).state == roadmap_state.BRIEFED
+    return reg
+
+
+def state(reg, key: str = ITEM):
+    return view_of(reg).rm.state(key)
+
+
+def shipped_at(reg, key: str = ITEM) -> float:
+    return reg.db.execute("SELECT shipped_at FROM roadmap_items WHERE id = ?", [row_id(reg, key)])[
+        0
+    ][0]
+
+
+def pull(reg, number=7, *, action="opened", repo=REPO, head=None, branch="pat/LIB-900-cards",
+         body="", merged=False, closed=False, sha=SHA) -> None:  # fmt: skip
+    payload = {
+        "action": action,
+        "repository": {"full_name": repo},
+        "pull_request": {
+            "number": number,
+            "html_url": f"https://github.com/{repo}/pull/{number}",
+            "head": {"ref": branch, "repo": {"full_name": head or repo}},
+            "body": body,
+            "state": "closed" if closed or merged else "open",
+            "merged": merged,
+            "merge_commit_sha": sha if merged else None,
+            "merged_at": "2031-04-18T00:00:00Z" if merged else None,
+        },
+    }
+    observe_github("pull_request", payload, registry=reg)
+
+
+def merge(reg, number=7, **kwargs) -> None:
+    pull(reg, number, action="closed", merged=True, **kwargs)
+
+
+def deploy(reg, *shas, when="2031-04-19", repo=REPO) -> dict:
+    return roadmap_signals.observe_deploy(reg.db, reg.clock(), repo, shas, at(when))
+
+
+def link(reg, ticket: str = TICKET, key: str = ITEM, status: str = "Todo") -> None:
+    work(reg, ticket, status)
+    reg.db.execute(
+        "INSERT INTO roadmap_work_links (id, item_id, work_id, origin) VALUES (?, ?, ?, 'file')",
+        [f"t_{ticket}", row_id(reg, key), ticket.lower()],
+    )
+
+
+def test_a_pull_request_builds_then_ships_only_once_released(lib):
+    link(lib)
+    pull(lib)
+    assert state(lib).state == roadmap_state.BUILDING
+    merge(lib)
+    assert state(lib).state == roadmap_state.BUILDING
+    assert shipped_at(lib) == 0
+    assert deploy(lib, SHA) == {"commits": 1, "pull_requests": 1, "shipped_items": 1}
+    assert state(lib).state == roadmap_state.SHIPPED
+    assert shipped_at(lib) == at("2031-04-19")
+    assert deploy(lib, SHA) == {"commits": 0, "pull_requests": 0, "shipped_items": 0}
+
+
+def test_a_release_reported_before_the_merge_still_ships(lib):
+    link(lib)
+    deploy(lib, SHA)
+    merge(lib)
+    assert shipped_at(lib) == at("2031-04-19")
+
+
+def test_every_linked_pull_request_must_be_released_but_a_closed_one_is_ignored(lib):
+    link(lib)
+    pull(lib, 7)
+    pull(lib, 8)
+    pull(lib, 9, action="closed", closed=True)
+    merge(lib, 7)
+    deploy(lib, SHA)
+    assert state(lib).state == roadmap_state.BUILDING
+    merge(lib, 8, sha=SHA2)
+    deploy(lib, SHA2, when="2031-04-20")
+    assert shipped_at(lib) == at("2031-04-20")
+
+
+def test_an_open_ticket_does_not_hold_shipped_back(lib):
+    link(lib, status="In Progress")
+    merge(lib)
+    deploy(lib, SHA)
+    assert state(lib).state == roadmap_state.SHIPPED
+
+
+def test_shipped_stays_when_later_work_opens(lib):
+    link(lib)
+    merge(lib, 7)
+    deploy(lib, SHA)
+    pull(lib, 8)
+    assert state(lib).state == roadmap_state.SHIPPED
+
+
+def test_without_an_approved_brief_work_is_not_building_but_can_ship(reg):  # noqa: F811
+    load(reg)
+    link(reg)
+    pull(reg)
+    assert state(reg).state == roadmap_state.TO_COME
+    merge(reg)
+    deploy(reg, SHA)
+    assert state(reg).state == roadmap_state.SHIPPED
+
+
+def test_a_body_names_its_item_and_an_edit_takes_it_back(lib):
+    pull(lib, branch="tidy", body=f"Words.\n\nRoadmap-Item: {NAME}\n")
+    assert state(lib).state == roadmap_state.BUILDING
+    pull(lib, action="edited", branch="tidy", body="Words.")
+    assert state(lib).state == roadmap_state.BRIEFED
+
+
+def test_a_ticket_body_names_its_item_and_child_work_counts(lib):
+    work(lib, "LIB-901", "Todo")
+    lib.db.execute(
+        "UPDATE registry_work SET body = ? WHERE id = 'lib-901'", [f"Roadmap-Item: {NAME}"]
+    )
+    work(lib, "LIB-902", "In Progress")
+    lib.link_work("lib-901", "lib-902", "parent_of", Actor("human", "pat@example.com"))
+    assert state(lib).state == roadmap_state.BUILDING
+
+
+def test_a_fork_pull_request_is_ignored(lib):
+    pull(lib, head="someone/library", body=f"Roadmap-Item: {NAME}")
+    assert state(lib).state == roadmap_state.BRIEFED
+
+
+def test_a_merge_report_links_by_its_sessions(lib):
+    net = AgentNetwork(lib.db, clock=lib.clock)
+    who = Actor("agent", "box-1", owner="pat@example.com")
+    said = net.register(who, {"roadmap_item": NAME, "repo": REPO})
+    observe_merge(
+        {
+            "repo": REPO,
+            "target_branch": "main",
+            "merge_sha": SHA,
+            "pr_number": 12,
+            "session_ids": [said["session_id"]],
+        },
+        registry=lib,
+    )
+    deploy(lib, SHA)
+    assert state(lib).state == roadmap_state.SHIPPED
+
+
+def test_a_live_session_builds_and_its_links_outlive_it(lib):
+    net = AgentNetwork(lib.db, clock=lib.clock)
+    who = Actor("agent", "box-1", owner="pat@example.com")
+    said = net.register(who, {"ticket": TICKET, "repo": REPO})
+    assert state(lib).state == roadmap_state.BRIEFED
+    held = {"session_id": said["session_id"], "lease": said["lease"]}
+    net.renew(who, {**held, "roadmap_item": NAME, "pr": "#7"})
+    view = view_of(lib)
+    assert view.rm.state(ITEM).state == roadmap_state.BUILDING
+    assert TICKET.lower() in view.work[ITEM]
+    assert view.session_items({"roadmap_item": NAME}) == {ITEM}
+    pull(lib, branch="tidy")
+    NOW[0] += 7 * 86400
+    assert [p["number"] for p in view_of(lib).pulls[ITEM]] == [7]
+    load(lib)
+    assert TICKET.lower() in view_of(lib).work[ITEM]
+
+
+def test_a_reload_keeps_the_shipped_time(lib):
+    pull(lib, branch="tidy", body=f"Roadmap-Item: {NAME}")
+    merge(lib, branch="tidy", body=f"Roadmap-Item: {NAME}")
+    deploy(lib, SHA)
+    load(lib)
+    assert shipped_at(lib) == at("2031-04-19")
+
+
+def test_these_signals_never_record_use(lib):
+    link(lib)
+    merge(lib)
+    deploy(lib, SHA)
+    for table in ("roadmap_proofs", "roadmap_user_tests", "roadmap_measure_values"):
+        before = lib.db.execute(f"SELECT COUNT(*) FROM {table} WHERE id LIKE 't%'")[0][0]
+        assert before == 0
+    assert state(lib).state == roadmap_state.SHIPPED
+
+
+def test_a_switched_off_repository_is_not_named_in_the_packet(lib, monkeypatch):
+    link(lib)
+    pull(lib)
+
+    def packet() -> dict:
+        view = view_of(lib)
+        return roadmap_read.packet(view, ITEM, reader(), {})["parts"][5]["content"]
+
+    (ticket,) = [t for t in packet()["tickets"] if t["ticket"] == TICKET]
+    assert [(p["number"], p["state"]) for p in ticket["pull_requests"]] == [(7, "open")]
+    monkeypatch.setattr(roadmap_read, "record_visible", lambda obj, disabled=None: False)
+    assert all(not t["pull_requests"] for t in packet()["tickets"])
+    assert state(lib).state == roadmap_state.BUILDING

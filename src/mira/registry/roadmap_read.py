@@ -21,10 +21,12 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from mira.registry import access as _access
+from mira.registry import roadmap_signals as signals
 from mira.registry import roadmap_state as rs
 from mira.registry.access import AccessContext
 from mira.registry.db import RegistryDB
 from mira.registry.model import NotFound
+from mira.registry.repository_scope import disabled_repositories, record_visible
 from mira.registry.service import _work_status_sql
 from mira.registry.tables import work_key
 
@@ -106,6 +108,7 @@ class View:
         if not head:
             raise NotFound(f"no roadmap {key!r}")
         self.db = db
+        self.now = now
         self.id, self.key, self.name, starts_on, zone, people, leader = head[0]
         self.zone = ZoneInfo(zone)
         self.today = datetime.fromtimestamp(now, self.zone).date()
@@ -113,6 +116,7 @@ class View:
         self.item_ids: dict[str, str] = {}  # item key -> row id
         self.links: dict[str, list[tuple[str, str]]] = {}  # row id -> (map key, job)
         self.work: dict[str, list[str]] = {}  # item key -> work ids
+        self.pulls: dict[str, list[dict]] = {}  # item key -> linked pull requests
         self.initiative_ids: dict[str, str] = {}
 
         initiatives, names = self._initiatives([self.id])
@@ -375,25 +379,16 @@ class View:
             col="subject_id",
         )
         self._map_links(db, ids)
-        work = child("roadmap_work_links", "work_id", ("work",))
-        status = _work_status_sql("w.")
-        flying = {
-            r["id"]
-            for r in _rows(
-                db,
-                "SELECT DISTINCT l.item_id FROM roadmap_work_links l "
-                "JOIN registry_work w ON w.id = l.work_id WHERE l.item_id IN ({marks}) "
-                f"AND w.status <> 'retired' AND {status} IN ('progress', 'review')",
-                ids,
-                ("id",),
-            )
-        }
+        names_of = {r["id"]: f"{r['road_key']}/{r['key']}" for r in rows}
+        linked = signals.links(db, names_of, self.now)
         out = []
         for r in rows:
             row_id = r["id"]
             key = f"{r['road_key']}/{r['key']}" if outside else r["key"]
             self.item_ids[key] = row_id
-            self.work[key] = sorted(w["work"] for w in work.get(row_id, []))
+            found = linked[row_id]
+            self.work[key] = sorted(found.works)
+            self.pulls[key] = found.pulls
             brief = rs.Brief()
             if row_id in briefs:
                 b = briefs[row_id][0]
@@ -428,8 +423,8 @@ class View:
                     proposed=bool(r["proposed"]),
                     exit_sentence=r["exit"],
                     milestone=r["milestone"],
-                    shipped_on=self._day(r["shipped"]),
-                    in_flight=row_id in flying,
+                    shipped_on=self._day(r["shipped"] or rs.released_at(found.facts())),
+                    in_flight=rs.in_flight(found.ticket_flying, found.session, found.facts()),
                     brief=brief,
                     conversations=talks,
                     requirements=content.get(2, {}),
@@ -557,13 +552,15 @@ class View:
         return {"key": key, "state": z.state, "word": z.word, "date": self.rm.items[key].due_on}
 
     def session_items(self, session: dict) -> set[str]:
-        """This roadmap's items a live session works on, by its ticket."""
+        """This roadmap's items a live session works on, by its ticket or the item it names."""
         if "items" in session:  # Matched before the ticket was hidden.
             return set(session["items"])
         ticket = str(session.get("ticket") or "").strip().lower()
-        if not ticket:
-            return set()
-        return {k for k, works in self.work.items() if ticket in works and k in self.rm.items}
+        road, _, item = str(session.get("roadmap_item") or "").partition("/")
+        found = {item} if road == self.key and item in self.rm.items else set()
+        if ticket:
+            found |= {k for k, works in self.work.items() if ticket in works and k in self.rm.items}
+        return found
 
     # ── what this reader may see ──────────────────────────────────────
 
@@ -1222,6 +1219,47 @@ def _visible_tickets(view: View, works: list[str], access: AccessContext) -> dic
     return out
 
 
+def _pull_rows(
+    view: View, key: str, tickets: list[dict], access: AccessContext
+) -> tuple[list[dict], list[dict]]:
+    """An item's tickets, each with its pull requests, and the pull requests under none.
+
+    A pull request is left out when its repository is switched off, or when it
+    names work the reader may not see.
+    """
+    pulls = view.pulls[key]
+    named = {w for p in pulls for w in p["works"]}
+    visible = _visible_tickets(view, sorted(named), access)
+    known = {
+        r["id"]
+        for r in _rows(
+            view.db,
+            "SELECT id FROM registry_work WHERE id IN ({marks})",
+            sorted(named),
+            ("id",),
+        )
+    }
+    disabled = disabled_repositories()
+    rows, under = [], {t["ticket"].lower(): [] for t in tickets}
+    for pull in pulls:
+        repo = {"repo": pull["repo"], "repo_platform": "github"}
+        if not record_visible(repo, disabled) or (pull["works"] & known) - set(visible):
+            continue
+        state = pull["state"]
+        row = {
+            "repo": pull["repo"],
+            "number": pull["number"],
+            "url": pull["url"],
+            "state": "deployed" if state == rs.PULL_MERGED and pull["deployed_at"] else state,
+        }
+        held = [under[w] for w in pull["works"] if w in under]
+        for entry in held:
+            entry.append(row)
+        if not held:
+            rows.append(row)
+    return [{**t, "pull_requests": under[t["ticket"].lower()]} for t in tickets], rows
+
+
 def _decision_ids(view: View, tickets: list[dict], access: AccessContext) -> list[str]:
     """Ids only: a decision's wording is read through the registry routes."""
     keys = sorted({t["ticket"] for t in tickets})
@@ -1410,6 +1448,12 @@ def milestone_page(view: View, key: str) -> dict:
     }
 
 
+def _steps(view: View, key: str, tickets: list[dict], access: AccessContext, fleet: dict) -> dict:
+    """Part 6: each ticket with its pull requests, the others, then the live sessions."""
+    held, others = _pull_rows(view, key, tickets, access)
+    return {"tickets": held, "pull_requests": others, "sessions": _sessions(view, {key}, fleet)}
+
+
 def packet(view: View, key: str, access: AccessContext, fleet: dict) -> dict:
     """One item's work packet: the eight parts, each Ready, Waiting or Missing."""
     rm = view.rm
@@ -1453,7 +1497,7 @@ def packet(view: View, key: str, access: AccessContext, fleet: dict) -> dict:
             "proposes": brief.proposes,
         },
         item.setup,
-        {"tickets": tickets, "sessions": _sessions(view, {key}, fleet)},
+        _steps(view, key, tickets, access, fleet),
         {
             "tests": [
                 {

@@ -307,6 +307,7 @@ def _client(reg):
 NO_DECISION_TEXT = {
     ("POST", "/api/registry/token"),
     ("POST", "/api/registry/observe-merge"),
+    ("POST", "/api/registry/observe-deploy"),
     ("GET", "/api/registry/agents"),
     ("GET", "/api/registry/agents/{session_id}"),
     ("POST", "/api/registry/agents/{session_id}/messages"),

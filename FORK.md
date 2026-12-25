@@ -1343,6 +1343,19 @@ unreviewed.
   `enqueue_head`.
 - `src/mira/review_api/snapshot.py`: `recent_open_pulls`. No schema changes.
 
+## Roadmap signals (HAI-16529)
+
+Building and Shipped from sessions, pull requests, tickets and releases.
+
+- `src/mira/registry/roadmap_signals.py` and
+  `migrations/042_roadmap_signals.sql` (new): `roadmap_pull_requests`,
+  `roadmap_pr_refs`, `roadmap_deploys` and
+  `registry_agent_sessions.roadmap_item`.
+- `roadmap_state.py`, `roadmap_read.py`, `realization.py`, `merge_api.py`
+  (`/api/registry/observe-deploy`), `agent_network.py` and `__init__.py` call it.
+- `dashboard/auth.py`: the release route verifies its own token, as
+  `observe-merge` does.
+
 ## Roadmap foundation (HAI-16527)
 
 Roadmaps, their states and their read routes, in the `registry` package.

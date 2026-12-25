@@ -110,7 +110,16 @@ LOCK_KEY = 1530_9001
 WRITE_SECONDS = 5.0
 # The longest statement on the streams' own connection.
 STREAM_STATEMENT_SECONDS = 5.0
-METADATA_FIELDS = ("task", "repo", "workstation", "ticket", "pr", "client", "parent_session")
+METADATA_FIELDS = (
+    "task",
+    "repo",
+    "workstation",
+    "ticket",
+    "pr",
+    "client",
+    "parent_session",
+    "roadmap_item",
+)
 _ADDRESS = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
 _WORKSTATION_PRINCIPAL = "verified-workstation"
 _WORKSTATION_LINK_FIELDS = {"workstation_association", "launch_request"}
@@ -145,6 +154,7 @@ _SESSION_COLUMNS = (
     "launch_request",
     "listed_only",
     "moved_to",
+    "roadmap_item",
 )
 _MESSAGE_COLUMNS = (
     "id",
@@ -440,6 +450,7 @@ class AgentNetwork:
             "task": row["task"],
             "ticket": row["ticket"],
             "pr": row["pr"],
+            "roadmap_item": row["roadmap_item"],
             "parent_session": row["parent_session"],
             "status": row["status"],
             "epoch": int(row["epoch"]),
@@ -548,11 +559,11 @@ class AgentNetwork:
                 self.db.execute(
                     "UPDATE registry_agent_sessions SET model = '', client = '', "
                     "workstation = '', repo = '', task = '', ticket = '', pr = '', "
-                    "parent_session = '', lease_sha256 = '', workstation_id = '', "
+                    "roadmap_item = '', parent_session = '', lease_sha256 = '', workstation_id = '', "
                     "launch_request = '' WHERE status <> 'live' "
                     "AND ended_at > 0 AND ended_at < ? "
                     "AND (model <> '' OR client <> '' OR workstation <> '' OR repo <> '' "
-                    "OR task <> '' OR ticket <> '' OR pr <> '' OR parent_session <> '' "
+                    "OR task <> '' OR ticket <> '' OR pr <> '' OR parent_session <> '' OR roadmap_item <> '' "
                     "OR lease_sha256 <> '' OR workstation_id <> '' OR launch_request <> '')",
                     (cutoff,),
                 )
@@ -745,6 +756,7 @@ class AgentNetwork:
                         launch,
                         1 if listed else 0,
                         "",
+                        meta["roadmap_item"],
                     ),
                 )
                 epoch = 1
@@ -757,7 +769,8 @@ class AgentNetwork:
                     "workstation = ?, repo = ?, repo_platform = ?, task = ?, ticket = ?, pr = ?, "
                     "parent_session = ?, status = 'live', epoch = ?, lease_sha256 = ?, "
                     "registered_at = ?, renewed_at = ?, expires_at = ?, ended_at = 0, "
-                    "workstation_id = ?, launch_request = ?, listed_only = ? WHERE id = ?",
+                    "workstation_id = ?, launch_request = ?, listed_only = ?, roadmap_item = ? "
+                    "WHERE id = ?",
                     (
                         owner,
                         actor.model,
@@ -777,6 +790,7 @@ class AgentNetwork:
                         workstation_id,
                         launch,
                         int(listed),
+                        meta["roadmap_item"],
                         address,
                     ),
                 )
@@ -793,6 +807,7 @@ class AgentNetwork:
                 )
             if not allocating:
                 self._restore_capacity(principal, held)
+        self._note_roadmap_item(meta)
         # A connection holding the old lease must notice at once.
         self.notifier.notify(address)
         for old in replaced:
@@ -810,6 +825,24 @@ class AgentNetwork:
             # The address the caller asked for, when this answer is another one.
             "moved_from": (moved_from or upgraded or {"id": ""})["id"],
         }
+
+    def _note_roadmap_item(self, meta: dict) -> None:
+        """Link what a session that names a roadmap item reports. Never fails the session."""
+        if not meta.get("roadmap_item"):
+            return
+        from mira.registry import roadmap_signals
+
+        try:
+            roadmap_signals.note_session(
+                self.db,
+                self.clock(),
+                item=meta["roadmap_item"],
+                ticket=meta.get("ticket") or "",
+                repo=meta.get("repo") or "",
+                pr=meta.get("pr") or "",
+            )
+        except Exception as exc:
+            logger.warning("Roadmap could not link a session: %s", type(exc).__name__)
 
     def _successor(self, row: dict, principal: str) -> dict | None:
         """Where a moved address ended up, following each move; None if it is gone."""
@@ -1038,6 +1071,11 @@ class AgentNetwork:
         """Whether a renewal keeps the stored repository, platform, workstation and start."""
         from mira.registry.repository_scope import bind_endpoint
 
+        said = {**row, **changes}
+        if said["roadmap_item"] and any(
+            said[name] != row[name] for name in ("roadmap_item", "ticket", "pr")
+        ):
+            return False  # ``renew`` links what the session now reports.
         if "repo" in changes or "repo_platform" in args:
             if changes.get("repo", row["repo"]) != row["repo"]:
                 return False
@@ -1094,6 +1132,8 @@ class AgentNetwork:
             expires = self._extend(row, changes)
             if launch and "launch_request" in changes:
                 self.workstations.bind_launch(launch, row["id"])
+        if {"roadmap_item", "ticket", "pr"} & changes.keys():
+            self._note_roadmap_item({**row, **changes})
         return self._renewed(row, expires, workstation_id, launch)
 
     def _extend(self, row: dict, changes: dict | None = None) -> float:
@@ -1701,6 +1741,10 @@ _METADATA = {
     "workstation": {"type": "string", "description": "The machine the session runs on."},
     "ticket": _STR,
     "pr": _STR,
+    "roadmap_item": {
+        "type": "string",
+        "description": "The roadmap item this session works on, as roadmap-key/item-key.",
+    },
     "client": {"type": "string", "description": "Where it runs, such as a CLI."},
     "parent_session": {"type": "string", "description": "The session that spawned this one."},
     "workstation_association": {

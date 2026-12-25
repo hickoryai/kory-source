@@ -8,6 +8,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Building and Shipped set from agent work.** Sessions, pull requests and
+  tickets now move roadmap items: a session can name its item (`roadmap_item`),
+  so can a `Roadmap-Item:` line in a ticket or pull request body, and release
+  pipelines report production commits to `POST /api/registry/observe-deploy`
+  (migration 042). A merge alone never ships. See `docs/roadmap.md`.
 - **Roadmap Overview and Initiatives.** The Roadmap page shows Today, four
   answers, a timeline, the company initiative table, fleets, a filtered
   initiative list, a side panel and a page per initiative.
