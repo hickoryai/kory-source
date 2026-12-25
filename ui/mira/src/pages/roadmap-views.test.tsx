@@ -166,12 +166,16 @@ describe("Calendar", () => {
 
   it("lists every item behind a mark that covers several days", async () => {
     const { calendar } = mount("/roadmap?view=cal&cal=quarter")
-    calendar.mockResolvedValue({ ...CALENDAR, items: [CARDS, item("cp-signs", { title: "Signs up", date: "2031-04-26" })] })
+    const elsewhere = item("cp-van", { title: "Van booked", date: "2031-04-26", initiative: { key: "rounds", name: "Van rounds" } })
+    calendar.mockResolvedValue({ ...CALENDAR, items: [CARDS, item("cp-signs", { title: "Signs up", date: "2031-04-26" }), elsewhere] })
     fireEvent.click(await screen.findByTitle(/Cards printed.*\s+Signs up/))
     const panel = () => screen.getByRole("complementary", { name: "Details" })
     await vi.waitFor(() => expect(within(panel()).getByText("Apr 25 to Apr 26")).toBeTruthy())
     expect(within(panel()).getByText("Signs up")).toBeTruthy()
     expect(within(panel()).getByText("Cards printed?")).toBeTruthy()
+    // What the mark counted, and nothing from another row in the same days.
+    expect(within(panel()).getByText("2 items")).toBeTruthy()
+    expect(within(panel()).queryByText("Van booked")).toBeNull()
   })
 
   it("does not chain evenly spaced items into one mark", async () => {
@@ -206,6 +210,31 @@ describe("Graph", () => {
       ...GRAPH, nodes: [...GRAPH.nodes, needed], edges: [...GRAPH.edges, { from: "cp-needed", to: "dl-desks", result: "" }],
     })
     expect(await screen.findByText("Shows 2 of 2 deliverables and 1 more item they need")).toBeTruthy()
+  })
+
+  it("keeps an outside item that only needs ours out of the drawing", () => {
+    const after = node(item("other/dl-after", { kind: "deliverable" }), { outside: true })
+    const before = node(item("other/dl-before", { kind: "deliverable" }), { outside: true })
+    const data = {
+      ...GRAPH,
+      nodes: [...GRAPH.nodes, after, before],
+      edges: [...GRAPH.edges, { from: "dl-shelf", to: "other/dl-after", result: "" }, { from: "other/dl-before", to: "dl-desks", result: "" }],
+    }
+    const made = layout(data, "", [], 900)
+    expect([...made.places.keys()].sort()).toEqual(["dl-desks", "dl-shelf", "other/dl-before"])
+  })
+
+  it("names every step of a chosen milestone's path, also one only its own answer carries", async () => {
+    mount("/roadmap?view=graph&gf=M1")
+    const first = node(item("cp-first", { title: "Wall painted" }))
+    vi.mocked(roadmapViewsApi.graph).mockImplementation((_, milestone) =>
+      Promise.resolve(
+        milestone
+          ? { ...GRAPH, nodes: [...GRAPH.nodes, first], edges: [...GRAPH.edges, { from: "cp-first", to: "dl-desks", result: "" }], critical_path: ["cp-first", "dl-desks", "dl-shelf"] }
+          : GRAPH,
+      ),
+    )
+    expect((await screen.findAllByText("Wall painted")).length).toBe(2)
   })
 
   it("does not call a milestone shipped while its path loads", async () => {
@@ -254,6 +283,14 @@ describe("Team and fleets", () => {
     const other = { ...PERSON, items: [], next_items: [] }
     vi.mocked(roadmapViewsApi.person).mockResolvedValue(other)
     expect(await screen.findByText("Cards printed")).toBeTruthy()
+  })
+
+  it("shows a box with another person's agent on it, and whose it is", async () => {
+    mount("/roadmap?view=team")
+    const guest = { ...PAT.sessions[0], id: "s3", owner: "sam", workstation: "box-2", workstation_id: "w2" }
+    vi.mocked(roadmapViewsApi.team).mockResolvedValue({ ...TEAM, people: [{ ...PAT, sessions: [...PAT.sessions, guest] }] })
+    expect(await screen.findByText("Sam · Quick front desk · pull request open")).toBeTruthy()
+    expect(screen.queryByText("Offline")).toBeNull()
   })
 
   it("keeps linked work in the person panel when its items cannot load", async () => {

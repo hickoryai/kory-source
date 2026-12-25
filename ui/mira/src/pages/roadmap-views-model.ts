@@ -1,7 +1,6 @@
 // Dates and data loading shared by the Calendar, Graph and Team views.
 
-import type { Box } from "@/lib/api/roadmap-views"
-import type { Session } from "@/lib/api/roadmap"
+import type { Box, TeamSession as Session } from "@/lib/api/roadmap-views"
 import { useAsync } from "@/lib/hooks"
 
 import { dayNumber, fmt, weekday } from "./roadmap-model"
@@ -71,12 +70,16 @@ export interface BoxRow {
   status: string
 }
 
+/** A session that proved its box is matched by it; otherwise by the name it reports. */
+export const onBox = (session: Session, box: Box) =>
+  session.workstation_id ? session.workstation_id === box.id : same(session.workstation, box.name) || session.workstation === box.id
+
 /** One row per live session on each box, and one for each box with none. */
 export function boxRows(boxes: Box[], sessions: Session[]): BoxRow[] {
   const rows: BoxRow[] = []
   const placed = new Set<string>()
   for (const box of boxes) {
-    const on = sessions.filter((s) => same(s.workstation, box.name) || s.workstation === box.id)
+    const on = sessions.filter((s) => onBox(s, box))
     on.forEach((s) => placed.add(s.id))
     if (!on.length) rows.push({ id: box.id, label: box.name, session: null, status: box.status })
     on.forEach((s, i) => rows.push({ id: s.id, label: i ? "" : box.name, session: s, status: box.status }))

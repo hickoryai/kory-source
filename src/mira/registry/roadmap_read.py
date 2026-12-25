@@ -1528,6 +1528,11 @@ def graph(view: View, milestone: str, fleet: dict) -> dict:
     nodes |= {e for n in edges for e in (n.source, n.target)}
     nxt = rm.next_milestone()
     decides = milestone or (nxt.key if nxt else "")
+    path = rm.chain(decides) if decides else []
+    # The deciding path can reach past the direct needs: each step is still a box.
+    nodes |= set(path)
+    steps = set(zip(path, path[1:], strict=False))
+    edges += [n for n in rm.needs if (n.source, n.target) in steps and n not in edges]
     return {
         **_head(view),
         "milestones": _timeline(view),
@@ -1540,7 +1545,7 @@ def graph(view: View, milestone: str, fleet: dict) -> dict:
             for k in sorted(nodes)
         ],
         "edges": [{"from": n.source, "to": n.target, "result": n.result} for n in edges],
-        "critical_path": rm.chain(decides) if decides else [],
+        "critical_path": path,
         "left_out": len([k for k in rm.items if k not in nodes]),
     }
 
@@ -1566,6 +1571,9 @@ def team(view: View, fleet: dict) -> dict:
         mine = [k for k in rm.items if view.is_person(rm.owner_of(k), pid)]
         states = [rm.state(k) for k in mine]
         own_boxes = [b for b in boxes if view.is_person(str(b.get("owner") or ""), pid)]
+        # Another person's agent can run on one of these boxes. It counts only
+        # when it proved the box: a name alone can be any machine.
+        box_ids = {b.get("id") for b in own_boxes} - {None, ""}
         own_sessions = [
             {
                 **s,
@@ -1582,7 +1590,7 @@ def team(view: View, fleet: dict) -> dict:
                 ],
             }
             for s in sessions
-            if view.is_person(str(s.get("owner") or ""), pid)
+            if view.is_person(str(s.get("owner") or ""), pid) or s.get("workstation_id") in box_ids
         ]
         free = [b["capacity"]["free"] for b in own_boxes if b.get("capacity")]
         people.append(

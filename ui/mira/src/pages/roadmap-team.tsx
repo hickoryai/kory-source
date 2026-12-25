@@ -5,7 +5,7 @@ import { roadmapViewsApi, type Box, type PersonData, type TeamData, type TeamPer
 
 import { dated, dayNumber, fmt, glyphOf, needCount, plural, shortDay, useRoadmap, verdictTone, wordTone, type Tone } from "./roadmap-model"
 import { Glyph, Icon, Legend, Pick, Table, VerdictWord } from "./roadmap-parts"
-import { boxRows, isoOf, same, useStamped, type BoxRow } from "./roadmap-views-model"
+import { boxRows, isoOf, onBox, same, useStamped, type BoxRow } from "./roadmap-views-model"
 
 /** Items with no owner shown before the plan starts. */
 const FIRST_UNOWNED = 12
@@ -18,7 +18,7 @@ type Session = TeamPerson["sessions"][number]
 const NEXT_TONE: Record<string, Tone> = { amber: "amb", red: "red", muted: "mut", ink: "ink" }
 
 const busy = (boxes: Box[], sessions: Session[]) =>
-  boxes.filter((b) => sessions.some((s) => same(s.workstation, b.name) || s.workstation === b.id)).length
+  boxes.filter((b) => sessions.some((s) => onBox(s, b))).length
 
 const boxCount = (n: number) => (n === 1 ? "1 box" : `${n} boxes`)
 
@@ -32,7 +32,18 @@ function freeWords(free: number | null): string {
 const itemOf = (session: Session, items: Map<string, ViewItem>) =>
   session.items.map((k) => items.get(k)).find((i) => !!i) ?? null
 
-function SessionRow({ row, items, className }: { row: BoxRow; items: Map<string, ViewItem>; className: string }) {
+interface SessionRowProps {
+  row: BoxRow
+  items: Map<string, ViewItem>
+  className: string
+  /** The person whose card or section this is. */
+  owner: string
+}
+
+function SessionRow({ row, items, className, owner }: SessionRowProps) {
+  const { people } = useRoadmap()
+  const other = row.session && !same(row.session.owner, owner) ? row.session.owner : ""
+  const guest = other && (people.find((p) => same(p.id, other))?.name ?? other)
   if (!row.session)
     return (
       <div className={className}>
@@ -49,6 +60,7 @@ function SessionRow({ row, items, className }: { row: BoxRow; items: Map<string,
         <span>{row.label}</span>
         <Glyph name="any" />
         <span className="cut">Linked work</span>
+        <small>{guest}</small>
       </Pick>
     )
   if (!item)
@@ -59,6 +71,7 @@ function SessionRow({ row, items, className }: { row: BoxRow; items: Map<string,
         <span className="cut c-mut" title={row.session.task}>
           No agent work linked
         </span>
+        <small>{guest}</small>
       </div>
     )
   return (
@@ -67,6 +80,7 @@ function SessionRow({ row, items, className }: { row: BoxRow; items: Map<string,
       <Glyph name={glyphOf(item)} kind={item.kind} />
       <span className="cut">{item.title}</span>
       <small>
+        {guest ? `${guest} · ` : ""}
         {item.initiative.name}
         {row.session.pr ? " · pull request open" : ""}
       </small>
@@ -142,7 +156,7 @@ function PersonCard({ row, items, onOpen }: { row: TeamPerson; items: Map<string
         <div>
           <h4>Boxes and live agent sessions</h4>
           {boxRows(boxes, row.sessions).map((b) => (
-            <SessionRow key={b.id} row={b} items={items} className="bxr" />
+            <SessionRow key={b.id} row={b} items={items} className="bxr" owner={row.person.id} />
           ))}
           {!boxes.length && !row.sessions.length && <span className="bxr c-mut one">No box is registered</span>}
         </div>
@@ -389,7 +403,7 @@ function Section({ data, all, onPerson, onBack }: SectionProps) {
           </div>
           <div className="in">
             {rows.map((row) => (
-              <SessionRow key={row.id} row={row} items={all} className="dr bx1" />
+              <SessionRow key={row.id} row={row} items={all} className="dr bx1" owner={data.person.id} />
             ))}
             {!rows.length && <p className="quiet">No box is registered and no session is live.</p>}
           </div>

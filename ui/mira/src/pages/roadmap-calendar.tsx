@@ -205,8 +205,12 @@ function Strip({ data, period, year, groups, timeline }: Strip) {
             return (
               <Pick
                 key={mark[0].key}
-                // A shared mark opens the list of everything it stands for.
-                value={mark.length === 1 ? `item:${shown.key}` : `day:${mark[0].date}${from === to ? "" : `..${mark[mark.length - 1].date}`}`}
+                // A shared mark opens a list of the items it counts, and no others.
+                value={
+                  mark.length === 1
+                    ? `item:${shown.key}`
+                    : `day:${mark[0].date}${from === to ? "" : `..${mark[mark.length - 1].date}`}|${mark.map((i) => i.key).join(",")}`
+                }
                 className="mk"
                 title={mark.map((i) => tip(i, asOf)).join("\n")}
                 style={{ left: `${((at(from) + at(to)) / 2).toFixed(2)}%` }}
@@ -418,9 +422,11 @@ export function CalendarView({
 }
 
 /** The content of the day panel: everything dated on one day, or from one day to another. */
-export function DayContent({ data, from, to }: { data: CalendarData; from: string; to: string }) {
+export function DayContent({ data, from, to, only }: { data: CalendarData; from: string; to: string; only?: string[] }) {
   const { asOf } = useRoadmap()
-  const found = onDays(data, from, to)
+  const all = onDays(data, from, to)
+  // A mark of one row names its items; a day of the grid lists everything on it.
+  const found = only ? { milestones: [], items: all.items.filter((i) => only.includes(i.key)) } : all
   return (
     <>
       <h4>{plural(found.milestones.length + found.items.length, "item")}</h4>

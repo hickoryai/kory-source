@@ -63,18 +63,26 @@ export function layout(data: GraphData, chosen: string, path: string[], inner: n
       nodes: ordered(deliverables.filter((n) => !n.outside && n.milestone === m.key)),
     }))
     const placed = new Set(columns.flatMap((c) => c.nodes.map((n) => n.key)))
-    const needed = new Set(data.edges.map((e) => e.from))
+    // What ours need, however far back. An outside item that only needs ours is not shown.
+    const needed = new Set<string>()
+    const pending = data.nodes.filter((n) => !n.outside).map((n) => n.key)
+    for (let key = pending.pop(); key !== undefined; key = pending.pop())
+      for (const source of needs.get(key) ?? [])
+        if (!needed.has(source)) {
+          needed.add(source)
+          pending.push(source)
+        }
     const left = data.nodes.filter((n) => !placed.has(n.key) && (n.kind === "deliverable" || needed.has(n.key)))
     const rest = left.filter((n) => !n.outside)
     if (rest.length) columns.push({ key: "rest", head: "No milestone", note: "no single date", nodes: ordered(rest) })
-    const away = left.filter((n) => n.outside)
+    const away = left.filter((n) => n.outside && needed.has(n.key))
     if (away.length) columns.unshift({ key: "away", head: "Needed first", note: "from other roadmaps", nodes: ordered(away) })
     columns = columns.filter((c) => c.nodes.length)
   } else {
     const own = deliverables.filter((n) => !n.outside && n.milestone === chosen)
     const inside = new Set(own.map((n) => n.key))
-    // Only what these need, not what needs them.
-    const first = new Set(own.flatMap((n) => needs.get(n.key) ?? []).filter((k) => !inside.has(k)))
+    // Only what these need, not what needs them, and every step of the deciding path.
+    const first = new Set([...own.flatMap((n) => needs.get(n.key) ?? []), ...path].filter((k) => !inside.has(k)))
     const outside = data.nodes.filter((n) => first.has(n.key))
     if (outside.length)
       columns.push({ key: "first", head: "Needed first", note: "from other milestones", nodes: ordered(outside) })

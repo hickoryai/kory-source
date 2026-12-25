@@ -46,6 +46,9 @@ export interface Box {
   capacity: { free: number; total: number } | null
 }
 
+/** `workstation_id` is the registered box the session proved it runs on, or "". */
+export type TeamSession = Session & { workstation_id?: string }
+
 export interface TeamPerson {
   person: Person
   initiatives: { key: string; name: string; track: Verdict; target: Verdict }[]
@@ -53,7 +56,7 @@ export interface TeamPerson {
   unused: number
   briefs_to_write: number
   workstations: Box[]
-  sessions: Session[]
+  sessions: TeamSession[]
   shipped_this_week: { key: string; title: string }[]
   free_capacity: number | null
 }

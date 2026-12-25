@@ -155,6 +155,18 @@ function Drawing({ data, chosen, path, inner }: { data: GraphData; chosen: strin
   )
 }
 
+/** `all` with any box and line that only the chosen milestone's answer carries. */
+function withPath(all: GraphData, one: GraphData | null): GraphData {
+  if (!one) return all
+  const nodes = new Set(all.nodes.map((n) => n.key))
+  const edges = new Set(all.edges.map((e) => `${e.from}>${e.to}`))
+  return {
+    ...all,
+    nodes: [...all.nodes, ...one.nodes.filter((n) => !nodes.has(n.key))],
+    edges: [...all.edges, ...one.edges.filter((e) => !edges.has(`${e.from}>${e.to}`))],
+  }
+}
+
 export function GraphView({ roadmap, chosen, onChoose }: { roadmap: string; chosen: string; onChoose: (milestone: string) => void }) {
   const { asOf, started } = useRoadmap()
   const [inner, ref] = useInner()
@@ -165,7 +177,8 @@ export function GraphView({ roadmap, chosen, onChoose }: { roadmap: string; chos
   const one = useStamped(`graph|${roadmap}|${picked}`, () =>
     picked ? roadmapViewsApi.graph(roadmap, picked) : Promise.resolve(null),
   )
-  const data = all.value
+  // A chosen milestone's path can reach past what the unfiltered graph draws.
+  const data = all.value && withPath(all.value, one.value)
   if (all.failed || one.failed) return <p className="quiet">The graph could not be loaded.</p>
   if (!data) return <p className="quiet">Loading…</p>
   const total = data.nodes.filter((n) => n.kind === "deliverable" && !n.outside).length

@@ -597,7 +597,8 @@ export function Timeline({ over }: { over: Overview }) {
 
 function Fleets({ over }: { over: Overview }) {
   const { view } = useRoadmap()
-  const sessions = over.fleets.reduce((n, f) => n + f.sessions.length, 0)
+  // One session can show on two cards: its owner's, and the owner's of the box it runs on.
+  const sessions = new Set(over.fleets.flatMap((f) => f.sessions.map((s) => s.id))).size
   return (
     <div className="card">
       <div className="h">
