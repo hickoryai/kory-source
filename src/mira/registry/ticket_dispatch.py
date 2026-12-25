@@ -11,7 +11,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from mira.registry import worker_pool
-from mira.registry.agent_network import MessagingUnavailable, claimed_owner, resolve_person
+from mira.registry.agent_network import (
+    MessagingUnavailable,
+    claimed_owner,
+    machine_registration,
+    resolve_person,
+    session_principal,
+)
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
 from mira.registry.repo_rules.mirror import RulesReadError
 from mira.registry.repository_scope import record_visible
@@ -874,7 +880,7 @@ class TicketDispatch:
             session = self.net._get_session(original)
             if (
                 not session
-                or session["principal"] != proof.registration_principal
+                or not self._registered_by(session, proof.registration_principal, identity)
                 or not self._matches_session(row, session, issue)
                 or session["status"] != "live"
                 or session["expires_at"] <= self.net.clock()
@@ -886,6 +892,23 @@ class TicketDispatch:
             row, issue, original_session=original, include_inactive=True
         )
         return not conflicting_session and not number
+
+    @staticmethod
+    def _registered_by(session: dict, principal: str, identity: Actor) -> bool:
+        """Whether the first-prompt evidence names who registered this session.
+
+        A verified machine registers under its own kind of principal, which the
+        evidence cannot carry. For its session the evidence names the machine, or
+        the worker that reports the session. ``_matches_session`` then requires
+        that machine's recovered workstation and owner to be the claim's.
+        """
+        if session["principal"] == principal:
+            return True
+        machine = machine_registration(session)
+        return bool(machine) and principal in (
+            machine,
+            session_principal(Actor("agent", identity.sub, owner=identity.owner)),
+        )
 
     def receipt(
         self,
@@ -985,7 +1008,9 @@ class TicketDispatch:
         return job is not None and job["state"] == "current"
 
     def _matches_session(self, row: dict, session: dict, issue: dict | None = None) -> bool:
-        owner = resolve_person(claimed_owner(session), self.net.members())
+        members = self.net.members()
+        session = self.net.with_workstation(session, members)
+        owner = resolve_person(claimed_owner(session), members)
         tickets = {row["ticket"].lower(), row["issue_id"], row["ticket_url"].lower()}
         if issue:
             tickets.update((issue["identifier"].lower(), issue["url"].lower()))

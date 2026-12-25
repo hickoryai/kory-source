@@ -267,6 +267,10 @@ export interface Ticket {
   ticket: string
   title: string
   status: string
+  /** The parent ticket this one counts through, "" when hidden, null for a linked ticket. */
+  inherited_from?: string | null
+  /** Created after the item was linked to the ticket above it. */
+  added_later?: boolean
 }
 
 export type PageItem = Item & {

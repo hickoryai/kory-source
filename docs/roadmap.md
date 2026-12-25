@@ -89,6 +89,24 @@ first one.
 The pages change nothing. Each action on them is a prepared chat message to copy
 into an agent chat; the agent then uses the tools below.
 
+## Child tickets
+
+A ticket filed under an item's ticket counts on that item, at every depth. The
+parent is the ticket mirror's parent link or a `parent_of` link. A child with its
+own link to an item counts only there, and its children follow it. An inherited
+ticket counts like a linked one: in progress or in review it is work under way,
+and a live session on it is an agent on the item. No state and no definition of
+done changes.
+
+The work packet lists the linked tickets, then the inherited ones, newest first,
+each with the parent it comes through (not named when you may not see it). It
+counts done and open tickets among those you may see. Canceled and duplicate
+tickets are in neither count.
+
+An inherited ticket created after the item's ticket was linked is marked **Added
+later**. Nothing is marked under a link made before the link time was recorded,
+or for an imported ticket with no source creation time.
+
 ## Changing a roadmap
 
 Changes are made only through agent tools. There are no edit forms that save and

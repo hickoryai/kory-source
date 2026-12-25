@@ -22,6 +22,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from mira.registry import access as _access
+from mira.registry import roadmap_inherit
 from mira.registry import roadmap_state as rs
 from mira.registry.access import AccessContext
 from mira.registry.db import RegistryDB
@@ -69,6 +70,12 @@ YEAR_TAIL_DAYS = 45  # and this far past the last milestone
 SINCE = ("yesterday", "friday")
 FILTERS = ("all", "needs", "behind", "below", "no_owner")
 _IN_BATCH = 500
+# When a ticket was made. An imported ticket with no source time has none: the
+# day the mirror read it is not guessed to be it.
+_CREATED_SQL = (
+    "(CASE WHEN w.source_created_at > 0 THEN w.source_created_at "
+    "WHEN w.source_system = '' THEN w.created_at ELSE 0 END)"
+)
 
 
 def _rows(db: RegistryDB, sql: str, ids: list, cols: tuple[str, ...]) -> list[dict]:
@@ -121,7 +128,9 @@ class View:
         self.people = {p["id"]: p["name"] for p in json.loads(people or "[]")}
         self.item_ids: dict[str, str] = {}  # item key -> row id
         self.links: dict[str, list[tuple[str, str]]] = {}  # row id -> (map key, job)
-        self.work: dict[str, list[str]] = {}  # item key -> work ids
+        self.work: dict[str, list[str]] = {}  # item key -> work ids, inherited ones too
+        # item key -> inherited work id -> (its parent, when the link above it was made)
+        self.inherited: dict[str, dict[str, tuple[str, float]]] = {}
         self.initiative_ids: dict[str, str] = {}
         self.levels: dict[str, tuple[int, int]] = {}  # item key -> (brands, uses)
         self.usage: dict[str, list[dict]] = {}  # item key -> weekly records
@@ -442,26 +451,33 @@ class View:
             col="subject_id",
         )
         self._map_links(db, ids)
-        work = child("roadmap_work_links", "work_id", ("work",))
+        work = child("roadmap_work_links", "work_id, linked_at", ("work", "linked_at"))
+        own = {i: {w["work"] for w in work.get(i, [])} for i in ids}
+        inherited = roadmap_inherit.inherited(db, own)
         status = _work_status_sql("w.")
-        flying = {
+        busy = {
             r["id"]
             for r in _rows(
                 db,
-                "SELECT DISTINCT l.item_id FROM roadmap_work_links l "
-                "JOIN registry_work w ON w.id = l.work_id WHERE l.item_id IN ({marks}) "
+                "SELECT w.id FROM registry_work w WHERE w.id IN ({marks}) "
                 f"AND w.status <> 'retired' AND {status} IN ('progress', 'review')",
-                ids,
+                sorted({w for i in ids for w in own[i] | inherited[i].keys()}),
                 ("id",),
             )
         }
+        flying = {i for i in ids if busy & (own[i] | inherited[i].keys())}
         out = []
         for r in rows:
             row_id = r["id"]
             key = f"{r['road_key']}/{r['key']}" if outside else r["key"]
             self.item_ids[key] = row_id
             self.item_brands[key] = self.brand_lists.get(r["roadmap_id"], [])
-            self.work[key] = sorted(w["work"] for w in work.get(row_id, []))
+            linked_at = {w["work"]: w["linked_at"] for w in work.get(row_id, [])}
+            self.work[key] = sorted(own[row_id] | inherited[row_id].keys())
+            self.inherited[key] = {
+                child_id: (parent, linked_at[root])
+                for child_id, (parent, root) in inherited[row_id].items()
+            }
             brief = rs.Brief()
             if row_id in briefs:
                 b = briefs[row_id][0]
@@ -1287,13 +1303,47 @@ def _visible_tickets(view: View, works: list[str], access: AccessContext) -> dic
     for start in range(0, len(ordered), _IN_BATCH):
         batch = ordered[start : start + _IN_BATCH]
         marks = ", ".join("?" for _ in batch)
-        for work, ticket, title, group in view.db.execute(
-            f"SELECT w.id, w.ticket, w.title, {status} FROM registry_work w "  # noqa: S608
+        for work, ticket, title, group, created in view.db.execute(
+            f"SELECT w.id, w.ticket, w.title, {status}, {_CREATED_SQL} "  # noqa: S608
+            "FROM registry_work w "
             f"WHERE w.id IN ({marks}) AND w.status <> 'retired' AND {pred}",
             [*batch, *params],
         ):
-            out[work] = {"ticket": ticket, "title": title, "status": group}
+            out[work] = {"ticket": ticket, "title": title, "status": group, "created": created}
     return out
+
+
+def _item_tickets(view: View, key: str, visible: dict[str, dict]) -> list[dict]:
+    """One item's tickets the reader may see: the linked, then the inherited, newest first.
+
+    An inherited ticket names its parent ticket ("" when the reader may not see
+    it) and says whether it was created after the item was linked.
+    """
+    inherited = view.inherited[key]
+    linked, below = [], []
+    for work in view.work[key]:
+        if work not in visible:
+            continue
+        ticket = {k: v for k, v in visible[work].items() if k != "created"}
+        if work not in inherited:
+            linked.append({**ticket, "inherited_from": None, "added_later": False})
+            continue
+        parent, linked_at = inherited[work]
+        created = visible[work]["created"]
+        row = {
+            **ticket,
+            "inherited_from": visible[parent]["ticket"] if parent in visible else "",
+            "added_later": bool(linked_at) and created > linked_at,
+        }
+        below.append((created, work, row))
+    return linked + [row for *_, row in sorted(below, key=lambda b: b[:2], reverse=True)]
+
+
+def _ticket_counts(tickets: list[dict]) -> dict:
+    """Canceled and duplicate tickets are in neither count. Backlog is open."""
+    done = sum(1 for t in tickets if t["status"] == "done")
+    canceled = sum(1 for t in tickets if t["status"] == "canceled")
+    return {"done": done, "open": len(tickets) - done - canceled}
 
 
 def _decision_ids(view: View, tickets: list[dict], access: AccessContext) -> list[str]:
@@ -1372,7 +1422,7 @@ def initiative_page(view: View, key: str, access: AccessContext, fleet: dict) ->
                 **view.item(k),
                 "moves": [{"on": on, "from": a, "to": b} for on, a, b in item.moves],
                 "proof": _proof(view, k),
-                "tickets": [visible[w] for w in view.work[k] if w in visible],
+                "tickets": _item_tickets(view, k, visible),
                 **_edges(view, k),
             }
         )
@@ -1635,7 +1685,7 @@ def packet(
     status = rm.parts(key)
     brief = item.brief
     visible = _visible_tickets(view, view.work[key], access)
-    tickets = [visible[w] for w in view.work[key] if w in visible]
+    tickets = _item_tickets(view, key, visible)
     content: list[dict[str, Any]] = [
         {
             "conversations": [
@@ -1675,7 +1725,11 @@ def packet(
             "system_approved_on": brief.system_approved_on,
         },
         item.setup,
-        {"tickets": tickets, "sessions": _sessions(view, {key}, fleet)},
+        {
+            "tickets": tickets,
+            "counts": _ticket_counts(tickets),
+            "sessions": _sessions(view, {key}, fleet),
+        },
         {
             **item.test_plan,
             "tests": [

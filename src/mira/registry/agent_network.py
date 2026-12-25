@@ -265,6 +265,17 @@ def claimed_owner(row: dict, accounts: Iterable[str] = ()) -> str:
     return resolve_person(owner or (sub if kind == "human" else ""), accounts)
 
 
+def machine_registration(row: dict) -> str:
+    """The principal an ordinary agent with a verified machine's subject and owner has.
+
+    ``""`` for a session that no verified machine registered.
+    """
+    if not _is_workstation_principal(row["principal"]):
+        return ""
+    _, machine, owner = json.loads(row["principal"])
+    return session_principal(Actor("agent", machine, owner=owner))
+
+
 def principal_key(principal: str) -> str:
     """A fixed-size index key for a principal. Queries also compare the principal itself."""
     return hashlib.sha256(principal.encode("utf-8")).hexdigest()
@@ -1166,10 +1177,10 @@ class AgentNetwork:
     def _with_workstation(row: dict, links: dict[str, tuple[str, str]], members: set[str]) -> dict:
         """The row, with the registered workstation its signed machine recovered.
 
-        Only for reading the directory: the stored row keeps no link, so ticket
-        dispatch and start requests see the session as before. The signed
-        machine decides, never a reported name, and the session's signed owner
-        must also be the workstation's owner.
+        The directory and ticket dispatch read it. The stored row keeps no link,
+        so start requests see the session as before. The signed machine decides,
+        never a reported name, and the session's signed owner must also be the
+        workstation's owner.
         """
         if row["workstation_id"] or not _is_workstation_principal(row["principal"]):
             return row
@@ -1179,6 +1190,10 @@ class AgentNetwork:
         if not workstation_id or resolve_person(owner, members) != workstation_owner:
             return row
         return {**row, "workstation_id": workstation_id}
+
+    def with_workstation(self, row: dict, members: set[str]) -> dict:
+        """One stored session with the link the directory shows (`_with_workstation`)."""
+        return self._with_workstation(row, self.workstations.machine_links(members), members)
 
     def find(self, sender: Actor, args: dict | None = None) -> dict:
         """Live sessions in this organization, each with whether ``sender`` may message it."""

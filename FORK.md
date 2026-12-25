@@ -1343,11 +1343,20 @@ unreviewed.
   `enqueue_head`.
 - `src/mira/review_api/snapshot.py`: `recent_open_pulls`. No schema changes.
 
+## Roadmap child tickets (HAI-16592)
+
+A child of a linked ticket counts on that item.
+
+- `src/mira/registry/roadmap_inherit.py` and
+  `migrations/047_roadmap_link_time.sql` (new):
+  `roadmap_work_links.linked_at`.
+- `roadmap_read.py`, `roadmap_import.py` and the work packet page call or show it.
+
 ## Roadmap proof and values (HAI-16535)
 
 Proof of use and measured values sent to the Roadmap.
 
-- `src/mira/registry/roadmap_feed.py` and `migrations/047_roadmap_feed.sql`
+- `src/mira/registry/roadmap_feed.py` and `migrations/048_roadmap_feed.sql`
   (new).
 - `roadmap_read.py`, `roadmap_write.py`, `roadmap_import.py`, `roadmap_tools.py`,
   `mcp.py` and `__init__.py` call it or read its columns.
