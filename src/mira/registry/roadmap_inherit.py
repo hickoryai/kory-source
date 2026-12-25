@@ -1,4 +1,4 @@
-"""Which child tickets count on a Roadmap item (HAI-16592).
+"""Which child tickets count on a Roadmap item.
 
 A ticket filed under an item's ticket counts on that item, at every depth. A
 ticket with its own link to an item counts only where it is linked, and its own
