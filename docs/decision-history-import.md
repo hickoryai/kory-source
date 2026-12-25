@@ -139,6 +139,16 @@ stays live for want of a person's click:
   a record, one at a time or in bulk with `POST
   /api/registry/objects/batch-decision` (`confirm` or `retire`). Each record
   in a bulk action gets its own lifecycle version and attribution.
+- **A person can retire their own decision.** It is theirs when they are its
+  author, or when their agent recorded it: the agent's verified token or trusted
+  session named them, or it was read from their session history. A decision that
+  quotes another person, or that another person confirmed, is that person's. An
+  imported author counts only as an email address. `Registry.may_retire` decides.
+  Everyone else is refused, except admins.
+- **Retiring a decision restores the one it replaced.** The link becomes
+  `withdrawn` and the earlier decision is `recorded` again, with a `restored`
+  lifecycle event. It stays as it is if it was itself retired, or while another
+  decision still replaces it.
 - **Expiry recovery.** An earlier release rejected agent records with reason
   `expired` after 14 days. The service recovers every such row on its own, in
   the periodic registry job (first run about a minute after startup, then

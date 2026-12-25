@@ -806,7 +806,7 @@ def test_a_record_read_by_id_before_the_copy_is_moved_then(waiting):
 
 
 def test_a_write_before_the_copy_lands_and_the_copy_keeps_it(waiting):
-    waiting.retire(CONSTRAINT, HUMAN, reason="replaced")
+    waiting.retire(CONSTRAINT, HUMAN, reason="replaced", admin=True)
     split.run(waiting.db, now=SPLIT_AT)
     got = waiting.get("dec_0000000000c1")
     assert (got["status"], got["status_reason"]) == ("retired", "replaced")

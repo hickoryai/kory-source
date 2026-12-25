@@ -162,7 +162,7 @@ class AuthorNames:
         if row["author_kind"] == "human" and row["source_system"] in _session_systems():
             match = _SESSION_URL.match(row["source_url"] or "")
             if match and match.group(1) == value:
-                owner = self._owner(oid)
+                owner = self.session_owner(oid)
                 if owner:
                     return SESSION_IMPORT, "named", owner
                 return SESSION_IMPORT, "unresolved", value
@@ -170,7 +170,7 @@ class AuthorNames:
             return AGENT_WRITE, "blanked", ""
         return OTHER, "reported", value
 
-    def _owner(self, oid: str) -> str:
+    def session_owner(self, oid: str) -> str:
         """The admitted subject whose session history the record's quotes came from."""
         evidence = [
             r[0]

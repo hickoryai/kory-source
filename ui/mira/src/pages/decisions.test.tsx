@@ -7,13 +7,14 @@ import { registryApi, type DecisionJob, type RegistryObject } from "@/lib/api/re
 
 import { DecisionsPage } from "./decisions"
 
-const account = vi.hoisted(() => ({ id: 1 }))
+const account = vi.hoisted(() => ({ id: 1, admin: true }))
 vi.mock("@/lib/auth", () => ({
-  useAuth: () => ({ user: { id: account.id, username: "example-user", is_admin: true } }),
+  useAuth: () => ({ user: { id: account.id, username: "example-user", is_admin: account.admin } }),
 }))
 
 afterEach(() => {
   account.id = 1
+  account.admin = true
   cleanup()
   vi.restoreAllMocks()
 })
@@ -146,5 +147,28 @@ describe("Decisions by job", () => {
     // No request for the new account carries the old account's job.
     expect(decisions.mock.calls.slice(before).every(([q]) => q.job === undefined)).toBe(true)
     expect(screen.getByLabelText("Job").textContent).toBe("Any job")
+  })
+})
+
+describe("Retire", () => {
+  it.each([true, false])("follows the server's answer for a person who is no admin: %s", async (mine) => {
+    account.admin = false
+    setup(false)
+    vi.spyOn(registryApi, "detail").mockResolvedValue({
+      ...DECISIONS[0],
+      can_retire: mine,
+    } as never)
+    const batch = vi
+      .spyOn(registryApi, "batchDecision")
+      .mockResolvedValue({ results: [{ id: "dec_1", ok: true }], succeeded: 1, failed: 0 } as never)
+    await screen.findByText("Not anchored to code yet.")
+    expect(screen.queryByRole("button", { name: "Confirm as mine" })).toBeNull()
+    const retire = screen.queryByRole("button", { name: "Retire" })
+    if (!mine) {
+      expect(retire).toBeNull()
+      return
+    }
+    fireEvent.click(retire!)
+    await waitFor(() => expect(batch).toHaveBeenCalledWith(["dec_1"], "retire"))
   })
 })

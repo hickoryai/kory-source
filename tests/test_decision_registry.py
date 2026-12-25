@@ -201,7 +201,7 @@ async def test_live_objects_reach_the_prompt_labelled_by_who_said_them(reg):
     proposal = (await reg.put_object(claim(title="Agent rule", body="x"), AGENT))["object"]
     decision = await approved(reg, title="Person rule", body="y")
     gone = await approved(reg, title="Retired rule", body="z")
-    reg.retire(gone["id"], HUMAN)
+    reg.retire(gone["id"], HUMAN, admin=True)
 
     class PR:
         owner, repo = REPO.split("/")
@@ -478,7 +478,7 @@ async def test_expiry_recovery_restores_the_state_each_row_would_have_had(reg, c
     assert reg.unresolved(conflicting) == [f"conflicts_with {person['id']}"]
     # A record a person rejected keeps its state.
     rejected = (await reg.put_object(claim(title="Rejected", body="Never."), AGENT))["object"]
-    rejected = reg.retire(rejected["id"], HUMAN, reason="rejected")
+    rejected = reg.retire(rejected["id"], HUMAN, reason="rejected", admin=True)
 
     expired = [replaced, plain, human, agent, conflicting]
     for obj in expired:
@@ -1009,7 +1009,7 @@ def test_decision_cursor_requires_restart_after_a_ranked_record_is_retired(mcp_c
     args = {"query": "garden", "limit": 1}
     first = decision_search_rpc(mcp_client, "search_decisions", **args).json()["result"]
     page = first["structuredContent"]
-    reg.retire(page["items"][0]["id"], HUMAN)
+    reg.retire(page["items"][0]["id"], HUMAN, admin=True)
     result = decision_search_rpc(
         mcp_client, "search_decisions", **args, cursor=page["next_cursor"]
     ).json()["result"]

@@ -112,7 +112,7 @@ async def test_a_human_record_the_caller_cannot_read_is_not_a_candidate(reg):
 
 async def test_inactive_agent_tier_and_unrelated_records_are_left_out(reg):
     retired = _human(reg, identity="old")
-    reg.retire(retired, Actor("human", "someone@example.test"), rp.reader())
+    reg.retire(retired, Actor("human", "someone@example.test"), rp.reader(), admin=True)
     unrelated = _human(reg, "Use tabs in the build scripts always.", "tabs")
     agent_rec = (await reg.put_object(dict(CONTRADICTS, title="Export ledger"), AGENT))["object"]
     obj = (await reg.put_object(dict(CONTRADICTS), AGENT, access=rp.reader()))["object"]

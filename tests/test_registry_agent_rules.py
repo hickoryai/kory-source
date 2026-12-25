@@ -411,7 +411,7 @@ def test_hook_delete_retires_the_rule_and_lists_the_bullet_as_exception(reg, rea
 def test_a_persons_retirement_stands_through_removal_and_reappearance(reg, reader):
     sync(reg, reader)
     obj = by_text(reg, "Templates")
-    reg.retire(obj["id"], HUMAN, rp.reader(), reason="not a hard rule")
+    reg.retire(obj["id"], HUMAN, rp.reader(), reason="not a hard rule", admin=True)
     original = reader.files["web/AGENTS.md"]
     reader.set("web/AGENTS.md", "- Write tests first.\n")
     sync(reg, reader)

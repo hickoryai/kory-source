@@ -341,7 +341,7 @@ async def test_a_human_record_reaches_context_review_and_conflict_candidates(reg
     review = reg._review_candidates(REPO, {"src/labels.py": {"text": "x", "line": 1}})
     assert human["id"] in {c["id"] for c in review}
 
-    reg.retire(human["id"], Actor("human", "someone@example.test"))
+    reg.retire(human["id"], Actor("human", "someone@example.test"), admin=True)
     assert human["id"] not in {o["id"] for o in reg.context_for_paths(REPO, ["src/labels.py"])}
 
 

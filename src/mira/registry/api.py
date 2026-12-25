@@ -1,7 +1,8 @@
 """Dashboard API under ``/api/registry``.
 
 Mira's ``AuthMiddleware`` already requires a dashboard session on ``/api/*``.
-Every caller here is a person; status changes and imports need an admin.
+Every caller here is a person; status changes and imports need an admin, except
+that a person may retire their own decision (``Registry.may_retire``).
 
 Every route derives an access context from the session's immutable account id.
 Admin rights grant no corpus access: imported history is visible
@@ -196,6 +197,10 @@ def _actor(request: Request, *, admin: bool = False) -> Actor:
     return Actor(kind="human", sub=user.username)
 
 
+def _is_admin(request: Request) -> bool:
+    return bool(getattr(getattr(request.state, "user", None), "is_admin", False))
+
+
 def _access(request: Request) -> AccessContext:
     """The caller's corpus context, from the session only. Never from the request body.
 
@@ -318,7 +323,11 @@ def decision_jobs(request: Request, ids: str = "") -> dict:
 def detail(object_id: str, request: Request) -> dict:
     ctx = _access(request)
     with _reg().work_reader() as reader:
-        return _with_agents(reader, [_call(reader.detail, object_id, ctx)], ctx)[0]
+        obj = _with_agents(reader, [_call(reader.detail, object_id, ctx)], ctx)[0]
+        obj["can_retire"] = obj["status"] == "recorded" and reader.may_retire(
+            obj, _actor(request), admin=_is_admin(request)
+        )
+        return obj
 
 
 @_decisions_get("/objects/{object_id}/chain")
@@ -420,14 +429,23 @@ def reject(object_id: str, request: Request, body: RetireBody | None = None) -> 
 
 @router.post("/objects/batch-decision")
 def batch_decision(body: BatchDecisionBody, request: Request) -> dict:
-    """Confirm or retire many records in one call. Admins only.
+    """Confirm or retire many records in one call.
+
+    Only an admin may confirm. Anyone may ask to retire; a record that is not
+    theirs reports a failure unless they are an admin.
 
     Each record is decided on its own and gets its own audit entry; the
     response lists every id with its outcome.
     """
-    actor = _actor(request, admin=True)
+    actor = _actor(request, admin=body.action not in ("retire", "reject"))
     results = _call(
-        _reg().batch_decision, body.ids, body.action, actor, body.reason, _access(request)
+        _reg().batch_decision,
+        body.ids,
+        body.action,
+        actor,
+        body.reason,
+        _access(request),
+        admin=_is_admin(request),
     )
     return {
         "results": results,
@@ -438,12 +456,14 @@ def batch_decision(body: BatchDecisionBody, request: Request) -> dict:
 
 @router.post("/objects/{object_id}/retire")
 def retire(object_id: str, request: Request, body: RetireBody | None = None) -> dict:
+    """A person withdraws their own decision; an admin may withdraw any."""
     return _call(
         _reg().retire,
         object_id,
-        _actor(request, admin=True),
+        _actor(request),
         _access(request),
         reason=body.reason if body else "",
+        admin=_is_admin(request),
     )
 
 

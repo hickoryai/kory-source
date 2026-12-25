@@ -95,7 +95,7 @@ async def test_filters_live_owner_decisions_and_respects_access(reg, monkeypatch
     elsewhere = await record(reg, "unrelated-session", body="Encrypt backups.")
     retired = await record(reg)
     superseded = await record(reg)
-    reg.retire(retired, OWNER)
+    reg.retire(retired, OWNER, admin=True)
     assert reg.supersede(expected, superseded, OWNER)["applied"]
     private = await record(reg, body="Archive backups.")
     reg.db.execute("UPDATE registry_decisions SET corpus_id = ? WHERE id = ?", ("example", private))
@@ -1078,7 +1078,7 @@ async def test_agent_requirements_page_after_contradictions(reg):
     assert drain(read(job["id"], answers=answers)) == [owned, *agents]
 
     # The same pages with no owner decision to compare.
-    reg.retire(owned, OWNER)
+    reg.retire(owned, OWNER, admin=True)
     job = start(reg, text=text)
     [item] = job["pending_work"]
     page = read(job["id"], answers=[cite(item, *agents)])

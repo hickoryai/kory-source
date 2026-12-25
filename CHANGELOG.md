@@ -8,6 +8,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **People can retire their own decisions.** The Retire button and its routes now
+  work for the person who made a decision, or whose agent recorded it, as well as
+  for admins. Everyone else is refused by the service. Retiring a decision that
+  replaced an earlier one makes the earlier one apply again, unless it was itself
+  retired. See `docs/decision-history-import.md`.
 - **Roadmap milestones, work packets and write actions.** The Roadmap page gets
   the Milestones view and a work packet page, with prepared chat messages for
   each action. New agent tools read a roadmap and change owners, dates, work
