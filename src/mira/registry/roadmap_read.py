@@ -39,6 +39,7 @@ _FREE_TEXT = frozenset(
         "exit",
         "fact",
         "goal",
+        "initiative_name",
         "name",
         "proposes",
         "question",
@@ -54,6 +55,9 @@ _DECISION_ID = re.compile(r"\b(?:dec|reg)_[0-9a-f]{6,}\b")
 _TICKET_KEY = re.compile(r"\b[A-Za-z][A-Za-z0-9]*-\d+\b")
 
 FRIDAY = 4
+LATER_ROWS = 8
+YEAR_AHEAD_DAYS = 150  # the timeline reaches at least this far past today
+YEAR_TAIL_DAYS = 45  # and this far past the last milestone
 SINCE = ("yesterday", "friday")
 FILTERS = ("all", "needs", "behind", "below", "no_owner")
 _IN_BATCH = 500
@@ -516,6 +520,7 @@ class View:
         nxt = rm.next_checkpoint(keys)
         subtree = {key, *rm._descendants(key)}
         mine = set(rm.items_of(key))
+        spans = [rm.initiatives[k] for k in subtree]
         return {
             "key": key,
             "name": ini.name,
@@ -524,6 +529,11 @@ class View:
             "owner": self.person(ini.owner),
             "track": rm.track(key).as_dict(),
             "target": rm.target(key).as_dict(),
+            # Worst first, for sorting.
+            "track_rank": rm.track(key).rank,
+            "target_rank": rm.target(key).rank,
+            "starts_on": min((i.starts_on for i in spans if i.starts_on), default=None),
+            "ends_on": max((i.ends_on for i in spans if i.ends_on), default=None),
             "measure": None if parent else self.measure(key),
             "counts": self.step_counts(keys),
             "steps": [] if parent else [self._step(k) for k in keys],
@@ -676,7 +686,15 @@ class View:
         return {**fleet, "sessions": out}
 
     def rows(self, needs: list[dict]) -> list[dict]:
-        return [{**r, "owner": self.person(r.get("owner", ""))} for r in needs]
+        items = self.rm.items
+        return [
+            {
+                **r,
+                "owner": self.person(r.get("owner", "")),
+                "item_kind": items[r["item"]].kind if r.get("item") in items else None,
+            }
+            for r in needs
+        ]
 
 
 # ── snapshots and changes ────────────────────────────────────────────
@@ -763,10 +781,15 @@ def changes(view: View, since: str = "friday") -> dict:
 
     def row(kind: str, order: int, key: str, detail: str = "") -> None:
         item = rm.items[key]
+        ini = rm.initiatives.get(item.initiative)
+        z = rm.state(key)
         out.append(
             (
                 order,
                 {
+                    "state": z.state,
+                    "word": z.word,
+                    "initiative_name": ini.name if ini else "",
                     "type": kind,
                     "title": item.title,
                     "detail": detail,
@@ -891,49 +914,191 @@ def today(view: View, person: str, since: str) -> dict:
             if view.is_person((r.get("owner") or {}).get("id", ""), person)
         ]
     coming = rm.coming(person)
+    horizon = view.today + timedelta(days=rs.WEEK_DAYS)
+
+    def mine(key: str) -> bool:
+        return not person or view.is_person(rm.owner_of(key), person)
+
+    later = sorted(
+        (
+            o
+            for o in rm.items.values()
+            if o.due_on > horizon and not rm.state(o.key).shipped and mine(o.key)
+        ),
+        key=lambda o: (o.due_on, o.order, o.key),
+    )
+    milestones_soon = [
+        milestone_summary(view, m.key)
+        for m in rm.milestones
+        if m.due_on
+        and view.today <= m.due_on <= horizon
+        and (not person or any(mine(k) for k in rm.deliverables(m.key)))
+    ]
     return {
         **_head(view),
         "person": view.person(person),
         "needs_you": view.rows(rm.needs_you(person)),
         "changes": changed,
         "next_7_days": [view.item(k) for k in coming],
+        "next_7_days_milestones": milestones_soon,
+        "later": [view.item(o.key) for o in later[:LATER_ROWS]],
     }
 
 
-def overview(view: View, fleet: dict) -> dict:
-    """The answers, the one list, what changed, the timeline and the table."""
+def _month_end(day: date) -> date:
+    return (day.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+
+
+def year(view: View) -> dict:
+    """The rolling timeline. History comes from the daily snapshots, the plan from dates."""
+    rm = view.rm
+    used: dict[date, int] = {}
+    for as_of, data in view.db.execute(
+        "SELECT as_of, data_json FROM roadmap_snapshots WHERE roadmap_id = ? AND period = 'day' "
+        "AND as_of < ? ORDER BY as_of",
+        [view.id, view.today.isoformat()],
+    ):
+        found = json.loads(data)["items"].values()
+        used[date.fromisoformat(as_of)] = sum(
+            1 for i in found if rs.LEVEL[i["state"]] >= rs.LEVEL[rs.IN_USE]
+        )
+    used[view.today] = sum(1 for k in rm.items if rm.state(k).live)
+    dates = [o.due_on for o in rm.items.values()]
+    ends = [m.due_on for m in rm.milestones if m.due_on]
+    first = min([view.today, *([view.starts_on] if view.starts_on else []), *used]).replace(day=1)
+    last = _month_end(
+        max(
+            view.today + timedelta(days=YEAR_AHEAD_DAYS),
+            max(ends, default=view.today) + timedelta(days=YEAR_TAIL_DAYS),
+        )
+    )
+    months = []
+    start = first
+    while start <= last:
+        end = _month_end(start)
+        seen = [n for on, n in used.items() if start <= on <= end]
+        months.append(
+            {
+                "from": start,
+                "to": end,
+                "due": sum(1 for d in dates if start <= d <= end),
+                # The month's last known count; none for a month still to come.
+                "in_use": seen[-1] if seen and start <= view.today else None,
+            }
+        )
+        start = end + timedelta(days=1)
+    return {
+        "from": first,
+        "to": last,
+        "months": months,
+        "used": [{"on": on, "in_use": n} for on, n in sorted(used.items())],
+        "planned": [
+            {"on": on, "due": sum(1 for d in dates if d <= on)}
+            for on in sorted({view.today, last, *(d for d in dates if view.today < d <= last)})
+        ],
+        "items": len(dates),
+    }
+
+
+def _launch(view: View) -> dict | None:
+    """The answers before the first day, when nothing has a state to count."""
+    rm = view.rm
+    if rm.started or view.starts_on is None:
+        return None
+    leaves = rm.leaf_initiatives()
+    companies = [rm.initiatives[k] for k in rm.children.get("", [])]
+    first = next((m for m in rm.milestones if m.due_on), None)
+    return {
+        "starts_on": view.starts_on,
+        "days": (view.starts_on - view.today).days,
+        "initiatives_unowned": sum(1 for i in leaves if not i.owner),
+        "companies": len(companies),
+        "companies_unsponsored": sum(1 for i in companies if not i.owner),
+        "goals_without_measure": sum(1 for i in leaves if i.measure is None),
+        "first_milestone": None if first is None else milestone_summary(view, first.key),
+    }
+
+
+def overview(view: View, fleet: dict, person: str = "") -> dict:
+    """The answers, the one list, what changed, the timeline and the table.
+
+    With ``person``, the answers, the table and the fleets count only what they own.
+    """
     rm = view.rm
     needs = rm.needs_you()
     changed = changes(view, "friday")
-    leaves = [i.key for i in rm.leaf_initiatives()]
+
+    def mine(key: str) -> bool:
+        return not person or view.is_person(rm.initiatives[key].owner, person)
+
+    leaves = [i.key for i in rm.leaf_initiatives() if mine(i.key)]
     targets = [rm.target(k).word for k in leaves]
     tracks = [rm.track(k).word for k in leaves]
-    steps = [k for top in rm.children.get("", []) for k in rm.counted(top)]
+    if person:
+        steps = [k for leaf in leaves for k in rm.counted(leaf)]
+    else:
+        steps = [k for top in rm.children.get("", []) for k in rm.counted(top)]
     counts = view.step_counts(steps)
     due_in_use = {k for k in view.due(steps) if rm.state(k).live}
     newly = sum(1 for r in changed["rows"] if r["type"] == "In use" and r.get("item") in due_in_use)
     nxt = rm.next_milestone()
+    next_summary = None
+    if nxt is not None:
+        keys = rm.deliverables(nxt.key)
+        own = [k for k in keys if rm.items[k].initiative in set(leaves)]
+        next_summary = {
+            **milestone_summary(view, nxt.key),
+            "mine": None
+            if not person
+            else {"total": len(own), "in_use": sum(1 for k in own if rm.state(k).live)},
+        }
+    good = sum(1 for w in targets if w in rs.GOOD_TARGETS)
+    unmeasured = targets.count("No measure")
+    unstarted = targets.count("Not started")
+    fleets = team(view, fleet)["people"]
+    if person:
+        fleets = [p for p in fleets if view.is_person(p["person"]["id"], person)]
+        kept = [r for r in changed["rows"] if r.get("initiative") in set(leaves)]
+        changed = {**changed, "rows": kept}
     return {
         **_head(view),
+        "person": view.person(person),
         "answers": {
             "goals": {
-                "on_target": sum(1 for w in targets if w in rs.GOOD_TARGETS),
+                "on_target": good,
+                "measured": len(leaves) - unmeasured - unstarted,
+                "below": targets.count("Below target"),
+                "not_started": unstarted,
                 "total": len(leaves),
-                "no_measure": targets.count("No measure"),
+                "no_measure": unmeasured,
             },
-            "pace": {"on_track": tracks.count("On track"), "total": len(leaves)},
+            "pace": {
+                "on_track": tracks.count("On track"),
+                "behind": tracks.count("Behind"),
+                "off_track": tracks.count("Off track"),
+                "not_started": tracks.count("Not started"),
+                "total": len(leaves),
+            },
             "due_in_use": {
                 "in_use": counts["due_in_use"],
                 "due": counts["due"],
+                "late": counts["late"],
+                "briefs_to_approve": sum(
+                    1
+                    for n in needs
+                    if n["type"] == "Brief to approve" and n.get("initiative") in set(leaves)
+                ),
                 "new_this_week": newly if changed["available"] else None,
             },
-            "next_milestone": None if nxt is None else milestone_summary(view, nxt.key),
+            "next_milestone": next_summary,
+            "launch": _launch(view),
         },
         "needs_you": view.rows(needs),
         "changes": changed,
         "timeline": _timeline(view),
-        "groups": _groups(view, needs, changed, fleet, lambda key: True),
-        "fleets": team(view, fleet)["people"],
+        "year": year(view),
+        "groups": _groups(view, needs, changed, fleet, mine),
+        "fleets": fleets,
     }
 
 
@@ -954,21 +1119,38 @@ def initiatives(view: View, fleet: dict, chosen: str, person: str) -> dict:
     needs = rm.needs_you()
     changed = changes(view, "friday")
     flagged = {n.get("initiative") for n in needs}
+    tests: dict[str, Callable[[str], bool]] = {
+        "all": lambda key: True,
+        "needs": lambda key: key in flagged,
+        "behind": lambda key: rm.track(key).word in rs.BEHIND_WORDS,
+        "below": lambda key: rm.target(key).word == "Below target",
+        "no_owner": lambda key: not rm.initiatives[key].owner,
+    }
+    # The rows of the table: a company initiative with nothing below it is its own row.
+    rows = [
+        k
+        for top in rm.children.get("", [])
+        for k in (rm.leaves(top) if rm.children.get(top) else [top])
+    ]
+
+    def owned(key: str, pid: str) -> bool:
+        return view.is_person(rm.initiatives[key].owner, pid)
 
     def keep(key: str) -> bool:
-        if person and not view.is_person(rm.initiatives[key].owner, person):
-            return False
-        if chosen == "needs":
-            return key in flagged
-        if chosen == "behind":
-            return rm.track(key).word in rs.BEHIND_WORDS
-        if chosen == "below":
-            return rm.target(key).word == "Below target"
-        if chosen == "no_owner":
-            return not rm.initiatives[key].owner
-        return True
+        return (not person or owned(key, person)) and tests[chosen](key)
 
-    return {**_head(view), "groups": _groups(view, needs, changed, fleet, keep)}
+    people = {
+        p.casefold(): p for p in [*view.people, *(rm.initiatives[k].owner for k in rows)] if p
+    }
+    return {
+        **_head(view),
+        "counts": {name: sum(1 for k in rows if test(k)) for name, test in tests.items()},
+        "owners": [
+            {**(view.person(p) or {}), "count": sum(1 for k in rows if owned(k, p))}
+            for p in people.values()
+        ],
+        "groups": _groups(view, needs, changed, fleet, keep),
+    }
 
 
 def _visible_tickets(view: View, works: list[str], access: AccessContext) -> dict[str, dict]:
@@ -1031,7 +1213,10 @@ def _edges(view: View, key: str) -> dict:
 
     def end(other: str, result: str) -> dict:
         item, z = rm.all_items[other], rm.state(other)
+        ini = rm.measures.get(item.initiative)
         return {
+            "initiative": {"key": item.initiative, "name": ini.name if ini else ""},
+            "kind": item.kind,
             "item": other,
             "title": item.title,
             "state": z.state,
@@ -1088,17 +1273,36 @@ def initiative_page(view: View, key: str, access: AccessContext, fleet: dict) ->
     measure = None if rm.children.get(key) else view.measure(key)
     if measure and ini.measure:
         measure["values"] = [
-            {"on": on, "value": v} for on, v in sorted(ini.measure.values) if on <= view.today
+            {"on": on, "value": v, "expected": rm.expected_on(key, on)}
+            for on, v in sorted(ini.measure.values)
+            if on <= view.today
         ]
-    sponsor, parent = None, ini.parent
+    sponsor, company, parent = None, None, ini.parent
     while parent:
         sponsor = view.person(rm.initiatives[parent].owner)
+        company = {"key": parent, "name": rm.initiatives[parent].name}
         parent = rm.initiatives[parent].parent
+    order = [i.key for i in rm.leaf_initiatives()]
+    beside = None
+    if key in order:
+        at = order.index(key)
+        beside = [
+            {"key": k, "name": rm.initiatives[k].name}
+            for k in (order[at - 1], order[(at + 1) % len(order)])
+        ]
+    decided = [
+        milestone_summary(view, m.key)
+        for m in rm.milestones
+        if m.decision_question and any(rm.items[k].milestone == m.key for k in keys)
+    ]
     return {
         **_head(view),
+        "neighbors": None if beside is None else {"previous": beside[0], "next": beside[1]},
+        "milestone_decisions": decided,
         "initiative": {
             **view.initiative(key, needs, changed, fleet),
             "sponsor": sponsor,
+            "company": company,
             "measure": measure,
             "map_jobs": _map_jobs(view, view.initiative_ids[key]),
         },
@@ -1216,9 +1420,19 @@ def packet(view: View, key: str, access: AccessContext, fleet: dict) -> dict:
     # Stored text can name tickets and decisions. Part 6 is filtered already.
     content = [c if i == 5 else view.readable(c, access) for i, c in enumerate(content)]
     missing = [rs.PART_NAMES[i] for i in range(5) if status[i] != rs.READY]
+    step = None
+    for ms in rm.milestones:
+        if ms.key == item.milestone:
+            for number, entry in enumerate(ms.journey, 1):
+                if key in entry["items"]:
+                    step = {"number": number, "title": entry["title"]}
+                    break
     return {
         **_head(view),
         "item": view.item(key),
+        "moves": [{"on": on, "from": a, "to": b} for on, a, b in item.moves],
+        "forecast": None if z.shipped else rm.forecast(key),
+        "journey_step": step,
         "ready": 5 - len(missing),
         "missing": missing,
         "parts": [
@@ -1284,7 +1498,20 @@ def team(view: View, fleet: dict) -> dict:
         states = [rm.state(k) for k in mine]
         own_boxes = [b for b in boxes if view.is_person(str(b.get("owner") or ""), pid)]
         own_sessions = [
-            {**s, "items": sorted(view.session_items(s))}
+            {
+                **s,
+                "items": sorted(view.session_items(s)),
+                "initiatives": [
+                    {"name": name}
+                    for name in sorted(
+                        {
+                            rm.initiatives[rm.items[k].initiative].name
+                            for k in view.session_items(s)
+                            if rm.items[k].initiative in rm.initiatives
+                        }
+                    )
+                ],
+            }
             for s in sessions
             if view.is_person(str(s.get("owner") or ""), pid)
         ]

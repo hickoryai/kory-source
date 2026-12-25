@@ -8,12 +8,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Roadmap Overview and Initiatives.** The Roadmap page shows Today, four
+  answers, a timeline, the company initiative table, fleets, a filtered
+  initiative list, a side panel and a page per initiative.
 - **Roadmap data, states and read API.** Roadmaps with nested initiatives, dated
   checkpoints and deliverables, milestones and needs load from a file
   (`python -m mira.registry.roadmap_import`, with `--dry-run`). One state
   function feeds the read routes under `/api/registry/roadmaps` (migration 040).
-  The Plan menu gets Roadmap first; its page is empty until its views ship. See
-  `docs/roadmap.md`.
+  The Plan menu gets Roadmap first. See `docs/roadmap.md`.
 - **IAP sign-in can trust more than one audience.** `AUTH_IAP_EXTRA_AUDIENCES`
   lists further IAP audiences, for a proxy that forwards the assertion its own
   IAP resource issued. Unset, sign-in works as before. Such a proxy can replay a

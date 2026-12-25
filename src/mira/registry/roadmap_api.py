@@ -70,9 +70,13 @@ def today(key: str, request: Request, person: str = "", since: str = "yesterday"
 
 
 @router.get("/{key}/overview")
-def overview(key: str, request: Request) -> dict:
+def overview(key: str, request: Request, person: str = "") -> dict:
     fleet, access = _fleet(request), _access(request)
-    return _view(request, key, lambda v: roadmap_read.overview(v, v.readable_fleet(fleet, access)))
+    return _view(
+        request,
+        key,
+        lambda v: roadmap_read.overview(v, v.readable_fleet(fleet, access), person),
+    )
 
 
 @router.get("/{key}/initiatives")
