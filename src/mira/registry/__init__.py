@@ -580,6 +580,7 @@ def install(app: Any) -> None:
     from mira.registry.process_map_api import router as process_map_router
     from mira.registry.process_map_api import work_router as process_map_work_router
     from mira.registry.roadmap_api import router as roadmap_router
+    from mira.registry.roadmap_feed import router as roadmap_feed_router
     from mira.registry.shell_cache import ShellRevalidationMiddleware
     from mira.registry.slack_events import router as slack_events_router
     from mira.registry.ticket_api import router as ticket_router
@@ -594,6 +595,7 @@ def install(app: Any) -> None:
     app.include_router(APIRouter(lifespan=jev_settings.lifespan))
     app.include_router(token_router)
     app.include_router(merge_router)
+    app.include_router(roadmap_feed_router)
     app.include_router(agents_router)
     app.include_router(ticket_router)
     app.include_router(router)

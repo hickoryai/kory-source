@@ -25,7 +25,7 @@ view, count, verdict and list.
 | Briefed | The brief is approved. |
 | Building | Briefed, work packet parts 1 to 5 are Ready, and linked work is in progress or in review. |
 | Shipped | It has a shipped time. |
-| In use | Shipped, the user test passed, and a proof that meets its level is 30 days old or less. |
+| In use | Shipped, the user test passed, and a proof that meets its level is 30 days old or less. See [Proof and values](#proof-and-values). |
 | Met | In use, and the initiative's measure is at target. |
 
 `Late` is a flag: past the current date and not yet Shipped.
@@ -91,8 +91,9 @@ into an agent chat; the agent then uses the tools below.
 
 ## Changing a roadmap
 
-Changes are made only through agent tools. There are no edit forms and no write
-routes.
+Changes are made only through agent tools. There are no edit forms that save and
+no write routes for them. Proof and measured values are sent in: see
+[Proof and values](#proof-and-values).
 
 | Tool | Does |
 |---|---|
@@ -208,7 +209,8 @@ are dashboard usernames.
 {
   "format": "kory-roadmap/1",
   "roadmap": {"key": "library", "name": "River Libraries", "timezone": "Pacific/Auckland",
-              "starts_on": "2031-02-03", "leader": "sam@example.com"},
+              "starts_on": "2031-02-03", "leader": "sam@example.com",
+              "brands": ["North", "South"]},
   "people": [{"id": "pat@example.com", "name": "Pat"}, {"id": "sam@example.com", "name": "Sam"}],
   "initiatives": [{
     "key": "lending", "name": "Easy borrowing", "goal": "Readers borrow without waiting",
@@ -274,8 +276,67 @@ The hourly registry job writes one row per day and per week for each roadmap.
 "Changed since" compares today's facts with the last daily row on or before the
 asked day. Before the first such row, `changes.available` is `false`.
 
+## Proof and values
+
+Proof that staff use an item, and the values of a measure, are sent in. A person
+or a feed sends them; nothing reads them from another system yet.
+
+| Tool on `/mcp` | Route | Each record |
+|---|---|---|
+| `record_roadmap_proof` | `POST /api/registry/roadmap-proof` | `item`, `brand`, `week` (its Monday), `count`, `source` |
+| `record_roadmap_value` | `POST /api/registry/roadmap-values` | `initiative`, `value`, `at` (ISO-8601 with offset), `source` |
+
+Both take the same body. A route takes a bearer token from
+`POST /api/registry/token`.
+
+```json
+{"roadmap": "library", "repo": "example/repository",
+ "records": [{"item": "dl-shelf", "brand": "North", "week": "2031-05-12",
+              "count": 14, "source": "usage log"}]}
+```
+
+A call holds up to 500 records. It is stored whole or not at all, and the answer
+counts the records `stored`, `unchanged` and `ignored`.
+
+### Who may send
+
+Any token whose `repos` claim covers the `repo` the call names, as for a release
+report. A roadmap record names no repository, so such a token can send to every
+roadmap. No agent session and no person of the roadmap is needed. A dashboard
+sign-in and a token without `repos` cannot send. The rule is `check_sender` in
+`roadmap_feed.py`. Each record stores the sender and the key's `owner`, and each
+call writes one history row for each item or initiative it changed.
+
+### Proof
+
+- The level is in part 3 of the work packet: `proof_brands` brands must each
+  reach `proof_uses` uses in one week. Set both or neither. Changing them clears
+  the brief's approval. Without a level, records are stored and none counts.
+- A rule such as "5 days in a row" is entered as 5 uses in a week by one brand.
+  The order of the days is not checked.
+- A roadmap file may list `roadmap.brands`. An unknown brand is then refused, and
+  the pages show the total. Without a list any brand is accepted.
+- There is one record for each item, brand, week and source. A new count replaces
+  the old one, and 0 takes it back. Sources are not added: the highest count of a
+  brand in a week is used.
+- Whether a week passes is worked out on read, so it follows the current level.
+  Its proof is dated the day the last record that reached the level arrived, and
+  never later than the week's Sunday.
+- Proof older than 30 days falls back to Shipped.
+
+### Measured values
+
+- One value is kept for each calendar day in the roadmap's timezone: the one
+  measured latest. An older one is `ignored`.
+- A load keeps a value sent this way.
+- A value shows its age. Age does not change the Target verdict.
+
+### Entering one by hand
+
+The measure card and part 8 of the work packet have a small form. It prepares a
+chat message to copy; the agent then calls the tool. The page saves nothing.
+
 ## Facts that nothing writes yet
 
-Shipped times, proofs and measured values from tools have no writer yet. Until
-shipped times have one, a loaded item reads To come, Briefed, Building or Late, and a user
-test cannot be recorded on it.
+Shipped times have no writer yet. Until they have one, a loaded item reads To
+come, Briefed, Building or Late, and a user test cannot be recorded on it.

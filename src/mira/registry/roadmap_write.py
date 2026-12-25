@@ -28,12 +28,15 @@ from mira.registry.roadmap_import import _UNSTORABLE, LOCK_KEY, LOCK_WAIT_SECOND
 MAX_TEXT = 1000
 MAX_ROWS = 50
 
-TEXT, LINES, ROWS = "text", "lines", "rows"
+TEXT, LINES, ROWS, NUMBER = "text", "lines", "rows", "number"
+# The level a week of proof must reach, in part 3. Both set, or neither (0).
+LEVEL_FIELDS = ("proof_brands", "proof_uses")
+MAX_LEVEL = 1_000_000
 # The writable content of each work packet part. 6 and 8 are read from work and usage.
 PART_FIELDS: dict[int, dict[str, str]] = {
     1: {"conversations": ROWS},
     2: {"requirements": LINES, "questions": ROWS},
-    3: dict.fromkeys(rr.BRIEF_FIELDS[:5], TEXT),
+    3: dict.fromkeys(rr.BRIEF_FIELDS[:5], TEXT) | dict.fromkeys(LEVEL_FIELDS, NUMBER),
     4: dict.fromkeys(rr.BRIEF_FIELDS[5:], TEXT),
     5: dict.fromkeys(("repository", "boxes", "ticket", "decisions", "skills", "data_access"), TEXT),
     7: {"tester": TEXT, "where": TEXT, "script": LINES},
@@ -87,6 +90,12 @@ def _list(value: Any, where: str) -> list:
 def _field(kind: str, name: str, value: Any) -> Any:
     if kind == TEXT:
         return _text(value, name)
+    if kind == NUMBER:
+        if value is None:
+            return 0
+        if type(value) is not int or not 0 <= value <= MAX_LEVEL:
+            raise RegistryError(f"{name} must be a whole number, 0 to clear it")
+        return value
     if kind == LINES:
         return [_text(v, name, required=True) for v in _list(value, name)]
     out = []
@@ -364,6 +373,7 @@ _BRIEF_COLS = (
     "system_approved_at",
     "drafted_at",
     *rr.BRIEF_FIELDS,
+    *LEVEL_FIELDS,
 )
 
 
@@ -386,7 +396,8 @@ def edit_packet(c: _Change, args: dict) -> dict:
     brief = _brief(c, item_id) if part in (1, 3, 4) else None
     stored = {} if part in (3, 4) else _part(c, item_id, part)
     old = {k: (brief or {}).get(k, "") for k in fields} if part in (3, 4) else stored
-    changed = {k: v for k, v in given.items() if old.get(k, "" if fields[k] == TEXT else []) != v}
+    empty = {TEXT: "", NUMBER: 0, LINES: [], ROWS: []}
+    changed = {k: v for k, v in given.items() if old.get(k, empty[fields[k]]) != v}
     if not changed:
         return {"changed": False, "version": c.version}
     approved = bool(
@@ -397,6 +408,8 @@ def edit_packet(c: _Change, args: dict) -> dict:
         c.need(c.owner_side(key), "the owner, the sponsor or the leader")
     elif approved:
         c.need(c.owner_side(key), "the owner, the sponsor or the leader, once it is approved,")
+    if part == 3:
+        _check_level(c, {k: changed.get(k, old.get(k) or 0) for k in LEVEL_FIELDS})
     if part in (3, 4):
         _save_brief(c, item_id, brief, changed)
     else:
@@ -411,6 +424,14 @@ def edit_packet(c: _Change, args: dict) -> dict:
         changed,
     )
     return {"changed": True, "version": rr.part_version(c.db, item_id, part)}
+
+
+def _check_level(c: _Change, level: dict) -> None:
+    brands, uses = (level[k] for k in LEVEL_FIELDS)
+    if bool(brands) != bool(uses):
+        raise RegistryError("set proof_brands and proof_uses together, or clear both")
+    if c.view.brands and brands > len(c.view.brands):
+        raise RegistryError(f"proof_brands is more than the roadmap's {len(c.view.brands)} brands")
 
 
 def _save_brief(c: _Change, item_id: str, brief: dict | None, changed: dict) -> None:

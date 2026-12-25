@@ -35,6 +35,7 @@ HIDDEN = "[hidden]"
 # Response fields that hold words a person or a file wrote. Ids and keys are not here.
 _FREE_TEXT = frozenset(
     [
+        "brands_used",
         "check",
         "detail",
         "exit",
@@ -104,14 +105,15 @@ class View:
 
     def __init__(self, db: RegistryDB, key: str, now: float) -> None:
         head = db.execute(
-            "SELECT id, roadmap_key, name, starts_on, timezone, people_json, leader "
+            "SELECT id, roadmap_key, name, starts_on, timezone, people_json, leader, brands_json "
             "FROM roadmap_roadmaps WHERE roadmap_key = ?",
             [key],
         )
         if not head:
             raise NotFound(f"no roadmap {key!r}")
         self.db = db
-        self.id, self.key, self.name, starts_on, zone, people, leader = head[0]
+        self.id, self.key, self.name, starts_on, zone, people, leader, brands = head[0]
+        self.brands: list[str] = json.loads(brands or "[]")
         self.zone = ZoneInfo(zone)
         self.today = datetime.fromtimestamp(now, self.zone).date()
         self.people = {p["id"]: p["name"] for p in json.loads(people or "[]")}
@@ -119,6 +121,9 @@ class View:
         self.links: dict[str, list[tuple[str, str]]] = {}  # row id -> (map key, job)
         self.work: dict[str, list[str]] = {}  # item key -> work ids
         self.initiative_ids: dict[str, str] = {}
+        self.levels: dict[str, tuple[int, int]] = {}  # item key -> (brands, uses)
+        self.usage: dict[str, list[dict]] = {}  # item key -> weekly records
+        self.value_sources: dict[tuple[str, date], str] = {}  # (initiative, day)
 
         initiatives, names = self._initiatives([self.id])
         item_rows = self._item_rows("i.roadmap_id IN ({marks})", [self.id])
@@ -229,6 +234,42 @@ class View:
     def _day(self, stamp: float) -> date | None:
         return self._on(stamp) if stamp else None
 
+    def _proofs(self, key: str, rows: list[dict]) -> list[rs.Proof]:
+        """One-day records as stored, and one proof for each week that reached the level."""
+        out = [
+            rs.Proof(self._on(p["at"]), bool(p["met"]), p["by"], p["source"])
+            for p in rows
+            if p["at"] and not p["week"]
+        ]
+        self.usage[key] = [p for p in rows if p["week"]]
+        brands, uses = self.levels.get(key, (0, 0))
+        if not (brands and uses):
+            return out
+        for week, found in self.weeks(key).items():
+            passed = [p for p in found.values() if p["uses"] >= uses]
+            if len(passed) >= brands:
+                arrived = max(self._on(p["at"]) for p in passed)
+                sources = ", ".join(sorted({p["source"] for p in passed}))
+                day = min(week + timedelta(days=6), arrived)
+                out.append(rs.Proof(day, True, f"{len(passed)} brands", sources))
+        return out
+
+    def weeks(self, key: str) -> dict[date, dict[str, dict]]:
+        """Each week's highest record of each brand, brands of the roadmap's list only."""
+        listed = {b.casefold() for b in self.brands}
+        out: dict[date, dict[str, dict]] = {}
+        for p in self.usage.get(key, []):
+            brand = p["by"].casefold()
+            if listed and brand not in listed:
+                continue
+            found = out.setdefault(_required(p["week"]), {})
+            if brand not in found or (p["uses"], -p["at"]) > (
+                found[brand]["uses"],
+                -found[brand]["at"],
+            ):
+                found[brand] = p
+        return out
+
     def _map_links(self, db: RegistryDB, owner_ids: list[str]) -> None:
         """The Map jobs of initiatives or items, by row id."""
         for link in _rows(
@@ -276,10 +317,11 @@ class View:
         values = _by(
             _rows(
                 self.db,
-                "SELECT initiative_id, measured_on, measured_value FROM roadmap_measure_values "
+                "SELECT initiative_id, measured_on, measured_value, source "
+                "FROM roadmap_measure_values "
                 "WHERE initiative_id IN ({marks})",
                 [r["id"] for r in rows],
-                ("id", "on", "value"),
+                ("id", "on", "value", "source"),
             ),
             "id",
         )
@@ -298,6 +340,8 @@ class View:
                 )
             if r["roadmap"] == self.id:
                 self.initiative_ids[r["key"]] = r["id"]
+                for v in values.get(r["id"], []):
+                    self.value_sources[r["key"], _required(v["on"])] = v["source"]
             out.append(
                 rs.Initiative(
                     key=names[r["id"]],
@@ -365,10 +409,14 @@ class View:
             "note",
             "system_approved_by",
             "system_approved_at",
+            "proof_brands",
+            "proof_uses",
         )
         briefs = child("roadmap_briefs", ", ".join(brief_cols), brief_cols)
         proofs = child(
-            "roadmap_proofs", "seen_at, used_by, met, source", ("at", "by", "met", "source")
+            "roadmap_proofs",
+            "seen_at, used_by, met, source, week_on, uses",
+            ("at", "by", "met", "source", "week", "uses"),
         )
         tests = child(
             "roadmap_user_tests",
@@ -405,6 +453,7 @@ class View:
             brief = rs.Brief()
             if row_id in briefs:
                 b = briefs[row_id][0]
+                self.levels[key] = (b.pop("proof_brands"), b.pop("proof_uses"))
                 brief = rs.Brief(
                     drafted_on=self._day(b.pop("drafted_at")),
                     approved_on=self._day(b.pop("approved_at"))
@@ -444,11 +493,7 @@ class View:
                     requirements=content.get(2, {}),
                     setup=content.get(5, {}),
                     test_plan=content.get(7, {}),
-                    proofs=[
-                        rs.Proof(self._on(p["at"]), bool(p["met"]), p["by"], p["source"])
-                        for p in proofs.get(row_id, [])
-                        if p["at"]
-                    ],
+                    proofs=self._proofs(key, proofs.get(row_id, [])),
                     tests=sorted(
                         (
                             rs.UserTest(
@@ -1338,7 +1383,12 @@ def initiative_page(view: View, key: str, access: AccessContext, fleet: dict) ->
     measure = None if rm.children.get(key) else view.measure(key)
     if measure and ini.measure:
         measure["values"] = [
-            {"on": on, "value": v, "expected": rm.expected_on(key, on)}
+            {
+                "on": on,
+                "value": v,
+                "expected": rm.expected_on(key, on),
+                "source": view.value_sources.get((key, on), ""),
+            }
             for on, v in sorted(ini.measure.values)
             if on <= view.today
         ]
@@ -1382,9 +1432,25 @@ def initiative_page(view: View, key: str, access: AccessContext, fleet: dict) ->
 
 def _proof(view: View, key: str) -> dict:
     item, z = view.rm.all_items[key], view.rm.state(key)
+    brands, uses = view.levels.get(key, (0, 0))
+    # The latest week that holds any use, up to today.
+    weeks = {
+        week: found
+        for week, found in view.weeks(key).items()
+        if week <= view.today and any(p["uses"] for p in found.values())
+    }
+    latest = max(weeks, default=None)
+    counted = list(weeks[latest].values()) if latest else []
     return {
         "check": item.brief.proof_check,
         "level": item.brief.proof_level,
+        "brands_needed": brands or None,
+        "uses_needed": uses or None,
+        "brands_total": len(view.brands) or None,
+        "week": latest,
+        # Brands that reached the level that week, and brands with any use.
+        "brands_passed": sum(1 for p in counted if uses and p["uses"] >= uses),
+        "brands_used": sorted(p["by"] for p in counted if p["uses"]),
         "last_seen": z.last_seen,
         "records": [
             {"on": p.seen_on, "used_by": p.used_by, "met": p.met, "source": p.source}
@@ -1464,7 +1530,8 @@ def milestone_version(db: RegistryDB, row_id: str) -> str:
 
 
 def brief_version(db: RegistryDB, item_id: str) -> str:
-    sql = f"SELECT status, {', '.join(BRIEF_FIELDS)} FROM roadmap_briefs WHERE item_id = ?"  # noqa: S608
+    cols = ("status", *BRIEF_FIELDS, "proof_brands", "proof_uses")
+    sql = f"SELECT {', '.join(cols)} FROM roadmap_briefs WHERE item_id = ?"  # noqa: S608
     return _row_version(db, sql, [item_id])
 
 
@@ -1580,6 +1647,8 @@ def packet(
             "journey": brief.journey,
             "proof_check": brief.proof_check,
             "proof_level": brief.proof_level,
+            "proof_brands": view.levels.get(key, (0, 0))[0] or None,
+            "proof_uses": view.levels.get(key, (0, 0))[1] or None,
             "outcome_check": brief.outcome_check,
             "status": z.brief,
             "approved_by": view.person(brief.approved_by),

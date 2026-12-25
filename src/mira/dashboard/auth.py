@@ -58,6 +58,8 @@ _REGISTRY_TOKEN = "/api/registry/token"
 # CI merge reports. The route verifies its repo-scoped registry JWT itself.
 _REGISTRY_OBSERVE_MERGE = "/api/registry/observe-merge"
 _TICKET_INTAKE = "/api/registry/ticket-dispatch/intake"
+# Each verifies its own registry token, as observe-merge does.
+_ROADMAP_FEED = ("/api/registry/roadmap-proof", "/api/registry/roadmap-values")
 
 
 class LoginRequest(BaseModel):
@@ -349,7 +351,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if not request.url.path.startswith("/api/"):
             return await call_next(request)
         if (
-            request.url.path in (_REGISTRY_TOKEN, _REGISTRY_OBSERVE_MERGE, _TICKET_INTAKE)
+            request.url.path
+            in (_REGISTRY_TOKEN, _REGISTRY_OBSERVE_MERGE, _TICKET_INTAKE, *_ROADMAP_FEED)
             and request.method == "POST"
         ):
             return await call_next(request)
