@@ -380,8 +380,9 @@ def _split_string(text: str) -> list[str]:
 
 def _unwrap(words: list[str], folder: str = "") -> tuple[list[str], str]:
     """A command without its wrappers, and the folder it runs in when the shell is in ``folder``."""
+    split = False  # Whether ``env -S`` made these words, also when they hold more wrappers.
     while words and (name := os.path.basename(words[0])) in _WRAPPERS:
-        words, start, split = words[1:], folder, False
+        words, start = words[1:], folder
         while words and (words[0].startswith("-") or _ASSIGN.fullmatch(words[0])):
             if name == "env" and (text := _ENV_SPLIT.fullmatch(words[0])):
                 given = text["short"] or (text["long"] or "")[1:]
@@ -400,8 +401,8 @@ def _unwrap(words: list[str], folder: str = "") -> tuple[list[str], str]:
             words = words[size:]
         if name == "timeout":
             words = words[1:]
-        if split and words and words[0] in ("cd", "pushd", "popd"):
-            words = []  # ``env`` starts a program, so the shell stays in its folder.
+    if split and words and os.path.basename(words[0]) in ("cd", "pushd", "popd"):
+        words = []  # ``env`` starts a program, so the shell stays in its folder.
     return words, folder
 
 
