@@ -67,6 +67,9 @@ def _undo_016(db: RegistryDB) -> None:
     db.execute("ALTER TABLE registry_jev_calls DROP COLUMN after_first_ms")
     db.execute("ALTER TABLE registry_ticket_assignments DROP COLUMN started_at")
     db.execute("ALTER TABLE registry_workstation_pools DROP COLUMN ahead_read_at")
+    db.execute("ALTER TABLE roadmap_items DROP COLUMN file_proposed")
+    for column in ("file_proposed", "decided_question"):
+        db.execute(f"ALTER TABLE roadmap_milestones DROP COLUMN {column}")
 
     for table in _NEW_TABLES:
         db.execute(f"DROP TABLE IF EXISTS {table}")

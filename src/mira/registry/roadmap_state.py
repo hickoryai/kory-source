@@ -112,6 +112,7 @@ class UserTest:
     passed: bool
     tester: str = ""
     note: str = ""
+    tested_at: float = 0.0  # orders tests of one day
 
 
 @dataclass(frozen=True)
@@ -339,7 +340,7 @@ class Roadmap:
         if item.shipped_on is not None and item.shipped_on <= today:
             state = SHIPPED
             unused = (today - item.shipped_on).days
-            tests = sorted((t for t in item.tests if t.tested_on <= today), key=_tested)
+            tests = sorted((t for t in item.tests if t.tested_on <= today), key=test_order)
             test = ("pass" if tests[-1].passed else "fail") if tests else "run"
             met = [p.seen_on for p in item.proofs if p.met and p.seen_on <= today]
             last_seen = max(met) if met else None
@@ -996,8 +997,9 @@ class Roadmap:
         return [row for _, _, row in sorted(ranked, key=lambda r: r[:2])]
 
 
-def _tested(test: UserTest) -> date:
-    return test.tested_on
+def test_order(test: UserTest) -> tuple[date, float, bool, str, str]:
+    """Oldest first; the last one is the verdict. At the same time, a fail is last."""
+    return test.tested_on, test.tested_at, not test.passed, test.tester, test.note
 
 
 def amount(value: float, unit: str) -> str:

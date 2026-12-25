@@ -526,6 +526,25 @@ def test_the_latest_user_test_counts():
     assert made.state("a").test == "fail"
 
 
+@pytest.mark.parametrize(
+    ("tests", "verdict"),
+    [
+        (
+            [rs.UserTest(ago(1), False, tested_at=1.0), rs.UserTest(ago(1), True, tested_at=2.0)],
+            "pass",
+        ),
+        (
+            [rs.UserTest(ago(1), True, tested_at=1.0), rs.UserTest(ago(1), False, tested_at=2.0)],
+            "fail",
+        ),
+        ([rs.UserTest(ago(1), False), rs.UserTest(ago(1), True)], "fail"),
+    ],
+)
+def test_same_day_user_tests_have_one_order(tests, verdict):
+    for listed in (tests, tests[::-1]):
+        assert roadmap(item(shipped_on=ago(10), tests=listed)).state("a").test == verdict
+
+
 def test_an_equal_date_is_not_past():
     day = date(2030, 8, 1)
     pair = (item("a", due=day), item("b", due=day))

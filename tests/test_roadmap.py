@@ -969,3 +969,90 @@ def test_every_route_is_presented_through_a_read_only_connection():
 
     assert roadmap_api.router.routes
     assert all(isinstance(r, WorkPresentedRoute) for r in roadmap_api.router.routes)
+
+
+def marks(reg) -> list:
+    return [
+        reg.db.execute("SELECT proposed FROM roadmap_items WHERE item_key = 'cp-weekend'")[0][0],
+        reg.db.execute("SELECT proposed FROM roadmap_milestones WHERE milestone_key = 'M1'")[0][0],
+    ]
+
+
+def proposed_files(flag: bool) -> list[dict]:
+    changed = files()
+    for top in changed[1]["initiatives"]:
+        for ini in top.get("initiatives", []):
+            for item in ini["items"]:
+                if item["key"] == "cp-weekend":
+                    item["proposed"] = flag
+    changed[1]["milestones"][0]["proposed"] = flag
+    return changed
+
+
+def clear_marks(reg) -> None:
+    reg.db.execute("UPDATE roadmap_items SET proposed = 0 WHERE item_key = 'cp-weekend'")
+    reg.db.execute("UPDATE roadmap_milestones SET proposed = 0 WHERE milestone_key = 'M1'")
+
+
+def test_a_reload_leaves_a_proposed_mark_cleared_in_place(reg):
+    load(reg, proposed_files(True))
+    clear_marks(reg)
+    counts = load(reg, proposed_files(True))[1]["counts"]
+    assert marks(reg) == [0, 0]
+    assert counts["items"]["changed"] == counts["milestones"]["changed"] == 0
+
+    # The file's own flag still counts when it changes.
+    load(reg, proposed_files(False))
+    load(reg, proposed_files(True))
+    assert marks(reg) == [1, 1]
+
+
+def test_a_row_from_before_the_file_flag_was_stored_can_only_lose_its_mark(reg):
+    load(reg, proposed_files(True))
+    clear_marks(reg)
+    for table in ("items", "milestones"):
+        reg.db.execute(f"UPDATE roadmap_{table} SET file_proposed = -1")
+    load(reg, proposed_files(True))
+    assert marks(reg) == [0, 0]
+
+    for table in ("items", "milestones"):
+        reg.db.execute(f"UPDATE roadmap_{table} SET proposed = 1, file_proposed = -1")
+    load(reg, proposed_files(False))
+    assert marks(reg) == [0, 0]
+
+
+def test_an_old_decision_result_does_not_settle_a_new_question(reg):
+    load(reg)
+    reg.db.execute(
+        "UPDATE roadmap_milestones SET decision_result = 'Go' WHERE milestone_key = 'M1'"
+    )
+    first = files()[1]["milestones"][0]["decision"]["question"]
+
+    def shown(question: str) -> str:
+        changed = files()
+        changed[1]["milestones"][0]["decision"]["question"] = question
+        load(reg, changed)
+        view = roadmap_read.View(reg.db, "library", NOW[0])
+        return next(m for m in view.rm.milestones if m.key == "M1").decision_result
+
+    assert shown(first) == "Go"
+    assert shown("Buy a second van?") == ""
+    assert shown("Buy a third van?") == ""
+    stored = "SELECT decision_result FROM roadmap_milestones WHERE milestone_key = 'M1'"
+    assert one(reg, stored) == "Go"
+    assert shown(first) == "Go"
+
+
+def test_tests_stored_at_the_same_time_read_in_one_order(reg):
+    load(reg)
+    cards = row_id(reg, "cp-cards")
+    for results in (("fail", "pass"), ("pass", "fail")):
+        reg.db.execute("DELETE FROM roadmap_user_tests")
+        for i, result in enumerate(results):
+            reg.db.execute(
+                "INSERT INTO roadmap_user_tests (id, item_id, result, tested_at) "
+                "VALUES (?, ?, ?, ?)",
+                [f"t{i}", cards, result, at("2031-02-13")],
+            )
+        view = roadmap_read.View(reg.db, "library", NOW[0])
+        assert [t.passed for t in view.rm.all_items["cp-cards"].tests] == [True, False]
