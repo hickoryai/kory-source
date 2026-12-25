@@ -571,6 +571,7 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
         "measure_target",
         "measure_source",
         "sort_order",
+        "dropped",
     )
     have = {
         row["initiative_key"]: row
@@ -594,6 +595,7 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
             "measure_target": measure["target"],
             "measure_source": measure["source"],
             "sort_order": ini["order"],
+            "dropped": 0,
         }
         if old is None or old["file_owner"] != ini["owner"]:
             values["owner"] = values["file_owner"] = ini["owner"]
@@ -777,7 +779,7 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
         for row in _rows(
             db,
             "roadmap_initiatives",
-            ("id", "initiative_key", "parent_id"),
+            ("id", "initiative_key", "parent_id", "dropped"),
             "roadmap_id = ?",
             [roadmap_id],
         )
@@ -804,6 +806,9 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
     for row_id, row in gone.items():
         if row_id in holding:
             report["kept_initiatives"].append(row["initiative_key"])
+            if not row["dropped"]:
+                _update(db, "roadmap_initiatives", row_id, {"dropped": 1})
+                counts["initiatives"]["changed"] += 1
             continue
         _delete(db, "roadmap_measure_values", "initiative_id", row_id)
         _delete(db, "roadmap_map_links", "owner_id", row_id)
@@ -824,6 +829,7 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
         "decision_owner",
         "decision_result",
         "sort_order",
+        "dropped",
     )
     have = {
         row["milestone_key"]: row
@@ -838,6 +844,7 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
             "decision_question": ms["question"],
             "decision_owner": ms["decider"],
             "sort_order": ms["order"],
+            "dropped": 0,
         }
         dated = {"due_on": ms["date"], "file_on": ms["date"], "proposed": ms["proposed"]}
         if old is None:
@@ -857,6 +864,9 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
             "SELECT 1 FROM roadmap_date_moves WHERE subject_id = ?", [row["id"]]
         ):
             report["kept_milestones"].append(key)
+            if not row["dropped"]:
+                _update(db, "roadmap_milestones", row["id"], {"dropped": 1})
+                counts["milestones"]["changed"] += 1
             continue
         _delete(db, "roadmap_milestones", "id", row["id"])
         counts["milestones"]["removed"] += 1

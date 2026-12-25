@@ -136,6 +136,17 @@ def test_a_forecast_past_the_next_milestone_is_off_track():
     assert made.track("i").as_dict() == {"word": "Off track", "fact": "moves M1 to Jun 24"}
 
 
+def test_every_milestone_on_the_next_date_can_put_track_off():
+    day = date(2030, 6, 20)
+    milestones = [
+        rs.Milestone(key="M1", name="One", due_on=day, order=0),
+        rs.Milestone(key="M2", name="Two", due_on=day, order=1),
+    ]
+    late = item("d", due=ago(2), kind=rs.DELIVERABLE, milestone="M2")
+    made = roadmap(late, item("c", due=ago(1)), milestones=milestones)
+    assert made.track("i").as_dict() == {"word": "Off track", "fact": "moves M2 to Jun 24"}
+
+
 def test_forecast_follows_a_slipped_need_by_a_week():
     first = item("a", due=ago(2))
     after = item("b", due=date(2030, 6, 12))

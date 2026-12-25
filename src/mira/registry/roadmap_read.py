@@ -165,7 +165,7 @@ class View:
                 db,
                 "SELECT milestone_key, name, summary, due_on, proposed, journey_json, "
                 "decision_question, decision_owner, decision_result, sort_order "
-                "FROM roadmap_milestones WHERE roadmap_id IN ({marks})",
+                "FROM roadmap_milestones WHERE dropped = 0 AND roadmap_id IN ({marks})",
                 [self.id],
                 (
                     "key",
@@ -239,7 +239,7 @@ class View:
             "i.goal, i.owner, i.starts_on, i.ends_on, i.measure_name, i.measure_unit, "
             "i.measure_start, i.measure_target, i.measure_source, i.sort_order "
             "FROM roadmap_initiatives i JOIN roadmap_roadmaps r ON r.id = i.roadmap_id "
-            "WHERE i.roadmap_id IN ({marks})",
+            "WHERE i.dropped = 0 AND i.roadmap_id IN ({marks})",
             roadmap_ids,
             (
                 "id",
@@ -825,20 +825,19 @@ def changes(view: View, since: str = "friday") -> dict:
 # ── the views ────────────────────────────────────────────────────────
 
 
-def list_roadmaps(db: RegistryDB, now: float) -> list[dict]:
+def list_roadmaps(db: RegistryDB, now: float, access: AccessContext) -> list[dict]:
     out = []
     for (key,) in db.execute("SELECT roadmap_key FROM roadmap_roadmaps ORDER BY name, roadmap_key"):
         view = View(db, key, now)
-        out.append(
-            {
-                "key": key,
-                "name": view.name,
-                "starts_on": view.starts_on,
-                "initiatives": len(view.rm.initiatives),
-                "items": len(view.rm.items),
-                "needs_you": len(view.rm.needs_you()),
-            }
-        )
+        row = {
+            "key": key,
+            "name": view.name,
+            "starts_on": view.starts_on,
+            "initiatives": len(view.rm.initiatives),
+            "items": len(view.rm.items),
+            "needs_you": len(view.rm.needs_you()),
+        }
+        out.append(view.readable_text(row, access))
     return out
 
 

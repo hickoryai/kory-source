@@ -10,11 +10,13 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 
 from mira.registry import roadmap_read
-from mira.registry.api import PresentedRoute, _access, _actor, _call, _reg
+from mira.registry.api import WorkPresentedRoute, _access, _actor, _call, _reg
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/registry/roadmaps", tags=["roadmap"], route_class=PresentedRoute)
+router = APIRouter(
+    prefix="/api/registry/roadmaps", tags=["roadmap"], route_class=WorkPresentedRoute
+)
 
 MAX_RANGE_DAYS = 800
 # What the views need of a live session. Nothing else leaves the Agents page's rows.
@@ -57,7 +59,7 @@ def roadmaps(request: Request) -> list[dict]:
     _actor(request)
     reg = _reg()
     with reg.work_reader() as reader, reader.db.transaction(snapshot=True):
-        return roadmap_read.list_roadmaps(reader.db, reg.clock())
+        return roadmap_read.list_roadmaps(reader.db, reg.clock(), _access(request))
 
 
 @router.get("/{key}/today")

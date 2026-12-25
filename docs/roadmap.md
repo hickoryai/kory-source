@@ -81,7 +81,7 @@ The load file can also carry a written conflict.
   change made elsewhere stays. Each changed item or milestone date and each
   changed item or initiative owner is kept in history.
 - A row that the file no longer lists is removed. A row with history is kept and
-  named in `kept_items`, `kept_initiatives` or `kept_milestones`. A kept item
+  named in `kept_items`, `kept_initiatives` or `kept_milestones`. A kept row
   is off the plan: no view or verdict counts it until a file lists it again.
   A measure value the file stops listing is removed too, so keep every value
   the file should still count. A kept item loses the conflict note the file

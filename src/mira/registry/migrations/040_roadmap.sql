@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS roadmap_initiatives (
     measure_target DOUBLE PRECISION NOT NULL DEFAULT 0,
     measure_source TEXT NOT NULL DEFAULT '',
     sort_order BIGINT NOT NULL DEFAULT 0,
+    -- 1 = the file no longer lists it: kept for its history, off the plan.
+    dropped BIGINT NOT NULL DEFAULT 0,
     UNIQUE (roadmap_id, initiative_key)
 );
 
@@ -76,6 +78,8 @@ CREATE TABLE IF NOT EXISTS roadmap_milestones (
     decision_result TEXT NOT NULL DEFAULT '',
     decided_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     sort_order BIGINT NOT NULL DEFAULT 0,
+    -- 1 = the file no longer lists it: kept for its history, off the plan.
+    dropped BIGINT NOT NULL DEFAULT 0,
     UNIQUE (roadmap_id, milestone_key)
 );
 

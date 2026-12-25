@@ -892,3 +892,80 @@ def test_a_calendar_past_the_last_day_is_refused(reg):
     load(reg)
     response = client(reg).get("/api/registry/roadmaps/library/calendar?start=9999-12-31")
     assert response.status_code == 400
+
+
+def without_initiative(payloads: list[dict], key: str) -> list[dict]:
+    """``payloads`` with one library initiative and its items gone from the plan."""
+    changed = copy.deepcopy(payloads)
+    gone = []
+    for top in changed[1]["initiatives"]:
+        below = top.get("initiatives", [])
+        gone += [i["key"] for ini in below if ini["key"] == key for i in ini.get("items", [])]
+        top["initiatives"] = [ini for ini in below if ini["key"] != key]
+    assert gone
+    for item in gone:
+        changed = without(changed, item)
+    return changed
+
+
+def test_a_kept_initiative_leaves_the_plan_until_listed_again(reg):
+    load(reg)
+    facts(reg)
+
+    report = load(reg, without_initiative(files(), "desk"))[1]
+    assert report["kept_initiatives"] == ["desk"]
+    view = roadmap_read.View(reg.db, "library", NOW[0])
+    assert "desk" not in view.rm.initiatives
+    assert "desk" not in [r.get("initiative") for r in view.rm.needs_you()]
+    api = client(reg)
+    assert api.get("/api/registry/roadmaps/library/initiatives/desk").status_code == 404
+    again = load(reg, without_initiative(files(), "desk"))[1]
+    assert again["counts"]["initiatives"]["changed"] == 0
+
+    load(reg)
+    assert "desk" in roadmap_read.View(reg.db, "library", NOW[0]).rm.initiatives
+
+
+def test_a_kept_milestone_leaves_the_plan_until_listed_again(reg):
+    load(reg)
+    reg.db.execute(
+        "UPDATE roadmap_milestones SET decision_result = 'Go' WHERE milestone_key = 'M1'"
+    )
+    changed = files()
+    changed[1]["milestones"] = [m for m in changed[1]["milestones"] if m["key"] != "M1"]
+    for top in changed[1]["initiatives"]:
+        for ini in top.get("initiatives", []):
+            for item in ini["items"]:
+                if item.get("milestone") == "M1":
+                    del item["milestone"]
+
+    report = load(reg, changed)[1]
+    assert report["kept_milestones"] == ["M1"]
+    view = roadmap_read.View(reg.db, "library", NOW[0])
+    assert [m.key for m in view.rm.milestones] == ["M2"]
+    assert view.rm.next_milestone().key == "M2"
+    assert load(reg, changed)[1]["counts"]["milestones"]["changed"] == 0
+
+    load(reg)
+    assert [m.key for m in roadmap_read.View(reg.db, "library", NOW[0]).rm.milestones] == [
+        "M1",
+        "M2",
+    ]
+
+
+def test_the_roadmap_list_does_not_name_hidden_tickets(reg):
+    work(reg, "LIB-1", "Done")
+    changed = files()
+    changed[1]["roadmap"]["name"] = "Libraries after LIB-1"
+    load(reg, changed)
+    reg.db.execute("UPDATE registry_work SET corpus_id = 'private'")
+    names = {r["key"]: r["name"] for r in client(reg).get("/api/registry/roadmaps").json()}
+    assert "LIB-1" not in names["library"] and names["library"].startswith("Libraries after")
+
+
+def test_every_route_is_presented_through_a_read_only_connection():
+    from mira.registry import roadmap_api
+    from mira.registry.api import WorkPresentedRoute
+
+    assert roadmap_api.router.routes
+    assert all(isinstance(r, WorkPresentedRoute) for r in roadmap_api.router.routes)
