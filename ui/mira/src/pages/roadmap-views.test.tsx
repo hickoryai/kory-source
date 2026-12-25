@@ -293,6 +293,14 @@ describe("Team and fleets", () => {
     expect(screen.queryByText("Offline")).toBeNull()
   })
 
+  it("names another person's agent in the box owner's panel", async () => {
+    mount("/roadmap?view=team&pick=who:pat")
+    const guest = { ...PAT.sessions[0], id: "s3", owner: "sam", workstation: "box-2", workstation_id: "w2" }
+    vi.mocked(roadmapViewsApi.person).mockResolvedValue({ ...PERSON, sessions: [...PAT.sessions, guest] })
+    const panel = () => screen.getByRole("complementary", { name: "Details" })
+    await vi.waitFor(() => expect(within(panel()).getByText("Sam · box-2")).toBeTruthy())
+  })
+
   it("keeps linked work in the person panel when its items cannot load", async () => {
     const { calendar } = mount("/roadmap?view=team&pick=who:pat")
     calendar.mockRejectedValue(new Error("down"))

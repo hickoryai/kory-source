@@ -40,10 +40,15 @@ interface SessionRowProps {
   owner: string
 }
 
-function SessionRow({ row, items, className, owner }: SessionRowProps) {
+/** The name of whoever runs a session on someone else's box, or "" for the owner's own. */
+function useGuest(owner: string) {
   const { people } = useRoadmap()
-  const other = row.session && !same(row.session.owner, owner) ? row.session.owner : ""
-  const guest = other && (people.find((p) => same(p.id, other))?.name ?? other)
+  return (session: Session | null) =>
+    !session || same(session.owner, owner) ? "" : (people.find((p) => same(p.id, session.owner))?.name ?? session.owner)
+}
+
+function SessionRow({ row, items, className, owner }: SessionRowProps) {
+  const guest = useGuest(owner)(row.session)
   if (!row.session)
     return (
       <div className={className}>
@@ -472,6 +477,7 @@ function Fact({ name, value }: { name: string; value: React.ReactNode }) {
 /** The content of the person panel: now, what they own and what agents work on. */
 export function PersonContent({ roadmap, data, onOpen }: { roadmap: string; data: PersonData; onOpen: () => void }) {
   const { items } = useItems(roadmap)
+  const guestOf = useGuest(data.person.id)
   // Every linked key stays, also one the loaded items cannot name.
   const working = data.sessions.flatMap((s) => s.items.map((key) => ({ s, key })))
   return (
@@ -504,10 +510,11 @@ export function PersonContent({ roadmap, data, onOpen }: { roadmap: string; data
       <h4>Agents work on</h4>
       {working.map(({ s, key }) => {
         const item = items.get(key)
+        const where = [guestOf(s), s.workstation].filter(Boolean).join(" · ")
         return item ? (
-          <ItemRow key={`${s.id}|${key}`} item={item} right={s.workstation} />
+          <ItemRow key={`${s.id}|${key}`} item={item} right={where} />
         ) : (
-          <Unnamed key={`${s.id}|${key}`} item={key} title="Linked work" right={s.workstation} />
+          <Unnamed key={`${s.id}|${key}`} item={key} title="Linked work" right={where} />
         )
       })}
       {!working.length && <p className="quiet">{data.sessions.length ? "No agent work linked." : "Nothing now."}</p>}
