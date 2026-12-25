@@ -8,6 +8,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **The review worker hands assigned tickets to the relay.** With `KORY_CODE_ROOT`
+  set, it asks the relay on its machine every 20 seconds to take the tickets
+  assigned to that workstation. The relay claims and starts them. A slow ticket
+  delays no other ticket and no review. A relay that is not set up for tickets
+  starts nothing. `KORY_SOURCE_WORKER_TICKETS=0` stops it.
+- **A ticket that cannot start no longer holds up newer ones.** A workstation that
+  gives a ticket back is offered the next one and waits before it gets that ticket
+  again: one minute, and up to 30 after failed launches in a row (migration 045).
+  See `docs/ticket-dispatch.md`.
 - **Roadmap milestones, work packets and write actions.** The Roadmap page gets
   the Milestones view and a work packet page, with prepared chat messages for
   each action. New agent tools read a roadmap and change owners, dates, work

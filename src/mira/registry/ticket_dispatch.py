@@ -55,6 +55,11 @@ ProgressState = Literal[
 REPORT_FRESH_SECONDS = 90
 STALL_SECONDS = 300
 WAKE_GRACE_SECONDS = 180
+# How long a workstation is not offered a ticket it could not start. Only failed
+# launches in a row make the wait longer.
+RELEASE_WAIT_SECONDS = 60
+MAX_RELEASE_WAIT_SECONDS = 1800
+WARN_LAUNCH_FAILURES = 3
 # States a session with no pull request may report once its work is over.
 NO_PR_STATES = ("stopped", "pr_missing", "session_idle")
 NOTHING_CHANGED = "The install changed nothing, but the repository is not current"
@@ -81,9 +86,13 @@ COLUMNS = (
     "wake_progress",
     "wake_at",
     "stall_reason",
+    "released_by",
+    "release_count",
+    "retry_at",
     "created_at",
     "updated_at",
 )
+NO_RELEASE = {"released_by": "", "release_count": 0, "retry_at": 0}
 SELECT = f"SELECT {', '.join(COLUMNS)} FROM registry_ticket_assignments"
 
 
@@ -587,6 +596,10 @@ class TicketDispatch:
             return None
         return self._grant(box, repo)
 
+    def _waiting(self, workstation_id: str, row: dict) -> bool:
+        """Whether this box gave the ticket back too recently to have it again."""
+        return row["released_by"] == workstation_id and self.net.clock() < row["retry_at"]
+
     def candidate(self, row: dict) -> tuple[str, str, str] | None:
         """The box for this ticket now. Claim rechecks under lock.
 
@@ -599,6 +612,8 @@ class TicketDispatch:
         if dedicated_workstations():
             return self._pool_candidate(row)
         for workstation_id in self.config.candidates:
+            if self._waiting(workstation_id, row):
+                continue
             if not (grant := self._eligible_grant(workstation_id, row)):
                 continue
             box = self.boxes._get(workstation_id)
@@ -629,6 +644,8 @@ class TicketDispatch:
             )
         }
         for workstation_id in dedicated_workstations() | switched_on:
+            if self._waiting(workstation_id, row):
+                continue
             grant = self._eligible_grant(workstation_id, row)
             if grant and self._free_checkout(workstation_id):
                 grants[workstation_id] = grant
@@ -771,6 +788,7 @@ class TicketDispatch:
                 ticket=issue["identifier"],
                 ticket_url=issue["url"],
                 stall_reason="",
+                **(NO_RELEASE if row["released_by"] != workstation_id else {}),
             )
             worker_pool.record_start(self.boxes, f"ticket:{row['claim_id']}", workstation_id)
             return {**self._worker_view(row), "launch_allowed": True}
@@ -913,7 +931,7 @@ class TicketDispatch:
                         )
                     )
                 # The worker durably fences this claim before sending this receipt.
-                return self.view(self._update(row, status="released", stall_reason=reason))
+                return self.view(self._release(row, reason))
             session = self.net._get_session(session_id)
             if session is None:
                 raise StartRefused("registration_pending", "Session has not registered yet", 409)
@@ -930,8 +948,34 @@ class TicketDispatch:
                 started_at=self.net.clock(),
                 progress_at=self.net.clock(),
                 stall_reason="",
+                **NO_RELEASE,
             )
             return self.view(row)
+
+    def _release(self, row: dict, reason: str) -> dict:
+        """Queue the ticket again, and let newer ones go first on this box."""
+        failures, wait = row["release_count"], RELEASE_WAIT_SECONDS
+        if reason == "launch_failed":
+            failures += 1
+            # The exponent is capped so that a long run of failures stays a small number.
+            wait = min(wait * 2 ** min(failures - 1, 10), MAX_RELEASE_WAIT_SECONDS)
+            if failures >= WARN_LAUNCH_FAILURES:
+                logger.warning(
+                    "Ticket %s failed to launch %d times in a row on workstation %s; "
+                    "next offer there in %d seconds",
+                    row["ticket"],
+                    failures,
+                    row["workstation_id"],
+                    wait,
+                )
+        return self._update(
+            row,
+            status="released",
+            stall_reason=reason,
+            released_by=row["workstation_id"],
+            release_count=failures,
+            retry_at=self.net.clock() + wait,
+        )
 
     def _finished(self, row: dict) -> bool:
         """Shipped, or an update job whose started session had nothing to change."""

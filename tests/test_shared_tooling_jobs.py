@@ -621,6 +621,8 @@ def test_a_released_job_beside_a_running_one_keeps_its_ticket(world, target):
     world.change(wanted)
     world.report(running, "stopped")
     world.service.reconcile()
+    assert world.offers() == []  # Its failed launch was less than a minute ago.
+    world.net.clock.now += 60
     assert world.offers() == [first["assignment_id"]]
     assert world.claim(kept)["launch_allowed"]
     assert {job["id"] for job in world.push()} == set(jobs)

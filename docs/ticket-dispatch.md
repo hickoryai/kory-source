@@ -5,8 +5,8 @@ and stable Linear issue UUID. A workstation relay owns the local session and
 Auto-ship grant. Ticket dispatch is on by default and starts work only once the
 organization, repositories and workstations below are configured and an owner
 has authorized the repository. See [Stopping dispatch](#stopping-dispatch) for
-the kill switch. The existing review worker keeps polling its review queue
-independently.
+the kill switch. The review worker asks the relay to take assigned tickets, beside
+its review polling. See [The worker asks, the relay claims](#the-worker-asks-the-relay-claims).
 
 ## Configuration
 
@@ -69,6 +69,21 @@ switch is on each of those. `KORY_SOURCE_TICKET_WORKSTATIONS` is not used.
 **Without it**, a ticket goes to the first workstation in
 `KORY_SOURCE_TICKET_WORKSTATIONS` with a free seat, and account reports are not
 read.
+
+### After a ticket is given back
+
+A workstation that sends a `not_started` receipt is not offered that ticket again
+until a wait ends, and cannot claim it. Meanwhile it is offered the next ticket,
+and another workstation may take the released one at once.
+
+| Reason | Wait |
+| --- | --- |
+| `launch_failed` | 1 minute, doubling with each failed launch in a row there, up to 30 minutes. |
+| `capacity_lost`, `policy_denied` | 1 minute each time. They do not change the count of failed launches. |
+
+A started session, or a claim by another workstation, clears the count and the
+wait. Source remembers only the last workstation that gave a ticket back. From the
+third failed launch in a row it logs a warning.
 
 ## Stopping dispatch
 
@@ -297,7 +312,43 @@ checks for other work even when the original matches. Policy checks leave the
 assignment untouched. An unknown start outcome holds the claim until the
 worker reconciles it using the receipt contract below.
 
+## The worker asks, the relay claims
+
+On a workstation with a relay, the relay is the only one that claims a ticket. It
+polls Source, claims, starts the session and sends receipts and progress, but only
+when asked on its loopback route. `python -m mira.auto_review.worker` asks it when
+`KORY_CODE_ROOT` names the relay's data folder and the relay is on the same machine.
+The worker calls none of Source's ticket routes and starts no session.
+
+`POST /api/internal/ticket-dispatch` on the relay takes the
+`X-Kory-Source-Workstation-Association` header with the token from
+`workstation/association.json`, and one of two bodies. The review bearer is not sent.
+
+| Body | Answer |
+| --- | --- |
+| `{}` | `{"assignments":[…]}`: the IDs the relay holds, and those Source offers. |
+| `{"assignment_id":"…"}` | HTTP 200 with `started` or `shipped`, or HTTP 202 with `pending`. |
+
+- Every 20 seconds the worker sends `{}`, then sends each ID that came back. The
+  relay settles or reports on an ID it already holds.
+- Each ID is its own request of at most 180 seconds, with at most four open at once
+  and one per ID. The other IDs wait, oldest first, and the next one is sent as soon
+  as a request ends. A request that hangs delays no other ID, no round and no review.
+- An answer that is lost or late is asked for again. The relay's journal returns
+  the same session.
+- HTTP 503 or 404 means that the relay is not set up for tickets. The worker logs
+  that once and asks again after a minute.
+- While dispatch is stopped the worker still asks, so that held claims settle.
+  Source offers nothing then, so nothing new starts.
+- The worker does not ask while Source has answered no review poll for two minutes.
+
+This is on by default. `KORY_SOURCE_WORKER_TICKETS=0` in the worker's environment
+stops it, as does any value other than `1`.
+
 ## Review worker handoff
+
+A worker that claims tickets itself, without the relay's route above, uses these
+endpoints.
 
 Send the review worker bearer **and** the current
 `X-Kory-Source-Workstation-Association` token issued at workstation check-in.
