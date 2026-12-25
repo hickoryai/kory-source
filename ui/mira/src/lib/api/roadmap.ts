@@ -94,6 +94,8 @@ export interface Measure {
   target: number
   value: number | null
   value_on: string | null
+  /** Where the value of value_on came from. */
+  value_source?: string
   started: boolean
   progress: number | null
   expected: number | null
@@ -249,6 +251,16 @@ export interface Proof {
   level: string
   last_seen: string | null
   records: ProofRecord[]
+  /** The level a week must reach; null when none is set. */
+  brands_needed?: number | null
+  uses_needed?: number | null
+  /** The roadmap's brands; empty when its file lists none. */
+  brands?: string[]
+  brands_total?: number | null
+  /** The latest week with any use, and the brands seen in it. */
+  week?: string | null
+  brands_passed?: number
+  brands_used?: string[]
 }
 
 export interface Ticket {

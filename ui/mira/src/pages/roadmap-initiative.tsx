@@ -15,18 +15,22 @@ import { registryApi } from "@/lib/api/registry"
 import { useAsync } from "@/lib/hooks"
 
 import {
+  ago,
   amount,
   dated,
   dayNumber,
   fmt,
   glyphOf,
+  levelText,
   monthName,
   plural,
+  usedBy,
   useRoadmap,
   verdictTone,
   wordTone,
 } from "./roadmap-model"
 import { Glyph, Legend, Owner, Pick, Table, VerdictCell, type SortName } from "./roadmap-parts"
+import { ValueReport } from "./roadmap-report"
 
 const FILTERS: [FilterName, string][] = [
   ["all", "All"],
@@ -220,14 +224,10 @@ export function ItemLine({ item, right }: { item: { key: string; kind: "checkpoi
   )
 }
 
-const usedBy = (item: { shipped_on: string | null; proof: { records: { used_by: string }[] } }) => {
-  if (!item.shipped_on) return "Not shipped"
-  return item.proof.records[item.proof.records.length - 1]?.used_by || "Nobody yet"
-}
-
 function lastSeen(item: PageItem, asOf: string): string {
   if (!item.shipped_on) return ""
-  return item.proof.last_seen ? fmt(item.proof.last_seen, asOf) : "never"
+  if (item.proof.last_seen) return fmt(item.proof.last_seen, asOf)
+  return item.proof.brands_used?.length ? "below the level" : "never"
 }
 
 function Flight({ page }: { page: InitiativePage }) {
@@ -332,7 +332,7 @@ function Card({ title, note, children }: { title: string; note?: ReactNode; chil
   )
 }
 
-function Page({ page, onBack }: { page: InitiativePage; onBack: () => void }) {
+function Page({ roadmap, page, onBack }: { roadmap: string; page: InitiativePage; onBack: () => void }) {
   const { asOf, started, open } = useRoadmap()
   const ini = page.initiative
   const parent = page.children.length > 0
@@ -410,7 +410,16 @@ function Page({ page, onBack }: { page: InitiativePage; onBack: () => void }) {
           note={measure ? [measure.name, measure.source, measure.value_on && `read ${fmt(measure.value_on, asOf)}`].filter(Boolean).join(" · ") : "none defined"}
         >
           {measure ? (
-            <Chart measure={measure} startsOn={ini.starts_on} endsOn={ini.ends_on} />
+            <>
+              <Chart measure={measure} startsOn={ini.starts_on} endsOn={ini.ends_on} />
+              {measure.value !== null && measure.value_on && (
+                <p className="quiet">
+                  Latest value {amount(measure.value, measure.unit)}
+                  {measure.value_source ? ` from ${measure.value_source}` : ""}, {ago(measure.value_on, asOf)}.
+                </p>
+              )}
+              <ValueReport roadmap={roadmap} initiative={ini.key} unit={measure.unit} asOf={asOf} />
+            </>
           ) : (
             <p className="quiet">
               {parent
@@ -476,9 +485,11 @@ function Page({ page, onBack }: { page: InitiativePage; onBack: () => void }) {
                   {dated(s, asOf)}
                   {s.date !== s.plan_date && <span className="m">, was {fmt(s.plan_date, asOf)}</span>}
                 </span>
-                <span className={s.proof.records.length ? "" : "m"}>{usedBy(s)}</span>
+                <span className={s.proof.records.length || s.proof.brands_used?.length ? "" : "m"}>
+                  {s.shipped_on ? usedBy(s.proof) : "Not shipped"}
+                </span>
                 <span className="m">{lastSeen(s, asOf)}</span>
-                <span className="m">{s.proof.level || "Not defined"}</span>
+                <span className="m" title={levelText(s.proof)}>{levelText(s.proof) || "Not defined"}</span>
               </Pick>
             ))}
           </>
@@ -539,7 +550,7 @@ export function InitiativePageView({ roadmap, initiative, onBack }: { roadmap: s
     () => roadmapApi.initiative(roadmap, initiative).then((page) => ({ stamp, page })),
     [stamp],
   )
-  if (found.data?.stamp === stamp) return <Page page={found.data.page} onBack={onBack} />
+  if (found.data?.stamp === stamp) return <Page roadmap={roadmap} page={found.data.page} onBack={onBack} />
   if (found.error)
     return (
       <div className="emp">

@@ -51,6 +51,7 @@ _FREE_TEXT = frozenset(
         "text",
         "title",
         "used_by",
+        "value_source",
     ]
 )
 _DECISION_ID = re.compile(r"\b(?:dec|reg)_[0-9a-f]{6,}\b")
@@ -572,7 +573,10 @@ class View:
         }
 
     def measure(self, key: str) -> dict | None:
-        return self.rm.measure(key)
+        found = self.rm.measure(key)
+        if found is not None:
+            found["value_source"] = self.value_sources.get((key, found["value_on"]), "")
+        return found
 
     def initiative(self, key: str, needs: list[dict], changes: dict, fleet: dict | None) -> dict:
         """The one row shape of an initiative, leaf or parent."""
@@ -1383,12 +1387,7 @@ def initiative_page(view: View, key: str, access: AccessContext, fleet: dict) ->
     measure = None if rm.children.get(key) else view.measure(key)
     if measure and ini.measure:
         measure["values"] = [
-            {
-                "on": on,
-                "value": v,
-                "expected": rm.expected_on(key, on),
-                "source": view.value_sources.get((key, on), ""),
-            }
+            {"on": on, "value": v, "expected": rm.expected_on(key, on)}
             for on, v in sorted(ini.measure.values)
             if on <= view.today
         ]
@@ -1446,6 +1445,7 @@ def _proof(view: View, key: str) -> dict:
         "level": item.brief.proof_level,
         "brands_needed": brands or None,
         "uses_needed": uses or None,
+        "brands": view.brands,
         "brands_total": len(view.brands) or None,
         "week": latest,
         # Brands that reached the level that week, and brands with any use.
