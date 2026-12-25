@@ -165,6 +165,19 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   of a model call. Calls already running continue. After two unanswered requests
   in a row the next one waits up to 31 minutes, so a long database stall cannot
   use up the threads the service shares between requests.
+- **A writer that keeps working no longer keeps its locks without limit.** On
+  PostgreSQL and MySQL a registry write transaction that stays open for five
+  minutes is rolled back, and the log says so. PostgreSQL 17 and later end it
+  from the server; other servers end it at its next statement or commit, and an
+  older PostgreSQL also cancels a statement still running at the limit.
+  Schema migrations have no limit. An import that needs longer than this for one
+  batch now fails and stores nothing from that batch. A session import commits a
+  long transcript in slices of about a minute, so a cut run goes on from the last
+  slice; until it finishes, only part of that transcript's decisions are stored.
+  One decision that alone passes the limit fails, and the log names the
+  transcript and the decision's number. At startup a server waits
+  at most 30 seconds for another's schema lock, then opens the registry on a
+  later use.
 - **An abandoned database session no longer keeps its locks.** PostgreSQL now
   ends a session of this app that sits idle inside a transaction for 60 seconds,
   and the app opens a new connection in its place. The GitHub and repository
