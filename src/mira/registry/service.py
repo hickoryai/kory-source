@@ -91,6 +91,7 @@ from mira.registry.model import (
     SourceWriteFailed,
     compute_confidence,
     normalize_status,
+    reaches,
 )
 from mira.registry.save_budget import (
     COMMIT_SECONDS,
@@ -2164,18 +2165,13 @@ class Registry:
             raise RegistryError("that dependency would make a blocks cycle")
 
     def _reaches(self, start: str, goal: str, type: str) -> bool:
-        seen, stack = set(), [start]
-        while stack:
-            node = stack.pop()
-            if node == goal:
-                return True
-            if node in seen:
-                continue
-            seen.add(node)
-            stack.extend(
+        return reaches(
+            start,
+            goal,
+            lambda node: [
                 r["target_id"] for r in self.relationships(node, direction="out", type=type)
-            )
-        return False
+            ],
+        )
 
     def put_evidence(self, fields: dict, actor: Actor, access: AccessContext | None = None) -> dict:
         """Record a verification result for one or more decisions at a revision.

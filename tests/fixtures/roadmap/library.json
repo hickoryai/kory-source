@@ -1,0 +1,209 @@
+{
+  "format": "kory-roadmap/1",
+  "roadmap": {
+    "key": "library",
+    "name": "River Libraries",
+    "timezone": "Pacific/Auckland",
+    "starts_on": "2031-02-03",
+    "leader": "sam@example.com"
+  },
+  "people": [
+    {
+      "id": "pat@example.com",
+      "name": "Pat"
+    },
+    {
+      "id": "sam@example.com",
+      "name": "Sam"
+    }
+  ],
+  "initiatives": [
+    {
+      "key": "lending",
+      "name": "Easy borrowing",
+      "goal": "Readers borrow without waiting",
+      "owner": "pat@example.com",
+      "initiatives": [
+        {
+          "key": "desk",
+          "name": "Quick front desk",
+          "goal": "Nobody queues at a desk",
+          "owner": "pat@example.com",
+          "starts_on": "2031-02-03",
+          "ends_on": "2032-01-30",
+          "measure": {
+            "name": "Visits without a queue",
+            "unit": "%",
+            "start": 0,
+            "target": 100,
+            "source": "Door tally",
+            "values": [
+              {
+                "on": "2031-04-04",
+                "value": 40
+              }
+            ]
+          },
+          "map_jobs": [
+            {
+              "map": "library",
+              "job": "j1"
+            }
+          ],
+          "items": [
+            {
+              "key": "cp-cards",
+              "kind": "checkpoint",
+              "title": "Cards printed",
+              "date": "2031-02-14",
+              "work": [
+                "LIB-1"
+              ]
+            },
+            {
+              "key": "cp-guide",
+              "kind": "checkpoint",
+              "title": "Desk guide written",
+              "date": "2031-04-04",
+              "work": [
+                "LIB-2"
+              ]
+            },
+            {
+              "key": "cp-weekend",
+              "kind": "checkpoint",
+              "title": "Weekend desk opens",
+              "date": "2031-07-04",
+              "proposed": true
+            },
+            {
+              "key": "dl-shelf",
+              "kind": "deliverable",
+              "title": "Shared shelf list",
+              "date": "2031-05-16",
+              "milestone": "M1",
+              "exit": "A reader can rely on: shared shelf list.",
+              "map_jobs": [
+                {
+                  "map": "library",
+                  "job": "j1"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "key": "shelves",
+          "name": "Tidy shelves",
+          "goal": "Lists match the shelves",
+          "items": [
+            {
+              "key": "cp-walk",
+              "kind": "checkpoint",
+              "title": "Shelves walked",
+              "date": "2031-03-07"
+            },
+            {
+              "key": "dl-holds",
+              "kind": "deliverable",
+              "title": "Holds by text message",
+              "date": "2031-05-30",
+              "milestone": "M1",
+              "exit": "A reader can rely on: holds by text message.",
+              "work": [
+                "LIB-3"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "key": "reach",
+      "name": "Wider reach",
+      "goal": "Books get to people at home",
+      "initiatives": [
+        {
+          "key": "rounds",
+          "name": "Home rounds",
+          "goal": "A request arrives at the door",
+          "owner": "sam@example.com",
+          "starts_on": "2031-02-03",
+          "ends_on": "2031-08-29",
+          "measure": {
+            "name": "Days until delivery",
+            "unit": "",
+            "start": 10,
+            "target": 2,
+            "values": []
+          },
+          "items": [
+            {
+              "key": "dl-van",
+              "kind": "deliverable",
+              "title": "Book van route",
+              "date": "2031-05-16",
+              "milestone": "M1",
+              "exit": "A reader can rely on: book van route.",
+              "needs": [
+                {
+                  "item": "dl-shelf",
+                  "result": "titles"
+                },
+                {
+                  "item": "shared/dl-card",
+                  "result": "reader number"
+                }
+              ]
+            },
+            {
+              "key": "cp-rota",
+              "kind": "checkpoint",
+              "title": "Driver rota posted",
+              "date": "2031-06-13"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "milestones": [
+    {
+      "key": "M1",
+      "name": "Borrow at any branch",
+      "date": "2031-05-16",
+      "summary": "A book taken from one branch goes back at another.",
+      "decision": {
+        "question": "Keep the paper slips?",
+        "owner": "pat@example.com"
+      },
+      "journey": [
+        {
+          "title": "A book is found",
+          "items": [
+            "dl-shelf",
+            "dl-holds"
+          ]
+        },
+        {
+          "title": "A delivery is planned",
+          "items": [
+            "dl-van"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "M2",
+      "name": "Delivery to homes",
+      "date": "2031-08-22"
+    }
+  ],
+  "conflicts": [
+    {
+      "item": "dl-holds",
+      "text": "text provider starts after this",
+      "until": "2031-08-22"
+    }
+  ]
+}

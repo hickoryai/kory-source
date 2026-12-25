@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 # What a record is follows from the table it lives in (``mira.registry.tables``):
@@ -154,6 +155,21 @@ class Actor:
     @property
     def is_human(self) -> bool:
         return self.kind == "human"
+
+
+def reaches(start: str, goal: str, successors: Callable[[str], Iterable[str]]) -> bool:
+    """Whether ``goal`` is ``start`` or follows it. A dependency link that would
+    make its target reach its source closes a cycle."""
+    seen, stack = set(), [start]
+    while stack:
+        node = stack.pop()
+        if node == goal:
+            return True
+        if node in seen:
+            continue
+        seen.add(node)
+        stack.extend(successors(node))
+    return False
 
 
 def normalize_status(status: str) -> str:

@@ -10,6 +10,7 @@ import {
   Landmark,
   LayoutDashboard,
   Map as MapIcon,
+  Milestone,
   Package,
   ShieldAlert,
   Users,
@@ -35,6 +36,7 @@ export const navGroups: { label: string; items: NavItem[] }[] = [
   {
     label: "Plan",
     items: [
+      { to: "/roadmap", icon: Milestone, label: "Roadmap" },
       { to: "/map", icon: MapIcon, label: "Map" },
       { to: "/work", icon: KanbanSquare, label: "Work" },
       { to: "/decisions", icon: Gavel, label: "Decisions" },

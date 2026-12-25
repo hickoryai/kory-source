@@ -1,0 +1,39 @@
+{
+  "format": "kory-roadmap/1",
+  "roadmap": {
+    "key": "shared",
+    "name": "River Shared Services",
+    "timezone": "Pacific/Auckland"
+  },
+  "initiatives": [
+    {
+      "key": "systems",
+      "name": "Dependable systems",
+      "owner": "sam@example.com",
+      "initiatives": [
+        {
+          "key": "cards",
+          "name": "Reader accounts",
+          "owner": "sam@example.com",
+          "items": [
+            {
+              "key": "dl-card",
+              "kind": "deliverable",
+              "title": "One card for every branch",
+              "date": "2031-06-20",
+              "milestone": "T1",
+              "exit": "A reader can rely on: one card for every branch."
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "milestones": [
+    {
+      "key": "T1",
+      "name": "Card works everywhere",
+      "date": "2031-07-11"
+    }
+  ]
+}
