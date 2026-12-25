@@ -302,7 +302,7 @@ async def test_guessed_ids_and_mutations_disclose_nothing(reg, corpus):
     for oid in (corpus["decision"], missing):
         for call in (
             lambda o: reg.confirm(o, HUMAN, ctx),
-            lambda o: reg.retire(o, HUMAN, ctx),
+            lambda o: reg.retire(o, HUMAN, ctx, admin=True),
             lambda o: reg.supersede(corpus["legacy"], o, HUMAN, ctx),
             lambda o: reg.link_anchor(o, {"repo": REPO, "path": "x.py"}, HUMAN, ctx),
             lambda o: reg.resolve_conflict(o, "keep", HUMAN, ctx),

@@ -4025,6 +4025,8 @@ class Registry:
         actor: Actor,
         reason: str = "",
         access: AccessContext | None = None,
+        *,
+        admin: bool = False,
     ) -> list[dict]:
         """Confirm or retire many records for one person, one record at a time.
 
@@ -4032,6 +4034,8 @@ class Registry:
         so each gets its own lifecycle version and attribution. One record's
         failure does not stop the rest; each id reports its own outcome. A
         record the caller cannot see reports the same words as a missing one.
+        ``admin`` is passed to ``retire``; whoever calls ``confirm`` has already
+        checked who may confirm.
         Any number of ids is accepted; each is read and written on its own.
         """
         action = _LEGACY_BATCH_ACTIONS.get(action, action)
@@ -4047,7 +4051,7 @@ class Registry:
                 if action == "confirm":
                     obj = self.confirm(object_id, actor, access)
                 else:
-                    obj = self.retire(object_id, actor, access, reason=reason)
+                    obj = self.retire(object_id, actor, access, reason=reason, admin=admin)
             except (NotFound, _access.AccessDenied):
                 results.append({"id": object_id, "ok": False, "error": "not found"})
             except RegistryError as exc:
@@ -4064,12 +4068,20 @@ class Registry:
         access: AccessContext | None = None,
         *,
         reason: str = "",
+        admin: bool = False,
     ) -> dict:
-        """A person withdraws a live record. It stays stored, with the reason."""
+        """A person withdraws a live record. It stays stored, with the reason.
+
+        Only the person whose decision it is may, or an admin (``may_retire``).
+        The caller vouches for ``admin``; it is never read from the record or a
+        request body. A decision this one replaced applies again.
+        """
         self._require_human(actor, "retire")
         object_id = self.current_id(object_id)
         with self._object_lock(object_id):
             obj = self.get_visible(object_id, access)
+            if not self.may_retire(obj, actor, admin=admin):
+                raise Forbidden("only the person who made this decision or an admin can retire it")
             if obj["status"] not in LIVE_STATUSES:
                 raise RegistryError(f"{object_id} is {obj['status']}, not recorded")
             obj.update(
@@ -4080,7 +4092,105 @@ class Registry:
             )
             self._write(obj)
             self._lifecycle(obj, "retired", actor)
-            return self.get(object_id)
+            restored = self._restore_replaced(object_id, actor)
+            retired = self.get(object_id)
+        if restored:
+            _wake_recheck()
+        return retired
+
+    def may_retire(self, obj: dict, actor: Actor, *, admin: bool = False) -> bool:
+        """Whether ``actor`` may retire ``obj``: its owner, or an admin.
+
+        ``actor`` is a dashboard account or a verified token. A token stands for
+        the person its ``owner`` claim names, as when it reads their words.
+        """
+        if admin:
+            return True
+        people = _wording.viewer_for_actor(actor).identities
+        return bool(people) and not people.isdisjoint(self.decision_owners(obj))
+
+    def decision_owners(self, obj: dict) -> frozenset[str]:
+        """The identities of the person whose decision ``obj`` is; empty when unknown.
+
+        A person's decision is its author's alone, whoever's agent wrote it
+        down. An agent's is the person's that its verified token or trusted
+        session named, or whose session history it was read from. An owner that
+        only a source's text states does not count. Neither does an imported
+        author that is not an email address: another system's account name can
+        equal someone else's dashboard name.
+        """
+        if obj["kind"] not in CLAIM_KINDS:
+            return frozenset()
+        author, system = str(obj["author"] or ""), obj["source_system"]
+        owners: set[str] = set()
+        if obj["author_kind"] == "human":
+            if author and (not system or "@" in author):
+                owners.add(author)
+                # A person's token may be an issuer's user id; its owner names them.
+                owners.update(
+                    str(labels.get("owner") or "")
+                    for labels in self._write_labels(obj["id"])
+                    if labels.get("actor") == f"human:{author}"
+                )
+        elif system in _wording._session_systems():
+            from mira.registry.author_names import AuthorNames
+
+            owners.add(AuthorNames(self).session_owner(obj["id"]))
+        else:
+            owners.update(
+                str(labels.get("owner") or "")
+                for labels in self._write_labels(obj["id"])
+                if str(labels.get("actor") or "").startswith("agent:")
+            )
+        return frozenset(who for owner in owners if (who := _wording.identity(owner)))
+
+    def _restore_replaced(self, object_id: str, actor: Actor) -> bool:
+        """Make the decisions the just-retired ``object_id`` replaced apply again.
+
+        Each active link to one is marked ``withdrawn``, so it stays as history.
+        A decision that was itself retired stays retired. One that another
+        record still replaces stays superseded until that one is retired too.
+
+        Nothing recorded while a decision was replaced was compared with it, so
+        a restored one goes back to the background conflict recheck. Returns
+        whether any was restored; the caller wakes the recheck after the commit.
+        """
+        restored = False
+        links = [
+            r
+            for type in ANCESTRY_TYPES
+            for r in self.relationships(object_id, direction="out", type=type)
+            if r["status"] == "active"
+        ]
+        if not links:
+            return False
+        can_queue = background_judging_enabled(self.judge)
+        check = ("pending", QUEUED) if can_queue else ("not_run", "no_model_available")
+        # Held to the end of the transaction: of two replacements retired at once,
+        # the second sees the first one's retirement.
+        with self._ancestry_guard():
+            for link in links:
+                old_id, type = link["target_id"], link["type"]
+                self._set_rel_status(object_id, old_id, type, "withdrawn", actor.sub)
+                self._rel_receipt(object_id, old_id, type, actor, "replacement retired")
+                with self._object_lock(old_id):
+                    old = self.get(old_id)
+                    if old["status"] != "superseded" or self._still_replaced(old_id):
+                        continue
+                    old.update(status="recorded", status_reason="")
+                    self._write(old)
+                    self._lifecycle(old, "restored", actor, labels={"via_retired": object_id})
+                    self._set_conflict_check(old_id, *check)
+                    restored = True
+        return restored
+
+    def _still_replaced(self, object_id: str) -> bool:
+        """Whether an active link from a record nobody retired replaces ``object_id``."""
+        return any(
+            r["status"] == "active" and self.get(r["source_id"])["status"] != "retired"
+            for type in ANCESTRY_TYPES
+            for r in self.relationships(object_id, direction="in", type=type)
+        )
 
     def supersede(
         self,
@@ -4232,22 +4342,29 @@ class Registry:
             return False
         if actor.sub == obj["author"] and not self._named_by_session(obj):
             return True
-        ids = [obj["id"], *_split.old_ids(self.db, obj["id"])]
+        return any(
+            str(labels.get("actor") or "").partition(":")[2] == actor.sub
+            for labels in self._write_labels(obj["id"])
+        )
+
+    def _write_labels(self, object_id: str) -> list[dict]:
+        """The verified caller facts on a record's ``registry_write`` revisions."""
+        ids = [object_id, *_split.old_ids(self.db, object_id)]
         marks = ", ".join("?" for _ in ids)
         rows = self.db.execute(
             "SELECT source_labels FROM registry_source_revisions WHERE source_system = 'registry'"
             f" AND source_type = 'registry_write' AND source_id IN ({marks})",
             tuple(ids),
         )
+        out = []
         for (raw,) in rows:
             try:
-                labels = json.loads(raw) if isinstance(raw, str) else (raw or {})
+                labels = json.loads(raw) if isinstance(raw, str) else raw
             except ValueError:
                 continue
-            writer = str(labels.get("actor") or "") if isinstance(labels, dict) else ""
-            if writer.partition(":")[2] == actor.sub:
-                return True
-        return False
+            if isinstance(labels, dict):
+                out.append(labels)
+        return out
 
     @retried()
     def resolve_conflict(
@@ -6062,8 +6179,13 @@ class Registry:
         """The supersession chain through ``object_id``, oldest first, retired included.
 
         Legacy view: it follows the first edge each way. ``history_graph`` walks
-        every ancestry and cross-link edge for completeness claims.
+        every ancestry and cross-link edge for completeness claims. A link still
+        in force comes before a withdrawn one.
         """
+
+        def withdrawn(rel: dict) -> bool:
+            return rel["status"] in INACTIVE_REL_STATUSES
+
         object_id = self.get_visible(object_id, access)["id"]
         older, newer = [], []
         node = object_id
@@ -6076,7 +6198,7 @@ class Registry:
             ]
             if not rels:
                 break
-            node = rels[0]["target_id"]
+            node = min(rels, key=withdrawn)["target_id"]
             seen.add(node)
             older.append(node)
         node = object_id
@@ -6088,7 +6210,7 @@ class Registry:
             ]
             if not rels:
                 break
-            node = rels[0]["source_id"]
+            node = min(rels, key=withdrawn)["source_id"]
             seen.add(node)
             newer.append(node)
         nodes = [self.get(i) for i in [*reversed(older), object_id, *newer]]

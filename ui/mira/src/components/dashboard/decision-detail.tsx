@@ -345,7 +345,7 @@ export function DecisionDetail({
             Confirm as mine
           </Button>
         )}
-        {loaded && isAdmin && obj.status === "recorded" && (
+        {loaded && obj.can_retire && obj.status === "recorded" && (
           <Button size="sm" variant="outline" disabled={busy} onClick={() => decide("retire")}>
             Retire
           </Button>

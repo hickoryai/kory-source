@@ -180,13 +180,13 @@ def test_a_failed_receipt_rolls_back_the_whole_supersession(reg, monkeypatch):
     ) == [(0,)]
 
 
-@pytest.mark.parametrize("method", ["confirm", "retire"])
-def test_confirm_and_retire_roll_back_on_failure(reg, monkeypatch, method):
+@pytest.mark.parametrize(("method", "kwargs"), [("confirm", {}), ("retire", {"admin": True})])
+def test_confirm_and_retire_roll_back_on_failure(reg, monkeypatch, method, kwargs):
     d = _corpus_decision(reg, "d", "D")
     before = reg.get(d)
     monkeypatch.setattr(reg, "_lifecycle", lambda *a, **k: (_ for _ in ()).throw(RuntimeError()))
     with pytest.raises(RuntimeError):
-        getattr(reg, method)(d, HUMAN, rp.reader())
+        getattr(reg, method)(d, HUMAN, rp.reader(), **kwargs)
     after = reg.get(d)
     assert (after["status"], after["authority_tier"], after["decided_by"]) == (
         before["status"],
@@ -319,3 +319,41 @@ async def test_an_approved_corpus_reader_can_still_resolve_and_supersede(reg):
     reg.confirm(e, HUMAN, rp.reader())
     reg.supersede(q, e, HUMAN, rp.reader())
     assert reg.get(e)["status"] == "superseded"
+
+
+@pytest.mark.parametrize("server", SERVERS)
+async def test_two_replacements_retired_at_once_restore_the_decision_once(server):
+    regs = [Registry(RegistryDB(url=server_url(server))) for _ in range(2)]
+    errors: list[BaseException] = []
+    try:
+        for n in range(8):
+            old, one, two = [await _legacy_decision(regs[0], t, f"b{n}") for t in ("O", "A", "B")]
+            regs[0].supersede(one, old, HUMAN)
+            regs[0]._add_rel(two, old, "corrects", HUMAN)
+            barrier = threading.Barrier(2)
+
+            def go(r, oid, barrier=barrier):
+                try:
+                    barrier.wait()
+                    r.retire(oid, HUMAN)
+                except BaseException as exc:  # pragma: no cover - reported by the assert
+                    errors.append(exc)
+
+            threads = [
+                threading.Thread(target=go, args=pair)
+                for pair in zip(regs, (one, two), strict=True)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            assert errors == []
+            assert [regs[0].get(i)["status"] for i in (old, one, two)] == [
+                "recorded",
+                "retired",
+                "retired",
+            ]
+    finally:
+        rp.drop_registry_tables(regs[0].db)
+        for r in regs:
+            r.db.close()

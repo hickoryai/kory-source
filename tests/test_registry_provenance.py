@@ -252,7 +252,7 @@ async def test_lifecycle_events_append_versions_events_and_attributions(reg, sto
         },
         reg,
     )
-    reg.retire(oid, HUMAN)
+    reg.retire(oid, HUMAN, admin=True)
     rows = _versions(reg, oid)
     assert [r[1] for r in rows] == ["recorded", "recorded", "retired"]
     approval_ids = json.loads(rows[0][2])

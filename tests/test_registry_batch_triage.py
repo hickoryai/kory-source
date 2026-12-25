@@ -70,7 +70,7 @@ def audit(reg: Registry, object_id: str) -> tuple[list[str], list[tuple[str, str
 def test_bulk_confirm_audits_each_record_and_reports_each_failure(reg):
     a, b = propose(reg, "Ship weekly"), propose(reg, "Cache the list")
     done = propose(reg, "Already retired")
-    reg.retire(done["id"], HUMAN)
+    reg.retire(done["id"], HUMAN, admin=True)
     before = {o: audit(reg, o)[0] for o in (a["id"], b["id"])}
 
     results = reg.batch_decision(
@@ -103,13 +103,13 @@ def test_old_action_names_are_still_accepted(reg):
     a, b = propose(reg, "Ship weekly"), propose(reg, "Cache the list")
     [ok] = reg.batch_decision([a["id"]], "approve", HUMAN)
     assert ok["ok"] and reg.get(a["id"])["author_kind"] == "human"
-    [ok] = reg.batch_decision([b["id"]], "reject", HUMAN, "old name")
+    [ok] = reg.batch_decision([b["id"]], "reject", HUMAN, "old name", admin=True)
     assert ok["ok"] and reg.get(b["id"])["status"] == "retired"
 
 
 def test_bulk_retire_audits_each_record_with_its_reason(reg):
     a, b = propose(reg, "Ship weekly"), propose(reg, "Cache the list")
-    results = reg.batch_decision([a["id"], b["id"]], "retire", HUMAN, "stale history")
+    results = reg.batch_decision([a["id"], b["id"]], "retire", HUMAN, "stale history", admin=True)
     assert all(r["ok"] and r["status"] == "retired" for r in results)
     for obj in (a, b):
         current = reg.get(obj["id"])
@@ -135,7 +135,7 @@ def test_bad_requests_change_nothing(reg):
 
 def test_one_call_decides_more_than_five_hundred_records(reg):
     ids = [propose(reg, f"Record {n}")["id"] for n in range(520)]
-    results = reg.batch_decision(ids, "retire", HUMAN, "bulk triage")
+    results = reg.batch_decision(ids, "retire", HUMAN, "bulk triage", admin=True)
     assert len(results) == 520
     assert all(r["ok"] for r in results)
     rejected = reg.db.execute(
@@ -147,11 +147,13 @@ def test_one_call_decides_more_than_five_hundred_records(reg):
 
 def test_hidden_imports_read_as_missing_and_readers_can_triage_them(reg):
     hidden = imported(reg, "EX-1#d1")
-    [outcome] = reg.batch_decision([hidden["id"]], "retire", HUMAN, access=None)
+    [outcome] = reg.batch_decision([hidden["id"]], "retire", HUMAN, access=None, admin=True)
     assert outcome == {"id": hidden["id"], "ok": False, "error": "not found"}
     assert reg.get(hidden["id"])["status"] == "recorded"
 
-    [outcome] = reg.batch_decision([hidden["id"]], "retire", HUMAN, access=LINEAR_READER)
+    [outcome] = reg.batch_decision(
+        [hidden["id"]], "retire", HUMAN, access=LINEAR_READER, admin=True
+    )
     assert outcome["ok"] is True
     assert reg.get(hidden["id"])["status"] == "retired"
 

@@ -983,7 +983,7 @@ def test_a_person_retiring_work_is_not_undone_by_import(reg):
         "title": "A",
     }
     [res] = reg.import_items("linear", [item], HUMAN, corpus=rp.CORPUS_TAG)
-    reg.retire(res["object_id"], HUMAN, rp.reader())
+    reg.retire(res["object_id"], HUMAN, rp.reader(), admin=True)
     reg.import_items(
         "linear", [{**item, "source_version": 2, "status": "recorded"}], HUMAN, corpus=rp.CORPUS_TAG
     )
@@ -2683,7 +2683,7 @@ def test_a_record_a_person_rejected_keeps_its_state_through_edits(reg, client, f
     fake.issue("HAI-1", t=T0 - 50, description="We decided v1.")
     importer(reg, client, clock).run(apply=True)
     [decision] = [o for o in reg._select_all() if o["kind"] == "decision"]
-    reg.retire(decision["id"], HUMAN, rp.reader(), reason="wrong")
+    reg.retire(decision["id"], HUMAN, rp.reader(), reason="wrong", admin=True)
     clock.now = T0 + 100
     fake.issue("HAI-1", t=T0 + 90, description="Rewritten.")
     importer(reg, client, clock).run(apply=True)

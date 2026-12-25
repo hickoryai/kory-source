@@ -8,6 +8,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **People can retire their own decisions.** The Retire button and its routes now
+  work for the person who made a decision, or whose agent recorded it, as well as
+  for admins. Everyone else is refused by the service. Retiring a decision that
+  replaced an earlier one makes the earlier one apply again, unless it was itself
+  retired. See `docs/decision-history-import.md`.
 - **The review worker hands assigned tickets to the relay.** With `KORY_CODE_ROOT`
   set, it asks the relay on its machine every 20 seconds to take the tickets
   assigned to that workstation. The relay claims and starts them. A slow ticket
