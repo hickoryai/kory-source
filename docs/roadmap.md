@@ -131,6 +131,7 @@ and neither does being a dashboard admin.
 - Text that holds `[hidden]` is refused: saving it would lose the real text.
 - A `decision_id` must be a decision the caller can read.
 - Editing approved content clears its approval.
+- Empty requirements, setup or a brief cannot be approved.
 - Recording a milestone decision result stores the question it answers and
   clears `decided_result`, so the same answer to a changed question counts.
 - A brief that proposes a new system waits for the leader. Once approved, it
@@ -173,7 +174,8 @@ and neither does being a dashboard admin.
   made.
 - An item, initiative or milestone changed by a tool has history, so it is kept.
 - A measure name, unit, start, target or source set by a tool stays until the
-  file's own measure changes.
+  file's own measure changes, or the file leaves the initiative unable to hold
+  one.
 - `removed_needs` names each item of another roadmap that needed a removed item.
 - `work_not_found` and `map_jobs_not_found` name links whose other end is not in
   the registry yet. The links are stored and apply when it arrives.

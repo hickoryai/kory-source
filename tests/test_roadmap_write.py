@@ -374,3 +374,44 @@ def test_the_tools_are_served_over_mcp(road):
         call_tool("get_work_packet", {"roadmap": "library", "item": "cp-cards"}, agent(KIM))
     )
     assert page["item"]["key"] == "cp-cards"
+
+
+def test_a_measure_on_a_row_without_a_file_baseline_survives_a_reload(road):
+    road.db.execute("UPDATE roadmap_initiatives SET file_measure_json = ''")
+    version = _desk(road)["version"]
+    args = {"name": "Waits", "start": 30, "target": 5, "version": version}
+    call(road, "set_roadmap_measure", SPONSOR, initiative="desk", **args)
+    load(road, roadmap_files())
+    assert _desk(road)["measure"]["name"] == "Waits"
+
+
+def test_a_reload_drops_a_measure_the_initiative_can_no_longer_hold(road):
+    bare = roadmap_files()
+    del bare[1]["initiatives"][0]["initiatives"][0]["measure"]
+    load(road, bare)
+    version = _desk(road)["version"]
+    args = {"name": "Waits", "start": 30, "target": 5, "version": version}
+    call(road, "set_roadmap_measure", SPONSOR, initiative="desk", **args)
+    load(road, bare)
+    assert _desk(road)["measure"]["name"] == "Waits"
+    del bare[1]["initiatives"][0]["initiatives"][0]["ends_on"]
+    load(road, bare)
+    assert _desk(road)["measure"] is None
+
+
+def _desk(road) -> dict:
+    rows = call(road, "get_roadmap", KIM)["initiatives"]
+    return next(i for i in rows if i["key"] == "desk")
+
+
+def test_text_that_cannot_be_stored_is_refused(road):
+    with pytest.raises(RegistryError, match="cannot be stored"):
+        edit(road, SPONSOR, "dl-shelf", 3, result="a\x00b")
+    assert events(road) == []
+
+
+def test_an_emptied_brief_cannot_be_approved(road):
+    edit(road, SPONSOR, "dl-shelf", 3, result="One list")
+    edit(road, SPONSOR, "dl-shelf", 3, result="")
+    with pytest.raises(RegistryError, match="no brief to approve"):
+        review(road, SPONSOR, "dl-shelf", "brief")

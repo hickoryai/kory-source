@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react"
+import { cleanup, fireEvent, render, screen, within, waitFor } from "@testing-library/react"
 import { MemoryRouter } from "react-router"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
@@ -130,9 +130,9 @@ const PACKET: Packet = {
   unblocks: [],
 }
 
-function mount(url = "/roadmap", roadmaps = [{ key: "library", name: "River Libraries", starts_on: "2031-02-03" }]) {
+function mount(url = "/roadmap", roadmaps = [{ key: "library", name: "River Libraries", starts_on: "2031-02-03" }], overview = () => Promise.resolve(OVER)) {
   vi.spyOn(roadmapApi, "list").mockResolvedValue(roadmaps)
-  vi.spyOn(roadmapApi, "overview").mockResolvedValue(OVER)
+  vi.spyOn(roadmapApi, "overview").mockImplementation(overview)
   const today = vi.spyOn(roadmapApi, "today").mockResolvedValue(TODAY)
   const list = vi.spyOn(roadmapApi, "initiatives").mockResolvedValue({
     ...HEAD,
@@ -222,6 +222,22 @@ describe("Roadmap", () => {
 })
 
 describe("Milestones and the work packet", () => {
+  it("waits for the overview before it shows a work packet", async () => {
+    const packet = vi.spyOn(roadmapApi, "packet").mockResolvedValue(PACKET)
+    const pending = vi.fn(() => new Promise<typeof OVER>(() => {}))
+    mount("/roadmap?packet=dl-shelf", undefined, pending)
+    await waitFor(() => expect(pending).toHaveBeenCalled())
+    expect(screen.getByText("Loading…")).toBeTruthy()
+    expect(packet).not.toHaveBeenCalled()
+  })
+
+  it.each(["/roadmap?packet=dl-shelf", "/roadmap?view=ms"])("says when the overview fails on %s", async (url) => {
+    vi.spyOn(roadmapApi, "packet").mockResolvedValue(PACKET)
+    vi.spyOn(roadmapApi, "milestones").mockResolvedValue({ ...HEAD, milestones: [MILESTONE] })
+    mount(url, undefined, () => Promise.reject(new Error("down")))
+    expect(await screen.findByText("This roadmap could not be loaded")).toBeTruthy()
+  })
+
   it("shows each milestone, its journey and its open decision", async () => {
     vi.spyOn(roadmapApi, "milestones").mockResolvedValue({ ...HEAD, milestones: [MILESTONE] })
     vi.spyOn(roadmapApi, "milestone").mockResolvedValue(MILESTONE_PAGE)

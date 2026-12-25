@@ -127,6 +127,10 @@ export function RoadmapPage() {
         text="A roadmap arrives as loaded data. An operator loads it from a file, and it shows here."
       />
     )
+  // Both pages read the date, the people and the start from the overview.
+  else if ((packet || view === "ms") && !over && overview.error)
+    body = <Message title="This roadmap could not be loaded" text="Try again in a moment." />
+  else if (packet && !over) body = <p className="quiet">Loading…</p>
   else if (packet)
     body = (
       <PacketPage

@@ -587,6 +587,7 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
         for row in _rows(db, "roadmap_initiatives", cols, "roadmap_id = ?", [roadmap_id])
     }
     ids: dict[str, str] = {}
+    parents = {ini["parent"] for ini in data["initiatives"]}
     for ini in data["initiatives"]:
         old = have.get(ini["key"])
         measure = ini["measure"]
@@ -601,10 +602,13 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
             "sort_order": ini["order"],
             "dropped": 0,
         }
-        # A measure set in place stays until the file's own measure changes.
+        # A measure set in place stays until the file's own measure changes, or the
+        # file leaves the initiative unable to hold one.
         fields = {f"measure_{k}": measure[k] for k in ("name", "unit", "start", "target", "source")}
         file_measure = json.dumps(fields, sort_keys=True)
-        if old is None or old["file_measure_json"] != file_measure:
+        starts, ends = ini["starts_on"], ini["ends_on"]
+        holds = ini["key"] not in parents and bool(starts and ends and starts < ends)
+        if old is None or not holds or old["file_measure_json"] != file_measure:
             values |= {**fields, "file_measure_json": file_measure}
         if old is None or old["file_owner"] != ini["owner"]:
             values["owner"] = values["file_owner"] = ini["owner"]

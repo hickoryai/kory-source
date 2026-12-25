@@ -23,7 +23,7 @@ from mira.registry import access as _access
 from mira.registry import roadmap_read as rr
 from mira.registry.access import AccessContext
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
-from mira.registry.roadmap_import import LOCK_KEY, LOCK_WAIT_SECONDS
+from mira.registry.roadmap_import import _UNSTORABLE, LOCK_KEY, LOCK_WAIT_SECONDS
 
 MAX_TEXT = 1000
 MAX_ROWS = 50
@@ -51,6 +51,8 @@ def _text(value: Any, where: str, *, required: bool = False) -> str:
         value = ""
     if not isinstance(value, str):
         raise RegistryError(f"{where} must be text")
+    if _UNSTORABLE.search(value):
+        raise RegistryError(f"{where} holds a character that cannot be stored")
     value = value.strip()
     if required and not value:
         raise RegistryError(f"{where} is required")
@@ -318,7 +320,11 @@ def set_measure(c: _Change, args: dict) -> dict:
     old = c.stored("roadmap_initiatives", tuple(new), row_id)
     if old == new:
         return {"changed": False, "version": c.version}
-    c.update("roadmap_initiatives", row_id, new)
+    values: dict = dict(new)
+    # A row from before migration 042 has no file baseline: what it held is the file's.
+    if not c.stored("roadmap_initiatives", ("file_measure_json",), row_id)["file_measure_json"]:
+        values["file_measure_json"] = json.dumps(old, sort_keys=True)
+    c.update("roadmap_initiatives", row_id, values)
     c.log(row_id, "measure", old, new)
     return {"changed": True, "version": rr.initiative_version(c.db, row_id)}
 
@@ -460,6 +466,8 @@ def review_brief(c: _Change, args: dict) -> dict:
     brief = _brief(c, item_id)
     if not brief:
         raise RegistryError("there is no brief")
+    if verdict == "approve" and not any(brief[k] for k in rr.BRIEF_FIELDS):
+        raise RegistryError("there is no brief to approve")
     status = brief["status"]
     if verdict == "approve":
         if status == "approved":
