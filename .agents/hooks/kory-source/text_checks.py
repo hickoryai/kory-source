@@ -451,7 +451,7 @@ def _reported(command: str, cwd: str, sent: bool) -> tuple[list[str], str]:
                     found.append(_summary(run))
                     given = _curl_parts(run)
                     _refuse_config(run, given)
-                    if _several(run) or given.unread and not given.configs:
+                    if _several(run) or given.extra:
                         raise Unreadable("its `curl` also sends something that is not read here")
                 else:
                     _refuse_hidden_route(run)
@@ -928,14 +928,18 @@ class CurlParts(NamedTuple):
     urls: list[str]
     data: list[tuple[str, str]]
     method: str
-    unread: bool  # It sends something that is not read here, such as a form.
+    extra: bool  # It sends something that is not read here, such as a form.
     config: bool
     configs: list[str]
+
+    @property
+    def unread(self) -> bool:
+        return self.extra or bool(self.configs)
 
 
 def _curl_parts(run: Run) -> CurlParts:
     """What the options of one ``curl`` say."""
-    urls, data, method, unread, config = [], [], "", False, False
+    urls, data, method, extra, config = [], [], "", False, False
     configs = []
     args = iter(run.words[1:])
     for arg in args:
@@ -950,7 +954,8 @@ def _curl_parts(run: Run) -> CurlParts:
                 else:
                     data.append((name, value))
             elif name.startswith(("--form", "--config", "--upload-file", "--expand-")):
-                unread, config = True, config or not name.startswith("--form")
+                extra = extra or name != "--config"
+                config = config or not name.startswith("--form")
                 value = value if given else next(args, "")
                 urls += [UNKNOWN] if name == "--expand-url" else []
                 configs += [value] if name == "--config" else []
@@ -964,13 +969,13 @@ def _curl_parts(run: Run) -> CurlParts:
                         data.append(("--data", value))
                     elif letter == "X":
                         method = value
-                    unread = unread or letter in "FKT"
+                    extra = extra or letter in "FT"
                     config = config or letter in "KT"
                     configs += [value] if letter == "K" else []
                     break
         else:
             urls.append(arg)
-    return CurlParts(urls, data, method, unread, config, configs)
+    return CurlParts(urls, data, method, extra, config, configs)
 
 
 def _refuse_config(run: Run, given: CurlParts) -> None:
@@ -985,7 +990,8 @@ def _curl(run: Run) -> list[Filed]:
     """What one ``curl`` posts to a ticket route."""
     given = _curl_parts(run)
     _refuse_config(run, given)
-    urls, data, method, unread, config, _ = given
+    urls, data, method, _, config, _ = given
+    unread = given.unread
     found = [_route(url) for url in urls]
     routes = [route for route, _ in found if route]
     maybe = any(maybe for _, maybe in found)

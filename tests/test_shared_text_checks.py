@@ -1312,6 +1312,9 @@ def test_a_report_that_was_read_is_judged_next_to_one_that_was_not(claude, other
         (f'--next "{REPORT}" --expand-data @b', "", False),
         (f'-K more.cfg --next "{REPORT}" -T b', 'header = "X-Agent: a"', False),
         ("--expand-data @b", "", False),
+        ("-K more.cfg --expand-data @b", 'header = "X-Agent: a"', False),
+        ("-K more.cfg -T b", 'header = "X-Agent: a"', False),
+        ("-F a=@b --config more.cfg", 'header = "X-Agent: a"', False),
     ],
 )
 def test_nothing_unread_can_be_added_to_a_true_report_next_to_it(claude, more, config, sent):
