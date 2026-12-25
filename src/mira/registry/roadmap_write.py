@@ -395,8 +395,9 @@ def edit_packet(c: _Change, args: dict) -> dict:
     # Part 1 has no approval of its own: it closes with the brief's.
     brief = _brief(c, item_id) if part in (1, 3, 4) else None
     stored = {} if part in (3, 4) else _part(c, item_id, part)
-    old = {k: (brief or {}).get(k, "") for k in fields} if part in (3, 4) else stored
     empty = {TEXT: "", NUMBER: 0, LINES: [], ROWS: []}
+    absent = {k: empty[kind] for k, kind in fields.items()}
+    old = {**absent, **(brief or {})} if part in (3, 4) else stored
     changed = {k: v for k, v in given.items() if old.get(k, empty[fields[k]]) != v}
     if not changed:
         return {"changed": False, "version": c.version}
@@ -408,7 +409,8 @@ def edit_packet(c: _Change, args: dict) -> dict:
         c.need(c.owner_side(key), "the owner, the sponsor or the leader")
     elif approved:
         c.need(c.owner_side(key), "the owner, the sponsor or the leader, once it is approved,")
-    if part == 3:
+    # A later load may shorten the brand list; that must not block a text edit.
+    if part == 3 and any(k in changed for k in LEVEL_FIELDS):
         _check_level(c, {k: changed.get(k, old.get(k) or 0) for k in LEVEL_FIELDS})
     if part in (3, 4):
         _save_brief(c, item_id, brief, changed)

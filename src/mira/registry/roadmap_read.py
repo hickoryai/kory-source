@@ -124,6 +124,8 @@ class View:
         self.initiative_ids: dict[str, str] = {}
         self.levels: dict[str, tuple[int, int]] = {}  # item key -> (brands, uses)
         self.usage: dict[str, list[dict]] = {}  # item key -> weekly records
+        self.item_brands: dict[str, list[str]] = {}  # item key -> its own roadmap's brands
+        self.brand_lists = {self.id: self.brands}  # roadmap row id -> brands
         self.value_sources: dict[tuple[str, date], str] = {}  # (initiative, day)
 
         initiatives, names = self._initiatives([self.id])
@@ -159,6 +161,13 @@ class View:
         outside_ids = sorted({r["roadmap_id"] for r in outside_rows})
         outside_initiatives, outside_names = self._initiatives(outside_ids)
         names |= outside_names
+        for row in _rows(
+            db,
+            "SELECT id, brands_json FROM roadmap_roadmaps WHERE id IN ({marks})",
+            outside_ids,
+            ("id", "brands"),
+        ):
+            self.brand_lists[row["id"]] = json.loads(row["brands"] or "[]")
 
         items = self._items(item_rows, names, outside=False)
         outside = self._items(outside_rows, names, outside=True)
@@ -256,8 +265,8 @@ class View:
         return out
 
     def weeks(self, key: str) -> dict[date, dict[str, dict]]:
-        """Each week's highest record of each brand, brands of the roadmap's list only."""
-        listed = {b.casefold() for b in self.brands}
+        """Each week's highest record of each brand, brands of the item's roadmap only."""
+        listed = {b.casefold() for b in self.item_brands.get(key, [])}
         out: dict[date, dict[str, dict]] = {}
         for p in self.usage.get(key, []):
             brand = p["by"].casefold()
@@ -450,6 +459,7 @@ class View:
             row_id = r["id"]
             key = f"{r['road_key']}/{r['key']}" if outside else r["key"]
             self.item_ids[key] = row_id
+            self.item_brands[key] = self.brand_lists.get(r["roadmap_id"], [])
             self.work[key] = sorted(w["work"] for w in work.get(row_id, []))
             brief = rs.Brief()
             if row_id in briefs:
@@ -1445,8 +1455,8 @@ def _proof(view: View, key: str) -> dict:
         "level": item.brief.proof_level,
         "brands_needed": brands or None,
         "uses_needed": uses or None,
-        "brands": view.brands,
-        "brands_total": len(view.brands) or None,
+        "brands": view.item_brands.get(key, []),
+        "brands_total": len(view.item_brands.get(key, [])) or None,
         "week": latest,
         # Brands that reached the level that week, and brands with any use.
         "brands_passed": sum(1 for p in counted if uses and p["uses"] >= uses),

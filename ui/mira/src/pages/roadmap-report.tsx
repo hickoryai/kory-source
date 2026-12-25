@@ -47,6 +47,7 @@ export function ValueReport({ roadmap, initiative, unit, asOf }: { roadmap: stri
         `Roadmap tools: roadmap "${roadmap}", initiative "${initiative}"\n` +
         `Value: ${form.get("value")}${unit ? ` (unit ${unit})` : ""}\n` +
         `Measured on: ${form.get("on")}, in the roadmap's timezone\n` +
+        "Send as at the end of that day in that timezone, or the time now if the day is today.\n" +
         `Source: ${form.get("source")}`
       }
     >

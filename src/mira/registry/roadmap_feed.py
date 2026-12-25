@@ -126,8 +126,9 @@ class _Feed:
 
     def changed(self, subject: str, name: str, old: Any, new: Any) -> None:
         before, after = self.changes.setdefault(subject, ({}, {}))
-        if old is not None:
-            before.setdefault(name, old)
+        # Only what was stored before the call, not a value set earlier in it.
+        if old is not None and name not in after:
+            before[name] = old
         after[name] = new
         self.tally["stored"] += 1
 
@@ -158,6 +159,7 @@ class _Feed:
 
 def _proof(f: _Feed, args: dict) -> None:
     listed = {b.casefold(): b for b in f.view.brands}
+    seen: set[str] = set()
     for i, row in enumerate(_records(args, ("item", "brand", "week", "count", "source"))):
         at = f"records[{i}]"
         item = _text(row["item"], f"{at}.item")
@@ -174,6 +176,9 @@ def _proof(f: _Feed, args: dict) -> None:
         item_id = f.view.item_ids[item]
         key = json.dumps([item_id, brand.casefold(), week, source])
         row_id = f"rdp_{hashlib.sha256(key.encode()).hexdigest()[:32]}"
+        if row_id in seen:
+            raise RegistryError(f"{at} repeats an item, brand, week and source of this batch")
+        seen.add(row_id)
         found = f.db.execute("SELECT uses FROM roadmap_proofs WHERE id = ?", [row_id])
         if found and found[0][0] == uses:
             f.tally["unchanged"] += 1
@@ -199,6 +204,7 @@ def _proof(f: _Feed, args: dict) -> None:
 
 def _values(f: _Feed, args: dict) -> None:
     rm = f.view.rm
+    seen: set[tuple[str, float]] = set()
     for i, row in enumerate(_records(args, ("initiative", "value", "at", "source"))):
         at = f"records[{i}]"
         key = _text(row["initiative"], f"{at}.initiative")
@@ -211,6 +217,9 @@ def _values(f: _Feed, args: dict) -> None:
         source = _text(row["source"], f"{at}.source")
         day = datetime.fromtimestamp(stamp, f.view.zone).date().isoformat()
         initiative_id = f.view.initiative_ids[key]
+        if (initiative_id, stamp) in seen:
+            raise RegistryError(f"{at} repeats an initiative and time of this batch")
+        seen.add((initiative_id, stamp))
         found = f.db.execute(
             "SELECT id, measured_value, source, measured_at FROM roadmap_measure_values "
             "WHERE initiative_id = ? AND measured_on = ?",

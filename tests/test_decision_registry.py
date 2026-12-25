@@ -1272,6 +1272,8 @@ def test_mcp_tools_and_put_decision(mcp_client, reg):
         "check_ticket_dispatch_policy",
         "report_ticket_dispatch_receipt",
         "report_ticket_dispatch_progress",
+        "record_roadmap_proof",
+        "record_roadmap_value",
         "get_map_job",
         "search_map",
         "place_work",

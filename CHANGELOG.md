@@ -47,7 +47,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Roadmap proof of use and measured values.** Agents and feeds send weekly use
   by brand and measured values (`record_roadmap_proof`, `record_roadmap_value`,
   and two `POST` routes). A brief sets the level a week must reach, so In use,
-  Met and On target come from evidence (migration 045). See `docs/roadmap.md`.
+  Met and On target come from evidence (migration 046). See `docs/roadmap.md`.
 - **Roadmap Overview and Initiatives.** The Roadmap page shows Today, four
   answers, a timeline, the company initiative table, fleets, a filtered
   initiative list, a side panel and a page per initiative.

@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from mira.dashboard.auth import AuthMiddleware, create_auth_router
 from mira.dashboard.db import AppDatabase
 from mira.registry import Actor, roadmap_feed
+from mira.registry import roadmap_read as rr
 from mira.registry.auth import mint_token
 from mira.registry.model import Forbidden, NotFound, RegistryError
 from tests.test_roadmap import NOW, at, load, reg  # noqa: F401
@@ -278,3 +279,67 @@ def test_the_tools_are_served_over_mcp_to_a_repository_token(road):
     assert refused["result"]["isError"] is True
     done = asyncio.run(handle_message(message, actor, {"exp": 4e9, "repos": [REPO]}))
     assert '"stored": 1' in done["result"]["content"][0]["text"].replace('":1', '": 1')
+
+
+@pytest.mark.parametrize(
+    "name,records",
+    [
+        ("record_roadmap_proof", [use("North", 5), use("north", 3)]),
+        (
+            "record_roadmap_value",
+            [value(40, "2031-04-14T09:00:00+00:00"), value(41, "2031-04-14T09:00:00+00:00")],
+        ),
+    ],
+)
+def test_a_batch_that_names_a_record_twice_stores_nothing(road, name, records):
+    table = "roadmap_proofs" if name == "record_roadmap_proof" else "roadmap_measure_values"
+    before = road.db.execute(f"SELECT COUNT(*) FROM {table}")
+    with pytest.raises(RegistryError, match=r"records\[1\] repeats"):
+        send(road, name, records)
+    assert road.db.execute(f"SELECT COUNT(*) FROM {table}") == before
+
+
+def test_history_holds_only_what_was_stored_before_the_call(road):
+    values(
+        road,
+        value(40, "2031-04-14T09:00:00+00:00"),
+        value(41, "2031-04-14T10:00:00+00:00"),
+    )
+    held = road.db.execute(
+        "SELECT before_json, after_json FROM roadmap_events WHERE action = 'measure value'"
+    )
+    assert [(json.loads(b), json.loads(a)) for b, a in held] == [({}, {"2031-04-14": 41.0})]
+
+
+def test_a_needed_item_of_another_roadmap_keeps_its_own_brands(reg):  # noqa: F811
+    payloads = roadmap_files()
+    payloads[0]["roadmap"]["brands"] = ["West"]
+    payloads[1]["roadmap"]["brands"] = BRANDS
+    other = payloads[0]["initiatives"][0]["initiatives"][0]["items"][0]
+    other["needs"] = [{"item": "library/cp-cards"}]
+    load(reg, payloads)
+    # The needing roadmap lists other brands than the one that owns cp-cards.
+    needing = payloads[0]["roadmap"]["key"]
+    shipped(reg, (1, 1))
+    proof(reg, use("North", 1))
+
+    def seen(roadmap: str, key: str) -> str:
+        with reg.db.transaction(snapshot=True):
+            return rr.View(reg.db, roadmap, reg.clock()).rm.state(key).state
+
+    assert seen("library", "cp-cards") == "in_use"
+    assert seen(needing, "library/cp-cards") == "in_use"
+
+
+def test_a_shortened_brand_list_does_not_block_a_text_edit(road):
+    edit(road, LEADER, "cp-cards", 3, proof_brands=3, proof_uses=1)
+    road.db.execute("UPDATE roadmap_roadmaps SET brands_json = ?", [json.dumps(BRANDS[:2])])
+    assert edit(road, LEADER, "cp-cards", 3, result="Staff use the cards")["changed"]
+    with pytest.raises(RegistryError, match="more than"):
+        edit(road, LEADER, "cp-cards", 3, proof_uses=2)
+
+
+def test_clearing_a_level_that_was_never_set_changes_nothing(road):
+    road.db.execute("DELETE FROM roadmap_briefs")
+    assert not edit(road, LEADER, "cp-cards", 3, proof_brands=0, proof_uses=0)["changed"]
+    assert road.db.execute("SELECT COUNT(*) FROM roadmap_briefs") == [(0,)]
