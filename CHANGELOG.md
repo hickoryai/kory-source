@@ -141,7 +141,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A writer that keeps working no longer keeps its locks without limit.** On
   PostgreSQL and MySQL a registry write transaction that stays open for five
   minutes is rolled back, and the log says so. PostgreSQL 17 and later end it
-  from the server; other servers end it at its next statement or commit.
+  from the server; other servers end it at its next statement or commit, and an
+  older PostgreSQL also cancels a statement still running at the limit.
   Schema migrations have no limit. An import that needs longer than this for one
   batch now fails and stores nothing from that batch. At startup a server waits
   at most 30 seconds for another's schema lock, then opens the registry on a

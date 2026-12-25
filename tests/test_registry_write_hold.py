@@ -7,8 +7,11 @@ import logging
 import threading
 import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import psycopg
 import pytest
 
 from mira.registry import Actor, busy
@@ -21,6 +24,7 @@ from mira.registry.service import Registry
 from tests import registry_policy as rp
 from tests.server_db import SERVERS, fresh_database
 from tests.test_decision_registry import claim
+from tests.test_postgres_reconnect import _registry_db, _RegistryConnection
 
 AGENT = Actor("agent", rp.READER_SUB, model="m")
 _INSERT = "INSERT INTO registry_sync_state (source_system, stream) VALUES ('test', ?)"
@@ -108,6 +112,54 @@ def test_one_long_statement_is_cancelled_at_the_limit(server, monkeypatch) -> No
 
     assert time.monotonic() - started < 10
     assert server.writer.execute("SELECT 1") == [(1,)]
+
+
+def test_a_late_statement_gets_only_the_time_left(server, monkeypatch) -> None:
+    if server.kind != "postgres":
+        pytest.skip("PostgreSQL only: MySQL checks the limit between statements")
+    monkeypatch.setattr(registry_db, "WRITE_HOLD_SECONDS", 4.0)
+    started = time.monotonic()
+
+    with pytest.raises(WriteHeldTooLong), server.writer.transaction():
+        time.sleep(3)
+        server.writer.execute("SELECT pg_sleep(15)")
+
+    # A second full limit would end it after seven seconds.
+    assert time.monotonic() - started < 6
+
+
+def test_a_connection_lost_during_commit_is_not_reported_as_rolled_back(monkeypatch) -> None:
+    monkeypatch.setattr(registry_db, "WRITE_HOLD_SECONDS", 0.2)
+
+    class LostAtCommit(_RegistryConnection):
+        broken = False
+
+        @contextmanager
+        def transaction(self):
+            yield self
+            time.sleep(0.4)
+            self.broken = True
+            raise psycopg.OperationalError("lost during commit")
+
+    db, factory, _opened = _registry_db(LostAtCommit(1))
+
+    with (
+        patch("mira.db.postgres.connect", side_effect=factory),
+        pytest.raises(psycopg.OperationalError, match="lost during commit"),
+        db.transaction(),
+    ):
+        db.execute("SELECT 1")
+
+
+def test_the_schema_lock_limit_does_not_carry_into_the_migrations(server) -> None:
+    if server.kind != "postgres":
+        pytest.skip("PostgreSQL only: MySQL lifts its limit on the connection")
+    setting = "SELECT current_setting('lock_timeout')"
+
+    with server.writer.transaction(bounded=False):
+        before = server.writer.execute(setting)
+        server.writer._lock_schema(ADVISORY_LOCK_KEY)
+        assert server.writer.execute(setting) == before
 
 
 def test_snapshots_and_unbounded_writes_have_no_limit(server, monkeypatch) -> None:

@@ -288,6 +288,12 @@ class RegistryDB:
     _statement_limit: float | None = None
     # When the open write transaction has held long enough, on the monotonic clock.
     _held_until: float | None = None
+    # Whether the server has no limit on a whole transaction, so each statement
+    # gets what is left of the hold; and when that was last set.
+    _hold_by_statement = False
+    _hold_limit_at = 0.0
+    # Whether the open write transaction has moved on to its COMMIT.
+    _committing = False
 
     def __init__(
         self,
@@ -387,10 +393,11 @@ class RegistryDB:
     def _lock_schema(self, key: int) -> None:
         """Take the schema lock, waiting at most ``SCHEMA_WAIT_SECONDS``.
 
-        PostgreSQL applies the limit to every later lock wait of this transaction
-        too. Raises ``RegistryBusy`` when the time is up.
+        The limit is for this lock only, not for the migrations that follow.
+        Raises ``RegistryBusy`` when the time is up.
         """
         if self.postgres:
+            previous = self.execute("SELECT current_setting('lock_timeout')")[0][0]
             self._conn.execute(f"SET LOCAL lock_timeout = {math.ceil(SCHEMA_WAIT_SECONDS * 1000)}")
         else:
             self._conn.limit_waits(math.ceil(SCHEMA_WAIT_SECONDS))
@@ -399,6 +406,9 @@ class RegistryDB:
         finally:
             if self.mysql:
                 self._conn.unlimit_waits()
+        if self.postgres:
+            # A failed wait aborts the transaction, so only success gets here.
+            self.execute("SELECT set_config('lock_timeout', ?, true)", (previous,))
 
     def _index_exists(self, stmt: str) -> bool:
         """Whether ``stmt`` would create an index that PostgreSQL already has.
@@ -604,13 +614,32 @@ class RegistryDB:
 
     def _start_hold(self) -> None:
         """Start the time limit of the write transaction that just opened."""
-        self._held_until = time.monotonic() + WRITE_HOLD_SECONDS
+        now = time.monotonic()
+        self._held_until = now + WRITE_HOLD_SECONDS
         if self.postgres:
+            version = getattr(getattr(self._conn, "info", None), "server_version", None)
+            self._hold_by_statement = version is not None and version < 170000
+            self._hold_limit_at = now
             statement = min(WRITE_HOLD_SECONDS, self._statement_limit or WRITE_HOLD_SECONDS)
             self._conn.execute(
                 _LIMIT_HOLD,
                 (str(math.ceil(statement * 1000)), str(math.ceil(WRITE_HOLD_SECONDS * 1000))),
             )
+
+    def _limit_to_hold(self) -> None:
+        """Before PostgreSQL 17, give the next statement only the time left.
+
+        Renewed at most once a second, as ``_limit_statements`` is.
+        """
+        if self._held_until is None or not self._hold_by_statement:
+            return
+        now = time.monotonic()
+        if now - self._hold_limit_at < 1.0:
+            return
+        self._hold_limit_at = now
+        seconds = max(1.0, self._held_until - now)
+        seconds = min(seconds, self._statement_limit or seconds)
+        self._conn.execute(f"SET LOCAL statement_timeout = {math.ceil(seconds * 1000)}")
 
     def _hold_expired(self) -> bool:
         return self._held_until is not None and time.monotonic() >= self._held_until
@@ -625,10 +654,12 @@ class RegistryDB:
             return True
         if not self._hold_expired():
             return False
-        # A cancelled statement, an ended transaction or the session it ended with.
-        return getattr(exc, "sqlstate", None) in ("57014", "25P04") or bool(
-            self.postgres and getattr(self._conn, "broken", False)
-        )
+        # A cancelled statement or an ended transaction was rolled back.
+        if getattr(exc, "sqlstate", None) in ("57014", "25P04"):
+            return True
+        # The session it ended with. A connection lost during COMMIT does not say
+        # whether the write was stored, so that error stays as it is.
+        return bool(not self._committing and self.postgres and getattr(self._conn, "broken", False))
 
     def check_search_deadline(self) -> None:
         if self.search_deadline is not None and time.monotonic() >= self.search_deadline:
@@ -785,6 +816,8 @@ class RegistryDB:
                     self._limit_statements()
                 else:
                     self._save.check()
+            if self._save is None and self._depth:
+                self._limit_to_hold()
             if self.server and (self._depth or self.search_deadline is not None):
                 # Inside a transaction a reconnect would silently drop the
                 # statements already run, so a dropped connection raises instead.
@@ -955,6 +988,7 @@ class RegistryDB:
                     yield
                     self._check_hold()
                     self._claim_commit()
+                    self._committing = True
                 if save is not None:
                     save.confirm()
                 return
@@ -984,6 +1018,7 @@ class RegistryDB:
                 self._reconnect()
             finally:
                 self._held_until = None
+                self._committing = False
 
     @contextmanager
     def import_lock(self, key: int) -> Iterator[bool]:
