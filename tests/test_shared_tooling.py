@@ -1206,6 +1206,36 @@ def test_a_patch_is_predicted_as_codex_applies_it(saved_rules, text, patch, afte
         "env -C /tmp true && rm AGENTS.md",
         "env -C /tmp true > AGENTS.md",
         'env -C "$BUILD" rm .agents/hooks/kory-source/hook.py',
+        "chmod -R 000 .agents",
+        "chmod --recursive -x .",
+        "chmod --recurs 000 .agents/",
+        "chmod -R --reference=/etc/shadow .agents",
+        "chmod -vR 000 .agen*",
+        "chmod -R 000 .agen*/hooks",
+        "chmod -R 000 .agents/skills/ship-pr",
+        "cd .agents && chmod -R 000 hooks",
+        "cd .agents && chmod -R 000 *",
+        "chmod -R 000 ..",
+        "chmod -R 000 ../re*",
+        "chmod -R 000 $PWD",
+        "cd / && chmod -R 000 .",
+        'chmod -R 000 "$SOMEWHERE/.agents"',
+        "env -S 'rm AGENTS.md'",
+        "env -S'rm AGENTS.md'",
+        "env --split-string='rm AGENTS.md'",
+        "env --split-string 'rm AGENTS.md'",
+        "env --split='rm AGENTS.md'",
+        "env -iS 'A=b rm AGENTS.md'",
+        "env -S 'rm notes.md' AGENTS.md",
+        "env -S '-u FOO -S \"rm AGENTS.md\"'",
+        "env -C .agents/hooks/kory-source -S 'rm hook.py'",
+        "env -S '-C .agents/hooks/kory-source rm hook.py'",
+        "env -S 'sh -c \"echo x > AGENTS.md\"'",
+        "env -S 'tee AGENTS.md' < /dev/null",
+        "env -S 'cat notes.md' > .agents/hooks/kory-source/hook.py",
+        "env -S 'chmod -R 000 .agents'",
+        "env -S 'rm ${SOMEWHERE}/AGENTS.md'",
+        "env -S 'cd /tmp'; rm AGENTS.md",
         "find .agents -name '*.py' -delete",
         "find . -name AGENTS.md -exec rm {} +",
         "git rm -r .agents",
@@ -1239,7 +1269,28 @@ def test_guard_blocks_known_shell_mutations(installed, tmp_path, command):
 )
 def test_a_chmod_mode_is_never_taken_as_a_file(saved_rules, command, paths):
     found = saved_rules.operations(command, "/r")
-    assert found == [("chmod", path, "/r") for path in paths]
+    mode = "chmod-tree" if "-R" in command or "--recursive" in command else "chmod"
+    assert found == [(mode, path, "/r") for path in paths]
+
+
+@pytest.mark.parametrize(
+    ("text", "words"),
+    [
+        ("  rm\ta  b ", ["rm", "a", "b"]),
+        ("rm 'a b' \"c d\" e'f'\"g\"", ["rm", "a b", "c d", "efg"]),
+        ("rm '' \"\"", ["rm", "", ""]),
+        (r"""rm a\_b "a\_b" 'a\_b' """, ["rm", "a", "b", "a b", r"a\_b"]),
+        (r'''rm a\tb \#c \$d \'e "\""''', ["rm", "a\tb", "#c", "$d", "'e", '"']),
+        (r"rm 'a\'b\\c\n'", ["rm", r"a'b\c\n"]),
+        ("rm a#b #c d", ["rm", "a#b"]),
+        ("rm '#a' \"#b\"", ["rm", "#a", "#b"]),
+        (r"rm a\c b", ["rm", "a"]),
+        ("rm '${A}' ${A}/b", ["rm", "${A}", "\ufffc/b"]),
+    ],
+)
+def test_env_split_string_is_read_as_env_reads_it(saved_rules, text, words):
+    """Captured: each result is what `env -S` of GNU coreutils 8.32 ran, but for the variable."""
+    assert sys.modules["shell_commands"]._split_string(text) == words
 
 
 @pytest.mark.parametrize(
@@ -1254,6 +1305,21 @@ def test_a_chmod_mode_is_never_taken_as_a_file(saved_rules, command, paths):
         "rm .agents/own.json",
         "chmod -r notes.md",
         "chmod -R 755 build",
+        "chmod -R 755 *",
+        "chmod -R 755 .codex",
+        "chmod -R 755 .agents/own .agents/hooks/kory-source/__pycache__",
+        "chmod -R 755 ../other /tmp/repo",
+        'chmod -R 755 "$BUILD" "$BUILD/." "$BUILD"/*',
+        'cd "$BUILD" && chmod -R 755 .',
+        "chmod 755 . .agents",
+        "chmod -- 755 -R .agents",
+        "env -S 'cat AGENTS.md'",
+        "env -S 'rm notes.md'",
+        "env -S '-C /tmp rm AGENTS.md'",
+        "env -S 'echo x > AGENTS.md'",
+        "env -S 'rm notes.md # AGENTS.md'",
+        "env -S 'rm notes.md \\c AGENTS.md'",
+        "env -S 'cd .agents/hooks/kory-source'; rm hook.py",
         "cd && rm AGENTS.md",
         "pushd /tmp && rm AGENTS.md",
         "cd /tmp && pushd /var && popd && rm AGENTS.md",
