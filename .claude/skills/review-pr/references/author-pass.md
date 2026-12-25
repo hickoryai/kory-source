@@ -39,6 +39,9 @@ Push only after the record exists.
 On the first open, `gh pr create --draft --body-file <session-folder>/body.md` includes this section in the description for this commit. In Kory Code, write that path out in full and unquoted, because its hook reads the command without a shell. Everywhere else, quote it. `<session-folder>` is [this session's own folder](../../ship-pr/references/repository.md#session-folder). Then post the same text once:
 
 ```bash
+# Kory Code: the full path, unquoted
+gh pr comment <n> --body-file <session-folder>/author-review.md
+# Everywhere else
 gh pr comment <n> --body-file "<session-folder>/author-review.md"
 ```
 

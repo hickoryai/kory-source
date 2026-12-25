@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 
 from payload import Payload
 from shell_commands import UNKNOWN, Step, steps
@@ -26,8 +27,9 @@ _NAMES = {
     *(f"remove-{name}" for name in ("assignee", "label", "project", "reviewer")),
     *(f"remove-{name}" for name in ("blocked-by", "blocking", "sub-issue")),
 }
-# Marks a path that ``mktemp`` makes in this command. No path that is written out holds it.
-_MADE = "\ufffb"
+# Marks a path that ``mktemp`` makes in this command. It is new in each run of the hook, so no
+# path that is written out can hold it.
+_MADE = secrets.token_hex(16)
 _STDIN = {"-", "/dev/stdin", "/dev/fd/0"}
 FOLDER = "kory-session-"
 _ID = re.compile(r"\w[\w.-]*")
@@ -54,7 +56,9 @@ def _options(args: list[str], letters: str) -> list[tuple[str, str]]:
             at = next((i for i, letter in enumerate(word) if i and letter in letters), None)
             if at is not None:
                 value = word[at + 1 :]
-                found.append((word[at], value[value.startswith("=") :] or next(left, "")))
+                if len(value) > 1 and value.startswith("="):  # ``gh`` keeps a lone ``=``.
+                    value = value[1:]
+                found.append((word[at], value or next(left, "")))
     return found
 
 

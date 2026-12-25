@@ -67,6 +67,26 @@ class Command:
         self.onto: Command | None = None  # Holds the output redirects of its group.
 
 
+def _only_names(args: list[str]) -> bool:
+    """Whether ``mktemp`` prints a name and makes no file: -u, --dry-run or a short form of it."""
+    left = iter(args)
+    for word in left:
+        if word == "--":
+            break
+        if word.startswith("--"):
+            if len(word) > 3 and "--dry-run".startswith(word):
+                return True
+            if len(word) > 2 and "--suffix".startswith(word):
+                next(left, None)
+        elif word.startswith("-"):
+            letters, folder, value = word.partition("p")
+            if "u" in letters:
+                return True
+            if folder and not value:
+                next(left, None)
+    return False
+
+
 class _Reader:
     def __init__(self, text: str, names: dict[str, str]):
         self.text, self.names, self.at = text, names, 0
@@ -229,8 +249,8 @@ class _Reader:
             elif re.fullmatch(r"-[a-z]*t|--tmpdir(?:=.*)?", word):
                 folder = word.partition("=")[2] or self.names["TMPDIR"]
         name = name or "mktemp"
-        if not any(re.fullmatch(r"-[a-oq-z]*u[a-z]*|--dry-run", word) for word in words[1:]):
-            name += self.names.get("MADE/", "")  # With -u it only prints a name.
+        if not _only_names(words[1:]):
+            name += self.names.get("MADE/", "")
         return name if name.startswith(("/", UNKNOWN)) else os.path.join(folder, name)
 
     def word(self) -> str:
