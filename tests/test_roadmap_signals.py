@@ -225,13 +225,18 @@ def test_a_reload_keeps_the_shipped_time(lib):
 
 
 def test_these_signals_never_record_use(lib):
+    def recorded() -> list[int]:
+        return [
+            lib.db.execute(f"SELECT COUNT(*) FROM {table}")[0][0]
+            for table in ("roadmap_proofs", "roadmap_user_tests", "roadmap_measure_values")
+        ]
+
+    before = recorded()
     link(lib)
     merge(lib)
     deploy(lib, SHA)
-    for table in ("roadmap_proofs", "roadmap_user_tests", "roadmap_measure_values"):
-        before = lib.db.execute(f"SELECT COUNT(*) FROM {table} WHERE id LIKE 't%'")[0][0]
-        assert before == 0
     assert state(lib).state == roadmap_state.SHIPPED
+    assert recorded() == before
 
 
 def test_a_switched_off_repository_is_not_named_in_the_packet(lib, monkeypatch):
