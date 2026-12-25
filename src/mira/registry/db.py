@@ -300,6 +300,8 @@ class RegistryDB:
                         # After ten runs PostgreSQL may reuse one plan for every
                         # repository. That plan reads a whole index for a small one.
                         self._conn.execute("SET plan_cache_mode = force_custom_plan")
+                        # Compiling a search's statement takes longer than it saves.
+                        self._conn.execute("SET jit = off")
                     else:
                         self._conn.execute(
                             f"SET SESSION max_execution_time = {SEARCH_STATEMENT_MS}"

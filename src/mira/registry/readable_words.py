@@ -15,7 +15,9 @@ typed none of the words in it. Someone who did has an answer of their own. An
 answer is ``None`` (nothing is hidden) or the words those readers may read:
 never a hidden word. It is used only while the decision's text and the texts
 linked to it are what they were, and no private wording that changed since
-shares a word run with the decision. Each search brings the private wording up
+shares a word run with the decision. On PostgreSQL one statement tells that for
+every match of a search, from the versions of the stored rows and without
+reading any text. Elsewhere the texts are read again and compared. Each search brings the private wording up
 to date from the database first (``wording.hand_index``).
 
 A server that starts goes through every decision once in the background
@@ -51,9 +53,10 @@ Words = tuple[str, str]
 class _Kept:
     """The kept answers of one database.
 
-    An entry is ``(mark, text, answer, typists)``: the private wording and the
-    texts it was made from, and whose words may be in the decision. It holds only
-    tuples, strings and numbers, which the garbage collector need not visit.
+    An entry is ``(mark, text, answer, typists, stamp)``: the private wording and
+    the texts it was made from, whose words may be in the decision, and the stored
+    versions of those texts (``wording.text_stamps``). It holds only tuples,
+    strings and numbers, which the garbage collector need not visit.
     """
 
     def __init__(self) -> None:
@@ -103,26 +106,29 @@ class Reader:
 
     def words(self, ids: Iterable[str]) -> dict[str, Words | None]:
         """Each decision's readable words, or ``None`` when nothing in it is hidden."""
+        ids = list(dict.fromkeys(ids))
+        # Before any text is read: a write in between leaves the answer an old
+        # stamp, so the next search reads the record again.
+        stamps = _wording.text_stamps(self.db, ids)
         nobody = _wording.Redactor(self.db, _wording.NOBODY, index=self.runs.for_nobody())
-        infos = nobody.load(ids)
         with _LOCK:
             kept = _KEPT.setdefault(self._key(), _Kept())
-            known = {i: kept.shared.get(i) for i in infos}
-        shared: dict[str, tuple] = {}
-        mine: dict[str, Any] = {}
+            known = {i: kept.shared.get(i) for i in ids}
+        shared = self._unchanged(known, stamps)
+        infos = nobody.load(i for i in ids if i not in shared)
         for object_id, info in infos.items():
-            text = nobody.fingerprint(info)
-            entry = self._current(known[object_id], info, text)
+            text, stamp = nobody.fingerprint(info), stamps.get(object_id)
+            entry = self._current(known.get(object_id), info, text, stamp)
             if entry is None:
                 if nobody.hides_nothing(info):
-                    entry = (self.mark, text, None, ())
+                    entry = (self.mark, text, None, (), stamp)
                 else:
-                    entry = (self.mark, text, _answer(nobody, info), nobody.typists(info))
+                    typists = nobody.typists(info)
+                    entry = (self.mark, text, _answer(nobody, info), typists, stamp)
             shared[object_id] = entry
-            if any(self.viewer.typed(who) for who in entry[3]):
-                mine[object_id] = info
+        mine = [i for i, e in shared.items() if any(self.viewer.typed(who) for who in e[3])]
         out = {object_id: entry[2] for object_id, entry in shared.items()}
-        own = self._own(kept, mine, shared) if mine else {}
+        own = self._own(kept, mine, infos, stamps) if mine else {}
         out.update((object_id, entry[2]) for (_, object_id), entry in own.items())
         with _LOCK:
             if self.runs.follows(self.mark):
@@ -130,34 +136,60 @@ class Reader:
                 _store(kept.own, own, KEPT_OWN)
         return out
 
-    def _own(self, kept: _Kept, infos: dict[str, Any], shared: dict[str, tuple]) -> dict:
+    def _own(self, kept: _Kept, ids: list[str], infos: dict[str, Any], stamps: dict) -> dict:
         """Answers for decisions that hold this reader's own words."""
         redactor = _wording.Redactor(self.db, self.viewer, index=self.runs)
         who = self.viewer.identities
         with _LOCK:
-            known = {i: kept.own.get((who, i)) for i in infos}
-        out = {}
-        for object_id, info in infos.items():
-            _, text, _, typists = shared[object_id]
-            entry = self._current(known[object_id], info, text)
-            if entry is None:
-                entry = (self.mark, text, _answer(redactor, info), typists)
-            out[(who, object_id)] = entry
+            known = {i: kept.own.get((who, i)) for i in ids}
+        out = self._unchanged(known, stamps)
+        rest = [i for i in ids if i not in out]
+        infos = infos | redactor.load(i for i in rest if i not in infos)
+        for object_id in rest:
+            if (info := infos.get(object_id)) is None:
+                continue  # deleted since the shared answer was checked
+            text, stamp = redactor.fingerprint(info), stamps.get(object_id)
+            entry = self._current(known[object_id], info, text, stamp)
+            out[object_id] = entry or (self.mark, text, _answer(redactor, info), (), stamp)
+        return {(who, object_id): entry for object_id, entry in out.items()}
+
+    def _unchanged(self, known: dict[str, tuple | None], stamps: dict) -> dict[str, tuple]:
+        """The kept answers whose stamp says that none of their texts changed.
+
+        Where private wording changed since, only the decision's own texts are
+        read, to look for the changed word runs in them.
+        """
+        out: dict[str, tuple] = {}
+        look: dict[str, tuple] = {}
+        for object_id, entry in known.items():
+            stamp = stamps.get(object_id)
+            if entry is None or stamp is None or entry[4] != stamp:
+                continue
+            if entry[0] == self.mark:
+                out[object_id] = entry
+            elif self.runs.changed_since(entry[0]) is not None:
+                look[object_id] = entry
+        for object_id, info in _wording.Store(self.db).infos(look).items():
+            entry = self._current(look[object_id], info, look[object_id][1], stamps[object_id])
+            if entry is not None:
+                out[object_id] = entry
         return out
 
     def _key(self) -> Any:
         return getattr(self.db, "wording_cache_key", None) or self.db
 
-    def _current(self, entry: tuple | None, info: Any, text: int) -> tuple | None:
+    def _current(
+        self, entry: tuple | None, info: Any, text: int, stamp: tuple | None
+    ) -> tuple | None:
         """``entry`` if it still holds, as of the private wording this reader has."""
         if entry is None or entry[1] != text:
             return None
         if entry[0] == self.mark:
-            return entry
+            return (*entry[:4], stamp)
         changed = self.runs.changed_since(entry[0])
         if changed is None or changed.touch(info):
             return None
-        return (self.mark, *entry[1:])
+        return (self.mark, *entry[1:4], stamp)
 
 
 def _answer(redactor: _wording.Redactor, info: Any) -> Words:
