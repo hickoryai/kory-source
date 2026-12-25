@@ -253,6 +253,27 @@ describe("Milestones and the work packet", () => {
     expect(document.querySelector("input, textarea, select")).toBeNull()
   })
 
+  it("marks inherited and added-later tickets and counts them", async () => {
+    const tickets = [
+      { ticket: "LIB-1", title: "Shelf list", status: "done", inherited_from: null, added_later: false },
+      { ticket: "LIB-10", title: "Sort returns", status: "todo", inherited_from: "LIB-1", added_later: true },
+      { ticket: "LIB-11", title: "Label shelves", status: "todo", inherited_from: "", added_later: false },
+    ]
+    const content = { tickets, counts: { done: 1, open: 2 }, sessions: [] }
+    vi.spyOn(roadmapApi, "packet").mockResolvedValue({
+      ...PACKET,
+      parts: PACKET.parts.map((p) => (p.number === 6 ? { ...p, content } : p)),
+    })
+    mount("/roadmap?packet=dl-shelf")
+    expect(await screen.findByText("Tickets: 1 done · 2 open")).toBeTruthy()
+    const small = [...document.querySelectorAll(".sp1 small")].map((e) => e.textContent)
+    expect(small).toEqual([
+      "LIB-1",
+      "LIB-10 · Inherited from LIB-1 · Added later",
+      "LIB-11 · Inherited from a parent ticket",
+    ])
+  })
+
   it("only shows the chat an action would start, and copies it", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } })

@@ -8,6 +8,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Child tickets count on their parent's Roadmap item.** A ticket filed under
+  an item's ticket, at any depth, counts on that item unless it has its own link
+  to an item. The work packet shows done and open counts, names the parent of
+  each inherited ticket and marks those created after the link was made
+  (migration 047). See `docs/roadmap.md`.
 - **The review worker hands assigned tickets to the relay.** With `KORY_CODE_ROOT`
   set, it asks the relay on its machine every 20 seconds to take the tickets
   assigned to that workstation. The relay claims and starts them. A slow ticket
