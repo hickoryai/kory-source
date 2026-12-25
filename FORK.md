@@ -1286,6 +1286,17 @@ and queued for one connection.
   `src/mira/registry/db.py`: the waits and steps it reports. No upstream file and
   no schema changes.
 
+## Broad questions in small pieces (HAI-16656)
+
+One broad source question copied its whole answer as JSON in one step, which held
+up every other request.
+
+- `src/mira/registry/answer_copy.py` (new): copies and measures an answer in small
+  pieces, with a source's repeated rows held once.
+- `src/mira/registry/compact_results.py`, `src/mira/registry/questions.py`,
+  `src/mira/registry/mcp.py` and `src/mira/registry/wording.py` use it. No upstream
+  file and no schema changes.
+
 ## Lock waits off the shared connection (HAI-16517, HAI-16536)
 
 A write that waited for a lock held the connection that every other registry
