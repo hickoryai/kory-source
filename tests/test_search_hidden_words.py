@@ -620,6 +620,14 @@ LINKS = {
         ),
         lambda r: r.db.execute("UPDATE registry_attributions SET actor_kind = 'human'"),
     ),
+    "a quote's source gets its author's role": (
+        lambda r: (
+            source(r, "ev_1", human=True),
+            quote(r, "ev_1"),
+            r.db.execute("UPDATE registry_attributions SET role = 'reviewer'"),
+        ),
+        lambda r: r.db.execute("UPDATE registry_attributions SET role = 'decision_author'"),
+    ),
     "a quote's source is corrected": (
         lambda r: (source(r, "ev_1"), quote(r, "ev_1")),
         lambda r: r.db.execute(
@@ -713,6 +721,61 @@ def test_kept_answers_are_checked_without_reading_texts(make, monkeypatch):
     readable_words.Reader(reg.db, NOBODY).words(ids)
     assert sum("quote" in sql for sql in seen) == 1
     assert all(sql.count("'dec_") == 1 for sql in seen)
+
+
+def test_a_source_many_records_quote_is_stamped_once(make, monkeypatch):
+    """HAI-16605: reading it again for each record took the search over its limit."""
+    reg = make([(f"Gauge {i}", "Plain.") for i in range(40)])
+    if not reg.db.postgres:
+        pytest.skip("only PostgreSQL has row versions")
+    source(reg, "ev_1", human=True)
+    ids = [f"dec_{i:012x}" for i in range(1, 41)]
+    for n, object_id in enumerate(ids):
+        put(
+            reg,
+            "decision_evidence",
+            id=f"q{n}",
+            object_id=object_id,
+            evidence_id="ev_1",
+            evidence_role="supports",
+            quote="Plain.",
+            quote_start=0,
+            quote_end=6,
+            stated_or_inferred="stated",
+            corpus_id="c",
+        )
+    asked = []
+    execute = RegistryDB.execute
+
+    def watched(self, sql, params=()):
+        asked.append((sql, params))
+        return execute(self, sql, params)
+
+    monkeypatch.setattr(RegistryDB, "execute", watched)
+    assert set(wording.text_stamps(reg.db, ids)) == set(ids)
+    [(sql, params)] = asked
+    [(plan,)] = execute(reg.db, f"EXPLAIN (ANALYZE, FORMAT JSON) {sql}", params)
+    loops = dict.fromkeys(("registry_attributions", "registry_source_revisions"), 0)
+
+    def walk(node: dict) -> None:
+        if node.get("Relation Name") in loops:
+            loops[node["Relation Name"]] += node["Actual Loops"]
+        for child in node.get("Plans", ()):
+            walk(child)
+
+    walk(plan[0]["Plan"])
+    assert loops == {"registry_attributions": 1, "registry_source_revisions": 1}
+
+
+def test_a_search_logs_where_its_time_went(make, caplog):
+    reg = make([("Gauge B", "So {said}."), *FILLER])
+    with caplog.at_level("INFO", logger=search_words.logger.name):
+        ranked(reg, "gauge", OTHER)
+    [line] = [r.getMessage() for r in caplog.records if "word search" in r.getMessage()]
+    assert "kept=0, read=1; candidates: matches " in line
+    for part in ("words", "stamps", "kept", "texts", "check"):
+        assert f"{part} 0." in line
+    assert "gauge" not in line.lower()
 
 
 # ── the quick tests agree with the slow ones ─────────────────────────

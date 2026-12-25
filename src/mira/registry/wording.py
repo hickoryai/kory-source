@@ -76,6 +76,8 @@ _PLAIN_ID = re.compile(r"[A-Za-z0-9_-]+")
 _BATCH = 500
 # Decisions whose stamps are read at once: a wide search checks 1,000 (``text_stamps``).
 _STAMP_BATCH = 1000
+# The attributions that say whose words a source holds (``Store.revisions``), as SQL.
+_AUTHOR_ROLES = "'decision_author', 'source_account'"
 
 
 def identity(value: Any) -> str:
@@ -915,7 +917,7 @@ class Store:
         for chunk in _chunks(sorted(out)):
             for eid, kind, normalized, original in self.db.execute(
                 "SELECT evidence_id, actor_kind, normalized_identity, original_identity "
-                "FROM registry_attributions WHERE role IN ('decision_author', 'source_account') "
+                f"FROM registry_attributions WHERE role IN ({_AUTHOR_ROLES}) "
                 f"AND evidence_id IN ({_marks(len(chunk))})",
                 chunk,
             ):
@@ -1009,13 +1011,13 @@ def _version(row: str) -> str:
     return f"{row}.xmin::text || {row}.ctid::text"
 
 
-def _versions(table: str, column: str, value: str) -> str:
+def _versions(table: str, column: str, value: str, only: str = "") -> str:
     """SQL for the versions of every row of ``table`` whose ``column`` is ``value``.
 
     A subquery for each value, so the server looks each one up in the index. As a
     join it expected far more rows, and read these tables from end to end.
     """
-    return f"(SELECT SUM(hashtextextended({_version('x')}, 0)) FROM {table} x WHERE x.{column} = {value})"
+    return f"(SELECT SUM(hashtextextended({_version('x')}, 0)) FROM {table} x WHERE x.{column} = {value}{only})"
 
 
 def text_stamps(db: Any, ids: list[str]) -> dict[str, tuple]:
@@ -1040,7 +1042,7 @@ def text_stamps(db: Any, ids: list[str]) -> dict[str, tuple]:
     out: dict[str, tuple] = {}
     texts = (
         f"{_versions('registry_source_revisions', 'evidence_id', 'eid')}, 'w', "
-        f"{_versions('registry_attributions', 'evidence_id', 'eid')}"
+        f"{_versions('registry_attributions', 'evidence_id', 'eid', f' AND x.role IN ({_AUTHOR_ROLES})')}"
     )
     renamed = f"(SELECT new_id FROM {_tables.ALIASES} WHERE old_id = other)"
     for chunk in _chunks(ids, _STAMP_BATCH):
@@ -1056,23 +1058,32 @@ def text_stamps(db: Any, ids: list[str]) -> dict[str, tuple]:
             # OFFSET 0 keeps the lookups below one by one, each through an index.
             f"wanted AS MATERIALIZED (SELECT id, {_version('d')} AS version "
             f"FROM registry_decisions d WHERE id IN ({m})), "
-            "parts AS (SELECT id, 'd' || version AS version, 0 AS unread FROM wanted "
-            # Every source text a record may quote or be approved by.
-            f"UNION ALL SELECT id, concat_ws('|', 'q', version, {texts}), 0 "
-            f"FROM (SELECT w.id, q.evidence_id AS eid, q.version FROM wanted w, LATERAL "
-            f"(SELECT evidence_id, {_version('q')} AS version FROM registry_decision_evidence q "
-            "WHERE q.object_id = w.id OFFSET 0) q) p "
+            f"quotes AS MATERIALIZED (SELECT w.id, q.evidence_id AS eid, q.version FROM wanted w, "
+            f"LATERAL (SELECT evidence_id, {_version('q')} AS version "
+            "FROM registry_decision_evidence q WHERE q.object_id = w.id OFFSET 0) q), "
             # ``approval_evidence`` is a JSON list of ids. Its strings are read out here,
             # unless one has an escape: then the record gets no stamp.
-            f"UNION ALL SELECT id, concat_ws('|', 'v', version, {texts}), unread "
-            "FROM (SELECT w.id, named.eid[1] AS eid, v.version, "
+            "approvals AS MATERIALIZED (SELECT w.id, named.eid[1] AS eid, v.version, "
             "CASE WHEN strpos(v.listed, chr(92)) > 0 THEN 1 ELSE 0 END AS unread "
             f"FROM wanted w, LATERAL (SELECT approval_evidence AS listed, {_version('v')} AS version "
             "FROM registry_decision_versions v WHERE v.object_id = w.id OFFSET 0) v "
             "LEFT JOIN LATERAL regexp_matches(v.listed, '\"([^\"]*)\"', 'g') AS named(eid) "
-            "ON TRUE) p "
-            f"UNION ALL SELECT a, concat_ws('|', 's', version, {texts}), 0 FROM links "
-            f"UNION ALL SELECT b, concat_ws('|', 't', version, {texts}), 0 FROM links "
+            "ON TRUE), "
+            # Every source text a record may quote or be approved by, each read once. An
+            # import adds an attribution to its source for each decision it finds there, so
+            # one source can have thousands, and thousands of decisions that quote it.
+            f"sources AS MATERIALIZED (SELECT eid, concat_ws('|', {texts}) AS texts FROM ("
+            "SELECT eid FROM quotes UNION SELECT eid FROM approvals UNION SELECT eid FROM links"
+            ") e WHERE eid IS NOT NULL), "
+            "parts AS (SELECT id, 'd' || version AS version, 0 AS unread FROM wanted "
+            "UNION ALL SELECT id, concat_ws('|', 'q', version, texts), 0 "
+            "FROM quotes LEFT JOIN sources USING (eid) "
+            "UNION ALL SELECT id, concat_ws('|', 'v', version, texts), unread "
+            "FROM approvals LEFT JOIN sources USING (eid) "
+            "UNION ALL SELECT a, concat_ws('|', 's', version, texts), 0 "
+            "FROM links LEFT JOIN sources USING (eid) "
+            "UNION ALL SELECT b, concat_ws('|', 't', version, texts), 0 "
+            "FROM links LEFT JOIN sources USING (eid) "
             # The records it is related to, one of which may still have its old id.
             f"UNION ALL SELECT id, concat_ws('|', version, "
             f"{_versions('registry_decisions', 'id', 'other')}, 'o', "
