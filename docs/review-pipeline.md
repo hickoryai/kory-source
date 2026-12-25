@@ -30,6 +30,27 @@ completion starts a fresh run, even after a 5/5 review. Earlier reviews
 remain on GitHub. Check the submitted review and commit on GitHub to
 confirm publication.
 
+## Pushes whose webhook was lost
+
+GitHub does not send a refused webhook again. Every 5 minutes, and when it
+starts, one instance (`auto_review/missed_pushes.py`) lists the open pull
+requests that changed in the last 24 hours. It queues the usual reviews for a
+newest commit that has no request on record and is at least 10 minutes old.
+GitHub does not say when a commit was pushed. Its age counts from the pull
+request's last update, or from when the sweep first saw the commit if that is
+earlier.
+
+- It asks GitHub for the newest commit again right before it queues. A push that
+  arrives in between keeps its place.
+- It queues nothing while reviews are paused or the repository is disabled. Once
+  they are on again, it queues the commits that were pushed in the meantime if
+  the pull request changed in the last 24 hours.
+- It does not recover a lost `@kory-source review` comment, or a force-push back
+  to a commit that already had a request.
+- A sweep that queues something logs
+  `auto review recovered missed pushes count=2`, and one
+  `auto review queued missed push` line for each commit.
+
 ## See where a review stands
 
 MCP callers with access to the repository can use `get_review_status` with

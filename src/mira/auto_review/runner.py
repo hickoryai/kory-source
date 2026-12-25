@@ -37,6 +37,7 @@ from mira.auto_review.config import (
     trial_mira_config,
 )
 from mira.auto_review.incremental import carry_findings
+from mira.auto_review.missed_pushes import MissedPushSweep
 from mira.auto_review.poster import (
     POST_RETRY_BASE_DELAY_SECONDS,
     POST_RETRY_MAX_DELAY_SECONDS,
@@ -929,6 +930,7 @@ class AutoReviewExecutor:
         self._next_sweep = 0.0
         self._logged_minute = 0
         self._checks = ReviewCheckPublisher(store, self.worker_id)
+        self._missed_pushes = MissedPushSweep(store, self.worker_id, reader_factory, self.wake)
 
     async def start(self) -> None:
         interrupted = await asyncio.to_thread(
@@ -957,7 +959,7 @@ class AutoReviewExecutor:
             running = self.store.forgive_shutdown(self.worker_id)
         except Exception:
             logger.exception("auto review: this shutdown counts as an interruption")
-        tasks = [*self._tasks, *self._checks.tasks]
+        tasks = [*self._tasks, *self._checks.tasks, *self._missed_pushes.tasks]
         await self._cancel(tasks, STOP_CLEANUP_SECONDS)
         for request_id, started_at in running:
             try:
@@ -967,6 +969,7 @@ class AutoReviewExecutor:
                 logger.exception("auto review: requeue at shutdown failed for %s", request_id)
         await self._cancel(tasks, STOP_EXIT_SECONDS)
         self._checks.release()
+        self._missed_pushes.release()
         try:
             self.store.remove_runner(self.worker_id)
         except Exception:
@@ -1042,8 +1045,10 @@ class AutoReviewExecutor:
                 await self._publish_resolutions()
             except Exception:
                 logger.exception("auto review executor poll failed")
-            # Runs in the background: a review never waits for a check.
+            # These run in the background: a review never waits for them.
             self._checks.kick(_app_auth)
+            if _app_auth is not None:
+                self._missed_pushes.kick()
             await self._wait()
 
     async def _log_queue(self) -> None:

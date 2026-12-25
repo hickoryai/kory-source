@@ -1328,3 +1328,17 @@ socket was noticed, and a save that timed out said nothing about who held it up.
 - `src/mira/registry/linear.py`: the two Linear calls of a ticket edit, made
   inside its transaction, end by wall clock. No upstream file and no schema
   changes.
+
+## Recover pushes whose webhook was lost (HAI-16537)
+
+GitHub does not send a refused webhook again, so the pushed commit stayed
+unreviewed.
+
+- `src/mira/auto_review/missed_pushes.py` (new): the sweep. The executor in
+  `src/mira/auto_review/runner.py` starts it.
+- `src/mira/auto_review/store.py`: `enqueue_head`, which the GitHub webhook and
+  the sweep share, and `heads_on_record`. `enqueue_head` queues all roles in one
+  transaction, so the insert of `enqueue` moved to `_enqueue`.
+- `src/mira/platforms/github/webhook.py`: `_auto_review_status` calls
+  `enqueue_head`.
+- `src/mira/review_api/snapshot.py`: `recent_open_pulls`. No schema changes.

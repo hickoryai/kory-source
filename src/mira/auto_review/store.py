@@ -26,7 +26,7 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import astuple, dataclass
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
@@ -678,6 +678,27 @@ class AutoReviewStore:
             rows = cur.fetchall()
         return [AutoReviewRequest(*row) for row in rows]
 
+    def heads_on_record(
+        self, owner: str, repo: str, pr_numbers: list[int]
+    ) -> dict[int, frozenset[str]]:
+        """Every commit of each GitHub pull request that ever had a review request."""
+        found: dict[int, set[str]] = {number: set() for number in pr_numbers}
+        with self._cursor() as cur:
+            for offset in range(0, len(pr_numbers), _IDS_PER_STATEMENT):
+                chunk = pr_numbers[offset : offset + _IDS_PER_STATEMENT]
+                here = (
+                    "WHERE platform = 'github' AND owner = ? AND repo = ? "
+                    f"AND pr_number IN ({', '.join('?' for _ in chunk)})"
+                )
+                cur.execute(
+                    f"SELECT pr_number, head_sha FROM auto_review_requests {here} "  # noqa: S608
+                    f"UNION SELECT pr_number, head_sha FROM auto_review_history {here}",
+                    (owner, repo, *chunk, owner, repo, *chunk),
+                )
+                for number, head_sha in cur.fetchall():
+                    found[int(number)].add(str(head_sha))
+        return {number: frozenset(heads) for number, heads in found.items()}
+
     def posted_reviews(self, req: AutoReviewRequest) -> list[tuple[str, str]]:
         with self._cursor() as cur:
             cur.execute(
@@ -949,6 +970,80 @@ class AutoReviewStore:
         )
         cur.execute("DELETE FROM auto_review_requests WHERE id = ?", (request_id,))
 
+    def enqueue_head(
+        self,
+        *,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        head_sha: str,
+        base_sha: str,
+        installation_id: int,
+        title: str,
+        previous_head_sha: str = "",
+        event_at: float = 0.0,
+        unless_final: bool = False,
+        only_after: Collection[str] | None = None,
+    ) -> bool:
+        """Queue every automatic review of one GitHub commit. True when one is new.
+
+        A first head queues an opinion and a gate. A head after a posted review
+        of another head queues a gate and a Grok-only opinion. A posted role of
+        this head does not count. All are queued in one transaction, so a failure
+        leaves none on record and the head still counts as missed.
+
+        ``only_after`` is for a caller that no webhook told about this head. It
+        holds the heads on record before the caller read this one from GitHub.
+        When another head has been recorded since, a newer push arrived and
+        nothing is queued.
+        """
+        from mira.auto_review.config import jobs_for
+
+        if unless_final and self.final_review("github", owner, repo, pr_number, head_sha):
+            logger.info(
+                "auto review: %s/%s#%s %s already has a posted 5/5 review; not queued",
+                owner,
+                repo,
+                pr_number,
+                head_sha,
+            )
+            return False
+        prior = self.latest_posted_head("github", owner, repo, pr_number, exclude_sha=head_sha)
+        inserted = []
+        with self._queue_transaction(owner, repo, pr_number) as cur:
+            if only_after is not None:
+                cur.execute(
+                    "SELECT head_sha FROM auto_review_requests WHERE platform = 'github' "
+                    "AND owner = ? AND repo = ? AND pr_number = ? AND head_sha != ?",
+                    (owner, repo, pr_number, head_sha),
+                )
+                if any(str(other) not in only_after for (other,) in cur.fetchall()):
+                    return False
+            for role, skill in jobs_for(prior is not None):
+                inserted.append(
+                    self._enqueue(
+                        cur,
+                        platform="github",
+                        owner=owner,
+                        repo=repo,
+                        pr_number=pr_number,
+                        head_sha=head_sha,
+                        base_sha=base_sha,
+                        installation_id=installation_id,
+                        title=title,
+                        role=role,
+                        skill=skill,
+                        now=time.time(),
+                        # A head whose review was skipped without posting gets a
+                        # fresh request on the next pull request event instead of
+                        # staying unreviewed.
+                        revive_unposted=True,
+                        previous_head_sha=previous_head_sha,
+                        event_at=event_at,
+                    )
+                )
+        return any(inserted)
+
     def enqueue(
         self,
         *,
@@ -1015,135 +1110,176 @@ class AutoReviewStore:
             )
             existing = self.get_by_head(owner, repo, pr_number, head_sha, platform, role=role)
             return existing or final, False
-        request_id = "ar_" + uuid.uuid4().hex
-        datadog.remember_origin(f"auto_review:{request_id}")
         now = time.time()
         with self._queue_transaction(owner, repo, pr_number) as cur:
-            inserted = False
-
-            def insert_current(verify_pending: int = 0, seat_retries: int = 0) -> bool:
-                cur.execute(
-                    "INSERT INTO auto_review_requests (id, platform, owner, repo, pr_number, "  # noqa: S608
-                    "head_sha, base_sha, title, installation_id, state, created_at, updated_at, "
-                    "role, skill, verify_pending_post, seat_retry_count) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?) "
-                    "ON CONFLICT (platform, owner, repo, pr_number, head_sha, role) DO NOTHING",
-                    (
-                        request_id,
-                        platform,
-                        owner,
-                        repo,
-                        pr_number,
-                        head_sha,
-                        base_sha,
-                        title,
-                        installation_id,
-                        now,
-                        now,
-                        role,
-                        skill,
-                        verify_pending,
-                        seat_retries,
-                    ),
-                )
-                return cur.rowcount == 1
-
-            if not legacy_gate_request_id:
-                inserted = insert_current()
-            superseded_by_newer = False
-            if not inserted and revive_unposted:
-                # A late delivery for an older head must not take over from a
-                # newer head of this pull request and role, whatever its state,
-                # unless the event moved the pull request from the newest head.
-                cur.execute(
-                    "SELECT newer.head_sha, newer.created_at FROM auto_review_requests AS old "  # noqa: S608
-                    "JOIN auto_review_requests AS newer "
-                    "ON newer.platform = old.platform AND newer.owner = old.owner "
-                    "AND newer.repo = old.repo AND newer.pr_number = old.pr_number "
-                    "AND newer.role = old.role AND newer.head_sha != old.head_sha "
-                    "AND newer.created_at > old.created_at "
-                    "WHERE old.platform = ? AND old.owner = ? AND old.repo = ? "
-                    "AND old.pr_number = ? AND old.head_sha = ? AND old.role = ? "
-                    "ORDER BY newer.created_at DESC, newer.id DESC LIMIT 1",
-                    (platform, owner, repo, pr_number, head_sha, role),
-                )
-                newest = cur.fetchone()
-                # ``created_at`` is set only when a row is inserted or revived,
-                # so it marks when that head became the newest one.
-                superseded_by_newer = newest is not None and not (
-                    previous_head_sha
-                    and str(newest[0]) == previous_head_sha
-                    and event_at > float(newest[1])
-                )
-            if not inserted and revive_unposted and not superseded_by_newer:
-                retryable = (
-                    ("review_failed",) if legacy_gate_request_id else sorted(RETRYABLE_SKIP_CODES)
-                )
-                # A failed explicit rerun never makes an already posted role
-                # eligible for another automatic review on an unchanged head.
-                key = (platform, owner, repo, pr_number, head_sha, role)
-                lock = "" if self._db._backend == "sqlite" else " FOR UPDATE"
-                cur.execute(
-                    "SELECT id, verify_pending_post, seat_retry_count FROM auto_review_requests "  # noqa: S608
-                    "WHERE platform = ? AND owner = ? AND repo = ? AND pr_number = ? "
-                    "AND head_sha = ? AND role = ? AND state = 'skipped' "
-                    "AND posted_review_id = '' AND (? = '' OR (role = 'gate' AND id = ?)) "
-                    f"AND error_code IN ({', '.join('?' for _ in retryable)}) "
-                    f"AND NOT EXISTS (SELECT 1 FROM {_REQUEST_HISTORY} AS prior "
-                    "WHERE prior.platform = ? AND prior.owner = ? AND prior.repo = ? "
-                    "AND prior.pr_number = ? AND prior.head_sha = ? AND prior.role = ? "
-                    "AND prior.state = 'posted')" + lock,
-                    (*key, legacy_gate_request_id, legacy_gate_request_id, *retryable, *key),
-                )
-                if skipped := cur.fetchone():
-                    # Keep every ID already returned to an explicit caller.
-                    prior_id, verify_pending, seat_retries = skipped
-                    cur.execute(
-                        "SELECT 1 FROM review_deliveries WHERE request_id = ? LIMIT 1", (prior_id,)
-                    )
-                    if cur.fetchone():
-                        self._archive_request(cur, prior_id)
-                    else:
-                        cur.execute("DELETE FROM auto_review_requests WHERE id = ?", (prior_id,))
-                    inserted = insert_current(verify_pending, seat_retries)
-                    if inserted and legacy_gate_request_id:
-                        # An administrator asked for this run, so a 5/5 on the
-                        # head does not skip it. See ``_skip_if_final``.
-                        cur.execute(
-                            "INSERT INTO review_deliveries (delivery_key, request_id) "
-                            "VALUES (?, ?) ON CONFLICT (delivery_key) DO NOTHING",
-                            (f"legacy-gate:{legacy_gate_request_id}", request_id),
-                        )
-                    logger.info(
-                        "auto review: queued %s/%s#%s %s %s again after an unposted skip",
-                        owner,
-                        repo,
-                        pr_number,
-                        head_sha,
-                        role,
-                    )
-            if inserted:
-                cur.execute(
-                    "UPDATE auto_review_requests SET state = 'superseded', lease_owner = '', "  # noqa: S608
-                    "lease_expires_at = 0, updated_at = ? WHERE platform = ? AND owner = ? "
-                    "AND repo = ? AND pr_number = ? AND role = ? AND head_sha != ? "
-                    "AND state = 'queued' AND (? = '' OR created_at <= ?)",
-                    (
-                        now,
-                        platform,
-                        owner,
-                        repo,
-                        pr_number,
-                        role,
-                        head_sha,
-                        legacy_gate_request_id,
-                        now,
-                    ),
-                )
+            inserted = self._enqueue(
+                cur,
+                platform=platform,
+                owner=owner,
+                repo=repo,
+                pr_number=pr_number,
+                head_sha=head_sha,
+                base_sha=base_sha,
+                installation_id=installation_id,
+                title=title,
+                role=role,
+                skill=skill,
+                now=now,
+                revive_unposted=revive_unposted,
+                previous_head_sha=previous_head_sha,
+                event_at=event_at,
+                legacy_gate_request_id=legacy_gate_request_id,
+            )
         row = self.get_by_head(owner, repo, pr_number, head_sha, platform, role=role)
         if row is None:
             raise RuntimeError(f"auto review row missing after enqueue {owner}/{repo}#{pr_number}")
         return row, inserted
+
+    def _enqueue(
+        self,
+        cur: Any,
+        *,
+        platform: str,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        head_sha: str,
+        base_sha: str,
+        installation_id: int,
+        title: str,
+        role: str,
+        skill: str,
+        now: float,
+        revive_unposted: bool,
+        previous_head_sha: str,
+        event_at: float,
+        legacy_gate_request_id: str = "",
+    ) -> bool:
+        """``enqueue`` inside the caller's queue transaction. True when a row is new."""
+        request_id = "ar_" + uuid.uuid4().hex
+        datadog.remember_origin(f"auto_review:{request_id}")
+        inserted = False
+
+        def insert_current(verify_pending: int = 0, seat_retries: int = 0) -> bool:
+            cur.execute(
+                "INSERT INTO auto_review_requests (id, platform, owner, repo, pr_number, "  # noqa: S608
+                "head_sha, base_sha, title, installation_id, state, created_at, updated_at, "
+                "role, skill, verify_pending_post, seat_retry_count) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (platform, owner, repo, pr_number, head_sha, role) DO NOTHING",
+                (
+                    request_id,
+                    platform,
+                    owner,
+                    repo,
+                    pr_number,
+                    head_sha,
+                    base_sha,
+                    title,
+                    installation_id,
+                    now,
+                    now,
+                    role,
+                    skill,
+                    verify_pending,
+                    seat_retries,
+                ),
+            )
+            return cur.rowcount == 1
+
+        if not legacy_gate_request_id:
+            inserted = insert_current()
+        superseded_by_newer = False
+        if not inserted and revive_unposted:
+            # A late delivery for an older head must not take over from a
+            # newer head of this pull request and role, whatever its state,
+            # unless the event moved the pull request from the newest head.
+            cur.execute(
+                "SELECT newer.head_sha, newer.created_at FROM auto_review_requests AS old "  # noqa: S608
+                "JOIN auto_review_requests AS newer "
+                "ON newer.platform = old.platform AND newer.owner = old.owner "
+                "AND newer.repo = old.repo AND newer.pr_number = old.pr_number "
+                "AND newer.role = old.role AND newer.head_sha != old.head_sha "
+                "AND newer.created_at > old.created_at "
+                "WHERE old.platform = ? AND old.owner = ? AND old.repo = ? "
+                "AND old.pr_number = ? AND old.head_sha = ? AND old.role = ? "
+                "ORDER BY newer.created_at DESC, newer.id DESC LIMIT 1",
+                (platform, owner, repo, pr_number, head_sha, role),
+            )
+            newest = cur.fetchone()
+            # ``created_at`` is set only when a row is inserted or revived,
+            # so it marks when that head became the newest one.
+            superseded_by_newer = newest is not None and not (
+                previous_head_sha
+                and str(newest[0]) == previous_head_sha
+                and event_at > float(newest[1])
+            )
+        if not inserted and revive_unposted and not superseded_by_newer:
+            retryable = (
+                ("review_failed",) if legacy_gate_request_id else sorted(RETRYABLE_SKIP_CODES)
+            )
+            # A failed explicit rerun never makes an already posted role
+            # eligible for another automatic review on an unchanged head.
+            key = (platform, owner, repo, pr_number, head_sha, role)
+            lock = "" if self._db._backend == "sqlite" else " FOR UPDATE"
+            cur.execute(
+                "SELECT id, verify_pending_post, seat_retry_count FROM auto_review_requests "  # noqa: S608
+                "WHERE platform = ? AND owner = ? AND repo = ? AND pr_number = ? "
+                "AND head_sha = ? AND role = ? AND state = 'skipped' "
+                "AND posted_review_id = '' AND (? = '' OR (role = 'gate' AND id = ?)) "
+                f"AND error_code IN ({', '.join('?' for _ in retryable)}) "
+                f"AND NOT EXISTS (SELECT 1 FROM {_REQUEST_HISTORY} AS prior "
+                "WHERE prior.platform = ? AND prior.owner = ? AND prior.repo = ? "
+                "AND prior.pr_number = ? AND prior.head_sha = ? AND prior.role = ? "
+                "AND prior.state = 'posted')" + lock,
+                (*key, legacy_gate_request_id, legacy_gate_request_id, *retryable, *key),
+            )
+            if skipped := cur.fetchone():
+                # Keep every ID already returned to an explicit caller.
+                prior_id, verify_pending, seat_retries = skipped
+                cur.execute(
+                    "SELECT 1 FROM review_deliveries WHERE request_id = ? LIMIT 1", (prior_id,)
+                )
+                if cur.fetchone():
+                    self._archive_request(cur, prior_id)
+                else:
+                    cur.execute("DELETE FROM auto_review_requests WHERE id = ?", (prior_id,))
+                inserted = insert_current(verify_pending, seat_retries)
+                if inserted and legacy_gate_request_id:
+                    # An administrator asked for this run, so a 5/5 on the
+                    # head does not skip it. See ``_skip_if_final``.
+                    cur.execute(
+                        "INSERT INTO review_deliveries (delivery_key, request_id) "
+                        "VALUES (?, ?) ON CONFLICT (delivery_key) DO NOTHING",
+                        (f"legacy-gate:{legacy_gate_request_id}", request_id),
+                    )
+                logger.info(
+                    "auto review: queued %s/%s#%s %s %s again after an unposted skip",
+                    owner,
+                    repo,
+                    pr_number,
+                    head_sha,
+                    role,
+                )
+        if inserted:
+            cur.execute(
+                "UPDATE auto_review_requests SET state = 'superseded', lease_owner = '', "  # noqa: S608
+                "lease_expires_at = 0, updated_at = ? WHERE platform = ? AND owner = ? "
+                "AND repo = ? AND pr_number = ? AND role = ? AND head_sha != ? "
+                "AND state = 'queued' AND (? = '' OR created_at <= ?)",
+                (
+                    now,
+                    platform,
+                    owner,
+                    repo,
+                    pr_number,
+                    role,
+                    head_sha,
+                    legacy_gate_request_id,
+                    now,
+                ),
+            )
+        return inserted
 
     def _skip_if_final(self, waiting: AutoReviewRequest) -> bool:
         """Skip a queued automatic review whose head is already final.

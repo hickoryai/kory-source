@@ -455,7 +455,7 @@ def _auto_review_status(payload: dict[str, Any], loop: asyncio.AbstractEventLoop
     A head after a posted review of another head queues a gate and a
     Grok-only opinion. A posted role of this head does not count.
     """
-    from mira.auto_review.config import flag_on, jobs_for, ownership
+    from mira.auto_review.config import flag_on, ownership
 
     if not flag_on():
         return None
@@ -499,32 +499,22 @@ def _auto_review_status(payload: dict[str, Any], loop: asyncio.AbstractEventLoop
             ).timestamp()
         except ValueError:
             event_at = 0.0
-    prior = store.latest_posted_head("github", owner, repo, number, exclude_sha=head_sha)
-    inserted_any = False
-    for role, skill in jobs_for(prior is not None):
-        _row, inserted = store.enqueue(
-            platform="github",
-            owner=owner,
-            repo=repo,
-            pr_number=number,
-            head_sha=head_sha,
-            base_sha=base_sha,
-            installation_id=installation_id,
-            title=str(pr.get("title") or ""),
-            role=role,
-            skill=skill,
-            # A head whose review was skipped without posting gets a fresh
-            # request on the next pull request event instead of staying unreviewed.
-            revive_unposted=True,
-            # A push names the head it replaced. When that is the newest head on
-            # record, a force-push went back to this head and it is current.
-            previous_head_sha=previous_head_sha,
-            event_at=event_at,
-            # An unchanged head with a posted 5/5 review is final. Only a push
-            # changes the head, so only a push is reviewed again.
-            unless_final=str(payload.get("action") or "") != "synchronize",
-        )
-        inserted_any = inserted_any or inserted
+    inserted_any = store.enqueue_head(
+        owner=owner,
+        repo=repo,
+        pr_number=number,
+        head_sha=head_sha,
+        base_sha=base_sha,
+        installation_id=installation_id,
+        title=str(pr.get("title") or ""),
+        # A push names the head it replaced. When that is the newest head on
+        # record, a force-push went back to this head and it is current.
+        previous_head_sha=previous_head_sha,
+        event_at=event_at,
+        # An unchanged head with a posted 5/5 review is final. Only a push
+        # changes the head, so only a push is reviewed again.
+        unless_final=str(payload.get("action") or "") != "synchronize",
+    )
     if inserted_any:
         loop.call_soon_threadsafe(wake_executor)
         logger.info("auto review queued %s/%s#%s %s", owner, repo, number, head_sha)

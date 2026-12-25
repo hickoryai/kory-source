@@ -152,6 +152,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   could miss its two-second limit. The pass still reads every row, so it finds
   the same changes, but it works out only the rows that changed. See
   `docs/decision-wording.md`.
+- **A push still gets its reviews when its GitHub webhook was refused.** GitHub
+  does not send a refused delivery again, so the commit stayed unreviewed until
+  someone asked. Every 5 minutes one instance now looks at the open pull requests
+  that changed in the last day and queues the newest commit if it is at least 10
+  minutes old and has no request on record. Paused reviews and disabled
+  repositories are left alone. See `docs/review-pipeline.md`.
 - **A long import no longer silences open streams or other saves.** An import of
   one long transcript kept a lock for many minutes. The first save that needed
   this lock waited on the connection that all other work of the process shares,
