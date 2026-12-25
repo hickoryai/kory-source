@@ -48,8 +48,10 @@ an owner, and a token that names nobody is refused.
   people follow. It can replace its owner's own Personal decisions.
 - It is attached only to concepts that already exist, because everyone reads
   concept names. Other names are left out.
-- Its verification evidence is Personal too. One evidence record cannot cover
-  both a Personal decision and a shared one.
+- Its verification evidence is Personal too. One evidence record cannot be
+  written for both a Personal decision and a shared one. When a scope is
+  corrected later, evidence for several decisions is Personal while any of them
+  is. If those belong to two people, only admins on the dashboard read it.
 - Its conflict check reads shared decisions and its owner's own. A shared
   decision is never checked against a Personal one, and never shows a conflict
   with one.
@@ -68,7 +70,9 @@ address, because another system's account name can equal someone else's name her
 
 An admin who makes a decision Personal does not become its owner. The change is
 refused when no owner is known, or when the decision already replaced a shared
-one. Each change adds a `scope_changed` version to the decision's history.
+one. A Personal decision that becomes shared is checked for conflicts again,
+because decisions recorded meanwhile were not compared with it. Each change adds
+a `scope_changed` version to the decision's history.
 
 ## Limit
 

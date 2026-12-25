@@ -682,6 +682,50 @@ def test_a_personal_decision_is_not_judged_on_another_persons_computer(
         assert reg.conflict_check_reason(obj["id"]) == "queued"
 
 
+def test_a_partly_judged_decision_made_personal_does_not_stay_open(world, monkeypatch):
+    from mira.registry import service
+
+    assert service._check_status(service.PRIVATE, True, 0) == ("not_run", "personal")
+    reg = world["reg"]
+
+    async def judge(new: dict, existing: dict) -> dict:
+        return {"relation": "none", "new_clause": "", "existing_clause": ""}
+
+    reg.judge = judge
+    oid = put(reg, TITLE)["id"]
+    judged = reg.db.execute(
+        "SELECT COUNT(*) FROM registry_conflict_judgments WHERE object_id = ?", (oid,)
+    )
+    assert judged[0][0]
+    # One more to compare with, which the first check did not know.
+    put(reg, TITLE, SECOND, concepts=["Release cycle"], anchors=[{"path": "src/app.py"}])
+    monkeypatch.setattr(service, "judges_on_workstation", lambda _judge: True)
+    reg.set_scope(oid, "personal", PERSON, mine())
+    reg._set_conflict_check(oid, "pending", "queued")
+    asyncio.run(reg.recheck_conflicts())
+    assert reg.get(oid)["conflict_check"] == "not_run"
+    assert reg.conflict_check_reason(oid) == "personal"
+
+
+def test_a_decision_that_becomes_shared_is_checked_against_what_it_missed(world):
+    reg = world["reg"]
+    seen: list[set[str]] = []
+
+    async def judge(new: dict, existing: dict) -> dict:
+        seen.append({new["id"], existing["id"]})
+        return {"relation": "none", "new_clause": "", "existing_clause": ""}
+
+    reg.judge = judge
+    oid = add_personal(world)
+    rival = put(reg, TITLE, SECOND, concepts=["Release cycle"])["id"]
+    assert {oid, rival} not in seen
+    assert reg.set_scope(oid, "org", PERSON, mine())["conflict_check"] == "pending"
+    assert reg.conflict_check_reason(oid) == "queued"
+    asyncio.run(reg.recheck_conflicts())
+    assert {oid, rival} in seen
+    assert reg.get(oid)["conflict_check"] == "done"
+
+
 def test_the_seat_judges_are_known_to_run_elsewhere(monkeypatch):
     from mira.registry import conflicts
 
@@ -776,6 +820,36 @@ def test_evidence_follows_the_decision_it_verifies(world):
     assert reg.get(made["id"])["scope"] == "org"
     reg.set_scope(oid, "personal", PERSON, mine())
     assert not reg._visible_id(made["id"], theirs())
+
+
+def test_evidence_for_several_decisions_is_private_while_any_of_them_is(world):
+    reg = world["reg"]
+    first, second = (put(reg, f"Checked {n}")["id"] for n in "ab")
+    third = put(reg, "Checked c", SECOND)["id"]
+    fields = {"tested_revision": "abc", "method": "unit", "result": "pass"}
+
+    def scope(oid: str, to: str, who=PERSON, ctx=None) -> None:
+        reg.set_scope(oid, to, who, ctx or mine())
+
+    pair = reg.put_evidence({**fields, "decision_ids": [first, second]}, PERSON, mine())["id"]
+    assert reg._visible_id(pair, theirs())
+    for oid in (first, second):
+        scope(oid, "personal")
+        assert not reg._visible_id(pair, theirs())
+        assert reg._visible_id(pair, mine())
+    scope(first, "org")
+    assert not reg._visible_id(pair, theirs())
+    scope(second, "org")
+    assert reg._visible_id(pair, theirs())
+
+    # Two people's: neither may read what the evidence says about the other's.
+    both = reg.put_evidence({**fields, "decision_ids": [first, third]}, PERSON, mine())["id"]
+    scope(first, "personal")
+    scope(third, "personal", SECOND, theirs())
+    admin = context_for_dashboard_user(user("boss@example.com", admin=True))
+    assert [bool(reg._visible_id(both, c)) for c in (mine(), theirs(), admin)] == [0, 0, 1]
+    scope(first, "org")
+    assert [bool(reg._visible_id(both, c)) for c in (mine(), theirs())] == [0, 1]
 
 
 def test_an_import_keeps_a_decision_personal(world):

@@ -279,7 +279,10 @@ def _check_status(reason: str, judged: bool, remainder: int) -> tuple[str, str]:
     """The saved ``conflict_check`` and its reason after a judge run."""
     if reason == QUEUED:
         return "pending", QUEUED
-    if reason in {"capacity_exhausted", "disabled", PRIVATE}:
+    if reason == PRIVATE:
+        # Final, whatever was judged before: ``partial`` would stay open for good.
+        return "not_run", PRIVATE
+    if reason in {"capacity_exhausted", "disabled"}:
         return ("partial" if judged else "not_run"), reason
     if reason:
         return ("partial" if judged else "failed"), reason
@@ -3614,7 +3617,7 @@ class Registry:
         The write-time conflict check and the ticket and plan text checks share
         it. ``_UNFILTERED`` (internal callers) skips the access filter.
         """
-        where, params = f"{_LIVE} AND {_EXPLICIT_HUMAN}", []
+        where, params = f"{_LIVE} AND {_EXPLICIT_HUMAN}", list[Any]()
         if obj is not None:
             audience, params = _access.comparable_sql(obj)
             where = f"{where} AND {audience}"
@@ -4362,16 +4365,20 @@ class Registry:
         session named, or whose session history it was read from. An owner that
         only a source's text states does not count. Neither does an imported
         author that is not an email address: another system's account name can
-        equal someone else's dashboard name. A Personal decision is always its
+        equal someone else's dashboard name. A session id as the author stands
+        for the person whose session it is. A Personal decision is always its
         ``scope_owner``'s.
         """
         if obj["kind"] not in CLAIM_KINDS:
             return frozenset()
         if _access.is_personal(obj):
             return frozenset({str(obj["scope_owner"])})
+        from mira.registry.author_names import SESSION_ID, AuthorNames
+
         author, system = str(obj["author"] or ""), obj["source_system"]
+        in_session = system in _wording._session_systems()
         owners: set[str] = set()
-        if obj["author_kind"] == "human":
+        if obj["author_kind"] == "human" and not (in_session and SESSION_ID.match(author)):
             if author and (not system or "@" in author):
                 owners.add(author)
                 # A person's token may be an issuer's user id; its owner names them.
@@ -4380,9 +4387,7 @@ class Registry:
                     for labels in self._write_labels(obj["id"])
                     if labels.get("actor") == f"human:{author}"
                 )
-        elif system in _wording._session_systems():
-            from mira.registry.author_names import AuthorNames
-
+        elif in_session:
             owners.add(AuthorNames(self).session_owner(obj["id"]))
         else:
             owners.update(
@@ -4431,7 +4436,10 @@ class Registry:
                     if rel["type"] in ("supersedes", "corrects") and rel["status"] == "active":
                         self._require_same_audience(obj, self.get(rel["target_id"]))
             self._validate(obj)
-            requeued = self.conflict_check_reason(object_id) == PRIVATE
+            # Shared decisions recorded while it was Personal were not compared with it.
+            requeued = self.conflict_check_reason(object_id) == PRIVATE or (
+                before == _access.PERSONAL and obj["status"] in LIVE_STATUSES
+            )
             if requeued:
                 obj["conflict_check"] = "pending"
             self._write(obj)
@@ -4450,18 +4458,25 @@ class Registry:
         return saved
 
     def _share_evidence_like(self, obj: dict) -> None:
-        """Give the evidence recorded for this decision alone its new audience."""
-        for rel in self.relationships(obj["id"], direction="in", type="verifies"):
-            others = self.relationships(rel["source_id"], direction="out", type="verifies")
-            if {r["target_id"] for r in others} != {obj["id"]}:
-                continue
-            evidence = self.get(rel["source_id"])
-            shared = "repo" if evidence["repo"] else "org"
-            evidence.update(
-                scope=_access.PERSONAL if _access.is_personal(obj) else shared,
-                scope_owner=obj["scope_owner"],
-            )
-            self._write(evidence)
+        """Give the evidence recorded for this decision the audience of all it verifies.
+
+        Evidence is Personal while any decision it verifies is. When those belong
+        to two people it names no owner, so only an admin on the page reads it.
+        """
+        links = self.relationships(obj["id"], direction="in", type="verifies")
+        for evidence_id in sorted({r["source_id"] for r in links}):
+            # Two of its decisions can change at once; the later one reads both.
+            with self._object_lock(evidence_id):
+                verified = self.relationships(evidence_id, direction="out", type="verifies")
+                targets = self._get_many(r["target_id"] for r in verified).values()
+                owners = {t["scope_owner"] for t in targets if _access.is_personal(t)}
+                evidence = self.get(evidence_id)
+                shared = "repo" if evidence["repo"] else "org"
+                evidence.update(
+                    scope=_access.PERSONAL if owners else shared,
+                    scope_owner=owners.pop() if len(owners) == 1 else "",
+                )
+                self._write(evidence)
 
     @retried()
     def resolve_conflict(
