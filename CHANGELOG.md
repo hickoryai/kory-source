@@ -16,7 +16,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The lines are on by default; `KORY_SOURCE_WRITE_LOG=off` stops them.
 - **Import claims and supersede checks no longer block each other.** They shared
   one database lock key. A unique index now also keeps one import item leased at
-  a time (migration 041). A release before 041 cannot start on a database that
+  a time (migration 042). A release before 042 cannot start on a database that
   has it, as with every migration.
 - **Roadmap Overview and Initiatives.** The Roadmap page shows Today, four
   answers, a timeline, the company initiative table, fleets, a filtered
