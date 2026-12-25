@@ -1054,3 +1054,22 @@ def test_past_days_are_read_once_and_count_what_was_in_use(reg, monkeypatch):
 
     monkeypatch.setattr(roadmap_read.json, "loads", again)
     assert roadmap_read.year(view)["used"] == first
+
+
+def test_a_cache_cleared_mid_read_loses_no_past_day(reg, monkeypatch):
+    load(reg)
+    facts(reg)
+    roadmap_read.write_snapshots(reg.db, at("2031-04-18"))
+    view = roadmap_read.View(reg.db, "library", at("2031-04-21"))
+    roadmap_read.year(view)
+    roadmap_read.write_snapshots(reg.db, at("2031-04-19"))
+    execute = view.db.execute
+
+    def clearing(sql, *args):
+        if "data_json" in sql and "WHERE id IN" in sql:
+            roadmap_read._USED.clear()
+        return execute(sql, *args)
+
+    monkeypatch.setattr(view.db, "execute", clearing)
+    days = [u["on"].isoformat() for u in roadmap_read.year(view)["used"]]
+    assert days == ["2031-04-18", "2031-04-19", "2031-04-21"]

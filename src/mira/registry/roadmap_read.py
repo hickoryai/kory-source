@@ -965,7 +965,15 @@ def _used_before_today(view: View) -> dict[date, int]:
     )
     if len(_USED) > _USED_KEPT:
         _USED.clear()
-    new = [row_id for row_id, _, updated in rows if (row_id, updated) not in _USED]
+    # Answer from a local copy: another request may clear the shared cache at any point.
+    counts: dict[str, int] = {}
+    new = []
+    for row_id, _, updated in rows:
+        cached = _USED.get((row_id, updated))
+        if cached is None:
+            new.append(row_id)
+        else:
+            counts[row_id] = cached
     for start in range(0, len(new), 500):
         part = new[start : start + 500]
         for row_id, updated, data in view.db.execute(
@@ -973,15 +981,13 @@ def _used_before_today(view: View) -> dict[date, int]:
             f"WHERE id IN ({', '.join('?' for _ in part)})",
             part,
         ):
-            _USED[(row_id, updated)] = sum(
+            counts[row_id] = _USED[(row_id, updated)] = sum(
                 1
                 for i in json.loads(data)["items"].values()
                 if rs.LEVEL[i["state"]] >= rs.LEVEL[rs.IN_USE]
             )
     return {
-        date.fromisoformat(as_of): _USED[(row_id, updated)]
-        for row_id, as_of, updated in rows
-        if (row_id, updated) in _USED
+        date.fromisoformat(as_of): counts[row_id] for row_id, as_of, _ in rows if row_id in counts
     }
 
 
