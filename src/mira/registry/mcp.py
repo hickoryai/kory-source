@@ -1421,7 +1421,7 @@ async def _tool_reply(
         if name == "get_context":
             return await _context_reply(msg_id, args, payload, actor, claims, limit)
         if name in _QUESTION_TOOLS:
-            return await _on_thread(_answer_reply, msg_id, name, payload, limit)
+            return await _in_pool(_reply_executor, _answer_reply, msg_id, name, payload, limit)
         return _tool_success(msg_id, payload)
     payload = value if isinstance(value, dict) else {"items": value}
     if name == "put_decision" or (name == "put_work" and not args.get("id")):

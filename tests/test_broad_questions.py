@@ -6,7 +6,9 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from decimal import Decimal
 
@@ -114,9 +116,37 @@ async def test_hidden_wording_stays_hidden_in_both_replies(reg, world, monkeypat
 
 async def _ask(actor: Actor, detail: str) -> dict:
     arguments = {"question": "why?", "repo": REPO, "paths": [PATH], "detail": detail}
-    params = {"name": "ask_source_question", "arguments": arguments}
+    return await _call("ask_source_question", arguments, actor)
+
+
+async def _call(name: str, arguments: dict, actor: Actor) -> dict:
+    params = {"name": name, "arguments": arguments}
     message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
     return (await mcp.handle_message(message, actor))["result"]
+
+
+async def test_a_question_does_not_wait_for_the_threads_registry_calls_hold(
+    reg,  # noqa: F811
+    world,  # noqa: F811
+    monkeypatch,
+):
+    monkeypatch.setattr(mcp, "context_for_actor", lambda actor: rp.reader())
+    monkeypatch.setattr(questions, "default_snapshot", snapshot())
+    loop = asyncio.get_running_loop()
+    release, held = threading.Event(), threading.Event()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    blocked = loop.run_in_executor(None, lambda: (held.set(), release.wait(30)))
+    try:
+        assert await loop.run_in_executor(mcp._reply_executor, held.wait, 5)
+        history = await asyncio.wait_for(_ask(READERS[0], "short"), 10)
+        explained = await asyncio.wait_for(
+            _call("explain_pr_decisions", {"repo": REPO, "pr_number": 7}, READERS[0]), 10
+        )
+    finally:
+        release.set()
+        await blocked
+    assert history["structuredContent"]["kind"] == "decision_history"
+    assert explained["structuredContent"]["kind"] == "pr_decisions"
 
 
 # ── a question as broad as production's ─────────────────────────────────
@@ -198,6 +228,10 @@ async def test_the_timeout_log_names_every_stage_and_the_answer_size(broad, monk
     monkeypatch.setattr(mcp, "_present_for", stuck)
     caplog.set_level(logging.WARNING, logger="mira.registry.questions")
     result = await _ask(Actor("human", rp.READER_SUB), "short")
+    # The worker runs on after the reply. Wait for it before the database closes.
+    for _ in range(questions._QUESTION_CONCURRENCY):
+        assert await asyncio.to_thread(questions._question_slots.acquire, timeout=10)
+    questions._question_slots.release(questions._QUESTION_CONCURRENCY)
     assert "within its 6s budget at presentation; narrow it" in json.dumps(result)
     [line] = [m for m in caplog.messages if m.startswith("Source question timed out:")]
     for stage in ("worker admission", "database connection", "anchored", "graph", "citations"):
