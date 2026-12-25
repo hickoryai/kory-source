@@ -196,11 +196,6 @@ describe("Roadmap", () => {
     await vi.waitFor(() => expect(list).toHaveBeenLastCalledWith("library", "no_owner", ""))
   })
 
-  it("leaves the later views as plain placeholders", async () => {
-    mount("/roadmap?view=graph")
-    expect(await screen.findByText("Graph is not built yet")).toBeTruthy()
-  })
-
   it("shows no rows of one period under the other", async () => {
     const { today } = mount()
     const moved = { type: "Late", title: "Shelf list agreed", detail: "", owner: null, initiative: "desk", state: "to_come" as const, word: "To come", initiative_name: "Quick front desk" }

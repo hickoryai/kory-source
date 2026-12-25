@@ -57,6 +57,10 @@ _TICKET_KEY = re.compile(r"\b[A-Za-z][A-Za-z0-9]*-\d+\b")
 
 FRIDAY = 4
 LATER_ROWS = 8
+# A person's section lists this many of their next items.
+NEXT_ITEMS = 5
+# Team counts items with no brief that are due within this many days.
+BRIEF_LEAD_DAYS = 60
 YEAR_AHEAD_DAYS = 150  # the timeline reaches at least this far past today
 YEAR_TAIL_DAYS = 45  # and this far past the last milestone
 SINCE = ("yesterday", "friday")
@@ -1658,7 +1662,7 @@ def calendar(view: View, start: date, end: date) -> dict:
     }
 
 
-def graph(view: View, milestone: str) -> dict:
+def graph(view: View, milestone: str, fleet: dict) -> dict:
     """Deliverables and the needs between them. ``critical_path`` decides the next date."""
     rm = view.rm
     if milestone and all(m.key != milestone for m in rm.milestones):
@@ -1670,14 +1674,33 @@ def graph(view: View, milestone: str) -> dict:
     nodes |= {e for n in edges for e in (n.source, n.target)}
     nxt = rm.next_milestone()
     decides = milestone or (nxt.key if nxt else "")
+    path = rm.chain(decides) if decides else []
+    # The deciding path can reach past the direct needs: each step is still a box.
+    nodes |= set(path)
+    steps = set(zip(path, path[1:], strict=False))
+    edges += [n for n in rm.needs if (n.source, n.target) in steps and n not in edges]
     return {
         **_head(view),
         "milestones": _timeline(view),
-        "nodes": [{**view.item(k), "outside": k not in rm.items} for k in sorted(nodes)],
+        "nodes": [
+            {
+                **view.item(k),
+                "outside": k not in rm.items,
+                "agents": len(_sessions(view, {k}, fleet)),
+            }
+            for k in sorted(nodes)
+        ],
         "edges": [{"from": n.source, "to": n.target, "result": n.result} for n in edges],
-        "critical_path": rm.chain(decides) if decides else [],
+        "critical_path": path,
         "left_out": len([k for k in rm.items if k not in nodes]),
     }
+
+
+def _brief_to_write(view: View, key: str) -> bool:
+    """No brief yet, not shipped, and due soon enough that it should be written now."""
+    z = view.rm.state(key)
+    soon = view.today + timedelta(days=BRIEF_LEAD_DAYS)
+    return z.brief == "none" and not z.shipped and view.rm.items[key].due_on <= soon
 
 
 def team(view: View, fleet: dict) -> dict:
@@ -1694,6 +1717,9 @@ def team(view: View, fleet: dict) -> dict:
         mine = [k for k in rm.items if view.is_person(rm.owner_of(k), pid)]
         states = [rm.state(k) for k in mine]
         own_boxes = [b for b in boxes if view.is_person(str(b.get("owner") or ""), pid)]
+        # Another person's agent can run on one of these boxes. It counts only
+        # when it proved the box: a name alone can be any machine.
+        box_ids = {b.get("id") for b in own_boxes} - {None, ""}
         own_sessions = [
             {
                 **s,
@@ -1710,7 +1736,7 @@ def team(view: View, fleet: dict) -> dict:
                 ],
             }
             for s in sessions
-            if view.is_person(str(s.get("owner") or ""), pid)
+            if view.is_person(str(s.get("owner") or ""), pid) or s.get("workstation_id") in box_ids
         ]
         free = [b["capacity"]["free"] for b in own_boxes if b.get("capacity")]
         people.append(
@@ -1728,6 +1754,7 @@ def team(view: View, fleet: dict) -> dict:
                 ],
                 "late": sum(1 for z in states if z.late_days),
                 "unused": sum(1 for k in mine if rm.unused(k)),
+                "briefs_to_write": sum(1 for k in mine if _brief_to_write(view, k)),
                 "workstations": own_boxes,
                 "sessions": own_sessions,
                 "shipped_this_week": [
@@ -1750,6 +1777,7 @@ def person_section(view: View, pid: str, fleet: dict) -> dict:
         key=lambda o: (o.due_on, o.order),
     )
     open_items = [o.key for o in mine if not rm.state(o.key).live]
+    next_items = [{**view.item(k), "ready": rm.parts(k)[:5]} for k in open_items[:NEXT_ITEMS]]
     found = next(
         (p for p in team(view, fleet)["people"] if view.is_person(p["person"]["id"], pid)), None
     )
@@ -1765,5 +1793,7 @@ def person_section(view: View, pid: str, fleet: dict) -> dict:
             if view.is_person(i.owner, pid)
         ],
         "next_item": view.item(open_items[0]) if open_items else None,
+        "next_items": next_items,
+        "history": changed["available"],
         "items": [view.item(o.key) for o in mine],
     }

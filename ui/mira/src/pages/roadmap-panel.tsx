@@ -11,8 +11,10 @@ import {
   type Packet,
 } from "@/lib/api/roadmap"
 import { useAsync } from "@/lib/hooks"
+import { roadmapViewsApi } from "@/lib/api/roadmap-views"
 
 import { Actions } from "./roadmap-actions"
+import { DayContent } from "./roadmap-calendar"
 import { ItemLine } from "./roadmap-initiative"
 import {
   BRIEF_WORDS,
@@ -28,6 +30,8 @@ import {
 } from "./roadmap-model"
 import { itemSubject } from "./roadmap-chat"
 import { Glyph, Icon, Lifeline, Pick, VerdictCell } from "./roadmap-parts"
+import { PersonContent } from "./roadmap-team"
+import { dayTitle } from "./roadmap-views-model"
 
 function Shell({ up, title, onClose, children }: { up: ReactNode; title: string; onClose: () => void; children?: ReactNode }) {
   return (
@@ -77,7 +81,7 @@ function useFor<T>(stamp: string, fetch: () => Promise<T>) {
 }
 
 function ItemBody({ roadmap, packet, onClose }: { roadmap: string; packet: Packet; onClose: () => void }) {
-  const { asOf, started, view, open, packet: openPacket } = useRoadmap()
+  const { asOf, started, open, pick, packet: openPacket } = useRoadmap()
   const item = packet.item
   const brief = (packet.parts[2]?.content ?? {}) as Record<string, unknown>
   const build = (packet.parts[3]?.content ?? {}) as Record<string, unknown>
@@ -127,7 +131,7 @@ function ItemBody({ roadmap, packet, onClose }: { roadmap: string; packet: Packe
           {packet.moves.length > 0 && ` · moved ${fmt(packet.moves[packet.moves.length - 1].on, asOf)}`}
         </Fact>
       )}
-      <Fact name="Owner" onClick={owner ? () => view("team") : undefined}>
+      <Fact name="Owner" onClick={owner ? () => pick(`who:${owner.id}`) : undefined}>
         {owner ? owner.name : missing("No owner")}
       </Fact>
       <Fact name="Initiative" onClick={() => open(item.initiative.key)}>
@@ -218,7 +222,7 @@ function ItemPanel({ roadmap, id, stamp, onClose }: { roadmap: string; id: strin
 }
 
 function InitiativePanel({ roadmap, id, stamp, onClose }: { roadmap: string; id: string; stamp: string; onClose: () => void }) {
-  const { asOf, started, open, view } = useRoadmap()
+  const { asOf, started, open, pick } = useRoadmap()
   const found = useFor<InitiativePage>(stamp, () => roadmapApi.initiative(roadmap, id))
   if (!found.value) return <Loading failed={found.failed} onClose={onClose} />
   const { initiative: ini, items, sessions } = found.value
@@ -249,7 +253,7 @@ function InitiativePanel({ roadmap, id, stamp, onClose }: { roadmap: string; id:
         Open initiative
       </button>
       <h4>Facts</h4>
-      <Fact name="Owner" onClick={owner ? () => view("team") : undefined}>
+      <Fact name="Owner" onClick={owner ? () => pick(`who:${owner.id}`) : undefined}>
         {owner ? owner.name : missing("No owner")}
       </Fact>
       <Fact name="Measure">{ini.measure ? ini.measure.name : missing("No measure")}</Fact>
@@ -290,7 +294,7 @@ function InitiativePanel({ roadmap, id, stamp, onClose }: { roadmap: string; id:
 }
 
 function GroupPanel({ roadmap, group, onClose }: { roadmap: string; group: Group; onClose: () => void }) {
-  const { asOf, view } = useRoadmap()
+  const { asOf, view, pick } = useRoadmap()
   const runs =
     group.starts_on && group.ends_on
       ? `${monthName(group.starts_on)} ${group.starts_on.slice(0, 4)} to ${monthName(group.ends_on)} ${group.ends_on.slice(0, 4)}`
@@ -310,7 +314,7 @@ function GroupPanel({ roadmap, group, onClose }: { roadmap: string; group: Group
         <VerdictCell verdict={group.target} />
       </div>
       <h4>Facts</h4>
-      <Fact name="Sponsor" onClick={group.owner ? () => view("team") : undefined}>
+      <Fact name="Sponsor" onClick={group.owner ? () => pick(`who:${group.owner!.id}`) : undefined}>
         {group.owner ? group.owner.name : missing("No sponsor")}
       </Fact>
       <Fact name="Runs">{runs}</Fact>
@@ -441,7 +445,48 @@ function CompanyPanel({ roadmap, id, stamp, onClose }: { roadmap: string; id: st
   return <GroupPanel roadmap={roadmap} group={group} onClose={onClose} />
 }
 
-/** `value` is "kind:key": item, ini, grp or ms. */
+function DayPanel({ roadmap, id, stamp, onClose }: { roadmap: string; id: string; stamp: string; onClose: () => void }) {
+  const { asOf, view } = useRoadmap()
+  // "DATE" or "FROM..TO", and after "|" the items of the mark that opened it.
+  const [days, keys] = id.split("|")
+  const [from, to = from] = days.split("..")
+  const found = useFor(stamp, () => roadmapViewsApi.calendar(roadmap, from, to))
+  if (!found.value) return <Loading failed={found.failed} onClose={onClose} />
+  return (
+    <Shell
+      up={
+        <button type="button" onClick={() => view("cal")}>
+          ‹ Calendar
+        </button>
+      }
+      title={from === to ? dayTitle(from, asOf) : `${fmt(from, asOf)} to ${fmt(to, asOf)}`}
+      onClose={onClose}
+    >
+      <DayContent data={found.value} from={from} to={to} only={keys?.split(",")} />
+    </Shell>
+  )
+}
+
+function WhoPanel({ roadmap, id, stamp, onClose }: { roadmap: string; id: string; stamp: string; onClose: () => void }) {
+  const { view } = useRoadmap()
+  const found = useFor(stamp, () => roadmapViewsApi.person(roadmap, id))
+  if (!found.value) return <Loading failed={found.failed} onClose={onClose} />
+  return (
+    <Shell
+      up={
+        <button type="button" onClick={() => view("team")}>
+          ‹ Team and fleets
+        </button>
+      }
+      title={found.value.person.name}
+      onClose={onClose}
+    >
+      <PersonContent roadmap={roadmap} data={found.value} onOpen={() => view("team", { who: id })} />
+    </Shell>
+  )
+}
+
+/** `value` is "kind:key": item, ini, grp, ms, day or who. */
 export function Panel({ roadmap, value, onClose }: { roadmap: string; value: string; onClose: () => void }) {
   useEffect(() => {
     const escape = (e: KeyboardEvent) => e.key === "Escape" && onClose()
@@ -457,5 +502,7 @@ export function Panel({ roadmap, value, onClose }: { roadmap: string; value: str
   if (kind === "ini") return <InitiativePanel key={stamp} {...props} />
   if (kind === "ms") return <MilestonePanel key={stamp} {...props} />
   if (kind === "grp") return <CompanyPanel key={stamp} {...props} />
+  if (kind === "day") return <DayPanel key={stamp} {...props} />
+  if (kind === "who") return <WhoPanel key={stamp} {...props} />
   return <Loading failed onClose={onClose} />
 }

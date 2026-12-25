@@ -20,7 +20,17 @@ router = APIRouter(
 
 MAX_RANGE_DAYS = 800
 # What the views need of a live session. Nothing else leaves the Agents page's rows.
-SESSION_FIELDS = ("id", "owner", "workstation", "repo", "ticket", "pr", "task", "client")
+SESSION_FIELDS = (
+    "id",
+    "owner",
+    "workstation",
+    "workstation_id",
+    "repo",
+    "ticket",
+    "pr",
+    "task",
+    "client",
+)
 
 
 def _fleet(request: Request) -> dict:
@@ -147,7 +157,12 @@ def calendar(
 
 @router.get("/{key}/graph")
 def graph(key: str, request: Request, milestone: str = "") -> dict:
-    return _view(request, key, lambda v: roadmap_read.graph(v, milestone))
+    fleet, access = _fleet(request), _access(request)
+    return _view(
+        request,
+        key,
+        lambda v: roadmap_read.graph(v, milestone, v.readable_fleet(fleet, access)),
+    )
 
 
 @router.get("/{key}/team")

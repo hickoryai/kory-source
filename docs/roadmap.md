@@ -74,7 +74,14 @@ The Roadmap page has one tab per loaded roadmap. It shows real time only.
   needs.
 - **Work packet:** the eight parts of one item, its next action and its history.
   "Open work packet" in an item's side panel leads here.
-- **Calendar, Graph, Team and fleets:** placeholders for now.
+- **Calendar:** two weeks, month, quarter and year, counted from today. A day
+  opens a panel with everything dated on it.
+- **Graph:** deliverables in columns by milestone, the needs between them and the
+  path that decides a date.
+- **Team and fleets:** each person's initiatives, boxes, live sessions and what
+  shipped this week, the items with no owner, and a section per person. A session
+  names an item only through its ticket; otherwise it reads `No agent work
+  linked`.
 
 The timeline's history comes from the daily snapshots, so it starts with the
 first one.

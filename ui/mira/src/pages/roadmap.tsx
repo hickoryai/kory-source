@@ -7,6 +7,8 @@ import { useSearchParams } from "react-router"
 import { roadmapApi, type FilterName, type InitiativeList, type Overview, type SinceChoice } from "@/lib/api/roadmap"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 
+import { CalendarView } from "./roadmap-calendar"
+import { GraphView } from "./roadmap-graph"
 import { InitiativePageView, InitiativesView } from "./roadmap-initiative"
 import { MilestonesView } from "./roadmap-milestones"
 import { fmt, RoadmapContext, VIEWS, type RoadmapActions, type ViewName } from "./roadmap-model"
@@ -14,8 +16,11 @@ import { OverviewView } from "./roadmap-overview"
 import { PacketPage } from "./roadmap-packet"
 import { Panel } from "./roadmap-panel"
 import type { SortName } from "./roadmap-parts"
+import { PersonSection, TeamView } from "./roadmap-team"
+import { SCALES } from "./roadmap-views-model"
 
 import "./roadmap.css"
+import "./roadmap-views.css"
 import "./roadmap-packet.css"
 
 const FILTERS: FilterName[] = ["all", "needs", "behind", "below", "no_owner"]
@@ -64,6 +69,11 @@ export function RoadmapPage() {
   const packet = params.get("packet") ?? ""
   const milestone = params.get("ms") ?? ""
 
+  const scale = SCALES.find(([s]) => s === params.get("cal"))?.[0] ?? "month"
+  // Bounded, so a hand-typed address cannot ask for a date that does not exist.
+  const off = Math.max(-500, Math.min(500, Math.trunc(Number(params.get("off"))) || 0))
+  const graphed = params.get("gf") ?? ""
+  const who = view === "team" ? (params.get("who") ?? "") : ""
   const needsList = view === "init" && !open
   const stamp = `${key}|${person}`
   // The overview also carries what every view's header and panel need.
@@ -102,17 +112,17 @@ export function RoadmapPage() {
       picked,
       packet: (item) => {
         const other = /^([^/]+)\/(.+)$/.exec(item)
-        set(other ? { roadmap: other[1], packet: other[2], pick: null, person: null, open: null } : { packet: item, pick: null }, true)
+        set(other ? { roadmap: other[1], packet: other[2], pick: null, person: null, open: null, who: null, gf: null } : { packet: item, pick: null }, true)
       },
       pick: (value) => {
         // An item of another roadmap is named "roadmap/item".
         const other = /^item:([^/]+)\/(.+)$/.exec(value)
-        if (other) set({ roadmap: other[1], pick: `item:${other[2]}`, person: null, open: null, packet: null }, true)
+        if (other) set({ roadmap: other[1], pick: `item:${other[2]}`, person: null, open: null, who: null, gf: null, packet: null }, true)
         else set({ pick: value === picked ? null : value })
       },
       open: (initiative) => set({ view: "init", open: initiative, pick: null, packet: null }, true),
       view: (name, extra) =>
-        set({ view: name === "over" ? null : name, open: null, pick: null, filter: null, person: null, packet: null, ...extra }, true),
+        set({ view: name === "over" ? null : name, open: null, pick: null, filter: null, person: null, who: null, packet: null, ...extra }, true),
     }),
     [over, picked, set],
   )
@@ -154,15 +164,33 @@ export function RoadmapPage() {
         onSelect={(value) => set({ ms: value, pick: null })}
       />
     )
-  else if (view !== "over" && view !== "init")
-    body = (
-      <Message
-        title={`${VIEWS.find(([v]) => v === view)![1]} is not built yet`}
-        text="This view is on the way. The Overview and Initiatives show the same plan today."
-      />
-    )
   else if (overview.error) body = <Message title="This roadmap could not be loaded" text="Try again in a moment." />
   else if (!shownOver) body = <p className="quiet">Loading…</p>
+  else if (view === "cal")
+    body = (
+      <CalendarView
+        roadmap={key}
+        scale={scale}
+        off={off}
+        onScale={(value) => set({ cal: value === "month" ? null : value, off: null, pick: null })}
+        onStep={(value) => set({ off: value ? String(value) : null, pick: null })}
+        groups={shownOver.groups}
+        timeline={shownOver.timeline}
+      />
+    )
+  else if (view === "graph")
+    body = <GraphView roadmap={key} chosen={graphed} onChoose={(value) => set({ gf: value || null, pick: null })} />
+  else if (view === "team")
+    body = who ? (
+      <PersonSection
+        roadmap={key}
+        person={who}
+        onPerson={(id) => set({ who: id, pick: null }, true)}
+        onBack={() => set({ who: null, pick: null }, true)}
+      />
+    ) : (
+      <TeamView roadmap={key} onPerson={(id) => set({ who: id, pick: null }, true)} />
+    )
   else if (view === "over")
     body = (
       <OverviewView
@@ -191,7 +219,7 @@ export function RoadmapPage() {
       />
     )
 
-  const panel = picked && over && (packet || view === "over" || view === "init" || view === "ms")
+  const panel = picked && over
 
   return (
     <RoadmapContext.Provider value={actions}>
@@ -204,7 +232,7 @@ export function RoadmapPage() {
                 key={r.key}
                 type="button"
                 aria-pressed={r.key === key}
-                onClick={() => set({ roadmap: r.key, pick: null, open: null, person: null, filter: null, packet: null, ms: null }, true)}
+                onClick={() => set({ roadmap: r.key, pick: null, open: null, person: null, filter: null, who: null, gf: null, off: null, packet: null, ms: null }, true)}
               >
                 {r.name}
               </button>
