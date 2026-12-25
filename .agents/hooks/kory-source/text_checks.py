@@ -443,22 +443,32 @@ def _reported(command: str, cwd: str, sent: bool) -> tuple[list[str], str]:
             route = any(map(_REPORT.search, run.words))
             if name in _SEND_CLIENTS and route:
                 hidden = f"`{name}` is not read here: use `curl`"
-            elif name == "curl" and route:
-                run.settled = run.settled or sent
-                try:
+            if name != "curl":
+                continue
+            run.settled = run.settled or sent
+            try:
+                if route:
                     found.append(_summary(run))
-                except Unreadable as exc:
-                    hidden = str(exc)
-            elif name == "curl":
-                given = _curl_parts(run)
-                sends = given.data or given.unread
-                if sends and any(_could_be(_url_path(u), "/api/agent/report") for u in given.urls):
-                    hidden = "its URL is built by the shell"
+                else:
+                    _refuse_hidden_route(run)
+            except Unreadable as exc:
+                hidden = str(exc)
         if any(_SENDS.search(text) and "/api/agent/report" in text for text in scripts(command)):
             hidden = "a script sends it: use `curl`"
     except Unreadable as exc:
         hidden = str(exc)
     return found, hidden
+
+
+def _refuse_hidden_route(run: Run) -> None:
+    """Raise when this ``curl`` names no report route but could still send a report."""
+    given = _curl_parts(run)
+    if not given.data and not given.unread:
+        return
+    _refuse_config(run, given)
+    routes = ("/api/agent/report", "/api/agent/report/")
+    if any(_could_be(_url_path(url), *routes) for url in given.urls):
+        raise Unreadable("its URL is built by the shell")
 
 
 def _summary(run: Run) -> str:
@@ -959,12 +969,19 @@ def _curl_parts(run: Run) -> CurlParts:
     return CurlParts(urls, data, method, unread, config, configs)
 
 
+def _refuse_config(run: Run, given: CurlParts) -> None:
+    """Raise when a config file of this ``curl`` could hold a URL or a body."""
+    later = given.configs and _several(run)
+    alone = given.config and not given.urls
+    if alone or later or any(_config_sends(run, path) for path in given.configs):
+        raise Unreadable("its URL or body is in a config file")
+
+
 def _curl(run: Run) -> list[Filed]:
     """What one ``curl`` posts to a ticket route."""
-    urls, data, method, unread, config, configs = _curl_parts(run)
-    later = configs and _several(run)
-    if config and not urls or later or any(_config_sends(run, path) for path in configs):
-        raise Unreadable("its URL or body is in a config file")
+    given = _curl_parts(run)
+    _refuse_config(run, given)
+    urls, data, method, unread, config, _ = given
     found = [_route(url) for url in urls]
     routes = [route for route, _ in found if route]
     maybe = any(maybe for _, maybe in found)

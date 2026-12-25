@@ -1260,10 +1260,12 @@ def test_a_plan_report_that_cannot_be_read_is_refused(claude, way):
         'curl -H "X-Agent: $ID" https://example.com/hook -d "{}"',
         'curl "$BASE/health" -d "{}"',
         'curl "$OTHER"',
+        "curl https://example.com/hook -K auth.cfg -d 1",
     ],
 )
 def test_a_true_report_next_to_an_unrelated_request_is_sent(claude, other):
     claude.check(PLAN)
+    (claude.root / "auth.cfg").write_text('header = "X-Agent: a"\n')
     send_it = f'curl "{REPORT}" -d @{claude.root / "report.json"}'
     for command in (f"{other}; {send_it}", f"{send_it}; {other}"):
         assert send(claude, CLEAN, command=command) == ""
@@ -1274,6 +1276,11 @@ def test_a_true_report_next_to_an_unrelated_request_is_sent(claude, other):
     [
         'curl "$URL" -d @body',
         'curl "http://127.0.0.1/api/agent/$ROUTE" -d @body',
+        'curl "http://127.0.0.1/api/agent/report/$X" -d @body',
+        'curl -K "$CFG" -d @body',
+        "curl -K url.cfg -d @body",
+        "curl https://example.com/hook -K url.cfg -d @body",
+        "curl https://example.com/hook -d 1 --next -K auth.cfg -d @body",
         f'curl "{REPORT}" -d "$(jq -n .)"',
         f'wget --post-file body "{REPORT}"',
     ],
@@ -1281,6 +1288,8 @@ def test_a_true_report_next_to_an_unrelated_request_is_sent(claude, other):
 def test_a_report_that_was_read_is_judged_next_to_one_that_was_not(claude, other):
     """The name of the file does not say what is in it, so only the text that was read can."""
     body = claude.root / "body"
+    (claude.root / "url.cfg").write_text('url = "http://127.0.0.1/api/agent/report"\n')
+    (claude.root / "auth.cfg").write_text('header = "X-Agent: a"\n')
     command = f'curl "{REPORT}" -d @body; {other}'
     for line, why in (
         (CLEAN, "the last check here says `not checked`"),
