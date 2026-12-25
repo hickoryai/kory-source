@@ -139,8 +139,8 @@ describe("Roadmap", () => {
   })
 
   it("leaves the later views as plain placeholders", async () => {
-    mount("/roadmap?view=graph")
-    expect(await screen.findByText("Graph is not built yet")).toBeTruthy()
+    mount("/roadmap?view=ms")
+    expect(await screen.findByText("Milestones is not built yet")).toBeTruthy()
   })
 
   it("shows no rows of one period under the other", async () => {

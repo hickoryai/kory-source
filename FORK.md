@@ -1375,3 +1375,12 @@ A review that went back to the queue asked its models for everything again.
 - `src/mira/auto_review/reviewer_routing.py`: `line_excludes`.
 - `src/mira/core/passes.py`: a lookup that an earlier run counted is not counted
   again.
+
+## Roadmap Calendar, Graph and Team (HAI-16533)
+
+- `ui/mira/src/pages/roadmap-{calendar,graph,team}.tsx`, `roadmap-graph-layout.ts`,
+  `roadmap-views-model.ts`, `roadmap-views.css` and
+  `ui/mira/src/lib/api/roadmap-views.ts` (new).
+- `roadmap_read.py` and `roadmap_api.py`: the graph counts live sessions per box,
+  team counts briefs due within 60 days, and a person's section adds their next
+  items. No migration and no write.

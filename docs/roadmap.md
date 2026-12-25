@@ -69,7 +69,15 @@ The Roadmap page has one tab per loaded roadmap. It shows real time only.
 - **Overview:** Today (everyone or one person), four answers, the timeline, the
   initiatives grouped by company initiative, and the fleets.
 - **Initiatives:** filters, sorting, a side panel and one page per initiative.
-- **Milestones, Calendar, Graph, Team and fleets:** placeholders for now.
+- **Calendar:** two weeks, month, quarter and year, counted from today. A day
+  opens a panel with everything dated on it.
+- **Graph:** deliverables in columns by milestone, the needs between them and the
+  path that decides a date.
+- **Team and fleets:** each person's initiatives, boxes, live sessions and what
+  shipped this week, the items with no owner, and a section per person. A session
+  names an item only through its ticket; otherwise it reads `No agent work
+  linked`.
+- **Milestones:** a placeholder for now.
 
 The timeline's history comes from the daily snapshots, so it starts with the
 first one. The work packet page and the actions that change a roadmap are not

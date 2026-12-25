@@ -142,7 +142,12 @@ def calendar(
 
 @router.get("/{key}/graph")
 def graph(key: str, request: Request, milestone: str = "") -> dict:
-    return _view(request, key, lambda v: roadmap_read.graph(v, milestone))
+    fleet, access = _fleet(request), _access(request)
+    return _view(
+        request,
+        key,
+        lambda v: roadmap_read.graph(v, milestone, v.readable_fleet(fleet, access)),
+    )
 
 
 @router.get("/{key}/team")

@@ -56,6 +56,10 @@ _TICKET_KEY = re.compile(r"\b[A-Za-z][A-Za-z0-9]*-\d+\b")
 
 FRIDAY = 4
 LATER_ROWS = 8
+# A person's section lists this many of their next items.
+NEXT_ITEMS = 5
+# Team counts items with no brief that are due within this many days.
+BRIEF_LEAD_DAYS = 60
 YEAR_AHEAD_DAYS = 150  # the timeline reaches at least this far past today
 YEAR_TAIL_DAYS = 45  # and this far past the last milestone
 SINCE = ("yesterday", "friday")
@@ -1512,7 +1516,7 @@ def calendar(view: View, start: date, end: date) -> dict:
     }
 
 
-def graph(view: View, milestone: str) -> dict:
+def graph(view: View, milestone: str, fleet: dict) -> dict:
     """Deliverables and the needs between them. ``critical_path`` decides the next date."""
     rm = view.rm
     if milestone and all(m.key != milestone for m in rm.milestones):
@@ -1527,11 +1531,25 @@ def graph(view: View, milestone: str) -> dict:
     return {
         **_head(view),
         "milestones": _timeline(view),
-        "nodes": [{**view.item(k), "outside": k not in rm.items} for k in sorted(nodes)],
+        "nodes": [
+            {
+                **view.item(k),
+                "outside": k not in rm.items,
+                "agents": len(_sessions(view, {k}, fleet)),
+            }
+            for k in sorted(nodes)
+        ],
         "edges": [{"from": n.source, "to": n.target, "result": n.result} for n in edges],
         "critical_path": rm.chain(decides) if decides else [],
         "left_out": len([k for k in rm.items if k not in nodes]),
     }
+
+
+def _brief_to_write(view: View, key: str) -> bool:
+    """No brief yet, not shipped, and due soon enough that it should be written now."""
+    z = view.rm.state(key)
+    soon = view.today + timedelta(days=BRIEF_LEAD_DAYS)
+    return z.brief == "none" and not z.shipped and view.rm.items[key].due_on <= soon
 
 
 def team(view: View, fleet: dict) -> dict:
@@ -1582,6 +1600,7 @@ def team(view: View, fleet: dict) -> dict:
                 ],
                 "late": sum(1 for z in states if z.late_days),
                 "unused": sum(1 for k in mine if rm.unused(k)),
+                "briefs_to_write": sum(1 for k in mine if _brief_to_write(view, k)),
                 "workstations": own_boxes,
                 "sessions": own_sessions,
                 "shipped_this_week": [
@@ -1604,6 +1623,7 @@ def person_section(view: View, pid: str, fleet: dict) -> dict:
         key=lambda o: (o.due_on, o.order),
     )
     open_items = [o.key for o in mine if not rm.state(o.key).live]
+    next_items = [{**view.item(k), "ready": rm.parts(k)[:5]} for k in open_items[:NEXT_ITEMS]]
     found = next(
         (p for p in team(view, fleet)["people"] if view.is_person(p["person"]["id"], pid)), None
     )
@@ -1619,5 +1639,7 @@ def person_section(view: View, pid: str, fleet: dict) -> dict:
             if view.is_person(i.owner, pid)
         ],
         "next_item": view.item(open_items[0]) if open_items else None,
+        "next_items": next_items,
+        "history": changed["available"],
         "items": [view.item(o.key) for o in mine],
     }

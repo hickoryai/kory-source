@@ -8,6 +8,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Roadmap Calendar, Graph, and Team and fleets.** The Calendar shows two weeks,
+  a month, a quarter or a year. The Graph shows which deliverables need which and
+  the path that decides a date. Team and fleets shows each person's initiatives,
+  boxes and live agent sessions, and gives each person their own section.
 - **A database lock holder can be found.** Every server connection is named
   `kory:<process>:<job>` (`application_name` on PostgreSQL, the `program_name`
   connection attribute on MySQL), and a PostgreSQL write transaction carries the

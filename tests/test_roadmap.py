@@ -338,6 +338,32 @@ def test_the_routes_return_the_fixture_roadmap(reg):
     mine = get("/library/people/sam@example.com")
     assert [r["key"] for r in mine["rows"]] == ["rounds"]
     assert mine["next_item"]["key"] == "dl-van"
+    assert mine["history"] is False
+    assert [i["key"] for i in mine["next_items"]] == [
+        i["key"] for i in mine["items"] if i["state"] not in ("in_use", "met")
+    ][:5]
+    assert len(mine["next_items"][0]["ready"]) == 5
+    assert mine["next_items"][0]["next"]["text"]
+
+
+def test_team_counts_briefs_due_soon_and_graph_counts_agents(reg, monkeypatch):
+    work(reg, "LIB-1", "In Progress")
+    load(reg)
+    fake_agents(monkeypatch, SESSION)
+    api = client(reg)
+
+    def briefs() -> dict:
+        team = api.get("/api/registry/roadmaps/library/team").json()
+        return {p["person"]["id"]: p["briefs_to_write"] for p in team["people"]}
+
+    before = briefs()
+    reg.db.execute("UPDATE roadmap_items SET due_on = '2031-12-01' WHERE item_key = 'dl-van'")
+    assert briefs()["sam@example.com"] == before["sam@example.com"] - 1
+
+    reg.db.execute("UPDATE roadmap_items SET item_kind = 'deliverable' WHERE item_key = 'cp-cards'")
+    nodes = api.get("/api/registry/roadmaps/library/graph").json()["nodes"]
+    agents = {n["key"]: n["agents"] for n in nodes}
+    assert agents["cp-cards"] == 1 and agents["dl-shelf"] == 0
 
 
 def test_work_in_progress_makes_a_briefed_item_building(reg):
