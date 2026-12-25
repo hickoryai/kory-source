@@ -69,7 +69,7 @@ Only a person's `/review-pr` request with no named role uses this section. Compl
 
 For an explicit number or URL, check the frozen target with `gh pr view <number> --repo <owner>/<repo> --json state,headRefOid`. Post the completed review if the PR is open, including drafts. If the head moved, state that the newer commits were not reviewed. For a branch review with no argument, use `gh pr view --json number,url,state,headRefOid`. Post only if that open PR has the same head as the local snapshot. Otherwise print the review locally and explain why.
 
-Before posting, read `references/posting.md` for the interactive wrapper. Write that wrapper and every completed pass to a temporary file. Use `gh pr comment <number> --repo <owner>/<repo> --body-file <file>` exactly once. Return the comment URL. If GitHub fails, report the error and do not claim the review was posted. Do not create a GitHub review. Do not use an inline comment.
+Before posting, read `references/posting.md` for the interactive wrapper. Write that wrapper and every completed pass to a file in [this session's own folder](../ship-pr/references/repository.md#session-folder). Use `gh pr comment <number> --repo <owner>/<repo> --body-file <file>` exactly once. Return the comment URL. If GitHub fails, report the error and do not claim the review was posted. Do not create a GitHub review. Do not use an inline comment.
 
 The automatic runner posts its own Kory Source review. A prompt with a named role never posts here. `finalize-pr` and `ship-pr` invoke the `self-review` role and retain their separate author-review comment flow. Do not post that author review from this skill.
 

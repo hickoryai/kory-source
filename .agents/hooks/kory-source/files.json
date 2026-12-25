@@ -1,5 +1,6 @@
 {
   "copy": [
+    ".agents/hooks/kory-source/body_files.py",
     ".agents/hooks/kory-source/files.json",
     ".agents/hooks/kory-source/guard.py",
     ".agents/hooks/kory-source/hook.py",

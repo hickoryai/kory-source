@@ -422,6 +422,27 @@ It reads the command text. It does not see a copy that a script file or a progra
 such as `python3 -c` makes, or one made file by file. It knows an unpacked copy with
 no `.git` only by its `.agents/hooks` or `.agents/skills` folder.
 
+### Text files for GitHub
+
+Sessions on one machine that all write `/tmp/body.md` publish each other's text. So the
+hooks refuse a `gh pr` or `gh issue` command whose `--body-file` (`-F`) is a file other
+sessions can write too, in every client. `gh api -F body=@<file>` and a file sent with
+`--body-file - < <file>` count the same.
+
+Accepted:
+
+- a path with the session's id in one of its names. The skills use
+  `${TMPDIR:-/tmp}/kory-session-<session id>`. The id is `KORY_CODE_SESSION_ID`, or the
+  session id that the client sends to its hooks, so a plain CLI session has one too;
+- a file that `mktemp` makes in the same command;
+- a file in a git checkout. Two sessions in one checkout still share it.
+
+Everything else is refused, such as `/tmp/body.md` or a file in the home folder. The refusal
+prints the folder to use.
+
+This checks a path, nothing more. It does not see `--body "$(cat /tmp/body.md)"`, a pipe
+into `gh`, `gh api --input`, a script that runs `gh`, or a path that only the shell knows.
+
 ### Report at session start
 
 When a session starts, the hook compares the installed files with
