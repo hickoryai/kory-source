@@ -154,6 +154,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A decision search reads each cited source once.** To learn that a kept answer
+  still holds, a search on PostgreSQL looked up a cited source again for every
+  decision that quotes it. An import leaves an attribution on its source for each
+  decision it finds there, so one large import made that step take seconds, and
+  the background check of older decisions took hours. Each source is now looked up
+  once, and only the attributions that say whose words it holds count. What a
+  reader may see, the results and their order do not change. The search's log line
+  now also says how long each part of its `candidates` step took and how many
+  answers were kept or read again, as numbers only.
 - **A verified machine is listed once on the Agents page.** Sessions a gateway
   signs for a machine now appear under the registered workstation that machine
   recovered, not in a second group with the machine's name. The signed machine

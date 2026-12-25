@@ -1151,13 +1151,33 @@ def test_an_old_decision_result_does_not_settle_a_new_question(reg, asked):
     assert shown("Buy a second van?") == ""
     assert shown("Buy a third van?") == ""
     stored = "SELECT decision_result FROM roadmap_milestones WHERE milestone_key = 'M1'"
-    assert one(reg, stored) == "Go"
+    assert one(reg, stored) == ""
     assert shown(first) == "Go"
 
+    # The same words answer a new question, and each question keeps its own.
     assert shown("Buy a second van?") == ""
+    record("Go")
+    assert read() == "Go"
+    assert shown(first) == "Go"
+    assert shown("Buy a second van?") == "Go"
     record("No")
-    assert read() == "No"
     assert shown("Buy a third van?") == ""
+    assert shown("Buy a second van?") == "No"
+
+
+@pytest.mark.parametrize("table", ["items", "milestones"])
+def test_a_proposed_flag_changed_under_a_moved_date_applies_once_it_returns(reg, table):
+    key, row = {"items": ("item_key", "cp-weekend"), "milestones": ("milestone_key", "M1")}[table]
+    where = f"FROM roadmap_{table} WHERE {key} = '{row}'"  # noqa: S608
+    load(reg, proposed_files(True))
+    due = one(reg, f"SELECT due_on {where}")  # noqa: S608
+    move = f"UPDATE roadmap_{table} SET due_on = ? WHERE {key} = '{row}'"  # noqa: S608
+    reg.db.execute(move, ["2031-12-31"])
+    load(reg, proposed_files(False))
+    assert one(reg, f"SELECT proposed {where}") == 1  # noqa: S608
+    reg.db.execute(move, [due])
+    load(reg, proposed_files(False))
+    assert one(reg, f"SELECT proposed {where}") == 0  # noqa: S608
 
 
 def test_tests_stored_at_the_same_time_read_in_one_order(reg):

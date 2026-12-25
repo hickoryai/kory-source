@@ -551,16 +551,9 @@ def record_milestone_decision(c: _Change, args: dict) -> dict:
         raise RegistryError("this milestone carries no decision")
     c.need(c.is_me(old["decision_owner"], c.rm.leader), "the decision's owner or the leader")
     c.current(rr.milestone_version(c.db, row_id))
-    c.update(
-        "roadmap_milestones",
-        row_id,
-        {
-            "decision_result": result,
-            "decided_at": c.now,
-            "decided_question": old["decision_question"],
-            "decided_result": "",
-        },
-    )
+    # `decided_question` and `decided_result` hold the answer a load set aside for
+    # an earlier question: recording this one leaves them.
+    c.update("roadmap_milestones", row_id, {"decision_result": result, "decided_at": c.now})
     c.log(
         row_id,
         "milestone decision",

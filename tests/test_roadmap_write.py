@@ -292,7 +292,7 @@ def test_a_user_test_is_recorded_by_the_named_tester_or_the_owner_side(road):
     assert found["parts"][6]["content"]["script"] == ["Find a book"]
 
 
-def test_a_milestone_decision_records_the_question_it_answers(road):
+def test_a_milestone_decision_leaves_a_set_aside_answer_in_place(road):
     def decide(who, result):
         version = call(road, "get_roadmap_milestone", KIM, milestone="M1")["version"]
         args = {"milestone": "M1", "result": result, "version": version}
@@ -304,22 +304,26 @@ def test_a_milestone_decision_records_the_question_it_answers(road):
 
     with pytest.raises(Forbidden):
         decide(KIM, "Keep them")
+
+    def set_aside():
+        return road.db.execute(
+            "SELECT decided_question, decided_result FROM roadmap_milestones "
+            "WHERE milestone_key = 'M1'"
+        )
+
     decide(SPONSOR, "Keep them")  # the decision's owner
     assert shown() == "Keep them"
-    assert road.db.execute(
-        "SELECT decided_question FROM roadmap_milestones WHERE milestone_key = 'M1'"
-    ) == [("Keep the paper slips?",)]
 
     changed = roadmap_files()
     changed[1]["milestones"][0]["decision"]["question"] = "Drop the stamps?"
     load(road, changed)
     assert shown() is None
-    # The same answer again, now to the new question: it counts.
-    decide(LEADER, "Keep them")
+    decide(LEADER, "Drop them")
+    assert shown() == "Drop them"
+    assert set_aside() == [("Keep the paper slips?", "Keep them")]
+
+    load(road, roadmap_files())
     assert shown() == "Keep them"
-    assert road.db.execute(
-        "SELECT decided_question, decided_result FROM roadmap_milestones WHERE milestone_key = 'M1'"
-    ) == [("Drop the stamps?", "")]
     with pytest.raises(RegistryError, match="no decision"):
         version = call(road, "get_roadmap_milestone", KIM, milestone="M2")["version"]
         args = {"milestone": "M2", "result": "Go", "version": version}

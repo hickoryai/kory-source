@@ -36,6 +36,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from mira.registry import wording as _wording
+from mira.registry.search_words import Timer
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +88,7 @@ class Reader:
         self.viewer = viewer
         self.runs = runs or _wording.hand_index(db, viewer)
         self.mark = self.runs.mark
+        self.timer = Timer()
 
     def recount(self, rows: list[dict]) -> list[dict]:
         """``search_words`` candidates with only the words this reader may read."""
@@ -109,23 +111,29 @@ class Reader:
         ids = list(dict.fromkeys(ids))
         # Before any text is read: a write in between leaves the answer an old
         # stamp, so the next search reads the record again.
-        stamps = _wording.text_stamps(self.db, ids)
+        with self.timer.part("stamps"):
+            stamps = _wording.text_stamps(self.db, ids)
         nobody = _wording.Redactor(self.db, _wording.NOBODY, index=self.runs.for_nobody())
         with _LOCK:
             kept = _KEPT.setdefault(self._key(), _Kept())
             known = {i: kept.shared.get(i) for i in ids}
-        shared = self._unchanged(known, stamps)
-        infos = nobody.load(i for i in ids if i not in shared)
-        for object_id, info in infos.items():
-            text, stamp = nobody.fingerprint(info), stamps.get(object_id)
-            entry = self._current(known.get(object_id), info, text, stamp)
-            if entry is None:
-                if nobody.hides_nothing(info):
-                    entry = (self.mark, text, None, (), stamp)
-                else:
-                    typists = nobody.typists(info)
-                    entry = (self.mark, text, _answer(nobody, info), typists, stamp)
-            shared[object_id] = entry
+        with self.timer.part("kept"):
+            shared = self._unchanged(known, stamps)
+        self.timer.add(kept=len(shared))
+        with self.timer.part("texts"):
+            infos = nobody.load(i for i in ids if i not in shared)
+        self.timer.add(read=len(infos))
+        with self.timer.part("check"):
+            for object_id, info in infos.items():
+                text, stamp = nobody.fingerprint(info), stamps.get(object_id)
+                entry = self._current(known.get(object_id), info, text, stamp)
+                if entry is None:
+                    if nobody.hides_nothing(info):
+                        entry = (self.mark, text, None, (), stamp)
+                    else:
+                        typists = nobody.typists(info)
+                        entry = (self.mark, text, _answer(nobody, info), typists, stamp)
+                shared[object_id] = entry
         mine = [i for i, e in shared.items() if any(self.viewer.typed(who) for who in e[3])]
         out = {object_id: entry[2] for object_id, entry in shared.items()}
         own = self._own(kept, mine, infos, stamps) if mine else {}

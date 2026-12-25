@@ -719,10 +719,12 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
             moved = old["file_on"] != item["date"]
             if moved:
                 values["due_on"] = values["file_on"] = item["date"]
-            values["file_proposed"] = item["proposed"]
             # A date the app moved keeps its own "proposed" mark until the file moves.
-            if moved or (old["due_on"] == item["date"] and _mark_changed(old, item["proposed"])):
-                values["proposed"] = item["proposed"]
+            # The file's flag is noted only when this load can act on it.
+            if moved or old["due_on"] == item["date"]:
+                values["file_proposed"] = item["proposed"]
+                if moved or _mark_changed(old, item["proposed"]):
+                    values["proposed"] = item["proposed"]
             if moved and old["due_on"] != item["date"]:
                 _date_move(db, old["id"], old["due_on"], item["date"], actor, now)
                 report["moved_dates"].append(
@@ -847,6 +849,7 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
         "decision_question",
         "decision_owner",
         "decision_result",
+        "decided_question",
         "decided_result",
         "sort_order",
         "dropped",
@@ -872,14 +875,17 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
             "proposed": ms["proposed"],
             "file_proposed": ms["proposed"],
         }
-        # A stored result stays with the question it answered.
-        if (
-            old
-            and old["decision_question"] != ms["question"]
-            and old["decision_result"] not in ("", old["decided_result"])
-        ):
-            values["decided_question"] = old["decision_question"]
-            values["decided_result"] = old["decision_result"]
+        # A stored result stays with the question it answered: it is set aside when
+        # the question changes and comes back when the question does.
+        if old and old["decision_question"] != ms["question"]:
+            returns = old["decided_question"] == ms["question"]
+            back = old["decided_result"] if returns else ""
+            values["decision_result"] = back
+            if old["decision_result"]:
+                values["decided_question"] = old["decision_question"]
+                values["decided_result"] = old["decision_result"]
+            elif back:
+                values["decided_question"] = values["decided_result"] = ""
         if old is None:
             values |= {"roadmap_id": roadmap_id, "milestone_key": ms["key"], **dated}
         elif old["file_on"] != ms["date"]:
@@ -889,16 +895,20 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
                 report["moved_dates"].append(
                     {"milestone": ms["key"], "from": old["due_on"], "to": ms["date"]}
                 )
-        else:
+        elif old["due_on"] == ms["date"]:
             values["file_proposed"] = ms["proposed"]
-            if old["due_on"] == ms["date"] and _mark_changed(old, ms["proposed"]):
+            if _mark_changed(old, ms["proposed"]):
                 values["proposed"] = ms["proposed"]
         _upsert(db, "roadmap_milestones", "rdq", old, values, counts["milestones"])
     for key, row in have.items():
-        if row["decision_result"] or db.execute(
-            "SELECT 1 FROM roadmap_date_moves WHERE subject_id = ? "
-            "UNION ALL SELECT 1 FROM roadmap_events WHERE subject_id = ?",
-            [row["id"], row["id"]],
+        if (
+            row["decision_result"]
+            or row["decided_result"]
+            or db.execute(
+                "SELECT 1 FROM roadmap_date_moves WHERE subject_id = ? "
+                "UNION ALL SELECT 1 FROM roadmap_events WHERE subject_id = ?",
+                [row["id"], row["id"]],
+            )
         ):
             report["kept_milestones"].append(key)
             if not row["dropped"]:
