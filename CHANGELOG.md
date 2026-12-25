@@ -155,6 +155,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The shared hooks read four more command forms.** They now see a copy made with
+  `cp -r -f`, a `chmod` mode that starts with a dash such as `-r`, and a command
+  behind `env -u NAME`. They follow `cd -`, `popd` and a `pushd` with no folder to
+  the folder the command came from. Where that is not certain, the end of the path
+  is compared with this repository.
 - **A decision search reads each cited source once.** To learn that a kept answer
   still holds, a search on PostgreSQL looked up a cited source again for every
   decision that quotes it. An import leaves an attribution on its source for each
