@@ -31,6 +31,7 @@ searches read current text for any rows that still need indexing.
 decision's own row. A partial index holds the rows where it differs from
 ``updated_at``, so a search learns in one lookup that nothing is stale and counts
 its scope from an index alone (:func:`scope_counts`). MySQL keeps the join.
+Only the registry jobs notice index rows that someone deletes by hand.
 """
 
 from __future__ import annotations
