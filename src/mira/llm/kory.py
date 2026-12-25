@@ -217,10 +217,15 @@ class SendBudget:
     def left(self) -> int:
         return self.limit - self.sent
 
-    def charge(self, prompt: str) -> None:
+    def start(self, prompt: str) -> int:
+        """Set the limit if ``prompt`` is the first one. Returns its size."""
         size = len(prompt.encode("utf-8", "surrogatepass"))
         if not self.limit:
             self.limit = 2 * size + self.extra
+        return size
+
+    def charge(self, prompt: str) -> None:
+        size = self.start(prompt)
         if size > self.left:
             raise SendBudgetExceeded(
                 f"{size} bytes to send, {self.left} left of {self.limit} allowed"
@@ -934,6 +939,9 @@ class KoryProvider:
         requested = self._requested_model()
         key = answer_key(requested, text) if saved is not None else ""
         if saved is not None and (found := saved.take(key)) is not None:
+            if (budget := send_budget.get()) is not None:
+                # Nothing is sent, but the first prompt still sets the limit.
+                budget.start(self._prompt_with_skill_line(text))
             self._record(
                 state="ok",
                 requested=requested,
@@ -1049,9 +1057,11 @@ class KoryProvider:
         if json_mode:
             prompt += "\n\n## Required output\nReturn ONLY one valid JSON object. No markdown fences or explanatory text."
         reply = await self._saved_or_asked(prompt, partial(self._one_shot, prompt))
-        result = self._checked_json(reply.raw) if json_mode else reply.raw
+        if json_mode:
+            # Only the caller knows the shape it needs, so a later run asks again.
+            return self._checked_json(reply.raw)
         await self._keep(reply)
-        return result
+        return reply.raw
 
     async def complete_with_tools(
         self,

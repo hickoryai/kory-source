@@ -339,7 +339,7 @@ saved and asks only for the rest.
   whole transcript. A release that changes a prompt makes that call run again.
 - **Usable answers only.** A failed answer, one from the wrong model or a lost
   session, or one that the review could not read is asked for again. So is a call
-  that was in flight at the shutdown.
+  that was in flight at the shutdown, and the check for overlapping pull requests.
 - **Each answer is used once in a run,** and never when the routing line now
   excludes the company that gave it.
 - **The decision check never reuses an answer.** It runs in full each time.

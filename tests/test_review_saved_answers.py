@@ -288,6 +288,54 @@ async def test_an_answer_the_review_could_not_use_is_asked_again(
         assert seat.asked("one", "two", "three") == ["one", "three"]
 
 
+async def test_only_a_plain_text_completion_is_reused(store, monkeypatch) -> None:
+    """Valid JSON can still have a shape that the caller cannot read."""
+
+    async def review(llm: KoryProvider, _pr: Any) -> ReviewResult:
+        await llm.complete(_ask("json"), json_mode=True)
+        await llm.complete(_ask("text"), json_mode=False)
+        await llm.review(_ask("last"))
+        return ReviewResult(summary="reviewed")
+
+    job = _running(store)
+    broken, reply = _good_until("last", FAIL)
+    broken["json"] = json.dumps({"wrong": "shape"})
+    async with _seated(store, reply) as seat:
+        await _run(store, job, monkeypatch, review)
+        assert seat.asked("json", "text", "last") == ["json", "text", "last"]
+        broken.clear()
+        await _run(store, _again(store, job.id), monkeypatch, review)
+        assert seat.asked("json", "text", "last") == ["json", "last"]
+
+
+async def test_a_reused_first_step_still_sets_the_text_limit(store, monkeypatch) -> None:
+    budgets: list[SendBudget] = []
+
+    async def review(llm: KoryProvider, _pr: Any) -> ReviewResult:
+        budgets.append(SendBudget(100_000))
+        token = send_budget.set(budgets[-1])
+        try:
+            await llm.review(_ask("first"))
+            await llm.review(_ask("second" + " longer" * 500))
+        finally:
+            send_budget.reset(token)
+        return ReviewResult(summary="reviewed")
+
+    def reply(prompt: str) -> Any:
+        return FAIL if "second" in prompt and len(budgets) == 1 else json.dumps(REVIEW)
+
+    job = _running(store)
+    async with _seated(store, reply) as seat:
+        await _run(store, job, monkeypatch, review)
+        seat.asked()
+        await _run(store, _again(store, job.id), monkeypatch, review)
+        [prompt] = seat.prompts
+    assert "second" in prompt
+    fresh, resumed = budgets
+    assert resumed.limit == fresh.limit
+    assert resumed.sent == len(prompt.encode())
+
+
 async def test_an_answer_from_an_excluded_company_is_asked_again(store, monkeypatch) -> None:
     job = _running(store)
     broken, reply = _good_until("three", FAIL)
