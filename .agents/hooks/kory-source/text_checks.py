@@ -47,7 +47,7 @@ _PROMPT_SECONDS = 2 * 60 * 60  # As long as Kory Source keeps a check nobody con
 _REPORT = re.compile(r"/api/agent/report/?(?:[?#].*)?$")
 _RESULT = re.compile(r"^\W*Plan check:[ \t]*(clean|findings|not checked)\b([^\n]*)", re.I | re.M)
 # A plan's marks as a command holds them, where a line break can be an escape.
-_NAMES_PLAN = re.compile(r"#[ \t]+Plan to approve\b|\bPlan check:", re.I)
+_NAMES_PLAN = re.compile(r"#[ \t]+Plan to approve\b|(?:\b|\\[nr])Plan check:", re.I)
 _COUNTS = re.compile(r"(\d+) of (\d+)")
 _SAID = {"clean": "clean", "failed": "findings"}
 # Claude Code gives a hook only this message when a result is too large to show.
@@ -58,7 +58,10 @@ _SHOWN = re.compile(r"^#{1,6}[ \t]+Not checked:[ \t]*(\S.*?)[ \t]*$", re.I | re.
 _PLAN = re.compile(r"^#{1,6}[ \t]+Plan to approve\b[^\n]*$", re.I | re.M)
 _PLAN_LINE = re.compile(r"^\W*Plan check:", re.I | re.M)
 _PREVIEW = re.compile(r"\?preview=([\w-]+)/(\w[\w.-]*\.md)\b")
-_PLAN_FILE = re.compile(r"(?<![\w./~-])((?:~?/|\.{1,2}/)?[\w.-]+(?:/[\w.-]+)*\.md)\b")
+_PATH = r"(?<![\w./~-])((?:~?/|\.{1,2}/)?[\w.-]+(?:/[\w.-]+)*"
+_PLAN_FILE = re.compile(_PATH + r"\.md)\b")
+# A file that can hold a report. In JSON its line breaks are escapes.
+_REPORT_FILE = re.compile(_PATH + r"\.(?:md|json|txt))\b")
 # A relay can answer for an owner who is away, and says so.
 _NOT_OWNER = re.compile(r"\bunattended\b|\bnot the owner\b", re.I)
 _ROUTE = re.compile(r"/api/agent/(tickets?)$")
@@ -278,6 +281,9 @@ def after_tool(payload: Payload, cwd: str) -> str | None:
     drop_prompts()
     if not payload.session:
         return None
+    if payload.client == "kory" and payload.result is not None:
+        with _open(payload.session) as session:
+            session["results"] = True
     if call := _check_call(payload):
         try:
             _note_check(payload, *call)
@@ -458,7 +464,7 @@ def _reported(command: str, cwd: str, sent: bool) -> list[str]:
         found.append(summary)
     if any(_SENDS.search(text) and "/api/agent/report" in text for text in scripts(command)):
         hidden = "a script sends it: use `curl`"
-    if hidden and not found:
+    if hidden:  # Also next to a report that was read.
         raise Unreadable(hidden)
     return found
 
@@ -471,9 +477,10 @@ def _names_plan(command: str, folder: str) -> bool:
     """Whether a report that cannot be read is a plan, by its command or a file that one names."""
     if _NAMES_PLAN.search(command):
         return True
-    for name in dict.fromkeys(_PLAN_FILE.findall(command)):
+    for name in dict.fromkeys(_REPORT_FILE.findall(command)):
         with contextlib.suppress(Unreadable):
-            if _is_plan(_read(name, folder)):
+            text = _read(name, folder)
+            if _is_plan(text) or not name.endswith(".md") and _NAMES_PLAN.search(text):
                 return True
     return False
 
@@ -541,11 +548,12 @@ def _lacks(payload: Payload, text: str) -> str | None:
     said, rest = line.group(1).lower(), line.group(2)
     if said == "not checked" and not re.search(r"[:;(,.-]\s*(?!none compared)[A-Za-z]", rest):
         return "its `Plan check: not checked` line gives no reason."
-    checks = {}
+    checks, results = {}, payload.result is not None
     if payload.session:
         with _open(payload.session) as session:
             checks = session.get("checks", {})
-    if payload.client == "kory" and payload.result is None and not checks:
+            results = results or session.get("results", False)
+    if payload.client == "kory" and not results and not checks:
         return None  # An older kory CLI gives its hooks no result to compare with.
     plan = _headed(text)
     if not plan:

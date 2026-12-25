@@ -1215,21 +1215,42 @@ def test_a_result_with_no_plan_to_compare_is_refused(claude, said):
     assert claude.denied(report(claude, unchecked)) is None
 
 
-@pytest.mark.parametrize("way", ["built", "same command", "pipe", "wget", "script"])
+@pytest.mark.parametrize(
+    "way",
+    [
+        "built",
+        "same command",
+        "pipe",
+        "json pipe",
+        "json line pipe",
+        "wget",
+        "wget after a readable report",
+        "script",
+    ],
+)
 def test_a_plan_report_that_cannot_be_read_is_refused(claude, way):
     claude.check(PLAN)
     text = f"{CLEAN}\n\n## Plan to approve\n{PLAN}"
     (claude.root / "r.md").write_text(text)
     body = json.dumps({"summary": text})
+    (claude.root / "r.json").write_text(body)
+    (claude.root / "line.json").write_text(json.dumps({"summary": f"Hello.\n{CLEAN}"}))
+    (claude.root / "blocked.json").write_text(json.dumps({"summary": "Blocked: no access."}))
     code = f"import requests; requests.post('{REPORT}', data='{CLEAN}')"
+    wget = f"wget --post-data '{body}' \"{REPORT}\""
     command = {
         "built": f'S="{CLEAN}"; curl "{REPORT}" -d "$(jq -n --arg s "$S" .)"',
-        "same command": f"cat > r.json <<'EOF'\n{body}\nEOF\ncurl \"{REPORT}\" -d @r.json",
+        "same command": f"cat > new.json <<'EOF'\n{body}\nEOF\ncurl \"{REPORT}\" -d @new.json",
         "pipe": f'jq -n --rawfile summary r.md . | curl "{REPORT}" -d @-',
-        "wget": f"wget --post-data '{body}' \"{REPORT}\"",
+        "json pipe": f'cat r.json | curl "{REPORT}" -d @-',
+        "json line pipe": f'cat line.json | curl "{REPORT}" -d @-',
+        "wget": wget,
+        "wget after a readable report": f'curl "{REPORT}" -d @blocked.json; {wget}',
         "script": f'python3 -c "{code}"',
     }[way]
-    assert "curl -d @<file>" in (claude.denied(claude.shell(command)) or "")
+    why = claude.denied(claude.shell(command)) or ""
+    assert why.startswith("This plan report is refused, because it cannot be read")
+    assert "curl -d @<file>" in why
 
 
 def test_a_report_that_may_be_no_plan_is_sent_and_noted(claude):
@@ -1240,11 +1261,20 @@ def test_a_report_that_may_be_no_plan_is_sent_and_noted(claude):
     assert "If this report is a plan" in note(claude.fire("PostToolUse", **tool))
 
 
-def test_a_report_file_written_by_the_same_command_is_read(claude):
+def test_another_report_piped_from_a_file_is_sent_and_noted(claude):
+    (claude.root / "blocked.json").write_text(json.dumps({"summary": "Blocked: no access."}))
+    command = f'cat blocked.json | curl "{REPORT}" -d @-'
+    assert "cannot read" in send(claude, CLEAN, command=command)
+
+
+def test_a_report_file_written_by_the_same_command_is_read_after_the_send(claude):
     claude.check(PLAN)
-    file = claude.root / "report.json"
-    command = f'jq -n --rawfile summary r.md . > {file}; curl "{REPORT}" -d @{file}'
-    assert send(claude, CLEAN, command=command) == ""
+    file = claude.root / "new.json"
+    tool = claude.shell(f'jq -n --rawfile summary r.md . > {file}; curl "{REPORT}" -d @{file}')
+    assert claude.denied(tool) is None  # Nothing says yet that it is a plan.
+    file.write_text(json.dumps({"summary": f"{CLEAN}\n\n## Plan to approve\n{PLAN}"}))
+    assert note(claude.fire("PostToolUse", **tool)) == ""
+    assert "This plan report is refused" in (claude.denied(tool) or "")
 
 
 @pytest.mark.parametrize(
@@ -1268,6 +1298,15 @@ def test_the_kory_cli_without_results_is_only_asked_for_the_line(installed, tmp_
     kory.reads = True  # A newer build, so there is something to compare with.
     kory.check(PLAN, FOUND)
     assert "findings" in refused(kory, CLEAN)
+
+
+def test_a_kory_cli_that_sends_results_is_held_to_a_check_it_never_ran(installed, tmp_path):  # noqa: F811
+    kory = Agent("kory", installed, tmp_path / "home")
+    kory.fire("PostToolUse", **kory.shell("ls"))
+    assert refused(kory, CLEAN) == ""  # An older build sends no result.
+    kory.fire("PostToolUse", **kory.shell("ls"), tool_output="README.md")
+    assert "not checked" in refused(kory, CLEAN)
+    assert refused(kory, "Plan check: not checked: the tool is missing") == ""
 
 
 def test_a_fault_in_the_text_checks_leaves_the_saved_rule_check(claude):
