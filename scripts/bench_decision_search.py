@@ -16,9 +16,10 @@ the median and the slowest time of each step, the statements and kilobytes read,
 digest of the ranked ids, and the machine's load. Run it on two versions to compare:
 equal digests mean equal results in the same order. It then runs four searches at
 once, which share one interpreter as they do on a server: topics nobody asked before,
-then the same ones again. Last it times one batch of the background check. It exits with 1 when a
-search whose answers are all kept reads more than ``--max-kb`` of text, which does
-not depend on the load: checking 1,000 decisions by reading them takes about 7 MB.
+then the same ones again. Last it times one batch of the background check. It exits
+with 1 when a search whose answers are all kept reads more than ``--max-kb`` of text,
+which does not depend on the load: checking 1,000 decisions by reading them takes
+about 7 MB.
 Every id and text is generated.
 """
 
