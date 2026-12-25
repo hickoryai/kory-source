@@ -247,6 +247,13 @@ def fill(url: str, records: int, workers: int) -> None:
         ]
         done = sum(job.result() for job in jobs)
     with psycopg.connect(url, autocommit=True) as conn:
+        # The copied rows have index rows, but not the column that says so. An older
+        # version has no such column.
+        if conn.execute(
+            "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
+            "AND table_name = 'registry_decisions' AND column_name = 'search_indexed_at'"
+        ).fetchone():
+            conn.execute("UPDATE registry_decisions SET search_indexed_at = updated_at")
         conn.execute("VACUUM ANALYZE")
     print(f"wrote {done} decisions in {time.monotonic() - started:.0f}s")
 
@@ -413,6 +420,7 @@ def measure(url: str, runs: int, reader_name: str, max_kb: int) -> int:
         if name == "first time" and readable_words:
             readable_words._KEPT.clear()
         counted.clear()
+        ended.clear()
         saving = [
             threading.Thread(target=save, args=(seed,))
             for seed in range(SAVERS if name == "saves running" else 0)
@@ -434,7 +442,9 @@ def measure(url: str, runs: int, reader_name: str, max_kb: int) -> int:
             f"{AT_ONCE} at once, {name}: count {statistics.median(counted):.0f} "
             f"({max(counted):.0f}) ms, whole {middle}; {len(spent) - len(done)} timed out"
         )
-        if saved:
+        if saving:
+            if not saved:
+                raise SystemExit("No decision was saved while the searches ran")
             print(
                 f"  {len(saved)} saves, {len(saved) / took:.0f} a second: "
                 f"{statistics.median(saved):.0f} ({max(saved):.0f}) ms each"
