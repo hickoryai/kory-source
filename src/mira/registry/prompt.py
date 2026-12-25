@@ -64,6 +64,8 @@ def _line(obj: dict) -> str:
         out += f" (on {where})"
     elif obj["scope"] == "org":
         out += " (org-wide)"
+    elif obj["scope"] == "personal":
+        out += " (personal)"
     return out
 
 

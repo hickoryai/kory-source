@@ -959,9 +959,30 @@ class ProvenanceStore:
 
     def source_revision(self, evidence_id: str, access: AccessContext | None) -> dict:
         rev = self.revision(evidence_id)
-        if rev is None or not self._revision_readable(rev, access):
+        if (
+            rev is None
+            or not self._revision_readable(rev, access)
+            or self._only_of_hidden_personal(rev, access)
+        ):
             raise NotFound(f"no source evidence {evidence_id}")
         return rev
+
+    def _only_of_hidden_personal(self, rev: dict, access: AccessContext | None) -> bool:
+        """Whether a revision is about somebody else's Personal decision and none ``access`` reads."""
+        ids = {
+            row[0]
+            for row in self.db.execute(
+                "SELECT object_id FROM registry_attributions WHERE evidence_id = ? "
+                "UNION SELECT object_id FROM registry_decision_evidence WHERE evidence_id = ?",
+                (rev["evidence_id"], rev["evidence_id"]),
+            )
+        }
+        if rev["source_system"] == "registry":
+            ids.add(str(rev["source_id"]).partition(":")[0])
+        about = self.registry._get_many(ids - {""}).values()
+        return any(not _access.personal_visible(obj, access) for obj in about) and not any(
+            _access.visible(obj, access) for obj in about
+        )
 
     def _revision_readable(self, rev: dict, access: AccessContext | None) -> bool:
         from mira.registry.repository_scope import record_visible

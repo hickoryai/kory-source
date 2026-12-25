@@ -9,6 +9,13 @@ export const STATUS_LABELS: Record<string, string> = {
   retired: "Retired",
 }
 
+/** Who a decision is for. Only its owner and admins see a Personal one. */
+export const SCOPE_LABELS: Record<string, string> = {
+  personal: "Personal",
+  repo: "Repository",
+  org: "Organization",
+}
+
 const EASTERN_DATE = new Intl.DateTimeFormat("en-US", {
   timeZone: "America/New_York",
   month: "short",

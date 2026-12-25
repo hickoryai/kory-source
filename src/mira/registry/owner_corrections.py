@@ -38,7 +38,13 @@ from collections import Counter
 from collections.abc import Iterator
 from typing import Any
 
-from mira.registry.access import AccessContext, AccessDenied, CorpusPolicy, require_import
+from mira.registry.access import (
+    SHARED_SQL,
+    AccessContext,
+    AccessDenied,
+    CorpusPolicy,
+    require_import,
+)
 from mira.registry.conflicts import Judge, public_judge, seat_judge
 from mira.registry.import_work import (
     CORRECTION_EXTRACTOR,
@@ -176,6 +182,8 @@ class OwnerCorrections:
             while True:
                 rows = self.db.execute(
                     "SELECT id FROM registry_decisions WHERE corpus_id = ? AND source_system = ? "
+                    # A review worker's seat judges these, on another person's computer.
+                    f"AND {SHARED_SQL} "
                     "AND id > ? ORDER BY id LIMIT ?",
                     (corpus_id, source, last, self.page_size),
                 )

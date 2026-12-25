@@ -43,6 +43,7 @@ MAX_TOKEN_CHARS = 8_000
 STATEMENT_CHARS = 4_000
 MAX_CLAUSE_CHARS = 2_000
 ORGANIZATION = "organization-wide"
+PERSONAL = "personal"
 
 UNJUDGED = "unjudged"
 PARTLY_JUDGED = "partly_judged"
@@ -110,7 +111,9 @@ def keep_rulings(
 
 
 def record_repo(row: dict) -> str:
-    """The repository a decision belongs to, or that it covers the organization."""
+    """The repository a decision belongs to, or that it covers the organization or one person."""
+    if row.get("scope") == "personal" and not row.get("repo"):
+        return PERSONAL
     if row.get("scope") == "org" or not row.get("repo"):
         return ORGANIZATION
     return str(row["repo"])
@@ -120,7 +123,7 @@ def own_repo_first(rows: list[dict], repo: str) -> list[dict]:
     """``rows`` with ``repo``'s and organization-wide ones first, else in order."""
     if not repo:
         return rows
-    near = (repo.lower(), ORGANIZATION)
+    near = (repo.lower(), ORGANIZATION, PERSONAL)
     return sorted(rows, key=lambda row: record_repo(row).lower() not in near)
 
 
