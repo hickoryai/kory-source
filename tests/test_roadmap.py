@@ -1252,3 +1252,93 @@ def test_tests_stored_at_the_same_time_read_in_one_order(reg):
             )
         view = roadmap_read.View(reg.db, "library", NOW[0])
         assert [t.passed for t in view.rm.all_items["cp-cards"].tests] == [True, False]
+
+
+def child_of(reg, parent: str, key: str, status: str, day: str) -> None:
+    """A ticket filed under another on ``day``."""
+    NOW[0] = at(day)
+    work(reg, key, status)
+    reg.link_work(parent.lower(), key.lower(), "parent_of", PERSON)
+    NOW[0] = at("2031-04-20")
+
+
+def steps(reg, key: str) -> dict:
+    page = client(reg).get(f"/api/registry/roadmaps/library/items/{key}/packet")
+    return page.json()["parts"][5]["content"]
+
+
+def test_child_tickets_count_on_their_parents_item_unless_linked_elsewhere(reg):
+    work(reg, "LIB-1", "Done")
+    load(reg)
+    child_of(reg, "LIB-1", "LIB-10", "Done", "2031-04-21")
+    child_of(reg, "LIB-1", "LIB-11", "Backlog", "2031-04-22")
+    child_of(reg, "LIB-11", "LIB-12", "In Review", "2031-04-23")
+    child_of(reg, "LIB-1", "LIB-13", "Duplicate", "2031-04-24")
+    # LIB-2 is linked to cp-guide: it and its child stay there.
+    child_of(reg, "LIB-1", "LIB-2", "Todo", "2031-04-25")
+    child_of(reg, "LIB-2", "LIB-20", "Todo", "2031-04-26")
+
+    found = steps(reg, "cp-cards")
+    assert [(t["ticket"], t["inherited_from"]) for t in found["tickets"]] == [
+        ("LIB-1", None),
+        ("LIB-13", "LIB-1"),
+        ("LIB-12", "LIB-11"),
+        ("LIB-11", "LIB-1"),
+        ("LIB-10", "LIB-1"),
+    ]
+    assert found["counts"] == {"done": 2, "open": 2}
+    assert [t["ticket"] for t in steps(reg, "cp-guide")["tickets"]] == ["LIB-2", "LIB-20"]
+    view = roadmap_read.View(reg.db, "library", NOW[0])
+    assert view.session_items({"ticket": "LIB-12"}) == {"cp-cards"}
+
+
+def test_a_ticket_made_after_the_link_is_marked_added_later(reg):
+    work(reg, "LIB-1", "Todo")
+    child_of(reg, "LIB-1", "LIB-10", "Todo", "2031-04-19")
+    load(reg)
+    child_of(reg, "LIB-1", "LIB-11", "Todo", "2031-04-21")
+    NOW[0] = at("2031-04-22")
+    load(reg)  # keeps the time of the first link
+
+    def marks() -> dict:
+        return {t["ticket"]: t["added_later"] for t in steps(reg, "cp-cards")["tickets"]}
+
+    assert marks() == {"LIB-1": False, "LIB-11": True, "LIB-10": False}
+    # A link made before times were recorded marks nothing.
+    reg.db.execute("UPDATE roadmap_work_links SET linked_at = 0")
+    assert not any(marks().values())
+
+
+def test_an_imported_ticket_with_no_source_time_is_not_marked(reg):
+    work(reg, "LIB-1", "Todo")
+    load(reg)
+    child_of(reg, "LIB-1", "LIB-10", "Todo", "2031-04-21")
+    reg.db.execute(
+        "UPDATE registry_work SET source_system = 'mira_learned_rule', source_id = 'x' WHERE id = 'lib-10'"
+    )
+    assert [t["added_later"] for t in steps(reg, "cp-cards")["tickets"]] == [False, False]
+
+
+def test_a_child_in_progress_makes_a_briefed_item_building(reg):
+    load(reg)
+    facts(reg)
+    shelf = row_id(reg, "dl-shelf")
+    work(reg, "LIB-9", "Todo")
+    add(reg, "work_links", item_id=shelf, work_id="lib-9", origin="x")
+    child_of(reg, "LIB-9", "LIB-90", "In Progress", "2031-04-20")
+    view = roadmap_read.View(reg.db, "library", NOW[0])
+    assert view.rm.state("dl-shelf").state == "building"
+
+
+def test_a_reader_is_not_shown_or_counted_a_hidden_child(reg):
+    work(reg, "LIB-1", "Done")
+    load(reg)
+    child_of(reg, "LIB-1", "LIB-10", "Todo", "2031-04-21")
+    child_of(reg, "LIB-10", "LIB-11", "Done", "2031-04-22")
+    reg.db.execute("UPDATE registry_work SET corpus_id = 'private' WHERE id = 'lib-10'")
+    found = steps(reg, "cp-cards")
+    assert [(t["ticket"], t["inherited_from"]) for t in found["tickets"]] == [
+        ("LIB-1", None),
+        ("LIB-11", ""),
+    ]
+    assert found["counts"] == {"done": 2, "open": 0}

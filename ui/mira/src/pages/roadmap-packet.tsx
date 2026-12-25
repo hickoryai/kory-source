@@ -3,7 +3,7 @@
 
 import type { ReactNode } from "react"
 
-import { roadmapApi, type Item, type Packet } from "@/lib/api/roadmap"
+import { roadmapApi, type Item, type Packet, type Ticket } from "@/lib/api/roadmap"
 import { useAsync } from "@/lib/hooks"
 
 import { Actions } from "./roadmap-actions"
@@ -194,17 +194,33 @@ function Setup({ content }: { content: Content }) {
 }
 
 function Steps({ content }: { content: Content }) {
-  const tickets = list<{ ticket: string; title: string; status: string }>(content.tickets)
+  const tickets = list<Ticket>(content.tickets)
   const sessions = list<{ id: string; owner: string; workstation: string; pr: string }>(content.sessions)
+  const counts = content.counts as { done: number; open: number } | undefined
   if (!tickets.length && !sessions.length) return <Quiet>No ticket or agent session is linked yet.</Quiet>
   return (
     <>
+      {counts && tickets.length > 0 && (
+        <div className="sp1 hd">
+          <i />
+          <span>
+            Tickets: {counts.done} done · {counts.open} open
+          </span>
+          <span />
+          <span />
+        </div>
+      )}
       {tickets.map((t, i) => (
         <div key={t.ticket} className="sp1">
           <i>{i + 1}</i>
           <span>
             {t.title}
-            <small>{t.ticket}</small>
+            <small>
+              {t.ticket}
+              {typeof t.inherited_from === "string" &&
+                ` · Inherited from ${t.inherited_from || "a parent ticket"}`}
+              {t.added_later && <span className="c-amb"> · Added later</span>}
+            </small>
           </span>
           <span>{t.status}</span>
           <span />

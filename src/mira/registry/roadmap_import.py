@@ -410,8 +410,11 @@ def _sync_links(
     key_cols: tuple[str, ...],
     want: dict[tuple, dict],
     counts: dict,
+    on_insert: dict | None = None,
 ) -> None:
-    """Make one owner's file-made link rows match the file. Other rows stay."""
+    """Make one owner's file-made link rows match the file. Other rows stay.
+
+    ``on_insert`` is written with a new row only, so a reload keeps it."""
     cols = ("id", "origin", *key_cols, *next(iter(want.values()), {}))
     have = {
         tuple(row[c] for c in key_cols): row
@@ -421,7 +424,8 @@ def _sync_links(
         row = have.get(key)
         values = {owner_col: owner_id, **dict(zip(key_cols, key, strict=True)), **extra}
         if row is None:
-            _insert(db, table, {"id": _new_id(prefix), "origin": "file", **values})
+            row = {"id": _new_id(prefix), "origin": "file", **values, **(on_insert or {})}
+            _insert(db, table, row)
             counts["added"] += 1
         elif any(row.get(c) != v for c, v in extra.items()):
             if row["origin"] == "file":
@@ -750,6 +754,7 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
             ("work_id",),
             {(work,): {} for work in item["work"]},
             counts["links"],
+            on_insert={"linked_at": now},
         )
 
     # ── rows the file no longer lists ──
