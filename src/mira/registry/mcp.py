@@ -42,6 +42,7 @@ from mira.registry import (
     process_map_place,
     process_map_tools,
     question_judgments,
+    roadmap_tools,
     search_rank,
     ticket_tools,
     tool_memory,
@@ -637,6 +638,7 @@ TOOLS = [
     *workstations.TOOLS,
     *ticket_tools.TOOLS,
     *process_map_tools.TOOLS,
+    *roadmap_tools.TOOLS,
 ]
 
 
@@ -1090,6 +1092,9 @@ async def _call_tool(
     access = context_for_actor(actor)
     if name in process_map_tools.TOOL_NAMES:
         payload = await _on_thread(process_map_tools.call_tool, reg, name, args, actor, access)
+        return _Presented(_present_for(reg, payload, actor))
+    if name in roadmap_tools.TOOL_NAMES:
+        payload = await _on_thread(roadmap_tools.call_tool, reg, name, args, actor, access)
         return _Presented(_present_for(reg, payload, actor))
     if name == "ask_source_question":
         return _Presented(await _ask_source_question(reg, args, actor, access))

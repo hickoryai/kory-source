@@ -71,6 +71,10 @@ def _undo_016(db: RegistryDB) -> None:
     db.execute("ALTER TABLE roadmap_items DROP COLUMN file_proposed")
     for column in ("file_proposed", "decided_question", "decided_result"):
         db.execute(f"ALTER TABLE roadmap_milestones DROP COLUMN {column}")
+    for column in ("note", "system_approved_by", "system_approved_at"):
+        db.execute(f"ALTER TABLE roadmap_briefs DROP COLUMN {column}")
+    db.execute("ALTER TABLE roadmap_initiatives DROP COLUMN file_measure_json")
+    db.execute("ALTER TABLE roadmap_user_tests DROP COLUMN recorded_by")
 
     for table in _NEW_TABLES:
         db.execute(f"DROP TABLE IF EXISTS {table}")

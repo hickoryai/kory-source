@@ -113,11 +113,12 @@ class UserTest:
     tester: str = ""
     note: str = ""
     tested_at: float = 0.0  # orders tests of one day
+    recorded_by: str = ""
 
 
 @dataclass(frozen=True)
 class Brief:
-    status: str = ""  # "", waiting, new_system, approved
+    status: str = ""  # "", waiting, new_system, approved, sent_back
     drafted_on: date | None = None
     approved_on: date | None = None
     approved_by: str = ""
@@ -130,6 +131,9 @@ class Brief:
     lives_at: str = ""
     look: str = ""
     proposes: str = ""
+    note: str = ""  # why it was sent back
+    system_approved_by: str = ""
+    system_approved_on: date | None = None
 
 
 @dataclass
@@ -150,6 +154,7 @@ class Item:
     conversations: list[Conversation] = field(default_factory=list)
     requirements: dict = field(default_factory=dict)  # part 2 content
     setup: dict = field(default_factory=dict)  # part 5 content
+    test_plan: dict = field(default_factory=dict)  # part 7 content: tester, where, script
     proofs: list[Proof] = field(default_factory=list)
     tests: list[UserTest] = field(default_factory=list)
     moves: list[tuple[date, date, date]] = field(default_factory=list)  # (on, from, to)
@@ -328,7 +333,9 @@ class Roadmap:
         approved = brief.approved_on is not None and brief.approved_on <= today
         if approved:
             brief_word = "approved"
-        elif brief.status and (brief.drafted_on is None or brief.drafted_on <= today):
+        elif brief.status not in ("", "sent_back") and (
+            brief.drafted_on is None or brief.drafted_on <= today
+        ):
             brief_word = "new_system" if brief.status == "new_system" else "waiting"
         else:
             brief_word = "none"
@@ -867,7 +874,7 @@ class Roadmap:
         add("Owners", n, f"Name a sponsor for {plural(n, 'company initiative')}")
         n = sum(1 for i in leaves if i.measure is None)
         add("Measures", n, f"Define a measure for {plural(n, 'goal')}")
-        n = sum(1 for o in deliverables if not o.brief.status)
+        n = sum(1 for o in deliverables if o.brief.status in ("", "sent_back"))
         add("Briefs", n, f"Write a brief for {plural(n, 'deliverable')}", "needed before building")
         n = sum(1 for o in deliverables if not o.brief.proof_check)
         add("Proof", n, f"Define a proof check for {plural(n, 'deliverable')}")

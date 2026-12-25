@@ -15,6 +15,7 @@ view, count, verdict and list.
 | Milestone | A dated point for a whole process, sometimes with a decision. |
 | Leader | The one person per roadmap who approves new systems. |
 | Item | A checkpoint or a deliverable, in the API and the tables. |
+| Owner side | An item's owner (or, when the item has none, its initiative's owner), then the sponsor of its company initiative, then the roadmap's leader. |
 
 ## States
 
@@ -69,11 +70,88 @@ The Roadmap page has one tab per loaded roadmap. It shows real time only.
 - **Overview:** Today (everyone or one person), four answers, the timeline, the
   initiatives grouped by company initiative, and the fleets.
 - **Initiatives:** filters, sorting, a side panel and one page per initiative.
-- **Milestones, Calendar, Graph, Team and fleets:** placeholders for now.
+- **Milestones:** each milestone's journey, deliverables, decision and what it
+  needs.
+- **Work packet:** the eight parts of one item, its next action and its history.
+  "Open work packet" in an item's side panel leads here.
+- **Calendar, Graph, Team and fleets:** placeholders for now.
 
 The timeline's history comes from the daily snapshots, so it starts with the
-first one. The work packet page and the actions that change a roadmap are not
-built yet.
+first one.
+
+The pages change nothing. Each action on them is a prepared chat message to copy
+into an agent chat; the agent then uses the tools below.
+
+## Changing a roadmap
+
+Changes are made only through agent tools. There are no edit forms and no write
+routes.
+
+| Tool | Does |
+|---|---|
+| `get_roadmap` | Lists roadmaps, or one roadmap's needs, initiatives and milestones with their versions. |
+| `get_roadmap_milestone` | One milestone, with its version and history. |
+| `get_work_packet` | One item's eight parts, with versions and history. |
+| `set_roadmap_owner` | Assigns or clears an owner or sponsor. |
+| `move_roadmap_date` | Moves an item or milestone date. |
+| `edit_work_packet` | Writes part 1, 2, 3, 4, 5 or 7. Parts 6 and 8 are read only. |
+| `review_work_brief` | Approves requirements or agent setup; approves or sends back a brief. |
+| `review_new_system` | Approves a proposed new system or screen location, or names an existing one. |
+| `record_user_test` | Records pass or fail for a shipped item. |
+| `record_milestone_decision` | Records the answer to a milestone's question. |
+| `set_roadmap_measure` | Sets an initiative's measure and target, not its values. |
+
+### Who may change what
+
+Only a token of kind `agent` can change a roadmap; any other is refused. Reads
+are open as before. A gateway that wraps these tools must sign Roadmap writes as
+`kind=agent` with the `owner` and `session` claims.
+
+A change is made for the person in the agent token's verified `owner` claim.
+That email address must be the `id` of one of the roadmap's people, ignoring
+case, so a roadmap that agents change uses email addresses as ids. The token
+must also name an agent session. A name passed as an argument grants nothing,
+and neither does being a dashboard admin.
+
+| Change | Who |
+|---|---|
+| Owner of an item or of an initiative | The leader, or the sponsor of its company initiative. |
+| Sponsor of a company initiative | The leader. |
+| Item date | Owner side. A reason is required. |
+| Milestone date | The leader. A reason is required. |
+| Packet parts 1 to 5, not yet approved | Any person of the roadmap. |
+| Packet parts 1 to 5, once approved | Owner side. |
+| Naming the tester and script (part 7) | Owner side. |
+| Proposing a new system or screen location | Any person of the roadmap. |
+| Approving or refusing that proposal | The leader only. |
+| Approving requirements, setup or a brief; sending a brief back | Owner side. |
+| User test result | The tester named in part 7, or the owner side. |
+| Milestone decision result | The decision's owner, or the leader. |
+| Measure and target | The initiative's owner, its sponsor or the leader. |
+
+### Rules of a change
+
+- It names the version it read. A stale version is refused.
+- Text that holds `[hidden]` is refused: saving it would lose the real text.
+- A `decision_id` must be a decision the caller can read.
+- Editing approved content clears its approval.
+- Part 1 counts as approved once the brief is. Editing it leaves the brief
+  approved.
+- A user test result keeps the tester part 7 names. When someone else records
+  it, the packet shows who.
+- Empty requirements, setup or a brief cannot be approved.
+- Recording a milestone decision result answers the current question. A result
+  a load set aside for an earlier question stays set aside.
+- A brief that proposes a new system waits for the leader. Once approved, it
+  waits for approval as a brief. A proposal that waits can only be dropped by the
+  leader.
+- A brief that was sent back shows "No brief yet" with the note, until it is
+  edited.
+- Approving records the person the agent acts for. The tools tell an agent to
+  approve only when that person said so; the server cannot check that.
+- Each change writes one `roadmap_events` row: the person, the agent, the session
+  id, that it came through an agent, the reason, the decision id and the values
+  before and after. The work packet page shows an item's rows.
 
 ## Loading
 
@@ -103,6 +181,10 @@ built yet.
   A measure value the file stops listing is removed too, so keep every value
   the file should still count. A kept item loses the conflict note the file
   made.
+- An item, initiative or milestone changed by a tool has history, so it is kept.
+- A measure name, unit, start, target or source set by a tool stays until the
+  file's own measure changes, or the file leaves the initiative unable to hold
+  one.
 - `removed_needs` names each item of another roadmap that needed a removed item.
 - `work_not_found` and `map_jobs_not_found` name links whose other end is not in
   the registry yet. The links are stored and apply when it arrives.
@@ -187,6 +269,6 @@ asked day. Before the first such row, `changes.available` is `false`.
 
 ## Facts that nothing writes yet
 
-Shipped times, briefs, proofs, user tests and work packet content have tables and
-are read by the state function. No route or tool writes them in this release.
-Until one does, a loaded item reads To come, or Late after its date.
+Shipped times, proofs and measured values from tools have no writer yet. Until
+shipped times have one, a loaded item reads To come, Briefed, Building or Late, and a user
+test cannot be recorded on it.
