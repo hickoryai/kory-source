@@ -413,7 +413,9 @@ function CompanyPanel({ roadmap, id, stamp, onClose }: { roadmap: string; id: st
 
 function DayPanel({ roadmap, id, stamp, onClose }: { roadmap: string; id: string; stamp: string; onClose: () => void }) {
   const { asOf, view } = useRoadmap()
-  const found = useFor(stamp, () => roadmapViewsApi.calendar(roadmap, id, id))
+  // "DATE", or "FROM..TO" for a mark that stands for several days.
+  const [from, to = from] = id.split("..")
+  const found = useFor(stamp, () => roadmapViewsApi.calendar(roadmap, from, to))
   if (!found.value) return <Loading failed={found.failed} onClose={onClose} />
   return (
     <Shell
@@ -422,10 +424,10 @@ function DayPanel({ roadmap, id, stamp, onClose }: { roadmap: string; id: string
           ‹ Calendar
         </button>
       }
-      title={dayTitle(id, asOf)}
+      title={from === to ? dayTitle(from, asOf) : `${fmt(from, asOf)} to ${fmt(to, asOf)}`}
       onClose={onClose}
     >
-      <DayContent data={found.value} day={id} />
+      <DayContent data={found.value} from={from} to={to} />
     </Shell>
   )
 }

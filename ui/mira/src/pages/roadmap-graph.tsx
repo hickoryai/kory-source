@@ -30,14 +30,16 @@ function Drawing({ data, chosen, path, inner }: { data: GraphData; chosen: strin
   const drawn = lines(data, made, path)
   const byKey = new Map(data.nodes.map((n) => [n.key, n]))
   const near = new Set([lit, ...drawn.filter((l) => l.from === lit || l.to === lit).flatMap((l) => [l.from, l.to])])
-  const own = [...made.places.keys()].filter((k) => !byKey.get(k)!.outside && (!chosen || byKey.get(k)!.milestone === chosen)).length
+  const own = [...made.places.keys()]
+    .map((k) => byKey.get(k)!)
+    .filter((n) => n.kind === "deliverable" && !n.outside && (!chosen || n.milestone === chosen)).length
   const total = data.nodes.filter((n) => n.kind === "deliverable" && !n.outside).length
   const hidden = drawn.filter((l) => l.far).length
   return (
     <>
       <p className="shows">
         Shows {own} of {total} deliverables
-        {made.places.size > own ? ` and ${made.places.size - own} they need from other milestones` : ""}
+        {made.places.size > own ? ` and ${plural(made.places.size - own, "more item")} they need` : ""}
         {chosen ? `. Leaves out ${total - own}` : ""}
       </p>
       <div className="gbx">
@@ -175,6 +177,8 @@ export function GraphView({ roadmap, chosen, onChoose }: { roadmap: string; chos
       </div>
     )
   const path = picked ? (one.value?.critical_path ?? []) : data.critical_path
+  // A chosen milestone's path arrives with its own request.
+  const waiting = !!picked && !one.value
   const today = data.as_of
   const byKey = new Map(data.nodes.map((n) => [n.key, n]))
   // With no choice, the path is the next milestone's: the one its last box belongs to.
@@ -215,7 +219,9 @@ export function GraphView({ roadmap, chosen, onChoose }: { roadmap: string; chos
                 </span>
               )
             })}
-            {!path.length &&
+            {waiting && "Loading…"}
+            {!waiting &&
+              !path.length &&
               (!focus
                 ? "No milestone is coming."
                 : focus.deliverables

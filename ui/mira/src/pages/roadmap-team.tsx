@@ -458,7 +458,8 @@ function Fact({ name, value }: { name: string; value: React.ReactNode }) {
 /** The content of the person panel: now, what they own and what agents work on. */
 export function PersonContent({ roadmap, data, onOpen }: { roadmap: string; data: PersonData; onOpen: () => void }) {
   const { items } = useItems(roadmap)
-  const working = data.sessions.flatMap((s) => s.items.map((k) => items.get(k)).filter((i) => !!i).map((item) => ({ s, item: item! })))
+  // Every linked key stays, also one the loaded items cannot name.
+  const working = data.sessions.flatMap((s) => s.items.map((key) => ({ s, key })))
   return (
     <>
       <button type="button" className="btn" style={{ width: "100%", marginTop: 12 }} onClick={onOpen}>
@@ -487,17 +488,33 @@ export function PersonContent({ roadmap, data, onOpen }: { roadmap: string; data
       ))}
       {!data.initiatives.length && <p className="quiet">Nothing yet.</p>}
       <h4>Agents work on</h4>
-      {working.map(({ s, item }) => (
-        <ItemRow key={`${s.id}|${item.key}`} item={item} right={s.workstation} />
-      ))}
+      {working.map(({ s, key }) => {
+        const item = items.get(key)
+        return item ? (
+          <ItemRow key={`${s.id}|${key}`} item={item} right={s.workstation} />
+        ) : (
+          <Unnamed key={`${s.id}|${key}`} item={key} title="Linked work" right={s.workstation} />
+        )
+      })}
       {!working.length && <p className="quiet">{data.sessions.length ? "No agent work linked." : "Nothing now."}</p>}
       <h4>Shipped this week</h4>
       {data.shipped_this_week.map((s) => {
         const item = items.get(s.key)
-        return item ? <ItemRow key={s.key} item={item} /> : null
+        return item ? <ItemRow key={s.key} item={item} /> : <Unnamed key={s.key} item={s.key} title={s.title} />
       })}
       {!data.shipped_this_week.length && <p className="quiet">Nothing.</p>}
     </>
+  )
+}
+
+/** A row for an item that is not among the loaded ones. */
+function Unnamed({ item, title, right }: { item: string; title: string; right?: string }) {
+  return (
+    <Pick value={`item:${item}`} className="dr">
+      <Glyph name="any" />
+      <span className="cut">{title}</span>
+      <span className="r">{right}</span>
+    </Pick>
   )
 }
 

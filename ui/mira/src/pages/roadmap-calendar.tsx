@@ -24,11 +24,13 @@ const tip = (item: ViewItem, asOf: string) =>
   `${item.title} · ${fmt(item.date, asOf)}${item.proposed ? "?" : ""} · ${item.word}`
 
 /** Milestones first, then late items, deliverables before checkpoints. */
-function onDay(data: CalendarData, iso: string) {
+function onDays(data: CalendarData, from: string, to = from) {
   const rank = (i: ViewItem) => (i.word === "Late" ? 0 : 2) + (i.kind === "deliverable" ? 0 : 1)
   return {
-    milestones: data.milestones.filter((m) => m.date === iso),
-    items: data.items.filter((i) => i.date === iso).sort((a, b) => rank(a) - rank(b)),
+    milestones: data.milestones.filter((m) => !!m.date && m.date >= from && m.date <= to),
+    items: data.items
+      .filter((i) => i.date >= from && i.date <= to)
+      .sort((a, b) => a.date.localeCompare(b.date) || rank(a) - rank(b)),
   }
 }
 
@@ -63,7 +65,7 @@ function Days({ data, period, scale }: { data: CalendarData; period: Period; sca
       {Array.from({ length: count }, (_, i) => first + i).map((day) => {
         const iso = isoOf(day)
         const inside = day >= period.from && day <= period.to
-        const found = inside ? onDay(data, iso) : { milestones: [], items: [] }
+        const found = inside ? onDays(data, iso) : { milestones: [], items: [] }
         const total = found.milestones.length + found.items.length
         const max = MOST[scale]
         const shown = total > max ? max - 1 : total
@@ -173,7 +175,7 @@ function Strip({ data, period, year, groups, timeline }: Strip) {
     const marks: ViewItem[][] = []
     for (const item of sorted) {
       const last = marks[marks.length - 1]
-      if (last && ((dayNumber(item.date) - dayNumber(last[last.length - 1].date)) / span) * width < NEAR) last.push(item)
+      if (last && ((dayNumber(item.date) - dayNumber(last[0].date)) / span) * width < NEAR) last.push(item)
       else marks.push([item])
     }
     const late = sorted.filter((i) => i.word === "Late")
@@ -203,7 +205,8 @@ function Strip({ data, period, year, groups, timeline }: Strip) {
             return (
               <Pick
                 key={mark[0].key}
-                value={mark.length > 1 && from === to ? `day:${mark[0].date}` : `item:${shown.key}`}
+                // A shared mark opens the list of everything it stands for.
+                value={mark.length === 1 ? `item:${shown.key}` : `day:${mark[0].date}${from === to ? "" : `..${mark[mark.length - 1].date}`}`}
                 className="mk"
                 title={mark.map((i) => tip(i, asOf)).join("\n")}
                 style={{ left: `${((at(from) + at(to)) / 2).toFixed(2)}%` }}
@@ -414,9 +417,10 @@ export function CalendarView({
   )
 }
 
-/** The content of the day panel: everything dated on one day. */
-export function DayContent({ data, day }: { data: CalendarData; day: string }) {
-  const found = onDay(data, day)
+/** The content of the day panel: everything dated on one day, or from one day to another. */
+export function DayContent({ data, from, to }: { data: CalendarData; from: string; to: string }) {
+  const { asOf } = useRoadmap()
+  const found = onDays(data, from, to)
   return (
     <>
       <h4>{plural(found.milestones.length + found.items.length, "item")}</h4>
@@ -437,7 +441,7 @@ export function DayContent({ data, day }: { data: CalendarData; day: string }) {
             {item.proposed ? "?" : ""}
             <small>{item.initiative.name}</small>
           </span>
-          <span className="r">{item.word}</span>
+          <span className="r">{from === to ? item.word : `${item.word} · ${fmt(item.date, asOf)}`}</span>
         </Pick>
       ))}
     </>

@@ -164,6 +164,25 @@ describe("Calendar", () => {
     expect((previous as HTMLButtonElement).disabled).toBe(true)
   })
 
+  it("lists every item behind a mark that covers several days", async () => {
+    const { calendar } = mount("/roadmap?view=cal&cal=quarter")
+    calendar.mockResolvedValue({ ...CALENDAR, items: [CARDS, item("cp-signs", { title: "Signs up", date: "2031-04-26" })] })
+    fireEvent.click(await screen.findByTitle(/Cards printed.*\s+Signs up/))
+    const panel = () => screen.getByRole("complementary", { name: "Details" })
+    await vi.waitFor(() => expect(within(panel()).getByText("Apr 25 to Apr 26")).toBeTruthy())
+    expect(within(panel()).getByText("Signs up")).toBeTruthy()
+    expect(within(panel()).getByText("Cards printed?")).toBeTruthy()
+  })
+
+  it("does not chain evenly spaced items into one mark", async () => {
+    const { calendar } = mount("/roadmap?view=cal&cal=year")
+    // Weekly: each is near the next one, but not near the first of the year.
+    const weekly = Array.from({ length: 30 }, (_, i) => item(`cp-${i}`, { date: isoOf(periodOf("year", "2031-04-20", 0).from + 7 * i) }))
+    calendar.mockResolvedValue({ ...CALENDAR, items: weekly })
+    await screen.findByText("Checkpoints")
+    expect(document.querySelectorAll(".cr .mk").length).toBeGreaterThan(5)
+  })
+
   it("draws a quarter as one row per milestone and initiative", async () => {
     mount("/roadmap?view=cal&cal=quarter")
     expect(await screen.findByText("April to June 2031")).toBeTruthy()
@@ -178,6 +197,24 @@ describe("Graph", () => {
     expect(await screen.findByText("What decides M1")).toBeTruthy()
     expect(screen.getByText("Shows 2 of 2 deliverables")).toBeTruthy()
     expect(screen.getByRole("button", { name: "All 2" }).getAttribute("aria-pressed")).toBe("true")
+  })
+
+  it("counts only deliverables in what it shows", async () => {
+    mount("/roadmap?view=graph")
+    const needed = node(item("cp-needed", { title: "Counter built" }))
+    vi.mocked(roadmapViewsApi.graph).mockResolvedValue({
+      ...GRAPH, nodes: [...GRAPH.nodes, needed], edges: [...GRAPH.edges, { from: "cp-needed", to: "dl-desks", result: "" }],
+    })
+    expect(await screen.findByText("Shows 2 of 2 deliverables and 1 more item they need")).toBeTruthy()
+  })
+
+  it("does not call a milestone shipped while its path loads", async () => {
+    mount("/roadmap?view=graph&gf=M1")
+    vi.mocked(roadmapViewsApi.graph).mockImplementation((_, milestone) =>
+      milestone ? new Promise(() => {}) : Promise.resolve(GRAPH),
+    )
+    expect(await screen.findByText("What decides M1")).toBeTruthy()
+    expect(screen.queryByText(/Every deliverable is shipped/)).toBeNull()
   })
 
   it("puts a box right of what it needs inside one milestone, and survives a need both ways", () => {
@@ -217,6 +254,14 @@ describe("Team and fleets", () => {
     const other = { ...PERSON, items: [], next_items: [] }
     vi.mocked(roadmapViewsApi.person).mockResolvedValue(other)
     expect(await screen.findByText("Cards printed")).toBeTruthy()
+  })
+
+  it("keeps linked work in the person panel when its items cannot load", async () => {
+    const { calendar } = mount("/roadmap?view=team&pick=who:pat")
+    calendar.mockRejectedValue(new Error("down"))
+    const panel = () => screen.getByRole("complementary", { name: "Details" })
+    await vi.waitFor(() => expect(within(panel()).getByText("Linked work")).toBeTruthy())
+    expect(within(panel()).queryByText("No agent work linked.")).toBeNull()
   })
 
   it("keeps one row for a box with no session and one for a machine that is not registered", () => {
