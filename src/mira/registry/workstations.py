@@ -318,10 +318,12 @@ class Workstations:
         """Whether ``owner``, this workstation's owner, may take tickets on it.
 
         A dashboard account may. So may a verified machine's own account, which
-        recovery recorded on the binding (``workstation_recovery.py``).
+        recovery recorded on the binding (``workstation_recovery.py``), unless a
+        dashboard account of that name was removed.
         """
         return owner in members or bool(
             owner
+            and not self.was_removed(owner)
             and self.db.execute(
                 "SELECT 1 FROM registry_workstation_recovery_bindings "
                 "WHERE workstation_id = ? AND machine_owner = 1",
@@ -329,24 +331,27 @@ class Workstations:
             )
         )
 
-    def account_removed(self, username: str) -> None:
-        """Stop treating a removed dashboard account's workstations as a machine's own.
+    def record_removed_account(self, username: str) -> None:
+        """Remember a removed dashboard account, so it never passes as a machine's own.
 
-        A machine's account can gain a dashboard account after its recovery.
-        Losing that account must refuse it like any other removed member.
+        Kept if the account comes back: an account is accepted as one, whatever
+        is recorded here.
         """
         with self.net._locked():
-            for workstation_id, claim in self.db.execute(
-                "SELECT w.id, w.owner_claim FROM registry_workstation_recovery_bindings b "
-                "JOIN registry_workstations w ON w.id = b.workstation_id "
-                "WHERE b.machine_owner = 1"
-            ):
-                if self._owner({"owner_claim": claim}, {username}) == username:
-                    self.db.execute(
-                        "UPDATE registry_workstation_recovery_bindings SET machine_owner = 0 "
-                        "WHERE workstation_id = ?",
-                        (workstation_id,),
-                    )
+            self.db.execute(
+                "INSERT INTO registry_removed_accounts (person, removed_at) VALUES (?, ?) "
+                "ON CONFLICT (person) DO UPDATE SET removed_at = excluded.removed_at",
+                (username.strip().casefold(), self.clock()),
+            )
+
+    def was_removed(self, owner: str) -> bool:
+        """Whether a dashboard account with this name, in any case, was ever removed."""
+        return bool(
+            self.db.execute(
+                "SELECT 1 FROM registry_removed_accounts WHERE person = ?",
+                (owner.strip().casefold(),),
+            )
+        )
 
     def _online(self, row: dict, now: float) -> bool:
         return now - float(row["last_seen_at"]) < INACTIVE_AFTER_SECONDS

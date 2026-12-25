@@ -56,12 +56,15 @@ No setting is needed. A machine's account is refused until one such session has
 registered, so start one agent session on the machine before its first
 recovery. Source keeps an ended session for 90 days.
 
-Source records which of the two admitted the owner. Once a workstation was
-recovered by a dashboard account, removing that account stops recovery, even if
-the gateway also signed sessions for the same machine and owner. The same holds
-for a machine's account that was given a dashboard account and then lost it. If the member
-never completed a recovery, Source has no record that the account existed, so
-the gateway must stop signing for a removed member.
+Removing a dashboard account ends this for good. Source records the name when an
+administrator deletes the account, and never accepts that name, in any letter
+case, as a machine's own account. That covers recovery and ticket dispatch,
+even if the gateway also signed sessions for the same machine and owner. If the
+name is given a dashboard account again, the first rule applies to it.
+
+Accounts removed before this version are not recorded. Source still refuses one
+that had recovered the workstation while it had an account. It cannot recognize
+one that never did, so the gateway must not sign for a removed member.
 
 ## Result
 

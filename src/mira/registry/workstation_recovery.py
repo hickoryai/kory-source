@@ -153,10 +153,12 @@ def _recover(
             raise refused
         version = binding[0][2] if binding else 0
         machine_owner = owner not in current_members
-        # A binding made for a dashboard account needs one still: a removed
-        # member does not become a machine's own account.
+        # A removed member does not become a machine's own account. The binding
+        # also catches one whose account was removed before removals were recorded.
         if machine_owner and (
-            (binding and not binding[0][3]) or not _is_machine_account(service, proof)
+            service.was_removed(owner)
+            or (binding and not binding[0][3])
+            or not _is_machine_account(service, proof)
         ):
             raise refused
         db.execute(

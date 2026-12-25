@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 from dataclasses import replace
 from threading import Barrier
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -1039,14 +1039,14 @@ def recover(net, box, owner):
     """Complete recovery with a proof the gateway would sign for this owner's machine."""
     machine = Actor("agent", f"machine-{owner}", owner=owner, verified_workstation=True)
     challenge = ""
-    for step in ("challenge", "complete"):
+    for _ in ("challenge", "complete"):
         now = int(time.time())
         proof = workstation_recovery.RecoveryProof(
             owner=owner,
             machine_sha256=workstation_recovery._sha(machine.sub),
             machine_principal=session_principal(machine),
             principal_sha256="p",
-            jti_sha256=f"{owner}-{step}",
+            jti_sha256=uuid4().hex,
             issued_at=now,
             expires_at=now + 60,
         )
@@ -1152,8 +1152,13 @@ def test_a_machine_account_that_gained_and_lost_an_account_takes_no_tickets(netw
     authorize(service, box, user=MACHINE_ACCOUNT)
     row = queue(service)
     assert services_offers(service, box) == [[row["id"]]]
-    net.workstations.account_removed(MACHINE_ACCOUNT)
+    net.workstations.record_removed_account(MACHINE_ACCOUNT)
     members.remove(MACHINE_ACCOUNT)
     assert services_offers(service, box) == [[]]
     with pytest.raises(Forbidden):
         service.poll(box["workstation_id"], identity=worker(box, MACHINE_ACCOUNT))
+    with pytest.raises(Forbidden):
+        recover(net, box, MACHINE_ACCOUNT)
+    # Given an account again, it is an ordinary member.
+    members.add(MACHINE_ACCOUNT)
+    assert services_offers(service, box) == [[row["id"]]]

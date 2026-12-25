@@ -539,6 +539,26 @@ def test_a_removed_member_does_not_become_a_machine_account(source, people, gate
     assert bindings(source) == [(box["workstation_id"], 2, 0)]
 
 
+def remove_account(src, people, username):
+    user_id = next(u.id for u in src.db.list_users() if u.username == username)
+    assert people["admin"].delete(f"/api/auth/users/{user_id}").status_code == 200
+    src.members.remove(username)
+
+
+def test_a_removed_member_who_never_recovered_is_refused(source, people, gateway, machine_token):
+    box = register_box(source, box_token(source))
+    register(source, machine_token("one"))
+    remove_account(source, people, OWNER)
+    # A session signed after the removal changes nothing.
+    register(source, machine_token("two"))
+    assert refused(source, box, gateway)
+    assert bindings(source) == []
+    # Given an account again, the member recovers as before.
+    source.add_member(OWNER)
+    recover(source, box, gateway)
+    assert bindings(source) == [(box["workstation_id"], 1, 0)]
+
+
 def test_removing_the_dashboard_account_a_machine_gained_closes_its_workstation(
     source, people, gateway, machine_token
 ):
@@ -551,9 +571,7 @@ def test_removing_the_dashboard_account_a_machine_gained_closes_its_workstation(
     # Sign-in stored the name in another case than the gateway signs.
     username = MACHINE_ACCOUNT.title()
     source.add_member(username)
-    user_id = next(u.id for u in source.db.list_users() if u.username == username)
-    assert people["admin"].delete(f"/api/auth/users/{user_id}").status_code == 200
-    source.members.remove(username)
+    remove_account(source, people, username)
 
     wid = boxes[MACHINE_ACCOUNT]["workstation_id"]
     assert refused(source, boxes[MACHINE_ACCOUNT], gateway, owner=MACHINE_ACCOUNT)
@@ -563,3 +581,16 @@ def test_removing_the_dashboard_account_a_machine_gained_closes_its_workstation(
     other = boxes[second]["workstation_id"]
     assert workstations.accepts_owner(other, second, source.members)
     recover(source, boxes[second], gateway, owner=second, machine=OTHER_MACHINE)
+
+
+def test_an_account_whose_removal_cannot_be_recorded_stays(source, people, monkeypatch):
+    def fail(service, username):
+        raise RuntimeError("synthetic failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Workstations, "record_removed_account", fail)
+        with pytest.raises(RuntimeError, match="synthetic failure"):
+            remove_account(source, people, OWNER)
+    assert OWNER in [u.username for u in source.db.list_users()]
+    remove_account(source, people, OWNER)
+    assert source.net.workstations.was_removed(OWNER)

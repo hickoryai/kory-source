@@ -26,7 +26,9 @@ from mira.dashboard import iap_auth
 from mira.dashboard.auth import ASSOCIATION_HEADER, AuthMiddleware, create_auth_router
 from mira.dashboard.db import AppDatabase
 from mira.db.postgres import connect
-from mira.registry import ticket_api
+from mira.registry import set_registry, ticket_api
+from mira.registry.db import RegistryDB
+from mira.registry.service import Registry
 from tests.server_db import BACKENDS, app_database
 
 ORIGIN = "https://source.example.com"
@@ -209,7 +211,16 @@ def test_small_clock_differences_are_accepted(iap_client, signing_key):
     assert me(iap_client, assertion(signing_key, exp=now - 5)).status_code == 200
 
 
-def test_cross_site_writes_are_refused(iap_client, db, signing_key):
+@pytest.fixture
+def registry(tmp_path):
+    """Removing an account records its name here."""
+    with closing(RegistryDB(path=str(tmp_path / "registry.db"))) as registry_db:
+        set_registry(Registry(registry_db))
+        yield
+        set_registry(None)
+
+
+def test_cross_site_writes_are_refused(iap_client, db, signing_key, registry):
     signed = {HEADER: assertion(signing_key)}
     assert me(iap_client, signed[HEADER]).status_code == 200
     member = db.create_user("member@example.com", secrets.token_urlsafe(16))
