@@ -82,6 +82,8 @@ must change with them.
 | `lookup_bytes` | Bytes that lookups returned, by tool. |
 
 - The numbers add up every attempt of the review. The line is written once.
+- An answer that a later attempt reuses is counted once, in the attempt that
+  asked for it.
 - An estimated call counts one token for each four characters, and its cached
   tokens are unknown. The counts are only as real as the relay that runs the
   model: a relay that returns no `usage` with its answer gives estimates.
