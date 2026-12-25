@@ -479,6 +479,61 @@ def test_one_ticket_can_be_filed_as_shown(reader):
     assert reader.denied(reader.post({"title": TITLE, "body": BODY})) is None
 
 
+QUOTES = (
+    'Owner said: "[Pages get calmer colors](https://source.example.com/decisions/dec_1)" -> not about this\n'
+    'Owner said: "[One tap files a ticket](https://source.example.com/decisions/dec_2)" -> not about this'
+)
+SHOWN = f"### Not checked: {TITLE}\n{TICKET}"
+
+
+@pytest.mark.parametrize(
+    "card",
+    [
+        f"Two rules conflict. File it?\n\n{SHOWN}\n\n{QUOTES}",
+        f"Two rules conflict. File it?\n\n{SHOWN}\n{QUOTES}\n",
+        f"Two rules conflict. File it?\n\n{QUOTES}\n\n{SHOWN}",
+        f"File it?\n\n{SHOWN}\n\n### End of text\n\n{QUOTES}\n\nOne worker starts on it.",
+        f"File both?\n\n{SHOWN}\n\n{QUOTES}\n\n### Not checked: Other\nOther\n\nMore.",
+    ],
+    ids=["quotes after", "no blank line", "quotes before", "end line", "text after"],
+)
+def test_one_pick_files_the_shown_text_wherever_it_is(reader, card):
+    """Captured: a card had the owner's quotes below the text, and its pick filed nothing."""
+    ticket = {"title": TITLE, "body": BODY}
+    asked = reader.ask(card.replace("\n", "\r\n"), "Do not file yet", "File as shown")
+    assert reader.denied(asked) is None
+    reader.answer(asked, "Do not file yet")
+    assert reader.denied(reader.post(ticket))
+    reader.answer(asked, "File as shown")
+    assert reader.denied(reader.post(ticket)) is None
+    for other in (BODY[:-1], f"{BODY}\n\nMore.", f"{BODY}\n\n{QUOTES.splitlines()[0]}", ""):
+        assert reader.denied(reader.post(ticket | {"body": other})), other
+
+
+def test_only_the_owner_s_quotes_at_the_end_can_be_left_out(claude):
+    """Any other part may be a limit the owner relied on."""
+    body = f"{BODY}\n\n{QUOTES}\n\n## Limits\n\nChange no other page."
+    card = f"File it?\n\n### Not checked: {TITLE}\n{TITLE}\n\n{body}"
+    asked = claude.ask(card, "Do not file", "File as shown")
+    claude.answer(asked, "File as shown")
+    for part in (BODY, f"{BODY}\n\n{QUOTES}"):
+        assert claude.denied(claude.post({"title": TITLE, "body": part}))
+    assert claude.denied(claude.post({"title": TITLE, "body": body})) is None
+
+
+def test_quotes_that_are_part_of_the_ticket_can_be_filed(claude):
+    asked = claude.ask(f"File it?\n\n{SHOWN}\n\n{QUOTES}", "Do not file", "File as shown")
+    claude.answer(asked, "File as shown")
+    assert claude.denied(claude.post({"title": TITLE, "body": f"{BODY}\n\n{QUOTES}"})) is None
+
+
+def test_a_plan_named_after_the_end_line_still_needs_its_check(claude):
+    file = claude.home / "full.md"
+    file.write_text("# Another plan\n\n1. Do more.")
+    text = f"{SHOWN}\n\n### End of text\n\nThe full plan is in {file}."
+    assert "full.md" in claude.denied(claude.ask(text, "Refine the plan", "Create EPIC"))
+
+
 def test_the_kory_cli_cannot_file_unchecked_text(installed, tmp_path):  # noqa: F811
     kory = Agent("kory", installed, tmp_path / "home")
     kory.check(PLAN)

@@ -52,6 +52,10 @@ _SAVED_TO = re.compile(r"[Oo]utput has been saved to (/[^\n]+?\.(?:txt|json))\.?
 _OFFER = "create epic"
 _FILE = "file as shown"
 _SHOWN = re.compile(r"^#{1,6}[ \t]+Not checked:[ \t]*(\S.*?)[ \t]*$", re.I | re.M)
+# What ends a shown text when the question goes on: this line, or quotes of the owner that
+# run to the end of the block. Anything else could be a part of the text.
+_END = re.compile(r"^#{1,6}[ \t]+End of text[ \t\r]*$", re.I | re.M)
+_QUOTES = re.compile(r"(?:^[ \t]*(?:[-*>][ \t]+)?Owner said:[^\n]*\n\s*)+\Z", re.I | re.M)
 _PLAN = re.compile(r"^#{1,6}[ \t]+Plan to approve\b[^\n]*$", re.I | re.M)
 _PREVIEW = re.compile(r"\?preview=([\w-]+)/(\w[\w.-]*\.md)\b")
 _PLAN_FILE = re.compile(r"(?<![\w./~-])((?:~?/|\.{1,2}/)?[\w.-]+(?:/[\w.-]+)*\.md)\b")
@@ -101,7 +105,7 @@ HOW_TO_CHECK = (
 HOW_TO_ASK = (
     "If the check cannot run or finish, show the owner every text in full in the text of one "
     "structured question, not in an option's `preview`. Start each text with its own line, `### Not checked: plan` or "
-    "`### Not checked: <ticket title>`, and put nothing else after it. Offer `Create EPIC` or `File as shown` as an "
+    "`### Not checked: <ticket title>`, and end it with the line `### End of text` if anything else follows it. Offer `Create EPIC` or `File as shown` as an "
     "option that is neither first nor recommended. Only that pick by the owner lets you file, and "
     "only the texts shown."
 )
@@ -534,14 +538,38 @@ def _label(label: str) -> str:
     return re.sub(r"\s*\(recommended\)\s*$", "", label.strip(), flags=re.I).casefold()
 
 
-def _blocks(field: str) -> list[tuple[str, str]]:
-    """Each text ``field`` shows under its own ``Not checked`` line."""
+def _sections(field: str) -> Iterator[tuple[str, int, int, bool]]:
+    """The name, start and end of each shown text, and whether an ``End of text`` line ends it."""
     marks = list(_SHOWN.finditer(field))
     stops = [mark.start() for mark in marks[1:]] + [len(field)]
-    return [
-        (mark.group(1), _clean(field[mark.end() : stop]))
-        for mark, stop in zip(marks, stops)  # noqa: B905 - Python 3.9 has no strict
-    ]
+    for mark, stop in zip(marks, stops):  # noqa: B905 - Python 3.9 has no strict
+        end = _END.search(field, mark.end(), stop)
+        yield mark.group(1), mark.end(), end.start() if end else stop, bool(end)
+
+
+def _blocks(field: str) -> list[tuple[str, str]]:
+    """Each text ``field`` shows under its own ``Not checked`` line.
+
+    Quotes of the owner at the end can belong to the text or to the question. The owner saw
+    the text both ways, so it counts with and without them, and in no other form.
+    """
+    found = []
+    for name, start, stop, ended in _sections(field):
+        text = _clean(field[start:stop])
+        found.append((name, text))
+        quotes = None if ended else _QUOTES.search(text + "\n")
+        if quotes and (rest := _clean(text[: quotes.start()])):
+            found.append((name, rest))
+    return found
+
+
+def _around(field: str) -> str:
+    """``field`` without the texts it shows as not checked."""
+    parts, at = [], 0
+    for _, start, stop, _ in _sections(field):
+        parts.append(_SHOWN.sub("", field[at:start]))
+        at = stop
+    return "".join([*parts, field[at:]])
 
 
 def questions(payload: Payload) -> list[Question]:
@@ -693,7 +721,7 @@ def _plans(payload: Payload, question: Question, only: bool) -> list[tuple[str, 
     the ``only`` offer. A reply does not say which of two offers it is for. A file that only
     the text of a plan names is not a plan.
     """
-    fields = [_SHOWN.split(field, maxsplit=1)[0] for field in question.fields]
+    fields = [_around(field) for field in question.fields]
     inline = [("the plan", plan) for field in fields if (plan := _headed(field))]
     fields = [_PLAN.split(field, maxsplit=1)[0] for field in fields]
     folder = payload.cwd or os.getcwd()
