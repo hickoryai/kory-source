@@ -12,6 +12,7 @@ import {
 } from "@/lib/api/roadmap"
 import { useAsync } from "@/lib/hooks"
 
+import { Actions } from "./roadmap-actions"
 import { ItemLine } from "./roadmap-initiative"
 import {
   BRIEF_WORDS,
@@ -23,10 +24,10 @@ import {
   plural,
   useRoadmap,
   wordTone,
-  type GlyphName,
   verdictTone,
 } from "./roadmap-model"
-import { Glyph, Icon, Pick, VerdictCell } from "./roadmap-parts"
+import { itemSubject } from "./roadmap-chat"
+import { Glyph, Icon, Lifeline, Pick, VerdictCell } from "./roadmap-parts"
 
 function Shell({ up, title, onClose, children }: { up: ReactNode; title: string; onClose: () => void; children?: ReactNode }) {
   return (
@@ -75,20 +76,9 @@ function useFor<T>(stamp: string, fetch: () => Promise<T>) {
   return { value: found.data?.stamp === stamp ? found.data.value : null, failed: !!found.error }
 }
 
-const LIFE: [GlyphName, string][] = [
-  ["todo", "To come"],
-  ["briefed", "Briefed"],
-  ["building", "Building"],
-  ["shipped", "Shipped"],
-  ["use", "In use"],
-  ["met", "Met"],
-]
-const LEVEL = { to_come: 0, briefed: 1, building: 2, shipped: 3, in_use: 4, met: 5 }
-
-function ItemBody({ packet, onClose }: { packet: Packet; onClose: () => void }) {
-  const { asOf, started, view, open } = useRoadmap()
+function ItemBody({ roadmap, packet, onClose }: { roadmap: string; packet: Packet; onClose: () => void }) {
+  const { asOf, started, view, open, packet: openPacket } = useRoadmap()
   const item = packet.item
-  const level = LEVEL[item.state]
   const brief = (packet.parts[2]?.content ?? {}) as Record<string, unknown>
   const build = (packet.parts[3]?.content ?? {}) as Record<string, unknown>
   const flight = (packet.parts[5]?.content ?? {}) as { sessions?: { id: string; owner: string; workstation: string; pr: string }[] }
@@ -116,14 +106,10 @@ function ItemBody({ packet, onClose }: { packet: Packet; onClose: () => void }) 
       onClose={onClose}
     >
       {item.exit && <p className="goal">{item.exit}</p>}
-      <div className="life">
-        {LIFE.map(([name, label], i) => (
-          <div key={name} className={i === level ? "on" : ""}>
-            <Glyph name={i === level && item.late_days ? "late" : i <= level && started ? name : "todo"} kind={item.kind} />
-            {label}
-          </div>
-        ))}
-      </div>
+      <Lifeline item={item} started={started} />
+      <button type="button" className="btn" style={{ width: "100%", marginTop: 14 }} onClick={() => openPacket(item.key)}>
+        Open work packet
+      </button>
       <h4>Status</h4>
       <Fact name="State">
         <span className={`c-${wordTone(item.word)}`}>
@@ -157,6 +143,7 @@ function ItemBody({ packet, onClose }: { packet: Packet; onClose: () => void }) 
           <span className={packet.forecast > item.date ? "c-red" : ""}>{fmt(packet.forecast, asOf)}</span>
         </Fact>
       )}
+      <Actions subject={itemSubject(roadmap, packet, asOf)} />
       <h4>Brief</h4>
       <div className="br">
         <span>Status</span>
@@ -170,6 +157,12 @@ function ItemBody({ packet, onClose }: { packet: Packet; onClose: () => void }) 
             <span>{value}</span>
           </div>
         ))}
+      {text(brief.note) && (
+        <div className="br">
+          <span>Sent back</span>
+          <span>{text(brief.note)}</span>
+        </div>
+      )}
       {item.brief === "none" && <p className="quiet">Building cannot start without a brief.</p>}
       <h4>Proof</h4>
       <Fact name="Level to pass">{proof.level || "Not defined yet"}</Fact>
@@ -221,11 +214,11 @@ function ItemBody({ packet, onClose }: { packet: Packet; onClose: () => void }) 
 function ItemPanel({ roadmap, id, stamp, onClose }: { roadmap: string; id: string; stamp: string; onClose: () => void }) {
   const found = useFor<Packet>(stamp, () => roadmapApi.packet(roadmap, id))
   if (!found.value) return <Loading failed={found.failed} onClose={onClose} />
-  return <ItemBody packet={found.value} onClose={onClose} />
+  return <ItemBody roadmap={roadmap} packet={found.value} onClose={onClose} />
 }
 
 function InitiativePanel({ roadmap, id, stamp, onClose }: { roadmap: string; id: string; stamp: string; onClose: () => void }) {
-  const { started, open, view } = useRoadmap()
+  const { asOf, started, open, view } = useRoadmap()
   const found = useFor<InitiativePage>(stamp, () => roadmapApi.initiative(roadmap, id))
   if (!found.value) return <Loading failed={found.failed} onClose={onClose} />
   const { initiative: ini, items, sessions } = found.value
@@ -267,6 +260,18 @@ function InitiativePanel({ roadmap, id, stamp, onClose }: { roadmap: string; id:
           {[...words].map(([word, n]) => `${n} ${word.toLowerCase()}`).join(" · ")}
         </Fact>
       )}
+      <Actions
+        subject={{
+          name: ini.name,
+          kind: company ? `initiative of ${company.name}` : "company initiative",
+          reference: `roadmap "${roadmap}", initiative "${ini.key}"`,
+          role: company ? "Owner" : "Sponsor",
+          owner: owner?.name ?? "",
+          asOf: fmt(asOf, asOf),
+          facts: [`Goal: ${ini.goal}.`, `${ini.track.word}: ${ini.track.fact}.`, `${ini.target.word}: ${ini.target.fact}.`],
+          types: found.value.needs_types,
+        }}
+      />
       <h4>
         Checkpoints{" "}
         <span>{ini.counts.due ? `${ini.counts.due_in_use} of ${ini.counts.due} due in use` : `${checkpoints.length} to come`}</span>
@@ -284,7 +289,7 @@ function InitiativePanel({ roadmap, id, stamp, onClose }: { roadmap: string; id:
   )
 }
 
-function GroupPanel({ group, onClose }: { group: Group; onClose: () => void }) {
+function GroupPanel({ roadmap, group, onClose }: { roadmap: string; group: Group; onClose: () => void }) {
   const { asOf, view } = useRoadmap()
   const runs =
     group.starts_on && group.ends_on
@@ -310,6 +315,18 @@ function GroupPanel({ group, onClose }: { group: Group; onClose: () => void }) {
       </Fact>
       <Fact name="Runs">{runs}</Fact>
       {group.next && <Fact name="Next">{`${dated(group.next, asOf)} · ${group.next.title}`}</Fact>}
+      <Actions
+        subject={{
+          name: group.name,
+          kind: "company initiative",
+          reference: `roadmap "${roadmap}", initiative "${group.key}"`,
+          role: "Sponsor",
+          owner: group.owner?.name ?? "",
+          asOf: fmt(asOf, asOf),
+          facts: [`${plural(group.initiatives.length, "initiative")}.`, `${group.track.word}: ${group.track.fact}.`],
+          types: group.owner ? [] : ["No owner"],
+        }}
+      />
       <h4>
         Initiatives <span>{group.initiatives.length}</span>
       </h4>
@@ -329,7 +346,7 @@ function GroupPanel({ group, onClose }: { group: Group; onClose: () => void }) {
   )
 }
 
-function MilestoneBody({ page, onClose }: { page: MilestonePage; onClose: () => void }) {
+function MilestoneBody({ roadmap, page, onClose }: { roadmap: string; page: MilestonePage; onClose: () => void }) {
   const { asOf, started, view } = useRoadmap()
   const m = page.milestone
   const titles = new Map(page.deliverables.map((d) => [d.key, d]))
@@ -376,6 +393,23 @@ function MilestoneBody({ page, onClose }: { page: MilestonePage; onClose: () => 
           <p className="quiet">{m.decision.result ?? "Not recorded yet."}</p>
         </>
       )}
+      <Actions
+        subject={{
+          name: `${m.key} ${m.name}`,
+          kind: "milestone",
+          reference: `roadmap "${roadmap}", milestone "${m.key}"`,
+          role: m.decision ? "Decision owner" : "",
+          owner: m.decision?.owner?.name ?? "",
+          asOf: fmt(asOf, asOf),
+          facts: [
+            m.date ? `Date ${fmt(m.date, asOf)}.` : "No single date.",
+            `${m.in_use} of ${m.deliverables} deliverables in use.`,
+            ...(m.decision && !m.decision.result ? [`Decision: ${m.decision.question}`] : []),
+          ],
+          types: page.needs_types,
+          decision: m.decision?.question,
+        }}
+      />
       {chain.length > 0 && m.date && (
         <>
           <h4>Decides its date</h4>
@@ -396,7 +430,7 @@ function MilestoneBody({ page, onClose }: { page: MilestonePage; onClose: () => 
 function MilestonePanel({ roadmap, id, stamp, onClose }: { roadmap: string; id: string; stamp: string; onClose: () => void }) {
   const found = useFor<MilestonePage>(stamp, () => roadmapApi.milestone(roadmap, id))
   if (!found.value) return <Loading failed={found.failed} onClose={onClose} />
-  return <MilestoneBody page={found.value} onClose={onClose} />
+  return <MilestoneBody roadmap={roadmap} page={found.value} onClose={onClose} />
 }
 
 /** Loaded unfiltered: a picked person or filter narrows the page's rows, never this panel's. */
@@ -404,7 +438,7 @@ function CompanyPanel({ roadmap, id, stamp, onClose }: { roadmap: string; id: st
   const found = useFor(stamp, () => roadmapApi.overview(roadmap, ""))
   const group = found.value?.groups.find((g) => g.key === id)
   if (!group) return <Loading failed={found.failed || !!found.value} onClose={onClose} />
-  return <GroupPanel group={group} onClose={onClose} />
+  return <GroupPanel roadmap={roadmap} group={group} onClose={onClose} />
 }
 
 /** `value` is "kind:key": item, ini, grp or ms. */

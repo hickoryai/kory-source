@@ -8,6 +8,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Roadmap milestones, work packets and write actions.** The Roadmap page gets
+  the Milestones view and a work packet page, with prepared chat messages for
+  each action. New agent tools read a roadmap and change owners, dates, work
+  packets, briefs, user tests, milestone decisions and measures, each with an
+  access check and an audit row (migration 043). See `docs/roadmap.md`.
 - **A database lock holder can be found.** Every server connection is named
   `kory:<process>:<job>` (`application_name` on PostgreSQL, the `program_name`
   connection attribute on MySQL), and a PostgreSQL write transaction carries the
