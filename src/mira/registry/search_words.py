@@ -34,6 +34,7 @@ import logging
 import re
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from heapq import nsmallest
 from itertools import islice
 from typing import Any
@@ -77,22 +78,42 @@ _ready_cache: dict[int, bool] = {}
 
 
 class Timer:
-    """Step times of one indexed search, logged as one line."""
+    """Step times of one indexed search, logged as one line. Numbers only, never text."""
 
     def __init__(self) -> None:
         self._last = self._start = time.monotonic()
         self.steps: dict[str, float] = {}
+        # What the ``candidates`` step spent its time on. Each may run several times.
+        self.parts: dict[str, float] = {}
+        self.counts: dict[str, int] = {}
 
     def mark(self, step: str) -> None:
         now = time.monotonic()
         self.steps[step] = now - self._last
         self._last = now
 
+    @contextmanager
+    def part(self, name: str) -> Iterator[None]:
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            self.parts[name] = self.parts.get(name, 0.0) + time.monotonic() - started
+
+    def add(self, **counts: int) -> None:
+        for name, count in counts.items():
+            self.counts[name] = self.counts.get(name, 0) + count
+
     def log(self, **counts: int) -> None:
         steps = ", ".join(f"{k} {v:.3f}s" for k, v in self.steps.items())
-        facts = ", ".join(f"{k}={v}" for k, v in counts.items())
+        parts = ", ".join(f"{k} {v:.3f}s" for k, v in self.parts.items())
+        facts = ", ".join(f"{k}={v}" for k, v in {**counts, **self.counts}.items())
         logger.info(
-            "Decision word search: %.3fs (%s); %s", time.monotonic() - self._start, steps, facts
+            "Decision word search: %.3fs (%s); %s; candidates: %s",
+            time.monotonic() - self._start,
+            steps,
+            facts,
+            parts or "none",
         )
 
 
@@ -272,6 +293,7 @@ def candidates(
     total: int = 0,
     hidden: int = 0,
     recount: Recount | None = None,
+    timer: Timer | None = None,
 ) -> list[dict]:
     """The best-matching decisions in scope, with the words that matched.
 
@@ -293,6 +315,7 @@ def candidates(
     if not terms:
         return []
 
+    timer = timer or Timer()
     test = (readable, readable_params)
     exact = readable == EVERYTHING and recount is None
     stems = Stems([term[:MAX_WORD] for term in terms])
@@ -308,7 +331,8 @@ def candidates(
     inner = max(first, -(-first * indexed // total)) if wide else first
 
     def read(rows: Sequence[Sequence[Any]]) -> list[dict]:
-        found = list(_details(db, [r[0] for r in rows], terms, test).values())
+        with timer.part("words"):
+            found = list(_details(db, [r[0] for r in rows], terms, test).values())
         if exact:
             return [{**f, "hits": hits[f["id"]]} for f in found]
         return recounted(found, stems, recount)
@@ -316,15 +340,16 @@ def candidates(
     def top(limit: int) -> tuple[list[tuple], bool]:
         # Only the first read is wide. If the scope or hidden words took too many
         # of the best, the next one reads every match.
-        rows, more = _top_matches(
-            db,
-            terms,
-            test,
-            (where, params, stale),
-            limit,
-            wide=wide and limit == first,
-            inner=inner,
-        )
+        with timer.part("matches"):
+            rows, more = _top_matches(
+                db,
+                terms,
+                test,
+                (where, params, stale),
+                limit,
+                wide=wide and limit == first,
+                inner=inner,
+            )
         hits.update((r[0], r[1]) for r in rows)
         return rows, more
 
