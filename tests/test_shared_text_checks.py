@@ -757,6 +757,8 @@ TWO = "http://h/api/agent/ticket http://h/api/agent/tickets"
         "false && cd checked; curl http://h/api/agent/tickets -d @request.json",
         "(cd checked); curl http://h/api/agent/tickets -d @request.json",
         "cd missing; curl http://h/api/agent/tickets -d @request.json",
+        "env -C checked true; curl http://h/api/agent/tickets -d @request.json",
+        "cd checked; env -C .. curl http://h/api/agent/tickets -d @request.json",
         "if false; then cd checked; fi; curl http://h/api/agent/tickets -d @request.json",
     ],
 )
@@ -784,6 +786,7 @@ def test_each_request_is_read_with_its_own_url_and_folder(claude, command):
         "cd checked; cd -; {send}",
         "pushd checked; popd; {send}",
         "cd checked checked; {send}",
+        'env -C "$DIR" {send}',
         "cd -Z checked; {send}",
         "cd checked; cd -- -; {send}",
         "pushd -P checked; {send}",
@@ -855,6 +858,8 @@ def test_a_folder_that_is_certain_is_followed(claude):
         "cd -P -- checked; {}",
         "cd checked && {{ true; true; }}; {}",
         "cd checked; {{ true; true; }} & {}",
+        "env -C checked {}",
+        "env --chdir=checked {}",
     ):
         assert claude.denied(claude.shell(moves.format(send))) is None, moves
 

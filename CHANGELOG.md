@@ -159,6 +159,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Code, a save from a turn the person interrupted no longer supports a claim in
   the next turn. A client that sends no `prompt_id` works as before. See
   `docs/shared-tooling.md`.
+- **The shared hooks read `chmod --reference` and `env -C`.** Every file after
+  `chmod --reference=FILE` is now checked, not only those after the first. A
+  command behind `env -C DIR` or `env --chdir DIR` is read in that folder.
 - **The shared hooks read four more command forms.** They now see a copy made with
   `cp -r -f`, a `chmod` mode that starts with a dash such as `-r`, and a command
   behind `env -u NAME`. They follow `cd -`, `popd` and a `pushd` with no folder to
