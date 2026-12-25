@@ -1487,6 +1487,8 @@ class AutoReviewStore:
             ("room_wait_until", "room_wait_until DOUBLE PRECISION NOT NULL DEFAULT 0"),
             ("hand_backs", "hand_backs INTEGER NOT NULL DEFAULT 0"),
             ("usage_json", "usage_json TEXT NOT NULL DEFAULT ''"),
+            # Names the question of an accepted answer, for the request's next run.
+            ("replay_key", "replay_key TEXT NOT NULL DEFAULT ''"),
         )
         if self._db._backend == "sqlite":
             cur.execute("PRAGMA table_info(auto_review_work)")
@@ -2349,6 +2351,26 @@ class AutoReviewStore:
             )
             rows = cur.fetchall()
         return [AutoReviewWork(*row) for row in rows]
+
+    def keep_answer(self, work_id: str, key: str) -> None:
+        """Let the next run of this request use an answer the review accepted."""
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_work SET replay_key = ? "
+                "WHERE id = ? AND request_id <> '' AND state = 'answered' AND close = 0",
+                (key, work_id),
+            )
+
+    def kept_answers(self, request_id: str) -> list[tuple[str, str, str]]:
+        """(key, text, model) of each answer this request may use again, oldest first."""
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT replay_key, text, actual_model FROM auto_review_work "
+                "WHERE request_id = ? AND request_id <> '' AND state = 'answered' "
+                "AND close = 0 AND replay_key <> '' ORDER BY created_at, id",
+                (request_id,),
+            )
+            return [(str(key), str(text), str(model)) for key, text, model in cur.fetchall()]
 
     def get_work(self, work_id: str) -> AutoReviewWork | None:
         with self._cursor() as cur:

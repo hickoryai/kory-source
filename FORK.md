@@ -1362,14 +1362,28 @@ Roadmaps, their states and their read routes, in the `registry` package.
 
 No upstream file changes.
 
+## Keep finished answers when a review runs again (HAI-16541)
+
+A review that went back to the queue asked its models for everything again.
+
+- `src/mira/llm/kory.py`: `SavedAnswers` and `answer_key`. A call takes a saved
+  answer to the same question before it asks.
+- `src/mira/auto_review/store.py`: the `replay_key` column of `auto_review_work`,
+  `keep_answer` and `kept_answers`.
+- `src/mira/auto_review/runner.py`: `_review` supplies the saved answers and logs
+  the counts. The decision check runs without them.
+- `src/mira/auto_review/reviewer_routing.py`: `line_excludes`.
+- `src/mira/core/passes.py`: a lookup that an earlier run counted is not counted
+  again.
+
 ## Roadmap changes (HAI-16532)
 
 The Milestones view, the work packet page and the agent tools that change a
 roadmap.
 
 - `src/mira/registry/roadmap_write.py`, `roadmap_tools.py` and
-  `migrations/042_roadmap_actions.sql` (new): `roadmap_events` and four additive
-  columns on `roadmap_briefs` and `roadmap_initiatives`.
+  `migrations/042_roadmap_actions.sql` (new): `roadmap_events` and additive
+  columns on `roadmap_briefs`, `roadmap_initiatives` and `roadmap_user_tests`.
 - `src/mira/registry/mcp.py`: lists and dispatches the roadmap tools.
 - `src/mira/registry/roadmap_read.py`, `roadmap_state.py`, `roadmap_import.py`,
   `roadmap_api.py`: packet history and versions, sent-back briefs, and a reload
