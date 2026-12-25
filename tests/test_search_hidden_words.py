@@ -487,6 +487,234 @@ def test_kept_answers_equal_fresh_ones_after_any_changes(make, seed):
             readable_words._KEPT[reg.db] = saved
 
 
+# Words of SAID, too few for the index of private wording: only a link hides them.
+QUOTED = "zeppelin lantern beside copper"
+LINKED = "dec_000000000001"
+RELATED = "dec_000000000002"
+
+
+def put(reg: Registry, table: str, **row) -> None:
+    reg.db.execute(
+        f"INSERT INTO registry_{table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+        list(row.values()),
+    )
+
+
+def source(reg: Registry, evidence_id: str, *, kind: str = "comment", human: bool = False) -> None:
+    put(
+        reg,
+        "source_revisions",
+        evidence_id=evidence_id,
+        source_system="github",
+        source_type=kind,
+        source_id=evidence_id,
+        source_labels='{"subject": "pat@example.com"}',
+        original_text=QUOTED,
+        content_sha256=evidence_id,
+        observation_sha256=evidence_id,
+        corpus_id="c",
+        policy_version="1",
+    )
+    if human:
+        author(reg, evidence_id)
+
+
+def author(reg: Registry, evidence_id: str) -> None:
+    put(
+        reg,
+        "attributions",
+        attribution_id=f"{evidence_id}-author",
+        evidence_id=evidence_id,
+        role="decision_author",
+        actor_kind="human",
+        normalized_identity=TYPIST,
+        corpus_id="c",
+    )
+
+
+def quote(reg: Registry, evidence_id: str) -> None:
+    put(
+        reg,
+        "decision_evidence",
+        id=f"{evidence_id}-quote",
+        object_id=LINKED,
+        evidence_id=evidence_id,
+        evidence_role="supports",
+        quote=QUOTED,
+        quote_start=0,
+        quote_end=len(QUOTED),
+        section="",
+        stated_or_inferred="stated",
+        corpus_id="c",
+    )
+
+
+def version(reg: Registry, approved_by: str) -> None:
+    put(
+        reg,
+        "decision_versions",
+        object_id=LINKED,
+        revision=1,
+        claim_text="",
+        approval_status="approved",
+        approval_evidence=approved_by,
+        authority_tier="",
+        authority_policy_version="1",
+        corpus_id="c",
+    )
+
+
+def relate(reg: Registry, first: str, second: str) -> None:
+    put(
+        reg,
+        "relationships",
+        id="rel_1",
+        source_id=first,
+        target_id=second,
+        type="relates",
+        pair_key="p",
+        corpus_id="c",
+    )
+
+
+def approve_link(reg: Registry, first: str, second: str) -> None:
+    put(
+        reg,
+        "relationship_evidence",
+        id="rev_1",
+        relationship_id="rel_1",
+        relation_type="relates",
+        status="active",
+        source_object_id=first,
+        target_object_id=second,
+        evidence_id="ev_x",
+        approving_evidence_id="ev_1",
+        corpus_id="c",
+    )
+
+
+def type_related(reg: Registry) -> None:
+    reg.db.execute(
+        "UPDATE registry_decisions SET body = ?, wording_source = ?, typed_by = ? WHERE id = ?",
+        (QUOTED, HAND_TYPED, TYPIST, RELATED),
+    )
+
+
+# What is there before the kept answer is made, and the one write that then hides
+# the words. ``updated_at`` of the record itself moves in none of them.
+LINKS = {
+    "a quote is added": (lambda r: source(r, "ev_1", human=True), lambda r: quote(r, "ev_1")),
+    "a quote's source arrives": (
+        lambda r: (quote(r, "ev_1"), author(r, "ev_1")),
+        lambda r: source(r, "ev_1"),
+    ),
+    "a quote's author arrives": (
+        lambda r: (source(r, "ev_1"), quote(r, "ev_1")),
+        lambda r: author(r, "ev_1"),
+    ),
+    "a quote's author is corrected": (
+        lambda r: (
+            source(r, "ev_1", human=True),
+            quote(r, "ev_1"),
+            r.db.execute("UPDATE registry_attributions SET actor_kind = 'automation'"),
+        ),
+        lambda r: r.db.execute("UPDATE registry_attributions SET actor_kind = 'human'"),
+    ),
+    "a quote's source is corrected": (
+        lambda r: (source(r, "ev_1"), quote(r, "ev_1")),
+        lambda r: r.db.execute(
+            "UPDATE registry_source_revisions SET source_type = 'owner_message'"
+        ),
+    ),
+    "an approval is added": (
+        lambda r: source(r, "ev_1", kind="owner_message"),
+        lambda r: version(r, '["", "ev_0", "ev_1"]'),
+    ),
+    "an approval's message arrives": (
+        lambda r: version(r, '["", "ev_0", "ev_1"]'),
+        lambda r: source(r, "ev_1", kind="owner_message"),
+    ),
+    "an approval with an escaped id": (
+        lambda r: version(r, '["ev\\u005f1"]'),
+        lambda r: source(r, "ev_1", kind="owner_message"),
+    ),
+    "a relationship from it is approved": (
+        lambda r: source(r, "ev_1", kind="owner_message"),
+        lambda r: approve_link(r, LINKED, RELATED),
+    ),
+    "a relationship to it is approved": (
+        lambda r: source(r, "ev_1", kind="owner_message"),
+        lambda r: approve_link(r, RELATED, LINKED),
+    ),
+    "a relationship's approval arrives": (
+        lambda r: approve_link(r, RELATED, LINKED),
+        lambda r: source(r, "ev_1", kind="owner_message"),
+    ),
+    "a relationship from it is added": (type_related, lambda r: relate(r, LINKED, RELATED)),
+    "a relationship to it is added": (type_related, lambda r: relate(r, RELATED, LINKED)),
+    "the related record is typed": (lambda r: relate(r, LINKED, RELATED), type_related),
+    "the related record is typed, other way": (
+        lambda r: relate(r, RELATED, LINKED),
+        type_related,
+    ),
+    "the related record's old id is mapped": (
+        lambda r: (type_related(r), relate(r, "reg_1", LINKED)),
+        lambda r: put(r, "id_aliases", old_id="reg_1", new_id=RELATED, kind="decision"),
+    ),
+    "the related record behind an old id is typed": (
+        lambda r: (
+            relate(r, "reg_1", LINKED),
+            put(r, "id_aliases", old_id="reg_1", new_id=RELATED, kind="decision"),
+        ),
+        type_related,
+    ),
+}
+
+
+@pytest.mark.parametrize("change", LINKS)
+def test_a_changed_link_is_noticed_by_the_next_search(make, change):
+    reg = make([("Gauge B", f"So {QUOTED}."), ("Gauge A", "Plain."), *FILLER], said=ELSE)
+    before, write = LINKS[change]
+    before(reg)
+    for _ in range(2):
+        assert ranked(reg, "zeppelin", OTHER)[0] == ["Gauge B"]
+    write(reg)
+    assert ranked(reg, "zeppelin", OTHER)[0] == []
+
+
+def texts_read(monkeypatch) -> list[str]:
+    """The statements from now on that check records and return their text."""
+    seen = []
+    execute = RegistryDB.execute
+
+    def watched(self, sql, params=()):
+        if "alternatives FROM registry_decisions" in sql or " quote, section FROM" in sql:
+            seen.append(sql)
+        return execute(self, sql, params)
+
+    monkeypatch.setattr(RegistryDB, "execute", watched)
+    return seen
+
+
+def test_kept_answers_are_checked_without_reading_texts(make, monkeypatch):
+    reg = make([(f"Gauge {i}", "Plain.") for i in range(40)] + [("Gauge B", "So {said}.")])
+    if not reg.db.postgres:
+        pytest.skip("only PostgreSQL has row versions")
+    ids = [f"dec_{i:012x}" for i in range(42)]
+    # The first check for the typist adds an answer of their own.
+    first = {name: readable_words.Reader(reg.db, v).words(ids) for name, v in READERS.items()}
+    assert set(wording.text_stamps(reg.db, ids)) == set(ids)
+    readers = {name: readable_words.Reader(reg.db, v) for name, v in READERS.items()}
+    seen = texts_read(monkeypatch)
+    assert {name: reader.words(ids) for name, reader in readers.items()} == first
+    assert not seen
+    # One changed record is read again, alone.
+    reg.db.execute("UPDATE registry_decisions SET body = 'New.' WHERE title = 'Gauge 7'")
+    readable_words.Reader(reg.db, NOBODY).words(ids)
+    assert sum("quote" in sql for sql in seen) == 1
+    assert all(sql.count("'dec_") == 1 for sql in seen)
+
+
 # ── the quick tests agree with the slow ones ─────────────────────────
 
 
