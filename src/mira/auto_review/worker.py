@@ -22,6 +22,9 @@ workstation, with the short-lived token the relay keeps in
 by its workstation's room. Unset, or without a usable token, polls work as
 before and name no workstation.
 
+With ``KORY_CODE_ROOT`` set, the worker also asks the relay to take the tickets
+Source assigns to this workstation (see ``mira.auto_review.tickets``).
+
 The service can also run this loop itself (``start_local_reviewer``) when the
 host holds a router configuration with at least one account. It then answers
 review calls and history-import batches through ``mira.auto_review.local_seat``
@@ -54,6 +57,7 @@ from mira.auto_review.config import (
     worker_host,
 )
 from mira.auto_review.diagnostics import RELAY_FAILURE_STATES
+from mira.auto_review.tickets import SourceSeen, TicketLoop, is_loopback, tickets_on
 from mira.db import naming
 from mira.legacy_names import env as kory_env
 from mira.llm.kory_model import resolution_fields
@@ -142,6 +146,10 @@ class _Association:
         root = os.environ.get(ENV_CODE_ROOT, "").strip()
         self._path = Path(root, "workstation", "association.json") if root else None
         self._problem = ""
+
+    @property
+    def configured(self) -> bool:
+        return self._path is not None
 
     def headers(self) -> dict[str, str]:
         if self._path is None:
@@ -266,6 +274,8 @@ async def run_worker(
     places: ReviewPlaces | None = None
     # Only a worker that sends the shared token to a service names its workstation.
     association = _Association() if complete is None and not in_process else None
+    seen = SourceSeen()
+    tickets: asyncio.Task[None] | None = None
     if complete is None:
         relay = _relay_url()
         complete = relay_completer(http, relay)
@@ -278,6 +288,12 @@ async def run_worker(
             worker_host(),
             places.limit,
         )
+        if association and association.configured and tickets_on():
+            if is_loopback(relay):
+                loop = TicketLoop(http, relay, association.headers, seen)
+                tickets = asyncio.create_task(loop.run())
+            else:
+                logger.warning("tickets are not handed over: the relay is not on this machine")
     else:
         logger.info("seat worker %s polling %s with a local router", worker, source)
     outages = _Outages() if pause_on_outage else None
@@ -343,6 +359,7 @@ async def run_worker(
                 if response.status_code != 204:
                     response.raise_for_status()
                 unanswered = 0
+                seen.note()
                 if response.status_code != 204:
                     item = response.json()
                     work_id = item["work_id"]
@@ -378,9 +395,10 @@ async def run_worker(
                 logger.exception("seat worker poll failed")
                 await asyncio.sleep(POLL_SECONDS)
     finally:
-        for task in active.values():
+        running = [*active.values(), *([tickets] if tickets else [])]
+        for task in running:
             task.cancel()
-        await asyncio.gather(*active.values(), return_exceptions=True)
+        await asyncio.gather(*running, return_exceptions=True)
         if owns_client:
             await http.aclose()
 
