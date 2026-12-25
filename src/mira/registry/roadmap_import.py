@@ -839,7 +839,7 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
         "decision_question",
         "decision_owner",
         "decision_result",
-        "decided_question",
+        "decided_result",
         "sort_order",
         "dropped",
     )
@@ -867,11 +867,11 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
         # A stored result stays with the question it answered.
         if (
             old
-            and old["decision_result"]
-            and not old["decided_question"]
             and old["decision_question"] != ms["question"]
+            and old["decision_result"] not in ("", old["decided_result"])
         ):
             values["decided_question"] = old["decision_question"]
+            values["decided_result"] = old["decision_result"]
         if old is None:
             values |= {"roadmap_id": roadmap_id, "milestone_key": ms["key"], **dated}
         elif old["file_on"] != ms["date"]:

@@ -1021,26 +1021,39 @@ def test_a_row_from_before_the_file_flag_was_stored_can_only_lose_its_mark(reg):
     assert marks(reg) == [0, 0]
 
 
-def test_an_old_decision_result_does_not_settle_a_new_question(reg):
-    load(reg)
-    reg.db.execute(
-        "UPDATE roadmap_milestones SET decision_result = 'Go' WHERE milestone_key = 'M1'"
-    )
-    first = files()[1]["milestones"][0]["decision"]["question"]
+@pytest.mark.parametrize("asked", [True, False], ids=["had_a_question", "had_none"])
+def test_an_old_decision_result_does_not_settle_a_new_question(reg, asked):
+    first = files()[1]["milestones"][0]["decision"]["question"] if asked else ""
 
     def shown(question: str) -> str:
         changed = files()
         changed[1]["milestones"][0]["decision"]["question"] = question
         load(reg, changed)
+        return read()
+
+    def record(result: str) -> None:
+        reg.db.execute(
+            "UPDATE roadmap_milestones SET decision_result = ? WHERE milestone_key = 'M1'",
+            [result],
+        )
+
+    def read() -> str:
         view = roadmap_read.View(reg.db, "library", NOW[0])
         return next(m for m in view.rm.milestones if m.key == "M1").decision_result
 
+    assert shown(first) == ""
+    record("Go")
     assert shown(first) == "Go"
     assert shown("Buy a second van?") == ""
     assert shown("Buy a third van?") == ""
     stored = "SELECT decision_result FROM roadmap_milestones WHERE milestone_key = 'M1'"
     assert one(reg, stored) == "Go"
     assert shown(first) == "Go"
+
+    assert shown("Buy a second van?") == ""
+    record("No")
+    assert read() == "No"
+    assert shown("Buy a third van?") == ""
 
 
 def test_tests_stored_at_the_same_time_read_in_one_order(reg):

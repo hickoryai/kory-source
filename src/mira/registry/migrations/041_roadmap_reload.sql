@@ -6,7 +6,9 @@
 ALTER TABLE roadmap_items ADD COLUMN file_proposed BIGINT NOT NULL DEFAULT -1;
 ALTER TABLE roadmap_milestones ADD COLUMN file_proposed BIGINT NOT NULL DEFAULT -1;
 
--- The question a stored decision_result answers, kept once a load changes the
--- question; the result counts only while the two match. '' = the current
--- question. Whatever records a result sets this to the question it answers.
+-- When a load changes a milestone's question, the stored decision_result and the
+-- question it answered are noted here. That result does not count while the
+-- question differs; a different result recorded later does. '' in
+-- decided_result = nothing noted. Whatever records a result clears it.
 ALTER TABLE roadmap_milestones ADD COLUMN decided_question TEXT NOT NULL DEFAULT '';
+ALTER TABLE roadmap_milestones ADD COLUMN decided_result TEXT NOT NULL DEFAULT '';

@@ -62,6 +62,27 @@ MAP_TABLES = (
 )
 
 
+ROADMAP_TABLES = (
+    "roadmap_roadmaps",
+    "roadmap_initiatives",
+    "roadmap_measure_values",
+    "roadmap_owner_history",
+    "roadmap_milestones",
+    "roadmap_items",
+    "roadmap_date_moves",
+    "roadmap_needs",
+    "roadmap_map_links",
+    "roadmap_work_links",
+    "roadmap_briefs",
+    "roadmap_proofs",
+    "roadmap_user_tests",
+    "roadmap_packet_parts",
+    "roadmap_conflict_notes",
+    "roadmap_snapshots",
+    "roadmap_imports",
+)
+
+
 def drop_registry_tables(db) -> None:
     """Drop every registry table, ledger included, from a disposable server database."""
     if db.mysql:
@@ -73,7 +94,7 @@ def drop_registry_tables(db) -> None:
             )
             tables = [r[0] for r in cur.fetchall()]
             cur.execute("SET FOREIGN_KEY_CHECKS = 0")
-            for table in [*tables, *MAP_TABLES]:
+            for table in [*tables, *MAP_TABLES, *ROADMAP_TABLES]:
                 cur.execute(f"DROP TABLE IF EXISTS `{table}`")
             cur.execute("SET FOREIGN_KEY_CHECKS = 1")
         return
@@ -81,5 +102,5 @@ def drop_registry_tables(db) -> None:
         "SELECT tablename FROM pg_tables WHERE schemaname = 'public' "
         "AND left(tablename, 9) = 'registry_'"
     )
-    for table in [*(t for (t,) in rows), *MAP_TABLES]:
+    for table in [*(t for (t,) in rows), *MAP_TABLES, *ROADMAP_TABLES]:
         db.execute(f"DROP TABLE IF EXISTS {table} CASCADE")

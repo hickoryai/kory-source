@@ -162,7 +162,7 @@ def _undo_016(conn: Any) -> None:
     conn.execute("ALTER TABLE registry_ticket_assignments DROP COLUMN started_at")
     conn.execute("ALTER TABLE registry_workstation_pools DROP COLUMN ahead_read_at")
     conn.execute("ALTER TABLE roadmap_items DROP COLUMN file_proposed")
-    for column in ("file_proposed", "decided_question"):
+    for column in ("file_proposed", "decided_question", "decided_result"):
         conn.execute(f"ALTER TABLE roadmap_milestones DROP COLUMN {column}")
 
     for table in _TABLES_016:

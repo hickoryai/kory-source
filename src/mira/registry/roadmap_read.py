@@ -158,14 +158,17 @@ class View:
                 decision_question=m["question"],
                 decision_owner=m["decider"],
                 # An answer to an earlier question does not settle this one.
-                decision_result=m["result"] if m["answered"] in ("", m["question"]) else "",
+                decision_result=""
+                if m["result"] == m["noted"] and m["answered"] != m["question"]
+                else m["result"],
                 journey=json.loads(m["journey"]),
                 order=m["order"],
             )
             for m in _rows(
                 db,
                 "SELECT milestone_key, name, summary, due_on, proposed, journey_json, "
-                "decision_question, decision_owner, decision_result, decided_question, sort_order "
+                "decision_question, decision_owner, decision_result, decided_question, "
+                "decided_result, sort_order "
                 "FROM roadmap_milestones WHERE dropped = 0 AND roadmap_id IN ({marks})",
                 [self.id],
                 (
@@ -179,6 +182,7 @@ class View:
                     "decider",
                     "result",
                     "answered",
+                    "noted",
                     "order",
                 ),
             )
