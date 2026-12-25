@@ -4435,6 +4435,16 @@ class Registry:
                 for rel in self.relationships(object_id, direction="out"):
                     if rel["type"] in ("supersedes", "corrects") and rel["status"] == "active":
                         self._require_same_audience(obj, self.get(rel["target_id"]))
+            elif before == _access.PERSONAL:
+                for rel in self.relationships(object_id, direction="in"):
+                    if (
+                        rel["type"] in ("supersedes", "corrects")
+                        and rel["status"] == "active"
+                        and _access.is_personal(self.get(rel["source_id"]))
+                    ):
+                        raise RegistryError(
+                            f"a personal decision replaced {object_id}; share that one first"
+                        )
             self._validate(obj)
             # Shared decisions recorded while it was Personal were not compared with it.
             requeued = self.conflict_check_reason(object_id) == PRIVATE or (

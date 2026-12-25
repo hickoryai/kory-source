@@ -67,12 +67,14 @@ It calls `POST /api/registry/objects/{id}/scope` with `{"scope": "personal"}`,
 `"repo"` or `"org"`. The owner is the author of a person's record, or the person
 whose agent recorded it. An imported author counts only when it is an email
 address, because another system's account name can equal someone else's name here.
+A record that names a session id belongs to the person whose session it is.
 
 An admin who makes a decision Personal does not become its owner. The change is
 refused when no owner is known, or when the decision already replaced a shared
-one. A Personal decision that becomes shared is checked for conflicts again,
-because decisions recorded meanwhile were not compared with it. Each change adds
-a `scope_changed` version to the decision's history.
+one. A decision that a Personal one replaced can be shared only after that one.
+A Personal decision that becomes shared is checked for conflicts again, because
+decisions recorded meanwhile were not compared with it. Each change adds a
+`scope_changed` version to the decision's history.
 
 ## Limit
 

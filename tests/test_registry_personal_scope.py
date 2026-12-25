@@ -923,6 +923,18 @@ def test_a_scope_is_refused_when_it_cannot_hold(world):
     assert reg.get(world["hand"])["scope"] == "repo"
 
 
+@pytest.mark.parametrize("replace", ["supersede", "correct"])
+def test_a_shared_decision_is_never_left_replaced_by_a_personal_one(world, replace):
+    reg = world["reg"]
+    first, second = (put(reg, f"Cycle {n}", scope="personal")["id"] for n in "ab")
+    getattr(reg, replace)(second, first, PERSON, mine())
+    with pytest.raises(RegistryError, match="share that one first"):
+        reg.set_scope(first, "org", PERSON, mine())
+    assert reg.get(first)["scope"] == "personal"
+    for oid in (second, first):
+        assert reg.set_scope(oid, "org", PERSON, mine())["scope"] == "org"
+
+
 def test_the_owner_of_an_imported_record_is_not_guessed(world):
     """Another system's account name can equal somebody else's name here."""
     reg = world["reg"]
