@@ -19,7 +19,7 @@ from mira.auto_review.store import ReviewStatus
 from mira.core.repository_control import PLATFORM_PREFERENCE, RepositoryKey, repository_work_allowed
 from mira.dashboard.auth import AuthMiddleware, create_auth_router
 from mira.dashboard.db import AppDatabase, RepoRecord
-from mira.dashboard.route_timing import RouteTimingMiddleware
+from mira.dashboard.route_timing import JobMiddleware, RouteTimingMiddleware
 from mira.index.relationships import RelationshipStore
 from mira.index.store import IndexStore
 from mira.tracing import datadog
@@ -49,6 +49,7 @@ def register_dashboard(app: FastAPI) -> None:
         expose_headers=["X-Total-Count", "X-Trace-Id"],
     )
     app.add_middleware(AuthMiddleware, db=_app_db)
+    app.add_middleware(JobMiddleware)
     # Added last so it runs first: the timing covers CORS, auth and the route.
     app.add_middleware(RouteTimingMiddleware)
     app.include_router(create_auth_router(_app_db))

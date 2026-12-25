@@ -13,6 +13,7 @@ import uuid
 from typing import Any
 
 from mira.registry.access import AccessDenied, current_policy, operator_context, require_import
+from mira.registry.db import is_unique_violation
 
 POLL_SECONDS = 0.5
 _DETAIL_CHARS = 500
@@ -21,6 +22,8 @@ _DETAIL_CHARS = 500
 EXTRACTOR = "kory-source.decision-llm"
 CORRECTION_EXTRACTOR = "kory-source.owner-corrections"
 CORRECTION_SYSTEM = "owner_corrections"
+# PostgreSQL advisory lock serializing claims. No other lock may use this key.
+_CLAIM_LOCK = 1282_5004
 
 
 def correction_stream(corpus_id: str) -> str:
@@ -181,11 +184,25 @@ class ImportWorkStore:
         )
 
     def claim(self) -> dict | None:
+        """Lease the next item, or None: only one item is leased at a time.
+
+        A unique index holds that. A release from before this lock had its own
+        key can lease between this one's check and its update; the loser gets
+        nothing now and asks again.
+        """
+        try:
+            return self._claim()
+        except Exception as exc:
+            if not is_unique_violation(exc):
+                raise
+            return None
+
+    def _claim(self) -> dict | None:
         now = time.time()
         with self.db.transaction():
             # Serialize claims across service instances as well as SQLite threads.
             if self.db.server:
-                self.db.execute("SELECT pg_advisory_xact_lock(?)", (1282_5002,))
+                self.db.execute("SELECT pg_advisory_xact_lock(?)", (_CLAIM_LOCK,))
             self.db.execute(
                 "UPDATE registry_import_work SET state = 'failed', error_code = "
                 "CASE WHEN attempt = 0 THEN 'no_worker_before_deadline' ELSE 'import_deadline' END "

@@ -53,6 +53,8 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from mira.db import naming
+
 # Row alias in upserts needs 8.0.19, INVISIBLE columns 8.0.23.
 MIN_VERSION = (8, 0, 23)
 CHARSET = "utf8mb4"
@@ -209,6 +211,9 @@ def connect(
     import pymysql
 
     kwargs = connect_kwargs(url)
+    # MySQL's nearest thing to ``application_name``: a connection attribute, read
+    # from ``performance_schema.session_connect_attrs``. Fixed once connected.
+    kwargs["program_name"] = naming.connection_name()
     if timeout is not None:
         # Let the server report its statement deadline before the socket closes.
         kwargs.update(connect_timeout=timeout, read_timeout=timeout + 2, write_timeout=timeout + 2)

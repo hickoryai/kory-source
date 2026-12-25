@@ -8,6 +8,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **A database lock holder can be found.** Every server connection is named
+  `kory:<process>:<job>` (`application_name` on PostgreSQL, the `program_name`
+  connection attribute on MySQL), and a PostgreSQL write transaction carries the
+  job that runs it. Each server write transaction logs one line when it opens
+  and one when it ends, with its database session id, job, duration and result.
+  The lines are on by default; `KORY_SOURCE_WRITE_LOG=off` stops them.
+- **Import claims and supersede checks no longer block each other.** They shared
+  one database lock key. A unique index now also keeps one import item leased at
+  a time (migration 042). A release before 042 cannot start on a database that
+  has it, as with every migration.
 - **Roadmap Overview and Initiatives.** The Roadmap page shows Today, four
   answers, a timeline, the company initiative table, fleets, a filtered
   initiative list, a side panel and a page per initiative.

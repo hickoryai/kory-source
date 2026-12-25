@@ -19,6 +19,7 @@ from contextlib import nullcontext
 from mira.auto_review.config import ownership
 from mira.auto_review.store import AutoReviewStore
 from mira.core.repository_control import RepositoryKey, repository_work_allowed
+from mira.db import naming
 from mira.review_api.snapshot import OpenPull, SnapshotReader
 
 logger = logging.getLogger(__name__)
@@ -77,6 +78,7 @@ class MissedPushSweep:
         except Exception:
             logger.warning("missed push sweep lock not released", exc_info=True)
 
+    @naming.as_job("missed-pushes")
     async def run(self) -> None:
         try:
             if await asyncio.to_thread(self._hold):

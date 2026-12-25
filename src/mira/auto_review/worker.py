@@ -54,6 +54,7 @@ from mira.auto_review.config import (
     worker_host,
 )
 from mira.auto_review.diagnostics import RELAY_FAILURE_STATES
+from mira.db import naming
 from mira.legacy_names import env as kory_env
 from mira.llm.kory_model import resolution_fields
 from mira.tracing import datadog
@@ -551,8 +552,10 @@ def _local_app() -> Any:
     from fastapi import FastAPI
 
     from mira.auto_review.routes import router
+    from mira.dashboard.route_timing import JobMiddleware
 
     app = FastAPI()
+    app.add_middleware(JobMiddleware)
 
     @app.middleware("http")
     async def mark_worker(request: Any, call_next: Any) -> Any:
@@ -586,6 +589,7 @@ async def start_local_reviewer() -> bool:
     )
     worker = new_worker_id("local")
 
+    @naming.as_job("local-reviewer")
     async def run() -> int:
         try:
             return await run_worker(

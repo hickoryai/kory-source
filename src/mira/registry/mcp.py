@@ -30,6 +30,7 @@ from typing import Any
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 
+from mira.db import naming
 from mira.registry import (
     agent_network,
     call_timing,
@@ -1783,7 +1784,7 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
         # Decision searches and reads by id have their own slots and deadline:
         # a long question or context read never makes them wait or refuses them.
         # ``name`` is one of the fixed tool names checked above.
-        with datadog.span("mira.mcp.tool", resource=name):
+        with datadog.span("mira.mcp.tool", resource=name), naming.job(f"mcp {name}"):
             if name in mcp_limits.HEAVY_TOOLS and not _bounded_read_call(
                 name, params.get("arguments") or {}
             ):
