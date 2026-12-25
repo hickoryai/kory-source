@@ -93,9 +93,10 @@ built yet.
 - A date or an owner changes only when the file's own value changed, so a later
   change made elsewhere stays. The same holds for a `proposed` mark cleared in
   place. A stored decision result answers the question it was recorded for: when
-  the file changes the question, the result is kept but no longer shown or
-  counted. A different result recorded later counts. Each changed item or milestone date and each
-  changed item or initiative owner is kept in history.
+  the file changes the question, the result is set aside, and it comes back if
+  the file brings that question back. One result is set aside at a time. Each
+  changed item or milestone date and each changed item or initiative owner is
+  kept in history.
 - A row that the file no longer lists is removed. A row with history is kept and
   named in `kept_items`, `kept_initiatives` or `kept_milestones`. A kept row
   is off the plan: no view or verdict counts it until a file lists it again.
