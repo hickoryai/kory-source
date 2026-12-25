@@ -329,6 +329,25 @@ class Workstations:
             )
         )
 
+    def account_removed(self, username: str) -> None:
+        """Stop treating a removed dashboard account's workstations as a machine's own.
+
+        A machine's account can gain a dashboard account after its recovery.
+        Losing that account must refuse it like any other removed member.
+        """
+        with self.net._locked():
+            for workstation_id, claim in self.db.execute(
+                "SELECT w.id, w.owner_claim FROM registry_workstation_recovery_bindings b "
+                "JOIN registry_workstations w ON w.id = b.workstation_id "
+                "WHERE b.machine_owner = 1"
+            ):
+                if self._owner({"owner_claim": claim}, {username}) == username:
+                    self.db.execute(
+                        "UPDATE registry_workstation_recovery_bindings SET machine_owner = 0 "
+                        "WHERE workstation_id = ?",
+                        (workstation_id,),
+                    )
+
     def _online(self, row: dict, now: float) -> bool:
         return now - float(row["last_seen_at"]) < INACTIVE_AFTER_SECONDS
 

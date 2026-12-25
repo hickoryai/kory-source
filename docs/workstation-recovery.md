@@ -58,7 +58,8 @@ recovery. Source keeps an ended session for 90 days.
 
 Source records which of the two admitted the owner. Once a workstation was
 recovered by a dashboard account, removing that account stops recovery, even if
-the gateway also signed sessions for the same machine and owner. If the member
+the gateway also signed sessions for the same machine and owner. The same holds
+for a machine's account that was given a dashboard account and then lost it. If the member
 never completed a recovery, Source has no record that the account existed, so
 the gateway must stop signing for a removed member.
 

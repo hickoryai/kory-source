@@ -537,3 +537,29 @@ def test_a_removed_member_does_not_become_a_machine_account(source, people, gate
     source.members.add(OWNER)
     recover(source, box, gateway)
     assert bindings(source) == [(box["workstation_id"], 2, 0)]
+
+
+def test_removing_the_dashboard_account_a_machine_gained_closes_its_workstation(
+    source, people, gateway, machine_token
+):
+    second = "second-machine"
+    boxes = {}
+    for owner, machine in ((MACHINE_ACCOUNT, MACHINE), (second, OTHER_MACHINE)):
+        boxes[owner] = register_box(source, box_token(source, owner=owner))
+        register(source, machine_token("one", owner=owner, sub=machine))
+        recover(source, boxes[owner], gateway, owner=owner, machine=machine)
+    # Sign-in stored the name in another case than the gateway signs.
+    username = MACHINE_ACCOUNT.title()
+    source.add_member(username)
+    user_id = next(u.id for u in source.db.list_users() if u.username == username)
+    assert people["admin"].delete(f"/api/auth/users/{user_id}").status_code == 200
+    source.members.remove(username)
+
+    wid = boxes[MACHINE_ACCOUNT]["workstation_id"]
+    assert refused(source, boxes[MACHINE_ACCOUNT], gateway, owner=MACHINE_ACCOUNT)
+    workstations = source.net.workstations
+    assert not workstations.accepts_owner(wid, MACHINE_ACCOUNT, source.members)
+    # Another machine's account is untouched.
+    other = boxes[second]["workstation_id"]
+    assert workstations.accepts_owner(other, second, source.members)
+    recover(source, boxes[second], gateway, owner=second, machine=OTHER_MACHINE)

@@ -1131,3 +1131,29 @@ def test_a_removed_member_takes_no_tickets_after_recovery(network):
     assert services_offers(service, box) == [[]]
     with pytest.raises(Forbidden):
         service.poll(box["workstation_id"], identity=worker(box, OWNER))
+
+
+def test_a_machine_account_that_gained_and_lost_an_account_takes_no_tickets(network):
+    net, _ = network
+    members = {OWNER}
+    net.members = lambda: set(members)
+    box = connect(net, owner=MACHINE_ACCOUNT)
+    signed = Actor(
+        "agent",
+        f"machine-{MACHINE_ACCOUNT}",
+        owner=MACHINE_ACCOUNT,
+        session="s-workstation-example",
+        verified_workstation=True,
+    )
+    net.register(signed, {})
+    box = connect(net, owner=MACHINE_ACCOUNT, box=recover(net, box, MACHINE_ACCOUNT))
+    service = dispatch(net, Evidence(), box)
+    members.add(MACHINE_ACCOUNT)
+    authorize(service, box, user=MACHINE_ACCOUNT)
+    row = queue(service)
+    assert services_offers(service, box) == [[row["id"]]]
+    net.workstations.account_removed(MACHINE_ACCOUNT)
+    members.remove(MACHINE_ACCOUNT)
+    assert services_offers(service, box) == [[]]
+    with pytest.raises(Forbidden):
+        service.poll(box["workstation_id"], identity=worker(box, MACHINE_ACCOUNT))

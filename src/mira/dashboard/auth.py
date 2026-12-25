@@ -283,6 +283,10 @@ def create_auth_router(db: AppDatabase) -> APIRouter:
             return JSONResponse(status_code=403, content={"error": "Admin access required"})
         if user_id == user.id:
             return JSONResponse(status_code=400, content={"error": "Cannot delete yourself"})
+        removed = next((u.username for u in db.list_users() if u.id == user_id), "")
+        if removed:
+            # Before the removal: if this fails, the account stays and can be removed again.
+            _close_machine_ownership(removed)
         db.delete_user(user_id)
         return {"ok": True}
 
@@ -297,6 +301,15 @@ def create_auth_router(db: AppDatabase) -> APIRouter:
         return {"ok": True}
 
     return router
+
+
+def _close_machine_ownership(username: str) -> None:
+    """A removed account may not keep its workstation as a shared machine's own account."""
+    from mira.registry import get_registry
+    from mira.registry.agent_network import get_network
+
+    if get_registry(create=False) is not None:
+        get_network().workstations.account_removed(username)
 
 
 def _verified_workstation(token: str) -> str:
