@@ -489,7 +489,9 @@ function Page({ roadmap, page, onBack }: { roadmap: string; page: InitiativePage
                   {s.shipped_on ? usedBy(s.proof) : "Not shipped"}
                 </span>
                 <span className="m">{lastSeen(s, asOf)}</span>
-                <span className="m" title={levelText(s.proof)}>{levelText(s.proof) || "Not defined"}</span>
+                <span className="m" title={levelText(s.proof)}>
+                  {levelText(s.proof.brands_needed ? { ...s.proof, level: "" } : s.proof) || "Not defined"}
+                </span>
               </Pick>
             ))}
           </>
