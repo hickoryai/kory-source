@@ -144,7 +144,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   from the server; other servers end it at its next statement or commit, and an
   older PostgreSQL also cancels a statement still running at the limit.
   Schema migrations have no limit. An import that needs longer than this for one
-  batch now fails and stores nothing from that batch. At startup a server waits
+  batch now fails and stores nothing from that batch. A session import commits a
+  long transcript in slices of about a minute, so a cut run goes on from the last
+  slice; until it finishes, only part of that transcript's decisions are stored.
+  One decision that alone passes the limit fails, and the log names the
+  transcript and the decision's number. At startup a server waits
   at most 30 seconds for another's schema lock, then opens the registry on a
   later use.
 - **An abandoned database session no longer keeps its locks.** PostgreSQL now

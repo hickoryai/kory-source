@@ -11,6 +11,7 @@ import re
 import shutil
 import sqlite3
 import sys
+import time
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
@@ -28,12 +29,14 @@ from mira.registry.access import (
 )
 from mira.registry.attribution import Attribution, tool_attribution
 from mira.registry.busy import RegistryBusy
+from mira.registry.db import WriteHeldTooLong
 from mira.registry.decision_passages import Passage, nominate
 from mira.registry.imports import (
     IMPORT_ACTOR_SUB,
     Candidate,
     ImportRuns,
     materialize,
+    read_cursors,
     record_cursor,
 )
 from mira.registry.model import RegistryError
@@ -64,6 +67,13 @@ IMPORTER = "session_history"
 VERSION = "1"
 # Attempts to store one transcript when the database ends a deadlock.
 STORE_ATTEMPTS = 3
+# A transcript is committed in slices of about this long, so that a long one
+# stays under the registry's limit on a write transaction.
+SLICE_SECONDS = 60.0
+# The ``registry_sync_state`` source of a transcript that is stored in part. One
+# row per evidence id: ``watermark`` counts the candidates stored and
+# ``after_cursor`` is the digest of the candidate list they were counted in.
+PARTIAL = "session_history_partial"
 logger = logging.getLogger(__name__)
 SYSTEMS = ("kory_code_session", "agent_memory", "offbox_session")
 EVENT_TYPES = ("user", "text")
@@ -757,9 +767,16 @@ class SessionHistoryImporter:
             )
         return existing
 
+    def _partial(self) -> dict[str, tuple[int, str]]:
+        """``{evidence_id: (candidates stored, their list's digest)}`` of unfinished transcripts."""
+        return {
+            stream: (int(row["watermark"]), row["cursor"])
+            for stream, row in read_cursors(self.registry, PARTIAL).items()
+        }
+
     def _new_files(self, files: list[BundleEntry], namespace: str) -> list[BundleEntry]:
         ids = [file.evidence_id(namespace) for file in files]
-        existing = self._existing_evidence(ids)
+        existing = self._existing_evidence(ids) - self._partial().keys()
         pending = [
             file
             for file, evidence_id in zip(files, ids, strict=True)
@@ -773,6 +790,10 @@ class SessionHistoryImporter:
         self, entries: list[BundleEntry], namespace: str
     ) -> dict[str, tuple[str, int]]:
         previous = {}
+        # A transcript stored in part is not yet read: its resume classifies
+        # the same text as the run that began it.
+        partial = tuple(self._partial())
+        skip = f" AND evidence_id NOT IN ({', '.join('?' for _ in partial)})" if partial else ""
         for system in SYSTEMS:
             ids = [
                 f"{namespace}/{entry.source_id}"
@@ -789,11 +810,11 @@ class SessionHistoryImporter:
                     " SELECT evidence_id, ROW_NUMBER() OVER (PARTITION BY source_id"
                     " ORDER BY observed_at DESC, evidence_id DESC) AS position"
                     " FROM registry_source_revisions WHERE source_system = ?"
-                    f" AND source_type = 'transcript' AND source_id IN ({marks})"
+                    f" AND source_type = 'transcript' AND source_id IN ({marks}){skip}"
                     ") SELECT rev.source_id, rev.content_sha256, LENGTH(rev.original_text)"
                     " FROM ranked JOIN registry_source_revisions rev USING (evidence_id)"
                     " WHERE ranked.position = 1",
-                    (system, *batch),
+                    (system, *batch, *partial),
                 )
                 previous.update((source_id, (checksum, size)) for source_id, checksum, size in rows)
         return previous
@@ -1015,31 +1036,75 @@ class SessionHistoryImporter:
         candidates: list,
         unresolved: int,
     ) -> tuple[dict, Counter[str]] | None:
-        """Store one transcript, all of it or nothing. None when it is already stored.
+        """Store one transcript, a slice at a time. None when it is already stored.
+
+        Each slice commits with its count of candidates done, so a run that is
+        cut goes on from the last slice. Until the last one, the transcript's
+        decisions are only partly there.
+        """
+        counts: Counter[str] = Counter()
+        run = None
+        done = False
+        while not done:
+            step = self._store_slice(namespace, run_id, entry, file, candidates, unresolved)
+            if step is None:
+                # Another importer finished it between two of these slices.
+                break
+            run, page_counts, done = step
+            counts.update(page_counts)
+        return None if run is None else (run, counts)
+
+    def _store_slice(
+        self,
+        namespace: str,
+        run_id: str,
+        entry: BundleEntry,
+        file: BundleFile,
+        candidates: list,
+        unresolved: int,
+    ) -> tuple[dict, Counter[str], bool] | None:
+        """One transaction of a transcript: all of it or nothing. True when it was the last.
 
         The database can end this transaction to break a deadlock with another
-        importer. Nothing of the transcript is stored then, so it starts again.
+        importer. Nothing of the slice is stored then, so it starts again.
         """
         for attempt in range(1, STORE_ATTEMPTS + 1):
+            # The first candidate of this slice and the one being stored.
+            position = [0, 0]
             try:
                 with self._lock(namespace):
                     if not self._new_files([entry], namespace):
                         return None
                     run = self.runs.get(run_id)
+                    done = True
                     with self.runs.page(run, self.access) as page_counts:
-                        page_counts["files_read"] += 1
-                        page_counts["excluded_events"] += file.excluded
                         if unresolved:
                             page_counts["passages_unresolved"] += unresolved
                             page_counts["transcripts_deferred"] += 1
                         else:
-                            self._record(run, file, candidates, page_counts)
-                            run["next_checkpoint"] = {"evidence_id": file.revision.evidence_id}
-                return run, page_counts
+                            done = self._record(run, file, candidates, page_counts, position)
+                            if done:
+                                run["next_checkpoint"] = {"evidence_id": file.revision.evidence_id}
+                        if done:
+                            page_counts["files_read"] += 1
+                            page_counts["excluded_events"] += file.excluded
+                return run, page_counts, done
+            except WriteHeldTooLong:
+                logger.error(
+                    "Transcript %s: the write limit ended the slice that began at candidate %d, "
+                    "while on candidate %d of %d",
+                    entry.source_id,
+                    position[0] + 1,
+                    position[1] + 1,
+                    len(candidates),
+                )
+                raise
             except RegistryBusy:
                 if attempt == STORE_ATTEMPTS:
                     raise
-                logger.warning("A transcript met a deadlock and starts again (%d)", attempt)
+                logger.warning(
+                    "A transcript met a deadlock and starts its slice again (%d)", attempt
+                )
         return None
 
     def _interrupted(self, exc: BaseException) -> str:
@@ -1049,62 +1114,98 @@ class SessionHistoryImporter:
             line += f" (source {self.failure_source})"
         return line
 
-    def _record(self, run: dict, file: BundleFile, candidates: list, counts: Counter[str]) -> None:
+    def _record(
+        self,
+        run: dict,
+        file: BundleFile,
+        candidates: list,
+        counts: Counter[str],
+        position: list[int],
+    ) -> bool:
+        """Store the next slice of a transcript's candidates. True when all are stored."""
+        started = time.monotonic()
         corpus = (run["corpus_id"], run["policy_version"])
         rev = file.revision
+        listed = digest(_json_bytes([[c.start, c.end, c.quote] for c in candidates]))
         eid, created = self.store.record_revision(rev, corpus=corpus, run_id=run["run_id"])
-        if not created:
-            return
-        counts["stored_evidence"] += 1
-        attribution = Attribution("source_account", eid)
-        file._session_fields(attribution, include_model=True)
-        self.store.record_attributions(
-            [
-                attribution,
-                tool_attribution("importer", eid, identity=IMPORT_ACTOR_SUB, version=VERSION),
-            ],
-            corpus_id=corpus[0],
+        first = 0
+        if created:
+            counts["stored_evidence"] += 1
+            attribution = Attribution("source_account", eid)
+            file._session_fields(attribution, include_model=True)
+            self.store.record_attributions(
+                [
+                    attribution,
+                    tool_attribution("importer", eid, identity=IMPORT_ACTOR_SUB, version=VERSION),
+                ],
+                corpus_id=corpus[0],
+            )
+        else:
+            stored = self._partial().get(eid)
+            if stored is None:
+                return True
+            # A count only means something in the list it was taken from. Another
+            # list starts over; a quote already stored is not stored twice.
+            first = stored[0] if stored[1] == listed else 0
+            # A revision never changes: check quotes against this text instead
+            # of reading a long transcript back for each one.
+            self.store._written = {eid: rev.original_text}
+        position[:] = [first, first]
+        for index in range(first, len(candidates)):
+            position[1] = index
+            self._record_candidate(run, file, eid, candidates[index], counts)
+            if index + 1 < len(candidates) and time.monotonic() - started >= SLICE_SECONDS:
+                record_cursor(self.registry, PARTIAL, eid, watermark=index + 1, cursor=listed)
+                return False
+        self.registry.db.execute(
+            "DELETE FROM registry_sync_state WHERE source_system = ? AND stream = ?", (PARTIAL, eid)
         )
-        for candidate in candidates:
-            self.store.validate_quote(eid, candidate.quote, candidate.start, candidate.end)
-            span = next(
-                (
-                    span
-                    for span in file.spans
-                    if span.start <= candidate.start < candidate.end <= span.end
-                ),
-                None,
-            )
-            if file.spans and span is None:
-                raise QuoteMismatch("quote must lie within one transcript event")
-            author = file.author(span, candidate.start, candidate.end)
-            if author.values.get("actor_kind") == "human" and self.user:
-                # A person's words in a session are its owner's: the admitted subject.
-                author.set("original_identity", self.user, "stated", pointer="manifest.user")
-            touch = rev.original_text[span.start : span.end] if span is not None else ""
-            ids = materialize(
-                self.registry,
-                run=run,
-                ctx=self.access,
-                source_system=rev.source_system,
-                evidence_id=eid,
-                source_url="",
-                repo=file.meta.get("repo", ""),
-                candidates=[candidate],
-                attributions=[author],
-                counts=counts,
-                identity=rev.source_id,
-                occurred_at=span.timestamp if span else 0,
-                ticket=file.meta.get("ticket", ""),
-                session_history=True,
-                touch_text=touch,
-                store=self.store,
-            )
-            if not ids:
-                raise RegistryError("could not materialize a session decision")
-            author.object_id = ids[0]
-            author.decision_revision = 1
-            self.store.record_attributions([author], corpus_id=corpus[0])
+        return True
+
+    def _record_candidate(
+        self, run: dict, file: BundleFile, eid: str, candidate: Any, counts: Counter[str]
+    ) -> None:
+        corpus = (run["corpus_id"], run["policy_version"])
+        rev = file.revision
+        self.store.validate_quote(eid, candidate.quote, candidate.start, candidate.end)
+        span = next(
+            (
+                span
+                for span in file.spans
+                if span.start <= candidate.start < candidate.end <= span.end
+            ),
+            None,
+        )
+        if file.spans and span is None:
+            raise QuoteMismatch("quote must lie within one transcript event")
+        author = file.author(span, candidate.start, candidate.end)
+        if author.values.get("actor_kind") == "human" and self.user:
+            # A person's words in a session are its owner's: the admitted subject.
+            author.set("original_identity", self.user, "stated", pointer="manifest.user")
+        touch = rev.original_text[span.start : span.end] if span is not None else ""
+        ids = materialize(
+            self.registry,
+            run=run,
+            ctx=self.access,
+            source_system=rev.source_system,
+            evidence_id=eid,
+            source_url="",
+            repo=file.meta.get("repo", ""),
+            candidates=[candidate],
+            attributions=[author],
+            counts=counts,
+            identity=rev.source_id,
+            occurred_at=span.timestamp if span else 0,
+            ticket=file.meta.get("ticket", ""),
+            session_history=True,
+            touch_text=touch,
+            store=self.store,
+        )
+        if not ids:
+            raise RegistryError("could not materialize a session decision")
+        author.object_id = ids[0]
+        author.decision_revision = 1
+        self.store.record_attributions([author], corpus_id=corpus[0])
 
 
 def _reattribute(access: AccessContext, user: str, bundle: Path, *, apply: bool) -> dict:
