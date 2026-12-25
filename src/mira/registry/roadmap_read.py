@@ -439,13 +439,20 @@ class View:
                         for p in proofs.get(row_id, [])
                         if p["at"]
                     ],
-                    tests=[
-                        rs.UserTest(
-                            self._on(t["at"]), t["result"] == "pass", t["tester"], t["note"]
-                        )
-                        for t in sorted(tests.get(row_id, []), key=lambda t: t["at"])
-                        if t["at"]
-                    ],
+                    tests=sorted(
+                        (
+                            rs.UserTest(
+                                self._on(t["at"]),
+                                t["result"] == "pass",
+                                t["tester"],
+                                t["note"],
+                                t["at"],
+                            )
+                            for t in tests.get(row_id, [])
+                            if t["at"]
+                        ),
+                        key=rs.test_order,
+                    ),
                     moves=[
                         (self._on(m["at"]), _required(m["from"]), _required(m["to"]))
                         for m in sorted(moves.get(row_id, []), key=lambda m: m["at"])

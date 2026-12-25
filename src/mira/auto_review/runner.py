@@ -50,7 +50,12 @@ from mira.auto_review.poster import (
 )
 from mira.auto_review.result_codec import load_result
 from mira.auto_review.review_check import ReviewCheckPublisher
-from mira.auto_review.reviewer_routing import commit_companies, legacy_company, review_routing
+from mira.auto_review.reviewer_routing import (
+    commit_companies,
+    legacy_company,
+    line_excludes,
+    review_routing,
+)
 from mira.auto_review.store import (
     POST_TRANSIENT_FAILED_CODE,
     PROVIDER_ERROR_CODE,
@@ -330,6 +335,8 @@ def _answered_payload(work: AutoReviewWork) -> dict[str, Any]:
             payload.setdefault("conversation_id", work.conversation_id)
         return payload
     payload = {"text": work.text, "actual_model": work.actual_model}
+    if work.request_id:
+        payload["work_id"] = work.id
     if work.usage_json:
         payload["usage"] = json.loads(work.usage_json)
     if work.model_resolution_json:
@@ -821,6 +828,23 @@ def _provider_outage_code(exc: BaseException, *, seat_only: bool = False) -> str
     return None
 
 
+def _saved_answers(store: AutoReviewStore, request_id: str) -> Any:
+    """What earlier runs of this request answered. Unreadable rows only cost new calls."""
+    from mira.llm.kory import SavedAnswer, SavedAnswers, review_skill_line
+
+    try:
+        kept = [SavedAnswer(*row) for row in store.kept_answers(request_id)]
+    except Exception:
+        logger.warning("auto review saved answers unreadable request=%s", request_id, exc_info=True)
+        kept = []
+    return SavedAnswers(
+        kept,
+        keep=store.keep_answer,
+        # Read at each call: a gate review can move to a route that excludes more.
+        excluded=lambda model: line_excludes(review_skill_line.get() or "", model),
+    )
+
+
 async def _review(
     store: AutoReviewStore,
     req: AutoReviewRequest,
@@ -833,6 +857,8 @@ async def _review(
     reviewing_delta: bool,
 ) -> Any:
     """Run the engine on the frozen head. None when the review tried to write."""
+    from mira.llm.kory import saved_answers
+
     engine = engine_factory(provider, seat_transport(store, req.id))
     usage = review_usage.ReviewUsage()
     counting = review_usage.current.set(usage)
@@ -852,7 +878,19 @@ async def _review(
         if section and section_for_head(pr_info.description, pr_info.head_sha) is None:
             body = (pr_info.description or "").rstrip()
             pr_info = replace(pr_info, description=f"{body}\n\n{section}" if body else section)
-        result = await engine.review_snapshot(pr_info, diff_text, **kwargs)
+        saved = await asyncio.to_thread(_saved_answers, store, req.id)
+        reusing = saved_answers.set(saved)
+        try:
+            result = await engine.review_snapshot(pr_info, diff_text, **kwargs)
+        finally:
+            # The decision check below asks afresh every time.
+            saved_answers.reset(reusing)
+            logger.info(
+                "auto review answers request=%s reused=%d asked=%d",
+                req.id,
+                saved.reused,
+                saved.asked,
+            )
         await attach_review_decisions(
             engine, reader, snapshot, snapshot.diff_text, result, required=req.role == "gate"
         )

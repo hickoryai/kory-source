@@ -438,6 +438,13 @@ def _sync_links(
                 counts["kept"] += 1
 
 
+def _mark_changed(old: dict, flag: int) -> bool:
+    """Whether a load should write the file's "proposed" flag over the stored mark."""
+    if old["file_proposed"] < 0:  # not recorded yet: the mark may have been cleared in place
+        return not flag
+    return old["file_proposed"] != flag
+
+
 ITEM_HISTORY = (
     ("roadmap_briefs", "item_id"),
     ("roadmap_proofs", "item_id"),
@@ -666,6 +673,7 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
         "due_on",
         "file_on",
         "proposed",
+        "file_proposed",
         "shipped_at",
         "sort_order",
         "dropped",
@@ -695,6 +703,7 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
                 "due_on": item["date"],
                 "file_on": item["date"],
                 "proposed": item["proposed"],
+                "file_proposed": item["proposed"],
             }
         else:
             if old["file_owner"] != item["owner"]:
@@ -705,8 +714,11 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
             if moved:
                 values["due_on"] = values["file_on"] = item["date"]
             # A date the app moved keeps its own "proposed" mark until the file moves.
+            # The file's flag is noted only when this load can act on it.
             if moved or old["due_on"] == item["date"]:
-                values["proposed"] = item["proposed"]
+                values["file_proposed"] = item["proposed"]
+                if moved or _mark_changed(old, item["proposed"]):
+                    values["proposed"] = item["proposed"]
             if moved and old["due_on"] != item["date"]:
                 _date_move(db, old["id"], old["due_on"], item["date"], actor, now)
                 report["moved_dates"].append(
@@ -824,10 +836,13 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
         "due_on",
         "file_on",
         "proposed",
+        "file_proposed",
         "journey_json",
         "decision_question",
         "decision_owner",
         "decision_result",
+        "decided_question",
+        "decided_result",
         "sort_order",
         "dropped",
     )
@@ -846,7 +861,23 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
             "sort_order": ms["order"],
             "dropped": 0,
         }
-        dated = {"due_on": ms["date"], "file_on": ms["date"], "proposed": ms["proposed"]}
+        dated = {
+            "due_on": ms["date"],
+            "file_on": ms["date"],
+            "proposed": ms["proposed"],
+            "file_proposed": ms["proposed"],
+        }
+        # A stored result stays with the question it answered: it is set aside when
+        # the question changes and comes back when the question does.
+        if old and old["decision_question"] != ms["question"]:
+            returns = old["decided_question"] == ms["question"]
+            back = old["decided_result"] if returns else ""
+            values["decision_result"] = back
+            if old["decision_result"]:
+                values["decided_question"] = old["decision_question"]
+                values["decided_result"] = old["decision_result"]
+            elif back:
+                values["decided_question"] = values["decided_result"] = ""
         if old is None:
             values |= {"roadmap_id": roadmap_id, "milestone_key": ms["key"], **dated}
         elif old["file_on"] != ms["date"]:
@@ -857,11 +888,15 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
                     {"milestone": ms["key"], "from": old["due_on"], "to": ms["date"]}
                 )
         elif old["due_on"] == ms["date"]:
-            values["proposed"] = ms["proposed"]
+            values["file_proposed"] = ms["proposed"]
+            if _mark_changed(old, ms["proposed"]):
+                values["proposed"] = ms["proposed"]
         _upsert(db, "roadmap_milestones", "rdq", old, values, counts["milestones"])
     for key, row in have.items():
-        if row["decision_result"] or db.execute(
-            "SELECT 1 FROM roadmap_date_moves WHERE subject_id = ?", [row["id"]]
+        if (
+            row["decision_result"]
+            or row["decided_result"]
+            or db.execute("SELECT 1 FROM roadmap_date_moves WHERE subject_id = ?", [row["id"]])
         ):
             report["kept_milestones"].append(key)
             if not row["dropped"]:

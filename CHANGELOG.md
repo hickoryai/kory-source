@@ -11,6 +11,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Roadmap Overview and Initiatives.** The Roadmap page shows Today, four
   answers, a timeline, the company initiative table, fleets, a filtered
   initiative list, a side panel and a page per initiative.
+- **A review that runs again keeps the answers it already has.** After a model
+  failure or a release, the next run of the same request reuses its saved model
+  answers and asks only for the rest. A new commit, a new request, an unusable
+  answer and the decision check always ask the model. The new column
+  `auto_review_work.replay_key` is added at startup. See
+  `docs/review-pipeline.md`.
 - **Roadmap data, states and read API.** Roadmaps with nested initiatives, dated
   checkpoints and deliverables, milestones and needs load from a file
   (`python -m mira.registry.roadmap_import`, with `--dry-run`). One state
@@ -153,6 +159,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Code, a save from a turn the person interrupted no longer supports a claim in
   the next turn. A client that sends no `prompt_id` works as before. See
   `docs/shared-tooling.md`.
+- **The shared hooks read four more command forms.** They now see a copy made with
+  `cp -r -f`, a `chmod` mode that starts with a dash such as `-r`, and a command
+  behind `env -u NAME`. They follow `cd -`, `popd` and a `pushd` with no folder to
+  the folder the command came from. Where that is not certain, the end of the path
+  is compared with this repository.
 - **A decision search reads each cited source once.** To learn that a kept answer
   still holds, a search on PostgreSQL looked up a cited source again for every
   decision that quotes it. An import leaves an attribution on its source for each
@@ -167,6 +178,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   recovered, not in a second group with the machine's name. The signed machine
   and owner must both match. A workstation that never completed recovery has no
   verified link and is listed as before. See `docs/agent-network.md`.
+- **A roadmap reload no longer undoes changes made in place.** A cleared
+  `proposed` mark stays cleared until the file's own flag changes, and a stored
+  decision result no longer settles a changed question (migration 041). User
+  tests of one day are read in one order.
 - **A lost Linear connection no longer reads as a failed save.** When the
   connection drops after a ticket edit was sent, the answer now says the edit may
   have been saved and to check the ticket in Linear. A connection that was never

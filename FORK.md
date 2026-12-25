@@ -1349,6 +1349,8 @@ Roadmaps, their states and their read routes, in the `registry` package.
 
 - `src/mira/registry/roadmap_state.py`, `roadmap_import.py`, `roadmap_read.py`,
   `roadmap_api.py` (new) and `migrations/040_roadmap.sql` (`roadmap_*` tables).
+- `migrations/041_roadmap_reload.sql` (new): four additive columns, so a reload
+  keeps a cleared `proposed` mark and ties a decision result to its question.
 - `src/mira/registry/model.py`: `reaches`, the cycle walk that `blocks` links and
   roadmap needs share. `service.py` calls it.
 - `src/mira/registry/__init__.py`: mounts the routes; the hourly job writes
@@ -1359,3 +1361,17 @@ Roadmaps, their states and their read routes, in the `registry` package.
   (HAI-16528).
 
 No upstream file changes.
+
+## Keep finished answers when a review runs again (HAI-16541)
+
+A review that went back to the queue asked its models for everything again.
+
+- `src/mira/llm/kory.py`: `SavedAnswers` and `answer_key`. A call takes a saved
+  answer to the same question before it asks.
+- `src/mira/auto_review/store.py`: the `replay_key` column of `auto_review_work`,
+  `keep_answer` and `kept_answers`.
+- `src/mira/auto_review/runner.py`: `_review` supplies the saved answers and logs
+  the counts. The decision check runs without them.
+- `src/mira/auto_review/reviewer_routing.py`: `line_excludes`.
+- `src/mira/core/passes.py`: a lookup that an earlier run counted is not counted
+  again.
