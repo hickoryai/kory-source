@@ -266,6 +266,29 @@ def test_a_session_that_changes_items_leaves_the_old_work_behind(lib):
     assert view_of(lib).pulls["dl-shelf"] == []
 
 
+@pytest.mark.parametrize("alone", [False, True])
+@pytest.mark.parametrize("through", [["library/dl-shelf"], ["", "library/dl-shelf"]])
+@pytest.mark.parametrize("later", [{"pr": "#9"}, {"ticket": "LIB-901"}])
+def test_a_later_renewal_links_nothing_from_the_item_left(lib, alone, through, later):
+    net = AgentNetwork(lib.db, clock=lib.clock)
+    who = Actor("agent", "box-1", owner="pat@example.com")
+    first = {"ticket": TICKET, "repo": REPO, "pr": "#7", "roadmap_item": NAME}
+    said = net.register(who, first)
+    held = {"session_id": said["session_id"], "lease": said["lease"]}
+
+    def renew(fields):
+        args = {**held, **fields}
+        if not (alone and net.renew_alone(who, args)):
+            net.renew(who, args)
+
+    for item in through:
+        renew({"roadmap_item": item})
+    renew(later)
+    pull(lib, branch="tidy")
+    assert TICKET.lower() not in view_of(lib).work["dl-shelf"]
+    assert view_of(lib).pulls["dl-shelf"] == []
+
+
 def test_a_full_merge_sha_replaces_a_reported_short_one(lib):
     link(lib)
     pull(lib)

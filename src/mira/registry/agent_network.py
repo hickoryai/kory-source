@@ -1072,7 +1072,7 @@ class AgentNetwork:
         from mira.registry.repository_scope import bind_endpoint
 
         said = {**row, **changes}
-        if said["roadmap_item"] and any(
+        if (row["roadmap_item"] or said["roadmap_item"]) and any(
             said[name] != row[name] for name in ("roadmap_item", "ticket", "pr")
         ):
             return False  # ``renew`` links what the session now reports.
@@ -1129,15 +1129,15 @@ class AgentNetwork:
                     args.get("launch_request", launch), workstation_id, row["id"]
                 )
                 changes["launch_request"] = launch
+            left = row["roadmap_item"]
+            if left and changes.get("roadmap_item", left) != left:
+                # The stored ticket and pull request belong to the item it left.
+                changes = {"ticket": "", "pr": ""} | changes
             expires = self._extend(row, changes)
             if launch and "launch_request" in changes:
                 self.workstations.bind_launch(launch, row["id"])
         if {"roadmap_item", "ticket", "pr"} & changes.keys():
-            said = {**row, **changes}
-            if row["roadmap_item"] and said["roadmap_item"] != row["roadmap_item"]:
-                # The stored ticket and pull request belong to the item it left.
-                said |= {name: changes.get(name, "") for name in ("ticket", "pr")}
-            self._note_roadmap_item(said)
+            self._note_roadmap_item({**row, **changes})
         return self._renewed(row, expires, workstation_id, launch)
 
     def _extend(self, row: dict, changes: dict | None = None) -> float:
