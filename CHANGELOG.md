@@ -8,6 +8,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Roadmap milestones, work packets and write actions.** The Roadmap page gets
+  the Milestones view and a work packet page, with prepared chat messages for
+  each action. New agent tools read a roadmap and change owners, dates, work
+  packets, briefs, user tests, milestone decisions and measures, each with an
+  access check and an audit row (migration 042). See `docs/roadmap.md`.
 - **Roadmap Overview and Initiatives.** The Roadmap page shows Today, four
   answers, a timeline, the company initiative table, fleets, a filtered
   initiative list, a side panel and a page per initiative.

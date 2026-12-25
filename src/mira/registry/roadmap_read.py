@@ -910,6 +910,7 @@ def milestone_summary(view: View, key: str) -> dict:
         "deliverables": len(found["items"]),
         "in_use": found["in_use"],
         "briefs_approved": briefs,
+        "steps": [view._step(k) for k in found["items"]],
         "late": found["late"],
         "forecast": found["forecast"],
         "track": found["track"].as_dict(),
@@ -1364,6 +1365,7 @@ def initiative_page(view: View, key: str, access: AccessContext, fleet: dict) ->
         **_head(view),
         "neighbors": None if beside is None else {"previous": beside[0], "next": beside[1]},
         "milestone_decisions": decided,
+        "needs_types": _needs_types(view, initiative=key),
         "initiative": {
             **view.initiative(key, needs, changed, fleet),
             "sponsor": sponsor,
@@ -1486,6 +1488,21 @@ def milestone_row(view: View, key: str) -> str:
     return found[0][0]
 
 
+def _needs_types(view: View, **match: str) -> list[str]:
+    """The "Needs you" types of one initiative or milestone, for its actions."""
+    ((field, key),) = match.items()
+    rows = view.rm.needs_you()
+    return list(dict.fromkeys(r["type"] for r in rows if r.get(field) == key and not r.get("item")))
+
+
+def _item_needs(view: View, key: str) -> list[str]:
+    """The same for one item, which also needs an owner when it has none."""
+    found = [r["type"] for r in view.rm.needs_you() if r.get("item") == key]
+    if not view.rm.owner_of(key) and not view.rm.state(key).live:
+        found.append("No owner")
+    return list(dict.fromkeys(found))
+
+
 def milestones(view: View) -> dict:
     return {**_head(view), "milestones": _timeline(view)}
 
@@ -1499,6 +1516,7 @@ def milestone_page(view: View, key: str, fleet: dict) -> dict:
     return {
         **_head(view),
         "milestone": milestone_summary(view, key),
+        "needs_types": _needs_types(view, milestone=key),
         "journey": [
             {
                 "title": step["title"],
@@ -1600,6 +1618,11 @@ def packet(view: View, key: str, access: AccessContext, fleet: dict) -> dict:
         "item": view.item(key),
         "moves": [{"on": on, "from": a, "to": b} for on, a, b in item.moves],
         "forecast": None if z.shipped else rm.forecast(key),
+        "verdicts": {
+            "track": rm.track(item.initiative).as_dict(),
+            "target": rm.target(item.initiative).as_dict(),
+        },
+        "needs_types": _item_needs(view, key),
         "journey_step": step,
         "ready": 5 - len(missing),
         "missing": missing,

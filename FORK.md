@@ -1361,3 +1361,20 @@ Roadmaps, their states and their read routes, in the `registry` package.
   (HAI-16528).
 
 No upstream file changes.
+
+## Roadmap changes (HAI-16532)
+
+The Milestones view, the work packet page and the agent tools that change a
+roadmap.
+
+- `src/mira/registry/roadmap_write.py`, `roadmap_tools.py` and
+  `migrations/042_roadmap_actions.sql` (new): `roadmap_events` and four additive
+  columns on `roadmap_briefs` and `roadmap_initiatives`.
+- `src/mira/registry/mcp.py`: lists and dispatches the roadmap tools.
+- `src/mira/registry/roadmap_read.py`, `roadmap_state.py`, `roadmap_import.py`,
+  `roadmap_api.py`: packet history and versions, sent-back briefs, and a reload
+  that keeps what a tool changed.
+- `ui/mira/src/pages/roadmap-{actions,milestones,packet}.tsx`,
+  `roadmap-chat.ts` and `roadmap-packet.css` (new).
+
+No upstream file changes.
