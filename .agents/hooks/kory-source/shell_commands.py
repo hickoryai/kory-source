@@ -29,11 +29,15 @@ _WRAPPER_VALUES = {
     "timeout": {"-s", "-k"},
     "xargs": {"-I", "-n", "-P", "-L", "-d"},
 }
+# The folder ``env`` runs its command in: -CDIR, -C DIR, --chdir=DIR or --chdir DIR. GNU takes
+# the start of a long name too.
+_ENV_FOLDER = re.compile(r"-[iv0]*C(?P<short>.*)|--c(?:h(?:d(?:ir?)?)?)?(?P<long>=.*)?", re.S)
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 _INTERPRETER = re.compile(r"(?:python|pypy|node|deno|bun|ruby|perl|php|uv)[\d.]*")
 _REMOVERS = {"rm", "rmdir", "unlink", "shred", "trash"}
 # A mode such as -r or -022, also after options in one word. ``_plain`` drops it as an option.
 _DASH_MODE = re.compile(r"-[RcfvhHLP]*[rwxXstugoa,+=0-7]")
+_REFERENCE = re.compile(r"--ref(?:e(?:r(?:e(?:n(?:ce?)?)?)?)?)?(=.*)?", re.S)
 _COPIERS = {"cp", "install", "ln", "rsync"}
 _ROOT_COMMAND = "git rev-parse --show-toplevel"
 
@@ -334,14 +338,22 @@ def parse(text: str, names: dict[str, str]) -> list[Command]:
     return _Reader(text, names).read()
 
 
-def _unwrap(words: list[str]) -> list[str]:
+def _unwrap(words: list[str], folder: str = "") -> tuple[list[str], str]:
+    """A command without its wrappers, and the folder it runs in when the shell is in ``folder``."""
     while words and (name := os.path.basename(words[0])) in _WRAPPERS:
-        words = words[1:]
+        words, start = words[1:], folder
         while words and (words[0].startswith("-") or _ASSIGN.fullmatch(words[0])):
-            words = words[2 if words[0] in _WRAPPER_VALUES.get(name, ()) else 1 :]
+            size = 2 if words[0] in _WRAPPER_VALUES.get(name, ()) else 1
+            if name == "env" and (into := _ENV_FOLDER.fullmatch(words[0])):
+                to = into["short"] or (into["long"] or "")[1:]
+                if not into["short"] and into["long"] is None:
+                    to, size = "".join(words[1:2]), 2
+                # The last one counts. An unknown folder may be anywhere, not only below this one.
+                folder = to if to.startswith(UNKNOWN) else os.path.join(start, to)
+            words = words[size:]
         if name == "timeout":
             words = words[1:]
-    return words
+    return words, folder
 
 
 def _plain(args: list[str]) -> list[str]:
@@ -380,6 +392,22 @@ def _find(args: list[str]) -> list[tuple[str, str]]:
     return [("find:" + "\n".join(names), start) for start in args[:stop] or ["."]]
 
 
+def _chmod(args: list[str]) -> list[str]:
+    """The files of a ``chmod``: all its arguments but the mode, which may be ``--reference``."""
+    cut = args.index("--") if "--" in args else len(args)
+    options, has_mode = [], False
+    left = iter(args[:cut])
+    for word in left:
+        if found := _REFERENCE.fullmatch(word):
+            has_mode = True
+            if found[1] is None:
+                next(left, None)  # The file whose mode it takes.
+        else:
+            has_mode = has_mode or bool(_DASH_MODE.match(word))
+            options.append(word)
+    return _plain(options + args[cut:])[0 if has_mode else 1 :]
+
+
 def _operations(words: list[str]) -> list[tuple[str, str]]:
     name, args = os.path.basename(words[0]), words[1:]
     if name in _REMOVERS:
@@ -404,9 +432,7 @@ def _operations(words: list[str]) -> list[tuple[str, str]]:
     if name == "dd":
         return [("write", a[3:]) for a in args if a.startswith("of=")]
     if name == "chmod":
-        options = args[: args.index("--")] if "--" in args else args
-        dashed = any(map(_DASH_MODE.match, options))
-        return [("chmod", a) for a in _plain(args)[0 if dashed else 1 :]]
+        return [("chmod", a) for a in _chmod(args)]
     if name == "find":
         return _find(args)
     if name == "git" and args[:1] == ["rm"]:
@@ -420,7 +446,7 @@ def scripts(text: str, depth: int = 0) -> list[str]:
     """The words and input of each interpreter ``text`` runs. Such a program can write by itself."""
     found: list[str] = []
     for command in parse(text, {"HOME": os.path.expanduser("~")}):
-        words = _unwrap(command.words)
+        words, _ = _unwrap(command.words)
         name = os.path.basename(words[0]) if words else ""
         if _INTERPRETER.fullmatch(name):
             found.append("\n".join([*words, command.stdin]))
@@ -541,7 +567,7 @@ def runs(text: str, cwd: str, depth: int = 0) -> list[Run]:
     for command in parse(text, {"HOME": os.path.expanduser("~"), "PWD": cwd}):
         folder = folders.enter(command)
         settled = settled and all(path == "/dev/null" for _, path in command.writes)
-        words = _unwrap(command.words)
+        words, inside = _unwrap(command.words, folder)
         if not words:
             continue
         name = os.path.basename(words[0])
@@ -550,12 +576,12 @@ def runs(text: str, cwd: str, depth: int = 0) -> list[Run]:
         elif name in SHELLS | {"eval"} and depth < 4:
             flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
             script = command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])
-            inner = runs(" ".join(words[1:]) if name == "eval" else script, folder, depth + 1)
+            inner = runs(" ".join(words[1:]) if name == "eval" else script, inside, depth + 1)
             for run in inner:
                 run.settled = run.settled and settled
             found += inner
         else:
-            found.append(Run(words, command.stdin, folder, settled, quoted))
+            found.append(Run(words, command.stdin, inside, settled, quoted))
         writes = name == "curl" and any(re.match(r"-[a-zA-Z]*[oO]|--(?:out|rem)", w) for w in words)
         settled = settled and (name in _READERS or name == "curl" and not writes)
     return found
@@ -564,9 +590,10 @@ def runs(text: str, cwd: str, depth: int = 0) -> list[Run]:
 class Step:
     """One simple command, without its wrappers, and the folder it runs in."""
 
-    def __init__(self, words: list[str], command: Command, folder: str):
-        self.words, self.folder = words, folder
-        self.writes = command.writes
+    def __init__(self, words: list[str], command: Command, folder: str, inside: str):
+        self.words, self.folder = words, inside
+        # The shell opens the redirects in its own folder, not in the one of ``env -C``.
+        self.writes = [(mode, path, folder) for mode, path in command.writes]
         self.output = [(path, folder) for path in command.output]  # Where its output goes.
         self.source, self.pipe = command.source, command.pipe
         self.input = (command.input, folder)  # The file it reads, empty if there is none.
@@ -597,8 +624,8 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
                     near = near[:-1]
                 starts[id(by)] = folders[near]
         here = certain.enter(command)
-        words = _unwrap(command.words)
-        this = Step(words, command, folder)
+        words, inside = _unwrap(command.words, folder)
+        this = Step(words, command, folder, inside)
         if command.onto and not command.output:
             this.output = [(path, starts[id(command.onto)]) for path in command.onto.output]
         if command.fed:
@@ -632,7 +659,7 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
         elif name in SHELLS and depth < 4:
             flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
             script = command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])
-            inner = steps(script, folder, names, depth + 1)
+            inner = steps(script, inside, names, depth + 1)
         for step in inner:
             step.sure = step.sure and this.sure
             if not step.source:
@@ -645,7 +672,7 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
 
 def step_operations(step: Step) -> list[tuple[str, str, str]]:
     """Every ``(mode, path, folder)`` of one command. See ``operations``."""
-    found = [(mode, path, step.folder) for mode, path in step.writes]
+    found = list(step.writes)
     here, words = step.folder, step.words
     if not words:
         return found
