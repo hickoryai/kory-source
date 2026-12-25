@@ -259,7 +259,7 @@ def test_the_stale_test_never_scans_the_table_after_many_saves(reg, monkeypatch)
 
 
 def _unfill(reg: Registry) -> None:
-    """As after migration 045 on a registry with records."""
+    """As after migration 046 on a registry with records."""
     reg.db.execute("UPDATE registry_decisions SET search_indexed_at = -1")
     reg.db.execute("DELETE FROM registry_split_state WHERE name = ?", (search_words.FILLED,))
     search_words._filled_cache.clear()

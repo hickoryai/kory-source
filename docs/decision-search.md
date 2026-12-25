@@ -101,7 +101,7 @@ in scope to its index row instead. Both ways give the same numbers, read in the
 search's own snapshot, and nothing is remembered between searches. The log line has
 `joined=1` when the join ran and `joined=0` when it did not. MySQL always joins.
 
-After the upgrade that adds the column (migration 045), the registry jobs fill it in
+After the upgrade that adds the column (migration 046), the registry jobs fill it in
 batches of 500 that skip rows a save holds, one server at a time. Then they vacuum
 the table once and record that the fill is done. Searches join until then. The fill
 writes every decision's row, which discards the answers of the next section, so each

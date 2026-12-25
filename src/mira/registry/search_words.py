@@ -27,7 +27,7 @@ rows an older release wrote during a rolling deploy) by comparing
 pass completes, searches use the former scan (:func:`ready`). After that,
 searches read current text for any rows that still need indexing.
 
-``registry_decisions.search_indexed_at`` (migration 045) repeats that time on the
+``registry_decisions.search_indexed_at`` (migration 046) repeats that time on the
 decision's own row. A partial index holds the rows where it differs from
 ``updated_at``, so a search learns in one lookup that nothing is stale and counts
 its scope from an index alone (:func:`scope_counts`). MySQL keeps the join.

@@ -78,7 +78,7 @@ def _search_words_on_empty(db: Any) -> None:
 
 
 def _search_count_indexes(db: Any) -> None:
-    """The indexes that a wide search's count reads (migration 045).
+    """The indexes that a wide search's count reads (migration 046).
 
     MySQL has no index-only count over these text columns and keeps the join.
     A registry with no records has nothing to fill, so it counts this way at once.
@@ -97,7 +97,7 @@ def _search_count_indexes(db: Any) -> None:
 
 STEPS: dict[int, Callable[[Any], None]] = {
     20: _search_words_on_empty,
-    45: _search_count_indexes,
+    46: _search_count_indexes,
 }
 _FILE = re.compile(r"^(?P<version>\d{3})_(?P<name>[a-z0-9_]+)\.sql$")
 
