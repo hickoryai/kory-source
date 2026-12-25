@@ -19,6 +19,7 @@ import os
 import re
 import time
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -34,7 +35,6 @@ NOT_READY_SECONDS = 60.0
 LIST_TIMEOUT = 30.0
 ASSIGNMENT_TIMEOUT = 180.0
 MAX_OPEN = 4
-MAX_ASSIGNMENTS = 20
 # The relay needs Source for every step, so it is not asked during an outage.
 SOURCE_FRESH_SECONDS = 120.0
 _ASSIGNMENT_ID = re.compile(r"[0-9a-f]{32}")
@@ -86,6 +86,7 @@ class TicketLoop:
         # IDs that found no free place, oldest first.
         self._waiting: dict[str, None] = {}
         self._said: dict[str, str] = {}
+        self._stopping = False
 
     async def run(self) -> None:
         try:
@@ -97,6 +98,7 @@ class TicketLoop:
                     pause = ROUND_SECONDS
                 await asyncio.sleep(pause)
         finally:
+            self._stopping = True
             for task in self._open.values():
                 task.cancel()
             await asyncio.gather(*self._open.values(), return_exceptions=True)
@@ -145,11 +147,10 @@ class TicketLoop:
         valid = (
             each for each in listed if isinstance(each, str) and _ASSIGNMENT_ID.fullmatch(each)
         )
-        self._start(list(dict.fromkeys(valid))[:MAX_ASSIGNMENTS])
+        self._start(list(dict.fromkeys(valid)))
         return ROUND_SECONDS
 
     def _start(self, ids: list[str]) -> None:
-        self._open = {key: task for key, task in self._open.items() if not task.done()}
         self._said = {
             key: text
             for key, text in self._said.items()
@@ -159,9 +160,22 @@ class TicketLoop:
         self._waiting = {
             key: None for key in (*self._waiting, *ids) if key in ids and key not in self._open
         }
+        self._fill()
+
+    def _fill(self) -> None:
+        """Start waiting IDs while there is a free place."""
+        if self._stopping or not self._source.recent():
+            return
         for key in list(self._waiting)[: MAX_OPEN - len(self._open)]:
             del self._waiting[key]
-            self._open[key] = asyncio.create_task(self._hand_over(key))
+            task = asyncio.create_task(self._hand_over(key))
+            self._open[key] = task
+            task.add_done_callback(partial(self._ended, key))
+
+    def _ended(self, key: str, _task: asyncio.Task[None]) -> None:
+        """Give the place of a finished request to the next ID, not to the next round."""
+        self._open.pop(key, None)
+        self._fill()
 
     async def _hand_over(self, assignment_id: str) -> None:
         """Pass one assignment to the relay. A later round asks again after any failure."""

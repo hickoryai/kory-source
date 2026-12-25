@@ -219,6 +219,36 @@ async def test_at_most_four_requests_are_open_and_the_longest_waiting_is_next(se
     assert relay.most_open == 4
 
 
+async def test_one_round_asks_for_every_listed_ticket(seat, monkeypatch):
+    relay = Relay(ids=[f"{number:032x}" for number in range(1, 26)])
+
+    def listed():
+        monkeypatch.setattr(tickets, "ROUND_SECONDS", 60)  # No second round.
+        return relay.ids
+
+    monkeypatch.setattr(relay, "listed", listed)
+    await seat.run(relay, lambda: len(relay.asked) >= 25)
+    assert relay.asked == relay.ids
+    assert relay.lists == 1
+    assert relay.most_open <= tickets.MAX_OPEN
+
+
+async def test_a_free_place_is_not_filled_during_an_outage_of_source(seat, monkeypatch):
+    relay = Relay(ids=IDS[:7])
+    relay.hang = {key: asyncio.Event() for key in relay.ids}
+    polls = []
+
+    def step():
+        if len(relay.asked) == 4 and not polls:
+            monkeypatch.setattr(SourceSeen, "recent", lambda self: False)
+            relay.hang[IDS[0]].set()
+            polls.append(relay.reviews)
+        return bool(polls) and relay.reviews >= polls[0] + 5
+
+    await seat.run(relay, step)
+    assert relay.asked == IDS[:4]
+
+
 async def test_reviews_go_on_while_the_relay_hangs(seat):
     relay = Relay(ids=IDS[:4])
     relay.hang = {key: asyncio.Event() for key in relay.ids}

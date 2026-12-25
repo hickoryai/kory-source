@@ -323,8 +323,8 @@ The worker calls none of Source's ticket routes and starts no session.
 - Every 20 seconds the worker sends `{}`, then sends each ID that came back. The
   relay settles or reports on an ID it already holds.
 - Each ID is its own request of at most 180 seconds, with at most four open at once
-  and one per ID. An ID that finds no place waits for a later round, oldest first. A
-  request that hangs delays no other ID, no round and no review.
+  and one per ID. The other IDs wait, oldest first, and the next one is sent as soon
+  as a request ends. A request that hangs delays no other ID, no round and no review.
 - An answer that is lost or late is asked for again. The relay's journal returns
   the same session.
 - HTTP 503 or 404 means that the relay is not set up for tickets. The worker logs
