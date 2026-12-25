@@ -128,7 +128,10 @@ workstation may be able to send as another session on that machine.
 
 These credentials grant only the messaging operations above. Dashboard
 access, conversation history, workstation registration and recovery, remote
-starts, and ticket dispatch require their own authorization.
+starts, and ticket dispatch require their own authorization. A session
+registered with them does let the machine's own account, with the separate
+recovery assertion, [recover its own workstation](workstation-recovery.md#who-may-recover)
+without a dashboard account.
 
 ## Session lifecycle (MCP tools)
 

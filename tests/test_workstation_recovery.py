@@ -455,3 +455,169 @@ def test_a_recovered_machine_still_cannot_send_a_link(
     recover(source, register_box(source, box_token(source)), gateway)
     reply = source.err(machine_token("one"), "register_agent_session", **{field: "anything"})
     assert "cannot link workstations or launches" in reply
+
+
+# ── a shared machine's own account ──────────────────────────────────────
+
+MACHINE_ACCOUNT = "shared-machine"  # never added to the dashboard accounts
+
+
+def bindings(src):
+    return src.reg.db.execute(
+        "SELECT workstation_id, credential_version, machine_owner "
+        "FROM registry_workstation_recovery_bindings ORDER BY workstation_id"
+    )
+
+
+def refused(src, box, gateway, **overrides):
+    reply = call(src, box, "challenge", gateway(box, "challenge", **overrides))
+    return reply.status_code == 403 and reply.json() == {"error": "workstation recovery refused"}
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_a_machines_own_account_recovers_its_workstation(
+    source, people, gateway, machine_token, ended
+):
+    box = register_box(source, box_token(source, owner=MACHINE_ACCOUNT))
+    wid = box["workstation_id"]
+    # Nothing verified names the machine until one of its sessions registers.
+    assert refused(source, box, gateway, owner=MACHINE_ACCOUNT)
+    token = machine_token("one", owner=MACHINE_ACCOUNT)
+    agent = register(source, token)
+    if ended:
+        source.ok(
+            token, "close_agent_session", session_id=agent["session_id"], lease=agent["lease"]
+        )
+    recover(source, box, gateway, owner=MACHINE_ACCOUNT)
+    assert bindings(source) == [(wid, 1, 1)]
+    # Later recoveries of the same pair need no session record.
+    source.reg.db.execute("DELETE FROM registry_agent_sessions")
+    recover(source, box, gateway, owner=MACHINE_ACCOUNT)
+    assert bindings(source) == [(wid, 2, 1)]
+    assert refused(source, box, gateway, owner=MACHINE_ACCOUNT, machine=OTHER_MACHINE)
+
+    register(source, token)
+    assert listed_ids(source, people["owner"], token) == {agent["session_id"]: wid}
+    assert [w["id"] for w in directory(people["owner"])["workstations"]] == [wid]
+
+
+def test_a_machines_account_is_held_to_its_own_machine_and_workstation(
+    source, people, gateway, machine_token
+):
+    own = register_box(source, box_token(source, owner=MACHINE_ACCOUNT))
+    members = register_box(source, box_token(source))
+    register(source, machine_token("one", owner=MACHINE_ACCOUNT))
+    assert refused(source, members, gateway, owner=MACHINE_ACCOUNT)
+    assert refused(source, own, gateway, owner=MACHINE_ACCOUNT, machine=OTHER_MACHINE)
+    # The owner is compared as signed: there is no account to resolve it against.
+    assert refused(source, own, gateway, owner=MACHINE_ACCOUNT.upper())
+    # The fact is checked again when the recovery completes.
+    nonce = challenge(source, own, gateway, owner=MACHINE_ACCOUNT)
+    source.reg.db.execute("DELETE FROM registry_agent_sessions")
+    assert complete(source, own, gateway, nonce, owner=MACHINE_ACCOUNT).status_code == 403
+    assert bindings(source) == []
+
+
+def test_an_ordinary_session_does_not_make_a_machine_account(
+    source, people, gateway, machine_token
+):
+    box = register_box(source, box_token(source, owner=MACHINE_ACCOUNT))
+    register(
+        source, box_token(source, owner=MACHINE_ACCOUNT, sub=MACHINE), session_id="same-claims"
+    )
+    # A verified session of the same machine, but for another owner.
+    register(source, machine_token("member"))
+    assert refused(source, box, gateway, owner=MACHINE_ACCOUNT)
+
+
+def test_a_removed_member_does_not_become_a_machine_account(source, people, gateway, machine_token):
+    box = register_box(source, box_token(source))
+    register(source, machine_token("one"))
+    recover(source, box, gateway)
+    assert bindings(source) == [(box["workstation_id"], 1, 0)]
+    source.members.remove(OWNER)
+    assert refused(source, box, gateway)
+    source.members.add(OWNER)
+    recover(source, box, gateway)
+    assert bindings(source) == [(box["workstation_id"], 2, 0)]
+
+
+def remove_account(src, people, username):
+    user_id = next(u.id for u in src.db.list_users() if u.username == username)
+    assert people["admin"].delete(f"/api/auth/users/{user_id}").status_code == 200
+    src.members.remove(username)
+
+
+def test_a_removed_member_who_never_recovered_is_refused(source, people, gateway, machine_token):
+    box = register_box(source, box_token(source))
+    register(source, machine_token("one"))
+    remove_account(source, people, OWNER)
+    # A session signed after the removal changes nothing.
+    register(source, machine_token("two"))
+    assert refused(source, box, gateway)
+    assert bindings(source) == []
+    # Given an account again, the member recovers as before.
+    source.add_member(OWNER)
+    recover(source, box, gateway)
+    assert bindings(source) == [(box["workstation_id"], 1, 0)]
+
+
+def test_removing_the_dashboard_account_a_machine_gained_closes_its_workstation(
+    source, people, gateway, machine_token
+):
+    second = "second-machine"
+    boxes = {}
+    for owner, machine in ((MACHINE_ACCOUNT, MACHINE), (second, OTHER_MACHINE)):
+        boxes[owner] = register_box(source, box_token(source, owner=owner))
+        register(source, machine_token("one", owner=owner, sub=machine))
+        recover(source, boxes[owner], gateway, owner=owner, machine=machine)
+    # Sign-in stored the name in another case than the gateway signs.
+    username = MACHINE_ACCOUNT.title()
+    source.add_member(username)
+    remove_account(source, people, username)
+
+    wid = boxes[MACHINE_ACCOUNT]["workstation_id"]
+    assert refused(source, boxes[MACHINE_ACCOUNT], gateway, owner=MACHINE_ACCOUNT)
+    workstations = source.net.workstations
+    assert not workstations.accepts_owner(wid, MACHINE_ACCOUNT, source.members)
+    # Another machine's account is untouched.
+    other = boxes[second]["workstation_id"]
+    assert workstations.accepts_owner(other, second, source.members)
+    recover(source, boxes[second], gateway, owner=second, machine=OTHER_MACHINE)
+
+
+def test_a_name_two_accounts_share_by_case_is_not_a_machine_account(
+    source, people, gateway, machine_token
+):
+    box = register_box(source, box_token(source, owner=MACHINE_ACCOUNT))
+    wid = box["workstation_id"]
+    register(source, machine_token("one", owner=MACHINE_ACCOUNT))
+    spellings = {MACHINE_ACCOUNT.title(), MACHINE_ACCOUNT.upper()}
+    # Two accounts match the owner, so it resolves to neither.
+    source.members.update(spellings)
+    assert refused(source, box, gateway, owner=MACHINE_ACCOUNT)
+    assert bindings(source) == []
+    # The same holds for a binding saved before those accounts existed.
+    source.members.difference_update(spellings)
+    recover(source, box, gateway, owner=MACHINE_ACCOUNT)
+    accepts = source.net.workstations.accepts_owner
+    assert accepts(wid, MACHINE_ACCOUNT, source.members)
+    source.members.update(spellings)
+    assert refused(source, box, gateway, owner=MACHINE_ACCOUNT)
+    assert not accepts(wid, MACHINE_ACCOUNT, source.members)
+    assert bindings(source) == [(wid, 1, 1)]
+
+
+def test_an_account_whose_removal_cannot_be_recorded_stays(source, people, monkeypatch):
+    def fail(service, username):
+        raise RuntimeError("synthetic failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Workstations, "record_removed_account", fail)
+        user_id = next(u.id for u in source.db.list_users() if u.username == OWNER)
+        reply = people["admin"].delete(f"/api/auth/users/{user_id}")
+        assert reply.status_code == 503
+        assert reply.json() == {"error": "The account was not removed. Try again shortly."}
+    assert OWNER in [u.username for u in source.db.list_users()]
+    remove_account(source, people, OWNER)
+    assert source.net.workstations.was_removed(OWNER)

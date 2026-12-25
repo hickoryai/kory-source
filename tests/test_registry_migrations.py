@@ -6,6 +6,7 @@ import hashlib
 import sqlite3
 import threading
 import zipfile
+from contextlib import closing, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,7 @@ from mira.registry import migrations
 from mira.registry.db import SCHEMA, RegistryDB
 from mira.registry.migrations import Migration, MigrationError
 from tests import registry_policy as rp
-from tests.server_db import SERVERS, server_url
+from tests.server_db import BACKENDS, SERVERS, fresh_database, server_url
 
 NEW_TABLES = (
     "registry_import_runs",
@@ -168,6 +169,7 @@ def _undo_016(conn: Any) -> None:
         conn.execute(f"ALTER TABLE roadmap_briefs DROP COLUMN {column}")
     conn.execute("ALTER TABLE roadmap_initiatives DROP COLUMN file_measure_json")
     conn.execute("ALTER TABLE roadmap_user_tests DROP COLUMN recorded_by")
+    conn.execute("ALTER TABLE registry_workstation_recovery_bindings DROP COLUMN machine_owner")
 
     for table in _TABLES_016:
         conn.execute(f"DROP TABLE IF EXISTS {table}")
@@ -544,3 +546,23 @@ def test_015_keeps_provenance_and_only_a_persons_approval_gives_explicit_human(t
     # Repeat-safe.
     assert reg.settle_approved_tiers() == {"explicit_human": 0, "unchanged": 0}
     reg.db.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_044_keeps_bindings_made_for_dashboard_accounts(tmp_path, monkeypatch, kind):
+    known = migrations.available()
+    manager = nullcontext("") if kind == "sqlite" else fresh_database(kind)
+    with manager as url:
+        target = {"url": url, "path": str(tmp_path / "r.db")}
+        monkeypatch.setattr(migrations, "available", lambda: [m for m in known if m.version < 44])
+        with closing(RegistryDB(**target)) as db:
+            db.execute(
+                "INSERT INTO registry_workstation_recovery_bindings "
+                "(workstation_id, machine_sha256, credential_version) VALUES ('w-1', 'm', 3)"
+            )
+        monkeypatch.setattr(migrations, "available", lambda: known)
+        with closing(RegistryDB(**target)) as db:
+            assert db.execute(
+                "SELECT workstation_id, machine_sha256, credential_version, machine_owner "
+                "FROM registry_workstation_recovery_bindings"
+            ) == [("w-1", "m", 3, 0)]
