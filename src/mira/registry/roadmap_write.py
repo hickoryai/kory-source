@@ -380,7 +380,8 @@ def edit_packet(c: _Change, args: dict) -> dict:
         raise RegistryError(f"content of part {part} takes {', '.join(fields)}")
     given = {name: _field(fields[name], name, value) for name, value in given.items()}
     c.current(rr.part_version(c.db, item_id, part))
-    brief = _brief(c, item_id) if part in (3, 4) else None
+    # Part 1 has no approval of its own: it closes with the brief's.
+    brief = _brief(c, item_id) if part in (1, 3, 4) else None
     stored = {} if part in (3, 4) else _part(c, item_id, part)
     old = {k: (brief or {}).get(k, "") for k in fields} if part in (3, 4) else stored
     changed = {k: v for k, v in given.items() if old.get(k, "" if fields[k] == TEXT else []) != v}
@@ -529,9 +530,9 @@ def record_user_test(c: _Change, args: dict) -> dict:
         raise RegistryError("a user test is recorded only on a shipped item")
     tester = named or c.person
     c.db.execute(
-        "INSERT INTO roadmap_user_tests (id, item_id, tester, result, note, tested_at) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        [f"rdu_{uuid4().hex[:12]}", item_id, tester, result, note, c.now],
+        "INSERT INTO roadmap_user_tests (id, item_id, tester, recorded_by, result, note, "
+        "tested_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [f"rdu_{uuid4().hex[:12]}", item_id, tester, c.person, result, note, c.now],
     )
     c.log(item_id, "user test", {}, {"result": result, "tester": tester, "note": note})
     return {"changed": True}

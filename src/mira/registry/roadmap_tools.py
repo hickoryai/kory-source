@@ -220,7 +220,8 @@ def _read(view: rr.View, name: str, args: dict, access: AccessContext) -> dict:
         page["history"] = view.readable(rr.history(view, row_id), access)
         return view.readable_text(page, access)
     key = str(args.get("item") or "")
-    packet = view.readable_text(rr.packet(view, key, access, _NO_FLEET), access)
+    found = rr.packet(view, key, access, _NO_FLEET, as_stored=True)
+    packet = view.readable_text(found, access)
     row_id = view.item_ids[key]
     packet["version"] = rr.item_version(view.db, row_id)
     for part in packet["parts"]:

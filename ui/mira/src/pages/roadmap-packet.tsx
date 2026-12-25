@@ -229,7 +229,7 @@ function UserTest({ content, shipped }: { content: Content; shipped: boolean }) 
   const { asOf, people } = useRoadmap()
   const name = (id: string) => people.find((p) => p.id === id)?.name ?? id
   const script = list<string>(content.script)
-  const tests = list<{ on: string; tester: string; result: string; note: string }>(content.tests)
+  const tests = list<{ on: string; tester: string; recorded_by: string; result: string; note: string }>(content.tests)
   const last = tests[tests.length - 1]
   return (
     <>
@@ -249,6 +249,7 @@ function UserTest({ content, shipped }: { content: Content; shipped: boolean }) 
           <span className={last.result === "pass" ? "c-ok" : "c-red"}>
             {last.result === "pass" ? "Passed" : "Failed"} on {fmt(last.on, asOf)}
             {last.note ? `: ${last.note}` : ""}
+            {last.recorded_by ? ` · recorded by ${name(last.recorded_by)}` : ""}
           </span>
         ) : (
           <span className={shipped ? "c-amb" : "c-mut"}>Not run. {shipped ? "It can run now." : "It waits for the release."}</span>

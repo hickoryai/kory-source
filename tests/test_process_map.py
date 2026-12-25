@@ -602,6 +602,7 @@ def test_migrations_apply_on_a_database_already_at_026(tmp_path):
         for column in ("note", "system_approved_by", "system_approved_at"):
             conn.execute(f"ALTER TABLE roadmap_briefs DROP COLUMN {column}")
         conn.execute("ALTER TABLE roadmap_initiatives DROP COLUMN file_measure_json")
+        conn.execute("ALTER TABLE roadmap_user_tests DROP COLUMN recorded_by")
     db = RegistryDB(path=str(path))
     assert db.execute("SELECT COUNT(*) FROM map_maps") == [(0,)]
     assert db.execute("SELECT MAX(version) FROM registry_schema_migrations")[0][0] >= 28

@@ -374,8 +374,8 @@ class View:
         )
         tests = child(
             "roadmap_user_tests",
-            "tester, result, note, tested_at",
-            ("tester", "result", "note", "at"),
+            "tester, result, note, tested_at, recorded_by",
+            ("tester", "result", "note", "at", "by"),
         )
         parts = child("roadmap_packet_parts", "part, content_json", ("part", "content"))
         moves = child(
@@ -459,6 +459,7 @@ class View:
                                 t["tester"],
                                 t["note"],
                                 t["at"],
+                                t["by"],
                             )
                             for t in tests.get(row_id, [])
                             if t["at"]
@@ -1541,8 +1542,15 @@ def milestone_page(view: View, key: str, fleet: dict) -> dict:
     }
 
 
-def packet(view: View, key: str, access: AccessContext, fleet: dict) -> dict:
-    """One item's work packet: the eight parts, each Ready, Waiting or Missing."""
+def packet(
+    view: View, key: str, access: AccessContext, fleet: dict, *, as_stored: bool = False
+) -> dict:
+    """One item's work packet: the eight parts, each Ready, Waiting or Missing.
+
+    ``as_stored`` is for a caller that writes parts back: the page hides the
+    answer of a conversation not yet held, and writing the list back without it
+    would erase it.
+    """
     rm = view.rm
     if key not in rm.items:
         raise NotFound(f"no item {key!r}")
@@ -1559,7 +1567,9 @@ def packet(view: View, key: str, access: AccessContext, fleet: dict) -> dict:
                     "role": c.role,
                     "who": c.who,
                     "topic": c.topic,
-                    "answer": c.answer if c.held_on and c.held_on <= view.today else "",
+                    "answer": c.answer
+                    if as_stored or (c.held_on and c.held_on <= view.today)
+                    else "",
                     "planned_on": c.planned_on,
                     "held_on": c.held_on,
                 }
@@ -1594,6 +1604,7 @@ def packet(view: View, key: str, access: AccessContext, fleet: dict) -> dict:
                 {
                     "on": t.tested_on,
                     "tester": t.tester,
+                    "recorded_by": "" if t.recorded_by == t.tester else t.recorded_by,
                     "result": "pass" if t.passed else "fail",
                     "note": t.note,
                 }

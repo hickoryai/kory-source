@@ -4,6 +4,7 @@ The people, dates and roadmap are made up."""
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
@@ -415,3 +416,54 @@ def test_an_emptied_brief_cannot_be_approved(road):
     edit(road, SPONSOR, "dl-shelf", 3, result="")
     with pytest.raises(RegistryError, match="no brief to approve"):
         review(road, SPONSOR, "dl-shelf", "brief")
+
+
+def test_part_1_is_the_owner_sides_once_the_brief_is_approved(road):
+    talk = {"role": "Desk lead", "topic": "Which shelves"}
+    edit(road, KIM, "dl-shelf", 3, result="One list")
+    edit(road, KIM, "dl-shelf", 1, conversations=[talk])
+    review(road, SPONSOR, "dl-shelf", "brief")
+    with pytest.raises(Forbidden, match="once it is approved"):
+        edit(road, KIM, "dl-shelf", 1, conversations=[{**talk, "answer": "Rewritten"}])
+    assert edit(road, SPONSOR, "dl-shelf", 1, conversations=[{**talk, "answer": "All"}])["changed"]
+
+
+@pytest.mark.parametrize("held_on", ["", "2031-12-01"])
+def test_writing_back_what_was_read_keeps_a_stored_answer(road, held_on):
+    talk = {"role": "Desk lead", "topic": "Which shelves", "answer": "All", "held_on": held_on}
+    edit(road, SPONSOR, "dl-shelf", 1, conversations=[talk])
+    read = part(road, "dl-shelf", 1)["content"]["conversations"]
+    back = json.loads(json.dumps(read, default=str))
+    back[0]["held_on"] = "2031-04-01"
+    edit(road, SPONSOR, "dl-shelf", 1, conversations=back)
+    assert part(road, "dl-shelf", 1)["content"]["conversations"][0]["answer"] == "All"
+
+
+@pytest.mark.parametrize("who", ["owner", "sponsor", "leader"])
+def test_the_owner_side_records_a_result_and_the_named_tester_stays(road, who):
+    road.db.execute(
+        "UPDATE roadmap_items SET shipped_at = ?, owner = ? WHERE id = ?",
+        [at("2031-04-01"), KIM, row_id(road, "dl-shelf")],
+    )
+    edit(road, SPONSOR, "dl-shelf", 7, tester="lee@example.com", where="Main branch")
+    actor = {"owner": KIM, "sponsor": SPONSOR, "leader": LEADER}[who]
+    call(road, "record_user_test", actor, item="dl-shelf", result="pass")
+    recorded = part(road, "dl-shelf", 7)["content"]["tests"][0]
+    assert (recorded["tester"], recorded["recorded_by"]) == ("lee@example.com", actor)
+
+
+def test_the_item_owner_acts_as_the_owner_side(road):
+    road.db.execute(
+        "UPDATE roadmap_items SET owner = ? WHERE id = ?", [KIM, row_id(road, "dl-shelf")]
+    )
+    args = {"kind": "item", "key": "dl-shelf", "date": "2031-06-20", "reason": "scanners"}
+    version = packet(road, "dl-shelf")["version"]
+    assert call(road, "move_roadmap_date", KIM, version=version, **args)["changed"]
+
+
+@pytest.mark.parametrize("who", ["owner", "leader"])
+def test_the_initiative_owner_and_the_leader_set_its_measure(road, who):
+    road.db.execute("UPDATE roadmap_initiatives SET owner = ? WHERE initiative_key = 'desk'", [KIM])
+    args = {"name": "Waits", "start": 30, "target": 5, "version": _desk(road)["version"]}
+    actor = {"owner": KIM, "leader": LEADER}[who]
+    assert call(road, "set_roadmap_measure", actor, initiative="desk", **args)["changed"]

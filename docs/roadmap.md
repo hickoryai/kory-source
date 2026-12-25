@@ -15,7 +15,7 @@ view, count, verdict and list.
 | Milestone | A dated point for a whole process, sometimes with a decision. |
 | Leader | The one person per roadmap who approves new systems. |
 | Item | A checkpoint or a deliverable, in the API and the tables. |
-| Owner side | An item's owner, then the sponsor of its company initiative, then the roadmap's leader. |
+| Owner side | An item's owner (or, when the item has none, its initiative's owner), then the sponsor of its company initiative, then the roadmap's leader. |
 
 ## States
 
@@ -131,6 +131,10 @@ and neither does being a dashboard admin.
 - Text that holds `[hidden]` is refused: saving it would lose the real text.
 - A `decision_id` must be a decision the caller can read.
 - Editing approved content clears its approval.
+- Part 1 counts as approved once the brief is. Editing it leaves the brief
+  approved.
+- A user test result keeps the tester part 7 names. When someone else records
+  it, the packet shows who.
 - Empty requirements, setup or a brief cannot be approved.
 - Recording a milestone decision result stores the question it answers and
   clears `decided_result`, so the same answer to a changed question counts.

@@ -29,3 +29,6 @@ ALTER TABLE roadmap_briefs ADD COLUMN system_approved_at DOUBLE PRECISION NOT NU
 -- The file's measure at the last load, so a reload keeps one set in place until
 -- the file's own measure changes. '' = not recorded yet.
 ALTER TABLE roadmap_initiatives ADD COLUMN file_measure_json TEXT NOT NULL DEFAULT '';
+
+-- Who recorded a user test's result. The tester is the person part 7 names.
+ALTER TABLE roadmap_user_tests ADD COLUMN recorded_by TEXT NOT NULL DEFAULT '';

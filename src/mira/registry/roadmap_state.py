@@ -113,6 +113,7 @@ class UserTest:
     tester: str = ""
     note: str = ""
     tested_at: float = 0.0  # orders tests of one day
+    recorded_by: str = ""
 
 
 @dataclass(frozen=True)
