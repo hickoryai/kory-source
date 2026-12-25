@@ -8,6 +8,7 @@ and translates it (``mira.db.mysql``).
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
@@ -31,6 +32,8 @@ from mira.registry.save_budget import (
 )
 from mira.tracing import datadog
 
+logger = logging.getLogger(__name__)
+
 # Postgres syntax; the MySQL connection translates it.
 _READ_ONLY = "SET default_transaction_read_only = on"
 SEARCH_SECONDS = 5
@@ -45,7 +48,34 @@ READER_POOL_SIZE = 4
 # before reuse; one that fails is replaced.
 READER_PING_AFTER_SECONDS = 30.0
 _SQLITE_BUSY_MS = 30_000
+# A write transaction on a server holds its locks no longer than this. The idle
+# limit (``mira.db.postgres``) ends only a session that stopped sending; this one
+# ends a writer that goes on working.
+WRITE_HOLD_SECONDS = 300.0
+# The longest wait at startup for the schema lock. A server that cannot get it
+# gives up and opens the registry on a later use.
+SCHEMA_WAIT_SECONDS = 30.0
+# PostgreSQL 17 added ``transaction_timeout``; an older server has no such row in
+# ``pg_settings``, so only its statements are limited.
+_LIMIT_HOLD = (
+    "SELECT set_config(name, CASE name WHEN 'statement_timeout' THEN %s ELSE %s END, true) "
+    "FROM pg_settings WHERE name IN ('statement_timeout', 'transaction_timeout')"
+)
 _CREATE_INDEX = re.compile(r"\s*CREATE (?:UNIQUE )?INDEX IF NOT EXISTS (\w+)")
+
+
+class WriteHeldTooLong(Exception):
+    """A write transaction passed ``WRITE_HOLD_SECONDS`` and was rolled back.
+
+    Not a ``RegistryError``, which an importer records as one bad item before it
+    goes on, and not ``RegistryBusy``, which starts the same write again.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The registry write held its locks too long and was rolled back. "
+            "Nothing of it was saved."
+        )
 
 
 class DecisionSearchTimeout(RegistryError):
@@ -256,6 +286,8 @@ class RegistryDB:
     # The longest wait for one lock, and for one statement, in seconds. None: no limit.
     _lock_limit: float | None = None
     _statement_limit: float | None = None
+    # When the open write transaction has held long enough, on the monotonic clock.
+    _held_until: float | None = None
 
     def __init__(
         self,
@@ -338,14 +370,35 @@ class RegistryDB:
         from mira.registry.migrations import ADVISORY_LOCK_KEY, migrate
 
         # Concurrent startups serialize on the schema: base tables, then the
-        # versioned migrations, in one transaction.
-        with self.transaction():
-            if self.server:
-                self.execute("SELECT pg_advisory_xact_lock(?)", (ADVISORY_LOCK_KEY,))
-            for stmt in SCHEMA:
-                if not self._index_exists(stmt):
-                    self.execute(stmt)
-            migrate(self)
+        # versioned migrations, in one transaction. A migration may run longer
+        # than any other write.
+        try:
+            with self.transaction(bounded=False):
+                if self.server:
+                    self._lock_schema(ADVISORY_LOCK_KEY)
+                for stmt in SCHEMA:
+                    if not self._index_exists(stmt):
+                        self.execute(stmt)
+                migrate(self)
+        except BaseException:
+            self.close_quietly()
+            raise
+
+    def _lock_schema(self, key: int) -> None:
+        """Take the schema lock, waiting at most ``SCHEMA_WAIT_SECONDS``.
+
+        PostgreSQL applies the limit to every later lock wait of this transaction
+        too. Raises ``RegistryBusy`` when the time is up.
+        """
+        if self.postgres:
+            self._conn.execute(f"SET LOCAL lock_timeout = {math.ceil(SCHEMA_WAIT_SECONDS * 1000)}")
+        else:
+            self._conn.limit_waits(math.ceil(SCHEMA_WAIT_SECONDS))
+        try:
+            self.execute("SELECT pg_advisory_xact_lock(?)", (key,))
+        finally:
+            if self.mysql:
+                self._conn.unlimit_waits()
 
     def _index_exists(self, stmt: str) -> bool:
         """Whether ``stmt`` would create an index that PostgreSQL already has.
@@ -549,6 +602,34 @@ class RegistryDB:
             self._set_limit(COMMIT_SECONDS)
         self._save.claim()
 
+    def _start_hold(self) -> None:
+        """Start the time limit of the write transaction that just opened."""
+        self._held_until = time.monotonic() + WRITE_HOLD_SECONDS
+        if self.postgres:
+            statement = min(WRITE_HOLD_SECONDS, self._statement_limit or WRITE_HOLD_SECONDS)
+            self._conn.execute(
+                _LIMIT_HOLD,
+                (str(math.ceil(statement * 1000)), str(math.ceil(WRITE_HOLD_SECONDS * 1000))),
+            )
+
+    def _hold_expired(self) -> bool:
+        return self._held_until is not None and time.monotonic() >= self._held_until
+
+    def _check_hold(self) -> None:
+        if self._hold_expired():
+            raise WriteHeldTooLong()
+
+    def _ended_by_hold(self, exc: Exception) -> bool:
+        """Whether ``exc`` is the end of a transaction that held too long."""
+        if isinstance(exc, WriteHeldTooLong):
+            return True
+        if not self._hold_expired():
+            return False
+        # A cancelled statement, an ended transaction or the session it ended with.
+        return getattr(exc, "sqlstate", None) in ("57014", "25P04") or bool(
+            self.postgres and getattr(self._conn, "broken", False)
+        )
+
     def check_search_deadline(self) -> None:
         if self.search_deadline is not None and time.monotonic() >= self.search_deadline:
             raise DecisionSearchTimeout()
@@ -698,6 +779,7 @@ class RegistryDB:
             self.check_search_deadline()
             if self._discarded:
                 self._reconnect()
+            self._check_hold()
             if self._save is not None:
                 if self._depth and self.server:
                     self._limit_statements()
@@ -725,7 +807,7 @@ class RegistryDB:
             return [tuple(r) for r in cur.fetchall()], cur.rowcount
 
     @contextmanager
-    def transaction(self, *, snapshot: bool = False) -> Iterator[None]:
+    def transaction(self, *, snapshot: bool = False, bounded: bool = True) -> Iterator[None]:
         """Run the enclosed statements atomically. Nested calls join the outer one.
 
         A snapshot transaction uses one consistent view for reads.
@@ -733,6 +815,11 @@ class RegistryDB:
         A server socket that is already dead reconnects once before any
         statement runs. A failure after that still raises. On MySQL, locks
         taken with ``pg_advisory_xact_lock`` are released when the block ends.
+
+        On a server, a write transaction that passes ``WRITE_HOLD_SECONDS`` is
+        rolled back with ``WriteHeldTooLong``. A snapshot, which only reads, and
+        a block opened with ``bounded=False`` have no such limit. A nested call
+        keeps what the outer one chose.
         """
         with self._locked():
             if self._depth:
@@ -743,7 +830,7 @@ class RegistryDB:
                     self._depth -= 1
                 return
             if self.server:
-                with self._server_transaction(snapshot=snapshot):
+                with self._server_transaction(snapshot=snapshot, bounded=bounded):
                     self._depth, self._snapshot = 1, snapshot
                     try:
                         yield
@@ -835,7 +922,7 @@ class RegistryDB:
             save.confirm()
 
     @contextmanager
-    def _server_transaction(self, *, snapshot: bool = False) -> Iterator[None]:
+    def _server_transaction(self, *, snapshot: bool, bounded: bool) -> Iterator[None]:
         """Enter one Postgres or MySQL transaction.
 
         The server can close an idle socket. The next ``transaction()`` then
@@ -861,9 +948,12 @@ class RegistryDB:
                         self._conn.execute(
                             "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
                         )
+                    if bounded and not snapshot:
+                        self._start_hold()
                     self._limit_statements(begin=True)
                     started = True
                     yield
+                    self._check_hold()
                     self._claim_commit()
                 if save is not None:
                     save.confirm()
@@ -875,6 +965,14 @@ class RegistryDB:
                     self._discarded = True
                 if save is not None and save.committing:
                     raise SaveUnconfirmed(save.object_id) from exc
+                if self._ended_by_hold(exc):
+                    logger.warning(
+                        "Registry write rolled back: its transaction passed %.0f seconds",
+                        WRITE_HOLD_SECONDS,
+                    )
+                    if isinstance(exc, WriteHeldTooLong):
+                        raise
+                    raise WriteHeldTooLong() from exc
                 if (
                     isinstance(exc, SaveTimedOut)
                     or attempt
@@ -884,6 +982,8 @@ class RegistryDB:
                 ):
                     raise
                 self._reconnect()
+            finally:
+                self._held_until = None
 
     @contextmanager
     def import_lock(self, key: int) -> Iterator[bool]:
