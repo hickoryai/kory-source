@@ -13,6 +13,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from mira.registry import set_registry
 from mira.registry.agent_network import AgentNetwork
+from mira.registry.auth import AGENT_MESSAGING_AUDIENCE
 from mira.registry.db import RegistryDB
 from mira.registry.model import Actor
 from mira.registry.workstations import ConnectionReplaced, Workstations
@@ -344,3 +345,113 @@ def test_failed_rotation_rolls_back_every_change(source, people, gateway, monkey
         connection = source.net.workstations.connect(actor, box["workstation_id"], box["secret"])
         assert connection["workstation_id"] == box["workstation_id"]
     assert call(source, box, "complete", assertion, challenge=nonce).status_code == 200
+
+
+# ── one listing per machine ─────────────────────────────────────────────
+
+
+@pytest.fixture
+def machine_token(gateway, gateway_key):
+    """A messaging credential the gateway signs for one session on a verified machine."""
+
+    def issue(session, **overrides):
+        now = int(time.time())
+        claims = {
+            "aud": AGENT_MESSAGING_AUDIENCE,
+            "kind": "agent",
+            "model": "example-model",
+            "sub": MACHINE,
+            "owner": OWNER,
+            "session": session,
+            "verified_workstation": True,
+            "iat": now,
+            "exp": now + 300,
+        }
+        return jwt.encode({**claims, **overrides}, gateway_key, algorithm="RS256")
+
+    return issue
+
+
+def recover(src, box, gateway, **overrides):
+    nonce = challenge(src, box, gateway, **overrides)
+    assert complete(src, box, gateway, nonce, **overrides).status_code == 200
+
+
+def listed_ids(src, browser, bearer):
+    """Each live session's workstation id, as the page, one session and the tool all show it."""
+    page = {item["id"]: item["workstation_id"] for item in directory(browser)["items"]}
+    found = src.ok(bearer, "find_agent_sessions")["items"]
+    assert {item["id"]: item["workstation_id"] for item in found} == page
+    viewer = Actor(kind="human", sub=OWNER)
+    assert {key: src.net.session(viewer, key)["workstation_id"] for key in page} == page
+    return page
+
+
+def test_a_recovered_machine_and_its_sessions_are_one_listing(
+    source, people, gateway, machine_token
+):
+    box = register_box(source, box_token(source))
+    tokens = [machine_token("one"), machine_token("two")]
+    agents = [register(source, token, workstation="devbox")["session_id"] for token in tokens]
+    browser = people["owner"]
+    # Before recovery nothing verified links the machine to its workstation.
+    assert listed_ids(source, browser, tokens[0]) == dict.fromkeys(agents, "")
+
+    recover(source, box, gateway)
+
+    # The sessions that were already live join, with no new registration.
+    wid = box["workstation_id"]
+    assert listed_ids(source, browser, tokens[0]) == dict.fromkeys(agents, wid)
+    assert [w["id"] for w in directory(browser)["workstations"]] == [wid]
+    # Registering again, as after an update or a restart, adds no listing.
+    assert register(source, tokens[0], workstation="renamed")["session_id"] == agents[0]
+    assert listed_ids(source, browser, tokens[0]) == dict.fromkeys(agents, wid)
+    # The stored session has no link, so dispatch and start matching do not change.
+    assert {source.net._get_session(agent)["workstation_id"] for agent in agents} == {""}
+
+
+def test_only_the_bound_machine_of_the_same_owner_joins(source, people, gateway, machine_token):
+    box = register_box(source, box_token(source))
+    recover(source, box, gateway)
+    reader = machine_token("reader", sub=OTHER_MACHINE)
+    outside = [
+        register(source, token, workstation="devbox", **extra)["session_id"]
+        for token, extra in (
+            (reader, {}),
+            (machine_token("other-owner", owner=OTHER), {}),
+            (box_token(source), {"session_id": "ordinary"}),
+            # An ordinary token may carry any subject; only the gateway's kind counts.
+            (box_token(source, sub=MACHINE), {"session_id": "same-subject"}),
+        )
+    ]
+    assert listed_ids(source, people["owner"], reader) == dict.fromkeys(outside, "")
+
+
+def test_the_owner_is_compared_as_recovery_compares_it(source, people, gateway, machine_token):
+    box = register_box(source, box_token(source, owner=OWNER.upper()))
+    recover(source, box, gateway)
+    token = machine_token("one", owner=OWNER.title())
+    agent = register(source, token)["session_id"]
+    assert listed_ids(source, people["owner"], token) == {agent: box["workstation_id"]}
+
+
+def test_a_machine_whose_workstation_is_gone_is_listed_by_name(
+    source, people, gateway, machine_token
+):
+    box = register_box(source, box_token(source))
+    recover(source, box, gateway)
+    token = machine_token("one")
+    agent = register(source, token)["session_id"]
+    source.reg.db.execute(
+        "DELETE FROM registry_workstations WHERE id = ?", (box["workstation_id"],)
+    )
+    assert listed_ids(source, people["owner"], token) == {agent: ""}
+
+
+@pytest.mark.parametrize("field", ["workstation_association", "launch_request"])
+def test_a_recovered_machine_still_cannot_send_a_link(
+    source, people, gateway, machine_token, field
+):
+    recover(source, register_box(source, box_token(source)), gateway)
+    reply = source.err(machine_token("one"), "register_agent_session", **{field: "anything"})
+    assert "cannot link workstations or launches" in reply

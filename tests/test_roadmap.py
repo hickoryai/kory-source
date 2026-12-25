@@ -1004,6 +1004,77 @@ def test_every_route_is_presented_through_a_read_only_connection():
     assert all(isinstance(r, WorkPresentedRoute) for r in roadmap_api.router.routes)
 
 
+def test_today_lists_what_is_due_after_the_week(reg):
+    load(reg)
+    view = roadmap_read.View(reg.db, "library", NOW[0])
+    found = roadmap_read.today(view, "", "yesterday")
+    soon = {i["key"] for i in found["next_7_days"]}
+    horizon = view.today + timedelta(days=7)
+    assert found["later"]
+    assert all(i["date"] > horizon and i["key"] not in soon for i in found["later"])
+    assert [i["date"] for i in found["later"]] == sorted(i["date"] for i in found["later"])
+
+
+def test_before_the_start_the_overview_counts_what_must_be_settled(reg):
+    load(reg)
+    view = roadmap_read.View(reg.db, "library", datetime(2031, 1, 6, tzinfo=UTC).timestamp())
+    launch = roadmap_read.overview(view, {})["answers"]["launch"]
+    assert launch["days"] == 28
+    assert launch["companies"] == 2
+    assert launch["first_milestone"]["key"] == "M1"
+
+
+def test_a_persons_changes_are_those_on_rows_they_own(reg, monkeypatch):
+    load(reg)
+    view = view_of(reg)
+    person = view.rm.items[next(iter(view.rm.items))].initiative
+    owner = view.rm.initiatives[person].owner
+    rows = [
+        {"type": "Late", "item": "a", "initiative": person, "owner": {"id": "someone-else"}},
+        {"type": "Late", "item": "b", "initiative": "elsewhere", "owner": {"id": owner}},
+    ]
+    monkeypatch.setattr(roadmap_read, "changes", lambda *_: {"available": True, "rows": rows})
+    monkeypatch.setattr(roadmap_read, "_groups", lambda *_: [])
+    found = roadmap_read.overview(view, {}, owner)
+    assert [r["item"] for r in found["changes"]["rows"]] == ["b"]
+
+
+def test_past_days_are_read_once_and_count_what_was_in_use(reg, monkeypatch):
+    load(reg)
+    facts(reg)
+    roadmap_read.write_snapshots(reg.db, at("2031-04-18"))
+    view = roadmap_read.View(reg.db, "library", at("2031-04-20"))
+    live = sum(1 for k in view.rm.items if view.rm.state(k).live)
+    first = roadmap_read.year(view)["used"]
+    assert [u["on"].isoformat() for u in first] == ["2031-04-18", "2031-04-20"]
+    assert first[-1]["in_use"] == live
+
+    def again(*_):
+        raise AssertionError("parsed again")
+
+    monkeypatch.setattr(roadmap_read.json, "loads", again)
+    assert roadmap_read.year(view)["used"] == first
+
+
+def test_a_cache_cleared_mid_read_loses_no_past_day(reg, monkeypatch):
+    load(reg)
+    facts(reg)
+    roadmap_read.write_snapshots(reg.db, at("2031-04-18"))
+    view = roadmap_read.View(reg.db, "library", at("2031-04-21"))
+    roadmap_read.year(view)
+    roadmap_read.write_snapshots(reg.db, at("2031-04-19"))
+    execute = view.db.execute
+
+    def clearing(sql, *args):
+        if "data_json" in sql and "WHERE id IN" in sql:
+            roadmap_read._USED.clear()
+        return execute(sql, *args)
+
+    monkeypatch.setattr(view.db, "execute", clearing)
+    days = [u["on"].isoformat() for u in roadmap_read.year(view)["used"]]
+    assert days == ["2031-04-18", "2031-04-19", "2031-04-21"]
+
+
 def marks(reg) -> list:
     return [
         reg.db.execute("SELECT proposed FROM roadmap_items WHERE item_key = 'cp-weekend'")[0][0],
@@ -1102,74 +1173,3 @@ def test_tests_stored_at_the_same_time_read_in_one_order(reg):
             )
         view = roadmap_read.View(reg.db, "library", NOW[0])
         assert [t.passed for t in view.rm.all_items["cp-cards"].tests] == [True, False]
-
-
-def test_today_lists_what_is_due_after_the_week(reg):
-    load(reg)
-    view = roadmap_read.View(reg.db, "library", NOW[0])
-    found = roadmap_read.today(view, "", "yesterday")
-    soon = {i["key"] for i in found["next_7_days"]}
-    horizon = view.today + timedelta(days=7)
-    assert found["later"]
-    assert all(i["date"] > horizon and i["key"] not in soon for i in found["later"])
-    assert [i["date"] for i in found["later"]] == sorted(i["date"] for i in found["later"])
-
-
-def test_before_the_start_the_overview_counts_what_must_be_settled(reg):
-    load(reg)
-    view = roadmap_read.View(reg.db, "library", datetime(2031, 1, 6, tzinfo=UTC).timestamp())
-    launch = roadmap_read.overview(view, {})["answers"]["launch"]
-    assert launch["days"] == 28
-    assert launch["companies"] == 2
-    assert launch["first_milestone"]["key"] == "M1"
-
-
-def test_a_persons_changes_are_those_on_rows_they_own(reg, monkeypatch):
-    load(reg)
-    view = view_of(reg)
-    person = view.rm.items[next(iter(view.rm.items))].initiative
-    owner = view.rm.initiatives[person].owner
-    rows = [
-        {"type": "Late", "item": "a", "initiative": person, "owner": {"id": "someone-else"}},
-        {"type": "Late", "item": "b", "initiative": "elsewhere", "owner": {"id": owner}},
-    ]
-    monkeypatch.setattr(roadmap_read, "changes", lambda *_: {"available": True, "rows": rows})
-    monkeypatch.setattr(roadmap_read, "_groups", lambda *_: [])
-    found = roadmap_read.overview(view, {}, owner)
-    assert [r["item"] for r in found["changes"]["rows"]] == ["b"]
-
-
-def test_past_days_are_read_once_and_count_what_was_in_use(reg, monkeypatch):
-    load(reg)
-    facts(reg)
-    roadmap_read.write_snapshots(reg.db, at("2031-04-18"))
-    view = roadmap_read.View(reg.db, "library", at("2031-04-20"))
-    live = sum(1 for k in view.rm.items if view.rm.state(k).live)
-    first = roadmap_read.year(view)["used"]
-    assert [u["on"].isoformat() for u in first] == ["2031-04-18", "2031-04-20"]
-    assert first[-1]["in_use"] == live
-
-    def again(*_):
-        raise AssertionError("parsed again")
-
-    monkeypatch.setattr(roadmap_read.json, "loads", again)
-    assert roadmap_read.year(view)["used"] == first
-
-
-def test_a_cache_cleared_mid_read_loses_no_past_day(reg, monkeypatch):
-    load(reg)
-    facts(reg)
-    roadmap_read.write_snapshots(reg.db, at("2031-04-18"))
-    view = roadmap_read.View(reg.db, "library", at("2031-04-21"))
-    roadmap_read.year(view)
-    roadmap_read.write_snapshots(reg.db, at("2031-04-19"))
-    execute = view.db.execute
-
-    def clearing(sql, *args):
-        if "data_json" in sql and "WHERE id IN" in sql:
-            roadmap_read._USED.clear()
-        return execute(sql, *args)
-
-    monkeypatch.setattr(view.db, "execute", clearing)
-    days = [u["on"].isoformat() for u in roadmap_read.year(view)["used"]]
-    assert days == ["2031-04-18", "2031-04-19", "2031-04-21"]

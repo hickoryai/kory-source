@@ -296,8 +296,15 @@ class _RegistryConnection:
         self.dead = False
         self.closed = False
         self.statements: list[str] = []
+        self.settings: list[tuple] = []
         self.enters = 0
         self.exits = 0
+
+    def execute(self, sql: str, params: tuple = ()) -> None:
+        """Transaction settings, which the store sends outside a cursor."""
+        if self.dead:
+            raise psycopg.OperationalError("the connection is lost")
+        self.settings.append(params)
 
     def cursor(self) -> _RegistryCursor:
         return _RegistryCursor(self)
@@ -407,6 +414,7 @@ def test_registry_transaction_on_a_live_socket_keeps_the_same_connection() -> No
 
     assert opened == []
     assert first.statements == ["SELECT 1"]
+    assert first.settings == [("300000", "300000")]
     assert first.enters == 1
     assert first.exits == 1
     assert db._conn is first

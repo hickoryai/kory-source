@@ -1,24 +1,29 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
+import time
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from mira.llm.kory import RouterTransportError
+from mira.registry import session_history
 from mira.registry.access import AccessDenied
 from mira.registry.busy import RegistryBusy
-from mira.registry.db import RegistryDB
+from mira.registry.db import RegistryDB, WriteHeldTooLong
 from mira.registry.decision_llm import ClassificationTimeout, DecisionClassifier
 from mira.registry.imports import Candidate, ImportRuns
 from mira.registry.model import RegistryError
 from mira.registry.provenance import ProvenanceStore, QuoteMismatch
 from mira.registry.service import Registry
-from mira.registry.session_history import export_bundle, main
+from mira.registry.session_history import _json_bytes, digest, export_bundle, main
 from mira.registry.source_importers import default_source_importers
 from tests import registry_policy as rp
+from tests.server_db import BACKENDS, fresh_database
 from tests.test_decision_llm import FakeProvider
 
 USER = "owner@example.com"
@@ -1558,10 +1563,11 @@ def test_a_transcript_that_loses_a_deadlock_is_stored_whole(setup, monkeypatch):
     record, lost = importer._record, []
 
     def lose(*args):
-        record(*args)
+        done = record(*args)
         if len(lost) < 2:
             lost.append(1)
             raise RegistryBusy()
+        return done
 
     monkeypatch.setattr(importer, "_record", lose)
     report = importer.run(apply=True)
@@ -1586,3 +1592,204 @@ def test_a_transcript_that_keeps_losing_is_left_for_the_next_run(setup, monkeypa
     assert registry.db.execute("SELECT 1 FROM registry_source_revisions") == []
     report = _importer(registry, bundle, classifier).run(apply=True)
     assert report["counts"]["by_agent"] == 1
+
+
+# ── a long transcript is committed in slices ────────────────────────
+
+LAYOUTS = ("first", "second", "third")
+
+
+@pytest.fixture(params=BACKENDS)
+def sliced(request, tmp_path, monkeypatch):
+    """A transcript of three decisions, stored one candidate to a slice."""
+    monkeypatch.setattr(session_history, "SLICE_SECONDS", 0.0)
+    sources = tmp_path / "sessions"
+    sources.mkdir()
+    text = "\n\n".join(f"We decided to use the {n} layout because it fits." for n in LAYOUTS)
+    (sources / "long.jsonl").write_text(
+        json.dumps({"type": "text", "ts": "2026-01-02T03:04:05Z", "content": text}) + "\n"
+    )
+    bundle = _bundle(tmp_path / "bundle", sources)
+
+    @contextmanager
+    def database():
+        if request.param == "sqlite":
+            yield {"path": str(tmp_path / "registry.db")}
+            return
+        with fresh_database(request.param) as url:
+            yield {"url": url}
+
+    with database() as where, rp.policy(rp.manifest(session_subjects=[USER])):
+        registry = Registry(RegistryDB(**where))
+        provider = FakeProvider()
+
+        def importer(of=bundle):
+            classifier = DecisionClassifier(
+                registry, corpus_id=rp.CORPUS, model="test/pinned", provider=provider
+            )
+            return _importer(registry, of, classifier)
+
+        try:
+            yield registry, provider, importer
+        finally:
+            registry.db.close()
+
+
+def _stored(monkeypatch, importer, *, fail_at: int = 0, error: Exception | None = None):
+    """Record which candidates this importer stores, failing on the ``fail_at``th."""
+    real, seen = importer._record_candidate, []
+
+    def record(run, file, eid, candidate, counts):
+        seen.append(candidate.quote)
+        if len(seen) == fail_at:
+            raise error or RuntimeError("cut")
+        real(run, file, eid, candidate, counts)
+
+    monkeypatch.setattr(importer, "_record_candidate", record)
+    return seen
+
+
+def _markers(registry):
+    return registry.db.execute(
+        "SELECT watermark FROM registry_sync_state WHERE source_system = ?",
+        (session_history.PARTIAL,),
+    )
+
+
+def _bodies(registry):
+    return [r[0] for r in registry.db.execute("SELECT body FROM registry_decisions")]
+
+
+def _cut_after_one(monkeypatch, importer):
+    first = importer()
+    _stored(monkeypatch, first, fail_at=2)
+    with pytest.raises(RuntimeError, match="cut"):
+        first.run(apply=True)
+
+
+def test_a_cut_transcript_resumes_after_its_last_slice(sliced, monkeypatch):
+    registry, provider, importer = sliced
+    _cut_after_one(monkeypatch, importer)
+    assert len(_bodies(registry)) == 1
+    assert _markers(registry) == [(1.0,)]
+    asked = len(provider.calls)
+
+    second = importer()
+    seen = _stored(monkeypatch, second)
+    report = second.run(apply=True)
+
+    assert [q.split()[5] for q in seen] == ["second", "third"]
+    assert len(provider.calls) == asked  # the model is not asked again
+    assert len(_bodies(registry)) == 3
+    assert registry.db.execute("SELECT COUNT(*) FROM registry_decision_evidence") == [(3,)]
+    assert _markers(registry) == []
+    assert report["counts"]["files_read"] == 1
+    [run] = registry.db.execute("SELECT run_id, status FROM registry_import_runs")
+    assert run[1] == "complete"
+    coverage = ImportRuns(registry).get(run[0])["coverage"]
+    assert coverage["stored_evidence"] == coverage["files_read"] == 1
+    assert coverage["extracted_candidates"] == 3
+    third = importer()
+    assert _stored(monkeypatch, third) == []
+    assert third.run(apply=True)["counts"]["files_read"] == 0
+
+
+def test_a_transcript_stored_in_part_is_not_a_previous_one(sliced, monkeypatch):
+    registry, _, importer = sliced
+    _cut_after_one(monkeypatch, importer)
+    reader = importer()
+    namespace = digest(_json_bytes([rp.CORPUS, USER]))
+    entries = reader._load(namespace)[0]
+    assert reader._new_files(entries, namespace) == entries
+    assert reader._previous_transcripts(entries, namespace) == {}
+    reader.run(apply=True)
+    assert reader._new_files(entries, namespace) == []
+    assert list(reader._previous_transcripts(entries, namespace)) == [
+        f"{namespace}/{entries[0].source_id}"
+    ]
+
+
+def test_a_count_from_another_candidate_list_starts_over_without_duplicates(sliced, monkeypatch):
+    registry, _, importer = sliced
+    _cut_after_one(monkeypatch, importer)
+    registry.db.execute(
+        "UPDATE registry_sync_state SET after_cursor = 'other' WHERE source_system = ?",
+        (session_history.PARTIAL,),
+    )
+    second = importer()
+    seen = _stored(monkeypatch, second)
+    second.run(apply=True)
+    assert len(seen) == 3
+    assert len(_bodies(registry)) == 3
+    assert registry.db.execute("SELECT COUNT(*) FROM registry_decision_evidence") == [(3,)]
+    assert _markers(registry) == []
+
+
+def _grown(tmp_path):
+    """The sliced transcript with one more decision at its end, in a new bundle."""
+    transcript = tmp_path / "sessions" / "long.jsonl"
+    event = json.loads(transcript.read_text())
+    event["content"] += "\n\nWe decided to use the fourth layout because it fits."
+    transcript.write_text(json.dumps(event) + "\n")
+    return _bundle(tmp_path / "grown", transcript.parent)
+
+
+def test_a_grown_transcript_clears_the_count_of_its_cut_revision(sliced, monkeypatch, tmp_path):
+    registry, _, importer = sliced
+    _cut_after_one(monkeypatch, importer)
+    importer(_grown(tmp_path)).run(apply=True)
+    assert _markers(registry) == []
+    assert len(_bodies(registry)) == 4
+
+
+def test_a_replayed_older_bundle_keeps_the_count_of_a_longer_revision(
+    sliced, monkeypatch, tmp_path
+):
+    registry, _, importer = sliced
+    grown = _grown(tmp_path)
+    _cut_after_one(monkeypatch, lambda: importer(grown))
+    importer().run(apply=True)
+    assert _markers(registry) == [(1.0,)]
+    resumed = importer(grown)
+    seen = _stored(monkeypatch, resumed)
+    resumed.run(apply=True)
+    # The older bundle finished the first three, so only the fourth is left.
+    assert [q.split()[5] for q in seen] == ["fourth"]
+    assert len(_bodies(registry)) == 4
+    assert _markers(registry) == []
+
+
+def test_a_candidate_past_the_write_limit_names_itself_and_is_not_retried(
+    sliced, monkeypatch, caplog
+):
+    registry, _, importer = sliced
+    first = importer()
+    seen = _stored(monkeypatch, first, fail_at=2, error=WriteHeldTooLong())
+    with caplog.at_level(logging.ERROR), pytest.raises(WriteHeldTooLong):
+        first.run(apply=True)
+    assert len(seen) == 2
+    [line] = [r.getMessage() for r in caplog.records if "write limit" in r.getMessage()]
+    assert "long.jsonl" in line
+    assert "began at candidate 2, while on candidate 2 of 3" in line
+    assert _markers(registry) == [(1.0,)]
+
+
+def test_the_servers_own_limit_names_the_candidate(sliced, monkeypatch, caplog):
+    registry, _, importer = sliced
+    if not registry.db.server:
+        pytest.skip("SQLite has no write limit")
+    monkeypatch.setattr("mira.registry.db.WRITE_HOLD_SECONDS", 3.0)
+    first = importer()
+    real = first._record_candidate
+
+    def slow(run, file, eid, candidate, counts):
+        real(run, file, eid, candidate, counts)
+        if "second" in candidate.quote:
+            time.sleep(3.5)
+
+    monkeypatch.setattr(first, "_record_candidate", slow)
+    with caplog.at_level(logging.ERROR), pytest.raises(WriteHeldTooLong):
+        first.run(apply=True)
+    assert "began at candidate 2, while on candidate 2 of 3" in caplog.text
+    assert _markers(registry) == [(1.0,)]
+    assert len(_bodies(registry)) == 1
