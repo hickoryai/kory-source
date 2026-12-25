@@ -5,6 +5,7 @@
 -- recorded yet: the registry jobs fill it in short committed batches after
 -- startup, and searches use the join until that is done.
 --
--- The two indexes that read it are built in this migration's data step, on
--- PostgreSQL and SQLite only. MySQL keeps the join.
+-- This migration's data step builds two indexes, on PostgreSQL and SQLite only:
+-- one of the rows where the two times differ, and one that covers the count of a
+-- search's scope. MySQL keeps the join.
 ALTER TABLE registry_decisions ADD COLUMN search_indexed_at DOUBLE PRECISION NOT NULL DEFAULT -1;
