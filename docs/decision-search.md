@@ -91,6 +91,24 @@ deploy. A registry with records uses the former text scan until that backfill
 first completes. A new, empty registry uses the index from the start. Each
 indexed search logs one `Decision word search` line with its step times.
 
+Before matching, a search counts the decisions in its scope and how many of them
+have wording the reader may not read. It also has to know whether any index row is
+stale. `registry_decisions.search_indexed_at` holds the `updated_at` that the index
+rows were made from. A small index holds only the rows where the two differ, so one
+lookup shows that nothing is stale, and the counts then come from a second index
+without reading the table. If any row may be stale, the search joins every decision
+in scope to its index row instead. It also does so while any decision has a
+repository, source id and other scope fields of more than 600 characters together,
+because PostgreSQL limits the size of an index row. Both ways give the same numbers, read in the
+search's own snapshot, and nothing is remembered between searches. The log line has
+`joined=1` when the join ran and `joined=0` when it did not. MySQL always joins.
+
+After the upgrade that adds the column (migration 046), the registry jobs fill it in
+batches of 500 that skip rows a save holds, one server at a time. Then they vacuum
+the table once and record that the fill is done. Searches join until then. The fill
+writes every decision's row, which discards the answers of the next section, so each
+server prepares those again when it sees that record.
+
 Decision searches and reads by id use their own pooled read connections, not
 the registry's shared connection, so a write, an import, a split pass or the
 agent network never makes them wait. They are not counted against the heavy-call
@@ -177,6 +195,11 @@ and a task to judge them: see
 corpus and prints the reply bytes, an estimate of the tokens (bytes / 4) and
 the owner decision's rank. `--src` points it at another checkout to measure
 code before a change.
+
+`scripts/bench_decision_search.py` fills a disposable Postgres database with 130,000
+generated decisions and times wide searches on it: each step, then the count and the
+whole search with four at once, on new topics, on the same ones again, and while saves
+run. Equal digests on two versions mean equal results in the same order.
 
 `tests/test_decision_read_budget.py` holds the budgets on a 20,000-decision
 synthetic corpus: a 12-word search under one second, a ticket-filtered read
