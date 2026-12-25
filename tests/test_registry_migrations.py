@@ -164,6 +164,9 @@ def _undo_016(conn: Any) -> None:
     conn.execute("ALTER TABLE roadmap_items DROP COLUMN file_proposed")
     for column in ("file_proposed", "decided_question", "decided_result"):
         conn.execute(f"ALTER TABLE roadmap_milestones DROP COLUMN {column}")
+    for column in ("note", "system_approved_by", "system_approved_at"):
+        conn.execute(f"ALTER TABLE roadmap_briefs DROP COLUMN {column}")
+    conn.execute("ALTER TABLE roadmap_initiatives DROP COLUMN file_measure_json")
 
     for table in _TABLES_016:
         conn.execute(f"DROP TABLE IF EXISTS {table}")

@@ -692,6 +692,17 @@ def _tool_cases(w) -> dict[str, list[dict]]:
         **DISPATCH_CASES,
         "get_map_job": [{"map": "acme", "job": "j1"}],
         "search_map": [{"query": "quote"}],
+        "get_roadmap": [{}, {"roadmap": "library"}],
+        "get_roadmap_milestone": [{"roadmap": "library", "milestone": "M1"}],
+        "get_work_packet": [{"roadmap": "library", "item": "cp-cards"}],
+        "set_roadmap_owner": [{"roadmap": "library"}],
+        "move_roadmap_date": [{"roadmap": "library"}],
+        "edit_work_packet": [{"roadmap": "library"}],
+        "review_work_brief": [{"roadmap": "library"}],
+        "review_new_system": [{"roadmap": "library"}],
+        "record_user_test": [{"roadmap": "library"}],
+        "record_milestone_decision": [{"roadmap": "library"}],
+        "set_roadmap_measure": [{"roadmap": "library"}],
         "place_work": [
             {"ticket": "ABC-2", "map": "acme", "job": "j1", "state": "suggested", "reason": "r"}
         ],

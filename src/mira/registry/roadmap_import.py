@@ -452,6 +452,7 @@ ITEM_HISTORY = (
     ("roadmap_packet_parts", "item_id"),
     ("roadmap_date_moves", "subject_id"),
     ("roadmap_owner_history", "subject_id"),
+    ("roadmap_events", "subject_id"),
 )
 # Rows a load writes too. One another writer made is history.
 SHARED = (
@@ -579,6 +580,7 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
         "measure_source",
         "sort_order",
         "dropped",
+        "file_measure_json",
     )
     have = {
         row["initiative_key"]: row
@@ -596,14 +598,14 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
             "goal": ini["goal"],
             "starts_on": ini["starts_on"],
             "ends_on": ini["ends_on"],
-            "measure_name": measure["name"],
-            "measure_unit": measure["unit"],
-            "measure_start": measure["start"],
-            "measure_target": measure["target"],
-            "measure_source": measure["source"],
             "sort_order": ini["order"],
             "dropped": 0,
         }
+        # A measure set in place stays until the file's own measure changes.
+        fields = {f"measure_{k}": measure[k] for k in ("name", "unit", "start", "target", "source")}
+        file_measure = json.dumps(fields, sort_keys=True)
+        if old is None or old["file_measure_json"] != file_measure:
+            values |= {**fields, "file_measure_json": file_measure}
         if old is None or old["file_owner"] != ini["owner"]:
             values["owner"] = values["file_owner"] = ini["owner"]
         if old is not None:
@@ -797,7 +799,9 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
     }
     for row in list(gone.values()):
         if db.execute(
-            "SELECT 1 FROM roadmap_owner_history WHERE subject_id = ?", [row["id"]]
+            "SELECT 1 FROM roadmap_owner_history WHERE subject_id = ? "
+            "UNION ALL SELECT 1 FROM roadmap_events WHERE subject_id = ?",
+            [row["id"], row["id"]],
         ) or any(
             db.execute(
                 f"SELECT 1 FROM {table} WHERE {col} = ? AND origin <> 'file' LIMIT 1",  # noqa: S608
@@ -888,7 +892,9 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
         _upsert(db, "roadmap_milestones", "rdq", old, values, counts["milestones"])
     for key, row in have.items():
         if row["decision_result"] or db.execute(
-            "SELECT 1 FROM roadmap_date_moves WHERE subject_id = ?", [row["id"]]
+            "SELECT 1 FROM roadmap_date_moves WHERE subject_id = ? "
+            "UNION ALL SELECT 1 FROM roadmap_events WHERE subject_id = ?",
+            [row["id"], row["id"]],
         ):
             report["kept_milestones"].append(key)
             if not row["dropped"]:
