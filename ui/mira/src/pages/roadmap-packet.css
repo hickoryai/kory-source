@@ -141,5 +141,5 @@
 /* A phone shows one part of the work packet per row. */
 @container (max-width:600px) {
   .rd .pg { grid-template-columns:minmax(0,1fr) }
-  .rd .sp1 { grid-template-columns:14px minmax(0,1fr) auto auto }
+  .rd .sp1 { grid-template-columns:14px minmax(0,1fr) 64px 32px }
 }
