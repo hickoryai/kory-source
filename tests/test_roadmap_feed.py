@@ -16,7 +16,7 @@ from mira.registry import Actor, roadmap_feed
 from mira.registry import roadmap_read as rr
 from mira.registry.auth import mint_token
 from mira.registry.model import Forbidden, NotFound, RegistryError
-from tests.test_roadmap import NOW, at, load, reg  # noqa: F401
+from tests.test_roadmap import NOW, at, client, load, reg, work  # noqa: F401
 from tests.test_roadmap_write import LEADER, SPONSOR, call, edit, packet, review, roadmap_files
 
 SECRET = "test-secret-of-adequate-length-123"
@@ -329,6 +329,20 @@ def test_a_needed_item_of_another_roadmap_keeps_its_own_brands(reg):  # noqa: F8
 
     assert seen("library", "cp-cards") == "in_use"
     assert seen(needing, "library/cp-cards") == "in_use"
+
+
+def test_a_brand_name_the_reader_may_not_see_is_hidden_in_the_list(reg):  # noqa: F811
+    work(reg, "LIB-1", "Done")
+    payloads = roadmap_files()
+    payloads[1]["roadmap"]["brands"] = ["North", "LIB-1"]
+    load(reg, payloads)
+    reg.db.execute("UPDATE registry_work SET corpus_id = 'private'")
+    api = client(reg)
+    # The packet hides all of part 8; other pages hide only the listed free-text fields.
+    path = "/api/registry/roadmaps/library/initiatives/desk"
+    found = api.get(path)
+    assert found.status_code == 200
+    assert '["North","[hidden]"]' in found.text and "LIB-1" not in found.text
 
 
 def test_a_shortened_brand_list_does_not_block_a_text_edit(road):

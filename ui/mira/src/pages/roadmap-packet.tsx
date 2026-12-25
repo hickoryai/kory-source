@@ -275,6 +275,12 @@ function Rollout({ roadmap, content, item }: { roadmap: string; content: Content
   const used = proof.brands_used ?? []
   const total = proof.brands_total ?? 0
   const level = levelText(proof)
+  const lines = (shown: typeof records) =>
+    shown.map((r, i) => (
+      <span key={i} style={{ display: "block" }}>
+        {fmt(r.on, asOf)}: {r.used_by || "seen"} ({r.met ? "level passed" : "below the level"})
+      </span>
+    ))
   return (
     <>
       <Line name="Level to pass">
@@ -299,17 +305,20 @@ function Rollout({ roadmap, content, item }: { roadmap: string; content: Content
         )}
       </Line>
       <Line name="Usage">
-        {proof.week && proof.brands_needed && proof.uses_needed
-          ? `Week of ${fmt(proof.week, asOf)}: ${plural(proof.brands_passed ?? 0, "brand")} reached ${plural(proof.uses_needed, "use")}. ${proof.brands_needed} needed.`
-          : records.length
-            ? records.map((r, i) => (
-                <span key={i} style={{ display: "block" }}>
-                  {fmt(r.on, asOf)}: {r.used_by || "seen"} ({r.met ? "level passed" : "below the level"})
-                </span>
-              ))
-            : proof.week
-              ? `Used in the week of ${fmt(proof.week, asOf)}`
-              : "No usage yet"}
+        {proof.week && proof.brands_needed && proof.uses_needed ? (
+          <>
+            Week of {fmt(proof.week, asOf)}: {plural(proof.brands_passed ?? 0, "brand")} reached {plural(proof.uses_needed, "use")}.{" "}
+            {proof.brands_needed} needed.
+            {/* An earlier passing record can still hold the item In use. */}
+            {(proof.brands_passed ?? 0) < proof.brands_needed && lines(records.filter((r) => r.met))}
+          </>
+        ) : records.length ? (
+          lines(records)
+        ) : proof.week ? (
+          `Used in the week of ${fmt(proof.week, asOf)}`
+        ) : (
+          "No usage yet"
+        )}
       </Line>
       <Line name="Last seen">
         {!item.shipped_on ? "Not shipped" : item.last_proof ? fmt(item.last_proof, asOf) : used.length ? "Seen, below the level" : "Never"}

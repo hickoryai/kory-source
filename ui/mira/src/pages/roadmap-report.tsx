@@ -68,6 +68,8 @@ export function ValueReport({ roadmap, initiative, unit, asOf }: { roadmap: stri
 }
 
 export function UseReport({ roadmap, item, brands, asOf }: { roadmap: string; item: string; brands: string[]; asOf: string }) {
+  // A name this reader may not see is no choice to send.
+  const open = brands.filter((b) => !b.includes("[hidden]"))
   return (
     <Report
       label="Record use"
@@ -82,9 +84,9 @@ export function UseReport({ roadmap, item, brands, asOf }: { roadmap: string; it
     >
       <label>
         Brand
-        {brands.length ? (
+        {open.length ? (
           <select name="brand" required>
-            {brands.map((b) => (
+            {open.map((b) => (
               <option key={b}>{b}</option>
             ))}
           </select>

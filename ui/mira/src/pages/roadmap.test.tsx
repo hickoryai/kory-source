@@ -253,6 +253,21 @@ describe("Milestones and the work packet", () => {
     expect(document.querySelector("input, textarea, select")).toBeNull()
   })
 
+  it("keeps the passing records when a newer week is below the level", async () => {
+    const content = {
+      week: "2031-04-14",
+      brands_needed: 2,
+      uses_needed: 5,
+      brands_passed: 1,
+      records: [{ on: "2031-04-13", used_by: "2 brands", met: true, source: "log" }],
+    }
+    const parts = PACKET.parts.map((p) => (p.number === 8 ? { ...p, content } : p))
+    vi.spyOn(roadmapApi, "packet").mockResolvedValue({ ...PACKET, parts })
+    mount("/roadmap?packet=dl-shelf")
+    expect(await screen.findByText(/1 brand reached 5 uses/)).toBeTruthy()
+    expect(screen.getByText(/2 brands \(level passed\)/)).toBeTruthy()
+  })
+
   it("only shows the chat an action would start, and copies it", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } })

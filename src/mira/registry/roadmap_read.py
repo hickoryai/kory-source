@@ -35,6 +35,7 @@ HIDDEN = "[hidden]"
 # Response fields that hold words a person or a file wrote. Ids and keys are not here.
 _FREE_TEXT = frozenset(
     [
+        "brands",
         "brands_used",
         "check",
         "detail",
