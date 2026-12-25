@@ -1406,6 +1406,40 @@ describe("ticket dispatcher", () => {
     expect(dialog.textContent).not.toContain("not change it")
   })
 
+  it("says why a dedicated workstation with a refused owner takes no tickets", async () => {
+    vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
+      directory({
+        is_admin: true,
+        workstations: [
+          workstation({
+            dedicated: true,
+            ticket_execution: {
+              always_on: false,
+              can_enable: false,
+              can_revoke: false,
+              repositories: [],
+              eligible_repositories: ["example/service"],
+            },
+          }),
+        ],
+      })
+    )
+    page()
+    const region = await screen.findByRole("region", {
+      name: "Workstation devbox",
+    })
+    expect(region.textContent).not.toContain("Takes tickets")
+    fireEvent.click(
+      within(region).getByRole("button", { name: "Ticket execution on devbox" })
+    )
+    const dialog = await screen.findByRole("dialog", {
+      name: "Ticket execution",
+    })
+    expect(dialog.textContent).toContain("it takes no tickets")
+    expect(dialog.textContent).not.toContain("off until enabled")
+    expect(dialog.textContent).not.toContain("not change it")
+  })
+
   it("shows a refused change and only the actions the viewer may take", async () => {
     vi.spyOn(agentsApi, "listAgents").mockResolvedValue(
       directory({

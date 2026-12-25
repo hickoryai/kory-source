@@ -1064,6 +1064,13 @@ def test_a_dedicated_box_always_takes_tickets_without_a_switch(pooled, monkeypat
     assert services_offers(service, dedicated) == [[]]
 
 
+def test_a_dedicated_box_shows_no_ticket_setting_without_repositories(pooled):
+    net, service, dedicated, a, b = pooled
+    reviews_only = TicketDispatch(net, replace(service.config, repositories={}), Evidence())
+    box = net.workstations._get(dedicated["workstation_id"])
+    assert reviews_only.authorization(box, OWNER, False) is None
+
+
 def test_a_dedicated_box_of_a_removed_member_takes_no_tickets(pooled):
     net, service, dedicated, a, b = pooled
     queue(service)

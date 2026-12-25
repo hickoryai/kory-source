@@ -285,6 +285,8 @@ class TicketDispatch:
             if self._repo_allowed(repo) and self._advertises(box, repo)
         ]
         if box["id"] in dedicated_workstations():
+            if not self._listed(box["id"]):
+                return None
             # No switch. It is off only for an owner Source refuses.
             accepted = self.boxes.accepts_owner(box["id"], owner, self.net.members())
             return {

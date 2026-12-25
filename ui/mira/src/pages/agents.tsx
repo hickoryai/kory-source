@@ -740,6 +740,8 @@ function TicketDialog({
   const canEnable = Boolean(execution?.can_enable)
   const canRevoke = Boolean(execution?.can_revoke)
   const alwaysOn = Boolean(execution?.always_on)
+  // A dedicated workstation has no switch, so it is off only for this reason.
+  const ownerRefused = workstation.dedicated && !alwaysOn
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent
@@ -756,6 +758,11 @@ function TicketDialog({
         {alwaysOn ? (
           <p className="rounded-lg border p-3 text-sm">
             Dedicated pool, always takes tickets
+          </p>
+        ) : ownerRefused ? (
+          <p className="rounded-lg border p-3 text-sm">
+            Dedicated pool, but it takes no tickets: its owner has no account
+            here and is not a verified shared machine.
           </p>
         ) : (
           <p className="text-muted-foreground">
@@ -804,7 +811,7 @@ function TicketDialog({
           </ul>
         )}
         <div aria-live="polite" className="space-y-1">
-          {!alwaysOn && !canEnable && !canRevoke && (
+          {!workstation.dedicated && !canEnable && !canRevoke && (
             <p className="text-muted-foreground">
               You can view this setting but not change it.
             </p>
