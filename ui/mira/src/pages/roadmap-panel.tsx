@@ -24,6 +24,7 @@ import {
   useRoadmap,
   wordTone,
   type GlyphName,
+  verdictTone,
 } from "./roadmap-model"
 import { Glyph, Icon, Pick, VerdictCell } from "./roadmap-parts"
 
@@ -314,7 +315,7 @@ function GroupPanel({ group, onClose }: { group: Group; onClose: () => void }) {
       </h4>
       {group.initiatives.map((i: Initiative) => (
         <Pick key={i.key} value={`ini:${i.key}`} className="dr hi">
-          <Icon tone={i.track_rank > 1 ? "amb" : i.track_rank === 1 ? "ok" : "mut"} />
+          <Icon tone={verdictTone(i.track.word)} />
           <span className="cut">
             {i.name}
             <small>
@@ -398,8 +399,16 @@ function MilestonePanel({ roadmap, id, stamp, onClose }: { roadmap: string; id: 
   return <MilestoneBody page={found.value} onClose={onClose} />
 }
 
+/** Loaded unfiltered: a picked person or filter narrows the page's rows, never this panel's. */
+function CompanyPanel({ roadmap, id, stamp, onClose }: { roadmap: string; id: string; stamp: string; onClose: () => void }) {
+  const found = useFor(stamp, () => roadmapApi.overview(roadmap, ""))
+  const group = found.value?.groups.find((g) => g.key === id)
+  if (!group) return <Loading failed={found.failed || !!found.value} onClose={onClose} />
+  return <GroupPanel group={group} onClose={onClose} />
+}
+
 /** `value` is "kind:key": item, ini, grp or ms. */
-export function Panel({ roadmap, value, groups, onClose }: { roadmap: string; value: string; groups: Group[] | null; onClose: () => void }) {
+export function Panel({ roadmap, value, onClose }: { roadmap: string; value: string; onClose: () => void }) {
   useEffect(() => {
     const escape = (e: KeyboardEvent) => e.key === "Escape" && onClose()
     document.addEventListener("keydown", escape)
@@ -413,7 +422,6 @@ export function Panel({ roadmap, value, groups, onClose }: { roadmap: string; va
   if (kind === "item") return <ItemPanel key={stamp} {...props} />
   if (kind === "ini") return <InitiativePanel key={stamp} {...props} />
   if (kind === "ms") return <MilestonePanel key={stamp} {...props} />
-  const group = groups?.find((g) => g.key === id)
-  if (kind === "grp" && group) return <GroupPanel group={group} onClose={onClose} />
-  return <Loading failed={groups !== null} onClose={onClose} />
+  if (kind === "grp") return <CompanyPanel key={stamp} {...props} />
+  return <Loading failed onClose={onClose} />
 }

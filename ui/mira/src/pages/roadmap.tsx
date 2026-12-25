@@ -31,7 +31,8 @@ export function RoadmapPage() {
   useDocumentTitle("Roadmap")
   const [params, setParams] = useSearchParams()
   const set = useCallback(
-    (patch: Record<string, string | null>) =>
+    // Opening another view, page or roadmap is a step Back returns from; the rest replaces.
+    (patch: Record<string, string | null>, push = false) =>
       setParams(
         (prev) => {
           const next = new URLSearchParams(prev)
@@ -41,7 +42,7 @@ export function RoadmapPage() {
           }
           return next
         },
-        { replace: true },
+        { replace: !push },
       ),
     [setParams],
   )
@@ -77,7 +78,6 @@ export function RoadmapPage() {
   const shownOver = over && (view !== "over" || overview.data!.stamp === stamp) ? over : null
   const shownList = initiatives.data?.list.roadmap.key === key && initiatives.data.stamp === listStamp ? initiatives.data.list : null
 
-  const groups = shownList?.groups ?? over?.groups ?? null
   const parents = useMemo(
     () => new Set((over?.groups ?? []).filter((g) => g.initiatives.some((i) => i.key !== g.key)).map((g) => g.key)),
     [over],
@@ -93,12 +93,12 @@ export function RoadmapPage() {
       pick: (value) => {
         // An item of another roadmap is named "roadmap/item".
         const other = /^item:([^/]+)\/(.+)$/.exec(value)
-        if (other) set({ roadmap: other[1], pick: `item:${other[2]}`, person: null, open: null })
+        if (other) set({ roadmap: other[1], pick: `item:${other[2]}`, person: null, open: null }, true)
         else set({ pick: value === picked ? null : value })
       },
-      open: (initiative) => set({ view: "init", open: initiative, pick: null }),
+      open: (initiative) => set({ view: "init", open: initiative, pick: null }, true),
       view: (name, extra) =>
-        set({ view: name === "over" ? null : name, open: null, pick: null, filter: null, person: null, ...extra }),
+        set({ view: name === "over" ? null : name, open: null, pick: null, filter: null, person: null, ...extra }, true),
     }),
     [over, picked, set],
   )
@@ -163,7 +163,7 @@ export function RoadmapPage() {
                 key={r.key}
                 type="button"
                 aria-pressed={r.key === key}
-                onClick={() => set({ roadmap: r.key, pick: null, open: null, person: null, filter: null })}
+                onClick={() => set({ roadmap: r.key, pick: null, open: null, person: null, filter: null }, true)}
               >
                 {r.name}
               </button>
@@ -188,7 +188,7 @@ export function RoadmapPage() {
           {panel && (
             <>
               <button type="button" className="scrim" aria-label="Close details" onClick={close} />
-              <Panel roadmap={key} value={picked} groups={groups} onClose={close} />
+              <Panel roadmap={key} value={picked} onClose={close} />
             </>
           )}
         </div>

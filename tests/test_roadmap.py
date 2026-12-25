@@ -1022,3 +1022,35 @@ def test_before_the_start_the_overview_counts_what_must_be_settled(reg):
     assert launch["days"] == 28
     assert launch["companies"] == 2
     assert launch["first_milestone"]["key"] == "M1"
+
+
+def test_a_persons_changes_are_those_on_rows_they_own(reg, monkeypatch):
+    load(reg)
+    view = view_of(reg)
+    person = view.rm.items[next(iter(view.rm.items))].initiative
+    owner = view.rm.initiatives[person].owner
+    rows = [
+        {"type": "Late", "item": "a", "initiative": person, "owner": {"id": "someone-else"}},
+        {"type": "Late", "item": "b", "initiative": "elsewhere", "owner": {"id": owner}},
+    ]
+    monkeypatch.setattr(roadmap_read, "changes", lambda *_: {"available": True, "rows": rows})
+    monkeypatch.setattr(roadmap_read, "_groups", lambda *_: [])
+    found = roadmap_read.overview(view, {}, owner)
+    assert [r["item"] for r in found["changes"]["rows"]] == ["b"]
+
+
+def test_past_days_are_read_once_and_count_what_was_in_use(reg, monkeypatch):
+    load(reg)
+    facts(reg)
+    roadmap_read.write_snapshots(reg.db, at("2031-04-18"))
+    view = roadmap_read.View(reg.db, "library", at("2031-04-20"))
+    live = sum(1 for k in view.rm.items if view.rm.state(k).live)
+    first = roadmap_read.year(view)["used"]
+    assert [u["on"].isoformat() for u in first] == ["2031-04-18", "2031-04-20"]
+    assert first[-1]["in_use"] == live
+
+    def again(*_):
+        raise AssertionError("parsed again")
+
+    monkeypatch.setattr(roadmap_read.json, "loads", again)
+    assert roadmap_read.year(view)["used"] == first

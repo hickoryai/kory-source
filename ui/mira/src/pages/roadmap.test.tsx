@@ -142,4 +142,23 @@ describe("Roadmap", () => {
     mount("/roadmap?view=graph")
     expect(await screen.findByText("Graph is not built yet")).toBeTruthy()
   })
+
+  it("shows no rows of one period under the other", async () => {
+    const { today } = mount()
+    const moved = { type: "Late", title: "Shelf list agreed", detail: "", owner: null, initiative: "desk", state: "to_come" as const, word: "To come", initiative_name: "Quick front desk" }
+    today.mockResolvedValueOnce({ ...TODAY, changes: { since: "2031-04-19", available: true, rows: [moved] } })
+    today.mockRejectedValue(new Error("down"))
+    expect(await screen.findByText("Shelf list agreed")).toBeTruthy()
+    fireEvent.click(screen.getByRole("button", { name: "Since last Friday" }))
+    expect(await screen.findByText("These changes could not be loaded.")).toBeTruthy()
+    expect(screen.queryByText("Shelf list agreed")).toBeNull()
+  })
+
+  it("loads the company panel unfiltered, whoever is picked", async () => {
+    mount("/roadmap?person=pat&pick=grp:lending")
+    // The loading panel is replaced by the loaded one, so look the panel up each time.
+    const panel = () => screen.getByRole("complementary", { name: "Details" })
+    await vi.waitFor(() => expect(within(panel()).getByText("Easy borrowing")).toBeTruthy())
+    expect(roadmapApi.overview).toHaveBeenCalledWith("library", "")
+  })
 })

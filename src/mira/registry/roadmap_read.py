@@ -949,19 +949,46 @@ def _month_end(day: date) -> date:
     return (day.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
 
 
+# In-use count of a day snapshot, by (snapshot id, updated_at): a rewritten row is a new key.
+_USED: dict[tuple[str, float], int] = {}
+_USED_KEPT = 20_000
+
+
+def _used_before_today(view: View) -> dict[date, int]:
+    """How many items were in use on each earlier day. A snapshot is parsed once per process."""
+    rows = list(
+        view.db.execute(
+            "SELECT id, as_of, updated_at FROM roadmap_snapshots "
+            "WHERE roadmap_id = ? AND period = 'day' AND as_of < ? ORDER BY as_of",
+            [view.id, view.today.isoformat()],
+        )
+    )
+    if len(_USED) > _USED_KEPT:
+        _USED.clear()
+    new = [row_id for row_id, _, updated in rows if (row_id, updated) not in _USED]
+    for start in range(0, len(new), 500):
+        part = new[start : start + 500]
+        for row_id, updated, data in view.db.execute(
+            "SELECT id, updated_at, data_json FROM roadmap_snapshots "
+            f"WHERE id IN ({', '.join('?' for _ in part)})",
+            part,
+        ):
+            _USED[(row_id, updated)] = sum(
+                1
+                for i in json.loads(data)["items"].values()
+                if rs.LEVEL[i["state"]] >= rs.LEVEL[rs.IN_USE]
+            )
+    return {
+        date.fromisoformat(as_of): _USED[(row_id, updated)]
+        for row_id, as_of, updated in rows
+        if (row_id, updated) in _USED
+    }
+
+
 def year(view: View) -> dict:
     """The rolling timeline. History comes from the daily snapshots, the plan from dates."""
     rm = view.rm
-    used: dict[date, int] = {}
-    for as_of, data in view.db.execute(
-        "SELECT as_of, data_json FROM roadmap_snapshots WHERE roadmap_id = ? AND period = 'day' "
-        "AND as_of < ? ORDER BY as_of",
-        [view.id, view.today.isoformat()],
-    ):
-        found = json.loads(data)["items"].values()
-        used[date.fromisoformat(as_of)] = sum(
-            1 for i in found if rs.LEVEL[i["state"]] >= rs.LEVEL[rs.IN_USE]
-        )
+    used = _used_before_today(view)
     used[view.today] = sum(1 for k in rm.items if rm.state(k).live)
     dates = [o.due_on for o in rm.items.values()]
     ends = [m.due_on for m in rm.milestones if m.due_on]
@@ -1000,8 +1027,12 @@ def year(view: View) -> dict:
     }
 
 
-def _launch(view: View) -> dict | None:
-    """The answers before the first day, when nothing has a state to count."""
+def _launch(view: View, mine: list[str]) -> dict | None:
+    """The answers before the first day, when nothing has a state to count.
+
+    Measures to define count ``mine``. Unowned and unsponsored rows belong to no
+    person, so those two count the whole roadmap.
+    """
     rm = view.rm
     if rm.started or view.starts_on is None:
         return None
@@ -1014,7 +1045,7 @@ def _launch(view: View) -> dict | None:
         "initiatives_unowned": sum(1 for i in leaves if not i.owner),
         "companies": len(companies),
         "companies_unsponsored": sum(1 for i in companies if not i.owner),
-        "goals_without_measure": sum(1 for i in leaves if i.measure is None),
+        "goals_without_measure": sum(1 for k in mine if rm.initiatives[k].measure is None),
         "first_milestone": None if first is None else milestone_summary(view, first.key),
     }
 
@@ -1022,7 +1053,9 @@ def _launch(view: View) -> dict | None:
 def overview(view: View, fleet: dict, person: str = "") -> dict:
     """The answers, the one list, what changed, the timeline and the table.
 
-    With ``person``, the answers, the table and the fleets count only what they own.
+    With ``person``, the answers, the table and the fleets count only what they own,
+    and the changes are those on rows they own. Before the start, the unowned and
+    unsponsored counts stay for the whole roadmap.
     """
     rm = view.rm
     needs = rm.needs_you()
@@ -1058,7 +1091,12 @@ def overview(view: View, fleet: dict, person: str = "") -> dict:
     fleets = team(view, fleet)["people"]
     if person:
         fleets = [p for p in fleets if view.is_person(p["person"]["id"], person)]
-        kept = [r for r in changed["rows"] if r.get("initiative") in set(leaves)]
+        # The same rule as ``today``: the row's own owner, not the initiative's.
+        kept = [
+            r
+            for r in changed["rows"]
+            if view.is_person((r.get("owner") or {}).get("id", ""), person)
+        ]
         changed = {**changed, "rows": kept}
     return {
         **_head(view),
@@ -1091,7 +1129,7 @@ def overview(view: View, fleet: dict, person: str = "") -> dict:
                 "new_this_week": newly if changed["available"] else None,
             },
             "next_milestone": next_summary,
-            "launch": _launch(view),
+            "launch": _launch(view, leaves),
         },
         "needs_you": view.rows(needs),
         "changes": changed,
@@ -1284,7 +1322,7 @@ def initiative_page(view: View, key: str, access: AccessContext, fleet: dict) ->
         parent = rm.initiatives[parent].parent
     order = [i.key for i in rm.leaf_initiatives()]
     beside = None
-    if key in order:
+    if key in order and len(order) > 1:
         at = order.index(key)
         beside = [
             {"key": k, "name": rm.initiatives[k].name}

@@ -195,7 +195,7 @@ function MilestoneDueRow({ milestone }: { milestone: Milestone }) {
   return (
     <TodayRow
       target={`ms:${milestone.key}`}
-      icon={<Glyph name={milestone.in_use === milestone.deliverables ? "msdone" : "ms"} kind="milestone" />}
+      icon={<Glyph name={milestone.deliverables && milestone.in_use === milestone.deliverables ? "msdone" : "ms"} kind="milestone" />}
       title={`${milestone.key} ${milestone.name}`}
       sub={`${shortDay(milestone.date!, asOf)} · milestone${milestone.decision ? " and decision" : ""}`}
       right={`${milestone.in_use} of ${milestone.deliverables} in use`}
@@ -213,7 +213,8 @@ function Column({
   onAll,
 }: {
   head: ReactNode
-  count: number
+  /** None while the column has nothing to count yet. */
+  count: number | null
   rows: ReactNode[]
   empty: string
   extra?: ReactNode
@@ -247,8 +248,11 @@ export function TodayBlock({
   since,
   onSince,
   earlier,
+  pending,
 }: {
   today: Today
+  /** Set while the changes on hand are of the other period. */
+  pending: string | null
   parents: Set<string>
   person: string
   onPerson: (id: string) => void
@@ -271,7 +275,7 @@ export function TodayBlock({
   const later = today.later.slice(0, started ? Math.max(0, ROWS - 1 - due.length) : 6)
   const seen = new Set(changes.rows.map((r) => `${r.type}:${r.item ?? r.initiative}`))
   const older =
-    since === "yesterday" && changes.available && changes.rows.length < 7
+    !pending && since === "yesterday" && changes.available && changes.rows.length < 7
       ? earlier
           .filter((r) => (everyone || r.owner?.id === person) && !seen.has(`${r.type}:${r.item ?? r.initiative}`))
           .slice(0, 7 - Math.max(1, changes.rows.length))
@@ -339,11 +343,11 @@ export function TodayBlock({
               </button>
             </span>
           }
-          count={changes.rows.length}
-          rows={changes.rows.map((row, i) => (
+          count={pending ? null : changes.rows.length}
+          rows={(pending ? [] : changes.rows).map((row, i) => (
             <ChangeRowView key={`${row.type}:${row.item ?? row.initiative}:${i}`} row={row} everyone={everyone} />
           ))}
-          empty={nothing}
+          empty={pending ?? nothing}
           extra={
             older.length ? (
               <>
@@ -668,6 +672,13 @@ export function OverviewView({
           since={since}
           onSince={onSince}
           earlier={over.changes.rows}
+          pending={
+            today.data?.stamp === `${stamp}|${since}`
+              ? null
+              : today.error
+                ? "These changes could not be loaded."
+                : "Loading changes…"
+          }
         />
       ) : (
         <div className="card tde">{today.error ? "Today could not be loaded." : "Loading today…"}</div>
