@@ -9,7 +9,7 @@ import inspect
 import json
 import re
 import threading
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -255,7 +255,22 @@ def test_the_routes_return_the_fixture_roadmap(reg):
     assert [r["key"] for r in get("")] == ["library", "shared"]
 
     over = get("/library/overview")
-    assert over["answers"]["goals"] == {"on_target": 1, "total": 3, "no_measure": 2}
+    goals = over["answers"]["goals"]
+    assert (goals["on_target"], goals["total"], goals["no_measure"]) == (1, 3, 2)
+    assert (goals["measured"], goals["below"], goals["not_started"]) == (1, 0, 0)
+    pace = over["answers"]["pace"]
+    assert pace["total"] == sum(pace[k] for k in ("on_track", "behind", "off_track", "not_started"))
+    assert over["answers"]["launch"] is None
+    desk = over["groups"][0]["initiatives"][0]
+    assert (desk["starts_on"], desk["ends_on"]) == ("2031-02-03", "2032-01-30")
+    assert desk["track_rank"] >= 0
+    months = over["year"]["months"]
+    assert sum(m["due"] for m in months) == over["year"]["items"]
+    assert over["year"]["used"][-1]["on"] == over["as_of"]
+    assert {r["item_kind"] for r in over["needs_you"] if r.get("item")} <= {
+        "checkpoint",
+        "deliverable",
+    }
     assert over["answers"]["next_milestone"]["key"] == "M1"
     assert [g["key"] for g in over["groups"]] == ["lending", "reach"]
     assert [i["key"] for i in over["groups"][0]["initiatives"]] == ["desk", "shelves"]
@@ -271,12 +286,27 @@ def test_the_routes_return_the_fixture_roadmap(reg):
     states = {i["key"]: i["state"] for i in page["items"]}
     assert states["cp-cards"] == "in_use"
     assert page["initiative"]["sponsor"]["id"] == "pat@example.com"
-    assert page["initiative"]["measure"]["values"] == [{"on": "2031-04-04", "value": 40.0}]
+    assert page["initiative"]["company"] == {"key": "lending", "name": "Easy borrowing"}
+    (value,) = page["initiative"]["measure"]["values"]
+    assert (value["on"], value["value"]) == ("2031-04-04", 40.0)
+    assert 0 < value["expected"] < 100
+    assert page["neighbors"]["next"]["key"] == "shelves"
     assert page["initiative"]["map_jobs"] == [{"map": "library", "job": "j1", "title": None}]
     assert page["items"][0]["tickets"][0]["ticket"] == "LIB-1"
 
-    rows = get("/library/initiatives?filter=no_owner")["groups"]
-    assert [i["key"] for g in rows for i in g["initiatives"]] == ["shelves"]
+    found = get("/library/initiatives?filter=no_owner")
+    assert [i["key"] for g in found["groups"] for i in g["initiatives"]] == ["shelves"]
+    assert (found["counts"]["all"], found["counts"]["no_owner"]) == (3, 1)
+    assert {o["id"]: o["count"] for o in found["owners"]} == {
+        "pat@example.com": 1,
+        "sam@example.com": 1,
+    }
+
+    own = get("/library/overview?person=sam@example.com")
+    assert own["person"]["name"] == "Sam"
+    assert [i["key"] for g in own["groups"] for i in g["initiatives"]] == ["rounds"]
+    assert own["answers"]["goals"]["total"] == 1
+    assert [p["person"]["id"] for p in own["fleets"]] == ["sam@example.com"]
 
     assert [m["key"] for m in get("/library/milestones")["milestones"]] == ["M1", "M2"]
     stone = get("/library/milestones/M1")
@@ -287,6 +317,9 @@ def test_the_routes_return_the_fixture_roadmap(reg):
     assert [p["status"] for p in packet["parts"]] == ["ready"] * 5 + ["missing"] * 3
     assert packet["item"]["state"] == "briefed"
     assert [e["item"] for e in packet["unblocks"]] == ["dl-van"]
+    assert packet["unblocks"][0]["initiative"]["key"] == "rounds"
+    assert packet["journey_step"] == {"number": 1, "title": "A book is found"}
+    assert packet["forecast"] == "2031-05-16"
 
     dates = get("/library/calendar?start=2031-04-04&end=2031-05-16")
     assert {i["key"] for i in dates["items"]} == {"cp-guide", "dl-shelf", "dl-van"}
@@ -1069,3 +1102,74 @@ def test_tests_stored_at_the_same_time_read_in_one_order(reg):
             )
         view = roadmap_read.View(reg.db, "library", NOW[0])
         assert [t.passed for t in view.rm.all_items["cp-cards"].tests] == [True, False]
+
+
+def test_today_lists_what_is_due_after_the_week(reg):
+    load(reg)
+    view = roadmap_read.View(reg.db, "library", NOW[0])
+    found = roadmap_read.today(view, "", "yesterday")
+    soon = {i["key"] for i in found["next_7_days"]}
+    horizon = view.today + timedelta(days=7)
+    assert found["later"]
+    assert all(i["date"] > horizon and i["key"] not in soon for i in found["later"])
+    assert [i["date"] for i in found["later"]] == sorted(i["date"] for i in found["later"])
+
+
+def test_before_the_start_the_overview_counts_what_must_be_settled(reg):
+    load(reg)
+    view = roadmap_read.View(reg.db, "library", datetime(2031, 1, 6, tzinfo=UTC).timestamp())
+    launch = roadmap_read.overview(view, {})["answers"]["launch"]
+    assert launch["days"] == 28
+    assert launch["companies"] == 2
+    assert launch["first_milestone"]["key"] == "M1"
+
+
+def test_a_persons_changes_are_those_on_rows_they_own(reg, monkeypatch):
+    load(reg)
+    view = view_of(reg)
+    person = view.rm.items[next(iter(view.rm.items))].initiative
+    owner = view.rm.initiatives[person].owner
+    rows = [
+        {"type": "Late", "item": "a", "initiative": person, "owner": {"id": "someone-else"}},
+        {"type": "Late", "item": "b", "initiative": "elsewhere", "owner": {"id": owner}},
+    ]
+    monkeypatch.setattr(roadmap_read, "changes", lambda *_: {"available": True, "rows": rows})
+    monkeypatch.setattr(roadmap_read, "_groups", lambda *_: [])
+    found = roadmap_read.overview(view, {}, owner)
+    assert [r["item"] for r in found["changes"]["rows"]] == ["b"]
+
+
+def test_past_days_are_read_once_and_count_what_was_in_use(reg, monkeypatch):
+    load(reg)
+    facts(reg)
+    roadmap_read.write_snapshots(reg.db, at("2031-04-18"))
+    view = roadmap_read.View(reg.db, "library", at("2031-04-20"))
+    live = sum(1 for k in view.rm.items if view.rm.state(k).live)
+    first = roadmap_read.year(view)["used"]
+    assert [u["on"].isoformat() for u in first] == ["2031-04-18", "2031-04-20"]
+    assert first[-1]["in_use"] == live
+
+    def again(*_):
+        raise AssertionError("parsed again")
+
+    monkeypatch.setattr(roadmap_read.json, "loads", again)
+    assert roadmap_read.year(view)["used"] == first
+
+
+def test_a_cache_cleared_mid_read_loses_no_past_day(reg, monkeypatch):
+    load(reg)
+    facts(reg)
+    roadmap_read.write_snapshots(reg.db, at("2031-04-18"))
+    view = roadmap_read.View(reg.db, "library", at("2031-04-21"))
+    roadmap_read.year(view)
+    roadmap_read.write_snapshots(reg.db, at("2031-04-19"))
+    execute = view.db.execute
+
+    def clearing(sql, *args):
+        if "data_json" in sql and "WHERE id IN" in sql:
+            roadmap_read._USED.clear()
+        return execute(sql, *args)
+
+    monkeypatch.setattr(view.db, "execute", clearing)
+    days = [u["on"].isoformat() for u in roadmap_read.year(view)["used"]]
+    assert days == ["2031-04-18", "2031-04-19", "2031-04-21"]

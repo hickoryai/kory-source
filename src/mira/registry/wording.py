@@ -74,6 +74,8 @@ _INNER_PUNCT = re.compile(r"[^\w\s]+")
 _ASCII_PUNCT = bytes(i for i in range(128) if _INNER_PUNCT.match(chr(i)))
 _PLAIN_ID = re.compile(r"[A-Za-z0-9_-]+")
 _BATCH = 500
+# Decisions whose stamps are read at once: a wide search checks 1,000 (``text_stamps``).
+_STAMP_BATCH = 1000
 
 
 def identity(value: Any) -> str:
@@ -1000,6 +1002,93 @@ class Store:
             if other is not None and other.wording_source == HAND_TYPED:
                 for text in other.words:
                     by_id[a].hidden.append((text, other.typed_by))
+
+
+def _version(row: str) -> str:
+    """SQL for which stored version of a row this is. PostgreSQL writes a new one on any change."""
+    return f"{row}.xmin::text || {row}.ctid::text"
+
+
+def _versions(table: str, column: str, value: str) -> str:
+    """SQL for the versions of every row of ``table`` whose ``column`` is ``value``.
+
+    A subquery for each value, so the server looks each one up in the index. As a
+    join it expected far more rows, and read these tables from end to end.
+    """
+    return f"(SELECT SUM(hashtextextended({_version('x')}, 0)) FROM {table} x WHERE x.{column} = {value})"
+
+
+def text_stamps(db: Any, ids: list[str]) -> dict[str, tuple]:
+    """For each decision, a stamp that changes when anything ``Redactor.load`` reads of it does.
+
+    It names the stored version of the decision's row and of every row that
+    ``Store.hidden_texts`` follows from it, so one statement that returns no text
+    tells whether an answer made from those texts still holds. Equal stamps mean
+    equal texts. Different ones may too: any write to one of the rows changes it.
+
+    A decision with no stamp has to be read. That is every one on a database other
+    than PostgreSQL, which has no such row versions.
+    """
+    if not ids or not db.postgres:
+        return {}
+    from mira.registry.access import current_policy
+
+    policy = current_policy()
+    # Decides whose words a session's text is (``Store.subject``).
+    subjects = policy.session_subjects if policy else ()
+    wanted = set(ids)
+    out: dict[str, tuple] = {}
+    texts = (
+        f"{_versions('registry_source_revisions', 'evidence_id', 'eid')}, 'w', "
+        f"{_versions('registry_attributions', 'evidence_id', 'eid')}"
+    )
+    renamed = f"(SELECT new_id FROM {_tables.ALIASES} WHERE old_id = other)"
+    for chunk in _chunks(ids, _STAMP_BATCH):
+        m, bound = _id_list(chunk)
+        rows = db.execute(
+            # The approving messages of relationships, which are few. No index names
+            # them by record, so they are read once and not for each record.
+            "WITH links AS MATERIALIZED ("
+            "SELECT source_object_id AS a, target_object_id AS b, approving_evidence_id AS eid, "
+            f"{_version('l')} AS version FROM registry_relationship_evidence l "
+            f"WHERE approving_evidence_id <> '' AND (source_object_id IN ({m}) "
+            f"OR target_object_id IN ({m}))), "
+            # OFFSET 0 keeps the lookups below one by one, each through an index.
+            f"wanted AS MATERIALIZED (SELECT id, {_version('d')} AS version "
+            f"FROM registry_decisions d WHERE id IN ({m})), "
+            "parts AS (SELECT id, 'd' || version AS version, 0 AS unread FROM wanted "
+            # Every source text a record may quote or be approved by.
+            f"UNION ALL SELECT id, concat_ws('|', 'q', version, {texts}), 0 "
+            f"FROM (SELECT w.id, q.evidence_id AS eid, q.version FROM wanted w, LATERAL "
+            f"(SELECT evidence_id, {_version('q')} AS version FROM registry_decision_evidence q "
+            "WHERE q.object_id = w.id OFFSET 0) q) p "
+            # ``approval_evidence`` is a JSON list of ids. Its strings are read out here,
+            # unless one has an escape: then the record gets no stamp.
+            f"UNION ALL SELECT id, concat_ws('|', 'v', version, {texts}), unread "
+            "FROM (SELECT w.id, named.eid[1] AS eid, v.version, "
+            "CASE WHEN strpos(v.listed, chr(92)) > 0 THEN 1 ELSE 0 END AS unread "
+            f"FROM wanted w, LATERAL (SELECT approval_evidence AS listed, {_version('v')} AS version "
+            "FROM registry_decision_versions v WHERE v.object_id = w.id OFFSET 0) v "
+            "LEFT JOIN LATERAL regexp_matches(v.listed, '\"([^\"]*)\"', 'g') AS named(eid) "
+            "ON TRUE) p "
+            f"UNION ALL SELECT a, concat_ws('|', 's', version, {texts}), 0 FROM links "
+            f"UNION ALL SELECT b, concat_ws('|', 't', version, {texts}), 0 FROM links "
+            # The records it is related to, one of which may still have its old id.
+            f"UNION ALL SELECT id, concat_ws('|', version, "
+            f"{_versions('registry_decisions', 'id', 'other')}, 'o', "
+            f"CASE WHEN starts_with(other, '{_tables.LEGACY_PREFIX}') THEN "
+            f"concat_ws('|', {renamed}, {_versions('registry_decisions', 'id', renamed)}) END), 0 "
+            "FROM (SELECT w.id, r.other, r.version FROM wanted w, LATERAL "
+            f"(SELECT target_id AS other, 'a' || {_version('r')} AS version "
+            "FROM registry_relationships r WHERE r.source_id = w.id UNION ALL "
+            f"SELECT source_id, 'b' || {_version('r')} "
+            "FROM registry_relationships r WHERE r.target_id = w.id OFFSET 0) r) p) "
+            "SELECT id, SUM(hashtextextended(version, 0))::text, "
+            "SUM(hashtextextended(version, 1))::text, MAX(unread) FROM parts GROUP BY id",
+            bound * 3,
+        )
+        out.update((r[0], (r[1], r[2], subjects)) for r in rows if r[0] in wanted and not r[3])
+    return out
 
 
 # ── presenting a payload to a viewer ────────────────────────────────────

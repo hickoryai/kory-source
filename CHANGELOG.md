@@ -8,12 +8,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Roadmap Overview and Initiatives.** The Roadmap page shows Today, four
+  answers, a timeline, the company initiative table, fleets, a filtered
+  initiative list, a side panel and a page per initiative.
 - **Roadmap data, states and read API.** Roadmaps with nested initiatives, dated
   checkpoints and deliverables, milestones and needs load from a file
   (`python -m mira.registry.roadmap_import`, with `--dry-run`). One state
   function feeds the read routes under `/api/registry/roadmaps` (migration 040).
-  The Plan menu gets Roadmap first; its page is empty until its views ship. See
-  `docs/roadmap.md`.
+  The Plan menu gets Roadmap first. See `docs/roadmap.md`.
 - **IAP sign-in can trust more than one audience.** `AUTH_IAP_EXTRA_AUDIENCES`
   lists further IAP audiences, for a proxy that forwards the assertion its own
   IAP resource issued. Unset, sign-in works as before. Such a proxy can replay a
@@ -155,6 +157,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   connection drops after a ticket edit was sent, the answer now says the edit may
   have been saved and to check the ticket in Linear. A connection that was never
   made says nothing was saved.
+- **Decision searches no longer read every match's texts again.** Since words
+  hidden from a reader stopped counting in the ranking, each wide search read the
+  texts of about 1,000 decisions, and every text linked to them, only to learn
+  that the answers it had kept still held. On PostgreSQL one statement now tells
+  that from the versions of the stored rows, and only decisions that changed are
+  read. Results, order and counts are the same. MySQL and SQLite work as before.
+  `scripts/bench_decision_search.py` times such searches at production size.
 - **The review worker asks for work again soon after a lost answer.** Each
   request for work now has its own 90-second limit instead of the 31-minute limit
   of a model call. Calls already running continue. After two unanswered requests

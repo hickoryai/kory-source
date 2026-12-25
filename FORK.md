@@ -1356,5 +1356,8 @@ Roadmaps, their states and their read routes, in the `registry` package.
 - `src/mira/registry/__init__.py`: mounts the routes; the hourly job writes
   snapshots.
 - `ui/mira/src/pages/roadmap.tsx` (new), its menu entry and route.
+- `ui/mira/src/pages/roadmap*.ts{,x}`, `roadmap.css` and
+  `ui/mira/src/lib/api/roadmap.ts` (new): the Overview and Initiatives views
+  (HAI-16528).
 
 No upstream file changes.
