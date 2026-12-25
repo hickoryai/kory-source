@@ -534,6 +534,15 @@ class Roadmap:
             out["progress"] = (known[-1] - m.start) / span
         return out
 
+    def expected_on(self, key: str, day: date) -> float | None:
+        """The straight line from the start value to the target, on ``day``."""
+        ini = self.measures.get(key)
+        if ini is None or ini.measure is None or not (ini.starts_on and ini.ends_on):
+            return None
+        days = max(1, (ini.ends_on - ini.starts_on).days)
+        share = min(1.0, max(0.0, (day - ini.starts_on).days / days))
+        return ini.measure.start + (ini.measure.target - ini.measure.start) * share
+
     def _at_target(self, key: str) -> bool:
         q = self.measure(key)
         return bool(q and q["started"] and q["progress"] is not None and q["progress"] >= 1)

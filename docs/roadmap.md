@@ -62,6 +62,19 @@ initiative's effect on it, takes the latest forecast of its deliverables.
 **Date conflict**: an item is due before something it needs and neither shipped.
 The load file can also carry a written conflict.
 
+## Views
+
+The Roadmap page has one tab per loaded roadmap. It shows real time only.
+
+- **Overview:** Today (everyone or one person), four answers, the timeline, the
+  initiatives grouped by company initiative, and the fleets.
+- **Initiatives:** filters, sorting, a side panel and one page per initiative.
+- **Milestones, Calendar, Graph, Team and fleets:** placeholders for now.
+
+The timeline's history comes from the daily snapshots, so it starts with the
+first one. The work packet page and the actions that change a roadmap are not
+built yet.
+
 ## Loading
 
     python -m mira.registry.roadmap_import FILE [FILE...] [--dry-run]
@@ -151,7 +164,7 @@ sessions are those the Agents page shows.
 |---|---|
 | `` | The roadmaps. |
 | `/{key}/today?person=&since=yesterday\|friday` | Needs you, changes, next 7 days. |
-| `/{key}/overview` | The four answers, Needs you, changes, timeline, table, fleets. |
+| `/{key}/overview?person=` | The four answers, Needs you, changes, timeline, table, fleets. With `person`, only what they own, except Needs you. |
 | `/{key}/initiatives?filter=all\|needs\|behind\|below\|no_owner&person=` | The grouped table. |
 | `/{key}/initiatives/{initiative}` | One initiative's page. |
 | `/{key}/milestones` | Milestones. |
