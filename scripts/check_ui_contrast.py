@@ -53,10 +53,39 @@ def ratio(a: tuple[float, ...], b: tuple[float, ...]) -> float:
     return (la + 0.05) / (lb + 0.05)
 
 
+_GLOW = re.compile(
+    r"radial-gradient\(\s*([\d.]+)% ([\d.]+)% at (-?[\d.]+)% (-?[\d.]+)%,\s*"
+    r"rgb\(([\d.]+) ([\d.]+) ([\d.]+) / ([\d.]+)\),\s*transparent ([\d.]+)%\s*\)"
+)
+
+
+_GLOW_LIST = re.compile(rf"\s*{_GLOW.pattern}(?:\s*,\s*{_GLOW.pattern})*\s*")
+
+
+def glow_sample(tok: dict[str, str], theme: str) -> tuple[float, ...]:
+    """The hardest point of the ground for text: the darkest in light, the
+    lightest in dark, over a 1% grid of the page."""
+    # Every layer must be readable: one that is skipped could paint over the rest.
+    if not _GLOW_LIST.fullmatch(tok["ground-image"]):
+        raise ValueError(f"unreadable --ground-image in the {theme} theme")
+    layers = [[float(v) for v in m] for m in _GLOW.findall(tok["ground-image"])]
+    ground = _rgba(tok["ground"])[:3]
+
+    def at(x: int, y: int) -> tuple[float, ...]:
+        colour: tuple[float, ...] = ground
+        # The first gradient listed paints on top.
+        for rx, ry, cx, cy, r, g, b, alpha, stop in reversed(layers):
+            distance = (((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2) ** 0.5
+            faded = alpha * max(0.0, 1 - distance / (stop / 100))
+            colour = _over((r, g, b, faded), colour)
+        return colour
+
+    points = (at(x, y) for x in range(101) for y in range(101))
+    return (min if theme == "light" else max)(points, key=_lum)
+
+
 def main() -> int:
     themes = _blocks(CSS.read_text())
-    # The sage chrome carries a faint green glow at the top left; measure it too.
-    extra = {"light": {"chrome-glow": "#cfe1d6"}, "dark": {}}
     surfaces = {
         "light": ["background", "card", "popover", "sidebar", "muted"],
         "dark": ["background", "card", "popover", "sidebar", "muted"],
@@ -65,7 +94,7 @@ def main() -> int:
     for theme, tok in themes.items():
         print(f"== {theme}")
         surf = {n: _rgba(tok[n])[:3] for n in surfaces[theme]}
-        surf.update({k: _rgba(v)[:3] for k, v in extra[theme].items()})
+        surf["ground-glow"] = glow_sample(tok, theme)
         for sname, sc in surf.items():
             rows = []
             for label, key, floor in (

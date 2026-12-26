@@ -1,4 +1,4 @@
-import { Check, ChevronDown } from "lucide-react"
+import { ChevronDown } from "lucide-react"
 import { useState } from "react"
 
 import {
@@ -10,7 +10,7 @@ import {
 import { withBase } from "@/lib/base-path"
 
 // The Kory leaf, painted with the leaf token: green in light, amber in dark.
-function Leaf({ className = "size-6" }: { className?: string }) {
+function Leaf({ className = "size-[22px]" }: { className?: string }) {
   return (
     <span
       aria-hidden
@@ -29,13 +29,16 @@ function Leaf({ className = "size-6" }: { className?: string }) {
   )
 }
 
-const mono = "font-mono tracking-tight"
+const mono = "font-mono"
+// Kory Code's product menu, row for row: name on the left, tick at the far right.
+const row =
+  "h-8 w-full justify-between gap-4 rounded-sm px-[9px] font-mono text-[13px] leading-none font-medium focus:ring-2 focus:ring-inset focus:ring-ring"
 
 /**
  * The Kory leaf and the product name. With a configured address for the
  * other product, a click opens a small solid menu that lists both products
- * and checks the current one. Without one it is a plain mark and name, with
- * no chevron and no menu.
+ * and checks the current one, in the same order in both tools. Without one it
+ * is a plain mark and name, with no chevron and no menu.
  */
 export function ProductMenu({
   otherUrl,
@@ -49,7 +52,7 @@ export function ProductMenu({
     <>
       <Leaf />
       <span className="flex flex-col leading-tight group-data-[collapsible=icon]:hidden">
-        <span className={`text-sm font-semibold ${mono}`}>kory_source</span>
+        <span className={`text-sm font-semibold tracking-tight ${mono}`}>kory_source</span>
         {version && (
           <span className="text-[10px] text-muted-foreground tabular-nums">
             v{version}
@@ -63,7 +66,7 @@ export function ProductMenu({
     return (
       <div
         data-testid="product-mark"
-        className="flex h-12 items-center gap-2 px-4 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0"
+        className="flex h-12 items-center gap-2.5 border-b border-sidebar-border px-3.5 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0"
       >
         {label}
       </div>
@@ -75,23 +78,28 @@ export function ProductMenu({
       <DropdownMenuTrigger asChild>
         <button
           type="button"
-          className="flex h-12 w-full items-center gap-2 px-4 text-left outline-hidden hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-sidebar-ring group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0"
+          className="flex h-12 w-full items-center gap-2.5 border-b border-sidebar-border px-3.5 text-left outline-hidden hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-sidebar-ring group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0"
         >
           {label}
           <ChevronDown className="ml-auto size-3.5 opacity-60 group-data-[collapsible=icon]:hidden" />
           <span className="sr-only">Switch product</span>
         </button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="min-w-48 bg-popover">
-        <DropdownMenuItem asChild>
-          <a href={withBase("/")} aria-current="true" className={`justify-between ${mono}`}>
-            kory_source
-            <Check className="size-3.5 text-primary" />
-          </a>
+      <DropdownMenuContent
+        align="start"
+        alignOffset={10}
+        sideOffset={4}
+        className="w-[188px] bg-popover p-1"
+      >
+        <DropdownMenuItem asChild className={row}>
+          <a href={otherUrl}>kory_code</a>
         </DropdownMenuItem>
-        <DropdownMenuItem asChild>
-          <a href={otherUrl} className={`justify-between ${mono}`}>
-            kory_code
+        <DropdownMenuItem asChild className={`${row} bg-accent`}>
+          <a href={withBase("/")} aria-current="true">
+            kory_source
+            <span aria-hidden data-testid="product-tick" className="text-leaf">
+              ✓
+            </span>
           </a>
         </DropdownMenuItem>
       </DropdownMenuContent>

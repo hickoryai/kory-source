@@ -4,7 +4,7 @@
   --ink: var(--foreground); --prose: var(--foreground); --mute: var(--muted-foreground); --faint: var(--muted-foreground);
   --line: var(--border); --line-2: color-mix(in srgb, var(--foreground) 18%, transparent);
   --solid: var(--popover); --panel: var(--card); --floor: var(--background); --fill-2: var(--accent);
-  --glass-2: var(--accent); --ui: var(--font-sans); --read: var(--font-sans); --r: 6px; --r-ctl: 6px;
+  --glass-2: var(--accent); --ui: var(--font-sans); --read: var(--font-sans); --r: 12px; --r-ctl: 8px;
   --sel: var(--foreground); --sel-wash: var(--accent);
   --pop: 0 18px 44px rgb(0 0 0 / .28);
   --ok: #35803c; --amber: #96590a; --red: #c2443a; --blue: #2c6ac0;
