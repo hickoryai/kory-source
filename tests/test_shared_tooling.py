@@ -1461,6 +1461,26 @@ def test_eval_keeps_physical_fallback_for_a_logical_move(saved_rules, tmp_path):
     assert found == {str(tmp_path), str(physical / "only")}
 
 
+@pytest.mark.parametrize("physical_prefix_exists", [True, False])
+def test_eval_checks_intermediate_prefixes_for_a_logical_move(
+    saved_rules, tmp_path, physical_prefix_exists
+):
+    logical = tmp_path / "logical"
+    physical = tmp_path / "physical"
+    (logical / "final").mkdir(parents=True)
+    (physical / "final").mkdir(parents=True)
+    (physical / "target").mkdir()
+    (logical / "link").symlink_to(physical / "target", target_is_directory=True)
+    if physical_prefix_exists:
+        (physical / "intermediate").mkdir()
+    text = "eval 'cd -L ./logical/link/../intermediate/../final'; printf data > output.txt"
+    found = {
+        os.path.normpath(folder) for _, _, folder in saved_rules.operations(text, str(tmp_path))
+    }
+    assert str(tmp_path) in found
+    assert (str(physical / "final") in found) == physical_prefix_exists
+
+
 def test_each_eval_can_contribute_a_separate_directory(saved_rules):
     text = "eval 'cd first'; eval 'cd second'; printf data > output.txt"
     found = saved_rules.operations(text, "/example")

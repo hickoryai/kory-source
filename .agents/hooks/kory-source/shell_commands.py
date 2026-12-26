@@ -821,13 +821,31 @@ def _certain_move(
         return False
     if not words[-1].startswith(("/", "./", "../")):
         return False
-    if words[1:-1] == ["-L"] and not _enterable(os.path.normpath(raw)):
+    if words[1:-1] == ["-L"]:
+        return _logical_cd_destination(raw) == to
+    if words[1:-1] != ["-P"] and _logical_cd_destination(raw) is None:
         return False
     return _enterable(raw) and _enterable(to)
 
 
 def _enterable(path: str) -> bool:
     return os.path.isdir(path) and os.access(path, os.X_OK)
+
+
+def _logical_cd_destination(path: str) -> str | None:
+    """Check each logical prefix a parent component would remove."""
+    if not os.path.isabs(path):
+        path = os.path.join(os.getcwd(), path)
+    root = "//" if path.startswith("//") and not path.startswith("///") else "/"
+    directory = root
+    for part in path.split(os.sep):
+        if part == "..":
+            if not _enterable(directory):
+                return None
+            directory = os.path.dirname(directory)
+        elif part not in ("", "."):
+            directory = os.path.join(directory, part)
+    return directory if _enterable(directory) else None
 
 
 def _eval_cd_paths(words: list[str], path: str) -> tuple[str, ...]:
@@ -846,7 +864,7 @@ def _eval_cd_paths(words: list[str], path: str) -> tuple[str, ...]:
     if modes[-1:] == ["P"]:
         return (physical,)
     if modes[-1:] == ["L"]:
-        if logical != physical and not _enterable(logical) and _enterable(physical):
+        if logical != physical and _logical_cd_destination(path) is None and _enterable(path):
             return (physical,)  # Bash may fall back to a physical move.
         return (logical,)
     return (path,) if logical == physical else (logical, physical)
