@@ -891,6 +891,7 @@ def _steps(
     states = [_StepState(cwd, place)]
     commands = parse(text, names)
     dynamic = bool(budget and _DYNAMIC_TEXT.search(text))
+    literal_moves = place is not None and bool(_LITERAL_CD_SCRIPT.fullmatch(text))
     last_target: dict[tuple[int, ...], int] = {}
     if budget and not dynamic:
         for index, command in enumerate(commands):
@@ -911,6 +912,7 @@ def _steps(
                     depth,
                     budget,
                     place is not None,
+                    literal_moves,
                     directory_used,
                     stable_directories and not dynamic,
                     successors,
@@ -933,6 +935,7 @@ def _read_step(
     depth: int,
     budget: _EvalBudget | None,
     inside_eval: bool,
+    literal_moves: bool,
     directory_used: bool,
     stable_directories: bool,
     successors: list[_StepState],
@@ -985,7 +988,8 @@ def _read_step(
             and budget
             and directory_used
             and (
-                not stable_directories
+                not literal_moves
+                or not stable_directories
                 or (len(destinations) > 1 and os.path.realpath(destinations[0]) != destinations[1])
                 or not _certain_move(
                     command, words, folder, here, to, destinations[0], certain.lost[command.group]
@@ -1021,11 +1025,12 @@ def _read_step(
                 budget,
                 initial,
                 keep_end,
-                stable_directories and bool(_LITERAL_CD_SCRIPT.fullmatch(script)),
+                stable_directories,
             )
             if (
                 ends
                 and initial not in ends
+                and _LITERAL_CD_SCRIPT.fullmatch(script)
                 and _certain_command(command)
                 and not initial.lost
                 and not any(end.lost or UNKNOWN in end.known for end in ends)

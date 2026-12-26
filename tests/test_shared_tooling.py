@@ -1507,6 +1507,18 @@ def test_eval_keeps_physical_fallback_when_a_prior_command_can_change_the_logica
     assert found == {str(tmp_path), str(logical / "only"), str(physical / "only")}
 
 
+def test_a_later_write_does_not_make_earlier_eval_directories_unstable(saved_rules, tmp_path):
+    start = tmp_path / "start"
+    physical = tmp_path / "physical"
+    start.mkdir()
+    (physical / "target").mkdir(parents=True)
+    (start / "alias").symlink_to(physical / "target", target_is_directory=True)
+    text = "eval 'cd -L ./alias; cd -L ..; printf data > output.txt'"
+    found = {os.path.normpath(folder) for _, _, folder in saved_rules.operations(text, str(start))}
+    assert str(start) in found
+    assert str(physical) not in found
+
+
 def test_logical_cd_only_needs_directory_type_for_a_discarded_prefix(
     saved_rules, tmp_path, monkeypatch
 ):
