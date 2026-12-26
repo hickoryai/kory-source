@@ -378,7 +378,22 @@ def test_the_switch_works_in_each_snapshot_without_a_restart(reg):
     _same(reg.db, STEMS, 10)
     assert not copy.spent
     reg.db.execute("DELETE FROM registry_split_state WHERE name = 'search_memory_enabled'")
-    _same(reg.db, STEMS, 10, "disabled")
+    _same(reg.db, STEMS, 10)
+
+
+@pytest.mark.parametrize("change_log", [True, False])
+def test_without_the_switch_row_only_a_missing_change_log_stops_a_build(
+    reg, monkeypatch, change_log
+):
+    reg.db.execute("DELETE FROM registry_split_state WHERE name = 'search_memory_enabled'")
+    if not change_log:  # As migration 049 leaves PostgreSQL 12.
+        reg.db.execute(f"DROP FUNCTION {search_postings._NOTE} CASCADE")
+        reg.db.execute("DROP TABLE registry_search_changes, registry_search_memory")
+    keeper = search_postings._KEEPERS[reg.db] = Keeper(reg.db)
+    builds = _counted_builds(keeper, monkeypatch)
+    keeper.step(0.0)
+    assert len(builds) == change_log
+    _same(reg.db, STEMS, 10, *(() if change_log else ("untracked",)))
 
 
 def test_a_failed_probe_leaves_the_search_working(reg, caplog):

@@ -48,7 +48,7 @@ logger = logging.getLogger(__name__)
 
 _MIB = 1024 * 1024
 WORDS = "registry_search_words"
-# Row in ``registry_split_state``. Only 1 means enabled.
+# Row in ``registry_split_state``. Only 0 turns matching in memory off; no row means on.
 ENABLED = "search_memory_enabled"
 MAX_COPY = 192 * _MIB
 MAX_BUILDER = 768 * _MIB
@@ -261,7 +261,7 @@ class Copy:
         if len(rows) != 1:
             return "tracking", []
         enabled, tracking, pruned, published = rows[0]
-        if enabled != 1:
+        if enabled == 0:
             return "disabled", []
         if not published:
             return "snapshot", []
@@ -475,9 +475,13 @@ class Keeper:
         newest: list[tuple] = []
         hopeless = False
         with db.reader() as reader, reader.transaction(snapshot=True):
-            enabled = reader.execute(
-                "SELECT value FROM registry_split_state WHERE name = ?", (ENABLED,)
-            ) == [(1,)]
+            # Migration 049 leaves the change log out on PostgreSQL 12.
+            ((logged, switch),) = reader.execute(
+                "SELECT to_regclass('registry_search_memory') IS NOT NULL, "
+                "(SELECT value FROM registry_split_state WHERE name = ?)",
+                (ENABLED,),
+            )
+            enabled = logged and switch != 0
             indexed = enabled and ready(reader)
             reason = copy.check(reader)[0] if copy is not None and enabled else ""
             if enabled:
@@ -493,7 +497,7 @@ class Keeper:
                 ) == [(True,)]
         del copy  # So that a dropped copy is gone once no search reads it.
         if not enabled:
-            self._drop("disabled")
+            self._drop("untracked" if switch != 0 else "disabled")
             return True
         if not indexed:
             return True

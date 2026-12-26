@@ -154,7 +154,7 @@ the copy might not be exact, and says why in the log line:
 | `sql` | `pruned` | A change the copy may need was deleted. No new copy is built while it would be refused for the same reason. |
 | `sql` | `ties` | More than 50,000 decisions match equally well. |
 | `sql` | `tracking` | The index was truncated or a trigger was missing or switched off. |
-| `sql` | `untracked` | No copy was built, because a trigger is missing or switched off. Tried again every 5 minutes. |
+| `sql` | `untracked` | No copy was built, because a trigger is missing or switched off (tried again every 5 minutes), or because the database has no change log. |
 | `sql` | `sort_order` | The database's sort order is not supported (see below). Not tried again until the server restarts. |
 | `sql` | `words`, `error` | A query word the index cannot hold, or a read or a build that failed. |
 
@@ -170,7 +170,7 @@ which a range of words is the words with one prefix: `C`, `POSIX` or English fro
 operating system's library. With any other, the copy is not built.
 
 To count in the database again without a release, run this on the registry's database.
-Setting it to 1 turns the copy on again.
+Setting it to 1 turns the copy on again. Only 0 turns it off: without the row it is on.
 
 ```sql
 UPDATE registry_split_state SET value = 0 WHERE name = 'search_memory_enabled';
