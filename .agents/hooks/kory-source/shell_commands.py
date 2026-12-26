@@ -98,12 +98,22 @@ class Command:
         self.in_block = False  # In an if, a loop, a case, a function or braces.
         self.depth = 0  # How many such blocks the operator before it is in.
         self.sure = True  # It runs whatever the commands before it return.
+        self.background = False  # Its enclosing command list runs asynchronously.
+        self.in_pipeline = False  # Syntactic membership, even if stdin is redirected.
         self.source: object | None = None  # The pipe it reads, and the one it writes to.
         self.pipe: object | None = None
         self.opened: dict[str, str] = {}  # Its descriptors that read, each with its file.
         self.input = ""  # The file that its standard input reads, if any.
         self.fed: Command | None = None  # Holds the input redirect of its group.
         self.onto: Command | None = None  # Holds the output redirects of its group.
+
+
+class _ShellPart(NamedTuple):
+    end: str
+    first: int
+    source: object | None
+    in_pipeline: bool
+    list_start: int
 
 
 class _Reader:
@@ -115,32 +125,42 @@ class _Reader:
         self.group: tuple[int, ...] = ()
         self.groups = self.blocks = 0
         self.number = ""  # Written before a redirect, as the 2 of ``2>file``.
-        self.parts: list[tuple[str, int, object | None]] = []  # (end, first command, pipe)
+        self.parts: list[_ShellPart] = []
         self.source: object | None = None
         self.first = 0  # Where this part of a pipeline starts in ``done``.
+        self.in_pipeline = False
+        self.list_start = 0  # Where this and-or list starts in ``done``.
         self.closed = False  # It is a whole group, so what follows are its redirects.
         self.skips = False  # This pipeline is after ``&&`` or ``||``, so it may not run.
         self.around: list[bool] = []  # The same for each subshell around it.
 
     def open(self, end: str) -> None:
-        self.parts.append((end, len(self.done), self.source))
+        self.parts.append(
+            _ShellPart(end, len(self.done), self.source, self.in_pipeline, self.list_start)
+        )
+        self.list_start = len(self.done)
         self.closed = False
 
     def close(self, end: str) -> None:
-        if self.parts and self.parts[-1][0] == end:
-            _, self.first, self.source = self.parts.pop()
+        if self.parts and self.parts[-1].end == end:
+            part = self.parts.pop()
+            self.first, self.source = part.first, part.source
+            self.in_pipeline, self.list_start = part.in_pipeline, part.list_start
             self.closed = True
 
     def connect(self, mark: str) -> None:
         """Called after each separator: what the next command reads."""
         if mark in ("|", "|&"):
             self.source = object()
+            self.in_pipeline = True
             for command in self.done[self.first :]:
                 command.pipe = command.pipe or self.source
+                command.in_pipeline = True
         elif mark == "\n" and self.first == len(self.done):
             return  # A line may end just after its ``|``.
         else:
-            self.source = self.parts[-1][2] if self.parts else None
+            self.source = self.parts[-1].source if self.parts else None
+            self.in_pipeline = bool(self.parts and self.parts[-1].in_pipeline)
         self.first, self.closed = len(self.done), False
 
     def redirect_group(self, by: Command) -> None:
@@ -183,7 +203,14 @@ class _Reader:
             self.redirect_group(last)
         if words or self.now.writes:
             last.source = last.source or self.source
+            last.in_pipeline = self.in_pipeline
             self.done.append(last)
+        if operator == "&":
+            for command in self.done[self.list_start :]:
+                command.background = True
+        continued = empty and operator == "\n" and last.before in ("&&", "||", "|", "|&")
+        if operator in (";", "&", "\n") and not continued:
+            self.list_start = len(self.done)
         self.now = Command()
         # A line may break after an operator, which still joins the two commands.
         self.now.before = last.before if empty and operator == "\n" else operator
@@ -240,6 +267,7 @@ class _Reader:
                 command.outer = command.outer if command.group else self.now.before
                 command.depth += self.now.depth
                 command.sure = command.sure and self.sure()
+                command.in_pipeline = command.in_pipeline or self.in_pipeline
                 command.group = (*group, *command.group)
                 command.pipe = command.pipe or object()  # Its output becomes a word.
             self.done += commands
@@ -890,7 +918,6 @@ def _steps(
     found: list[Step] = []
     states = [_StepState(cwd, place)]
     commands = parse(text, names)
-    pipeline_outputs = {command.pipe for command in commands if command.pipe is not None}
     dynamic = bool(budget and _DYNAMIC_TEXT.search(text))
     literal_moves = place is not None and bool(_LITERAL_CD_SCRIPT.fullmatch(text))
     last_target: dict[tuple[int, ...], int] = {}
@@ -902,12 +929,7 @@ def _steps(
     for index, command in enumerate(commands):
         directory_used = dynamic or (keep_end and not command.group)
         directory_used = directory_used or last_target.get(command.group, -1) > index
-        concurrent = (
-            command.pipe is not None
-            or command.source in pipeline_outputs
-            or command.before in ("|", "|&")
-            or command.after in ("&", "|", "|&")
-        )
+        concurrent = command.background or command.in_pipeline
         successors: list[_StepState] = []
         for state in states:
             successors.append(state)

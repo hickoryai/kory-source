@@ -1519,17 +1519,35 @@ def test_a_later_write_does_not_make_earlier_eval_directories_unstable(saved_rul
     assert str(physical) not in found
 
 
-def test_eval_keeps_physical_route_when_a_pipeline_peer_can_change_directories(
-    saved_rules, tmp_path
+@pytest.mark.parametrize(
+    "command",
+    [
+        "{evaluation} | unknown-program",
+        "unknown-program | ({evaluation}) < input.txt",
+        "({evaluation}) & unknown-program",
+        "{{ {evaluation}; }} & unknown-program",
+        "{evaluation} && true & unknown-program",
+        "{evaluation} & unknown-program",
+    ],
+)
+def test_eval_keeps_physical_route_when_a_concurrent_peer_can_change_directories(
+    saved_rules, tmp_path, command
 ):
     start = tmp_path / "start"
     physical = tmp_path / "physical"
     start.mkdir()
     (physical / "target").mkdir(parents=True)
     (start / "alias").symlink_to(physical / "target", target_is_directory=True)
-    text = "eval 'cd -L ./alias; cd -L ..; printf data > output.txt' | unknown-program"
+    evaluation = "eval 'cd -L ./alias; cd -L ..; printf data > output.txt'"
+    text = command.format(evaluation=evaluation)
     found = {os.path.normpath(folder) for _, _, folder in saved_rules.operations(text, str(start))}
     assert {str(start), str(physical)} <= found
+
+
+def test_background_group_does_not_mark_an_earlier_list(saved_rules):
+    parser = sys.modules["shell_commands"]
+    commands = parser.parse("printf first; (printf second) & printf third", {})
+    assert [command.background for command in commands] == [False, True, False]
 
 
 def test_logical_cd_only_needs_directory_type_for_a_discarded_prefix(
