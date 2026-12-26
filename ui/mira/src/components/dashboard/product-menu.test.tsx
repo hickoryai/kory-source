@@ -26,7 +26,7 @@ describe("ProductMenu", () => {
     const tick = screen.getByTestId("product-tick")
     expect(current.lastElementChild).toBe(tick)
     expect(other.textContent).toBe("kory_code")
-    expect(current.getAttribute("aria-current")).toBe("page")
+    expect(current.getAttribute("aria-current")).toBe("true")
     // Same order as Kory Code's menu.
     expect(screen.getAllByRole("menuitem")).toEqual([other, current])
     expect(other.getAttribute("aria-current")).toBeNull()

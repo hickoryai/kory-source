@@ -153,7 +153,7 @@
     /* The one color of filled buttons, so a later change is one line. */
     --button-fill: #51714e;
     --button-fill-foreground: #f4f1ea;
-    --leaf: #51714e;
+    --leaf: #1f6a44;
     /* The content pane lets the ground show in both themes. */
     --pane: transparent;
 
@@ -199,7 +199,7 @@
     --destructive: #de6f66;
     --border: rgba(255, 255, 255, 0.065);
     --input: rgba(236, 234, 226, 0.5);
-    --ring: #f2bd6a;
+    --ring: #ffc670;
     --chart-1: oklch(0.87 0 0);
     --chart-2: oklch(0.556 0 0);
     --chart-3: oklch(0.439 0 0);
@@ -212,13 +212,13 @@
     --sidebar-accent: rgba(236, 234, 226, 0.05);
     --sidebar-accent-foreground: #eceae2;
     --sidebar-border: rgba(255, 255, 255, 0.085);
-    --sidebar-ring: #f2bd6a;
+    --sidebar-ring: #ffc670;
 
-    --attention: #f2bd6a;
+    --attention: #ffc670;
     --nav-current: rgba(236, 234, 226, 0.09);
-    --button-fill: #4f8f63;
-    --button-fill-foreground: #06120a;
-    --leaf: #f2bd6a;
+    --button-fill: #5f9e62;
+    --button-fill-foreground: #07130a;
+    --leaf: #ffc670;
     --pane: transparent;
     --sheet-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), 18px 0 40px -18px rgba(0, 0, 0, 0.6);
     --sheet-shadow-right: 0 0 0 1px rgba(255, 255, 255, 0.12), -18px 0 40px -18px rgba(0, 0, 0, 0.6);
@@ -226,7 +226,7 @@
     --sheet-shadow-bottom: 0 0 0 1px rgba(255, 255, 255, 0.12), 0 -18px 40px -18px rgba(0, 0, 0, 0.6);
 
     --raci-r: #6ea8f0;
-    --raci-a: #f2bd6a;
+    --raci-a: #ffc670;
     --raci-c: #9cc29f;
     --raci-i: #69766b;
 
@@ -251,14 +251,14 @@
     --row-hover: rgba(236, 234, 226, 0.05);
     --tone-ok: #8fd4a4;
     --tone-ok-fill: rgba(95, 158, 98, 0.22);
-    --tone-agent: #f2bd6a;
-    --tone-agent-fill: rgba(242, 189, 106, 0.16);
+    --tone-agent: #ffc670;
+    --tone-agent-fill: rgba(255, 198, 112, 0.16);
     --tone-bad: #f0948c;
     --tone-bad-fill: rgba(224, 104, 95, 0.2);
     --warn-edge: #b98a2c;
-    --warn-fill: rgba(242, 189, 106, 0.1);
-    --sel: #f2bd6a;
-    --sel-wash: rgba(242, 189, 106, 0.1);
+    --warn-fill: rgba(255, 198, 112, 0.1);
+    --sel: #ffc670;
+    --sel-wash: rgba(255, 198, 112, 0.1);
     --rail: rgba(8, 13, 11, 0.78);
     --prose: #d9d7cf;
 }

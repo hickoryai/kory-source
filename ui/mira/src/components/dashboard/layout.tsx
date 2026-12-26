@@ -216,7 +216,7 @@ export function DashboardLayout() {
   // Active styling keys off aria-current, which NavLink sets on the active
   // link — single source of truth, no parallel route-matching here.
   const navActive =
-    "relative h-[34px] overflow-visible group-data-[collapsible=icon]:overflow-hidden rounded-md [&_svg]:text-muted-foreground px-2.5 text-[13.5px] font-medium text-sidebar-foreground aria-[current=page]:bg-nav-current aria-[current=page]:font-semibold aria-[current=page]:text-sidebar-accent-foreground aria-[current=page]:before:absolute aria-[current=page]:before:inset-y-1.5 aria-[current=page]:before:-left-2 aria-[current=page]:before:w-0.5 aria-[current=page]:before:rounded-full aria-[current=page]:before:bg-sel"
+    "relative h-[34px] overflow-visible group-data-[collapsible=icon]:overflow-hidden rounded-md [&_svg]:text-muted-foreground px-2.5 text-[13.5px] font-medium text-sidebar-foreground aria-[current=page]:bg-nav-current aria-[current=page]:font-semibold aria-[current=page]:text-sidebar-accent-foreground aria-[current=page]:before:absolute aria-[current=page]:before:inset-y-1.5 aria-[current=page]:before:-left-2 aria-[current=page]:before:w-0.5 aria-[current=page]:before:rounded-full aria-[current=page]:before:bg-sel group-data-[collapsible=icon]:aria-[current=page]:before:left-0"
 
   // Fetch the running Mira version once on mount and render it next to the
   // logo. Falls back silently if the call fails (e.g. older backend without

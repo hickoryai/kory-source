@@ -32,7 +32,7 @@ function Leaf({ className = "size-[22px]" }: { className?: string }) {
 const mono = "font-mono"
 // Kory Code's product menu, row for row: name on the left, tick at the far right.
 const row =
-  "h-8 w-full justify-between gap-4 rounded-sm px-[9px] font-mono text-[13px] leading-none font-medium"
+  "h-8 w-full justify-between gap-4 rounded-sm px-[9px] font-mono text-[13px] leading-none font-medium focus:ring-2 focus:ring-inset focus:ring-ring"
 
 /**
  * The Kory leaf and the product name. With a configured address for the
@@ -95,7 +95,7 @@ export function ProductMenu({
           <a href={otherUrl}>kory_code</a>
         </DropdownMenuItem>
         <DropdownMenuItem asChild className={`${row} bg-accent`}>
-          <a href={withBase("/")} aria-current="page">
+          <a href={withBase("/")} aria-current="true">
             kory_source
             <span aria-hidden data-testid="product-tick" className="text-leaf">
               ✓
