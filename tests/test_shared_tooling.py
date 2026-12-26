@@ -1244,6 +1244,11 @@ def test_a_patch_is_predicted_as_codex_applies_it(saved_rules, text, patch, afte
         "env -S 'command cd /tmp'; rm AGENTS.md",
         "env -S '/usr/bin/cd /tmp'; rm AGENTS.md",
         "env -S 'A=b\u00a0x rm AGENTS.md'",
+        "command cd .agents/hooks/kory-source; rm hook.py",
+        "builtin cd .agents/hooks/kory-source; rm hook.py",
+        "command pushd .agents/hooks/kory-source; rm hook.py",
+        "env -C .agents/hooks/kory-source nice rm hook.py",
+        "nice cd /tmp > AGENTS.md",
         "find .agents -name '*.py' -delete",
         "find . -name AGENTS.md -exec rm {} +",
         "git rm -r .agents",
@@ -1254,6 +1259,60 @@ def test_guard_blocks_known_shell_mutations(installed, tmp_path, command):
     assert Session("claude", installed, tmp_path / "home").denied(
         {"tool_name": "Bash", "tool_input": {"command": command}}
     )
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        "env",
+        "env A=b",
+        "env -C /tmp",
+        "nice",
+        "nice -n 5",
+        "sudo",
+        "sudo -u root",
+        "nohup",
+        "timeout 1",
+        "xargs",
+        "exec",
+        "command -v",
+        "command -V",
+        "command -pv",
+        "command A=b",
+        "command env",
+        "env command",
+        "builtin command -v",
+        "sudo nice",
+        "/usr/bin/env",
+        "/usr/bin/command",
+        "/usr/bin/",
+    ],
+)
+def test_a_wrapper_that_cannot_move_the_shell_leaves_its_folder(
+    installed, tmp_path, saved_rules, start
+):
+    """Only the shell's own ``cd`` moves it. A program, or a lookup of the name, does not."""
+    session = Session("claude", installed, tmp_path / "home")
+    start += "" if start.endswith("/") else " "  # /usr/bin/cd is a program too.
+    for command in (
+        f"{start}cd /tmp; rm AGENTS.md",
+        f"{start}cd /tmp && rm AGENTS.md",
+        f"{start}pushd /tmp; rm AGENTS.md",
+        f"{start}cd .agents; rm {HOOK}",
+        f"cd .agents/hooks/kory-source; {start}cd /tmp; rm hook.py",
+        f"cd .agents/hooks/kory-source; pushd /tmp; {start}popd; popd; rm hook.py",
+    ):
+        assert session.denied(session.shell(command)), command
+    found = sys.modules["shell_commands"].runs(f"{start}cd /tmp; gh pr create", "/r")
+    assert [run.folder for run in found] == ["/r"]
+
+
+@pytest.mark.parametrize("start", ["", "command", "command -p", "builtin", "builtin command"])
+def test_a_cd_of_the_shell_itself_is_followed(saved_rules, start):
+    text = f"{start} cd /tmp; rm a"
+    assert saved_rules.operations(text, "/r") == [("remove", "a", "/tmp")]
+    found = sys.modules["shell_commands"].runs(text, "/r")
+    assert [run.folder for run in found] == ["/tmp"]
 
 
 @pytest.mark.parametrize(
@@ -1330,6 +1389,16 @@ def test_env_split_string_is_read_as_env_reads_it(saved_rules, text, words):
         "env -S 'rm notes.md # AGENTS.md'",
         "env -S 'rm notes.md \\c AGENTS.md'",
         "env -S 'cd .agents/hooks/kory-source'; rm hook.py",
+        # Only a file of the same name in the repository's own folder, which is not installed.
+        "env cd .agents/hooks/kory-source; rm hook.py",
+        "command cd /tmp; rm AGENTS.md",
+        "command -p cd /tmp; rm AGENTS.md",
+        "command -- cd /tmp; rm AGENTS.md",
+        "builtin cd /tmp; rm AGENTS.md",
+        "builtin -- cd /tmp; rm AGENTS.md",
+        "builtin command cd /tmp; rm AGENTS.md",
+        "command pushd /tmp; rm AGENTS.md",
+        "command pushd /tmp; command popd; rm notes.md",
         "cd && rm AGENTS.md",
         "pushd /tmp && rm AGENTS.md",
         "cd /tmp && pushd /var && popd && rm AGENTS.md",
