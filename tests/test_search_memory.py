@@ -379,6 +379,12 @@ def test_the_switch_works_in_each_snapshot_without_a_restart(reg):
     assert not copy.spent
     reg.db.execute("DELETE FROM registry_split_state WHERE name = 'search_memory_enabled'")
     _same(reg.db, STEMS, 10)
+    # The command in docs/decision-search.md.
+    reg.db.execute(
+        "INSERT INTO registry_split_state (name, value) VALUES ('search_memory_enabled', 0) "
+        "ON CONFLICT (name) DO UPDATE SET value = excluded.value"
+    )
+    _same(reg.db, STEMS, 10, "disabled")
 
 
 @pytest.mark.parametrize("change_log", [True, False])

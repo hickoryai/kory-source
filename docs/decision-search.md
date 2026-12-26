@@ -173,7 +173,8 @@ To count in the database again without a release, run this on the registry's dat
 Setting it to 1 turns the copy on again. Only 0 turns it off: without the row it is on.
 
 ```sql
-UPDATE registry_split_state SET value = 0 WHERE name = 'search_memory_enabled';
+INSERT INTO registry_split_state (name, value) VALUES ('search_memory_enabled', 0)
+ON CONFLICT (name) DO UPDATE SET value = excluded.value;
 ```
 
 A release before migration 049 does not start on a database that has it, as with every
