@@ -1519,6 +1519,19 @@ def test_a_later_write_does_not_make_earlier_eval_directories_unstable(saved_rul
     assert str(physical) not in found
 
 
+def test_eval_keeps_physical_route_when_a_pipeline_peer_can_change_directories(
+    saved_rules, tmp_path
+):
+    start = tmp_path / "start"
+    physical = tmp_path / "physical"
+    start.mkdir()
+    (physical / "target").mkdir(parents=True)
+    (start / "alias").symlink_to(physical / "target", target_is_directory=True)
+    text = "eval 'cd -L ./alias; cd -L ..; printf data > output.txt' | unknown-program"
+    found = {os.path.normpath(folder) for _, _, folder in saved_rules.operations(text, str(start))}
+    assert {str(start), str(physical)} <= found
+
+
 def test_logical_cd_only_needs_directory_type_for_a_discarded_prefix(
     saved_rules, tmp_path, monkeypatch
 ):

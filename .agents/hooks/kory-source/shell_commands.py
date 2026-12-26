@@ -890,6 +890,7 @@ def _steps(
     found: list[Step] = []
     states = [_StepState(cwd, place)]
     commands = parse(text, names)
+    pipeline_outputs = {command.pipe for command in commands if command.pipe is not None}
     dynamic = bool(budget and _DYNAMIC_TEXT.search(text))
     literal_moves = place is not None and bool(_LITERAL_CD_SCRIPT.fullmatch(text))
     last_target: dict[tuple[int, ...], int] = {}
@@ -901,6 +902,12 @@ def _steps(
     for index, command in enumerate(commands):
         directory_used = dynamic or (keep_end and not command.group)
         directory_used = directory_used or last_target.get(command.group, -1) > index
+        concurrent = (
+            command.pipe is not None
+            or command.source in pipeline_outputs
+            or command.before in ("|", "|&")
+            or command.after in ("&", "|", "|&")
+        )
         successors: list[_StepState] = []
         for state in states:
             successors.append(state)
@@ -914,7 +921,7 @@ def _steps(
                     place is not None,
                     literal_moves,
                     directory_used,
-                    stable_directories and not dynamic,
+                    stable_directories and not (dynamic or concurrent),
                     successors,
                 )
             )
