@@ -131,3 +131,22 @@ def test_a_server_database_returns_every_row(client, monkeypatch, server):
         assert (len(page["hits"]), page["total"], page["repositories"]) == (500, 600, 1)
         assert len(client.get("/api/vulnerabilities").json()) == 1_100
         assert len(client.get("/api/learned-rules").json()) == 550
+
+
+def test_indexes_predating_feature_tables_contribute_no_rows(client, tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    old = tmp_path / "example" / "old.db"
+    old.parent.mkdir(exist_ok=True)
+    with closing(sqlite3.connect(old)) as conn:
+        conn.execute("CREATE TABLE files (path TEXT)")
+    with closing(IndexStore.open("example", "current")) as store:
+        store.replace_manifest_packages("package.json", _packages(["example"]))
+    assert client.get("/api/packages/search?totals=true").json()["total"] == 1
+    assert client.get("/api/learned-rules").json() == []
+    assert client.get("/api/vulnerabilities").json() == []
+    assert client.get("/api/vulnerabilities/summary").json()["total"] == 0
+    old.write_bytes(b"malformed index")
+    with pytest.raises(sqlite3.DatabaseError):
+        client.get("/api/packages/search?totals=true")

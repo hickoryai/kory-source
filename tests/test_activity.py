@@ -451,3 +451,29 @@ def test_no_partial_metrics_when_a_repository_read_fails(patched_db, monkeypatch
     for read in [core.get_org_stats, core.get_timeseries, core.list_activity]:
         with pytest.raises(RuntimeError, match="offline"):
             read(start=1, end=500, timezone="UTC")
+
+
+def test_live_search_uses_displayed_identity_without_counting_old_reviews(patched_db):
+    patched_db.register_repo("acme", "web")
+    with closing(IndexStore.open("acme", "web")) as store:
+        store.record_review(1, "Improve navigation", "", 1, 0, 1, author="alice", created_at=100)
+    queue = AutoReviewStore(patched_db)
+    _round(queue, 1, "running", 400, 410)
+    _round(queue, 2, "queued", 420)
+    result = core.list_activity(start=300, end=500, timezone="UTC", q="alice navigation", limit=1)
+    assert result.total == 1
+    assert result.queue_prs[0].latest_review.author_username == "alice"
+    assert not result.review_summaries
+    assert not result.events
+
+
+def test_relationship_error_keeps_review_totals(patched_db, monkeypatch):
+    _seed(patched_db)
+
+    def unavailable():
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(core, "_open_relationships", unavailable)
+    result = core.get_org_stats(start=1, end=500, timezone="UTC")
+    assert result.review_stats.total_reviews == 3
+    assert result.total_edges is None and result.total_groups is None

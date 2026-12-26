@@ -328,8 +328,8 @@ export interface ReviewStatsModel {
 export interface OrgStatsModel {
   total_repos: number
   total_files: number
-  total_edges: number
-  total_groups: number
+  total_edges: number | null
+  total_groups: number | null
   review_stats: ReviewStatsModel
 }
 

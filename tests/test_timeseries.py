@@ -146,3 +146,21 @@ def test_local_calendar_boundaries_and_empty_buckets(timeseries_events, period, 
         zone.key,
     )
     assert [(point.date, point.reviews) for point in points] == [(labels[0], 1), (labels[1], 0)]
+
+
+def test_empty_buckets_stop_at_local_today(timeseries_events, monkeypatch):
+    from mira.dashboard.routers import core
+
+    series = timeseries_events([])
+    monkeypatch.setattr(core.time, "time", lambda: datetime(2026, 1, 2, 2, tzinfo=UTC).timestamp())
+    points = series("day", 0, 253402214399, "America/Denver")
+    assert points[-1].date == "2026-01-01"
+    assert len(points) == (datetime(2026, 1, 1) - datetime(1969, 12, 31)).days + 1
+
+
+def test_time_zone_directory_is_invalid(timeseries_events):
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as error:
+        timeseries_events([])("day", 1, 500, "America")
+    assert error.value.status_code == 422

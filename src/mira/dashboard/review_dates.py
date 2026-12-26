@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from math import ceil
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
@@ -39,7 +39,7 @@ def dates(start: float | None, end: float | None, timezone: str | None) -> Dates
         raise HTTPException(422, "Provide a valid start and later end in Unix seconds")
     try:
         zone = ZoneInfo(timezone or "")
-    except (ValueError, ZoneInfoNotFoundError) as exc:
+    except (KeyError, ValueError, OSError) as exc:
         raise HTTPException(422, "Provide an IANA time zone such as America/Denver") from exc
     return Dates(start, end, zone)
 

@@ -2026,6 +2026,16 @@ def list_packages_org_wide_sqlite() -> list[dict]:
     return out
 
 
+def _has_index_table(conn: sqlite3.Connection, table: str) -> bool:
+    # Older indexes may predate a feature. Propagate genuine database errors.
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? COLLATE NOCASE", (table,)
+        ).fetchone()
+        is not None
+    )
+
+
 def search_packages_org_wide_sqlite(
     name: str | None = None,
     version: str | None = None,
@@ -2044,6 +2054,8 @@ def search_packages_org_wide_sqlite(
     for platform, owner, repo, db_path in _iter_repo_dbs(index_dir, excluded=excluded):
         conn = sqlite3.connect(db_path)
         try:
+            if not _has_index_table(conn, "package_manifests"):
+                continue
             cur = conn.execute(
                 "SELECT name, kind, version, file_path, is_dev FROM package_manifests"
             )
@@ -2085,6 +2097,8 @@ def list_vulnerabilities_org_wide_sqlite(
     for platform, owner, repo, db_path in _iter_repo_dbs(index_dir, excluded=excluded):
         conn = sqlite3.connect(db_path)
         try:
+            if not _has_index_table(conn, "vulnerabilities"):
+                continue
             cur = conn.execute(
                 "SELECT package_name, ecosystem, package_version, cve_id, summary, "
                 "severity, advisory_url, fixed_in, last_seen_at FROM vulnerabilities"
@@ -2121,6 +2135,8 @@ def count_vulnerabilities_org_wide_sqlite(
     counts: dict[str, int] = {}
     for _platform, _owner, _repo, path in _iter_repo_dbs(index_dir, excluded=excluded):
         with closing(sqlite3.connect(path)) as conn:
+            if not _has_index_table(conn, "vulnerabilities"):
+                continue
             for severity, count in conn.execute(
                 "SELECT severity, COUNT(*) FROM vulnerabilities GROUP BY severity"
             ):
@@ -2145,6 +2161,8 @@ def list_learned_rules_org_wide_sqlite(
         conn = sqlite3.connect(db_path)
         try:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(learned_rules)").fetchall()}
+            if not cols:
+                continue
             has_status = "status" in cols
             # Pre-migration DBs have no status column → treat all as approved.
             if status and not has_status and status != "approved":

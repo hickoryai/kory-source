@@ -28,6 +28,7 @@ from mira.dashboard.api import (
     TimeSeriesPoint,
     _open_relationships,
     _period_to_since,
+    logger,
     router,
 )
 from mira.dashboard.review_dates import MAX_EPOCH, Dates, bucket, dates
@@ -168,7 +169,11 @@ def _review_repos() -> set[tuple[str, str, str]]:
 def _metrics(window: Dates, period: str, fill: bool = True):
     points: dict[str, TimeSeriesPoint] = {}
     if fill:
+        # Bound zero filling by recorded history, without truncating actual reviews.
+        today = window.day(time.time())
         for day in window.days():
+            if day > today:
+                break
             key = bucket(day, period)
             points.setdefault(key, TimeSeriesPoint(date=key))
     duration = files = 0
@@ -208,6 +213,30 @@ ActivitySort = Literal[
     "comments",
     "severity",
 ]
+
+
+def _live_identities(
+    keys: list[ReviewPRKey], events: dict[ReviewPRKey, ActivityEventModel]
+) -> dict[ReviewPRKey, ActivityEventModel]:
+    """Get display fields for live PRs without counting out-of-window rounds."""
+    missing: dict[tuple[str, str, str], list[int]] = {}
+    for key in keys:
+        if key not in events:
+            missing.setdefault(key[:3], []).append(key[3])
+    identities: dict[ReviewPRKey, ActivityEventModel] = {}
+    for (p, o, r), numbers in missing.items():
+        store = IndexStore.open(o, r, platform=p, create=False, strict=True)
+        if store is None:
+            continue
+        with closing(store):
+            history = store.review_window(0, MAX_EPOCH)
+            for offset in range(0, len(numbers), 200):
+                for row in history.latest(numbers[offset : offset + 200]):
+                    e = ReviewEvent(*row)
+                    identities[p, o, r, e.pr_number] = ActivityEventModel(
+                        platform=p, owner=o, repo=r, author_username=e.author, **vars(e)
+                    )
+    return identities
 
 
 def _activity_page(
@@ -250,15 +279,18 @@ def _activity_page(
                     categories=sorted(stats.categories),
                 )
 
+    # Search the same identity that the row displays, before paging. Without a
+    # search only the current page needs the additional history lookup.
+    identities = _live_identities(list(active), events) if terms else {}
     keys = []
     for key in sorted(events.keys() | active.keys()):
         _, o, r, n = key
-        event = events.get(key)
+        event = events.get(key) or identities.get(key)
         haystack = f"{o}/{r} #{n} {active.get(key, '')}"
         if event:
-            haystack += (
-                f" {event.pr_title} {event.author_username} {' '.join(reviews[key].categories)}"
-            )
+            haystack += f" {event.pr_title} {event.author_username}"
+        if key in reviews:
+            haystack += " " + " ".join(reviews[key].categories)
         if all(term in haystack.lower() for term in terms):
             keys.append(key)
     queued = queue.queue_activity(keys, (window.start, window.end))
@@ -289,25 +321,8 @@ def _activity_page(
     if direction == "asc":
         keys.sort(key=lambda key: values[key] is None)
     selected_keys = keys[(page - 1) * limit : page * limit]
-    # Fetch identity only for live PRs on this page with no selected rounds.
-    # Never fold these older reviews into the window's counts.
-    missing: dict[tuple[str, str, str], list[int]] = {}
-    for key in selected_keys:
-        if key not in events:
-            missing.setdefault(key[:3], []).append(key[3])
-    identities = {}
-    for (p, o, r), numbers in missing.items():
-        store = IndexStore.open(o, r, platform=p, create=False, strict=True)
-        if store is None:
-            continue
-        with closing(store):
-            history = store.review_window(0, MAX_EPOCH)
-            for offset in range(0, len(numbers), 200):
-                for row in history.latest(numbers[offset : offset + 200]):
-                    e = ReviewEvent(*row)
-                    identities[p, o, r, e.pr_number] = ActivityEventModel(
-                        platform=p, owner=o, repo=r, author_username=e.author, **vars(e)
-                    )
+    if not terms:
+        identities = _live_identities(selected_keys, events)
     rows = []
     for key in selected_keys:
         p, o, r, n = key
@@ -555,10 +570,14 @@ def get_org_stats(
         ) as store:
             total_files += len(store.all_paths())
 
-    with _open_relationships() as rs:
-        edges = rs.resolve_edges(batch_refs=True)
-        total_edges = len(edges)
-        total_groups = len(rs.group_repos(rs.repos, edges=edges))
+    try:
+        with _open_relationships() as rs:
+            edges = rs.resolve_edges(batch_refs=True)
+            total_edges = len(edges)
+            total_groups = len(rs.group_repos(rs.repos, edges=edges))
+    except Exception:
+        logger.warning("Failed to read repository relationships", exc_info=True)
+        total_edges = total_groups = None
 
     return OrgStatsModel(
         total_repos=total_repos,

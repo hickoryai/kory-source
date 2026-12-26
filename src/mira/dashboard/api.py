@@ -387,8 +387,8 @@ class ReviewStatsModel(BaseModel):
 class OrgStatsModel(BaseModel):
     total_repos: int
     total_files: int
-    total_edges: int
-    total_groups: int
+    total_edges: int | None
+    total_groups: int | None
     review_stats: ReviewStatsModel
 
 
