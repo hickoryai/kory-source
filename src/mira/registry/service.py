@@ -4233,6 +4233,8 @@ class Registry:
                     # waits for its lock stays retired, and is still linked (``_replace``).
                     found = self.get_visible(old_id, access)["status"]
                 held.enter_context(self._object_lock(object_id))
+            # Both servers run at READ COMMITTED, so these reads see what was committed
+            # during the wait, whatever was read before it.
             new, old = self.get_visible(new_id, access), self.get_visible(old_id, access)
             for o in (new, old):
                 if o["kind"] not in CLAIM_KINDS:

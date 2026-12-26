@@ -173,7 +173,7 @@ async def test_supersession_does_not_overwrite_a_concurrently_retired_target(reg
 
 @pytest.mark.parametrize("replace", ["supersede", "correct"])
 async def test_a_target_retired_before_the_status_check_is_refused(reg, monkeypatch, replace):
-    """Retired while the caller waits for the new record's lock: refused, and nothing is linked."""
+    """Retired while the caller waits to start its write: refused, and nothing is linked."""
     # In both orders of the two ids, which is the order their locks are taken in.
     for old_first in (True, False):
         while True:

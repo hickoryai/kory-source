@@ -18,6 +18,7 @@ import pytest
 
 from mira.registry import Actor, access, migrations, questions, set_registry
 from mira.registry.access import AccessContext, context_for_actor, context_for_dashboard_user
+from mira.registry.busy import RegistryBusy
 from mira.registry.db import RegistryDB
 from mira.registry.mcp import TOOLS
 from mira.registry.model import Forbidden, NotFound, RegistryError
@@ -986,6 +987,50 @@ def test_a_shared_decision_is_never_left_replaced_by_a_personal_one(world, repla
         assert reg.set_scope(oid, "org", PERSON, mine())["scope"] == "org"
 
 
+@contextmanager
+def another_server(reg: Registry):
+    """A second connection to the same database, as another server process has."""
+    if not reg.db.server:
+        pytest.skip("SQLite runs one write transaction at a time")
+    with closing(RegistryDB(url=reg.db._url)) as db:
+        db.limit_lock_waits(0.5)
+        yield Registry(db)
+
+
+def during(monkeypatch, reg: Registry, method: str, other: Registry, action):
+    """When ``reg`` first calls ``method``, run ``action`` on ``other`` in a thread.
+
+    ``reg`` goes on only when ``action`` was refused a lock, or has finished because
+    no lock stopped it.
+    """
+    real, execute, reached = getattr(reg, method), other.db.execute, threading.Event()
+
+    def refused_or_not(*args, **kwargs):
+        try:
+            return execute(*args, **kwargs)
+        except RegistryBusy:
+            reached.set()
+            raise
+
+    def run() -> None:
+        try:
+            action()
+        finally:
+            reached.set()
+
+    thread = threading.Thread(target=run)
+
+    def call(*args, **kwargs):
+        if threading.current_thread() is not thread and thread.ident is None:
+            thread.start()
+            assert reached.wait(30), "the other server never came to a lock"
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(other.db, "execute", refused_or_not)
+    monkeypatch.setattr(reg, method, call)
+    return thread
+
+
 @pytest.mark.parametrize("replace", ["supersede", "correct", "resolve_conflict"])
 def test_a_decision_shared_while_a_personal_one_replaces_it_is_not_ended(
     world, monkeypatch, replace
@@ -1001,11 +1046,9 @@ def test_a_decision_shared_while_a_personal_one_replaces_it_is_not_ended(
             reg._add_rel(new, old, "conflicts_with", AGENT, relation="reverses")
         admin = context_for_dashboard_user(user("boss@example.com", admin=True))
         boss = Actor("human", "boss@example.com")
-        real = Registry._require_same_audience
         shared: list[str] = []
 
-        with closing(RegistryDB(url=reg.db._url)) as db:
-            other = Registry(db)
+        with another_server(reg) as other:
 
             def share(old=old, other=other, shared=shared) -> None:
                 try:
@@ -1013,16 +1056,8 @@ def test_a_decision_shared_while_a_personal_one_replaces_it_is_not_ended(
                 except RegistryError as exc:
                     shared.append(str(exc))
 
-            sharing = threading.Thread(target=share)
-
-            def check(a: dict, b: dict, sharing=sharing, real=real) -> None:
-                real(a, b)
-                if threading.current_thread() is not sharing and sharing.ident is None:
-                    sharing.start()
-                    sharing.join(0.5)
-
             with monkeypatch.context() as m:
-                m.setattr(Registry, "_require_same_audience", staticmethod(check))
+                sharing = during(m, reg, "_require_same_audience", other, share)
                 if replace == "resolve_conflict":
                     reg.resolve_conflict(new, "supersede", boss, admin)
                 else:
@@ -1036,10 +1071,16 @@ def test_a_decision_shared_while_a_personal_one_replaces_it_is_not_ended(
 
 @pytest.mark.parametrize("replace", ["supersede", "correct", "resolve_conflict"])
 def test_a_decision_shared_just_before_its_replacement_stays_in_force(world, monkeypatch, replace):
-    """Another server shares it after the caller read it and before its row is locked."""
+    """Another server shares it after the caller read it and before its row is locked.
+
+    The caller has read it inside its transaction by then. The reads under the lock
+    must still see the change, so MySQL may not run at its default isolation.
+    """
     reg = world["reg"]
     if not reg.db.server:
         pytest.skip("SQLite runs one write transaction at a time")
+    if reg.db.mysql:
+        assert reg.db.execute("SELECT @@transaction_isolation") == [("READ-COMMITTED",)]
     old, new = (put(reg, f"Cycle {n}", scope="personal")["id"] for n in "ab")
     if replace == "resolve_conflict":
         reg._add_rel(new, old, "conflicts_with", AGENT, relation="reverses")
@@ -1075,29 +1116,6 @@ def test_a_decision_shared_just_before_its_replacement_stays_in_force(world, mon
     ]
 
 
-@contextmanager
-def another_server(reg: Registry):
-    """A second connection to the same database, as another server process has."""
-    if not reg.db.server:
-        pytest.skip("SQLite runs one write transaction at a time")
-    with closing(RegistryDB(url=reg.db._url)) as db:
-        yield Registry(db)
-
-
-def during(monkeypatch, reg: Registry, method: str, action):
-    """Run ``action`` on a thread when ``reg`` first calls ``method``, and let it get stuck."""
-    real, thread = getattr(reg, method), threading.Thread(target=action)
-
-    def call(*args, **kwargs):
-        if threading.current_thread() is not thread and thread.ident is None:
-            thread.start()
-            thread.join(1)
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(reg, method, call)
-    return thread
-
-
 @pytest.mark.parametrize("replace", ["supersede", "correct"])
 @pytest.mark.parametrize("first", ["old", "new"])
 def test_scope_changes_on_both_sides_of_a_replacement_take_turns(
@@ -1123,7 +1141,7 @@ def test_scope_changes_on_both_sides_of_a_replacement_take_turns(
 
             with monkeypatch.context() as m:
                 # Its check has passed when it writes.
-                thread = during(m, reg, "_write", move)
+                thread = during(m, reg, "_write", other, move)
                 reg.set_scope(*moves[first], PERSON, mine())
             thread.join(20)
             assert not thread.is_alive() and len(refused) == 1
@@ -1154,6 +1172,29 @@ def test_a_replacement_linked_while_a_scope_change_waits_is_seen(world, monkeypa
         assert locked == [old, *sorted((old, new))]
 
 
+@pytest.mark.parametrize("replace", ["supersede", "correct"])
+def test_a_target_retired_while_the_new_lock_is_awaited_is_refused(world, monkeypatch, replace):
+    """Another server retires the old decision before the new one's lock is given."""
+    reg = world["reg"]
+    with another_server(reg) as other:
+        new, old = sorted(put(reg, f"Cycle {n}")["id"] for n in "ab")
+        real, done = reg._object_lock, []
+
+        @contextmanager
+        def lock(object_id):
+            if object_id == new and not done:
+                done.append(other.retire(old, SECOND, theirs())["status"])
+            with real(object_id):
+                yield
+
+        with monkeypatch.context() as m:
+            m.setattr(reg, "_object_lock", lock)
+            with pytest.raises(RegistryError, match=f"{old} is already retired"):
+                getattr(reg, replace)(new, old, PERSON, mine())
+        assert done == ["retired"] == [reg.get(old)["status"]]
+        assert not reg.relationships(new, direction="out", type=f"{replace}s")
+
+
 CHECKED = {"tested_revision": "abc", "method": "unit", "result": "pass"}
 
 
@@ -1164,7 +1205,7 @@ def test_evidence_written_while_its_decision_becomes_personal_is_private(world, 
         oid = put(reg, "Checked")["id"]
         hide = lambda: other.set_scope(oid, "personal", PERSON, mine())  # noqa: E731
         with monkeypatch.context() as m:
-            thread = during(m, reg, "_write", hide)
+            thread = during(m, reg, "_write", other, hide)
             made = reg.put_evidence({**CHECKED, "decision_ids": [oid]}, PERSON, mine())
         thread.join(20)
         assert reg.get(oid)["scope"] == "personal"
