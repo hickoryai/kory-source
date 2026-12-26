@@ -54,6 +54,8 @@ def test_iso_week_spans_calendar_year(timeseries_events, dates, expected):
     assert len(points) == 1
     assert points[0].model_dump() == {
         "date": expected,
+        "avg_review_ms": 0,
+        "avg_wait_ms": None,
         "reviews": 2,
         "comments": 2,
         "blockers": 0,
@@ -164,3 +166,23 @@ def test_time_zone_directory_is_invalid(timeseries_events):
     with pytest.raises(HTTPException) as error:
         timeseries_events([])("day", 1, 500, "America")
     assert error.value.status_code == 422
+
+
+def test_empty_days_extend_to_last_recorded_sample(timeseries_events, monkeypatch):
+    from mira.dashboard.routers import core
+
+    start = datetime(2026, 1, 1, tzinfo=UTC).timestamp()
+    series = timeseries_events([datetime(2026, 1, 4, tzinfo=UTC)])
+    monkeypatch.setattr(core.time, "time", lambda: start)
+    assert [p.reviews for p in series("day", start, start + 7 * 86400, "UTC")] == [0, 0, 0, 1]
+
+
+def test_unreadable_timezone_is_a_server_error(monkeypatch):
+    from mira.dashboard import review_dates
+
+    def unreadable(key):
+        raise PermissionError(key)
+
+    monkeypatch.setattr(review_dates, "ZoneInfo", unreadable)
+    with pytest.raises(PermissionError):
+        review_dates.dates(1, 500, "America/Denver")

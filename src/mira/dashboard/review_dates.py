@@ -39,7 +39,7 @@ def dates(start: float | None, end: float | None, timezone: str | None) -> Dates
         raise HTTPException(422, "Provide a valid start and later end in Unix seconds")
     try:
         zone = ZoneInfo(timezone or "")
-    except (KeyError, ValueError, OSError) as exc:
+    except (KeyError, ValueError, IsADirectoryError) as exc:
         raise HTTPException(422, "Provide an IANA time zone such as America/Denver") from exc
     return Dates(start, end, zone)
 

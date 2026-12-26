@@ -855,21 +855,24 @@ class AutoReviewStore:
             )
             return [StatusFinding(*row) for row in cur.fetchall()]
 
-    def recent_wait_totals(
-        self, since: float, until: float
-    ) -> list[tuple[str, str, str, int, float]]:
-        """Return count and total seconds per repository for the recent wait average."""
+    def wait_slots(self, since: float, until: float) -> list[tuple[str, str, str, int, int, float]]:
+        """Return quarter-hour start time, sample count and wait seconds per repo."""
+        slot = (
+            "CAST(started_at / 900 AS INTEGER)"
+            if self._db._backend == "sqlite"
+            else "FLOOR(started_at / 900)"
+        )
         with self._cursor() as cur:
             cur.execute(
-                "SELECT platform, owner, repo, COUNT(" + _WAIT_SECONDS + "), "
-                "SUM(" + _WAIT_SECONDS + ") "
-                f"FROM {_REQUEST_HISTORY} AS history WHERE started_at >= ? AND started_at < ? "
-                "GROUP BY platform, owner, repo",
+                f"SELECT platform, owner, repo, {slot}, COUNT({_WAIT_SECONDS}), "
+                f"SUM({_WAIT_SECONDS}) FROM {_REQUEST_HISTORY} AS history "
+                "WHERE started_at >= ? AND started_at < ? "
+                "GROUP BY platform, owner, repo, 4",
                 (since, until),
             )
             return [
-                (p, o, r, int(count), float(total))
-                for p, o, r, count, total in cur.fetchall()
+                (p, o, r, int(start) * 900, int(count), float(total))
+                for p, o, r, start, count, total in cur.fetchall()
                 if count
             ]
 

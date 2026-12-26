@@ -168,19 +168,14 @@ def _review_repos() -> set[tuple[str, str, str]]:
 
 def _metrics(window: Dates, period: str, fill: bool = True):
     points: dict[str, TimeSeriesPoint] = {}
-    if fill:
-        # Bound zero filling by recorded history, without truncating actual reviews.
-        today = window.day(time.time())
-        for day in window.days():
-            if day > today:
-                break
-            key = bucket(day, period)
-            points.setdefault(key, TimeSeriesPoint(date=key))
-    duration = files = 0
+    last_sample = time.time()
+    durations: dict[str, int] = {}
+    files = 0
     for platform, owner, repo in sorted(_review_repos()):
         with closing(IndexStore.open(owner, repo, platform=platform, strict=True)) as store:
             reviews = store.review_window(window.start, window.end)
             for slot in reviews.slots():
+                last_sample = max(last_sample, slot.timestamp)
                 key = bucket(window.day(slot.timestamp), period)
                 point = points.setdefault(key, TimeSeriesPoint(date=key))
                 point.reviews += slot.reviews
@@ -190,16 +185,37 @@ def _metrics(window: Dates, period: str, fill: bool = True):
                 point.suggestions += slot.suggestions
                 point.lines_changed += slot.lines
                 point.tokens_used += slot.tokens
-                duration += slot.duration
+                durations[key] = durations.get(key, 0) + slot.duration
                 files += slot.files
             for timestamp, category, count in reviews.categories():
                 point = points[bucket(window.day(timestamp), period)]
                 point.categories[category] = point.categories.get(category, 0) + count
+    if fill:
+        waits: dict[str, tuple[int, float]] = {}
+        for timestamp, count, seconds in _visible_waits(window.start, window.end):
+            last_sample = max(last_sample, timestamp)
+            key = bucket(window.day(timestamp), period)
+            samples, total = waits.get(key, (0, 0.0))
+            waits[key] = (samples + count, total + seconds)
+        for key, (samples, total) in waits.items():
+            points.setdefault(key, TimeSeriesPoint(date=key)).avg_wait_ms = total * 1000 / samples
+
+        # Keep gaps visible even with clock skew. A far-future end alone must
+        # never allocate empty buckets beyond today.
+        last_day = window.day(last_sample)
+        for day in window.days():
+            if day > last_day:
+                break
+            key = bucket(day, period)
+            points.setdefault(key, TimeSeriesPoint(date=key))
+
     for point in points.values():
+        if point.reviews:
+            point.avg_review_ms = durations[point.date] / point.reviews
         missing = point.comments - sum(point.categories.values())
         if missing > 0:
             point.categories["Uncategorized"] = point.categories.get("Uncategorized", 0) + missing
-    return [points[key] for key in sorted(points)], duration, files
+    return [points[key] for key in sorted(points)], sum(durations.values()), files
 
 
 ActivitySort = Literal[
@@ -502,6 +518,14 @@ def list_activity(
     )
 
 
+def _visible_waits(start: float, end: float):
+    disabled = _api._app_db.disabled_repository_keys()
+    queue = AutoReviewStore(_api._app_db)
+    for platform, owner, repo, timestamp, count, seconds in queue.wait_slots(start, end):
+        if RepositoryKey(platform, owner, repo) not in disabled:
+            yield timestamp, count, seconds
+
+
 @router.get("/api/stats/review-queue", response_model=ReviewQueueStatsModel)
 def get_review_queue_stats(
     start: float | None = None, end: float | None = None, timezone: str | None = None
@@ -519,10 +543,9 @@ def get_review_queue_stats(
     now = time.time()
     window = dates(start, end, timezone)
     bounds = (window.start, window.end) if window else (now - 86400, now)
-    for platform, owner, repo, rounds, seconds in queue.recent_wait_totals(*bounds):
-        if RepositoryKey(platform, owner, repo) not in disabled:
-            count += rounds
-            total += seconds
+    for _, rounds, seconds in _visible_waits(*bounds):
+        count += rounds
+        total += seconds
 
     return ReviewQueueStatsModel(
         awaiting=len(waiting - running),

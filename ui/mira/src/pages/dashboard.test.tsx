@@ -147,6 +147,8 @@ describe("DashboardPage dates", () => {
     renderDashboard()
     await screen.findByText("2 being reviewed now")
 
+    expect(screen.getByText("Review Time")).toBeTruthy()
+    expect(screen.queryByText("Issue Severity")).toBeNull()
     const dateWindow = vi.mocked(api.getOrgStats).mock.lastCall![0]
     const today = new Date()
     const weekStart = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 6)
@@ -171,7 +173,7 @@ describe("DashboardPage dates", () => {
     fireEvent.click(screen.getByRole("button", { name: "Apply" }))
 
     expect(await screen.findByText("Couldn't load review totals: stats down")).toBeTruthy()
-    // Lines, reviews, tokens, severity and categories.
+    // Lines, reviews, tokens, timing and categories.
     expect(await screen.findAllByText("Couldn't load this chart: series down")).toHaveLength(5)
     expect(screen.queryByText("54m")).toBeNull()
   })

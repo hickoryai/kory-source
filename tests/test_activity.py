@@ -477,3 +477,35 @@ def test_relationship_error_keeps_review_totals(patched_db, monkeypatch):
     result = core.get_org_stats(start=1, end=500, timezone="UTC")
     assert result.review_stats.total_reviews == 3
     assert result.total_edges is None and result.total_groups is None
+
+
+def test_timing_lines_weight_samples_by_local_day(patched_db):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    zone = "America/Denver"
+    start = datetime(2026, 1, 5, tzinfo=ZoneInfo(zone)).timestamp()
+    midnight = start + 86400
+    queue = AutoReviewStore(patched_db)
+    for number, wait in enumerate((60, 60, 240), 1):
+        # All three starts are on the previous local day, including the last second.
+        repo = "web" if number < 3 else "api"
+        at = midnight - (3 - number) * 900 - 1
+        _round(queue, number, "posted", at - wait, at, repo=repo)
+        with closing(IndexStore.open("acme", repo)) as store:
+            store.record_review(
+                number, "Example", "", 0, 0, 0, duration_ms=wait * 2000, created_at=at
+            )
+    _round(queue, 4, "running", midnight - 30, midnight)
+    _round(queue, 5, "running", midnight - 900, midnight, repo="disabled")
+    _disable(patched_db, "disabled")
+    bounds = {"start": start, "end": midnight + 2 * 86400, "timezone": zone}
+    points = core.get_timeseries(**bounds)
+    assert [(p.avg_review_ms, p.avg_wait_ms) for p in points] == [
+        (240000, 120000),
+        (None, 30000),
+        (None, None),
+    ]
+    [week] = core.get_timeseries(period="week", **bounds)
+    assert week.avg_wait_ms == core.get_review_queue_stats(**bounds).avg_wait_ms_24h == 97500
+    assert week.avg_review_ms == core.get_org_stats(**bounds).review_stats.avg_duration_ms == 240000

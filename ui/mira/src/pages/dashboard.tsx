@@ -23,6 +23,8 @@ import {
 import {
   type ChartConfig,
   ChartContainer,
+  ChartLegend,
+  ChartLegendContent,
   ChartTooltip,
   ChartTooltipContent,
 } from "@/components/ui/chart"
@@ -223,7 +225,7 @@ export function DashboardPage() {
       </div>
 
       {/* Line charts */}
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <Card>
           <CardHeader>
             <CardTitle>Lines Reviewed</CardTitle>
@@ -260,15 +262,14 @@ export function DashboardPage() {
           </CardContent>
         </Card>
 
-        {/* Severity stacked bar */}
         <Card>
           <CardHeader>
-            <CardTitle>Issue Severity</CardTitle>
-            <CardDescription>Comments by severity level per period</CardDescription>
+            <CardTitle>Review Time</CardTitle>
+            <CardDescription>Average review and wait times in minutes</CardDescription>
           </CardHeader>
           <CardContent>
             {renderChart((data) => (
-              <SeverityStackedBar key={period} data={data} />
+              <ReviewTimeChart key={period} data={data} />
             ))}
           </CardContent>
         </Card>
@@ -318,7 +319,7 @@ function ReadError({ what, error }: { what: string; error: string }) {
 }
 
 function ChartSkeleton() {
-  return <Skeleton className="h-[250px] w-full" />
+  return <Skeleton className="aspect-auto h-[250px] w-full" />
 }
 
 function formatDate(d: string) {
@@ -351,7 +352,7 @@ function ReviewsChart({ data, useBars }: { data: TimeSeriesPointModel[]; useBars
   )
   if (useBars) {
     return (
-      <ChartContainer config={reviewsConfig} className="h-[250px] w-full">
+      <ChartContainer config={reviewsConfig} className="aspect-auto h-[250px] w-full">
         <BarChart data={data}>
           <CartesianGrid vertical={false} />
           {xAxis}
@@ -363,7 +364,7 @@ function ReviewsChart({ data, useBars }: { data: TimeSeriesPointModel[]; useBars
     )
   }
   return (
-    <ChartContainer config={reviewsConfig} className="h-[250px] w-full">
+    <ChartContainer config={reviewsConfig} className="aspect-auto h-[250px] w-full">
       <LineChart data={data}>
         <CartesianGrid vertical={false} />
         {xAxis}
@@ -387,7 +388,7 @@ function TokensChart({ data, useBars }: { data: TimeSeriesPointModel[]; useBars:
   )
   if (useBars) {
     return (
-      <ChartContainer config={tokensConfig} className="h-[250px] w-full">
+      <ChartContainer config={tokensConfig} className="aspect-auto h-[250px] w-full">
         <BarChart data={data}>
           <CartesianGrid vertical={false} />
           {xAxis}
@@ -398,7 +399,7 @@ function TokensChart({ data, useBars }: { data: TimeSeriesPointModel[]; useBars:
     )
   }
   return (
-    <ChartContainer config={tokensConfig} className="h-[250px] w-full">
+    <ChartContainer config={tokensConfig} className="aspect-auto h-[250px] w-full">
       <AreaChart data={data}>
         <CartesianGrid vertical={false} />
         {xAxis}
@@ -421,7 +422,7 @@ function LinesChart({ data, useBars }: { data: TimeSeriesPointModel[]; useBars: 
   )
   if (useBars) {
     return (
-      <ChartContainer config={linesConfig} className="h-[250px] w-full">
+      <ChartContainer config={linesConfig} className="aspect-auto h-[250px] w-full">
         <BarChart data={data}>
           <CartesianGrid vertical={false} />
           {xAxis}
@@ -432,7 +433,7 @@ function LinesChart({ data, useBars }: { data: TimeSeriesPointModel[]; useBars: 
     )
   }
   return (
-    <ChartContainer config={linesConfig} className="h-[250px] w-full">
+    <ChartContainer config={linesConfig} className="aspect-auto h-[250px] w-full">
       <AreaChart data={data}>
         <CartesianGrid vertical={false} />
         {xAxis}
@@ -446,31 +447,35 @@ function LinesChart({ data, useBars }: { data: TimeSeriesPointModel[]; useBars: 
   )
 }
 
-// ── Severity stacked bar ──
-
-const severityBarConfig = {
-  blockers: { label: "Blockers", color: "oklch(0.95 0 0)" },
-  warnings: { label: "Warnings", color: "oklch(0.65 0 0)" },
-  suggestions: { label: "Suggestions", color: "oklch(0.40 0 0)" },
+const timingConfig = {
+  avg_review_ms: { label: "Review Time", theme: { light: "#08786a", dark: "#5eead4" } },
+  avg_wait_ms: { label: "Wait Time", theme: { light: "#a14e0c", dark: "#fbbf24" } },
 } satisfies ChartConfig
 
-function SeverityStackedBar({ data }: { data: TimeSeriesPointModel[] }) {
+function ReviewTimeChart({ data }: { data: TimeSeriesPointModel[] }) {
+  if (!data.some((point) => point.avg_review_ms != null || point.avg_wait_ms != null)) {
+    return <div className="flex h-[250px] items-center justify-center text-sm text-muted-foreground">
+      No timing data in these dates.
+    </div>
+  }
   return (
-    <ChartContainer config={severityBarConfig} className="h-[250px] w-full">
-      <BarChart data={data}>
+    <ChartContainer config={timingConfig} className="aspect-auto h-[250px] w-full">
+      <LineChart data={data} margin={{ left: 4, right: 12, top: 8 }}>
         <CartesianGrid vertical={false} />
-        <XAxis
-          dataKey="date"
-          tickLine={false}
-          axisLine={false}
-          tickMargin={8}
-          tickFormatter={formatDate}
-        />
-        <ChartTooltip content={<ChartTooltipContent />} />
-        <Bar dataKey="blockers" stackId="severity" fill="var(--color-blockers)" radius={[0, 0, 0, 0]} />
-        <Bar dataKey="warnings" stackId="severity" fill="var(--color-warnings)" radius={[0, 0, 0, 0]} />
-        <Bar dataKey="suggestions" stackId="severity" fill="var(--color-suggestions)" radius={[4, 4, 0, 0]} />
-      </BarChart>
+        <XAxis dataKey="date" tickLine={false} axisLine={false} tickMargin={8} tickFormatter={formatDate} />
+        <YAxis width={50} tickLine={false} axisLine={false} tickFormatter={(ms: number) =>
+          String(Number((ms / 60_000).toPrecision(2))) + "m"
+        } />
+        <ChartTooltip content={<ChartTooltipContent formatter={(value, name) => (
+          <div className="flex w-full justify-between gap-4">
+            <span>{timingConfig[name as keyof typeof timingConfig].label}</span>
+            <span className="font-medium tabular-nums">{formatMinutes(Number(value))}</span>
+          </div>
+        )} />} />
+        <ChartLegend content={<ChartLegendContent />} />
+        <Line dataKey="avg_review_ms" stroke="var(--color-avg_review_ms)" strokeWidth={2} dot={{ r: 2 }} />
+        <Line dataKey="avg_wait_ms" stroke="var(--color-avg_wait_ms)" strokeWidth={2} strokeDasharray="5 3" dot={{ r: 2 }} />
+      </LineChart>
     </ChartContainer>
   )
 }

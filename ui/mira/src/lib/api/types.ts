@@ -258,6 +258,8 @@ export interface ReviewQueueStatsModel {
 }
 
 export interface TimeSeriesPointModel {
+  avg_review_ms: number | null
+  avg_wait_ms: number | null
   date: string
   reviews: number
   comments: number

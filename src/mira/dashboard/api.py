@@ -1509,6 +1509,8 @@ def review_reviewers(request: Request, days: int = 30) -> list[ReviewerStat]:
 
 class TimeSeriesPoint(BaseModel):
     date: str
+    avg_review_ms: float | None = None
+    avg_wait_ms: float | None = None
     reviews: int = 0
     comments: int = 0
     blockers: int = 0
