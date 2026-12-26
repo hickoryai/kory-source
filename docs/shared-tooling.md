@@ -389,7 +389,9 @@ only when the shell runs it, also through `command` or `builtin`. One behind `en
 is. So after `env cd DIR; rm hook.py` the guard checks `hook.py` in the folder before the `cd`,
 not in `DIR`. It also follows a folder change inside `eval` when the shell runs that `eval`
 itself. After a certain move, it checks later relative paths in the destination directory.
-If the move may fail or may be skipped, it also checks the starting directory. Changes inside
+If the move may fail or may be skipped, it also checks the starting directory. It follows
+explicit logical and physical `cd` modes and checks both destinations when a symlink and a
+parent component make the mode matter and the mode is unknown. Changes inside
 a background `eval` or a non-final pipeline stage stay in that stage. The guard skips changes
 that cannot affect a file operation. When directory analysis reaches its limit, it uses the
 original reading, which checks commands inside `eval` without carrying their directory changes

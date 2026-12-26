@@ -1393,6 +1393,47 @@ def test_eval_keeps_both_paths_after_an_opaque_command(saved_rules, tmp_path):
     }
 
 
+def test_eval_keeps_the_start_when_the_operand_may_expand(saved_rules, tmp_path):
+    destination = tmp_path / "scratch{a,b}"
+    destination.mkdir()
+    unquoted = "eval 'cd ./scratch{a,b}'; printf data > output.txt"
+    quoted = """eval 'cd "./scratch{a,b}"'; printf data > output.txt"""
+
+    def directories(text):
+        return {
+            os.path.normpath(folder) for _, _, folder in saved_rules.operations(text, str(tmp_path))
+        }
+
+    assert directories(unquoted) == {str(tmp_path), str(destination)}
+    assert directories(quoted) == {str(destination)}
+
+
+@pytest.mark.parametrize("text", ["eval 'cd ./scratch; ('", "eval 'cd ./scratch' 1>&9"])
+def test_eval_keeps_the_start_when_shell_parsing_or_redirection_can_fail(
+    saved_rules, tmp_path, text
+):
+    (tmp_path / "scratch").mkdir()
+    found = saved_rules.operations(f"{text}; printf data > output.txt", str(tmp_path))
+    assert ("write", "output.txt", str(tmp_path)) in found
+
+
+@pytest.mark.parametrize("option", ["", "-L ", "-P "])
+def test_eval_with_a_symlink_and_parent_component(saved_rules, tmp_path, option):
+    logical = tmp_path / "logical"
+    physical = tmp_path / "physical"
+    logical.mkdir()
+    (physical / "target").mkdir(parents=True)
+    (logical / "link").symlink_to(physical / "target", target_is_directory=True)
+    text = f"eval 'cd {option}./logical/link/..'; printf data > output.txt"
+    found = {
+        os.path.normpath(folder) for _, _, folder in saved_rules.operations(text, str(tmp_path))
+    }
+    if not option:
+        assert found == {str(tmp_path), str(logical), str(physical)}
+    else:
+        assert found == {str(logical if option == "-L " else physical)}
+
+
 def test_each_eval_can_contribute_a_separate_directory(saved_rules):
     text = "eval 'cd first'; eval 'cd second'; printf data > output.txt"
     found = saved_rules.operations(text, "/example")

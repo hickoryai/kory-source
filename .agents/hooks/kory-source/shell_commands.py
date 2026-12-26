@@ -15,6 +15,11 @@ from typing import NamedTuple
 UNKNOWN = "\ufffc"
 _EVAL_FORK_LIMIT = 128
 _DYNAMIC_TEXT = re.compile(r"[$`~]")
+_LITERAL_CD = (
+    r"[ \t]*cd[ \t]+(?:(?:-L|-P)[ \t]+)?"
+    r"""(?:[-./A-Za-z0-9_]+|'[^'\r\n]+'|"[^"$\\`!\r\n]+")[ \t]*"""
+)
+_LITERAL_CD_SCRIPT = re.compile(rf"{_LITERAL_CD}(?:[;\n]{_LITERAL_CD})*(?:[;\n][ \t]*)?")
 _ASSIGN = re.compile(r"([A-Za-z_]\w*)=(.*)", re.S)
 _KEYWORDS = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "}", "time"}
 # A pipe before or after one of these is for every command up to its end.
@@ -83,6 +88,7 @@ class Command:
     def __init__(self) -> None:
         self.words: list[str] = []
         self.writes: list[tuple[str, str]] = []  # (mode, path) of each output redirect
+        self.redirected = False  # Includes descriptor redirects without file targets.
         self.output: list[str] = []  # The one of them that takes standard output, if any.
         self.onto_file: dict[str, str] = {}  # Its descriptors that write to a file.
         self.stdin = ""
@@ -303,6 +309,7 @@ class _Reader:
             self.at += 1
 
     def redirect(self) -> None:
+        self.now.redirected = True
         found = re.compile(r"&>>|&>|<<<|<<-|<<|<>|<&|>>|>\||>&|<|>").match(self.text, self.at)
         op = found.group() if found else ">"
         number, self.number = self.number, ""
@@ -784,7 +791,7 @@ def _certain_command(command: Command) -> bool:
         and not command.in_block
         and command.before not in ("&&", "||", "|", "|&")
         and command.after not in ("&", "|", "|&")
-        and not (command.writes or command.opened or command.onto or command.fed)
+        and not (command.redirected or command.onto or command.fed)
     )
 
 
@@ -804,17 +811,39 @@ def _keeps_directories(command: Command, names: dict[str, str], depth: int) -> b
 
 
 def _certain_move(
-    command: Command, words: list[str], folder: str, here: str, to: str, lost: bool
+    command: Command, words: list[str], folder: str, here: str, raw: str, to: str, lost: bool
 ) -> bool:
     if not _certain_command(command) or lost or here != folder or UNKNOWN in to:
         return False
-    # Options and implicit paths can change how a shell finds its destination.
-    # In particular, CDPATH can select a different directory for a bare relative path.
-    if words[0] not in ("cd", "pushd") or len(words) != 2:
+    # The literal eval check has already proved the operand passes through unchanged.
+    # CDPATH can still select a different directory for a bare relative path.
+    if words[0] != "cd" or words[1:-1] not in ([], ["-L"], ["-P"]):
         return False
-    if not words[1].startswith(("/", "./", "../")) or re.search(r"[*?\[]", words[1]):
+    if not words[-1].startswith(("/", "./", "../")):
         return False
-    return os.path.isdir(to) and os.access(to, os.X_OK)
+    return os.path.isdir(raw) and os.path.isdir(to) and os.access(to, os.X_OK)
+
+
+def _eval_cd_paths(words: list[str], path: str) -> tuple[str, ...]:
+    """Resolve logical and physical destinations when they can differ."""
+    if words[0] != "cd" or UNKNOWN in path:
+        return (path,)
+    cut = words.index("--") if "--" in words else len(words)
+    modes = [
+        mode
+        for flag in words[1:cut]
+        if re.fullmatch(r"-[LPe@]+", flag)
+        for mode in flag
+        if mode in "LP"
+    ]
+    if modes[-1:] == ["P"]:
+        return (os.path.realpath(path),)
+    if modes[-1:] == ["L"]:
+        return (os.path.normpath(path),)
+    if ".." not in path.split(os.sep):
+        return (path,)
+    logical, physical = os.path.normpath(path), os.path.realpath(path)
+    return (logical,) if os.path.realpath(logical) == physical else (logical, physical)
 
 
 def _steps(
@@ -855,7 +884,7 @@ def _steps(
                     budget,
                     place is not None,
                     directory_used,
-                    stable_directories,
+                    stable_directories and not dynamic,
                     successors,
                 )
             )
@@ -918,27 +947,51 @@ def _read_step(
             stack = (here, *stack[1:]) if name == "pushd" else stack[1:]
         # An unknown folder may be anywhere, not only below this one.
         to = to if to.startswith(UNKNOWN) else os.path.join(folder, to)
+        destinations = (
+            _eval_cd_paths(words, to) if inside_eval and budget and directory_used else (to,)
+        )
         if (
             inside_eval
             and budget
             and directory_used
             and (
                 not stable_directories
-                or not _certain_move(command, words, folder, here, to, certain.lost[command.group])
+                or len(destinations) > 1
+                or not _certain_move(
+                    command, words, folder, here, to, destinations[0], certain.lost[command.group]
+                )
             )
         ):
             budget.fork()
             successors.append(state.fork())
         pasts[command.group] = (here, stack)
         certain.move(command, words, back)
-        folders[command.group] = to
+        folders[command.group] = destinations[0]
+        if destinations != (to,):
+            known, moved, maybe = certain.known[command.group]
+            if UNKNOWN not in known:
+                certain.known[command.group] = (destinations[0], moved, maybe)
+            if budget and len(destinations) > 1:
+                budget.fork()
+                physical = state.fork()
+                physical.folders[command.group] = destinations[1]
+                if UNKNOWN not in known:
+                    physical.certain.known[command.group] = (destinations[1], moved, maybe)
+                successors.append(physical)
     elif name == "eval" and depth < 4:
         if budget is not None and in_shell and words[0] == "eval":
             script = _eval_text(words)
             initial = _Place(folder, here, certain.lost[command.group], pasts[group])
             keep_end = directory_used and command.after not in ("&", "|", "|&")
             inner, ends = _steps(
-                script, folder, names, depth + 1, budget, initial, keep_end, stable_directories
+                script,
+                folder,
+                names,
+                depth + 1,
+                budget,
+                initial,
+                keep_end,
+                stable_directories and bool(_LITERAL_CD_SCRIPT.fullmatch(script)),
             )
             if (
                 ends
