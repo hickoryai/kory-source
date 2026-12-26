@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { MemoryRouter } from "react-router"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { processMapApi, type MapSummary } from "@/lib/api/process-map"
 import { registryApi, type DecisionJob, type RegistryObject } from "@/lib/api/registry"
@@ -20,8 +20,8 @@ afterEach(() => {
 
 // A made-up bakery.
 const DECISIONS = [
-  { id: "dec_1", kind: "decision", title: "Proof the dough twice", status: "recorded", ticket: "BAK-1", repo: "example/bakery", created_at: 1, confidence: 0.9, summary: "x", body: "x", anchors: [], concepts: [] },
-  { id: "dec_2", kind: "decision", title: "Close at nine", status: "recorded", ticket: "", repo: "example/bakery", created_at: 2, confidence: 0.9, summary: "x", body: "x", anchors: [], concepts: [] },
+  { id: "dec_1", kind: "decision", title: "Proof the dough twice", status: "recorded", ticket: "BAK-1", repo: "example/bakery", scope: "personal", created_at: 1, confidence: 0.9, summary: "x", body: "x", anchors: [], concepts: [] },
+  { id: "dec_2", kind: "decision", title: "Close at nine", status: "recorded", ticket: "", repo: "example/bakery", scope: "org", created_at: 2, confidence: 0.9, summary: "x", body: "x", anchors: [], concepts: [] },
 ] as unknown as RegistryObject[]
 
 const JOB: DecisionJob = {
@@ -146,5 +146,67 @@ describe("Decisions by job", () => {
     // No request for the new account carries the old account's job.
     expect(decisions.mock.calls.slice(before).every(([q]) => q.job === undefined)).toBe(true)
     expect(screen.getByLabelText("Job").textContent).toBe("Any job")
+  })
+})
+
+describe("Decision scope", () => {
+  // jsdom has no layout, and the open list scrolls its choice into view.
+  beforeEach(() => {
+    Element.prototype.scrollIntoView = vi.fn()
+  })
+
+  const choose = async (label: string, option: string) => {
+    fireEvent.keyDown(screen.getByLabelText(label), { key: "Enter" })
+    fireEvent.click(await screen.findByRole("option", { name: option }))
+  }
+
+  it("labels each decision and filters by scope", async () => {
+    const { decisions } = setup(false)
+    await screen.findAllByText("Proof the dough twice")
+    expect(screen.getByRole("columnheader", { name: "Scope" })).toBeTruthy()
+    // Both list layouts and the open panel.
+    expect(screen.getAllByText("Personal")).toHaveLength(3)
+    expect(screen.getAllByText("Organization")).toHaveLength(2)
+    await choose("Scope", "Personal")
+    await waitFor(() => expect(decisions.mock.calls.at(-1)![0].scope).toBe("personal"))
+    await choose("Scope", "Any scope")
+    await waitFor(() => expect(decisions.mock.calls.at(-1)![0].scope).toBeUndefined())
+  })
+
+  it("corrects a scope only on the button, and only for those who may", async () => {
+    const { decisions } = setup(false)
+    await screen.findByText("Not anchored to code yet.")
+    expect(screen.queryByLabelText("Decision scope")).toBeNull()
+    cleanup()
+    vi.mocked(registryApi.detail).mockResolvedValue({ ...DECISIONS[0], can_set_scope: true } as never)
+    const setScope = vi.spyOn(registryApi, "setScope").mockResolvedValue(DECISIONS[0])
+    render(
+      <MemoryRouter initialEntries={["/decisions/dec_1"]}>
+        <DecisionsPage />
+      </MemoryRouter>,
+    )
+    await screen.findByLabelText("Decision scope")
+    const save = screen.getByRole("button", { name: "Change scope" })
+    expect(save).toHaveProperty("disabled", true)
+    await choose("Decision scope", "Organization")
+    expect(setScope).not.toHaveBeenCalled()
+    const reads = decisions.mock.calls.length
+    fireEvent.click(save)
+    await waitFor(() => expect(setScope).toHaveBeenCalledWith("dec_1", "org"))
+    await waitFor(() => expect(decisions.mock.calls.length).toBeGreaterThan(reads))
+  })
+
+  it("does not offer Repository for a decision with no repository", async () => {
+    setup(false)
+    cleanup()
+    vi.mocked(registryApi.detail).mockResolvedValue({ ...DECISIONS[0], repo: "", can_set_scope: true } as never)
+    render(
+      <MemoryRouter initialEntries={["/decisions/dec_1"]}>
+        <DecisionsPage />
+      </MemoryRouter>,
+    )
+    fireEvent.keyDown(await screen.findByLabelText("Decision scope"), { key: "Enter" })
+    const option = await screen.findByRole("option", { name: "Repository" })
+    expect(option.getAttribute("aria-disabled")).toBe("true")
   })
 })

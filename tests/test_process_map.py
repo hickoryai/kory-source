@@ -614,8 +614,11 @@ def test_migrations_apply_on_a_database_already_at_026(tmp_path):
         conn.execute("ALTER TABLE roadmap_initiatives DROP COLUMN file_measure_json")
         conn.execute("ALTER TABLE roadmap_user_tests DROP COLUMN recorded_by")
         conn.execute("ALTER TABLE registry_workstation_recovery_bindings DROP COLUMN machine_owner")
-        conn.execute("DROP INDEX registry_decisions_search_stale")
+        for index in ("scope", "stale"):
+            conn.execute(f"DROP INDEX registry_decisions_search_{index}")
         conn.execute("ALTER TABLE registry_decisions DROP COLUMN search_indexed_at")
+        for table in ("decisions", "work", "concepts", "evidence", "documents"):
+            conn.execute(f"ALTER TABLE registry_{table} DROP COLUMN scope_owner")
     db = RegistryDB(path=str(path))
     assert db.execute("SELECT COUNT(*) FROM map_maps") == [(0,)]
     assert db.execute("SELECT MAX(version) FROM registry_schema_migrations")[0][0] >= 28

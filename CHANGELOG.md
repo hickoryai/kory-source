@@ -30,6 +30,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   gives a ticket back is offered the next one and waits before it gets that ticket
   again: one minute, and up to 30 after failed launches in a row (migration 045).
   See `docs/ticket-dispatch.md`.
+- **Personal decisions.** A decision is Personal, Repository or Organization.
+  Only its owner, their agents and dashboard admins can read a Personal one, and
+  nobody else can tell that it exists, also not from a count. The Decisions page
+  labels and filters by scope, and the owner or an admin can correct it. The new
+  column `scope_owner` is added by migration 049, which changes no stored scope.
+  See `docs/decision-scope.md`.
 - **Roadmap milestones, work packets and write actions.** The Roadmap page gets
   the Milestones view and a work packet page, with prepared chat messages for
   each action. New agent tools read a roadmap and change owners, dates, work

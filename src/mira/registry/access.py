@@ -30,6 +30,13 @@ It then admits any account with a valid dashboard session, whether or not
 either way. The setting reaches no ``registry-jwt`` reader, import operator or
 the reviewer, and an account's admin flag still grants nothing by itself.
 
+Personal records are private inside whatever corpus holds them. A record whose
+``scope`` is ``personal`` is readable only by its ``scope_owner`` and by a
+dashboard admin on the page. ``personal_sql`` and ``personal_visible`` are that one
+rule, in SQL and in Python, and ``visible_sql`` and ``visible`` include it. A
+context names who is reading in ``people``; every context that names nobody
+(reviews, imports, background jobs, ``DENIED``) reads no Personal record.
+
 The SQL reader (``pg_read_all_data``) is a separate approval for the entire
 database; nothing in this module grants or implies it.
 """
@@ -44,7 +51,7 @@ import re
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
@@ -162,6 +169,10 @@ class AccessContext:
     policy_version: str = ""
     manifest_sha256: str = ""
     legacy_sources: frozenset[str] = frozenset()
+    # Whose Personal records this reader may see (``wording.identity`` form),
+    # and whether they see everyone's: an admin signed in to the dashboard.
+    people: frozenset[str] = frozenset()
+    all_personal: bool = False
 
     def can_read(self, corpus_id: str) -> bool:
         return bool(corpus_id) and corpus_id in self.corpus_ids
@@ -172,13 +183,14 @@ class AccessContext:
 
     @property
     def cache_key(self) -> str:
-        """Cache partition: principal, corpus, and policy version together."""
+        """Cache partition: principal, people, corpus, and policy version together."""
         corpora = ",".join(sorted(self.corpus_ids))
         from mira.registry.repository_scope import disabled_repositories
 
         disabled = sorted((key.platform, key.slug) for key in disabled_repositories())
         return (
             f"{self.principal}|{corpora}|{self.policy_version}|{self.manifest_sha256}|{disabled!r}"
+            f"|{sorted(self.people)!r}|{self.all_personal}"
         )
 
 
@@ -418,18 +430,37 @@ def reader_context(namespace: str, principal_id: str, *, now: float | None = Non
 
 
 def context_for_actor(actor: Any, *, now: float | None = None) -> AccessContext:
-    """From a verified registry JWT. ``kind`` and ``model`` play no part."""
-    return reader_context("registry-jwt", getattr(actor, "sub", ""), now=now)
+    """From a verified registry JWT. ``kind`` and ``model`` play no part in corpus access.
+
+    The token's person (``wording.viewer_for_actor``) reads their own Personal
+    records. No token reads anyone else's, an admin's included.
+    """
+    from mira.registry.wording import viewer_for_actor
+
+    ctx = reader_context("registry-jwt", getattr(actor, "sub", ""), now=now)
+    return replace(ctx, people=viewer_for_actor(actor).identities)
 
 
 def context_for_dashboard_user(user: Any, *, now: float | None = None) -> AccessContext:
-    """From a logged-in dashboard account's immutable id. Admin grants nothing.
+    """From a logged-in dashboard account's immutable id. Admin grants no corpus access.
+
+    Any account reads its own Personal records, and an admin reads everyone's.
 
     A listed ``dashboard-account`` reader reads the corpus. When the policy sets
     ``readers_all_dashboard_accounts``, so does any other signed-in account: one
     with a positive integer account id, which only a validated dashboard session
     carries.
     """
+    from mira.registry.wording import viewer_for_user
+
+    return replace(
+        _dashboard_corpus(user, now),
+        people=viewer_for_user(user).identities,
+        all_personal=getattr(user, "is_admin", False) is True,
+    )
+
+
+def _dashboard_corpus(user: Any, now: float | None) -> AccessContext:
     uid = getattr(user, "id", None)
     if uid is None or isinstance(uid, bool):
         return DENIED
@@ -485,10 +516,55 @@ def require_import(ctx: AccessContext) -> CorpusPolicy:
     return policy
 
 
+PERSONAL = "personal"
+# A record everyone who reads its corpus may read. For readers that name no
+# person: a review's answer is posted for everybody.
+SHARED_SQL = "scope <> 'personal'"
+
+
+def is_personal(obj: Mapping[str, Any]) -> bool:
+    return obj.get("scope") == PERSONAL
+
+
+def personal_sql(ctx: AccessContext | None, alias: str = "") -> tuple[str, list[Any]]:
+    """The one Personal rule as a WHERE fragment: shared, or this reader's own."""
+    ctx = ctx or DENIED
+    if ctx.all_personal:
+        return "1=1", []
+    p = f"{alias}." if alias else ""
+    if not ctx.people:
+        return f"{p}{SHARED_SQL}", []
+    marks = ", ".join("?" for _ in ctx.people)
+    return f"({p}{SHARED_SQL} OR {p}scope_owner IN ({marks}))", sorted(ctx.people)
+
+
+def personal_visible(obj: Mapping[str, Any], ctx: AccessContext | None) -> bool:
+    """The Python form of ``personal_sql`` for one row."""
+    ctx = ctx or DENIED
+    return not is_personal(obj) or ctx.all_personal or obj.get("scope_owner") in ctx.people
+
+
+def comparable_sql(obj: Mapping[str, Any], alias: str = "") -> tuple[str, list[Any]]:
+    """The records ``obj`` may be compared with, whoever asks: a WHERE fragment.
+
+    A shared record is compared with shared ones only, so nothing about it can
+    reflect a Personal record. A Personal one is also compared with its owner's.
+    """
+    owner = str(obj.get("scope_owner") or "") if is_personal(obj) else ""
+    return personal_sql(AccessContext(people=frozenset({owner} - {""})), alias)
+
+
+def comparable(other: Mapping[str, Any], obj: Mapping[str, Any]) -> bool:
+    """The Python form of ``comparable_sql``: whether ``other`` may be held against ``obj``."""
+    return not is_personal(other) or (
+        is_personal(obj) and other.get("scope_owner") == obj.get("scope_owner")
+    )
+
+
 def visible_sql(
     ctx: AccessContext | None, alias: str = "", *, repository_scope: bool = True
 ) -> tuple[str, list[Any]]:
-    """A WHERE fragment over a record table's ``corpus_id`` and ``source_system`` for ``ctx``.
+    """A WHERE fragment over a record table for ``ctx``: corpus, Personal and repository.
 
     Not a database boundary: it keeps every service read path from returning
     protected rows to a caller without corpus access. Unclassified imported rows
@@ -506,7 +582,9 @@ def visible_sql(
     if ctx.legacy_sources:
         clauses.append(f"{p}source_system IN ({', '.join('?' for _ in ctx.legacy_sources)})")
         params += sorted(ctx.legacy_sources)
-    corpus = "(" + " OR ".join(clauses) + ")"
+    own, own_params = personal_sql(ctx, alias)
+    corpus = f"(({' OR '.join(clauses)}) AND {own})"
+    params += own_params
     if not repository_scope:
         return corpus, params
     from mira.registry.repository_scope import visible_sql as repository_sql
@@ -519,7 +597,7 @@ def visible(obj: Mapping[str, Any], ctx: AccessContext | None) -> bool:
     """The Python form of ``visible_sql`` for one row."""
     from mira.registry.repository_scope import record_visible
 
-    if not record_visible(obj):
+    if not record_visible(obj) or not personal_visible(obj, ctx):
         return False
     ctx = ctx or DENIED
     corpus = str(obj.get("corpus_id") or "")

@@ -314,7 +314,7 @@ def _take_over(db: Any, key: str, old_id: str) -> None:
 def _legacy_columns(kind: str) -> list[str]:
     """The ``registry_objects`` expression feeding each of ``kind``'s columns."""
     return [
-        "a.new_id" if c == "id" else "''" if c in tables.WORDING_COLUMNS else f"o.{c}"
+        "a.new_id" if c == "id" else "''" if c in tables.NEW_COLUMNS else f"o.{c}"
         for c in tables.columns(kind)
     ]
 

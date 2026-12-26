@@ -24,6 +24,9 @@ LEGACY_CLAIM_KINDS = ("rule", "constraint", "requirement")
 # nothing waits for approval. Superseded and retired records stay stored for
 # chains and history, never as live decisions.
 STATUSES = ("recorded", "superseded", "retired")
+# Who a decision is for: everybody, the people who work in one repository, or one
+# person (``access.personal_sql``).
+SCOPES = ("org", "repo", "personal")
 LIVE_STATUSES = ("recorded",)
 # Status names from before records replaced proposals. Accepted on input for
 # one release so hooks and agents still sending them keep working; never output.

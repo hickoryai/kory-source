@@ -5,6 +5,7 @@ import { Bot, CircleHelp, UserRound } from "lucide-react"
 import {
   DecisionDetail,
   DecisionTitle,
+  ScopePill,
   StatusPill,
 } from "@/components/dashboard/decision-detail"
 import { Button } from "@/components/ui/button"
@@ -21,6 +22,7 @@ import { processMapApi } from "@/lib/api/process-map"
 import { registryApi, type DecisionQuery, type RegistryObject } from "@/lib/api/registry"
 import { useAuth } from "@/lib/auth"
 import {
+  SCOPE_LABELS,
   STATUS_LABELS,
   decidedAt,
   previewOf,
@@ -43,6 +45,10 @@ const ALL = "all"
 const STATUS_OPTIONS = [
   ...Object.entries(STATUS_LABELS).map(([value, label]) => ({ value, label })),
   { value: ALL, label: "Any status" },
+]
+const SCOPE_OPTIONS = [
+  { value: ALL, label: "Any scope" },
+  ...Object.entries(SCOPE_LABELS).map(([value, label]) => ({ value, label })),
 ]
 // The Bot filter matches the Bot column; its values are the API's `who` filter.
 const BOT_OPTIONS = [
@@ -174,6 +180,7 @@ export function DecisionsPage() {
   const [q, setQ] = useState("")
   const [status, setStatus] = useState("recorded")
   const [who, setWho] = useState(ALL)
+  const [scope, setScope] = useState(ALL)
   const [repo, setRepo] = useState(ALL)
   const [job, setJob] = useState(ALL)
   const [picked, setPicked] = useState<{ id: string; title: string } | null>(null)
@@ -226,6 +233,7 @@ export function DecisionsPage() {
     q,
     status: status === ALL ? undefined : status,
     who: who === ALL ? undefined : (who as DecisionQuery["who"]),
+    scope: scope === ALL ? undefined : (scope as DecisionQuery["scope"]),
     repo: repo === ALL ? undefined : repo,
     job: hasMap && job !== ALL ? job : undefined,
     limit: PAGE_SIZE,
@@ -238,7 +246,7 @@ export function DecisionsPage() {
   const steppedBack = useRef<{ key: string; page: DecisionPage } | null>(null)
   const page = useAsync(async () => {
     const run = ++pageRun.current
-    const key = JSON.stringify([q, status, who, repo, job, hasMap, offset, refreshKey, userId])
+    const key = JSON.stringify([q, status, who, scope, repo, job, hasMap, offset, refreshKey, userId])
     const stepped = steppedBack.current
     steppedBack.current = null
     if (stepped && stepped.key === key) return stepped.page
@@ -253,7 +261,7 @@ export function DecisionsPage() {
       // fetch this page directly instead of the emptied one first.
       if (run === pageRun.current && lastStart !== offset) {
         steppedBack.current = {
-          key: JSON.stringify([q, status, who, repo, job, hasMap, lastStart, refreshKey, userId]),
+          key: JSON.stringify([q, status, who, scope, repo, job, hasMap, lastStart, refreshKey, userId]),
           page: shownPage,
         }
         setOffset(lastStart)
@@ -261,7 +269,7 @@ export function DecisionsPage() {
       return shownPage
     }
     return { ...result, offset: result.items.length === 0 ? 0 : offset, userId }
-  }, [q, status, who, repo, job, hasMap, offset, refreshKey, userId])
+  }, [q, status, who, scope, repo, job, hasMap, offset, refreshKey, userId])
 
   // Rows read for an account other than the one signed in now are not shown.
   const rowsCurrent = page.data?.userId === (user?.id ?? null)
@@ -365,6 +373,7 @@ export function DecisionsPage() {
         />
         <FilterSelect label="Status" value={status} onChange={filter(setStatus)} options={STATUS_OPTIONS} />
         <FilterSelect label="Bot" value={who} onChange={filter(setWho)} options={BOT_OPTIONS} />
+        <FilterSelect label="Scope" value={scope} onChange={filter(setScope)} options={SCOPE_OPTIONS} />
         <FilterSelect
           label="Repository"
           value={repo}
@@ -393,6 +402,7 @@ export function DecisionsPage() {
                       <th className="px-3 py-2 font-medium">Author</th>
                       {hasMap && <th className="px-3 py-2 font-medium">Job</th>}
                       <th className="px-3 py-2 font-medium">Decided</th>
+                      <th className="px-3 py-2 font-medium">Scope</th>
                       <th className="px-3 py-2 font-medium">Status</th>
                     </tr>
                   </thead>
@@ -431,6 +441,9 @@ export function DecisionsPage() {
                           </td>
                         )}
                         <td className="whitespace-nowrap px-3 py-2.5">{easternDate(decidedAt(obj))}</td>
+                        <td className="px-3 py-2.5">
+                          <ScopePill scope={obj.scope} />
+                        </td>
                         <td className="px-3 py-2.5">
                           <StatusPill status={obj.status} />
                         </td>
@@ -472,8 +485,9 @@ export function DecisionsPage() {
                     <div className="mt-0.5 text-xs text-muted-foreground">
                       {easternDate(decidedAt(obj))}
                     </div>
-                    <div className="mt-1">
+                    <div className="mt-1 flex gap-1.5">
                       <StatusPill status={obj.status} />
+                      <ScopePill scope={obj.scope} />
                     </div>
                   </button>
                 ))}

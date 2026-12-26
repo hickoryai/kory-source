@@ -1,0 +1,83 @@
+# Decision scope: who a decision is for
+
+Every decision has one scope.
+
+| Scope | Stored as | Who reads it |
+| --- | --- | --- |
+| Personal | `personal` | Its owner, their own agents, and admins on the dashboard |
+| Repository | `repo` | Everyone who reads the registry |
+| Organization | `org` | Everyone who reads the registry |
+
+Corpus access (`docs/decision-history-import.md`) and hidden wording
+(`docs/decision-wording.md`) still apply on top. Scope never widens either one.
+
+## The one access rule
+
+`mira.registry.access` holds the rule once, for SQL (`personal_sql`) and for a
+loaded row (`personal_visible`). `visible_sql` and `visible`, which every read
+uses, include it. A new read path that uses them needs nothing more.
+
+An `AccessContext` says whose Personal decisions the caller may read:
+
+- `people`: the caller's own identities. A dashboard session gives its username
+  and email. A registry token gives its `owner` claim, and a person's token also
+  its `sub`.
+- `all_personal`: true only for an admin signed in to the dashboard. An admin's
+  token or agent reads only that admin's own.
+
+A context that names nobody reads no Personal decision. That covers reviews, the
+review gate, imports, background jobs and an agent token with no `owner`.
+
+Nobody else can learn that a Personal decision exists. Counts, page totals,
+search, history and conflict states are the same with and without it, and
+asking for it by id gives the answer for an unknown id.
+
+## Fields
+
+Migration `049_personal_scope.sql` adds `scope_owner` to the five record tables.
+It holds the owner of a Personal record, trimmed and in lower case, and is empty
+on every other record. The migration changes no stored scope.
+
+`put_decision` accepts `scope: "personal"`. The service sets `scope_owner` from
+the token: the person, or the person the agent acts for. The caller cannot name
+an owner, and a token that names nobody is refused.
+
+## What a Personal decision may touch
+
+- It cannot supersede, correct or win a conflict against a decision that other
+  people follow. It can replace its owner's own Personal decisions.
+- It is attached only to concepts that already exist, because everyone reads
+  concept names. Other names are left out.
+- Its verification evidence is Personal too. One evidence record cannot be
+  written for both a Personal decision and a shared one. When a scope is
+  corrected later, evidence for several decisions is Personal while any of them
+  is. If those belong to two people, only admins on the dashboard read it.
+- Its conflict check reads shared decisions and its owner's own. A shared
+  decision is never checked against a Personal one, and never shows a conflict
+  with one.
+- Its text is never sent to a judge on another person's computer (a review
+  worker's or a requester's seat). There the check ends as `not_run` with reason
+  `personal`. A judge that runs inside the service still checks it.
+- An import that updates the record keeps it Personal.
+
+## Correcting a scope
+
+The decision panel shows a Scope control to the decision's owner and to admins.
+It calls `POST /api/registry/objects/{id}/scope` with `{"scope": "personal"}`,
+`"repo"` or `"org"`. The owner is the author of a person's record, or the person
+whose agent recorded it. An imported author counts only when it is an email
+address, because another system's account name can equal someone else's name here.
+A record that names a session id belongs to the person whose session it is.
+
+An admin who makes a decision Personal does not become its owner. The change is
+refused when no owner is known, or when the decision already replaced a shared
+one. A decision that a Personal one replaced can be shared only after that one.
+A Personal decision that becomes shared is checked for conflicts again, because
+decisions recorded meanwhile were not compared with it. Each change adds a
+`scope_changed` version to the decision's history.
+
+## Limit
+
+If a Personal decision holds words its owner typed, and another record copies
+those words, the copy stays hidden as `docs/decision-wording.md` describes. A
+reader of the copy sees that some words are hidden, not where they came from.

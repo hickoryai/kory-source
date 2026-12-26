@@ -78,8 +78,10 @@ def _search_words_on_empty(db: Any) -> None:
 
 
 def _search_count_indexes(db: Any) -> None:
-    """The indexes that a wide search's count reads (migration 046).
+    """The indexes that a wide search's count reads (migration 049).
 
+    Migration 046 first built them, without the ``scope_owner`` that every read now
+    tests. A registry that has those gets them again with it.
     MySQL has no index-only count over these text columns and keeps the join.
     A registry with no records has nothing to fill, so it counts this way at once.
     """
@@ -87,6 +89,8 @@ def _search_count_indexes(db: Any) -> None:
 
     if db.mysql:
         return
+    for name in ("scope", "stale"):
+        db.execute(f"DROP INDEX IF EXISTS registry_decisions_search_{name}")
     for statement in search_words.COUNT_INDEXES:
         db.execute(statement)
     for table in ("registry_decisions", "registry_objects"):
@@ -97,7 +101,7 @@ def _search_count_indexes(db: Any) -> None:
 
 STEPS: dict[int, Callable[[Any], None]] = {
     20: _search_words_on_empty,
-    46: _search_count_indexes,
+    49: _search_count_indexes,
 }
 _FILE = re.compile(r"^(?P<version>\d{3})_(?P<name>[a-z0-9_]+)\.sql$")
 

@@ -26,6 +26,7 @@ COLUMNS = (
     "summary",
     "body",
     "scope",
+    "scope_owner",
     "repo",
     "repo_platform",
     "status",
@@ -90,6 +91,7 @@ _CORE = (
     "summary",
     "body",
     "scope",
+    "scope_owner",
     "repo",
     "repo_platform",
     "status",
@@ -122,6 +124,8 @@ _CORE = (
 # stored text is (``mira.registry.wording``). ``registry_objects`` has none of
 # them, so the split copies empty values and the wording job classifies the row.
 WORDING_COLUMNS = ("plain_title", "plain_summary", "wording_source", "typed_by")
+# Columns ``registry_objects`` never had: the split copies empty values for them.
+NEW_COLUMNS = (*WORDING_COLUMNS, "scope_owner")
 
 TABLES = {
     "decision": "registry_decisions",

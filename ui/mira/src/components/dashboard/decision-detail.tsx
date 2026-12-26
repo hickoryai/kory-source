@@ -2,11 +2,19 @@ import { useState } from "react"
 
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
 import { registryApi, type RegistryDetail, type RegistryObject } from "@/lib/api/registry"
 import { useAuth } from "@/lib/auth"
 import {
   type DecisionPreview,
   PENDING_SUMMARY,
+  SCOPE_LABELS,
   STATUS_LABELS,
   decidedAt,
   easternDate,
@@ -48,6 +56,49 @@ function Pill({ tone, children }: { tone: keyof typeof PILL_STYLES; children: Re
 export function StatusPill({ status }: { status: string }) {
   const tone = status === "recorded" ? "ok" : "old"
   return <Pill tone={tone}>{STATUS_LABELS[status] ?? status}</Pill>
+}
+
+export function ScopePill({ scope }: { scope: string }) {
+  return <Pill tone="neutral">{SCOPE_LABELS[scope] ?? scope}</Pill>
+}
+
+/** Corrects who a decision is for. It saves only on the button, because leaving
+ *  Personal shows the decision to everyone. */
+function ScopeControl({
+  obj,
+  busy,
+  onSave,
+}: {
+  obj: RegistryObject
+  busy: boolean
+  onSave: (scope: string) => void
+}) {
+  const [scope, setScope] = useState(obj.scope)
+  return (
+    <>
+      <SectionTitle>Scope</SectionTitle>
+      <div className="flex flex-wrap items-center gap-2">
+        <Select value={scope} onValueChange={setScope}>
+          <SelectTrigger aria-label="Decision scope" className="min-w-40">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {Object.entries(SCOPE_LABELS).map(([value, label]) => (
+              <SelectItem key={value} value={value} disabled={value === "repo" && !obj.repo}>
+                {label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <Button size="sm" variant="outline" disabled={busy || scope === obj.scope} onClick={() => onSave(scope)}>
+          Change scope
+        </Button>
+      </div>
+      <p className="mt-1.5 text-xs text-muted-foreground">
+        Only its owner and admins see a Personal decision. Everyone sees the others.
+      </p>
+    </>
+  )
 }
 
 const WORDING_TITLES: Record<string, string> = {
@@ -149,7 +200,7 @@ export function DecisionDetail({
   /** The clicked row's plain words (``previewOf``), shown until the record loads. */
   preview?: DecisionPreview
   isAdmin: boolean
-  /** Called after a confirm or retire succeeds. */
+  /** Called after a confirm, a retire or a scope change succeeds. */
   onChanged: () => void
   className?: string
   /** Extra sections shown after "Who and when" (the Decisions page adds the map). */
@@ -243,6 +294,7 @@ export function DecisionDetail({
     <Card className={cn("gap-0 p-4", className)}>
       <div className="flex flex-wrap gap-1.5">
         <StatusPill status={obj.status} />
+        <ScopePill scope={obj.scope} />
       </div>
       <h2 className="mt-1.5 mb-1 text-[17px] font-semibold">
         <DecisionTitle obj={obj} />
@@ -278,6 +330,19 @@ export function DecisionDetail({
           </>
         ) : null}
       </div>
+
+      {obj.can_set_scope && (
+        <ScopeControl
+          obj={obj}
+          busy={busy}
+          onSave={(scope) =>
+            act(async () => {
+              await registryApi.setScope(objectId, scope)
+              return null
+            })
+          }
+        />
+      )}
 
       <SectionTitle>History</SectionTitle>
       {chain.loading && <p className="text-sm text-muted-foreground">Loading…</p>}
