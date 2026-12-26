@@ -355,8 +355,9 @@ def _split_string(text: str) -> list[str]:
     while at < len(text):
         char, after = text[at], text[at + 1 : at + 2]
         at += 1
-        # Older versions split at a space and a tab only.
-        if not quote and (char.isspace() or char == "\\" and after == "_"):
+        # Not isspace(): env keeps a no-break space in its word. Older versions split at a space
+        # and a tab only.
+        if not quote and (char in " \t\n\v\f\r" or char == "\\" and after == "_"):
             at += char == "\\"
             words += [] if word is None else [word]
             word = None

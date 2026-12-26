@@ -227,13 +227,15 @@ def _check_command(command: str, cwd: str, cache: dict) -> str | None:
                     for install, relative in _installs(fixed, cache)
                 ]
                 if mode == "chmod-tree":
-                    # A folder above a repository holds its files too.
-                    above = [os.path.normpath(p).split("/") for p in (full, os.path.realpath(full))]
-                    targets += [
-                        (install, ".")
-                        for install, _ in here
-                        if any(_covers([p for p in a if p], install.parts) for a in above)
-                    ]
+                    # A folder above a repository holds its files too. A pattern there can also
+                    # lead into the repository, such as "../re*/.agents".
+                    for spelling in (os.path.normpath(full), os.path.realpath(full)):
+                        parts = [part for part in spelling.split("/") if part]
+                        targets += [
+                            (install, "/".join(parts[len(install.parts) :]) or ".")
+                            for install, _ in here
+                            if all(map(_fits, install.parts, parts))
+                        ]
             for install, relative in targets:
                 if hit := install.hits(relative, mode):
                     note = "" if hit not in install.merged else " Use an edit tool for your part."

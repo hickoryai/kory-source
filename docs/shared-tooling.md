@@ -381,7 +381,8 @@ It does not catch
   `ed`, `patch` or `git apply`;
 - `git checkout`, `git restore`, `git reset` and `git stash`, which move between
   committed versions;
-- `env -S` with a text that the shell builds, such as `env -S "$COMMAND"`;
+- `env -S` with a text that the shell builds, such as `env -S "$COMMAND"`, or with a line
+  break in the text, where versions of `env` differ;
 - `chmod -R` on a folder above a repository that the agent does not work in;
 - a folder copied over an installed one with `rsync`, or a command that hides
   the path, such as `xargs rm` with names from a pipe.
