@@ -17,7 +17,6 @@ set -euo pipefail
 
 dest="${1:?usage: $0 <directory>}"
 repo="${AGENT_CLI_REPO:-https://github.com/hickoryai/kory-app}"
-export GIT_TERMINAL_PROMPT=0
 
 refs=("+refs/heads/main:refs/heads/main")
 for pin in ${REVIEWER_OVERRIDES:-}; do
@@ -35,5 +34,9 @@ if [ -n "${AGENT_CLI_TOKEN:-}" ]; then
   GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'x-access-token:%s' "$AGENT_CLI_TOKEN" | base64 --wrap=0)"
   export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0
 fi
-git -C "$dest" fetch --quiet --depth 1 "$repo" "${refs[@]}"
+# Git names the address when it fails, and an address can carry a credential.
+if ! git -C "$dest" fetch --quiet --depth 1 "$repo" "${refs[@]}" 2> /dev/null; then
+  echo "cannot fetch the agent CLI source (check Git read access)" >&2
+  exit 1
+fi
 echo "agent CLI source: $(git -C "$dest" rev-parse refs/heads/main)"

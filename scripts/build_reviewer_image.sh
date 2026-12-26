@@ -28,8 +28,6 @@
 #   KORY_SOURCE_VERSION the released version (e.g. 1.2.3); the running image
 #                       reports it. Unset, the package metadata version is used.
 set -euo pipefail
-# Missing access fails instead of waiting for a password.
-export GIT_TERMINAL_PROMPT=0
 
 if [ "$#" -lt 1 ]; then
   echo "usage: $0 <tag> [<tag> ...]" >&2
@@ -54,7 +52,11 @@ python3 "$root/scripts/resolve_reviewer_deps.py" --markdown "$manifest"
 checkout() {
   local repo="$1" revision="$2" dest="$3"
   git init --quiet "$dest"
-  git -C "$dest" fetch --quiet --depth 1 "$repo" "$revision"
+  # Git names the address when it fails, and an address can carry a credential.
+  if ! git -C "$dest" fetch --quiet --depth 1 "$repo" "$revision" 2> /dev/null; then
+    echo "cannot fetch $revision of the agent CLI (check Git read access)" >&2
+    return 1
+  fi
   git -C "$dest" checkout --quiet --detach FETCH_HEAD
   test "$(git -C "$dest" rev-parse HEAD)" = "$revision"
   rm -rf "$dest/.git"

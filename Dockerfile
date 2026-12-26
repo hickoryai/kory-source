@@ -18,7 +18,8 @@ COPY . /
 # at its newest main commit and passes the tree as the named build context
 # `agent-cli-src`. No repository address is recorded in this file, a build
 # argument, or the image history. The tree may be private: it is only ever
-# bind-mounted, so no layer holds it.
+# bind-mounted, so no layer holds it. The builder keeps its own copy of a named
+# context, so do not share that builder with untrusted builds.
 FROM scratch AS agent-cli-src
 
 # ── Stage 1: build the React UI ───────────────────────────────────
@@ -42,9 +43,7 @@ RUN pip wheel --no-cache-dir --wheel-dir /wheels ".[serve,bedrock,mysql]"
 # in /out: `kory` (the agent CLI and its router) and `router-resource-run`
 # (the router's resource guard). An empty context leaves /out empty. The
 # toolchain a source tree pins (rust-toolchain.toml) is installed by rustup on
-# first use. Compiler messages quote source lines and build logs can be public,
-# so they go to /dev/null as JSON. Cargo still names a crate that fails; build
-# the recorded revision in its own repository to see why.
+# first use.
 FROM ${RUST_IMAGE} AS reviewer-rust
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -53,17 +52,22 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 ENV CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse
 
+# The source may be private and build logs public. Cargo's output can quote
+# source lines, so none of it is printed: build the recorded revision in its own
+# repository to see why it failed. Build output is removed in the same step, so
+# no layer or cache mount keeps it.
 FROM reviewer-rust AS agent-cli-build
 RUN --mount=type=bind,from=agent-cli-src,target=/src,rw \
     --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/target,id=agent-cli-target,sharing=locked \
     mkdir -p /out \
     && if [ -f /src/Cargo.toml ]; then \
          cd /src \
-         && CARGO_TARGET_DIR=/target cargo build --locked --release \
-              -p goose-cli --bin kory -p kory-router --bin router-resource-run \
-              --message-format json > /dev/null \
-         && install -m 0755 /target/release/kory /target/release/router-resource-run /out/; \
+         && { CARGO_TARGET_DIR=/target cargo build --locked --release \
+                -p goose-cli --bin kory -p kory-router --bin router-resource-run \
+                > /dev/null 2>&1 \
+              || { echo "the agent CLI did not build; its output is not shown" >&2; exit 1; }; } \
+         && install -m 0755 /target/release/kory /target/release/router-resource-run /out/ \
+         && rm -rf /target; \
        fi
 
 # Only the programs. scripts/build_reviewer_image.sh builds this stage first and

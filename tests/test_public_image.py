@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tarfile
 import tomllib
 from pathlib import Path
@@ -156,17 +157,80 @@ def test_agent_cli_is_built_from_kory_app():
         assert "hickoryai/kory-cli" not in text, name
 
 
-def test_agent_cli_build_keeps_private_source_out_of_layers_and_logs():
+@pytest.mark.parametrize("fails", [False, True])
+def test_agent_cli_build_keeps_private_source_out_of_layers_and_logs(tmp_path, fails):
     text = (Path(__file__).resolve().parents[1] / "Dockerfile").read_text()
-    # Bind-mounted for the build and never copied, so no layer or cache holds it.
-    assert "--mount=type=bind,from=agent-cli-src,target=/src,rw" in text
     assert "COPY --from=agent-cli-src" not in text
     assert "COPY --from=agent-cli-programs / /usr/local/bin/" in text
+    stage = text[text.index("AS agent-cli-build\n") :].split("\nFROM ", 1)[0]
+    # Bind-mounted for the build. Only the public crate registry is a kept cache.
+    assert "--mount=type=bind,from=agent-cli-src,target=/src,rw" in stage
+    assert re.findall(r"type=cache,target=([^,]+)", stage) == ["/usr/local/cargo/registry"]
     # The kory binary and its resource helper come from one build of one tree.
-    build = text[text.index("cargo build") : text.index("install -m 0755 /target/release/kory ")]
-    assert "--bin kory " in build and "--bin router-resource-run " in build
-    # Compiler messages quote source lines, and the build log is public.
-    assert "--message-format json > /dev/null" in build
+    assert "--bin kory " in stage and "--bin router-resource-run " in stage
+
+    # Run the stage's own command with a stand-in cargo that prints source.
+    command = stage[stage.index("mkdir -p /out") : stage.index("       fi") + len("       fi")]
+    for name in ("src", "target", "out"):
+        command = re.sub(rf"(?<![\w}}])/{name}\b", str(tmp_path / name), command)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/Cargo.toml").touch()
+    (tmp_path / "bin").mkdir()
+    cargo = tmp_path / "bin/cargo"
+    cargo.write_text(
+        "#!/bin/sh\necho private-line; echo private-line >&2\n"
+        'mkdir -p "$CARGO_TARGET_DIR/release"\n'
+        'touch "$CARGO_TARGET_DIR/release/kory" "$CARGO_TARGET_DIR/release/router-resource-run"\n'
+        f"exit {int(fails)}\n"
+    )
+    cargo.chmod(0o755)
+    done = subprocess.run(
+        ["sh", "-c", command],
+        env={"PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+    )
+    assert "private-line" not in done.stdout + done.stderr
+    assert (done.returncode != 0) is fails
+    programs = [] if fails else ["kory", "router-resource-run"]
+    assert sorted(path.name for path in (tmp_path / "out").iterdir()) == programs
+    assert ("did not build" in done.stderr) is fails
+    if not fails:
+        assert not (tmp_path / "target").exists()
+
+
+def test_a_failed_source_read_does_not_print_its_address(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    address = f"file://user:synthetic-secret@localhost{tmp_path}/missing"
+    commands = (
+        [str(root / "scripts/fetch_agent_cli.sh"), str(tmp_path / "mirror")],
+        ["python3", str(root / "scripts/resolve_reviewer_deps.py"), "--dockerfile"]
+        + [str(root / "Dockerfile")],
+    )
+    for command in commands:
+        done = subprocess.run(
+            command,
+            env={"PATH": os.environ["PATH"], "AGENT_CLI_REPO": address},
+            capture_output=True,
+            text=True,
+        )
+        assert done.returncode != 0
+        assert "check Git read access" in done.stderr
+        assert "synthetic-secret" not in done.stdout + done.stderr
+
+
+def test_an_empty_source_address_means_the_default():
+    root = Path(__file__).resolve().parents[1]
+    code = "from scripts.resolve_reviewer_deps import AGENT_CLI_REPO; print(AGENT_CLI_REPO)"
+    for value, expected in (("", "https://github.com/hickoryai/kory-app"), ("x", "x")):
+        done = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=root,
+            env={"PATH": os.environ["PATH"], "AGENT_CLI_REPO": value},
+            capture_output=True,
+            text=True,
+        )
+        assert done.stdout.strip() == expected
 
 
 def _git(cwd, *args):
@@ -311,7 +375,7 @@ def test_resolver_rejects_unusable_overrides(tmp_path):
         "overrides": ["agent_cli"],
     }
     table = deps.markdown(manifest)
-    assert f"| Kory App CLI and session router (main) | `{'b' * 40}` | yes |" in table
+    assert f"| Agent CLI and session router (main) | `{'b' * 40}` | yes |" in table
     assert "router_acp" not in table
 
 
@@ -515,7 +579,13 @@ def test_ddtrace_dns_exception_requires_path_digest_and_reviewed_strings(tmp_pat
 def test_reviewer_program_may_carry_only_its_reviewed_strings(tmp_path):
     from scripts.audit_public_image import UPSTREAM_STRINGS
 
-    reviewed = b"\x00crate hickory-dns\x00"
+    reviewed = (
+        b"\x00crate hickory-dns\x00https://github.com/hickoryai/goose/releases/download/\x00"
+        b"https://api.github.com/repos/hickoryai/goose/attestations/sha256\x00"
+        b"https://github.com/hickoryai/kory-cli/releases/download/{tag}/{asset}\x00"
+        b"https://api.github.com/repos/hickoryai/kory-cli/attestations/sha256:{digest}\x00"
+        b"https://github.com/hickoryai/kory-cli\x00"
+    )
     # A synthetic stand-in for the rebuilt program.
     clean = _image(tmp_path, {"layer.tar": {"usr/local/bin/kory": reviewed}})
     assert audit_image(clean) == []
@@ -536,15 +606,7 @@ def test_reviewer_program_may_carry_only_its_reviewed_strings(tmp_path):
     assert ("usr/local/bin/other", "organization-reference") in audit_image(elsewhere)
 
     # Any other use of the name inside a reviewed program still fails.
-    # That includes the update address the archived CLI carried.
-    for extra in (
-        b"hickory.example",
-        b"github.com/hickoryai/other",
-        b"github.com/hickoryai/kory-cli",
-        b"api.github.com/repos/hickoryai/kory-cli",
-        b"Hickory AI",
-        b"hickory-dn",
-    ):
+    for extra in (b"hickory.example", b"github.com/hickoryai/other", b"Hickory AI", b"hickory-dn"):
         path = _image(tmp_path, {"layer.tar": {"usr/local/bin/kory": reviewed + extra}})
         assert ("usr/local/bin/kory", "organization-reference") in audit_image(path), extra
     # The archived router binary is no longer bundled and has no allowance.
