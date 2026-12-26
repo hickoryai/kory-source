@@ -43,6 +43,7 @@ import re
 from dataclasses import asdict, replace
 from typing import Any
 
+from mira.exceptions import LLMError
 from mira.models import ReviewComment, ReviewResult, Severity
 
 logger = logging.getLogger(__name__)
@@ -661,8 +662,25 @@ class ProviderReader:
             return None
 
 
+def _lacks_key(llm: Any) -> bool:
+    """Whether every call would fail because the provider's API key is not set."""
+    from mira.llm.base import OpenAICompatibleProvider, _get_api_key
+
+    if not isinstance(llm, OpenAICompatibleProvider):
+        return False
+    try:
+        _get_api_key(llm.config, llm.profile)
+    except LLMError:
+        return True
+    return False
+
+
 def citation_llm() -> Any:
-    """A review seat for one citation judgment, or None when there is none."""
+    """The model for one citation judgment, or None when there is none.
+
+    The configured review provider judges it. When that provider has no key, or
+    is kory, the automatic review seats judge it.
+    """
     try:
         from mira.auto_review.config import trial_mira_config
         from mira.auto_review.runner import active_store, seat_transport
@@ -673,12 +691,17 @@ def citation_llm() -> Any:
         from mira.llm.kory import KoryProvider
 
         config = llm_config_for("review", load_config().llm)
-        if not is_kory_provider(config.provider):
-            return create_llm(config)
         store = active_store()
+        if not is_kory_provider(config.provider):
+            llm = create_llm(config)
+            if store is None or not _lacks_key(llm):
+                return llm
         if store is None:
             return None
-        seat_config = trial_mira_config().llm.model_copy(update={"kory_max_retries": 0})
+        # Each call may reach another worker, so none relies on a kept session.
+        seat_config = trial_mira_config().llm.model_copy(
+            update={"kory_max_retries": 0, "kory_conversations": False}
+        )
         return KoryProvider(seat_config, transport=seat_transport(store), relay=False)
     except Exception:
         logger.warning("no seat for a citation judgment", exc_info=True)

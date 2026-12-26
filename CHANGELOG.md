@@ -233,6 +233,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A cited decision is judged when the model provider has no key.** A citation on
+  a finding that needs a person's decision went to the configured model provider.
+  With no key for it, every citation was answered "could not be judged". A server
+  that runs automatic reviews now uses the seats that run the gate review in that
+  case. A configured provider that has its key is still used.
 - **The server keeps answering while the review runner and sign-in read the
   database.** Claiming a review, running and posting it, checking a dashboard
   request's sign-in and the decision resolution sweep now read and write in
