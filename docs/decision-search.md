@@ -204,8 +204,10 @@ wording up to date from the database, whichever server instance wrote it.
 A server that starts prepares these answers for every decision in the
 background, newest first, on its own thread and for at most about half of one
 core. Until it finishes, a search prepares the ones it needs and is slower. At most
-300,000 are kept (`KEPT_SHARED`), the most recently used. Raise that before there are
-as many decisions, or searches read the texts of the rest each time.
+300,000 are kept (`KEPT_SHARED`), the most recently used. On PostgreSQL a
+search uses an unchanged answer without reading the texts, so raise the limit before
+there are as many decisions, or searches read the texts of the rest each time. SQLite
+and MySQL read the texts for every answer, to check that it still holds.
 
 A review's own searches (its decision check and its prompt tool) are the
 exception. They find the same matches, in the order that counts all words, so
