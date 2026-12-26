@@ -102,7 +102,7 @@ class Command:
         self.in_pipeline = False  # Syntactic membership, even if stdin is redirected.
         self.source: object | None = None  # The pipe it reads, and the one it writes to.
         self.pipe: object | None = None
-        self.input_descriptors: dict[str, tuple[object | None, str]] = {}
+        self.opened: dict[str, str] = {}  # Its descriptors that read, each with its file.
         self.input = ""  # The file that its standard input reads, if any.
         self.fed: Command | None = None  # Holds the input redirect of its group.
         self.onto: Command | None = None  # Holds the output redirects of its group.
@@ -111,6 +111,7 @@ class Command:
 class _ShellPart(NamedTuple):
     end: str
     first: int
+    concurrent_first: int
     source: object | None
     in_pipeline: bool
     list_start: int
@@ -129,21 +130,32 @@ class _Reader:
         self.parts: list[_ShellPart] = []
         self.source: object | None = None
         self.first = 0  # Where this part of a pipeline starts in ``done``.
+        self.concurrent_first = 0  # Also includes first-command substitutions in a group.
         self.in_pipeline = False
         self.list_start = 0  # Where this and-or list starts in ``done``.
         self.closed = False  # It is a whole group, so what follows are its redirects.
         self.skips = False  # This pipeline is after ``&&`` or ``||``, so it may not run.
         self.around: list[bool] = []  # The same for each subshell around it.
 
-    def open(self, end: str, first: int) -> None:
-        self.parts.append(_ShellPart(end, first, self.source, self.in_pipeline, self.list_start))
-        self.list_start = first
+    def open(self, end: str, concurrent_first: int) -> None:
+        self.parts.append(
+            _ShellPart(
+                end,
+                len(self.done),
+                concurrent_first,
+                self.source,
+                self.in_pipeline,
+                self.list_start,
+            )
+        )
+        self.list_start = concurrent_first
         self.closed = False
 
     def close(self, end: str) -> None:
         if self.parts and self.parts[-1].end == end:
             part = self.parts.pop()
             self.first, self.source = part.first, part.source
+            self.concurrent_first = part.concurrent_first
             self.in_pipeline, self.list_start = part.in_pipeline, part.list_start
             self.closed = True
 
@@ -154,13 +166,15 @@ class _Reader:
             self.in_pipeline = True
             for command in self.done[self.first :]:
                 command.pipe = command.pipe or self.source
+            for command in self.done[self.concurrent_first :]:
                 command.in_pipeline = True
         elif mark == "\n" and self.first == len(self.done):
             return  # A line may end just after its ``|``.
         else:
             self.source = self.parts[-1].source if self.parts else None
             self.in_pipeline = bool(self.parts and self.parts[-1].in_pipeline)
-        self.first, self.closed = len(self.done), False
+        self.first = self.concurrent_first = len(self.done)
+        self.closed = False
 
     def redirect_group(self, by: Command) -> None:
         for command in self.done[self.first :]:
@@ -336,19 +350,6 @@ class _Reader:
         while self.text[self.at : self.at + 1] in (" ", "\t", "\r"):
             self.at += 1
 
-    def redirect_input(self, op: str, descriptor: str, target: str) -> None:
-        inputs = self.now.input_descriptors
-        if op in ("<&", ">&"):
-            original = target.removesuffix("-")
-            inherited = (self.source, "") if original == "0" else (object(), "")
-            inputs[descriptor] = inputs.get(original, inherited)
-            if target.endswith("-") and original.isdecimal():
-                inputs[original] = (object(), "")
-        else:
-            inputs[descriptor] = (object(), target if op in ("<", "<>") else "")
-        if "0" in inputs:
-            self.now.source, self.now.input = inputs["0"]
-
     def redirect(self) -> None:
         self.now.redirected = True
         found = re.compile(r"&>>|&>|<<<|<<-|<<|<>|<&|>>|>\||>&|<|>").match(self.text, self.at)
@@ -357,10 +358,14 @@ class _Reader:
         self.at += len(op)
         self.blanks()
         target = self.word() if self.at < len(self.text) else ""
-        if op in ("<", "<>", "<<", "<<-", "<<<", "<&") or (
-            op == ">&" and number == "0" and re.fullmatch(r"\d*-?", target)
-        ):
-            self.redirect_input(op, number or "0", target)
+        opens = op in ("<", "<>", "<<", "<<-", "<<<") or op == "<&" and target in self.now.opened
+        if opens:
+            files = self.now.opened
+            file = files[target] if op == "<&" else target if op in ("<", "<>") else ""
+            files[number or "0"] = file
+            if number in ("", "0"):
+                self.now.source = object()  # Its input is not the pipe before it.
+                self.now.input = file
         if op in ("<<", "<<-"):
             self.heredocs.append((target, self.now))
         elif op == "<<<":
