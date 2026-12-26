@@ -848,7 +848,7 @@ def _logical_cd_destination(path: str) -> str | None:
     return directory if _enterable(directory) else None
 
 
-def _eval_cd_paths(words: list[str], path: str) -> tuple[str, ...]:
+def _eval_cd_paths(words: list[str], path: str, *, stable_directories: bool) -> tuple[str, ...]:
     """Keep the working-directory spellings a subsequent logical move can use."""
     if words[0] != "cd" or UNKNOWN in path:
         return (path,)
@@ -864,9 +864,11 @@ def _eval_cd_paths(words: list[str], path: str) -> tuple[str, ...]:
     if modes[-1:] == ["P"]:
         return (physical,)
     if modes[-1:] == ["L"]:
-        if logical != physical and _logical_cd_destination(path) is None and _enterable(path):
-            # Bash may fall back to a physical move, or an earlier command may make
-            # the logical route usable by the time cd runs.
+        if logical != physical and (
+            not stable_directories or (_logical_cd_destination(path) is None and _enterable(path))
+        ):
+            # Bash may fall back to a physical move, and earlier commands can change
+            # which route is usable by the time cd runs.
             return (logical, physical)
         return (logical,)
     return (path,) if logical == physical else (logical, physical)
@@ -974,7 +976,9 @@ def _read_step(
         # An unknown folder may be anywhere, not only below this one.
         to = to if to.startswith(UNKNOWN) else os.path.join(folder, to)
         destinations = (
-            _eval_cd_paths(words, to) if inside_eval and budget and directory_used else (to,)
+            _eval_cd_paths(words, to, stable_directories=stable_directories)
+            if inside_eval and budget and directory_used
+            else (to,)
         )
         if (
             inside_eval

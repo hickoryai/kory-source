@@ -1480,9 +1480,31 @@ def test_eval_checks_intermediate_prefixes_for_a_logical_move(
     assert str(tmp_path) in found
     assert str(logical / "final") in found
     assert (str(physical / "final") in found) == physical_prefix_exists
-    if physical_prefix_exists:
-        changed = saved_rules.operations("mkdir logical/intermediate; " + text, str(tmp_path))
-        assert {os.path.normpath(folder) for _, _, folder in changed} == found
+    prefix = (
+        "mkdir logical/intermediate" if physical_prefix_exists else "mkdir physical/intermediate"
+    )
+    changed = saved_rules.operations(f"{prefix}; {text}", str(tmp_path))
+    assert {os.path.normpath(folder) for _, _, folder in changed} == {
+        str(tmp_path),
+        str(logical / "final"),
+        str(physical / "final"),
+    }
+
+
+def test_eval_keeps_physical_fallback_when_a_prior_command_can_change_the_logical_route(
+    saved_rules, tmp_path
+):
+    logical = tmp_path / "logical"
+    physical = tmp_path / "physical"
+    (logical / "only").mkdir(parents=True)
+    (physical / "only").mkdir(parents=True)
+    (physical / "target").mkdir()
+    (logical / "link").symlink_to(physical / "target", target_is_directory=True)
+    text = "unknown-program; eval 'cd -L ./logical/link/../only'; printf data > output.txt"
+    found = {
+        os.path.normpath(folder) for _, _, folder in saved_rules.operations(text, str(tmp_path))
+    }
+    assert found == {str(tmp_path), str(logical / "only"), str(physical / "only")}
 
 
 def test_logical_cd_only_needs_directory_type_for_a_discarded_prefix(
