@@ -33,6 +33,7 @@ from mira.core.repository_checks import RULE_PACK_PATH
 from mira.core.review_finish import finish_review
 from mira.dashboard.db import AppDatabase
 from mira.llm.kory import RouterTransportError
+from mira.llm.provider import LLMProvider
 from mira.llm.response_parser import LLMComment, LLMReviewResponse, convert_to_review_comments
 from mira.models import (
     KeyIssue,
@@ -1213,18 +1214,20 @@ async def test_a_citation_no_seat_picks_up_is_answered_and_still_blocks(
     assert "stays a Blocker" in github.replies[-1][1]
 
 
-def test_without_automatic_reviews_a_citation_uses_the_configured_provider(
-    review_seats: AutoReviewStore, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("automatic_reviews", [True, False])
+def test_a_citation_uses_the_configured_provider_that_can_answer(
+    review_seats: AutoReviewStore, monkeypatch: pytest.MonkeyPatch, automatic_reviews: bool
 ) -> None:
-    monkeypatch.setattr("mira.auto_review.runner._executor", None)
+    if automatic_reviews:
+        monkeypatch.setenv("OPENROUTER_API_KEY", "example-key")
+    else:
+        monkeypatch.setattr("mira.auto_review.runner._executor", None)
     monkeypatch.setattr("mira.dashboard.api._app_db", None)
-    llm = LLMConfig(provider="openrouter", model="example/base", review_model="example/review")
-    monkeypatch.setattr("mira.config.load_config", lambda: MiraConfig(llm=llm))
-    create = MagicMock()
-    monkeypatch.setattr("mira.llm.create_llm", create)
-    assert rd.citation_llm() is create.return_value
-    [config] = create.call_args.args
-    assert (config.provider, config.model) == ("openrouter", "example/review")
+    config = LLMConfig(provider="openrouter", model="example/base", review_model="example/review")
+    monkeypatch.setattr("mira.config.load_config", lambda: MiraConfig(llm=config))
+    llm = rd.citation_llm()
+    assert isinstance(llm, LLMProvider)
+    assert (llm.config.provider, llm.config.model) == ("openrouter", "example/review")
 
 
 async def test_a_reply_on_another_comment_is_not_handled(db: AppDatabase) -> None:
