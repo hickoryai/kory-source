@@ -1075,6 +1075,154 @@ def test_a_decision_shared_just_before_its_replacement_stays_in_force(world, mon
     ]
 
 
+@contextmanager
+def another_server(reg: Registry):
+    """A second connection to the same database, as another server process has."""
+    if not reg.db.server:
+        pytest.skip("SQLite runs one write transaction at a time")
+    with closing(RegistryDB(url=reg.db._url)) as db:
+        yield Registry(db)
+
+
+def during(monkeypatch, reg: Registry, method: str, action):
+    """Run ``action`` on a thread when ``reg`` first calls ``method``, and let it get stuck."""
+    real, thread = getattr(reg, method), threading.Thread(target=action)
+
+    def call(*args, **kwargs):
+        if threading.current_thread() is not thread and thread.ident is None:
+            thread.start()
+            thread.join(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(reg, method, call)
+    return thread
+
+
+@pytest.mark.parametrize("replace", ["supersede", "correct"])
+@pytest.mark.parametrize("first", ["old", "new"])
+def test_scope_changes_on_both_sides_of_a_replacement_take_turns(
+    world, monkeypatch, replace, first
+):
+    """One server shares the old decision while another makes its replacement Personal again."""
+    reg = world["reg"]
+    with another_server(reg) as other:
+        # In both orders of the two ids, which is the order their locks are taken in.
+        for _ in range(4):
+            old, new = (put(reg, f"Cycle {n}", scope="personal")["id"] for n in "ab")
+            getattr(reg, replace)(new, old, PERSON, mine())
+            reg.set_scope(new, "org", PERSON, mine())
+            moves = {"old": (old, "org"), "new": (new, "personal")}
+            second = moves.pop("new" if first == "old" else "old")
+            refused: list[str] = []
+
+            def move(where=second, refused=refused) -> None:
+                try:
+                    other.set_scope(*where, PERSON, mine())
+                except RegistryError as exc:
+                    refused.append(str(exc))
+
+            with monkeypatch.context() as m:
+                # Its check has passed when it writes.
+                thread = during(m, reg, "_write", move)
+                reg.set_scope(*moves[first], PERSON, mine())
+            thread.join(20)
+            assert not thread.is_alive() and len(refused) == 1
+            scopes = reg.get(old)["scope"], reg.get(new)["scope"]
+            assert scopes == (("org", "org") if first == "old" else ("personal", "personal"))
+
+
+def test_a_replacement_linked_while_a_scope_change_waits_is_seen(world, monkeypatch):
+    """The link is new since the scope change read which decisions to lock."""
+    reg = world["reg"]
+    with another_server(reg) as other:
+        old, new = (put(reg, f"Cycle {n}", scope="personal")["id"] for n in "ab")
+        real, done, locked = reg._object_lock, [], []
+
+        @contextmanager
+        def lock(object_id):
+            if not done:
+                done.append(other.supersede(new, old, PERSON, mine())["applied"])
+            locked.append(object_id)
+            with real(object_id):
+                yield
+
+        monkeypatch.setattr(reg, "_object_lock", lock)
+        with pytest.raises(RegistryError, match="share that one first"):
+            reg.set_scope(old, "org", PERSON, mine())
+        assert done == [True] and reg.get(old)["scope"] == "personal"
+        # It started again, with the lock of the decision that was linked meanwhile.
+        assert locked == [old, *sorted((old, new))]
+
+
+CHECKED = {"tested_revision": "abc", "method": "unit", "result": "pass"}
+
+
+def test_evidence_written_while_its_decision_becomes_personal_is_private(world, monkeypatch):
+    """Another server makes the decision Personal right after the audience check passed."""
+    reg = world["reg"]
+    with another_server(reg) as other:
+        oid = put(reg, "Checked")["id"]
+        hide = lambda: other.set_scope(oid, "personal", PERSON, mine())  # noqa: E731
+        with monkeypatch.context() as m:
+            thread = during(m, reg, "_write", hide)
+            made = reg.put_evidence({**CHECKED, "decision_ids": [oid]}, PERSON, mine())
+        thread.join(20)
+        assert reg.get(oid)["scope"] == "personal"
+        now = reg.get(made["id"])
+        assert (now["scope"], now["scope_owner"]) == ("personal", OWNER)
+        assert not reg._visible_id(made["id"], theirs())
+
+
+def test_evidence_that_waited_for_its_decision_to_become_personal(world, monkeypatch):
+    """The decision was shared when asked. The audience is the one it has under its lock."""
+    reg = world["reg"]
+    with another_server(reg) as other:
+        for who, ctx in ((PERSON, mine()), (SECOND, theirs())):
+            oid = put(reg, "Checked")["id"]
+            real, done = reg._object_lock, []
+
+            @contextmanager
+            def lock(object_id, oid=oid, real=real, done=done):
+                if object_id == oid and not done:
+                    done.append(other.set_scope(oid, "personal", PERSON, mine())["scope"])
+                with real(object_id):
+                    yield
+
+            with monkeypatch.context() as m:
+                m.setattr(reg, "_object_lock", lock)
+                fields = {**CHECKED, "decision_ids": [oid]}
+                if who is PERSON:
+                    made = reg.put_evidence(fields, who, ctx)
+                    assert (made["scope"], made["scope_owner"]) == ("personal", OWNER)
+                else:
+                    with pytest.raises(NotFound):
+                        reg.put_evidence(fields, who, ctx)
+                    assert not reg.relationships(oid, direction="in", type="verifies")
+            assert done == ["personal"]
+
+
+def test_a_personal_decision_never_says_which_pull_request_built_a_ticket(world):
+    """Neither a later event on the ticket nor the repair run moves a shared one by it."""
+    reg = world["reg"]
+    asyncio.run(reg.put_work({"ticket": "ACM-7", "title": "Seven", "repo": REPO}, PERSON))
+    shared = put(reg, "Seven is shared", SECOND, ticket="ACM-7", branch="feat/s", session="s-9")[
+        "id"
+    ]
+    oid = put(reg, TITLE, scope="personal", ticket="ACM-7", branch="feat/mine")["id"]
+    event = {"pr_url": f"https://github.com/{REPO}/pull/8", "merge_commit": "abc"}
+    merge = {"action": "closed", "merged": True, "merged_at": 9e9}
+    reg.on_pull_request(REPO, "feat/mine", **merge, **event)
+    assert reg.get(oid)["realization"].startswith("merged")
+    assert reg.ticket_pull_request("ACM-7") is None
+    assert not reg.follow_ticket("ACM-7")["changes"]
+    report = reg.follow_tickets(apply=True)
+    assert oid not in json.dumps(report) and shared not in json.dumps(report["changes"])
+    assert reg.get(shared)["realization"] == "stated"
+    # A shared decision on the same pull request does say it.
+    reg.set_scope(oid, "org", PERSON, mine())
+    assert [c["decision_id"] for c in reg.follow_ticket("ACM-7")["changes"]] == [shared]
+
+
 def test_the_owner_of_an_imported_record_is_not_guessed(world):
     """Another system's account name can equal somebody else's name here."""
     reg = world["reg"]

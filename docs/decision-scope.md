@@ -59,6 +59,8 @@ an owner, and a token that names nobody is refused.
   worker's or a requester's seat). There the check ends as `not_run` with reason
   `personal`. A judge that runs inside the service still checks it.
 - An import that updates the record keeps it Personal.
+- Its pull request never says which pull request built its ticket, so it moves no
+  other decision on that ticket.
 
 ## Correcting a scope
 
@@ -75,6 +77,13 @@ one. A decision that a Personal one replaced can be shared only after that one.
 A Personal decision that becomes shared is checked for conflicts again, because
 decisions recorded meanwhile were not compared with it. Each change adds a
 `scope_changed` version to the decision's history.
+
+A scope change holds the locks of the decision and of every decision it replaced
+or that replaced it. Recording a replacement or evidence holds the locks of all
+the decisions it names. These writes take locks in one order: decisions by id,
+then the lock for replacement links or the evidence records by id. An import locks
+its rows in the order it reads them. If the two block each other, one is rolled
+back and starts again.
 
 ## Limit
 

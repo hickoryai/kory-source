@@ -2211,6 +2211,7 @@ class Registry:
             ],
         )
 
+    @retried()
     def put_evidence(self, fields: dict, actor: Actor, access: AccessContext | None = None) -> dict:
         """Record a verification result for one or more decisions at a revision.
 
@@ -2219,6 +2220,13 @@ class Registry:
         named = list(fields.get("decision_ids") or fields.get("requirement_ids") or [])
         if not named:
             raise RegistryError("evidence must name at least one decision")
+        # Held until the evidence is written, so that its audience is still theirs then.
+        with self._object_locks([self.get_visible(rid, access)["id"] for rid in named]):
+            return self._put_evidence_locked(named, fields, actor, access)
+
+    def _put_evidence_locked(
+        self, named: list[str], fields: dict, actor: Actor, access: AccessContext | None
+    ) -> dict:
         decision_ids = []
         audiences = set()
         for rid in named:
@@ -4215,17 +4223,22 @@ class Registry:
     ) -> dict:
         # Refused in the words asked, so a hidden record's current id is never named.
         new_id = self.get_visible(new_id, access)["id"]
-        asked = self.get_visible(old_id, access)
-        old_id = asked["id"]
+        old_id = self.get_visible(old_id, access)["id"]
         # Both, so that neither one's scope changes between the audience check and the link.
-        with self._object_locks((new_id, old_id)):
+        with self.db.transaction(), ExitStack() as held:
+            found = ""
+            for object_id in sorted({new_id, old_id}):
+                if object_id == old_id:
+                    # One retired before this read is refused. One retired while this
+                    # waits for its lock stays retired, and is still linked (``_replace``).
+                    found = self.get_visible(old_id, access)["status"]
+                held.enter_context(self._object_lock(object_id))
             new, old = self.get_visible(new_id, access), self.get_visible(old_id, access)
             for o in (new, old):
                 if o["kind"] not in CLAIM_KINDS:
                     raise RegistryError(f"{o['id']} is a {o['kind']}; only claims supersede")
-            # As it was when asked: one retired during the wait stays retired (``_replace``).
-            if asked["status"] not in LIVE_STATUSES:
-                raise RegistryError(f"{old_id} is already {asked['status']}")
+            if found not in LIVE_STATUSES:
+                raise RegistryError(f"{old_id} is already {found}")
             if new["status"] not in LIVE_STATUSES:
                 raise RegistryError(f"{new_id} is {new['status']}")
             self._require_same_audience(new, old)
@@ -4423,7 +4436,12 @@ class Registry:
         self._require_human(actor, "change a scope")
         object_id = self.get_visible(object_id, access)["id"]
         requeued = False
-        with self._object_lock(object_id):
+        # Both ends of each replacement, so that no other one's scope changes
+        # between the audience check and the write.
+        locked = {object_id, *self._replacement_ends(object_id)}
+        with self._object_locks(locked):
+            if not locked.issuperset(self._replacement_ends(object_id)):
+                raise RegistryBusy  # one was linked meanwhile: start again with its lock
             obj = self.get_visible(object_id, access)
             if not self.may_set_scope(obj, access):
                 raise Forbidden("only the decision's owner or an admin can change its scope")
@@ -4473,6 +4491,15 @@ class Registry:
         if requeued:
             _wake_recheck()
         return saved
+
+    def _replacement_ends(self, object_id: str) -> set[str]:
+        """Both ends of every active ``supersedes`` and ``corrects`` link of a record."""
+        return {
+            end
+            for rel in self.relationships(object_id)
+            if rel["type"] in ANCESTRY_TYPES and rel["status"] == "active"
+            for end in (rel["source_id"], rel["target_id"])
+        }
 
     def _share_evidence_like(self, obj: dict) -> None:
         """Give the evidence recorded for this decision the audience of all it verifies.
@@ -5094,7 +5121,8 @@ class Registry:
         merge commit only when the work item is in it: one repository's pull
         request never speaks for another's decisions. A decision whose PR
         state came from following another ticket (``via_ticket``) is not
-        evidence for this one.
+        evidence for this one. Neither is a Personal decision: its pull request
+        would move decisions of people who may not know that it exists.
 
         ``state`` is ``merged``, ``open`` (a decision carrying it is
         ``submitted`` and none was merged or abandoned), ``closed``, or
@@ -5114,7 +5142,7 @@ class Registry:
             where += " AND LOWER(repo) = ?"
             params.append(repo.lower())
         rows = self._select(
-            f"{where} AND (pr <> '' OR merge_commit <> '') "
+            f"{where} AND {_access.SHARED_SQL} AND (pr <> '' OR merge_commit <> '') "
             "AND realization IN ('submitted', 'merged', 'merged_with_conflict', 'abandoned')",
             params,
         )
