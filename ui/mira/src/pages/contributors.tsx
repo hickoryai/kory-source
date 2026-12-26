@@ -275,10 +275,11 @@ export function ContributorsPage() {
   const [refreshing, setRefreshing] = useState(false)
   const [refreshError, setRefreshError] = useState<string | null>(null)
 
-  const { data: summary, loading: summaryLoading } = useAsync(
-    () => api.getReviewSummary(7, 3).catch(() => null),
-    [],
-  )
+  const {
+    data: summary,
+    loading: summaryLoading,
+    error: summaryError,
+  } = useAsync(() => api.getReviewSummary(7, 3), [])
 
   const onRefresh = async () => {
     setRefreshing(true)
@@ -314,59 +315,63 @@ export function ContributorsPage() {
 
       {refreshError && <p className="text-sm text-destructive">{refreshError}</p>}
 
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        <StatCard
-          label="Open PRs"
-          value={summary?.open_prs ?? 0}
-          footer={`${summary?.awaiting_review ?? 0} awaiting first review`}
-          loading={summaryLoading}
-        />
-        <StatCard
-          label="Stale PRs"
-          value={summary?.stale_prs ?? 0}
-          footer="idle more than 3 days"
-          loading={summaryLoading}
-        />
-        <StatCard
-          label="Approved & merged"
-          value={summary?.approved_merged ?? 0}
-          footer={`of ${summary?.merged ?? 0} merged this week`}
-          loading={summaryLoading}
-        />
-        <StatCard
-          label="Rubber-stamps"
-          tip="Approvals with no substantive review: an empty or “LGTM” body and no real inline comments."
-          value={summary?.rubber_stamps ?? 0}
-          footer={
-            summary && summary.approvals > 0
-              ? `${Math.round((summary.rubber_stamps / summary.approvals) * 100)}% of ${summary.approvals} approvals`
-              : "approvals with no real review"
-          }
-          loading={summaryLoading}
-        />
-        <StatCard
-          label="Median time to first review"
-          value={fmtDuration(cur?.time_to_first_review_secs ?? null)}
-          footer={
-            <DurationTrend
-              current={cur?.time_to_first_review_secs ?? null}
-              previous={prev?.time_to_first_review_secs ?? null}
-            />
-          }
-          loading={summaryLoading}
-        />
-        <StatCard
-          label="Median time to merge"
-          value={fmtDuration(cur?.time_to_merge_secs ?? null)}
-          footer={
-            <DurationTrend
-              current={cur?.time_to_merge_secs ?? null}
-              previous={prev?.time_to_merge_secs ?? null}
-            />
-          }
-          loading={summaryLoading}
-        />
-      </div>
+      {summaryError ? (
+        <p className="text-sm text-destructive">{summaryError}</p>
+      ) : (
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <StatCard
+            label="Open PRs"
+            value={summary?.open_prs ?? 0}
+            footer={`${summary?.awaiting_review ?? 0} awaiting first review`}
+            loading={summaryLoading}
+          />
+          <StatCard
+            label="Stale PRs"
+            value={summary?.stale_prs ?? 0}
+            footer="idle more than 3 days"
+            loading={summaryLoading}
+          />
+          <StatCard
+            label="Approved & merged"
+            value={summary?.approved_merged ?? 0}
+            footer={`of ${summary?.merged ?? 0} merged this week`}
+            loading={summaryLoading}
+          />
+          <StatCard
+            label="Rubber-stamps"
+            tip="Approvals with no substantive review: an empty or “LGTM” body and no real inline comments."
+            value={summary?.rubber_stamps ?? 0}
+            footer={
+              summary && summary.approvals > 0
+                ? `${Math.round((summary.rubber_stamps / summary.approvals) * 100)}% of ${summary.approvals} approvals`
+                : "approvals with no real review"
+            }
+            loading={summaryLoading}
+          />
+          <StatCard
+            label="Median time to first review"
+            value={fmtDuration(cur?.time_to_first_review_secs ?? null)}
+            footer={
+              <DurationTrend
+                current={cur?.time_to_first_review_secs ?? null}
+                previous={prev?.time_to_first_review_secs ?? null}
+              />
+            }
+            loading={summaryLoading}
+          />
+          <StatCard
+            label="Median time to merge"
+            value={fmtDuration(cur?.time_to_merge_secs ?? null)}
+            footer={
+              <DurationTrend
+                current={cur?.time_to_merge_secs ?? null}
+                previous={prev?.time_to_merge_secs ?? null}
+              />
+            }
+            loading={summaryLoading}
+          />
+        </div>
+      )}
 
       <ReviewersCard />
     </div>

@@ -20,7 +20,8 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { api, type PackageSearchHit } from "@/lib/api"
+import { api } from "@/lib/api"
+import type { PackageSearchPage } from "@/lib/api/packages"
 import { useDocumentTitle } from "@/lib/hooks"
 
 const KIND_LABELS: Record<string, string> = {
@@ -39,6 +40,8 @@ const KIND_COLORS: Record<string, string> = {
   rust: "text-orange-400 border-orange-500/40",
 }
 
+const NO_MATCHES: PackageSearchPage = { hits: [], total: 0, repositories: 0 }
+
 export function PackagesPage() {
   useDocumentTitle("Packages")
   const [name, setName] = useState("")
@@ -46,7 +49,7 @@ export function PackagesPage() {
   const [kind, setKind] = useState<string | null>(null)
   const [devFilter, setDevFilter] = useState<"all" | "prod" | "dev">("all")
 
-  const [hits, setHits] = useState<PackageSearchHit[]>([])
+  const [{ hits, total, repositories }, setPage] = useState(NO_MATCHES)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState("")
 
@@ -55,6 +58,7 @@ export function PackagesPage() {
   // visit.
   useEffect(() => {
     const hasFilter = name.trim() || version.trim() || kind || devFilter !== "all"
+    let stale = false
     const t = setTimeout(async () => {
       setLoading(true)
       setError("")
@@ -68,15 +72,19 @@ export function PackagesPage() {
               ? undefined
               : devFilter === "dev",
         })
-        setHits(results)
+        if (!stale) setPage(results)
       } catch (err) {
+        if (stale) return
         setError(err instanceof Error ? err.message : "Search failed")
-        setHits([])
+        setPage(NO_MATCHES)
       } finally {
-        setLoading(false)
+        if (!stale) setLoading(false)
       }
     }, hasFilter ? 400 : 0)
-    return () => clearTimeout(t)
+    return () => {
+      stale = true
+      clearTimeout(t)
+    }
   }, [name, version, kind, devFilter])
 
   return (
@@ -185,10 +193,14 @@ export function PackagesPage() {
                 )}
                 {!loading && hits.length > 0 && (
                   <Badge variant="secondary" className="tabular-nums">
-                    {hits.length} {hits.length === 1 ? "match" : "matches"} in{" "}
-                    {new Set(hits.map((h) => `${h.platform}:${h.owner}/${h.repo}`)).size}{" "}
-                    repos
+                    {total.toLocaleString()} {total === 1 ? "match" : "matches"} in{" "}
+                    {repositories.toLocaleString()} {repositories === 1 ? "repo" : "repos"}
                   </Badge>
+                )}
+                {!loading && total > hits.length && (
+                  <span className="text-xs tabular-nums text-muted-foreground">
+                    showing {hits.length.toLocaleString()} of {total.toLocaleString()}
+                  </span>
                 )}
               </div>
             </CardHeader>

@@ -9,7 +9,7 @@ import {
   PENDING_SUMMARY,
   STATUS_LABELS,
   decidedAt,
-  easternDate,
+  decisionDate,
   plainTitle,
   shortRepo,
   titlePending,
@@ -113,7 +113,7 @@ function whoSentence(obj: RegistryObject, date: string): string {
 }
 
 function historyLine(node: RegistryObject, isCurrent: boolean): string {
-  const date = easternDate(decidedAt(node))
+  const date = decisionDate(decidedAt(node))
   const who = whoOf(node)
   const status = STATUS_LABELS[node.status] ?? node.status
   if (isCurrent) {
@@ -262,7 +262,7 @@ export function DecisionDetail({
 
       <SectionTitle>Who and when</SectionTitle>
       <div className="rounded-md bg-muted px-2.5 py-2 text-sm">
-        {whoSentence(obj, easternDate(decidedAt(obj)))}
+        {whoSentence(obj, decisionDate(decidedAt(obj)))}
         {obj.source_url ? (
           <>
             <br />

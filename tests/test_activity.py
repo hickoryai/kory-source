@@ -383,3 +383,129 @@ def test_queue_activity_queries_use_indexes_and_batch_by_pr(patched_db: AppDatab
             plan = [row[3] for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}")]  # noqa: S608
             assert any("SEARCH" in line and index in line for line in plan), plan
             assert all("SCAN auto_review_requests" not in line for line in plan), plan
+
+
+def test_window_covers_all_repositories_and_pages(patched_db):
+    for repo in ("api", "web"):
+        patched_db.register_repo("acme", repo)
+        with closing(IndexStore.open("acme", repo)) as store:
+            store._conn.executemany(
+                "INSERT INTO review_events (pr_number,created_at,comments_posted,duration_ms,lines_changed,tokens_used) VALUES (?,?,?,?,?,?)",
+                [(n, 86400 if n < 500 else 172800, 2, 50, 10, 100) for n in range(601)]
+                + [(0, 86401, 1, 100, 5, 20), (0, 259200, 5, 200, 100, 500)],
+            )
+            store._conn.commit()
+            store.add_review_comments(1, 0, "", [{"category": "bug"}, {"category": "bug"}])
+    bounds = {"start": 86400, "end": 345600, "timezone": "UTC"}
+    series = core.get_timeseries(**bounds)
+    assert [(p.reviews, p.comments) for p in series] == [(1002, 2002), (202, 404), (2, 10)]
+    assert series[0].categories["bug"] == 4
+    bounds["end"] = 259200
+    stats = core.get_org_stats(**bounds).review_stats
+    assert stats.total_reviews == 1204
+    assert stats.total_lines_changed == 12030
+    assert stats.total_tokens == 120240
+    assert stats.total_comments == 2406
+    assert stats.categories["bug"] == 4
+    last = core.list_activity(**bounds, sort="pr_number", direction="desc", limit=100, page=13)
+    assert last.total == 1202
+    assert [e.pr_number for e in last.events] == [0, 0]
+    assert [s.review_count for s in last.review_summaries] == [2, 2]
+    assert last.review_summaries[0].avg_review_ms == 75
+    assert core.list_activity(**bounds, q="api #0").total == 1
+    assert core.get_timeseries(start=345600, end=432000, timezone="UTC")[0].reviews == 0
+
+
+def test_window_queue_stays_live_and_wait_is_scoped(patched_db):
+    queue = AutoReviewStore(patched_db)
+    _round(queue, 1, "queued", 100)
+    _round(queue, 2, "running", 190, 200)
+    _round(queue, 2, "posted", 340, 400)
+    bounds = {"start": 200, "end": 400, "timezone": "UTC"}
+    rows = core.list_activity(**bounds)
+    assert rows.total == 2
+    assert [r.avg_wait_ms for r in rows.queue_prs] == [10000, None]
+    assert core.get_review_queue_stats(**bounds).avg_wait_ms_24h == 10000
+
+
+def test_live_identity_and_full_detail_outside_the_window(patched_db):
+    _seed(patched_db)
+    _round(AutoReviewStore(patched_db), 1, "queued", 400)
+    selected = core.list_activity(start=400, end=500, timezone="UTC")
+    assert selected.total == 1
+    assert not selected.events and not selected.review_summaries
+    assert selected.queue_prs[0].latest_review.pr_title == "Fix auth redirect loop"
+    assert len(api.get_activity_detail("acme", "web", 1, "github").reviews) == 1
+
+
+def test_no_partial_metrics_when_a_repository_read_fails(patched_db, monkeypatch):
+    _seed(patched_db)
+    original = IndexStore.open
+
+    def fail(owner, repo, **kwargs):
+        if repo == "web":
+            raise RuntimeError("offline")
+        return original(owner, repo, **kwargs)
+
+    monkeypatch.setattr(IndexStore, "open", fail)
+    for read in [core.get_org_stats, core.get_timeseries, core.list_activity]:
+        with pytest.raises(RuntimeError, match="offline"):
+            read(start=1, end=500, timezone="UTC")
+
+
+def test_live_search_uses_displayed_identity_without_counting_old_reviews(patched_db):
+    patched_db.register_repo("acme", "web")
+    with closing(IndexStore.open("acme", "web")) as store:
+        store.record_review(1, "Improve navigation", "", 1, 0, 1, author="alice", created_at=100)
+    queue = AutoReviewStore(patched_db)
+    _round(queue, 1, "running", 400, 410)
+    _round(queue, 2, "queued", 420)
+    result = core.list_activity(start=300, end=500, timezone="UTC", q="alice navigation", limit=1)
+    assert result.total == 1
+    assert result.queue_prs[0].latest_review.author_username == "alice"
+    assert not result.review_summaries
+    assert not result.events
+
+
+def test_relationship_error_keeps_review_totals(patched_db, monkeypatch):
+    _seed(patched_db)
+
+    def unavailable():
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(core, "_open_relationships", unavailable)
+    result = core.get_org_stats(start=1, end=500, timezone="UTC")
+    assert result.review_stats.total_reviews == 3
+    assert result.total_edges is None and result.total_groups is None
+
+
+def test_timing_lines_weight_samples_by_local_day(patched_db):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    zone = "America/Denver"
+    start = datetime(2026, 1, 5, tzinfo=ZoneInfo(zone)).timestamp()
+    midnight = start + 86400
+    queue = AutoReviewStore(patched_db)
+    for number, wait in enumerate((60, 60, 240), 1):
+        # All three starts are on the previous local day, including the last second.
+        repo = "web" if number < 3 else "api"
+        at = midnight - (3 - number) * 900 - 1
+        _round(queue, number, "posted", at - wait, at, repo=repo)
+        with closing(IndexStore.open("acme", repo)) as store:
+            store.record_review(
+                number, "Example", "", 0, 0, 0, duration_ms=wait * 2000, created_at=at
+            )
+    _round(queue, 4, "running", midnight - 30, midnight)
+    _round(queue, 5, "running", midnight - 900, midnight, repo="disabled")
+    _disable(patched_db, "disabled")
+    bounds = {"start": start, "end": midnight + 2 * 86400, "timezone": zone}
+    points = core.get_timeseries(**bounds)
+    assert [(p.avg_review_ms, p.avg_wait_ms) for p in points] == [
+        (240000, 120000),
+        (None, 30000),
+        (None, None),
+    ]
+    [week] = core.get_timeseries(period="week", **bounds)
+    assert week.avg_wait_ms == core.get_review_queue_stats(**bounds).avg_wait_ms_24h == 97500
+    assert week.avg_review_ms == core.get_org_stats(**bounds).review_stats.avg_duration_ms == 240000

@@ -590,6 +590,10 @@ function RoleCards({
   )
 }
 
+/** The true total of a job's list, with how many of it the panel shows when the list is cut. */
+const shownOf = (shown: number, total: number) =>
+  total > shown ? `${total.toLocaleString()} · showing ${shown.toLocaleString()}` : total.toLocaleString()
+
 function JobPanel({
   mapKey,
   map,
@@ -682,7 +686,7 @@ function JobPanel({
         </>
       )}
 
-      <h3 className={sec}>Work <span className="normal-case tracking-normal">{data.work.length}{data.work_truncated && "+"}</span></h3>
+      <h3 className={sec}>Work <span className="normal-case tracking-normal">{shownOf(data.work.length, data.work_total)}</span></h3>
       {data.work.length === 0 ? (
         <p className="text-xs text-muted-foreground">No ticket sits on this job.</p>
       ) : (
@@ -691,7 +695,7 @@ function JobPanel({
         ))
       )}
 
-      <h3 className={sec}>Decisions <span className="normal-case tracking-normal">{data.decisions.length}{data.decisions_truncated && "+"}</span></h3>
+      <h3 className={sec}>Decisions <span className="normal-case tracking-normal">{shownOf(data.decisions.length, data.decisions_total)}</span></h3>
       {data.decisions.length === 0 ? (
         <p className="text-xs text-muted-foreground">No decision reaches this job yet.</p>
       ) : (
