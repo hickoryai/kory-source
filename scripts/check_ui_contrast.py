@@ -59,12 +59,16 @@ _GLOW = re.compile(
 )
 
 
+_GLOW_LIST = re.compile(rf"\s*{_GLOW.pattern}(?:\s*,\s*{_GLOW.pattern})*\s*")
+
+
 def glow_sample(tok: dict[str, str], theme: str) -> tuple[float, ...]:
     """The hardest point of the ground for text: the darkest in light, the
     lightest in dark, over a 1% grid of the page."""
-    layers = [[float(v) for v in m] for m in _GLOW.findall(tok["ground-image"])]
-    if not layers or len(layers) != tok["ground-image"].count("radial-gradient("):
+    # Every layer must be readable: one that is skipped could paint over the rest.
+    if not _GLOW_LIST.fullmatch(tok["ground-image"]):
         raise ValueError(f"unreadable --ground-image in the {theme} theme")
+    layers = [[float(v) for v in m] for m in _GLOW.findall(tok["ground-image"])]
     ground = _rgba(tok["ground"])[:3]
 
     def at(x: int, y: int) -> tuple[float, ...]:
