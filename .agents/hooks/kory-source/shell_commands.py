@@ -352,6 +352,12 @@ class _Reader:
             if number in ("", "0"):
                 self.now.source = object()  # Its input is not the pipe before it.
                 self.now.input = file
+        elif (op == "<&" and number in ("", "0")) or (
+            op == ">&" and number == "0" and re.fullmatch(r"\d*-?", target)
+        ):
+            # An explicit descriptor or closure still overrides the group's input.
+            self.now.source = object()
+            self.now.input = ""
         if op in ("<<", "<<-"):
             self.heredocs.append((target, self.now))
         elif op == "<<<":

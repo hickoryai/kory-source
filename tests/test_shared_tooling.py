@@ -1563,6 +1563,15 @@ def test_first_substitution_in_a_group_inherits_its_concurrency(saved_rules, tex
     assert getattr(inner, flag)
 
 
+@pytest.mark.parametrize("redirect", ["", " <&-", " 0<&9", " 0>&-"])
+def test_a_groups_input_respects_the_first_substitutions_stdin_redirect(saved_rules, redirect):
+    text = f'{{ printf "%s" "$(cat{redirect})"; }} < input.txt'
+    commands = sys.modules["shell_commands"].parse(text, {})
+    inner = next(command for command in commands if command.words == ["cat"])
+    assert inner.input == ("" if redirect else "input.txt")
+    assert (inner.fed is None) == bool(redirect)
+
+
 def test_logical_cd_only_needs_directory_type_for_a_discarded_prefix(
     saved_rules, tmp_path, monkeypatch
 ):
