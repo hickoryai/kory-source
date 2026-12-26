@@ -52,6 +52,21 @@ _SAVED_TO = re.compile(r"[Oo]utput has been saved to (/[^\n]+?\.(?:txt|json))\.?
 _OFFER = "create epic"
 _FILE = "file as shown"
 _SHOWN = re.compile(r"^#{1,6}[ \t]+Not checked:[ \t]*(\S.*?)[ \t]*$", re.I | re.M)
+# What ends a shown text when the question goes on: this line, or notes on the owner's recorded
+# decisions, each a quoted link and why it does not answer the question. Other lines could be
+# a part of the text. Neither counts in a code block.
+_END = re.compile(r"###[ \t]+End of text\s*", re.I)
+_NOTE = re.compile(
+    r' {0,3}(?:[-*>][ \t]+)?Owner said:[ \t]*"\[.+\]\(\S+\)"[ \t]*(?:->|→)[ \t]*\S.*', re.I
+)
+# The parts of Markdown that decide where a fenced code block starts and ends.
+_QUOTE = re.compile(r" {0,3}> ?")
+_ITEM = re.compile(r" {0,3}([-*+]|\d{1,9}[.)])( +|$)")
+_RULE = re.compile(r" {0,3}([-*_])(?: *\1){2,}")
+_HEADING = re.compile(r" {0,3}#{1,6}(?: |$)")
+_FENCE = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})")
+_FENCE_END = re.compile(r" {0,3}(`{3,}|~{3,})")
+_NESTED = 50  # More levels than anyone writes, so that no line takes long.
 _PLAN = re.compile(r"^#{1,6}[ \t]+Plan to approve\b[^\n]*$", re.I | re.M)
 _PREVIEW = re.compile(r"\?preview=([\w-]+)/(\w[\w.-]*\.md)\b")
 _PLAN_FILE = re.compile(r"(?<![\w./~-])((?:~?/|\.{1,2}/)?[\w.-]+(?:/[\w.-]+)*\.md)\b")
@@ -101,7 +116,7 @@ HOW_TO_CHECK = (
 HOW_TO_ASK = (
     "If the check cannot run or finish, show the owner every text in full in the text of one "
     "structured question, not in an option's `preview`. Start each text with its own line, `### Not checked: plan` or "
-    "`### Not checked: <ticket title>`, and put nothing else after it. Offer `Create EPIC` or `File as shown` as an "
+    "`### Not checked: <ticket title>`, and end it with the line `### End of text` if anything else follows it. Offer `Create EPIC` or `File as shown` as an "
     "option that is neither first nor recommended. Only that pick by the owner lets you file, and "
     "only the texts shown."
 )
@@ -512,6 +527,7 @@ class Question:
         self.fields = [*texts, *_strings(_get(data, "header")), *_strings(self.options)]
         self.shown = [block for text in texts for block in _blocks(text)]
         self.hidden = any(map(_blocks, _strings(self.options)))
+        self.open_code = any(map(_hides_a_card_line, texts))
 
     @property
     def names(self) -> list[str]:
@@ -534,14 +550,124 @@ def _label(label: str) -> str:
     return re.sub(r"\s*\(recommended\)\s*$", "", label.strip(), flags=re.I).casefold()
 
 
+def _inside(rest: str, blocks: list[int]) -> tuple[int, str]:
+    """How many of the open ``blocks`` a line goes on with, and the line without their marks."""
+    for n, width in enumerate(blocks):
+        quote = None if width else _QUOTE.match(rest)
+        if not quote and (not width or rest[:width].strip()):
+            return n, rest
+        rest = rest[quote.end() if quote else width :]
+    return len(blocks), rest
+
+
+def _opened(rest: str, room: int, in_text: bool) -> tuple[list[int], str]:
+    """The quotes and list items that start on a line, and the line without their marks."""
+    found: list[int] = []
+    while len(found) < room:
+        if quote := _QUOTE.match(rest):
+            found.append(0)
+            rest = rest[quote.end() :]
+            continue
+        item = None if _RULE.fullmatch(rest) else _ITEM.match(rest)
+        if not item:
+            break
+        # In running text, only a list that starts at one and is not empty can begin.
+        if in_text and not found and (item.end() == len(rest) or item[1][:-1] not in ("", "1")):
+            break
+        found.append(item.end() if 0 < len(item[2]) < 5 else item.end(1) + 1)
+        rest = rest[found[-1] :]
+    return found, rest
+
+
+def _prose(text: str) -> Iterator[tuple[int, str, bool]]:
+    """The start of each line of ``text``, the line, and whether it is outside fenced code.
+
+    As in Markdown, a block ends at its own closing line or with the list item or quote it is
+    in. A block that nothing ends goes on to the end of the text.
+    """
+    at, fence, in_text, empty = 0, "", False, False
+    blocks: list[int] = []  # The open quotes, as 0, and list items, as the width of their mark.
+    for line in text.splitlines(keepends=True):
+        start, at = at, at + len(line)
+        kept, rest = _inside(line.expandtabs(4).rstrip(), blocks)
+        if fence and kept == len(blocks):
+            end = _FENCE_END.fullmatch(rest)
+            if end and end[1].startswith(fence):
+                fence = ""
+            yield start, line, False
+            continue
+        if empty and not rest and kept == len(blocks):
+            kept -= 1  # A list item with nothing in it ends at a blank line.
+        same = in_text and kept == len(blocks)
+        new, rest = _opened(rest, _NESTED - kept, same)
+        mark = _FENCE.match(rest)
+        words = bool(rest) and not (mark or _RULE.fullmatch(rest) or _HEADING.match(rest))
+        if new or not (in_text and words):  # Else the line goes on with the text above it.
+            blocks = blocks[:kept] + new
+            in_text = words and not rest.startswith("    ")
+        fence = mark[1] if mark else ""
+        empty = bool(new and new[-1] and not rest)
+        yield start, line, not fence
+
+
+def _hides_a_card_line(field: str) -> bool:
+    """Whether a code block that is never closed holds a line that has a meaning on a card."""
+    hidden = False  # In a closed block, the prose after it sets this back.
+    for _, line, prose in _prose(f"{field}\n\nend"):
+        hidden = not prose and (hidden or _card_line(line))
+    return hidden
+
+
+def _card_line(line: str) -> bool:
+    return bool(_SHOWN.match(line) or _END.fullmatch(line) or _NOTE.fullmatch(line.rstrip()))
+
+
+def _split(field: str) -> tuple[list[tuple[str, str, bool]], list[str]]:
+    """Each shown text with its name and whether a line ends it, and the parts around them."""
+    shown: list[tuple[str, str, bool]] = []
+    around = []
+    name, start = "", 0
+    for at, line, prose in _prose(field):
+        mark = _SHOWN.match(line) if prose else None
+        if not mark and not (name and prose and _END.fullmatch(line)):
+            continue
+        part = field[start:at]
+        if name:
+            shown.append((name, _clean(part), not mark))
+        else:
+            around.append(part)
+        name, start = mark.group(1) if mark else "", at + len(line)
+    if name:
+        shown.append((name, _clean(field[start:]), False))
+    else:
+        around.append(field[start:])
+    return shown, around
+
+
+def _without_notes(text: str) -> str:
+    """``text`` without the notes on decisions that are its last lines. Its first line stays."""
+    lines = list(_prose(text))
+    end = len(text)
+    for at, line, prose in reversed(lines[1:]):
+        if line.strip():
+            if not prose or not _NOTE.fullmatch(line.rstrip()):
+                break
+            end = at
+    return _clean(text[:end])
+
+
 def _blocks(field: str) -> list[tuple[str, str]]:
-    """Each text ``field`` shows under its own ``Not checked`` line."""
-    marks = list(_SHOWN.finditer(field))
-    stops = [mark.start() for mark in marks[1:]] + [len(field)]
-    return [
-        (mark.group(1), _clean(field[mark.end() : stop]))
-        for mark, stop in zip(marks, stops)  # noqa: B905 - Python 3.9 has no strict
-    ]
+    """Each text ``field`` shows under its own ``Not checked`` line.
+
+    Notes on decisions at the end can belong to the text or to the question. The owner saw
+    the text both ways, so it counts with and without them, and in no other form.
+    """
+    found = []
+    for name, text, ended in _split(field)[0]:
+        found.append((name, text))
+        if not ended and (rest := _without_notes(text)) != text:
+            found.append((name, rest))
+    return found
 
 
 def questions(payload: Payload) -> list[Question]:
@@ -693,7 +819,7 @@ def _plans(payload: Payload, question: Question, only: bool) -> list[tuple[str, 
     the ``only`` offer. A reply does not say which of two offers it is for. A file that only
     the text of a plan names is not a plan.
     """
-    fields = [_SHOWN.split(field, maxsplit=1)[0] for field in question.fields]
+    fields = [part for field in question.fields for part in _split(field)[1]]
     inline = [("the plan", plan) for field in fields if (plan := _headed(field))]
     fields = [_PLAN.split(field, maxsplit=1)[0] for field in fields]
     folder = payload.cwd or os.getcwd()
@@ -1091,6 +1217,11 @@ def _check_questions(payload: Payload) -> str | None:
     if _get(payload.input, "answers"):
         return "Only the owner answers this question. Ask it with no `answers` in it."
     action = "This `Create EPIC` offer" if offering else "This question"
+    if any(q.open_code for q in (*offering, *showing)):
+        return (
+            f"{action} is refused. A code block in it is never closed, so a line that starts or "
+            "ends a text, or a note below it, is shown as code. Close the code block and ask again."
+        )
     if showing:
         if payload.client == "kory":
             return f"{action} is refused. {NO_PICK}"
