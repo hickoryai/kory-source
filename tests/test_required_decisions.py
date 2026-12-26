@@ -2070,3 +2070,74 @@ async def test_the_sweep_uses_the_heads_stored_github_installation(
 
     await rd.reconcile_resolutions(store, provider_for)
     assert asked == [42]
+
+
+# --- Behavior nobody asked for (HAI-16633) -----------------------------------------------
+
+# Two mechanisms a pilot added that no person's decision covers, in neutral words.
+PILOT = (
+    "A signed proof is checked before each step.",
+    "One checkout is locked while a step runs.",
+)
+
+
+def _unrequested(behavior: str, **extra: object) -> dict:
+    row = {
+        "verdict": "extrapolates",
+        "relation": "extrapolates",
+        "decision_id": "dec_nearest",
+        "behavior": behavior,
+        "file_anchor": "app/export.py:12",
+        "approval": "none",
+        "requested": False,
+        "confidence": 0.8,
+        "chosen_by": {"kind": "agent", "model": "Example Model"},
+        "closest_request": {"person": "Ada Example", "quote": "export the orders"},
+    }
+    return row | extra
+
+
+def _review(*rows: dict) -> dict:
+    return {"mode": "review", "registry": "ok", "rows": list(rows)}
+
+
+@pytest.mark.parametrize("verdict", ["extrapolates", "extrapolated-without-approval"])
+@pytest.mark.parametrize("behavior", PILOT)
+def test_replay_unrequested_behavior_is_a_blocker_a_person_settles(
+    behavior: str, verdict: str
+) -> None:
+    [comment] = required_comments(_review(_unrequested(behavior, verdict=verdict)))
+    assert comment.decision_required and comment.severity == Severity.BLOCKER
+    assert (comment.path, comment.line) == ("app/export.py", 12)
+    assert behavior in comment.body and "Ada Example" in comment.body
+    assert "Example Model" in comment.body and "dec_nearest" not in comment.body
+    result = _result(comment)
+    finished = finish_review(result, DIFF)
+    assert finished.confidence <= 2
+    [row] = rd.dispositions(result, HEAD)
+    # The nearest decision does not cover it, so nothing recorded is departed from.
+    assert row["status"] == rd.STATUS_NEEDS_OWNER
+    assert _gate_counts_it(format_comment_body(finished.inline_comments[0], "kory-source"))
+
+
+@pytest.mark.parametrize("behavior", PILOT)
+@pytest.mark.parametrize(
+    "approved",
+    [{"requested": True}, {"approval": "human"}, {"verdict": "changed-with-approval"}],
+)
+def test_replay_with_a_persons_approval_does_not_block(behavior: str, approved: dict) -> None:
+    assert required_comments(_review(_unrequested(behavior, **approved))) == []
+
+
+def test_unrequested_behavior_is_posted_once() -> None:
+    first, second = PILOT
+    rows = [_unrequested(first), _row(first, DECISION), _unrequested(second), _unrequested(second)]
+    comments = required_comments(_review(*rows))
+    assert [c.decision_id for c in comments] == [DECISION, ""]
+    assert first in comments[0].body and second in comments[1].body
+
+
+def test_a_check_that_did_not_finish_posts_only_contradictions() -> None:
+    rows = [_row(PILOT[0], DECISION), _unrequested(PILOT[1])]
+    [comment] = required_comments(_review(*rows), finished=False)
+    assert comment.decision_id == DECISION

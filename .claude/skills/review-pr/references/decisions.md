@@ -58,12 +58,12 @@ The note never blocks.
 
 ## Notes
 
-The printer turns rows into short plain-language notes. A person reads a note without knowing how the review works. Notes are for information. They never block a merge. They are not review comments. They have no severity badge. Findings stay empty. The coding agent tells its user about the notes before it merges. The agent does not wait. The filter in `rubric.md` does not drop a note, lower it, or merge it away.
+The printer turns rows into short plain-language notes. A person reads a note without knowing how the review works. Under the section it prints each noted change once more as a Blocker. A Blocker stays until the change is removed, or a person's live decision covers it and the next review reads that decision. An agent's record, a coordinator's answer and a merge do not settle it. The filter in `rubric.md` does not drop a note or its Blocker, lower it, or merge it away.
 
 A `contradicted-without-approval` row prints a decision note:
 
 ```
-ℹ️ Decision note (for information, does not block)
+ℹ️ Decision note (blocks the merge until settled)
 What this PR changes: <behavior change in plain words, one or two sentences>
 Earlier decision: <Person>, <date>, in <Kory Code / Linear / GitHub>: "<short quote>" (link)
 Who chose this PR's version: <Person, date (link)> or "the coding agent (<model>), not a person"
@@ -72,7 +72,7 @@ Who chose this PR's version: <Person, date (link)> or "the coding agent (<model>
 An `extrapolates` or `extrapolated-without-approval` row prints a new-behavior note:
 
 ```
-ℹ️ New behavior nobody asked for (does not block)
+ℹ️ New behavior nobody asked for (blocks the merge until settled)
 What this PR adds: <behavior in plain words>
 Chosen by: <the coding agent (<model>) | Person, date (link)>
 Closest thing a person asked for: <Person>, <date>, <source>: "<short quote>" (link)
@@ -86,7 +86,8 @@ Rules:
 2. `behavior` describes what a person sees change. It is never pasted rule, skill, or code text. The printer never prints `pr_clause`. A row with no `behavior` prints `The review did not describe this change in plain words.`
 3. Names, dates, and links to the source. The printer strips registry ids and verdict names. It drops a link that carries a registry id, and any link that is not a plain `http` or `https` URL free of spaces, brackets, parentheses, angle brackets, and backticks. It prints no approval wording.
 4. A new-behavior row with `requested` true or `approval` `human` prints nothing. A `contradicted-without-approval` row always prints its note. A `changed-with-approval`, `implicitly-superseded`, `compatible`, or `insufficient-evidence` row prints nothing.
-5. A note never asks anyone to approve, confirm, reply to the bot, or act in Kory Source.
+5. A note never asks anyone to approve, confirm, reply to the bot, or act in Kory Source. Its Blocker says how the change is settled.
+6. Every note has one Blocker, with the row's `file_anchor` as its place. A row that prints no note prints no Blocker.
 
 There is no limit on the number of notes or the length of their text.
 
@@ -94,7 +95,7 @@ A code finding that rests on an approved item quotes that `decision_id`.
 
 ## Decisions section
 
-Print the section from `posting.md` in the gate pass and the opinion pass. The notes appear only in Kory review output. The self-review pass runs the same check but does not print the section in its body. That body goes into the PR description and a PR comment, and a PR never carries a Decisions section or a human quote. The PR-body hook refuses one. The self-review pass shows the notes in chat for the author instead.
+Print the section from `posting.md` in the gate pass and the opinion pass. The notes appear only in Kory review output. The self-review pass runs the same check but does not print the section in its body. That body goes into the PR description and a PR comment, and a PR never carries a Decisions section or a human quote. The PR-body hook refuses one. The self-review pass shows the notes and their Blockers in chat for the author instead. The author settles each one like any other Blocker before recording the pass.
 
 Write the mode's JSON and print it with the pack script. In the gate pass and the opinion pass, paste its stdout into the body. Do not reword it. The self-review pass shows that stdout in chat only.
 
@@ -104,7 +105,7 @@ node <review-pr>/scripts/decisions-summary.mjs <<'EOF'
 EOF
 ```
 
-The script prints the notes. It does not classify the rows again. Kory Source's automatic review prints with the same script.
+The script prints the notes and their Blockers. It does not classify the rows again. Kory Source's automatic review prints the notes with the same script and posts each Blocker once, as an inline comment.
 
 When no note remains, the section body is `No decision changes.`
 
