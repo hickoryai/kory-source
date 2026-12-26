@@ -50,7 +50,7 @@ for pin in ${REVIEWER_OVERRIDES:-}; do
 done
 without_cli="${REVIEWER_WITHOUT_CLI:-0}"
 if [ "$without_cli" = "1" ]; then
-  overrides+=(--override "agent_cli=$(printf '0%.0s' {1..40})")
+  overrides+=(--without-agent-cli)
 fi
 python3 "$root/scripts/resolve_reviewer_deps.py" --dockerfile "$root/Dockerfile" \
   --output "$manifest" "${overrides[@]}"
@@ -82,7 +82,9 @@ done < <(python3 "$root/scripts/resolve_reviewer_deps.py" --build-args "$manifes
 
 args=(--load --provenance=false --sbom=false "${build_args[@]}")
 if [ "$without_cli" = "1" ]; then
-  args+=(--build-arg REVIEWER_CLI=0 --build-arg AGENT_CLI_REVISION=unset)
+  # An empty context in place of the programs, so no Rust stage is built.
+  mkdir "$work/programs"
+  args+=(--build-arg REVIEWER_CLI=0 --build-context "agent-cli-programs=$work/programs")
 else
   # The programs are built on their own. The source tree reaches only this
   # build, whose one exported layer is the two programs.

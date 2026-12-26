@@ -20,7 +20,8 @@ changelog table are printed from it with ``--markdown``.
 
 ``--override name=value`` pins one entry instead of resolving it, for a
 release that must hold back a broken upstream. The manifest lists every
-override, so a pinned build is visible. Names: ``agent_cli``,
+override, so a pinned build is visible. ``--without-agent-cli`` leaves the agent
+CLI out, for a check that cannot read its source. Names: ``agent_cli``,
 a package name, or ``image.<key>``.
 
 The repository location comes from ``AGENT_CLI_REPO``.
@@ -166,12 +167,16 @@ def _check_override(name: str, value: str) -> None:
         raise ResolveError(f"override {name} has an unusable value: {value}")
 
 
-def resolve(dockerfile: Path, overrides: dict[str, str]) -> dict:
+def resolve(dockerfile: Path, overrides: dict[str, str], without_cli: bool = False) -> dict:
     for name, value in overrides.items():
         _check_override(name, value)
     images = dockerfile_images(dockerfile)
+    if without_cli:
+        agent_cli = "unset"
+    else:
+        agent_cli = overrides.get("agent_cli") or main_revision(AGENT_CLI_REPO)
     return {
-        "agent_cli": overrides.get("agent_cli") or main_revision(AGENT_CLI_REPO),
+        "agent_cli": agent_cli,
         "packages": {name: overrides.get(name) or newest_package(name) for name in PACKAGES},
         "images": {
             key: overrides.get(f"image.{key}") or image_digest(tag) for key, tag in images.items()
@@ -209,6 +214,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dockerfile", type=Path, default=Path("Dockerfile"))
     parser.add_argument("--output", type=Path, help="write the manifest here")
     parser.add_argument("--override", action="append", default=[], metavar="NAME=VALUE")
+    parser.add_argument(
+        "--without-agent-cli", action="store_true", help="record the agent CLI as unset"
+    )
     parser.add_argument("--markdown", type=Path, metavar="MANIFEST", help="print a table")
     parser.add_argument("--build-args", type=Path, metavar="MANIFEST", help="print build args")
     args = parser.parse_args(argv)
@@ -225,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"--override takes NAME=VALUE, not {item!r}")
         overrides[name] = value
     try:
-        manifest = resolve(args.dockerfile, overrides)
+        manifest = resolve(args.dockerfile, overrides, args.without_agent_cli)
     except ResolveError as exc:
         sys.stderr.write(f"resolve failed: {exc}\n")
         return 1

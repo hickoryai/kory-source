@@ -176,7 +176,7 @@ RUN set -eu; \
     fi; \
     codex --version; \
     if [ "${REVIEWER_AGENTS}" = "1" ]; then \
-      if [ "${REVIEWER_CLI}" = "1" ]; then \
+      if [ "${REVIEWER_CLI}" != "0" ]; then \
         test -x /usr/local/bin/router-resource-run; \
         kory --version; \
         kory router --help > /dev/null; \

@@ -29,9 +29,13 @@ trap 'rm -rf "$work"' EXIT
 
 echo "== reviewer commands answer --version"
 if [ "$without_cli" = "1" ]; then
-  for command in claude-agent-acp codex-acp codex /root/.grok/bin/grok; do
-    docker run --rm --entrypoint "$command" "$image" --version
-  done
+  docker run --rm -i --entrypoint python "$image" - <<'PY'
+from mira.auto_review.reviewer_info import COMMANDS, command_version
+
+versions = {name: command_version(path) for name, path in COMMANDS if name != "kory"}
+print(versions)
+assert all(versions.values())
+PY
 else
   docker run --rm --entrypoint python "$image" -m mira.auto_review.reviewer_info --check
   docker run --rm --entrypoint kory "$image" --version

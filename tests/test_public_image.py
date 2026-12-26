@@ -271,9 +271,17 @@ def test_the_image_without_the_agent_cli_needs_no_source(tmp_path):
     _, image = (tmp_path / "log").read_text().split("--- build\n")
     lines = image.splitlines()
     assert "REVIEWER_AGENTS=1" in lines and "REVIEWER_CLI=0" in lines
-    assert [line for line in lines if line.startswith("AGENT_CLI_REVISION=")][-1].endswith("=unset")
+    # Every record says the CLI is missing, and none calls it a pin.
+    assert [line for line in lines if "AGENT_CLI_REVISION=" in line] == ["AGENT_CLI_REVISION=unset"]
+    manifest = json.loads((tmp_path / "reviewer-manifest.json").read_text())
+    assert manifest["agent_cli"] == "unset" and "agent_cli" not in manifest["overrides"]
+    assert "(main) | `unset` | no |" in done.stdout
+    # An empty context replaces the stage that would build it.
+    assert [line for line in lines if line.startswith("agent-cli-programs=")]
     # Only a build that says so may lack the programs.
-    assert "ARG REVIEWER_CLI=1\n" in (root / "Dockerfile").read_text()
+    dockerfile = (root / "Dockerfile").read_text()
+    assert "ARG REVIEWER_CLI=1\n" in dockerfile
+    assert 'if [ "${REVIEWER_CLI}" != "0" ]; then' in dockerfile
     assert "REVIEWER_WITHOUT_CLI" not in (root / ".github/workflows/release.yml").read_text()
 
 
@@ -335,8 +343,8 @@ def test_private_source_reaches_only_the_agent_cli_build(tmp_path):
     for number, (extra, content, revision) in enumerate(
         (
             ([], "new", revisions[1]),
-            # The last pin wins, so an unavailable earlier one is never fetched.
-            ([f"agent_cli={'d' * 40}", f"agent_cli={revisions[0]}"], "old", revisions[0]),
+            # The last pin wins, so an unusable earlier one does not matter.
+            (["agent_cli=main", f"agent_cli={revisions[0]}"], "old", revisions[0]),
         )
     ):
         work = tmp_path / str(number)

@@ -24,16 +24,18 @@ repo="${AGENT_CLI_REPO:-https://github.com/hickoryai/kory-app}"
 revision=""
 for pin in ${REVIEWER_OVERRIDES:-}; do
   case "$pin" in
+    agent_cli=) echo "override agent_cli is empty" >&2; exit 1 ;;
     agent_cli=*) revision="${pin#agent_cli=}" ;;
-    *) continue ;;
   esac
+done
+refs=("+refs/heads/main:refs/heads/main")
+if [ -n "$revision" ]; then
   if [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]]; then
     echo "override agent_cli needs a full commit hash" >&2
     exit 1
   fi
-done
-refs=("+refs/heads/main:refs/heads/main")
-if [ -n "$revision" ]; then refs+=("$revision"); fi
+  refs+=("$revision")
+fi
 
 git init --quiet --bare "$dest"
 # The build fetches one commit by its hash, which may not be the tip of main.
