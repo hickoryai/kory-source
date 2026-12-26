@@ -1458,7 +1458,7 @@ def test_eval_keeps_physical_fallback_for_a_logical_move(saved_rules, tmp_path):
     found = {
         os.path.normpath(folder) for _, _, folder in saved_rules.operations(text, str(tmp_path))
     }
-    assert found == {str(tmp_path), str(physical / "only")}
+    assert found == {str(tmp_path), str(logical / "only"), str(physical / "only")}
 
 
 @pytest.mark.parametrize("physical_prefix_exists", [True, False])
@@ -1478,7 +1478,27 @@ def test_eval_checks_intermediate_prefixes_for_a_logical_move(
         os.path.normpath(folder) for _, _, folder in saved_rules.operations(text, str(tmp_path))
     }
     assert str(tmp_path) in found
+    assert str(logical / "final") in found
     assert (str(physical / "final") in found) == physical_prefix_exists
+    if physical_prefix_exists:
+        changed = saved_rules.operations("mkdir logical/intermediate; " + text, str(tmp_path))
+        assert {os.path.normpath(folder) for _, _, folder in changed} == found
+
+
+def test_logical_cd_only_needs_directory_type_for_a_discarded_prefix(
+    saved_rules, tmp_path, monkeypatch
+):
+    parser = sys.modules["shell_commands"]
+    discarded = tmp_path / "discarded"
+    discarded.mkdir()
+    access = os.access
+
+    def without_search(path, mode):
+        return path != str(discarded) and access(path, mode)
+
+    monkeypatch.setattr(parser.os, "access", without_search)
+    path = os.path.join(tmp_path, "discarded", "..")
+    assert parser._logical_cd_destination(path) == str(tmp_path)
 
 
 def test_each_eval_can_contribute_a_separate_directory(saved_rules):

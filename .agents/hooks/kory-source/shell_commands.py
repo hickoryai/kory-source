@@ -840,7 +840,7 @@ def _logical_cd_destination(path: str) -> str | None:
     directory = root
     for part in path.split(os.sep):
         if part == "..":
-            if not _enterable(directory):
+            if not os.path.isdir(directory):
                 return None
             directory = os.path.dirname(directory)
         elif part not in ("", "."):
@@ -865,7 +865,9 @@ def _eval_cd_paths(words: list[str], path: str) -> tuple[str, ...]:
         return (physical,)
     if modes[-1:] == ["L"]:
         if logical != physical and _logical_cd_destination(path) is None and _enterable(path):
-            return (physical,)  # Bash may fall back to a physical move.
+            # Bash may fall back to a physical move, or an earlier command may make
+            # the logical route usable by the time cd runs.
+            return (logical, physical)
         return (logical,)
     return (path,) if logical == physical else (logical, physical)
 
