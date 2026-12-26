@@ -12,6 +12,8 @@
 #
 # The agent CLI source is a private repository. Git reads it with whatever read
 # access it already has on this machine; no credential is passed to the build.
+# Where a token is needed, scripts/fetch_agent_cli.sh fetches the source first and
+# AGENT_CLI_REPO names the result.
 #
 # Environment:
 #   AGENT_CLI_REPO      Git URL of the agent CLI (default: the Kory App repository)
@@ -19,6 +21,10 @@
 #   REVIEWER_OVERRIDES  space-separated NAME=VALUE pins passed to the resolver
 #   IMAGE_LABELS        newline-separated extra labels
 #   BUILDX_ARGS         extra arguments for `docker buildx build` (cache settings)
+#   AGENT_CLI_BUILDX_ARGS
+#                       the same for the agent CLI build. Export its cache with
+#                       mode=min only: mode=max also exports build steps that
+#                       read the private source.
 #   KORY_SOURCE_VERSION the released version (e.g. 1.2.3); the running image
 #                       reports it. Unset, the package metadata version is used.
 set -euo pipefail
@@ -56,11 +62,23 @@ checkout() {
 read_manifest() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$manifest" "$1"; }
 checkout "${AGENT_CLI_REPO:-https://github.com/hickoryai/kory-app}" "$(read_manifest agent_cli)" "$work/agent-cli"
 
-args=(--load --provenance=false --sbom=false
-  --build-context "agent-cli-src=$work/agent-cli")
+build_args=()
 while IFS= read -r build_arg; do
-  args+=(--build-arg "$build_arg")
+  build_args+=(--build-arg "$build_arg")
 done < <(python3 "$root/scripts/resolve_reviewer_deps.py" --build-args "$manifest")
+
+# The programs are built on their own. The source tree reaches only this build,
+# whose one exported layer is the two programs.
+# shellcheck disable=SC2086
+docker buildx build --provenance=false --sbom=false "${build_args[@]}" \
+  --build-context "agent-cli-src=$work/agent-cli" --target agent-cli-programs \
+  --output "type=local,dest=$work/programs" ${AGENT_CLI_BUILDX_ARGS:-} "$root"
+rm -rf "$work/agent-cli"
+test -x "$work/programs/kory"
+test -x "$work/programs/router-resource-run"
+
+args=(--load --provenance=false --sbom=false "${build_args[@]}"
+  --build-context "agent-cli-programs=$work/programs")
 if [ -n "${KORY_SOURCE_VERSION:-}" ]; then
   args+=(--build-arg "KORY_SOURCE_VERSION=$KORY_SOURCE_VERSION")
 fi

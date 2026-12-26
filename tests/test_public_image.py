@@ -1,12 +1,17 @@
 """Public distribution guards, using synthetic private material only."""
 
+import base64
 import io
 import json
+import os
+import re
+import subprocess
 import tarfile
 import tomllib
 from pathlib import Path
 
 import pytest
+import yaml
 from click.testing import CliRunner
 from scripts.audit_public_image import audit_image, audit_source, scan
 
@@ -112,8 +117,6 @@ def test_release_build_omits_attestations_and_still_audits_layers():
 
 def test_no_bundled_version_is_written_in_the_dockerfile():
     """Every bundled version is resolved when the image is built."""
-    import re
-
     from scripts.resolve_reviewer_deps import IMAGE_ARGS, PACKAGES, build_args, dockerfile_images
 
     root = Path(__file__).resolve().parents[1]
@@ -158,11 +161,134 @@ def test_agent_cli_build_keeps_private_source_out_of_layers_and_logs():
     # Bind-mounted for the build and never copied, so no layer or cache holds it.
     assert "--mount=type=bind,from=agent-cli-src,target=/src,rw" in text
     assert "COPY --from=agent-cli-src" not in text
+    assert "COPY --from=agent-cli-programs / /usr/local/bin/" in text
     # The kory binary and its resource helper come from one build of one tree.
     build = text[text.index("cargo build") : text.index("install -m 0755 /target/release/kory ")]
     assert "--bin kory " in build and "--bin router-resource-run " in build
     # Compiler messages quote source lines, and the build log is public.
     assert "--message-format json > /dev/null" in build
+
+
+def _git(cwd, *args):
+    identity = ("-c", "user.name=t", "-c", "user.email=t@example.com")
+    done = subprocess.run(
+        ["git", *identity, *args], cwd=cwd, check=True, capture_output=True, text=True
+    )
+    return done.stdout.strip()
+
+
+def test_private_source_reaches_only_the_agent_cli_build(tmp_path):
+    """Fetch, resolve and both builds, with a stand-in `docker` that records its arguments."""
+    from scripts.resolve_reviewer_deps import IMAGE_ARGS, PACKAGES
+
+    root = Path(__file__).resolve().parents[1]
+    source = tmp_path / "source"
+    source.mkdir()
+    _git(source, "init", "-q", "-b", "main")
+    revisions = []
+    for text in ("old", "new"):
+        (source / "Cargo.toml").write_text(text)
+        _git(source, "add", "-A")
+        _git(source, "commit", "-q", "-m", text)
+        revisions.append(_git(source, "rev-parse", "HEAD"))
+    _git(source, "config", "uploadpack.allowAnySHA1InWant", "true")
+
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "docker").write_text(
+        "#!/usr/bin/env bash\n"
+        'printf "%s\\n" "--- build" "$@" >> "$DOCKER_LOG"\n'
+        'for arg in "$@"; do case "$arg" in\n'
+        '  agent-cli-src=*) cat "${arg#*=}/Cargo.toml" > "$SEEN"; ls -A "${arg#*=}" >> "$SEEN" ;;\n'
+        '  type=local,dest=*) mkdir -p "${arg#*dest=}"\n'
+        '    install -m 0755 /dev/null "${arg#*dest=}/kory"\n'
+        '    install -m 0755 /dev/null "${arg#*dest=}/router-resource-run" ;;\n'
+        "esac; done\n"
+    )
+    (fake / "docker").chmod(0o755)
+    # Every other dependency is pinned, so nothing here uses the network.
+    pins = [f"{name}=1.2.3" for name in PACKAGES]
+    pins += [f"image.{key}=example:1@sha256:{'c' * 64}" for key in IMAGE_ARGS]
+
+    for number, (extra, content, revision) in enumerate(
+        (([], "new", revisions[1]), ([f"agent_cli={revisions[0]}"], "old", revisions[0]))
+    ):
+        work = tmp_path / str(number)
+        work.mkdir()
+        mirror = work / "agent-cli.git"
+        base = {
+            "PATH": f"{fake}:{os.environ['PATH']}",
+            "HOME": str(work),
+            "REVIEWER_OVERRIDES": " ".join(pins + extra),
+        }
+        fetched = subprocess.run(
+            [str(root / "scripts/fetch_agent_cli.sh"), str(mirror)],
+            env={
+                **base,
+                "AGENT_CLI_REPO": f"file://{source}",
+                "AGENT_CLI_TOKEN": "synthetic-token",
+            },
+            capture_output=True,
+            text=True,
+        )
+        assert fetched.returncode == 0, fetched.stderr
+        encoded = base64.b64encode(b"x-access-token:synthetic-token").decode()
+        kept = [fetched.stdout, fetched.stderr, (mirror / "config").read_text()]
+        assert not [text for text in kept if "synthetic-token" in text or encoded in text]
+
+        built = subprocess.run(
+            [str(root / "scripts/build_reviewer_image.sh"), "example:tag"],
+            env={
+                **base,
+                "AGENT_CLI_REPO": str(mirror),
+                "REVIEWER_MANIFEST": str(work / "manifest.json"),
+                "DOCKER_LOG": str(work / "docker.log"),
+                "SEEN": str(work / "seen"),
+                "AGENT_CLI_BUILDX_ARGS": "--cache-to scope=agent-cli",
+                "BUILDX_ARGS": "--cache-to scope=image",
+            },
+            capture_output=True,
+            text=True,
+        )
+        assert built.returncode == 0, built.stderr
+        # The resolved commit's tree, with no Git metadata.
+        assert (work / "seen").read_text() == f"{content}Cargo.toml\n"
+        _, programs, image = (work / "docker.log").read_text().split("--- build\n")
+        assert "agent-cli-src=" in programs and "scope=agent-cli" in programs
+        assert "--target\nagent-cli-programs\n" in programs
+        assert "agent-cli-src=" not in image and "scope=agent-cli" not in image
+        assert "agent-cli-programs=" in image and "scope=image" in image
+        assert f"AGENT_CLI_REVISION={revision}\n" in image
+
+
+def test_only_the_fetch_step_gets_the_private_source_token():
+    root = Path(__file__).resolve().parents[1]
+    guard = "github.event.pull_request.head.repo.full_name"
+    for name, job in (("release.yml", "build-and-push"), ("reviewer-image.yml", "build")):
+        workflow = yaml.safe_load((root / ".github/workflows" / name).read_text())
+        steps = workflow["jobs"][job]["steps"]
+        mint = next(step for step in steps if step.get("id") == "agent-cli-token")
+        assert re.search(r"@[0-9a-f]{40}$", mint["uses"])
+        assert mint["with"]["repositories"] == "kory-app"
+        permissions = {k: v for k, v in mint["with"].items() if k.startswith("permission-")}
+        assert permissions == {"permission-contents": "read"}
+        users = [step["name"] for step in steps if "steps.agent-cli-token" in json.dumps(step)]
+        assert users == ["Fetch the agent CLI source"]
+        build = next(step for step in steps if "build_reviewer_image.sh" in step.get("run", ""))
+        assert build["env"]["AGENT_CLI_REPO"] == "${{ runner.temp }}/agent-cli.git"
+        # mode=max would export the steps that read the private source.
+        assert "mode=min,scope=agent-cli" in build["env"]["AGENT_CLI_BUILDX_ARGS"]
+        assert "mode=max" not in build["env"]["AGENT_CLI_BUILDX_ARGS"]
+        assert "pull_request_target" not in workflow[True]
+    # Forks and Dependabot run a job that names no secret.
+    jobs = yaml.safe_load((root / ".github/workflows/reviewer-image.yml").read_text())["jobs"]
+    assert f"{guard} == github.repository" in jobs["build"]["if"]
+    assert "github.actor != 'dependabot[bot]'" in jobs["build"]["if"]
+    public = jobs["build-without-agent-cli"]
+    assert f"{guard} != github.repository" in public["if"]
+    assert "github.actor == 'dependabot[bot]'" in public["if"]
+    assert "secrets." not in json.dumps(public)
+    assert "audit_public_image.py --image" in json.dumps(public)
 
 
 def test_resolver_rejects_unusable_overrides(tmp_path):

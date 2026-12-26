@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Fetch the agent CLI source for scripts/build_reviewer_image.sh.
+#
+#   scripts/fetch_agent_cli.sh <directory>
+#
+# Writes a bare repository that holds the newest main commit, plus the commit
+# an `agent_cli=<sha>` override names. Build from it with
+# `AGENT_CLI_REPO=<directory>`. A workflow runs this as a step of its own, so
+# the read token is never in the environment of a step that builds code.
+#
+# Environment:
+#   AGENT_CLI_TOKEN     read token for the source repository. Unset, Git uses
+#                       the access it already has.
+#   AGENT_CLI_REPO      Git URL to fetch (default: the Kory App repository)
+#   REVIEWER_OVERRIDES  the overrides the build will get
+set -euo pipefail
+
+dest="${1:?usage: $0 <directory>}"
+repo="${AGENT_CLI_REPO:-https://github.com/hickoryai/kory-app}"
+export GIT_TERMINAL_PROMPT=0
+
+refs=("+refs/heads/main:refs/heads/main")
+for pin in ${REVIEWER_OVERRIDES:-}; do
+  case "$pin" in
+    agent_cli=*) refs+=("${pin#agent_cli=}") ;;
+  esac
+done
+
+git init --quiet --bare "$dest"
+# The build fetches one commit by its hash, which may not be the tip of main.
+git -C "$dest" config uploadpack.allowAnySHA1InWant true
+if [ -n "${AGENT_CLI_TOKEN:-}" ]; then
+  # Through the environment of this process alone: not in an argument, a URL
+  # or a file.
+  GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'x-access-token:%s' "$AGENT_CLI_TOKEN" | base64 --wrap=0)"
+  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0
+fi
+git -C "$dest" fetch --quiet --depth 1 "$repo" "${refs[@]}"
+echo "agent CLI source: $(git -C "$dest" rev-parse refs/heads/main)"

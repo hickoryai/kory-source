@@ -6,6 +6,9 @@ name: Reviewer image
 # reviewer. The image is never pushed. Runs on changes to the image or the
 # reviewer, and on demand to check that the newest upstream versions still
 # build.
+#
+# A fork's or Dependabot's pull request gets no secrets, so it cannot read the
+# private agent CLI source. Its job checks everything else.
 on:
   pull_request:
     branches: [main]
@@ -17,6 +20,7 @@ on:
       - ui/mira/package-lock.json
       - scripts/audit_public_image.py
       - scripts/build_reviewer_image.sh
+      - scripts/fetch_agent_cli.sh
       - scripts/resolve_reviewer_deps.py
       - scripts/smoke_reviewer_image.sh
       - src/mira/auto_review/**
@@ -41,6 +45,10 @@ concurrency:
 
 jobs:
   build:
+    if: >-
+      github.event_name != 'pull_request'
+      || (github.event.pull_request.head.repo.full_name == github.repository
+      && github.actor != 'dependabot[bot]')
     runs-on: ubuntu-latest
     timeout-minutes: 150
     steps:
@@ -58,10 +66,35 @@ jobs:
       - name: Expose the Actions cache to buildx
         uses: crazy-max/ghaction-github-runtime@v4
 
+      # The agent CLI source is private. GITHUB_TOKEN cannot read it.
+      # The app is installed on that one repository with read-only contents, and
+      # the token lasts an hour. Only the fetch step gets it.
+      - name: Mint a read token for the agent CLI source
+        id: agent-cli-token
+        # Pinned to a commit: this action handles the app's private key.
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.KORY_APP_READER_CLIENT_ID }}
+          private-key: ${{ secrets.KORY_APP_READER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: kory-app
+          permission-contents: read
+
+      - name: Fetch the agent CLI source
+        env:
+          AGENT_CLI_TOKEN: ${{ steps.agent-cli-token.outputs.token }}
+          REVIEWER_OVERRIDES: ${{ inputs.overrides }}
+        run: scripts/fetch_agent_cli.sh "$RUNNER_TEMP/agent-cli.git"
+
       - name: Build with the newest bundled dependencies
         env:
           REVIEWER_OVERRIDES: ${{ inputs.overrides }}
           REVIEWER_MANIFEST: /tmp/reviewer-manifest.json
+          AGENT_CLI_REPO: ${{ runner.temp }}/agent-cli.git
+          # mode=min: this cache must never hold a step that read the source.
+          AGENT_CLI_BUILDX_ARGS: >-
+            --cache-from type=gha,scope=agent-cli
+            --cache-to type=gha,mode=min,scope=agent-cli
           BUILDX_ARGS: >-
             --cache-from type=gha,scope=reviewer-image
             --cache-to type=gha,mode=max,scope=reviewer-image
@@ -78,3 +111,39 @@ jobs:
           docker save kory-source:reviewer-ci -o /tmp/candidate.tar
           python3 scripts/audit_public_image.py --image /tmp/candidate.tar
           rm -f /tmp/candidate.tar
+
+  build-without-agent-cli:
+    name: build (no private source)
+    if: >-
+      github.event_name == 'pull_request'
+      && (github.event.pull_request.head.repo.full_name != github.repository
+      || github.actor == 'dependabot[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      # Every agent package has to install and answer `--version`.
+      - name: Build the agent packages at their newest versions
+        run: |
+          set -euo pipefail
+          python3 scripts/resolve_reviewer_deps.py --output /tmp/manifest.json \
+            --override agent_cli=0000000000000000000000000000000000000000
+          args=()
+          while IFS= read -r arg; do args+=(--build-arg "$arg"); done \
+            < <(python3 scripts/resolve_reviewer_deps.py --build-args /tmp/manifest.json)
+          docker buildx build --target agents "${args[@]}" .
+
+      - name: Build the image without the agent CLI
+        run: docker buildx build --load --provenance=false --sbom=false --tag kory-source:public-ci .
+
+      - name: Audit image configuration, history, and all layers
+        run: |
+          docker save kory-source:public-ci -o /tmp/candidate.tar
+          python3 scripts/audit_public_image.py --image /tmp/candidate.tar
+
+      - name: Say what was not checked
+        run: |
+          echo "::warning::The agent CLI and the reviewer smoke test were not run. After a review, a person with write access must run the Reviewer image workflow on this change from a branch in this repository."

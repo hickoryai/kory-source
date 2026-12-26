@@ -652,7 +652,8 @@ Fork-owned files:
   `start_local_reviewer`) and `src/mira/auto_review/runner.py` (starts and
   stops it with the executor);
 - `Dockerfile`, `scripts/resolve_reviewer_deps.py`,
-  `scripts/build_reviewer_image.sh`, `scripts/smoke_reviewer_image.sh`,
+  `scripts/build_reviewer_image.sh`, `scripts/fetch_agent_cli.sh`,
+  `scripts/smoke_reviewer_image.sh`,
   `scripts/update_dependencies.sh`, `scripts/audit_public_image.py` (the
   reviewed-string exception for the two rebuilt programs), and the release
   and reviewer-image workflows;

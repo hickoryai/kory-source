@@ -178,7 +178,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The bundled agent CLI is built from Kory App.** `kory` and its resource
   helper come from one build of the newest Kory App commit, not the archived CLI
   repository. That source is private, so the machine that builds the image needs
-  read access to it. The build log no longer shows compiler messages, which quote
+  read access to it. The workflows mint a one-hour read token for that repository
+  alone from the `KORY_APP_READER_CLIENT_ID` variable and the
+  `KORY_APP_READER_PRIVATE_KEY` secret. Pull requests from forks and Dependabot
+  get no token and check the rest of the image. The build log no longer shows compiler messages, which quote
   source lines. The image audit now rejects a `kory` that names the archived
   repository.
 - **Review blocks behavior nobody asked for.** New behavior that no person asked for or

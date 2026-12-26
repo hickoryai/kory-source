@@ -66,6 +66,12 @@ RUN --mount=type=bind,from=agent-cli-src,target=/src,rw \
          && install -m 0755 /target/release/kory /target/release/router-resource-run /out/; \
        fi
 
+# Only the programs. scripts/build_reviewer_image.sh builds this stage first and
+# passes the result back as the named context `agent-cli-programs`, so the image
+# build and its exported cache never see the source tree.
+FROM scratch AS agent-cli-programs
+COPY --from=agent-cli-build /out/ /
+
 # ── ACP agents ────────────────────────────────────────────────────
 # The Codex CLI serves the optional codex-cli backend and is always installed.
 # REVIEWER_AGENTS=1 adds the agents the router's presets launch: the Claude
@@ -133,7 +139,7 @@ COPY --from=agents /agents/bin/ /usr/local/bin/
 COPY --from=agents /agents/versions/ /etc/kory-source/agent-versions/
 
 # The reviewer programs. The copy is empty in a plain build.
-COPY --from=agent-cli-build /out/ /usr/local/bin/
+COPY --from=agent-cli-programs / /usr/local/bin/
 
 # What this image was built from. A release passes every value; a plain
 # build records `unset` for the reviewer programs. The file is what
