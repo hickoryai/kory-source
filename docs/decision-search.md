@@ -83,6 +83,9 @@ the best in Python from their matching words, the same way on SQLite, Postgres
 and MySQL. Cursors work as before. If the ranked results change between pages,
 restart the search.
 
+On Postgres that first count of a wide scope normally runs in the server's own
+memory; see [Matching in memory](#matching-in-memory).
+
 Every write of a decision's text reindexes it in the same transaction. The
 registry jobs check every minute for decisions the index does not have, or
 has at an older `updated_at`, and index them in short batches. These are rows
@@ -122,6 +125,60 @@ Postgres and MySQL statements have a three-second deadline. SQLite reads also
 interrupt statements when the request budget expires. A timed-out read keeps
 its slot until the reader exits so retries cannot build up behind a slow query.
 Their replies are built on their own threads, not the shared pool.
+
+### Matching in memory
+
+Counting the matches of a topic of 20 words reads most of the word index. On Postgres
+13 or later each server keeps a compact copy of that index, one bit or one number per
+word and decision, and counts there (`mira.registry.search_postings`, migration 049).
+Only the count moves: the database still applies the scope, access and order, so the
+results, their order and the totals are the same.
+
+A copy is one snapshot of the index. Triggers on `registry_search_words` record the
+decisions that each later transaction changes, in `registry_search_changes`. A search
+reads the changes its own snapshot shows, leaves those decisions out of the copy and
+counts them from the index rows. The search uses the database's count instead whenever
+the copy might not be exact, and says why in the log line:
+
+| `matcher=` | `reason=` | Meaning |
+|---|---|---|
+| `memory` | `exact` | Counted in memory. |
+| `memory` | `widening` | The same, then a second read in the database, because the scope or hidden words took too many of the best. |
+| `sql` | `scope` | The scope is narrow, or the server is SQLite or MySQL. |
+| `sql` | `backend` | This process keeps no copy. |
+| `sql` | `loading` | The first copy is not built yet. |
+| `sql` | `disabled` | The switch below is off. |
+| `sql` | `memory_limit` | There is too little memory, or the copy would be over 192 MiB. |
+| `sql` | `snapshot` | The search began before the copy was published. |
+| `sql` | `overflow` | 1,024 decisions or more changed since the copy. |
+| `sql` | `pruned` | A change the copy may need was deleted. No new copy is built while it would be refused for the same reason. |
+| `sql` | `ties` | More than 50,000 decisions match equally well. |
+| `sql` | `tracking` | The index was truncated or a trigger was missing or switched off. |
+| `sql` | `words`, `error` | A query word the index cannot hold, or a read that failed. |
+
+A separate process with low priority and one connection builds the copy into a file that
+the server only maps, so no request waits for a build. It works for 5 ms, then sleeps for
+5 ms, and may use 768 MiB. A server builds no copy, and drops the one it has, when its
+container uses 6 GiB or 75% of its limit, whichever is lower. After an overflow a new copy
+is built once the index has been quiet for 30 seconds, or after 5 minutes of writes that
+do not stop. An import in bulk can so keep searches on the database's count for a while.
+
+The registry jobs delete changes older than a day. The database needs a sort order in
+which a range of words is the words with one prefix: `C`, `POSIX` or English from the
+operating system's library. With any other, the copy is not built.
+
+To count in the database again without a release, run this on the registry's database.
+Setting it to 1 turns the copy on again.
+
+```sql
+UPDATE registry_split_state SET value = 0 WHERE name = 'search_memory_enabled';
+```
+
+A release before migration 049 does not start on a database that has it, as with every
+migration. On Postgres 12 the migration leaves the copy out, also after a later upgrade of
+the server: searches count in the database there. After a dump is restored into a new server, whose transaction numbers start
+again, empty `registry_search_changes` and set `pruned` to `'0'` in
+`registry_search_memory`. Until then searches count in the database.
 
 ### Words a reader may not see
 

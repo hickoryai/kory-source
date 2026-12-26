@@ -463,9 +463,15 @@ async def _run_server_jobs(interval: float, initial_delay: float) -> None:
             else None
         )
     )
+    # Wide decision searches match words in this server's memory once a copy is built.
+    from mira.registry import search_postings
+
+    stop_copy = search_postings.start(registry.db) if registry is not None else None
     try:
         await _run_registry_jobs(registry, interval, initial_delay)
     finally:
+        if stop_copy is not None:
+            await asyncio.to_thread(stop_copy)
         cleanup_task.cancel()
         await asyncio.gather(cleanup_task, return_exceptions=True)
 

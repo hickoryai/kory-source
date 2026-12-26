@@ -95,9 +95,23 @@ def _search_count_indexes(db: Any) -> None:
     search_words.mark_filled(db, 0.0)
 
 
+def _search_copy(db: Any) -> None:
+    """The change log that lets a server match words in memory (migration 049)."""
+    from mira.registry import search_postings
+
+    if not db.postgres:
+        return
+    # Older servers have no 64-bit transaction ids. Without the flag they match in SQL.
+    if int(db.execute("SELECT current_setting('server_version_num')")[0][0]) < 130000:
+        return
+    for statement in search_postings.SCHEMA:
+        db.execute(statement)
+
+
 STEPS: dict[int, Callable[[Any], None]] = {
     20: _search_words_on_empty,
     46: _search_count_indexes,
+    49: _search_copy,
 }
 _FILE = re.compile(r"^(?P<version>\d{3})_(?P<name>[a-z0-9_]+)\.sql$")
 

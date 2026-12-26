@@ -1,0 +1,696 @@
+"""Matching words in memory gives exactly what the database gives (HAI-16668)."""
+
+from __future__ import annotations
+
+import logging
+import random
+import tempfile
+import threading
+import time
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+import pytest
+
+import mira.registry as registry_pkg
+from mira.registry import search_postings, search_words
+from mira.registry.db import RegistryDB
+from mira.registry.search_postings import Copy, Keeper
+from mira.registry.service import Registry
+from tests import registry_policy as rp
+from tests import test_search_count as counting
+from tests.server_db import BACKENDS, fresh_database
+
+GIB = 1024**3
+STEMS = ["release", "audit", "queue", "gauge", "win", "lab", "check", "absent", "a"]
+FIRST = counting.FIRST
+
+
+@pytest.fixture
+def reg(request, tmp_path, monkeypatch):
+    monkeypatch.setattr(search_postings, "memory_use", lambda: (0, 6 * GIB))
+    search_words._filled_cache.clear()
+    search_words._ready_cache.clear()
+
+    def opened(**where):
+        found = Registry(RegistryDB(**where))
+        for i in range(60):
+            counting._add(found, i)
+        return found
+
+    with rp.policy():
+        if getattr(request, "param", "postgres") == "sqlite":
+            found = opened(path=str(tmp_path / "registry.db"))
+            yield found
+            found.db.close()
+            return
+        with fresh_database(getattr(request, "param", "postgres")) as url:
+            found = opened(url=url)
+            yield found
+            found.db.close()
+
+
+def _copy(db: RegistryDB) -> Copy:
+    """A copy built in this process, and used by searches on ``db`` from now on."""
+    keeper = search_postings._KEEPERS[db] = Keeper(db)
+    with tempfile.TemporaryFile() as out:
+        search_postings.build(db._url, out)
+        keeper.copy = Copy(out)
+    return keeper.copy
+
+
+def _write(db: RegistryDB, sql: str, params: tuple = ()) -> None:
+    db.execute(sql, params)
+
+
+def _by_sql(db: RegistryDB, stems: list[str], wanted: int) -> tuple[dict[str, int], int]:
+    union = " UNION ALL ".join(
+        f"SELECT object_id, {i} AS term FROM {search_words.WORDS} WHERE word >= ? AND word <= ?"  # noqa: S608
+        for i in range(len(stems))
+    )
+    rows = db.execute(
+        f"SELECT object_id, COUNT(DISTINCT term) FROM ({union}) m GROUP BY object_id",  # noqa: S608
+        [v for stem in stems for v in search_words.word_range(stem)],
+    )
+    hits = sorted((count for _, count in rows), reverse=True)
+    least = hits[min(wanted, len(hits)) - 1] if hits else 0
+    return {i: n for i, n in rows if n >= least}, len(rows)
+
+
+def _same(db: RegistryDB, stems: list[str], wanted: int, reason: str = "exact") -> None:
+    """In one snapshot, memory and SQL find the same decisions with the same counts."""
+    with db.reader() as reader, reader.transaction(snapshot=True):
+        _same_here(reader, stems, wanted, reason)
+
+
+def _same_here(reader: RegistryDB, stems: list[str], wanted: int, reason: str = "exact") -> None:
+    found, why = search_postings.find(reader, stems, wanted)
+    assert why == reason
+    if reason != "exact":
+        assert found is None
+        return
+    assert len(found.ids) == len(set(found.ids))
+    assert (dict(zip(found.ids, found.hits, strict=True)), found.counted) == _by_sql(
+        reader, stems, wanted
+    )
+
+
+@contextmanager
+def _matchers(caplog):
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=search_words.logger.name):
+        seen: list[str] = []
+        yield seen
+        seen += [
+            r.getMessage().split("matcher=")[1]
+            for r in caplog.records
+            if "matcher=" in r.getMessage()
+        ]
+
+
+CHANGES = {
+    **counting.CHANGES,
+    "renamed": lambda reg: reg.db.execute(
+        f"UPDATE {search_words.WORDS} SET object_id = 'dec_renamed' WHERE object_id = ?",  # noqa: S608
+        (FIRST,),
+    ),
+    "one word changed": lambda reg: reg.db.execute(
+        f"UPDATE {search_words.WORDS} SET word = 'auditor' WHERE word = 'audit'"  # noqa: S608
+    ),
+    "index rows deleted": lambda reg: reg.db.execute(
+        f"DELETE FROM {search_words.WORDS} WHERE object_id = ?",  # noqa: S608
+        (FIRST,),
+    ),
+    "all indexed again": lambda reg: search_words.reindex(
+        reg.db, [r[0] for r in reg.db.execute("SELECT id FROM registry_decisions")]
+    ),
+}
+
+
+@pytest.mark.parametrize("change", CHANGES)
+def test_every_reader_gets_what_the_database_finds(reg, change, caplog):
+    _copy(reg.db)
+    CHANGES[change](reg)
+    with _matchers(caplog) as seen:
+        ours = counting._answers(reg)
+    assert "memory reason=exact" in seen
+    for wanted in (1, 7, 30, 1000):
+        _same(reg.db, STEMS, wanted)
+    search_postings._KEEPERS.pop(reg.db)
+    with _matchers(caplog) as seen:
+        assert ours == counting._answers(reg)
+    assert not any("memory" in line for line in seen)
+
+
+def test_random_words_ties_and_edits(reg):
+    rng = random.Random(16668)
+    vocabulary = [f"{a}{b}" for a in "abcdef" for b in ("", "a", "b1", "cab", "zz", "9")]
+    ids = [f"dec_{'x' * (i % 5)}{i}" for i in range(700)]
+
+    def rows(chosen: list[str]) -> None:
+        with reg.db.transaction():
+            reg.db.execute(
+                f"DELETE FROM {search_words.WORDS} WHERE object_id = ANY(?)",  # noqa: S608
+                (chosen,),
+            )
+            held = [(i, w) for i in chosen for w in rng.sample(vocabulary, rng.randint(0, 9))]
+            reg.db.execute(
+                f"INSERT INTO {search_words.WORDS} (object_id, word) "  # noqa: S608
+                "SELECT * FROM unnest(?::text[], ?::text[])",
+                ([i for i, _ in held], [w for _, w in held]),
+            )
+
+    rows(ids)
+    copy = _copy(reg.db)
+    for _ in range(25):
+        stems = rng.choices([*vocabulary, "abc", "q"], k=rng.randint(1, 26))
+        _same(reg.db, stems, rng.choice([1, 5, 40, 300, 5000]))
+        rows([*rng.sample(ids, 8), f"dec_new{rng.random()}"])
+    assert not copy.spent
+
+
+def test_a_search_older_than_the_copy_uses_the_database(reg):
+    with reg.db.reader() as before, before.transaction(snapshot=True):
+        assert before.execute("SELECT COUNT(*) FROM registry_decisions") == [(60,)]
+        CHANGES["index rows deleted"](reg)
+        copy = _copy_beside(reg.db, before)
+        _same_here(before, STEMS, 10, "snapshot")
+        assert not copy.spent
+    _same(reg.db, STEMS, 10)
+
+
+def _copy_beside(db: RegistryDB, reader: RegistryDB) -> Copy:
+    assert reader.wording_cache_key is db
+    return _copy(db)
+
+
+def test_writes_open_while_the_copy_is_read_are_counted_once_they_commit(reg):
+    import psycopg
+
+    with (
+        closing(psycopg.connect(reg.db._url)) as early,
+        closing(psycopg.connect(reg.db._url)) as late,
+    ):
+        early.execute(f"DELETE FROM {search_words.WORDS} WHERE object_id = %s", (FIRST,))  # noqa: S608
+        late.execute(
+            f"INSERT INTO {search_words.WORDS} (object_id, word) VALUES ('dec_late', 'audit')"  # noqa: S608
+        )
+        _copy(reg.db)
+        _same(reg.db, STEMS, 5)
+        with reg.db.reader() as reader, reader.transaction(snapshot=True):
+            _same_here(reader, STEMS, 1000)
+            late.commit()
+            # This snapshot does not see it. A newer one does.
+            _same_here(reader, STEMS, 1000)
+            _same(reg.db, STEMS, 1000)
+            early.commit()
+            _same(reg.db, STEMS, 1000)
+            _same_here(reader, STEMS, 1000)
+
+
+def test_a_rolled_back_write_changes_nothing(reg):
+    copy = _copy(reg.db)
+    with pytest.raises(RuntimeError), reg.db.transaction():
+        CHANGES["index rows deleted"](reg)
+        raise RuntimeError
+    with reg.db.reader() as reader, reader.transaction(snapshot=True):
+        assert copy.check(reader) == ("", [])
+
+
+def _age(reg: Registry, seconds: float) -> None:
+    reg.db.execute("UPDATE registry_search_changes SET changed_at = changed_at - ?", (seconds,))
+
+
+DAY = search_postings.KEEP_CHANGES_SECONDS
+
+
+def _resolved(reg: Registry) -> None:
+    """Wait for writes open anywhere on the server: a copy counts from the oldest of them."""
+    newest = "(SELECT xid FROM registry_search_changes ORDER BY xid DESC LIMIT 1)"
+    for _ in range(3000):
+        if reg.db.execute(f"SELECT pg_snapshot_xmin(pg_current_snapshot()) > {newest}")[0][0]:  # noqa: S608
+            return
+        time.sleep(0.01)
+    raise AssertionError("a write stayed open")
+
+
+def test_pruning_refuses_only_a_copy_that_needed_the_rows(reg, monkeypatch):
+    monkeypatch.setattr(search_postings, "_PRUNE_BATCH", 7)
+    _age(reg, DAY + 60)
+    _resolved(reg)
+    copy = _copy(reg.db)
+    # Every pruned change is in the copy.
+    assert search_postings.prune(reg.db, time.time()) == 60
+    _same(reg.db, STEMS, 10)
+    CHANGES["index rows deleted"](reg)
+    # Fresh rows stay.
+    assert search_postings.prune(reg.db, time.time()) == 0
+    _same(reg.db, STEMS, 10)
+    _age(reg, DAY + 60)
+    with reg.db.reader() as reader, reader.transaction(snapshot=True):
+        _same_here(reader, STEMS, 10)
+        assert search_words.catch_up(reg.db)["indexed"] == 0
+        assert reg.db.execute("SELECT COUNT(*) FROM registry_search_changes") == [(0,)]
+        # The older snapshot still has the row and the former floor.
+        _same_here(reader, STEMS, 10)
+    _same(reg.db, STEMS, 10, "pruned")
+    assert copy.spent == "pruned"
+    CHANGES["one word changed"](reg)
+    _resolved(reg)
+    _copy(reg.db)
+    _same(reg.db, STEMS, 10)
+
+
+def test_a_change_that_commits_after_a_day_is_not_lost_to_pruning(reg):
+    import psycopg
+
+    with closing(psycopg.connect(reg.db._url)) as slow:
+        slow.execute(f"DELETE FROM {search_words.WORDS} WHERE object_id = %s", (FIRST,))  # noqa: S608
+        slow.execute(
+            "UPDATE registry_search_changes SET changed_at = 1 WHERE object_id = %s", (FIRST,)
+        )
+        _copy(reg.db)
+        # A newer change is pruned first, while the old one is still open.
+        search_postings.prune(reg.db, time.time())
+        _same(reg.db, STEMS, 10)
+        slow.commit()
+    _same(reg.db, STEMS, 10)
+    assert search_postings.prune(reg.db, time.time()) >= 1
+    _same(reg.db, STEMS, 10, "pruned")
+
+
+@pytest.mark.parametrize("how", ["truncated", "not tracked for a while", "trigger missing"])
+def test_a_change_that_was_not_recorded_refuses_the_copy(reg, how):
+    copy = _copy(reg.db)
+    words = search_words.WORDS
+    if how == "truncated":
+        reg.db.execute(f"TRUNCATE {words}")
+    elif how == "trigger missing":
+        reg.db.execute(f"DROP TRIGGER {words}_deleted ON {words}")
+    else:
+        reg.db.execute(f"ALTER TABLE {words} DISABLE TRIGGER USER")
+        CHANGES["index rows deleted"](reg)
+        for name, _, _ in search_postings._TRIGGERS:
+            reg.db.execute(f"ALTER TABLE {words} ENABLE ALWAYS TRIGGER {words}_{name}")
+    _same(reg.db, STEMS, 10, "tracking")
+    assert copy.spent == "tracking"
+    if how == "trigger missing":
+        with pytest.raises(RuntimeError, match="not tracked"):
+            _copy(reg.db)
+    else:
+        _copy(reg.db)
+        _same(reg.db, STEMS, 10)
+
+
+def test_a_truncate_that_an_older_search_cannot_see_refuses_the_copy(reg):
+    """The search's snapshot is from before it, and yet the SQL finds an empty table."""
+    _copy(reg.db)
+    with reg.db.reader() as reader, reader.transaction(snapshot=True):
+        assert reader.execute("SELECT COUNT(*) FROM registry_decisions") == [(60,)]
+        reg.db.execute(f"TRUNCATE {search_words.WORDS}")
+        assert _by_sql(reader, STEMS, 10) == ({}, 0)
+        _same_here(reader, STEMS, 10, "tracking")
+
+
+def test_a_truncate_waits_for_a_search_that_uses_the_copy(reg):
+    import psycopg
+
+    _copy(reg.db)
+    with (
+        closing(psycopg.connect(reg.db._url, autocommit=True)) as other,
+        reg.db.reader() as reader,
+        reader.transaction(snapshot=True),
+    ):
+        _same_here(reader, STEMS, 10)
+        other.execute("SET lock_timeout = 50")
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            other.execute(f"TRUNCATE {search_words.WORDS}")
+        _same_here(reader, STEMS, 10)
+
+
+def test_too_many_equal_matches_are_left_to_the_database(reg, monkeypatch):
+    before = counting._answers(reg)
+    copy = _copy(reg.db)
+    monkeypatch.setattr(search_postings, "MAX_FOUND", 59)
+    monkeypatch.setattr(Copy, "_id", lambda self, n: pytest.fail("a match was read"))
+    _same(reg.db, ["audit"], 1, "ties")
+    monkeypatch.undo()
+    monkeypatch.setattr(search_postings, "MAX_FOUND", 60)
+    _same(reg.db, ["audit"], 1)
+    assert counting._answers(reg) == before and not copy.spent
+
+
+def test_a_long_match_stops_at_the_deadline(reg):
+    from mira.registry.db import DecisionSearchTimeout
+
+    copy = _copy(reg.db)
+    asked = []
+
+    def check() -> None:
+        asked.append(1)
+        if len(asked) == 3:
+            raise DecisionSearchTimeout
+
+    with pytest.raises(DecisionSearchTimeout):
+        copy.best(["a", "r", "q"], 10, [], {}, check)
+
+
+def test_a_session_that_replays_rows_is_recorded_too(reg):
+    _copy(reg.db)
+    with reg.db.transaction():
+        reg.db.execute("SET LOCAL session_replication_role = replica")
+        CHANGES["index rows deleted"](reg)
+    _same(reg.db, STEMS, 10)
+
+
+def test_the_switch_works_in_each_snapshot_without_a_restart(reg):
+    copy = _copy(reg.db)
+
+    def switch(value: int) -> None:
+        reg.db.execute(
+            "UPDATE registry_split_state SET value = ? WHERE name = 'search_memory_enabled'",
+            (value,),
+        )
+
+    switch(0)
+    _same(reg.db, STEMS, 10, "disabled")
+    switch(1)
+    _same(reg.db, STEMS, 10)
+    assert not copy.spent
+    reg.db.execute("DELETE FROM registry_split_state WHERE name = 'search_memory_enabled'")
+    _same(reg.db, STEMS, 10, "disabled")
+
+
+def test_a_failed_probe_leaves_the_search_working(reg, caplog):
+    before = counting._answers(reg)
+    _copy(reg.db)
+    reg.db.execute("DROP TABLE registry_search_changes CASCADE")
+    with _matchers(caplog) as seen:
+        assert counting._answers(reg) == before
+    assert "sql reason=error" in seen
+
+
+def test_a_copy_that_cannot_be_read_leaves_the_search_working(reg, monkeypatch, caplog):
+    before = counting._answers(reg)
+    _copy(reg.db)
+    monkeypatch.setattr(Copy, "_holders", lambda self, stem, check: self._map[0].missing)
+    with _matchers(caplog) as seen:
+        assert counting._answers(reg) == before
+    assert "sql reason=error" in seen
+
+
+def test_a_probe_that_runs_out_of_time_ends_the_search(reg, monkeypatch):
+    import psycopg
+
+    _copy(reg.db)
+
+    def slow(self, db):
+        db._conn.execute("SET LOCAL statement_timeout = 20")
+        db.execute("SELECT pg_sleep(5)")
+
+    monkeypatch.setattr(Copy, "check", slow)
+    with (
+        pytest.raises(psycopg.errors.QueryCanceled),
+        reg.db.reader() as reader,
+        reader.transaction(snapshot=True),
+    ):
+        search_postings.find(reader, STEMS, 10)
+
+
+def test_a_query_word_the_index_cannot_hold_uses_the_database(reg):
+    _copy(reg.db)
+    _same(reg.db, ["caf\u00e9"], 10, "words")
+    _same(reg.db, ["z" * 48, "9"], 10)
+
+
+@pytest.mark.parametrize("reg", [b for b in BACKENDS if b.id != "postgres"], indirect=True)
+def test_other_databases_never_look_for_a_copy(reg, monkeypatch, caplog):
+    seen = counting._sql(monkeypatch)
+    search_postings.start(reg.db)()
+    with _matchers(caplog) as matchers:
+        assert counting._answers(reg)
+    search_words.catch_up(reg.db)
+    assert set(matchers) == {"sql reason=scope"}
+    assert not any("registry_search_c" in sql or "pg_" in sql for sql in seen)
+    names = "registry_search_changes", "registry_search_copies", "search_memory_enabled"
+    assert not reg.db.execute("SELECT 1 FROM registry_split_state WHERE name = ?", names[2:])
+
+
+# ── building, dropping and replacing ──────────────────────────────────
+
+
+def _settle(keeper: Keeper, now: float) -> None:
+    """Two polls: one may drop the copy, the next may build."""
+    keeper.step(now)
+    keeper.step(now)
+
+
+def test_the_builder_process_and_a_second_server(reg):
+    keeper = search_postings._KEEPERS[reg.db] = Keeper(reg.db)
+    _same(reg.db, STEMS, 10, "loading")
+    keeper.step(0.0)
+    assert (keeper.copy.decisions, keeper.copy.spent) == (60, "")
+    _same(reg.db, STEMS, 10)
+    other = Registry(RegistryDB(url=reg.db._url))
+    try:
+        _copy(other.db)
+        counting._change(other, FIRST, body="Nothing in common.", title="Other")
+        counting._add(reg, 100)
+        for db in (reg.db, other.db):
+            _same(db, STEMS, 10)
+            _same(db, STEMS, 1000)
+    finally:
+        other.db.close()
+
+
+def _touch(reg: Registry, count: int, offset: int = 0) -> None:
+    reg.db.execute(
+        f"INSERT INTO {search_words.WORDS} (object_id, word) "  # noqa: S608
+        "SELECT 'dec_bulk' || n, 'audit' FROM generate_series(?::int, ?::int) AS n",
+        (offset, offset + count - 1),
+    )
+
+
+def test_an_overflow_waits_for_quiet_and_then_builds_once(reg, monkeypatch):
+    monkeypatch.setattr(search_postings, "MAX_CHANGED", 50)
+    keeper = search_postings._KEEPERS[reg.db] = Keeper(reg.db)
+    keeper.step(0.0)
+    keeper.step(1.0)
+    first = keeper.copy
+    _touch(reg, 49)
+    _same(reg.db, STEMS, 10)
+    _touch(reg, 1, 49)
+    _same(reg.db, STEMS, 10, "overflow")
+    # Found without a search, too.
+    first.spent = ""
+    keeper.step(100.0)
+    assert (keeper.copy, keeper.reason) == (None, "overflow")
+    _touch(reg, 1, 50)
+    keeper.step(120.0)
+    keeper.step(149.0)
+    _same(reg.db, STEMS, 10, "overflow")
+    del first
+    keeper.step(150.0)
+    assert keeper.copy is not None
+    _same(reg.db, STEMS, 1000)
+
+
+def test_writes_that_never_stop_delay_a_new_copy_only_so_long(reg, monkeypatch):
+    monkeypatch.setattr(search_postings, "MAX_CHANGED", 50)
+    keeper = search_postings._KEEPERS[reg.db] = Keeper(reg.db)
+    keeper.step(0.0)
+    keeper.step(1.0)
+    search_words.reindex(
+        reg.db, [r[0] for r in reg.db.execute("SELECT id FROM registry_decisions")]
+    )
+    builds = []
+    build = keeper._build
+    monkeypatch.setattr(keeper, "_build", lambda: builds.append(now) or build())
+    now = 0.0
+    for now in range(10, 700, 10):
+        _touch(reg, 10, now)
+        keeper.step(float(now))
+        _same(reg.db, STEMS, 10, "exact" if keeper.copy else "overflow")
+    assert builds[0] == 310
+    # That copy overflowed as well, so there is another once the writes settle.
+    _settle(keeper, 2000.0)
+    _settle(keeper, 2031.0)
+    assert keeper.copy is not None
+    _same(reg.db, STEMS, 1000)
+
+
+def test_an_import_in_bulk_through_the_registry(reg, monkeypatch):
+    monkeypatch.setattr(search_postings, "MAX_CHANGED", 20)
+    keeper = search_postings._KEEPERS[reg.db] = Keeper(reg.db)
+    keeper.step(0.0)
+    keeper.step(1.0)
+    for i in range(200, 230):
+        counting._add(reg, i)
+    ours = counting._answers(reg)
+    _settle(keeper, 10.0)
+    _settle(keeper, 41.0)
+    assert keeper.copy is not None
+    assert counting._answers(reg) == ours
+    _same(reg.db, STEMS, 10)
+
+
+def _counted_builds(keeper: Keeper, monkeypatch) -> list[int]:
+    builds: list[int] = []
+    build = keeper._build
+    monkeypatch.setattr(keeper, "_build", lambda: builds.append(1) or build())
+    return builds
+
+
+def test_no_copy_is_built_that_pruning_already_refuses(reg, monkeypatch):
+    keeper = search_postings._KEEPERS[reg.db] = Keeper(reg.db)
+    builds = _counted_builds(keeper, monkeypatch)
+    # As after a dump is restored into a new server.
+    reg.db.execute("UPDATE registry_search_memory SET pruned = '900000000000'")
+    for now in range(0, 2000, 100):
+        keeper.step(float(now))
+        _same(reg.db, STEMS, 10, "pruned")
+    assert not builds
+    reg.db.execute("UPDATE registry_search_memory SET pruned = '0'")
+    keeper.step(2000.0)
+    assert len(builds) == 1
+    _same(reg.db, STEMS, 10)
+
+
+def test_a_copy_refused_at_its_first_check_is_not_replaced_at_once(reg, monkeypatch):
+    monkeypatch.setattr(search_postings, "MAX_CHANGED", 50)
+    # Changes by transactions this server has not reached, also from a dump.
+    reg.db.execute(
+        "INSERT INTO registry_search_changes SELECT '900000000000', 'dec_' || n, "
+        "EXTRACT(EPOCH FROM now()) FROM generate_series(1, 60) AS n"
+    )
+    keeper = search_postings._KEEPERS[reg.db] = Keeper(reg.db)
+    builds = _counted_builds(keeper, monkeypatch)
+    for now in range(0, 600, 5):
+        keeper.step(float(now))
+    assert len(builds) == 2
+    _same(reg.db, STEMS, 10, "overflow")
+
+
+def test_a_reader_keeps_the_old_copy_and_a_third_waits(reg):
+    keeper = search_postings._KEEPERS[reg.db] = Keeper(reg.db)
+    keeper.step(0.0)
+    reading = keeper.copy
+    reading.spent = "tracking"
+    _settle(keeper, 10.0)
+    assert keeper.copy is None
+    assert reading._holders("audit", lambda: None).bit_count() == 60
+    del reading
+    keeper.step(20.0)
+    assert keeper.copy is not None
+
+
+def test_memory_limits(reg, monkeypatch):
+    keeper = search_postings._KEEPERS[reg.db] = Keeper(reg.db)
+    for use in (None, (6 * GIB, 6 * GIB), (5.5 * GIB, 6 * GIB)):
+        monkeypatch.setattr(search_postings, "memory_use", lambda use=use: use)
+        keeper.step(0.0)
+        _same(reg.db, STEMS, 10, "memory_limit")
+    monkeypatch.setattr(search_postings, "memory_use", lambda: (0, 6 * GIB))
+    keeper.step(0.0)
+    _same(reg.db, STEMS, 10)
+    monkeypatch.setattr(search_postings, "memory_use", lambda: (6 * GIB, 6 * GIB))
+    keeper.step(0.0)
+    _same(reg.db, STEMS, 10, "memory_limit")
+    monkeypatch.setattr(search_postings, "MAX_COPY", 100)
+    with pytest.raises(search_postings._TooLarge):
+        _copy(reg.db)
+
+
+def test_a_build_ends_when_memory_runs_out_or_the_server_stops(reg, monkeypatch):
+    keeper = Keeper(reg.db)
+    uses = iter([(0, 6 * GIB)])
+    monkeypatch.setattr(search_postings, "memory_use", lambda: next(uses, None))
+    keeper.step(0.0)
+    assert (keeper.copy, keeper.reason) == (None, "memory_limit")
+    monkeypatch.setattr(search_postings, "memory_use", lambda: (0, 6 * GIB))
+    # A failed build is not tried again at once.
+    keeper.step(10.0)
+    assert keeper.copy is None
+    keeper.stopping.set()
+    keeper.step(1000.0)
+    assert (keeper.copy, keeper.reason) == (None, "loading")
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("version", [1, 2])
+def test_the_container_limit_is_read(tmp_path, monkeypatch, version, nested):
+    real = search_postings.Path
+    moved = {"/sys/fs/cgroup": tmp_path, "/proc/self/cgroup": tmp_path / "own"}
+    monkeypatch.setattr(search_postings, "Path", lambda p: moved.get(p) or real(p))
+    line = "0::/a/b" if version == 2 else "5:cpu:/x\n4:memory:/a/b"
+    (tmp_path / "own").write_text(line + "\n")
+    machine = search_postings.memory_use()
+    assert machine is None or machine[0] > 0
+    base = tmp_path if version == 2 else tmp_path / "memory"
+    names = (
+        ("memory.max", "memory.current", "inactive_file")
+        if version == 2
+        else ("memory.limit_in_bytes", "memory.usage_in_bytes", "total_inactive_file")
+    )
+
+    def group(folder: Path, limit: int | str, used: int) -> None:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / names[0]).write_text(f"{limit}\n")
+        (folder / names[1]).write_text(f"{used}\n")
+        (folder / "memory.stat").write_text(f"other 5\n{names[2]} {GIB}\n")
+
+    if not nested:
+        # The path is the host's and is not here.
+        group(base, 4 * GIB, 2 * GIB)
+        assert search_postings.memory_use() == (GIB, 3 * GIB)
+        group(base, 16 * GIB, 3 * GIB)
+        assert search_postings.memory_use() == (2 * GIB, 6 * GIB)
+        return
+    group(base, "max" if version == 2 else 2**63 - 4096, 90 * GIB)
+    group(base / "a" / "b", 16 * GIB, 3 * GIB)
+    assert search_postings.memory_use() == (2 * GIB, 6 * GIB)
+    # The group around it has less room.
+    group(base / "a", 8 * GIB, 6 * GIB)
+    assert search_postings.memory_use() == (5 * GIB, 6 * GIB)
+    # Other services there use more than 6 GiB, with much left.
+    group(base / "a", 64 * GIB, 11 * GIB)
+    assert search_postings.memory_use() == (2 * GIB, 6 * GIB)
+    # The own group has no limit.
+    group(base / "a" / "b", "max" if version == 2 else 2**63 - 4096, 3 * GIB)
+    assert search_postings.memory_use() == (2 * GIB, 6 * GIB)
+    group(base / "a" / "b", "max" if version == 2 else 2**63 - 4096, 8 * GIB)
+    assert search_postings.memory_use() == (7 * GIB, 6 * GIB)
+
+
+async def test_the_server_starts_and_stops_it(reg, monkeypatch):
+    monkeypatch.setattr(search_postings, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(registry_pkg, "get_registry", lambda create=True: reg)
+    built = threading.Event()
+
+    async def jobs(*_args):
+        import asyncio
+
+        for _ in range(3000):
+            if search_postings._KEEPERS[reg.db].copy is not None:
+                built.set()
+                return
+            await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(registry_pkg, "_run_registry_jobs", jobs)
+    await registry_pkg._run_server_jobs(1.0, 1.0)
+    assert built.is_set()
+    keeper = search_postings._KEEPERS[reg.db]
+    assert keeper.copy is None and not keeper.thread.is_alive()
+
+
+def test_no_address_reaches_the_command_line(reg, monkeypatch):
+    asked = []
+    popen = search_postings.subprocess.Popen
+    monkeypatch.setattr(
+        search_postings.subprocess,
+        "Popen",
+        lambda args, **kw: asked.append(args) or popen(args, **kw),
+    )
+    Keeper(reg.db).step(0.0)
+    assert asked and not any("postgres" in part for part in asked[0])
+    assert Path(asked[0][0]).name.startswith("python")
