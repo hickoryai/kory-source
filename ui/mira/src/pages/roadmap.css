@@ -331,3 +331,8 @@
 .rd .hbar { display: block; }
 /* The app shell's own scroller holds the page, so the views scroll inside it. */
 @media (max-width: 760px) { .rd .body.open { grid-template-columns: minmax(0, 1fr); } .rd .pnl { width: 100%; } }
+.rd .rpt { margin-top:8px }
+.rd .rpt form { display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin-top:8px }
+.rd .rpt label { display:grid;gap:3px;font-size:12px;color:var(--mute);min-width:0;flex:1 1 130px }
+.rd .rpt input,.rd .rpt select { height:30px;min-width:0;width:100%;padding:0 9px;border-radius:var(--r-ctl);border:1px solid var(--line-2);background:var(--fill);color:var(--ink);font-size:12.5px }
+.rd .rpt .apop { position:static;margin-top:8px }

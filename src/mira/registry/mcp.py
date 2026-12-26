@@ -42,6 +42,7 @@ from mira.registry import (
     process_map_place,
     process_map_tools,
     question_judgments,
+    roadmap_feed,
     roadmap_tools,
     search_rank,
     ticket_tools,
@@ -639,6 +640,7 @@ TOOLS = [
     *ticket_tools.TOOLS,
     *process_map_tools.TOOLS,
     *roadmap_tools.TOOLS,
+    *roadmap_feed.TOOLS,
 ]
 
 
@@ -1370,6 +1372,14 @@ async def _tool_reply(
     try:
         evidence = _tool_evidence(name, params, actor, claims)
         args = params.get("arguments") or {}
+        if name in roadmap_feed.TOOL_NAMES:
+            # The sender rule reads the token's claims, which `_call_tool` does not take.
+            from mira.registry import get_registry
+
+            sent = await _on_thread(
+                roadmap_feed.call_tool, get_registry(), name, args, actor, claims
+            )
+            return _tool_success(msg_id, sent)
         if name in _REVIEW_TOOLS and "repos" in (claims or {}):
             from mira.registry.agent_keys import repo_allowed
 

@@ -3,7 +3,7 @@
 
 import { createContext, useContext } from "react"
 
-import type { ChangeRow, ItemStateName, Measure, Person } from "@/lib/api/roadmap"
+import type { ChangeRow, ItemStateName, Measure, Person, Proof } from "@/lib/api/roadmap"
 
 export type ViewName = "over" | "init" | "ms" | "cal" | "graph" | "team"
 
@@ -171,4 +171,26 @@ export function weekLines(changes: ChangeRow[]): { text: string; tone: Tone }[] 
       })
   }
   return out.slice(0, 2)
+}
+
+/** The written level and the numbers a week must reach. */
+export function levelText(proof: Partial<Proof>): string {
+  const numbers =
+    proof.brands_needed && proof.uses_needed
+      ? `${plural(proof.brands_needed, "brand")}, ${plural(proof.uses_needed, "use")} each in a week`
+      : ""
+  return [proof.level, numbers].filter(Boolean).join(" · ")
+}
+
+/** Who uses a shipped item: brands of the latest week with any use. */
+export function usedBy(proof: Partial<Proof>): string {
+  const count = proof.brands_used?.length ?? 0
+  if (count) return proof.brands_total ? `${count} of ${proof.brands_total} brands` : plural(count, "brand")
+  return proof.records?.[proof.records.length - 1]?.used_by || "Nobody yet"
+}
+
+/** How old a fact of one day is. */
+export function ago(on: string, asOf: string): string {
+  const days = daysBetween(on, asOf)
+  return days <= 0 ? "today" : `${plural(days, "day")} ago`
 }

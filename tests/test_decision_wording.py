@@ -512,6 +512,12 @@ def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
         ("POST", "/api/registry/ticket-dispatch/pause"): [
             ("/api/registry/ticket-dispatch/pause", {"paused": True})
         ],
+        ("POST", "/api/registry/roadmap-proof"): [
+            ("/api/registry/roadmap-proof", {"roadmap": "library", "repo": REPO, "records": []})
+        ],
+        ("POST", "/api/registry/roadmap-values"): [
+            ("/api/registry/roadmap-values", {"roadmap": "library", "repo": REPO, "records": []})
+        ],
         ("PUT", "/api/registry/workstations/{workstation_id}/ticket-execution"): [
             (
                 "/api/registry/workstations/w-unknown/ticket-execution",
@@ -703,6 +709,8 @@ def _tool_cases(w) -> dict[str, list[dict]]:
         "record_user_test": [{"roadmap": "library"}],
         "record_milestone_decision": [{"roadmap": "library"}],
         "set_roadmap_measure": [{"roadmap": "library"}],
+        "record_roadmap_proof": [{"roadmap": "library", "repo": REPO, "records": []}],
+        "record_roadmap_value": [{"roadmap": "library", "repo": REPO, "records": []}],
         "place_work": [
             {"ticket": "ABC-2", "map": "acme", "job": "j1", "state": "suggested", "reason": "r"}
         ],
