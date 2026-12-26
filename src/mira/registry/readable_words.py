@@ -42,8 +42,10 @@ logger = logging.getLogger(__name__)
 
 _WORD = re.compile(r"[a-z0-9]+")
 # Answers kept for each database, the most recently used ones: those that serve
-# many readers, and those of one reader whose own words are in the decision.
-KEPT_SHARED = 100_000
+# many readers, and those of one reader whose own words are in the decision. The
+# first holds one for each decision, so it has to stay well above their number: a
+# search reads the texts of every match that has none. It only bounds the memory.
+KEPT_SHARED = 300_000
 KEPT_OWN = 20_000
 _WARM_BATCH = 250
 
@@ -63,6 +65,23 @@ class _Kept:
     def __init__(self) -> None:
         self.shared: OrderedDict[str, tuple] = OrderedDict()
         self.own: OrderedDict[tuple, tuple] = OrderedDict()
+        # Decisions whose shared answer made room for others, for the log only.
+        self.pushed_out: OrderedDict[str, None] = OrderedDict()
+
+    def missing(self, known: dict[str, tuple | None], stamps: dict, found: dict) -> dict[str, int]:
+        """How many of ``known`` have no answer in ``found``, by reason."""
+        why = dict.fromkeys(("new", "pushed_out", "no_stamp", "stamp", "wording"), 0)
+        for object_id, entry in known.items():
+            if object_id in found:
+                continue
+            stamp = stamps.get(object_id)
+            if entry is None:
+                why["pushed_out" if object_id in self.pushed_out else "new"] += 1
+            elif stamp is None:
+                why["no_stamp"] += 1
+            else:
+                why["wording" if entry[4] == stamp else "stamp"] += 1
+        return {f"missing_{reason}": count for reason, count in why.items()}
 
 
 _LOCK = threading.Lock()
@@ -121,10 +140,13 @@ class Reader:
             known = {i: kept.shared.get(i) for i in ids}
         with self.timer.part("kept"):
             shared = self._unchanged(known, stamps)
-        self.timer.add(kept=len(shared))
+        with _LOCK:
+            missing, stored = kept.missing(known, stamps, shared), len(kept.shared)
         with self.timer.part("texts"):
             infos = nobody.load(i for i in ids if i not in shared)
-        self.timer.add(read=len(infos))
+        self.timer.add(kept=len(shared), read=len(infos), **missing)
+        # Not added up: a search asks here more than once.
+        self.timer.counts["stored"] = stored
         with self.timer.part("check"):
             for object_id, info in infos.items():
                 text, stamp = nobody.fingerprint(info), stamps.get(object_id)
@@ -142,7 +164,10 @@ class Reader:
         out.update((object_id, entry[2]) for (_, object_id), entry in own.items())
         with _LOCK:
             if self.runs.follows(self.mark):
-                _store(kept.shared, shared, KEPT_SHARED)
+                for object_id in shared:
+                    kept.pushed_out.pop(object_id, None)
+                gone = _store(kept.shared, shared, KEPT_SHARED)
+                _store(kept.pushed_out, dict.fromkeys(gone), KEPT_SHARED)
                 _store(kept.own, own, KEPT_OWN)
         return out
 
@@ -207,12 +232,12 @@ def _answer(redactor: _wording.Redactor, info: Any) -> Words:
     return _distinct(titles), _distinct([*titles, *texts])
 
 
-def _store(answers: OrderedDict, used: dict, most: int) -> None:
+def _store(answers: OrderedDict, used: dict, most: int) -> list:
+    """Keep ``used`` as the most recent. Returns the keys that made room for them."""
     for key, entry in used.items():
         answers[key] = entry
         answers.move_to_end(key)
-    while len(answers) > most:
-        answers.popitem(last=False)
+    return [answers.popitem(last=False)[0] for _ in range(len(answers) - most)]
 
 
 def warm(db: Any, stop: threading.Event | None = None) -> None:
@@ -227,6 +252,7 @@ def warm(db: Any, stop: threading.Event | None = None) -> None:
             )
         ]
     runs = None
+    started = time.monotonic()
     for start in range(0, len(ids), _WARM_BATCH):
         if stop is not None and stop.is_set():
             return
@@ -238,6 +264,9 @@ def warm(db: Any, stop: threading.Event | None = None) -> None:
                 runs = _wording.hand_index(reader, _wording.NOBODY)
             Reader(reader, _wording.NOBODY, runs).words(ids[start : start + _WARM_BATCH])
         time.sleep(time.monotonic() - began)
+    logger.info(
+        "Checked %d decisions for hidden words in %.0fs", len(ids), time.monotonic() - started
+    )
 
 
 def warm_in_background(db: Any) -> None:

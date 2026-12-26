@@ -143,7 +143,19 @@ wording up to date from the database, whichever server instance wrote it.
 
 A server that starts prepares these answers for every decision in the
 background, newest first, on its own thread and for at most about half of one
-core. Until it finishes, a search prepares the ones it needs and is slower.
+core. Until it finishes, a search prepares the ones it needs and is slower. At most
+300,000 are kept (`KEPT_SHARED`), the most recently used. Raise that before there are
+as many decisions, or searches read the texts of the rest each time.
+
+The `Decision word search` line counts the answers a search found (`kept`), the
+decisions it read instead (`read`) and all answers in memory before it (`stored`). It
+also counts the missing ones by reason:
+
+- `missing_new`: never prepared.
+- `missing_pushed_out`: dropped for newer ones at the limit.
+- `missing_stamp`: the record or a row linked to it was written since.
+- `missing_wording`: private wording that changed since may be in it.
+- `missing_no_stamp`: its row versions cannot tell, as on SQLite and MySQL.
 
 A review's own searches (its decision check and its prompt tool) are the
 exception. They find the same matches, in the order that counts all words, so

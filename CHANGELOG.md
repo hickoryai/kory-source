@@ -211,6 +211,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A search no longer reads the texts of older decisions each time.** A server kept
+  at most 100,000 prepared hidden-word answers, fewer than there can be decisions. It
+  now keeps up to 300,000, and the check after a start covers as many. The `Decision
+  word search` log line counts missing answers by reason. See `docs/decision-search.md`.
 - **The server keeps answering while the review runner and sign-in read the
   database.** Claiming a review, running and posting it, checking a dashboard
   request's sign-in and the decision resolution sweep now read and write in
