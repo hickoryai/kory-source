@@ -26,7 +26,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import copy_context
 from dataclasses import asdict, dataclass
 from functools import partial
@@ -1141,6 +1141,14 @@ class Registry:
         cannot both allocate the same decision revision.
         """
         with self.db.transaction_holding("SELECT pg_advisory_xact_lock(hashtext(?))", (object_id,)):
+            yield
+
+    @contextmanager
+    def _object_locks(self, object_ids: Iterable[str]) -> Iterator[None]:
+        """``_object_lock`` on each object, in id order so that two callers cannot deadlock."""
+        with ExitStack() as held:
+            for object_id in sorted(set(object_ids)):
+                held.enter_context(self._object_lock(object_id))
             yield
 
     @contextmanager
@@ -2686,7 +2694,8 @@ class Registry:
                     logger.info(
                         "Registry conflict judge count=0 outcome=no_model_available duration_s=0"
                     )
-                elif candidates and self._judge_is_elsewhere(obj):
+                elif self._judge_is_elsewhere(obj):
+                    # Also with no candidate: no Jev screen or recheck follows.
                     reason = PRIVATE
                 elif candidates and self.judge is not None and defers_from_write(self.judge):
                     reason = QUEUED
@@ -2694,13 +2703,7 @@ class Registry:
                     reason = await self._judge_write_candidates(obj, candidates, judgments)
                     if reason == "timeout":
                         reason = late
-                if (
-                    not reason
-                    and can_queue
-                    and len(candidates) < MAX_CANDIDATES
-                    and jev.key()
-                    and not self._judge_is_elsewhere(obj)
-                ):
+                if not reason and can_queue and len(candidates) < MAX_CANDIDATES and jev.key():
                     reason = QUEUED
         except TimeoutError:
             reason = late
@@ -4200,6 +4203,7 @@ class Registry:
         """``new_id`` corrects ``old_id``: same lifecycle as supersede, kept as its own type."""
         return self._ancestry_link(new_id, old_id, "corrects", actor, access)
 
+    @retried()
     def _ancestry_link(
         self,
         new_id: str,
@@ -4211,14 +4215,17 @@ class Registry:
     ) -> dict:
         # Refused in the words asked, so a hidden record's current id is never named.
         new_id = self.get_visible(new_id, access)["id"]
-        old_id = self.get_visible(old_id, access)["id"]
-        with self._object_lock(new_id):
+        asked = self.get_visible(old_id, access)
+        old_id = asked["id"]
+        # Both, so that neither one's scope changes between the audience check and the link.
+        with self._object_locks((new_id, old_id)):
             new, old = self.get_visible(new_id, access), self.get_visible(old_id, access)
             for o in (new, old):
                 if o["kind"] not in CLAIM_KINDS:
                     raise RegistryError(f"{o['id']} is a {o['kind']}; only claims supersede")
-            if old["status"] not in LIVE_STATUSES:
-                raise RegistryError(f"{old_id} is already {old['status']}")
+            # As it was when asked: one retired during the wait stays retired (``_replace``).
+            if asked["status"] not in LIVE_STATUSES:
+                raise RegistryError(f"{old_id} is already {asked['status']}")
             if new["status"] not in LIVE_STATUSES:
                 raise RegistryError(f"{new_id} is {new['status']}")
             self._require_same_audience(new, old)
@@ -4508,7 +4515,11 @@ class Registry:
         if not actor.is_human:
             raise Forbidden("resolve_conflict needs a person; an agent token cannot answer")
         object_id = self.get_visible(object_id, access)["id"]
-        with self._object_lock(object_id):
+        replaced: set[str] = set()
+        if choice == "supersede":
+            # Locked with it, so that no scope changes after the audience check.
+            replaced = {r["target_id"] for r in self._open_conflicts(object_id)}
+        with self._object_locks({object_id, *replaced}):
             obj = self.get_visible(object_id, access)
             if self._wrote_record(actor, obj):
                 raise Forbidden("the author of a record cannot resolve its conflict")
@@ -4522,6 +4533,8 @@ class Registry:
             # Every object the answer touches must be visible to this caller.
             self._require_affected_visible(object_id, [r["target_id"] for r in conflicts], access)
             if choice == "supersede":
+                if not replaced.issuperset(r["target_id"] for r in conflicts):
+                    raise RegistryBusy  # one was found meanwhile: start again with its lock
                 for r in conflicts:
                     self._require_same_audience(obj, self.get(r["target_id"]))
             now = self.clock()
@@ -4911,6 +4924,8 @@ class Registry:
         decisions do not follow this merge (``no_merge_time``).
         """
         sessions = {s.strip() for s in session_ids if s and s.strip()}
+        # Sessions that only Personal evidence names: they match Personal claims alone.
+        private_sessions: set[str] = set()
         matched_by: list[str] = ["session_ids"] if sessions else []
         # Git SHAs are hex: compare them case-insensitively.
         revisions = sorted({s.strip().lower() for s in (head_sha, *commit_shas) if s and s.strip()})
@@ -4919,18 +4934,27 @@ class Registry:
             for chunk in _chunks(revisions):
                 marks = ", ".join("?" for _ in chunk)
                 rows = self.db.execute(
-                    "SELECT DISTINCT session FROM registry_evidence "  # noqa: S608
+                    "SELECT DISTINCT session, scope FROM registry_evidence "  # noqa: S608
                     "WHERE LOWER(repo) = ? "
                     f"AND session != '' AND LOWER(tested_revision) IN ({marks})",
                     (repo.lower(), *chunk),
                 )
-                found |= {str(r[0]) for r in rows if r[0]}
+                for session, scope in rows:
+                    named = private_sessions if scope == _access.PERSONAL else found
+                    named.add(str(session))
             if found - sessions:
                 matched_by.append("evidence_revision")
             sessions |= found
+            private_sessions -= sessions
+
+        def applies(obj: dict) -> bool:
+            return self._merge_candidate(obj, repo, sessions) or (
+                _access.is_personal(obj) and self._merge_candidate(obj, repo, private_sessions)
+            )
+
         changed: list[str] = []
         listed_rows: list[dict] = []
-        for chunk in _chunks(sorted(sessions)):
+        for chunk in _chunks(sorted(sessions | private_sessions)):
             marks = ", ".join("?" for _ in chunk)
             listed_rows += self._select(
                 f"LOWER(repo) = ? AND session IN ({marks}) "  # noqa: S608
@@ -4941,17 +4965,23 @@ class Registry:
         for listed in listed_rows:
             changed += self._locked_pull_request_event(
                 listed["id"],
-                lambda obj: self._merge_candidate(obj, repo, sessions),
+                applies,
                 ("closed", True, "", merge_sha),
                 merged_at,
             )
         changed += self._record_work_merge(repo, sessions, merge_sha)
-        # The tickets' other decisions in this repository follow this merge.
-        changed += self.follow_tickets_of(changed, repo=repo)
+
         # The report goes back to a CI job, which reads nobody's Personal decision.
-        private = {i for i, obj in self._get_many(changed).items() if _access.is_personal(obj)}
+        def shared(ids: list[str]) -> list[str]:
+            rows = self._get_many(ids)
+            return [i for i in ids if not _access.is_personal(rows.get(i, {}))]
+
+        # The tickets' other decisions in this repository follow this merge, but
+        # not one that only a Personal decision matched: everyone reads them.
+        changed = shared(changed)
+        changed += shared(self.follow_tickets_of(changed, repo=repo))
         return {
-            "changed": [i for i in changed if i not in private],
+            "changed": changed,
             "matched_by": matched_by or ["none"],
         }
 

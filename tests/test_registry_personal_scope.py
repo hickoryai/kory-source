@@ -10,7 +10,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from contextlib import ExitStack, closing
+import threading
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 
 import pytest
@@ -649,6 +650,31 @@ def test_a_merge_report_does_not_name_a_personal_decision(world):
     assert world["bot"] in out["changed"] and oid not in out["changed"]
 
 
+@pytest.mark.parametrize("by", ["session", "evidence"])
+def test_a_merge_matched_only_by_a_personal_decision_reports_nothing(world, by):
+    """Not by its match reason, its session's work item or its ticket's decisions either."""
+    reg = world["reg"]
+    ids = {"ticket": "ACM-7", "session": "only-mine"}
+    asyncio.run(reg.put_work({**ids, "title": "Seven", "repo": REPO}, PERSON))
+    follower = put(reg, "Seven is shared", SECOND, ticket="ACM-7", session="sess-9")["id"]
+    oid = put(reg, TITLE, scope="personal", ticket="ACM-7", session="only-mine")["id"]
+    report = {"merge_sha": "abc", "merged_at": 9e9}
+    if by == "session":
+        # The work item is in the session the job names, so it has its own match.
+        reg.db.execute("UPDATE registry_work SET session = '' WHERE ticket = 'ACM-7'")
+        nothing = reg.observe_merge(REPO, session_ids=["nobody"], **report)
+        out = reg.observe_merge(REPO, session_ids=["only-mine"], **report)
+    else:
+        nothing = reg.observe_merge(REPO, head_sha="feed01", **report)
+        checked = {"tested_revision": "feed01", "method": "unit", "result": "pass"}
+        where = {"repo": REPO, "session": "only-mine"}
+        reg.put_evidence({**checked, **where, "decision_ids": [oid]}, PERSON, mine())
+        out = reg.observe_merge(REPO, head_sha="feed01", **report)
+    assert out == nothing
+    assert reg.get(oid)["realization"].startswith("merged")
+    assert reg.get(follower)["realization"] == "stated"
+
+
 @pytest.mark.parametrize("elsewhere", [True, False])
 def test_a_personal_decision_is_not_judged_on_another_persons_computer(
     world, monkeypatch, elsewhere
@@ -680,6 +706,28 @@ def test_a_personal_decision_is_not_judged_on_another_persons_computer(
         shared = reg.set_scope(obj["id"], "org", PERSON, mine())
         assert shared["conflict_check"] == "pending"
         assert reg.conflict_check_reason(obj["id"]) == "queued"
+
+
+@pytest.mark.parametrize("elsewhere", [True, False])
+def test_a_personal_check_that_skipped_its_screen_is_not_saved_as_done(
+    world, monkeypatch, elsewhere
+):
+    from mira.registry import service
+
+    async def judge(new: dict, existing: dict) -> dict:
+        raise AssertionError("nothing to compare it with")
+
+    reg = world["reg"]
+    reg.judge = judge
+    monkeypatch.setattr(service, "judges_on_workstation", lambda _judge: elsewhere)
+    monkeypatch.setattr(service, "_wake_recheck", lambda: None)
+    monkeypatch.setattr(service.jev, "key", lambda: "example")
+    monkeypatch.setattr(reg, "_lexical_conflict_candidates", lambda *_a: ([], 0, None))
+    waiting = reg._recheck_waiting()
+    obj = put(reg, TITLE, scope="personal")
+    saved = (obj["conflict_check"], reg.conflict_check_reason(obj["id"]))
+    assert saved == (("not_run", "personal") if elsewhere else ("pending", "queued"))
+    assert reg._recheck_waiting() == waiting + (not elsewhere)
 
 
 def test_a_partly_judged_decision_made_personal_does_not_stay_open(world, monkeypatch):
@@ -933,6 +981,95 @@ def test_a_shared_decision_is_never_left_replaced_by_a_personal_one(world, repla
     assert reg.get(first)["scope"] == "personal"
     for oid in (second, first):
         assert reg.set_scope(oid, "org", PERSON, mine())["scope"] == "org"
+
+
+@pytest.mark.parametrize("replace", ["supersede", "correct", "resolve_conflict"])
+def test_a_decision_shared_while_a_personal_one_replaces_it_is_not_ended(
+    world, monkeypatch, replace
+):
+    """Another server shares the old decision right after the audience check passed."""
+    reg = world["reg"]
+    if not reg.db.server:
+        pytest.skip("SQLite runs one write transaction at a time")
+    # In both orders of the two ids, which is the order their locks are taken in.
+    for _ in range(4):
+        old, new = (put(reg, f"Cycle {n}", scope="personal")["id"] for n in "ab")
+        if replace == "resolve_conflict":
+            reg._add_rel(new, old, "conflicts_with", AGENT, relation="reverses")
+        admin = context_for_dashboard_user(user("boss@example.com", admin=True))
+        boss = Actor("human", "boss@example.com")
+        real = Registry._require_same_audience
+        shared: list[str] = []
+
+        with closing(RegistryDB(url=reg.db._url)) as db:
+            other = Registry(db)
+
+            def share(old=old, other=other, shared=shared) -> None:
+                try:
+                    shared.append(other.set_scope(old, "org", PERSON, mine())["scope"])
+                except RegistryError as exc:
+                    shared.append(str(exc))
+
+            sharing = threading.Thread(target=share)
+
+            def check(a: dict, b: dict, sharing=sharing, real=real) -> None:
+                real(a, b)
+                if threading.current_thread() is not sharing and sharing.ident is None:
+                    sharing.start()
+                    sharing.join(0.5)
+
+            with monkeypatch.context() as m:
+                m.setattr(Registry, "_require_same_audience", staticmethod(check))
+                if replace == "resolve_conflict":
+                    reg.resolve_conflict(new, "supersede", boss, admin)
+                else:
+                    getattr(reg, replace)(new, old, PERSON, mine())
+            sharing.join(20)
+        # It waited for the replacement, and was then refused.
+        assert shared == [f"a personal decision replaced {old}; share that one first"]
+        now = reg.get(old)
+        assert (now["scope"], now["status"]) == ("personal", "superseded")
+
+
+@pytest.mark.parametrize("replace", ["supersede", "correct", "resolve_conflict"])
+def test_a_decision_shared_just_before_its_replacement_stays_in_force(world, monkeypatch, replace):
+    """Another server shares it after the caller read it and before its row is locked."""
+    reg = world["reg"]
+    if not reg.db.server:
+        pytest.skip("SQLite runs one write transaction at a time")
+    old, new = (put(reg, f"Cycle {n}", scope="personal")["id"] for n in "ab")
+    if replace == "resolve_conflict":
+        reg._add_rel(new, old, "conflicts_with", AGENT, relation="reverses")
+    before = {o: reg.get(o) for o in (old, new)}
+    admin = context_for_dashboard_user(user("boss@example.com", admin=True))
+    real, done = Registry._object_lock, []
+    with closing(RegistryDB(url=reg.db._url)) as db:
+        other = Registry(db)
+
+        @contextmanager
+        def lock(self, object_id):
+            if self is reg and object_id == old and not done:
+                done.append(other.set_scope(old, "org", PERSON, mine())["scope"])
+            with real(self, object_id):
+                yield
+
+        with monkeypatch.context() as m:
+            m.setattr(Registry, "_object_lock", lock)
+            with pytest.raises(RegistryError):
+                if replace == "resolve_conflict":
+                    boss = Actor("human", "boss@example.com")
+                    reg.resolve_conflict(new, "supersede", boss, admin)
+                else:
+                    getattr(reg, replace)(new, old, PERSON, mine())
+    assert done == ["org"]
+    assert (reg.get(old)["scope"], reg.get(old)["status"]) == ("org", "recorded")
+    # Nothing of the refused replacement is left.
+    assert reg.get(new) == before[new]
+    assert not [
+        r
+        for r in reg.relationships(new, direction="out")
+        if r["type"] in ("supersedes", "corrects") and r["status"] == "active"
+    ]
 
 
 def test_the_owner_of_an_imported_record_is_not_guessed(world):
