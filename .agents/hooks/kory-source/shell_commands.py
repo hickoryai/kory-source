@@ -103,6 +103,7 @@ class Command:
         self.source: object | None = None  # The pipe it reads, and the one it writes to.
         self.pipe: object | None = None
         self.opened: dict[str, str] = {}  # Its descriptors that read, each with its file.
+        self.stdin_redirected = False
         self.input = ""  # The file that its standard input reads, if any.
         self.fed: Command | None = None  # Holds the input redirect of its group.
         self.onto: Command | None = None  # Holds the output redirects of its group.
@@ -169,6 +170,9 @@ class _Reader:
             for command in self.done[self.concurrent_first :]:
                 command.in_pipeline = True
         elif mark == "\n" and self.first == len(self.done):
+            if self.closed:
+                self.in_pipeline = bool(self.parts and self.parts[-1].in_pipeline)
+                self.concurrent_first = len(self.done)
             return  # A line may end just after its ``|``.
         else:
             self.source = self.parts[-1].source if self.parts else None
@@ -182,6 +186,12 @@ class _Reader:
                 command.onto = command.onto or by
             if by.source and command.source is self.source:
                 command.source, command.input, command.fed = by.source, by.input, by
+        if by.source:
+            # Substitutions emitted before the group's first command inherit stdin
+            # unless they opened, duplicated, or closed it explicitly.
+            for command in self.done[self.concurrent_first : self.first]:
+                if command.source is self.source and not command.stdin_redirected:
+                    command.source, command.input, command.fed = by.source, by.input, by
 
     def sure(self) -> bool:
         return not (self.blocks or self.skips or any(self.around))
@@ -358,6 +368,10 @@ class _Reader:
         self.at += len(op)
         self.blanks()
         target = self.word() if self.at < len(self.text) else ""
+        duplicates = op == "<&" or op == ">&" and bool(re.fullmatch(r"\d*-?", target))
+        self_duplicate = duplicates and target.isdecimal() and not target.strip("0")
+        if number == "0" or number == "" and op.startswith("<"):
+            self.now.stdin_redirected |= not self_duplicate
         opens = op in ("<", "<>", "<<", "<<-", "<<<") or op == "<&" and target in self.now.opened
         if opens:
             files = self.now.opened
@@ -1073,6 +1087,7 @@ def _read_step(
             if (
                 ends
                 and initial not in ends
+                and command.words[0] == "eval"
                 and _LITERAL_CD_SCRIPT.fullmatch(script)
                 and _certain_command(command)
                 and not initial.lost

@@ -1383,6 +1383,18 @@ def test_a_certain_eval_move_checks_only_the_destination(installed, tmp_path, co
     assert not session.denied(session.shell(command)), command
 
 
+@pytest.mark.parametrize(
+    "evaluation", ["command eval 'cd ./scratch'", "eval 'command cd ./scratch'"]
+)
+def test_wrapped_eval_moves_keep_the_start_when_shells_differ(saved_rules, tmp_path, evaluation):
+    (tmp_path / "scratch").mkdir()
+    found = saved_rules.operations(f"{evaluation}; printf data > output.txt", str(tmp_path))
+    assert {os.path.normpath(folder) for _, _, folder in found} == {
+        str(tmp_path),
+        str(tmp_path / "scratch"),
+    }
+
+
 def test_eval_keeps_both_paths_after_an_opaque_command(saved_rules, tmp_path):
     (tmp_path / "scratch").mkdir()
     text = "unknown-program; eval 'cd ./scratch'; printf data > output.txt"
@@ -1563,13 +1575,30 @@ def test_first_substitution_in_a_group_inherits_its_concurrency(saved_rules, tex
     assert getattr(inner, flag)
 
 
-def test_group_input_keeps_its_original_command_range(saved_rules):
-    text = '{ printf "%s" "$(cat <&-)"; cat direct; } < input.txt'
+@pytest.mark.parametrize(
+    ("redirect", "file"), [("", "input.txt"), (" < other.txt", "other.txt"), (" <&-", "")]
+)
+def test_group_input_respects_explicit_substitution_redirects(saved_rules, redirect, file):
+    text = f'{{ printf "%s" "$(cat{redirect})"; cat direct; }} < input.txt'
     commands = sys.modules["shell_commands"].parse(text, {})
     inner = next(command for command in commands if command.words == ["cat"])
     direct = next(command for command in commands if command.words == ["cat", "direct"])
-    assert not inner.input and inner.fed is None
+    assert inner.input == file
+    assert (inner.fed is not None) == (not redirect)
     assert direct.input == "input.txt" and direct.fed is not None
+
+
+@pytest.mark.parametrize(
+    ("text", "in_pipeline"),
+    [
+        ("printf data | { X=$(printf inner); }\ncd scratch", False),
+        ("printf data |\ncd scratch", True),
+    ],
+)
+def test_newline_retains_pipeline_only_for_an_unfinished_stage(saved_rules, text, in_pipeline):
+    commands = sys.modules["shell_commands"].parse(text, {})
+    move = next(command for command in commands if command.words == ["cd", "scratch"])
+    assert move.in_pipeline is in_pipeline
 
 
 @pytest.mark.parametrize("redirect", ["0<&0", "3<&0 <&3"])
