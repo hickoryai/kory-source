@@ -33,7 +33,6 @@ from mira.core.repository_checks import RULE_PACK_PATH
 from mira.core.review_finish import finish_review
 from mira.dashboard.db import AppDatabase
 from mira.llm.kory import RouterTransportError
-from mira.llm.provider import LLMProvider
 from mira.llm.response_parser import LLMComment, LLMReviewResponse, convert_to_review_comments
 from mira.models import (
     KeyIssue,
@@ -1178,7 +1177,11 @@ async def test_a_citation_is_judged_on_the_review_seats_without_a_model_key(
     assert row.status == rd.STATUS_RESOLVED
     assert github.replies[-1][1].startswith("Accepted")
     # The second worker has no session to continue, so it gets the whole request.
-    assert all(STATEMENT in prompt for prompt in prompts)
+    first, second = prompts
+    assert "tool result for" not in first
+    for part in (rd._CITATION_INSTRUCTIONS, "the owner ruled on this order.", STATEMENT):
+        assert part in second
+    assert "tool result for `router_call_1`" in second
 
 
 async def test_a_citation_no_seat_picks_up_is_answered_and_still_blocks(
@@ -1203,7 +1206,14 @@ def test_without_automatic_reviews_a_citation_uses_the_configured_provider(
     review_seats: AutoReviewStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("mira.auto_review.runner._executor", None)
-    assert isinstance(rd.citation_llm(), LLMProvider)
+    monkeypatch.setattr("mira.dashboard.api._app_db", None)
+    llm = LLMConfig(provider="openrouter", model="example/base", review_model="example/review")
+    monkeypatch.setattr("mira.config.load_config", lambda: MiraConfig(llm=llm))
+    create = MagicMock()
+    monkeypatch.setattr("mira.llm.create_llm", create)
+    assert rd.citation_llm() is create.return_value
+    [config] = create.call_args.args
+    assert (config.provider, config.model) == ("openrouter", "example/review")
 
 
 async def test_a_reply_on_another_comment_is_not_handled(db: AppDatabase) -> None:
