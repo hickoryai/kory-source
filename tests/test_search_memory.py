@@ -657,7 +657,9 @@ def test_the_container_limit_is_read(tmp_path, monkeypatch, version, nested):
     assert search_postings.memory_use() == (2 * GIB, 6 * GIB)
     # The own group has no limit.
     group(base / "a" / "b", "max" if version == 2 else 2**63 - 4096, 3 * GIB)
-    assert search_postings.memory_use() == (10 * GIB, 48 * GIB)
+    assert search_postings.memory_use() == (2 * GIB, 6 * GIB)
+    group(base / "a" / "b", "max" if version == 2 else 2**63 - 4096, 8 * GIB)
+    assert search_postings.memory_use() == (7 * GIB, 6 * GIB)
 
 
 async def test_the_server_starts_and_stops_it(reg, monkeypatch):
