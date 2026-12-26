@@ -254,6 +254,8 @@ def test_the_image_without_the_agent_cli_needs_no_source(tmp_path):
     docker.chmod(0o755)
     pins = [f"{name}=1.2.3" for name in PACKAGES]
     pins += [f"image.{key}=example:1@sha256:{'c' * 64}" for key in IMAGE_ARGS]
+    # A leftover pin for the program that is left out is not reported as applied.
+    pins.append(f"agent_cli={'b' * 40}")
     done = subprocess.run(
         [str(root / "scripts/build_reviewer_image.sh"), "example:tag"],
         env={

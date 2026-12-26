@@ -173,6 +173,8 @@ def resolve(dockerfile: Path, overrides: dict[str, str], without_cli: bool = Fal
     images = dockerfile_images(dockerfile)
     if without_cli:
         agent_cli = "unset"
+        # A pin for a program that is left out was not applied.
+        overrides = {name: value for name, value in overrides.items() if name != "agent_cli"}
     else:
         agent_cli = overrides.get("agent_cli") or main_revision(AGENT_CLI_REPO)
     return {
