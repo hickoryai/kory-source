@@ -1068,10 +1068,7 @@ def operations(
     ):
         # A different directory cannot add file operations to the same literal text.
         return found
-    try:
-        alternatives, _ = _steps(text, cwd, names, 0, budget=_EvalBudget())
-    except EvalDirectoryLimit:
-        return found
+    alternatives, _ = _steps(text, cwd, names, 0, budget=_EvalBudget())
     possible = [operation for step in alternatives for operation in step_operations(step)]
     possible_set = set(possible)
     kept = [operation for operation in found if operation in possible_set]

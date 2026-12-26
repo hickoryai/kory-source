@@ -1482,12 +1482,16 @@ def test_eval_preserves_a_directory_reached_before_a_later_move(saved_rules):
     assert ("write", "output.txt", "/example/first") in saved_rules.operations(text, "/example")
 
 
-def test_eval_analysis_at_its_limit_returns_the_original_reading(saved_rules, monkeypatch):
+def test_guard_refuses_at_the_eval_analysis_limit(saved_rules, installed, monkeypatch):
+    parser = sys.modules["shell_commands"]
+    guard = _module("guard", ROOT / ".agents/hooks/kory-source/guard.py")
     text = "eval 'cd child'; printf data > output.txt"
-    original = [("write", "output.txt", "/example")]
-    assert saved_rules.operations(text, "/example", follow_eval=False) == original
-    monkeypatch.setattr(sys.modules["shell_commands"], "_EVAL_FORK_LIMIT", 0)
-    assert saved_rules.operations(text, "/example") == original
+    monkeypatch.setattr(parser, "_EVAL_FORK_LIMIT", 0)
+    payload = guard.Payload({"tool_name": "Bash", "tool_input": {"command": text}})
+    assert "Split the command into smaller shell calls" in guard.check(payload, str(installed))
+    assert saved_rules.operations(text, "/example", follow_eval=False) == [
+        ("write", "output.txt", "/example")
+    ]
 
 
 def test_literal_eval_without_a_file_target_needs_no_directory_forks(saved_rules, monkeypatch):

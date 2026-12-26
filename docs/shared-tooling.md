@@ -394,9 +394,8 @@ explicit logical and physical `cd` modes and checks both destinations when a sym
 parent component make the mode matter and the mode is unknown. It also accounts for Bash
 using a physical destination when a logical move would fail. Changes inside
 a background `eval` or a non-final pipeline stage stay in that stage. The guard skips changes
-that cannot affect a file operation. When directory analysis reaches its limit, it uses the
-original reading, which checks commands inside `eval` without carrying their directory changes
-into later commands. `chmod -R` is refused on a folder
+that cannot affect a file operation. When directory analysis reaches its limit, the guard
+refuses the command and asks for smaller shell calls. `chmod -R` is refused on a folder
 that holds installed files, which includes the repository and the folders above it. A folder
 that holds only a shared settings file or `AGENTS.md` stays open to it. A path through a `.agents/skills/` link counts as the file it leads to.
 
