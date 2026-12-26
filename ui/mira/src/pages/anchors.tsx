@@ -12,10 +12,11 @@ import {
 import { api, type AnchorModel } from "@/lib/api"
 import { useAuth } from "@/lib/auth"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
+import { localDateTime } from "@/lib/local-time"
 
 function indexedLabel(value: string | null): string {
-  if (!value) return "Not indexed"
-  return `Indexed ${value.slice(0, 16).replace("T", " ")} UTC`
+  const at = localDateTime(value)
+  return at ? `Indexed ${at}` : "Not indexed"
 }
 
 function countLabel(count: number, singular: string): string {

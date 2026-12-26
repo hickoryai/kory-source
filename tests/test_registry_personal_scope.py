@@ -997,11 +997,13 @@ def another_server(reg: Registry):
         yield Registry(db)
 
 
+@contextmanager
 def during(monkeypatch, reg: Registry, method: str, other: Registry, action):
     """When ``reg`` first calls ``method``, run ``action`` on ``other`` in a thread.
 
     ``reg`` goes on only when ``action`` was refused a lock, or has finished because
-    no lock stopped it.
+    no lock stopped it. The thread has ended before the patches and ``other`` go away,
+    also when ``reg`` raises.
     """
     real, execute, reached = getattr(reg, method), other.db.execute, threading.Event()
 
@@ -1026,9 +1028,15 @@ def during(monkeypatch, reg: Registry, method: str, other: Registry, action):
             assert reached.wait(30), "the other server never came to a lock"
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(other.db, "execute", refused_or_not)
-    monkeypatch.setattr(reg, method, call)
-    return thread
+    with monkeypatch.context() as m:
+        m.setattr(other.db, "execute", refused_or_not)
+        m.setattr(reg, method, call)
+        try:
+            yield
+        finally:
+            if thread.ident is not None:
+                thread.join(60)
+    assert thread.ident is not None and not thread.is_alive()
 
 
 @pytest.mark.parametrize("replace", ["supersede", "correct", "resolve_conflict"])
@@ -1056,13 +1064,11 @@ def test_a_decision_shared_while_a_personal_one_replaces_it_is_not_ended(
                 except RegistryError as exc:
                     shared.append(str(exc))
 
-            with monkeypatch.context() as m:
-                sharing = during(m, reg, "_require_same_audience", other, share)
+            with during(monkeypatch, reg, "_require_same_audience", other, share):
                 if replace == "resolve_conflict":
                     reg.resolve_conflict(new, "supersede", boss, admin)
                 else:
                     getattr(reg, replace)(new, old, PERSON, mine())
-            sharing.join(20)
         # It waited for the replacement, and was then refused.
         assert shared == [f"a personal decision replaced {old}; share that one first"]
         now = reg.get(old)
@@ -1139,12 +1145,10 @@ def test_scope_changes_on_both_sides_of_a_replacement_take_turns(
                 except RegistryError as exc:
                     refused.append(str(exc))
 
-            with monkeypatch.context() as m:
-                # Its check has passed when it writes.
-                thread = during(m, reg, "_write", other, move)
+            # Its check has passed when it writes.
+            with during(monkeypatch, reg, "_write", other, move):
                 reg.set_scope(*moves[first], PERSON, mine())
-            thread.join(20)
-            assert not thread.is_alive() and len(refused) == 1
+            assert len(refused) == 1
             scopes = reg.get(old)["scope"], reg.get(new)["scope"]
             assert scopes == (("org", "org") if first == "old" else ("personal", "personal"))
 
@@ -1204,10 +1208,8 @@ def test_evidence_written_while_its_decision_becomes_personal_is_private(world, 
     with another_server(reg) as other:
         oid = put(reg, "Checked")["id"]
         hide = lambda: other.set_scope(oid, "personal", PERSON, mine())  # noqa: E731
-        with monkeypatch.context() as m:
-            thread = during(m, reg, "_write", other, hide)
+        with during(monkeypatch, reg, "_write", other, hide):
             made = reg.put_evidence({**CHECKED, "decision_ids": [oid]}, PERSON, mine())
-        thread.join(20)
         assert reg.get(oid)["scope"] == "personal"
         now = reg.get(made["id"])
         assert (now["scope"], now["scope_owner"]) == ("personal", OWNER)

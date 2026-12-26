@@ -27,6 +27,7 @@ from mira.index.anchor_rows import (
     index_run_from_row,
     indexed_from_row,
 )
+from mira.index.review_window import ReviewWindow
 from mira.index.store import (
     BlastRadiusEntry,
     DirectorySummary,
@@ -167,6 +168,7 @@ CREATE TABLE IF NOT EXISTS review_events (
     created_at DOUBLE PRECISION NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_review_events_pr ON review_events (owner, repo, pr_number);
+CREATE INDEX IF NOT EXISTS idx_review_events_time ON review_events (owner, repo, created_at);
 
 CREATE TABLE IF NOT EXISTS review_comments (
     id SERIAL PRIMARY KEY,
@@ -184,6 +186,8 @@ CREATE TABLE IF NOT EXISTS review_comments (
     github_comment_id BIGINT NOT NULL DEFAULT 0,
     created_at DOUBLE PRECISION NOT NULL DEFAULT 0
 );
+
+CREATE INDEX IF NOT EXISTS idx_review_comments_event ON review_comments (review_id);
 
 CREATE TABLE IF NOT EXISTS pr_replies (
     id SERIAL PRIMARY KEY,
@@ -427,7 +431,7 @@ def _exclude_repositories(excluded: frozenset[RepositoryKey]) -> tuple[str, tupl
 
 def list_learned_rules_org_wide(
     url: str,
-    limit: int = 1000,
+    limit: int | None = 1000,
     status: str | None = None,
     *,
     excluded: frozenset[RepositoryKey] = frozenset(),
@@ -437,15 +441,16 @@ def list_learned_rules_org_wide(
     manage what Mira has synthesized across the org."""
     visible, params = _exclude_repositories(excluded)
     where = f"WHERE {visible}" + (" AND status = %s" if status else "")
-    params = (*params, status, limit) if status else (*params, limit)
+    if status:
+        params = (*params, status)
     with _pg_cursor(url) as cur:
         cur.execute(
             "SELECT id, owner, repo, rule_text, source_signal, category, "
             "path_pattern, sample_count, active, status, created_by, "
             "created_at, updated_at "
             f"FROM learned_rules {where} "
-            "ORDER BY updated_at DESC LIMIT %s",
-            params,
+            "ORDER BY updated_at DESC" + (" LIMIT %s" if limit is not None else ""),
+            (*params, limit) if limit is not None else params,
         )
         rows = cur.fetchall()
     return [
@@ -484,7 +489,7 @@ def count_vulnerabilities_org_wide(
 
 
 def list_vulnerabilities_org_wide(
-    url: str, limit: int = 1000, *, excluded: frozenset[RepositoryKey] = frozenset()
+    url: str, limit: int | None = 1000, *, excluded: frozenset[RepositoryKey] = frozenset()
 ) -> list[dict]:
     """List every open vulnerability across the org, ordered by severity."""
     visible, params = _exclude_repositories(excluded)
@@ -496,9 +501,8 @@ def list_vulnerabilities_org_wide(
             "ORDER BY CASE severity "
             "WHEN 'critical' THEN 0 WHEN 'high' THEN 1 "
             "WHEN 'moderate' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, "
-            "LOWER(package_name) "
-            "LIMIT %s",
-            (*params, limit),
+            "LOWER(package_name) " + ("LIMIT %s" if limit is not None else ""),
+            (*params, limit) if limit is not None else params,
         )
         rows = cur.fetchall()
     return [
@@ -552,7 +556,7 @@ def search_packages_org_wide(
     version: str | None = None,
     kind: str | None = None,
     is_dev: bool | None = None,
-    limit: int = 500,
+    limit: int | None = 500,
     *,
     excluded: frozenset[RepositoryKey] = frozenset(),
 ) -> list[dict]:
@@ -585,9 +589,10 @@ def search_packages_org_wide(
         "SELECT owner, repo, name, kind, version, file_path, is_dev "
         f"FROM package_manifests {where} "
         "ORDER BY LOWER(name), owner, repo "
-        "LIMIT %s"
     )
-    params.append(limit)
+    if limit is not None:
+        sql += "LIMIT %s"
+        params.append(limit)
 
     with _pg_cursor(url) as cur:
         cur.execute(sql, tuple(params))
@@ -1041,14 +1046,17 @@ class PgIndexStore(_StoreSharedMixin):
             for r in rows
         ]
 
-    def list_review_events(self, limit: int = 100) -> list[ReviewEvent]:
+    def review_window(self, start: float, end: float) -> ReviewWindow:
+        return ReviewWindow(self._fetchall, start, end, (self._owner, self._repo))
+
+    def list_review_events(self, limit: int | None = 100) -> list[ReviewEvent]:
         rows = self._fetchall(
             "SELECT id, pr_number, pr_title, pr_url, comments_posted, blockers, warnings, "
             "suggestions, files_reviewed, lines_changed, tokens_used, duration_ms, "
             "categories, created_at, author, author_avatar_url, reviewed_paths "
             "FROM review_events WHERE owner=%s AND repo=%s "
-            "ORDER BY created_at DESC LIMIT %s",
-            (self._owner, self._repo, limit),
+            "ORDER BY created_at DESC, id DESC" + (" LIMIT %s" if limit is not None else ""),
+            (self._owner, self._repo, limit) if limit is not None else (self._owner, self._repo),
         )
         return [
             ReviewEvent(
