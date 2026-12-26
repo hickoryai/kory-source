@@ -31,7 +31,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton"
 import { api, type TimeSeriesPointModel } from "@/lib/api"
 import { useDateWindow } from "@/lib/date-window"
-import { formatMinutes } from "@/lib/duration-format"
+import { formatMinutes, formatMinuteTick } from "@/lib/duration-format"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 import { withBase } from "@/lib/base-path"
 
@@ -463,9 +463,7 @@ function ReviewTimeChart({ data }: { data: TimeSeriesPointModel[] }) {
       <LineChart data={data} margin={{ left: 4, right: 12, top: 8 }}>
         <CartesianGrid vertical={false} />
         <XAxis dataKey="date" tickLine={false} axisLine={false} tickMargin={8} tickFormatter={formatDate} />
-        <YAxis width={50} tickLine={false} axisLine={false} tickFormatter={(ms: number) =>
-          String(Number((ms / 60_000).toPrecision(2))) + "m"
-        } />
+        <YAxis width={50} tickLine={false} axisLine={false} tickFormatter={formatMinuteTick} />
         <ChartTooltip content={<ChartTooltipContent formatter={(value, name) => (
           <div className="flex w-full justify-between gap-4">
             <span>{timingConfig[name as keyof typeof timingConfig].label}</span>
