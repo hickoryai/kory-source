@@ -652,6 +652,12 @@ def test_the_container_limit_is_read(tmp_path, monkeypatch, version, nested):
     # The group around it has less room.
     group(base / "a", 8 * GIB, 6 * GIB)
     assert search_postings.memory_use() == (5 * GIB, 6 * GIB)
+    # Other services there use more than 6 GiB, with much left.
+    group(base / "a", 64 * GIB, 11 * GIB)
+    assert search_postings.memory_use() == (2 * GIB, 6 * GIB)
+    # The own group has no limit.
+    group(base / "a" / "b", "max" if version == 2 else 2**63 - 4096, 3 * GIB)
+    assert search_postings.memory_use() == (10 * GIB, 48 * GIB)
 
 
 async def test_the_server_starts_and_stops_it(reg, monkeypatch):

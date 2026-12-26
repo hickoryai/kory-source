@@ -397,17 +397,21 @@ def _cgroups() -> Iterator[tuple[Path, str, str, str]]:
 def memory_use() -> tuple[int, int] | None:
     """Bytes in use and the bytes at which to give the copy up. None: not known."""
     found = []
+    # The groups around the first also count what other services use.
+    cutoff: float = CUTOFF
     for folder, limit, used, inactive in _cgroups():
         # "max", or a number near 2**63, is no limit.
         with suppress(OSError, ValueError):
-            most = int((folder / limit).read_text())
+            text = (folder / limit).read_text()
+            own, cutoff = cutoff, float("inf")
+            most = int(text)
             if most < 1 << 60:
                 facts = dict(
                     line.split() for line in (folder / "memory.stat").read_text().splitlines()
                 )
                 # The kernel frees file pages nobody uses before it ends a process.
                 now = int((folder / used).read_text()) - int(facts.get(inactive, 0))
-                found.append((now, min(CUTOFF, int(most * CUTOFF_SHARE))))
+                found.append((now, int(min(own, most * CUTOFF_SHARE))))
     if found:
         # The group with the least room.
         return min(found, key=lambda use: use[1] - use[0])
