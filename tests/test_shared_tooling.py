@@ -1383,6 +1383,34 @@ def test_each_eval_can_contribute_a_separate_directory(saved_rules):
     }
 
 
+def test_eval_option_terminator_does_not_hide_a_directory_change(saved_rules):
+    text = "eval -- 'cd child'; printf data > output.txt"
+    assert ("write", "output.txt", "/example/child") in saved_rules.operations(text, "/example")
+
+
+def test_eval_preserves_a_directory_reached_before_a_later_move(saved_rules):
+    text = "eval 'cd first; cd second'; printf data > output.txt"
+    assert ("write", "output.txt", "/example/first") in saved_rules.operations(text, "/example")
+
+
+def test_guard_refuses_when_eval_analysis_reaches_its_limit(saved_rules, installed, monkeypatch):
+    parser = sys.modules["shell_commands"]
+    guard = _module("guard", ROOT / ".agents/hooks/kory-source/guard.py")
+    monkeypatch.setattr(parser, "_EVAL_FORK_LIMIT", 0)
+    payload = guard.Payload(
+        {
+            "tool_name": "Bash",
+            "tool_input": {"command": "eval 'cd child'; printf data > output.txt"},
+        }
+    )
+    assert "too many possible directory changes" in guard.check(payload, str(installed))
+
+
+def test_literal_eval_without_a_file_target_needs_no_directory_forks(saved_rules, monkeypatch):
+    monkeypatch.setattr(sys.modules["shell_commands"], "_EVAL_FORK_LIMIT", 0)
+    assert saved_rules.operations("eval 'cd child'; pwd", "/example", require_complete=True) == []
+
+
 @pytest.mark.parametrize("operator", ["&", "| cat;"])
 def test_an_isolated_eval_keeps_its_directory_changes_local(saved_rules, operator):
     text = f"eval 'cd child; printf data > inner.txt' {operator} printf data > outer.txt"

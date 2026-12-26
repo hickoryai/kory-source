@@ -391,7 +391,8 @@ not in `DIR`. It also follows a folder change inside `eval`, when the shell runs
 itself: after `eval 'cd DIR'; rm hook.py` it checks `hook.py` both in `DIR` and in the folder
 before the `eval`, and refuses if either one is an installed file. It keeps track of those choices
 separately for each `eval`. Changes within a background `eval` or a non-final pipeline stage stay
-in that stage. `chmod -R` is refused on a folder
+in that stage. If directory analysis reaches its limit, the guard refuses the command and asks
+for smaller shell calls. `chmod -R` is refused on a folder
 that holds installed files, which includes the repository and the folders above it. A folder
 that holds only a shared settings file or `AGENTS.md` stays open to it. A path through a `.agents/skills/` link counts as the file it leads to.
 

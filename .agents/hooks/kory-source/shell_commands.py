@@ -13,6 +13,7 @@ from typing import NamedTuple
 
 # Stands for text only the shell knows, such as an unset variable's value.
 UNKNOWN = "\ufffc"
+_EVAL_FORK_LIMIT = 128
 _ASSIGN = re.compile(r"([A-Za-z_]\w*)=(.*)", re.S)
 _KEYWORDS = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "}", "time"}
 # A pipe before or after one of these is for every command up to its end.
@@ -59,6 +60,22 @@ _ROOT_COMMAND = "git rev-parse --show-toplevel"
 
 class Unreadable(Exception):
     """A text cannot be read before the shell runs the command."""
+
+
+class EvalDirectoryLimit(Exception):
+    """Too many possible directory changes for the shared guard to check."""
+
+
+class _EvalBudget:
+    """Limit the total work spent forking directory readings in one analysis."""
+
+    def __init__(self) -> None:
+        self.remaining = _EVAL_FORK_LIMIT
+
+    def fork(self) -> None:
+        if self.remaining == 0:
+            raise EvalDirectoryLimit
+        self.remaining -= 1
 
 
 class Command:
@@ -730,7 +747,7 @@ class _StepState:
 
 def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int = 0) -> list[Step]:
     """Every simple command of ``text`` in order, also inside ``bash -c`` and ``eval``."""
-    return _steps(text, cwd, names or {}, depth, follow=False)[0]
+    return _steps(text, cwd, names or {}, depth, budget=None)[0]
 
 
 def _steps(
@@ -738,7 +755,7 @@ def _steps(
     cwd: str,
     names: dict[str, str],
     depth: int,
-    follow: bool,
+    budget: _EvalBudget | None,
     place: _Place | None = None,
 ) -> tuple[list[Step], list[_Place]]:
     home = os.path.expanduser("~")
@@ -750,7 +767,9 @@ def _steps(
         successors: list[_StepState] = []
         for state in states:
             successors.append(state)
-            found.extend(_read_step(command, state, names, depth, follow, successors))
+            found.extend(
+                _read_step(command, state, names, depth, budget, place is not None, successors)
+            )
         if len(successors) > 1:
             states = list({state.key(): state for state in successors}.values())
     ends = list(dict.fromkeys(state.end() for state in states)) if place else []
@@ -762,7 +781,8 @@ def _read_step(
     state: _StepState,
     names: dict[str, str],
     depth: int,
-    follow: bool,
+    budget: _EvalBudget | None,
+    inside_eval: bool,
     successors: list[_StepState],
 ) -> list[Step]:
     folders, certain, pasts, starts = state.folders, state.certain, state.pasts, state.starts
@@ -786,6 +806,10 @@ def _read_step(
     name = os.path.basename(words[0]) if words else ""
     inner: list[Step] = []
     if name in _MOVES:
+        if inside_eval and budget is not None:
+            # A failed move leaves the previous directory and stack in place.
+            budget.fork()
+            successors.append(state.fork())
         to = (_plain(words[1:]) or [os.path.expanduser("~")])[0]
         last, stack = (UNKNOWN, ()) if certain.lost[command.group] else pasts[group]
         back = None
@@ -807,13 +831,14 @@ def _read_step(
         to = to if to.startswith(UNKNOWN) else os.path.join(folder, to)
         folders[command.group] = to
     elif name == "eval" and depth < 4:
-        script = " ".join(words[1:])
-        if follow and in_shell and words[0] == "eval":
+        if budget is not None and in_shell and words[0] == "eval":
+            script = " ".join(words[2:] if words[1:2] == ["--"] else words[1:])
             initial = _Place(folder, here, certain.lost[command.group], pasts[group])
-            inner, ends = _steps(script, folder, names, depth + 1, follow, initial)
+            inner, ends = _steps(script, folder, names, depth + 1, budget, initial)
             if command.after not in ("&", "|", "|&"):
                 for end in ends:
                     if end != initial:
+                        budget.fork()
                         moved = state.fork()
                         moved.folders[command.group], moved.pasts[command.group] = (
                             end.folder,
@@ -822,11 +847,11 @@ def _read_step(
                         moved.certain.land(command, end.known, end.lost)
                         successors.append(moved)
         else:
-            inner, _ = _steps(script, folder, names, depth + 1, follow)
+            inner, _ = _steps(" ".join(words[1:]), folder, names, depth + 1, budget)
     elif name in SHELLS and depth < 4:
         flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
         script = command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])
-        inner, _ = _steps(script, inside, names, depth + 1, follow)
+        inner, _ = _steps(script, inside, names, depth + 1, budget)
     for step in inner:
         step.sure = step.sure and this.sure
         if not step.source:
@@ -847,7 +872,9 @@ def step_operations(step: Step) -> list[tuple[str, str, str]]:
     return found + [(mode, path, here) for mode, path in _operations(words)]
 
 
-def operations(text: str, cwd: str, root: str | None = None) -> list[tuple[str, str, str]]:
+def operations(
+    text: str, cwd: str, root: str | None = None, *, require_complete: bool = False
+) -> list[tuple[str, str, str]]:
     """Every ``(mode, path, folder)`` of ``text``.
 
     ``mode`` is ``remove``, ``write``, ``append``, ``chmod``, ``chmod-tree`` for
@@ -856,9 +883,22 @@ def operations(text: str, cwd: str, root: str | None = None) -> list[tuple[str, 
     """
     names = {"ROOT/": root, "CLAUDE_PROJECT_DIR": root} if root else {}
     # Keep the original reading alongside the possible moves of each eval.
-    found = [operation for step in steps(text, cwd, names) for operation in step_operations(step)]
+    original = steps(text, cwd, names)
+    found = [operation for step in original for operation in step_operations(step)]
+    if (
+        not found
+        and not any(marker in text for marker in "$`~")
+        and not any(step.words[:2] == ["eval", "--"] for step in original)
+    ):
+        # A different directory cannot add file operations to the same literal text.
+        return found
+    try:
+        alternatives, _ = _steps(text, cwd, names, 0, budget=_EvalBudget())
+    except EvalDirectoryLimit:
+        if require_complete:
+            raise
+        return found
     seen = set(found)
-    alternatives, _ = _steps(text, cwd, names, 0, follow=True)
     for step in alternatives:
         for operation in step_operations(step):
             if operation not in seen:
