@@ -46,6 +46,7 @@ from heapq import nsmallest
 from itertools import islice
 from typing import Any
 
+from mira.registry import search_postings as _postings
 from mira.registry import wording as _wording
 from mira.registry.search_rank import Stems
 
@@ -119,6 +120,8 @@ class Timer:
         # What the ``candidates`` step spent its time on. Each may run several times.
         self.parts: dict[str, float] = {}
         self.counts: dict[str, int] = {}
+        # Where the matches were counted, and why there.
+        self.matcher = ("sql", "scope")
 
     def mark(self, step: str) -> None:
         now = time.monotonic()
@@ -142,11 +145,12 @@ class Timer:
         parts = ", ".join(f"{k} {v:.3f}s" for k, v in self.parts.items())
         facts = ", ".join(f"{k}={v}" for k, v in {**counts, **self.counts}.items())
         logger.info(
-            "Decision word search: %.3fs (%s); %s; candidates: %s",
+            "Decision word search: %.3fs (%s); %s; candidates: %s; matcher=%s reason=%s",
             time.monotonic() - self._start,
             steps,
             facts,
             parts or "none",
+            *self.matcher,
         )
 
 
@@ -372,6 +376,7 @@ def catch_up(db: Any, *, budget_seconds: float = 20.0, now: float | None = None)
                     mark_filled(db, time.time() if now is None else now)
                 break
             more = time.monotonic() - started >= budget_seconds
+        _postings.prune(db, time.time() if now is None else now)
     total = db.execute("SELECT COUNT(*) FROM registry_decisions")
     return {
         "indexed": indexed,
@@ -479,6 +484,13 @@ def candidates(
         # Only the first read is wide. If the scope or hidden words took too many
         # of the best, the next one reads every match.
         with timer.part("matches"):
+            found = None
+            if wide and limit == first:
+                kept = [term[:MAX_WORD] for term in terms]
+                found, reason = _postings.find(db, kept, inner)
+                timer.matcher = ("sql" if found is None else "memory", reason)
+            elif timer.matcher[0] == "memory":
+                timer.matcher = ("memory", "widening")
             rows, more = _top_matches(
                 db,
                 terms,
@@ -487,6 +499,7 @@ def candidates(
                 limit,
                 wide=wide and limit == first,
                 inner=inner,
+                found=found,
             )
         hits.update((r[0], r[1]) for r in rows)
         return rows, more
@@ -608,6 +621,7 @@ def _top_matches(
     *,
     wide: bool,
     inner: int,
+    found: _postings.Found | None = None,
 ) -> tuple[list[tuple], bool]:
     """``(id, stems matched, confidence, created_at, readable)`` of the best matches.
 
@@ -621,10 +635,23 @@ def _top_matches(
     many stems as the ``inner``-th best are looked up. All others match fewer, so
     they come later. ``inner`` is ``limit`` scaled up for the decisions that the scope
     then drops. A narrow scope drops most matches, so there the scope is
-    applied before the grouping.
+    applied before the grouping. ``found`` is what that grouping gives, when it was
+    done in memory (``search_postings``).
     """
     readable, readable_params = test
     where, params, stale = scope
+    may_read = f"CASE WHEN {readable} THEN 1 ELSE 0 END"
+    if found is not None:
+        current = f"AND EXISTS ({_CURRENT_DOC}) " if stale else ""
+        rows = db.execute(
+            f"SELECT c.object_id, c.hits, confidence, created_at, {may_read} AS may_read "  # noqa: S608
+            "FROM unnest(?::text[], ?::bigint[]) AS c(object_id, hits) "
+            "JOIN registry_decisions ON registry_decisions.id = c.object_id "
+            f"WHERE ({where}) {current}"
+            "ORDER BY c.hits DESC, confidence DESC, created_at DESC, c.object_id LIMIT ?",
+            [*readable_params, found.ids, found.hits, *params, limit],
+        )
+        return rows, not rows or found.counted > inner or len(rows) == limit
     # One bit per stem: a server can add those up per decision in parallel and
     # without a sort, which COUNT(DISTINCT) needs. SQLite has no BIT_OR.
     bits = db.server and len(terms) <= _MAX_BITS
@@ -637,7 +664,6 @@ def _top_matches(
     matched = "BIT_OR(m.term)" if bits else "COUNT(DISTINCT m.term)"
     hits = " + ".join(f"((g.matched >> {i}) & 1)" for i in range(len(terms)))
     hits = hits if bits else "g.matched"
-    may_read = f"CASE WHEN {readable} THEN 1 ELSE 0 END"
     if wide:
         current = f"AND EXISTS ({_CURRENT_DOC}) " if stale else ""
         rows = db.execute(
