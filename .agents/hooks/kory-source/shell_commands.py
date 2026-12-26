@@ -14,6 +14,7 @@ from typing import NamedTuple
 # Stands for text only the shell knows, such as an unset variable's value.
 UNKNOWN = "\ufffc"
 _EVAL_FORK_LIMIT = 128
+_DYNAMIC_TEXT = re.compile(r"[$`~]")
 _ASSIGN = re.compile(r"([A-Za-z_]\w*)=(.*)", re.S)
 _KEYWORDS = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "}", "time"}
 # A pipe before or after one of these is for every command up to its end.
@@ -750,6 +751,72 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
     return _steps(text, cwd, names or {}, depth, budget=None)[0]
 
 
+def _eval_text(words: list[str]) -> str:
+    return " ".join(words[2:] if words[1:2] == ["--"] else words[1:])
+
+
+def _shell_text(command: Command, words: list[str]) -> str:
+    flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
+    return command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])
+
+
+def _has_file_target(command: Command, names: dict[str, str], depth: int) -> bool:
+    words, folder, in_shell = _unwrap(command.words)
+    if step_operations(Step(words, command, "", folder)):
+        return True
+    if not words or depth == 4:
+        return False
+    name = os.path.basename(words[0])
+    if name == "eval":
+        script = _eval_text(words) if in_shell and words[0] == "eval" else " ".join(words[1:])
+    elif name in SHELLS:
+        script = _shell_text(command, words)
+    else:
+        return False
+    return bool(_DYNAMIC_TEXT.search(script)) or any(
+        _has_file_target(inner, names, depth + 1) for inner in parse(script, names.copy())
+    )
+
+
+def _certain_command(command: Command) -> bool:
+    return (
+        command.sure
+        and not command.in_block
+        and command.before not in ("&&", "||", "|", "|&")
+        and command.after not in ("&", "|", "|&")
+        and not (command.writes or command.opened or command.onto or command.fed)
+    )
+
+
+def _keeps_directories(command: Command, names: dict[str, str], depth: int) -> bool:
+    """Whether a later move may still rely on the directories currently on disk."""
+    words, _, in_shell = _unwrap(command.words)
+    if not words or command.writes or command.onto:
+        return False
+    if words[0] in _READERS:
+        return True
+    if depth == 4 or not in_shell or words[0] != "eval":
+        return False
+    script = _eval_text(words)
+    return not _DYNAMIC_TEXT.search(script) and all(
+        _keeps_directories(inner, names, depth + 1) for inner in parse(script, names.copy())
+    )
+
+
+def _certain_move(
+    command: Command, words: list[str], folder: str, here: str, to: str, lost: bool
+) -> bool:
+    if not _certain_command(command) or lost or here != folder or UNKNOWN in to:
+        return False
+    # Options and implicit paths can change how a shell finds its destination.
+    # In particular, CDPATH can select a different directory for a bare relative path.
+    if words[0] not in ("cd", "pushd") or len(words) != 2:
+        return False
+    if not words[1].startswith(("/", "./", "../")) or re.search(r"[*?\[]", words[1]):
+        return False
+    return os.path.isdir(to) and os.access(to, os.X_OK)
+
+
 def _steps(
     text: str,
     cwd: str,
@@ -757,22 +824,48 @@ def _steps(
     depth: int,
     budget: _EvalBudget | None,
     place: _Place | None = None,
+    keep_end: bool = False,
+    stable_directories: bool = True,
 ) -> tuple[list[Step], list[_Place]]:
     home = os.path.expanduser("~")
     temp = os.environ.get("TMPDIR") or "/tmp"
     names = {"HOME": home, "TMPDIR": temp, **names, "PWD": cwd}
     found: list[Step] = []
     states = [_StepState(cwd, place)]
-    for command in parse(text, names):
+    commands = parse(text, names)
+    dynamic = bool(budget and _DYNAMIC_TEXT.search(text))
+    last_target: dict[tuple[int, ...], int] = {}
+    if budget and not dynamic:
+        for index, command in enumerate(commands):
+            if _has_file_target(command, names, depth):
+                for size in range(len(command.group) + 1):
+                    last_target[command.group[:size]] = index
+    for index, command in enumerate(commands):
+        directory_used = dynamic or (keep_end and not command.group)
+        directory_used = directory_used or last_target.get(command.group, -1) > index
         successors: list[_StepState] = []
         for state in states:
             successors.append(state)
             found.extend(
-                _read_step(command, state, names, depth, budget, place is not None, successors)
+                _read_step(
+                    command,
+                    state,
+                    names,
+                    depth,
+                    budget,
+                    place is not None,
+                    directory_used,
+                    stable_directories,
+                    successors,
+                )
             )
         if len(successors) > 1:
             states = list({state.key(): state for state in successors}.values())
-    ends = list(dict.fromkeys(state.end() for state in states)) if place else []
+        else:
+            states = successors
+        if budget and stable_directories:
+            stable_directories = _keeps_directories(command, names, depth)
+    ends = list(dict.fromkeys(state.end() for state in states)) if keep_end else []
     return found, ends
 
 
@@ -783,6 +876,8 @@ def _read_step(
     depth: int,
     budget: _EvalBudget | None,
     inside_eval: bool,
+    directory_used: bool,
+    stable_directories: bool,
     successors: list[_StepState],
 ) -> list[Step]:
     folders, certain, pasts, starts = state.folders, state.certain, state.pasts, state.starts
@@ -806,10 +901,6 @@ def _read_step(
     name = os.path.basename(words[0]) if words else ""
     inner: list[Step] = []
     if name in _MOVES:
-        if inside_eval and budget is not None:
-            # A failed move leaves the previous directory and stack in place.
-            budget.fork()
-            successors.append(state.fork())
         to = (_plain(words[1:]) or [os.path.expanduser("~")])[0]
         last, stack = (UNKNOWN, ()) if certain.lost[command.group] else pasts[group]
         back = None
@@ -825,33 +916,58 @@ def _read_step(
         else:
             to = back = stack[0]
             stack = (here, *stack[1:]) if name == "pushd" else stack[1:]
-        pasts[command.group] = (here, stack)
-        certain.move(command, words, back)
         # An unknown folder may be anywhere, not only below this one.
         to = to if to.startswith(UNKNOWN) else os.path.join(folder, to)
+        if (
+            inside_eval
+            and budget
+            and directory_used
+            and (
+                not stable_directories
+                or not _certain_move(command, words, folder, here, to, certain.lost[command.group])
+            )
+        ):
+            budget.fork()
+            successors.append(state.fork())
+        pasts[command.group] = (here, stack)
+        certain.move(command, words, back)
         folders[command.group] = to
     elif name == "eval" and depth < 4:
         if budget is not None and in_shell and words[0] == "eval":
-            script = " ".join(words[2:] if words[1:2] == ["--"] else words[1:])
+            script = _eval_text(words)
             initial = _Place(folder, here, certain.lost[command.group], pasts[group])
-            inner, ends = _steps(script, folder, names, depth + 1, budget, initial)
-            if command.after not in ("&", "|", "|&"):
-                for end in ends:
-                    if end != initial:
-                        budget.fork()
-                        moved = state.fork()
-                        moved.folders[command.group], moved.pasts[command.group] = (
-                            end.folder,
-                            end.past,
-                        )
-                        moved.certain.land(command, end.known, end.lost)
-                        successors.append(moved)
+            keep_end = directory_used and command.after not in ("&", "|", "|&")
+            inner, ends = _steps(
+                script, folder, names, depth + 1, budget, initial, keep_end, stable_directories
+            )
+            if (
+                ends
+                and initial not in ends
+                and _certain_command(command)
+                and not initial.lost
+                and not any(end.lost or UNKNOWN in end.known for end in ends)
+            ):
+                successors.pop()
+            for end in ends:
+                if end != initial:
+                    budget.fork()
+                    moved = state.fork()
+                    moved.folders[command.group], moved.pasts[command.group] = end.folder, end.past
+                    moved.certain.land(command, end.known, end.lost)
+                    successors.append(moved)
         else:
-            inner, _ = _steps(" ".join(words[1:]), folder, names, depth + 1, budget)
+            inner, _ = _steps(
+                " ".join(words[1:]), folder, names, depth + 1, budget, stable_directories=False
+            )
     elif name in SHELLS and depth < 4:
-        flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
-        script = command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])
-        inner, _ = _steps(script, inside, names, depth + 1, budget)
+        inner, _ = _steps(
+            _shell_text(command, words),
+            inside,
+            names,
+            depth + 1,
+            budget,
+            stable_directories=stable_directories,
+        )
     for step in inner:
         step.sure = step.sure and this.sure
         if not step.source:
@@ -873,7 +989,7 @@ def step_operations(step: Step) -> list[tuple[str, str, str]]:
 
 
 def operations(
-    text: str, cwd: str, root: str | None = None, *, require_complete: bool = False
+    text: str, cwd: str, root: str | None = None, *, follow_eval: bool = True
 ) -> list[tuple[str, str, str]]:
     """Every ``(mode, path, folder)`` of ``text``.
 
@@ -882,12 +998,13 @@ def operations(
     ``folder`` is where a relative path starts: ``cd`` in the command is followed.
     """
     names = {"ROOT/": root, "CLAUDE_PROJECT_DIR": root} if root else {}
-    # Keep the original reading alongside the possible moves of each eval.
     original = steps(text, cwd, names)
     found = [operation for step in original for operation in step_operations(step)]
+    if not follow_eval:
+        return found
     if (
         not found
-        and not any(marker in text for marker in "$`~")
+        and not _DYNAMIC_TEXT.search(text)
         and not any(step.words[:2] == ["eval", "--"] for step in original)
     ):
         # A different directory cannot add file operations to the same literal text.
@@ -895,13 +1012,13 @@ def operations(
     try:
         alternatives, _ = _steps(text, cwd, names, 0, budget=_EvalBudget())
     except EvalDirectoryLimit:
-        if require_complete:
-            raise
         return found
-    seen = set(found)
-    for step in alternatives:
-        for operation in step_operations(step):
-            if operation not in seen:
-                seen.add(operation)
-                found.append(operation)
-    return found
+    possible = [operation for step in alternatives for operation in step_operations(step)]
+    possible_set = set(possible)
+    kept = [operation for operation in found if operation in possible_set]
+    seen = set(kept)
+    for operation in possible:
+        if operation not in seen:
+            seen.add(operation)
+            kept.append(operation)
+    return kept

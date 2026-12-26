@@ -277,7 +277,7 @@ def _written(payload: Payload, cwd: str) -> list[str]:
     base = payload.cwd or cwd
     if command := payload.command:
         base = payload.command_cwd or cwd
-        targets = operations(command, base)
+        targets = operations(command, base, follow_eval=False)
         paths += [os.path.join(f, p) for mode, p, f in targets if mode in ("write", "append")]
         # A script writes by itself, so take a memory path it names that changed just now.
         # Other programs, such as cat, only read the paths that are not in the targets.

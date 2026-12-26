@@ -1354,8 +1354,7 @@ def test_a_cd_inside_eval_is_followed(installed, tmp_path, command):
 @pytest.mark.parametrize(
     "command",
     [
-        "eval 'cd /tmp'; rm AGENTS.md",
-        "cd .agents/hooks/kory-source; eval 'cd /tmp'; rm hook.py",
+        "eval 'cd ./missing'; rm AGENTS.md",
         "eval 'cd /tmp' | cat; rm AGENTS.md",
         "(eval 'cd /tmp'); rm AGENTS.md",
         "true || eval 'cd /tmp'; rm AGENTS.md",
@@ -1366,10 +1365,32 @@ def test_a_cd_inside_eval_is_followed(installed, tmp_path, command):
         "command -v eval 'cd /tmp'; rm AGENTS.md",
     ],
 )
-def test_a_cd_inside_eval_takes_no_refusal_away(installed, tmp_path, command):
-    """The shell may still be in the folder before the ``eval``, so that one counts too."""
+def test_an_uncertain_eval_move_keeps_the_starting_directory(installed, tmp_path, command):
     session = Session("claude", installed, tmp_path / "home")
     assert session.denied(session.shell(command)), command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "eval 'cd ./scratch'; printf data > AGENTS.md",
+        "cd .agents/hooks/kory-source; eval 'cd ../../..'; printf data > hook.py",
+    ],
+)
+def test_a_certain_eval_move_checks_only_the_destination(installed, tmp_path, command):
+    (installed / "scratch").mkdir()
+    session = Session("claude", installed, tmp_path / "home")
+    assert not session.denied(session.shell(command)), command
+
+
+def test_eval_keeps_both_paths_after_an_opaque_command(saved_rules, tmp_path):
+    (tmp_path / "scratch").mkdir()
+    text = "unknown-program; eval 'cd ./scratch'; printf data > output.txt"
+    found = saved_rules.operations(text, str(tmp_path))
+    assert {os.path.normpath(folder) for _, _, folder in found} == {
+        str(tmp_path),
+        str(tmp_path / "scratch"),
+    }
 
 
 def test_each_eval_can_contribute_a_separate_directory(saved_rules):
@@ -1393,22 +1414,28 @@ def test_eval_preserves_a_directory_reached_before_a_later_move(saved_rules):
     assert ("write", "output.txt", "/example/first") in saved_rules.operations(text, "/example")
 
 
-def test_guard_refuses_when_eval_analysis_reaches_its_limit(saved_rules, installed, monkeypatch):
-    parser = sys.modules["shell_commands"]
-    guard = _module("guard", ROOT / ".agents/hooks/kory-source/guard.py")
-    monkeypatch.setattr(parser, "_EVAL_FORK_LIMIT", 0)
-    payload = guard.Payload(
-        {
-            "tool_name": "Bash",
-            "tool_input": {"command": "eval 'cd child'; printf data > output.txt"},
-        }
-    )
-    assert "too many possible directory changes" in guard.check(payload, str(installed))
+def test_eval_analysis_at_its_limit_returns_the_original_reading(saved_rules, monkeypatch):
+    text = "eval 'cd child'; printf data > output.txt"
+    original = [("write", "output.txt", "/example")]
+    assert saved_rules.operations(text, "/example", follow_eval=False) == original
+    monkeypatch.setattr(sys.modules["shell_commands"], "_EVAL_FORK_LIMIT", 0)
+    assert saved_rules.operations(text, "/example") == original
 
 
 def test_literal_eval_without_a_file_target_needs_no_directory_forks(saved_rules, monkeypatch):
     monkeypatch.setattr(sys.modules["shell_commands"], "_EVAL_FORK_LIMIT", 0)
-    assert saved_rules.operations("eval 'cd child'; pwd", "/example", require_complete=True) == []
+    assert saved_rules.operations("eval 'cd child'; pwd", "/example") == []
+
+
+def test_trailing_eval_after_a_write_needs_no_directory_forks(saved_rules, monkeypatch):
+    parser = sys.modules["shell_commands"]
+
+    def unexpected_fork(self):
+        pytest.fail("directory fork after the last file target")
+
+    monkeypatch.setattr(parser._EvalBudget, "fork", unexpected_fork)
+    text = "printf data > output.txt; eval 'cd child'; eval 'cd other'"
+    assert parser.operations(text, "/example") == [("write", "output.txt", "/example")]
 
 
 @pytest.mark.parametrize("operator", ["&", "| cat;"])

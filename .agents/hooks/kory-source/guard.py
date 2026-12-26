@@ -14,7 +14,7 @@ from pathlib import Path
 
 import install_state as state
 from payload import Edit, Payload
-from shell_commands import UNKNOWN, EvalDirectoryLimit, operations
+from shell_commands import UNKNOWN, operations
 
 ADVICE = (
     "Kory Source installs this. Change the original in the Kory Source repository instead, then "
@@ -207,14 +207,7 @@ def _check_edit(edit: Edit, cwd: str, cache: dict) -> str | None:
 def _check_command(command: str, cwd: str, cache: dict) -> str | None:
     here = _installs(cwd, cache)
     root = here[0][0].root if here else None
-    try:
-        writes = operations(command, cwd, root, require_complete=True)
-    except EvalDirectoryLimit:
-        return (
-            "The shared-file guard found too many possible directory changes inside eval. "
-            "Split the command into smaller shell calls so it can check each one."
-        )
-    for mode, raw, folder in writes:
+    for mode, raw, folder in operations(command, cwd, root):
         for path in _braces(raw):
             full = os.path.join(folder, path)
             if UNKNOWN in full:
