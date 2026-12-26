@@ -409,7 +409,10 @@ def _unwrap(words: list[str], folder: str = "") -> tuple[list[str], str]:
                     to, size = "".join(words[1:2]), 2
                 # The last one counts. An unknown folder may be anywhere, not only below this one.
                 folder = to if to.startswith(UNKNOWN) else os.path.join(start, to)
+            ends = keeps and words[0] == "--"
             words = words[size:]
+            if ends:
+                break  # The next word is the command, even when it looks like an option.
         if name == "timeout":
             words = words[1:]
     if words and os.path.basename(words[0]) in _MOVES and not (in_shell and words[0] in _MOVES):

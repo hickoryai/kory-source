@@ -1282,6 +1282,14 @@ def test_guard_blocks_known_shell_mutations(installed, tmp_path, command):
         "command env",
         "env command",
         "builtin command -v",
+        # After ``--`` comes the name of the command, also when it looks like an option.
+        "command -- -p",
+        "command -- -v",
+        "command -- --",
+        "command -p -- -p",
+        "command -- A=b",
+        "builtin -- -p",
+        "builtin -- --",
         "sudo nice",
         "/usr/bin/env",
         "/usr/bin/command",
@@ -1304,10 +1312,14 @@ def test_a_wrapper_that_cannot_move_the_shell_leaves_its_folder(
     ):
         assert session.denied(session.shell(command)), command
     found = sys.modules["shell_commands"].runs(f"{start}cd /tmp; gh pr create", "/r")
-    assert [run.folder for run in found] == ["/r"]
+    assert [run.folder for run in found if run.words[0] == "gh"] == ["/r"]
 
 
-@pytest.mark.parametrize("start", ["", "command", "command -p", "builtin", "builtin command"])
+@pytest.mark.parametrize(
+    "start",
+    ["", "command", "command -p", "command -p --", "command -- command -p", "builtin", "builtin --"]
+    + ["builtin command"],
+)
 def test_a_cd_of_the_shell_itself_is_followed(saved_rules, start):
     text = f"{start} cd /tmp; rm a"
     assert saved_rules.operations(text, "/r") == [("remove", "a", "/tmp")]
