@@ -25,6 +25,7 @@ from mira.index.anchor_rows import (
     index_run_from_row,
     indexed_from_row,
 )
+from mira.index.review_window import ReviewWindow
 from mira.models import PRFingerprint
 
 logger = logging.getLogger(__name__)
@@ -139,6 +140,7 @@ CREATE TABLE IF NOT EXISTS review_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_review_events_pr ON review_events (pr_number);
+CREATE INDEX IF NOT EXISTS idx_review_events_time ON review_events (created_at);
 
 -- Individual review comments Mira posted (one row per comment, per pass).
 CREATE TABLE IF NOT EXISTS review_comments (
@@ -155,6 +157,8 @@ CREATE TABLE IF NOT EXISTS review_comments (
     github_comment_id INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL DEFAULT 0
 );
+
+CREATE INDEX IF NOT EXISTS idx_review_comments_event ON review_comments (review_id);
 
 -- Human replies on a PR (for the conversation timeline).
 CREATE TABLE IF NOT EXISTS pr_replies (
@@ -503,7 +507,15 @@ class IndexStore(_StoreSharedMixin):
         self._conn.commit()
 
     @classmethod
-    def open(cls, owner: str, repo: str, platform: str = "github", *, create: bool = True):  # type: ignore[no-untyped-def]
+    def open(
+        cls,
+        owner: str,
+        repo: str,
+        platform: str = "github",
+        *,
+        create: bool = True,
+        strict: bool = False,
+    ):  # type: ignore[no-untyped-def]
         """Open (or create) the index store for a repo.
 
         Returns a PgIndexStore if DATABASE_URL is set, otherwise an IndexStore
@@ -520,6 +532,8 @@ class IndexStore(_StoreSharedMixin):
 
                 return PgIndexStore(key_owner, repo, db_url)
             except Exception as exc:
+                if strict:
+                    raise
                 logger.warning("Server index store unavailable (%s), falling back to SQLite", exc)
 
         index_dir = os.environ.get("MIRA_INDEX_DIR", _INDEX_DIR)
@@ -924,13 +938,17 @@ class IndexStore(_StoreSharedMixin):
             reviewed_paths=reviewed_paths,
         )
 
-    def list_review_events(self, limit: int = 100) -> list[ReviewEvent]:
+    def review_window(self, start: float, end: float) -> ReviewWindow:
+        return ReviewWindow(self._conn.execute, start, end)
+
+    def list_review_events(self, limit: int | None = 100) -> list[ReviewEvent]:
         rows = self._conn.execute(
             "SELECT id, pr_number, pr_title, pr_url, author, comments_posted, blockers, warnings, "
             "suggestions, files_reviewed, lines_changed, tokens_used, duration_ms, "
             "categories, created_at, author_avatar_url, reviewed_paths "
-            "FROM review_events ORDER BY created_at DESC LIMIT ?",
-            (limit,),
+            "FROM review_events ORDER BY created_at DESC, id DESC"
+            + (" LIMIT ?" if limit is not None else ""),
+            (limit,) if limit is not None else (),
         ).fetchall()
         return [
             ReviewEvent(
@@ -2013,7 +2031,7 @@ def search_packages_org_wide_sqlite(
     version: str | None = None,
     kind: str | None = None,
     is_dev: bool | None = None,
-    limit: int = 500,
+    limit: int | None = 500,
     *,
     excluded: frozenset[RepositoryKey] = frozenset(),
 ) -> list[dict]:
@@ -2024,78 +2042,72 @@ def search_packages_org_wide_sqlite(
 
     rows: list[dict] = []
     for platform, owner, repo, db_path in _iter_repo_dbs(index_dir, excluded=excluded):
+        conn = sqlite3.connect(db_path)
         try:
-            conn = sqlite3.connect(db_path)
-            try:
-                cur = conn.execute(
-                    "SELECT name, kind, version, file_path, is_dev FROM package_manifests"
+            cur = conn.execute(
+                "SELECT name, kind, version, file_path, is_dev FROM package_manifests"
+            )
+            for r_name, r_kind, r_version, r_file, r_dev in cur.fetchall():
+                if name_l and name_l not in r_name.lower():
+                    continue
+                if version_l and version_l not in r_version.lower():
+                    continue
+                if kind and r_kind != kind:
+                    continue
+                if is_dev is not None and bool(r_dev) != is_dev:
+                    continue
+                rows.append(
+                    {
+                        "platform": platform,
+                        "owner": owner,
+                        "repo": repo,
+                        "name": r_name,
+                        "kind": r_kind,
+                        "version": r_version,
+                        "file_path": r_file,
+                        "is_dev": bool(r_dev),
+                    }
                 )
-                for r_name, r_kind, r_version, r_file, r_dev in cur.fetchall():
-                    if name_l and name_l not in r_name.lower():
-                        continue
-                    if version_l and version_l not in r_version.lower():
-                        continue
-                    if kind and r_kind != kind:
-                        continue
-                    if is_dev is not None and bool(r_dev) != is_dev:
-                        continue
-                    rows.append(
-                        {
-                            "platform": platform,
-                            "owner": owner,
-                            "repo": repo,
-                            "name": r_name,
-                            "kind": r_kind,
-                            "version": r_version,
-                            "file_path": r_file,
-                            "is_dev": bool(r_dev),
-                        }
-                    )
-            finally:
-                conn.close()
-        except sqlite3.Error:
-            continue
+        finally:
+            conn.close()
 
     rows.sort(key=lambda r: (r["name"].lower(), r["owner"], r["repo"]))
     return rows[:limit]
 
 
 def list_vulnerabilities_org_wide_sqlite(
-    limit: int = 1000, *, excluded: frozenset[RepositoryKey] = frozenset()
+    limit: int | None = 1000, *, excluded: frozenset[RepositoryKey] = frozenset()
 ) -> list[dict]:
     """SQLite equivalent of pg_store.list_vulnerabilities_org_wide."""
     index_dir = os.environ.get("MIRA_INDEX_DIR", _INDEX_DIR)
     severity_order = {"critical": 0, "high": 1, "moderate": 2, "low": 3}
     rows: list[dict] = []
     for platform, owner, repo, db_path in _iter_repo_dbs(index_dir, excluded=excluded):
+        conn = sqlite3.connect(db_path)
         try:
-            conn = sqlite3.connect(db_path)
-            try:
-                cur = conn.execute(
-                    "SELECT package_name, ecosystem, package_version, cve_id, summary, "
-                    "severity, advisory_url, fixed_in, last_seen_at FROM vulnerabilities"
+            cur = conn.execute(
+                "SELECT package_name, ecosystem, package_version, cve_id, summary, "
+                "severity, advisory_url, fixed_in, last_seen_at FROM vulnerabilities"
+            )
+            for r in cur.fetchall():
+                rows.append(
+                    {
+                        "platform": platform,
+                        "owner": owner,
+                        "repo": repo,
+                        "package_name": r[0],
+                        "ecosystem": r[1],
+                        "package_version": r[2],
+                        "cve_id": r[3],
+                        "summary": r[4],
+                        "severity": r[5],
+                        "advisory_url": r[6],
+                        "fixed_in": r[7],
+                        "last_seen_at": r[8],
+                    }
                 )
-                for r in cur.fetchall():
-                    rows.append(
-                        {
-                            "platform": platform,
-                            "owner": owner,
-                            "repo": repo,
-                            "package_name": r[0],
-                            "ecosystem": r[1],
-                            "package_version": r[2],
-                            "cve_id": r[3],
-                            "summary": r[4],
-                            "severity": r[5],
-                            "advisory_url": r[6],
-                            "fixed_in": r[7],
-                            "last_seen_at": r[8],
-                        }
-                    )
-            finally:
-                conn.close()
-        except sqlite3.Error:
-            continue
+        finally:
+            conn.close()
 
     rows.sort(key=lambda r: (severity_order.get(r["severity"], 4), r["package_name"].lower()))
     return rows[:limit]
@@ -2108,19 +2120,19 @@ def count_vulnerabilities_org_wide_sqlite(
     index_dir = os.environ.get("MIRA_INDEX_DIR", _INDEX_DIR)
     counts: dict[str, int] = {}
     for _platform, _owner, _repo, path in _iter_repo_dbs(index_dir, excluded=excluded):
-        try:
-            with closing(sqlite3.connect(path)) as conn:
-                for severity, count in conn.execute(
-                    "SELECT severity, COUNT(*) FROM vulnerabilities GROUP BY severity"
-                ):
-                    counts[severity] = counts.get(severity, 0) + count
-        except sqlite3.Error:
-            continue
+        with closing(sqlite3.connect(path)) as conn:
+            for severity, count in conn.execute(
+                "SELECT severity, COUNT(*) FROM vulnerabilities GROUP BY severity"
+            ):
+                counts[severity] = counts.get(severity, 0) + count
     return counts
 
 
 def list_learned_rules_org_wide_sqlite(
-    limit: int = 500, status: str | None = None, *, excluded: frozenset[RepositoryKey] = frozenset()
+    limit: int | None = 500,
+    status: str | None = None,
+    *,
+    excluded: frozenset[RepositoryKey] = frozenset(),
 ) -> list[dict]:
     """SQLite equivalent of pg_store.list_learned_rules_org_wide.
 
@@ -2130,48 +2142,46 @@ def list_learned_rules_org_wide_sqlite(
     index_dir = os.environ.get("MIRA_INDEX_DIR", _INDEX_DIR)
     rows: list[dict] = []
     for platform, owner, repo, db_path in _iter_repo_dbs(index_dir, excluded=excluded):
+        conn = sqlite3.connect(db_path)
         try:
-            conn = sqlite3.connect(db_path)
-            try:
-                cols = {r[1] for r in conn.execute("PRAGMA table_info(learned_rules)").fetchall()}
-                has_status = "status" in cols
-                # Pre-migration DBs have no status column → treat all as approved.
-                if status and not has_status and status != "approved":
-                    continue
-                status_sel = "status" if has_status else "'approved'"
-                created_by_sel = "created_by" if "created_by" in cols else "''"
-                where, params = "", ()
-                if status and has_status:
-                    where, params = " WHERE status = ?", (status,)
-                cur = conn.execute(
-                    "SELECT id, rule_text, source_signal, category, path_pattern, "
-                    f"sample_count, active, {status_sel}, {created_by_sel}, "
-                    "created_at, updated_at "
-                    f"FROM learned_rules{where} ORDER BY updated_at DESC",
-                    params,
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(learned_rules)").fetchall()}
+            has_status = "status" in cols
+            # Pre-migration DBs have no status column → treat all as approved.
+            if status and not has_status and status != "approved":
+                continue
+            status_sel = "status" if has_status else "'approved'"
+            created_by_sel = "created_by" if "created_by" in cols else "''"
+            where = ""
+            params: tuple[str, ...] = ()
+            if status and has_status:
+                where, params = " WHERE status = ?", (status,)
+            cur = conn.execute(
+                "SELECT id, rule_text, source_signal, category, path_pattern, "
+                f"sample_count, active, {status_sel}, {created_by_sel}, "
+                "created_at, updated_at "
+                f"FROM learned_rules{where} ORDER BY updated_at DESC",
+                params,
+            )
+            for r in cur.fetchall():
+                rows.append(
+                    {
+                        "id": r[0],
+                        "platform": platform,
+                        "owner": owner,
+                        "repo": repo,
+                        "rule_text": r[1],
+                        "source_signal": r[2],
+                        "category": r[3],
+                        "path_pattern": r[4],
+                        "sample_count": r[5],
+                        "active": bool(r[6]),
+                        "status": r[7],
+                        "created_by": r[8],
+                        "created_at": r[9],
+                        "updated_at": r[10],
+                    }
                 )
-                for r in cur.fetchall():
-                    rows.append(
-                        {
-                            "id": r[0],
-                            "platform": platform,
-                            "owner": owner,
-                            "repo": repo,
-                            "rule_text": r[1],
-                            "source_signal": r[2],
-                            "category": r[3],
-                            "path_pattern": r[4],
-                            "sample_count": r[5],
-                            "active": bool(r[6]),
-                            "status": r[7],
-                            "created_by": r[8],
-                            "created_at": r[9],
-                            "updated_at": r[10],
-                        }
-                    )
-            finally:
-                conn.close()
-        except sqlite3.Error:
-            continue
+        finally:
+            conn.close()
     rows.sort(key=lambda r: -(r["updated_at"] or 0.0))
     return rows[:limit]

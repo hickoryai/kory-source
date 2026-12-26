@@ -134,9 +134,7 @@ def test_disables_only_the_selected_platform(installation, selected, twin):
     assert [hit["name"] for hit in client.get("/api/packages/search?limit=1").json()] == [
         f"fixture-{twin}"
     ]
-    assert [item["platform"] for item in client.get("/api/vulnerabilities?limit=1").json()] == [
-        twin
-    ]
+    assert [item["platform"] for item in client.get("/api/vulnerabilities").json()] == [twin]
     assert client.get("/api/vulnerabilities/summary").json()["total"] == 1
     db.delete_repo("example", "app", platform=selected)
     db.register_repo("example", "app", platform=selected)

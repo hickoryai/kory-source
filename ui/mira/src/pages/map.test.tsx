@@ -49,8 +49,10 @@ const DETAIL: JobDetail = {
   raci: { standard: [], variants: {}, differs: [] },
   gaps: [{ rule: "no_roles", variant: "" }],
   work: [{ id: "w1", ticket: "BK-1", title: "Buy flour", status: "open" }],
+  work_total: 1,
   work_truncated: false,
   decisions: [],
+  decisions_total: 0,
   decisions_truncated: false,
   refs: [],
   agent_brief: "job: Proof the dough",
@@ -211,6 +213,13 @@ describe("MapPage", () => {
     await screen.findByText("Example Bakery", { exact: false })
     expect(processMapApi.get).toHaveBeenCalledWith("bakery")
     expect(processMapApi.get).not.toHaveBeenCalledWith("gone")
+  })
+
+  it("shows the true totals of a job whose lists are cut", async () => {
+    mount("/map?job=j2")
+    vi.spyOn(processMapApi, "job").mockResolvedValue({ ...DETAIL, work_total: 1234, work_truncated: true })
+    expect((await screen.findByRole("heading", { name: /^Work/ })).textContent).toBe("Work 1,234 · showing 1")
+    expect(screen.getByRole("heading", { name: /^Decisions/ }).textContent).toBe("Decisions 0")
   })
 
   it("does not confirm twice while the job reloads", async () => {

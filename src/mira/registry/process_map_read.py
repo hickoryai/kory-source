@@ -272,6 +272,11 @@ def read_job(db: RegistryDB, key: str, job_id: str, access: AccessContext | None
         "ORDER BY w.updated_at DESC, w.id LIMIT ?",
         [job["id"], *w_params, MAX_JOB_WORK + 1],
     )
+    (work_total,) = db.execute(
+        "SELECT COUNT(*) FROM map_work_links l JOIN registry_work w ON w.id = l.work_id "
+        f"WHERE l.node_id = ? AND l.state = 'placed' AND w.status <> 'retired' AND {w_pred}",
+        [job["id"], *w_params],
+    )[0]
     d_pred, d_params = _access.visible_sql(access, "d")
     decision_rows = db.execute(
         "SELECT DISTINCT d.id, d.title, d.ticket, d.status, d.updated_at FROM map_work_links l "
@@ -283,6 +288,7 @@ def read_job(db: RegistryDB, key: str, job_id: str, access: AccessContext | None
     work = [{"id": r[0], "ticket": r[1], "title": r[2], "status": r[3]} for r in work_rows]
     decisions = [{"id": r[0], "title": r[1], "ticket": r[2], "status": r[3]} for r in decision_rows]
     gaps = job_gaps(standard, entry["variants"], variants)
+    open_work, decisions_total = _job_counts(db, job["id"], access)
     return {
         "map": {"key": m["key"], "name": m["name"]},
         "job": {**job, "context": context},
@@ -293,11 +299,13 @@ def read_job(db: RegistryDB, key: str, job_id: str, access: AccessContext | None
         },
         "gaps": gaps,
         "work": work[:MAX_JOB_WORK],
+        "work_total": int(work_total),
         "work_truncated": len(work) > MAX_JOB_WORK,
         "decisions": decisions[:MAX_JOB_DECISIONS],
+        "decisions_total": decisions_total,
         "decisions_truncated": len(decisions) > MAX_JOB_DECISIONS,
         "refs": refs,
-        "agent_brief": _brief(job, standard, *_job_counts(db, job["id"], access)),
+        "agent_brief": _brief(job, standard, open_work, decisions_total),
     }
 
 

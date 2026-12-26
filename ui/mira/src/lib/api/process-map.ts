@@ -94,8 +94,12 @@ export interface JobDetail {
   raci: { standard: RaciLine[]; variants: Record<string, RaciLine[]>; differs: string[] }
   gaps: (JobGap | string)[]
   work: { id: string; ticket: string; title: string; status: string }[]
+  /** Every ticket on the job; `work` stops at the list cap. */
+  work_total: number
   work_truncated: boolean
   decisions: { id: string; title: string; ticket: string; status: string }[]
+  /** Every live decision on the job; `decisions` stops at the list cap. */
+  decisions_total: number
   decisions_truncated: boolean
   refs: { kind: string; title: string; url: string }[]
   agent_brief: unknown

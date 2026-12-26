@@ -47,6 +47,7 @@ dev = [
     "cryptography>=42.0",
 ]
 serve = [
+    "tzdata",
     "opentelemetry-sdk>=1.28,<2",
     "opentelemetry-exporter-otlp-proto-http>=1.28,<2",
     "fastapi>=0.110",

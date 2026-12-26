@@ -13,6 +13,7 @@ import {
 import { useEffect, useMemo, useState } from "react"
 import { Area, AreaChart, CartesianGrid, XAxis } from "recharts"
 
+import { DateWindowPicker } from "@/components/date-window-picker"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
@@ -49,9 +50,11 @@ import {
   type ActivityQueuePRModel,
   type ActivityReviewModel,
   type ActivityReviewSummaryModel,
+  type ActivitySortKey,
   type PRReplyModel,
   type ReviewEventModel,
 } from "@/lib/api"
+import { useDateWindow } from "@/lib/date-window"
 import { formatMinutes } from "@/lib/duration-format"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
@@ -82,20 +85,10 @@ const chartConfig = {
   comments: { label: "Issues", color: "var(--chart-2)" },
 } satisfies ChartConfig
 
-// "Last reviewed within" windows for the recency filter.
-const TIME_WINDOWS = [
-  { value: "any", label: "Any time", seconds: 0 },
-  { value: "1h", label: "Last hour", seconds: 3600 },
-  { value: "12h", label: "Last 12 hours", seconds: 12 * 3600 },
-  { value: "24h", label: "Last 24 hours", seconds: 24 * 3600 },
-  { value: "7d", label: "Last 7 days", seconds: 7 * 86400 },
-  { value: "30d", label: "Last 30 days", seconds: 30 * 86400 },
-]
-
-// ── PR grouping ──────────────────────────────────────────────────────────
-// review_events stores one row per review *pass*; a PR is typically reviewed
-// several times as commits land. We collapse passes into one PR row, keeping
-// the individual reviews to render as a timeline in the detail panel.
+// ── PR rows ──────────────────────────────────────────────────────────────
+// A PR is typically reviewed several times as commits land. The server sends
+// one page of PRs, already filtered and sorted, with the totals of each PR's
+// reviews in the chosen dates. The individual reviews load in the detail panel.
 
 type PRGroup = {
   key: string
@@ -152,100 +145,44 @@ function summarizeReviews(reviews: ReviewEventModel[]) {
   }
 }
 
-function groupByPR(
-  events: ActivityEventModel[],
+function toRows(
   queue: ActivityQueuePRModel[],
+  events: ActivityEventModel[],
   summaries: ActivityReviewSummaryModel[],
 ): PRGroup[] {
-  const map = new Map<string, ActivityEventModel[]>()
-  const queueByPR = new Map(queue.map((pr) => [prKey(pr), pr]))
+  const eventByPR = new Map(events.map((event) => [prKey(event), event]))
   const summaryByPR = new Map(summaries.map((summary) => [prKey(summary), summary]))
-  for (const e of events) {
-    const key = prKey(e)
-    const arr = map.get(key)
-    if (arr) arr.push(e)
-    else map.set(key, [e])
-  }
-  const groups: PRGroup[] = []
-  for (const key of new Set([...map.keys(), ...queueByPR.keys()])) {
-    const reviews = (map.get(key) ?? []).sort((a, b) => b.created_at - a.created_at)
-    const queuedPR = queueByPR.get(key)
-    const latest = reviews[0] ?? queuedPR?.latest_review
-    const identity = latest ?? queuedPR
-    if (!identity) continue
+  return queue.map((pr) => {
+    const key = prKey(pr)
+    // A queued PR may have been reviewed only outside the chosen dates.
+    const latest = eventByPR.get(key) ?? pr.latest_review
     const summary = summaryByPR.get(key)
-    const totals = summarizeReviews(reviews)
-    groups.push({
+    return {
       key,
-      platform: identity.platform,
-      owner: identity.owner,
-      repo: identity.repo,
-      pr_number: identity.pr_number,
-      pr_title: identity.pr_title,
+      platform: pr.platform,
+      owner: pr.owner,
+      repo: pr.repo,
+      pr_number: pr.pr_number,
+      pr_title: latest?.pr_title || pr.pr_title,
       pr_url: latest?.pr_url ?? "",
       author_username: latest?.author_username ?? "",
       author_avatar_url: latest?.author_avatar_url ?? "",
-      reviewCount: summary?.review_count ?? reviews.length,
-      lastReviewedAt: summary?.last_reviewed_at ?? latest?.created_at ?? null,
-      status: queuedPR?.status ?? "Completed",
-      lastQueuedAt: queuedPR?.last_queued_at ?? null,
-      avgWaitMs: queuedPR?.avg_wait_ms ?? null,
-      avgReviewMs: summary?.avg_review_ms ?? (reviews.length ? totals.totalDurationMs / reviews.length : null),
-      categories: summary?.categories ?? totals.categories,
-      totalComments: summary?.comments ?? totals.totalComments,
-      totalBlockers: summary?.blockers ?? totals.totalBlockers,
-      totalWarnings: summary?.warnings ?? totals.totalWarnings,
-      totalSuggestions: summary?.suggestions ?? totals.totalSuggestions,
-    })
-  }
-  return groups
+      reviewCount: summary?.review_count ?? 0,
+      lastReviewedAt: summary?.last_reviewed_at ?? null,
+      status: pr.status,
+      lastQueuedAt: pr.last_queued_at,
+      avgWaitMs: pr.avg_wait_ms,
+      avgReviewMs: summary?.avg_review_ms ?? null,
+      categories: summary?.categories ?? [],
+      totalComments: summary?.comments ?? 0,
+      totalBlockers: summary?.blockers ?? 0,
+      totalWarnings: summary?.warnings ?? 0,
+      totalSuggestions: summary?.suggestions ?? 0,
+    }
+  })
 }
 
-type SortKey =
-  | "repo"
-  | "pr_number"
-  | "reviews"
-  | "last_reviewed"
-  | "avg_wait"
-  | "avg_review"
-  | "last_queued"
-  | "comments"
-  | "severity"
 type SortDir = "asc" | "desc"
-
-// Rank by severity: blockers dominate, then warnings, then suggestions.
-function severityWeight(c: { blockers: number; warnings: number; suggestions: number }) {
-  return c.blockers * 1_000_000 + c.warnings * 1_000 + c.suggestions
-}
-
-// Table columns are PR-level aggregates (cumulative across passes), matching
-// the detail panel's summary.
-function prSortValue(g: PRGroup, key: SortKey): string | number | null {
-  switch (key) {
-    case "repo":
-      return `${g.owner}/${g.repo}`.toLowerCase()
-    case "pr_number":
-      return g.pr_number
-    case "reviews":
-      return g.reviewCount
-    case "last_reviewed":
-      return g.lastReviewedAt
-    case "avg_wait":
-      return g.avgWaitMs
-    case "avg_review":
-      return g.avgReviewMs
-    case "last_queued":
-      return g.lastQueuedAt
-    case "comments":
-      return g.reviewCount ? g.totalComments : null
-    case "severity":
-      return g.reviewCount ? severityWeight({
-        blockers: g.totalBlockers,
-        warnings: g.totalWarnings,
-        suggestions: g.totalSuggestions,
-      }) : null
-  }
-}
 
 function formatChartDate(d: string) {
   if (d.includes("W")) return `Week ${parseInt(d.split("W")[1])}`
@@ -357,9 +294,9 @@ export function ActivityPage() {
   const [search, setSearch] = useState("")
   const [debouncedSearch, setDebouncedSearch] = useState("")
   const [repo, setRepo] = useState<string>(ALL_REPOS)
-  const [windowSel, setWindowSel] = useState<string>("any")
-  const [filterTime, setFilterTime] = useState(() => Date.now() / 1000)
-  const [refreshKey, setRefreshKey] = useState(0)
+  // A refresh moves the window up to the current time, and every read below
+  // depends on the window, so the chart and the list always cover the same times.
+  const { selection, dateWindow, select, refresh } = useDateWindow()
   const [live, setLive] = useState(false)
   const [countdown, setCountdown] = useState(LIVE_INTERVAL_SECS)
   const [page, setPage] = useState(0)
@@ -407,81 +344,72 @@ export function ActivityPage() {
     const id = setInterval(() => {
       remaining--
       if (remaining === 0) {
-        setRefreshKey((k) => k + 1)
-        setFilterTime(Date.now() / 1000)
+        refresh()
         remaining = LIVE_INTERVAL_SECS
       }
       setCountdown(remaining)
     }, 1000)
     return () => clearInterval(id)
+    // `refresh` only sets state, so any render's copy of it works.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [live, panelOpen])
 
-  const { data: timeseries, loading: chartLoading } = useAsync(
-    () => api.getTimeseries(period),
-    [period, refreshKey],
+  const [sort, setSort] = useState<{ key: ActivitySortKey; dir: SortDir }>({
+    key: "last_queued",
+    dir: "desc",
+  })
+
+  const { data: timeseries, loading: chartLoading, error: chartError } = useAsync(
+    () => api.getTimeseries(period, dateWindow),
+    [period, dateWindow],
   )
 
+  // Remember which request a page answers. The previous page stays on screen,
+  // dimmed, while the next one loads.
   const { data: activity, loading, error } = useAsync(
-    () =>
-      api.listActivity({
-        limit: 1000,
+    async () => ({
+      ...(await api.listActivity({
+        dateWindow,
+        page: page + 1,
+        limit: pageSize,
+        sort: sort.key,
+        direction: sort.dir,
         q: debouncedSearch || undefined,
         repo: repo === ALL_REPOS ? undefined : repo,
-      }),
-    [debouncedSearch, repo, refreshKey],
+      })),
+      request: { selection, search: debouncedSearch, repo, page, pageSize },
+    }),
+    [dateWindow, debouncedSearch, repo, page, pageSize, sort],
   )
+  // Rows for other dates or filters must not show under the new choice.
+  const shown =
+    activity?.request.selection === selection &&
+    activity.request.search === debouncedSearch &&
+    activity.request.repo === repo
+      ? activity
+      : null
 
   // Full per-PR detail (reviews + comments + files + replies) for the panel.
-  const { data: detail, loading: detailLoading } = useAsync(
+  // It ignores the chosen dates, so ask even when the row counts no reviews.
+  const { data: detail, loading: detailLoading, error: detailError } = useAsync(
     () =>
-      selected?.reviewCount
+      selected
         ? api.getActivityDetail(selected.owner, selected.repo, selected.pr_number, selected.platform)
         : Promise.resolve(null),
     [selected?.owner, selected?.repo, selected?.pr_number, selected?.platform, selected?.reviewCount],
   )
   const selectedDetail = detail?.reviews.length && selected?.key === prKey(detail) ? detail : null
   const detailIdentity = selectedDetail ?? selected
+  // The server answers 404 for a PR with no completed review.
+  const neverReviewed = detailError?.startsWith("API error 404") ?? false
 
-  const events = useMemo(() => activity?.events ?? [], [activity?.events])
-  // Keep the repo list stable across searches: prefer the unfiltered list.
-  const repos = useMemo(() => activity?.repos ?? [], [activity?.repos])
-
-  const prs = useMemo(
-    () => groupByPR(events, activity?.queue_prs ?? [], activity?.review_summaries ?? []),
-    [events, activity?.queue_prs, activity?.review_summaries],
+  const repos = activity?.repos ?? []
+  const rows = useMemo(
+    () => (shown ? toRows(shown.queue_prs, shown.events, shown.review_summaries) : []),
+    [shown],
   )
 
-  // Recency filter on "last reviewed".
-  const windowFilteredPRs = useMemo(() => {
-    const win = TIME_WINDOWS.find((w) => w.value === windowSel)
-    if (!win || win.seconds === 0) return prs
-    const cutoff = filterTime - win.seconds
-    return prs.filter((g) =>
-      (g.lastReviewedAt ?? 0) >= cutoff ||
-      (g.status !== "Completed" && (g.lastQueuedAt ?? 0) >= cutoff),
-    )
-  }, [prs, windowSel, filterTime])
-
-  // Client-side sort over the grouped PRs. Default: most recently queued.
-  const [sort, setSort] = useState<{ key: SortKey; dir: SortDir }>({
-    key: "last_queued",
-    dir: "desc",
-  })
-
-  const sortedPRs = useMemo(() => {
-    const dir = sort.dir === "asc" ? 1 : -1
-    return [...windowFilteredPRs].sort((a, b) => {
-      const av = prSortValue(a, sort.key)
-      const bv = prSortValue(b, sort.key)
-      if (av === null) return bv === null ? 0 : 1
-      if (bv === null) return -1
-      if (av < bv) return -1 * dir
-      if (av > bv) return 1 * dir
-      return 0
-    })
-  }, [windowFilteredPRs, sort])
-
-  const toggleSort = (key: SortKey) => {
+  const toggleSort = (key: ActivitySortKey) => {
     setPage(0)
     setSort((s) =>
       s.key === key
@@ -491,47 +419,51 @@ export function ActivityPage() {
     )
   }
 
-  const totalPages = Math.max(1, Math.ceil(sortedPRs.length / pageSize))
-  const safePage = Math.min(page, totalPages - 1)
-  const pagedPRs = sortedPRs.slice(
-    safePage * pageSize,
-    safePage * pageSize + pageSize,
-  )
-  const rangeStart = sortedPRs.length === 0 ? 0 : safePage * pageSize + 1
-  const rangeEnd = Math.min(sortedPRs.length, safePage * pageSize + pageSize)
-
-  const refresh = () => {
-    setFilterTime(Date.now() / 1000)
-    setRefreshKey((k) => k + 1)
-  }
+  const total = shown?.total ?? 0
+  const totalPages = Math.max(1, Math.ceil(total / pageSize))
+  // The list can shrink under an open page, for example after a refresh.
+  if (shown && !loading && page > totalPages - 1) setPage(totalPages - 1)
+  const rangeStart = shown && rows.length ? shown.request.page * shown.request.pageSize + 1 : 0
+  const rangeEnd = rangeStart ? rangeStart + rows.length - 1 : 0
 
   return (
-    // Fill the viewport below the top nav (h-12 = 3rem) and clip, so only the
+    // From tablet width up, fill the viewport below the top nav (h-12 = 3rem) and clip, so only the
     // table body scrolls rather than the whole page. h-full won't resolve here
     // because the layout's <main> height comes from flex-grow under a
-    // min-h-svh wrapper (no definite height for a percentage child).
-    <div className="flex h-[calc(100svh-3rem)] flex-col gap-4 overflow-hidden p-6">
-      <div className="flex items-start justify-between gap-4">
+    // min-h-svh wrapper (no definite height for a percentage child). On a phone
+    // the wrapped controls would leave the table no room, so the page scrolls.
+    <div className="flex flex-col gap-4 p-6 md:h-[calc(100svh-3rem)] md:overflow-hidden">
+      <div className="flex shrink-0 flex-wrap items-start justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Activity</h1>
           <p className="text-sm text-muted-foreground">
-            Completed reviews and PRs in the review queue, across all repositories.
+            PRs reviewed in the chosen dates and PRs in the review queue, across all repositories.
           </p>
         </div>
-        <div className="flex gap-1">
-          {(["day", "week", "month"] as const).map((p) => (
-            <button
-              key={p}
-              onClick={() => setPeriod(p)}
-              className={`inline-flex h-8 items-center rounded-md border px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                period === p
-                  ? "border-primary bg-primary/10 text-primary"
-                  : "border-input bg-background text-muted-foreground hover:bg-accent hover:text-accent-foreground"
-              }`}
-            >
-              {p === "day" ? "Daily" : p === "week" ? "Weekly" : "Monthly"}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-start gap-x-4 gap-y-2">
+          <div className="flex gap-1">
+            {(["day", "week", "month"] as const).map((p) => (
+              <button
+                key={p}
+                onClick={() => setPeriod(p)}
+                className={`inline-flex h-8 items-center rounded-md border px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                  period === p
+                    ? "border-primary bg-primary/10 text-primary"
+                    : "border-input bg-background text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+                }`}
+              >
+                {p === "day" ? "Daily" : p === "week" ? "Weekly" : "Monthly"}
+              </button>
+            ))}
+          </div>
+          <DateWindowPicker
+            selection={selection}
+            dateWindow={dateWindow}
+            onSelect={(next) => {
+              select(next)
+              setPage(0)
+            }}
+          />
         </div>
       </div>
 
@@ -540,6 +472,13 @@ export function ActivityPage() {
         <CardContent className="pt-6">
           {chartLoading ? (
             <Skeleton className="h-[160px] w-full" />
+          ) : chartError ? (
+            <div
+              role="alert"
+              className="flex h-[160px] items-center justify-center text-center text-sm text-destructive"
+            >
+              Couldn't load the chart: {chartError}
+            </div>
           ) : timeseries && timeseries.length > 0 ? (
             <ChartContainer config={chartConfig} className="h-[160px] w-full">
               <AreaChart data={timeseries} margin={{ left: 4, right: 4, top: 4 }}>
@@ -566,6 +505,7 @@ export function ActivityPage() {
                   type="monotone"
                   dataKey="reviews"
                   stroke="var(--color-reviews)"
+                  dot={timeseries.length === 1}
                   fill="url(#fillReviews)"
                   strokeWidth={2}
                 />
@@ -573,6 +513,7 @@ export function ActivityPage() {
                   type="monotone"
                   dataKey="comments"
                   stroke="var(--color-comments)"
+                  dot={timeseries.length === 1}
                   fill="url(#fillComments)"
                   strokeWidth={2}
                 />
@@ -581,13 +522,13 @@ export function ActivityPage() {
             </ChartContainer>
           ) : (
             <div className="flex h-[160px] items-center justify-center text-sm text-muted-foreground">
-              No review activity yet.
+              No reviews in these dates.
             </div>
           )}
         </CardContent>
       </Card>
 
-      {/* Controls: search, recency filter, repo filter, refresh, live */}
+      {/* Controls: search, repo filter, refresh, live */}
       <div className="flex shrink-0 flex-col gap-2 lg:flex-row lg:items-center">
         <div className="relative flex-1">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
@@ -599,25 +540,6 @@ export function ActivityPage() {
             className={cn("pl-8", search && ACTIVE_FILTER)}
           />
         </div>
-        <Select value={windowSel} onValueChange={(value) => {
-          setWindowSel(value)
-          setFilterTime(Date.now() / 1000)
-          setPage(0)
-        }}>
-          <SelectTrigger
-            aria-label="Activity time window"
-            className={cn("lg:w-44", windowSel !== "any" && ACTIVE_FILTER)}
-          >
-            <SelectValue placeholder="Any time" />
-          </SelectTrigger>
-          <SelectContent>
-            {TIME_WINDOWS.map((w) => (
-              <SelectItem key={w.value} value={w.value}>
-                {w.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
         <Select value={repo} onValueChange={(value) => {
           setRepo(value)
           setPage(0)
@@ -678,26 +600,35 @@ export function ActivityPage() {
 
       {/* Table — one row per PR. Only this card scrolls; pagination pinned. */}
       <Card className="flex min-h-0 flex-1 flex-col overflow-hidden py-0">
-        {loading ? (
-          <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
-            Loading…
-          </div>
-        ) : error ? (
-          <div className="flex flex-1 items-center justify-center p-12 text-center text-sm text-destructive">
+        {error ? (
+          <div
+            role="alert"
+            className="flex flex-1 items-center justify-center p-12 text-center text-sm text-destructive"
+          >
             Couldn't load activity: {error}
           </div>
-        ) : sortedPRs.length === 0 ? (
+        ) : !shown ? (
+          <div className="flex flex-1 items-center justify-center p-12 text-sm text-muted-foreground">
+            Loading…
+          </div>
+        ) : total === 0 ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-2 p-12 text-center">
             <ActivityIcon className="h-8 w-8 text-muted-foreground" />
             <p className="text-sm text-muted-foreground">
-              {debouncedSearch || repo !== ALL_REPOS || windowSel !== "any"
+              {debouncedSearch || repo !== ALL_REPOS
                 ? "No PRs match your filters."
-                : "Kory hasn't reviewed any PRs yet."}
+                : "No PRs were reviewed in these dates."}
             </p>
           </div>
         ) : (
           <>
-            <div className="themed-scrollbar min-h-0 flex-1 overflow-auto">
+            <div
+              aria-busy={loading}
+              className={cn(
+                "themed-scrollbar min-h-0 flex-1 overflow-auto transition-opacity",
+                loading && "opacity-60",
+              )}
+            >
               <Table containerClassName="overflow-x-visible overflow-y-visible">
                 <TableHeader className="sticky top-0 z-10 bg-background shadow-[0_1px_0_0_var(--border)]">
                   <TableRow>
@@ -716,7 +647,7 @@ export function ActivityPage() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {pagedPRs.map((g) => (
+                  {rows.map((g) => (
                     <TableRow
                       key={g.key}
                       data-active={panelOpen && selected?.key === g.key}
@@ -798,7 +729,7 @@ export function ActivityPage() {
             <div className="flex shrink-0 items-center justify-between gap-2 border-t px-4 py-2 text-xs text-muted-foreground">
               <div className="flex items-center gap-3">
                 <span>
-                  {rangeStart}–{rangeEnd} of {sortedPRs.length} PRs
+                  {rangeStart}–{rangeEnd} of {total} PRs
                 </span>
                 <div className="flex items-center gap-1.5">
                   <span>Rows:</span>
@@ -824,13 +755,13 @@ export function ActivityPage() {
               </div>
               <div className="flex items-center gap-2">
                 <span className="tabular-nums">
-                  Page {safePage + 1} / {totalPages}
+                  Page {page + 1} / {totalPages}
                 </span>
                 <Button
                   variant="outline"
                   size="icon-sm"
                   onClick={() => setPage((p) => Math.max(0, p - 1))}
-                  disabled={safePage === 0}
+                  disabled={page === 0}
                   aria-label="Previous page"
                 >
                   <ChevronLeft />
@@ -839,7 +770,7 @@ export function ActivityPage() {
                   variant="outline"
                   size="icon-sm"
                   onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
-                  disabled={safePage >= totalPages - 1}
+                  disabled={page >= totalPages - 1}
                   aria-label="Next page"
                 >
                   <ChevronRight />
@@ -892,9 +823,9 @@ export function ActivityPage() {
                     </span>
                   )}
                   <span>
-                    {selected.owner}/{selected.repo} ·{" "}
-                    {plural(selected.reviewCount, "review")}
-                    {selected.lastReviewedAt !== null && ` · last ${relativeTime(selected.lastReviewedAt)}`}
+                    {selected.owner}/{selected.repo}
+                    {selectedDetail &&
+                      ` · ${plural(selectedDetail.reviews.length, "review")} · last ${relativeTime(selectedDetail.reviews[0].created_at)}`}
                   </span>
                 </div>
               </div>
@@ -911,10 +842,19 @@ export function ActivityPage() {
             {selectedDetail ? (
               <ActivityReviewDetail detail={selectedDetail} />
             ) : (
-              <p className="p-6 text-sm text-muted-foreground">
-                {selected.reviewCount === 0
-                  ? "No completed reviews yet."
-                  : detailLoading ? "Loading timeline…" : "No timeline recorded."}
+              <p
+                className={cn(
+                  "p-6 text-sm",
+                  detailError && !neverReviewed ? "text-destructive" : "text-muted-foreground",
+                )}
+              >
+                {detailLoading
+                  ? "Loading timeline…"
+                  : neverReviewed
+                    ? "No completed reviews yet."
+                    : detailError
+                      ? `Couldn't load the timeline: ${detailError}`
+                      : "No timeline recorded."}
               </p>
             )}
           </>
@@ -1210,9 +1150,9 @@ function SortHead({
   align = "left",
 }: {
   label: string
-  sortKey: SortKey
-  sort: { key: SortKey; dir: SortDir }
-  onSort: (key: SortKey) => void
+  sortKey: ActivitySortKey
+  sort: { key: ActivitySortKey; dir: SortDir }
+  onSort: (key: ActivitySortKey) => void
   align?: "left" | "right"
 }) {
   const active = sort.key === sortKey

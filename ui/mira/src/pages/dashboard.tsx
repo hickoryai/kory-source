@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { type ReactNode, useEffect, useState } from "react"
 import {
   Area,
   AreaChart,
@@ -11,6 +11,7 @@ import {
   YAxis,
 } from "recharts"
 
+import { DateWindowPicker } from "@/components/date-window-picker"
 import {
   Card,
   CardContent,
@@ -26,7 +27,8 @@ import {
   ChartTooltipContent,
 } from "@/components/ui/chart"
 import { Skeleton } from "@/components/ui/skeleton"
-import { api } from "@/lib/api"
+import { api, type TimeSeriesPointModel } from "@/lib/api"
+import { useDateWindow } from "@/lib/date-window"
 import { formatMinutes } from "@/lib/duration-format"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 import { withBase } from "@/lib/base-path"
@@ -35,18 +37,25 @@ export function DashboardPage() {
   useDocumentTitle("Dashboard")
   const [period, setPeriod] = useState<"day" | "week" | "month">("day")
 
-  const { data: stats, loading: statsLoading } = useAsync(() => api.getOrgStats(), [])
-  const { data: timeseries, loading: timeseriesLoading } = useAsync(
-    () => api.getTimeseries(period),
-    [period],
+  const { selection, dateWindow, select } = useDateWindow()
+
+  // `useAsync` keeps the previous result when a read fails, so check the error
+  // before showing a number: it could belong to other dates.
+  const { data: stats, loading: statsLoading, error: statsError } = useAsync(
+    () => api.getOrgStats(dateWindow),
+    [dateWindow],
   )
-  // Review queue — PRs waiting on a review, rounds in flight, and the mean
-  // wait of rounds started in the last 24h. Swallow errors so a missing
-  // endpoint or transient failure renders em dashes instead of breaking.
-  const { data: queue, loading: queueLoading } = useAsync(
-    () => api.getReviewQueueStats().catch(() => null),
-    [],
+  const { data: timeseries, loading: timeseriesLoading, error: timeseriesError } = useAsync(
+    () => api.getTimeseries(period, dateWindow),
+    [period, dateWindow],
   )
+  // Review queue — PRs waiting on a review and rounds in flight right now,
+  // plus the mean wait of rounds started in the chosen dates.
+  const { data: queueData, loading: queueLoading, error: queueError } = useAsync(
+    () => api.getReviewQueueStats(dateWindow),
+    [dateWindow],
+  )
+  const queue = queueError ? null : queueData
   // Vulnerability widget — populated by the OSV poller. Swallow errors so a
   // missing endpoint or transient failure shows an em dash.
   const { data: vulnSummary, loading: vulnLoading } = useAsync(
@@ -71,32 +80,34 @@ export function DashboardPage() {
 
   const activeJobs = indexingJobs.filter((j) => j.status === "indexing")
 
-  const rs = stats?.review_stats
+  const rs = statsError ? undefined : stats?.review_stats
 
-  // Derive severity & category totals from timeseries (period-aware)
-  const periodStats = timeseries?.reduce(
-    (acc, pt) => {
-      acc.blockers += pt.blockers
-      acc.warnings += pt.warnings ?? 0
-      acc.suggestions += pt.suggestions ?? 0
-      acc.comments += pt.comments
-      if (pt.categories) {
-        for (const [cat, cnt] of Object.entries(pt.categories)) {
-          acc.categories[cat] = (acc.categories[cat] ?? 0) + cnt
-        }
-      }
-      return acc
-    },
-    { blockers: 0, warnings: 0, suggestions: 0, comments: 0, categories: {} as Record<string, number> },
-  )
+  // Issues per category over the chosen dates.
+  const categories: Record<string, number> = Object.create(null)
+  for (const point of timeseries ?? []) {
+    for (const [category, count] of Object.entries(point.categories ?? {})) {
+      categories[category] = (categories[category] ?? 0) + count
+    }
+  }
+
+  const renderChart = (chart: (data: TimeSeriesPointModel[], useBars: boolean) => ReactNode) => {
+    if (timeseriesLoading) return <ChartSkeleton />
+    if (timeseriesError) return <ReadError what="this chart" error={timeseriesError} />
+    if (!timeseries?.length) return <Empty />
+    // A line needs two points.
+    return chart(timeseries, period !== "day" || timeseries.length < 2)
+  }
 
   return (
     <div className="space-y-6 p-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight">Dashboard</h1>
-        <p className="text-sm text-muted-foreground">
-          Review activity and code quality metrics
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">Dashboard</h1>
+          <p className="text-sm text-muted-foreground">
+            Review activity and code quality metrics
+          </p>
+        </div>
+        <DateWindowPicker selection={selection} dateWindow={dateWindow} onSelect={select} />
       </div>
 
       {/* Indexing status */}
@@ -125,7 +136,7 @@ export function DashboardPage() {
       <div className="grid gap-4 md:grid-cols-3">
         <Card>
           <CardHeader className="pb-2">
-            <CardDescription>PRs Awaiting Review</CardDescription>
+            <CardDescription>PRs Awaiting Review · now</CardDescription>
             <CardTitle className="text-4xl tabular-nums">
               {queueLoading ? (
                 <Skeleton className="h-9 w-16" />
@@ -142,10 +153,12 @@ export function DashboardPage() {
                 <Skeleton className="h-4 w-32" />
                 <Skeleton className="h-4 w-44" />
               </>
+            ) : queueError ? (
+              <ReadError what="the review queue" error={queueError} />
             ) : (
               <>
                 <div className="font-medium">
-                  {queue ? queue.in_flight : "—"} being reviewed
+                  {queue ? queue.in_flight : "—"} being reviewed now
                 </div>
                 <div className="text-muted-foreground">
                   {formatWait(queue?.avg_wait_ms_24h)} avg review wait time
@@ -174,6 +187,8 @@ export function DashboardPage() {
                 <Skeleton className="h-4 w-36" />
                 <Skeleton className="h-4 w-32" />
               </>
+            ) : statsError ? (
+              <ReadError what="review totals" error={statsError} />
             ) : (
               <>
                 <div className="font-medium">
@@ -215,29 +230,21 @@ export function DashboardPage() {
             <CardDescription>Lines of code scanned per period</CardDescription>
           </CardHeader>
           <CardContent>
-            {timeseriesLoading ? (
-              <ChartSkeleton />
-            ) : timeseries && timeseries.length > 0 ? (
-              <LinesChart key={period} data={timeseries} useBars={period !== "day"} />
-            ) : (
-              <Empty />
-            )}
+            {renderChart((data, useBars) => (
+              <LinesChart key={period} data={data} useBars={useBars} />
+            ))}
           </CardContent>
         </Card>
 
         <Card>
           <CardHeader>
             <CardTitle>Reviews Over Time</CardTitle>
-            <CardDescription>PRs reviewed and issues found</CardDescription>
+            <CardDescription>Reviews and issues found</CardDescription>
           </CardHeader>
           <CardContent>
-            {timeseriesLoading ? (
-              <ChartSkeleton />
-            ) : timeseries && timeseries.length > 0 ? (
-              <ReviewsChart key={period} data={timeseries} useBars={period !== "day"} />
-            ) : (
-              <Empty />
-            )}
+            {renderChart((data, useBars) => (
+              <ReviewsChart key={period} data={data} useBars={useBars} />
+            ))}
           </CardContent>
         </Card>
 
@@ -247,13 +254,9 @@ export function DashboardPage() {
             <CardDescription>LLM tokens consumed over time</CardDescription>
           </CardHeader>
           <CardContent>
-            {timeseriesLoading ? (
-              <ChartSkeleton />
-            ) : timeseries && timeseries.length > 0 ? (
-              <TokensChart key={period} data={timeseries} useBars={period !== "day"} />
-            ) : (
-              <Empty />
-            )}
+            {renderChart((data, useBars) => (
+              <TokensChart key={period} data={data} useBars={useBars} />
+            ))}
           </CardContent>
         </Card>
 
@@ -264,29 +267,27 @@ export function DashboardPage() {
             <CardDescription>Comments by severity level per period</CardDescription>
           </CardHeader>
           <CardContent>
-            {timeseriesLoading ? (
-              <ChartSkeleton />
-            ) : timeseries && timeseries.length > 0 ? (
-              <SeverityStackedBar key={period} data={timeseries} />
-            ) : (
-              <Empty />
-            )}
+            {renderChart((data) => (
+              <SeverityStackedBar key={period} data={data} />
+            ))}
           </CardContent>
         </Card>
       </div>
 
 
       {/* Category bar chart — full width */}
-      {periodStats && Object.keys(periodStats.categories).length > 0 && (
+      {(timeseriesLoading || timeseriesError || Object.keys(categories).length > 0) && (
         <Card>
           <CardHeader>
             <CardTitle>Issue Categories</CardTitle>
             <CardDescription>
-              Most common issue types across all reviews
+              Issues found by type in the chosen dates
             </CardDescription>
           </CardHeader>
           <CardContent>
-            <CategoryBarChart key={period} categories={periodStats.categories} />
+            {renderChart(() => (
+              <CategoryBarChart key={period} categories={categories} />
+            ))}
           </CardContent>
         </Card>
       )}
@@ -297,16 +298,22 @@ export function DashboardPage() {
 // ── Helpers ──
 
 function fmt(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`
-  return String(n)
+  return n.toLocaleString()
 }
 
 function Empty() {
   return (
     <div className="flex h-[250px] items-center justify-center text-sm text-muted-foreground">
-      No data yet
+      No reviews in these dates.
     </div>
+  )
+}
+
+function ReadError({ what, error }: { what: string; error: string }) {
+  return (
+    <p role="alert" className="text-sm break-words text-destructive">
+      Couldn't load {what}: {error}
+    </p>
   )
 }
 
@@ -338,19 +345,7 @@ const reviewsConfig = {
   comments: { label: "Issues", color: "var(--chart-2)" },
 } satisfies ChartConfig
 
-type TSPoint = {
-  date: string
-  reviews: number
-  comments: number
-  blockers: number
-  warnings: number
-  suggestions: number
-  lines_changed: number
-  tokens_used: number
-  categories: Record<string, number>
-}
-
-function ReviewsChart({ data, useBars }: { data: TSPoint[]; useBars: boolean }) {
+function ReviewsChart({ data, useBars }: { data: TimeSeriesPointModel[]; useBars: boolean }) {
   const xAxis = (
     <XAxis dataKey="date" tickLine={false} axisLine={false} tickMargin={8} tickFormatter={formatDate} />
   )
@@ -386,7 +381,7 @@ const tokensConfig = {
   tokens_used: { label: "Tokens", color: "var(--chart-3)" },
 } satisfies ChartConfig
 
-function TokensChart({ data, useBars }: { data: TSPoint[]; useBars: boolean }) {
+function TokensChart({ data, useBars }: { data: TimeSeriesPointModel[]; useBars: boolean }) {
   const xAxis = (
     <XAxis dataKey="date" tickLine={false} axisLine={false} tickMargin={8} tickFormatter={formatDate} />
   )
@@ -420,7 +415,7 @@ const linesConfig = {
   lines_changed: { label: "Lines", color: "var(--chart-4)" },
 } satisfies ChartConfig
 
-function LinesChart({ data, useBars }: { data: TSPoint[]; useBars: boolean }) {
+function LinesChart({ data, useBars }: { data: TimeSeriesPointModel[]; useBars: boolean }) {
   const xAxis = (
     <XAxis dataKey="date" tickLine={false} axisLine={false} tickMargin={8} tickFormatter={formatDate} />
   )
@@ -459,7 +454,7 @@ const severityBarConfig = {
   suggestions: { label: "Suggestions", color: "oklch(0.40 0 0)" },
 } satisfies ChartConfig
 
-function SeverityStackedBar({ data }: { data: TSPoint[] }) {
+function SeverityStackedBar({ data }: { data: TimeSeriesPointModel[] }) {
   return (
     <ChartContainer config={severityBarConfig} className="h-[250px] w-full">
       <BarChart data={data}>
@@ -502,13 +497,17 @@ const catConfig = {
 function CategoryBarChart({ categories }: { categories: Record<string, number> }) {
   const data = Object.entries(categories)
     .sort(([, a], [, b]) => b - a)
-    .slice(0, 8)
     .map(([name, count]) => ({ name: CATEGORY_LABELS[name] || name, count }))
 
   return (
-    <ChartContainer config={catConfig} className="h-[250px] w-full">
+    // Grow with the list, so every category keeps a readable row.
+    <ChartContainer
+      config={catConfig}
+      className="aspect-auto w-full"
+      style={{ height: Math.max(250, data.length * 30) }}
+    >
       <BarChart data={data} layout="vertical" margin={{ left: 20 }}>
-        <YAxis dataKey="name" type="category" tickLine={false} axisLine={false} width={110} tick={{ fontSize: 12 }} />
+        <YAxis dataKey="name" type="category" interval={0} tickLine={false} axisLine={false} width={110} tick={{ fontSize: 12 }} />
         <XAxis type="number" hide />
         <ChartTooltip cursor={false} content={<ChartTooltipContent />} />
         <Bar dataKey="count" fill="var(--color-count)" radius={4} />
@@ -517,7 +516,7 @@ function CategoryBarChart({ categories }: { categories: Record<string, number> }
   )
 }
 
-// Mean wait of review rounds started in the last 24h, or an em dash when
+// Mean wait of review rounds started in the chosen dates, or an em dash when
 // there were no samples.
 function formatWait(ms: number | null | undefined): string {
   if (ms == null || !Number.isFinite(ms) || ms < 0) return "—"
@@ -551,7 +550,7 @@ function SecurityAlertsCard({
       <CardHeader className="pb-2">
         <div className="flex items-center justify-between">
           <div>
-            <CardDescription>Security Alerts</CardDescription>
+            <CardDescription>Security Alerts · now</CardDescription>
             <CardTitle className="text-4xl tabular-nums">
               {loading ? (
                 <Skeleton className="h-9 w-12" />

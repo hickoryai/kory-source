@@ -1,7 +1,7 @@
 """Review metrics aggregate through the dashboard route with an isolated event store."""
 
 from datetime import UTC, datetime
-from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -13,28 +13,26 @@ def timeseries_events(monkeypatch, tmp_path):
     monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
     from mira.dashboard.routers import core
 
+    monkeypatch.setattr(core, "_review_repos", lambda: {("github", "example", "app")})
+
+    monkeypatch.setattr(core, "_review_repos", lambda: {("github", "example", "app")})
+
     def load(dates):
-        events = [
-            SimpleNamespace(
-                created_at=dt.timestamp(),
-                comments_posted=1,
-                blockers=0,
-                warnings=1,
-                suggestions=0,
+        store = core.IndexStore.open("example", "app")
+        for dt in dates:
+            event = store.record_review(
+                1,
+                "Review",
+                "",
+                1,
+                0,
+                1,
                 lines_changed=10,
                 tokens_used=100,
-                categories="correctness",
+                created_at=dt.timestamp(),
             )
-            for dt in dates
-        ]
-        store = SimpleNamespace(list_review_events=lambda limit: events, close=lambda: None)
-        database = SimpleNamespace(
-            list_visible_repos=lambda: [
-                SimpleNamespace(owner="example", repo="app", platform="github")
-            ]
-        )
-        monkeypatch.setattr(core._api, "_app_db", database)
-        monkeypatch.setattr(core, "IndexStore", SimpleNamespace(open=lambda *a, **k: store))
+            store.add_review_comments(event.id, 1, "", [{"category": "correctness"}])
+        store.close()
         return core.get_timeseries
 
     return load
@@ -99,3 +97,52 @@ def test_empty_event_store(timeseries_events):
     get_timeseries = timeseries_events([])
 
     assert get_timeseries("week") == []
+
+
+@pytest.mark.parametrize(
+    ("zone", "first", "next_day", "hours"),
+    [
+        ("America/Denver", (2025, 3, 9), (2025, 3, 10), 23),
+        ("America/Denver", (2025, 11, 2), (2025, 11, 3), 25),
+        ("Asia/Kolkata", (2025, 2, 2), (2025, 2, 3), 24),
+    ],
+)
+def test_local_day(timeseries_events, zone, first, next_day, hours):
+    tz = ZoneInfo(zone)
+    start = datetime(*first, tzinfo=tz).timestamp()
+    end = datetime(*next_day, tzinfo=tz).timestamp()
+    assert end - start == hours * 3600
+    series = timeseries_events(
+        [datetime.fromtimestamp(t, UTC) for t in [start - 1, start, end - 1, end]]
+    )
+    points = series("day", start, end, zone)
+    assert [(p.date, p.reviews) for p in points] == [(datetime(*first).date().isoformat(), 2)]
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "zone"),
+    [(0, 0, "UTC"), (2, 1, "UTC"), (0, 1, "bad/zone"), (None, 1, "UTC"), (0, float("inf"), "UTC")],
+)
+def test_invalid_window(timeseries_events, start, end, zone):
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as error:
+        timeseries_events([])("day", start, end, zone)
+    assert error.value.status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("period", "labels"),
+    [("week", ["2025-W22", "2025-W23"]), ("month", ["2025-05", "2025-06"])],
+)
+def test_local_calendar_boundaries_and_empty_buckets(timeseries_events, period, labels):
+    zone = ZoneInfo("America/Denver")
+    # Saturday evening is already Sunday (and June) in UTC.
+    series = timeseries_events([datetime(2025, 6, 1, 2, tzinfo=UTC)])
+    points = series(
+        period,
+        datetime(2025, 5, 31, tzinfo=zone).timestamp(),
+        datetime(2025, 6, 3, tzinfo=zone).timestamp(),
+        zone.key,
+    )
+    assert [(point.date, point.reviews) for point in points] == [(labels[0], 1), (labels[1], 0)]

@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react"
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { MemoryRouter, Route, Routes } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -64,6 +64,7 @@ class ResizeObserverStub {
 }
 
 beforeEach(() => {
+  window.sessionStorage.clear()
   vi.stubGlobal("ResizeObserver", ResizeObserverStub)
   vi.spyOn(api, "getOrgStats").mockResolvedValue(orgStats)
   vi.spyOn(api, "getTimeseries").mockResolvedValue([])
@@ -97,16 +98,16 @@ describe("DashboardPage stat cards", () => {
     mockQueue(Promise.resolve({ awaiting: 7, in_flight: 2, avg_wait_ms_24h: 95_000 }))
     renderDashboard()
 
-    await screen.findByText("2 being reviewed")
+    await screen.findByText("2 being reviewed now")
 
     const cards = statCards()
     expect(cards).toHaveLength(3)
-    expect(within(cards[0]).getByText("PRs Awaiting Review")).toBeTruthy()
+    expect(within(cards[0]).getByText("PRs Awaiting Review · now")).toBeTruthy()
     expect(within(cards[0]).getByText("7")).toBeTruthy()
     expect(within(cards[0]).getByText("2m avg review wait time")).toBeTruthy()
     expect(within(cards[1]).getByText("Avg Review Time")).toBeTruthy()
     expect(within(cards[1]).getByText("54m")).toBeTruthy()
-    expect(within(cards[2]).getByText("Security Alerts")).toBeTruthy()
+    expect(within(cards[2]).getByText("Security Alerts · now")).toBeTruthy()
     await waitFor(() => expect(within(cards[2]).getByText("3")).toBeTruthy())
 
     for (const removed of ["Repositories", "PRs Reviewed", "Issues Found"]) {
@@ -116,25 +117,63 @@ describe("DashboardPage stat cards", () => {
     expect(api.listLearnedRules).not.toHaveBeenCalled()
   })
 
-  it("uses an em dash when there are no wait samples in the last 24h", async () => {
+  it("uses an em dash when there are no wait samples in the chosen dates", async () => {
     mockQueue(Promise.resolve({ awaiting: 0, in_flight: 0, avg_wait_ms_24h: null }))
     renderDashboard()
 
     expect(await screen.findByText("— avg review wait time")).toBeTruthy()
-    expect(within(statCards()[0]).getByText("0 being reviewed")).toBeTruthy()
+    expect(within(statCards()[0]).getByText("0 being reviewed now")).toBeTruthy()
   })
 
-  it("uses em dashes when queue stats and security alerts are unavailable", async () => {
-    mockQueue(Promise.reject(new Error("unavailable")))
+  it("says so when queue stats and security alerts are unavailable", async () => {
+    mockQueue(Promise.reject(new Error("queue down")))
     vi.spyOn(api, "getVulnerabilitiesSummary").mockRejectedValue(new Error("unavailable"))
     renderDashboard()
 
-    expect(await screen.findByText("— being reviewed")).toBeTruthy()
+    expect(await screen.findByText("Couldn't load the review queue: queue down")).toBeTruthy()
+    expect(await screen.findByText("Security alerts are unavailable.")).toBeTruthy()
     const cards = statCards()
-    expect(cards).toHaveLength(3)
-    expect(within(cards[0]).getByText("— avg review wait time")).toBeTruthy()
-    await waitFor(() => expect(within(cards[2]).getByText("—")).toBeTruthy())
-    expect(within(cards[0]).getAllByText("—").length).toBeGreaterThan(0)
+    expect(within(cards[0]).getByText("—")).toBeTruthy()
+    expect(within(cards[2]).getByText("—")).toBeTruthy()
+  })
+})
+
+describe("DashboardPage dates", () => {
+  beforeEach(() => {
+    mockQueue(Promise.resolve({ awaiting: 7, in_flight: 2, avg_wait_ms_24h: 95_000 }))
+  })
+
+  it("reads every total for the same week by default and keeps it when the bar size changes", async () => {
+    renderDashboard()
+    await screen.findByText("2 being reviewed now")
+
+    const dateWindow = vi.mocked(api.getOrgStats).mock.lastCall![0]
+    const today = new Date()
+    const weekStart = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 6)
+    expect(dateWindow.start).toBe(weekStart.getTime() / 1000)
+    expect(api.getReviewQueueStats).toHaveBeenLastCalledWith(dateWindow)
+    expect(api.getTimeseries).toHaveBeenLastCalledWith("day", dateWindow)
+
+    fireEvent.click(screen.getByRole("button", { name: "Weekly" }))
+    expect(api.getTimeseries).toHaveBeenLastCalledWith("week", dateWindow)
+    expect(api.getOrgStats).toHaveBeenCalledTimes(1)
+  })
+
+  it("shows an error, not the old numbers, when a read for new dates fails", async () => {
+    const saved = { preset: "custom", from: "2026-03-01", to: "2026-03-02" }
+    window.sessionStorage.setItem("kory.date-window", JSON.stringify(saved))
+    renderDashboard()
+    await screen.findByText("54m")
+
+    vi.mocked(api.getOrgStats).mockRejectedValue(new Error("stats down"))
+    vi.mocked(api.getTimeseries).mockRejectedValue(new Error("series down"))
+    fireEvent.change(screen.getByLabelText("End date"), { target: { value: "2026-03-05" } })
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+
+    expect(await screen.findByText("Couldn't load review totals: stats down")).toBeTruthy()
+    // Lines, reviews, tokens, severity and categories.
+    expect(await screen.findAllByText("Couldn't load this chart: series down")).toHaveLength(5)
+    expect(screen.queryByText("54m")).toBeNull()
   })
 })
 
