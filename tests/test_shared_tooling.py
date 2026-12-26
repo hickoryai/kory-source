@@ -1434,6 +1434,33 @@ def test_eval_with_a_symlink_and_parent_component(saved_rules, tmp_path, option)
         assert found == {str(logical if option == "-L " else physical)}
 
 
+def test_successive_eval_moves_keep_both_working_directory_spellings(saved_rules, tmp_path):
+    logical = tmp_path / "logical"
+    physical = tmp_path / "physical"
+    logical.mkdir()
+    (physical / "target").mkdir(parents=True)
+    (logical / "link").symlink_to(physical / "target", target_is_directory=True)
+    text = "eval 'cd ./logical/link'; eval 'cd -L ./..'; printf data > output.txt"
+    found = {
+        os.path.normpath(folder) for _, _, folder in saved_rules.operations(text, str(tmp_path))
+    }
+    assert found == {str(logical), str(physical)}
+
+
+def test_eval_keeps_physical_fallback_for_a_logical_move(saved_rules, tmp_path):
+    logical = tmp_path / "logical"
+    physical = tmp_path / "physical"
+    logical.mkdir()
+    (physical / "target").mkdir(parents=True)
+    (physical / "only").mkdir()
+    (logical / "link").symlink_to(physical / "target", target_is_directory=True)
+    text = "eval 'cd -L ./logical/link/../only'; printf data > output.txt"
+    found = {
+        os.path.normpath(folder) for _, _, folder in saved_rules.operations(text, str(tmp_path))
+    }
+    assert found == {str(tmp_path), str(physical / "only")}
+
+
 def test_each_eval_can_contribute_a_separate_directory(saved_rules):
     text = "eval 'cd first'; eval 'cd second'; printf data > output.txt"
     found = saved_rules.operations(text, "/example")

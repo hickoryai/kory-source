@@ -821,11 +821,17 @@ def _certain_move(
         return False
     if not words[-1].startswith(("/", "./", "../")):
         return False
-    return os.path.isdir(raw) and os.path.isdir(to) and os.access(to, os.X_OK)
+    if words[1:-1] == ["-L"] and not _enterable(os.path.normpath(raw)):
+        return False
+    return _enterable(raw) and _enterable(to)
+
+
+def _enterable(path: str) -> bool:
+    return os.path.isdir(path) and os.access(path, os.X_OK)
 
 
 def _eval_cd_paths(words: list[str], path: str) -> tuple[str, ...]:
-    """Resolve logical and physical destinations when they can differ."""
+    """Keep the working-directory spellings a subsequent logical move can use."""
     if words[0] != "cd" or UNKNOWN in path:
         return (path,)
     cut = words.index("--") if "--" in words else len(words)
@@ -836,14 +842,14 @@ def _eval_cd_paths(words: list[str], path: str) -> tuple[str, ...]:
         for mode in flag
         if mode in "LP"
     ]
-    if modes[-1:] == ["P"]:
-        return (os.path.realpath(path),)
-    if modes[-1:] == ["L"]:
-        return (os.path.normpath(path),)
-    if ".." not in path.split(os.sep):
-        return (path,)
     logical, physical = os.path.normpath(path), os.path.realpath(path)
-    return (logical,) if os.path.realpath(logical) == physical else (logical, physical)
+    if modes[-1:] == ["P"]:
+        return (physical,)
+    if modes[-1:] == ["L"]:
+        if logical != physical and not _enterable(logical) and _enterable(physical):
+            return (physical,)  # Bash may fall back to a physical move.
+        return (logical,)
+    return (path,) if logical == physical else (logical, physical)
 
 
 def _steps(
@@ -956,7 +962,7 @@ def _read_step(
             and directory_used
             and (
                 not stable_directories
-                or len(destinations) > 1
+                or (len(destinations) > 1 and os.path.realpath(destinations[0]) != destinations[1])
                 or not _certain_move(
                     command, words, folder, here, to, destinations[0], certain.lost[command.group]
                 )

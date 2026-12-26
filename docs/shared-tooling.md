@@ -391,7 +391,8 @@ not in `DIR`. It also follows a folder change inside `eval` when the shell runs 
 itself. After a certain move, it checks later relative paths in the destination directory.
 If the move may fail or may be skipped, it also checks the starting directory. It follows
 explicit logical and physical `cd` modes and checks both destinations when a symlink and a
-parent component make the mode matter and the mode is unknown. Changes inside
+parent component make the mode matter and the mode is unknown. It also accounts for Bash
+using a physical destination when a logical move would fail. Changes inside
 a background `eval` or a non-final pipeline stage stay in that stage. The guard skips changes
 that cannot affect a file operation. When directory analysis reaches its limit, it uses the
 original reading, which checks commands inside `eval` without carrying their directory changes
