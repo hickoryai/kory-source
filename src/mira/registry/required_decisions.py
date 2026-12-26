@@ -566,10 +566,6 @@ _CITATION_INSTRUCTIONS = (
 )
 
 
-_NO_SEAT = "No review seat could judge the citation, so the finding stays open."
-_NO_SEAT_CODES = {"kory_seat_exhausted", "kory_workstation_outage", "kory_timeout"}
-
-
 async def judge_citation(
     llm: Any,
     registry: Any,
@@ -606,7 +602,7 @@ async def judge_citation(
             return refusal
         assert record is not None
         if llm is None or not hasattr(llm, "complete_agentic"):
-            return _NO_SEAT
+            return "No review seat could judge the citation, so the finding stays open."
         shown = present(registry.db, json.loads(json.dumps(record, default=str)))
         facts = {
             "mode": "review",
@@ -634,10 +630,8 @@ async def judge_citation(
         if not reads.explanation_checked or reads.failure or payload.get("head") != reads.head:
             return "The decision rules gave no judgment for this head."
         return verdict_refusal(payload, decision_id, statement_of(shown))
-    except Exception as exc:
+    except Exception:
         logger.warning("citation judgment failed", exc_info=True)
-        if isinstance(exc, LLMError) and exc.code in _NO_SEAT_CODES:
-            return _NO_SEAT
         return "The citation could not be judged, so the finding stays open."
 
 

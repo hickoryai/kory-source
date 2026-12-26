@@ -1210,7 +1210,7 @@ async def test_a_citation_no_seat_picks_up_is_answered_and_still_blocks(
     assert (work.state, work.error_code) == ("failed", "timeout")
     [row] = store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD)
     assert row.status == rd.STATUS_NEEDS_OWNER
-    assert "No review seat" in github.replies[-1][1]
+    assert "could not be judged" in github.replies[-1][1]
     assert "stays a Blocker" in github.replies[-1][1]
 
 
