@@ -92,3 +92,22 @@ responses with `Cache-Control: no-store`. If the completion response is lost,
 start again from the challenge step using fresh assertions. The successful
 operation consumes its challenge and invalidates any competing challenges for
 the same workstation.
+
+## Review status
+
+A machine's own account, accepted without a dashboard account, can also call
+[`get_review_status`](review-pipeline.md#see-where-a-review-stands) for the
+repositories in the corpus policy. Nobody has to sign in. Source requires all of
+these on each call:
+
+- An ordinary agent token whose signed `owner` is exactly the owner of the
+  recovered workstation, and still no person's name, now or before.
+- A signed `gateway_proof` claim for this exact call: `v` (`1`), `jti` (32
+  lowercase hex digits), `tool`, and `args_sha256`, the SHA-256 of the arguments
+  as JSON with sorted keys, no spaces and unescaped UTF-8. `session` is optional.
+- No `repos` claim.
+
+The gateway must sign `owner` only for the account it authenticated. The token
+names the account, not the machine, so any sign-in the gateway accepts for that
+account can read review status. This grants no corpus read, session history,
+review request or other tool.

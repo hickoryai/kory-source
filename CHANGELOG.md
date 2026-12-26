@@ -18,6 +18,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   assigned to that workstation. The relay claims and starts them. A slow ticket
   delays no other ticket and no review. A relay that is not set up for tickets
   starts nothing. `KORY_SOURCE_WORKER_TICKETS=0` stops it.
+- **A shared machine reads review status with nobody signed in.** `get_review_status`
+  also answers a recovered machine's own account, for repositories in the corpus
+  policy. The account gets no corpus access and no other tool. See
+  `docs/workstation-recovery.md`.
 - **A ticket assigned to a shared machine starts.** Dispatch now accepts a live
   session of the verified machine that recovered the assigned workstation, for
   the same owner. Before, such a session was refused at its first prompt. See
