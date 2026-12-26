@@ -302,6 +302,59 @@ def test_a_change_that_was_not_recorded_refuses_the_copy(reg, how):
         _same(reg.db, STEMS, 10)
 
 
+def test_a_truncate_that_an_older_search_cannot_see_refuses_the_copy(reg):
+    """The search's snapshot is from before it, and yet the SQL finds an empty table."""
+    _copy(reg.db)
+    with reg.db.reader() as reader, reader.transaction(snapshot=True):
+        assert reader.execute("SELECT COUNT(*) FROM registry_decisions") == [(60,)]
+        reg.db.execute(f"TRUNCATE {search_words.WORDS}")
+        assert _by_sql(reader, STEMS, 10) == ({}, 0)
+        _same_here(reader, STEMS, 10, "tracking")
+
+
+def test_a_truncate_waits_for_a_search_that_uses_the_copy(reg):
+    import psycopg
+
+    _copy(reg.db)
+    with (
+        closing(psycopg.connect(reg.db._url, autocommit=True)) as other,
+        reg.db.reader() as reader,
+        reader.transaction(snapshot=True),
+    ):
+        _same_here(reader, STEMS, 10)
+        other.execute("SET lock_timeout = 50")
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            other.execute(f"TRUNCATE {search_words.WORDS}")
+        _same_here(reader, STEMS, 10)
+
+
+def test_too_many_equal_matches_are_left_to_the_database(reg, monkeypatch):
+    before = counting._answers(reg)
+    copy = _copy(reg.db)
+    monkeypatch.setattr(search_postings, "MAX_FOUND", 59)
+    monkeypatch.setattr(Copy, "_id", lambda self, n: pytest.fail("a match was read"))
+    _same(reg.db, ["audit"], 1, "ties")
+    monkeypatch.undo()
+    monkeypatch.setattr(search_postings, "MAX_FOUND", 60)
+    _same(reg.db, ["audit"], 1)
+    assert counting._answers(reg) == before and not copy.spent
+
+
+def test_a_long_match_stops_at_the_deadline(reg):
+    from mira.registry.db import DecisionSearchTimeout
+
+    copy = _copy(reg.db)
+    asked = []
+
+    def check() -> None:
+        asked.append(1)
+        if len(asked) == 3:
+            raise DecisionSearchTimeout
+
+    with pytest.raises(DecisionSearchTimeout):
+        copy.best(["a", "r", "q"], 10, [], {}, check)
+
+
 def test_a_session_that_replays_rows_is_recorded_too(reg):
     _copy(reg.db)
     with reg.db.transaction():
@@ -340,7 +393,7 @@ def test_a_failed_probe_leaves_the_search_working(reg, caplog):
 def test_a_copy_that_cannot_be_read_leaves_the_search_working(reg, monkeypatch, caplog):
     before = counting._answers(reg)
     _copy(reg.db)
-    monkeypatch.setattr(Copy, "_holders", lambda self, stem: self._map[0].missing)
+    monkeypatch.setattr(Copy, "_holders", lambda self, stem, check: self._map[0].missing)
     with _matchers(caplog) as seen:
         assert counting._answers(reg) == before
     assert "sql reason=error" in seen
@@ -525,7 +578,7 @@ def test_a_reader_keeps_the_old_copy_and_a_third_waits(reg):
     reading.spent = "tracking"
     _settle(keeper, 10.0)
     assert keeper.copy is None
-    assert reading._holders("audit").bit_count() == 60
+    assert reading._holders("audit", lambda: None).bit_count() == 60
     del reading
     keeper.step(20.0)
     assert keeper.copy is not None
@@ -563,23 +616,42 @@ def test_a_build_ends_when_memory_runs_out_or_the_server_stops(reg, monkeypatch)
     assert (keeper.copy, keeper.reason) == (None, "loading")
 
 
-def test_the_container_limit_is_read(tmp_path, monkeypatch):
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("version", [1, 2])
+def test_the_container_limit_is_read(tmp_path, monkeypatch, version, nested):
     real = search_postings.Path
-    monkeypatch.setattr(
-        search_postings, "Path", lambda p: real(str(p).replace("/sys/fs/cgroup", str(tmp_path)))
-    )
+    moved = {"/sys/fs/cgroup": tmp_path, "/proc/self/cgroup": tmp_path / "own"}
+    monkeypatch.setattr(search_postings, "Path", lambda p: moved.get(p) or real(p))
+    line = "0::/a/b" if version == 2 else "5:cpu:/x\n4:memory:/a/b"
+    (tmp_path / "own").write_text(line + "\n")
     machine = search_postings.memory_use()
     assert machine is None or machine[0] > 0
-    old = tmp_path / "memory"
-    old.mkdir()
-    (old / "memory.limit_in_bytes").write_text(f"{4 * GIB}\n")
-    (old / "memory.usage_in_bytes").write_text(f"{2 * GIB}\n")
-    (old / "memory.stat").write_text(f"cache 5\ntotal_inactive_file {GIB}\n")
-    assert search_postings.memory_use() == (GIB, 3 * GIB)
-    (tmp_path / "memory.max").write_text(f"{16 * GIB}\n")
-    (tmp_path / "memory.current").write_text(f"{3 * GIB}\n")
-    (tmp_path / "memory.stat").write_text(f"anon 1\ninactive_file {GIB}\n")
+    base = tmp_path if version == 2 else tmp_path / "memory"
+    names = (
+        ("memory.max", "memory.current", "inactive_file")
+        if version == 2
+        else ("memory.limit_in_bytes", "memory.usage_in_bytes", "total_inactive_file")
+    )
+
+    def group(folder: Path, limit: int | str, used: int) -> None:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / names[0]).write_text(f"{limit}\n")
+        (folder / names[1]).write_text(f"{used}\n")
+        (folder / "memory.stat").write_text(f"other 5\n{names[2]} {GIB}\n")
+
+    if not nested:
+        # The path is the host's and is not here.
+        group(base, 4 * GIB, 2 * GIB)
+        assert search_postings.memory_use() == (GIB, 3 * GIB)
+        group(base, 16 * GIB, 3 * GIB)
+        assert search_postings.memory_use() == (2 * GIB, 6 * GIB)
+        return
+    group(base, "max" if version == 2 else 2**63 - 4096, 90 * GIB)
+    group(base / "a" / "b", 16 * GIB, 3 * GIB)
     assert search_postings.memory_use() == (2 * GIB, 6 * GIB)
+    # The group around it has less room.
+    group(base / "a", 8 * GIB, 6 * GIB)
+    assert search_postings.memory_use() == (5 * GIB, 6 * GIB)
 
 
 async def test_the_server_starts_and_stops_it(reg, monkeypatch):

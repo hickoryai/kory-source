@@ -9,7 +9,7 @@
 -- Statement triggers on registry_search_words write it. The registry jobs delete
 -- rows after a day.
 -- registry_search_memory: one row. pruned is the highest transaction deleted from
--- the table above, and generation changes when the word index is truncated.
+-- the table above.
 --
 -- The step also sets search_memory_enabled to 1 in registry_split_state. Set it to
 -- 0 to match in the database again, with no release. SQLite and MySQL always do.

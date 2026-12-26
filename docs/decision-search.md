@@ -152,6 +152,7 @@ the copy might not be exact, and says why in the log line:
 | `sql` | `snapshot` | The search began before the copy was published. |
 | `sql` | `overflow` | 1,024 decisions or more changed since the copy. |
 | `sql` | `pruned` | A change the copy may need was deleted. No new copy is built while it would be refused for the same reason. |
+| `sql` | `ties` | More than 50,000 decisions match equally well. |
 | `sql` | `tracking` | The index was truncated or a trigger was missing or switched off. |
 | `sql` | `words`, `error` | A query word the index cannot hold, or a read that failed. |
 
@@ -174,7 +175,8 @@ UPDATE registry_split_state SET value = 0 WHERE name = 'search_memory_enabled';
 ```
 
 A release before migration 048 does not start on a database that has it, as with every
-migration. After a dump is restored into a new server, whose transaction numbers start
+migration. On Postgres 12 the migration leaves the copy out, also after a later upgrade of
+the server: searches count in the database there. After a dump is restored into a new server, whose transaction numbers start
 again, empty `registry_search_changes` and set `pruned` to `'0'` in
 `registry_search_memory`. Until then searches count in the database.
 

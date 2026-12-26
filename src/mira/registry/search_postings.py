@@ -52,6 +52,8 @@ WORDS = "registry_search_words"
 ENABLED = "search_memory_enabled"
 MAX_COPY = 192 * _MIB
 MAX_BUILDER = 768 * _MIB
+# A search takes no more matches than this out of a copy.
+MAX_FOUND = 50_000
 # The container's memory use at which the copy is given up, or this share of its limit.
 CUTOFF = 6 * 1024 * _MIB
 CUTOFF_SHARE = 0.75
@@ -80,7 +82,6 @@ _TRIGGERS = (
     ("deleted", "DELETE", "OLD"),
     ("updated_from", "UPDATE", "OLD"),
     ("updated_to", "UPDATE", "NEW"),
-    ("truncated", "TRUNCATE", ""),
 )
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS registry_search_changes (xid XID8 NOT NULL, "
@@ -88,26 +89,21 @@ SCHEMA = (
     "PRIMARY KEY (xid, object_id))",
     "CREATE INDEX IF NOT EXISTS registry_search_changes_at ON registry_search_changes (changed_at)",
     "CREATE TABLE IF NOT EXISTS registry_search_memory (id BIGINT PRIMARY KEY, "
-    "generation BIGINT NOT NULL, pruned XID8 NOT NULL)",
-    "INSERT INTO registry_search_memory (id, generation, pruned) VALUES (1, 1, '0') "
-    "ON CONFLICT DO NOTHING",
+    "pruned XID8 NOT NULL)",
+    "INSERT INTO registry_search_memory (id, pruned) VALUES (1, '0') ON CONFLICT DO NOTHING",
     f"""
     CREATE OR REPLACE FUNCTION {_NOTE}() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN
-        IF TG_OP = 'TRUNCATE' THEN
-            UPDATE registry_search_memory SET generation = generation + 1;
-        ELSE
-            INSERT INTO registry_search_changes (xid, object_id, changed_at)
-            SELECT DISTINCT pg_current_xact_id(), object_id, EXTRACT(EPOCH FROM now())
-            FROM changed ON CONFLICT DO NOTHING;
-        END IF;
+        INSERT INTO registry_search_changes (xid, object_id, changed_at)
+        SELECT DISTINCT pg_current_xact_id(), object_id, EXTRACT(EPOCH FROM now())
+        FROM changed ON CONFLICT DO NOTHING;
         RETURN NULL;
     END $$
     """,
     *(
         f"CREATE TRIGGER {WORDS}_{name} AFTER {event} ON {WORDS} "
-        + (f"REFERENCING {rows} TABLE AS changed " if rows else "")
-        + f"FOR EACH STATEMENT EXECUTE FUNCTION {_NOTE}()"
+        f"REFERENCING {rows} TABLE AS changed "
+        f"FOR EACH STATEMENT EXECUTE FUNCTION {_NOTE}()"
         for name, event, rows in _TRIGGERS
     ),
     # A session that replays rows skips ordinary triggers.
@@ -115,9 +111,15 @@ SCHEMA = (
     f"INSERT INTO registry_split_state (name, value) VALUES ('{ENABLED}', 1) "
     "ON CONFLICT DO NOTHING",
 )
-# Which triggers record changes. ``xmin`` differs once one was switched off and on again.
+# TRUNCATE empties the table for older snapshots as well, so no snapshot tells of it. With
+# this lock held none can run, and the table's file number is the current one, not the
+# snapshot's.
+_LOCK = f"LOCK TABLE {WORDS} IN ACCESS SHARE MODE"
+# That file, and which triggers record changes. ``xmin`` differs once one was switched off
+# and on again.
 _TRACKING = (
-    "(SELECT string_agg(concat_ws(':', t.oid, t.xmin, t.tgenabled), ',' ORDER BY t.oid) "
+    f"(SELECT pg_relation_filenode('{WORDS}') || '/' || "
+    "string_agg(concat_ws(':', t.oid, t.xmin, t.tgenabled), ',' ORDER BY t.oid) "
     f"FROM pg_trigger t WHERE t.tgrelid = '{WORDS}'::regclass AND NOT t.tgisinternal)"
 )
 
@@ -140,7 +142,6 @@ class Copy:
         about = json.loads(self._map[size - 8 - length : size - 8])
         self.id: str = about["id"]
         self.snapshot: str = about["snapshot"]
-        self.generation: int = about["generation"]
         self.tracking: str = about["tracking"]
         self.size = size
         self.decisions: int = about["decisions"]
@@ -168,7 +169,7 @@ class Copy:
         start = self._id_text
         return self._map[start + self._id_ends[n] : start + self._id_ends[n + 1]]
 
-    def _holders(self, stem: str) -> int:
+    def _holders(self, stem: str, check: Callable[[], None]) -> int:
         """The decisions with a word that starts with ``stem``, one bit each."""
         first = stem.encode()
         words = range(self.words)
@@ -177,6 +178,7 @@ class Copy:
         high = bisect_left(words, first + b"{", lo=low, key=self._word)
         found, few = 0, bytearray((self.decisions + 7) // 8)
         for n in range(low, high):
+            check()
             start, end = self._postings[n], self._postings[n + 1] & ~1
             held = self._map[start & ~1 : end]
             if start & 1:
@@ -202,16 +204,17 @@ class Copy:
         changed: Sequence[str],
         recounted: dict[str, int],
         check: Callable[[], None],
-    ) -> Found:
+    ) -> Found | None:
         """Every decision that matches as many stems as the ``wanted``-th best.
+
+        None if those are more than ``MAX_FOUND``: the database need not send them around.
 
         ``recounted`` has the stems that each of the ``changed`` decisions matches now.
         """
         # Bit i of a decision's count is in the i-th number.
         planes: list[int] = []
         for stem in stems:
-            check()
-            carry = self._holders(stem)
+            carry = self._holders(stem, check)
             for i, plane in enumerate(planes):
                 planes[i], carry = plane ^ carry, plane & carry
             if carry:
@@ -236,6 +239,8 @@ class Copy:
             counted += held.bit_count() + len(fresh.get(count, ()))
             if len(ids) >= wanted:
                 continue
+            if counted > MAX_FOUND:
+                return None
             check()
             ids += fresh.get(count, ())
             ids += (self._id(n).decode() for n in _bits(held))
@@ -244,8 +249,9 @@ class Copy:
 
     def check(self, db: Any) -> tuple[str, list[str]]:
         """Why this copy cannot answer in ``db``'s snapshot, or "" and what changed since."""
+        db.execute(_LOCK)
         rows = db.execute(
-            "SELECT (SELECT value FROM registry_split_state WHERE name = ?), m.generation, "
+            "SELECT (SELECT value FROM registry_split_state WHERE name = ?), "
             f"{_TRACKING}, m.pruned >= pg_snapshot_xmin(?::pg_snapshot), "
             "EXISTS (SELECT 1 FROM registry_search_copies WHERE id = ?) "
             "FROM registry_search_memory m",
@@ -253,12 +259,12 @@ class Copy:
         )
         if len(rows) != 1:
             return "tracking", []
-        enabled, generation, tracking, pruned, published = rows[0]
+        enabled, tracking, pruned, published = rows[0]
         if enabled != 1:
             return "disabled", []
         if not published:
             return "snapshot", []
-        if (generation, tracking) != (self.generation, self.tracking):
+        if tracking != self.tracking:
             self.spent = "tracking"
         elif pruned:
             self.spent = "pruned"
@@ -326,6 +332,7 @@ def find(db: Any, stems: Sequence[str], wanted: int) -> tuple[Found | None, str]
         if not reason:
             recounted = _count_now(db, stems, changed)
             found = copy.best(stems, wanted, changed, recounted, db.check_search_deadline)
+            reason = "" if found else "ties"
         db.execute("RELEASE SAVEPOINT search_copy")
         return found, reason or "exact"
     except Exception as exc:
@@ -363,31 +370,47 @@ def prune(db: Any, now: float, budget_seconds: float = 5.0) -> int:
 # ── the server's side: when to build, use and drop a copy ─────────────
 
 
-def memory_use() -> tuple[int, int] | None:
-    """Bytes in use and the bytes at which to give the copy up. None: not known."""
-
-    def number(path: str) -> int:
-        return int(Path(path).read_text())
-
-    root = "/sys/fs/cgroup"
-    for limit, used, stat, inactive in (
-        ("memory.max", "memory.current", "memory.stat", "inactive_file"),
+def _cgroups() -> Iterator[tuple[Path, str, str, str]]:
+    """This process's memory groups and those around them, with their file names."""
+    root = Path("/sys/fs/cgroup")
+    try:
+        lines = Path("/proc/self/cgroup").read_text().splitlines()
+    except OSError:
+        lines = []
+    paths = {kinds: path for _, kinds, path in (line.split(":", 2) for line in lines)}
+    old = next((path for kinds, path in paths.items() if "memory" in kinds.split(",")), "/")
+    for base, path, *names in (
+        (root, paths.get("", "/"), "memory.max", "memory.current", "inactive_file"),
         (
-            "memory/memory.limit_in_bytes",
-            "memory/memory.usage_in_bytes",
-            "memory/memory.stat",
-            "total_inactive_file",
+            *(root / "memory", old, "memory.limit_in_bytes"),
+            *("memory.usage_in_bytes", "total_inactive_file"),
         ),
     ):
+        # In a container the path can be the host's. The root is then the container's own.
+        group = base / path.lstrip("/")
+        for folder in (group, *group.parents):
+            yield folder, names[0], names[1], names[2]
+            if folder == base:
+                break
+
+
+def memory_use() -> tuple[int, int] | None:
+    """Bytes in use and the bytes at which to give the copy up. None: not known."""
+    found = []
+    for folder, limit, used, inactive in _cgroups():
         # "max", or a number near 2**63, is no limit.
         with suppress(OSError, ValueError):
-            most = number(f"{root}/{limit}")
+            most = int((folder / limit).read_text())
             if most < 1 << 60:
-                lines = Path(f"{root}/{stat}").read_text().splitlines()
-                facts = dict(line.split() for line in lines)
+                facts = dict(
+                    line.split() for line in (folder / "memory.stat").read_text().splitlines()
+                )
                 # The kernel frees file pages nobody uses before it ends a process.
-                now = number(f"{root}/{used}") - int(facts.get(inactive, 0))
-                return now, min(CUTOFF, int(most * CUTOFF_SHARE))
+                now = int((folder / used).read_text()) - int(facts.get(inactive, 0))
+                found.append((now, min(CUTOFF, int(most * CUTOFF_SHARE))))
+    if found:
+        # The group with the least room.
+        return min(found, key=lambda use: use[1] - use[0])
     # No container limit: the machine's own memory.
     with suppress(OSError, ValueError, KeyError):
         lines = Path("/proc/meminfo").read_text().splitlines()
@@ -616,17 +639,18 @@ def build(url: str, out: BinaryIO, rest: Callable[[], None] = lambda: None) -> N
     try:
         with conn.transaction():
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            # Before the first query, which takes the snapshot.
+            conn.execute(_LOCK)
             # Read in the order of the primary key. A sort would write it all to disk.
             for setting in ("enable_seqscan", "enable_sort", "enable_hashagg", "jit"):
                 conn.execute(f"SET LOCAL {setting} = off")
             conn.execute("SET LOCAL statement_timeout = 0")
             row = conn.execute(
-                f"SELECT pg_current_snapshot()::text, m.generation, {_TRACKING}, "
+                f"SELECT pg_current_snapshot()::text, {_TRACKING}, "
                 "d.datcollate, COALESCE(to_jsonb(d) ->> 'datlocprovider', 'c') "
-                "FROM registry_search_memory m, pg_database d "
-                "WHERE d.datname = current_database()"
+                "FROM pg_database d WHERE d.datname = current_database()"
             ).fetchone()
-            about["snapshot"], about["generation"], about["tracking"], collation, provider = row
+            about["snapshot"], about["tracking"], collation, provider = row
             if (about["tracking"] or "").count(":A") != len(_TRIGGERS):
                 raise RuntimeError("the word index is not tracked")
             # In some languages the words from "c" to "czzz" are not those that start
