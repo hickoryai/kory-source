@@ -1658,15 +1658,21 @@ def test_eval_preserves_a_directory_reached_before_a_later_move(saved_rules):
     assert ("write", "output.txt", "/example/first") in saved_rules.operations(text, "/example")
 
 
-def test_guard_refuses_at_the_eval_analysis_limit(saved_rules, installed, monkeypatch):
+@pytest.mark.parametrize(
+    ("move", "limit", "legacy_folder"),
+    [("eval 'cd child'", 0, "/example"), ("command cd child; command cd /other", 1, "/other")],
+)
+def test_guard_refuses_at_the_directory_analysis_limit(
+    saved_rules, installed, monkeypatch, move, limit, legacy_folder
+):
     parser = sys.modules["shell_commands"]
     guard = _module("guard", ROOT / ".agents/hooks/kory-source/guard.py")
-    text = "eval 'cd child'; printf data > output.txt"
-    monkeypatch.setattr(parser, "_EVAL_FORK_LIMIT", 0)
+    text = f"{move}; printf data > output.txt"
+    monkeypatch.setattr(parser, "_EVAL_FORK_LIMIT", limit)
     payload = guard.Payload({"tool_name": "Bash", "tool_input": {"command": text}})
     assert "Split the command into smaller shell calls" in guard.check(payload, str(installed))
     assert saved_rules.operations(text, "/example", follow_eval=False) == [
-        ("write", "output.txt", "/example")
+        ("write", "output.txt", legacy_folder)
     ]
 
 
@@ -1702,9 +1708,102 @@ def test_an_isolated_eval_keeps_its_directory_changes_local(saved_rules, operato
 )
 def test_a_cd_of_the_shell_itself_is_followed(saved_rules, start):
     text = f"{start} cd /tmp; rm a"
-    assert saved_rules.operations(text, "/r") == [("remove", "a", "/tmp")]
+    assert saved_rules.operations(text, "/r", follow_eval=False) == [("remove", "a", "/tmp")]
     found = sys.modules["shell_commands"].runs(text, "/r")
     assert [run.folder for run in found] == ["/tmp"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "command cd /tmp; rm AGENTS.md",
+        "command -p cd /tmp; rm AGENTS.md",
+        "command -- cd /tmp; rm AGENTS.md",
+        "command -p -- cd /tmp; rm AGENTS.md",
+        "command -- command -p cd /tmp; rm AGENTS.md",
+        "builtin command cd /tmp; rm AGENTS.md",
+        "command builtin cd /tmp; rm AGENTS.md",
+        "builtin -- cd /tmp; rm AGENTS.md",
+        "command pushd /tmp; rm AGENTS.md",
+        "pushd .; cd .agents/hooks/kory-source; command popd; rm hook.py",
+        "command cd /tmp && rm AGENTS.md",
+        "command cd /tmp; echo x > AGENTS.md",
+        "cd .agents; command cd /tmp; rm hooks/kory-source/hook.py",
+        "command cd /tmp; sh -c 'rm AGENTS.md'",
+        "(command cd /tmp; rm AGENTS.md)",
+        "bash -c 'command cd /tmp; rm AGENTS.md'",
+        "zsh -c 'command cd /tmp; rm AGENTS.md'",
+        "command cd /tmp; bash -c 'command cd .agents/hooks/kory-source; rm hook.py'",
+        "command cd .agents/hooks/kory-source; zsh -c 'command cd /tmp; rm hook.py'",
+        "command cd .agents; zsh -c 'command cd /tmp; rm hooks/kory-source/hook.py'",
+        "eval 'command cd /tmp; rm AGENTS.md'",
+        "eval 'command cd /tmp'; rm AGENTS.md",
+    ],
+)
+def test_guard_checks_both_folders_after_an_uncertain_move(installed, tmp_path, command):
+    session = Session("claude", installed, tmp_path / "home")
+    assert session.denied(session.shell(command))
+
+
+@pytest.mark.parametrize(
+    ("command", "denied"),
+    [
+        ("command cd .agents; command cd /tmp; printf data > hooks/kory-source/hook.py", True),
+        ("eval 'command cd .agents'; printf data > hooks/kory-source/hook.py", True),
+        (
+            "cd .agents/hooks/kory-source; eval 'command pushd /tmp'; cd /var; popd; "
+            "printf data > hook.py",
+            True,
+        ),
+        ("command cd /tmp && cd /var; printf data > AGENTS.md", True),
+        ("eval 'command cd /tmp' && cd /var; printf data > AGENTS.md", True),
+        ("command cd .agents; command cd /tmp; printf data > notes.md", False),
+        ("command cd .agents; cd /tmp; printf data > AGENTS.md", False),
+    ],
+    ids=[
+        "mixed-moves",
+        "eval-move",
+        "eval-stack",
+        "failed-and",
+        "failed-eval-and",
+        "harmless-in-every-folder",
+        "certain-move",
+    ],
+)
+def test_guard_checks_every_possible_folder(installed, tmp_path, command, denied):
+    session = Session("claude", installed, tmp_path / "home")
+    assert bool(session.denied(session.shell(command))) is denied
+
+
+@pytest.mark.skipif(shutil.which("zsh") is None, reason="zsh is not installed")
+@pytest.mark.parametrize("prefix", ["command cd", "command pushd", "builtin -- cd", "builtin cd"])
+def test_guard_considers_the_folder_zsh_uses(saved_rules, tmp_path, prefix):
+    (tmp_path / "other").mkdir()
+    command = f"{prefix} other; : > probe"
+    subprocess.run(["zsh", "-f", "-c", command], cwd=tmp_path, check=True, capture_output=True)
+    (written,) = tmp_path.rglob("probe")
+    assert ("write", "probe", str(written.parent)) in saved_rules.operations(
+        command, str(tmp_path), str(tmp_path)
+    )
+
+
+def test_guard_reuses_child_readings_when_parent_folders_converge(saved_rules, monkeypatch):
+    shell_commands = sys.modules["shell_commands"]
+    read_steps = shell_commands._steps
+    analyzed = []
+
+    def track_analysis(text, cwd, names, depth, budget, *args, **kwargs):
+        if budget is not None:
+            analyzed.append(text)
+        return read_steps(text, cwd, names, depth, budget, *args, **kwargs)
+
+    monkeypatch.setattr(shell_commands, "_steps", track_analysis)
+    inner = "command cd other; cd /r; : > probe"
+    middle = f"command cd other; cd /r; bash -c {shlex.quote(inner)}"
+    outer = f"command cd other; cd /r; bash -c {shlex.quote(middle)}"
+
+    assert saved_rules.operations(outer, "/r", "/r") == [("write", "probe", "/r")]
+    assert analyzed == [outer, middle, inner]
 
 
 @pytest.mark.parametrize(
@@ -1788,13 +1887,10 @@ def test_env_split_string_is_read_as_env_reads_it(saved_rules, text, words):
         "command -v eval 'cd .agents/hooks/kory-source'; rm hook.py",
         "/usr/bin/eval 'cd .agents/hooks/kory-source'; rm hook.py",
         "(eval 'cd .agents/hooks/kory-source'); rm hook.py",
-        "command cd /tmp; rm AGENTS.md",
-        "command -p cd /tmp; rm AGENTS.md",
-        "command -- cd /tmp; rm AGENTS.md",
         "builtin cd /tmp; rm AGENTS.md",
-        "builtin -- cd /tmp; rm AGENTS.md",
-        "builtin command cd /tmp; rm AGENTS.md",
-        "command pushd /tmp; rm AGENTS.md",
+        "command cd /tmp; rm notes.md",
+        "command cd /tmp; rm /tmp/AGENTS.md",
+        "command cd /tmp; ls",
         "command pushd /tmp; command popd; rm notes.md",
         "cd && rm AGENTS.md",
         "pushd /tmp && rm AGENTS.md",

@@ -77,6 +77,7 @@ class _EvalBudget:
 
     def __init__(self) -> None:
         self.remaining = _EVAL_FORK_LIMIT
+        self.children: dict[tuple[str, str, frozenset[tuple[str, str]], int, bool], list[Step]] = {}
 
     def fork(self) -> None:
         if self.remaining == 0:
@@ -455,19 +456,22 @@ def _split_string(text: str) -> list[str]:
     return words if word is None else [*words, word]
 
 
-def _unwrap(words: list[str], folder: str = "") -> tuple[list[str], str, bool]:
+def _unwrap(words: list[str], folder: str = "") -> tuple[list[str], str, bool, bool]:
     """A command without its wrappers, the folder it runs in when the shell is in ``folder``, and
-    whether the shell runs it itself.
+    whether the shell can run it itself, and whether that depends on the shell's wrappers.
 
     There are no words for a ``cd``, ``pushd`` or ``popd`` that does not move the shell.
     """
     in_shell = True  # Whether the shell runs the command itself, whatever wrappers follow.
+    uncertain = False
     while words and (name := os.path.basename(words[0])) in _WRAPPERS:
         keeps = _IN_SHELL.get(words[0])  # By the full word: /usr/bin/command is a program.
         in_shell = in_shell and keeps is not None
+        uncertain = uncertain or words[0] == "command"
         words, start = words[1:], folder
         while words and (words[0].startswith("-") or _ASSIGN.fullmatch(words[0])):
             in_shell = in_shell and bool(keeps and keeps.fullmatch(words[0]))
+            uncertain = uncertain or (name == "builtin" and words[0] == "--")
             if name == "env" and (text := _ENV_SPLIT.fullmatch(words[0])):
                 given = text["short"] or (text["long"] or "")[1:]
                 size = 1 if text["short"] or text["long"] is not None else 2
@@ -490,7 +494,7 @@ def _unwrap(words: list[str], folder: str = "") -> tuple[list[str], str, bool]:
             words = words[1:]
     if words and os.path.basename(words[0]) in _MOVES and not (in_shell and words[0] in _MOVES):
         words = []  # A program, or a lookup of the name: the shell stays in its folder.
-    return words, folder, in_shell
+    return words, folder, in_shell, in_shell and uncertain
 
 
 def _plain(args: list[str]) -> list[str]:
@@ -584,7 +588,7 @@ def scripts(text: str, depth: int = 0) -> list[str]:
     """The words and input of each interpreter ``text`` runs. Such a program can write by itself."""
     found: list[str] = []
     for command in parse(text, {"HOME": os.path.expanduser("~")}):
-        words, _, _ = _unwrap(command.words)
+        words, _, _, _ = _unwrap(command.words)
         name = os.path.basename(words[0]) if words else ""
         if _INTERPRETER.fullmatch(name):
             found.append("\n".join([*words, command.stdin]))
@@ -713,7 +717,7 @@ def runs(text: str, cwd: str, depth: int = 0) -> list[Run]:
     for command in parse(text, {"HOME": os.path.expanduser("~"), "PWD": cwd}):
         folder = folders.enter(command)
         settled = settled and all(path == "/dev/null" for _, path in command.writes)
-        words, inside, _ = _unwrap(command.words, folder)
+        words, inside, _, _ = _unwrap(command.words, folder)
         if not words:
             continue
         name = os.path.basename(words[0])
@@ -753,6 +757,7 @@ class _Place(NamedTuple):
     known: str
     lost: bool
     past: tuple[str, tuple[str, ...]]
+    skipped_move: bool = False
 
 
 class _StepState:
@@ -763,6 +768,7 @@ class _StepState:
         self.certain = _Folders(cwd)
         self.pasts: dict[tuple[int, ...], tuple[str, tuple[str, ...]]] = {(): (UNKNOWN, ())}
         self.starts: dict[int, str] = {}
+        self.skipped_moves: set[tuple[int, ...]] = set()
         if place:
             self.certain.known[()] = (place.known, False, False)
             self.certain.lost[()] = place.lost
@@ -780,6 +786,7 @@ class _StepState:
             self.certain.known.copy(),
             self.certain.lost.copy(),
         )
+        state.skipped_moves = self.skipped_moves.copy()
         return state
 
     def key(self) -> tuple[tuple, ...]:
@@ -789,12 +796,17 @@ class _StepState:
             tuple(self.starts.items()),
             tuple(self.certain.known.items()),
             tuple(self.certain.lost.items()),
+            tuple(sorted(self.skipped_moves)),
         )
 
     def end(self) -> _Place:
         self.certain.end()
         return _Place(
-            self.folders[()], self.certain.known[()][0], self.certain.lost[()], self.pasts[()]
+            self.folders[()],
+            self.certain.known[()][0],
+            self.certain.lost[()],
+            self.pasts[()],
+            () in self.skipped_moves,
         )
 
 
@@ -813,7 +825,7 @@ def _shell_text(command: Command, words: list[str]) -> str:
 
 
 def _has_file_target(command: Command, names: dict[str, str], depth: int) -> bool:
-    words, folder, in_shell = _unwrap(command.words)
+    words, folder, in_shell, _ = _unwrap(command.words)
     if step_operations(Step(words, command, "", folder)):
         return True
     if not words or depth == 4:
@@ -842,7 +854,7 @@ def _certain_command(command: Command) -> bool:
 
 def _keeps_directories(command: Command, names: dict[str, str], depth: int) -> bool:
     """Whether a later move may still rely on the directories currently on disk."""
-    words, _, in_shell = _unwrap(command.words)
+    words, _, in_shell, _ = _unwrap(command.words)
     if not words or command.writes or command.onto:
         return False
     if words[0] in _READERS:
@@ -974,6 +986,25 @@ def _steps(
     return found, ends
 
 
+def _child_steps(
+    text: str,
+    cwd: str,
+    names: dict[str, str],
+    depth: int,
+    budget: _EvalBudget | None,
+    stable_directories: bool,
+) -> list[Step]:
+    if budget is None:
+        return _steps(text, cwd, names, depth, budget, stable_directories=stable_directories)[0]
+    bindings = frozenset((name, value) for name, value in names.items() if name != "PWD")
+    key = text, cwd, bindings, depth, stable_directories
+    if key not in budget.children:
+        budget.children[key] = _steps(
+            text, cwd, names, depth, budget, stable_directories=stable_directories
+        )[0]
+    return [copy(step) for step in budget.children[key]]
+
+
 def _read_step(
     command: Command,
     state: _StepState,
@@ -988,6 +1019,10 @@ def _read_step(
 ) -> list[Step]:
     folders, certain, pasts, starts = state.folders, state.certain, state.pasts, state.starts
     group = command.group
+    if command.before != "&&":
+        state.skipped_moves.discard(group)
+    # A skipped wrapper can fail, preventing the next move in an && list from running.
+    may_skip = group in state.skipped_moves
     while group not in folders:
         group = group[:-1]
     folder = starts.get(id(command), folders[group])
@@ -998,7 +1033,7 @@ def _read_step(
                 near = near[:-1]
             starts[id(by)] = folders[near]
     here = certain.enter(command)
-    words, inside, in_shell = _unwrap(command.words, folder)
+    words, inside, in_shell, uncertain_wrapper = _unwrap(command.words, folder)
     this = Step(words, command, folder, inside)
     if command.onto and not command.output:
         this.output = [(path, starts[id(command.onto)]) for path in command.onto.output]
@@ -1029,9 +1064,9 @@ def _read_step(
             if inside_eval and budget and directory_used
             else (to,)
         )
-        if (
+        uncertain_eval_move = (
             inside_eval
-            and budget
+            and budget is not None
             and directory_used
             and (
                 not literal_moves
@@ -1041,9 +1076,18 @@ def _read_step(
                     command, words, folder, here, to, destinations[0], certain.lost[command.group]
                 )
             )
+        )
+        if (
+            budget is not None
+            and directory_used
+            and (uncertain_wrapper or may_skip or uncertain_eval_move)
         ):
             budget.fork()
-            successors.append(state.fork())
+            stayed = state.fork()
+            if uncertain_wrapper:
+                stayed.skipped_moves.add(command.group)
+            successors.append(stayed)
+        state.skipped_moves.discard(command.group)
         pasts[command.group] = (here, stack)
         certain.move(command, words, back)
         folders[command.group] = destinations[0]
@@ -1076,6 +1120,7 @@ def _read_step(
             if (
                 ends
                 and initial not in ends
+                and not may_skip
                 and command.words[0] == "eval"
                 and _LITERAL_CD_SCRIPT.fullmatch(script)
                 and _certain_command(command)
@@ -1083,25 +1128,34 @@ def _read_step(
                 and not any(end.lost or UNKNOWN in end.known for end in ends)
             ):
                 successors.pop()
+            if uncertain_wrapper:
+                state.skipped_moves.add(command.group)
             for end in ends:
                 if end != initial:
                     budget.fork()
                     moved = state.fork()
-                    moved.folders[command.group], moved.pasts[command.group] = end.folder, end.past
-                    moved.certain.land(command, end.known, end.lost)
+                    moved.skipped_moves.discard(command.group)
+                    if end.skipped_move:
+                        moved.skipped_moves.add(command.group)
+                    if end._replace(skipped_move=False) != initial:
+                        moved.folders[command.group], moved.pasts[command.group] = (
+                            end.folder,
+                            end.past,
+                        )
+                        moved.certain.land(command, end.known, end.lost)
                     successors.append(moved)
         else:
             inner, _ = _steps(
                 " ".join(words[1:]), folder, names, depth + 1, budget, stable_directories=False
             )
     elif name in SHELLS and depth < 4:
-        inner, _ = _steps(
+        inner = _child_steps(
             _shell_text(command, words),
             inside,
             names,
             depth + 1,
             budget,
-            stable_directories=stable_directories,
+            stable_directories,
         )
     for step in inner:
         step.sure = step.sure and this.sure

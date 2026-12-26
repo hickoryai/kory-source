@@ -211,7 +211,7 @@ def _check_command(command: str, cwd: str, cache: dict) -> str | None:
         writes = operations(command, cwd, root)
     except EvalDirectoryLimit:
         return (
-            "The shared-file guard found too many possible directory changes inside eval. "
+            "The shared-file guard found too many possible directory changes. "
             "Split the command into smaller shell calls so it can check each one."
         )
     for mode, raw, folder in writes:

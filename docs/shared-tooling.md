@@ -383,8 +383,13 @@ redirection, `rm`, `rmdir`, `unlink`, `shred`, `trash`, `mv`, `cp`, `install`,
 Bytes that are not UTF-8 in a settings file or `AGENTS.md` do not switch it off. If they
 are in the Kory Source part, only an edit that restores that part goes through.
 It follows `cd`, simple variables, `sudo` and `env` style wrappers, the folder of
-`env -C`, the command inside `env -S`, and `bash -c`. It follows a `cd`, `pushd` or `popd`
-only when the shell runs it, also through `command` or `builtin`. One behind `env`, `nice`,
+`env -C`, the command inside `env -S`, and `bash -c`. A plain `cd`, `pushd` or `popd`
+also moves the shell through `builtin`. A move wrapped in `command` or `builtin --` may
+leave the shell where it was, depending on the shell. The guard follows each possible
+outcome and refuses the command if a target resolves to an installed file from any folder
+the shell might be in. This includes mixed outcomes across moves, and changes made by
+`eval` that affect later commands in the same shell. Each child shell can handle its
+wrappers differently from its parent. A move behind `env`, `nice`,
 `sudo`, `nohup`, `timeout`, `xargs` or `exec`, or in `command -v cd`, leaves the shell where it
 is. So after `env cd DIR; rm hook.py` the guard checks `hook.py` in the folder before the `cd`,
 not in `DIR`. It also follows a folder change inside `eval` when the shell runs that `eval`
