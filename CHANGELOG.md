@@ -243,8 +243,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **A search no longer reads the texts of older decisions each time.** A server kept
   at most 100,000 prepared hidden-word answers, fewer than there can be decisions. It
-  now keeps up to 300,000, and the check after a start covers as many. The `Decision
-  word search` log line counts missing answers by reason. See `docs/decision-search.md`.
+  now keeps up to 300,000, and the check after a start covers as many. See
+  `docs/decision-search.md`.
 - **A cited decision is judged when the model provider has no key.** A citation on
   a finding that needs a person's decision went to the configured model provider.
   With no key for it, every citation was answered "could not be judged". A server

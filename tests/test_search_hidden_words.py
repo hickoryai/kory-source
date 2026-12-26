@@ -8,7 +8,6 @@ is a leak. Every person and phrase here is synthetic.
 from __future__ import annotations
 
 import random
-import re
 import time
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -445,46 +444,25 @@ def test_a_started_server_has_checked_every_record(make, monkeypatch):
     assert not seen
 
 
-def test_a_started_server_has_an_answer_for_a_decision_older_than_100_000_others(make):
-    """The limit was 100,000 when there were 130,000 decisions, so a search read the rest."""
-    reg = make([("Gauge A", "Plain.")])
-    ranked(reg, "gauge", OTHER)
-    answers = kept(reg)
-    old, entry = answers.shared.popitem()
-    readable_words._store(answers.shared, {old: entry}, readable_words.KEPT_SHARED)
-    newer = {f"dec_{n:012x}": entry for n in range(10**6, 10**6 + 200_000)}
-    readable_words._store(answers.shared, newer, readable_words.KEPT_SHARED)
-    assert old in answers.shared
+def test_a_started_server_prepares_as_many_answers_as_it_keeps(make, monkeypatch):
+    """Any other limit in the startup query leaves decisions for each search to read."""
+    # It was 100,000 when there were 130,000 decisions.
+    assert readable_words.KEPT_SHARED == 300_000
+    reg = make([(f"Gauge {i}", "Plain.") for i in range(6)])
+    rows = reg.db.execute("SELECT id FROM registry_decisions ORDER BY created_at DESC")
+    newest = [row[0] for row in rows]
+    asked: list[str] = []
+    words = readable_words.Reader.words
 
+    def spy(self, ids):
+        asked.extend(ids)
+        return words(self, ids)
 
-def test_a_search_logs_why_answers_were_missing(make, monkeypatch, caplog):
-    reg = make([(f"Gauge {i}", "Plain.") for i in range(5)] + [("Gauge B", f"So {ELSE}.")])
-    caplog.set_level("INFO", logger=search_words.logger.name)
-
-    def missing() -> dict[str, int]:
-        caplog.clear()
-        ranked(reg, "gauge", OTHER)
-        [line] = [r.getMessage() for r in caplog.records if "word search" in r.getMessage()]
-        assert "dec_" not in line and "Gauge" not in line
-        counts = dict(re.findall(r"(?:missing_)(\w+)=(\d+)", line))
-        assert set(counts) == {"new", "pushed_out", "no_stamp", "stamp", "wording"}
-        assert "stored=" in line
-        return {reason: int(count) for reason, count in counts.items() if count != "0"}
-
-    assert missing() == {"new": 6}
-    if not reg.db.postgres:
-        # No row versions there, so every text is read and compared again.
-        assert missing() == {"no_stamp": 6}
-        return
-    assert missing() == {}
-    reg.db.execute("UPDATE registry_decisions SET confidence = 0.6 WHERE title = 'Gauge 1'")
-    assert missing() == {"stamp": 1}
-    CHANGES["private wording"](reg)
-    # The bot's copy of the words is checked again.
-    assert missing() == {"wording": 1}
+    monkeypatch.setattr(readable_words.Reader, "words", spy)
     monkeypatch.setattr(readable_words, "KEPT_SHARED", 4)
-    missing()
-    assert missing() == {"pushed_out": 2}
+    readable_words.warm(reg.db)
+    assert len(newest) == 7 and asked == newest[:4]
+    assert set(kept(reg).shared) == set(newest[:4])
 
 
 def test_the_background_check_notices_a_change_between_batches(make, monkeypatch):
@@ -815,7 +793,7 @@ def test_a_search_logs_where_its_time_went(make, caplog):
     with caplog.at_level("INFO", logger=search_words.logger.name):
         ranked(reg, "gauge", OTHER)
     [line] = [r.getMessage() for r in caplog.records if "word search" in r.getMessage()]
-    assert "kept=0, read=1, missing_new=1, " in line and "; candidates: matches " in line
+    assert "kept=0, read=1; candidates: matches " in line
     for part in ("words", "stamps", "kept", "texts", "check"):
         assert f"{part} 0." in line
     assert "gauge" not in line.lower()
