@@ -74,7 +74,8 @@ _PRUNE_BATCH = 5000
 # The builder works this long, then sleeps as long.
 _SLICE = 0.005
 _WORD = re.compile(r"[a-z0-9]+")
-_TOO_LARGE = 3
+# The builder's exit codes that say why there is no copy. Any other is an "error".
+_REFUSALS = {3: "memory_limit", 4: "untracked", 5: "sort_order"}
 
 _NOTE = "registry_search_words_changed"
 _TRIGGERS = (
@@ -434,6 +435,8 @@ class Keeper:
         self._newest: list[tuple] = []
         self._changed_at = self._overflowed_at = 0.0
         self._retry_at = 0.0
+        # A database keeps the sort order it was created with, so this never changes back.
+        self._unsupported = False
         # Whether the copy has not been checked since it was built.
         self._unchecked = False
         self.thread = threading.Thread(target=self._run, name="search-copy", daemon=True)
@@ -516,6 +519,9 @@ class Keeper:
             quiet = now - self._changed_at >= QUIET_SECONDS
             if not quiet and now - self._overflowed_at < LONGEST_WAIT_SECONDS:
                 return True
+        if self._unsupported:
+            self.reason = "sort_order"
+            return True
         if now < self._retry_at or self._old() is not None:
             return True
         if hopeless:
@@ -525,6 +531,7 @@ class Keeper:
             self.reason = "memory_limit"
             return True
         failed = self._build()
+        self._unsupported = failed == "sort_order"
         if failed:
             self.reason, self._retry_at = failed, now + RETRY_SECONDS
         return True
@@ -560,7 +567,7 @@ class Keeper:
                     process.kill()
                 code = process.wait()
             if not failed and code:
-                failed = "memory_limit" if code == _TOO_LARGE else "error"
+                failed = _REFUSALS.get(code, "error")
             if failed:
                 if not self.stopping.is_set():
                     logger.warning("Decision word copy not built: %s", failed)
@@ -592,8 +599,22 @@ def start(db: Any) -> Callable[[], None]:
 # ── the builder process ───────────────────────────────────────────────
 
 
-class _TooLarge(Exception):
-    pass
+class _Refused(Exception):
+    """No copy can be made now. ``code`` tells the server why."""
+
+    code: int
+
+
+class _TooLarge(_Refused):
+    code = 3
+
+
+class _Untracked(_Refused):
+    code = 4
+
+
+class _SortOrder(_Refused):
+    code = 5
 
 
 def main() -> None:
@@ -620,8 +641,10 @@ def main() -> None:
     try:
         with os.fdopen(int(sys.argv[1]), "wb") as out, naming.job("search-copy"):
             build(sys.stdin.read(), out, rest)
-    except (_TooLarge, MemoryError):
-        sys.exit(_TOO_LARGE)
+    except _Refused as exc:
+        sys.exit(exc.code)
+    except MemoryError:
+        sys.exit(_TooLarge.code)
     except Exception as exc:
         # The type only: a message can hold a row or the server's address.
         sys.stderr.write(f"Decision word copy: {type(exc).__name__}\n")
@@ -652,11 +675,11 @@ def build(url: str, out: BinaryIO, rest: Callable[[], None] = lambda: None) -> N
             ).fetchone()
             about["snapshot"], about["tracking"], collation, provider = row
             if (about["tracking"] or "").count(":A") != len(_TRIGGERS):
-                raise RuntimeError("the word index is not tracked")
+                raise _Untracked("the word index is not tracked")
             # In some languages the words from "c" to "czzz" are not those that start
             # with "c", and the SQL reads such a range.
             if provider != "c" or not re.match(r"(C|POSIX|en_[A-Z]{2})(\.|$)", collation):
-                raise RuntimeError("the database's sort order is not supported")
+                raise _SortOrder("the database's sort order is not supported")
             with conn.cursor(name="search_copy") as rows:
                 rows.itersize = 500
                 rows.execute(

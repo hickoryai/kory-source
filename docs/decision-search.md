@@ -154,7 +154,9 @@ the copy might not be exact, and says why in the log line:
 | `sql` | `pruned` | A change the copy may need was deleted. No new copy is built while it would be refused for the same reason. |
 | `sql` | `ties` | More than 50,000 decisions match equally well. |
 | `sql` | `tracking` | The index was truncated or a trigger was missing or switched off. |
-| `sql` | `words`, `error` | A query word the index cannot hold, or a read that failed. |
+| `sql` | `untracked` | No copy was built, because a trigger is missing or switched off. Tried again every 5 minutes. |
+| `sql` | `sort_order` | The database's sort order is not supported (see below). Not tried again until the server restarts. |
+| `sql` | `words`, `error` | A query word the index cannot hold, or a read or a build that failed. |
 
 A separate process with low priority and one connection builds the copy into a file that
 the server only maps, so no request waits for a build. It works for 5 ms, then sleeps for

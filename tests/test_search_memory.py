@@ -295,7 +295,7 @@ def test_a_change_that_was_not_recorded_refuses_the_copy(reg, how):
     _same(reg.db, STEMS, 10, "tracking")
     assert copy.spent == "tracking"
     if how == "trigger missing":
-        with pytest.raises(RuntimeError, match="not tracked"):
+        with pytest.raises(search_postings._Untracked):
             _copy(reg.db)
     else:
         _copy(reg.db)
@@ -569,6 +569,69 @@ def test_a_copy_refused_at_its_first_check_is_not_replaced_at_once(reg, monkeypa
         keeper.step(float(now))
     assert len(builds) == 2
     _same(reg.db, STEMS, 10, "overflow")
+
+
+BROKEN = {
+    "untracked": (
+        f"ALTER TABLE {search_words.WORDS} DISABLE TRIGGER {search_words.WORDS}_deleted",
+        f"ALTER TABLE {search_words.WORDS} ENABLE ALWAYS TRIGGER {search_words.WORDS}_deleted",
+    ),
+    "error": (
+        "ALTER TABLE registry_search_copies RENAME TO moved",
+        "ALTER TABLE moved RENAME TO registry_search_copies",
+    ),
+}
+
+
+@pytest.mark.parametrize("reason", BROKEN)
+def test_a_build_that_can_work_later_is_tried_again(reg, monkeypatch, caplog, reason):
+    broken, repaired = BROKEN[reason]
+    keeper = search_postings._KEEPERS[reg.db] = Keeper(reg.db)
+    builds = _counted_builds(keeper, monkeypatch)
+    reg.db.execute(broken)
+    keeper.step(0.0)
+    assert f"Decision word copy not built: {reason}" in caplog.messages
+    _same(reg.db, STEMS, 10, reason)
+    reg.db.execute(repaired)
+    keeper.step(search_postings.RETRY_SECONDS - 1)
+    assert len(builds) == 1
+    keeper.step(search_postings.RETRY_SECONDS)
+    assert len(builds) == 2
+    _same(reg.db, STEMS, 10)
+
+
+def test_an_unsupported_sort_order_starts_one_builder_only(monkeypatch, caplog):
+    monkeypatch.setattr(search_postings, "memory_use", lambda: (0, 6 * GIB))
+    search_words._filled_cache.clear()
+    search_words._ready_cache.clear()
+    started = []
+    popen = search_postings.subprocess.Popen
+    monkeypatch.setattr(
+        search_postings.subprocess,
+        "Popen",
+        lambda args, **kw: started.append(args) or popen(args, **kw),
+    )
+    icu = "TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en' LOCALE 'C'"
+    switch = "UPDATE registry_split_state SET value = ? WHERE name = 'search_memory_enabled'"
+    with rp.policy(), fresh_database("postgres", icu) as url:
+        found = Registry(RegistryDB(url=url))
+        try:
+            for i in range(5):
+                counting._add(found, i)
+            keeper = search_postings._KEEPERS[found.db] = Keeper(found.db)
+            keeper.step(0.0)
+            assert "Decision word copy not built: sort_order" in caplog.messages
+            for now in range(100, 2000, 100):
+                keeper.step(float(now))
+                _same(found.db, STEMS, 10, "sort_order")
+            # Also after the switch was off for a while.
+            for value, reason in ((0, "disabled"), (1, "sort_order")):
+                found.db.execute(switch, (value,))
+                keeper.step(5000.0)
+                assert keeper.reason == reason
+            assert len(started) == 1
+        finally:
+            found.db.close()
 
 
 def test_a_reader_keeps_the_old_copy_and_a_third_waits(reg):
