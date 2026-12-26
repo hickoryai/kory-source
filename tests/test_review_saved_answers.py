@@ -515,7 +515,9 @@ async def test_an_existing_database_gains_the_column(store) -> None:
     drop = "ALTER TABLE auto_review_work DROP COLUMN replay_key"
     if store._db._backend == "mysql":
         # The app never drops a column, so its MySQL layer refuses to translate one.
-        with store._db._pg_conn.raw.cursor() as cur:
+        # A last poll of the seat may still be using the connection.
+        conn = store._db._pg_conn
+        with conn.lock, conn.raw.cursor() as cur:
             cur.execute(drop)
     else:
         with store._cursor() as cur:
