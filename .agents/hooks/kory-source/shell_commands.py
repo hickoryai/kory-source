@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import os
 import re
+from copy import copy
+from typing import NamedTuple
 
 # Stands for text only the shell knows, such as an unset variable's value.
 UNKNOWN = "\ufffc"
@@ -674,110 +676,164 @@ class Step:
         self.sure = command.sure
 
 
-class _Place:
-    """Where a shell is, as an ``eval`` takes it over and leaves it."""
+class _Place(NamedTuple):
+    """A possible directory, certainty and directory stack after a command."""
 
-    def __init__(self, folder: str, known: str, lost: bool, past: tuple[str, tuple[str, ...]]):
-        # ``known`` is ``folder``, or UNKNOWN when a ``cd`` may not have run. ``lost`` and ``past``
-        # are those of ``_Folders`` and ``steps``.
-        self.folder, self.known, self.lost, self.past = folder, known, lost, past
+    folder: str
+    known: str
+    lost: bool
+    past: tuple[str, tuple[str, ...]]
 
 
-def steps(
+class _StepState:
+    """Directory and redirection state for one possible execution of a shell."""
+
+    def __init__(self, cwd: str, place: _Place | None):
+        self.folders = {(): cwd}
+        self.certain = _Folders(cwd)
+        self.pasts: dict[tuple[int, ...], tuple[str, tuple[str, ...]]] = {(): (UNKNOWN, ())}
+        self.starts: dict[int, str] = {}
+        if place:
+            self.certain.known[()] = (place.known, False, False)
+            self.certain.lost[()] = place.lost
+            self.pasts[()] = place.past
+
+    def fork(self) -> _StepState:
+        state = copy(self)
+        state.folders, state.pasts, state.starts = (
+            self.folders.copy(),
+            self.pasts.copy(),
+            self.starts.copy(),
+        )
+        state.certain = copy(self.certain)
+        state.certain.known, state.certain.lost = (
+            self.certain.known.copy(),
+            self.certain.lost.copy(),
+        )
+        return state
+
+    def key(self) -> tuple[tuple, ...]:
+        return (
+            tuple(self.folders.items()),
+            tuple(self.pasts.items()),
+            tuple(self.starts.items()),
+            tuple(self.certain.known.items()),
+            tuple(self.certain.lost.items()),
+        )
+
+    def end(self) -> _Place:
+        self.certain.end()
+        return _Place(
+            self.folders[()], self.certain.known[()][0], self.certain.lost[()], self.pasts[()]
+        )
+
+
+def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int = 0) -> list[Step]:
+    """Every simple command of ``text`` in order, also inside ``bash -c`` and ``eval``."""
+    return _steps(text, cwd, names or {}, depth, follow=False)[0]
+
+
+def _steps(
     text: str,
     cwd: str,
-    names: dict[str, str] | None = None,
-    depth: int = 0,
-    follow: bool = False,
+    names: dict[str, str],
+    depth: int,
+    follow: bool,
     place: _Place | None = None,
-) -> list[Step]:
-    """Every simple command of ``text`` in order, also inside ``bash -c`` and ``eval``.
-
-    With ``follow``, an ``eval`` that the shell runs itself can move the shell. ``place`` is where
-    the shell is when ``text`` is that of such an ``eval``, and is changed to where it ends.
-    """
+) -> tuple[list[Step], list[_Place]]:
     home = os.path.expanduser("~")
     temp = os.environ.get("TMPDIR") or "/tmp"
-    names = {"HOME": home, "TMPDIR": temp, **(names or {}), "PWD": cwd}
+    names = {"HOME": home, "TMPDIR": temp, **names, "PWD": cwd}
     found: list[Step] = []
-    folders = {(): cwd}
-    certain = _Folders(cwd)
-    # By subshell, as ``folders``: the folder before this one, and the list of ``pushd``.
-    # Both are lost once a change of folder may not have run.
-    pasts: dict[tuple[int, ...], tuple[str, tuple[str, ...]]] = {(): (UNKNOWN, ())}
-    if place:
-        certain.known[()], certain.lost[()] = (place.known, False, False), place.lost
-        pasts[()] = place.past
-    starts: dict[int, str] = {}  # Where a group starts, which is where its redirects open.
+    states = [_StepState(cwd, place)]
     for command in parse(text, names):
-        group = command.group
-        while group not in folders:
-            group = group[:-1]
-        folder = starts.get(id(command), folders[group])
-        for by in (command.onto, command.fed):
-            if by and id(by) not in starts:
-                near = by.group
-                while near not in folders:
-                    near = near[:-1]
-                starts[id(by)] = folders[near]
-        here = certain.enter(command)
-        words, inside, in_shell = _unwrap(command.words, folder)
-        this = Step(words, command, folder, inside)
-        if command.onto and not command.output:
-            this.output = [(path, starts[id(command.onto)]) for path in command.onto.output]
-        if command.fed:
-            this.input = (command.input, starts[id(command.fed)])
-        found.append(this)
-        name = os.path.basename(words[0]) if words else ""
-        inner: list[Step] = []
-        if name in _MOVES:
-            to = (_plain(words[1:]) or [home])[0]
-            last, stack = (UNKNOWN, ()) if certain.lost[command.group] else pasts[group]
-            back = None
-            if name == "cd":
-                if "-" in words[1:]:
-                    to = back = last
-            elif any(w[:1] in ("-", "+") for w in words[1:]):
-                to = UNKNOWN  # It turns the list, or changes only the list.
-            elif name == "pushd" and len(words) > 1:
-                stack = (here, *stack)
-            elif len(words) > 1 or not stack:
-                to = UNKNOWN  # It fails.
-            else:
-                to = back = stack[0]
-                stack = (here, *stack[1:]) if name == "pushd" else stack[1:]
-            pasts[command.group] = (here, stack)
-            certain.move(command, words, back)
-            # An unknown folder may be anywhere, not only below this one.
-            to = to if to.startswith(UNKNOWN) else os.path.join(folder, to)
-            folders[command.group] = to
-        elif name == "eval" and depth < 4:
-            script = " ".join(words[1:])
-            if follow and in_shell and words[0] == "eval":
-                end = _Place(folder, here, certain.lost[command.group], pasts[group])
-                before = vars(end).copy()
-                inner = steps(script, folder, names, depth + 1, follow, end)
-                if vars(end) != before:
-                    folders[command.group], pasts[command.group] = end.folder, end.past
-                    certain.land(command, end.known, end.lost)
-            else:
-                inner = steps(script, folder, names, depth + 1, follow)
-        elif name in SHELLS and depth < 4:
-            flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
-            script = command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])
-            inner = steps(script, inside, names, depth + 1, follow)
-        for step in inner:
-            step.sure = step.sure and this.sure
-            if not step.source:
-                step.source, step.input = this.source, this.input
-            if not step.pipe and not step.output:
-                step.pipe, step.output = this.pipe, this.output
-        found += inner
-    if place:
-        certain.end()
-        place.folder, place.past = folders[()], pasts[()]
-        place.known, place.lost = certain.known[()][0], certain.lost[()]
-    return found
+        successors: list[_StepState] = []
+        for state in states:
+            successors.append(state)
+            found.extend(_read_step(command, state, names, depth, follow, successors))
+        if len(successors) > 1:
+            states = list({state.key(): state for state in successors}.values())
+    ends = list(dict.fromkeys(state.end() for state in states)) if place else []
+    return found, ends
+
+
+def _read_step(
+    command: Command,
+    state: _StepState,
+    names: dict[str, str],
+    depth: int,
+    follow: bool,
+    successors: list[_StepState],
+) -> list[Step]:
+    folders, certain, pasts, starts = state.folders, state.certain, state.pasts, state.starts
+    group = command.group
+    while group not in folders:
+        group = group[:-1]
+    folder = starts.get(id(command), folders[group])
+    for by in (command.onto, command.fed):
+        if by and id(by) not in starts:
+            near = by.group
+            while near not in folders:
+                near = near[:-1]
+            starts[id(by)] = folders[near]
+    here = certain.enter(command)
+    words, inside, in_shell = _unwrap(command.words, folder)
+    this = Step(words, command, folder, inside)
+    if command.onto and not command.output:
+        this.output = [(path, starts[id(command.onto)]) for path in command.onto.output]
+    if command.fed:
+        this.input = (command.input, starts[id(command.fed)])
+    name = os.path.basename(words[0]) if words else ""
+    inner: list[Step] = []
+    if name in _MOVES:
+        to = (_plain(words[1:]) or [os.path.expanduser("~")])[0]
+        last, stack = (UNKNOWN, ()) if certain.lost[command.group] else pasts[group]
+        back = None
+        if name == "cd":
+            if "-" in words[1:]:
+                to = back = last
+        elif any(w[:1] in ("-", "+") for w in words[1:]):
+            to = UNKNOWN  # It turns the list, or changes only the list.
+        elif name == "pushd" and len(words) > 1:
+            stack = (here, *stack)
+        elif len(words) > 1 or not stack:
+            to = UNKNOWN  # It fails.
+        else:
+            to = back = stack[0]
+            stack = (here, *stack[1:]) if name == "pushd" else stack[1:]
+        pasts[command.group] = (here, stack)
+        certain.move(command, words, back)
+        # An unknown folder may be anywhere, not only below this one.
+        to = to if to.startswith(UNKNOWN) else os.path.join(folder, to)
+        folders[command.group] = to
+    elif name == "eval" and depth < 4:
+        script = " ".join(words[1:])
+        if follow and in_shell and words[0] == "eval":
+            initial = _Place(folder, here, certain.lost[command.group], pasts[group])
+            inner, ends = _steps(script, folder, names, depth + 1, follow, initial)
+            if command.after not in ("&", "|", "|&"):
+                for end in ends:
+                    if end != initial:
+                        moved = state.fork()
+                        moved.folders[command.group], moved.pasts[command.group] = (
+                            end.folder,
+                            end.past,
+                        )
+                        moved.certain.land(command, end.known, end.lost)
+                        successors.append(moved)
+        else:
+            inner, _ = _steps(script, folder, names, depth + 1, follow)
+    elif name in SHELLS and depth < 4:
+        flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
+        script = command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])
+        inner, _ = _steps(script, inside, names, depth + 1, follow)
+    for step in inner:
+        step.sure = step.sure and this.sure
+        if not step.source:
+            step.source, step.input = this.source, this.input
+        if not step.pipe and not step.output:
+            step.pipe, step.output = this.pipe, this.output
+    return [this, *inner]
 
 
 def step_operations(step: Step) -> list[tuple[str, str, str]]:
@@ -799,8 +855,13 @@ def operations(text: str, cwd: str, root: str | None = None) -> list[tuple[str, 
     ``folder`` is where a relative path starts: ``cd`` in the command is followed.
     """
     names = {"ROOT/": root, "CLAUDE_PROJECT_DIR": root} if root else {}
-    # An ``eval`` may move the shell, or not run at all. Read it both ways, so that a file counts
-    # when either way reaches it.
-    ways = (steps(text, cwd, names, follow=follow) for follow in (False, True))
-    found, more = ([found for step in way for found in step_operations(step)] for way in ways)
-    return found + [operation for operation in more if operation not in found]
+    # Keep the original reading alongside the possible moves of each eval.
+    found = [operation for step in steps(text, cwd, names) for operation in step_operations(step)]
+    seen = set(found)
+    alternatives, _ = _steps(text, cwd, names, 0, follow=True)
+    for step in alternatives:
+        for operation in step_operations(step):
+            if operation not in seen:
+                seen.add(operation)
+                found.append(operation)
+    return found

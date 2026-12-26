@@ -1372,6 +1372,26 @@ def test_a_cd_inside_eval_takes_no_refusal_away(installed, tmp_path, command):
     assert session.denied(session.shell(command)), command
 
 
+def test_each_eval_can_contribute_a_separate_directory(saved_rules):
+    text = "eval 'cd first'; eval 'cd second'; printf data > output.txt"
+    found = saved_rules.operations(text, "/example")
+    assert set(found) == {
+        ("write", "output.txt", "/example"),
+        ("write", "output.txt", "/example/first"),
+        ("write", "output.txt", "/example/second"),
+        ("write", "output.txt", "/example/first/second"),
+    }
+
+
+@pytest.mark.parametrize("operator", ["&", "| cat;"])
+def test_an_isolated_eval_keeps_its_directory_changes_local(saved_rules, operator):
+    text = f"eval 'cd child; printf data > inner.txt' {operator} printf data > outer.txt"
+    found = saved_rules.operations(text, "/example")
+    assert ("write", "inner.txt", "/example/child") in found
+    assert ("write", "outer.txt", "/example") in found
+    assert ("write", "outer.txt", "/example/child") not in found
+
+
 @pytest.mark.parametrize(
     "start",
     ["", "command", "command -p", "command -p --", "command -- command -p", "builtin", "builtin --"]
