@@ -55,8 +55,9 @@ def ratio(a: tuple[float, ...], b: tuple[float, ...]) -> float:
 
 def main() -> int:
     themes = _blocks(CSS.read_text())
-    # The sage chrome carries a faint green glow at the top left; measure it too.
-    extra = {"light": {"chrome-glow": "#cfe1d6"}, "dark": {}}
+    # The ground carries a faint green glow at the top; measure it at its strongest
+    # visible point too.
+    extra = {"light": {"ground-glow": "#d4d8cb"}, "dark": {"ground-glow": "#09201a"}}
     surfaces = {
         "light": ["background", "card", "popover", "sidebar", "muted"],
         "dark": ["background", "card", "popover", "sidebar", "muted"],

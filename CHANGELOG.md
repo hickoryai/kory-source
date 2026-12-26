@@ -6,6 +6,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **The dashboard takes the shared Kory look.** One ground under a translucent
+  288px menu, new color, radius and font tokens for dark and light, a green leaf
+  in light mode and an amber leaf in dark mode. The product menu now matches
+  Kory Code's: `kory_code` first, then `kory_source`, with the tick at the right
+  edge of its row.
+
 ### Added
 
 - **Child tickets count on their parent's Roadmap item.** A ticket filed under

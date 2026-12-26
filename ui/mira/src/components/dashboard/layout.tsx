@@ -216,7 +216,7 @@ export function DashboardLayout() {
   // Active styling keys off aria-current, which NavLink sets on the active
   // link — single source of truth, no parallel route-matching here.
   const navActive =
-    "aria-[current=page]:bg-nav-current aria-[current=page]:font-semibold aria-[current=page]:text-sidebar-accent-foreground aria-[current=page]:shadow-[inset_2px_0_0_var(--primary)] dark:aria-[current=page]:shadow-[inset_2px_0_0_var(--attention)]"
+    "relative h-[34px] overflow-visible group-data-[collapsible=icon]:overflow-hidden rounded-md [&_svg]:text-muted-foreground px-2.5 text-[13.5px] font-medium text-sidebar-foreground aria-[current=page]:bg-nav-current aria-[current=page]:font-semibold aria-[current=page]:text-sidebar-accent-foreground aria-[current=page]:before:absolute aria-[current=page]:before:inset-y-1.5 aria-[current=page]:before:-left-2 aria-[current=page]:before:w-0.5 aria-[current=page]:before:rounded-full aria-[current=page]:before:bg-sel"
 
   // Fetch the running Mira version once on mount and render it next to the
   // logo. Falls back silently if the call fails (e.g. older backend without
@@ -236,17 +236,17 @@ export function DashboardLayout() {
   return (
     <SidebarProvider>
       <Sidebar collapsible="icon">
-        <SidebarHeader>
+        <SidebarHeader className="gap-0 p-0">
           <SidebarMenu>
             <SidebarMenuItem>
               <ProductMenu otherUrl={productUrl} version={version} />
             </SidebarMenuItem>
           </SidebarMenu>
-          <SidebarTrigger className="hidden self-end md:inline-flex group-data-[collapsible=icon]:self-center" />
+          <SidebarTrigger className="mt-1 mr-2 hidden self-end md:inline-flex group-data-[collapsible=icon]:mr-0 group-data-[collapsible=icon]:self-center" />
         </SidebarHeader>
 
         <SidebarContent>
-          <SidebarGroup>
+          <SidebarGroup className="px-2">
             <SidebarGroupContent>
               <SidebarMenu>
                 <NavEntry item={dashboardItem} className={navActive} />
@@ -254,8 +254,10 @@ export function DashboardLayout() {
             </SidebarGroupContent>
           </SidebarGroup>
           {groups.map((group) => (
-            <SidebarGroup key={group.label}>
-              <SidebarGroupLabel>{group.label}</SidebarGroupLabel>
+            <SidebarGroup key={group.label} className="px-2">
+              <SidebarGroupLabel className="px-2.5 font-mono text-[10.5px] tracking-[.14em] uppercase">
+                {group.label}
+              </SidebarGroupLabel>
               <SidebarGroupContent>
                 <SidebarMenu>
                   {group.items.map((item) => (
@@ -272,7 +274,7 @@ export function DashboardLayout() {
                   >
                     <SidebarMenuItem>
                       <CollapsibleTrigger asChild>
-                        <SidebarMenuButton>
+                        <SidebarMenuButton className={navActive}>
                           <Settings />
                           <span>Settings</span>
                           <ChevronRight className="ml-auto transition-transform group-data-[state=open]/collapsible:rotate-90" />
@@ -315,7 +317,7 @@ export function DashboardLayout() {
       </Sidebar>
 
       <SidebarInset className="min-w-0">
-        <header className="flex h-11 shrink-0 items-center px-2 md:hidden">
+        <header className="flex h-12 shrink-0 items-center border-b px-2 md:hidden">
           <SidebarTrigger />
           <span className="ml-2 font-mono text-sm font-semibold tracking-tight">
             kory_source

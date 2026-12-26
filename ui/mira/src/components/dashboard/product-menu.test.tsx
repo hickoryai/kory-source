@@ -22,8 +22,13 @@ describe("ProductMenu", () => {
     const other = await screen.findByRole("menuitem", { name: "kory_code" })
     expect(other.getAttribute("href")).toBe("https://code.example.test/")
     const current = screen.getByRole("menuitem", { name: "kory_source" })
-    expect(current.querySelector("svg")).toBeTruthy()
-    expect(current.getAttribute("aria-current")).toBe("true")
+    // The tick closes the current row; the other row has none.
+    const tick = screen.getByTestId("product-tick")
+    expect(current.lastElementChild).toBe(tick)
+    expect(other.textContent).toBe("kory_code")
+    expect(current.getAttribute("aria-current")).toBe("page")
+    // Same order as Kory Code's menu.
+    expect(screen.getAllByRole("menuitem")).toEqual([other, current])
     expect(other.getAttribute("aria-current")).toBeNull()
   })
 })
