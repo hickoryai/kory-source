@@ -114,6 +114,7 @@ URL = "https://git.example.com/acme/lib.git"
         f"for r in a b; do git clone {URL} /tmp/$r; done",
         "gh repo clone acme/lib /tmp/lib -- --depth 1",
         f"env -C /tmp git clone {URL}",
+        f"env -S 'git clone {URL} /tmp/copy'",
         "cd /tmp; env -C @LIB git archive HEAD > copy.tar",
         "cd $TMPDIR && gh repo clone acme/lib",
         "git worktree add --detach /tmp/base HEAD",

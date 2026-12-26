@@ -376,7 +376,9 @@ redirection, `rm`, `rmdir`, `unlink`, `shred`, `trash`, `mv`, `cp`, `install`,
 Bytes that are not UTF-8 in a settings file or `AGENTS.md` do not switch it off. If they
 are in the Kory Source part, only an edit that restores that part goes through.
 It follows `cd`, simple variables, `sudo` and `env` style wrappers, the folder of
-`env -C`, and `bash -c`. A path through a `.agents/skills/` link counts as the file it leads to.
+`env -C`, the command inside `env -S`, and `bash -c`. `chmod -R` is refused on a folder
+that holds installed files, which includes the repository and the folders above it. A folder
+that holds only a shared settings file or `AGENTS.md` stays open to it. A path through a `.agents/skills/` link counts as the file it leads to.
 
 It does not catch
 
@@ -384,8 +386,9 @@ It does not catch
   `ed`, `patch` or `git apply`;
 - `git checkout`, `git restore`, `git reset` and `git stash`, which move between
   committed versions;
-- `chmod -R` on a folder that holds installed files;
-- a command inside `env -S`;
+- `env -S` with a text that the shell builds, such as `env -S "$COMMAND"`, or with a line
+  break in the text, where versions of `env` differ;
+- `chmod -R` on a folder above a repository that the agent does not work in;
 - a folder copied over an installed one with `rsync`, or a command that hides
   the path, such as `xargs rm` with names from a pipe.
 
