@@ -11,10 +11,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Wide decision searches match words in memory.** On Postgres 13 or later each
   server keeps a compact copy of the word index and counts matches there, with the same
   results in the same order. Triggers record later changes, and a search counts those
-  decisions from the database (migration 048). On any doubt the search counts in the
+  decisions from the database (migration 049). On any doubt the search counts in the
   database as before. The `Decision word search` log line shows `matcher=` and
   `reason=`. One row in the database turns it off without a release. A release before
-  048 cannot start on a database that has it, as with every migration. See
+  049 cannot start on a database that has it, as with every migration. See
   `docs/decision-search.md`.
 - **Child tickets count on their parent's Roadmap item.** A ticket filed under
   an item's ticket, at any depth, counts on that item unless it has its own link

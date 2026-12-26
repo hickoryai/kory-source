@@ -7,7 +7,7 @@ and counts the stems there. The database still applies the scope, access and ord
 The result is exactly what the SQL gives in the search's own snapshot:
 
 - A copy is read in one snapshot. Triggers record every later change of the index rows,
-  by transaction (``registry_search_changes``, migration 048). A search leaves out each
+  by transaction (``registry_search_changes``, migration 049). A search leaves out each
   decision changed by a transaction it can see and the copy could not, and counts that
   decision from the index rows. It asks about visibility, never about time, so a
   transaction that commits late is not missed.

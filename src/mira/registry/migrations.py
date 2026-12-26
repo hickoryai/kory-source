@@ -96,7 +96,7 @@ def _search_count_indexes(db: Any) -> None:
 
 
 def _search_copy(db: Any) -> None:
-    """The change log that lets a server match words in memory (migration 048)."""
+    """The change log that lets a server match words in memory (migration 049)."""
     from mira.registry import search_postings
 
     if not db.postgres:
@@ -111,7 +111,7 @@ def _search_copy(db: Any) -> None:
 STEPS: dict[int, Callable[[Any], None]] = {
     20: _search_words_on_empty,
     46: _search_count_indexes,
-    48: _search_copy,
+    49: _search_copy,
 }
 _FILE = re.compile(r"^(?P<version>\d{3})_(?P<name>[a-z0-9_]+)\.sql$")
 

@@ -130,7 +130,7 @@ Their replies are built on their own threads, not the shared pool.
 
 Counting the matches of a topic of 20 words reads most of the word index. On Postgres
 13 or later each server keeps a compact copy of that index, one bit or one number per
-word and decision, and counts there (`mira.registry.search_postings`, migration 048).
+word and decision, and counts there (`mira.registry.search_postings`, migration 049).
 Only the count moves: the database still applies the scope, access and order, so the
 results, their order and the totals are the same.
 
@@ -174,7 +174,7 @@ Setting it to 1 turns the copy on again.
 UPDATE registry_split_state SET value = 0 WHERE name = 'search_memory_enabled';
 ```
 
-A release before migration 048 does not start on a database that has it, as with every
+A release before migration 049 does not start on a database that has it, as with every
 migration. On Postgres 12 the migration leaves the copy out, also after a later upgrade of
 the server: searches count in the database there. After a dump is restored into a new server, whose transaction numbers start
 again, empty `registry_search_changes` and set `pruned` to `'0'` in

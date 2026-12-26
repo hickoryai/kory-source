@@ -1350,7 +1350,7 @@ unreviewed.
 
 ## Decision search in memory (HAI-16668)
 
-- `src/mira/registry/search_postings.py` and `migrations/048_search_copy.sql` (new):
+- `src/mira/registry/search_postings.py` and `migrations/049_search_copy.sql` (new):
   the copy, its change log and the process that builds it.
 - `migrations.py` creates the PostgreSQL part. `search_words.py` asks for the matches
   and prunes the log. `registry/__init__.py` starts and stops the copy.
