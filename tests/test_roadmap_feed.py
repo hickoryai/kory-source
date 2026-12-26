@@ -430,3 +430,10 @@ def test_another_roadmaps_proof_ages_in_its_own_calendar(reg):  # noqa: F811
             own = rr.View(reg.db, "library", at(day)).rm.state("cp-cards")
             seen = rr.View(reg.db, needing, at(day)).rm.state("library/cp-cards")
         assert (seen.state, seen.last_seen) == (own.state, own.last_seen), day
+
+
+def test_a_history_entry_keeps_non_ascii_names_as_written(road):
+    road.db.execute("UPDATE roadmap_roadmaps SET brands_json = ''")
+    proof(road, use("Café", 1))
+    [held] = road.db.execute("SELECT after_json FROM roadmap_events")
+    assert any("Café" in name for name in json.loads(held[0]))

@@ -199,7 +199,8 @@ def _proof(f: _Feed, args: dict) -> None:
             )
         f.changed(
             item_id,
-            f"{json.dumps(brand)}, week of {week}, {json.dumps(source)}",
+            f"{json.dumps(brand, ensure_ascii=False)}, week of {week}, "
+            f"{json.dumps(source, ensure_ascii=False)}",
             found[0][0] if found else None,
             uses,
         )
