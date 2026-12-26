@@ -290,14 +290,21 @@ first. The `create-plan` skill has the steps. The report starts with a
 `Plan check:` line that says `clean`, `findings` or `not checked`, with how many
 decisions were compared out of the total.
 
-After the agent sent a report to `/api/agent/report` with `curl`, the hook tells it when
+A report to `/api/agent/report` is a plan when it has a `Plan to approve` heading or a
+`Plan check:` line. The hook refuses to let a plan report go out when
 
-- the line is missing, or says `not checked` with no reason;
-- the line, or its counts, are not what the last check of that exact text said;
-- the report cannot be read, for example because the shell builds it.
+- the line is missing above the plan, or says `not checked` with no reason;
+- the line, or its counts, are not what the last check of that exact text said, or it says
+  `clean` or `findings` with no `Plan to approve` heading to compare;
+- the report cannot be read, for example because the same command writes its file. Write
+  the file first, then send it with `curl -d @<file>` in a command of its own.
 
-**It refuses nothing.** A report that links a pull request is skipped. The hook
-cannot tell another report from a plan, so its note starts with "If".
+**A true `findings` or `not checked: <reason>` line is sent**, so that the plan can reach
+the owner. Any other report, such as "blocked" or "PR ready", is sent too. When the hook
+cannot tell whether a report is a plan, it adds a note after the send that starts with
+"If". A plan with neither mark is therefore sent, and its reader must treat it as not
+checked. If the hook itself breaks, the report is sent. An older kory CLI gives the hook no
+check results, so there it asks only for the line and a reason.
 
 **Prompt files.** A judge must be a separate agent and must read each prompt word for
 word. So the hook saves the prompt that a check hands out, which holds decision

@@ -151,7 +151,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that shows the full text lets it through. See `docs/shared-tooling.md`.
 - **Workers check their own plan before they report it.** The `create-plan` skill has
   a separate delegate judge the plan, and the report starts with the result. The shared
-  hook notes a missing or wrong result and refuses nothing. It keeps each judge prompt in
+  hook refuses a plan report whose result is missing or wrong. It keeps each judge prompt in
   a private file until the check moves on. The judge now applies a ruling's reason to
   other features too, which also makes `Create EPIC` and ticket checks stricter. See
   `docs/shared-tooling.md`.
@@ -172,6 +172,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Review blocks behavior nobody asked for.** New behavior that no person asked for or
+  approved is now a Blocker, as a contradiction already was. It stays until the behavior is
+  removed or a person's live decision covers it. The notes in the Decisions section no
+  longer say that these changes do not block. A decision check that cannot finish still
+  posts only the contradictions it proved.
+- **A plan report needs its true check result.** The shared hook refuses a worker's plan
+  report when its `Plan check:` line is missing, gives no reason for `not checked`, or
+  differs from what the last check of that text said. It also refuses a plan report it
+  cannot read. A true `findings` or `not checked` line is sent. See `docs/shared-tooling.md`.
 - **A verified workstation and team members can message each other by default.**
   The workstation counts as a team member for the team messaging rule and for
   nothing else, and its owner needs no dashboard account. A member who turned
