@@ -6,8 +6,8 @@
 
 No version of these is written in the repository. Each release resolves:
 
-* the newest commit on the main branch of the agent CLI, which also carries
-  the ACP session router (``git ls-remote``);
+* the newest commit on the main branch of Kory App, the source of the agent
+  CLI and its ACP session router (``git ls-remote``);
 * the newest published version of each agent package (the npm registry's
   ``latest`` tag);
 * the current digest of each base image tag (the registry's manifest digest).
@@ -24,7 +24,8 @@ override, so a pinned build is visible. Names: ``agent_cli``,
 a package name, or ``image.<key>``.
 
 The repository location comes from ``AGENT_CLI_REPO``.
-Only public, read-only requests are made. Standard library only.
+That repository is private, so Git needs read access to it. Every other request
+is public, and all are read-only. Standard library only.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-AGENT_CLI_REPO = os.environ.get("AGENT_CLI_REPO", "https://github.com/hickoryai/kory-cli")
+AGENT_CLI_REPO = os.environ.get("AGENT_CLI_REPO", "https://github.com/hickoryai/kory-app")
 BRANCH = "main"
 # Package, then the Dockerfile build argument that takes its version.
 PACKAGES = {
@@ -102,7 +103,9 @@ def main_revision(repo: str) -> str:
             check=True,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        raise ResolveError(f"cannot read {BRANCH} of {repo}: {exc}") from exc
+        raise ResolveError(
+            f"cannot read {BRANCH} of {repo} (does Git have read access to it?): {exc}"
+        ) from exc
     revision = done.stdout.split()[0] if done.stdout.split() else ""
     if not _SHA.fullmatch(revision):
         raise ResolveError(f"{repo} returned no commit for {BRANCH}")
@@ -189,7 +192,7 @@ def build_args(manifest: dict) -> list[str]:
 
 def markdown(manifest: dict) -> str:
     pinned = set(manifest.get("overrides") or ())
-    rows = [("Agent CLI and session router (main)", manifest["agent_cli"], "agent_cli")]
+    rows = [("Kory App CLI and session router (main)", manifest["agent_cli"], "agent_cli")]
     rows += [(name, manifest["packages"][name], name) for name in PACKAGES]
     rows += [(f"Base image `{key}`", manifest["images"][key], f"image.{key}") for key in IMAGE_ARGS]
     lines = ["| Bundled dependency | Resolved | Pinned by override |", "| --- | --- | --- |"]

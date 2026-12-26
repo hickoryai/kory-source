@@ -82,8 +82,7 @@ _DDTRACE_DNS = (
 
 # Reviewed upstream strings. In the file at exactly this path, exactly these
 # byte strings may match a pattern: the names of an unrelated DNS library and
-# its crates, the address the agent CLI's updater downloads from, a run of
-# environment-variable names that follows a token prefix, and three runs of
+# its crates, a run of environment-variable names that follows a token prefix, and three runs of
 # base64 in the Node runtime's embedded modules. These files are rebuilt or
 # re-downloaded at their newest version for every release, so their hashes
 # cannot be pinned the way UPSTREAM_FINDINGS pins a package file. Any other
@@ -113,12 +112,9 @@ _CODEX_HOMES = (
 )
 UPSTREAM_STRINGS = {
     "usr/local/bin/kory": (
+        # Built from Kory App, which names no update repository. An updater
+        # address here means the program came from another source.
         *_DNS_LIBRARY,
-        b"api.github.com/repos/hickoryai/goose",
-        b"github.com/hickoryai/goose",
-        # kory-cli 58dcc49 renamed the updater and doc host from goose to kory-cli.
-        b"api.github.com/repos/hickoryai/kory-cli",
-        b"github.com/hickoryai/kory-cli",
     ),
     "usr/local/bin/node": (
         b"AKIA1JDQACQCATIAFGDQ",

@@ -503,8 +503,9 @@ docker push registry.example.com/kory-source:1.2.3
 ```
 
 Pass several tags to name the same build more than once, for example a version
-and `latest`. `AGENT_CLI_REPO` fetches the agent CLI from another Git URL, such
-as a mirror; `REVIEWER_OVERRIDES` pins a component for one build (see the
+and `latest`. The agent CLI is built from the private Kory App
+repository, so Git needs read access to it on the building machine.
+`AGENT_CLI_REPO` fetches the agent CLI from another Git URL, such as a mirror; `REVIEWER_OVERRIDES` pins a component for one build (see the
 header of `scripts/build_reviewer_image.sh`). Nothing in the image names a
 registry: the database, the router configuration and every credential are
 supplied when the container starts.

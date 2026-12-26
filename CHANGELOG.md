@@ -175,6 +175,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **The bundled agent CLI is built from Kory App.** `kory` and its resource
+  helper come from one build of the newest Kory App commit, not the archived CLI
+  repository. That source is private, so the machine that builds the image needs
+  read access to it. The build log no longer shows compiler messages, which quote
+  source lines. The image audit now rejects a `kory` that names the archived
+  repository.
 - **Review blocks behavior nobody asked for.** New behavior that no person asked for or
   approved is now a Blocker, as a contradiction already was. It stays until the behavior is
   removed or a person's live decision covers it. The notes in the Decisions section no

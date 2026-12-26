@@ -17,7 +17,8 @@ COPY . /
 # produces an image without it. scripts/build_reviewer_image.sh checks it out
 # at its newest main commit and passes the tree as the named build context
 # `agent-cli-src`. No repository address is recorded in this file, a build
-# argument, or the image history.
+# argument, or the image history. The tree may be private: it is only ever
+# bind-mounted, so no layer holds it.
 FROM scratch AS agent-cli-src
 
 # ── Stage 1: build the React UI ───────────────────────────────────
@@ -41,7 +42,9 @@ RUN pip wheel --no-cache-dir --wheel-dir /wheels ".[serve,bedrock,mysql]"
 # in /out: `kory` (the agent CLI and its router) and `router-resource-run`
 # (the router's resource guard). An empty context leaves /out empty. The
 # toolchain a source tree pins (rust-toolchain.toml) is installed by rustup on
-# first use.
+# first use. Compiler messages quote source lines and build logs can be public,
+# so they go to /dev/null as JSON. Cargo still names a crate that fails; build
+# the recorded revision in its own repository to see why.
 FROM ${RUST_IMAGE} AS reviewer-rust
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -59,6 +62,7 @@ RUN --mount=type=bind,from=agent-cli-src,target=/src,rw \
          cd /src \
          && CARGO_TARGET_DIR=/target cargo build --locked --release \
               -p goose-cli --bin kory -p kory-router --bin router-resource-run \
+              --message-format json > /dev/null \
          && install -m 0755 /target/release/kory /target/release/router-resource-run /out/; \
        fi
 

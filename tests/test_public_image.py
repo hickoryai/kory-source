@@ -144,6 +144,27 @@ def test_no_bundled_version_is_written_in_the_dockerfile():
         assert re.search(rf"^ARG {arg.split('=')[0]}(=|$)", text, re.M), arg
 
 
+def test_agent_cli_is_built_from_kory_app():
+    """The revision is resolved from, and checked out of, the same repository."""
+    root = Path(__file__).resolve().parents[1]
+    for name in ("resolve_reviewer_deps.py", "build_reviewer_image.sh"):
+        text = (root / "scripts" / name).read_text()
+        assert "https://github.com/hickoryai/kory-app" in text, name
+        assert "hickoryai/kory-cli" not in text, name
+
+
+def test_agent_cli_build_keeps_private_source_out_of_layers_and_logs():
+    text = (Path(__file__).resolve().parents[1] / "Dockerfile").read_text()
+    # Bind-mounted for the build and never copied, so no layer or cache holds it.
+    assert "--mount=type=bind,from=agent-cli-src,target=/src,rw" in text
+    assert "COPY --from=agent-cli-src" not in text
+    # The kory binary and its resource helper come from one build of one tree.
+    build = text[text.index("cargo build") : text.index("install -m 0755 /target/release/kory ")]
+    assert "--bin kory " in build and "--bin router-resource-run " in build
+    # Compiler messages quote source lines, and the build log is public.
+    assert "--message-format json > /dev/null" in build
+
+
 def test_resolver_rejects_unusable_overrides(tmp_path):
     from scripts import resolve_reviewer_deps as deps
 
@@ -164,7 +185,7 @@ def test_resolver_rejects_unusable_overrides(tmp_path):
         "overrides": ["agent_cli"],
     }
     table = deps.markdown(manifest)
-    assert f"| Agent CLI and session router (main) | `{'b' * 40}` | yes |" in table
+    assert f"| Kory App CLI and session router (main) | `{'b' * 40}` | yes |" in table
     assert "router_acp" not in table
 
 
@@ -368,13 +389,7 @@ def test_ddtrace_dns_exception_requires_path_digest_and_reviewed_strings(tmp_pat
 def test_reviewer_program_may_carry_only_its_reviewed_strings(tmp_path):
     from scripts.audit_public_image import UPSTREAM_STRINGS
 
-    reviewed = (
-        b"\x00crate hickory-dns\x00https://github.com/hickoryai/goose/releases/download/\x00"
-        b"https://api.github.com/repos/hickoryai/goose/attestations/sha256\x00"
-        b"https://github.com/hickoryai/kory-cli/releases/download/{tag}/{asset}\x00"
-        b"https://api.github.com/repos/hickoryai/kory-cli/attestations/sha256:{digest}\x00"
-        b"https://github.com/hickoryai/kory-cli\x00"
-    )
+    reviewed = b"\x00crate hickory-dns\x00"
     # A synthetic stand-in for the rebuilt program.
     clean = _image(tmp_path, {"layer.tar": {"usr/local/bin/kory": reviewed}})
     assert audit_image(clean) == []
@@ -395,7 +410,15 @@ def test_reviewer_program_may_carry_only_its_reviewed_strings(tmp_path):
     assert ("usr/local/bin/other", "organization-reference") in audit_image(elsewhere)
 
     # Any other use of the name inside a reviewed program still fails.
-    for extra in (b"hickory.example", b"github.com/hickoryai/other", b"Hickory AI", b"hickory-dn"):
+    # That includes the update address the archived CLI carried.
+    for extra in (
+        b"hickory.example",
+        b"github.com/hickoryai/other",
+        b"github.com/hickoryai/kory-cli",
+        b"api.github.com/repos/hickoryai/kory-cli",
+        b"Hickory AI",
+        b"hickory-dn",
+    ):
         path = _image(tmp_path, {"layer.tar": {"usr/local/bin/kory": reviewed + extra}})
         assert ("usr/local/bin/kory", "organization-reference") in audit_image(path), extra
     # The archived router binary is no longer bundled and has no allowance.

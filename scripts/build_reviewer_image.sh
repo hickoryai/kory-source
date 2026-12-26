@@ -10,7 +10,11 @@
 # daemon and never pushed. Nothing here is cached between releases except
 # Docker's own build cache.
 #
+# The agent CLI source is a private repository. Git reads it with whatever read
+# access it already has on this machine; no credential is passed to the build.
+#
 # Environment:
+#   AGENT_CLI_REPO      Git URL of the agent CLI (default: the Kory App repository)
 #   REVIEWER_MANIFEST   write the resolved manifest here (default: reviewer-manifest.json)
 #   REVIEWER_OVERRIDES  space-separated NAME=VALUE pins passed to the resolver
 #   IMAGE_LABELS        newline-separated extra labels
@@ -18,6 +22,8 @@
 #   KORY_SOURCE_VERSION the released version (e.g. 1.2.3); the running image
 #                       reports it. Unset, the package metadata version is used.
 set -euo pipefail
+# Missing access fails instead of waiting for a password.
+export GIT_TERMINAL_PROMPT=0
 
 if [ "$#" -lt 1 ]; then
   echo "usage: $0 <tag> [<tag> ...]" >&2
@@ -48,7 +54,7 @@ checkout() {
   rm -rf "$dest/.git"
 }
 read_manifest() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$manifest" "$1"; }
-checkout "${AGENT_CLI_REPO:-https://github.com/hickoryai/kory-cli}" "$(read_manifest agent_cli)" "$work/agent-cli"
+checkout "${AGENT_CLI_REPO:-https://github.com/hickoryai/kory-app}" "$(read_manifest agent_cli)" "$work/agent-cli"
 
 args=(--load --provenance=false --sbom=false
   --build-context "agent-cli-src=$work/agent-cli")
