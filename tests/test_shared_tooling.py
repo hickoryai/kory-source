@@ -1572,6 +1572,12 @@ def test_a_groups_input_respects_the_first_substitutions_stdin_redirect(saved_ru
     assert (inner.fed is None) == bool(redirect)
 
 
+@pytest.mark.parametrize("redirect", ["0<&0", "3<&0 <&3"])
+def test_duplicating_stdin_keeps_its_pipeline_source(saved_rules, redirect):
+    source, reader = sys.modules["shell_commands"].parse(f"printf data | cat {redirect}", {})
+    assert reader.source is source.pipe
+
+
 def test_logical_cd_only_needs_directory_type_for_a_discarded_prefix(
     saved_rules, tmp_path, monkeypatch
 ):

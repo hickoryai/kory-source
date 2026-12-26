@@ -102,7 +102,7 @@ class Command:
         self.in_pipeline = False  # Syntactic membership, even if stdin is redirected.
         self.source: object | None = None  # The pipe it reads, and the one it writes to.
         self.pipe: object | None = None
-        self.opened: dict[str, str] = {}  # Its descriptors that read, each with its file.
+        self.input_descriptors: dict[str, tuple[object | None, str]] = {}
         self.input = ""  # The file that its standard input reads, if any.
         self.fed: Command | None = None  # Holds the input redirect of its group.
         self.onto: Command | None = None  # Holds the output redirects of its group.
@@ -336,6 +336,19 @@ class _Reader:
         while self.text[self.at : self.at + 1] in (" ", "\t", "\r"):
             self.at += 1
 
+    def redirect_input(self, op: str, descriptor: str, target: str) -> None:
+        inputs = self.now.input_descriptors
+        if op in ("<&", ">&"):
+            original = target.removesuffix("-")
+            inherited = (self.source, "") if original == "0" else (object(), "")
+            inputs[descriptor] = inputs.get(original, inherited)
+            if target.endswith("-") and original.isdecimal():
+                inputs[original] = (object(), "")
+        else:
+            inputs[descriptor] = (object(), target if op in ("<", "<>") else "")
+        if "0" in inputs:
+            self.now.source, self.now.input = inputs["0"]
+
     def redirect(self) -> None:
         self.now.redirected = True
         found = re.compile(r"&>>|&>|<<<|<<-|<<|<>|<&|>>|>\||>&|<|>").match(self.text, self.at)
@@ -344,20 +357,10 @@ class _Reader:
         self.at += len(op)
         self.blanks()
         target = self.word() if self.at < len(self.text) else ""
-        opens = op in ("<", "<>", "<<", "<<-", "<<<") or op == "<&" and target in self.now.opened
-        if opens:
-            files = self.now.opened
-            file = files[target] if op == "<&" else target if op in ("<", "<>") else ""
-            files[number or "0"] = file
-            if number in ("", "0"):
-                self.now.source = object()  # Its input is not the pipe before it.
-                self.now.input = file
-        elif (op == "<&" and number in ("", "0")) or (
+        if op in ("<", "<>", "<<", "<<-", "<<<", "<&") or (
             op == ">&" and number == "0" and re.fullmatch(r"\d*-?", target)
         ):
-            # An explicit descriptor or closure still overrides the group's input.
-            self.now.source = object()
-            self.now.input = ""
+            self.redirect_input(op, number or "0", target)
         if op in ("<<", "<<-"):
             self.heredocs.append((target, self.now))
         elif op == "<<<":
