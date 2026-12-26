@@ -49,6 +49,7 @@ from mira.registry import (
     workstations,
 )
 from mira.registry.access import AccessDenied, context_for_actor, operator_context
+from mira.registry.answer_copy import SharedRow, json_copy, json_sizes
 from mira.registry.auth import (
     TICKET_DISPATCH_AUDIENCE,
     AuthError,
@@ -108,6 +109,8 @@ DEFAULT_DECISION_LIMIT = 5
 # A free-text question with no repository still gets this many decision matches.
 QUESTION_MATCHES = 5
 _DETAIL_TOOLS = {"search_decisions", "get_live_decisions", "get_context", "ask_source_question"}
+# Their answers can be far over the size limit, so they are measured off the event loop.
+_QUESTION_TOOLS = {"ask_source_question", "explain_pr_decisions"}
 _SEARCH_CONCURRENCY = 2
 _SEARCH_SLOT_WAIT_SECONDS = 1.5
 _search_slots = BoundedSemaphore(_SEARCH_CONCURRENCY)
@@ -1064,9 +1067,12 @@ async def _call_tool(
     *,
     bytes_left: Callable[[dict], int] | None = None,
     present_work: bool = False,
+    short_answer: bool = False,
     save: SaveBudget | None = None,
     gateway_call: bool = False,
 ) -> Any:
+    """Run one tool. With ``short_answer`` a source question's answer holds only
+    what ``compact_results.answer`` reads."""
     from mira.registry import get_registry
 
     if name in agent_network.TOOL_NAMES:
@@ -1108,7 +1114,7 @@ async def _call_tool(
         payload = await _on_thread(roadmap_tools.call_tool, reg, name, args, actor, access)
         return _Presented(_present_for(reg, payload, actor))
     if name == "ask_source_question":
-        return _Presented(await _ask_source_question(reg, args, actor, access))
+        return _Presented(await _ask_source_question(reg, args, actor, access, short=short_answer))
     if name == "request_review":
         from mira.auto_review.requests import from_mcp
 
@@ -1239,7 +1245,9 @@ def _present(payload: dict, actor: Actor) -> dict:
 
 
 def _present_for(reg: Any, payload: dict, actor: Actor) -> dict:
-    shown = present(reg.db, json.loads(json.dumps(payload, default=str)), viewer_for_actor(actor))
+    # In small pieces: an answer can be hundreds of megabytes, and one JSON pass
+    # over it would stop every other request on the server.
+    shown = present(reg.db, json_copy(payload), viewer_for_actor(actor))
     with datadog.span("mira.mcp.attribution"):
         return _with_agent_names(reg, shown, actor)
 
@@ -1254,6 +1262,8 @@ def _with_agent_names(reg: Any, payload: Any, actor: Actor) -> Any:
     rows: list[dict] = []
 
     def walk(value: Any) -> None:
+        if isinstance(value, SharedRow):
+            return  # A fact about a source, never a decision's record.
         if isinstance(value, list):
             for item in value:
                 walk(item)
@@ -1389,6 +1399,9 @@ async def _tool_reply(
                 (claims or {}).get("gateway_proof"), name, args
             )
             value = await _call_tool(name, args, actor, evidence, gateway_call=signed)
+        elif name == "ask_source_question":
+            short = not compact_results.wants_full(args)
+            value = await _call_tool(name, args, actor, evidence, short_answer=short)
         else:
             value = await _call_tool(name, args, actor, evidence)
     except (RegistryError, RegistryBusy, KeyError, ValueError) as exc:
@@ -1407,6 +1420,8 @@ async def _tool_reply(
         payload = _shape(name, args, value.payload)
         if name == "get_context":
             return await _context_reply(msg_id, args, payload, actor, claims, limit)
+        if name in _QUESTION_TOOLS:
+            return await _in_pool(_reply_executor, _answer_reply, msg_id, name, payload, limit)
         return _tool_success(msg_id, payload)
     payload = value if isinstance(value, dict) else {"items": value}
     if name == "put_decision" or (name == "put_work" and not args.get("id")):
@@ -1492,7 +1507,9 @@ def _shape(name: str, args: dict, payload: dict) -> dict:
     return payload
 
 
-async def _ask_source_question(reg: Any, args: dict, actor: Actor, access: Any) -> dict:
+async def _ask_source_question(
+    reg: Any, args: dict, actor: Actor, access: Any, *, short: bool = False
+) -> dict:
     """Answer a source question, with its decision matches and judging where asked."""
     from mira.registry.questions import QuestionService
 
@@ -1501,9 +1518,12 @@ async def _ask_source_question(reg: Any, args: dict, actor: Actor, access: Any) 
         QuestionService._require(access)
         return await _judged_question(reg, args, question, actor, access)
     judge = args.get("judge") is True
-    service = QuestionService(
-        reg, present_answer=lambda reader, payload: _present_for(reader, payload, actor)
-    )
+
+    def present_answer(reader: Any, payload: dict) -> dict:
+        parts = compact_results.answer_parts(payload) if short else payload
+        return _present_for(reader, parts, actor)
+
+    service = QuestionService(reg, present_answer=present_answer)
     repo, pr_number = service.resolve(
         question,
         args.get("repo") or None,
@@ -1706,6 +1726,21 @@ def _tool_success(msg_id: Any, payload: dict) -> dict:
     )
 
 
+def _oversize_reply(msg_id: Any, name: str, size: int, limit: int) -> dict:
+    logger.warning("MCP tool %s answer of %d bytes refused (limit %d)", name, size, limit)
+    return _tool_error(msg_id, mcp_limits.oversize_text(name, size, limit))
+
+
+def _answer_reply(msg_id: Any, name: str, payload: dict, limit: int) -> dict:
+    """A question's reply. One over the limit is refused before it is made into JSON."""
+    empty = len(JSONResponse(_tool_success(msg_id, {})).body)
+    body, text = json_sizes(payload)
+    size = empty - 2 * len("{}") + body + text
+    if size > limit:
+        return _oversize_reply(msg_id, name, size, limit)
+    return _tool_success(msg_id, payload)
+
+
 def _tool_error(msg_id: Any, text: str) -> dict:
     return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
 
@@ -1720,8 +1755,7 @@ async def _bounded_tool_reply(
         with datadog.span("mira.mcp.serialize"):
             size = len(JSONResponse(reply).body)
         if size > limit:
-            logger.warning("MCP tool %s answer of %d bytes refused (limit %d)", name, size, limit)
-            reply = _tool_error(msg_id, mcp_limits.oversize_text(name, size, limit))
+            reply = _oversize_reply(msg_id, name, size, limit)
             size = len(JSONResponse(reply).body)
         measured.response_bytes = timer.reply_bytes = size
         if timer.outcome != "busy":

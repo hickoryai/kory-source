@@ -311,3 +311,14 @@ broad statement on an epic can excuse an addition to one of its children.
 Questions and text checks never import, approve, supersede, re-anchor, post
 to GitHub, or write to Linear. Tests assert every provenance table's row count
 is unchanged after a question.
+
+## The timeout log line
+
+A question that passes its budget logs one line. It gives the time of every
+stage, marks the one that did not finish, and gives the size in bytes of the
+whole answer before it was cut or presented. The size is `unknown` when the
+question stopped before its answer was built:
+
+```text
+Source question timed out: 25.01s (worker admission 0.00s, database connection 0.01s, anchored 0.31s, graph 0.12s, citations 9.80s, presentation 14.77s unfinished; answer 108455799 bytes) at presentation
+```
