@@ -1621,6 +1621,41 @@ def test_duplicating_stdin_keeps_its_pipeline_source(saved_rules, redirect):
     assert reader.source is source.pipe
 
 
+def test_eval_stdin_closure_does_not_inherit_the_incoming_pipe(saved_rules):
+    source, reader = sys.modules["shell_commands"].parse(
+        "printf data | cat <&-", {}, eval_body=True
+    )
+    assert reader.source is not None and reader.source is not source.pipe
+    assert not reader.input and reader.fed is None
+
+
+def test_eval_moving_a_file_descriptor_preserves_its_input(saved_rules):
+    (command,) = sys.modules["shell_commands"].parse("cat 3<input.txt 0<&3-", {}, eval_body=True)
+    assert command.input == "input.txt"
+
+
+@pytest.mark.parametrize("operator", ["&>", "&>>", ">&"])
+def test_eval_combined_output_redirect_replaces_both_descriptors(saved_rules, operator):
+    text = f"printf data | cat 2<&0 {operator}output.txt 0<&2"
+    source, reader = sys.modules["shell_commands"].parse(text, {}, eval_body=True)
+    assert reader.source is not source.pipe
+
+
+@pytest.mark.parametrize(
+    ("text", "inline"),
+    [
+        ("cat 3<&0 <<<obsolete 0<&3\nprintf after", ""),
+        ("cat 3<&0 <<EOF 0<&3\nobsolete\nEOF\nprintf after", ""),
+        ("cat 3<<<first 0<&3 4<<<second\nprintf after", "first"),
+        ("cat 3<<EOF 0<&3\nfirst\nEOF\nprintf after", "first"),
+    ],
+)
+def test_eval_keeps_only_the_final_descriptors_inline_input(saved_rules, text, inline):
+    reader, following = sys.modules["shell_commands"].parse(text, {}, eval_body=True)
+    assert reader.stdin == inline
+    assert following.words == ["printf", "after"]
+
+
 def test_logical_cd_only_needs_directory_type_for_a_discarded_prefix(
     saved_rules, tmp_path, monkeypatch
 ):

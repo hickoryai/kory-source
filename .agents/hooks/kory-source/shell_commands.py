@@ -84,6 +84,15 @@ class _EvalBudget:
         self.remaining -= 1
 
 
+class _EvalInput:
+    """A descriptor's input, shared by aliases and deferred heredoc bodies."""
+
+    def __init__(
+        self, source: object | None, path: str = "", inline: str = "", *, inherited: bool = False
+    ):
+        self.source, self.path, self.inline, self.inherited = source, path, inline, inherited
+
+
 class Command:
     def __init__(self) -> None:
         self.words: list[str] = []
@@ -104,6 +113,7 @@ class Command:
         self.pipe: object | None = None
         self.opened: dict[str, str] = {}  # Its descriptors that read, each with its file.
         self.stdin_redirected = False
+        self.stdin_binding: _EvalInput | None = None
         self.input = ""  # The file that its standard input reads, if any.
         self.fed: Command | None = None  # Holds the input redirect of its group.
         self.onto: Command | None = None  # Holds the output redirects of its group.
@@ -124,9 +134,9 @@ class _Reader:
         self.eval_body = eval_body
         self.done: list[Command] = []
         self.now = Command()
-        self.inherited_stdin = {"0"}
+        self.eval_inputs: dict[str, _EvalInput] = {}
         self.command_start = 0  # Includes substitutions parsed before the command ends.
-        self.heredocs: list[tuple[str, Command]] = []
+        self.heredocs: list[tuple[str, Command, _EvalInput | None]] = []
         self.group: tuple[int, ...] = ()
         self.groups = self.blocks = 0
         self.number = ""  # Written before a redirect, as the 2 of ``2>file``.
@@ -237,7 +247,7 @@ class _Reader:
         if operator in (";", "&", "\n") and not continued:
             self.list_start = len(self.done)
         self.now = Command()
-        self.inherited_stdin = {"0"}
+        self.eval_inputs = {}
         self.command_start = len(self.done)
         # A line may break after an operator, which still joins the two commands.
         self.now.before = last.before if empty and operator == "\n" else operator
@@ -260,7 +270,7 @@ class _Reader:
 
     def skip_heredocs(self) -> None:
         """Called just after a newline: take the bodies of the heredocs before it."""
-        for mark, command in self.heredocs:
+        for mark, command, binding in self.heredocs:
             lines = []
             while self.at < len(self.text):
                 stop = self.text.find("\n", self.at)
@@ -270,7 +280,13 @@ class _Reader:
                 if line.strip("\t") == mark:
                     break
                 lines.append(line)
-            command.stdin = "\n".join(lines)
+            body = "\n".join(lines)
+            if binding is None:
+                command.stdin = body
+            else:
+                binding.inline = body
+                if command.stdin_binding is binding:
+                    command.stdin = body
         self.heredocs = []
 
     def expand(self) -> str:
@@ -363,15 +379,29 @@ class _Reader:
         while self.text[self.at : self.at + 1] in (" ", "\t", "\r"):
             self.at += 1
 
-    def track_inherited_stdin(self, descriptor: str, duplicates: bool, target: str) -> None:
+    def eval_redirect(self, op: str, number: str, target: str) -> _EvalInput:
+        inputs = self.eval_inputs
+        inputs.setdefault("0", _EvalInput(self.source, inherited=True))
+        descriptor = number or ("0" if op.startswith("<") else "1")
+        duplicates = op == "<&" or op == ">&" and bool(re.fullmatch(r"\d*-?", target))
         source = target.removesuffix("-")
-        if duplicates and source in self.inherited_stdin:
-            self.inherited_stdin.add(descriptor)
+        if duplicates and source.isdecimal():
+            source = source.lstrip("0") or "0"
+            binding = inputs.get(source) or _EvalInput(object())
+            if target.endswith("-"):
+                inputs[source] = _EvalInput(object())
         else:
-            self.inherited_stdin.discard(descriptor)
-        if duplicates and target.endswith("-"):
-            self.inherited_stdin.discard(source)
-        self.now.stdin_redirected = "0" not in self.inherited_stdin
+            path = target if op in ("<", "<>") else ""
+            inline = target if op == "<<<" else ""
+            binding = _EvalInput(object(), path, inline)
+        inputs[descriptor] = binding
+        if op in ("&>", "&>>") or op == ">&" and not number and not duplicates:
+            inputs["1"] = inputs["2"] = binding
+        stdin = inputs["0"]
+        self.now.stdin_binding = stdin
+        self.now.stdin_redirected = not stdin.inherited
+        self.now.source, self.now.input, self.now.stdin = stdin.source, stdin.path, stdin.inline
+        return binding
 
     def redirect(self) -> None:
         self.now.redirected = True
@@ -381,28 +411,21 @@ class _Reader:
         self.at += len(op)
         self.blanks()
         target = self.word() if self.at < len(self.text) else ""
+        binding = None
         if self.eval_body:
             if number:
                 number = number.lstrip("0") or "0"
-            duplicates = op == "<&" or op == ">&" and bool(re.fullmatch(r"\d*-?", target))
-            if duplicates and target.removesuffix("-").isdecimal():
-                suffix = "-" if target.endswith("-") else ""
-                target = (target.removesuffix("-").lstrip("0") or "0") + suffix
-            descriptor = number or ("0" if op.startswith("<") else "1")
-            self.track_inherited_stdin(descriptor, duplicates, target)
-        opens = op in ("<", "<>", "<<", "<<-", "<<<") or op == "<&" and target in self.now.opened
-        if opens:
+            binding = self.eval_redirect(op, number, target)
+        elif op in ("<", "<>", "<<", "<<-", "<<<") or op == "<&" and target in self.now.opened:
             files = self.now.opened
             file = files[target] if op == "<&" else target if op in ("<", "<>") else ""
             files[number or "0"] = file
             if number in ("", "0"):
                 self.now.source = object()  # Its input is not the pipe before it.
                 self.now.input = file
-        if self.eval_body and descriptor == "0" and not self.now.stdin_redirected:
-            self.now.source, self.now.input = self.source, ""
         if op in ("<<", "<<-"):
-            self.heredocs.append((target, self.now))
-        elif op == "<<<":
+            self.heredocs.append((target, self.now, binding))
+        elif op == "<<<" and not self.eval_body:
             self.now.stdin = target
         elif op.startswith(("&>", ">")):
             files = self.now.onto_file
