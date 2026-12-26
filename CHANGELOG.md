@@ -16,6 +16,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `reason=`. One row in the database turns it off without a release. A release before
   049 cannot start on a database that has it, as with every migration. See
   `docs/decision-search.md`.
+- Dashboard and Activity share a date picker that starts with the last seven
+  local calendar days. Charts count every review and issue in the selection.
+  The Review Time chart compares average review and wait times.
+  Activity searches, sorts and pages all matching PRs on the server. The queue
+  and open security alerts stay live.
+- Vulnerabilities, Learnings, Contributors, Packages and Map show complete
+  totals. Dates and contribution days follow the viewer's time zone. PostgreSQL
+  now stores contribution times with double precision to preserve day boundaries.
+
 - **Child tickets count on their parent's Roadmap item.** A ticket filed under
   an item's ticket, at any depth, counts on that item unless it has its own link
   to an item. The work packet shows done and open counts, names the parent of

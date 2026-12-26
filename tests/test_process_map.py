@@ -658,6 +658,14 @@ def test_the_brief_counts_the_whole_job_not_the_capped_lists(reg):
         )
     one = pr.read_job(reg.db, "acme", "j1", DENIED)
     assert one["work_truncated"] is True
+    assert len(one["work"]) == cap
+    assert (
+        one["work_total"]
+        == reg.db.execute(
+            "SELECT COUNT(*) FROM map_work_links WHERE node_id = ? AND state = 'placed'", [job]
+        )[0][0]
+    )
+    assert one["work_total"] > cap
     assert one["agent_brief"]["open_work"] == 1
     data = pr.read_map(reg.db, "acme", DENIED)
     assert next(n for n in data["nodes"] if n["ext_id"] == "j1")["open_work"] == 1

@@ -18,8 +18,9 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
-from datetime import UTC
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from mira.core.repository_control import RepositoryControl, RepositoryKey
 from mira.db.url import backend
@@ -439,7 +440,7 @@ CREATE TABLE IF NOT EXISTS contributions (
     deletions INTEGER NOT NULL DEFAULT 0,
     changed_files INTEGER NOT NULL DEFAULT 0,
     merged BOOLEAN NOT NULL DEFAULT FALSE,
-    event_at REAL NOT NULL DEFAULT 0,
+    event_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     event_day TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL DEFAULT 0,
     UNIQUE (owner, repo, kind, external_key)
@@ -615,7 +616,7 @@ class Contributor:
 class ContributionDay:
     """One day's contribution counts for a contributor (heatmap cell)."""
 
-    day: str  # 'YYYY-MM-DD' UTC
+    day: str  # 'YYYY-MM-DD' in the zone the caller asked for
     commits: int = 0
     prs_opened: int = 0
     prs_merged: int = 0
@@ -632,10 +633,11 @@ _CONTRIB_KIND_COLUMNS = {
 }
 
 
-def _epoch_to_day(event_at: float) -> str:
-    """UTC 'YYYY-MM-DD' for an epoch timestamp — the heatmap bucket key."""
-    from datetime import datetime
+_DAY_SLOT_SECONDS = 900
 
+
+def _epoch_to_day(event_at: float) -> str:
+    """UTC 'YYYY-MM-DD' for an epoch timestamp — the stored ``event_day``."""
     return datetime.fromtimestamp(event_at, tz=UTC).strftime("%Y-%m-%d")
 
 
@@ -847,6 +849,15 @@ class AppDatabase:
                     # schema above already has it.
                     logger.info("App database: MySQL")
                     return
+                # float4 rounds current epoch seconds by up to a minute, sometimes
+                # moving a contribution across local midnight. Widen old tables once.
+                cur.execute(
+                    "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_attribute "
+                    "WHERE attrelid = 'contributions'::regclass AND attname = 'event_at' "
+                    "AND atttypid = 'real'::regtype) THEN "
+                    "ALTER TABLE contributions ALTER COLUMN event_at TYPE DOUBLE PRECISION; "
+                    "END IF; END $$"
+                )
                 cur.execute(
                     "DO $$ BEGIN "
                     "IF NOT EXISTS (SELECT 1 FROM information_schema.key_column_usage "
@@ -2486,9 +2497,8 @@ class AppDatabase:
         sort: str = "commits",
         since: float | None = None,
         include_bots: bool = False,
-        limit: int = 500,
     ) -> list[dict[str, Any]]:
-        """Cross-repo leaderboard: one aggregated row per contributor."""
+        """Cross-repo leaderboard: one aggregated row for every contributor."""
         order = self._CONTRIB_SORTS.get(sort, self._CONTRIB_SORTS["commits"])
         params: list[Any] = []
         join_cond = f"co.contributor_id = c.id AND {_visible_github_repo('co')}"
@@ -2497,7 +2507,6 @@ class AppDatabase:
             params.append(since)
         where = "" if include_bots else f"WHERE c.is_bot = {self._false_sql}"
         having = "HAVING COUNT(co.id) > 0" if since is not None else ""
-        params.append(limit)
         sql = (
             "SELECT c.id, c.provider, c.external_login, c.display_name, c.avatar_url, c.is_bot, "
             "SUM(CASE WHEN co.kind='pr_opened' THEN 1 ELSE 0 END) AS prs_opened, "
@@ -2511,7 +2520,7 @@ class AppDatabase:
             f"FROM contributors c LEFT JOIN contributions co ON {join_cond} "
             f"{where} "
             "GROUP BY c.id, c.provider, c.external_login, c.display_name, c.avatar_url, c.is_bot "
-            f"{having} ORDER BY {order} LIMIT ?"
+            f"{having} ORDER BY {order}"
         )
         rows = self._rows(sql, tuple(params))
         return [
@@ -2566,30 +2575,45 @@ class AppDatabase:
         }
 
     def get_contributor_days(
-        self, contributor_id: int, start_day: str, end_day: str
+        self, contributor_id: int, start_day: str, end_day: str, zone: str = "UTC"
     ) -> list[ContributionDay]:
-        """Daily totals from visible events in [start_day, end_day]."""
+        """Daily totals from visible events in [start_day, end_day], as days in ``zone``.
+
+        The database counts events in 15-minute slots and each slot is then
+        placed in its local day. Every current time zone's offset is a multiple
+        of 15 minutes, so a slot never spans two local days.
+        """
+        tz = ZoneInfo(zone)
+        start = datetime.combine(date.fromisoformat(start_day), datetime.min.time(), tz)
+        end = datetime.combine(
+            date.fromisoformat(end_day) + timedelta(days=1), datetime.min.time(), tz
+        )
+        # A server CAST rounds to the nearest integer, and SQLite may be built without FLOOR.
+        slot = (
+            f"CAST(event_at / {_DAY_SLOT_SECONDS} AS INTEGER)"
+            if self._backend == "sqlite"
+            else f"FLOOR(event_at / {_DAY_SLOT_SECONDS})"
+        )
         rows = self._rows(
-            "SELECT event_day, "
+            f"SELECT {slot} AS slot, "
             "SUM(CASE WHEN kind='commit' THEN 1 ELSE 0 END), "
             "SUM(CASE WHEN kind='pr_opened' THEN 1 ELSE 0 END), "
             "SUM(CASE WHEN kind='pr_merged' THEN 1 ELSE 0 END), "
             "SUM(CASE WHEN kind='review' THEN 1 ELSE 0 END), COUNT(*) "
-            "FROM contributions WHERE contributor_id=? AND event_day>=? AND event_day<=? "
-            f"AND {_visible_github_repo('contributions')} GROUP BY event_day ORDER BY event_day",
-            (contributor_id, start_day, end_day),
+            "FROM contributions WHERE contributor_id=? AND event_at>=? AND event_at<? "
+            f"AND {_visible_github_repo('contributions')} GROUP BY slot ORDER BY slot",
+            (contributor_id, start.timestamp(), end.timestamp()),
         )
-        return [
-            ContributionDay(
-                day=r[0],
-                commits=int(r[1] or 0),
-                prs_opened=int(r[2] or 0),
-                prs_merged=int(r[3] or 0),
-                reviews=int(r[4] or 0),
-                total=int(r[5] or 0),
-            )
-            for r in rows
-        ]
+        days: dict[str, ContributionDay] = {}
+        for r in rows:
+            key = datetime.fromtimestamp(int(r[0]) * _DAY_SLOT_SECONDS, tz).date().isoformat()
+            day = days.setdefault(key, ContributionDay(day=key))
+            day.commits += int(r[1] or 0)
+            day.prs_opened += int(r[2] or 0)
+            day.prs_merged += int(r[3] or 0)
+            day.reviews += int(r[4] or 0)
+            day.total += int(r[5] or 0)
+        return list(days.values())
 
     def get_contributor_repo_breakdown(
         self, contributor_id: int, since: float | None = None

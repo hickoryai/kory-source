@@ -181,7 +181,7 @@ describe("Job field", () => {
       map: { key: "bakery", name: "Example Bakery" },
       job: {} as never,
       raci: { standard: [{ role: "Owner", letter: "A", letters: ["A"] }, { role: "Baker", letter: "R", letters: ["R"] }], variants: {}, differs: [] },
-      gaps: [], work: [], work_truncated: false, decisions: [], decisions_truncated: false, refs: [], agent_brief: null,
+      gaps: [], work: [], work_total: 0, work_truncated: false, decisions: [], decisions_total: 0, decisions_truncated: false, refs: [], agent_brief: null,
     })
     const placed = ticket({ placements: [{ map: "bakery", state: "placed", job: "j1", title: "Prepare dough", process: "Baking", activity: "Dough" }] })
     const { container } = render(<dl><JobField item={placed} onChanged={() => {}} /></dl>)
