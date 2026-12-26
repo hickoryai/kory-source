@@ -59,12 +59,14 @@ _END = re.compile(r"###[ \t]+End of text\s*", re.I)
 _NOTE = re.compile(
     r' {0,3}(?:[-*>][ \t]+)?Owner said:[ \t]*"\[.+\]\(\S+\)"[ \t]*(?:->|→)[ \t]*\S.*', re.I
 )
-# Quote marks and list markers can stand before the line that starts a fenced code block.
-_QUOTED = re.compile(r"(?: {0,3}> ?)*")
-_ITEM = re.compile(r"[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+")
-_FENCE = re.compile(r"[ \t]*(`{3,}(?=[^`]*\Z)|~{3,})")
-_NESTED = 50  # More list levels than anyone writes, so that no line takes long.
-_FENCE_END = re.compile(r"[ \t]*(`{3,}|~{3,})\s*")
+# The parts of Markdown that decide where a fenced code block starts and ends.
+_QUOTE = re.compile(r" {0,3}> ?")
+_ITEM = re.compile(r" {0,3}([-*+]|\d{1,9}[.)])( +|$)")
+_RULE = re.compile(r" {0,3}([-*_])(?: *\1){2,}")
+_HEADING = re.compile(r" {0,3}#{1,6}(?: |$)")
+_FENCE = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})")
+_FENCE_END = re.compile(r" {0,3}(`{3,}|~{3,})")
+_NESTED = 50  # More levels than anyone writes, so that no line takes long.
 _PLAN = re.compile(r"^#{1,6}[ \t]+Plan to approve\b[^\n]*$", re.I | re.M)
 _PREVIEW = re.compile(r"\?preview=([\w-]+)/(\w[\w.-]*\.md)\b")
 _PLAN_FILE = re.compile(r"(?<![\w./~-])((?:~?/|\.{1,2}/)?[\w.-]+(?:/[\w.-]+)*\.md)\b")
@@ -548,9 +550,33 @@ def _label(label: str) -> str:
     return re.sub(r"\s*\(recommended\)\s*$", "", label.strip(), flags=re.I).casefold()
 
 
-def _column(text: str) -> int:
-    """Where the first character of ``text`` that is not blank stands."""
-    return len(text[: len(text) - len(text.lstrip(" \t"))].expandtabs(4))
+def _inside(rest: str, blocks: list[int]) -> tuple[int, str]:
+    """How many of the open ``blocks`` a line goes on with, and the line without their marks."""
+    for n, width in enumerate(blocks):
+        quote = None if width else _QUOTE.match(rest)
+        if not quote and (not width or rest[:width].strip()):
+            return n, rest
+        rest = rest[quote.end() if quote else width :]
+    return len(blocks), rest
+
+
+def _opened(rest: str, room: int, in_text: bool) -> tuple[list[int], str]:
+    """The quotes and list items that start on a line, and the line without their marks."""
+    found: list[int] = []
+    while len(found) < room:
+        if quote := _QUOTE.match(rest):
+            found.append(0)
+            rest = rest[quote.end() :]
+            continue
+        item = None if _RULE.fullmatch(rest) else _ITEM.match(rest)
+        if not item:
+            break
+        # In running text, only a list that starts at one and is not empty can begin.
+        if in_text and not found and (item.end() == len(rest) or item[1][:-1] not in ("", "1")):
+            break
+        found.append(item.end() if 0 < len(item[2]) < 5 else item.end(1) + 1)
+        rest = rest[found[-1] :]
+    return found, rest
 
 
 def _prose(text: str) -> Iterator[tuple[int, str, bool]]:
@@ -559,42 +585,33 @@ def _prose(text: str) -> Iterator[tuple[int, str, bool]]:
     As in Markdown, a block ends at its own closing line or with the list item or quote it is
     in. A block that nothing ends goes on to the end of the text.
     """
-    at, fence, depth = 0, "", 0
-    items: list[int] = []  # The column where the text of each open list item starts.
+    at, fence, in_text, empty = 0, "", False, False
+    blocks: list[int] = []  # The open quotes, as 0, and list items, as the width of their mark.
     for line in text.splitlines(keepends=True):
         start, at = at, at + len(line)
-        quotes = _QUOTED.match(line).group()
-        if fence and quotes.count(">") >= depth:
-            inner = re.sub(rf"^(?: {{0,3}}> ?){{{depth}}}", "", line)
-            column, floor = _column(inner), items[-1] if items else 0
-            if column >= floor or not inner.strip():
-                end = _FENCE_END.fullmatch(inner)
-                if end and end.group(1).startswith(fence) and column <= floor + 3:
-                    fence = ""
-                yield start, line, False
-                continue
-        fence, inner = "", line[len(quotes) :]
-        if quotes.count(">") != depth:
-            depth, items = quotes.count(">"), []
-        if inner.strip():
-            items = [item for item in items if item <= _column(inner)]
-            used = 0
-            while (
-                len(items) < _NESTED
-                and _column(" " * used + inner[used:]) <= (items[-1] if items else 0) + 3
-                and (item := _ITEM.match(inner, used))
-            ):
-                used = item.end()
-                items.append(len(inner[:used].expandtabs(4)))
-            rest = " " * len(inner[:used].expandtabs(4)) + inner[used:]
-            mark = _FENCE.match(rest)
-            if mark and _column(rest) <= (items[-1] if items else 0) + 3:
-                fence = mark.group(1)
+        kept, rest = _inside(line.expandtabs(4).rstrip(), blocks)
+        if fence and kept == len(blocks):
+            end = _FENCE_END.fullmatch(rest)
+            if end and end[1].startswith(fence):
+                fence = ""
+            yield start, line, False
+            continue
+        if empty and not rest and kept == len(blocks):
+            kept -= 1  # A list item with nothing in it ends at a blank line.
+        same = in_text and kept == len(blocks)
+        new, rest = _opened(rest, _NESTED - kept, same)
+        mark = _FENCE.match(rest)
+        words = bool(rest) and not (mark or _RULE.fullmatch(rest) or _HEADING.match(rest))
+        if new or not (in_text and words):  # Else the line goes on with the text above it.
+            blocks = blocks[:kept] + new
+            in_text = words and not rest.startswith("    ")
+        fence = mark[1] if mark else ""
+        empty = bool(new and new[-1] and not rest)
         yield start, line, not fence
 
 
 def _hides_a_card_line(field: str) -> bool:
-    """Whether a code block that is never closed holds a line that starts or ends a text."""
+    """Whether a code block that is never closed holds a line that has a meaning on a card."""
     hidden = False  # In a closed block, the prose after it sets this back.
     for _, line, prose in _prose(f"{field}\n\nend"):
         hidden = not prose and (hidden or _card_line(line))
@@ -602,7 +619,7 @@ def _hides_a_card_line(field: str) -> bool:
 
 
 def _card_line(line: str) -> bool:
-    return bool(_SHOWN.match(line) or _END.fullmatch(line))
+    return bool(_SHOWN.match(line) or _END.fullmatch(line) or _NOTE.fullmatch(line.rstrip()))
 
 
 def _split(field: str) -> tuple[list[tuple[str, str, bool]], list[str]]:
@@ -1203,7 +1220,7 @@ def _check_questions(payload: Payload) -> str | None:
     if any(q.open_code for q in (*offering, *showing)):
         return (
             f"{action} is refused. A code block in it is never closed, so a line that starts or "
-            "ends a text is shown as code. Close the code block and ask again."
+            "ends a text, or a note below it, is shown as code. Close the code block and ask again."
         )
     if showing:
         if payload.client == "kory":

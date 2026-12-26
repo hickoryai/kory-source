@@ -585,7 +585,18 @@ def test_a_code_block_does_not_hide_the_next_text(claude, code):
 
 
 @pytest.mark.parametrize(
-    "code", ["```sh\nmake", "- ```sh\n  make\n```", "```sh\n- ```", "      ```\n   ~~~"]
+    "code",
+    [
+        "```sh\nmake",
+        "- ```sh\n  make\n```",
+        "```sh\n- ```",
+        "      ```\n   ~~~",
+        "- a\n  > b\n\n  ```sh\n  make\n```",
+        "-\n  ```sh\n  make\n```",
+        "-\n\n  ```\nmake",
+        "* * *\n  ```\nmake",
+        "text\n2. b\n   ```\nmake",
+    ],
 )
 def test_a_card_line_in_an_unclosed_code_block_is_refused_before_the_pick(claude, code):
     """The owner would see the line as code, so what the pick covers is not clear."""
@@ -595,6 +606,8 @@ def test_a_card_line_in_an_unclosed_code_block_is_refused_before_the_pick(claude
     assert "never closed" in claude.denied(asked)
     claude.answer(asked, "File as shown")
     assert claude.denied(claude.post({"title": "Other", "body": "More."}))
+    noted = claude.ask(f"{SHOWN}\n\n{code}\n\n{QUOTES}", "Do not file", "File as shown")
+    assert "never closed" in claude.denied(noted)
     alone = claude.ask(f"File it?\n\n{SHOWN}\n\n{code}", "Do not file", "File as shown")
     assert claude.denied(alone) is None
 
