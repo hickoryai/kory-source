@@ -121,6 +121,7 @@ class _Reader:
         self.text, self.names, self.at = text, names, 0
         self.done: list[Command] = []
         self.now = Command()
+        self.command_start = 0  # Includes substitutions parsed before the command ends.
         self.heredocs: list[tuple[str, Command]] = []
         self.group: tuple[int, ...] = ()
         self.groups = self.blocks = 0
@@ -134,11 +135,9 @@ class _Reader:
         self.skips = False  # This pipeline is after ``&&`` or ``||``, so it may not run.
         self.around: list[bool] = []  # The same for each subshell around it.
 
-    def open(self, end: str) -> None:
-        self.parts.append(
-            _ShellPart(end, len(self.done), self.source, self.in_pipeline, self.list_start)
-        )
-        self.list_start = len(self.done)
+    def open(self, end: str, first: int) -> None:
+        self.parts.append(_ShellPart(end, first, self.source, self.in_pipeline, self.list_start))
+        self.list_start = first
         self.closed = False
 
     def close(self, end: str) -> None:
@@ -184,7 +183,7 @@ class _Reader:
             self.blocks += words[0] in _OPENS
             self.blocks -= words[0] in _CLOSES and self.blocks > 0
             if words[0] in _BLOCKS:
-                self.open(_BLOCKS[words[0]])
+                self.open(_BLOCKS[words[0]], self.command_start)
             self.close(words[0])
             if words[0] not in _KEYWORDS:
                 break
@@ -212,6 +211,7 @@ class _Reader:
         if operator in (";", "&", "\n") and not continued:
             self.list_start = len(self.done)
         self.now = Command()
+        self.command_start = len(self.done)
         # A line may break after an operator, which still joins the two commands.
         self.now.before = last.before if empty and operator == "\n" else operator
         self.now.depth = last.depth if empty and operator == "\n" else self.blocks
@@ -221,7 +221,7 @@ class _Reader:
             self.around.append(self.skips)
             self.skips = False
             self.now.outer = last.outer if last.before == "(" else last.before
-            self.open(")")
+            self.open(")", self.command_start)
         elif operator == ")":
             self.group = self.group[:-1]
             self.skips = self.around.pop() if self.around else False

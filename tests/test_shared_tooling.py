@@ -1550,6 +1550,19 @@ def test_background_group_does_not_mark_an_earlier_list(saved_rules):
     assert [command.background for command in commands] == [False, True, False]
 
 
+@pytest.mark.parametrize(
+    ("text", "flag"),
+    [
+        ("{ printf '%s' \"$(printf inner)\"; } | cat", "in_pipeline"),
+        ("{ printf '%s' \"$(printf inner)\" & printf next; }", "background"),
+    ],
+)
+def test_first_substitution_in_a_group_inherits_its_concurrency(saved_rules, text, flag):
+    commands = sys.modules["shell_commands"].parse(text, {})
+    inner = next(command for command in commands if command.words == ["printf", "inner"])
+    assert getattr(inner, flag)
+
+
 def test_logical_cd_only_needs_directory_type_for_a_discarded_prefix(
     saved_rules, tmp_path, monkeypatch
 ):
