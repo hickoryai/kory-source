@@ -1135,10 +1135,19 @@ def review_seats(db: AppDatabase, monkeypatch: pytest.MonkeyPatch) -> AutoReview
 
 
 async def test_a_citation_is_judged_on_the_review_seats_without_a_model_key(
-    review_seats: AutoReviewStore,
+    review_seats: AutoReviewStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store, github = review_seats, _GitHub()
     await _post(store, github, _result(_finding()))
+    evidence = {
+        "revision_bound": True,
+        "pr": {"head_sha": HEAD, "base_sha": BASE},
+        "findings": ["frozen explanation evidence"],
+    }
+    monkeypatch.setattr(
+        "mira.registry.questions.QuestionService.explain_pr_decisions",
+        AsyncMock(return_value=evidence),
+    )
     explain = {"repo": f"{OWNER}/{REPO}", "pr_number": NUMBER, "expected_head_sha": HEAD}
     verdict = {"mode": "review", "registry": "ok", "head": HEAD, "rows": [_approved()]}
     prompts: list[str] = []
@@ -1178,10 +1187,12 @@ async def test_a_citation_is_judged_on_the_review_seats_without_a_model_key(
     assert github.replies[-1][1].startswith("Accepted")
     # The second worker has no session to continue, so it gets the whole request.
     first, second = prompts
+    assert STATEMENT in first
     assert "tool result for" not in first
     for part in (rd._CITATION_INSTRUCTIONS, "the owner ruled on this order.", STATEMENT):
         assert part in second
-    assert "tool result for `router_call_1`" in second
+    answer = second.split("tool result for `router_call_1`", 1)[1]
+    assert "frozen explanation evidence" in answer
 
 
 async def test_a_citation_no_seat_picks_up_is_answered_and_still_blocks(
@@ -1198,7 +1209,7 @@ async def test_a_citation_no_seat_picks_up_is_answered_and_still_blocks(
     assert (work.state, work.error_code) == ("failed", "timeout")
     [row] = store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD)
     assert row.status == rd.STATUS_NEEDS_OWNER
-    assert "could not be judged" in github.replies[-1][1]
+    assert "No review seat" in github.replies[-1][1]
     assert "stays a Blocker" in github.replies[-1][1]
 
 
