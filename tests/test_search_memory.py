@@ -422,6 +422,7 @@ def test_an_overflow_waits_for_quiet_and_then_builds_once(reg, monkeypatch):
     monkeypatch.setattr(search_postings, "MAX_CHANGED", 50)
     keeper = search_postings._KEEPERS[reg.db] = Keeper(reg.db)
     keeper.step(0.0)
+    keeper.step(1.0)
     first = keeper.copy
     _touch(reg, 49)
     _same(reg.db, STEMS, 10)
@@ -445,6 +446,7 @@ def test_writes_that_never_stop_delay_a_new_copy_only_so_long(reg, monkeypatch):
     monkeypatch.setattr(search_postings, "MAX_CHANGED", 50)
     keeper = search_postings._KEEPERS[reg.db] = Keeper(reg.db)
     keeper.step(0.0)
+    keeper.step(1.0)
     search_words.reindex(
         reg.db, [r[0] for r in reg.db.execute("SELECT id FROM registry_decisions")]
     )
@@ -468,6 +470,7 @@ def test_an_import_in_bulk_through_the_registry(reg, monkeypatch):
     monkeypatch.setattr(search_postings, "MAX_CHANGED", 20)
     keeper = search_postings._KEEPERS[reg.db] = Keeper(reg.db)
     keeper.step(0.0)
+    keeper.step(1.0)
     for i in range(200, 230):
         counting._add(reg, i)
     ours = counting._answers(reg)
@@ -476,6 +479,43 @@ def test_an_import_in_bulk_through_the_registry(reg, monkeypatch):
     assert keeper.copy is not None
     assert counting._answers(reg) == ours
     _same(reg.db, STEMS, 10)
+
+
+def _counted_builds(keeper: Keeper, monkeypatch) -> list[int]:
+    builds: list[int] = []
+    build = keeper._build
+    monkeypatch.setattr(keeper, "_build", lambda: builds.append(1) or build())
+    return builds
+
+
+def test_no_copy_is_built_that_pruning_already_refuses(reg, monkeypatch):
+    keeper = search_postings._KEEPERS[reg.db] = Keeper(reg.db)
+    builds = _counted_builds(keeper, monkeypatch)
+    # As after a dump is restored into a new server.
+    reg.db.execute("UPDATE registry_search_memory SET pruned = '900000000000'")
+    for now in range(0, 2000, 100):
+        keeper.step(float(now))
+        _same(reg.db, STEMS, 10, "pruned")
+    assert not builds
+    reg.db.execute("UPDATE registry_search_memory SET pruned = '0'")
+    keeper.step(2000.0)
+    assert len(builds) == 1
+    _same(reg.db, STEMS, 10)
+
+
+def test_a_copy_refused_at_its_first_check_is_not_replaced_at_once(reg, monkeypatch):
+    monkeypatch.setattr(search_postings, "MAX_CHANGED", 50)
+    # Changes by transactions this server has not reached, also from a dump.
+    reg.db.execute(
+        "INSERT INTO registry_search_changes SELECT '900000000000', 'dec_' || n, "
+        "EXTRACT(EPOCH FROM now()) FROM generate_series(1, 60) AS n"
+    )
+    keeper = search_postings._KEEPERS[reg.db] = Keeper(reg.db)
+    builds = _counted_builds(keeper, monkeypatch)
+    for now in range(0, 600, 5):
+        keeper.step(float(now))
+    assert len(builds) == 2
+    _same(reg.db, STEMS, 10, "overflow")
 
 
 def test_a_reader_keeps_the_old_copy_and_a_third_waits(reg):

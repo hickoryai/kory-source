@@ -151,7 +151,7 @@ the copy might not be exact, and says why in the log line:
 | `sql` | `memory_limit` | There is too little memory, or the copy would be over 192 MiB. |
 | `sql` | `snapshot` | The search began before the copy was published. |
 | `sql` | `overflow` | 1,024 decisions or more changed since the copy. |
-| `sql` | `pruned` | A change the copy may need was deleted. |
+| `sql` | `pruned` | A change the copy may need was deleted. No new copy is built while it would be refused for the same reason. |
 | `sql` | `tracking` | The index was truncated or a trigger was missing or switched off. |
 | `sql` | `words`, `error` | A query word the index cannot hold, or a read that failed. |
 

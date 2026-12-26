@@ -411,6 +411,8 @@ class Keeper:
         self._newest: list[tuple] = []
         self._changed_at = self._overflowed_at = 0.0
         self._retry_at = 0.0
+        # Whether the copy has not been checked since it was built.
+        self._unchecked = False
         self.thread = threading.Thread(target=self._run, name="search-copy", daemon=True)
 
     def stop(self) -> None:
@@ -445,6 +447,7 @@ class Keeper:
             return False
         copy = self.copy
         newest: list[tuple] = []
+        hopeless = False
         with db.reader() as reader, reader.transaction(snapshot=True):
             enabled = reader.execute(
                 "SELECT value FROM registry_split_state WHERE name = ?", (ENABLED,)
@@ -456,6 +459,12 @@ class Keeper:
                     "SELECT xid::text, object_id FROM registry_search_changes "
                     "ORDER BY xid DESC, object_id DESC LIMIT 1"
                 )
+                # A copy made now would be refused: a transaction has been open for longer
+                # than changes are kept, or the database was restored from a dump.
+                hopeless = reader.execute(
+                    "SELECT pruned >= pg_snapshot_xmin(pg_current_snapshot()) "
+                    "FROM registry_search_memory"
+                ) == [(True,)]
         del copy  # So that a dropped copy is gone once no search reads it.
         if not enabled:
             self._drop("disabled")
@@ -466,7 +475,11 @@ class Keeper:
         if memory is None or memory[0] >= memory[1]:
             self._drop("memory_limit")
             return True
+        unchecked, self._unchecked = self._unchecked, False
         if reason:
+            if unchecked and reason in ("pruned", "overflow"):
+                # The next one would probably be refused at once, too.
+                self._retry_at = now + RETRY_SECONDS
             if reason == "overflow":
                 self._changed_at = self._overflowed_at = now
                 self._newest = newest
@@ -481,6 +494,9 @@ class Keeper:
             if not quiet and now - self._overflowed_at < LONGEST_WAIT_SECONDS:
                 return True
         if now < self._retry_at or self._old() is not None:
+            return True
+        if hopeless:
+            self.reason = "pruned"
             return True
         if memory[0] + MAX_BUILDER + MAX_COPY > memory[1]:
             self.reason = "memory_limit"
@@ -527,7 +543,7 @@ class Keeper:
                     logger.warning("Decision word copy not built: %s", failed)
                 return failed
             copy = Copy(out)
-        self.copy = copy
+        self.copy, self._unchecked = copy, True
         logger.info(
             "Decision word copy built in %.1fs: %d decisions, %d words, %.0f MiB",
             time.monotonic() - started,
