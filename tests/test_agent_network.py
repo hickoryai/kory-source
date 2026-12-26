@@ -683,7 +683,8 @@ def test_the_stream_refuses_bad_tokens_and_closes_when_the_token_expires(source)
         with pytest.raises(WebSocketDisconnect) as closed:
             ws.receive_json()
         assert closed.value.code == agent_stream.CLOSE_FORBIDDEN
-    short = source.token("agent", "agent-r", owner="owner@example.com", ttl=1)
+    # Long enough to connect on a busy machine; the stream then outlives it.
+    short = source.token("agent", "agent-r", owner="owner@example.com", ttl=5)
     with source.stream(short, "target", reg["lease"]) as ws:
         assert ws.receive_json()["type"] == "ready"
         with pytest.raises(WebSocketDisconnect) as closed:
