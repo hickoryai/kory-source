@@ -376,7 +376,11 @@ redirection, `rm`, `rmdir`, `unlink`, `shred`, `trash`, `mv`, `cp`, `install`,
 Bytes that are not UTF-8 in a settings file or `AGENTS.md` do not switch it off. If they
 are in the Kory Source part, only an edit that restores that part goes through.
 It follows `cd`, simple variables, `sudo` and `env` style wrappers, the folder of
-`env -C`, the command inside `env -S`, and `bash -c`. `chmod -R` is refused on a folder
+`env -C`, the command inside `env -S`, and `bash -c`. It follows a `cd`, `pushd` or `popd`
+only when the shell runs it, also through `command` or `builtin`. One behind `env`, `nice`,
+`sudo`, `nohup`, `timeout`, `xargs` or `exec`, or in `command -v cd`, leaves the shell where it
+is. So after `env cd DIR; rm hook.py` the guard checks `hook.py` in the folder before the `cd`,
+not in `DIR`. `chmod -R` is refused on a folder
 that holds installed files, which includes the repository and the folders above it. A folder
 that holds only a shared settings file or `AGENTS.md` stays open to it. A path through a `.agents/skills/` link counts as the file it leads to.
 

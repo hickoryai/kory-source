@@ -29,6 +29,10 @@ _WRAPPER_VALUES = {
     "timeout": {"-s", "-k"},
     "xargs": {"-I", "-n", "-P", "-L", "-d"},
 }
+# The wrappers that run a command in the shell itself, with the options that keep it so. Any other
+# option, such as the -v of ``command -v cd``, only looks the name up or fails.
+_IN_SHELL = {"command": re.compile(r"-p+|--"), "builtin": re.compile(r"--")}
+_MOVES = {"cd", "pushd", "popd"}
 # The folder ``env`` runs its command in: -CDIR, -C DIR, --chdir=DIR or --chdir DIR. GNU takes
 # the start of a long name too.
 _ENV_FOLDER = re.compile(r"-[iv0]*C(?P<short>.*)|--c(?:h(?:d(?:ir?)?)?)?(?P<long>=.*)?", re.S)
@@ -380,17 +384,23 @@ def _split_string(text: str) -> list[str]:
 
 
 def _unwrap(words: list[str], folder: str = "") -> tuple[list[str], str]:
-    """A command without its wrappers, and the folder it runs in when the shell is in ``folder``."""
-    split = False  # Whether ``env -S`` made these words, also when they hold more wrappers.
+    """A command without its wrappers, and the folder it runs in when the shell is in ``folder``.
+
+    There are no words for a ``cd``, ``pushd`` or ``popd`` that does not move the shell.
+    """
+    in_shell = True  # Whether the shell runs the command itself, whatever wrappers follow.
     while words and (name := os.path.basename(words[0])) in _WRAPPERS:
+        keeps = _IN_SHELL.get(words[0])  # By the full word: /usr/bin/command is a program.
+        in_shell = in_shell and keeps is not None
         words, start = words[1:], folder
         while words and (words[0].startswith("-") or _ASSIGN.fullmatch(words[0])):
+            in_shell = in_shell and bool(keeps and keeps.fullmatch(words[0]))
             if name == "env" and (text := _ENV_SPLIT.fullmatch(words[0])):
                 given = text["short"] or (text["long"] or "")[1:]
                 size = 1 if text["short"] or text["long"] is not None else 2
                 given = given if size == 1 else "".join(words[1:2])
                 # The new words can hold options of ``env`` too.
-                words, split = _split_string(given) + words[size:], True
+                words = _split_string(given) + words[size:]
                 continue
             size = 2 if words[0] in _WRAPPER_VALUES.get(name, ()) else 1
             if name == "env" and (into := _ENV_FOLDER.fullmatch(words[0])):
@@ -402,8 +412,8 @@ def _unwrap(words: list[str], folder: str = "") -> tuple[list[str], str]:
             words = words[size:]
         if name == "timeout":
             words = words[1:]
-    if split and words and os.path.basename(words[0]) in ("cd", "pushd", "popd"):
-        words = []  # ``env`` starts a program, so the shell stays in its folder.
+    if words and os.path.basename(words[0]) in _MOVES and not (in_shell and words[0] in _MOVES):
+        words = []  # A program, or a lookup of the name: the shell stays in its folder.
     return words, folder
 
 
@@ -623,7 +633,7 @@ def runs(text: str, cwd: str, depth: int = 0) -> list[Run]:
         if not words:
             continue
         name = os.path.basename(words[0])
-        if name in ("cd", "pushd", "popd"):
+        if name in _MOVES:
             folders.move(command, words)
         elif name in SHELLS | {"eval"} and depth < 4:
             flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
@@ -685,7 +695,7 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
         found.append(this)
         name = os.path.basename(words[0]) if words else ""
         inner: list[Step] = []
-        if name in ("cd", "pushd", "popd"):
+        if name in _MOVES:
             to = (_plain(words[1:]) or [home])[0]
             last, stack = (UNKNOWN, ()) if certain.lost[command.group] else pasts[group]
             back = None
