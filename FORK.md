@@ -888,7 +888,7 @@ contract is in `docs/decision-scope.md`. The change stays inside the fork-owned
 file is edited.
 
 - `src/mira/registry/access.py`: the one rule, in SQL and in Python.
-- `src/mira/registry/migrations/048_personal_scope.sql` (new): one additive
+- `src/mira/registry/migrations/049_personal_scope.sql` (new): one additive
   column per record table.
 - `src/mira/registry/service.py`: writes set the owner, conflict checks keep
   Personal and shared decisions apart, and `set_scope` corrects a scope.
@@ -1369,6 +1369,17 @@ A child of a linked ticket counts on that item.
   `migrations/047_roadmap_link_time.sql` (new):
   `roadmap_work_links.linked_at`.
 - `roadmap_read.py`, `roadmap_import.py` and the work packet page call or show it.
+
+## Roadmap proof and values (HAI-16535)
+
+Proof of use and measured values sent to the Roadmap.
+
+- `src/mira/registry/roadmap_feed.py` and `migrations/048_roadmap_feed.sql`
+  (new).
+- `roadmap_read.py`, `roadmap_write.py`, `roadmap_import.py`, `roadmap_tools.py`,
+  `mcp.py` and `__init__.py` call it or read its columns.
+- `dashboard/auth.py`: the two routes verify their own token, as
+  `observe-merge` does.
 
 ## Roadmap foundation (HAI-16527)
 

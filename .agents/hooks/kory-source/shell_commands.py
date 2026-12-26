@@ -32,11 +32,20 @@ _WRAPPER_VALUES = {
 # The folder ``env`` runs its command in: -CDIR, -C DIR, --chdir=DIR or --chdir DIR. GNU takes
 # the start of a long name too.
 _ENV_FOLDER = re.compile(r"-[iv0]*C(?P<short>.*)|--c(?:h(?:d(?:ir?)?)?)?(?P<long>=.*)?", re.S)
+# The text ``env`` splits into words: -STEXT, -S TEXT, --split-string=TEXT or --split-string TEXT.
+_ENV_SPLIT = re.compile(
+    r"-[iv0]*S(?P<short>.*)|--s(?:p(?:l(?:i(?:t(?:-(?:s(?:t(?:r(?:i(?:ng?)?)?)?)?)?)?)?)?)?)?"
+    r"(?P<long>=.*)?",
+    re.S,
+)
+_ENV_ESCAPES = {"f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 _INTERPRETER = re.compile(r"(?:python|pypy|node|deno|bun|ruby|perl|php|uv)[\d.]*")
 _REMOVERS = {"rm", "rmdir", "unlink", "shred", "trash"}
 # A mode such as -r or -022, also after options in one word. ``_plain`` drops it as an option.
 _DASH_MODE = re.compile(r"-[RcfvhHLP]*[rwxXstugoa,+=0-7]")
+# ``chmod -R``, also in a group such as -vR. After a mode letter, as in -rR, it is no option.
+_RECURSIVE = re.compile(r"-[cfvhHLP]*R.*|--rec(?:u(?:r(?:s(?:i(?:ve?)?)?)?)?)?", re.S)
 _REFERENCE = re.compile(r"--ref(?:e(?:r(?:e(?:n(?:ce?)?)?)?)?)?(=.*)?", re.S)
 _COPIERS = {"cp", "install", "ln", "rsync"}
 _ROOT_COMMAND = "git rev-parse --show-toplevel"
@@ -338,11 +347,51 @@ def parse(text: str, names: dict[str, str]) -> list[Command]:
     return _Reader(text, names).read()
 
 
+def _split_string(text: str) -> list[str]:
+    """The words ``env -S`` makes of ``text``. It knows quotes, but no redirects or operators."""
+    words: list[str] = []
+    word: str | None = None  # None between two words.
+    quote, at = "", 0
+    while at < len(text):
+        char, after = text[at], text[at + 1 : at + 2]
+        at += 1
+        # Not isspace(): env keeps a no-break space in its word. Older versions split at a space
+        # and a tab only.
+        if not quote and (char in " \t\n\v\f\r" or char == "\\" and after == "_"):
+            at += char == "\\"
+            words += [] if word is None else [word]
+            word = None
+        elif quote == "'" and not (char == "'" or char == "\\" and after and after in "\\'"):
+            word = (word or "") + char
+        elif char == "\\" and after:
+            at += 1
+            if after == "c" and not quote:
+                break  # The rest is ignored.
+            word = (word or "") + (" " if after == "_" else _ENV_ESCAPES.get(after, after))
+        elif char in "'\"" and quote in ("", char):
+            quote, word = "" if quote else char, word or ""
+        elif char == "#" and word is None:
+            break  # A comment.
+        elif char == "$" and (name := re.compile(r"\{\w+\}").match(text, at)):
+            word, at = (word or "") + UNKNOWN, name.end()
+        else:
+            word = (word or "") + char
+    return words if word is None else [*words, word]
+
+
 def _unwrap(words: list[str], folder: str = "") -> tuple[list[str], str]:
     """A command without its wrappers, and the folder it runs in when the shell is in ``folder``."""
+    split = False  # Whether ``env -S`` made these words, also when they hold more wrappers.
     while words and (name := os.path.basename(words[0])) in _WRAPPERS:
         words, start = words[1:], folder
         while words and (words[0].startswith("-") or _ASSIGN.fullmatch(words[0])):
+            if name == "env" and (text := _ENV_SPLIT.fullmatch(words[0])):
+                given = text["short"] or (text["long"] or "")[1:]
+                size = 1 if text["short"] or text["long"] is not None else 2
+                given = given if size == 1 else "".join(words[1:2])
+                # The new words can hold options of ``env`` too.
+                words, split = _split_string(given) + words[size:], True
+                continue
             size = 2 if words[0] in _WRAPPER_VALUES.get(name, ()) else 1
             if name == "env" and (into := _ENV_FOLDER.fullmatch(words[0])):
                 to = into["short"] or (into["long"] or "")[1:]
@@ -353,6 +402,8 @@ def _unwrap(words: list[str], folder: str = "") -> tuple[list[str], str]:
             words = words[size:]
         if name == "timeout":
             words = words[1:]
+    if split and words and os.path.basename(words[0]) in ("cd", "pushd", "popd"):
+        words = []  # ``env`` starts a program, so the shell stays in its folder.
     return words, folder
 
 
@@ -392,7 +443,7 @@ def _find(args: list[str]) -> list[tuple[str, str]]:
     return [("find:" + "\n".join(names), start) for start in args[:stop] or ["."]]
 
 
-def _chmod(args: list[str]) -> list[str]:
+def _chmod(args: list[str]) -> list[tuple[str, str]]:
     """The files of a ``chmod``: all its arguments but the mode, which may be ``--reference``."""
     cut = args.index("--") if "--" in args else len(args)
     options, has_mode = [], False
@@ -405,7 +456,8 @@ def _chmod(args: list[str]) -> list[str]:
         else:
             has_mode = has_mode or bool(_DASH_MODE.match(word))
             options.append(word)
-    return _plain(options + args[cut:])[0 if has_mode else 1 :]
+    mode = "chmod-tree" if any(map(_RECURSIVE.fullmatch, options)) else "chmod"
+    return [(mode, a) for a in _plain(options + args[cut:])[0 if has_mode else 1 :]]
 
 
 def _operations(words: list[str]) -> list[tuple[str, str]]:
@@ -432,7 +484,7 @@ def _operations(words: list[str]) -> list[tuple[str, str]]:
     if name == "dd":
         return [("write", a[3:]) for a in args if a.startswith("of=")]
     if name == "chmod":
-        return [("chmod", a) for a in _chmod(args)]
+        return _chmod(args)
     if name == "find":
         return _find(args)
     if name == "git" and args[:1] == ["rm"]:
@@ -684,7 +736,8 @@ def step_operations(step: Step) -> list[tuple[str, str, str]]:
 def operations(text: str, cwd: str, root: str | None = None) -> list[tuple[str, str, str]]:
     """Every ``(mode, path, folder)`` of ``text``.
 
-    ``mode`` is ``remove``, ``write``, ``append``, ``chmod`` or ``find:<names>``.
+    ``mode`` is ``remove``, ``write``, ``append``, ``chmod``, ``chmod-tree`` for
+    ``chmod -R``, or ``find:<names>``.
     ``folder`` is where a relative path starts: ``cd`` in the command is followed.
     """
     names = {"ROOT/": root, "CLAUDE_PROJECT_DIR": root} if root else {}

@@ -1013,6 +1013,7 @@ def test_a_folder_that_is_certain_is_followed(claude):
         "cd checked; {{ true; true; }} & {}",
         "env -C checked {}",
         "env --chdir=checked {}",
+        "env -S '-C checked' {}",
     ):
         assert claude.denied(claude.shell(moves.format(send))) is None, moves
 

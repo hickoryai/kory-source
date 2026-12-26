@@ -333,6 +333,9 @@ def test_every_route_and_tool_is_accounted_for():
         "record_user_test",
         "record_milestone_decision",
         "set_roadmap_measure",
+        # They store roadmap proof and values only, and read no decision.
+        "record_roadmap_proof",
+        "record_roadmap_value",
     }
     known = writes | set(READ_TOOLS) | dw.AGENT_NETWORK | set(dw.DISPATCH_CASES)
     assert {t["name"] for t in TOOLS} == known
@@ -1136,7 +1139,7 @@ def test_the_migration_changes_no_stored_scope(world):
     read = "SELECT id, scope, repo, updated_at FROM {} ORDER BY id"
     before = {t: db.execute(read.format(t)) for t in tables}
     assert {row[1] for rows in before.values() for row in rows} == {"org", "repo"}
-    db.execute("DELETE FROM registry_schema_migrations WHERE version >= 48")
+    db.execute("DELETE FROM registry_schema_migrations WHERE version >= 49")
     _run_as_written(
         db,
         *(
@@ -1149,9 +1152,10 @@ def test_the_migration_changes_no_stored_scope(world):
     if not db.mysql:
         # As migration 046 left it: a count index that does not know the new column.
         db.execute("CREATE INDEX registry_decisions_search_scope ON registry_decisions (scope)")
-    # A database that main already upgraded has 047_roadmap_link_time in its ledger.
-    assert migrations.applied(db)[47][0] == "roadmap_link_time"
-    assert migrations.migrate(db) == [48]
+    # A database that main already upgraded has both roadmap migrations in its ledger.
+    done = migrations.applied(db)
+    assert [done[n][0] for n in (47, 48)] == ["roadmap_link_time", "roadmap_feed"]
+    assert migrations.migrate(db) == [49]
     if not db.mysql:
         catalog = (
             "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?"

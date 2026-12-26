@@ -34,7 +34,7 @@ asking for it by id gives the answer for an unknown id.
 
 ## Fields
 
-Migration `048_personal_scope.sql` adds `scope_owner` to the five record tables.
+Migration `049_personal_scope.sql` adds `scope_owner` to the five record tables.
 It holds the owner of a Personal record, trimmed and in lower case, and is empty
 on every other record. The migration changes no stored scope.
 

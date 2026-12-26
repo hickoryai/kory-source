@@ -78,7 +78,7 @@ def _search_words_on_empty(db: Any) -> None:
 
 
 def _search_count_indexes(db: Any) -> None:
-    """The indexes that a wide search's count reads (migration 048).
+    """The indexes that a wide search's count reads (migration 049).
 
     Migration 046 first built them, without the ``scope_owner`` that every read now
     tests. A registry that has those gets them again with it.
@@ -101,7 +101,7 @@ def _search_count_indexes(db: Any) -> None:
 
 STEPS: dict[int, Callable[[Any], None]] = {
     20: _search_words_on_empty,
-    48: _search_count_indexes,
+    49: _search_count_indexes,
 }
 _FILE = re.compile(r"^(?P<version>\d{3})_(?P<name>[a-z0-9_]+)\.sql$")
 
