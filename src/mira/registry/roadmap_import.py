@@ -197,6 +197,9 @@ def parse_file(payload: Any) -> dict:
     brands: list[str] = []
     for i, raw in enumerate(_list(head.get("brands"), "roadmap.brands")):
         brand = _text(raw, f"roadmap.brands[{i}]", required=True)
+        # What the feed refuses could never be counted.
+        if len(brand) > 200 or "[hidden]" in brand:
+            raise RegistryError(f"roadmap.brands[{i}] must be at most 200 characters of text")
         if brand.casefold() in {b.casefold() for b in brands}:
             raise RegistryError(f"roadmap.brands[{i}] is listed twice")
         brands.append(brand)

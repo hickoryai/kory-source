@@ -16,10 +16,11 @@ import json
 import logging
 import re
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import date, datetime, timedelta
 from typing import Any
 from uuid import uuid4
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from mira.registry import access as _access
 from mira.registry import roadmap_inherit
@@ -120,7 +121,7 @@ class View:
         )
         if not head:
             raise NotFound(f"no roadmap {key!r}")
-        self.db = db
+        self.db, self.now = db, now
         self.id, self.key, self.name, starts_on, zone, people, leader, brands = head[0]
         self.brands: list[str] = json.loads(brands or "[]")
         self.zone = ZoneInfo(zone)
@@ -136,6 +137,8 @@ class View:
         self.usage: dict[str, list[dict]] = {}  # item key -> weekly records
         self.item_brands: dict[str, list[str]] = {}  # item key -> its own roadmap's brands
         self.brand_lists = {self.id: self.brands}  # roadmap row id -> brands
+        self.zones = {self.id: self.zone}  # roadmap row id -> its calendar
+        self.item_zones: dict[str, ZoneInfo] = {}  # item key -> its own roadmap's calendar
         self.value_sources: dict[tuple[str, date], str] = {}  # (initiative, day)
 
         initiatives, names = self._initiatives([self.id])
@@ -173,11 +176,14 @@ class View:
         names |= outside_names
         for row in _rows(
             db,
-            "SELECT id, brands_json FROM roadmap_roadmaps WHERE id IN ({marks})",
+            "SELECT id, brands_json, timezone FROM roadmap_roadmaps WHERE id IN ({marks})",
             outside_ids,
-            ("id", "brands"),
+            ("id", "brands", "zone"),
         ):
             self.brand_lists[row["id"]] = json.loads(row["brands"] or "[]")
+            # Another roadmap's bad zone must not break this one.
+            with suppress(ValueError, ZoneInfoNotFoundError):
+                self.zones[row["id"]] = ZoneInfo(row["zone"])
 
         items = self._items(item_rows, names, outside=False)
         outside = self._items(outside_rows, names, outside=True)
@@ -256,8 +262,13 @@ class View:
 
     def _proofs(self, key: str, rows: list[dict]) -> list[rs.Proof]:
         """One-day records as stored, and one proof for each week that reached the level."""
+        zone = self.item_zones.get(key, self.zone)
+
+        def on(stamp: float) -> date:
+            return datetime.fromtimestamp(stamp, zone).date()
+
         out = [
-            rs.Proof(self._on(p["at"]), bool(p["met"]), p["by"], p["source"])
+            rs.Proof(on(p["at"]), bool(p["met"]), p["by"], p["source"])
             for p in rows
             if p["at"] and not p["week"]
         ]
@@ -268,7 +279,7 @@ class View:
         for week, found in self.weeks(key).items():
             passed = [p for p in found.values() if p["uses"] >= uses]
             if len(passed) >= brands:
-                arrived = max(self._on(p["at"]) for p in passed)
+                arrived = max(on(p["at"]) for p in passed)
                 sources = ", ".join(sorted({p["source"] for p in passed}))
                 day = min(week + timedelta(days=6), arrived)
                 out.append(rs.Proof(day, True, f"{len(passed)} brands", sources))
@@ -472,6 +483,7 @@ class View:
             key = f"{r['road_key']}/{r['key']}" if outside else r["key"]
             self.item_ids[key] = row_id
             self.item_brands[key] = self.brand_lists.get(r["roadmap_id"], [])
+            self.item_zones[key] = self.zones.get(r["roadmap_id"], self.zone)
             linked_at = {w["work"]: w["linked_at"] for w in work.get(row_id, [])}
             self.work[key] = sorted(own[row_id] | inherited[row_id].keys())
             self.inherited[key] = {
@@ -522,6 +534,7 @@ class View:
                     setup=content.get(5, {}),
                     test_plan=content.get(7, {}),
                     proofs=self._proofs(key, proofs.get(row_id, [])),
+                    proof_today=datetime.fromtimestamp(self.now, self.item_zones[key]).date(),
                     tests=sorted(
                         (
                             rs.UserTest(

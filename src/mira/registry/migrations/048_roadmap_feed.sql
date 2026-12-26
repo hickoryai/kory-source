@@ -20,3 +20,10 @@ ALTER TABLE roadmap_proofs ADD COLUMN sender_owner TEXT NOT NULL DEFAULT '';
 ALTER TABLE roadmap_measure_values ADD COLUMN measured_at DOUBLE PRECISION NOT NULL DEFAULT 0;
 ALTER TABLE roadmap_measure_values ADD COLUMN sender TEXT NOT NULL DEFAULT '';
 ALTER TABLE roadmap_measure_values ADD COLUMN sender_owner TEXT NOT NULL DEFAULT '';
+
+-- One row for each batch stored, so a retry is not applied a second time.
+CREATE TABLE IF NOT EXISTS roadmap_feed_receipts (
+    id TEXT PRIMARY KEY,
+    payload TEXT NOT NULL,
+    created_at DOUBLE PRECISION NOT NULL DEFAULT 0
+);

@@ -7,6 +7,9 @@ import { Message } from "./roadmap-actions"
 
 const REPO = "Use a repository your key covers as repo."
 
+// A retry of one message keeps its name, so it cannot undo a later correction.
+const batch = () => `Batch: ${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}\n`
+
 function monday(iso: string): string {
   const day = new Date(`${iso}T00:00:00Z`)
   day.setUTCDate(day.getUTCDate() - ((day.getUTCDay() + 6) % 7))
@@ -45,9 +48,10 @@ export function ValueReport({ roadmap, initiative, unit, asOf }: { roadmap: stri
       compose={(form) =>
         `Record this measured value with record_roadmap_value. ${REPO}\n\n` +
         `Roadmap tools: roadmap "${roadmap}", initiative "${initiative}"\n` +
+        batch() +
         `Value: ${form.get("value")}${unit ? ` (unit ${unit})` : ""}\n` +
-        `Measured on: ${form.get("on")}, in the roadmap's timezone\n` +
-        "Send as at the end of that day in that timezone, or the time now if the day is today.\n" +
+        `Measured at: ${form.get("on")} ${form.get("time")}, in the roadmap's timezone\n` +
+        "Send that time as at, with that timezone's offset.\n" +
         `Source: ${form.get("source")}`
       }
     >
@@ -58,6 +62,10 @@ export function ValueReport({ roadmap, initiative, unit, asOf }: { roadmap: stri
       <label>
         Measured on
         <input name="on" type="date" max={asOf} defaultValue={asOf} required />
+      </label>
+      <label>
+        Time
+        <input name="time" type="time" required />
       </label>
       <label>
         Source
@@ -76,6 +84,7 @@ export function UseReport({ roadmap, item, brands, asOf }: { roadmap: string; it
       compose={(form) =>
         `Record this use with record_roadmap_proof. ${REPO}\n\n` +
         `Roadmap tools: roadmap "${roadmap}", item "${item}"\n` +
+        batch() +
         `Brand: ${form.get("brand")}\n` +
         `Week (its Monday): ${monday(String(form.get("week")))}\n` +
         `Uses that week: ${form.get("count")}\n` +

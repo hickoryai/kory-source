@@ -337,7 +337,7 @@ function Rollout({ roadmap, content, item }: { roadmap: string; content: Content
         )}
       </Line>
       <Line name="Last seen">
-        {!item.shipped_on ? "Not shipped" : item.last_proof ? fmt(item.last_proof, asOf) : used.length ? "Seen, below the level" : "Never"}
+        {!item.shipped_on ? "Not shipped" : item.last_proof ? fmt(item.last_proof, asOf) : used.length ? (proof.brands_needed ? "Seen, below the level" : "Seen, no level set") : "Never"}
       </Line>
       <UseReport roadmap={roadmap} item={item.key} brands={proof.brands ?? []} asOf={asOf} />
     </>

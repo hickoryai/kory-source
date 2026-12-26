@@ -304,11 +304,16 @@ or a feed sends them; nothing reads them from another system yet.
 | `record_roadmap_proof` | `POST /api/registry/roadmap-proof` | `item`, `brand`, `week` (its Monday), `count`, `source` |
 | `record_roadmap_value` | `POST /api/registry/roadmap-values` | `initiative`, `value`, `at` (ISO-8601 with offset), `source` |
 
+`batch` is the sender's name for one call, at most 200 characters. A retry with
+the same name is not applied again, so it cannot undo a later correction. The
+name cannot be reused for other records.
+
 Both take the same body. A route takes a bearer token from
 `POST /api/registry/token`.
 
 ```json
 {"roadmap": "library", "repo": "example/repository",
+ "batch": "usage-2031-05-12-1",
  "records": [{"item": "dl-shelf", "brand": "North", "week": "2031-05-12",
               "count": 14, "source": "usage log"}]}
 ```
@@ -345,7 +350,8 @@ call writes one history row for each item or initiative it changed.
 ### Measured values
 
 - One value is kept for each calendar day in the roadmap's timezone: the one
-  measured latest. An older one is `ignored`.
+  measured latest. An older one is `ignored`, and a different value or source
+  at the same instant is refused.
 - A load keeps a value sent this way.
 - A value shows its age. Age does not change the Target verdict.
 

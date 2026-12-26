@@ -15,12 +15,14 @@ describe("entering a number by hand", () => {
     render(<ValueReport roadmap="library" initiative="desk" unit="%" asOf="2031-04-20" />)
     fireEvent.click(screen.getByRole("button", { name: "Record a value" }))
     type("Value", "40")
+    type("Time", "09:00")
     type("Source", "Door tally")
     fireEvent.click(screen.getByRole("button", { name: "Prepare message" }))
     expect(message()).toContain('record_roadmap_value')
     expect(message()).toContain('roadmap "library", initiative "desk"')
     expect(message()).toContain("Value: 40 (unit %)")
-    expect(message()).toContain("Measured on: 2031-04-20")
+    expect(message()).toContain("Measured at: 2031-04-20 09:00")
+    expect(message()).toMatch(/Batch: \S+/)
   })
 
   it("sends the week's Monday, and drops the message when the form changes", () => {

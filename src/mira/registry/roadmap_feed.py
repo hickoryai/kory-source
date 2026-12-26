@@ -2,7 +2,8 @@
 
 Two tools on ``/mcp`` and two ``POST`` routes over the same functions, for agents
 and for feeds that run with an agent API key. Each call is stored whole or not at
-all, and sending a record again changes nothing.
+all. A call names its ``batch``, so a retry changes nothing even after a later
+call corrected what the first one stored.
 
 Who may send is one rule, in ``check_sender``. See ``docs/roadmap.md``.
 """
@@ -197,7 +198,10 @@ def _proof(f: _Feed, args: dict) -> None:
                 [*sent, row_id, item_id, brand, week, source],
             )
         f.changed(
-            item_id, f"{brand}, week of {week}, {source}", found[0][0] if found else None, uses
+            item_id,
+            f"{json.dumps(brand)}, week of {week}, {json.dumps(source)}",
+            found[0][0] if found else None,
+            uses,
         )
     f.log("proof of use")
 
@@ -230,7 +234,9 @@ def _values(f: _Feed, args: dict) -> None:
             if stamp < old_stamp:
                 f.tally["ignored"] += 1
                 continue
-            if (stamp, number, source) == (old_stamp, old, old_source):
+            if stamp == old_stamp:
+                if (number, source) != (old, old_source):
+                    raise RegistryError(f"{at}.at already holds another value or source")
                 f.tally["unchanged"] += 1
                 continue
         sent = [number, source, stamp, f.now, f.actor.sub, f.actor.owner]
@@ -258,19 +264,42 @@ _ACTIONS: dict[str, Callable[[_Feed, dict], None]] = {
 }
 
 
+def _receipt(name: str, args: dict, actor: Actor) -> tuple[str, str, int]:
+    """The batch's id for this sender and action, what it holds, and how many records."""
+    records = args.get("records")
+    batch = _text(args.get("batch"), "batch")
+    receipt = json.dumps([actor.sub, actor.owner, name, batch])
+    held = json.dumps([str(args.get("roadmap") or ""), records], sort_keys=True)
+    return (
+        f"rdb_{hashlib.sha256(receipt.encode()).hexdigest()[:32]}",
+        hashlib.sha256(held.encode()).hexdigest(),
+        len(records) if isinstance(records, list) else 0,
+    )
+
+
 def call_tool(
     reg: Any, name: str, args: dict, actor: Actor, claims: dict | None, via: str = "agent"
 ) -> dict:
     """Store one batch and say how many records changed. Raises ``RegistryError``."""
     check_sender(claims, args.get("repo"))
     key = str(args.get("roadmap") or "")
+    receipt, held, count = _receipt(name, args, actor)
     # The loader's lock: a load and a write never cross, nor do two writes.
     with reg.db.transaction_holding(
         "SELECT pg_advisory_xact_lock(?)", (LOCK_KEY,), seconds=LOCK_WAIT_SECONDS
     ):
+        stored = reg.db.execute("SELECT payload FROM roadmap_feed_receipts WHERE id = ?", [receipt])
+        if stored:
+            if stored[0][0] != held:
+                raise RegistryError("batch was already used for other records; send a new one")
+            return {"stored": 0, "unchanged": count, "ignored": 0}
         now = reg.clock()
         feed = _Feed(rr.View(reg.db, key, now), actor, now, via)
         _ACTIONS[name](feed, args)
+        reg.db.execute(
+            "INSERT INTO roadmap_feed_receipts (id, payload, created_at) VALUES (?, ?, ?)",
+            [receipt, held, now],
+        )
     return feed.tally
 
 
@@ -289,11 +318,12 @@ def _tool(name: str, description: str, record: dict) -> dict:
         "name": name,
         "description": description
         + " Needs a token scoped to repositories; pass one of them as repo. The batch is "
-        "stored whole or not at all, and sending it again changes nothing.",
+        "stored whole or not at all. Name each new batch; a retry with the same name "
+        "changes nothing.",
         "inputSchema": {
             "type": "object",
-            "properties": {"roadmap": _STR, "repo": _STR, "records": records},
-            "required": ["roadmap", "repo", "records"],
+            "properties": {"roadmap": _STR, "repo": _STR, "batch": _STR, "records": records},
+            "required": ["roadmap", "repo", "batch", "records"],
         },
     }
 

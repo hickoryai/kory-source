@@ -227,7 +227,8 @@ export function ItemLine({ item, right }: { item: { key: string; kind: "checkpoi
 function lastSeen(item: PageItem, asOf: string): string {
   if (!item.shipped_on) return ""
   if (item.proof.last_seen) return fmt(item.proof.last_seen, asOf)
-  return item.proof.brands_used?.length ? "below the level" : "never"
+  if (!item.proof.brands_used?.length) return "never"
+  return item.proof.brands_needed ? "below the level" : "no level set"
 }
 
 function Flight({ page }: { page: InitiativePage }) {

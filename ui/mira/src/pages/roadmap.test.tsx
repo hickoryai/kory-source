@@ -268,6 +268,15 @@ describe("Milestones and the work packet", () => {
     expect(screen.getByText(/2 brands \(level passed\)/)).toBeTruthy()
   })
 
+  it("claims no level where none is set", async () => {
+    const parts = PACKET.parts.map((p) => (p.number === 8 ? { ...p, content: { records: [], brands_used: ["North"] } } : p))
+    const item = { ...SHELF, shipped_on: "2031-04-01", last_proof: null }
+    vi.spyOn(roadmapApi, "packet").mockResolvedValue({ ...PACKET, item, parts })
+    mount("/roadmap?packet=dl-shelf")
+    expect(await screen.findByText("Seen, no level set")).toBeTruthy()
+    expect(screen.queryByText(/below the level/)).toBeNull()
+  })
+
   it("marks inherited and added-later tickets and counts them", async () => {
     const tickets = [
       { ticket: "LIB-1", title: "Shelf list", status: "done", inherited_from: null, added_later: false },

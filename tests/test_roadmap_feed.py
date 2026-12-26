@@ -4,6 +4,7 @@ registry supports. The people, brands, dates and roadmap are made up."""
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 
 import pytest
@@ -34,8 +35,12 @@ def road(reg):  # noqa: F811
     return reg
 
 
+BATCH = itertools.count()
+
+
 def send(road, name: str, records: list[dict], **more):
     args = {"roadmap": "library", "repo": REPO, "records": records, **more}
+    args.setdefault("batch", f"b{next(BATCH)}")
     return roadmap_feed.call_tool(road, name, args, FEED, CLAIMS)
 
 
@@ -212,7 +217,7 @@ def test_a_refused_value_stores_nothing(road, record, message):
     ],
 )
 def test_a_sender_needs_a_token_that_covers_the_named_repository(road, claims, repo):
-    args = {"roadmap": "library", "repo": repo, "records": [use("North", 1)]}
+    args = {"roadmap": "library", "repo": repo, "batch": "b", "records": [use("North", 1)]}
     with pytest.raises(Forbidden):
         roadmap_feed.call_tool(road, "record_roadmap_proof", args, FEED, claims)
 
@@ -248,14 +253,19 @@ def bearer(**claims) -> dict:
 
 
 def test_the_routes_take_a_repository_token_without_a_dashboard_session(server):
-    body = {"roadmap": "library", "repo": REPO, "records": [use("North", 1)]}
+    body = {"roadmap": "library", "repo": REPO, "batch": "one", "records": [use("North", 1)]}
     path = "/api/registry/roadmap-proof"
     assert server.post(path, json=body).status_code == 401
     assert server.post(path, json=body, headers=bearer()).status_code == 403
     scoped = bearer(repos=(REPO,))
     assert server.post(path, json=body, headers=scoped).json()["stored"] == 1
-    assert server.post(path, json={**body, "roadmap": "x"}, headers=scoped).status_code == 404
-    sent = {**body, "records": [value(9, "2031-04-04T10:00:00Z")]}
+    assert (
+        server.post(
+            path, json={**body, "roadmap": "x", "batch": "three"}, headers=scoped
+        ).status_code
+        == 404
+    )
+    sent = {**body, "batch": "two", "records": [value(9, "2031-04-04T10:00:00Z")]}
     assert server.post("/api/registry/roadmap-values", json=sent, headers=scoped).status_code == 200
     plain = TestClient(server.app, base_url="http://kory-source.example.com")
     assert plain.post(path, json=body, headers=scoped).status_code == 403
@@ -271,7 +281,12 @@ def test_the_tools_are_served_over_mcp_to_a_repository_token(road):
         "method": "tools/call",
         "params": {
             "name": "record_roadmap_proof",
-            "arguments": {"roadmap": "library", "repo": REPO, "records": [use("North", 1)]},
+            "arguments": {
+                "roadmap": "library",
+                "repo": REPO,
+                "batch": "one",
+                "records": [use("North", 1)],
+            },
         },
     }
     actor = Actor("agent", "usage-feed", model="m")
@@ -357,3 +372,61 @@ def test_clearing_a_level_that_was_never_set_changes_nothing(road):
     road.db.execute("DELETE FROM roadmap_briefs")
     assert not edit(road, LEADER, "cp-cards", 3, proof_brands=0, proof_uses=0)["changed"]
     assert road.db.execute("SELECT COUNT(*) FROM roadmap_briefs") == [(0,)]
+
+
+def test_a_retry_cannot_undo_a_later_correction(road):
+    shipped(road, (1, 5))
+    send(road, "record_roadmap_proof", [use("North", 5)], batch="first")
+    proof(road, use("North", 0))
+    events = road.db.execute("SELECT COUNT(*) FROM roadmap_events")
+    again = send(road, "record_roadmap_proof", [use("North", 5)], batch="first")
+    assert again == {"stored": 0, "unchanged": 1, "ignored": 0}
+    assert road.db.execute("SELECT uses FROM roadmap_proofs")[0][0] == 0
+    assert road.db.execute("SELECT COUNT(*) FROM roadmap_events") == events
+    with pytest.raises(RegistryError, match="already used"):
+        send(road, "record_roadmap_proof", [use("North", 9)], batch="first")
+
+
+def test_a_second_value_at_the_same_instant_is_refused(road):
+    at_ = "2031-04-14T09:00:00+00:00"
+    values(road, value(40, at_))
+    assert values(road, value(40, at_))["unchanged"] == 1
+    with pytest.raises(RegistryError, match="another value"):
+        values(road, value(41, at_))
+    assert road.db.execute("SELECT measured_value FROM roadmap_measure_values")[0][0] == 40
+
+
+def test_names_that_hold_the_separator_keep_their_own_history_entry(road):
+    road.db.execute("UPDATE roadmap_roadmaps SET brands_json = ''")
+    week = ", week of 2031-04-14, "
+    first = use("a", 1, source=f"b{week}c")
+    second = use(f"a{week}b", 1, source="c")
+    proof(road, first, second)
+    [held] = road.db.execute("SELECT after_json FROM roadmap_events")
+    assert len(json.loads(held[0])) == 2
+
+
+@pytest.mark.parametrize("brand", ["x" * 201, "North [hidden]"])
+def test_a_brand_the_feed_refuses_is_refused_at_load(reg, brand):  # noqa: F811
+    payloads = roadmap_files()
+    payloads[1]["roadmap"]["brands"] = [brand]
+    with pytest.raises(RegistryError, match="at most 200"):
+        load(reg, payloads)
+
+
+def test_another_roadmaps_proof_ages_in_its_own_calendar(reg):  # noqa: F811
+    payloads = roadmap_files()
+    payloads[0]["roadmap"]["timezone"] = "Pacific/Pago_Pago"
+    payloads[1]["roadmap"]["timezone"] = "Pacific/Kiritimati"
+    other = payloads[0]["initiatives"][0]["initiatives"][0]["items"][0]
+    other["needs"] = [{"item": "library/cp-cards"}]
+    load(reg, payloads)
+    needing = payloads[0]["roadmap"]["key"]
+    shipped(reg, (1, 1))
+    proof(reg, use("North", 1))
+    # The week's proof is dated by the owner's calendar, a day ahead of the other.
+    for day in ("2031-05-18", "2031-05-19", "2031-05-20", "2031-05-21"):
+        with reg.db.transaction(snapshot=True):
+            own = rr.View(reg.db, "library", at(day)).rm.state("cp-cards")
+            seen = rr.View(reg.db, needing, at(day)).rm.state("library/cp-cards")
+        assert (seen.state, seen.last_seen) == (own.state, own.last_seen), day
