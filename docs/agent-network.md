@@ -133,7 +133,9 @@ starts, and ticket dispatch require their own authorization. A session
 registered with them runs a ticket only when a separate dispatch credential
 claimed that ticket for the machine's workstation. A session registered with them does let the machine's own account, with the separate
 recovery assertion, [recover its own workstation](workstation-recovery.md#who-may-recover)
-without a dashboard account.
+without a dashboard account. That account's ordinary calls can then
+[read review status](workstation-recovery.md#review-status). These messaging
+credentials cannot.
 
 ## Session lifecycle (MCP tools)
 

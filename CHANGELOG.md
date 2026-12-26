@@ -18,6 +18,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   assigned to that workstation. The relay claims and starts them. A slow ticket
   delays no other ticket and no review. A relay that is not set up for tickets
   starts nothing. `KORY_SOURCE_WORKER_TICKETS=0` stops it.
+- **A shared machine reads review status with nobody signed in.** `get_review_status`
+  also answers a recovered machine's own account, for repositories in the corpus
+  policy. The account gets no corpus access and no other tool. See
+  `docs/workstation-recovery.md`.
 - **A ticket assigned to a shared machine starts.** Dispatch now accepts a live
   session of the verified machine that recovered the assigned workstation, for
   the same owner. Before, such a session was refused at its first prompt. See
@@ -219,6 +223,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   threads. GitHub reads load the TLS certificates once instead of for each
   request. A server stopped in the middle of a claim still requeues that review,
   so it is neither lost nor run twice.
+- **One tap on a filing card files the ticket.** The shared hook read everything
+  under a `Not checked` line as the ticket's text, so a card with notes
+  on the owner's decisions below it approved a text nobody would file. Such notes no
+  longer matter, and a line `### End of text` lets any other lines follow. A pick still
+  files only text the card showed. See `docs/shared-tooling.md`.
 - **A false "I saved your rule" is held after an interrupted turn.** In Claude
   Code, a save from a turn the person interrupted no longer supports a claim in
   the next turn. A client that sends no `prompt_id` works as before. See
