@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -172,7 +173,7 @@ def test_agent_cli_build_keeps_private_source_out_of_layers_and_logs(tmp_path, f
     # Run the stage's own command with a stand-in cargo that prints source.
     command = stage[stage.index("mkdir -p /out") : stage.index("       fi") + len("       fi")]
     for name in ("src", "target", "out"):
-        command = re.sub(rf"(?<![\w}}])/{name}\b", str(tmp_path / name), command)
+        command = re.sub(rf"(?<![\w}}])/{name}\b", shlex.quote(str(tmp_path / name)), command)
     (tmp_path / "src").mkdir()
     (tmp_path / "src/Cargo.toml").touch()
     (tmp_path / "bin").mkdir()
@@ -217,6 +218,63 @@ def test_a_failed_source_read_does_not_print_its_address(tmp_path):
         assert done.returncode != 0
         assert "check Git read access" in done.stderr
         assert "synthetic-secret" not in done.stdout + done.stderr
+
+
+def test_missing_source_access_never_waits_for_a_prompt(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    # A stand-in Git that fails as a real one does without a credential.
+    git = tmp_path / "git"
+    git.write_text(
+        '#!/bin/sh\ncase " $* " in *" fetch "*|*" ls-remote "*)\n'
+        '  echo "prompt=$GIT_TERMINAL_PROMPT" >> "$GIT_LOG"; exit 128 ;;\nesac\n'
+    )
+    git.chmod(0o755)
+    log = tmp_path / "git.log"
+    env = {"PATH": f"{tmp_path}:{os.environ['PATH']}", "GIT_LOG": str(log)}
+    for script, argument in (("fetch_agent_cli.sh", "mirror"), ("build_reviewer_image.sh", "tag")):
+        command = [str(root / "scripts" / script), str(tmp_path / argument)]
+        done = subprocess.run(command, env=env, cwd=tmp_path, capture_output=True, text=True)
+        assert done.returncode != 0 and "check Git read access" in done.stderr
+    assert log.read_text().splitlines() == ["prompt=0", "prompt=0"]
+
+    # A pin that is not a commit hash stops before any fetch.
+    log.unlink()
+    env["REVIEWER_OVERRIDES"] = "agent_cli=main"
+    command = [str(root / "scripts/fetch_agent_cli.sh"), str(tmp_path / "other")]
+    assert subprocess.run(command, env=env, capture_output=True).returncode != 0
+    assert not log.exists()
+
+
+def test_the_image_without_the_agent_cli_needs_no_source(tmp_path):
+    from scripts.resolve_reviewer_deps import IMAGE_ARGS, PACKAGES
+
+    root = Path(__file__).resolve().parents[1]
+    docker = tmp_path / "docker"
+    docker.write_text('#!/bin/sh\nprintf "%s\\n" "--- build" "$@" >> "$DOCKER_LOG"\n')
+    docker.chmod(0o755)
+    pins = [f"{name}=1.2.3" for name in PACKAGES]
+    pins += [f"image.{key}=example:1@sha256:{'c' * 64}" for key in IMAGE_ARGS]
+    done = subprocess.run(
+        [str(root / "scripts/build_reviewer_image.sh"), "example:tag"],
+        env={
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "REVIEWER_WITHOUT_CLI": "1",
+            "REVIEWER_OVERRIDES": " ".join(pins),
+            "AGENT_CLI_REPO": str(tmp_path / "missing"),
+            "DOCKER_LOG": str(tmp_path / "log"),
+        },
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 0, done.stderr
+    _, image = (tmp_path / "log").read_text().split("--- build\n")
+    lines = image.splitlines()
+    assert "REVIEWER_AGENTS=1" in lines and "REVIEWER_CLI=0" in lines
+    assert [line for line in lines if line.startswith("AGENT_CLI_REVISION=")][-1].endswith("=unset")
+    # Only a build that says so may lack the programs.
+    assert "ARG REVIEWER_CLI=1\n" in (root / "Dockerfile").read_text()
+    assert "REVIEWER_WITHOUT_CLI" not in (root / ".github/workflows/release.yml").read_text()
 
 
 def test_an_empty_source_address_means_the_default():
@@ -275,7 +333,11 @@ def test_private_source_reaches_only_the_agent_cli_build(tmp_path):
     pins += [f"image.{key}=example:1@sha256:{'c' * 64}" for key in IMAGE_ARGS]
 
     for number, (extra, content, revision) in enumerate(
-        (([], "new", revisions[1]), ([f"agent_cli={revisions[0]}"], "old", revisions[0]))
+        (
+            ([], "new", revisions[1]),
+            # The last pin wins, so an unavailable earlier one is never fetched.
+            ([f"agent_cli={'d' * 40}", f"agent_cli={revisions[0]}"], "old", revisions[0]),
+        )
     ):
         work = tmp_path / str(number)
         work.mkdir()
@@ -353,6 +415,7 @@ def test_only_the_fetch_step_gets_the_private_source_token():
     assert "github.actor == 'dependabot[bot]'" in public["if"]
     assert "secrets." not in json.dumps(public)
     assert "audit_public_image.py --image" in json.dumps(public)
+    assert "smoke_reviewer_image.sh kory-source:public-ci --without-cli" in json.dumps(public)
 
 
 def test_resolver_rejects_unusable_overrides(tmp_path):

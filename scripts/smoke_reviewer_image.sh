@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Smoke-test an image built by scripts/build_reviewer_image.sh.
 #
-#   scripts/smoke_reviewer_image.sh <image>
+#   scripts/smoke_reviewer_image.sh <image> [--without-cli]
+#
+# --without-cli is for an image built with REVIEWER_WITHOUT_CLI=1. It skips only
+# what runs the bundled kory: its commands in 1, and 2.
 #
 # 1. Every reviewer command answers --version, the bundled kory CLI has its
 #    router, and the router's resource guard is installed.
@@ -17,16 +20,24 @@
 # All configuration here is synthetic. No real login is mounted or read.
 set -euo pipefail
 
-image="${1:?usage: $0 <image>}"
+image="${1:?usage: $0 <image> [--without-cli]}"
+without_cli=0
+if [ "${2:-}" = "--without-cli" ]; then without_cli=1; fi
 root="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 echo "== reviewer commands answer --version"
-docker run --rm --entrypoint python "$image" -m mira.auto_review.reviewer_info --check
-docker run --rm --entrypoint kory "$image" --version
-docker run --rm --entrypoint kory "$image" router --help > /dev/null
-docker run --rm --entrypoint test "$image" -x /usr/local/bin/router-resource-run
+if [ "$without_cli" = "1" ]; then
+  for command in claude-agent-acp codex-acp codex /root/.grok/bin/grok; do
+    docker run --rm --entrypoint "$command" "$image" --version
+  done
+else
+  docker run --rm --entrypoint python "$image" -m mira.auto_review.reviewer_info --check
+  docker run --rm --entrypoint kory "$image" --version
+  docker run --rm --entrypoint kory "$image" router --help > /dev/null
+  docker run --rm --entrypoint test "$image" -x /usr/local/bin/router-resource-run
+fi
 
 echo "== decision review assets and formatter run from the installed package"
 docker run --rm -i --entrypoint python "$image" - <<'PY'
@@ -60,9 +71,11 @@ smoke() {
     -v "$work/smoke:/smoke:ro" "$@" "$image" /smoke/local_reviewer_smoke.py --expect "$expect"
 }
 
-echo "== the bundled router answers an ACP handshake"
-docker run --rm --entrypoint python -v "$work/smoke:/smoke:ro" -v "$work/empty:/handshake:ro" \
-  "$image" /smoke/router_handshake.py /handshake/router.yaml
+if [ "$without_cli" != "1" ]; then
+  echo "== the bundled router answers an ACP handshake"
+  docker run --rm --entrypoint python -v "$work/smoke:/smoke:ro" -v "$work/empty:/handshake:ro" \
+    "$image" /smoke/router_handshake.py /handshake/router.yaml
+fi
 
 echo "== no router configuration: the local reviewer stays off"
 smoke absent

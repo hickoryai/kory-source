@@ -14,16 +14,26 @@
 #   AGENT_CLI_REPO      Git URL to fetch (default: the Kory App repository)
 #   REVIEWER_OVERRIDES  the overrides the build will get
 set -euo pipefail
+# Missing read access fails at once. Git would ask on the terminal and wait.
+export GIT_TERMINAL_PROMPT=0
 
 dest="${1:?usage: $0 <directory>}"
 repo="${AGENT_CLI_REPO:-https://github.com/hickoryai/kory-app}"
 
-refs=("+refs/heads/main:refs/heads/main")
+# As in the resolver, the last pin wins and must be a full commit hash.
+revision=""
 for pin in ${REVIEWER_OVERRIDES:-}; do
   case "$pin" in
-    agent_cli=*) refs+=("${pin#agent_cli=}") ;;
+    agent_cli=*) revision="${pin#agent_cli=}" ;;
+    *) continue ;;
   esac
+  if [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "override agent_cli needs a full commit hash" >&2
+    exit 1
+  fi
 done
+refs=("+refs/heads/main:refs/heads/main")
+if [ -n "$revision" ]; then refs+=("$revision"); fi
 
 git init --quiet --bare "$dest"
 # The build fetches one commit by its hash, which may not be the tip of main.

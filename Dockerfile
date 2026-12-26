@@ -150,6 +150,9 @@ COPY --from=agent-cli-programs / /usr/local/bin/
 # `python -m mira.auto_review.reviewer_info` prints.
 ARG REVIEWER_AGENTS=0
 ARG AGENT_CLI_REVISION=unset
+# 0 only where the private agent CLI source cannot be read. The image then has
+# every other reviewer command, and is never released.
+ARG REVIEWER_CLI=1
 ARG NODE_IMAGE
 ARG PYTHON_IMAGE
 LABEL io.kory-source.dep.agent-cli="${AGENT_CLI_REVISION}"
@@ -173,13 +176,15 @@ RUN set -eu; \
     fi; \
     codex --version; \
     if [ "${REVIEWER_AGENTS}" = "1" ]; then \
-      test -x /usr/local/bin/router-resource-run; \
-      kory --version; \
-      kory router --help > /dev/null; \
+      if [ "${REVIEWER_CLI}" = "1" ]; then \
+        test -x /usr/local/bin/router-resource-run; \
+        kory --version; \
+        kory router --help > /dev/null; \
+        python -m mira.auto_review.reviewer_info --check; \
+      fi; \
       claude-agent-acp --version; \
       codex-acp --version; \
       /root/.grok/bin/grok --version; \
-      python -m mira.auto_review.reviewer_info --check; \
     fi
 # The Claude agent runs with the preset's automatic mode as root only when it
 # is told this is a sandbox. The router configuration and its logins are
