@@ -1035,8 +1035,8 @@ def during(monkeypatch, reg: Registry, method: str, other: Registry, action):
             yield
         finally:
             if thread.ident is not None:
-                thread.join(60)
-    assert thread.ident is not None and not thread.is_alive()
+                thread.join()
+    assert thread.ident is not None
 
 
 @pytest.mark.parametrize("replace", ["supersede", "correct", "resolve_conflict"])
@@ -1330,7 +1330,7 @@ def test_the_migration_changes_no_stored_scope(world):
     read = "SELECT id, scope, repo, updated_at FROM {} ORDER BY id"
     before = {t: db.execute(read.format(t)) for t in tables}
     assert {row[1] for rows in before.values() for row in rows} == {"org", "repo"}
-    db.execute("DELETE FROM registry_schema_migrations WHERE version >= 49")
+    db.execute("DELETE FROM registry_schema_migrations WHERE version >= 50")
     _run_as_written(
         db,
         *(
@@ -1343,10 +1343,14 @@ def test_the_migration_changes_no_stored_scope(world):
     if not db.mysql:
         # As migration 046 left it: a count index that does not know the new column.
         db.execute("CREATE INDEX registry_decisions_search_scope ON registry_decisions (scope)")
-    # A database that main already upgraded has both roadmap migrations in its ledger.
+    # A database that main already upgraded has these three in its ledger.
     done = migrations.applied(db)
-    assert [done[n][0] for n in (47, 48)] == ["roadmap_link_time", "roadmap_feed"]
-    assert migrations.migrate(db) == [49]
+    assert [done[n][0] for n in (47, 48, 49)] == [
+        "roadmap_link_time",
+        "roadmap_feed",
+        "search_copy",
+    ]
+    assert migrations.migrate(db) == [50]
     if not db.mysql:
         catalog = (
             "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?"

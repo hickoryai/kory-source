@@ -8,6 +8,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Wide decision searches match words in memory.** On Postgres 13 or later each
+  server keeps a compact copy of the word index and counts matches there, with the same
+  results in the same order. Triggers record later changes, and a search counts those
+  decisions from the database (migration 049). On any doubt the search counts in the
+  database as before. The `Decision word search` log line shows `matcher=` and
+  `reason=`. One row in the database turns it off without a release. A release before
+  049 cannot start on a database that has it, as with every migration. See
+  `docs/decision-search.md`.
 - Dashboard and Activity share a date picker that starts with the last seven
   local calendar days. Charts count every review and issue in the selection.
   The Review Time chart compares average review and wait times.
@@ -43,7 +51,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Only its owner, their agents and dashboard admins can read a Personal one, and
   nobody else can tell that it exists, also not from a count. The Decisions page
   labels and filters by scope, and the owner or an admin can correct it. The new
-  column `scope_owner` is added by migration 049, which changes no stored scope.
+  column `scope_owner` is added by migration 050, which changes no stored scope.
   See `docs/decision-scope.md`.
 - **Roadmap milestones, work packets and write actions.** The Roadmap page gets
   the Milestones view and a work packet page, with prepared chat messages for
@@ -239,6 +247,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A cited decision is judged when the model provider has no key.** A citation on
+  a finding that needs a person's decision went to the configured model provider.
+  With no key for it, every citation was answered "could not be judged". A server
+  that runs automatic reviews now uses the seats that run the gate review in that
+  case. A configured provider that has its key is still used.
 - **The server keeps answering while the review runner and sign-in read the
   database.** Claiming a review, running and posting it, checking a dashboard
   request's sign-in and the decision resolution sweep now read and write in

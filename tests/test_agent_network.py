@@ -669,7 +669,7 @@ def test_an_open_stream_keeps_the_session_live(source, monkeypatch):
     assert [s["id"] for s in source.net.live_sessions()] == ["streaming"]
 
 
-def test_the_stream_refuses_bad_tokens_and_closes_when_the_token_expires(source):
+def test_the_stream_refuses_bad_tokens_and_closes_when_the_token_expires(source, monkeypatch):
     tok = source.token("agent", "agent-r", owner="owner@example.com")
     reg = register(source, tok, session_id="target")
     with (
@@ -683,9 +683,13 @@ def test_the_stream_refuses_bad_tokens_and_closes_when_the_token_expires(source)
         with pytest.raises(WebSocketDisconnect) as closed:
             ws.receive_json()
         assert closed.value.code == agent_stream.CLOSE_FORBIDDEN
-    short = source.token("agent", "agent-r", owner="owner@example.com", ttl=1)
-    with source.stream(short, "target", reg["lease"]) as ws:
+    # Only the open stream reads this clock, so a slow handshake cannot outlive the token.
+    ahead = [0.0]
+    clock = SimpleNamespace(time=lambda: time.time() + ahead[0], monotonic=time.monotonic)
+    monkeypatch.setattr(agent_stream, "time", clock)
+    with source.stream(tok, "target", reg["lease"]) as ws:
         assert ws.receive_json()["type"] == "ready"
+        ahead[0] = 601.0
         with pytest.raises(WebSocketDisconnect) as closed:
             for _ in range(200):
                 ws.receive_json()

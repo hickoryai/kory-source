@@ -888,7 +888,7 @@ contract is in `docs/decision-scope.md`. The change stays inside the fork-owned
 file is edited.
 
 - `src/mira/registry/access.py`: the one rule, in SQL and in Python.
-- `src/mira/registry/migrations/049_personal_scope.sql` (new): one additive
+- `src/mira/registry/migrations/050_personal_scope.sql` (new): one additive
   column per record table.
 - `src/mira/registry/service.py`: writes set the owner, conflict checks keep
   Personal and shared decisions apart, and `set_scope` corrects a scope.
@@ -1365,6 +1365,13 @@ unreviewed.
 - `src/mira/platforms/github/webhook.py`: `_auto_review_status` calls
   `enqueue_head`.
 - `src/mira/review_api/snapshot.py`: `recent_open_pulls`. No schema changes.
+
+## Decision search in memory (HAI-16668)
+
+- `src/mira/registry/search_postings.py` and `migrations/049_search_copy.sql` (new):
+  the copy, its change log and the process that builds it.
+- `migrations.py` creates the PostgreSQL part. `search_words.py` asks for the matches
+  and prunes the log. `registry/__init__.py` starts and stops the copy.
 
 ## Roadmap child tickets (HAI-16592)
 
