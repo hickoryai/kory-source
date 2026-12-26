@@ -1576,16 +1576,29 @@ def test_first_substitution_in_a_group_inherits_its_concurrency(saved_rules, tex
 
 
 @pytest.mark.parametrize(
-    ("redirect", "file"), [("", "input.txt"), (" < other.txt", "other.txt"), (" <&-", "")]
+    ("redirect", "file", "inherited"),
+    [
+        ("", "input.txt", True),
+        (" 3<&0 <&3", "input.txt", True),
+        (" < other.txt", "other.txt", False),
+        (" 00< other.txt", "other.txt", False),
+        (" <&-", "", False),
+    ],
 )
-def test_group_input_respects_explicit_substitution_redirects(saved_rules, redirect, file):
+def test_eval_group_input_respects_substitution_redirects(saved_rules, redirect, file, inherited):
     text = f'{{ printf "%s" "$(cat{redirect})"; cat direct; }} < input.txt'
-    commands = sys.modules["shell_commands"].parse(text, {})
+    commands = sys.modules["shell_commands"].parse(text, {}, eval_body=True)
     inner = next(command for command in commands if command.words == ["cat"])
     direct = next(command for command in commands if command.words == ["cat", "direct"])
     assert inner.input == file
-    assert (inner.fed is not None) == (not redirect)
+    assert (inner.fed is not None) is inherited
     assert direct.input == "input.txt" and direct.fed is not None
+
+
+def test_group_substitutions_outside_eval_keep_the_original_input_reading(saved_rules):
+    commands = sys.modules["shell_commands"].parse('{ printf "%s" "$(cat)"; } < input.txt', {})
+    inner = next(command for command in commands if command.words == ["cat"])
+    assert not inner.input and inner.fed is None
 
 
 @pytest.mark.parametrize(
@@ -1596,9 +1609,10 @@ def test_group_input_respects_explicit_substitution_redirects(saved_rules, redir
     ],
 )
 def test_newline_retains_pipeline_only_for_an_unfinished_stage(saved_rules, text, in_pipeline):
-    commands = sys.modules["shell_commands"].parse(text, {})
+    commands = sys.modules["shell_commands"].parse(text, {}, eval_body=True)
     move = next(command for command in commands if command.words == ["cd", "scratch"])
     assert move.in_pipeline is in_pipeline
+    assert (move.source is not None) is in_pipeline
 
 
 @pytest.mark.parametrize("redirect", ["0<&0", "3<&0 <&3"])

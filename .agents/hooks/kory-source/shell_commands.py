@@ -119,10 +119,12 @@ class _ShellPart(NamedTuple):
 
 
 class _Reader:
-    def __init__(self, text: str, names: dict[str, str]):
+    def __init__(self, text: str, names: dict[str, str], *, eval_body: bool = False):
         self.text, self.names, self.at = text, names, 0
+        self.eval_body = eval_body
         self.done: list[Command] = []
         self.now = Command()
+        self.inherited_stdin = {"0"}
         self.command_start = 0  # Includes substitutions parsed before the command ends.
         self.heredocs: list[tuple[str, Command]] = []
         self.group: tuple[int, ...] = ()
@@ -169,7 +171,7 @@ class _Reader:
                 command.pipe = command.pipe or self.source
             for command in self.done[self.concurrent_first :]:
                 command.in_pipeline = True
-        elif mark == "\n" and self.first == len(self.done):
+        elif mark == "\n" and self.first == len(self.done) and not (self.eval_body and self.closed):
             if self.closed:
                 self.in_pipeline = bool(self.parts and self.parts[-1].in_pipeline)
                 self.concurrent_first = len(self.done)
@@ -186,7 +188,7 @@ class _Reader:
                 command.onto = command.onto or by
             if by.source and command.source is self.source:
                 command.source, command.input, command.fed = by.source, by.input, by
-        if by.source:
+        if self.eval_body and by.source:
             # Substitutions emitted before the group's first command inherit stdin
             # unless they opened, duplicated, or closed it explicitly.
             for command in self.done[self.concurrent_first : self.first]:
@@ -235,6 +237,7 @@ class _Reader:
         if operator in (";", "&", "\n") and not continued:
             self.list_start = len(self.done)
         self.now = Command()
+        self.inherited_stdin = {"0"}
         self.command_start = len(self.done)
         # A line may break after an operator, which still joins the two commands.
         self.now.before = last.before if empty and operator == "\n" else operator
@@ -286,7 +289,7 @@ class _Reader:
                 inner, self.at = text[start + 2 : stop - 1], stop
             if inner.split("2>")[0].strip() == _ROOT_COMMAND:
                 return self.names.get("ROOT/", UNKNOWN)
-            commands, group = parse(inner, self.names), self.enter()
+            commands, group = parse(inner, self.names, eval_body=self.eval_body), self.enter()
             for command in commands:
                 command.outer = command.outer if command.group else self.now.before
                 command.depth += self.now.depth
@@ -360,6 +363,16 @@ class _Reader:
         while self.text[self.at : self.at + 1] in (" ", "\t", "\r"):
             self.at += 1
 
+    def track_inherited_stdin(self, descriptor: str, duplicates: bool, target: str) -> None:
+        source = target.removesuffix("-")
+        if duplicates and source in self.inherited_stdin:
+            self.inherited_stdin.add(descriptor)
+        else:
+            self.inherited_stdin.discard(descriptor)
+        if duplicates and target.endswith("-"):
+            self.inherited_stdin.discard(source)
+        self.now.stdin_redirected = "0" not in self.inherited_stdin
+
     def redirect(self) -> None:
         self.now.redirected = True
         found = re.compile(r"&>>|&>|<<<|<<-|<<|<>|<&|>>|>\||>&|<|>").match(self.text, self.at)
@@ -368,10 +381,15 @@ class _Reader:
         self.at += len(op)
         self.blanks()
         target = self.word() if self.at < len(self.text) else ""
-        duplicates = op == "<&" or op == ">&" and bool(re.fullmatch(r"\d*-?", target))
-        self_duplicate = duplicates and target.isdecimal() and not target.strip("0")
-        if number == "0" or number == "" and op.startswith("<"):
-            self.now.stdin_redirected |= not self_duplicate
+        if self.eval_body:
+            if number:
+                number = number.lstrip("0") or "0"
+            duplicates = op == "<&" or op == ">&" and bool(re.fullmatch(r"\d*-?", target))
+            if duplicates and target.removesuffix("-").isdecimal():
+                suffix = "-" if target.endswith("-") else ""
+                target = (target.removesuffix("-").lstrip("0") or "0") + suffix
+            descriptor = number or ("0" if op.startswith("<") else "1")
+            self.track_inherited_stdin(descriptor, duplicates, target)
         opens = op in ("<", "<>", "<<", "<<-", "<<<") or op == "<&" and target in self.now.opened
         if opens:
             files = self.now.opened
@@ -380,6 +398,8 @@ class _Reader:
             if number in ("", "0"):
                 self.now.source = object()  # Its input is not the pipe before it.
                 self.now.input = file
+        if self.eval_body and descriptor == "0" and not self.now.stdin_redirected:
+            self.now.source, self.now.input = self.source, ""
         if op in ("<<", "<<-"):
             self.heredocs.append((target, self.now))
         elif op == "<<<":
@@ -430,8 +450,8 @@ class _Reader:
         return self.done
 
 
-def parse(text: str, names: dict[str, str]) -> list[Command]:
-    return _Reader(text, names).read()
+def parse(text: str, names: dict[str, str], *, eval_body: bool = False) -> list[Command]:
+    return _Reader(text, names, eval_body=eval_body).read()
 
 
 def _split_string(text: str) -> list[str]:
@@ -945,7 +965,7 @@ def _steps(
     names = {"HOME": home, "TMPDIR": temp, **names, "PWD": cwd}
     found: list[Step] = []
     states = [_StepState(cwd, place)]
-    commands = parse(text, names)
+    commands = parse(text, names, eval_body=place is not None)
     dynamic = bool(budget and _DYNAMIC_TEXT.search(text))
     literal_moves = place is not None and bool(_LITERAL_CD_SCRIPT.fullmatch(text))
     last_target: dict[tuple[int, ...], int] = {}
