@@ -1316,6 +1316,63 @@ def test_a_wrapper_that_cannot_move_the_shell_leaves_its_folder(
 
 
 @pytest.mark.parametrize(
+    "command",
+    [
+        "eval 'cd {D}'; rm hook.py",
+        "eval cd {D}; rm hook.py",
+        "eval 'cd' '{D}'; rm hook.py",
+        "eval 'cd {D}' && rm hook.py",
+        "eval 'cd {D}; ls'; rm hook.py",
+        "eval 'true && cd {D}'; rm hook.py",
+        "eval \"eval 'cd {D}'\"; rm hook.py",
+        "eval 'pushd {D}'; rm hook.py",
+        "eval 'command cd {D}'; rm hook.py",
+        "command eval 'cd {D}'; rm hook.py",
+        "command -p eval 'cd {D}'; rm hook.py",
+        "builtin eval 'cd {D}'; rm hook.py",
+        "A=b eval 'cd {D}'; rm hook.py",
+        "{{ eval 'cd {D}'; }}; rm hook.py",
+        "(eval 'cd {D}'; rm hook.py)",
+        "bash -c \"eval 'cd {D}'; rm hook.py\"",
+        "X='cd {D}'; eval \"$X\"; rm hook.py",
+        "eval 'cd {D}'; echo x > hook.py",
+        "eval 'cd .agents'; eval 'cd hooks/kory-source'; rm hook.py",
+        # The folder before and the list of ``pushd`` go in and out of the text too.
+        "cd /tmp; eval 'cd -'; rm AGENTS.md",
+        "eval 'cd /tmp'; cd -; rm AGENTS.md",
+        "pushd /tmp; eval popd; rm AGENTS.md",
+        "eval 'pushd /tmp'; popd; rm AGENTS.md",
+        "cd {D}; eval 'pushd /tmp; pushd /var'; popd; eval popd; rm hook.py",
+    ],
+)
+def test_a_cd_inside_eval_is_followed(installed, tmp_path, command):
+    session = Session("claude", installed, tmp_path / "home")
+    command = command.format(D=".agents/hooks/kory-source")
+    assert session.denied(session.shell(command)), command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "eval 'cd /tmp'; rm AGENTS.md",
+        "cd .agents/hooks/kory-source; eval 'cd /tmp'; rm hook.py",
+        "eval 'cd /tmp' | cat; rm AGENTS.md",
+        "(eval 'cd /tmp'); rm AGENTS.md",
+        "true || eval 'cd /tmp'; rm AGENTS.md",
+        "false && eval 'cd /tmp'; rm AGENTS.md",
+        "eval 'cd /tmp' & rm AGENTS.md",
+        "env eval 'cd /tmp'; rm AGENTS.md",
+        "env eval 'rm AGENTS.md'",
+        "command -v eval 'cd /tmp'; rm AGENTS.md",
+    ],
+)
+def test_a_cd_inside_eval_takes_no_refusal_away(installed, tmp_path, command):
+    """The shell may still be in the folder before the ``eval``, so that one counts too."""
+    session = Session("claude", installed, tmp_path / "home")
+    assert session.denied(session.shell(command)), command
+
+
+@pytest.mark.parametrize(
     "start",
     ["", "command", "command -p", "command -p --", "command -- command -p", "builtin", "builtin --"]
     + ["builtin command"],
@@ -1403,6 +1460,11 @@ def test_env_split_string_is_read_as_env_reads_it(saved_rules, text, words):
         "env -S 'cd .agents/hooks/kory-source'; rm hook.py",
         # Only a file of the same name in the repository's own folder, which is not installed.
         "env cd .agents/hooks/kory-source; rm hook.py",
+        "eval 'cd /tmp'; rm notes.md",
+        "env eval 'cd .agents/hooks/kory-source'; rm hook.py",
+        "command -v eval 'cd .agents/hooks/kory-source'; rm hook.py",
+        "/usr/bin/eval 'cd .agents/hooks/kory-source'; rm hook.py",
+        "(eval 'cd .agents/hooks/kory-source'); rm hook.py",
         "command cd /tmp; rm AGENTS.md",
         "command -p cd /tmp; rm AGENTS.md",
         "command -- cd /tmp; rm AGENTS.md",

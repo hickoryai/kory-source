@@ -383,8 +383,9 @@ def _split_string(text: str) -> list[str]:
     return words if word is None else [*words, word]
 
 
-def _unwrap(words: list[str], folder: str = "") -> tuple[list[str], str]:
-    """A command without its wrappers, and the folder it runs in when the shell is in ``folder``.
+def _unwrap(words: list[str], folder: str = "") -> tuple[list[str], str, bool]:
+    """A command without its wrappers, the folder it runs in when the shell is in ``folder``, and
+    whether the shell runs it itself.
 
     There are no words for a ``cd``, ``pushd`` or ``popd`` that does not move the shell.
     """
@@ -417,7 +418,7 @@ def _unwrap(words: list[str], folder: str = "") -> tuple[list[str], str]:
             words = words[1:]
     if words and os.path.basename(words[0]) in _MOVES and not (in_shell and words[0] in _MOVES):
         words = []  # A program, or a lookup of the name: the shell stays in its folder.
-    return words, folder
+    return words, folder, in_shell
 
 
 def _plain(args: list[str]) -> list[str]:
@@ -511,7 +512,7 @@ def scripts(text: str, depth: int = 0) -> list[str]:
     """The words and input of each interpreter ``text`` runs. Such a program can write by itself."""
     found: list[str] = []
     for command in parse(text, {"HOME": os.path.expanduser("~")}):
-        words, _ = _unwrap(command.words)
+        words, _, _ = _unwrap(command.words)
         name = os.path.basename(words[0]) if words else ""
         if _INTERPRETER.fullmatch(name):
             found.append("\n".join([*words, command.stdin]))
@@ -597,9 +598,12 @@ class _Folders:
             self.lost[group] = self.lost[around]
         return self.known[group][0]
 
+    def end(self) -> None:
+        """The text ends, and so does its last list of commands."""
+        self._step((), ";", 0)
+
     def move(self, command: Command, words: list[str], back: str | None = None) -> None:
         """Follow a ``cd``, ``pushd`` or ``popd``. ``back`` is the folder it returns to, if known."""
-        folder = self.known[command.group][0]
         name, plain = os.path.basename(words[0]), _plain(words[1:])
         to = "".join(plain[:1])
         dashed = any(w[:1] == "-" for w in words[1:])
@@ -613,6 +617,11 @@ class _Folders:
         to = UNKNOWN if lost else to or os.path.expanduser("~")
         if back is not None:
             to, lost = back, False
+        self.land(command, to, lost)
+
+    def land(self, command: Command, to: str, lost: bool) -> None:
+        """``command`` leaves the shell in ``to``, if it runs. ``lost``: its last move may not."""
+        folder = self.known[command.group][0]
         pipe = ("|", "|&")
         if command.in_block or command.before in ("||", *pipe) or command.after in ("&", *pipe):
             to, lost = UNKNOWN, True
@@ -632,7 +641,7 @@ def runs(text: str, cwd: str, depth: int = 0) -> list[Run]:
     for command in parse(text, {"HOME": os.path.expanduser("~"), "PWD": cwd}):
         folder = folders.enter(command)
         settled = settled and all(path == "/dev/null" for _, path in command.writes)
-        words, inside = _unwrap(command.words, folder)
+        words, inside, _ = _unwrap(command.words, folder)
         if not words:
             continue
         name = os.path.basename(words[0])
@@ -665,8 +674,28 @@ class Step:
         self.sure = command.sure
 
 
-def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int = 0) -> list[Step]:
-    """Every simple command of ``text`` in order, also inside ``bash -c`` and ``eval``."""
+class _Place:
+    """Where a shell is, as an ``eval`` takes it over and leaves it."""
+
+    def __init__(self, folder: str, known: str, lost: bool, past: tuple[str, tuple[str, ...]]):
+        # ``known`` is ``folder``, or UNKNOWN when a ``cd`` may not have run. ``lost`` and ``past``
+        # are those of ``_Folders`` and ``steps``.
+        self.folder, self.known, self.lost, self.past = folder, known, lost, past
+
+
+def steps(
+    text: str,
+    cwd: str,
+    names: dict[str, str] | None = None,
+    depth: int = 0,
+    follow: bool = False,
+    place: _Place | None = None,
+) -> list[Step]:
+    """Every simple command of ``text`` in order, also inside ``bash -c`` and ``eval``.
+
+    With ``follow``, an ``eval`` that the shell runs itself can move the shell. ``place`` is where
+    the shell is when ``text`` is that of such an ``eval``, and is changed to where it ends.
+    """
     home = os.path.expanduser("~")
     temp = os.environ.get("TMPDIR") or "/tmp"
     names = {"HOME": home, "TMPDIR": temp, **(names or {}), "PWD": cwd}
@@ -676,6 +705,9 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
     # By subshell, as ``folders``: the folder before this one, and the list of ``pushd``.
     # Both are lost once a change of folder may not have run.
     pasts: dict[tuple[int, ...], tuple[str, tuple[str, ...]]] = {(): (UNKNOWN, ())}
+    if place:
+        certain.known[()], certain.lost[()] = (place.known, False, False), place.lost
+        pasts[()] = place.past
     starts: dict[int, str] = {}  # Where a group starts, which is where its redirects open.
     for command in parse(text, names):
         group = command.group
@@ -689,7 +721,7 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
                     near = near[:-1]
                 starts[id(by)] = folders[near]
         here = certain.enter(command)
-        words, inside = _unwrap(command.words, folder)
+        words, inside, in_shell = _unwrap(command.words, folder)
         this = Step(words, command, folder, inside)
         if command.onto and not command.output:
             this.output = [(path, starts[id(command.onto)]) for path in command.onto.output]
@@ -720,11 +752,20 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
             to = to if to.startswith(UNKNOWN) else os.path.join(folder, to)
             folders[command.group] = to
         elif name == "eval" and depth < 4:
-            inner = steps(" ".join(words[1:]), folder, names, depth + 1)
+            script = " ".join(words[1:])
+            if follow and in_shell and words[0] == "eval":
+                end = _Place(folder, here, certain.lost[command.group], pasts[group])
+                before = vars(end).copy()
+                inner = steps(script, folder, names, depth + 1, follow, end)
+                if vars(end) != before:
+                    folders[command.group], pasts[command.group] = end.folder, end.past
+                    certain.land(command, end.known, end.lost)
+            else:
+                inner = steps(script, folder, names, depth + 1, follow)
         elif name in SHELLS and depth < 4:
             flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
             script = command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])
-            inner = steps(script, inside, names, depth + 1)
+            inner = steps(script, inside, names, depth + 1, follow)
         for step in inner:
             step.sure = step.sure and this.sure
             if not step.source:
@@ -732,6 +773,10 @@ def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int =
             if not step.pipe and not step.output:
                 step.pipe, step.output = this.pipe, this.output
         found += inner
+    if place:
+        certain.end()
+        place.folder, place.past = folders[()], pasts[()]
+        place.known, place.lost = certain.known[()][0], certain.lost[()]
     return found
 
 
@@ -754,4 +799,8 @@ def operations(text: str, cwd: str, root: str | None = None) -> list[tuple[str, 
     ``folder`` is where a relative path starts: ``cd`` in the command is followed.
     """
     names = {"ROOT/": root, "CLAUDE_PROJECT_DIR": root} if root else {}
-    return [found for step in steps(text, cwd, names) for found in step_operations(step)]
+    # An ``eval`` may move the shell, or not run at all. Read it both ways, so that a file counts
+    # when either way reaches it.
+    ways = (steps(text, cwd, names, follow=follow) for follow in (False, True))
+    found, more = ([found for step in way for found in step_operations(step)] for way in ways)
+    return found + [operation for operation in more if operation not in found]

@@ -387,7 +387,9 @@ It follows `cd`, simple variables, `sudo` and `env` style wrappers, the folder o
 only when the shell runs it, also through `command` or `builtin`. One behind `env`, `nice`,
 `sudo`, `nohup`, `timeout`, `xargs` or `exec`, or in `command -v cd`, leaves the shell where it
 is. So after `env cd DIR; rm hook.py` the guard checks `hook.py` in the folder before the `cd`,
-not in `DIR`. `chmod -R` is refused on a folder
+not in `DIR`. It also follows a folder change inside `eval`, when the shell runs that `eval`
+itself: after `eval 'cd DIR'; rm hook.py` it checks `hook.py` both in `DIR` and in the folder
+before the `eval`, and refuses if either one is an installed file. `chmod -R` is refused on a folder
 that holds installed files, which includes the repository and the folders above it. A folder
 that holds only a shared settings file or `AGENTS.md` stays open to it. A path through a `.agents/skills/` link counts as the file it leads to.
 
@@ -395,6 +397,8 @@ It does not catch
 
 - a script or program that writes files itself, such as `python3 -c`, `node`,
   `ed`, `patch` or `git apply`;
+- a file run with `source` or `.`, which the guard does not read, so it sees neither a `cd`
+  nor an `rm` in it;
 - `git checkout`, `git restore`, `git reset` and `git stash`, which move between
   committed versions;
 - `env -S` with a text that the shell builds, such as `env -S "$COMMAND"`, or with a line
