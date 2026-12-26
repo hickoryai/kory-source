@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import os
 import time
-from datetime import UTC, datetime
+from contextlib import closing
+from typing import Literal
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -26,10 +28,10 @@ from mira.dashboard.api import (
     TimeSeriesPoint,
     _open_relationships,
     _period_to_since,
-    logger,
     router,
 )
-from mira.index.store import IndexStore
+from mira.dashboard.review_dates import MAX_EPOCH, Dates, bucket, dates
+from mira.index.store import IndexStore, ReviewEvent
 
 
 def _product_menu_url() -> str:
@@ -155,9 +157,196 @@ async def events_stream(request: Request) -> StreamingResponse:
     )
 
 
+def _review_repos() -> set[tuple[str, str, str]]:
+    db = _api._app_db
+    disabled = db.disabled_repository_keys()
+    repos = {(r.platform, r.owner, r.repo) for r in db.list_repos()}
+    repos.update(AutoReviewStore(db).posted_repositories())
+    return {key for key in repos if RepositoryKey(*key) not in disabled}
+
+
+def _metrics(window: Dates, period: str, fill: bool = True):
+    points: dict[str, TimeSeriesPoint] = {}
+    if fill:
+        for day in window.days():
+            key = bucket(day, period)
+            points.setdefault(key, TimeSeriesPoint(date=key))
+    duration = files = 0
+    for platform, owner, repo in sorted(_review_repos()):
+        with closing(IndexStore.open(owner, repo, platform=platform, strict=True)) as store:
+            reviews = store.review_window(window.start, window.end)
+            for slot in reviews.slots():
+                key = bucket(window.day(slot.timestamp), period)
+                point = points.setdefault(key, TimeSeriesPoint(date=key))
+                point.reviews += slot.reviews
+                point.comments += slot.comments
+                point.blockers += slot.blockers
+                point.warnings += slot.warnings
+                point.suggestions += slot.suggestions
+                point.lines_changed += slot.lines
+                point.tokens_used += slot.tokens
+                duration += slot.duration
+                files += slot.files
+            for timestamp, category, count in reviews.categories():
+                point = points[bucket(window.day(timestamp), period)]
+                point.categories[category] = point.categories.get(category, 0) + count
+    for point in points.values():
+        missing = point.comments - sum(point.categories.values())
+        if missing > 0:
+            point.categories["Uncategorized"] = point.categories.get("Uncategorized", 0) + missing
+    return [points[key] for key in sorted(points)], duration, files
+
+
+ActivitySort = Literal[
+    "repo",
+    "pr_number",
+    "reviews",
+    "last_reviewed",
+    "avg_wait",
+    "avg_review",
+    "last_queued",
+    "comments",
+    "severity",
+]
+
+
+def _activity_page(
+    window: Dates,
+    repos: set[tuple[str, str, str]],
+    active: dict[ReviewPRKey, str],
+    repo_slugs: list[str],
+    terms: list[str],
+    queue: AutoReviewStore,
+    sort: ActivitySort,
+    direction: str,
+    page: int,
+    limit: int,
+) -> ActivityResponse:
+    if page < 1 or limit < 1:
+        raise HTTPException(422, "Page and page size must be positive")
+    events: dict[ReviewPRKey, ActivityEventModel] = {}
+    reviews: dict[ReviewPRKey, ActivityReviewSummaryModel] = {}
+    for p, o, r in sorted(repos):
+        with closing(IndexStore.open(o, r, platform=p, strict=True)) as store:
+            selected = store.review_window(window.start, window.end)
+            for row in selected.latest():
+                e = ReviewEvent(*row)
+                events[p, o, r, e.pr_number] = ActivityEventModel(
+                    platform=p, owner=o, repo=r, author_username=e.author, **vars(e)
+                )
+            for stats in selected.rounds():
+                reviews[p, o, r, stats.pr_number] = ActivityReviewSummaryModel(
+                    platform=p,
+                    owner=o,
+                    repo=r,
+                    pr_number=stats.pr_number,
+                    review_count=stats.count,
+                    avg_review_ms=stats.duration_ms / stats.count,
+                    last_reviewed_at=stats.last_reviewed_at,
+                    comments=stats.comments,
+                    blockers=stats.blockers,
+                    warnings=stats.warnings,
+                    suggestions=stats.suggestions,
+                    categories=sorted(stats.categories),
+                )
+
+    keys = []
+    for key in sorted(events.keys() | active.keys()):
+        _, o, r, n = key
+        event = events.get(key)
+        haystack = f"{o}/{r} #{n} {active.get(key, '')}"
+        if event:
+            haystack += (
+                f" {event.pr_title} {event.author_username} {' '.join(reviews[key].categories)}"
+            )
+        if all(term in haystack.lower() for term in terms):
+            keys.append(key)
+    queued = queue.queue_activity(keys, (window.start, window.end))
+
+    def value(key: ReviewPRKey):
+        _, o, r, n = key
+        summary = reviews.get(key)
+        status = queued.get(key)
+        return {
+            "repo": f"{o}/{r}".lower(),
+            "pr_number": n,
+            "reviews": summary.review_count if summary else 0,
+            "last_reviewed": summary.last_reviewed_at if summary else None,
+            "avg_review": summary.avg_review_ms if summary else None,
+            "comments": summary.comments if summary else None,
+            "severity": (summary.blockers, summary.warnings, summary.suggestions)
+            if summary
+            else None,
+            "last_queued": status.last_queued_at if status else None,
+            "avg_wait": status.avg_wait_ms if status else None,
+        }[sort]
+
+    # Stable PR identity breaks ties. Missing values stay last in either direction.
+    # Repositories with no queue history still show the newest reviews first.
+    keys.sort(key=lambda key: events[key].created_at if key in events else 0, reverse=True)
+    values = {key: value(key) for key in keys}
+    keys.sort(key=lambda key: (values[key] is not None, values[key]), reverse=direction == "desc")
+    if direction == "asc":
+        keys.sort(key=lambda key: values[key] is None)
+    selected_keys = keys[(page - 1) * limit : page * limit]
+    # Fetch identity only for live PRs on this page with no selected rounds.
+    # Never fold these older reviews into the window's counts.
+    missing: dict[tuple[str, str, str], list[int]] = {}
+    for key in selected_keys:
+        if key not in events:
+            missing.setdefault(key[:3], []).append(key[3])
+    identities = {}
+    for (p, o, r), numbers in missing.items():
+        store = IndexStore.open(o, r, platform=p, create=False, strict=True)
+        if store is None:
+            continue
+        with closing(store):
+            history = store.review_window(0, MAX_EPOCH)
+            for offset in range(0, len(numbers), 200):
+                for row in history.latest(numbers[offset : offset + 200]):
+                    e = ReviewEvent(*row)
+                    identities[p, o, r, e.pr_number] = ActivityEventModel(
+                        platform=p, owner=o, repo=r, author_username=e.author, **vars(e)
+                    )
+    rows = []
+    for key in selected_keys:
+        p, o, r, n = key
+        status = queued.get(key)
+        rows.append(
+            ActivityQueuePRModel(
+                platform=p,
+                owner=o,
+                repo=r,
+                pr_number=n,
+                pr_title=active.get(key, ""),
+                latest_review=identities.get(key),
+                status=status.status if status else "Completed",
+                last_queued_at=status.last_queued_at if status else None,
+                wait_rounds=status.wait_rounds if status else 0,
+                avg_wait_ms=status.avg_wait_ms if status else None,
+            )
+        )
+    return ActivityResponse(
+        total=len(keys),
+        repos=repo_slugs,
+        queue_prs=rows,
+        events=[events[k] for k in selected_keys if k in events],
+        review_summaries=[reviews[k] for k in selected_keys if k in reviews],
+    )
+
+
 @router.get("/api/activity", response_model=ActivityResponse)
 def list_activity(
-    limit: int = 200, repo: str = "", q: str = "", platform: str = ""
+    limit: int = 200,
+    repo: str = "",
+    q: str = "",
+    platform: str = "",
+    start: float | None = None,
+    end: float | None = None,
+    timezone: str | None = None,
+    page: int = 1,
+    sort: ActivitySort = "last_queued",
+    direction: Literal["asc", "desc"] = "desc",
 ) -> ActivityResponse:
     """Org-wide feed of completed reviews and currently queued or running PRs.
 
@@ -166,17 +355,16 @@ def list_activity(
     filter ("owner/repo") and a case-insensitive search `q` matched across the
     PR title, PR number, repo slug, and categories (multi-word queries AND).
     """
+    window = dates(start, end, timezone)
     terms = q.lower().split()
     queue = AutoReviewStore(_api._app_db)
     disabled = _api._app_db.disabled_repository_keys()
-    repos = {(r.platform, r.owner, r.repo) for r in _api._app_db.list_repos()}
-    repos.update(queue.posted_repositories())
+    repos = _review_repos()
     active = [
         (key, title)
         for key, title, _state in queue.active_rounds()
         if RepositoryKey(*key[:3]) not in disabled
     ]
-    repos = {entry for entry in repos if RepositoryKey(*entry) not in disabled}
     visible_repos = repos | {key[:3] for key, _title in active}
     repo_slugs = sorted({f"{owner}/{name}" for _platform, owner, name in visible_repos})
 
@@ -185,6 +373,21 @@ def list_activity(
             not platform or platform == entry_platform
         )
 
+    if window:
+        return _activity_page(
+            window,
+            {entry for entry in repos if matches_repo(*entry)},
+            {key: title for key, title in reversed(active) if matches_repo(*key[:3])},
+            repo_slugs,
+            terms,
+            queue,
+            sort,
+            direction,
+            page,
+            limit,
+        )
+
+    # Preserve the event-level response for clients without a date selection.
     def matches_search(title: str, number: int, slug: str, categories: str = "") -> bool:
         haystack = f"{title} #{number} {slug} {categories}".lower()
         return all(term in haystack for term in terms)
@@ -194,39 +397,18 @@ def list_activity(
         slug = f"{owner}/{name}"
         if not matches_repo(entry_platform, owner, name):
             continue
-        try:
-            store = IndexStore.open(owner, name, platform=entry_platform)
-            try:
-                for e in store.list_review_events(limit=500):
-                    if not matches_search(e.pr_title, e.pr_number, slug, e.categories):
-                        continue
+        with closing(IndexStore.open(owner, name, platform=entry_platform, strict=True)) as store:
+            for e in store.list_review_events(limit=None):
+                if matches_search(e.pr_title, e.pr_number, slug, e.categories):
                     events.append(
                         ActivityEventModel(
-                            id=e.id,
-                            pr_number=e.pr_number,
-                            pr_title=e.pr_title,
-                            pr_url=e.pr_url,
-                            comments_posted=e.comments_posted,
-                            blockers=e.blockers,
-                            warnings=e.warnings,
-                            suggestions=e.suggestions,
-                            files_reviewed=e.files_reviewed,
-                            lines_changed=e.lines_changed,
-                            tokens_used=e.tokens_used,
-                            duration_ms=e.duration_ms,
-                            categories=e.categories,
-                            created_at=e.created_at,
+                            platform=entry_platform,
                             owner=owner,
                             repo=name,
-                            platform=entry_platform,
                             author_username=e.author,
-                            author_avatar_url=e.author_avatar_url,
+                            **vars(e),
                         )
                     )
-            finally:
-                store.close()
-        except Exception:
-            logger.warning("Failed to read activity for %s", slug, exc_info=True)
 
     events.sort(key=lambda ev: ev.created_at, reverse=True)
     latest_matching: dict[ReviewPRKey, ActivityEventModel] = {}
@@ -273,45 +455,46 @@ def list_activity(
 
     review_summaries: list[ActivityReviewSummaryModel] = []
     for (p, o, r), numbers in keys_by_repo.items():
-        try:
-            store = IndexStore.open(o, r, platform=p, create=False)
-            if store is None:
-                continue
-            try:
-                for offset in range(0, len(numbers), 200):
-                    for stats in store.review_round_stats(numbers[offset : offset + 200]):
-                        review_summaries.append(
-                            ActivityReviewSummaryModel(
-                                platform=p,
-                                owner=o,
-                                repo=r,
-                                pr_number=stats.pr_number,
-                                review_count=stats.count,
-                                avg_review_ms=stats.duration_ms / stats.count,
-                                last_reviewed_at=stats.last_reviewed_at,
-                                comments=stats.comments,
-                                blockers=stats.blockers,
-                                warnings=stats.warnings,
-                                suggestions=stats.suggestions,
-                                categories=sorted(stats.categories),
-                            )
+        store = IndexStore.open(o, r, platform=p, create=False, strict=True)
+        if store is None:
+            continue
+        with closing(store):
+            for offset in range(0, len(numbers), 200):
+                for stats in store.review_round_stats(numbers[offset : offset + 200]):
+                    review_summaries.append(
+                        ActivityReviewSummaryModel(
+                            platform=p,
+                            owner=o,
+                            repo=r,
+                            pr_number=stats.pr_number,
+                            review_count=stats.count,
+                            avg_review_ms=stats.duration_ms / stats.count,
+                            last_reviewed_at=stats.last_reviewed_at,
+                            comments=stats.comments,
+                            blockers=stats.blockers,
+                            warnings=stats.warnings,
+                            suggestions=stats.suggestions,
+                            categories=sorted(stats.categories),
                         )
-            finally:
-                store.close()
-        except Exception:
-            logger.warning("Failed to aggregate review rounds for %s/%s", o, r, exc_info=True)
+                    )
 
     return ActivityResponse(
-        events=events, repos=repo_slugs, queue_prs=queue_prs, review_summaries=review_summaries
+        total=len(latest_matching.keys() | active_titles.keys()),
+        events=events,
+        repos=repo_slugs,
+        queue_prs=queue_prs,
+        review_summaries=review_summaries,
     )
 
 
 @router.get("/api/stats/review-queue", response_model=ReviewQueueStatsModel)
-def get_review_queue_stats() -> ReviewQueueStatsModel:
+def get_review_queue_stats(
+    start: float | None = None, end: float | None = None, timezone: str | None = None
+) -> ReviewQueueStatsModel:
     queue = AutoReviewStore(_api._app_db)
     disabled = _api._app_db.disabled_repository_keys()
-    waiting = set()
-    running = set()
+    waiting: set[ReviewPRKey] = set()
+    running: set[ReviewPRKey] = set()
     for key, _title, state in queue.active_rounds():
         if RepositoryKey(*key[:3]) not in disabled:
             (running if state == "running" else waiting).add(key)
@@ -319,7 +502,9 @@ def get_review_queue_stats() -> ReviewQueueStatsModel:
     count = 0
     total = 0.0
     now = time.time()
-    for platform, owner, repo, rounds, seconds in queue.recent_wait_totals(now - 86400, now):
+    window = dates(start, end, timezone)
+    bounds = (window.start, window.end) if window else (now - 86400, now)
+    for platform, owner, repo, rounds, seconds in queue.recent_wait_totals(*bounds):
         if RepositoryKey(platform, owner, repo) not in disabled:
             count += rounds
             total += seconds
@@ -332,147 +517,65 @@ def get_review_queue_stats() -> ReviewQueueStatsModel:
 
 
 @router.get("/api/stats", response_model=OrgStatsModel)
-def get_org_stats(period: str = "") -> OrgStatsModel:
+def get_org_stats(
+    period: str = "",
+    start: float | None = None,
+    end: float | None = None,
+    timezone: str | None = None,
+) -> OrgStatsModel:
     """Aggregate stats across all repos, optionally filtered by period."""
-    since = _period_to_since(period) if period else None
-
+    window = dates(start, end, timezone)
+    bounds = window or Dates(_period_to_since(period) or 0, MAX_EPOCH, ZoneInfo("UTC"))
+    points, duration, files = _metrics(bounds, "month", fill=False)
+    count = sum(p.reviews for p in points)
+    comments = sum(p.comments for p in points)
+    categories: dict[str, int] = {}
+    for point in points:
+        for name, value in point.categories.items():
+            categories[name] = categories.get(name, 0) + value
+    agg_stats = ReviewStatsModel(
+        total_reviews=count,
+        total_comments=comments,
+        total_blockers=sum(p.blockers for p in points),
+        total_warnings=sum(p.warnings for p in points),
+        total_suggestions=sum(p.suggestions for p in points),
+        total_files_reviewed=files,
+        total_lines_changed=sum(p.lines_changed for p in points),
+        total_tokens=sum(p.tokens_used for p in points),
+        avg_duration_ms=duration // count if count else 0,
+        categories=categories,
+        avg_comments_per_pr=round(comments / count, 1) if count else 0,
+    )
     repos = _api._app_db.list_visible_repos()
     total_repos = len(repos)
     total_files = 0
-    agg_stats: dict = {
-        "total_reviews": 0,
-        "total_comments": 0,
-        "total_blockers": 0,
-        "total_warnings": 0,
-        "total_suggestions": 0,
-        "total_files_reviewed": 0,
-        "total_lines_changed": 0,
-        "total_tokens": 0,
-        "avg_duration_ms": 0,
-        "categories": {},
-        "avg_comments_per_pr": 0.0,
-    }
-    duration_sum = 0
-    review_count = 0
-
-    for repo_record in repos:
-        try:
-            store = IndexStore.open(
-                repo_record.owner, repo_record.repo, platform=repo_record.platform
-            )
+    for record in repos:
+        with closing(
+            IndexStore.open(record.owner, record.repo, platform=record.platform, strict=True)
+        ) as store:
             total_files += len(store.all_paths())
-            stats = store.get_review_stats(since=since)
-            agg_stats["total_reviews"] += stats["total_reviews"]
-            agg_stats["total_comments"] += stats["total_comments"]
-            agg_stats["total_blockers"] += stats["total_blockers"]
-            agg_stats["total_warnings"] += stats["total_warnings"]
-            agg_stats["total_suggestions"] += stats["total_suggestions"]
-            agg_stats["total_files_reviewed"] += stats["total_files_reviewed"]
-            agg_stats["total_lines_changed"] += stats["total_lines_changed"]
-            agg_stats["total_tokens"] += stats["total_tokens"]
-            for cat, cnt in stats.get("categories", {}).items():
-                agg_stats["categories"][cat] = agg_stats["categories"].get(cat, 0) + cnt
-            if stats["total_reviews"] > 0:
-                duration_sum += stats["avg_duration_ms"] * stats["total_reviews"]
-                review_count += stats["total_reviews"]
-            store.close()
-        except Exception:
-            logger.warning(
-                "Failed to read stats for %s/%s", repo_record.owner, repo_record.repo, exc_info=True
-            )
 
-    agg_stats["avg_duration_ms"] = int(duration_sum / review_count) if review_count > 0 else 0
-    agg_stats["avg_comments_per_pr"] = (
-        round(agg_stats["total_comments"] / review_count, 1) if review_count > 0 else 0.0
-    )
-
-    # Get relationship counts
-    total_edges = 0
-    total_groups = 0
-    try:
-        with _open_relationships() as rs:
-            edges = rs.resolve_edges(batch_refs=True)
-            total_edges = len(edges)
-            total_groups = len(rs.group_repos(rs.repos, edges=edges))
-    except Exception:
-        pass
+    with _open_relationships() as rs:
+        edges = rs.resolve_edges(batch_refs=True)
+        total_edges = len(edges)
+        total_groups = len(rs.group_repos(rs.repos, edges=edges))
 
     return OrgStatsModel(
         total_repos=total_repos,
         total_files=total_files,
         total_edges=total_edges,
         total_groups=total_groups,
-        review_stats=ReviewStatsModel(**agg_stats),
+        review_stats=agg_stats,
     )
 
 
 @router.get("/api/stats/timeseries", response_model=list[TimeSeriesPoint])
-def get_timeseries(period: str = "day") -> list[TimeSeriesPoint]:
-    """Aggregate review metrics over time. Period: day, week, month."""
-    all_events: list[dict] = []
-
-    for repo_record in _api._app_db.list_visible_repos():
-        try:
-            store = IndexStore.open(
-                repo_record.owner, repo_record.repo, platform=repo_record.platform
-            )
-            for e in store.list_review_events(limit=500):
-                all_events.append(
-                    {
-                        "created_at": e.created_at,
-                        "comments": e.comments_posted,
-                        "blockers": e.blockers,
-                        "warnings": e.warnings,
-                        "suggestions": e.suggestions,
-                        "lines": e.lines_changed,
-                        "tokens": e.tokens_used,
-                        "categories": e.categories,
-                    }
-                )
-            store.close()
-        except Exception:
-            pass
-
-    if not all_events:
-        return []
-
-    # Bucket by period
-    from collections import defaultdict
-
-    buckets: dict[str, dict] = defaultdict(
-        lambda: {
-            "reviews": 0,
-            "comments": 0,
-            "blockers": 0,
-            "warnings": 0,
-            "suggestions": 0,
-            "lines_changed": 0,
-            "tokens_used": 0,
-            "categories": {},
-        }
-    )
-
-    for ev in all_events:
-        dt = datetime.fromtimestamp(ev["created_at"], tz=UTC)
-        if period == "month":
-            key = dt.strftime("%Y-%m")
-        elif period == "week":
-            iso_year, iso_week, _ = dt.isocalendar()
-            key = f"{iso_year}-W{iso_week:02d}"
-        else:
-            key = dt.strftime("%Y-%m-%d")
-
-        b = buckets[key]
-        b["reviews"] += 1
-        b["comments"] += ev["comments"]
-        b["blockers"] += ev["blockers"]
-        b["warnings"] += ev["warnings"]
-        b["suggestions"] += ev["suggestions"]
-        b["lines_changed"] += ev["lines"]
-        b["tokens_used"] += ev["tokens"]
-        for c in (ev["categories"] or "").split(","):
-            c = c.strip()
-            if c:
-                b["categories"][c] = b["categories"].get(c, 0) + 1
-
-    return [TimeSeriesPoint(date=k, **v) for k, v in sorted(buckets.items())]
+def get_timeseries(
+    period: Literal["day", "week", "month"] = "day",
+    start: float | None = None,
+    end: float | None = None,
+    timezone: str | None = None,
+) -> list[TimeSeriesPoint]:
+    window = dates(start, end, timezone)
+    bounds = window or Dates(0, MAX_EPOCH, ZoneInfo("UTC"))
+    return _metrics(bounds, period, fill=window is not None)[0]

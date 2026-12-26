@@ -1,14 +1,25 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react"
-import { afterEach, expect, it, vi } from "vitest"
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { afterEach, beforeEach, expect, it, vi } from "vitest"
 
 import {
   api,
   type ActivityEventModel,
   type ActivityQueuePRModel,
+  type ActivityResponse,
   type ActivityReviewSummaryModel,
 } from "@/lib/api"
 
 import { ActivityPage } from "./activity"
+
+beforeEach(() => {
+  window.sessionStorage.clear()
+  vi.stubGlobal("ResizeObserver", class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  })
+  vi.spyOn(api, "getTimeseries").mockResolvedValue([])
+})
 
 afterEach(() => {
   cleanup()
@@ -55,164 +66,154 @@ function queuePR(number: number, status: ActivityQueuePRModel["status"]): Activi
   }
 }
 
-function renderActivity(
-  events: ActivityEventModel[],
-  queue_prs: ActivityQueuePRModel[],
-  review_summaries: ActivityReviewSummaryModel[] = [],
-) {
-  vi.stubGlobal("ResizeObserver", class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  })
-  vi.spyOn(api, "getTimeseries").mockResolvedValue([])
-  vi.spyOn(api, "listActivity").mockResolvedValue({
-    events, queue_prs, review_summaries, repos: ["example/service"],
-  })
+function summary(number: number, values: Partial<ActivityReviewSummaryModel> = {}): ActivityReviewSummaryModel {
+  return {
+    ...repository,
+    ...noFindings,
+    pr_number: number,
+    review_count: 1,
+    avg_review_ms: 60_000,
+    last_reviewed_at: now - number * 60,
+    ...values,
+  }
+}
+
+function response(values: Partial<ActivityResponse>): ActivityResponse {
+  const queue_prs = values.queue_prs ?? []
+  return {
+    total: queue_prs.length,
+    events: [],
+    queue_prs,
+    review_summaries: [],
+    repos: ["example/service"],
+    ...values,
+  }
+}
+
+function renderActivity(values: Partial<ActivityResponse>) {
+  const list = vi.spyOn(api, "listActivity").mockResolvedValue(response(values))
   render(<ActivityPage />)
+  return list
 }
 
 function tableRows() {
   return within(screen.getByRole("table")).getAllByRole("row").slice(1)
 }
 
-it("shows active PRs, keeps one row per PR, and opens an empty detail panel before the first review", async () => {
-  renderActivity(
-    [review(1, 60_000), { ...review(1, 180_000), id: 10 }],
-    [{ ...queuePR(1, "In-Flight"), avg_wait_ms: 1_968_300, wait_rounds: 1 }, queuePR(2, "Waiting")],
-  )
+function rowNumbers() {
+  return tableRows().map((row) => within(row).getByText(/^#\d+$/).textContent)
+}
+
+it("keeps the server's order and shows each PR's totals for the dates", async () => {
+  renderActivity({
+    events: [review(1, 60_000), review(3, 60_000)],
+    queue_prs: [
+      queuePR(3, "Completed"),
+      queuePR(2, "Waiting"),
+      { ...queuePR(1, "In-Flight"), avg_wait_ms: 1_968_300, wait_rounds: 1 },
+    ],
+    review_summaries: [
+      summary(1, { review_count: 4, avg_review_ms: 120_000, comments: 6, blockers: 5, categories: ["bug"] }),
+      summary(3),
+    ],
+  })
 
   const inFlight = (await screen.findByText("In-Flight")).closest("tr")!
+  expect(rowNumbers()).toEqual(["#3", "#2", "#1"])
+  for (const text of ["Reviewed change 1", "4", "2m", "33m", "6", "5 blockers", "bug"]) {
+    expect(within(inFlight).getByText(text)).toBeTruthy()
+  }
   const waiting = screen.getByText("Waiting").closest("tr")!
-  expect(tableRows()).toHaveLength(2)
-  expect(within(inFlight).getByText("2m")).toBeTruthy()
-  expect(within(inFlight).getByText("33m")).toBeTruthy()
+  expect(within(waiting).getByText("Queued change 2")).toBeTruthy()
   expect(within(waiting).getByText("0")).toBeTruthy()
-  expect(within(waiting).getAllByText("—").length).toBeGreaterThan(0)
-  fireEvent.click(waiting)
-  expect(screen.getByText("No completed reviews yet.")).toBeTruthy()
 })
 
-it.each([false, true])("uses all review rounds and opens the active PR when the feed includes a round: %s", async (hasFeedRound) => {
-  const newest = review(1, 300_000)
-  const recent = { ...review(2, 420_000), files_reviewed: 2 }
-  const older = {
-    ...review(2, 60_000),
-    id: 3,
-    created_at: now - 400,
-    files_reviewed: 3,
-    comments_posted: 6,
-    blockers: 4,
-    categories: "older finding",
-  }
+it("opens the full history of a queued PR whose reviews are all outside the dates", async () => {
+  const older = { ...review(2, 60_000), created_at: now - 90 * 86400, files_reviewed: 3 }
   const details = vi.spyOn(api, "getActivityDetail").mockResolvedValue({
-    ...recent,
-    reviews: [recent, older].map((event) => ({ ...event, comments: [], reviewed_paths: [] })),
+    ...older,
+    reviews: [{ ...older, comments: [], reviewed_paths: [] }],
     replies: [],
   })
-  renderActivity(hasFeedRound ? [newest, recent] : [newest], [{
-    ...queuePR(2, "Waiting"),
-    latest_review: hasFeedRound ? null : recent,
-  }], [
-    { ...repository, ...noFindings, pr_number: 1, review_count: 1, avg_review_ms: 300_000, last_reviewed_at: newest.created_at },
-    {
-      ...repository,
-      ...noFindings,
-      pr_number: 2,
-      review_count: 2,
-      avg_review_ms: 240_000,
-      last_reviewed_at: recent.created_at,
-      comments: older.comments_posted,
-      blockers: older.blockers,
-      categories: [older.categories],
-    },
-  ])
+  renderActivity({ queue_prs: [{ ...queuePR(2, "Waiting"), latest_review: older }] })
 
-  const waiting = (await screen.findByText("Waiting")).closest("tr")!
-  expect(within(waiting).getByText("2")).toBeTruthy()
-  expect(within(waiting).getByText("4m")).toBeTruthy()
-  expect(within(waiting).getByText("6", { exact: true })).toBeTruthy()
-  expect(within(waiting).getByText("4 blockers")).toBeTruthy()
-  expect(within(waiting).getByText("older finding")).toBeTruthy()
-  expect(within(waiting).getByText("Reviewed change 2")).toBeTruthy()
-  const sort = screen.getByRole("button", { name: "Sort by Avg Review Time" })
-  fireEvent.click(sort)
-  expect(within(tableRows()[0]).getByText("#1")).toBeTruthy()
-  fireEvent.click(sort)
-  expect(within(tableRows()[0]).getByText("#2")).toBeTruthy()
-  for (const column of ["Comments", "Severity"]) {
-    fireEvent.click(screen.getByRole("button", { name: `Sort by ${column}` }))
-    expect(within(tableRows()[0]).getByText("#2")).toBeTruthy()
-  }
-
-  fireEvent.click(waiting)
-  expect(await screen.findByText("Kory reviewed 2 files")).toBeTruthy()
-  expect(screen.getByText("Kory reviewed 3 files")).toBeTruthy()
-  expect(screen.getByText(/0 tokens · 7m$/)).toBeTruthy()
-  expect(screen.getByText(/0 tokens · 1m$/)).toBeTruthy()
+  const row = (await screen.findByText("Waiting")).closest("tr")!
+  expect(within(row).getByText("Reviewed change 2")).toBeTruthy()
+  expect(within(row).getByText("0")).toBeTruthy()
+  fireEvent.click(row)
+  expect(await screen.findByText("Kory reviewed 3 files")).toBeTruthy()
   expect(details).toHaveBeenCalledWith("example", "service", 2, "github")
 })
 
-it("keeps a recently requeued PR in the time window and handles an empty detail response", async () => {
-  const prior = { ...review(1, 3000), created_at: now - 7200 }
-  vi.spyOn(api, "getActivityDetail").mockResolvedValue({ ...prior, reviews: [], replies: [] })
-  renderActivity([prior, { ...review(2, 5000), created_at: now - 7200 }], [queuePR(1, "Waiting")])
-  await screen.findByText("Waiting")
-  const scrollIntoView = Element.prototype.scrollIntoView
-  Element.prototype.scrollIntoView = vi.fn()
-  try {
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Activity time window" }), { key: "ArrowDown" })
-    fireEvent.click(await screen.findByRole("option", { name: "Last hour" }))
-  } finally {
-    Element.prototype.scrollIntoView = scrollIntoView
-  }
-  expect(tableRows()).toHaveLength(1)
-  fireEvent.click(tableRows()[0])
-  expect(await screen.findByText("No timeline recorded.")).toBeTruthy()
+it.each([
+  ['API error 404: {"detail":"No reviews for this PR"}', "No completed reviews yet."],
+  ["API error 500: broken", "Couldn't load the timeline: API error 500: broken"],
+])("tells a PR with no reviews apart from a failed read: %s", async (message, shown) => {
+  vi.spyOn(api, "getActivityDetail").mockRejectedValue(new Error(message))
+  renderActivity({ queue_prs: [queuePR(1, "Waiting")] })
+  fireEvent.click((await screen.findByText("Waiting")).closest("tr")!)
+  expect(await screen.findByText(shown)).toBeTruthy()
 })
 
-it("opens with the most recently queued PR first", async () => {
-  renderActivity(
-    [review(1, 60_000), review(2, 60_000), review(3, 60_000)],
-    [
-      { ...queuePR(1, "Completed"), last_queued_at: now - 900 },
-      { ...queuePR(2, "Completed"), last_queued_at: now - 300 },
-      { ...queuePR(3, "Completed"), last_queued_at: now - 600 },
-    ],
+it("asks the server for each page and sort, and shows the true total", async () => {
+  const list = renderActivity({ total: 1234, queue_prs: [queuePR(1, "Completed")] })
+  await screen.findByText("1–1 of 1234 PRs")
+  const dateWindow = list.mock.lastCall![0].dateWindow
+  expect(list).toHaveBeenLastCalledWith({
+    dateWindow, page: 1, limit: 20, sort: "last_queued", direction: "desc", q: undefined, repo: undefined,
+  })
+  expect(api.getTimeseries).toHaveBeenLastCalledWith("day", dateWindow)
+
+  fireEvent.click(screen.getByRole("button", { name: "Next page" }))
+  expect(await screen.findByText("21–21 of 1234 PRs")).toBeTruthy()
+  expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ dateWindow, page: 2 }))
+
+  const sort = screen.getByRole("button", { name: "Sort by Avg Wait Time" })
+  fireEvent.click(sort)
+  expect(list).toHaveBeenLastCalledWith(
+    expect.objectContaining({ page: 1, sort: "avg_wait", direction: "desc" }),
   )
-  await screen.findByRole("table")
+  fireEvent.click(sort)
+  expect(list).toHaveBeenLastCalledWith(
+    expect.objectContaining({ page: 1, sort: "avg_wait", direction: "asc" }),
+  )
 
-  expect(tableRows().map((row) => within(row).getByText(/^#\d+$/).textContent)).toEqual(["#2", "#3", "#1"])
+  fireEvent.change(screen.getByLabelText("Search activity"), { target: { value: "parser" } })
+  await waitFor(() =>
+    expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, q: "parser" })),
+  )
 })
 
-it("sorts all three timing columns before paging and keeps missing values last in either direction", async () => {
-  const events = Array.from({ length: 21 }, (_, index) => review(index + 1, (index + 1) * 1000))
-  const queue = events.map(({ pr_number }) => ({
-    ...queuePR(pr_number, "Completed"),
-    avg_wait_ms: pr_number * 2000,
-    wait_rounds: 1,
-  }))
-  renderActivity(events, [...queue, queuePR(22, "Waiting")])
+it("moves back to the last page when the list shrinks", async () => {
+  const list = renderActivity({ total: 45, queue_prs: [queuePR(1, "Completed")] })
+  await screen.findByText("Page 1 / 3")
+  fireEvent.click(screen.getByRole("button", { name: "Next page" }))
+  fireEvent.click(screen.getByRole("button", { name: "Next page" }))
+  await screen.findByText("41–41 of 45 PRs")
+
+  list.mockImplementation(async ({ page }) =>
+    response({ total: 25, queue_prs: page > 2 ? [] : [queuePR(1, "Completed")] }),
+  )
+  fireEvent.click(screen.getByRole("button", { name: "Refresh activity" }))
+  expect(await screen.findByText("21–21 of 25 PRs")).toBeTruthy()
+  expect(screen.getByText("Page 2 / 2")).toBeTruthy()
+})
+
+it("uses the dates saved by the other page, and hides old rows when new dates fail to load", async () => {
+  const saved = { preset: "custom", from: "2026-03-01", to: "2026-03-02" }
+  window.sessionStorage.setItem("kory.date-window", JSON.stringify(saved))
+  const list = renderActivity({ queue_prs: [queuePR(1, "Completed")] })
   await screen.findByRole("table")
+  expect(list.mock.lastCall![0].dateWindow).toMatchObject({
+    start: new Date(2026, 2, 1).getTime() / 1000,
+    end: new Date(2026, 2, 3).getTime() / 1000,
+  })
 
-  for (const [heading, descending, ascending] of [
-    ["Avg Wait Time", "#21", "#1"],
-    ["Avg Review Time", "#21", "#1"],
-    ["Last Queued At", "#1", "#22"],
-  ]) {
-    const sort = screen.getByRole("button", { name: `Sort by ${heading}` })
-    fireEvent.click(sort)
-    expect(within(tableRows()[0]).getByText(descending)).toBeTruthy()
-    fireEvent.click(sort)
-    expect(within(tableRows()[0]).getByText(ascending)).toBeTruthy()
-  }
-
-  for (const heading of ["Avg Wait Time", "Avg Review Time"]) {
-    const sort = screen.getByRole("button", { name: `Sort by ${heading}` })
-    for (let direction = 0; direction < 2; direction++) {
-      fireEvent.click(sort)
-      fireEvent.click(screen.getByRole("button", { name: "Next page" }))
-      expect(within(tableRows().at(-1)!).getByText("Waiting")).toBeTruthy()
-    }
-  }
+  list.mockRejectedValue(new Error("list down"))
+  vi.mocked(api.getTimeseries).mockRejectedValue(new Error("series down"))
+  fireEvent.change(screen.getByLabelText("End date"), { target: { value: "2026-03-05" } })
+  fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+  expect(await screen.findByText("Couldn't load activity: list down")).toBeTruthy()
+  expect(await screen.findByText("Couldn't load the chart: series down")).toBeTruthy()
+  expect(screen.queryByRole("table")).toBeNull()
 })

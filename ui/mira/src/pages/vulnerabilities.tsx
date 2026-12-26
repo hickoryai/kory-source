@@ -121,8 +121,8 @@ function groupVulns(vulns: OrgVulnerabilityModel[]): VulnGroup[] {
 
 export function VulnerabilitiesPage() {
   useDocumentTitle("Vulnerabilities")
-  const { data: vulns, loading } = useAsync<OrgVulnerabilityModel[]>(
-    () => api.listOrgVulnerabilities().catch(() => []),
+  const { data: vulns, loading, error } = useAsync<OrgVulnerabilityModel[]>(
+    () => api.listOrgVulnerabilities(),
     [],
   )
 
@@ -161,6 +161,8 @@ export function VulnerabilitiesPage() {
               <CardTitle className="text-base">
                 {loading ? (
                   <Skeleton className="h-5 w-40" />
+                ) : error ? (
+                  "Open advisories"
                 ) : (
                   `${total} open ${total === 1 ? "advisory" : "advisories"}`
                 )}
@@ -195,6 +197,10 @@ export function VulnerabilitiesPage() {
                 </div>
               ))}
             </div>
+          ) : error ? (
+            <p role="alert" className="px-6 py-4 text-sm text-destructive">
+              Couldn't load vulnerabilities: {error}
+            </p>
           ) : total === 0 ? (
             <div className="flex flex-col items-center gap-2 px-6 py-12 text-center">
               <ShieldAlert className="h-8 w-8 text-muted-foreground" />

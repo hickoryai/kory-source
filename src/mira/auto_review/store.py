@@ -769,16 +769,21 @@ class AutoReviewStore:
             )
             return [((p, o, r, n), title, state) for p, o, r, n, title, state in cur.fetchall()]
 
-    def queue_activity(self, keys: list[ReviewPRKey]) -> dict[ReviewPRKey, QueueActivity]:
+    def queue_activity(
+        self, keys: list[ReviewPRKey], bounds: tuple[float, float] | None = None
+    ) -> dict[ReviewPRKey, QueueActivity]:
         """Summarize all known rounds for the requested PRs using the unique key prefix."""
         activity = {}
+        wait = _WAIT_SECONDS
+        if bounds:
+            wait = f"CASE WHEN started_at >= ? AND started_at < ? THEN {wait} END"
         with self._cursor() as cur:
             for offset in range(0, len(keys), 200):
                 by_repo: dict[tuple[str, str, str], list[int]] = {}
                 for platform, owner, repo, number in keys[offset : offset + 200]:
                     by_repo.setdefault((platform, owner, repo), []).append(number)
                 predicates = []
-                params: list[str | int] = []
+                params: list[str | int | float] = list(bounds * 2) if bounds else []
                 for repo_key, numbers in by_repo.items():
                     placeholders = ", ".join("?" for _ in numbers)
                     predicates.append(
@@ -790,8 +795,8 @@ class AutoReviewStore:
                     "SELECT platform, owner, repo, pr_number, "  # noqa: S608
                     "MAX(CASE WHEN state = 'running' THEN 1 ELSE 0 END), "
                     "MAX(CASE WHEN state = 'queued' THEN 1 ELSE 0 END), "
-                    "MAX(created_at), COUNT(" + _WAIT_SECONDS + "), "
-                    "AVG(" + _WAIT_SECONDS + ") "
+                    "MAX(created_at), COUNT(" + wait + "), "
+                    "AVG(" + wait + ") "
                     f"FROM {_REQUEST_HISTORY} AS history WHERE {where} "
                     "GROUP BY platform, owner, repo, pr_number",
                     tuple(params),
@@ -858,7 +863,7 @@ class AutoReviewStore:
             cur.execute(
                 "SELECT platform, owner, repo, COUNT(" + _WAIT_SECONDS + "), "
                 "SUM(" + _WAIT_SECONDS + ") "
-                f"FROM {_REQUEST_HISTORY} AS history WHERE started_at >= ? AND started_at <= ? "
+                f"FROM {_REQUEST_HISTORY} AS history WHERE started_at >= ? AND started_at < ? "
                 "GROUP BY platform, owner, repo",
                 (since, until),
             )

@@ -17,6 +17,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { api, type RepoListItem } from "@/lib/api"
 import { useAuth } from "@/lib/auth"
 import { useDocumentTitle } from "@/lib/hooks"
+import { localDate } from "@/lib/local-time"
 
 const repoKey = (repo: RepoListItem) => `${repo.platform}:${repo.owner}/${repo.repo}`
 
@@ -166,7 +167,7 @@ export function ReposPage() {
                       </p>
                       <p className="text-sm text-muted-foreground">{r.owner} · {r.platform}</p>
                       <p className="text-xs text-muted-foreground">
-                        {r.last_indexed ? `Indexed ${r.last_indexed.slice(0, 10)}` : "Not indexed"}
+                        {r.last_indexed ? `Indexed ${localDate(r.last_indexed)}` : "Not indexed"}
                       </p>
                     </div>
                     <div className="ml-auto flex items-center gap-2">

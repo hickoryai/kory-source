@@ -26,21 +26,12 @@ const LONG = new Intl.DateTimeFormat("en-US", {
   year: "numeric",
   timeZone: "UTC",
 })
-const EASTERN = new Intl.DateTimeFormat("en-US", {
-  month: "short",
-  day: "numeric",
-  timeZone: "America/New_York",
-})
 
 /** A due date is a calendar date (``2026-12-12``), shown as written. */
 export function dueDate(iso: string | undefined, long = false): string {
   if (!iso) return ""
   const d = new Date(`${iso.slice(0, 10)}T00:00:00Z`)
   return Number.isNaN(d.getTime()) ? iso : (long ? LONG : SHORT).format(d)
-}
-
-export function eventDate(epoch: number | undefined): string {
-  return epoch && epoch > 0 ? EASTERN.format(new Date(epoch * 1000)) : ""
 }
 
 export const PILL = "inline-flex items-center whitespace-nowrap rounded-full px-2 py-px text-[11px]"

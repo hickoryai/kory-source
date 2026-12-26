@@ -9,6 +9,7 @@ import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -119,7 +120,7 @@ def _open_activity_store(
         if not platforms:
             raise HTTPException(status_code=404, detail="Repository not found")
         selected = min(platforms, key=lambda p: PLATFORM_PREFERENCE.get(p, 99))
-    store = IndexStore.open(owner, repo, platform=selected)
+    store = IndexStore.open(owner, repo, platform=selected, strict=True)
     try:
         yield store, selected
     finally:
@@ -290,7 +291,7 @@ class ActivityQueuePRModel(BaseModel):
     pr_number: int
     pr_title: str = ""
     status: ReviewStatus
-    last_queued_at: float
+    last_queued_at: float | None
     wait_rounds: int
     avg_wait_ms: float | None
     latest_review: ActivityEventModel | None = None
@@ -312,6 +313,7 @@ class ActivityReviewSummaryModel(BaseModel):
 
 
 class ActivityResponse(BaseModel):
+    total: int = 0
     events: list[ActivityEventModel]
     repos: list[str]
     queue_prs: list[ActivityQueuePRModel] = Field(default_factory=list)
@@ -968,7 +970,8 @@ class ContributorDetailModel(BaseModel):
     contributor: ContributorListItem
     heatmap: list[HeatmapDay]
     repos: list[ContributorRepoBreakdown]
-    quality: ReviewQuality
+    # None when a repository's index could not be read: a partial sum would look true.
+    quality: ReviewQuality | None
 
 
 class ContributionWindow(BaseModel):
@@ -1091,11 +1094,52 @@ async def refresh_contributors_repo(
     return {"status": "refreshing"}
 
 
+def _contributor_quality(login: str, since: float | None) -> ReviewQuality | None:
+    """Sum review quality over every visible repo's IndexStore, or None if any read fails."""
+    q = {"reviews": 0, "blockers": 0, "warnings": 0, "suggestions": 0}
+    accepted = rejected = 0
+    for repo_record in _app_db.list_visible_repos():
+        try:
+            store = IndexStore.open(
+                repo_record.owner, repo_record.repo, platform=repo_record.platform, strict=True
+            )
+            try:
+                rq = store.get_review_quality_by_author(login, since=since)
+                fq = store.get_feedback_quality_by_author(login)
+            finally:
+                store.close()
+        except Exception:
+            logger.warning(
+                "Failed to read contributor quality for %s/%s",
+                repo_record.owner,
+                repo_record.repo,
+                exc_info=True,
+            )
+            return None
+        for key in q:
+            q[key] += rq[key]
+        accepted += fq["accepted"]
+        rejected += fq["rejected"]
+    total_fb = accepted + rejected
+    return ReviewQuality(
+        **q,
+        feedback_accepted=accepted,
+        feedback_rejected=rejected,
+        accept_rate=round(accepted / total_fb, 3) if total_fb else 0.0,
+    )
+
+
 @router.get("/api/contributors/{login}", response_model=ContributorDetailModel)
-def get_contributor(login: str, request: Request, period: str = "") -> ContributorDetailModel:
-    """One contributor's aggregated stats, 365-day heatmap, per-repo breakdown,
-    and Mira review-quality signal (the quality fan-out mirrors /api/stats). Admin only."""
+def get_contributor(
+    login: str, request: Request, period: str = "", tz: str = "UTC"
+) -> ContributorDetailModel:
+    """One contributor's aggregated stats, 365-day heatmap in the ``tz`` time zone,
+    per-repo breakdown, and Mira review-quality signal. Admin only."""
     _require_admin(request)
+    try:
+        zone = ZoneInfo(tz)
+    except (KeyError, ValueError, OSError) as exc:
+        raise HTTPException(status_code=422, detail=f"Unknown time zone: {tz!r}") from exc
     contributor = _app_db.get_contributor_by_login("github", login)
     if contributor is None:
         raise HTTPException(status_code=404, detail=f"Contributor {login} not found")
@@ -1119,8 +1163,8 @@ def get_contributor(login: str, request: Request, period: str = "") -> Contribut
         deletions=totals["deletions"],
     )
 
-    # 365-day heatmap window ending today (UTC).
-    today = datetime.now(tz=UTC).date()
+    # 365-day heatmap window ending today, in the viewer's zone.
+    today = datetime.now(tz=zone).date()
     start_day = (today - timedelta(days=364)).strftime("%Y-%m-%d")
     end_day = today.strftime("%Y-%m-%d")
     heatmap = [
@@ -1132,7 +1176,7 @@ def get_contributor(login: str, request: Request, period: str = "") -> Contribut
             prs_merged=d.prs_merged,
             reviews=d.reviews,
         )
-        for d in _app_db.get_contributor_days(contributor.id, start_day, end_day)
+        for d in _app_db.get_contributor_days(contributor.id, start_day, end_day, tz)
     ]
 
     repos = [
@@ -1140,41 +1184,7 @@ def get_contributor(login: str, request: Request, period: str = "") -> Contribut
         for b in _app_db.get_contributor_repo_breakdown(contributor.id, since=since)
     ]
 
-    # Review-quality lives per-repo in IndexStore; fan out like /api/stats.
-    q = {"reviews": 0, "blockers": 0, "warnings": 0, "suggestions": 0}
-    accepted = rejected = 0
-    for repo_record in _app_db.list_visible_repos():
-        try:
-            store = IndexStore.open(
-                repo_record.owner, repo_record.repo, platform=repo_record.platform
-            )
-            try:
-                rq = store.get_review_quality_by_author(contributor.external_login, since=since)
-                fq = store.get_feedback_quality_by_author(contributor.external_login)
-            finally:
-                store.close()
-            for key in q:
-                q[key] += rq[key]
-            accepted += fq["accepted"]
-            rejected += fq["rejected"]
-        except Exception:
-            logger.warning(
-                "Failed to read contributor quality for %s/%s",
-                repo_record.owner,
-                repo_record.repo,
-                exc_info=True,
-            )
-    total_fb = accepted + rejected
-    quality = ReviewQuality(
-        reviews=q["reviews"],
-        blockers=q["blockers"],
-        warnings=q["warnings"],
-        suggestions=q["suggestions"],
-        feedback_accepted=accepted,
-        feedback_rejected=rejected,
-        accept_rate=round(accepted / total_fb, 3) if total_fb else 0.0,
-    )
-
+    quality = _contributor_quality(contributor.external_login, since)
     return ContributorDetailModel(contributor=item, heatmap=heatmap, repos=repos, quality=quality)
 
 

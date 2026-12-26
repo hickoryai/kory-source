@@ -43,7 +43,11 @@ export function ContributorDetailPage() {
   const { login } = useParams<{ login: string }>()
   const { data, loading, error } = useAsync(() => api.getContributor(login!), [login])
   // Review responsiveness for this person (leads the page).
-  const { data: reviewers } = useAsync(() => api.getReviewers(30).catch(() => []), [login])
+  const {
+    data: reviewers,
+    loading: reviewersLoading,
+    error: reviewersError,
+  } = useAsync(() => api.getReviewers(30), [login])
 
   if (loading) {
     return (
@@ -72,9 +76,12 @@ export function ContributorDetailPage() {
 
   const { contributor: c, heatmap, repos, quality } = data
   const initials = c.login.slice(0, 2).toUpperCase()
-  const acceptPct = Math.round(quality.accept_rate * 100)
+  const acceptPct = Math.round((quality?.accept_rate ?? 0) * 100)
   const maxRepoCommits = Math.max(1, ...repos.map((r) => r.commits))
   const me = (reviewers ?? []).find((r) => r.reviewer === c.login)
+  // A count that has not been read is unknown, not zero.
+  const reviewerCount = (n: number | undefined) =>
+    reviewersLoading || reviewersError ? "—" : (n ?? 0)
 
   return (
     <div className="space-y-6 p-6">
@@ -107,16 +114,17 @@ export function ContributorDetailPage() {
           Reviewing
         </p>
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-          <Stat label="Pending reviews" value={me?.pending ?? 0} />
+          <Stat label="Pending reviews" value={reviewerCount(me?.pending)} />
           <Stat
             label="Median response"
             value={
               me?.median_response_secs == null ? "—" : `~${fmtDuration(me.median_response_secs)}`
             }
           />
-          <Stat label="Reviews given (30d)" value={me?.reviews ?? 0} />
+          <Stat label="Reviews given (30d)" value={reviewerCount(me?.reviews)} />
           <Stat label="Reviews given (all time)" value={c.reviews.toLocaleString()} />
         </div>
+        {reviewersError && <p className="text-sm text-destructive">{reviewersError}</p>}
       </div>
 
       {/* Authoring — secondary */}
@@ -137,7 +145,7 @@ export function ContributorDetailPage() {
       <Card>
         <CardHeader>
           <CardTitle>Contribution activity</CardTitle>
-          <CardDescription>Commits, PRs, and reviews over the last year</CardDescription>
+          <CardDescription>Commits, PRs, and reviews over the last year, in your local time</CardDescription>
         </CardHeader>
         <CardContent className="overflow-x-auto">
           <ContributionHeatmap days={heatmap} />
@@ -204,24 +212,32 @@ export function ContributorDetailPage() {
             <CardDescription>How Kory&apos;s reviews landed on their PRs</CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
-            <div className="grid grid-cols-3 gap-4">
-              <Stat label="Blockers raised" value={quality.blockers.toLocaleString()} />
-              <Stat label="Warnings raised" value={quality.warnings.toLocaleString()} />
-              <Stat label="Suggestions" value={quality.suggestions.toLocaleString()} />
-            </div>
-            <div className="rounded-lg border p-4">
-              <div className="flex items-baseline justify-between">
-                <p className="text-sm font-medium">Feedback accept rate</p>
-                <p className="text-sm tabular-nums text-muted-foreground">
-                  {quality.feedback_accepted}/
-                  {quality.feedback_accepted + quality.feedback_rejected} accepted
-                </p>
-              </div>
-              <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-muted">
-                <div className="h-full bg-primary" style={{ width: `${acceptPct}%` }} />
-              </div>
-              <p className="mt-1 text-xs text-muted-foreground">{acceptPct}% accepted</p>
-            </div>
+            {quality ? (
+              <>
+                <div className="grid grid-cols-3 gap-4">
+                  <Stat label="Blockers raised" value={quality.blockers.toLocaleString()} />
+                  <Stat label="Warnings raised" value={quality.warnings.toLocaleString()} />
+                  <Stat label="Suggestions" value={quality.suggestions.toLocaleString()} />
+                </div>
+                <div className="rounded-lg border p-4">
+                  <div className="flex items-baseline justify-between">
+                    <p className="text-sm font-medium">Feedback accept rate</p>
+                    <p className="text-sm tabular-nums text-muted-foreground">
+                      {quality.feedback_accepted}/
+                      {quality.feedback_accepted + quality.feedback_rejected} accepted
+                    </p>
+                  </div>
+                  <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-muted">
+                    <div className="h-full bg-primary" style={{ width: `${acceptPct}%` }} />
+                  </div>
+                  <p className="mt-1 text-xs text-muted-foreground">{acceptPct}% accepted</p>
+                </div>
+              </>
+            ) : (
+              <p className="text-sm text-destructive">
+                Some repositories could not be read, so these counts are not shown.
+              </p>
+            )}
           </CardContent>
         </Card>
       </div>

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 
+from pydantic import BaseModel
+
 from mira.dashboard import api as _api
 from mira.dashboard.api import (
     OrgVulnerabilityModel,
@@ -14,6 +16,14 @@ from mira.dashboard.api import (
 )
 from mira.dashboard.repository_scope import open_visible_store
 from mira.db.url import is_server
+
+
+class PackageSearchPage(BaseModel):
+    """The first packages of a search, with the true totals of the whole search."""
+
+    hits: list[PackageSearchHit]
+    total: int
+    repositories: int
 
 
 @router.get(
@@ -64,19 +74,18 @@ def get_vulnerabilities_summary() -> VulnerabilitySummary:
 
 
 @router.get("/api/vulnerabilities", response_model=list[OrgVulnerabilityModel])
-def list_org_vulnerabilities(limit: int = 1000) -> list[OrgVulnerabilityModel]:
+def list_org_vulnerabilities() -> list[OrgVulnerabilityModel]:
     """List every open vulnerability across the org."""
     db_url = os.environ.get("DATABASE_URL", "")
-    capped = max(1, min(limit, 5000))
     excluded = _api._app_db.disabled_repository_keys()
     if is_server(db_url):
         from mira.index.pg_store import list_vulnerabilities_org_wide
 
-        rows = list_vulnerabilities_org_wide(db_url, limit=capped, excluded=excluded)
+        rows = list_vulnerabilities_org_wide(db_url, limit=None, excluded=excluded)
     else:
         from mira.index.store import list_vulnerabilities_org_wide_sqlite
 
-        rows = list_vulnerabilities_org_wide_sqlite(limit=capped, excluded=excluded)
+        rows = list_vulnerabilities_org_wide_sqlite(limit=None, excluded=excluded)
     return [
         OrgVulnerabilityModel(
             platform=r.get("platform", "github"),
@@ -96,14 +105,15 @@ def list_org_vulnerabilities(limit: int = 1000) -> list[OrgVulnerabilityModel]:
     ]
 
 
-@router.get("/api/packages/search", response_model=list[PackageSearchHit])
+@router.get("/api/packages/search", response_model=PackageSearchPage | list[PackageSearchHit])
 def search_packages(
     name: str | None = None,
     version: str | None = None,
     kind: str | None = None,
     is_dev: bool | None = None,
     limit: int = 500,
-) -> list[PackageSearchHit]:
+    totals: bool = False,
+) -> PackageSearchPage | list[PackageSearchHit]:
     """Find every occurrence of a package/version across the org. Most
     valuable for security incident response ("which repos use lodash@4.17.20
     after this CVE?") and upgrade audits.
@@ -111,6 +121,9 @@ def search_packages(
     Dedupes by ``(owner, repo, kind, name)`` preferring lockfile rows over
     manifest rows so the same package isn't shown twice (e.g. ``click 8.3.1``
     from ``uv.lock`` plus ``click >=8.1`` from ``pyproject.toml``).
+
+    ``limit`` cuts only the returned ``hits``. ``total`` and ``repositories``
+    count every match, so the dedupe runs over all rows before the cut.
     """
     from mira.index.manifests import _is_lockfile_path
 
@@ -126,7 +139,7 @@ def search_packages(
             version=version,
             kind=kind,
             is_dev=is_dev,
-            limit=capped_limit,
+            limit=None,
             excluded=excluded,
         )
     else:
@@ -137,7 +150,7 @@ def search_packages(
             version=version,
             kind=kind,
             is_dev=is_dev,
-            limit=capped_limit,
+            limit=None,
             excluded=excluded,
         )
 
@@ -152,4 +165,12 @@ def search_packages(
             and not _is_lockfile_path(existing.get("file_path", ""))
         ):
             deduped[key] = r
-    return [PackageSearchHit(**r) for r in deduped.values()]
+    matches = list(deduped.values())
+    hits = [PackageSearchHit(**r) for r in matches[:capped_limit]]
+    if not totals:
+        return hits
+    return PackageSearchPage(
+        hits=hits,
+        total=len(matches),
+        repositories=len({(platform, owner, repo) for platform, owner, repo, _, _ in deduped}),
+    )

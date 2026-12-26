@@ -23,7 +23,8 @@ function level(total: number): number {
   return 4
 }
 
-// UTC 'YYYY-MM-DD' — must match the backend's event_day bucketing exactly.
+// The grid walks calendar days as UTC midnights, so daylight saving changes never
+// skip or repeat a cell. The keys match the local days the server returns.
 function ymdUTC(d: Date): string {
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(
     d.getUTCDate(),
@@ -34,6 +35,8 @@ interface Cell {
   key: string
   date: Date
   day: HeatmapDay | null
+  /** False for the days that only fill up the first and last week columns. */
+  inRange: boolean
 }
 
 export function ContributionHeatmap({ days }: { days: HeatmapDay[] }) {
@@ -42,9 +45,10 @@ export function ContributionHeatmap({ days }: { days: HeatmapDay[] }) {
     const totalContribs = days.reduce((sum, d) => sum + d.total, 0)
 
     const now = new Date()
-    const end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()))
+    const end = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()))
     const start = new Date(end)
     start.setUTCDate(start.getUTCDate() - 364)
+    const firstDay = new Date(start)
     // Back up to Sunday so the first column is a full week.
     start.setUTCDate(start.getUTCDate() - start.getUTCDay())
 
@@ -56,7 +60,12 @@ export function ContributionHeatmap({ days }: { days: HeatmapDay[] }) {
       const week: Cell[] = []
       for (let i = 0; i < 7; i++) {
         const key = ymdUTC(cursor)
-        week.push({ key, date: new Date(cursor), day: byDay.get(key) ?? null })
+        week.push({
+          key,
+          date: new Date(cursor),
+          day: byDay.get(key) ?? null,
+          inRange: cursor >= firstDay && cursor <= end,
+        })
         cursor.setUTCDate(cursor.getUTCDate() + 1)
       }
       // Month label appears on the column where a new month first shows up.
@@ -101,6 +110,7 @@ export function ContributionHeatmap({ days }: { days: HeatmapDay[] }) {
           {columns.map((week, ci) => (
             <div key={ci} className="flex flex-col gap-1">
               {week.map((cell) => {
+                if (!cell.inRange) return <div key={cell.key} className="h-3 w-3" />
                 const t = cell.day?.total ?? 0
                 const title = `${t} contribution${t === 1 ? "" : "s"} on ${cell.key}`
                 return (
