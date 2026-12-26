@@ -95,7 +95,8 @@ function ScopeControl({
         </Button>
       </div>
       <p className="mt-1.5 text-xs text-muted-foreground">
-        Only its owner and admins see a Personal decision. Everyone sees the others.
+        A Personal decision is visible to its owner, their agents, and admins signed in to this page. A Repository
+        or Organization decision is visible to everyone who can already read its source.
       </p>
     </>
   )

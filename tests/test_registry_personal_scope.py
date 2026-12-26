@@ -367,6 +367,31 @@ def test_the_source_evidence_of_a_personal_decision_is_private(world):
         assert rest(client, "GET", url, None, OWNER).status_code == 200
 
 
+def test_evidence_that_began_in_a_personal_decision_is_not_opened_by_a_shared_link(world):
+    """No writer links it today. The rule holds for one that would."""
+    reg, client = world["reg"], client_of(world["reg"])
+    oid = add_personal(world)
+    [(evidence_id, *_)] = reg.db.execute(
+        "SELECT evidence_id FROM registry_attributions WHERE object_id = ? LIMIT 1", (oid,)
+    )
+    store = ProvenanceStore(reg)
+    began = store.revision(evidence_id)
+    assert (began["source_system"], began["source_id"].partition(":")[0]) == ("registry", oid)
+    quote = began["original_text"]
+    store.add_decision_evidence(
+        world["bot"],
+        evidence_id,
+        role="support",
+        quote=quote,
+        start=0,
+        end=len(quote),
+        corpus_id="",
+    )
+    url = f"/api/registry/evidence/{evidence_id}"
+    assert rest(client, "GET", url, None).status_code == 404
+    assert rest(client, "GET", url, None, OWNER).status_code == 200
+
+
 def test_a_plan_check_treats_a_cited_personal_decision_as_missing(world):
     from mira.registry import text_checks
     from mira.registry.decision_evidence import Evidence
@@ -1037,6 +1062,64 @@ def during(monkeypatch, reg: Registry, method: str, other: Registry, action):
             if thread.ident is not None:
                 thread.join()
     assert thread.ident is not None
+
+
+def _handed_over(reg: Registry, monkeypatch) -> tuple[list, object]:
+    """The scopes at each handoff to the import worker, and the pass's own judge."""
+    from mira.llm import kory
+    from mira.registry import owner_corrections
+    from mira.registry.import_work import ImportWorkStore
+    from mira.registry.owner_corrections import OwnerCorrections
+
+    async def ask(transport):
+        return await transport({"timeout": 1, "body": {}})
+
+    monkeypatch.setattr(kory, "KoryProvider", lambda config, *, transport, relay: transport)
+    monkeypatch.setattr(
+        owner_corrections, "seat_judge", lambda transport: lambda new, old: ask(transport)
+    )
+    sent: list = []
+
+    def enqueue(self, *_):
+        sent.append({row[0] for row in reg.db.execute("SELECT scope FROM registry_decisions")})
+        raise RuntimeError("the worker has the text")
+
+    monkeypatch.setattr(ImportWorkStore, "enqueue", enqueue)
+    passes = OwnerCorrections(reg, access=rp.operator(), model="m-1")
+    return sent, passes._transport_judge({"run_id": "run_x", "corpus_id": rp.CORPUS})
+
+
+@pytest.mark.parametrize("which", [0, 1])
+def test_a_decision_made_personal_is_not_handed_to_an_import_worker(world, monkeypatch, which):
+    reg = world["reg"]
+    pair = [put(reg, "Reports open in a tab"), put(reg, "Reports open in a window")]
+    sent, judge = _handed_over(reg, monkeypatch)
+    with pytest.raises(Exception, match="the worker has the text"):
+        asyncio.run(judge(*pair))
+    assert len(sent) == 1
+    reg.set_scope(pair[which]["id"], "personal", PERSON, mine())
+    with pytest.raises(Exception, match="became personal"):
+        asyncio.run(judge(*pair))
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("which", [0, 1])
+def test_a_scope_change_waits_for_a_handoff_to_an_import_worker(world, monkeypatch, which):
+    from mira.registry.import_work import ImportWorkStore
+
+    reg = world["reg"]
+    with another_server(reg) as other:
+        pair = [put(reg, "Reports open in a tab"), put(reg, "Reports open in a window")]
+        oid = pair[which]["id"]
+        sent, judge = _handed_over(reg, monkeypatch)
+        hide = lambda: other.set_scope(oid, "personal", PERSON, mine())  # noqa: E731
+        with (
+            during(monkeypatch, ImportWorkStore, "enqueue", other, hide),
+            pytest.raises(Exception, match="the worker has the text"),
+        ):
+            asyncio.run(judge(*pair))
+        assert len(sent) == 1 and "personal" not in sent[0]
+        assert reg.get(oid)["scope"] == "personal"
 
 
 @pytest.mark.parametrize("replace", ["supersede", "correct", "resolve_conflict"])

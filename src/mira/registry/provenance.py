@@ -968,7 +968,9 @@ class ProvenanceStore:
         return rev
 
     def _only_of_hidden_personal(self, rev: dict, access: AccessContext | None) -> bool:
-        """Whether a revision is about somebody else's Personal decision and none ``access`` reads."""
+        """Whether a revision began in somebody else's Personal decision, or is about one
+        and none that ``access`` reads."""
+        origin = ""
         ids = {
             row[0]
             for row in self.db.execute(
@@ -978,8 +980,12 @@ class ProvenanceStore:
             )
         }
         if rev["source_system"] == "registry":
-            ids.add(str(rev["source_id"]).partition(":")[0])
-        about = self.registry._get_many(ids - {""}).values()
+            origin = str(rev["source_id"]).partition(":")[0]
+            ids.add(origin)
+        found = self.registry._get_many(ids - {""})
+        if origin in found and not _access.personal_visible(found[origin], access):
+            return True
+        about = found.values()
         return any(not _access.personal_visible(obj, access) for obj in about) and not any(
             _access.visible(obj, access) for obj in about
         )

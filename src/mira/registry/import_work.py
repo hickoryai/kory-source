@@ -10,6 +10,7 @@ import asyncio
 import json
 import time
 import uuid
+from contextlib import nullcontext
 from typing import Any
 
 from mira.registry.access import AccessDenied, current_policy, operator_context, require_import
@@ -318,7 +319,9 @@ class ImportWorkStore:
             )
             return bool(rows)
 
-    def transport(self, run_id: str, corpus_id: str, deadline):
+    def transport(self, run_id: str, corpus_id: str, deadline, handoff=nullcontext):
+        """Completes through an import worker. ``handoff()`` is held while the text is queued."""
+
         async def complete(request: dict) -> dict:
             from mira.llm.kory import RouterTransportError
 
@@ -327,9 +330,10 @@ class ImportWorkStore:
                 if deadline() is not None
                 else float(request["timeout"]) * 2 + 60
             )
-            work_id = self.enqueue(
-                run_id, corpus_id, request["body"], time.time() + max(0, remaining)
-            )
+            with handoff():
+                work_id = self.enqueue(
+                    run_id, corpus_id, request["body"], time.time() + max(0, remaining)
+                )
             try:
                 while True:
                     row = self.get(work_id)

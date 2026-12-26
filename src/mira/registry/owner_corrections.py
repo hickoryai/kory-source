@@ -36,6 +36,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from mira.registry.access import (
@@ -43,6 +44,7 @@ from mira.registry.access import (
     AccessContext,
     AccessDenied,
     CorpusPolicy,
+    is_personal,
     require_import,
 )
 from mira.registry.conflicts import Judge, public_judge, seat_judge
@@ -183,6 +185,7 @@ class OwnerCorrections:
                 rows = self.db.execute(
                     "SELECT id FROM registry_decisions WHERE corpus_id = ? AND source_system = ? "
                     # A review worker's seat judges these, on another person's computer.
+                    # ``_still_shared`` tests it again when the text is handed over.
                     f"AND {SHARED_SQL} "
                     "AND id > ? ORDER BY id LIMIT ?",
                     (corpus_id, source, last, self.page_size),
@@ -327,7 +330,8 @@ class OwnerCorrections:
 
         def still(fresh_new: dict, fresh_old: dict) -> bool:
             # Re-decide on the locked rows: the author may have changed meanwhile.
-            return identity.is_owner(fresh_new) and (
+            shared = not is_personal(fresh_new) and not is_personal(fresh_old)
+            return (shared and identity.is_owner(fresh_new)) and (
                 self.outcome(verdict, identity.is_owner(fresh_old), fresh_old)[0] == outcome
             )
 
@@ -366,6 +370,22 @@ class OwnerCorrections:
 
     # ── running ───────────────────────────────────────────────────────
 
+    @staticmethod
+    def _to_judge(new: dict, identity: OwnerIdentity) -> bool:
+        live = new["status"] in LIVE_STATUSES and not is_personal(new)
+        return live and identity.is_owner(new)
+
+    def _became_personal(self, new: dict, old: dict) -> bool:
+        return any(is_personal(self.registry.get(obj["id"])) for obj in (new, old))
+
+    @contextmanager
+    def _still_shared(self, new: dict, old: dict) -> Iterator[None]:
+        """Hold both decisions' scope while their text goes to another person's worker."""
+        with self.registry._object_locks((new["id"], old["id"])):
+            if self._became_personal(new, old):
+                raise AccessDenied("a decision of this pair became personal")
+            yield
+
     def _transport_judge(self, run: dict) -> Judge:
         """The existing judge on a worker-answered seat of this admitted run."""
         from mira.config import load_config
@@ -385,7 +405,10 @@ class OwnerCorrections:
             provider = KoryProvider(
                 config,
                 transport=ImportWorkStore(self.registry).transport(
-                    run["run_id"], run["corpus_id"], lambda: end
+                    run["run_id"],
+                    run["corpus_id"],
+                    lambda: end,
+                    lambda: self._still_shared(new, existing),
                 ),
                 relay=False,
             )
@@ -402,7 +425,7 @@ class OwnerCorrections:
         for _, ids in self._pages(policy.corpus_id, {}):
             for oid in ids:
                 new = self.registry.get(oid)
-                if new["status"] not in LIVE_STATUSES or not identity.is_owner(new):
+                if not self._to_judge(new, identity):
                     continue
                 counts["owner_records"] += 1
                 counts["pairs_to_judge"] += sum(
@@ -487,7 +510,7 @@ class OwnerCorrections:
     ) -> bool:
         """Judge one record if it is a live owner record. Returns whether it was."""
         new = self.registry.get(oid)
-        if new["status"] not in LIVE_STATUSES or not identity.is_owner(new):
+        if not self._to_judge(new, identity):
             return False
         skipped: Counter[str] = Counter()
         for pairs in self.pair_batches(new, mode, skipped):
@@ -501,6 +524,11 @@ class OwnerCorrections:
                 if _mode(current) != mode or current.owner_identities != identity.owner:
                     raise AccessDenied("owner_corrections changed; start a new run")
                 for old, verdict in zip(pairs, verdicts, strict=True):
+                    if self._became_personal(new, old):
+                        # Not sent, or its verdict is dropped. The next run leaves it out.
+                        counts["pairs_changed"] += 1
+                        retry.append(f"{new['id']} vs {old['id']}")
+                        continue
                     if isinstance(verdict, Exception):
                         counts["judge_failures"] += 1
                         errors.append(f"judge failed on {new['id']} vs {old['id']}: {verdict}")

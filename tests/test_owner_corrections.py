@@ -637,6 +637,53 @@ def test_a_record_that_changes_author_while_judged_is_not_retired(reg):
     assert (rel["target_id"], rel["status"]) == (agent["id"], "active")
 
 
+def _make_personal(reg, object_id: str) -> None:
+    reg.db.execute(
+        "UPDATE registry_decisions SET scope = 'personal', scope_owner = ? WHERE id = ?",
+        (OWNER_EMAIL, object_id),
+    )
+
+
+@pytest.mark.parametrize("which", ["new", "old"])
+@pytest.mark.parametrize("mode", ["apply", "preview"])
+@pytest.mark.parametrize("author_kind", ["agent", "human"])
+def test_a_record_made_personal_while_judged_changes_nothing(reg, which, mode, author_kind):
+    rp.install(manifest(mode))
+    old = imported(
+        reg, "Cache tokens.", source="linear", who=MATE_LINEAR, at=100, author_kind=author_kind
+    )
+    new = imported(reg, "Do not cache tokens.", source="linear", who=OWNER_LINEAR, at=200)
+    judge = Judge()
+
+    async def becomes_personal(later, existing):
+        _make_personal(reg, {"new": new, "old": old}[which]["id"])
+        return await judge(later, existing)
+
+    run(reg, becomes_personal)
+    assert len(judge.calls) == 1
+    assert reg.get(old["id"])["status"] == "recorded"
+    assert not reg.relationships(new["id"], direction="out")
+    assert preview_counts(reg, rp.CORPUS) == {}
+    run(reg, judge)
+    assert len(judge.calls) == 1  # The next run does not read it.
+
+
+def test_a_record_made_personal_after_its_page_was_read_is_not_judged(reg, monkeypatch):
+    imported(reg, "Cache tokens.", source="linear", who=OWNER_LINEAR, at=100)
+    new = imported(reg, "Do not cache tokens.", source="linear", who=OWNER_LINEAR, at=200)
+    pages = OwnerCorrections._pages
+
+    def then_personal(self, *args):
+        for page in pages(self, *args):
+            _make_personal(reg, new["id"])
+            yield page
+
+    monkeypatch.setattr(OwnerCorrections, "_pages", then_personal)
+    judge = Judge()
+    run(reg, judge)
+    assert not judge.calls
+
+
 def test_a_refused_conflict_link_is_recorded_and_the_pass_goes_on(reg, monkeypatch):
     mate = imported(
         reg, "Use queue A.", source="linear", who=MATE_LINEAR, at=100, status="recorded"

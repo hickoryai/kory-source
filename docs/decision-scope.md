@@ -80,7 +80,8 @@ decisions recorded meanwhile were not compared with it. Each change adds a
 
 A scope change holds the locks of the decision and of every decision it replaced
 or that replaced it. Recording a replacement or evidence holds the locks of all
-the decisions it names. These writes take locks in one order: decisions by id,
+the decisions it names. So does the owner-correction pass while it hands two
+decisions to an import worker, which gets only shared ones. These writes take locks in one order: decisions by id,
 then the lock for replacement links or the evidence records by id. An import locks
 its rows in the order it reads them. If the two block each other, one is rolled
 back and starts again.
