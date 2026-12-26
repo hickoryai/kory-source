@@ -81,6 +81,7 @@ ROADMAP_TABLES = (
     "roadmap_snapshots",
     "roadmap_imports",
     "roadmap_events",
+    "roadmap_feed_receipts",
 )
 
 

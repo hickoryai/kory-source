@@ -1071,9 +1071,9 @@ Tests: `tests/test_rules_resolve.py`, `test_rules_mirror.py`,
 
 A finding that cannot proceed without a person's decision is a Blocker. The
 reviewer marks it with `decision_required` on `submit_review`; a decision row
-judged `contradicted-without-approval` (with no human approval) becomes one
-too, at the confidence the reviewer gave that row (none given is shown as
-"not given", never made up). A repository-check rule that calls for a
+judged `contradicted-without-approval`, or `extrapolates` for behavior no person
+asked for or approved, becomes one too, at the confidence the reviewer gave that
+row (none given is shown as "not given", never made up). A repository-check rule that calls for a
 person's decision is marked the same way. All take one path: a Blocker never
 turned into a HUMAN ATTENTION note and never dropped by the noise filter, the
 dedupe or the critic. Its posted text never opens a line with
@@ -1084,8 +1084,13 @@ thing: HUMAN ATTENTION is information that does not block;
 `decision_required` is the only way to say a person must decide before
 merge. One with no diff line is posted on the nearest changed line of its
 file, else the first changed line of the diff, and names its true place.
-Informational notes, ordinary findings and new-behavior rows are unchanged.
-This reverses the earlier rule that decision rows never block.
+Informational notes and ordinary findings are unchanged. A new-behavior finding
+names no earlier decision, so its disposition is `needs_owner`. A check that did
+not finish posts only the contradictions it proved. The packaged printer also
+writes both kinds as Blockers, for a review that posts one body; the automatic
+review drops that text and posts each once, inline.
+This reverses the earlier rules that decision rows, and then new-behavior rows,
+never block.
 
 Each required finding has a finding id fixed before anchoring (two findings
 on one line stay distinct; an exact duplicate gets a derived id), printed as
@@ -1358,6 +1363,17 @@ A child of a linked ticket counts on that item.
   `migrations/047_roadmap_link_time.sql` (new):
   `roadmap_work_links.linked_at`.
 - `roadmap_read.py`, `roadmap_import.py` and the work packet page call or show it.
+
+## Roadmap proof and values (HAI-16535)
+
+Proof of use and measured values sent to the Roadmap.
+
+- `src/mira/registry/roadmap_feed.py` and `migrations/048_roadmap_feed.sql`
+  (new).
+- `roadmap_read.py`, `roadmap_write.py`, `roadmap_import.py`, `roadmap_tools.py`,
+  `mcp.py` and `__init__.py` call it or read its columns.
+- `dashboard/auth.py`: the two routes verify their own token, as
+  `observe-merge` does.
 
 ## Roadmap foundation (HAI-16527)
 

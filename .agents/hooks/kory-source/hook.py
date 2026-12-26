@@ -4,7 +4,7 @@
 Every agent CLI runs this file from its own settings, with the event's JSON on
 stdin. ``guard`` and ``scratch_copies`` check a tool call before it runs.
 ``saved_rules`` checks a turn before it ends. ``text_checks`` holds an unchecked plan
-or ticket, and notes a plan report without its check result. An error in
+or ticket, and a plan report without its true check result. An error in
 ``text_checks`` refuses the offer or filing it looked at. Any other error lets the
 agent go on. Codex sends the same JSON as Claude Code, so
 its settings name it where the difference matters.

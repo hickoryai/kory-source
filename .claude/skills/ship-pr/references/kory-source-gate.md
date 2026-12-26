@@ -65,13 +65,19 @@ Prose that says "warning" is not a badge.
 Two kinds of row never block, whatever their badge. The waiter does not count them and
 does not wake for them:
 
-- **A decision row.** It is in the Decisions section, or in an older comment titled
+- **A decision note.** It is in the Decisions section, or in an older comment titled
   `Contradicts a human decision`, `Extrapolates without a human approval` or
   `Contradicts what a human said`, or one that says `FYI — for the author`.
 - **A finding that opens with `HUMAN ATTENTION:`**.
 
 Apply the owner's recorded rules, fix what you can, and list the rest for your user. Do
 not push only to clear such a row, and never ask a person to reply to the bot.
+
+The note is not counted because the same change has its own inline Blocker, and that one
+blocks. It is titled `This change departs from an earlier decision` or `New behavior nobody
+asked for`. Remove the change, or ask your user. When they decide to keep it, reply on the
+finding with the id of their live decision and why it covers the change. An agent's record,
+a coordinator's answer and a merge never settle it.
 
 ## The 30 minutes
 

@@ -4,10 +4,10 @@ The seat uses the installed review instructions with optional repository
 context from the pull request's base commit. This module prints
 the answer in the Decisions section as short plain-language notes: one note
 per behavior change, with person names, calendar dates and source links.
-A change that contradicts an earlier decision with no approval also becomes
-a required-decision finding: a Blocker a person must settle
-(``mira.registry.required_decisions``). Other notes never block. It writes
-no registry objects.
+A change that contradicts an earlier decision, or adds behavior no person asked
+for or approved, also becomes a required-decision finding: a Blocker that stays
+until the change is removed or a person's decision covers it
+(``mira.registry.required_decisions``). It writes no registry objects.
 
 The pass never holds a review back. It has a time limit, retries included, and
 a limit on the text it sends. When it cannot finish, for any reason, the review
@@ -391,10 +391,10 @@ async def _attach(
         """Keep the conflicts of a valid answer, whatever happens to the pass after it."""
         _check_submission(payload, reads, submit)
         if reads.context_read:
-            run.proved = required_comments(payload)
+            run.proved = required_comments(payload, finished=False)
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(_add_sources, payload, registry)
-                run.proved = required_comments(payload)
+                run.proved = required_comments(payload, finished=False)
         _check_verdicts(payload)
 
     try:
@@ -429,7 +429,7 @@ async def _attach(
     result.comments = [*result.comments, *comments]
     if comments:
         section += (
-            "\n\nA change above departs from an earlier decision with no approval. "
+            "\n\nNo person approved a change above. "
             "It is posted as a Blocker that a person must settle."
         )
     result.decisions_section = section
@@ -1065,22 +1065,13 @@ def format_decisions(payload: Any) -> tuple[str, str]:
 
     Each behavior change prints as one plain-language note. A conflict with an
     earlier decision prints the decision note. A change nobody asked for prints
-    the new-behavior note. A change a person asked for prints nothing. Notes
-    never block and never name registry ids or verdicts.
+    the new-behavior note. A change a person asked for prints nothing. The
+    findings are the same changes as Blockers, for a review that posts one body.
+    Neither names registry ids or verdicts.
     """
     if not _is_review(payload):
         return UNCHECKED, ""
-    conflicts: list[dict[str, Any]] = []
-    additions: list[dict[str, Any]] = []
-    for item in payload["rows"]:
-        row = item if isinstance(item, dict) else {}
-        verdict = _one_line(row.get("verdict"))
-        if verdict in _CONFLICT_VERDICTS:
-            _merge_conflict(conflicts, row)
-        elif verdict in _NEW_BEHAVIOR_VERDICTS and _is_new_behavior(row):
-            _merge_addition(additions, row)
-    taken = {note["key"] for note in conflicts}
-    additions = [note for note in additions if note["key"] not in taken]
+    conflicts, additions = _notes(payload["rows"])
     notes = [_conflict_note(note) for note in conflicts]
     notes.extend(_addition_note(note) for note in additions)
     lines = ["## Decisions", ""]
@@ -1088,7 +1079,30 @@ def format_decisions(payload: Any) -> tuple[str, str]:
         lines.append("No decision changes.")
     else:
         lines.append("\n\n".join(notes))
-    return "\n".join(lines), ""
+    findings = [
+        _blocker(note, _CONFLICT_TITLE, _conflict_facts(note), _CONFLICT_REMEDY)
+        for note in conflicts
+    ]
+    findings.extend(
+        _blocker(note, _ADDITION_TITLE, _addition_facts(note), _ADDITION_REMEDY)
+        for note in additions
+    )
+    return "\n".join(lines), "\n\n".join(findings)
+
+
+def _notes(rows: list[Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The conflicts and the unrequested additions of ``rows``, one per behavior change."""
+    conflicts: list[dict[str, Any]] = []
+    additions: list[dict[str, Any]] = []
+    for item in rows:
+        row = item if isinstance(item, dict) else {}
+        verdict = _one_line(row.get("verdict"))
+        if verdict in _CONFLICT_VERDICTS:
+            _merge_conflict(conflicts, row)
+        elif verdict in _NEW_BEHAVIOR_VERDICTS and _is_new_behavior(row):
+            _merge_addition(additions, row)
+    taken = {note["key"] for note in conflicts}
+    return conflicts, [note for note in additions if note["key"] not in taken]
 
 
 _CONFLICT_VERDICTS = frozenset({"contradicted-without-approval"})
@@ -1121,6 +1135,11 @@ _HARD_BREAK = "  \n"
 _NOT_DESCRIBED = "The review did not describe this change in plain words."
 _NO_FACTS = "someone (name not recorded)"
 _UNNAMED_PERSON = "a person (name not recorded)"
+_NO_PLACE = "the pull request as a whole"
+_CONFLICT_TITLE = "This change departs from an earlier decision"
+_CONFLICT_REMEDY = "Follow the earlier decision, or have a person decide to change it."
+_ADDITION_TITLE = "New behavior nobody asked for"
+_ADDITION_REMEDY = "Remove this behavior, or have a person decide to keep it."
 
 
 def _is_new_behavior(row: dict[str, Any]) -> bool:
@@ -1148,6 +1167,7 @@ def _merge_conflict(notes: list[dict[str, Any]], row: dict[str, Any]) -> None:
             "behavior": behavior,
             "earlier": [earlier],
             "chooser": _conflict_chooser(row),
+            "row": row,
         }
     )
 
@@ -1168,28 +1188,40 @@ def _merge_addition(notes: list[dict[str, Any]], row: dict[str, Any]) -> None:
             "behavior": behavior,
             "chooser": _addition_chooser(row),
             "closest": [closest] if closest else [],
+            "row": row,
         }
     )
 
 
 def _conflict_note(note: dict[str, Any]) -> str:
-    lines = [
-        "\u2139\ufe0f Decision note (for information, does not block)",
+    title = "\u2139\ufe0f Decision note (blocks the merge until settled)"
+    return _HARD_BREAK.join([title, *_conflict_facts(note)])
+
+
+def _conflict_facts(note: dict[str, Any]) -> list[str]:
+    return [
         f"What this PR changes: {note['behavior'] or _NOT_DESCRIBED}",
+        *(f"Earlier decision: {text}" for text in note["earlier"]),
+        f"Who chose this PR's version: {note['chooser'] or 'not recorded'}",
     ]
-    lines.extend(f"Earlier decision: {text}" for text in note["earlier"])
-    lines.append(f"Who chose this PR's version: {note['chooser'] or 'not recorded'}")
-    return _HARD_BREAK.join(lines)
 
 
 def _addition_note(note: dict[str, Any]) -> str:
-    lines = [
-        "\u2139\ufe0f New behavior nobody asked for (does not block)",
+    title = "\u2139\ufe0f New behavior nobody asked for (blocks the merge until settled)"
+    return _HARD_BREAK.join([title, *_addition_facts(note)])
+
+
+def _addition_facts(note: dict[str, Any]) -> list[str]:
+    return [
         f"What this PR adds: {note['behavior'] or _NOT_DESCRIBED}",
         f"Chosen by: {note['chooser'] or 'not recorded'}",
+        *(f"Closest thing a person asked for: {text}" for text in note["closest"]),
     ]
-    lines.extend(f"Closest thing a person asked for: {text}" for text in note["closest"])
-    return _HARD_BREAK.join(lines)
+
+
+def _blocker(note: dict[str, Any], title: str, facts: list[str], remedy: str) -> str:
+    place = _clean(note["row"].get("file_anchor")) or _NO_PLACE
+    return "\n".join([_BADGE, place, title, "", _HARD_BREAK.join(facts), "", remedy])
 
 
 def _behavior(row: dict[str, Any]) -> str:
@@ -1369,61 +1401,68 @@ def _anchor_of(row: dict[str, Any]) -> tuple[str, int]:
     return match.group("path"), max(1, int(match.group("line")))
 
 
-def required_comments(payload: Any) -> list[ReviewComment]:
-    """One required-decision Blocker per change that contradicts an earlier decision.
+def _confidence(row: dict[str, Any]) -> float:
+    """The reviewer's own confidence. None given is 0, shown as "not given"; never made up."""
+    value = row.get("confidence")
+    if isinstance(value, int | float) and not isinstance(value, bool) and 0 <= value <= 1:
+        return float(value)
+    return 0.0
+
+
+def _required(
+    row: dict[str, Any], title: str, facts: list[str], remedy: str, decision_id: str = ""
+) -> ReviewComment:
+    path, line = _anchor_of(row)
+    return ReviewComment(
+        path=path,
+        line=line,
+        end_line=None,
+        severity=Severity.BLOCKER,
+        category="other",
+        title=title,
+        body="\n".join([*facts, "", remedy]),
+        confidence=_confidence(row),
+        source_pass="decisions",
+        decision_required=True,
+        decision_id=decision_id,
+    )
+
+
+def required_comments(payload: Any, *, finished: bool = True) -> list[ReviewComment]:
+    """One required-decision Blocker per change that no person approved.
+
+    That is a change that contradicts an earlier decision, or new behavior nobody
+    asked for. A check that did not finish may not have read the decision that asks
+    for new behavior, so it reports contradictions only.
 
     Printer text (an older base script's FYI line or badge) is never posted.
-    The finding is built from the rows: what changes, the earlier decision and
-    who chose this version. ``finish_review`` anchors it on a diff line.
+    The finding is built from the rows. ``finish_review`` anchors it on a diff line.
     """
     if not _is_review(payload):
         return []
-    comments: list[ReviewComment] = []
-    seen: set[str] = set()
-    for item in payload["rows"]:
-        row = item if isinstance(item, dict) else {}
-        if _one_line(row.get("verdict")) not in _CONFLICT_VERDICTS:
-            continue
-        if row.get("approval") == "human":
-            continue
-        behavior = _behavior(row)
-        earlier = _source_text(_earlier(row), with_in=True)
-        key = _behavior_key(behavior) if behavior else "\0" + earlier
-        if key in seen:
-            continue
-        seen.add(key)
-        chooser = _conflict_chooser(row) or "not recorded"
-        path, line = _anchor_of(row)
-        confidence = row.get("confidence")
-        comments.append(
-            ReviewComment(
-                path=path,
-                line=line,
-                end_line=None,
-                severity=Severity.BLOCKER,
-                category="other",
-                title="This change departs from an earlier decision",
-                body="\n".join(
-                    [
-                        f"What this PR changes: {behavior or _NOT_DESCRIBED}",
-                        f"Earlier decision: {earlier}",
-                        f"Who chose this PR's version: {chooser}",
-                        "",
-                        "Follow the earlier decision, or have a person decide to change it.",
-                    ]
-                ),
-                # The reviewer's own confidence. None given is 0, shown as
-                # "not given"; a value is never made up.
-                confidence=(
-                    float(confidence)
-                    if isinstance(confidence, int | float)
-                    and not isinstance(confidence, bool)
-                    and 0 <= confidence <= 1
-                    else 0.0
-                ),
-                source_pass="decisions",
-                decision_required=True,
-                decision_id=_one_line(row.get("decision_id")),
-            )
+    rows = [
+        row
+        for row in payload["rows"]
+        if isinstance(row, dict)
+        and not (
+            _one_line(row.get("verdict")) in _CONFLICT_VERDICTS and row.get("approval") == "human"
+        )
+    ]
+    conflicts, additions = _notes(rows)
+    comments = [
+        _required(
+            note["row"],
+            _CONFLICT_TITLE,
+            _conflict_facts(note),
+            _CONFLICT_REMEDY,
+            _one_line(note["row"].get("decision_id")),
+        )
+        for note in conflicts
+    ]
+    if finished:
+        # The nearest decision does not cover the behavior, so the finding names none.
+        comments.extend(
+            _required(note["row"], _ADDITION_TITLE, _addition_facts(note), _ADDITION_REMEDY)
+            for note in additions
         )
     return comments

@@ -253,6 +253,30 @@ describe("Milestones and the work packet", () => {
     expect(document.querySelector("input, textarea, select")).toBeNull()
   })
 
+  it("keeps the passing records when a newer week is below the level", async () => {
+    const content = {
+      week: "2031-04-14",
+      brands_needed: 2,
+      uses_needed: 5,
+      brands_passed: 1,
+      records: [{ on: "2031-04-13", used_by: "2 brands", met: true, source: "log" }],
+    }
+    const parts = PACKET.parts.map((p) => (p.number === 8 ? { ...p, content } : p))
+    vi.spyOn(roadmapApi, "packet").mockResolvedValue({ ...PACKET, parts })
+    mount("/roadmap?packet=dl-shelf")
+    expect(await screen.findByText(/1 brand reached 5 uses/)).toBeTruthy()
+    expect(screen.getByText(/2 brands \(level passed\)/)).toBeTruthy()
+  })
+
+  it("claims no level where none is set", async () => {
+    const parts = PACKET.parts.map((p) => (p.number === 8 ? { ...p, content: { records: [], brands_used: ["North"] } } : p))
+    const item = { ...SHELF, shipped_on: "2031-04-01", last_proof: null }
+    vi.spyOn(roadmapApi, "packet").mockResolvedValue({ ...PACKET, item, parts })
+    mount("/roadmap?packet=dl-shelf")
+    expect(await screen.findByText("Seen, no level set")).toBeTruthy()
+    expect(screen.queryByText(/below the level/)).toBeNull()
+  })
+
   it("marks inherited and added-later tickets and counts them", async () => {
     const tickets = [
       { ticket: "LIB-1", title: "Shelf list", status: "done", inherited_from: null, added_later: false },

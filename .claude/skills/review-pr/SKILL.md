@@ -49,7 +49,7 @@ Run the gate pass on that diff. Run the opinion pass on that same diff only when
 
 ## 3. Read approved decisions
 
-Do this before you look for defects. Follow `references/decisions.md` for this pass's frozen diff. That file calls the investigate skill's review mode. Do not compare decisions in this skill. Print that file's Decisions section in this pass's body. The gate pass includes it. The opinion pass includes it. The self-review pass does not print it in its body, because that body goes into the PR description. The self-review pass still runs the check and shows the notes in chat for the author.
+Do this before you look for defects. Follow `references/decisions.md` for this pass's frozen diff. That file calls the investigate skill's review mode. Do not compare decisions in this skill. Print that file's Decisions section in this pass's body. The gate pass includes it. The opinion pass includes it. The self-review pass does not print it in its body, because that body goes into the PR description. The self-review pass still runs the check and shows the notes and their Blockers in chat for the author.
 
 ## 4. Review
 
@@ -57,9 +57,9 @@ Follow `references/rubric.md` on the frozen diff. Print one body per pass, using
 
 For gate and self-review, also apply the extra review checks that the repository's instructions name, as `references/rubric.md` says.
 
-The decision notes from `references/decisions.md` stay in the Decisions section. Each is a short plain-language note: a decision note or a new-behavior note. They are not review comments. They have no severity badge. Findings stay empty. The rubric does not drop them. They never block. The coding agent tells its user about them before it merges. The agent does not wait.
+The decision notes from `references/decisions.md` stay in the Decisions section. Each is a short plain-language note: a decision note or a new-behavior note. The printer also writes a Blocker for each one. The rubric drops neither. The Blocker stays until the change is removed or a person's live decision covers it. The coding agent asks its user when it wants to keep the change.
 
-A `HUMAN ATTENTION:` finding never blocks either, whatever its badge. The coding agent applies the owner's recorded rules, fixes what it can, and lists the rest in its report. It never asks a person to reply to the bot.
+A `HUMAN ATTENTION:` finding never blocks, whatever its badge. The coding agent applies the owner's recorded rules, fixes what it can, and lists the rest in its report. It never asks a person to reply to the bot.
 
 The footer names the model that served this session. A different serving model is the review. Record that model. Do not reject it, discard it, or treat it as an error.
 

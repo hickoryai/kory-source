@@ -3,13 +3,14 @@
 
 import type { ReactNode } from "react"
 
-import { roadmapApi, type Item, type Packet, type Ticket } from "@/lib/api/roadmap"
+import { roadmapApi, type Item, type Packet, type Proof as ProofData, type Ticket } from "@/lib/api/roadmap"
 import { useAsync } from "@/lib/hooks"
 
 import { Actions } from "./roadmap-actions"
 import { itemSubject } from "./roadmap-chat"
-import { BRIEF_WORDS, dated, fmt, plural, useRoadmap, type Tone } from "./roadmap-model"
+import { BRIEF_WORDS, dated, fmt, levelText, plural, useRoadmap, type Tone } from "./roadmap-model"
 import { Glyph, Icon, Lifeline, Pick, VerdictCell } from "./roadmap-parts"
+import { UseReport } from "./roadmap-report"
 
 const FILLED_BY = [
   "The owner. Agents draft the questions.",
@@ -114,7 +115,15 @@ function Conditions({ content }: { content: Content }) {
   const rows = [
     ["Result", text(content.result)],
     ["Journey", text(content.journey)],
-    ["Proof check", [text(content.proof_check), text(content.proof_level)].filter(Boolean).join(" ")],
+    [
+      "Proof check",
+      [
+        text(content.proof_check),
+        levelText({ level: text(content.proof_level), brands_needed: content.proof_brands as number | null, uses_needed: content.proof_uses as number | null }),
+      ]
+        .filter(Boolean)
+        .join(" "),
+    ],
     ["Outcome check", text(content.outcome_check)],
   ].filter(([, value]) => value)
   return (
@@ -275,24 +284,62 @@ function UserTest({ content, shipped }: { content: Content; shipped: boolean }) 
   )
 }
 
-function Proof({ content, item }: { content: Content; item: Item }) {
+function Rollout({ roadmap, content, item }: { roadmap: string; content: Content; item: Item }) {
   const { asOf } = useRoadmap()
-  const records = list<{ on: string; used_by: string; met: boolean; source: string }>(content.records)
+  const proof = content as Partial<ProofData>
+  const records = proof.records ?? []
+  const used = proof.brands_used ?? []
+  const total = proof.brands_total ?? 0
+  const level = levelText(proof)
+  const lines = (shown: typeof records) =>
+    shown.map((r, i) => (
+      <span key={i} style={{ display: "block" }}>
+        {fmt(r.on, asOf)}: {r.used_by || "seen"} ({r.met ? "level passed" : "below the level"})
+      </span>
+    ))
   return (
     <>
-      <Line name="Level to pass">{text(content.level) || <span className="c-mut">Not defined yet</span>}</Line>
-      <Line name="Usage">
-        {records.length
-          ? records.map((r, i) => (
-              <span key={i} style={{ display: "block" }}>
-                {fmt(r.on, asOf)}: {r.used_by || "seen"} ({r.met ? "level passed" : "below the level"})
+      <Line name="Level to pass">
+        {level || <span className="c-mut">Not defined yet</span>}
+        {!proof.brands_needed && <span className="c-mut"> No numbers are set, so no weekly record counts.</span>}
+      </Line>
+      <Line name="Brands using it">
+        {used.length || total ? (
+          <>
+            {total ? `${used.length} of ${total}` : used.length}
+            {total > 0 && (
+              <span className="pips" style={{ gridTemplateColumns: `repeat(${Math.min(total, 24)},1fr)` }}>
+                {Array.from({ length: total }, (_, i) => (
+                  <i key={i} className={i < used.length ? "y" : ""} />
+                ))}
               </span>
-            ))
-          : "No usage yet"}
+            )}
+            {used.length > 0 && <span className="c-mut">{total ? "" : ": "}{used.join(", ")}</span>}
+          </>
+        ) : (
+          "None yet"
+        )}
+      </Line>
+      <Line name="Usage">
+        {proof.week && proof.brands_needed && proof.uses_needed ? (
+          <>
+            Week of {fmt(proof.week, asOf)}: {plural(proof.brands_passed ?? 0, "brand")} reached {plural(proof.uses_needed, "use")}.{" "}
+            {proof.brands_needed} needed.
+            {/* An earlier passing record can still hold the item In use. */}
+            {(proof.brands_passed ?? 0) < proof.brands_needed && lines(records.filter((r) => r.met))}
+          </>
+        ) : records.length ? (
+          lines(records)
+        ) : proof.week ? (
+          `Used in the week of ${fmt(proof.week, asOf)}`
+        ) : (
+          "No usage yet"
+        )}
       </Line>
       <Line name="Last seen">
-        {item.shipped_on ? (item.last_proof ? fmt(item.last_proof, asOf) : "Never") : "Not shipped"}
+        {!item.shipped_on ? "Not shipped" : item.last_proof ? fmt(item.last_proof, asOf) : used.length ? (proof.brands_needed ? "Seen, below the level" : "Seen, no level set") : "Never"}
       </Line>
+      <UseReport roadmap={roadmap} item={item.key} brands={proof.brands ?? []} asOf={asOf} />
     </>
   )
 }
@@ -305,7 +352,7 @@ const BODIES = [
   (c: Content) => <Setup content={c} />,
   (c: Content) => <Steps content={c} />,
   (c: Content, item: Item) => <UserTest content={c} shipped={!!item.shipped_on} />,
-  (c: Content, item: Item) => <Proof content={c} item={item} />,
+  (c: Content, item: Item, roadmap: string) => <Rollout roadmap={roadmap} content={c} item={item} />,
 ]
 
 function jump(number: number) {
@@ -423,7 +470,7 @@ function Body({ roadmap, packet, back, onBack }: { roadmap: string; packet: Pack
               <PartStatus status={p.status} />
             </div>
             <p className="by">Filled by: {FILLED_BY[i]}</p>
-            <div className="in">{BODIES[i](p.content, item)}</div>
+            <div className="in">{BODIES[i](p.content, item, roadmap)}</div>
           </section>
         ))}
       </div>

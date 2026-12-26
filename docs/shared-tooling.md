@@ -218,7 +218,12 @@ check of that exact text still counts, so a short outage cannot cancel it.
 **Owner's pick.** For text that is not checked, the hook allows one structured
 question that shows every text in full in the question itself, each under its own line
 `### Not checked: plan` or `### Not checked: <ticket title>`. Text in an option's
-`preview` does not count as shown. The owner's pick of
+`preview` does not count as shown. The text may be anywhere in the question. If
+anything else follows it, end it with the line `### End of text`. Only notes on recorded
+decisions, `Owner said: "[<title>](<link>)" -> <reason>`, need no end line: when they are
+the last lines under a text, the pick counts for the text with them and without them.
+Inside a code block, none of these lines has a meaning. The hook refuses a question in
+which a code block that is never closed hides one of them. The owner's pick of
 `Create EPIC` or `File as shown` lets the agent file those exact texts. That
 option must be neither first nor recommended, because some clients answer for an
 absent owner with the first or the recommended option.
@@ -285,14 +290,21 @@ first. The `create-plan` skill has the steps. The report starts with a
 `Plan check:` line that says `clean`, `findings` or `not checked`, with how many
 decisions were compared out of the total.
 
-After the agent sent a report to `/api/agent/report` with `curl`, the hook tells it when
+A report to `/api/agent/report` is a plan when it has a `Plan to approve` heading or a
+`Plan check:` line. The hook refuses to let a plan report go out when
 
-- the line is missing, or says `not checked` with no reason;
-- the line, or its counts, are not what the last check of that exact text said;
-- the report cannot be read, for example because the shell builds it.
+- the line is missing above the plan, or says `not checked` with no reason;
+- the line, or its counts, are not what the last check of that exact text said, or it says
+  `clean` or `findings` with no `Plan to approve` heading to compare;
+- the report cannot be read, for example because the same command writes its file. Write
+  the file first, then send it with `curl -d @<file>` in a command of its own.
 
-**It refuses nothing.** A report that links a pull request is skipped. The hook
-cannot tell another report from a plan, so its note starts with "If".
+**A true `findings` or `not checked: <reason>` line is sent**, so that the plan can reach
+the owner. Any other report, such as "blocked" or "PR ready", is sent too. When the hook
+cannot tell whether a report is a plan, it adds a note after the send that starts with
+"If". A plan with neither mark is therefore sent, and its reader must treat it as not
+checked. If the hook itself breaks, the report is sent. An older kory CLI gives the hook no
+check results, so there it asks only for the line and a reason.
 
 **Prompt files.** A judge must be a separate agent and must read each prompt word for
 word. So the hook saves the prompt that a check hands out, which holds decision
@@ -371,7 +383,9 @@ redirection, `rm`, `rmdir`, `unlink`, `shred`, `trash`, `mv`, `cp`, `install`,
 Bytes that are not UTF-8 in a settings file or `AGENTS.md` do not switch it off. If they
 are in the Kory Source part, only an edit that restores that part goes through.
 It follows `cd`, simple variables, `sudo` and `env` style wrappers, the folder of
-`env -C`, and `bash -c`. A path through a `.agents/skills/` link counts as the file it leads to.
+`env -C`, the command inside `env -S`, and `bash -c`. `chmod -R` is refused on a folder
+that holds installed files, which includes the repository and the folders above it. A folder
+that holds only a shared settings file or `AGENTS.md` stays open to it. A path through a `.agents/skills/` link counts as the file it leads to.
 
 It does not catch
 
@@ -379,8 +393,9 @@ It does not catch
   `ed`, `patch` or `git apply`;
 - `git checkout`, `git restore`, `git reset` and `git stash`, which move between
   committed versions;
-- `chmod -R` on a folder that holds installed files;
-- a command inside `env -S`;
+- `env -S` with a text that the shell builds, such as `env -S "$COMMAND"`, or with a line
+  break in the text, where versions of `env` differ;
+- `chmod -R` on a folder above a repository that the agent does not work in;
 - a folder copied over an installed one with `rsync`, or a command that hides
   the path, such as `xargs rm` with names from a pipe.
 

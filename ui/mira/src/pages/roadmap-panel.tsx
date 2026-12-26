@@ -9,6 +9,7 @@ import {
   type InitiativePage,
   type MilestonePage,
   type Packet,
+  type Proof,
 } from "@/lib/api/roadmap"
 import { useAsync } from "@/lib/hooks"
 import { roadmapViewsApi } from "@/lib/api/roadmap-views"
@@ -27,6 +28,10 @@ import {
   useRoadmap,
   wordTone,
   verdictTone,
+  ago,
+  amount,
+  levelText,
+  usedBy,
 } from "./roadmap-model"
 import { itemSubject } from "./roadmap-chat"
 import { Glyph, Icon, Lifeline, Pick, VerdictCell } from "./roadmap-parts"
@@ -86,7 +91,7 @@ function ItemBody({ roadmap, packet, onClose }: { roadmap: string; packet: Packe
   const brief = (packet.parts[2]?.content ?? {}) as Record<string, unknown>
   const build = (packet.parts[3]?.content ?? {}) as Record<string, unknown>
   const flight = (packet.parts[5]?.content ?? {}) as { sessions?: { id: string; owner: string; workstation: string; pr: string }[] }
-  const proof = (packet.parts[7]?.content ?? {}) as { level?: string; records?: { used_by: string }[]; last_seen?: string | null }
+  const proof = (packet.parts[7]?.content ?? {}) as Partial<Proof>
   const text = (value: unknown) => (typeof value === "string" ? value : "")
   const owner = item.owner
   const rows: [string, string][] = [
@@ -169,9 +174,9 @@ function ItemBody({ roadmap, packet, onClose }: { roadmap: string; packet: Packe
       )}
       {item.brief === "none" && <p className="quiet">Building cannot start without a brief.</p>}
       <h4>Proof</h4>
-      <Fact name="Level to pass">{proof.level || "Not defined yet"}</Fact>
+      <Fact name="Level to pass">{levelText(proof) || "Not defined yet"}</Fact>
       <Fact name="Used by">
-        {item.shipped_on ? proof.records?.[proof.records.length - 1]?.used_by || "No proof yet" : "Not shipped"}
+        {item.shipped_on ? usedBy(proof) : "Not shipped"}
       </Fact>
       {item.shipped_on && (
         <Fact name="Freshness">
@@ -258,6 +263,12 @@ function InitiativePanel({ roadmap, id, stamp, onClose }: { roadmap: string; id:
       </Fact>
       <Fact name="Measure">{ini.measure ? ini.measure.name : missing("No measure")}</Fact>
       {ini.measure && <Fact name="Start and target">{measureRange(ini.measure)}</Fact>}
+      {ini.measure && ini.measure.value !== null && ini.measure.value_on && (
+        <Fact name="Latest value">
+          {amount(ini.measure.value, ini.measure.unit)}
+          {ini.measure.value_source ? ` · ${ini.measure.value_source}` : ""} · {ago(ini.measure.value_on, asOf)}
+        </Fact>
+      )}
       {started && <Fact name="Agents now">{sessions.length}</Fact>}
       {words.size > 0 && (
         <Fact name="Step states">

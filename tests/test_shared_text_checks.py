@@ -479,6 +479,159 @@ def test_one_ticket_can_be_filed_as_shown(reader):
     assert reader.denied(reader.post({"title": TITLE, "body": BODY})) is None
 
 
+QUOTES = (
+    'Owner said: "[Pages get calmer colors](https://source.example.com/decisions/dec_1)" -> not about this\n'
+    'Owner said: "[One tap files a ticket](https://source.example.com/decisions/dec_2)" -> not about this'
+)
+SHOWN = f"### Not checked: {TITLE}\n{TICKET}"
+
+
+@pytest.mark.parametrize(
+    "card",
+    [
+        f"Two rules conflict. File it?\n\n{SHOWN}\n\n{QUOTES}",
+        f"Two rules conflict. File it?\n\n{SHOWN}\n{QUOTES}\n",
+        f"Two rules conflict. File it?\n\n{QUOTES}\n\n{SHOWN}",
+        f"File it?\n\n{SHOWN}\n\n### End of text\n\n{QUOTES}\n\nOne worker starts on it.",
+        f"File both?\n\n{SHOWN}\n\n{QUOTES}\n\n### Not checked: Other\nOther\n\nMore.",
+    ],
+    ids=["quotes after", "no blank line", "quotes before", "end line", "text after"],
+)
+def test_one_pick_files_the_shown_text_wherever_it_is(reader, card):
+    """Captured: a card had the owner's quotes below the text, and its pick filed nothing."""
+    ticket = {"title": TITLE, "body": BODY}
+    asked = reader.ask(card.replace("\n", "\r\n"), "Do not file yet", "File as shown")
+    assert reader.denied(asked) is None
+    reader.answer(asked, "Do not file yet")
+    assert reader.denied(reader.post(ticket))
+    reader.answer(asked, "File as shown")
+    assert reader.denied(reader.post(ticket)) is None
+    for other in (BODY[:-1], f"{BODY}\n\nMore.", f"{BODY}\n\n{QUOTES.splitlines()[0]}", ""):
+        assert reader.denied(reader.post(ticket | {"body": other})), other
+
+
+def test_only_the_owner_s_quotes_at_the_end_can_be_left_out(claude):
+    """Any other part may be a limit the owner relied on."""
+    for limit in (
+        "Owner said: change no other page.",
+        QUOTES.replace(" -> not about this", ""),
+        f"    {QUOTES.splitlines()[0]}",
+        f"```\n{QUOTES}\n```",
+    ):
+        body = f"{BODY}\n\n{limit}"
+        card = f"File it?\n\n### Not checked: {TITLE}\n{TITLE}\n\n{body}"
+        asked = claude.ask(card, "Do not file", "File as shown")
+        claude.answer(asked, "File as shown")
+        assert claude.denied(claude.post({"title": TITLE, "body": BODY})), limit
+        assert claude.denied(claude.post({"title": TITLE, "body": body})) is None, limit
+    body = f"{BODY}\n\n{QUOTES}\n\n## Limits\n\nChange no other page."
+    card = f"File it?\n\n### Not checked: {TITLE}\n{TITLE}\n\n{body}"
+    asked = claude.ask(card, "Do not file", "File as shown")
+    claude.answer(asked, "File as shown")
+    for part in (BODY, f"{BODY}\n\n{QUOTES}"):
+        assert claude.denied(claude.post({"title": TITLE, "body": part}))
+    assert claude.denied(claude.post({"title": TITLE, "body": body})) is None
+
+
+def test_quotes_that_are_part_of_the_ticket_can_be_filed(claude):
+    asked = claude.ask(f"File it?\n\n{SHOWN}\n\n{QUOTES}", "Do not file", "File as shown")
+    claude.answer(asked, "File as shown")
+    assert claude.denied(claude.post({"title": TITLE, "body": f"{BODY}\n\n{QUOTES}"})) is None
+
+
+def test_an_end_line_that_is_part_of_the_ticket_does_not_end_it(claude):
+    body = f"{BODY}\n\n````md\n```\n### End of text\n````\n\n## End of text\n\nMore."
+    card = f"### Not checked: {TITLE}\n{TITLE}\n\n{body}\n\n### End of text\n\nOne worker starts."
+    asked = claude.ask(card, "Do not file", "File as shown")
+    claude.answer(asked, "File as shown")
+    assert claude.denied(claude.post({"title": TITLE, "body": BODY}))
+    assert claude.denied(claude.post({"title": TITLE, "body": body})) is None
+
+
+def test_an_example_card_in_a_code_block_is_part_of_the_ticket(claude):
+    example = "```md\n### Not checked: Example\nExample\n\n### End of text\n```"
+    body = f"{BODY}\n\n{example}\n\n## Limits\n\nChange no other page."
+    card = f"File it?\n\n### Not checked: {TITLE}\n{TITLE}\n\n{body}"
+    asked = claude.ask(card, "Do not file", "File as shown")
+    claude.answer(asked, "File as shown")
+    assert claude.denied(claude.post({"title": TITLE, "body": BODY}))
+    assert claude.denied(claude.post({"title": "Example", "body": ""}))
+    assert claude.denied(claude.post({"title": TITLE, "body": body})) is None
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "- ```sh\n  make\n  ```",
+        "1. ~~~\n   make\n   ~~~",
+        "> ```\n> make\n> ```",
+        "- a\n  - b\n\n      ```\n      make\n      ```",
+        "- ```sh\n  make",
+        "> ~~~\n> make",
+        "```sh\n- ```\n    ```\n> ```\n~~~\n``\n````",
+        "```sh\nmake\n```\n- a\n\n  ```\n  make\n  ```",
+    ],
+    ids=["list", "number", "quote", "nested", "list end", "quote end", "inner", "two"],
+)
+def test_a_code_block_does_not_hide_the_next_text(claude, code):
+    body = f"{BODY}\n\n{code}"
+    card = (
+        f"File both?\n\n### Not checked: {TITLE}\n{TITLE}\n\n{body}\n\n"
+        "### Not checked: Other\nOther\n\nMore.\n\n### End of text\n\nOne worker starts."
+    )
+    claude.answer(claude.ask(card, "Do not file", "File as shown"), "File as shown")
+    assert claude.denied(claude.post({"title": TITLE, "body": body})) is None
+    assert claude.denied(claude.post({"title": "Other", "body": "More."})) is None
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "```sh\nmake",
+        "- ```sh\n  make\n```",
+        "```sh\n- ```",
+        "      ```\n   ~~~",
+        "- a\n  > b\n\n  ```sh\n  make\n```",
+        "-\n  ```sh\n  make\n```",
+        "-\n\n  ```\nmake",
+        "* * *\n  ```\nmake",
+        "text\n2. b\n   ```\nmake",
+    ],
+)
+def test_a_card_line_in_an_unclosed_code_block_is_refused_before_the_pick(claude, code):
+    """The owner would see the line as code, so what the pick covers is not clear."""
+    other = "### Not checked: Other\nOther\n\nMore."
+    card = f"File both?\n\n{SHOWN}\n\n{code}\n\n{other}"
+    asked = claude.ask(card, "Do not file", "File as shown")
+    assert "never closed" in claude.denied(asked)
+    claude.answer(asked, "File as shown")
+    assert claude.denied(claude.post({"title": "Other", "body": "More."}))
+    noted = claude.ask(f"{SHOWN}\n\n{code}\n\n{QUOTES}", "Do not file", "File as shown")
+    assert "never closed" in claude.denied(noted)
+    alone = claude.ask(f"File it?\n\n{SHOWN}\n\n{code}", "Do not file", "File as shown")
+    assert claude.denied(alone) is None
+
+
+def test_a_title_that_looks_like_a_note_stays(claude):
+    title = QUOTES.splitlines()[0]
+    asked = claude.ask(f"### Not checked: x\n{title}\n\n{QUOTES}", "Do not file", "File as shown")
+    claude.answer(asked, "File as shown")
+    assert claude.denied(claude.post({"title": title, "body": ""})) is None
+
+
+def test_a_checked_plan_above_a_shown_ticket_is_read_alone(claude):
+    claude.check(PLAN)
+    text = f"## Plan to approve\n{PLAN}\n\n{SHOWN}\n\n### End of text\n\nOne worker starts."
+    assert claude.denied(claude.ask(text, "Refine the plan", "Create EPIC")) is None
+
+
+def test_a_plan_named_after_the_end_line_still_needs_its_check(claude):
+    file = claude.home / "full.md"
+    file.write_text("# Another plan\n\n1. Do more.")
+    text = f"{SHOWN}\n\n### End of text\n\nThe full plan is in {file}."
+    assert "full.md" in claude.denied(claude.ask(text, "Refine the plan", "Create EPIC"))
+
+
 def test_the_kory_cli_cannot_file_unchecked_text(installed, tmp_path):  # noqa: F811
     kory = Agent("kory", installed, tmp_path / "home")
     kory.check(PLAN)
@@ -860,6 +1013,7 @@ def test_a_folder_that_is_certain_is_followed(claude):
         "cd checked; {{ true; true; }} & {}",
         "env -C checked {}",
         "env --chdir=checked {}",
+        "env -S '-C checked' {}",
     ):
         assert claude.denied(claude.shell(moves.format(send))) is None, moves
 
@@ -1134,21 +1288,38 @@ CLEAN = "Plan check: clean, 3 of 3 decisions compared"
 FOUND = checked(contradictions=[finding("reverses", "Add the monthly report.")])
 
 
-def send(agent: Agent, line: str, plan: str = PLAN, command: str = "") -> str:
-    """Report a plan. Returns what the hook tells the agent."""
+def report(agent: Agent, summary: str, command: str = "") -> dict:
     file = agent.root / "report.json"
-    file.write_text(json.dumps({"summary": f"{line}\n\n## Plan to approve\n{plan}"}))
-    tool = agent.shell(command or f'curl -s -X POST "{REPORT}" -d @{file}')
+    file.write_text(json.dumps({"summary": summary}))
+    return agent.shell(command or f'curl -s -X POST "{REPORT}" -d @{file}')
+
+
+def refused(agent: Agent, line: str, plan: str = PLAN) -> str:
+    """Why the report of ``plan`` is not sent, or "" when it is."""
+    return agent.denied(report(agent, f"{line}\n\n## Plan to approve\n{plan}")) or ""
+
+
+def send(agent: Agent, line: str, plan: str = PLAN, command: str = "") -> str:
+    """Report a plan that may be sent. Returns what the hook tells the agent."""
+    tool = report(agent, f"{line}\n\n## Plan to approve\n{plan}", command)
     assert agent.denied(tool) is None
     return note(agent.fire("PostToolUse", **tool))
 
 
-def test_a_report_with_no_result_is_noted_and_never_refused(agent):
-    told = send(agent, "Here is my plan.")
-    assert "no `Plan check:` line" in told
+def test_a_plan_report_with_no_result_is_refused(agent):
+    assert "no `Plan check:` line" in refused(agent, "Here is my plan.")
 
 
-def test_a_true_result_needs_no_note(reader):
+def test_a_result_line_inside_the_plan_is_not_the_reports_own(claude):
+    claude.check(plan := f"{PLAN}\n\n{CLEAN}")
+    assert "no `Plan check:` line" in refused(claude, "Here is my plan.", plan)
+
+
+def test_a_plan_that_names_a_pull_request_is_still_a_plan(claude):
+    assert "not checked" in refused(claude, CLEAN + "\nAfter https://github.com/o/r/pull/7")
+
+
+def test_a_true_result_is_sent_with_no_note(reader):
     reader.check(PLAN)
     assert send(reader, CLEAN) == ""
     reader.check(PLAN, FOUND, job="txt_" + "b" * 32)
@@ -1158,11 +1329,10 @@ def test_a_true_result_needs_no_note(reader):
 def test_a_check_with_no_judge_is_reported_as_not_checked_with_its_reason(reader):
     """The check started and handed out a prompt, and nobody could judge it."""
     hand_out(reader)
-    told = send(reader, "Plan check: not checked, none compared")
-    assert "reason" in told
+    assert "reason" in refused(reader, "Plan check: not checked, none compared")
     line = "Plan check: not checked, none compared: this session has no separate judge"
     assert send(reader, line) == ""
-    assert "not checked" in send(reader, CLEAN)
+    assert "not checked" in refused(reader, CLEAN)
     assert reader.denied(reader.offer())  # What needs a clean check still does.
 
 
@@ -1175,30 +1345,176 @@ def test_a_check_with_no_judge_is_reported_as_not_checked_with_its_reason(reader
         (FOUND, "Plan check: not checked, none compared: no judge", "findings"),
         (checked(), "Plan check: clean, 3 of 4 decisions compared", "3 of 3"),
         (checked(), "Plan check: clean", "3 of 3"),
+        (checked(), "Plan check: fine", "no `Plan check:` line"),
     ],
 )
-def test_a_result_the_hook_did_not_see_is_noted(reader, check, line, said):
+def test_a_result_the_hook_did_not_see_is_refused(reader, check, line, said):
     if check:
         reader.check(PLAN, check)
-    told = send(reader, line)
+    told = refused(reader, line)
     assert said in told and "dec_" not in told and "monthly" not in told
 
 
-def test_a_result_of_an_older_plan_is_noted(claude):
+def test_a_result_of_an_older_plan_is_refused(claude):
     claude.check(PLAN)
-    assert "not checked" in send(claude, CLEAN, PLAN + "\n3. Add a yearly report.")
+    assert "not checked" in refused(claude, CLEAN, PLAN + "\n3. Add a yearly report.")
 
 
-def test_a_report_that_cannot_be_read_is_noted(claude):
-    told = send(claude, CLEAN, command=f'curl "{REPORT}" -d "$(jq -n --arg summary "$S" .)"')
+@pytest.mark.parametrize("said", ["clean", "findings"])
+def test_a_result_with_no_plan_to_compare_is_refused(claude, said):
+    claude.check(PLAN)
+    line = f"Plan check: {said}, 3 of 3 decisions compared"
+    assert "heading" in (claude.denied(report(claude, line)) or "")
+    unchecked = "Plan check: not checked, none compared: no judge"
+    assert claude.denied(report(claude, unchecked)) is None
+
+
+@pytest.mark.parametrize(
+    "way",
+    [
+        "built",
+        "same command",
+        "pipe",
+        "json pipe",
+        "json line pipe",
+        "wget",
+        "wget after a readable report",
+        "script",
+    ],
+)
+def test_a_plan_report_that_cannot_be_read_is_refused(claude, way):
+    claude.check(PLAN)
+    text = f"{CLEAN}\n\n## Plan to approve\n{PLAN}"
+    (claude.root / "r.md").write_text(text)
+    body = json.dumps({"summary": text})
+    (claude.root / "r.json").write_text(body)
+    (claude.root / "line.json").write_text(json.dumps({"summary": f"Hello.\n{CLEAN}"}))
+    (claude.root / "blocked.json").write_text(json.dumps({"summary": "Blocked: no access."}))
+    code = f"import requests; requests.post('{REPORT}', data='{CLEAN}')"
+    wget = f"wget --post-data '{body}' \"{REPORT}\""
+    command = {
+        "built": f'S="{CLEAN}"; curl "{REPORT}" -d "$(jq -n --arg s "$S" .)"',
+        "same command": f"cat > new.json <<'EOF'\n{body}\nEOF\ncurl \"{REPORT}\" -d @new.json",
+        "pipe": f'jq -n --rawfile summary r.md . | curl "{REPORT}" -d @-',
+        "json pipe": f'cat r.json | curl "{REPORT}" -d @-',
+        "json line pipe": f'cat line.json | curl "{REPORT}" -d @-',
+        "wget": wget,
+        "wget after a readable report": f'curl "{REPORT}" -d @blocked.json; {wget}',
+        "script": f'python3 -c "{code}"',
+    }[way]
+    why = claude.denied(claude.shell(command)) or ""
+    assert why.startswith("This plan report is refused, because it cannot be read")
+    assert "curl -d @<file>" in why
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        'curl "http://127.0.0.1:${PORT}/api/agent/status" -H "X-Agent: $ID" -d "{}"',
+        'curl -H "X-Agent: $ID" https://example.com/hook -d "{}"',
+        'curl "$BASE/health" -d "{}"',
+        'curl "$OTHER"',
+        "curl https://example.com/hook -K auth.cfg -d 1",
+    ],
+)
+def test_a_true_report_next_to_an_unrelated_request_is_sent(claude, other):
+    claude.check(PLAN)
+    (claude.root / "auth.cfg").write_text('header = "X-Agent: a"\n')
+    send_it = f'curl "{REPORT}" -d @{claude.root / "report.json"}'
+    for command in (f"{other}; {send_it}", f"{send_it}; {other}"):
+        assert send(claude, CLEAN, command=command) == ""
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        'curl "$URL" -d @body',
+        'curl "http://127.0.0.1/api/agent/$ROUTE" -d @body',
+        'curl "http://127.0.0.1/api/agent/report/$X" -d @body',
+        'curl -K "$CFG" -d @body',
+        "curl -K url.cfg -d @body",
+        "curl https://example.com/hook -K url.cfg -d @body",
+        "curl https://example.com/hook -d 1 --next -K auth.cfg -d @body",
+        f'curl "{REPORT}" -d "$(jq -n .)"',
+        f'wget --post-file body "{REPORT}"',
+    ],
+)
+def test_a_report_that_was_read_is_judged_next_to_one_that_was_not(claude, other):
+    """The name of the file does not say what is in it, so only the text that was read can."""
+    body = claude.root / "body"
+    (claude.root / "url.cfg").write_text('url = "http://127.0.0.1/api/agent/report"\n')
+    (claude.root / "auth.cfg").write_text('header = "X-Agent: a"\n')
+    command = f'curl "{REPORT}" -d @body; {other}'
+    for line, why in (
+        (CLEAN, "the last check here says `not checked`"),
+        ("Plan check: not checked: the tool is missing", "because it cannot be read"),
+    ):
+        body.write_text(json.dumps({"summary": f"{line}\n\n## Plan to approve\n{PLAN}"}))
+        said = claude.denied(claude.shell(command)) or ""
+        assert said.startswith("This plan report is refused")
+        assert why in said
+
+
+@pytest.mark.parametrize(
+    ("more", "config", "sent"),
+    [
+        ("-K more.cfg", 'header = "X-Agent: a"', True),
+        ("-K more.cfg", 'next\nurl = "http://127.0.0.1/api/agent/report"\ndata = "@b"', False),
+        ("-K more.cfg", 'data = "@b"', False),
+        ("--next -K more.cfg", 'header = "X-Agent: a"', False),
+        (f'--next -X POST "{REPORT}" -T b', "", False),
+        (f'--next "{REPORT}" --expand-data @b', "", False),
+        (f'-K more.cfg --next "{REPORT}" -T b', 'header = "X-Agent: a"', False),
+        ("--expand-data @b", "", False),
+        ("-K more.cfg --expand-data @b", 'header = "X-Agent: a"', False),
+        ("-K more.cfg -T b", 'header = "X-Agent: a"', False),
+        ("-F a=@b --config more.cfg", 'header = "X-Agent: a"', False),
+    ],
+)
+def test_nothing_unread_can_be_added_to_a_true_report_next_to_it(claude, more, config, sent):
+    claude.check(PLAN)
+    (claude.root / "more.cfg").write_text(config + "\n")
+    tool = report(
+        claude,
+        f"{CLEAN}\n\n## Plan to approve\n{PLAN}",
+        f'curl "{REPORT}" -d @{claude.root / "report.json"} {more}',
+    )
+    why = claude.denied(tool) or ""
+    assert ("because it cannot be read" in why) is not sent
+    assert bool(why) is not sent
+
+
+def test_the_note_after_a_send_names_a_false_line_next_to_an_unread_report(claude):
+    body = claude.root / "body"
+    body.write_text(json.dumps({"summary": f"{CLEAN}\n\n## Plan to approve\n{PLAN}"}))
+    tool = claude.shell(f'curl "{REPORT}" -d @body; curl "{REPORT}" -d "$(jq -n .)"')
+    told = note(claude.fire("PostToolUse", **tool))
+    assert "last check here says `not checked`" in told
     assert "cannot read" in told
 
 
-def test_a_report_file_written_by_the_same_command_is_read(claude):
+def test_a_report_that_may_be_no_plan_is_sent_and_noted(claude):
+    told = send(claude, CLEAN, command=f'curl "{REPORT}" -d "$(jq -n --arg summary "$S" .)"')
+    assert "cannot read" in told
+    tool = report(claude, "Blocked: I need the export format.")
+    assert claude.denied(tool) is None
+    assert "If this report is a plan" in note(claude.fire("PostToolUse", **tool))
+
+
+def test_another_report_piped_from_a_file_is_sent_and_noted(claude):
+    (claude.root / "blocked.json").write_text(json.dumps({"summary": "Blocked: no access."}))
+    command = f'cat blocked.json | curl "{REPORT}" -d @-'
+    assert "cannot read" in send(claude, CLEAN, command=command)
+
+
+def test_a_report_file_written_by_the_same_command_is_read_after_the_send(claude):
     claude.check(PLAN)
-    file = claude.root / "report.json"
-    command = f'jq -n --rawfile summary r.md . > {file}; curl "{REPORT}" -d @{file}'
-    assert send(claude, CLEAN, command=command) == ""
+    file = claude.root / "new.json"
+    tool = claude.shell(f'jq -n --rawfile summary r.md . > {file}; curl "{REPORT}" -d @{file}')
+    assert claude.denied(tool) is None  # Nothing says yet that it is a plan.
+    file.write_text(json.dumps({"summary": f"{CLEAN}\n\n## Plan to approve\n{PLAN}"}))
+    assert note(claude.fire("PostToolUse", **tool)) == ""
+    assert "This plan report is refused" in (claude.denied(tool) or "")
 
 
 @pytest.mark.parametrize(
@@ -1208,6 +1524,7 @@ def test_a_report_file_written_by_the_same_command_is_read(claude):
         f'S="Ready: https://github.com/o/r/pull/7"; curl "{REPORT}" -d "$(jq -n --arg s "$S" .)"',
         "curl http://127.0.0.1/api/agent/long-run -d '{}'",
         "grep -rn /api/agent/report docs",
+        "grep -rn 'Plan check:' docs; grep -rn /api/agent/report docs",
     ],
 )
 def test_other_reports_and_commands_get_no_note(claude, command):
@@ -1218,6 +1535,18 @@ def test_the_kory_cli_without_results_is_only_asked_for_the_line(installed, tmp_
     kory = Agent("kory", installed, tmp_path / "home")
     kory.check(PLAN)
     assert send(kory, CLEAN) == ""
+    kory.reads = True  # A newer build, so there is something to compare with.
+    kory.check(PLAN, FOUND)
+    assert "findings" in refused(kory, CLEAN)
+
+
+def test_a_kory_cli_that_sends_results_is_held_to_a_check_it_never_ran(installed, tmp_path):  # noqa: F811
+    kory = Agent("kory", installed, tmp_path / "home")
+    kory.fire("PostToolUse", **kory.shell("ls"))
+    assert refused(kory, CLEAN) == ""  # An older build sends no result.
+    kory.fire("PostToolUse", **kory.shell("ls"), tool_output="README.md")
+    assert "not checked" in refused(kory, CLEAN)
+    assert refused(kory, "Plan check: not checked: the tool is missing") == ""
 
 
 def test_a_fault_in_the_text_checks_leaves_the_saved_rule_check(claude):

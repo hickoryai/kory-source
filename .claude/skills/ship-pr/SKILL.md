@@ -37,7 +37,10 @@ repository's default branch.
    `outage-draft`. Then run `gh pr ready <n>` and earn the bar again on the head
    after ready. Order: [Draft-first loop](../finalize-pr/references/draft-first-loop.md).
    - A Blocker blocks. A Warning gets one fix cycle. A `HUMAN ATTENTION:` finding
-     and a decision row never block and need no push. List them for the user.
+     never blocks and needs no push. List it for the user.
+   - A Blocker for a change that departs from a decision, or that nobody asked for,
+     has two ways out: remove the change, or ask the user and cite their live
+     decision on the finding. Your own record never settles it.
    - A failed required check is a finding. Fix it with the review findings.
      Optional checks are informational. Never wait for them, rerun them or start
      a fix cycle for them.

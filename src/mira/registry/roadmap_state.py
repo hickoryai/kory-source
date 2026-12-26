@@ -159,6 +159,7 @@ class Item:
     tests: list[UserTest] = field(default_factory=list)
     moves: list[tuple[date, date, date]] = field(default_factory=list)  # (on, from, to)
     order: int = 0
+    proof_today: date | None = None  # today in its own roadmap's calendar; None = the view's
 
 
 @dataclass(frozen=True)
@@ -349,10 +350,11 @@ class Roadmap:
             unused = (today - item.shipped_on).days
             tests = sorted((t for t in item.tests if t.tested_on <= today), key=test_order)
             test = ("pass" if tests[-1].passed else "fail") if tests else "run"
-            met = [p.seen_on for p in item.proofs if p.met and p.seen_on <= today]
+            proof_today = item.proof_today or today
+            met = [p.seen_on for p in item.proofs if p.met and p.seen_on <= proof_today]
             last_seen = max(met) if met else None
             if last_seen is not None and test == "pass":
-                age = (today - last_seen).days
+                age = (proof_today - last_seen).days
                 if age > PROOF_DAYS:
                     stale, unused = True, age
                 else:

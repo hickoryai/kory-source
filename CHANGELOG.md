@@ -72,6 +72,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A dedicated workstation always takes tickets.** It needs no Ticket execution
   switch, and the Agents page shows it as always on. Personal workstations keep
   their owner's switch. See `docs/ticket-dispatch.md`.
+- **Roadmap proof of use and measured values.** Agents and feeds send weekly use
+  by brand and measured values (`record_roadmap_proof`, `record_roadmap_value`,
+  and two `POST` routes). A brief sets the level a week must reach, so In use,
+  Met and On target come from evidence (migration 048). See `docs/roadmap.md`.
 - **Roadmap Overview and Initiatives.** The Roadmap page shows Today, four
   answers, a timeline, the company initiative table, fleets, a filtered
   initiative list, a side panel and a page per initiative.
@@ -149,7 +153,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that shows the full text lets it through. See `docs/shared-tooling.md`.
 - **Workers check their own plan before they report it.** The `create-plan` skill has
   a separate delegate judge the plan, and the report starts with the result. The shared
-  hook notes a missing or wrong result and refuses nothing. It keeps each judge prompt in
+  hook refuses a plan report whose result is missing or wrong. It keeps each judge prompt in
   a private file until the check moves on. The judge now applies a ruling's reason to
   other features too, which also makes `Create EPIC` and ticket checks stricter. See
   `docs/shared-tooling.md`.
@@ -170,6 +174,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Review blocks behavior nobody asked for.** New behavior that no person asked for or
+  approved is now a Blocker, as a contradiction already was. It stays until the behavior is
+  removed or a person's live decision covers it. The notes in the Decisions section no
+  longer say that these changes do not block. A decision check that cannot finish still
+  posts only the contradictions it proved.
+- **A plan report needs its true check result.** The shared hook refuses a worker's plan
+  report when its `Plan check:` line is missing, gives no reason for `not checked`, or
+  differs from what the last check of that text said. It also refuses a plan report it
+  cannot read. A true `findings` or `not checked` line is sent. See `docs/shared-tooling.md`.
 - **A verified workstation and team members can message each other by default.**
   The workstation counts as a team member for the team messaging rule and for
   nothing else, and its owner needs no dashboard account. A member who turned
@@ -225,10 +238,19 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   threads. GitHub reads load the TLS certificates once instead of for each
   request. A server stopped in the middle of a claim still requeues that review,
   so it is neither lost nor run twice.
+- **One tap on a filing card files the ticket.** The shared hook read everything
+  under a `Not checked` line as the ticket's text, so a card with notes
+  on the owner's decisions below it approved a text nobody would file. Such notes no
+  longer matter, and a line `### End of text` lets any other lines follow. A pick still
+  files only text the card showed. See `docs/shared-tooling.md`.
 - **A false "I saved your rule" is held after an interrupted turn.** In Claude
   Code, a save from a turn the person interrupted no longer supports a claim in
   the next turn. A client that sends no `prompt_id` works as before. See
   `docs/shared-tooling.md`.
+- **The shared hooks read `chmod -R` on a folder and `env -S`.** `chmod -R` is
+  refused on a folder that holds installed files, and on a folder above it. The
+  command inside `env -S` or `env --split-string` is read as if it were written
+  without it. See `docs/shared-tooling.md`.
 - **The shared hooks read `chmod --reference` and `env -C`.** Every file after
   `chmod --reference=FILE` is now checked, not only those after the first. A
   command behind `env -C DIR` or `env --chdir DIR` is read in that folder.
