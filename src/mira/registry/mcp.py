@@ -62,7 +62,9 @@ from mira.registry.decision_evidence import (
     CLAIM,
     OWNER_TOOLS,
     Evidence,
+    OwnerApproval,
     owner_approval,
+    signed_in_quote_approval,
     trusted_evidence,
 )
 from mira.registry.model import (
@@ -1043,7 +1045,9 @@ def _work_context(
         return _Presented(_present_for(reader, payload, actor))
 
 
-async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | None = None) -> Any:
+async def call_tool(
+    name: str, args: dict, actor: Actor, evidence: OwnerApproval | None = None
+) -> Any:
     value = await _call_tool(name, args, actor, evidence)
     return value.payload if isinstance(value, (_DecisionPage, _Presented)) else value
 
@@ -1062,7 +1066,7 @@ async def _call_tool(
     name: str,
     args: dict,
     actor: Actor,
-    evidence: Evidence | None,
+    evidence: OwnerApproval | None,
     *,
     bytes_left: Callable[[dict], int] | None = None,
     present_work: bool = False,
@@ -1135,12 +1139,14 @@ async def _call_tool(
         )
         return _Presented(answer)
     if name == "put_decision":
-        return await reg.put_object(args, actor, evidence=evidence, access=access, save=save)
+        chain = evidence if isinstance(evidence, Evidence) else None
+        return await reg.put_object(args, actor, evidence=chain, access=access, save=save)
     if name in _TEXT_CHECK_TOOLS:
         from mira.registry import text_checks
 
         handler = text_checks.submit if name == "check_text_decisions" else text_checks.work
-        return await _on_thread(handler, reg, args, actor, evidence, access, bytes_left=bytes_left)
+        chain = evidence if isinstance(evidence, Evidence) else None
+        return await _on_thread(handler, reg, args, actor, chain, access, bytes_left=bytes_left)
     if name in ("search_decisions", "get_live_decisions"):
         grouped = name == "get_live_decisions"
         if grouped and args.get("ids") is not None:
@@ -1289,21 +1295,24 @@ def _error(msg_id: Any, code: int, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}}
 
 
-def _tool_evidence(name: str, params: Any, actor: Actor, claims: dict | None) -> Evidence | None:
-    """Trusted evidence for this call. Raises when a bound owner message does not hold.
+def _tool_evidence(
+    name: str, params: Any, actor: Actor, claims: dict | None
+) -> OwnerApproval | None:
+    """Trusted evidence for this call. Raises when bound owner approval does not verify.
 
     ``put_decision`` uses the chain to label who said the record and
     ``check_text_decisions`` uses it to scope the check. On the owner
-    tools a token that binds evidence is the gateway acting on the owner's own
-    words: the change goes through only when that message verifies, and the
-    message is stored as the approval. A token without the claim (a Kory chat
+    tools a token that binds evidence can carry an owner event or a signed-in
+    agent's quote. Verified evidence is stored as the approval. A token without the claim (a Kory chat
     confirmation, a dashboard session) is unchanged.
     """
     if name == "put_decision" or name in _TEXT_CHECK_TOOLS:
         return trusted_evidence(params, claims)
     if name not in OWNER_TOOLS or not (claims or {}).get(CLAIM):
         return None
-    owner = owner_approval(trusted_evidence(params, claims), actor)
+    owner = owner_approval(trusted_evidence(params, claims), actor) or signed_in_quote_approval(
+        params, claims, actor
+    )
     if owner is None:
         raise Forbidden(f"{name} refused: the owner's quoted message did not verify")
     return owner

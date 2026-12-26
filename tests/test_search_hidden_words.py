@@ -283,7 +283,7 @@ def test_one_readers_answer_is_never_given_to_another(make):
     for viewer, titles in [(typist, ["Gauge B", "Kept"]), (OTHER, []), (NOBODY, [])] * 2:
         assert sorted(ranked(reg, "zeppelin", viewer)[0]) == titles
     # Whoever typed the words has an answer apart from everyone else's.
-    assert set(kept(reg).own) == {(typist.identities, "dec_000000000001")}
+    assert set(kept(reg).own) == {((typist.identities, typist.is_agent), "dec_000000000001")}
     answers = {entry[2] for entry in kept(reg).shared.values()}
     assert "zeppelin" in repr(kept(reg).own) and "zeppelin" not in repr(answers)
 
