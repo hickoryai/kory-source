@@ -5,6 +5,7 @@ Every fixture is synthetic. The reviewer seat is mocked.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import Iterator
@@ -26,11 +27,13 @@ from mira.auto_review.poster import (
 from mira.auto_review.result_codec import dump_result, load_result
 from mira.auto_review.runner import build_trial_engine, execute_request
 from mira.auto_review.store import SEAT_RETRY_EXHAUSTED_CODE, AutoReviewStore
+from mira.config import LLMConfig, MiraConfig
 from mira.core.attention import attention_as_notes
 from mira.core.repository_checks import RULE_PACK_PATH
 from mira.core.review_finish import finish_review
 from mira.dashboard.db import AppDatabase
 from mira.llm.kory import RouterTransportError
+from mira.llm.provider import LLMProvider
 from mira.llm.response_parser import LLMComment, LLMReviewResponse, convert_to_review_comments
 from mira.models import (
     KeyIssue,
@@ -1114,6 +1117,93 @@ async def test_t8_no_seat_means_unjudged_and_still_blocked(
     [row] = store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD)
     assert row.status == rd.STATUS_NEEDS_OWNER
     assert "No review seat" in github.replies[-1][1]
+
+
+@pytest.fixture
+def review_seats(db: AppDatabase, monkeypatch: pytest.MonkeyPatch) -> AutoReviewStore:
+    """A server that runs automatic reviews, whose configured provider has no key."""
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
+    monkeypatch.delenv("LLM_OTLP_ENDPOINT", raising=False)
+    store = AutoReviewStore(db)
+    monkeypatch.setattr("mira.auto_review.runner._executor", SimpleNamespace(store=store))
+    monkeypatch.setattr("mira.auto_review.runner.WORK_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(
+        "mira.config.load_config", lambda: MiraConfig(llm=LLMConfig(provider="openrouter"))
+    )
+    for name in ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    return store
+
+
+async def test_a_citation_is_judged_on_the_review_seats_without_a_model_key(
+    review_seats: AutoReviewStore,
+) -> None:
+    store, github = review_seats, _GitHub()
+    await _post(store, github, _result(_finding()))
+    explain = {"repo": f"{OWNER}/{REPO}", "pr_number": NUMBER, "expected_head_sha": HEAD}
+    verdict = {"mode": "review", "registry": "ok", "head": HEAD, "rows": [_approved()]}
+    prompts: list[str] = []
+
+    async def seats() -> None:
+        # A different worker answers each call.
+        for worker, answer in (
+            ("worker-1", {"tool": "explain_pr_decisions", "arguments": explain}),
+            ("worker-2", {"tool": "submit_decisions", "arguments": verdict}),
+        ):
+            while (work := store.claim_work(worker)) is None:
+                await asyncio.sleep(0.01)
+            prompts.append(work.prompt)
+            assert store.answer_work(
+                work.id,
+                text=json.dumps(answer),
+                actual_model="example/model",
+                worker=worker,
+                claim_id=work.claim_id,
+            )
+
+    answering = asyncio.create_task(seats())
+    try:
+        async with asyncio.timeout(20):
+            await rd.handle_thread_reply(
+                store,
+                github,
+                _pr(),
+                100,
+                f"{DECISION} the owner ruled on this order.",
+                registry=_Registry(_record()),
+            )
+    finally:
+        answering.cancel()
+    [row] = store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD)
+    assert row.status == rd.STATUS_RESOLVED
+    assert github.replies[-1][1].startswith("Accepted")
+    # The second worker has no session to continue, so it gets the whole request.
+    assert all(STATEMENT in prompt for prompt in prompts)
+
+
+async def test_a_citation_no_seat_picks_up_is_answered_and_still_blocks(
+    review_seats: AutoReviewStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, github = review_seats, _GitHub()
+    await _post(store, github, _result(_finding()))
+    monkeypatch.setattr("mira.auto_review.config.CALL_TIMEOUT_SECONDS", 1)
+    async with asyncio.timeout(20):
+        await rd.handle_thread_reply(
+            store, github, _pr(), 100, f"{DECISION} ruled.", registry=_Registry(_record())
+        )
+    [work] = store.work_for_request("")
+    assert (work.state, work.error_code) == ("failed", "timeout")
+    [row] = store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD)
+    assert row.status == rd.STATUS_NEEDS_OWNER
+    assert "could not be judged" in github.replies[-1][1]
+    assert "stays a Blocker" in github.replies[-1][1]
+
+
+def test_without_automatic_reviews_a_citation_uses_the_configured_provider(
+    review_seats: AutoReviewStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("mira.auto_review.runner._executor", None)
+    assert isinstance(rd.citation_llm(), LLMProvider)
 
 
 async def test_a_reply_on_another_comment_is_not_handled(db: AppDatabase) -> None:

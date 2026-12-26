@@ -662,7 +662,11 @@ class ProviderReader:
 
 
 def citation_llm() -> Any:
-    """A review seat for one citation judgment, or None when there is none."""
+    """The model for one citation judgment, or None when there is none.
+
+    A server that runs automatic reviews uses their seats. Any other server
+    uses its configured review provider.
+    """
     try:
         from mira.auto_review.config import trial_mira_config
         from mira.auto_review.runner import active_store, seat_transport
@@ -672,13 +676,14 @@ def citation_llm() -> Any:
         from mira.llm import create_llm
         from mira.llm.kory import KoryProvider
 
-        config = llm_config_for("review", load_config().llm)
-        if not is_kory_provider(config.provider):
-            return create_llm(config)
         store = active_store()
         if store is None:
-            return None
-        seat_config = trial_mira_config().llm.model_copy(update={"kory_max_retries": 0})
+            config = llm_config_for("review", load_config().llm)
+            return None if is_kory_provider(config.provider) else create_llm(config)
+        # Each call may reach another worker, so none relies on a kept session.
+        seat_config = trial_mira_config().llm.model_copy(
+            update={"kory_max_retries": 0, "kory_conversations": False}
+        )
         return KoryProvider(seat_config, transport=seat_transport(store), relay=False)
     except Exception:
         logger.warning("no seat for a citation judgment", exc_info=True)
