@@ -803,9 +803,6 @@ if command == "declared":
         answers.write_text(",".join(later))
     print(now, end="\\n" if now else "")
     sys.exit(0 if now else 1)
-if command == "probe" and now and "PROBE_PRINTS" in os.environ:
-    print(now)
-    sys.exit(0)
 if command == "probe" and now and "KORY_CODE_RELAY_PORT" in os.environ:
     sys.exit(0)
 if command == "authorize":
@@ -835,28 +832,17 @@ def declare(ship, tmp_path):
     return answers
 
 
-def test_a_declared_outage_is_named_with_both_times(shell, ship, declare):
+def test_a_declared_outage_waives_the_gate_in_the_usual_words(shell, ship, declare):
     line = ship.wait(shell, "--ship", "7", **declare(DECLARED_AT))
-    assert line.endswith(f"head={ship.head} bar=outage-waiver outage=declared")
-    said = (
-        rf"review for {ship.head} was skipped at \d{{4}}-\d\d-\d\dT\d\d:\d\d:\d\dZ "
-        rf"because the owner declared Kory Source down at {re.escape(DECLARED_AT)}\.\n"
-    )
-    assert re.search(said, ship.calls), ship.calls
+    assert line.endswith(f"head={ship.head} bar=outage-waiver")
+    assert f"{ship.head} was skipped because Kory Source was down at " in ship.calls
     assert ship.calls.count("pr comment") == 1
+    assert DECLARED_AT not in ship.calls
 
     ship.state["heads"] = [f"OPEN {ship.head} true"]
     line = ship.wait(shell, "--ship", "7", **declare(DECLARED_AT))
     assert line.startswith("FEEDBACK outage-draft ")
     assert "pr comment" not in ship.calls
-
-
-def test_a_declaration_time_from_the_probe_also_counts(shell, ship, declare):
-    # The declaration starts after the first `declared`, so the probe reports it.
-    env = declare("", DECLARED_AT) | {"PROBE_PRINTS": "1"}
-    line = ship.wait(shell, "--ship", "7", **env)
-    assert line.endswith(" bar=outage-waiver outage=declared")
-    assert f"declared Kory Source down at {DECLARED_AT}." in ship.calls
 
 
 def test_a_declaration_that_starts_before_the_probe_is_not_a_service_failure(shell, ship, declare):

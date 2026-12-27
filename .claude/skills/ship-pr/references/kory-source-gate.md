@@ -183,17 +183,17 @@ reason and the time, then prints `bar=outage-waiver`. That comment is the record
 skip. Before the merge, read the reviews again with `--outage --report`. A gate review that
 arrived gets the normal treatment.
 
-For a declared outage, the comment says that the owner declared it, with the time of the
-declaration and the time of the skip, and the verdict ends with `outage=declared`. The
-waiter checks the declaration again before it posts. It can still end after that, so run
-this right before the merge, after the review read:
+The waiter checks a declaration again before it posts. The declaration can still end after
+that. So in Kory Code, run this when you get the `bar=outage-waiver` verdict:
 
 ```bash
 python3 <support>/kory_source_ship_outage.py declared
 ```
 
-It prints the time of a live declaration. If it fails, the declaration no longer holds. Do
-not merge. Start the waiter again.
+It prints the time of a live declaration. Then run it again right before the merge, after
+the review read. If it fails that time, the declaration no longer holds. Do not merge. Start
+the waiter again. If the first run prints nothing, no declaration is live. The outage is
+one of the other two, and there is nothing more to check.
 
 A Kory Code install knows its service and also checks the ship authorization of the
 session for that sha. Elsewhere, set `KORY_SOURCE_URL` to the address of your Kory Source

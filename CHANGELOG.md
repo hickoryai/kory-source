@@ -209,12 +209,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   statistics on the repository name, so a search in a small repository keeps its
   former, faster plan. MySQL and SQLite would not use the index, so they are
   unchanged.
-- **A skipped review says when the owner declared the outage.** The `ship-pr` waiter
-  recorded every such skip as a service that was down. When the Kory Code helper
-  confirms a declaration, the pull request comment now says that the owner declared
-  it, with both times, and the verdict ends with `outage=declared`. The waiter checks
-  the declaration again before it skips the review, and the skill asks for one more
-  check right before the merge. Other outages keep their wording.
+- **A ship stops relying on a declared outage that has ended.** When the Kory Code
+  helper confirms that the owner declared Kory Source down, the `ship-pr` waiter
+  checks the declaration again before it skips the review. If it ended, the ship keeps
+  waiting. The skill asks for one more check right before the merge.
 - **A ship no longer waits for a reviewer that is up but posts nothing.** `ship-pr`
   could skip a missing review only when Kory Source failed its health check. It
   now also counts stalled reviews as an outage: no gate or 5/5 review on any pull

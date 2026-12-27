@@ -284,8 +284,8 @@ while :; do
       # nothing. It reads that from the relay, so without the port it checks only
       # the service, and a declaration that starts now cannot look like one.
       if outage_declared="$(python3 "$support/kory_source_ship_outage.py" declared)" && [ -n "$outage_declared" ]; then
-        outage_reason="the owner declared Kory Source down"
-      elif outage_declared="$(env -u KORY_CODE_RELAY_PORT python3 "$support/kory_source_ship_outage.py" probe)"; then
+        outage_reason="Kory Source was down"
+      elif env -u KORY_CODE_RELAY_PORT python3 "$support/kory_source_ship_outage.py" probe; then
         outage_reason="Kory Source was down"
       elif [ "$kory_wait" = done ] && python3 "$support/kory_source_ship_outage.py" stalled "$REPO"; then
         outage_reason="Kory Source reviews had stalled"
@@ -304,16 +304,10 @@ while :; do
       exit 0
     else
       skipped_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-      skipped="because $outage_reason at $skipped_at."
-      declared_token=""
-      if [ -n "$outage_declared" ]; then
-        skipped="at $skipped_at because the owner declared Kory Source down at $outage_declared."
-        declared_token=" outage=declared"
-      fi
       if gh pr comment "$PR" --repo "$REPO" \
-        --body "🤖 Bot note: Kory Source review for $full was skipped $skipped" \
+        --body "🤖 Bot note: Kory Source review for $full was skipped because $outage_reason at $skipped_at." \
         >/dev/null; then
-        echo "FEEDBACK complete sha=$short ci=$ci kory_head=waived kory_blockers=0 kory_warnings=0 head=$full bar=outage-waiver$declared_token"
+        echo "FEEDBACK complete sha=$short ci=$ci kory_head=waived kory_blockers=0 kory_warnings=0 head=$full bar=outage-waiver"
       else
         echo "FEEDBACK error outage-comment-failed head=$full — retry the waiter before merging"
       fi
