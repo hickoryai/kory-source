@@ -8,6 +8,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Wide decision searches match words in memory.** On Postgres 13 or later each
+  server keeps a compact copy of the word index and counts matches there, with the same
+  results in the same order. Triggers record later changes, and a search counts those
+  decisions from the database (migration 049). On any doubt the search counts in the
+  database as before. The `Decision word search` log line shows `matcher=` and
+  `reason=`. One row in the database turns it off without a release. A release before
+  049 cannot start on a database that has it, as with every migration. See
+  `docs/decision-search.md`.
 - Dashboard and Activity share a date picker that starts with the last seven
   local calendar days. Charts count every review and issue in the selection.
   The Review Time chart compares average review and wait times.
@@ -209,6 +217,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   statistics on the repository name, so a search in a small repository keeps its
   former, faster plan. MySQL and SQLite would not use the index, so they are
   unchanged.
+- **A ship stops relying on a declared outage that has ended.** When the Kory Code
+  helper confirms that the owner declared Kory Source down, the `ship-pr` waiter
+  checks the declaration again before it skips the review. If it ended, the ship keeps
+  waiting. It also prints what a waiver rests on, on stderr, and the skill asks for one
+  more check of a declaration right before the merge.
 - **A ship no longer waits for a reviewer that is up but posts nothing.** `ship-pr`
   could skip a missing review only when Kory Source failed its health check. It
   now also counts stalled reviews as an outage: no gate or 5/5 review on any pull
@@ -241,6 +254,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A cited decision is judged when the model provider has no key.** A citation on
+  a finding that needs a person's decision went to the configured model provider.
+  With no key for it, every citation was answered "could not be judged". A server
+  that runs automatic reviews now uses the seats that run the gate review in that
+  case. A configured provider that has its key is still used.
 - **The server keeps answering while the review runner and sign-in read the
   database.** Claiming a review, running and posting it, checking a dashboard
   request's sign-in and the decision resolution sweep now read and write in
@@ -256,6 +274,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Code, a save from a turn the person interrupted no longer supports a claim in
   the next turn. A client that sends no `prompt_id` works as before. See
   `docs/shared-tooling.md`.
+- **A broad decision-history question no longer stops the server.** One question
+  over a file with many decisions built an answer of a hundred megabytes or more
+  and copied it as JSON in one step, which held up every other request for
+  seconds. A short answer now takes only the parts it shows before private words
+  are hidden. A source's rows are kept once and not once for each decision, and
+  the copy runs in small pieces. An answer over the reply limit is refused before
+  it is made into JSON. Short and full answers have the same content as before.
+  The `Source question timed out` log line now gives the time of every stage,
+  with the one that did not finish, and the size of the answer.
 - **The shared hooks read `chmod -R` on a folder and `env -S`.** `chmod -R` is
   refused on a folder that holds installed files, and on a folder above it. The
   command inside `env -S` or `env --split-string` is read as if it were written

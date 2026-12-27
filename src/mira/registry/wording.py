@@ -14,8 +14,8 @@ Every decision says what it is in plain words (``plain_title`` and
 - ``bot_steering``: an LLM wrote it. Everyone may read it, with any of a
   person's own words it quotes or copies replaced by ``HIDDEN``.
 
-Owner words a session forwarded as approval (``owner_message`` source
-revisions), a person's quoted messages kept as decision evidence, and the
+Owner messages and signed-in session quotes forwarded as approval, a person's
+quoted messages kept as decision evidence, and the
 stored source text around them are hand-typed too, and are hidden the same way.
 
 Until a plain title and summary are written, others see a neutral placeholder,
@@ -38,12 +38,14 @@ import threading
 import time
 import weakref
 from collections import deque
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
 from mira.registry import tables as _tables
+from mira.registry.answer_copy import SharedRow
+from mira.registry.decision_evidence import OWNER_WORD_SOURCES, SIGNED_IN_SESSION_QUOTE
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +95,7 @@ class Viewer:
     """Who reads a response. Only ever derived from the session or a verified token."""
 
     identities: frozenset[str] = frozenset()
+    is_agent: bool = False
 
     def typed(self, typed_by: str) -> bool:
         who = identity(typed_by)
@@ -116,9 +119,10 @@ def viewer_for_actor(actor: Any) -> Viewer:
     token is that person (``sub``) and its ``owner``.
     """
     names = {identity(getattr(actor, "owner", ""))}
-    if getattr(actor, "is_human", False):
+    human = getattr(actor, "is_human", False)
+    if human:
         names.add(identity(getattr(actor, "sub", "")))
-    return Viewer(frozenset(n for n in names if n))
+    return Viewer(frozenset(n for n in names if n), is_agent=not human)
 
 
 def placeholder_title(row: Mapping[str, Any]) -> str:
@@ -200,19 +204,24 @@ def _holds(known: set[tuple[str, ...]] | HandRuns, runs: Iterable[tuple[str, ...
 
 
 def _hidden_spans(
-    text: str, hidden: Iterable[str] = (), index: Grams | HandRuns | None = None
+    text: str,
+    hidden: Iterable[str] = (),
+    index: Grams | HandRuns | None = None,
+    *,
+    include_unattributed_quotes: bool = True,
 ) -> Spans:
     """The parts of ``text`` that ``scrub`` hides, in order and not overlapping."""
     if not text.strip():
         return []
     spans: Spans = []
-    for match in _QUOTED.finditer(text):
-        inner = next(g for g in match.groups() if g is not None)
-        if len(_tokens(inner)) >= MIN_WORDS:
-            spans.append(match.span())
-    for match in _BLOCKQUOTE.finditer(text):
-        if len(_tokens(match.group())) >= MIN_WORDS:
-            spans.append(match.span())
+    if include_unattributed_quotes:
+        for match in _QUOTED.finditer(text):
+            inner = next(g for g in match.groups() if g is not None)
+            if len(_tokens(inner)) >= MIN_WORDS:
+                spans.append(match.span())
+        for match in _BLOCKQUOTE.finditer(text):
+            if len(_tokens(match.group())) >= MIN_WORDS:
+                spans.append(match.span())
     norms = _norms(text)
     # The record's own hidden texts and the corpus index are looked up side by
     # side: copying the corpus index into a union per call costs its whole size.
@@ -300,6 +309,16 @@ def _spans_in_start(words: _Start, spans: Spans) -> Spans:
         if held:
             out.append((held[0][0], held[-1][1]))
     return out
+
+
+def _title_spans(title: str, texts: Iterable[str], spans_of: Callable[[str], Spans]) -> Spans:
+    """Find direct matches and matches in the full text a title was cut from."""
+    spans = list(spans_of(title))
+    for text in texts:
+        words = _start_of(title, text)
+        if words:
+            spans += _spans_in_start(words, spans_of(text))
+    return spans
 
 
 # ── what is stored ───────────────────────────────────────────────────────
@@ -785,7 +804,7 @@ class _Info:
     alternatives: list[str] = field(default_factory=list)
     decided_at: float = 0.0
     created_at: float = 0.0
-    hidden: list[tuple[str, str]] = field(default_factory=list)
+    hidden: list[tuple[str, _Words]] = field(default_factory=list)
 
     @property
     def wording_source(self) -> str:
@@ -812,6 +831,7 @@ class _Words:
 
     human: bool
     typist: str = ""
+    person_only: bool = False
 
 
 _BOT_WORDS = _Words(False)
@@ -891,8 +911,8 @@ class Store:
     def revisions(self, evidence_ids: Iterable[str]) -> dict[str, dict]:
         """The facts that say whose words each source revision holds.
 
-        ``original_text`` is filled for ``owner_message`` revisions only, the one
-        type whose text is read (``hidden_texts``). Any other source's text can be
+        ``original_text`` is filled for quoted approval revisions read by
+        ``hidden_texts``. Any other source's text can be
         megabytes, and reading it made the server unpack and send all of it.
         """
         wanted = sorted({e for e in evidence_ids if e})
@@ -900,7 +920,8 @@ class Store:
         for chunk in _chunks(wanted):
             for eid, system, kind, source_id, labels, text, corpus in self.db.execute(
                 "SELECT evidence_id, source_system, source_type, source_id, source_labels, "
-                "CASE WHEN source_type = 'owner_message' THEN original_text ELSE '' END, "
+                f"CASE WHEN source_type IN ('owner_message', '{SIGNED_IN_SESSION_QUOTE}') "
+                "THEN original_text ELSE '' END, "
                 "corpus_id FROM registry_source_revisions "
                 f"WHERE evidence_id IN ({_marks(len(chunk))})",
                 chunk,
@@ -937,8 +958,12 @@ class Store:
         if rev is None:
             return _BOT_WORDS
         labels = rev["source_labels"]
-        if rev["source_type"] == "owner_message":
-            return _Words(True, identity(labels.get("subject")))
+        if rev["source_type"] in OWNER_WORD_SOURCES:
+            return _Words(
+                True,
+                identity(labels.get("subject")),
+                person_only=rev["source_type"] == SIGNED_IN_SESSION_QUOTE,
+            )
         if rev["source_system"] in _session_systems():
             if _is_answer(rev["source_id"]) and labels.get(ANSWER_LABEL) == ANSWER_OPTION:
                 return _BOT_WORDS
@@ -989,12 +1014,11 @@ class Store:
         for oid, eid, quote, section in quotes:
             words = self.words(revs.get(eid), section)
             if words.human and oid in by_id:
-                by_id[oid].hidden.append((quote, words.typist))
-        for oid, eid in approvals:
+                by_id[oid].hidden.append((quote, words))
+        for oid, eid in dict.fromkeys(approvals):
             rev = revs.get(eid)
-            if rev is not None and rev["source_type"] == "owner_message" and oid in by_id:
-                words = self.words(rev)
-                by_id[oid].hidden.append((rev["original_text"], words.typist))
+            if rev is not None and rev["source_type"] in OWNER_WORD_SOURCES and oid in by_id:
+                by_id[oid].hidden.append((rev["original_text"], self.words(rev)))
         pairs = [(a, b) for a, b in related if a in by_id] + [
             (b, a) for a, b in related if b in by_id
         ]
@@ -1003,7 +1027,7 @@ class Store:
             other = others.get(b)
             if other is not None and other.wording_source == HAND_TYPED:
                 for text in other.words:
-                    by_id[a].hidden.append((text, other.typed_by))
+                    by_id[a].hidden.append((text, _Words(True, other.typed_by)))
 
 
 def _version(row: str) -> str:
@@ -1170,6 +1194,7 @@ class Redactor:
         self._index = index
         self._spans: dict[tuple[str, str], Spans] = {}
         self._titles: dict[tuple[str, str], str] = {}
+        self._shared: set[tuple[str, int]] = set()
 
     @property
     def index(self) -> HandRuns:
@@ -1179,8 +1204,18 @@ class Redactor:
         return self._index
 
     # Collect every decision and evidence id first, so each is read once.
-    def _collect(self, value: Any, ids: set[str], evidence: set[str], spans: set) -> None:
+    def _collect(
+        self, value: Any, ids: set[str], work: set[str], evidence: set[str], spans: set
+    ) -> None:
+        if isinstance(value, SharedRow) and self._repeated(value, "collect"):
+            return
         if isinstance(value, dict):
+            if (
+                value.get("kind") == "work"
+                and value.get("id")
+                and any(key in value for key in WORDING_FIELDS)
+            ):
+                work.add(str(value["id"]))
             for key in (
                 "id",
                 "existing_id",
@@ -1204,22 +1239,44 @@ class Redactor:
                     if isinstance(start, int) and isinstance(end, int):
                         spans.add((str(value["evidence_id"]), start, end))
             for item in value.values():
-                self._collect(item, ids, evidence, spans)
+                self._collect(item, ids, work, evidence, spans)
         elif isinstance(value, list | tuple):
             for item in value:
-                self._collect(item, ids, evidence, spans)
+                self._collect(item, ids, work, evidence, spans)
+
+    def _repeated(self, row: SharedRow, step: str) -> bool:
+        """Whether ``step`` has handled this one object at another place in the answer."""
+        key = (step, id(row))
+        if key in self._shared:
+            return True
+        self._shared.add(key)
+        return False
 
     def present(self, payload: Any) -> Any:
+        self._shared.clear()  # Ids of objects, which only hold while ``payload`` does.
         ids: set[str] = set()
+        work: set[str] = set()
         evidence: set[str] = set()
         spans: set[tuple[str, int, int]] = set()
-        self._collect(payload, ids, evidence, spans)
-        if not ids and not evidence:
+        self._collect(payload, ids, work, evidence, spans)
+        if not ids and not work and not evidence:
             return payload
         self.infos = self.store.infos(ids)
+        self.infos.update({oid: _Info(id=oid) for oid in work})
         self._spans = {}
         self._titles = {}
         self.store.hidden_texts(self.infos)
+        work_with_quotes = [
+            oid for oid in work if any(words.person_only for _, words in self.infos[oid].hidden)
+        ]
+        for chunk in _chunks(work_with_quotes):
+            listed, bound = _id_list(chunk)
+            for oid, summary, body in self.store.db.execute(
+                f"SELECT id, summary, body FROM registry_work WHERE id IN ({listed})",
+                bound,
+            ):
+                self.infos[oid].summary = summary or ""
+                self.infos[oid].body = body or ""
         self.revs = self.store.revisions(evidence)
         for eid, start, end in spans:
             rows = self.store.db.execute(
@@ -1292,7 +1349,7 @@ class Redactor:
         """Whose words may be in this record. Every other reader is shown the same text."""
         words = _norms(" ".join(_public_texts(info)))
         found = self.index.typists(_runs_of(words, COPIED_RUN))
-        found.update(who for _, who in info.hidden)
+        found.update(words.typist for _, words in info.hidden)
         found.add(info.typed_by)
         return tuple(sorted(found))
 
@@ -1314,7 +1371,44 @@ class Redactor:
         return info.wording_source == HAND_TYPED and self.viewer.typed(info.typed_by)
 
     def _hidden(self, info: _Info) -> list[str]:
-        return [text for text, who in info.hidden if not self.viewer.typed(who)]
+        return [text for text, words in info.hidden if self._words_hidden(words)]
+
+    def _hidden_signed_quotes(self, info: _Info) -> list[str]:
+        return [
+            quote for quote, words in info.hidden if words.person_only and self._words_hidden(words)
+        ]
+
+    def _scrub_signed_quotes(self, info: _Info, text: Any) -> Any:
+        """Hide signed-in quotes even in fields the viewer can otherwise read verbatim."""
+        hidden = self._hidden_signed_quotes(info)
+        if not hidden:
+            return text
+        if isinstance(text, list):
+            return [self._scrub_signed_quotes(info, item) for item in text]
+        if not isinstance(text, str):
+            return text
+        return _mask(text, _hidden_spans(text, hidden, include_unattributed_quotes=False))
+
+    def _signed_title_spans(self, info: _Info, title: str, *texts: str) -> Spans:
+        hidden = self._hidden_signed_quotes(info)
+        if not hidden:
+            return []
+        return _title_spans(
+            title,
+            (info.summary, info.body, *texts, *hidden),
+            lambda item: _hidden_spans(item, hidden, include_unattributed_quotes=False),
+        )
+
+    def _signed_title(self, info: _Info, title: Any, *texts: str) -> Any:
+        if not isinstance(title, str):
+            return title
+        spans = self._signed_title_spans(info, title, *texts)
+        if not spans:
+            return title
+        spans += _hidden_spans(
+            title, self._hidden(info), self.index, include_unattributed_quotes=False
+        )
+        return _mask(title, _merged(spans))
 
     def _scrub(self, info: _Info, text: Any) -> Any:
         if isinstance(text, list):
@@ -1330,18 +1424,23 @@ class Redactor:
             self._spans[key] = _hidden_spans(text, self._hidden(info), self.index)
         return self._spans[key]
 
-    def _plain(self, info: _Info, text: str) -> str:
+    def _plain(self, info: _Info, text: str, *, title: bool = False) -> str:
         """Written plain text, with any of a person's exact words it repeats hidden.
 
         Plain text is for every reader, so it may not carry the record's own
         hand-typed wording (or words it quotes) to anyone but their typist.
         """
         if self._own(info):
-            return text
+            return (
+                self._signed_title(info, text) if title else self._scrub_signed_quotes(info, text)
+            )
         hidden = self._hidden(info)
         if info.wording_source == HAND_TYPED:
             hidden += info.words
-        return scrub(text, hidden, self.index)
+        spans = _hidden_spans(text, hidden, self.index)
+        if title:
+            spans += self._signed_title_spans(info, text)
+        return _mask(text, _merged(spans))
 
     def _scrub_title(self, info: _Info, title: Any) -> Any:
         """A bot's title or plain title, also hiding what its own text hides at the same place.
@@ -1350,17 +1449,18 @@ class Redactor:
         cut short, or a quotation with no closing mark, no longer match, so
         what is left of them would stay readable.
         """
-        if info.wording_source != BOT_STEERING or not isinstance(title, str) or not title.strip():
+        if not isinstance(title, str) or not title.strip():
             return self._scrub(info, title)
+        signed = self._signed_title_spans(info, title)
+        if info.wording_source != BOT_STEERING:
+            return _mask(title, _merged([*signed, *self._spans_of(info, title)]))
         key = (info.id, title)
         if key in self._titles:
             return self._titles[key]
-        spans = list(self._spans_of(info, title))
-        for text in (info.summary, info.body):
-            words = _start_of(title, text)
-            if words:
-                spans += _spans_in_start(words, self._spans_of(info, text))
-        self._titles[key] = _mask(title, _merged(spans))
+        spans = _title_spans(
+            title, (info.summary, info.body), lambda text: self._spans_of(info, text)
+        )
+        self._titles[key] = _mask(title, _merged([*spans, *signed]))
         return self._titles[key]
 
     def _title(self, info: _Info) -> tuple[str, bool]:
@@ -1369,13 +1469,13 @@ class Redactor:
             if info.wording_source == BOT_STEERING:
                 shown = self._scrub_title(info, info.plain_title)
             else:
-                shown = self._plain(info, info.plain_title)
+                shown = self._plain(info, info.plain_title, title=True)
             if written(info.plain_title, shown):
                 return shown, True
         elif info.wording_source != HAND_TYPED:
             shown = self._scrub_title(info, info.title)
         else:
-            shown = info.title if self._own(info) else HIDDEN
+            shown = self._signed_title(info, info.title) if self._own(info) else HIDDEN
         return (placeholder_title(vars(info)) if only_hidden(shown) else shown), False
 
     def _summary(self, info: _Info) -> tuple[str, bool]:
@@ -1388,7 +1488,7 @@ class Redactor:
         elif info.wording_source != HAND_TYPED:
             shown = self._scrub(info, original)
         else:
-            shown = original if self._own(info) else HIDDEN
+            shown = self._scrub_signed_quotes(info, original) if self._own(info) else HIDDEN
         return (PLACEHOLDER_SUMMARY if only_hidden(shown) else shown), False
 
     def plain_title(self, info: _Info) -> str:
@@ -1399,18 +1499,20 @@ class Redactor:
 
     def wording(self, info: _Info) -> dict:
         source = info.wording_source
-        if source == HAND_TYPED:
-            own = self._own(info)
-            return {"source": source, "visible": own, "text": info.text if own else ""}
-        if source == PROMPT_ANSWER:
-            return {"source": source, "visible": True, "text": info.text}
+        if source in (HAND_TYPED, PROMPT_ANSWER):
+            allowed = source == PROMPT_ANSWER or self._own(info)
+            text = self._scrub_signed_quotes(info, info.text) if allowed else ""
+            visible = allowed and (text == info.text or not only_hidden(text))
+            return {"source": source, "visible": visible, "text": text}
         text = self._scrub(info, info.text)
         return {"source": source, "visible": not only_hidden(text), "text": text}
 
     def _field(self, info: _Info, key: str, value: Any) -> Any:
         """One wording field of a record as this viewer may read it."""
         if self._own(info) or info.wording_source == PROMPT_ANSWER:
-            return value
+            if key == "title":
+                return self._signed_title(info, value)
+            return self._scrub_signed_quotes(info, value)
         if info.wording_source == BOT_STEERING:
             if key == "title":
                 return self._scrub_title(info, value)
@@ -1428,7 +1530,7 @@ class Redactor:
         if info.wording_source == HAND_TYPED and not self._own(info):
             return HIDDEN
         if info.wording_source == PROMPT_ANSWER:
-            return clause
+            return self._scrub_signed_quotes(info, clause)
         return self._scrub(info, clause)
 
     def _record(self, row: dict) -> None:
@@ -1447,7 +1549,9 @@ class Redactor:
             row["typed_by"] = ""
 
     def _words_hidden(self, words: _Words) -> bool:
-        return words.human and not self.viewer.typed(words.typist)
+        return words.human and (
+            (words.person_only and self.viewer.is_agent) or not self.viewer.typed(words.typist)
+        )
 
     def _walk(self, value: Any, context: str) -> None:
         if isinstance(value, list):
@@ -1455,6 +1559,8 @@ class Redactor:
                 self._walk(item, context)
             return
         if not isinstance(value, dict):
+            return
+        if isinstance(value, SharedRow) and self._repeated(value, "walk"):
             return
         if isinstance(value.get("object"), dict) and _is_decision_id(value["object"].get("id")):
             context = str(value["object"]["id"])
@@ -1464,6 +1570,18 @@ class Redactor:
             k in value for k in WORDING_FIELDS
         ):
             self._record(value)
+        elif value.get("kind") == "work" and (work_id := str(value.get("id"))) in self.infos:
+            info = self.infos[work_id]
+            texts = tuple(
+                value[key] for key in ("summary", "body") if isinstance(value.get(key), str)
+            )
+            for key in WORDING_FIELDS:
+                if key in value:
+                    value[key] = (
+                        self._signed_title(info, value[key], *texts)
+                        if key == "title"
+                        else self._scrub_signed_quotes(info, value[key])
+                    )
         if "existing_id" in value:
             if "existing_title" in value and _is_decision_id(value["existing_id"]):
                 value["existing_title"] = self.plain_title(self._info(str(value["existing_id"])))
@@ -1651,7 +1769,11 @@ def classify_ids(db: Any, ids: Iterable[str], *, force: bool = False) -> dict[st
                     "body": body,
                 },
                 answer=answer,
-                quotes=[e[1] for e in evidence.get(oid, [])],
+                quotes=[
+                    quote
+                    for eid, quote, _ in evidence.get(oid, [])
+                    if revs.get(eid, {}).get("source_type") != SIGNED_IN_SESSION_QUOTE
+                ],
                 typist=typist,
             )
             db.execute(
