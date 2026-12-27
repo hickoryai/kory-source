@@ -145,7 +145,8 @@ describe("Calendar", () => {
   it("shows the month of the as-of day, marks a proposed date and opens a day", async () => {
     const { calendar } = mount("/roadmap?view=cal")
     expect(await screen.findByText("April 2031")).toBeTruthy()
-    expect(calendar).toHaveBeenCalledWith("library", "2031-04-01", "2031-04-30")
+    // The heading shows before the request starts.
+    await vi.waitFor(() => expect(calendar).toHaveBeenCalledWith("library", "2031-04-01", "2031-04-30"))
     expect(await screen.findByText("Cards printed?")).toBeTruthy()
     fireEvent.click(screen.getByTitle("2 items on Apr 25"))
     const panel = () => screen.getByRole("complementary", { name: "Details" })

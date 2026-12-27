@@ -242,6 +242,22 @@ async def test_unrequested_work_is_a_finding(tree):  # noqa: F811
     assert [note["step"] for note in check["notes"]] == ["answered"]
 
 
+@pytest.mark.parametrize("switch", ["on", "off"])
+async def test_a_job_from_before_the_upgrade_follows_the_switch(tree, monkeypatch, switch):  # noqa: F811
+    await record(tree, ticket=CHILD, body=REQUEST)
+    job = submit_scope(tree, "\n".join([MATCHING, *EXTRAS]))
+    [(encoded,)] = tree.db.execute("SELECT payload FROM registry_text_checks")
+    old = {k: v for k, v in json.loads(encoded).items() if k not in ("strict", "checks_on")}
+    tree.db.execute("UPDATE registry_text_checks SET payload = ?", (json.dumps(old),))
+    monkeypatch.setenv(SWITCH, switch)
+    compared, [item] = split(job)
+    [asked] = prompt(item)["request"]
+    flagged = flag(item, addition(EXTRAS[0], source=asked))
+    check = finish_scope(tree, job, [*compared, flagged])["decision_check"]
+    assert check["checks_on"] is (switch == "on")
+    assert len(check["contradictions"]) == (switch == "on")
+
+
 async def test_the_owners_override_still_compares_every_decision(reg):  # noqa: F811
     for n in range(30):
         await record(reg, body=f"Paint door {n} green.")

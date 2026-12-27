@@ -312,8 +312,18 @@ def _decision_check(
         "notes": [],
         "left_out": 0,
         "override": False,
+        # The hooks read their own switch. With this one off a contradiction can be a note.
+        "checks_on": decision_checks.on(),
         "scope": _scope_status(reason),
     }
+
+
+def _not_run(result: dict, reason: str) -> None:
+    """Take back a finished check of which not every page was read."""
+    reasons = sorted({*result.get("reasons", []), reason})
+    result.update(
+        status="not_run", complete=False, reason=reasons[0], reasons=reasons, override=False
+    )
 
 
 def _owner_request(
@@ -440,6 +450,7 @@ def submit(
         "person": person,
         "override": override,
         "strict": strict,
+        "checks_on": every,
         "request": request,
         "settlement_dates": {row["id"]: row["decided_at"] for row in owned if row["decided_at"]},
         "same_ticket": (
@@ -747,6 +758,8 @@ def work(
             # Some comparisons were never asked for, so this check cannot end complete.
             payload.update(override=False, override_ended=True)
         if "result" in payload:
+            if payload.get("override_ended"):
+                _not_run(payload["result"], "override_ended")
             page = _result_page(
                 job_id,
                 _for_reader(reg, payload["result"], actor),
@@ -758,8 +771,8 @@ def work(
                 _delete_jobs(reg, [job_id])
             else:
                 reg.db.execute(
-                    "UPDATE registry_text_checks SET deadline_at = ? WHERE id = ?",
-                    (time.time() + JOB_SECONDS, job_id),
+                    "UPDATE registry_text_checks SET payload = ?, deadline_at = ? WHERE id = ?",
+                    (json.dumps(payload), time.time() + JOB_SECONDS, job_id),
                 )
             return page
         if result_offset:
@@ -801,7 +814,13 @@ def work(
                 reg.db.execute(
                     "UPDATE registry_text_checks SET payload = ?, deadline_at = ? WHERE id = ?",
                     (
-                        json.dumps({"result": result}),
+                        json.dumps(
+                            {
+                                "result": result,
+                                "override": payload.get("override", False),
+                                "person": payload.get("person", ""),
+                            }
+                        ),
                         time.time() + JOB_SECONDS,
                         job_id,
                     ),
@@ -1247,7 +1266,8 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
     # Jobs stored by an earlier release have no scope comparison.
     if not unscoped and (absent := payload.get("scope", "no_ticket")):
         unscoped = {absent}
-    strict = payload.get("strict", False)
+    # A job of an earlier release does not say. It compared everything, so the switch decides.
+    strict = payload.get("strict", decision_checks.on() and not payload.get("override"))
     if strict:
         reasons |= unscoped
     if payload.get("override_ended"):
@@ -1333,6 +1353,8 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
         for note in notes
     ]
     result["left_out"] = payload.get("left_out", 0)
+    # The switch chose what to compare at the start and what a clash means at the end.
+    result["checks_on"] = payload.get("checks_on", True) and decision_checks.on()
     result["override"] = payload.get("override", False)
     logger.info(
         "text check session=%s ticket=%s checked=%d left_out=%d override=%s findings=%s notes=%s",

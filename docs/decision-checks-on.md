@@ -17,8 +17,8 @@ Three programs read it, each from its own environment:
 | Shared hooks | the environment that starts the agent CLI | refusals before a plan or ticket is filed and of a scratch copy, the hold for a saved rule |
 | `decisions-summary.mjs` of the `review-pr` skill | the shell that runs it | which rows it prints as Blockers |
 
-Set all three to the same value: the hooks accept only a complete check, and with the server
-off a check covers just the closest decisions.
+Set all three to the same value: the hooks refuse a check that a server made with its checks
+off, because it covers just the closest decisions and lists smaller conflicts as notes.
 
 ## What changes
 

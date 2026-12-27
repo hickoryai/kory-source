@@ -373,6 +373,9 @@ def notes(agent: Agent) -> list[str]:
         (checked(complete=False), {"state": "failed"}),
         # The server compared only the closest decisions.
         (checked(left_out=1), {}),
+        # The server ran with its checks off, so a contradiction can be among the notes.
+        (checked(checks_on=False, left_out=0, notes=[finding("reverses", "Delete it.")]), {}),
+        (checked(checks_on=False, complete=False), {}),
         (checked(left_out=1, scope={"status": "not_run", "reason": "no_ticket"}), {}),
         # Every decision was compared, but the judge of the requested work was lost.
         (checked(status="not_run", reason="judge_timeout", complete=False), {}),
@@ -393,7 +396,7 @@ def test_a_check_that_is_not_over_holds(claude, check, page):
         checked(complete=False),
         {k: v for k, v in checked().items() if k != "complete"},
         checked(scope={"status": "not_run", "reason": "no_ticket"}),
-        checked(complete=False, reasons=["ticket_unresolved"], left_out=0),
+        checked(complete=False, reasons=["ticket_unresolved"], left_out=0, checks_on=True),
     ],
 )
 def test_a_check_that_is_over_with_no_finding_holds_nothing_and_is_logged(claude, check):
@@ -401,6 +404,13 @@ def test_a_check_that_is_over_with_no_finding_holds_nothing_and_is_logged(claude
     assert claude.denied(claude.offer()) is None
     [line] = notes(claude)
     assert "went on not checked" in line and "report" not in line
+
+
+def test_a_text_goes_on_when_its_note_cannot_be_written(claude):
+    claude.check(PLAN, checked(complete=False))
+    log = Path(claude.home, ".local/state/kory-source/hooks/notes.jsonl")
+    log.mkdir(parents=True)  # A folder in its place: opening it to write fails.
+    assert claude.denied(claude.offer()) is None
 
 
 # The card a person got for a ticket they had asked for.

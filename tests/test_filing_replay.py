@@ -204,6 +204,14 @@ async def test_the_note_keeps_the_facts_and_drops_the_request_to_wait():
     assert quoted in found.body and found.body.count("HUMAN ATTENTION:") == 2
 
 
+@pytest.mark.parametrize(("category", "note"), [("maintainability", True), ("security", False)])
+async def test_a_request_for_a_decision_under_any_title_is_a_note(category, note):
+    asks = {**UNDECIDED, "title": "How many retries?", "category": category}
+    found = await review(asks)
+    assert found and all((c.severity < Severity.WARNING) is note for c in found)
+    assert not any(c.decision_required for c in found)
+
+
 async def test_replay_with_the_checks_on_it_still_blocks(monkeypatch):
     monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
     found = await review(UNDECIDED)  # Each pass of the reviewer keeps its own.

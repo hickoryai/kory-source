@@ -282,6 +282,7 @@ def _verdict(result: dict) -> tuple[str, list]:
         and _whole(check.get("total"))
         and check.get("checked") == check.get("total")
         and not check.get("left_out")
+        and check.get("checks_on") is not False
         and check.get("chain_trusted") is True
         and isinstance(scope, dict)
         and scope.get("status") == "ran"
@@ -295,7 +296,9 @@ def _over(result: dict) -> bool:
     """Whether the check compared every decision and named no finding, clean or not.
 
     A check that was refused, timed out or lost a judge may have missed a rule, so it is not over.
-    Neither is one that left decisions out, or whose override ended before it did.
+    Neither is one that left decisions out, whose override ended before it did, or that a server
+    made with its checks off: there a contradiction can be a note. A server that does not say
+    ``checks_on`` is from before the switch, when they were always on.
     """
     check = result.get("decision_check")
     if not isinstance(check, dict):
@@ -309,6 +312,7 @@ def _over(result: dict) -> bool:
     return (
         not any(str(reason or "").startswith(("judge_", "override_ended")) for reason in why)
         and not check.get("left_out")
+        and check.get("checks_on") is not False
         and check.get("contradictions") == []
         and check.get("agent_requirements") == []
         and check.get("chain_trusted") is True
@@ -1375,7 +1379,8 @@ def _open_texts(payload: Payload, texts: list, picks: bool, plan: bool = True) -
             of = f"{checked} of {total} decisions compared"
             kind = "plan" if plan else "ticket"
             note = f"The {kind} {digest(text)[:12]} went on not checked: {of}, no finding."
-            log(payload, "text_checks", note)
+            with contextlib.suppress(OSError):  # The text may go on without its note.
+                log(payload, "text_checks", note)
     return found
 
 
@@ -1443,8 +1448,8 @@ def _check_questions(payload: Payload) -> str | None:
         if not offering and _needs_no_question(payload, showing):
             return (
                 f"{action} is refused, because nobody has to answer it. The check of this text is "
-                "over and found no conflict. File the ticket now. The hook writes down that it was "
-                "not checked."
+                "over and found no conflict. File the ticket now, with that exact text and parent. "
+                "The hook writes down that it was not checked. If you changed either, check it again."
             )
         if not all(
             q.pick_is_deliberate and q.shown and all(text for _, text in q.shown) for q in showing

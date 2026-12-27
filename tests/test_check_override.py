@@ -13,7 +13,7 @@ from mira.registry.access import DENIED
 from mira.registry.decision_evidence import Evidence, SignedInSessionQuote, canonical_sha256
 from mira.registry.model import Forbidden, RegistryError
 from mira.registry.review_decisions import _apply_owner, _stops
-from mira.registry.text_checks import submit
+from mira.registry.text_checks import submit, work
 from tests.screening_steps import ACCESS_RULE, PROHIBITION
 from tests.test_owner_words_approval import OWNER_ACTOR, call, chain, owner_call
 from tests.test_registry_text_check import (
@@ -21,7 +21,9 @@ from tests.test_registry_text_check import (
     OTHER,
     OWNER,
     PLAN,
+    RULE,
     SESSION,
+    bounded,
     complete,
     prompt,
     record,
@@ -216,6 +218,38 @@ async def test_a_text_check_that_outlives_the_override_is_not_complete(
     assert (check["status"], check["complete"], check["override"]) == ("not_run", False, False)
     assert "override_ended" in check["reasons"]
     assert [found["action"] for found in check["contradictions"]] == ["stop"]
+
+
+async def test_a_half_read_result_is_taken_back_when_the_override_ends(reg):  # noqa: F811
+    rules = {await record(reg, body=f"{n}. {RULE}"): f"{n}. {RULE}" for n in range(40)}
+    check_override.set_switch(reg.db, True, OWNER.sub, "dashboard")
+    evidence = Evidence(SESSION, OWNER.sub, ())
+    room = {"bytes_left": bounded(4_000)}
+    args = {"session": SESSION, "text": PLAN}
+    page = submit(reg, args, AGENT, evidence, DENIED)
+    while page["state"] == "running":
+        answers = []
+        for item in page["pending_work"]:
+            shown = prompt(item)["decisions"]
+            answers.append(
+                respond(
+                    item,
+                    {k: {**reverse(existing=rules[k]), "screening": PROHIBITION} for k in shown},
+                )
+            )
+        args = {"job_id": page["id"], "answers": answers}
+        page = work(reg, args, AGENT, evidence, DENIED, **room)
+    offset = page["next_result_offset"]
+    assert offset and page["decision_check"]["override"] is True
+    check_override.set_switch(reg.db, False, OWNER.sub, "dashboard")
+    for turned_on_again in (False, True):
+        if turned_on_again:
+            check_override.set_switch(reg.db, True, OWNER.sub, "dashboard")
+        args = {"job_id": page["id"], "result_offset": offset}
+        later = work(reg, args, AGENT, evidence, DENIED, **room)
+        check = later["decision_check"]
+        assert (check["status"], check["complete"], check["override"]) == ("not_run", False, False)
+        assert check["reason"] == "override_ended"
 
 
 def test_a_review_passes_a_prohibition_for_the_pull_requests_own_author(reg):  # noqa: F811

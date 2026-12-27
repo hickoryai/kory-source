@@ -9,6 +9,7 @@ import re
 from pydantic import BaseModel, Field, ValidationError
 
 from mira import decision_checks
+from mira.core.attention import as_undecided
 from mira.core.context import extract_hunk_lines
 from mira.exceptions import ResponseParseError
 from mira.llm.utils import strip_code_fences, strip_think_blocks
@@ -179,6 +180,7 @@ def convert_to_review_comments(
     diff_files: list[FileDiff] | None = None,
     *,
     decisions_block: bool = False,
+    undecided_as_note: bool = True,
 ) -> list[ReviewComment]:
     """Convert LLM response comments to ReviewComment models.
 
@@ -187,7 +189,8 @@ def convert_to_review_comments(
     checks for no-op suggestions, and ensures line numbers are within diff ranges.
     ``decision_required`` counts only with ``decisions_block``, where the operator's own
     configuration set it, or while the decision checks are on. Otherwise a model cannot
-    stop a merge for a missing decision.
+    stop a merge for a missing decision: with ``undecided_as_note`` such a finding becomes a
+    note, unless it is about security.
     """
     hunk_index: dict[str, str] = (
         {f.path: extract_hunk_lines(f) for f in diff_files} if diff_files else {}
@@ -249,21 +252,22 @@ def convert_to_review_comments(
         if suggestion and c.existing_code and suggestion.strip() == c.existing_code.strip():
             suggestion = None
 
-        result.append(
-            ReviewComment(
-                path=c.path,
-                line=c.line,
-                end_line=c.end_line if c.end_line and c.end_line > c.line else None,
-                severity=Severity.from_str(c.severity),
-                category=c.category,
-                title=c.title[:80] if c.title else "",
-                body=c.body,
-                confidence=c.confidence,
-                suggestion=suggestion,
-                agent_prompt=c.agent_prompt,
-                existing_code=c.existing_code,
-            )
+        comment = ReviewComment(
+            path=c.path,
+            line=c.line,
+            end_line=c.end_line if c.end_line and c.end_line > c.line else None,
+            severity=Severity.from_str(c.severity),
+            category=c.category,
+            title=c.title[:80] if c.title else "",
+            body=c.body,
+            confidence=c.confidence,
+            suggestion=suggestion,
+            agent_prompt=c.agent_prompt,
+            existing_code=c.existing_code,
         )
+        if undecided_as_note and c.decision_required and (c.category or "").lower() != "security":
+            comment = as_undecided(comment)
+        result.append(comment)
 
     return result
 

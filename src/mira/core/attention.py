@@ -170,7 +170,7 @@ def misses_a_decision(comment: ReviewComment) -> bool:
     )
 
 
-def _as_undecided(comment: ReviewComment) -> ReviewComment:
+def as_undecided(comment: ReviewComment) -> ReviewComment:
     """The finding with one instruction, to go on. Its own request to ask or wait is left out."""
     said = [_LABEL.sub("", s) for s in _SENTENCE_END.split(comment.body or "")]
     facts = [s for s in said if s.strip() and not _HOLDS.search(s)]
@@ -202,7 +202,7 @@ def attention_as_notes(
             kept.append(settle(comment))
             continue
         if misses_a_decision(comment):
-            comment = _as_undecided(comment)
+            comment = as_undecided(comment)
         if not needs_attention(comment):
             ordinary.add((comment.path, comment.line))
             kept.append(comment)
