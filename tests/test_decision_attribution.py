@@ -31,6 +31,7 @@ from mira.registry.prompt import registry_rule
 from mira.registry.provenance import ProvenanceStore, SourceRevision
 from mira.registry.service import Registry
 from tests import registry_policy as rp
+from tests.screening_steps import LARGE
 from tests.server_db import BACKENDS, fresh_database
 
 REPO = "example/widget"
@@ -388,6 +389,7 @@ async def test_an_agent_records_contradiction_is_an_informational_hit(reg):
     async def judge(_statement, candidate):
         return {
             "relation": "reverses",
+            "screening": LARGE,
             "new_clause": "Remove the option.",
             "existing_clause": candidate["body"],
         }

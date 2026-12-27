@@ -45,7 +45,7 @@ from mira.review_api.snapshot import (
     SnapshotReader,
 )
 from mira.review_api.store import ReviewJobStore
-from tests.screening_steps import PROHIBITION
+from tests.screening_steps import LARGE, PROHIBITION
 
 OWNER, REPO = "hickoryai", "widget"
 HEAD = "a" * 40
@@ -1231,6 +1231,7 @@ async def test_put_decision_bounds_the_whole_conflict_check(env, monkeypatch, sl
             await asyncio.Event().wait()
         return {
             "relation": "reverses",
+            "screening": LARGE,
             "new_clause": "Use the lower shelf",
             "existing_clause": "Use the upper shelf",
         }
