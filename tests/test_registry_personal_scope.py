@@ -11,6 +11,7 @@ import asyncio
 import json
 import re
 import threading
+import time
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 
@@ -1120,6 +1121,35 @@ def test_a_scope_change_waits_for_a_handoff_to_an_import_worker(world, monkeypat
             asyncio.run(judge(*pair))
         assert len(sent) == 1 and "personal" not in sent[0]
         assert reg.get(oid)["scope"] == "personal"
+
+
+@pytest.mark.parametrize("which", [0, 1])
+def test_a_scope_change_waits_while_a_worker_claims_queued_text(world, monkeypatch, which):
+    """After the claim the worker has the text, so the change comes after it, not during."""
+    from mira.registry.import_work import ImportWorkStore
+    from tests import test_owner_corrections as corrections
+
+    reg = world["reg"]
+    monkeypatch.setenv("REGISTRY_IMPORT_OPERATOR", rp.OPERATOR)
+    repositories = [{"id": "R_widget", "full_name": REPO}]
+    rp.install({**corrections.manifest(), "repositories": repositories})
+    with another_server(reg) as other:
+        pair = [put(reg, f"Reports open in a {where}")["id"] for where in ("tab", "window")]
+        store, run_id = ImportWorkStore(reg), corrections._correction_run(reg)["run_id"]
+        body = {"prompt": "Reports", "model": "m-1", "timeout_seconds": 10}
+        store.enqueue(run_id, rp.CORPUS, body, time.time() + 100, pair)
+        lease, at_claim = store._lease, []
+
+        def leased(*args):
+            at_claim.append(reg.get(pair[which])["scope"])
+            return lease(*args)
+
+        store._lease = leased
+        hide = lambda: other.set_scope(pair[which], "personal", PERSON, mine())  # noqa: E731
+        with during(monkeypatch, store, "_lease", other, hide):
+            assert store.claim()["body"]["prompt"] == "Reports"
+        assert at_claim == ["repo"]
+        assert reg.get(pair[which])["scope"] == "personal"
 
 
 @pytest.mark.parametrize("replace", ["supersede", "correct", "resolve_conflict"])

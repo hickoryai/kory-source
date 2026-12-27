@@ -10,14 +10,22 @@ import asyncio
 import json
 import time
 import uuid
-from contextlib import nullcontext
+from collections.abc import Sequence
 from typing import Any
 
-from mira.registry.access import AccessDenied, current_policy, operator_context, require_import
+from mira.registry.access import (
+    SHARED_SQL,
+    AccessDenied,
+    current_policy,
+    operator_context,
+    require_import,
+)
 from mira.registry.db import is_unique_violation
 
 POLL_SECONDS = 0.5
 _DETAIL_CHARS = 500
+# The field of a stored body that names its decisions. A worker never gets it.
+_DECISIONS = "decision_ids"
 # Runs whose seat calls the worker answers: decision extraction, and the
 # owner-correction pass's contradiction judge over imported records.
 EXTRACTOR = "kory-source.decision-llm"
@@ -127,7 +135,29 @@ class ImportWorkStore:
             and model_matches
         )
 
-    def enqueue(self, run_id: str, corpus_id: str, body: dict, deadline_at: float) -> str:
+    def _all_shared(self, decisions: Sequence[str]) -> bool:
+        """Whether every one is still shared. The caller holds their locks.
+
+        The worker is on another person's computer, so it gets no Personal text.
+        """
+        if not decisions:
+            return True
+        marks = ", ".join("?" for _ in decisions)
+        shared = self.db.execute(
+            f"SELECT id FROM registry_decisions WHERE id IN ({marks}) AND {SHARED_SQL}",  # noqa: S608
+            tuple(decisions),
+        )
+        return len(shared) == len(set(decisions))
+
+    def enqueue(
+        self,
+        run_id: str,
+        corpus_id: str,
+        body: dict,
+        deadline_at: float,
+        decisions: Sequence[str] = (),
+    ) -> str:
+        """Queue one prompt. ``decisions`` are the ids whose text it holds, for ``_claim``."""
         context = operator_context()
         policy = require_import(context)
         owners = self.db.execute(
@@ -143,6 +173,8 @@ class ImportWorkStore:
             envelope["allow_model_fallback"] = True
             if body.get("model") == "auto":
                 envelope["requested_model"] = body.get("requested_model")
+        if decisions:
+            envelope[_DECISIONS] = list(decisions)
         row = {
             "run_id": run_id,
             "corpus_id": corpus_id,
@@ -266,21 +298,40 @@ class ImportWorkStore:
             if not self.admitted(row):
                 return None
             body = json.loads(row["body_json"])
-            attempt = row["attempt"] + 1
-            lease = min(row["deadline_at"], now + float(body["timeout_seconds"]) + 30)
-            self.db.execute(
-                "UPDATE registry_import_work SET state = 'leased', attempt = ?, lease_until = ? WHERE id = ?",
-                (attempt, lease, row["id"]),
-            )
-            body["timeout_seconds"] = max(1, min(float(body["timeout_seconds"]), lease - now - 30))
-            return {
-                "work_id": f"{row['id']}:{attempt}",
-                "kind": "corpus_import",
-                "run_id": row["run_id"],
-                "body": body,
-                "timeout_seconds": max(1, lease - now - 30),
-            }
+            decisions = body.pop(_DECISIONS, [])
+            if decisions:
+                # Queued while shared, maybe minutes ago or for an earlier lease. Nothing
+                # that holds a decision's lock waits for the claim lock.
+                with self.registry._object_locks(decisions):
+                    if not self._all_shared(decisions):
+                        self.db.execute(
+                            "UPDATE registry_import_work SET state = 'failed', "
+                            "error_code = 'became_personal', body_json = '{}' WHERE id = ?",
+                            (row["id"],),
+                        )
+                        return None
+                    return self._lease(row, body)
+            return self._lease(row, body)
         return None
+
+    def _lease(self, row: dict, body: dict) -> dict | None:
+        now = time.time()  # after any wait for a lock
+        if row["deadline_at"] <= now:
+            return None
+        attempt = row["attempt"] + 1
+        lease = min(row["deadline_at"], now + float(body["timeout_seconds"]) + 30)
+        self.db.execute(
+            "UPDATE registry_import_work SET state = 'leased', attempt = ?, lease_until = ? WHERE id = ?",
+            (attempt, lease, row["id"]),
+        )
+        body["timeout_seconds"] = max(1, min(float(body["timeout_seconds"]), lease - now - 30))
+        return {
+            "work_id": f"{row['id']}:{attempt}",
+            "kind": "corpus_import",
+            "run_id": row["run_id"],
+            "body": body,
+            "timeout_seconds": max(1, lease - now - 30),
+        }
 
     def hand_back(self, wire_id: str) -> None:
         """Undo a claim that was never sent to a worker. It uses no attempt."""
@@ -319,20 +370,27 @@ class ImportWorkStore:
             )
             return bool(rows)
 
-    def transport(self, run_id: str, corpus_id: str, deadline, handoff=nullcontext):
-        """Completes through an import worker. ``handoff()`` is held while the text is queued."""
+    def transport(self, run_id: str, corpus_id: str, deadline, decisions: Sequence[str] = ()):
+        """Completes through an import worker, for text of ``decisions`` that are all shared."""
 
         async def complete(request: dict) -> dict:
             from mira.llm.kory import RouterTransportError
 
-            remaining = (
-                deadline() - time.monotonic()
-                if deadline() is not None
-                else float(request["timeout"]) * 2 + 60
-            )
-            with handoff():
+            with self.registry._object_locks(decisions):
+                if not self._all_shared(decisions):
+                    raise AccessDenied("a decision of this work became personal")
+                # After the wait for the locks, which the deadline includes.
+                remaining = (
+                    deadline() - time.monotonic()
+                    if deadline() is not None
+                    else float(request["timeout"]) * 2 + 60
+                )
                 work_id = self.enqueue(
-                    run_id, corpus_id, request["body"], time.time() + max(0, remaining)
+                    run_id,
+                    corpus_id,
+                    request["body"],
+                    time.time() + max(0, remaining),
+                    decisions,
                 )
             try:
                 while True:

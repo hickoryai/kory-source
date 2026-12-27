@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import contextmanager
 
 import pytest
 
@@ -354,6 +355,63 @@ def test_the_correction_run_uses_the_existing_worker_admission(reg):
     assert not store.admitted(store.get(work_id))
     with pytest.raises(AccessDenied):
         store.enqueue(run_row["run_id"], rp.CORPUS, body, time.time() + 100)
+
+
+def _queued_pair(reg) -> tuple[ImportWorkStore, str, list[str]]:
+    """Work for a worker that holds the text of two shared decisions."""
+    pair = [
+        imported(reg, text, source="linear", who=OWNER_LINEAR, at=at)["id"]
+        for text, at in (("Cache tokens.", 100), ("Do not cache tokens.", 200))
+    ]
+    body = {"prompt": "Cache tokens.", "model": "m-1", "timeout_seconds": 10}
+    store, run_id = ImportWorkStore(reg), _correction_run(reg)["run_id"]
+    return store, store.enqueue(run_id, rp.CORPUS, body, time.time() + 100, pair), pair
+
+
+@pytest.mark.parametrize("which", [0, 1])
+@pytest.mark.parametrize("leased_before", [False, True])
+def test_a_worker_gets_no_queued_text_of_a_decision_made_personal(reg, which, leased_before):
+    store, work_id, pair = _queued_pair(reg)
+    if leased_before:
+        claimed = store.claim()
+        assert claimed["body"]["prompt"] == "Cache tokens."
+        assert not set(pair) & set(str(claimed).split("'"))  # The ids stay in the service.
+        reg.db.execute("UPDATE registry_import_work SET lease_until = 1")
+    _make_personal(reg, pair[which])
+    assert store.claim() is None
+    row = store.get(work_id)
+    assert (row["state"], row["error_code"], row["body_json"]) == (
+        "failed",
+        "became_personal",
+        "{}",
+    )
+    assert store.claim() is None
+
+
+def test_the_wait_for_a_decisions_lock_counts_against_the_import_deadline(reg, monkeypatch):
+    from mira.llm.kory import RouterTransportError
+
+    store, _, pair = _queued_pair(reg)
+    reg.db.execute("DELETE FROM registry_import_work")
+    end, locks = [time.monotonic() + 100], reg._object_locks
+
+    @contextmanager
+    def slow(ids):
+        with locks(ids):
+            end[0] = time.monotonic() - 1  # The deadline passed during the wait.
+            yield
+
+    monkeypatch.setattr(reg, "_object_locks", slow)
+    [(run_id,)] = reg.db.execute(
+        "SELECT run_id FROM registry_import_runs WHERE source_system = ?", (CORRECTION_SYSTEM,)
+    )
+    ask = store.transport(run_id, rp.CORPUS, lambda: end[0], pair)
+    body = {"prompt": "Cache tokens.", "model": "m-1", "timeout_seconds": 10}
+    with pytest.raises(RouterTransportError):
+        asyncio.run(ask({"timeout": 10, "body": body}))
+    [(deadline, attempt)] = reg.db.execute("SELECT deadline_at, attempt FROM registry_import_work")
+    assert deadline <= time.time() and attempt == 0
+    assert store.claim() is None
 
 
 @pytest.mark.parametrize("author_kind", ["", "unknown"])
@@ -900,7 +958,7 @@ def test_the_judge_provider_gets_the_kory_timeout_and_no_retries(reg, monkeypatc
     oc = OwnerCorrections(reg, access=rp.operator(), model="m-1")
     judge = oc._transport_judge({"run_id": "run_x", "corpus_id": rp.CORPUS})
     with pytest.raises(RuntimeError, match="stop here"):
-        asyncio.run(judge({}, {}))
+        asyncio.run(judge({"id": "dec_1"}, {"id": "dec_2"}))
     config = seen["config"]
     assert (config.provider, config.model) == ("kory", "m-1")
     assert (config.kory_timeout_seconds, config.kory_max_retries) == (300, 0)

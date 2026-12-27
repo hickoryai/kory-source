@@ -36,7 +36,6 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Iterator
-from contextlib import contextmanager
 from typing import Any
 
 from mira.registry.access import (
@@ -185,7 +184,7 @@ class OwnerCorrections:
                 rows = self.db.execute(
                     "SELECT id FROM registry_decisions WHERE corpus_id = ? AND source_system = ? "
                     # A review worker's seat judges these, on another person's computer.
-                    # ``_still_shared`` tests it again when the text is handed over.
+                    # ``ImportWorkStore`` tests it again when a worker gets the text.
                     f"AND {SHARED_SQL} "
                     "AND id > ? ORDER BY id LIMIT ?",
                     (corpus_id, source, last, self.page_size),
@@ -378,14 +377,6 @@ class OwnerCorrections:
     def _became_personal(self, new: dict, old: dict) -> bool:
         return any(is_personal(self.registry.get(obj["id"])) for obj in (new, old))
 
-    @contextmanager
-    def _still_shared(self, new: dict, old: dict) -> Iterator[None]:
-        """Hold both decisions' scope while their text goes to another person's worker."""
-        with self.registry._object_locks((new["id"], old["id"])):
-            if self._became_personal(new, old):
-                raise AccessDenied("a decision of this pair became personal")
-            yield
-
     def _transport_judge(self, run: dict) -> Judge:
         """The existing judge on a worker-answered seat of this admitted run."""
         from mira.config import load_config
@@ -408,7 +399,7 @@ class OwnerCorrections:
                     run["run_id"],
                     run["corpus_id"],
                     lambda: end,
-                    lambda: self._still_shared(new, existing),
+                    (new["id"], existing["id"]),
                 ),
                 relay=False,
             )
