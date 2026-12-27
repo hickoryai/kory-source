@@ -29,7 +29,7 @@ from mira.registry.model import Forbidden
 from mira.registry.provenance import ProvenanceStore
 from mira.registry.readable_words import Reader
 from mira.registry.service import Registry
-from mira.registry.wording import present, viewer_for_actor
+from mira.registry.wording import HAND_TYPED, PROMPT_ANSWER, present, viewer_for_actor
 from tests import registry_policy as rp
 
 REPO = "example/widget"
@@ -534,6 +534,29 @@ async def test_signed_quote_does_not_bypass_corpus_access_or_conflict_author_gua
     assert result["isError"] is True
     assert result["content"][0]["text"] == f"no registry object {old}"
     assert reg.get(old)["status"] == "recorded"
+
+
+@pytest.mark.parametrize(
+    ("source", "reader"),
+    [(PROMPT_ANSWER, AUTHOR), (HAND_TYPED, Actor("agent", "writer", "model-x", owner=OWNER))],
+)
+async def test_signed_quote_hides_cut_off_title_and_marks_fully_masked_text(reg, source, reader):
+    title = "Please apply the requested"
+    oid = await decision(reg, title, "b1")
+    reg.db.execute(
+        "UPDATE registry_decisions SET summary = ?, wording_source = ?, typed_by = ? WHERE id = ?",
+        (QUOTE.strip(), source, OWNER, oid),
+    )
+    await owner_call("link_anchor", {"id": oid, "path": "src/retry.py"}, signed_quote())
+
+    shown = present(reg.db, reg.get(oid), viewer_for_actor(reader))
+    assert "requested" not in shown["title"]
+    assert "requested" not in shown["plain_title"]
+    assert shown["wording"]["visible"] is False
+
+    own = present(reg.db, reg.get(oid), viewer_for_actor(OWNER_ACTOR))
+    assert own["title"] == title
+    assert own["wording"] == {"source": source, "visible": True, "text": QUOTE.strip()}
 
 
 async def test_signed_quote_is_private_in_evidence_history_and_mcp(reg, monkeypatch):

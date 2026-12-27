@@ -38,7 +38,7 @@ import threading
 import time
 import weakref
 from collections import deque
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -308,6 +308,16 @@ def _spans_in_start(words: _Start, spans: Spans) -> Spans:
         if held:
             out.append((held[0][0], held[-1][1]))
     return out
+
+
+def _mask_title(title: str, texts: Iterable[str], spans_of: Callable[[str], Spans]) -> str:
+    """Mask direct matches and matches in the full text a title was cut from."""
+    spans = list(spans_of(title))
+    for text in texts:
+        words = _start_of(title, text)
+        if words:
+            spans += _spans_in_start(words, spans_of(text))
+    return _mask(title, _merged(spans))
 
 
 # ── what is stored ───────────────────────────────────────────────────────
@@ -1339,7 +1349,9 @@ class Redactor:
     def _hidden(self, info: _Info) -> list[str]:
         return [text for text, words in info.hidden if self._words_hidden(words)]
 
-    def _scrub_signed_quotes(self, info: _Info, text: Any) -> Any:
+    def _scrub_signed_quotes(
+        self, info: _Info, text: Any, *, title_sources: tuple[str, ...] = ()
+    ) -> Any:
         """Hide signed-in quotes even in fields the viewer can otherwise read verbatim."""
         hidden = [
             quote for quote, words in info.hidden if words.person_only and self._words_hidden(words)
@@ -1350,7 +1362,16 @@ class Redactor:
             return [self._scrub_signed_quotes(info, item) for item in text]
         if not isinstance(text, str):
             return text
+        if title_sources:
+            return _mask_title(
+                text,
+                title_sources,
+                lambda item: _hidden_spans(item, hidden, include_unattributed_quotes=False),
+            )
         return _mask(text, _hidden_spans(text, hidden, include_unattributed_quotes=False))
+
+    def _signed_title(self, info: _Info, title: Any) -> Any:
+        return self._scrub_signed_quotes(info, title, title_sources=(info.summary, info.body))
 
     def _scrub(self, info: _Info, text: Any) -> Any:
         if isinstance(text, list):
@@ -1387,16 +1408,13 @@ class Redactor:
         what is left of them would stay readable.
         """
         if info.wording_source != BOT_STEERING or not isinstance(title, str) or not title.strip():
-            return self._scrub(info, title)
+            return self._scrub(info, self._signed_title(info, title))
         key = (info.id, title)
         if key in self._titles:
             return self._titles[key]
-        spans = list(self._spans_of(info, title))
-        for text in (info.summary, info.body):
-            words = _start_of(title, text)
-            if words:
-                spans += _spans_in_start(words, self._spans_of(info, text))
-        self._titles[key] = _mask(title, _merged(spans))
+        self._titles[key] = _mask_title(
+            title, (info.summary, info.body), lambda text: self._spans_of(info, text)
+        )
         return self._titles[key]
 
     def _title(self, info: _Info) -> tuple[str, bool]:
@@ -1405,13 +1423,13 @@ class Redactor:
             if info.wording_source == BOT_STEERING:
                 shown = self._scrub_title(info, info.plain_title)
             else:
-                shown = self._plain(info, info.plain_title)
+                shown = self._plain(info, self._signed_title(info, info.plain_title))
             if written(info.plain_title, shown):
                 return shown, True
         elif info.wording_source != HAND_TYPED:
             shown = self._scrub_title(info, info.title)
         else:
-            shown = self._scrub_signed_quotes(info, info.title) if self._own(info) else HIDDEN
+            shown = self._signed_title(info, info.title) if self._own(info) else HIDDEN
         return (placeholder_title(vars(info)) if only_hidden(shown) else shown), False
 
     def _summary(self, info: _Info) -> tuple[str, bool]:
@@ -1435,22 +1453,19 @@ class Redactor:
 
     def wording(self, info: _Info) -> dict:
         source = info.wording_source
-        if source == HAND_TYPED:
-            own = self._own(info)
-            text = self._scrub_signed_quotes(info, info.text) if own else ""
-            return {"source": source, "visible": own, "text": text}
-        if source == PROMPT_ANSWER:
-            return {
-                "source": source,
-                "visible": True,
-                "text": self._scrub_signed_quotes(info, info.text),
-            }
+        if source in (HAND_TYPED, PROMPT_ANSWER):
+            allowed = source == PROMPT_ANSWER or self._own(info)
+            text = self._scrub_signed_quotes(info, info.text) if allowed else ""
+            visible = allowed and (text == info.text or not only_hidden(text))
+            return {"source": source, "visible": visible, "text": text}
         text = self._scrub(info, info.text)
         return {"source": source, "visible": not only_hidden(text), "text": text}
 
     def _field(self, info: _Info, key: str, value: Any) -> Any:
         """One wording field of a record as this viewer may read it."""
         if self._own(info) or info.wording_source == PROMPT_ANSWER:
+            if key == "title":
+                return self._signed_title(info, value)
             return self._scrub_signed_quotes(info, value)
         if info.wording_source == BOT_STEERING:
             if key == "title":
@@ -1507,11 +1522,16 @@ class Redactor:
             k in value for k in WORDING_FIELDS
         ):
             self._record(value)
-        elif value.get("kind") == "work" and value.get("id") in self.infos:
-            info = self.infos[value["id"]]
+        elif value.get("kind") == "work" and (work_id := str(value.get("id"))) in self.infos:
+            info = self.infos[work_id]
+            texts = tuple(
+                value[key] for key in ("summary", "body") if isinstance(value.get(key), str)
+            )
             for key in WORDING_FIELDS:
                 if key in value:
-                    value[key] = self._scrub_signed_quotes(info, value[key])
+                    value[key] = self._scrub_signed_quotes(
+                        info, value[key], title_sources=texts if key == "title" else ()
+                    )
         if "existing_id" in value:
             if "existing_title" in value and _is_decision_id(value["existing_id"]):
                 value["existing_title"] = self.plain_title(self._info(str(value["existing_id"])))
