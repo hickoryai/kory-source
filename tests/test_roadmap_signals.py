@@ -276,7 +276,8 @@ def test_a_switched_off_repository_is_not_named_in_the_packet(lib, monkeypatch):
         assert all(not t["pull_requests"] for t in denied["tickets"])
     monkeypatch.setattr(roadmap_read, "record_visible", lambda obj, disabled=None: False)
     assert all(not t["pull_requests"] for t in packet()["tickets"])
-    assert state(lib).state == roadmap_state.BUILDING
+    monkeypatch.setattr(roadmap_signals, "record_visible", lambda obj, disabled=None: False)
+    assert state(lib).state == roadmap_state.BRIEFED
 
 
 def test_a_session_that_changes_items_leaves_the_old_work_behind(lib):
@@ -591,3 +592,24 @@ def test_a_ticket_reported_while_off_counts_once_on(lib, monkeypatch):
     monkeypatch.delenv("KORY_SOURCE_ROADMAP_SIGNALS")
     assert TICKET.lower() in view_of(lib).work[ITEM]
     assert state(lib).state == roadmap_state.BUILDING
+
+
+def test_a_first_link_put_by_while_settling_ships_in_the_same_pass(lib, monkeypatch):
+    pull(lib, branch="tidy")
+    merge(lib, branch="tidy")
+    real, queued = roadmap_signals.links, []
+
+    def racing(db, *args, **kwargs):
+        found = real(db, *args, **kwargs)
+        if not queued:
+            queued.append(True)
+            db.execute(
+                "INSERT INTO roadmap_pending_links (id, item, ticket, repo, pr, linked_at) "
+                "VALUES ('p', ?, '', ?, '#7', 0)",
+                [NAME, REPO],
+            )
+        return found
+
+    monkeypatch.setattr(roadmap_signals, "links", racing)
+    deploy(lib, SHA)
+    assert shipped_at(lib) == at("2031-04-19")

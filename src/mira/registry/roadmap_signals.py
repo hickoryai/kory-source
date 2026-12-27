@@ -21,6 +21,7 @@ from typing import Any
 from mira.registry import roadmap_inherit
 from mira.registry import roadmap_state as rs
 from mira.registry.db import RegistryDB
+from mira.registry.repository_scope import disabled_repositories, record_visible
 from mira.registry.roadmap_import import LOCK_KEY, LOCK_WAIT_SECONDS
 from mira.registry.service import _work_status_sql
 from mira.registry.tables import work_key
@@ -135,7 +136,11 @@ def links(
     for repo, number in set().union(*refs.values()) if refs and enabled() else ():
         wanted.setdefault(repo, set()).add(number)
     pulls: dict[tuple[str, int], dict] = {}
+    disabled = disabled_repositories()
     for repo, numbers in wanted.items():
+        # A switched-off repository moves no item.
+        if not record_visible({"repo": repo, "repo_platform": "github"}, disabled):
+            continue
         for number, url, state, deployed_at in _select(
             db,
             "SELECT pr_number, url, state, deployed_at FROM roadmap_pull_requests "
@@ -200,6 +205,10 @@ def settle(db: RegistryDB, now: float) -> int:
         return _settle(db, now)
 
 
+def _pending(db: RegistryDB) -> bool:
+    return bool(db.execute("SELECT 1 FROM roadmap_pending_links LIMIT 1"))
+
+
 def _released(db: RegistryDB, items: dict[str, str], now: float) -> dict[str, float]:
     """Item row id -> when it shipped, for those that have."""
     return {
@@ -234,11 +243,14 @@ def _settle(db: RegistryDB, now: float) -> int:
     if not items:
         return 0
     released = _released(db, items, now)
+    # One put by while this was working may make an item shipped, or hold it back.
+    if _pending(db):
+        _drain(db)
+        released = _released(db, items, now)
     if released:
         if db.server:
             db.execute(_INTAKE, (_INTAKE_KEY,))
-        # One put by while this was working may hold an item back.
-        if db.execute("SELECT 1 FROM roadmap_pending_links LIMIT 1"):
+        if _pending(db):  # None can arrive from here until the stamp commits.
             _drain(db)
             released = _released(db, items, now)
     for row_id, at in sorted(released.items()):
