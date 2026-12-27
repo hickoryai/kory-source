@@ -33,12 +33,16 @@ it("adds, edits and deletes review context on the linked platform", async () => 
   vi.spyOn(api, "getPackages").mockResolvedValue([])
   vi.spyOn(api, "getRepoVulnerabilities").mockResolvedValue([] as never)
   vi.spyOn(api, "getBlastRadius").mockResolvedValue([] as never)
-  const list = vi.spyOn(api, "listContext").mockResolvedValue([])
-  const create = vi.spyOn(api, "createContext").mockResolvedValue(entry)
+  let rows: ReviewContextModel[] = []
+  const list = vi.spyOn(api, "listContext").mockImplementation(async () => rows)
+  const create = vi.spyOn(api, "createContext").mockImplementation(async () => (rows = [entry])[0])
   const update = vi
     .spyOn(api, "updateContext")
-    .mockResolvedValue({ ...entry, title: "Design" })
-  const remove = vi.spyOn(api, "deleteContext").mockResolvedValue(undefined as never)
+    .mockImplementation(async () => (rows = [{ ...entry, title: "Design" }])[0])
+  const remove = vi.spyOn(api, "deleteContext").mockImplementation(async () => {
+    rows = []
+    return undefined as never
+  })
   render(
     <MemoryRouter initialEntries={["/repos/acme/api?platform=gitlab"]}>
       <Routes>
@@ -51,7 +55,7 @@ it("adds, edits and deletes review context on the linked platform", async () => 
   fireEvent.mouseDown(tab, { button: 0 })
   const add = await screen.findByRole("button", { name: "Add" })
   await waitFor(() => expect(add).toHaveProperty("disabled", false))
-  expect(list).toHaveBeenCalledTimes(1)
+  expect(list).toHaveBeenCalledExactlyOnceWith("acme", "api", "gitlab")
   fireEvent.click(add)
   fireEvent.change(screen.getByPlaceholderText(/^Title/), { target: { value: entry.title } })
   fireEvent.click(screen.getByRole("button", { name: "Save" }))

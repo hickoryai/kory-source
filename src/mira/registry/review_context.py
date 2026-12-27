@@ -55,7 +55,9 @@ async def build_review_context(
                     inputs = loaded
                     cross_context = _cross_repo_context(pr_info)
                 except Exception as exc:
-                    logger.warning("Code context lookup failed, continuing without: %s", exc)
+                    logger.warning(
+                        "Code context lookup failed, continuing without: %s", type(exc).__name__
+                    )
 
             try:
                 with closing(open_store()) as store:
@@ -63,7 +65,9 @@ async def build_review_context(
                     for entry in store.list_review_context():
                         custom_rules.append({"title": entry.title, "content": entry.content})
             except Exception as exc:
-                logger.warning("Repository rules lookup failed, continuing without: %s", exc)
+                logger.warning(
+                    "Repository rules lookup failed, continuing without: %s", type(exc).__name__
+                )
 
             # Global rules live in the dashboard database, not the repository index.
             try:
@@ -80,7 +84,9 @@ async def build_review_context(
                             },
                         )
             except Exception as exc:
-                logger.warning("Global rules lookup failed, continuing without: %s", exc)
+                logger.warning(
+                    "Global rules lookup failed, continuing without: %s", type(exc).__name__
+                )
         return inputs, doc_context, cross_context, index_was_empty, learned_rules, custom_rules
 
     loop = asyncio.get_running_loop()
@@ -98,7 +104,7 @@ async def build_review_context(
         with span("mira.review.context", resource="source"):
             ctx = await render_code_context(inputs, token_budget, source_fetcher)
     except Exception as exc:
-        logger.warning("Code context lookup failed, continuing without: %s", exc)
+        logger.warning("Code context lookup failed, continuing without: %s", type(exc).__name__)
         return "", learned, custom
     if docs:
         ctx += "\n\n" + docs

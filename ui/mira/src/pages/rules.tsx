@@ -1,17 +1,8 @@
-import { BookOpen, Globe, Pencil, Plus, Power, Trash2 } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
+import { BookOpen, Globe } from "lucide-react"
+import { useMemo, useState } from "react"
 import { useSearchParams } from "react-router"
 
-import { Avatar, AvatarFallback } from "@/components/ui/avatar"
-import { Button } from "@/components/ui/button"
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card"
-import { Input } from "@/components/ui/input"
+import { EntryList, type EntrySource } from "@/components/dashboard/entry-list"
 import {
   Select,
   SelectContent,
@@ -19,173 +10,46 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import { Textarea } from "@/components/ui/textarea"
-import { toast } from "@/components/ui/sonner"
-import { api, type RepoListItem, type RuleModel } from "@/lib/api"
+import { api, type RepoListItem } from "@/lib/api"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 
-// ── Types ──
-
-interface EditingRule {
-  id?: number
-  title: string
-  content: string
+const globalRules: EntrySource = {
+  list: () => api.listGlobalRules(),
+  create: (title, content) => api.createGlobalRule(title, content),
+  update: (id, title, content) => api.updateGlobalRule(id, title, content),
+  remove: (id) => api.deleteGlobalRule(id),
+  toggle: (id) => api.toggleGlobalRule(id),
 }
 
-const repoValue = (r: RepoListItem) => `${r.platform}:${r.owner}/${r.repo}`
+const repoRules = ({ owner, repo, platform }: RepoListItem): EntrySource => ({
+  list: () => api.listRepoRules(owner, repo, platform),
+  create: (title, content) => api.createRepoRule(owner, repo, title, content, platform),
+  update: (id, title, content) =>
+    api.updateRepoRule(owner, repo, id, title, content, platform),
+  remove: (id) => api.deleteRepoRule(owner, repo, id, platform),
+})
 
-// ── Page ──
+const placeholders = {
+  titlePlaceholder: "Rule title (e.g. No raw SQL queries)",
+  contentPlaceholder: "Rule description — tell Kory what to look for or avoid...",
+}
+
+const repoKey = (r: RepoListItem) => `${r.platform}:${r.owner}/${r.repo}`
 
 export function RulesPage() {
   useDocumentTitle("Rules")
-  // Global rules
-  const [globalRules, setGlobalRules] = useState<RuleModel[]>([])
-  const [editingGlobal, setEditingGlobal] = useState<EditingRule | null>(null)
-
-  useEffect(() => {
-    api.listGlobalRules().then(setGlobalRules).catch(() => {})
-  }, [])
-
-  const saveGlobal = async () => {
-    if (!editingGlobal || !editingGlobal.title.trim()) return
-    try {
-      if (editingGlobal.id) {
-        const updated = await api.updateGlobalRule(
-          editingGlobal.id,
-          editingGlobal.title,
-          editingGlobal.content,
-        )
-        setGlobalRules((prev) =>
-          prev.map((r) => (r.id === updated.id ? updated : r)),
-        )
-      } else {
-        const created = await api.createGlobalRule(
-          editingGlobal.title,
-          editingGlobal.content,
-        )
-        setGlobalRules((prev) => [created, ...prev])
-      }
-      setEditingGlobal(null)
-    } catch (e) {
-      toast.error("Couldn't save rule", {
-        description: e instanceof Error ? e.message : String(e),
-      })
-    }
-  }
-
-  const deleteGlobal = async (id: number) => {
-    await api.deleteGlobalRule(id)
-    setGlobalRules((prev) => prev.filter((r) => r.id !== id))
-  }
-
-  const toggleGlobal = async (id: number) => {
-    const updated = await api.toggleGlobalRule(id)
-    setGlobalRules((prev) =>
-      prev.map((r) => (r.id === updated.id ? updated : r)),
-    )
-  }
-
-  // Per-repo rules
-  const { data: repos } = useAsync(api.listRepos, [])
-  // A link can name the repository: /rules?repo=owner/name&platform=github
-  const [params] = useSearchParams()
+  const { data: repos, error } = useAsync(api.listRepos, [])
+  // The URL holds the selection: ?repo=platform:owner/name, or owner/name.
+  const [params, setParams] = useSearchParams()
   const wanted = params.get("repo")
-  const wantedPlatform = params.get("platform")
-  const [picked, setPicked] = useState("")
-  const selected = repos?.find((r) =>
-    picked
-      ? repoValue(r) === picked
-      : `${r.owner}/${r.repo}` === wanted &&
-        (!wantedPlatform || r.platform === wantedPlatform),
+  const platform = params.get("platform")
+  const selected = repos?.find(
+    (r) =>
+      repoKey(r) === wanted ||
+      (`${r.owner}/${r.repo}` === wanted && (!platform || r.platform === platform)),
   )
-  const selectedRepo = selected ? repoValue(selected) : ""
-  // The selection when an answer arrives: a write to a repository the user has
-  // left must not change the rows or the editor now on screen.
-  const currentRepo = useRef("")
-  const [repoRules, setRepoRules] = useState<RuleModel[]>([])
-  const [repoLoaded, setRepoLoaded] = useState(false)
-  const [editingRepo, setEditingRepo] = useState<EditingRule | null>(null)
-
-  useEffect(() => {
-    if (!selected) return
-    currentRepo.current = repoValue(selected)
-    let current = true
-    api
-      .listRepoRules(selected.owner, selected.repo, selected.platform)
-      .then((rules) => {
-        if (!current) return
-        setRepoRules(rules)
-        setRepoLoaded(true)
-      })
-      .catch((e) => {
-        if (!current) return
-        toast.error("Couldn't load rules", {
-          description: e instanceof Error ? e.message : String(e),
-        })
-      })
-    return () => {
-      current = false
-    }
-  }, [selected])
-
-  const selectRepo = (value: string) => {
-    currentRepo.current = value
-    setPicked(value)
-    setRepoLoaded(false)
-    setRepoRules([])
-    setEditingRepo(null)
-  }
-
-  const saveRepo = async () => {
-    if (!editingRepo || !editingRepo.title.trim() || !selected) return
-    const { owner, repo, platform } = selected
-    const stillSelected = () => currentRepo.current === selectedRepo
-    try {
-      if (editingRepo.id) {
-        const updated = await api.updateRepoRule(
-          owner,
-          repo,
-          editingRepo.id,
-          editingRepo.title,
-          editingRepo.content,
-          platform,
-        )
-        if (!stillSelected()) return
-        setRepoRules((prev) =>
-          prev.map((r) => (r.id === updated.id ? updated : r)),
-        )
-      } else {
-        const created = await api.createRepoRule(
-          owner,
-          repo,
-          editingRepo.title,
-          editingRepo.content,
-          platform,
-        )
-        if (!stillSelected()) return
-        setRepoRules((prev) => [created, ...prev])
-      }
-      setEditingRepo(null)
-    } catch (e) {
-      toast.error("Couldn't save rule", {
-        description: e instanceof Error ? e.message : String(e),
-      })
-    }
-  }
-
-  const deleteRepo = async (id: number) => {
-    if (!selected) return
-    const { owner, repo, platform } = selected
-    try {
-      await api.deleteRepoRule(owner, repo, id, platform)
-      if (currentRepo.current !== selectedRepo) return
-      setRepoRules((prev) => prev.filter((r) => r.id !== id))
-    } catch (e) {
-      toast.error("Couldn't delete rule", {
-        description: e instanceof Error ? e.message : String(e),
-      })
-    }
-  }
+  const source = useMemo(() => (selected ? repoRules(selected) : null), [selected])
+  const [lateWrites, setLateWrites] = useState(0)
 
   return (
     <div className="space-y-6 p-6">
@@ -197,230 +61,59 @@ export function RulesPage() {
         </p>
       </div>
 
-      {/* Global Rules */}
-      <Card>
-        <CardHeader>
-          <div className="flex items-center justify-between">
-            <div>
-              <CardTitle>Global Rules</CardTitle>
-              <CardDescription>
-                Apply to all repositories in your organization
-              </CardDescription>
-            </div>
-            <Button
-              size="sm"
-              onClick={() => setEditingGlobal({ title: "", content: "" })}
-            >
-              <Plus className="mr-1 h-3 w-3" /> Add
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent>
-          <>
-            {editingGlobal && (
-              <RuleForm
-                editing={editingGlobal}
-                setEditing={setEditingGlobal}
-                onSave={saveGlobal}
-              />
-            )}
-            {globalRules.length > 0 ? (
-                <div className="space-y-4">
-                  {globalRules.map((rule) => (
-                    <RuleItem
-                      key={rule.id}
-                      rule={rule}
-                      icon={<Globe className="h-4 w-4" />}
-                      onEdit={() =>
-                        setEditingGlobal({
-                          id: rule.id,
-                          title: rule.title,
-                          content: rule.content,
-                        })
-                      }
-                      onDelete={() => deleteGlobal(rule.id)}
-                      onToggle={() => toggleGlobal(rule.id)}
-                    />
-                  ))}
-                </div>
-            ) : !editingGlobal ? (
-              <p className="text-sm text-muted-foreground">
-                No global rules yet. Add one to enforce standards across all repos.
-              </p>
-            ) : null}
-          </>
-        </CardContent>
-      </Card>
+      <EntryList
+        source={globalRules}
+        title="Global Rules"
+        description="Apply to all repositories in your organization"
+        empty="No global rules yet. Add one to enforce standards across all repos."
+        icon={<Globe className="h-4 w-4" />}
+        {...placeholders}
+      />
 
-      {/* Per-Repo Rules */}
-      <Card>
-        <CardHeader>
-          <div className="flex items-center justify-between">
-            <div>
-              <CardTitle>Per-Repo Rules</CardTitle>
-              <CardDescription>
-                Rules scoped to a specific repository
-              </CardDescription>
-            </div>
-            <Button
-              size="sm"
-              disabled={!repoLoaded}
-              onClick={() => setEditingRepo({ title: "", content: "" })}
+      <EntryList
+        key={selected ? repoKey(selected) : ""}
+        source={source}
+        title="Per-Repo Rules"
+        description="Rules scoped to a specific repository"
+        empty="No rules for this repo yet."
+        icon={<BookOpen className="h-4 w-4" />}
+        {...placeholders}
+        refresh={lateWrites}
+        onLateWrite={() => setLateWrites((n) => n + 1)}
+        picker={
+          <div className="mb-4 space-y-2">
+            <Select
+              value={selected ? repoKey(selected) : ""}
+              onValueChange={(repo) => setParams({ repo })}
             >
-              <Plus className="mr-1 h-3 w-3" /> Add
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent>
-          <div className="mb-4">
-            <Select value={selectedRepo} onValueChange={selectRepo}>
-              <SelectTrigger className="w-72">
+              <SelectTrigger className="w-72" aria-label="Repository">
                 <SelectValue placeholder="Select a repository..." />
               </SelectTrigger>
               <SelectContent>
-                {(repos ?? []).map((r: RepoListItem) => (
-                  <SelectItem key={repoValue(r)} value={repoValue(r)}>
-                    {r.owner}/{r.repo}
-                    {r.platform !== "github" && ` (${r.platform})`}
+                {(repos ?? []).map((r) => (
+                  <SelectItem key={repoKey(r)} value={repoKey(r)}>
+                    {r.owner}/{r.repo} ({r.platform})
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
+            {error ? (
+              <p role="alert" className="text-sm text-destructive">
+                Couldn't load repositories: {error}
+              </p>
+            ) : (
+              repos &&
+              !selected && (
+                <p className="text-sm text-muted-foreground">
+                  {wanted
+                    ? `${wanted} is not a repository here. Select another one.`
+                    : "Select a repository to manage its rules."}
+                </p>
+              )
+            )}
           </div>
-          {selectedRepo && editingRepo && (
-            <RuleForm
-              editing={editingRepo}
-              setEditing={setEditingRepo}
-              onSave={saveRepo}
-            />
-          )}
-          {selectedRepo && repoRules.length > 0 ? (
-            <div className="space-y-4">
-              {repoRules.map((rule) => (
-                <RuleItem
-                  key={rule.id}
-                  rule={rule}
-                  icon={<BookOpen className="h-4 w-4" />}
-                  onEdit={() =>
-                    setEditingRepo({
-                      id: rule.id,
-                      title: rule.title,
-                      content: rule.content,
-                    })
-                  }
-                  onDelete={() => deleteRepo(rule.id)}
-                />
-              ))}
-            </div>
-          ) : selectedRepo && repoLoaded && !editingRepo ? (
-            <p className="text-sm text-muted-foreground">
-              No rules for this repo yet.
-            </p>
-          ) : !selectedRepo ? (
-            <p className="text-sm text-muted-foreground">
-              Select a repository to manage its rules.
-            </p>
-          ) : null}
-        </CardContent>
-      </Card>
-    </div>
-  )
-}
-
-// ── Shared components ──
-
-function RuleForm({
-  editing,
-  setEditing,
-  onSave,
-}: {
-  editing: EditingRule
-  setEditing: (e: EditingRule | null) => void
-  onSave: () => void
-}) {
-  return (
-    <div className="mb-6 space-y-3 rounded-lg border p-4">
-      <Input
-        placeholder="Rule title (e.g. No raw SQL queries)"
-        value={editing.title}
-        onChange={(e) => setEditing({ ...editing, title: e.target.value })}
+        }
       />
-      <Textarea
-        className="min-h-[120px] font-mono text-sm"
-        placeholder="Rule description — tell Kory what to look for or avoid..."
-        value={editing.content}
-        onChange={(e) => setEditing({ ...editing, content: e.target.value })}
-      />
-      <div className="flex gap-2">
-        <Button size="sm" onClick={onSave} disabled={!editing.title.trim()}>
-          Save
-        </Button>
-        <Button size="sm" variant="ghost" onClick={() => setEditing(null)}>
-          Cancel
-        </Button>
-      </div>
-    </div>
-  )
-}
-
-function RuleItem({
-  rule,
-  icon,
-  onEdit,
-  onDelete,
-  onToggle,
-}: {
-  rule: RuleModel
-  icon: React.ReactNode
-  onEdit: () => void
-  onDelete: () => void
-  onToggle?: () => void
-}) {
-  return (
-    <div
-      className={`flex items-start ${!rule.enabled ? "opacity-50" : ""}`}
-    >
-      <Avatar className="mt-0.5 h-9 w-9">
-        <AvatarFallback className="text-xs">{icon}</AvatarFallback>
-      </Avatar>
-      <div className="ml-4 min-w-0 flex-1 space-y-1">
-        <p className="text-sm font-medium leading-none">{rule.title}</p>
-        <pre className="whitespace-pre-wrap text-sm text-muted-foreground">
-          {rule.content.slice(0, 200)}
-          {rule.content.length > 200 && "..."}
-        </pre>
-      </div>
-      <div className="ml-4 flex gap-1">
-        {onToggle && (
-          <Button
-            size="icon"
-            variant="ghost"
-            className="h-8 w-8"
-            onClick={onToggle}
-            title={rule.enabled ? "Disable" : "Enable"}
-          >
-            <Power className={`h-3 w-3 ${rule.enabled ? "text-green-500" : "text-muted-foreground"}`} />
-          </Button>
-        )}
-        <Button
-          size="icon"
-          variant="ghost"
-          className="h-8 w-8"
-          onClick={onEdit}
-          aria-label={`Edit ${rule.title}`}
-        >
-          <Pencil className="h-3 w-3" />
-        </Button>
-        <Button
-          size="icon"
-          variant="ghost"
-          className="h-8 w-8"
-          onClick={onDelete}
-          aria-label={`Delete ${rule.title}`}
-        >
-          <Trash2 className="h-3 w-3" />
-        </Button>
-      </div>
     </div>
   )
 }

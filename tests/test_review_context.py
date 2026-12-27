@@ -11,9 +11,9 @@ from mira.registry.review_context import build_review_context
 
 
 @pytest.mark.asyncio
-async def test_global_rules_apply_when_the_repository_index_fails(monkeypatch):
+async def test_global_rules_apply_when_the_repository_index_fails(monkeypatch, caplog):
     def broken(*args, **kwargs):
-        raise RuntimeError("index unavailable")
+        raise RuntimeError("SUPERSECRET")
 
     monkeypatch.setattr(IndexStore, "open", broken)
     monkeypatch.setattr(
@@ -27,3 +27,4 @@ async def test_global_rules_apply_when_the_repository_index_fails(monkeypatch):
     _, learned, custom = await build_review_context(engine, [])
     assert learned == []
     assert custom == [{"title": "No raw SQL", "content": "Use the ORM."}]
+    assert "RuntimeError" in caplog.text and "SUPERSECRET" not in caplog.text

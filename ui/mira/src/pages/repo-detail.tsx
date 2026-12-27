@@ -2,13 +2,10 @@ import {
   ArrowLeft,
   BookOpen,
   Loader2,
-  Pencil,
-  Plus,
   RefreshCw,
-  Trash2,
   X,
 } from "lucide-react"
-import { useEffect, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { Link, useParams, useSearchParams } from "react-router"
 
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
@@ -21,12 +18,10 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card"
-import { Input } from "@/components/ui/input"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { toast } from "@/components/ui/sonner"
-import { Textarea } from "@/components/ui/textarea"
 import { DependenciesTable } from "@/components/dashboard/dependencies-table"
-import { api, type ReviewContextModel } from "@/lib/api"
+import { EntryList, type EntrySource } from "@/components/dashboard/entry-list"
+import { api } from "@/lib/api"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 import { repositoryHref, splitRepoKey } from "@/lib/repo-key"
 
@@ -95,84 +90,16 @@ function RepoDetailPageContent({
         .catch(() => [] as never),
     [owner, repo, platform],
   )
-  const [contextEntries, setContextEntries] = useState<ReviewContextModel[]>([])
-  const [contextLoaded, setContextLoaded] = useState(false)
-  const [editingCtx, setEditingCtx] = useState<{
-    id?: number
-    title: string
-    content: string
-  } | null>(null)
-
-  const [savingCtx, setSavingCtx] = useState(false)
-
-  useEffect(() => {
-    if (!owner || !repo) return
-    let current = true
-    api
-      .listContext(owner, repo, platform)
-      .then((entries) => {
-        if (!current) return
-        setContextEntries(entries)
-        setContextLoaded(true)
-      })
-      .catch((e) => {
-        if (!current) return
-        toast.error("Couldn't load review context", {
-          description: e instanceof Error ? e.message : String(e),
-        })
-      })
-    return () => {
-      current = false
-    }
-  }, [owner, repo, platform])
-
-  const saveContext = async () => {
-    if (!editingCtx || !owner || !repo || savingCtx) return
-    setSavingCtx(true)
-    try {
-      if (editingCtx.id) {
-        const updated = await api.updateContext(
-          owner,
-          repo,
-          editingCtx.id,
-          editingCtx.title,
-          editingCtx.content,
-          platform,
-        )
-        setContextEntries((prev) =>
-          prev.map((e) => (e.id === updated.id ? updated : e)),
-        )
-      } else {
-        const created = await api.createContext(
-          owner,
-          repo,
-          editingCtx.title,
-          editingCtx.content,
-          platform,
-        )
-        setContextEntries((prev) => [...prev, created])
-      }
-      setEditingCtx(null)
-    } catch (e) {
-      toast.error("Couldn't save review context", {
-        description: e instanceof Error ? e.message : String(e),
-      })
-    } finally {
-      setSavingCtx(false)
-    }
-  }
-
-  const deleteCtx = async (id: number) => {
-    if (!owner || !repo) return
-    try {
-      await api.deleteContext(owner, repo, id, platform)
-      setContextEntries((prev) => prev.filter((e) => e.id !== id))
-    } catch (e) {
-      toast.error("Couldn't delete review context", {
-        description: e instanceof Error ? e.message : String(e),
-      })
-    }
-  }
+  const contextSource = useMemo<EntrySource>(
+    () => ({
+      list: () => api.listContext(owner, repo, platform),
+      create: (title, content) => api.createContext(owner, repo, title, content, platform),
+      update: (id, title, content) =>
+        api.updateContext(owner, repo, id, title, content, platform),
+      remove: (id) => api.deleteContext(owner, repo, id, platform),
+    }),
+    [owner, repo, platform],
+  )
 
   const [indexing, setIndexing] = useState(false)
   const [indexStatus, setIndexStatus] = useState("")
@@ -415,121 +342,20 @@ function RepoDetailPageContent({
         </TabsContent>
 
         {/* Review Context */}
-        <TabsContent value="context">
-          <Card>
-            <CardHeader>
-              <div className="flex items-start justify-between gap-4">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <CardTitle>Review Context</CardTitle>
-                    <Badge variant="secondary" className="tabular-nums">
-                      {contextEntries.length}
-                    </Badge>
-                  </div>
-                  <CardDescription>
-                    Docs, guidelines, and API contracts injected into PR
-                    reviews for this repo
-                  </CardDescription>
-                </div>
-                <Button
-                  size="sm"
-                  disabled={!contextLoaded}
-                  onClick={() => setEditingCtx({ title: "", content: "" })}
-                >
-                  <Plus className="mr-1 h-3 w-3" /> Add
-                </Button>
-              </div>
-            </CardHeader>
-            <CardContent>
-              {editingCtx && (
-                <div className="mb-6 space-y-3 rounded-lg border p-4">
-                  <Input
-                    placeholder="Title (e.g. Architecture Overview)"
-                    value={editingCtx.title}
-                    onChange={(e) =>
-                      setEditingCtx({ ...editingCtx, title: e.target.value })
-                    }
-                  />
-                  <Textarea
-                    className="min-h-[150px] font-mono text-sm"
-                    placeholder="Markdown content..."
-                    value={editingCtx.content}
-                    onChange={(e) =>
-                      setEditingCtx({ ...editingCtx, content: e.target.value })
-                    }
-                  />
-                  <div className="flex gap-2">
-                    <Button
-                      size="sm"
-                      onClick={saveContext}
-                      disabled={savingCtx || !editingCtx.title.trim()}
-                    >
-                      Save
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => setEditingCtx(null)}
-                    >
-                      Cancel
-                    </Button>
-                  </div>
-                </div>
-              )}
-              {contextEntries.length > 0 ? (
-                <div className="space-y-6">
-                  {contextEntries.map((entry) => (
-                    <div key={entry.id} className="flex items-start">
-                      <Avatar className="mt-0.5 h-9 w-9">
-                        <AvatarFallback className="text-xs">
-                          <BookOpen className="h-4 w-4" />
-                        </AvatarFallback>
-                      </Avatar>
-                      <div className="ml-4 min-w-0 flex-1 space-y-1">
-                        <p className="text-sm font-medium leading-none">
-                          {entry.title}
-                        </p>
-                        <pre className="whitespace-pre-wrap text-sm text-muted-foreground">
-                          {entry.content}
-                        </pre>
-                      </div>
-                      <div className="ml-4 flex gap-1">
-                        <Button
-                          size="icon"
-                          variant="ghost"
-                          className="h-8 w-8"
-                          aria-label={`Edit ${entry.title}`}
-                          onClick={() =>
-                            setEditingCtx({
-                              id: entry.id,
-                              title: entry.title,
-                              content: entry.content,
-                            })
-                          }
-                        >
-                          <Pencil className="h-3 w-3" />
-                        </Button>
-                        <Button
-                          size="icon"
-                          variant="ghost"
-                          className="h-8 w-8"
-                          aria-label={`Delete ${entry.title}`}
-                          onClick={() => deleteCtx(entry.id)}
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </Button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : contextLoaded && !editingCtx ? (
-                <p className="text-sm text-muted-foreground">
-                  No context yet. Add architecture docs or coding guidelines
-                  to improve review quality on this repo.
-                </p>
-              ) : null}
-            </CardContent>
-          </Card>
+        <TabsContent
+          value="context"
+          forceMount // keeps a draft while another tab is open
+          className="data-[state=inactive]:hidden"
+        >
+          <EntryList
+            source={contextSource}
+            title="Review Context"
+            description="Docs, guidelines, and API contracts injected into PR reviews for this repo"
+            empty="No context yet. Add architecture docs or coding guidelines to improve review quality on this repo."
+            icon={<BookOpen className="h-4 w-4" />}
+            titlePlaceholder="Title (e.g. Architecture Overview)"
+            contentPlaceholder="Markdown content..."
+          />
         </TabsContent>
 
         {/* Dependencies — packages declared in manifests (npm, pip, docker, etc.) */}
