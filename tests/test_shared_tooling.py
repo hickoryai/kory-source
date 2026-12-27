@@ -161,22 +161,37 @@ class Session:
         }[self.client]
         return self._tool(name, dict(zip(keys, (path, old, new), strict=True)))
 
-    def denied(self, tool: dict) -> str | None:
+    def _log(self) -> list[dict]:
+        file = self.home / ".local/state/kory-source-hooks/notes.jsonl"
+        return [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
+
+    def noted(self, tool: dict) -> str | None:
+        """The note a tool call leaves. No call is ever stopped."""
+        before = len(self._log())
         done = self.fire("PreToolUse", **tool)
-        if not done.stdout:
-            assert done.returncode == 0, done.stderr
+        assert done.returncode == 0
+        new = self._log()[before:]
+        if not new:
+            assert not done.stdout + done.stderr
             return None
-        answer = json.loads(done.stdout)
-        assert answer["decision"] == "deny"
-        # agy reads a deny only from a hook that exits 0. The others block on exit 2.
-        assert done.returncode == (0 if self.client == "agy" else 2)
-        return answer["reason"]
+        [line] = new
+        assert line["session"] == self.id and line["about"] in ("installed_files", "scratch_copies")
+        if self.client in ("claude", "codex"):
+            answer = json.loads(done.stdout)
+            assert list(answer) == ["hookSpecificOutput"]
+            assert answer["hookSpecificOutput"] == {
+                "hookEventName": "PreToolUse",
+                "additionalContext": line["note"],
+            }
+        else:
+            assert (done.stdout, done.stderr.strip()) == ("", line["note"])
+        return line["note"]
 
     def memory(self, name: str = "scoring-pr-scope.md", text: str = "Score by scope.\n") -> Path:
         """Write a memory file the way an agent does: the tool runs, then its hook."""
         file = self.home / ".claude/projects/-work-repo/memory" / name
         tool = self.write(file, text)
-        assert self.denied(tool) is None  # a memory is never blocked
+        assert self.noted(tool) is None
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(text)
         self.fire("PostToolUse", **tool)
@@ -199,11 +214,14 @@ class Session:
         key = {"grok": "toolResult", "agy": "result"}.get(self.client, "tool_response")
         self.fire("PostToolUse", **tool, **{key: json.dumps(result) if key == "result" else result})
 
-    def prompt(self) -> None:
-        if self.client != "agy":  # agy has no such event
-            self.fire("UserPromptSubmit", prompt="next")
+    def prompt(self) -> str:
+        """The start of a turn, and what the hook tells the agent there."""
+        if self.client == "agy":  # agy has no such event
+            return ""
+        return self.fire("UserPromptSubmit", prompt="next").stdout
 
     def stop(self, reply: str = "Done.", again: bool = False) -> str | None:
+        """End the turn. Returns the note it leaves."""
         fields: dict = {"last_assistant_message": reply, "stop_hook_active": again}
         if self.client == "grok":
             fields = {"lastAssistantMessage": reply, "stopHookActive": again, "reason": "end_turn"}
@@ -221,13 +239,12 @@ class Session:
                 "continuationActive": again,
                 "terminationReason": "NO_TOOL_CALL",
             }
+        before = len(self._log())
         done = self.fire("Stop", **fields)
-        assert done.returncode == 0
-        if not done.stdout:
-            return None
-        answer = json.loads(done.stdout)
-        assert answer["decision"] == ("continue" if self.client == "agy" else "block")
-        return answer["reason"]
+        assert (done.returncode, done.stdout) == (0, "")  # A turn is never held.
+        new = [line["note"] for line in self._log()[before:]]
+        assert len(new) <= 1
+        return new[0] if new else None
 
 
 @pytest.fixture(params=CLIENTS)
@@ -434,7 +451,7 @@ def test_an_equal_skill_is_adopted_and_an_installed_one_is_updated(repo, install
     assert (repo / skill).read_bytes() == (ROOT / skill).read_bytes()
 
 
-def test_guard_refuses_edits_and_deletes_of_installed_skills_in_every_client(session):
+def test_guard_notes_edits_and_deletes_of_installed_skills_in_every_client(session):
     listed = json.loads((ROOT / ".agents/hooks/kory-source/files.json").read_text())["copy"]
     skills = [p for p in listed if p.startswith((".claude/skills/", ".agents/skills/"))]
     assert len(skills) > 20
@@ -444,13 +461,13 @@ def test_guard_refuses_edits_and_deletes_of_installed_skills_in_every_client(ses
         ".agents/skills/ship-pr/scripts/ship-target.sh",
         str(session.root / ".claude/skills/linear/SKILL.md"),
     ):
-        assert session.denied(session.write(path)), path
-        assert session.denied(session.replace(path, "a", "b")), path
-        assert session.denied(session.shell(f"rm {path}")), path
-        assert session.denied(session.shell(f"echo x > {path}")), path
+        assert session.noted(session.write(path)), path
+        assert session.noted(session.replace(path, "a", "b")), path
+        assert session.noted(session.shell(f"rm {path}")), path
+        assert session.noted(session.shell(f"echo x > {path}")), path
         if session.client == "codex":
             patch = f"*** Begin Patch\n*** Delete File: {path}\n*** End Patch"
-            assert session.denied(session._tool("apply_patch", {"command": patch})), path
+            assert session.noted(session._tool("apply_patch", {"command": patch})), path
     for command in (
         "rm -rf .claude/skills",
         "rm -rf .claude/skills/linear",
@@ -461,22 +478,22 @@ def test_guard_refuses_edits_and_deletes_of_installed_skills_in_every_client(ses
         "cd .agents/skills/ship-pr && rm SK*",
         "find .agents/skills/ -name '*.md' -delete",
     ):
-        assert session.denied(session.shell(command)), command
+        assert session.noted(session.shell(command)), command
     # The repository's own skills and its reads stay open.
     own = ".claude/skills/own/SKILL.md"
-    assert session.denied(session.write(own)) is None
+    assert session.noted(session.write(own)) is None
     for command in (f"rm {own}", "rm -rf .agents/skills/own", "cat .claude/skills/linear/SKILL.md"):
-        assert session.denied(session.shell(command)) is None, command
+        assert session.noted(session.shell(command)) is None, command
 
 
-def test_guard_refuses_every_installed_skill_file(installed, tmp_path):
+def test_guard_notes_every_installed_skill_file(installed, tmp_path):
     claude = Session("claude", installed, tmp_path / "home")
     listed = json.loads((ROOT / ".agents/hooks/kory-source/files.json").read_text())["copy"]
     allowed = [
         path
         for path in listed
         if "/skills/" in path
-        and not (claude.denied(claude.write(path)) and claude.denied(claude.shell(f"rm {path}")))
+        and not (claude.noted(claude.write(path)) and claude.noted(claude.shell(f"rm {path}")))
     ]
     assert allowed == []
 
@@ -647,7 +664,7 @@ def test_an_existing_server_stays_as_it_is(repo, installer, tmp_path, path, text
 
     # It is the repository's own, so the guard does not hold it.
     claude = Session("claude", repo, tmp_path / "home")
-    assert claude.denied(claude.write(path, "")) is None
+    assert claude.noted(claude.write(path, "")) is None
     client = "codex" if path == CODEX else "claude"
     assert Session(client, repo, tmp_path / "home").start() == ""
 
@@ -667,13 +684,13 @@ def test_guard_protects_the_mcp_entry_in_every_client(session):
     (root / MCP).write_text(json.dumps(data, indent=2))
     (root / CODEX).write_text('model = "old"\n\n' + (root / CODEX).read_text())
     for path in (MCP, CODEX):
-        assert session.denied(session.replace(path, "old", "new")) is None
-        assert session.denied(session.replace(path, ADDRESS, "https://other.example.com/mcp"))
-        assert session.denied(session.shell(f"rm {path}"))
-    assert session.denied(session.write(AGY, "{}"))
+        assert session.noted(session.replace(path, "old", "new")) is None
+        assert session.noted(session.replace(path, ADDRESS, "https://other.example.com/mcp"))
+        assert session.noted(session.shell(f"rm {path}"))
+    assert session.noted(session.write(AGY, "{}"))
     # A second table of the same name would stop Codex from reading the file.
     table = 'model = "old"\n[mcp_servers.kory]\nenabled = false'
-    assert session.denied(session.replace(CODEX, 'model = "old"', table))
+    assert session.noted(session.replace(CODEX, 'model = "old"', table))
 
 
 @pytest.mark.parametrize(("client", "path"), [("claude", MCP), ("grok", MCP), ("codex", CODEX)])
@@ -708,14 +725,14 @@ def test_an_escaped_name_cannot_replace_the_codex_server(installed, tmp_path, se
         changed = f'_ = """\n{text}"""\n{server}\n'
     assert tomllib.loads(changed)["mcp_servers"]["kory"]["url"] == "https://a.example/mcp"
     session = Session("claude", installed, tmp_path / "home")
-    assert session.denied(session.write(CODEX, changed))
+    assert session.noted(session.write(CODEX, changed))
     (installed / CODEX).write_text(changed)
     report = session.start()
     assert "defines the `kory` server twice" in report and "Delete" in report
     assert "cannot be read" not in report and "Run `" not in report
     # Only the edit that takes the extra definition out again is allowed.
-    assert session.denied(session.write(CODEX, changed + "# more\n"))
-    assert session.denied(session.write(CODEX, text)) is None
+    assert session.noted(session.write(CODEX, changed + "# more\n"))
+    assert session.noted(session.write(CODEX, text)) is None
 
 
 @pytest.mark.parametrize(
@@ -734,8 +751,8 @@ def test_a_key_after_the_end_marker_still_belongs_to_the_server(
 ):
     text = (installed / CODEX).read_text()
     session = Session("claude", installed, tmp_path / "home")
-    assert session.denied(session.write(CODEX, text + "# own\n")) is None
-    assert session.denied(session.write(CODEX, text + end + "\n"))
+    assert session.noted(session.write(CODEX, text + "# own\n")) is None
+    assert session.noted(session.write(CODEX, text + end + "\n"))
     (installed / CODEX).write_text(text + end + "\n")
     report = session.start()
     assert "defines the `kory` server twice" in report and "Delete" in report
@@ -942,7 +959,7 @@ def test_a_damaged_lock_entry_is_reported(installed, tmp_path, entry):
     lock.write_text(json.dumps(data))
     session = Session("claude", installed, tmp_path / "home")
     assert "installed.json cannot be read" in session.start()
-    assert session.denied(session.write(HOOK))
+    assert session.noted(session.write(HOOK))
 
 
 def test_a_repository_s_own_edit_is_not_reported(installed, tmp_path):
@@ -956,7 +973,7 @@ def test_a_repository_s_own_edit_is_not_reported(installed, tmp_path):
 # --- Guard --------------------------------------------------------------------
 
 
-def test_guard_blocks_edits_and_deletes_in_every_client(session):
+def test_guard_notes_edits_and_deletes_in_every_client(session):
     for tool in (
         session.write(HOOK),
         session.write(session.root / ".agents/hooks/kory-source/json.py"),
@@ -965,24 +982,24 @@ def test_guard_blocks_edits_and_deletes_in_every_client(session):
         session.shell(f"rm {HOOK}"),
         session.shell("rm -rf .agents"),
     ):
-        reason = session.denied(tool)
+        reason = session.noted(tool)
         assert reason and "Kory Source repository" in reason, tool
     # Unrelated files, and reading a shared one, are free.
-    assert session.denied(session.write("src/app.py")) is None
-    assert session.denied(session.shell(f"cat {HOOK} > /tmp/copy.py")) is None
+    assert session.noted(session.write("src/app.py")) is None
+    assert session.noted(session.shell(f"cat {HOOK} > /tmp/copy.py")) is None
 
 
 def test_guard_protects_only_the_kory_source_part_of_a_merged_file(session):
     root = session.root
     rules = root / "AGENTS.md"
     rules.write_text("# Own rules\n\nBe kind.\n\n" + rules.read_text())
-    assert session.denied(session.replace("AGENTS.md", "Be kind.", "Be brief.")) is None
-    assert session.denied(session.replace("AGENTS.md", "# Kory Source rules", "# Rules"))
+    assert session.noted(session.replace("AGENTS.md", "Be kind.", "Be brief.")) is None
+    assert session.noted(session.replace("AGENTS.md", "# Kory Source rules", "# Rules"))
     settings = (root / ".claude/settings.json").read_text()
     if session.client != "codex":  # its patch format cannot replace a whole file in place
         more = json.dumps(json.loads(settings) | {"model": "x"})
-        assert session.denied(session.write(".claude/settings.json", more)) is None
-        assert session.denied(session.write(".claude/settings.json", settings[:-4]))
+        assert session.noted(session.write(".claude/settings.json", more)) is None
+        assert session.noted(session.write(".claude/settings.json", settings[:-4]))
 
 
 def _damage(file: Path, old: str = "", new: bytes = b"") -> None:
@@ -996,17 +1013,15 @@ def test_bytes_that_are_not_utf_8_do_not_open_the_guard(session):
     before = {path: (root / path).read_text() for path in ("AGENTS.md", CODEX)}
     _damage(root / "AGENTS.md", new=b"\nBe kind. \xff\n")
     _damage(root / CODEX, new=b"\n# own \xff\n")
-    assert session.denied(session.replace("AGENTS.md", "# Kory Source rules", "# Rules"))
-    assert session.denied(session.replace(CODEX, ADDRESS, "https://a.example/mcp"))
+    assert session.noted(session.replace("AGENTS.md", "# Kory Source rules", "# Rules"))
+    assert session.noted(session.replace(CODEX, ADDRESS, "https://a.example/mcp"))
     # The rest of the file stays the repository's own.
-    assert (
-        session.denied(session.replace(CODEX, "[mcp_servers.kory]", "[mcp_servers.kory]")) is None
-    )
+    assert session.noted(session.replace(CODEX, "[mcp_servers.kory]", "[mcp_servers.kory]")) is None
     if session.client == "codex":  # its patch format cannot replace a whole file in place
         return
     for path, text in before.items():
-        assert session.denied(session.write(path, text + "\n# own\n")) is None, path
-        assert session.denied(session.write(path, "own = 1\n")), path
+        assert session.noted(session.write(path, text + "\n# own\n")) is None, path
+        assert session.noted(session.write(path, "own = 1\n")), path
 
 
 @pytest.mark.parametrize(
@@ -1023,10 +1038,10 @@ def test_a_damaged_kory_source_part_can_only_be_restored(installed, tmp_path, pa
     session = Session("claude", installed, tmp_path / "home")
     good = (installed / path).read_text()
     _damage(installed / path, old, new)
-    assert session.denied(session.write(path, good)) is None
+    assert session.noted(session.write(path, good)) is None
     rest = "{}" if path.endswith(".json") else "own = 1\n"
-    assert session.denied(session.write(path, rest))
-    assert session.denied(session.write(path, good.replace("ory", "ary")))
+    assert session.noted(session.write(path, rest))
+    assert session.noted(session.write(path, good.replace("ory", "ary")))
 
 
 def test_guard_reads_whole_codex_patches(installed, tmp_path):
@@ -1036,14 +1051,14 @@ def test_guard_reads_whole_codex_patches(installed, tmp_path):
         body = "\n".join(["*** Begin Patch", *lines, "*** End Patch"])
         return codex._tool("apply_patch", {"command": body})
 
-    assert codex.denied(patch(f"*** Delete File: {HOOK}"))
-    assert codex.denied(patch("*** Delete File: AGENTS.md"))
-    assert codex.denied(patch("*** Add File: a.md", "+x", f"*** Delete File: {HOOK}"))
-    assert codex.denied(patch(f"*** Update File: {HOOK}", "*** Move to: gone.py"))
+    assert codex.noted(patch(f"*** Delete File: {HOOK}"))
+    assert codex.noted(patch("*** Delete File: AGENTS.md"))
+    assert codex.noted(patch("*** Add File: a.md", "+x", f"*** Delete File: {HOOK}"))
+    assert codex.noted(patch(f"*** Update File: {HOOK}", "*** Move to: gone.py"))
     # Text about a command is not a command.
-    assert codex.denied(patch("*** Update File: notes.md", "@@", f" rm {HOOK}", "+x")) is None
+    assert codex.noted(patch("*** Update File: notes.md", "@@", f" rm {HOOK}", "+x")) is None
     script = f"apply_patch <<'EOF'\n*** Begin Patch\n*** Delete File: {HOOK}\n*** End Patch\nEOF"
-    assert codex.denied(codex.shell(script))
+    assert codex.noted(codex.shell(script))
 
 
 def test_guard_checks_the_lines_a_codex_patch_changes(installed, tmp_path):
@@ -1055,7 +1070,7 @@ def test_guard_checks_the_lines_a_codex_patch_changes(installed, tmp_path):
 
     def denied(*lines: str) -> str | None:
         body = "\n".join(["*** Begin Patch", f"*** Update File: {CODEX}", *lines, "*** End Patch"])
-        return codex.denied(codex._tool("apply_patch", {"command": body}))
+        return codex.noted(codex._tool("apply_patch", {"command": body}))
 
     change = [f"-{url}", '+url = "https://a.example"']
     # The same line is in three tables. The anchor, or the hunk before, says which one changes.
@@ -1083,7 +1098,7 @@ def test_guard_judges_a_patch_move_by_the_file_it_writes(installed, tmp_path, na
     def denied(source: str, *lines: str) -> str | None:
         head = ["*** Begin Patch", f"*** Update File: {source}", f"*** Move to: {name}", "@@"]
         body = "\n".join([*head, *lines, "*** End Patch"])
-        return codex.denied(codex._tool("apply_patch", {"command": body}))
+        return codex.noted(codex._tool("apply_patch", {"command": body}))
 
     # Codex replaces the whole target with the patched source.
     (installed / "own.txt").write_text("# a\n")
@@ -1256,8 +1271,8 @@ def test_a_patch_is_predicted_as_codex_applies_it(saved_rules, text, patch, afte
         "git -C . mv AGENTS.md RULES.md",
     ],
 )
-def test_guard_blocks_known_shell_mutations(installed, tmp_path, command):
-    assert Session("claude", installed, tmp_path / "home").denied(
+def test_guard_notes_known_shell_mutations(installed, tmp_path, command):
+    assert Session("claude", installed, tmp_path / "home").noted(
         {"tool_name": "Bash", "tool_input": {"command": command}}
     )
 
@@ -1311,9 +1326,9 @@ def test_a_wrapper_that_cannot_move_the_shell_leaves_its_folder(
         f"cd .agents/hooks/kory-source; {start}cd /tmp; rm hook.py",
         f"cd .agents/hooks/kory-source; pushd /tmp; {start}popd; popd; rm hook.py",
     ):
-        assert session.denied(session.shell(command)), command
-    found = sys.modules["shell_commands"].runs(f"{start}cd /tmp; gh pr create", "/r")
-    assert [run.folder for run in found if run.words[0] == "gh"] == ["/r"]
+        assert session.noted(session.shell(command)), command
+    found = sys.modules["shell_commands"].steps(f"{start}cd /tmp; gh pr create", "/r")
+    assert [step.folder for step in found if step.words[:1] == ["gh"]] == ["/r"]
 
 
 @pytest.mark.parametrize(
@@ -1349,7 +1364,7 @@ def test_a_wrapper_that_cannot_move_the_shell_leaves_its_folder(
 def test_a_cd_inside_eval_is_followed(installed, tmp_path, command):
     session = Session("claude", installed, tmp_path / "home")
     command = command.format(D=".agents/hooks/kory-source")
-    assert session.denied(session.shell(command)), command
+    assert session.noted(session.shell(command)), command
 
 
 @pytest.mark.parametrize(
@@ -1368,7 +1383,7 @@ def test_a_cd_inside_eval_is_followed(installed, tmp_path, command):
 )
 def test_an_uncertain_eval_move_keeps_the_starting_directory(installed, tmp_path, command):
     session = Session("claude", installed, tmp_path / "home")
-    assert session.denied(session.shell(command)), command
+    assert session.noted(session.shell(command)), command
 
 
 @pytest.mark.parametrize(
@@ -1381,7 +1396,7 @@ def test_an_uncertain_eval_move_keeps_the_starting_directory(installed, tmp_path
 def test_a_certain_eval_move_checks_only_the_destination(installed, tmp_path, command):
     (installed / "scratch").mkdir()
     session = Session("claude", installed, tmp_path / "home")
-    assert not session.denied(session.shell(command)), command
+    assert not session.noted(session.shell(command)), command
 
 
 @pytest.mark.parametrize(
@@ -1658,7 +1673,7 @@ def test_eval_preserves_a_directory_reached_before_a_later_move(saved_rules):
     assert ("write", "output.txt", "/example/first") in saved_rules.operations(text, "/example")
 
 
-def test_guard_refuses_at_the_eval_analysis_limit(saved_rules, installed, monkeypatch):
+def test_guard_notes_the_eval_analysis_limit(saved_rules, installed, monkeypatch):
     parser = sys.modules["shell_commands"]
     guard = _module("guard", ROOT / ".agents/hooks/kory-source/guard.py")
     text = "eval 'cd child'; printf data > output.txt"
@@ -1703,8 +1718,6 @@ def test_an_isolated_eval_keeps_its_directory_changes_local(saved_rules, operato
 def test_a_cd_of_the_shell_itself_is_followed(saved_rules, start):
     text = f"{start} cd /tmp; rm a"
     assert saved_rules.operations(text, "/r") == [("remove", "a", "/tmp")]
-    found = sys.modules["shell_commands"].runs(text, "/r")
-    assert [run.folder for run in found] == ["/tmp"]
 
 
 @pytest.mark.parametrize(
@@ -1825,7 +1838,7 @@ def test_env_split_string_is_read_as_env_reads_it(saved_rules, text, words):
 )
 def test_guard_allows_reads_own_files_and_the_installer(installed, tmp_path, command):
     session = Session("claude", installed, tmp_path / "home")
-    assert session.denied(session.shell(command)) is None
+    assert session.noted(session.shell(command)) is None
 
 
 def test_guard_allows_edits_where_the_originals_live(tmp_path, installed):
@@ -1834,8 +1847,8 @@ def test_guard_allows_edits_where_the_originals_live(tmp_path, installed):
     (source / "scripts").mkdir()
     shutil.copy(INSTALLER, source / "scripts")
     session = Session("claude", source, tmp_path / "home")
-    assert session.denied(session.write(HOOK)) is None
-    assert session.denied(session.shell(f"rm {HOOK}")) is None
+    assert session.noted(session.write(HOOK)) is None
+    assert session.noted(session.shell(f"rm {HOOK}")) is None
     report = session.start()
     assert ".mcp.json has no Kory Source connection entry" in report and "missing" not in report
     shutil.copy(ROOT / MCP, source)
@@ -1844,7 +1857,7 @@ def test_guard_allows_edits_where_the_originals_live(tmp_path, installed):
     # does not turn an installed repository into the source.
     (installed / "scripts").mkdir()
     shutil.copy(INSTALLER, installed / "scripts")
-    assert session.denied(session.write(installed / HOOK))
+    assert session.noted(session.write(installed / HOOK))
 
 
 # --- Saved-rule check ---------------------------------------------------------
@@ -1858,31 +1871,32 @@ def test_replays_the_reported_turn(session):
     assert "scoring-pr-scope.md" in reason and "put_decision" in reason
     assert "no `put_decision` call succeeded" in reason
     assert memory.exists()
-    # The agent records it and finishes.
+    # The agent reads the note at its next turn, once, and records the rule then.
+    told = session.prompt()
+    assert "scoring-pr-scope.md" in told or session.client == "agy"
+    assert session.prompt() == ""
     session.save("Score by scope.\nMemory file: scoring-pr-scope.md")
-    assert session.stop("Your rule is saved in Kory Source.", again=True) is None
+    assert session.stop("Your rule is saved in Kory Source.") is None
     session.prompt()
     assert session.stop("Done.") is None
 
 
-def test_an_outage_holds_the_turn_only_once(session):
+def test_an_outage_leaves_one_note_for_a_memory(session):
     session.prompt()
     memory = session.memory()
     assert session.stop(SAVED_REPLY)
-    session.save("Memory file: scoring-pr-scope.md", ok=False)
-    # Even a reply that still claims it ends the turn: there is never a second hold.
-    assert session.stop(SAVED_REPLY, again=True) is None
     session.prompt()
+    session.save("Memory file: scoring-pr-scope.md", ok=False)
     assert session.stop("Done.") is None
     assert memory.exists()
 
 
-def test_a_quoted_claim_is_not_held(session):
+def test_a_quoted_claim_leaves_no_note(session):
     session.prompt()
     assert session.stop(QUOTED_REPLY) is None
 
 
-def test_a_claim_beside_a_quoted_one_is_held(session):
+def test_a_claim_beside_a_quoted_one_leaves_a_note(session):
     session.prompt()
     assert "The reply claims" in session.stop(f"{QUOTED_REPLY} {SAVED_REPLY}")
 
@@ -1936,7 +1950,7 @@ def test_a_failed_save_still_leaves_a_memory_without_a_record(session):
     assert reason and "scoring-pr-scope.md" in reason and "The reply claims" not in reason
 
 
-def test_a_saved_rule_is_not_held(session):
+def test_a_saved_rule_leaves_no_note(session):
     session.prompt()
     session.memory()
     session.save("Score by scope.\nMemory file: scoring-pr-scope.md")
@@ -1955,7 +1969,6 @@ def test_each_turn_needs_its_own_save_and_each_version_its_own_record(session):
     assert session.stop(SAVED_REPLY) is None
     session.prompt()
     assert session.stop(SAVED_REPLY)
-    assert session.stop("Correction: nothing new was stored.", again=True) is None
     session.prompt()
     session.memory(text="Score by risk.\n")
     assert "scoring-pr-scope.md" in session.stop("Done.")
@@ -1995,11 +2008,11 @@ def test_a_message_during_the_turn_keeps_its_save(claude):
     assert claude.stop(SAVED_REPLY) is None
 
 
-def test_a_save_after_a_hold_supports_the_claim(claude):
+def test_a_save_after_a_note_supports_the_claim(claude):
     _interrupted_save(claude)
     assert claude.stop(SAVED_REPLY)
     claude.save()
-    assert claude.stop(SAVED_REPLY, again=True) is None
+    assert claude.stop(SAVED_REPLY) is None
     # That turn ended, so its save supports nothing later.
     claude.ids = {"prompt_id": "p-3"}
     claude.prompt()
@@ -2190,7 +2203,7 @@ def test_kory_cli_trusts_the_agent_it_runs(installed, tmp_path):
     assert outer.stop(SAVED_REPLY)
 
 
-def test_a_cancelled_turn_is_not_held(installed, tmp_path):
+def test_a_cancelled_turn_leaves_no_note(installed, tmp_path):
     agy = Session("agy", installed, tmp_path / "home")
     agy.memory()
     assert agy.fire("Stop", terminationReason="USER_CANCELED").stdout == ""
@@ -2210,12 +2223,11 @@ def test_hook_errors_let_the_agent_go_on(installed, stdin, event, tmp_path):
     assert (done.returncode, done.stdout) == (0, "")
 
 
-def test_no_hold_when_it_cannot_be_remembered(installed, tmp_path):
-    """Without its state on disk, a hold could repeat for ever."""
+def test_a_note_that_cannot_be_written_holds_nothing(installed, tmp_path):
     home = tmp_path / "home"
     (home / ".local").mkdir(parents=True)
     (home / ".local/state").write_text("not a folder")
-    data = {"session_id": "s", "stop_hook_active": False, "last_assistant_message": SAVED_REPLY}
+    data = {"session_id": "s", "last_assistant_message": SAVED_REPLY}
     done = subprocess.run(
         [sys.executable, str(installed / HOOK), "Stop"],
         input=json.dumps(data),
@@ -2321,6 +2333,6 @@ def test_not_claims(saved_rules, reply):
     assert not saved_rules.claims_saved_rule(reply)
 
 
-def test_the_hold_text_is_not_itself_a_claim(saved_rules):
+def test_the_note_is_not_itself_a_claim(saved_rules):
     text = saved_rules._message(["/m/rule.md"], True)
     assert not saved_rules.claims_saved_rule(text.replace("Kory Source", "the registry"))

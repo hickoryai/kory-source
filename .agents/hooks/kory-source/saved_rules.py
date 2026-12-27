@@ -1,13 +1,13 @@
-"""Hold a turn once when a saved rule did not reach Kory Source.
+"""Leave a note when a saved rule did not reach Kory Source.
 
-Two things are checked when a turn ends: an agent memory file this session wrote
+Two things are looked at when a turn ends: an agent memory file this session wrote
 that no ``put_decision`` call recorded, and a reply that says a rule was saved
-when no ``put_decision`` call succeeded this turn. The memory itself is never
-blocked or changed. After one hold the turn may end, whatever happened, so an
-unreachable Kory Source cannot trap a session.
+when no ``put_decision`` call succeeded this turn. The turn ends either way. The
+note goes to the log and to the agent at the start of its next turn.
 
 State is one small file per session under ``$XDG_STATE_HOME/kory-source-hooks``.
-It holds paths, hashes and times, never memory or reply text.
+It holds paths, hashes, times and the note, never memory or reply text. ``notes.jsonl``
+beside it is the log of all notes.
 """
 
 from __future__ import annotations
@@ -33,6 +33,8 @@ except ImportError:  # Not on Windows. Two hooks at the same moment may then los
 
 _KEEP_SECONDS = 14 * 24 * 3600
 _RECENT_SECONDS = 600
+NOTES = "notes.jsonl"
+_LARGEST_LOG = 1 << 20
 # Generated lists of links to memories, not memories.
 _INDEXES = ("MEMORY.md", "hub-*.md")
 # Any server can offer a tool of this name, so the name must say that it is Kory's.
@@ -403,17 +405,33 @@ def _prune() -> None:
 
 
 def _note(root: Path) -> None:
-    """Tell a kory CLI session that an agent it runs in this repository saved or was held."""
+    """Tell a kory CLI session that an agent it runs in this repository saved or left a note."""
     with _open(f"activity:{root}") as activity:
         activity["at"] = time.time()
 
 
-def start_turn(payload: Payload) -> None:
-    if payload.session:
-        with _open(payload.session) as session:
-            session["held"] = False
-            session["started"] = time.time()
-        _prune()
+def log(payload: Payload, about: str, note: str) -> None:
+    """Add one line to the notes log. Notes stop nothing."""
+    folder = _state_folder()
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    file = folder / NOTES
+    with contextlib.suppress(OSError):
+        if file.stat().st_size > _LARGEST_LOG:
+            os.replace(file, file.with_suffix(".old"))
+    line = {"at": int(time.time()), "session": payload.session, "about": about, "note": note}
+    with file.open("a", encoding="utf-8") as out:
+        out.write(json.dumps(line) + "\n")
+
+
+def start_turn(payload: Payload) -> str | None:
+    """Begin a turn. Returns the note the last turn left, once."""
+    if not payload.session:
+        return None
+    with _open(payload.session) as session:
+        session["started"] = time.time()
+        note = session.pop("note", None)
+    _prune()
+    return note
 
 
 def _drop_interrupted(payload: Payload, session: dict) -> None:
@@ -485,7 +503,7 @@ def _message(paths: list[str], claimed: bool) -> str:
         [
             *lines,
             "",
-            "Before you finish:",
+            "Next, beside the work the person asked for:",
             "1. Call the Kory Source `put_decision` tool once for each rule. State the rule in one "
             "plain sentence. For a memory file, put `Memory file: <file name>` on its own line of "
             "the body. Pass the person's exact words as `quote` only if they said them in this "
@@ -495,36 +513,27 @@ def _message(paths: list[str], claimed: bool) -> str:
             "line that the Kory Source save failed, and finish. Do not retry, and do not ask the "
             "person about it.",
             "If a rule already has a record, do not save it again. Name that record instead.",
-            "This check holds a turn only once.",
         ]
     )
 
 
-def end_turn(payload: Payload, root: Path) -> str | None:
-    """Why this turn must go on, or None. A reason is returned only once it is on disk."""
+def end_turn(payload: Payload, root: Path) -> None:
+    """Leave a note for the next turn when this one saved a rule with no record. Hold nothing."""
     if not payload.session:
-        return None  # Nothing can remember the hold, so a hold could repeat for ever.
+        return
     with _open(payload.session) as session:
         _drop_interrupted(payload, session)
-        reason = _hold(payload, root, session)
-        if reason is None:
-            session.update(saved=False, tools=False, early=[])
-            session.pop("tied", None)
-            if payload.turn_flag is None:
-                session["held"] = False
-    if reason:
+        note = _unrecorded(payload, root, session) if payload.finished else None
+        session.update(saved=False, tools=False, early=[])
+        session.pop("tied", None)
+        if note:
+            session["note"] = note
+    if note:
+        log(payload, "saved_rules", note)
         _note(root)
-    return reason
 
 
-def _hold(payload: Payload, root: Path, session: dict) -> str | None:
-    if not payload.finished:
-        session["held"] = False
-        return None
-    if payload.turn_flag is False:
-        session["held"] = False  # The client says this is the first end of a new turn.
-    if session.get("held"):
-        return None
+def _unrecorded(payload: Payload, root: Path, session: dict) -> str | None:
     recorded, asked = session.get("recorded", {}), session.setdefault("asked", {})
     open_files = {}
     for path in session.get("pending", []):
@@ -536,11 +545,10 @@ def _hold(payload: Payload, root: Path, session: dict) -> str | None:
     claimed = not supported and claims_saved_rule(payload.reply)
     if claimed and payload.client == "kory" and not session.get("tools"):
         # The kory CLI may run another agent CLI, whose own hooks saw the tool calls and checked
-        # the reply. Its answer repeats here, together with the text from before a hold.
+        # the reply. Its answer repeats here.
         with _open(f"activity:{root}") as activity:
             claimed = activity.get("at", 0) < session.get("started", time.time() - 3600)
     if not open_files and not claimed:
         return None
     asked.update(open_files)
-    session["held"] = True
     return _message(sorted(open_files), claimed)

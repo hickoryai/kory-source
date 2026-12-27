@@ -1,9 +1,9 @@
-"""Stop a Kory Code agent from working in a scratch copy of a repository.
+"""Tell a Kory Code agent that it works in a scratch copy of a repository. It stops nothing.
 
 Kory Code gives a session one checkout and can move the session to another
 repository. A copy in a temporary folder skips that: nobody sees its changes,
 and no branch or pull request holds them. This applies only in a Kory Code
-session, because only Kory Code has the move that the refusal names.
+session, because only Kory Code has the move that the note names.
 """
 
 from __future__ import annotations
@@ -20,8 +20,8 @@ from shell_commands import UNKNOWN, Step, step_operations, steps
 
 _API = "http://127.0.0.1:$KORY_CODE_RELAY_PORT/api/agent"
 ADVICE = (
-    "Kory Code agents never work in a scratch copy of a repository, also not to test or read. "
-    "Use the approved way instead:\n"
+    "Nobody sees changes in a scratch copy, and no branch or pull request holds them. "
+    "These ways keep the work:\n"
     "- To work in another repository, move this session there and then end your turn: "
     f'`curl -sS -X POST "{_API}/repository" -H "X-Kory-Agent-Session: $KORY_CODE_SESSION_ID" '
     "-H 'Content-Type: application/json' -d '{\"repo\": \"<name>\"}'`. The session continues in a "
@@ -33,8 +33,7 @@ ADVICE = (
     "- To read or compare another version, use `git show <ref>:<path>`, `git diff` or `git grep` "
     "in a checkout, or `gh api` when there is none. To run another version, commit your work and "
     "check that version out here.\n"
-    "Temporary folders stay open for notes, logs, patches and caches. There is no bypass, so do "
-    "not work around this check."
+    "Temporary folders are fine for notes, logs, patches and caches."
 )
 _TEMP = ("/tmp", "/var/tmp", "/private/tmp", "/dev/shm", "/var/folders", "/private/var/folders")
 _URL = re.compile(r"[a-z][a-z+]*://|[\w.@-]+:", re.I)
@@ -633,7 +632,7 @@ def _why(payload: Payload, root: str) -> str | None:
 
 
 def check(payload: Payload, root: str) -> str | None:
-    """Why this tool call must not run, or None."""
+    """What this tool call does in a scratch copy, or None."""
     if not os.environ.get("KORY_CODE_SESSION_ID"):
         return None
     why = _why(payload, root)
