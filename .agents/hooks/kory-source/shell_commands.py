@@ -131,6 +131,8 @@ class _CompoundEnd(NamedTuple):
     subshell: bool
     negated: bool
     branch: object | None = None
+    loop: str = ""
+    redirected: bool = False
 
 
 class _ShellPart(NamedTuple):
@@ -183,14 +185,18 @@ class _Reader:
         self.list_start = concurrent_first
         self.closed = False
 
-    def close(self, end: str, command: Command, branch: object | None = None) -> None:
+    def close(
+        self, end: str, command: Command, branch: object | None = None, loop: str = ""
+    ) -> None:
         if self.parts and self.parts[-1].end == end:
             part = self.parts.pop()
             if end == ")" and part.concurrent_first < len(self.done):
                 self.done[part.concurrent_first].subshells.append(self.group)
                 self.done[-1].compound_ends.append(_CompoundEnd(self.group, True, part.negated))
             elif end in ("}", "fi", "done"):
-                command.compound_ends.append(_CompoundEnd(self.group, False, part.negated, branch))
+                command.compound_ends.append(
+                    _CompoundEnd(self.group, False, part.negated, branch, loop)
+                )
             self.first, self.source = part.first, part.source
             self.concurrent_first = part.concurrent_first
             self.in_pipeline, self.list_start = part.in_pipeline, part.list_start
@@ -217,6 +223,14 @@ class _Reader:
         self.closed = False
 
     def redirect_group(self, by: Command) -> None:
+        if by.redirected and self.first < len(self.done):
+            last = self.done[-1]
+            last.compound_ends = [
+                end._replace(redirected=True)
+                if end.subshell and end.group[:-1] == by.group
+                else end
+                for end in last.compound_ends
+            ]
         for command in self.done[self.first :]:
             if by.output and not command.output and command.pipe is None:
                 command.onto = command.onto or by
@@ -245,6 +259,7 @@ class _Reader:
             context = (self.group, self.blocks)
             keyword = words[0]
             branch = None
+            loop_kind = ""
             if keyword in _CLOSES or keyword in ("then", "elif", "else"):
                 self.finish_operand(self.operands.pop(context, None))
                 self.finish_operand(self.bodies.pop(context, None))
@@ -263,7 +278,7 @@ class _Reader:
             if keyword == "done":
                 loop = self.loop_blocks.pop(context, None)
                 if loop is not None:
-                    _, branch = loop
+                    loop_kind, branch = loop
             self.blocks += words[0] in _OPENS
             self.blocks -= words[0] in _CLOSES and self.blocks > 0
             if keyword == "if":
@@ -271,20 +286,26 @@ class _Reader:
             if keyword in ("while", "until"):
                 self.loop_blocks[self.group, self.blocks] = (keyword, object())
             if keyword in ("for", "select"):
-                if words[2:3] != ["in"] or any(UNKNOWN in word for word in words[3:]):
-                    self.loop_blocks[self.group, self.blocks] = ("maybe-empty", object())
-                elif len(words) == 3:
-                    self.loop_blocks[self.group, self.blocks] = ("empty", object())
+                if words[2:] == ["in"]:
+                    loop_kind = "empty"
+                elif keyword == "select":
+                    loop_kind = "select"
+                elif words[2:3] != ["in"] or any(UNKNOWN in word for word in words[3:]):
+                    loop_kind = "maybe-empty"
+                else:
+                    loop_kind = "single" if len(words) == 4 else "repeatable"
+                self.loop_blocks[self.group, self.blocks] = (loop_kind, object())
             if keyword == "do" and context in self.loop_blocks:
                 self.finish_operand(self.operands.pop(context, None))
                 loop, branch = self.loop_blocks[context]
-                self.bodies[context] = _Operand(loop, self.command_start, branch)
+                if loop not in ("single", "repeatable"):
+                    self.bodies[context] = _Operand(loop, self.command_start, branch)
             if keyword == "!":
                 last.negated = not last.negated
             if words[0] in _BLOCKS:
                 self.open(_BLOCKS[words[0]], self.command_start, last.negated)
                 last.negated = False
-            self.close(words[0], last, branch)
+            self.close(words[0], last, branch, loop_kind)
             if words[0] not in _KEYWORDS:
                 break
             words.pop(0)
@@ -862,7 +883,7 @@ class _StepState:
         self.folders = {(): cwd}
         self.certain = _Folders(cwd)
         self.pasts: dict[tuple[int, ...], tuple[str, tuple[str, ...]]] = {(): (UNKNOWN, ())}
-        self.starts: dict[int, str] = {}
+        self.starts: dict[Command, str] = {}
         self.move_status: dict[tuple[int, ...], bool] = {}
         self.block_status: dict[object, bool] = {}  # Whether a body has run in this block.
         self.active_subshells: set[tuple[int, ...]] = set()
@@ -917,16 +938,26 @@ class _StepState:
             if skipped and not end.subshell:
                 continue
             owner = end.group
+            status = self.move_status.get(owner)
             if end.subshell:
                 if owner not in self.active_subshells:
                     continue
                 self.active_subshells.remove(owner)
-                owner = end.group[:-1]
-            status = self.move_status.get(end.group)
-            # An if or loop that ran no body returns success.
-            if end.branch is not None and self.block_status.pop(end.branch, None) is False:
-                status = True
-            if status is None or command.in_pipeline or command.background:
+                self.move_status.pop(owner, None)
+                self.folders.pop(owner, None)
+                self.pasts.pop(owner, None)
+                self.certain.known.pop(owner, None)
+                self.certain.lost.pop(owner, None)
+                self.starts = {by: start for by, start in self.starts.items() if by.group != owner}
+                owner = owner[:-1]
+            body_skipped = self.block_status.pop(end.branch, None) is False
+            if body_skipped:
+                # EOF can give select a failure status even before its first iteration.
+                status = None if end.loop == "select" else True
+            elif end.loop and end.loop != "single":
+                # One analyzed iteration does not establish how a later iteration ends.
+                status = None
+            if status is None or end.redirected or command.in_pipeline or command.background:
                 self.move_status.pop(owner, None)
             else:
                 self.move_status[owner] = status != end.negated
@@ -1100,7 +1131,7 @@ def _steps(
                         status = state.block_status.get(control.branch, False)
                     if control.operator == "empty":
                         status = False
-                    if control.operator == "maybe-empty":
+                    if control.operator in ("maybe-empty", "select"):
                         status = None
                     relevant = dynamic or (keep_end and not control.owner)
                     relevant = relevant or last_target.get(control.owner, -1) > index
@@ -1119,7 +1150,7 @@ def _steps(
                             bypassed.move_status[control.owner] = skip_on_success
                         if control.operator == "then":
                             bypassed.block_status.setdefault(control.branch, False)
-                        if control.operator in ("while", "until", "empty", "maybe-empty"):
+                        if control.operator in ("while", "until", "empty", "maybe-empty", "select"):
                             bypassed.block_status[control.branch] = False
                         if bypassed is state:
                             break
@@ -1194,28 +1225,28 @@ def _read_step(
     group = command.group
     while group not in folders:
         group = group[:-1]
-    folder = starts.get(id(command), folders[group])
+    folder = starts.get(command, folders[group])
     for by in (command.onto, command.fed):
-        if by and id(by) not in starts:
+        if by and by not in starts:
             near = by.group
             while near not in folders:
                 near = near[:-1]
-            starts[id(by)] = folders[near]
+            starts[by] = folders[near]
     here = certain.enter(command)
     words, inside, in_shell, uncertain_wrapper = _unwrap(command.words, folder)
     this = Step(words, command, folder, inside)
     if command.onto and not command.output:
-        this.output = [(path, starts[id(command.onto)]) for path in command.onto.output]
+        this.output = [(path, starts[command.onto]) for path in command.onto.output]
     if command.fed:
-        this.input = (command.input, starts[id(command.fed)])
+        this.input = (command.input, starts[command.fed])
     name = os.path.basename(words[0]) if words else ""
     inner: list[Step] = []
-    # A literal subshell terminator supplies its own status, never the parent's prior result.
+    # An explicit command lookup bypasses shell functions named true or false.
     if (
         budget is not None
         and stable_directories
         and any(end.subshell for end in command.compound_ends)
-        and command.words in (["true"], ["false"])
+        and command.words in (["command", "true"], ["command", "false"])
         and not (command.redirected or command.onto or command.fed)
     ):
         state.move_status[command.group] = (name == "true") != command.negated

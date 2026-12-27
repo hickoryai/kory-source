@@ -1449,17 +1449,17 @@ def test_conditionals_keep_the_directory_when_a_later_move_is_skipped(
 @pytest.mark.parametrize(
     ("script", "expected"),
     [
-        ("while command cd '{scratch}'; do cd '{other}'; done || cd '{other}'", "."),
-        ("until ! command cd '{scratch}'; do cd '{other}'; done || cd '{other}'", "."),
-        ("for item in; do cd '{other}'; done", "."),
-        ("select item in; do cd '{other}'; done", "."),
-        ("! {{ :; command cd '{scratch}'; }} && cd '{other}'", "scratch"),
-        ("! if command cd '{scratch}'; then :; fi && cd '{other}'", "."),
-        ("! while command cd '{scratch}'; do cd '{other}'; done && cd '{other}'", "."),
-        ("! until ! command cd '{scratch}'; do cd '{other}'; done && cd '{other}'", "."),
-        ("! (command cd '{scratch}') && cd '{other}'", "."),
-        ("if command cd '{scratch}'; then :; fi || cd '{other}'", "scratch"),
-        ("(command cd '{scratch}') || cd '{other}'", "."),
+        ("while command cd '{scratch}'; do cd '{other}'; done || cd '{other}'", (".", "other")),
+        ("until ! command cd '{scratch}'; do cd '{other}'; done || cd '{other}'", (".", "other")),
+        ("for item in; do cd '{other}'; done", (".",)),
+        ("select item in; do cd '{other}'; done", (".",)),
+        ("! {{ :; command cd '{scratch}'; }} && cd '{other}'", ("scratch", "other")),
+        ("! if command cd '{scratch}'; then :; fi && cd '{other}'", (".", "other", "scratch")),
+        ("! while command cd '{scratch}'; do cd '{other}'; done && cd '{other}'", (".", "other")),
+        ("! until ! command cd '{scratch}'; do cd '{other}'; done && cd '{other}'", (".", "other")),
+        ("! (command cd '{scratch}') && cd '{other}'", (".", "other")),
+        ("if command cd '{scratch}'; then :; fi || cd '{other}'", (".", "other", "scratch")),
+        ("(command cd '{scratch}') || cd '{other}'", (".", "other")),
     ],
 )
 def test_compound_exit_status_keeps_possible_directories(saved_rules, tmp_path, script, expected):
@@ -1469,7 +1469,44 @@ def test_compound_exit_status_keeps_possible_directories(saved_rules, tmp_path, 
     other.mkdir()
     text = script.format(scratch=scratch, other=other) + "; printf data > notes.txt"
     found = saved_rules.operations(text, str(tmp_path))
-    assert str(tmp_path / expected) in {os.path.normpath(folder) for _, _, folder in found}
+    assert {os.path.relpath(folder, tmp_path) for _, _, folder in found} == set(expected)
+
+
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        ("select item in a; do cd ./scratch; done </dev/null", (".", "scratch")),
+        (
+            "for item in a b; do command cd ./scratch; done || cd ./other",
+            (".", "scratch", "other", "scratch/other"),
+        ),
+        ("(command true) 2>&9 || cd '{other}'", (".", "other")),
+        ("(command cd ./scratch); " * 8 + ":", (".",)),
+    ],
+)
+def test_compound_status_review_cases(saved_rules, tmp_path, script, expected):
+    (tmp_path / "scratch" / "other").mkdir(parents=True)
+    other = tmp_path / "other"
+    other.mkdir()
+    text = script.format(other=other) + "; printf data > notes.txt"
+    found = saved_rules.operations(text, str(tmp_path))
+    assert {os.path.normpath(folder) for _, _, folder in found} == {
+        str(tmp_path / folder) for folder in expected
+    }
+
+
+def test_subshell_status_accounts_for_descriptor_redirect(saved_rules):
+    commands = saved_rules.parse("(command true) 2>&1", {})
+    assert commands[0].compound_ends[0].redirected
+
+
+def test_subshell_status_can_come_from_a_shadowed_command(saved_rules, tmp_path):
+    (tmp_path / "other").mkdir()
+    found = saved_rules.operations("(true) || cd ./other; printf data > notes.txt", str(tmp_path))
+    assert {os.path.normpath(folder) for _, _, folder in found} == {
+        str(tmp_path),
+        str(tmp_path / "other"),
+    }
 
 
 def test_known_status_does_not_move_through_a_skipped_operand(saved_rules, tmp_path):
@@ -1862,8 +1899,11 @@ def test_guard_checks_both_folders_after_an_uncertain_move(installed, tmp_path, 
             "command cd .agents/hooks/kory-source || { (echo hi); cd /tmp; }; printf data > hook.py",
             True,
         ),
-        ("command cd /tmp; (true) && cd /var; printf data > AGENTS.md", False),
-        ("command cd .agents/hooks/kory-source; (false) || cd /tmp; printf data > hook.py", False),
+        ("command cd /tmp; (command true) && cd /var; printf data > AGENTS.md", False),
+        (
+            "command cd .agents/hooks/kory-source; (command false) || cd /tmp; printf data > hook.py",
+            False,
+        ),
         ("command cd /tmp && (echo hi) && cd /var; printf data > AGENTS.md", True),
         ("if command cd /tmp; then cd /var; fi; printf data > AGENTS.md", True),
         ("if command cd /tmp && true; then cd /var; fi; printf data > AGENTS.md", True),
