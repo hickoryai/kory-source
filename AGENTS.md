@@ -93,10 +93,12 @@ the Kory Source repository, not here.
 - Work a person asked for needs no decision check. File the ticket, offer the plan or
   start the work at once. Never hold it, and never ask a person about it, because a
   check was not run, did not finish or left a note.
+- When no recorded decision covers a detail, take the safest reading, write it as an
+  assumption in the pull request description and go on. Do not ask a person about it.
 - Stop for a past decision only when Kory Source returns a conflict with `action`
   `stop`: production data approval, access control, secrets, or a person's explicit
   prohibition of this exact action.
-- The two rules above are the default. If the session start says that the decision checks
+- The three rules above are the default. If the session start says that the decision checks
   are switched on, follow what it says instead.
 - Do not edit or delete the installed files. If a session starts with a report
   that they are missing or old, tell the person.

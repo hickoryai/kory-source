@@ -2866,7 +2866,7 @@ class Registry:
             self.db,
             old["id"],
             judgment["new_clause"],
-            next(iter(self._people_of(new)), ""),
+            self._whose(new),
             new.get("ticket") or "",
         )
         outcome = _screening.screen(steps, replaced=newest, **said)
@@ -4496,11 +4496,16 @@ class Registry:
             names = [name for (name,) in rows]
         return [_wording.identity(name) for name in names if name]
 
+    def _whose(self, obj: dict) -> str:
+        """The person an answer about this record covers. When nobody knows them, the record
+        alone: the answer then never reaches another record."""
+        return next(iter(self._people_of(obj)), "") or obj["id"]
+
     def _settle_conflicts(
         self, obj: dict, conflicts: list[dict], choice: str, actor: Actor
     ) -> None:
         """Keep the answer with the words, so no other text of the same person's work asks again."""
-        person = next(iter(self._people_of(obj)), "")
+        person = self._whose(obj)
         for r in conflicts:
             _screening.settle(
                 self.db,
@@ -4524,9 +4529,11 @@ class Registry:
         """A person's answer to a conflict that a ticket or plan check found.
 
         Only the person whose text was checked and the decision's author may answer.
-        ``supersede``: the new ask wins. The author's own decision is marked replaced;
-        another author's stays in force for everyone else. Work nobody asked for contradicts
-        nothing, so accepting it never replaces what they did ask for.
+        ``supersede``: the new ask wins. The author's own decision is marked replaced.
+        Another author's is not: the caller saw one clause of a text, not whose decision
+        would change for everyone. ``replaces`` says so, and ``supersede_decision``
+        replaces it for everyone and tells its author. Work nobody asked for contradicts nothing,
+        so accepting it never replaces what they did ask for.
         """
         if choice not in ("keep", "supersede", "defer"):
             raise RegistryError("choice must be keep, supersede, or defer")
@@ -4539,10 +4546,17 @@ class Registry:
             made = _wording.identity(existing["decided_by"] or existing["author"]) in who
             if not made and found["person"] not in who:
                 raise Forbidden("only the person whose work this is about can answer it")
-            if choice == "supersede" and made and found["relation"] != "unrequested":
+            replaces = choice == "supersede" and made
+            replaces = replaces and found["relation"] != _screening.UNREQUESTED
+            if replaces:
                 self._replace(existing, actor, owner)
             _screening.answer(self.db, key, choice, actor.owner or actor.sub, self.clock())
-        return {"id": key, "existing_id": existing["id"], "choice": choice}
+        return {
+            "id": key,
+            "existing_id": existing["id"],
+            "choice": choice,
+            "replaces": replaces,
+        }
 
     _EXPIRED = "status IN ('rejected', 'retired') AND status_reason = 'expired'"
     _RECOVERED_EVENT = "recovered_from_expiry"

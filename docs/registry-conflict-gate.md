@@ -44,7 +44,11 @@ decision, an unfinished check and an unknown ticket never stop anything. Notes a
 the log and in `registry_conflict_screens`.
 
 An answer holds in every session, for the work of the person it was about. Another person's work
-gets its own question. A question that was answered does not come back, also when
+gets its own question. When nobody knows whose work a record is, the answer holds for that
+record alone. An answer that accepts work nobody asked for settles no contradiction. `supersede`
+on a clause of a text replaces only the answering person's own decision; `replaces` in the
+reply says whether it did. To replace another author's decision for everyone, use
+`supersede_decision`. A question that was answered does not come back, also when
 the same ticket words it differently. A prohibition passes only on `supersede` of those exact
 words, or on the owner's switch.
 
@@ -57,7 +61,10 @@ give), and never covers production data approval, access control or secrets.
 - Dashboard: the switch on the Decisions page, or `PUT /api/registry/check-override`
   with `{"on": true, "minutes": 60}`. `GET` shows the state and the newest 50 uses.
 - Chat: the MCP tool `override_decision_checks`. It needs one verified message in
-  which the owner orders it. A question, a condition or a remark about it is not enough. A quote that only an agent passes on is refused.
+  which the owner orders it. A question, a condition, a quoted line or a remark about it is not
+  enough. A time such as `for 2 hours` is kept. Any other limit, such as `until the release`
+  or `for this ticket`, is refused, because the server cannot keep it. A quote that only an
+  agent passes on is refused.
 
 Each switch and each check it passed is recorded in `registry_check_override_uses`.
 

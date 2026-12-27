@@ -43,7 +43,7 @@ _EFFECTS = {
         "Kory Source can post a\n  required-decision Blocker.",
     ),
     "{{addition_effect}}": (
-        "This is a note. It never blocks.",
+        "This is a note. It never blocks, and it tells the agent to go on.",
         "Kory Source posts a required-decision Blocker, unless `requested` is true.",
     ),
 }

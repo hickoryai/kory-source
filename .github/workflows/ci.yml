@@ -89,9 +89,9 @@ jobs:
           $run scripts/install_shared_tooling.py --target "$RUNNER_TEMP/target" | grep -x "Nothing to change."
           cd "$RUNNER_TEMP/target"
           echo '{"session_id": "ci", "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "rm -rf .agents"}}' > "$RUNNER_TEMP/call.json"
-          # The hook lets the call go on and leaves a note.
-          $run .agents/hooks/kory-source/hook.py PreToolUse < "$RUNNER_TEMP/call.json" > "$RUNNER_TEMP/note.json"
-          grep -q additionalContext "$RUNNER_TEMP/note.json"
+          code=0
+          $run .agents/hooks/kory-source/hook.py PreToolUse < "$RUNNER_TEMP/call.json" || code=$?
+          test "$code" = 2
 
   # Engineers run the shared skills on laptops. macOS runs the scripts with
   # bash 3.2 and BSD tools, which Linux CI cannot show.

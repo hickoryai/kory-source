@@ -1082,11 +1082,15 @@ By default, a decision check does not hold up work a person asked for. The excep
 - `src/mira/registry/check_override.py` (new): the owner's switch past the decision
   checks, from the dashboard (`/api/registry/check-override`) or the MCP tool
   `override_decision_checks`. Each use is recorded.
-- `src/mira/registry/text_checks.py`: an optional report on at most 24 decisions in at most
-  two prompts, in place of a required check on all of them.
-- `.agents/hooks/kory-source/`: no hook refuses or holds. Each writes to `notes.jsonl`.
+- `src/mira/registry/text_checks.py`: an optional report on the 24 closest decisions, in
+  place of a required check on all of them.
+- `.agents/hooks/kory-source/`: only the guard on the installed files refuses, in both
+  positions of the switch. The other hooks write to `notes.jsonl`.
 - `src/mira/registry/review_decisions.py` and both copies of `decisions-summary.mjs`:
-  only a stopping row is a Blocker. New behavior nobody asked for is a note.
+  only a stopping row is a Blocker. New behavior nobody asked for is a note, and a conflict
+  that is not real or not large does not print. `core/attention.py` makes a finding whose
+  point is a missing decision a note too. Prompts, rules and skills tell the agent to record
+  its assumption and go on.
 - `ui/mira/src/components/check-override.tsx` (new): the switch on the Decisions page.
 
 Tests: `tests/test_decision_checks_on.py`, `test_shared_text_checks_on.py` (the switch on),

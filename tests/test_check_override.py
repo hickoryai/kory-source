@@ -59,6 +59,24 @@ def test_the_owners_typed_message_sets_it_at_once(reg):  # noqa: F811
         "Turn the decision checks off once Sam approves.",
         "Disable logging for the decision checks.",
         "Skip the decision checks page in the docs.",
+        "Disable the checks for the linter.",
+        "Skip the checks for the docs build.",
+        "Skip the checks on this page.",
+        "Turn the decision checks off, but only for the linter.",
+        "Turn the decision checks off. But only if the build fails.",
+        "If the deployment fails:\ndisable the decision checks.",
+        "If the deployment fails:\n\ndisable the decision checks.",
+        "If the deployment fails:\n1. disable the decision checks",
+        "Disable the decision checks for 0 minutes.",
+        "> Disable the decision checks.",
+        "He wrote:\n> Disable the decision checks.\nWhat does that do?",
+        "```\ndisable the decision checks\n```",
+        '"Disable the decision checks."',
+        "Disable the decision checks until the deployment ends.",
+        "Disable the decision checks, until the deployment ends.",
+        "Disable the decision checks today.",
+        "Disable the decision checks for this ticket.",
+        "Disable the decision checks and turn them on again in an hour.",
     ],
 )
 def test_a_message_that_does_not_ask_for_it_is_refused(reg, text):  # noqa: F811
@@ -73,13 +91,30 @@ def test_a_message_that_does_not_ask_for_it_is_refused(reg, text):  # noqa: F811
         "Turn the decision checks off.",
         "ok, switch off all of the Kory Source checks now",
         "Override the checks and file the tickets.",
-        "Please skip the decision checks for me today, this is urgent.",
+        "Please skip the decision checks for me, it is urgent.",
+        "Hi.\n\nTurn off the decision checks",
+        "- Turn the decision checks off for now",
         "Looks good. Bypass the decision gates.",
         "I want you to push past the decision checks.",
     ],
 )
 def test_a_direct_order_sets_it(reg, text):  # noqa: F811
     assert check_override.set_in_chat(reg.db, True, OWNER, typed(text))["on"]
+
+
+@pytest.mark.parametrize(
+    ("text", "minutes", "kept"),
+    [
+        ("Turn the decision checks off for an hour.", None, 60),
+        ("Turn the decision checks off for an hour.", 600, 60),
+        ("Turn the decision checks off for the next 2 days.", 30, 30),
+        ("Turn the decision checks off.", 30, 30),
+    ],
+)
+def test_a_time_the_owner_names_is_kept(reg, monkeypatch, text, minutes, kept):  # noqa: F811
+    monkeypatch.setattr(check_override.time, "time", lambda: 1000.0)
+    state = check_override.set_in_chat(reg.db, True, OWNER, typed(text), minutes=minutes)
+    assert state["expires_at"] == 1000 + kept * 60
 
 
 def test_an_agent_or_a_passed_on_quote_cannot_set_it(reg):  # noqa: F811

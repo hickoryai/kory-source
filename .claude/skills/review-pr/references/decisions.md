@@ -78,6 +78,7 @@ An `extrapolates` or `extrapolated-without-approval` row prints a new-behavior n
 What this PR adds: <behavior in plain words>
 Chosen by: <the coding agent (<model>) | Person, date (link)>
 Closest thing a person asked for: <Person>, <date>, <source>: "<short quote>" (link)
+Next: write it as an assumption in the pull request description and go on.
 ```
 
 The printer leaves out the closest-ask line when the row has none.
@@ -87,8 +88,8 @@ Rules:
 1. One note per behavior change, not per line or per pasted clause. Rows with the same `behavior` sentence merge into one note. A merged note keeps the most specific chooser: a named person or model wins over a generic label. When one change departs from two earlier decisions, the note lists both. A new-behavior row whose behavior already has a decision note prints nothing more.
 2. `behavior` describes what a person sees change. It is never pasted rule, skill, or code text. The printer never prints `pr_clause`. A row with no `behavior` prints `The review did not describe this change in plain words.`
 3. Names, dates, and links to the source. The printer strips registry ids and verdict names. It drops a link that carries a registry id, and any link that is not a plain `http` or `https` URL free of spaces, brackets, parentheses, angle brackets, and backticks. It prints no approval wording.
-4. A new-behavior row with `requested` true or `approval` `human` prints nothing. A `contradicted-without-approval` row always prints its note. A `changed-with-approval`, `implicitly-superseded`, `compatible`, or `insufficient-evidence` row prints nothing.
-5. A note never asks anyone to approve, confirm, reply to the bot, or act in Kory Source. Its Blocker says how the change is settled.
+4. A new-behavior row with `requested` true or `approval` `human` prints nothing. A `contradicted-without-approval` row prints its note, unless its `screening` says that the conflict is not real or not large: another subject, a one-time pick, both can hold, or nothing at stake. When every row was left out that way, the section says so in one line. A `changed-with-approval`, `implicitly-superseded`, `compatible`, or `insufficient-evidence` row prints nothing.
+5. A note never asks anyone to approve, confirm, reply to the bot, or act in Kory Source. It tells the coding agent to go on, never to ask. Its Blocker says how the change is settled.
 6. A blocking note has one Blocker, with the row's `file_anchor` as its place. No other note has one.
 
 There is no limit on the number of notes or the length of their text.

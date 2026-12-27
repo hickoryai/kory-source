@@ -25,6 +25,7 @@ def _get_template_env() -> Environment:
         lstrip_blocks=True,
     )
     env.globals["decision_checks_on"] = decision_checks.on
+    env.globals["when_undecided"] = decision_checks.when_undecided
     return env
 
 

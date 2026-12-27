@@ -1691,7 +1691,7 @@ def test_the_reviewer_prompt_has_one_rule_for_decisions() -> None:
     assert "Start it with `HUMAN ATTENTION:`" not in template
     assert "say `HUMAN ATTENTION`" not in template
     assert "decision_required" not in template
-    assert "It is a note and never blocks the merge: a missing decision stops no work." in template
+    assert "a missing decision stops no work and is never a Blocker" in template
     props = SUBMIT_REVIEW_TOOL["function"]["parameters"]["properties"]["comments"]["items"][
         "properties"
     ]
@@ -2253,7 +2253,10 @@ def test_replay_with_a_persons_approval_does_not_block(behavior: str, approved: 
 def test_a_departure_that_is_not_protected_or_prohibited_is_a_note(steps: dict | None) -> None:
     payload = _review({**_row("Changes the order.", DECISION), "screening": steps})
     assert required_comments(payload) == []
-    assert "Decision note (for information, does not block)" in format_decisions(payload)[0]
+    section, blockers = format_decisions(payload)
+    # A small one, or one that is no real conflict, does not even print.
+    printed = "Decision note (for information, does not block)" in section
+    assert blockers == "" and printed is (steps is None or steps is LARGE)
 
 
 def test_a_departure_blocks_once_and_new_behavior_does_not() -> None:

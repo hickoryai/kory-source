@@ -97,12 +97,12 @@ files. A test allows that one address there and no other organization text.
 An existing server stays exactly as it is. If `.mcp.json` or
 `.codex/config.toml` already has a server named `kory`, or any server at the
 same address, the script adds nothing to that file, and the guard does not
-watch the entry. The session-start report tells a client when its file has no
+protect the entry. The session-start report tells a client when its file has no
 entry.
 
 In `.codex/config.toml`, a key below the end marker still belongs to the marked
-table, because the markers are only comments. The guard leaves a note on an edit
-that changes the server from outside the block. If the file already has one, the
+table, because the markers are only comments. The guard refuses an edit that
+changes the server from outside the block. If the file already has one, the
 installer writes nothing and the session-start report says what to delete.
 
 **The address must be exactly the gateway address that the kory router
@@ -130,19 +130,22 @@ that file exists, it joins only if the file has a server with the network's name
 For `agy`, its plugin validator accepts the entry, but nobody has confirmed that
 a live session loads it.
 
-## Hooks leave notes
+## What the hooks stop
 
-By default no shared hook refuses, holds or delays anything. `KORY_SOURCE_DECISION_CHECKS=on`
-in the environment of the agent CLI makes them refuse and hold again: see
-[decision-checks-on.md](decision-checks-on.md). The rest of this page describes the default. A hook that finds something writes a
-note and lets the agent go on. The notes are
+The [guard](#guard) on the installed files always refuses. No setting turns it off. By
+default no other shared hook refuses, holds or delays anything: it writes a note and lets
+the agent go on. `KORY_SOURCE_DECISION_CHECKS=on` in the environment of the agent CLI makes
+the others refuse and hold too: see [decision-checks-on.md](decision-checks-on.md). The rest
+of this page describes the default. The notes are
 
 - one JSON line each in `~/.local/state/kory-source-hooks/notes.jsonl` (under
   `$XDG_STATE_HOME` when that is set). The file is rotated at 1 MB;
 - given to the agent as context, where the client can show it.
 
 Filing a ticket, offering `Create EPIC` and reporting a plan have no hook at all. They
-need no decision check, and no question to the owner takes the place of one.
+need no decision check, and no question to the owner takes the place of one. For a detail
+that no recorded decision covers, the installed rules tell the agent to take the safest
+reading, write it as an assumption in the pull request description and go on.
 
 What still protects production data, access and secrets is enforced where those are
 used, on the server, not in these hooks. A direct prohibition by a person, and the
@@ -267,16 +270,16 @@ text outside a live check. They do not give a rate of missed conflicts or false 
 
 ## Guard
 
-In an installed repository, an agent that edits or deletes the installed files, or the
-Kory Source part of a settings file or `AGENTS.md`, gets a note that the next update
-overwrites the change. The edit goes through. In this repository there is no note.
+In an installed repository, an agent cannot edit or delete the installed files,
+or the Kory Source part of a settings file or `AGENTS.md`. The rest of those
+files stays open. In this repository every edit is allowed.
 
 The guard reads edit tools, patches and these shell commands: output
 redirection, `rm`, `rmdir`, `unlink`, `shred`, `trash`, `mv`, `cp`, `install`,
 `ln`, `rsync`, `tee`, `truncate`, `dd`, `chmod`, `find` with `-delete` or an
 `-exec` of a remover, in-place `sed`, `perl` and `ruby`, `git rm` and `git mv`.
 Bytes that are not UTF-8 in a settings file or `AGENTS.md` do not switch it off. If they
-are in the Kory Source part, only an edit that restores that part gets no note.
+are in the Kory Source part, only an edit that restores that part goes through.
 It follows `cd`, simple variables, `sudo` and `env` style wrappers, the folder of
 `env -C`, the command inside `env -S`, and `bash -c`. It follows a `cd`, `pushd` or `popd`
 only when the shell runs it, also through `command` or `builtin`. One behind `env`, `nice`,
@@ -290,7 +293,7 @@ parent component make the mode matter and the mode is unknown. It also accounts 
 using a physical destination when a logical move would fail. Changes inside
 a background `eval` or a non-final pipeline stage stay in that stage. The guard skips changes
 that cannot affect a file operation. When directory analysis reaches its limit, the guard
-leaves a note that it could not read the command. `chmod -R` gets a note on a folder
+refuses the command and asks for smaller shell calls. `chmod -R` is refused on a folder
 that holds installed files, which includes the repository and the folders above it. A folder
 that holds only a shared settings file or `AGENTS.md` stays open to it. A path through a `.agents/skills/` link counts as the file it leads to.
 

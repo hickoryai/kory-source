@@ -189,15 +189,17 @@ async def test_unrequested_work_is_a_finding(tree):  # noqa: F811
 
 
 async def test_the_owners_override_makes_the_text_check_small_again(reg):  # noqa: F811
-    for n in range(5):
+    for n in range(30):
         await record(reg, body=f"Paint door {n} green.")
     rule = await record(reg)
     check_override.set_switch(reg.db, True, OWNER.sub, "dashboard")
     job = start(reg)
     [item] = job["pending_work"]
-    assert set(prompt(item)["decisions"]) == {rule}
-    check = complete(reg, job, [respond(item, {rule: reverse()})])["decision_check"]
-    assert (check["contradictions"], check["complete"]) == ([], True)
+    shown = prompt(item)["decisions"]
+    assert rule in shown and len(shown) == 24
+    answers = {**dict.fromkeys(shown, {"relation": "none"}), rule: reverse()}
+    check = complete(reg, job, [respond(item, answers)])["decision_check"]
+    assert (check["contradictions"], check["complete"], check["left_out"]) == ([], True, 7)
 
 
 def test_each_unapproved_change_of_a_review_is_a_blocker():
@@ -264,7 +266,7 @@ def test_the_instructions_say_what_blocks(monkeypatch):
     monkeypatch.delenv(SWITCH)
     prompt_off, tools_off = texts()
     assert "Kory Source posts a required-decision Blocker" in prompt_on
-    assert "This is a note. It never blocks." in prompt_off
+    assert "This is a note. It never blocks, and it tells the agent to go on." in prompt_off
     assert "{{" not in prompt_on + prompt_off
     changed = {name for name in tools_on if tools_on[name] != tools_off[name]}
     assert changed == {"check_text_decisions", "session_conflicts"}

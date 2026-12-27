@@ -147,6 +147,38 @@ async def test_an_answer_covers_only_its_own_prohibition(reg):  # noqa: F811
     assert (said["answer"], other["answer"], other["related"]) == ("supersede", "", "supersede")
 
 
+def test_accepting_added_work_settles_no_contradiction(reg):  # noqa: F811
+    """The same words can be both. Accepting them as added work lifts no prohibition."""
+    said = ("dec_1", PLAN, "ENG-7", OWNER.sub)
+    contradiction = screening.open_question(reg.db, *said, 1.0, "reverses")
+    added = screening.open_question(reg.db, *said, 1.0, "unrequested")
+    assert contradiction != added
+    screening.answer(reg.db, added, "supersede", OWNER.sub, 2.0)
+    found = screening.answered(reg.db, "dec_1", PLAN, OWNER.sub, "ENG-7")
+    assert found == {"answer": "", "related": ""}
+    assert screening.screen(PROHIBITION, **found).action == "stop"
+    accepted = screening.answered(reg.db, "dec_1", PLAN, OWNER.sub, relation="unrequested")
+    assert accepted["answer"] == "supersede"
+
+
+async def test_an_answer_for_unattributed_work_stays_with_its_record(reg):  # noqa: F811
+    """Two agents nobody can name are not one person."""
+
+    async def judge(new, existing):
+        clauses = {"new_clause": "Delete", "existing_clause": "Never delete"}
+        return {"relation": "reverses", **clauses, "confidence": 0.9, "screening": LARGE}
+
+    await record(reg, body="Never delete backups after one day.")
+    reg.judge = judge
+    nobody = Actor("agent", "worker")
+    first = await record(reg, "session-1", author=nobody, body="Delete backups at noon.")
+    assert reg._people_of(reg.get(first)) == []
+    reg.resolve_conflict(first, "defer", OWNER)
+    second = await record(reg, "session-2", author=nobody, body="Delete backups at night.")
+    [conflict] = reg.session_conflicts("session-2")["conflicts"]
+    assert (conflict["object_id"], conflict["action"]) == (second, "ask")
+
+
 def test_an_answer_covers_only_that_persons_work(reg):  # noqa: F811
     asked = {
         person: screening.open_question(reg.db, "dec_1", PLAN, "ENG-7", person, 1.0)
@@ -159,6 +191,7 @@ def test_an_answer_covers_only_that_persons_work(reg):  # noqa: F811
     assert screening.answered(reg.db, "dec_1", PLAN, "", "ENG-7") == none
     nobody = screening.open_question(reg.db, "dec_1", PLAN, "ENG-7", "", 1.0)
     screening.answer(reg.db, nobody, "supersede", OTHER.sub, 2.0)
-    assert screening.answered(reg.db, "dec_1", PLAN, OWNER.sub, "ENG-7") == none
+    for person in (OWNER.sub, ""):
+        assert screening.answered(reg.db, "dec_1", PLAN, person, "ENG-7") == none
     said = screening.answered(reg.db, "dec_1", PLAN, OTHER.sub.upper(), "ENG-7")
     assert said == {"answer": "supersede", "related": "supersede"}

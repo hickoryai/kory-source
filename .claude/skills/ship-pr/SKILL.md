@@ -51,7 +51,9 @@ repository's default branch.
    - Then request the re-review with Kory Source's `request_review` MCP tool or a
      separate PR comment that says only `@kory-source re-review`. Never push to get
      a review.
-   - Fix nits and clear bugs. Take design feedback to the user.
+   - Fix nits and clear bugs. A design detail that no decision covers
+     never waits for the user: take the safest reading and write it as an assumption in
+     the PR body. Take feedback that conflicts with the ticket to them.
 4. **Merge on green required CI and the review bar**, both on this exact head.
    Read the gate reference again on the final head.
    - Start `scripts/wait-for-pr-feedback.sh --ship <n>` and act on its verdict

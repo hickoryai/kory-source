@@ -185,10 +185,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - **Decision checks no longer hold up asked-for work.** Filing a ticket, offering
-  `Create EPIC` and reporting a plan need no check, and the shared hooks refuse nothing:
-  each leaves a note in `notes.jsonl`. The `Not checked` question, the `Plan check:` line and
+  `Create EPIC` and reporting a plan need no check. Of the shared hooks only the guard on the
+  installed files refuses, as before; the others leave a note in `notes.jsonl`. The `Not checked` question, the `Plan check:` line and
   the refusals that could follow the owner's pick are off by default. `check_text_decisions` is an
-  optional report on the 24 closest decisions, in at most two judge prompts.
+  optional report on the 24 closest decisions, and says how many it left out.
+  A detail that no recorded decision covers is never a Blocker: the review leaves a note, and
+  reviewer, rules and skills tell the agent to record its assumption and go on.
   Repositories with an older copy of the hooks keep the old behavior until they are updated.
 - **A decision conflict reaches a person only when it is real and large.** Each one is
   screened first: same subject, lasting rule, both can hold, newer word of the same person,

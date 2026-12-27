@@ -7,6 +7,11 @@ never a Key Issue. A finding that asks a person to add, choose, set or
 introduce a cap or a limit is not posted at all. A finding that only
 mentions a limit, such as a db_max_connections setting, stays a note.
 
+A finding whose title says only that no decision covers something becomes such a
+note too, unless the decision checks are on (``mira.decision_checks``). The agent
+takes the safest reading, records the assumption and goes on. A security finding
+is never read that way.
+
 A finding marked ``decision_required`` is not a note: a person must decide
 it before merge, so it stays a Blocker whatever its wording
 (``mira.registry.required_decisions``).
@@ -17,6 +22,7 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 
+from mira import decision_checks
 from mira.models import KeyIssue, ReviewComment, Severity
 
 # The finding's own label: ``HUMAN ATTENTION:`` at the start of a line, the
@@ -93,6 +99,10 @@ _ASKS_FOR_LIMIT = tuple(
         rf"{_MODAL}(?:\s+[\w'-]+){{0,4}}?\s+be\s+(?:capped|truncated)(?![\w-])",
     )
 )
+_PROCEED = (
+    "Take the safest reading, write it as an assumption in the pull request description and go "
+    "on. Do not ask anyone."
+)
 _SENTENCE_END = re.compile(r"(?<=[.!?;])\s+|\n+")
 
 
@@ -128,6 +138,15 @@ def asks_for_a_limit(comment: ReviewComment) -> bool:
     )
 
 
+def misses_a_decision(comment: ReviewComment) -> bool:
+    """True when the finding's point is that nobody decided this, and that must not block."""
+    return (
+        not decision_checks.on()
+        and "security" not in (comment.source_pass, (comment.category or "").lower())
+        and decision_checks.names_a_missing_decision(comment.title or "")
+    )
+
+
 def attention_as_notes(
     comments: list[ReviewComment], key_issues: list[KeyIssue]
 ) -> tuple[list[ReviewComment], list[KeyIssue]]:
@@ -151,6 +170,9 @@ def attention_as_notes(
             ordinary.add((comment.path, comment.line))
             kept.append(settle(comment))
             continue
+        if misses_a_decision(comment):
+            told = f"HUMAN ATTENTION: No decision covers this. {_PROCEED}"
+            comment = replace(comment, body=f"{told}\n\n{comment.body}", agent_prompt=_PROCEED)
         if not needs_attention(comment):
             ordinary.add((comment.path, comment.line))
             kept.append(comment)

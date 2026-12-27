@@ -2,15 +2,15 @@
 """The one entry point of the shared Kory Source hooks: ``hook.py <event> [client]``.
 
 Every agent CLI runs this file from its own settings, with the event's JSON on stdin.
-Nothing here refuses a tool call, holds a turn or asks anyone anything. ``guard``,
-``scratch_copies`` and ``saved_rules`` leave notes: a line in the log ``notes.jsonl`` in
-the state folder, and the same text for the agent. ``text_checks`` saves the prompt of a
-check the agent started. Codex sends the same JSON as Claude Code, so its settings name
-it where the difference matters.
+``guard`` always refuses a change to the installed files. Nothing else here refuses a tool
+call, holds a turn or asks anyone anything. ``scratch_copies`` and ``saved_rules`` leave
+notes: a line in the log ``notes.jsonl`` in the state folder, and the same text for the
+agent. ``text_checks`` saves the prompt of a check the agent started. Codex sends the same
+JSON as Claude Code, so its settings name it where the difference matters.
 
-One switch changes that. With ``KORY_SOURCE_DECISION_CHECKS=on`` in the environment, the
-first two refuse, ``saved_rules`` holds a turn once, and ``text_checks`` holds an unchecked
-plan or ticket and a plan report without its true check result. An error in ``text_checks``
+One switch changes the rest. With ``KORY_SOURCE_DECISION_CHECKS=on`` in the environment,
+``scratch_copies`` refuses, ``saved_rules`` holds a turn once, and ``text_checks`` holds an
+unchecked plan or ticket and a plan report without its true check result. An error in ``text_checks``
 then refuses the offer or filing it looked at. Any other error lets the agent go on.
 """
 
@@ -147,18 +147,6 @@ def _refuse_unchecked(payload) -> str | None:  # noqa: ANN001 - payload loads la
         )
 
 
-def _call_note(payload) -> tuple[str, str] | None:  # noqa: ANN001 - payload loads later
-    """What the agent should know about a tool call that is about to run, and which part says so."""
-    import guard
-
-    if note := guard.check(payload, str(ROOT)):
-        return "installed_files", note
-    import scratch_copies
-
-    note = scratch_copies.check(payload, str(ROOT))
-    return ("scratch_copies", note) if note else None
-
-
 def run(event: str, data: dict, client: str = "") -> int:
     from payload import Payload
 
@@ -167,16 +155,23 @@ def run(event: str, data: dict, client: str = "") -> int:
         # First and on its own, so that a fault in another check cannot let a filing through.
         if checks_on() and (reason := _refuse_unchecked(payload)):
             return _deny(payload.client, reason)
-        if found := _call_note(payload):
+        import guard
+
+        # Not behind the switch: it protects the hooks themselves.
+        if reason := guard.check(payload, str(ROOT)):
+            return _deny(payload.client, reason)
+        import scratch_copies
+
+        if note := scratch_copies.check(payload, str(ROOT)):
             if checks_on():
-                return _deny(payload.client, f"{found[1]}\nDo not work around this check.")
+                return _deny(payload.client, f"{note}\nDo not work around this check.")
             import saved_rules
 
-            saved_rules.log(payload, *found)
+            saved_rules.log(payload, "scratch_copies", note)
             if payload.client == "claude":
-                _context(payload.client, found[1], event)
+                _context(payload.client, note, event)
             else:
-                print(found[1], file=sys.stderr)
+                print(note, file=sys.stderr)
         return 0
     import saved_rules
 

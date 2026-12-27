@@ -2376,7 +2376,6 @@ def test_text_checks_page_all_work_and_results_within_mcp_limit(env, text_regist
     budget = 9_000
     monkeypatch.setenv("MIRA_MCP_MAX_RESPONSE_BYTES", str(budget))
     monkeypatch.setattr(text_checks, "_DECISION_BATCH_BYTES", 1_200)
-    monkeypatch.setattr(text_checks, "MAX_BATCHES", 30)
     decisions = {}
     for idx in range(21):
         summary = f"Example {idx} 🔒 " + "Keep each backup for thirty days. " * 11

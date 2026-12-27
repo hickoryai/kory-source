@@ -40,16 +40,20 @@ export function CheckOverrideCard() {
     }
     const read = async () => {
       const before = changes.current
-      const current = () => !stopped && before === changes.current
+      // A click made this read old. Its change may fail, so the state must still be read again.
+      const outdated = () => {
+        if (!stopped && before !== changes.current) wait(RETRY)
+        return stopped || before !== changes.current
+      }
       try {
         const next = await registryApi.checkOverride()
-        if (!current()) return
+        if (outdated()) return
         setError("")
         setChanged(next)
         // This clock can be ahead of the server's. Then the switch has not run out there yet.
         if (next.on && next.expires_at === expires) wait(RETRY)
       } catch {
-        if (!current()) return
+        if (outdated()) return
         setError("Could not read the switch again.")
         wait(RETRY)
       }
@@ -70,6 +74,8 @@ export function CheckOverrideCard() {
     } catch (err) {
       setError(err instanceof Error ? err.message : "The switch was not changed.")
     } finally {
+      // A read that started while the change was on its way may hold the state before it.
+      changes.current += 1
       setBusy(false)
     }
   }

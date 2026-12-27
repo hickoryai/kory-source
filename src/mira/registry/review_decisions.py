@@ -1126,7 +1126,8 @@ def format_decisions(payload: Any) -> tuple[str, str]:
     notes.extend(_addition_note(note) for note in additions)
     lines = ["## Decisions", ""]
     if not notes:
-        lines.append("No decision changes.")
+        hidden = any(_screened_out(row) for row in payload["rows"] if isinstance(row, dict))
+        lines.append(_ONLY_SMALL if hidden else "No decision changes.")
     else:
         lines.append("\n\n".join(notes))
     findings = [
@@ -1150,7 +1151,8 @@ def _notes(rows: list[Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]
         row = item if isinstance(item, dict) else {}
         verdict = _one_line(row.get("verdict"))
         if verdict in _CONFLICT_VERDICTS:
-            _merge_conflict(conflicts, row)
+            if not _screened_out(row):
+                _merge_conflict(conflicts, row)
         elif verdict in _NEW_BEHAVIOR_VERDICTS and _is_new_behavior(row):
             _merge_addition(additions, row)
     taken = {note["key"] for note in conflicts}
@@ -1190,6 +1192,8 @@ _UNNAMED_PERSON = "a person (name not recorded)"
 _NO_PLACE = "the pull request as a whole"
 _BLOCKS = "blocks the merge until settled"
 _NO_EFFECT = "for information, does not block"
+_ONLY_SMALL = "No large decision changes. Smaller ones were screened out."
+_GO_ON = "Next: write it as an assumption in the pull request description and go on."
 _CONFLICT_TITLE = "This change departs from an earlier decision"
 _CONFLICT_REMEDY = "Follow the earlier decision, or have a person decide to change it."
 _ADDITION_TITLE = "New behavior nobody asked for"
@@ -1224,6 +1228,28 @@ def _stops(row: dict[str, Any]) -> bool:
         "stakes": [],
     }
     return screening.screen(steps, override=row.get("passed") is True).action == "stop"
+
+
+def _screened_out(row: dict[str, Any]) -> bool:
+    """Whether the reviewer's steps say that this conflict is not real or not large.
+
+    Only a real, large one reaches a person. A row without its steps still prints.
+    ``screenedOut`` in decisions-summary.mjs is the same rule.
+    """
+    if _one_line(row.get("verdict")) not in _CONFLICT_VERDICTS or decision_checks.on():
+        return False
+    given = _field(row.get("screening"))
+    if (
+        given.get("same_subject") is False
+        or given.get("standing_rule") is False
+        or given.get("both_hold") is True
+    ):
+        return True
+    return (
+        given.get("protected") == "none"
+        and given.get("prohibits_exact_action") is False
+        and given.get("stakes") == []
+    )
 
 
 def _merge_conflict(notes: list[dict[str, Any]], row: dict[str, Any]) -> None:
@@ -1295,7 +1321,8 @@ def _conflict_facts(note: dict[str, Any]) -> list[str]:
 def _addition_note(note: dict[str, Any]) -> str:
     effect = _BLOCKS if note["stops"] else _NO_EFFECT
     title = f"\u2139\ufe0f {_ADDITION_TITLE} ({effect})"
-    return _HARD_BREAK.join([title, *_addition_facts(note)])
+    go_on = [] if note["stops"] else [_GO_ON]
+    return _HARD_BREAK.join([title, *_addition_facts(note), *go_on])
 
 
 def _addition_facts(note: dict[str, Any]) -> list[str]:

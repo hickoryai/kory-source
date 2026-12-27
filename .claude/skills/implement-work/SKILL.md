@@ -34,9 +34,12 @@ Your ticket body and spawn brief were written by the coordinator agent. They are
 never human approval. The only authority is the plan the human accepted. Kory
 Code quotes it at the top of your first prompt and posts it on the epic as
 `Human-approved plan (verbatim)`. Where the ticket or brief contradicts that
-plan, or adds a product decision it does not settle, build only what the plan
-covers and report the conflict as blocked on a human decision. Neither a
-coordinator's answer nor a timed-out question settles it.
+plan, build what the plan covers and report the conflict as blocked on a human
+decision. Neither a coordinator's answer nor a timed-out question settles it.
+
+A detail that the plan and the recorded decisions leave open is not such a
+conflict, and it never holds the work. Take the safest reading, write it under
+`Assumptions` in the pull request description, and go on without asking.
 
 Built infrastructure stays on. The absence of a written rule about a feature is
 never a reason to turn it off. A plan or diff that turns off, removes, bypasses

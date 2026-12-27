@@ -10,6 +10,7 @@ every decision, and a check that did not finish is no pass. The installed hooks 
 from __future__ import annotations
 
 import os
+import re
 
 SWITCH = "KORY_SOURCE_DECISION_CHECKS"
 
@@ -17,3 +18,29 @@ SWITCH = "KORY_SOURCE_DECISION_CHECKS"
 def on() -> bool:
     """Whether the checks hold work. Any value but ``on`` leaves them off."""
     return os.environ.get(SWITCH, "").strip().lower() == "on"
+
+
+def when_undecided() -> str:
+    """What a reviewer tells the coding agent about a detail that no decision covers."""
+    if on():
+        return "ask its human instead of deciding"
+    return (
+        "take the safest reading, write it as an assumption in the pull request description and "
+        "go on, without asking anyone"
+    )
+
+
+# A title whose whole point is that nobody decided this.
+_DECISION = r"(?:decisions?|rulings?)"
+_KIND = r"(?:recorded|live|past|earlier|existing|human|owner(?:['’]s)?|person(?:['’]s)?)"
+_MISSING = re.compile(
+    rf"^\W*(?:there\s+is\s+)?no\s+(?:{_KIND}\s+)*{_DECISION}\s+(?:that\s+)?"
+    r"(?:covers?|settles?|approves?|asks?\s+for)\b"
+    rf"|^\W*(?:there\s+is\s+)?(?:no|missing)\s+(?:{_KIND}\s+)+{_DECISION}\b"
+    rf"|\bnot\s+covered\s+by\s+(?:an?|any)\s+(?:{_KIND}\s+)*{_DECISION}\b",
+    re.I,
+)
+
+
+def names_a_missing_decision(title: str) -> bool:
+    return bool(_MISSING.search(title))

@@ -2,7 +2,9 @@
 
 `KORY_SOURCE_DECISION_CHECKS` is the one switch for every check that compares work with
 recorded decisions. It is **off by default**, for every person and every repository. Off
-is what the other documents describe: the checks leave notes. Three things stop work in
+is what the other documents describe: the checks leave notes. The guard on the installed
+files is not one of them. It refuses in both positions and has no switch: see
+[shared-tooling.md](shared-tooling.md#guard). Three more things stop work in
 both positions: a rule on production data approval, access control or secrets, an explicit
 prohibition of the exact action, and a check the operator listed in `human_decision_checks`.
 
@@ -12,7 +14,7 @@ read it, each from its own environment:
 | Where | Set it in | What it turns on |
 |---|---|---|
 | Kory Source server | the environment of the container. Restart it | review Blockers, push blocks, the full text check, the reviewer's instructions |
-| Shared hooks | the environment that starts the agent CLI | refusals before a plan or ticket is filed, the guards, the hold for a saved rule |
+| Shared hooks | the environment that starts the agent CLI | refusals before a plan or ticket is filed and of a scratch copy, the hold for a saved rule |
 | `decisions-summary.mjs` of the `review-pr` skill | the shell that runs it | which rows it prints as Blockers |
 
 Set all three to the same value: the hooks accept only a complete check, and with the server
@@ -25,14 +27,14 @@ off a check covers just the closest decisions.
 | Offering `Create EPIC`, filing an epic or a ticket | no check | refused until that exact text has a clean check |
 | Check that cannot finish | nothing | only the owner's pick on a `Not checked` question lets the text through |
 | Worker's plan report | no check | needs its true `Plan check:` line |
-| `check_text_decisions` | at most 24 decisions and 2 prompts for each part | every decision of the owner |
+| `check_text_decisions` | the 24 closest decisions | every decision of the owner |
 | Work the owner's request does not ask for | note | finding |
 | A ticket Kory Source does not know | note in `scope` | the check is not complete |
 | Conflict of a record with a decision | note, or one question when it is large | blocks push until `keep` or `supersede` |
-| Review: a change that contradicts a decision | note | Blocker |
-| Review: behavior nobody asked for | note | Blocker |
+| Review: a change that contradicts a decision | note, only when it is real and large | Blocker |
+| Review: behavior nobody asked for, a detail no decision covers | note that tells the agent to record its assumption and go on | Blocker |
+| Conflict from before the screening upgrade | waits for the background recheck, stops nothing | blocks push |
 | Review: the model may ask for a person's decision with `decision_required` | no | yes, as a Blocker |
-| Edit of an installed file, a command too complex to read | note | refused |
 | Scratch copy of a repository in a Kory Code session | note | refused |
 | A turn that ends with a saved rule but no record | note | held once |
 

@@ -99,6 +99,27 @@ describe("Decision checks switch", () => {
     vi.useRealTimers()
   })
 
+  it("reads again when a click dropped a read and the change failed", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const on = { ...OFF, on: true, expires_at: Date.now() / 1000 + 60 }
+    let answer: (state: CheckOverride) => void = () => {}
+    const read = vi.spyOn(registryApi, "checkOverride")
+      .mockResolvedValueOnce(on)
+      .mockReturnValueOnce(new Promise((resolve) => { answer = resolve }))
+      .mockResolvedValue(OFF)
+    vi.spyOn(registryApi, "setCheckOverride").mockRejectedValue(new Error("offline"))
+    render(<CheckOverrideCard />)
+    await screen.findByRole("button", { name: "Switch checks on" })
+    await vi.advanceTimersByTimeAsync(62_000)
+    fireEvent.click(screen.getByRole("button", { name: "Switch checks on" }))
+    await screen.findByRole("alert")
+    answer(on)
+    await vi.advanceTimersByTimeAsync(6_000)
+    expect(read).toHaveBeenCalledTimes(3)
+    await screen.findByRole("button", { name: "Switch checks off" })
+    vi.useRealTimers()
+  })
+
   it("keeps the state and says why when the change fails", async () => {
     vi.spyOn(registryApi, "checkOverride").mockResolvedValue(OFF)
     vi.spyOn(registryApi, "setCheckOverride").mockRejectedValue(new Error("not signed in"))

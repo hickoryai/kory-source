@@ -148,12 +148,11 @@ async def test_preserves_long_links_authors_and_quotes_and_blanks_inventions(reg
 
 
 async def test_only_the_closest_decisions_are_compared(reg):
-    """A check never fans out over everything a person ever decided."""
+    """A check reads the 24 closest decisions, whatever their size, and counts the rest."""
     unrelated = [await record(reg, body=f"Paint door {n} green.") for n in range(200)]
-    decisions = [await record(reg, body=RULE + " x" * 400 + f" {n}") for n in range(30)]
+    decisions = [await record(reg, body=RULE + " x" * 4000 + f" {n}") for n in range(30)]
     closest = await record(reg, body="Never delete backups after one day.")
     job = start(reg)
-    assert 1 + job["pending_work_remaining"] <= text_checks.MAX_BATCHES
     seen = []
     answers = []
     for item in job["pending_work"]:
@@ -165,12 +164,22 @@ async def test_only_the_closest_decisions_are_compared(reg):
         )
     assert seen[0] == closest
     assert set(seen) < {closest, *decisions} and not set(seen) & set(unrelated)
-    assert len(seen) <= text_checks.MAX_DECISIONS
+    assert len(seen) == text_checks.MAX_DECISIONS == 24
     result = complete(reg, job, answers)["decision_check"]
     assert (result["status"], result["complete"]) == ("ran", True)
     assert result["checked"] == result["total"] == len(seen)
     assert result["left_out"] == 231 - len(seen)
     assert [hit["decision_id"] for hit in result["contradictions"]] == [closest]
+
+
+async def test_a_text_that_shares_no_word_is_still_compared(reg):
+    """A check never reports a pass over nothing while there are decisions."""
+    decisions = {await record(reg, body=f"Paint door {n} green.") for n in range(3)}
+    job = start(reg)
+    [item] = job["pending_work"]
+    assert set(prompt(item)["decisions"]) == decisions
+    result = complete(reg, job, [compatible(item)])["decision_check"]
+    assert (result["checked"], result["total"], result["left_out"]) == (3, 3, 0)
 
 
 async def test_checks_contradiction_after_twenty_thousand_characters(reg):
@@ -240,7 +249,7 @@ async def test_no_clock_runs_while_the_judge_works(reg, clock):
     decisions = [await record(reg, body=f"{RULE} {n}") for n in range(12)]
     job = start(reg)
     work_items = job["pending_work"]
-    assert len(work_items) == text_checks.MAX_BATCHES
+    assert len(work_items) > 1
     assert all("timeout_seconds" not in item for item in work_items)
     for item in work_items:
         # Polling counts as a call, and each call keeps the job.
@@ -400,11 +409,11 @@ async def test_five_hundred_decisions_need_few_judge_runs(tree, monkeypatch):
             page = call(answers=[compatible(item)])
     check = page["decision_check"]
     assert (check["status"], check["reasons"]) == ("ran", [])
-    assert check["checked"] == check["total"] == len(seen) <= text_checks.MAX_DECISIONS
+    assert check["checked"] == check["total"] == len(seen) == text_checks.MAX_DECISIONS
     assert (check["complete"], check["left_out"]) == (True, 507 - len(seen))
     assert all(typed[ids.index(key)].strip() in seen[key] for key in seen)
     assert "hidden" not in json.dumps(seen)
-    assert compared <= text_checks.MAX_BATCHES
+    assert compared <= text_checks.MAX_DECISIONS
     assert calls < 40
 
 

@@ -109,9 +109,9 @@ def mirror(reg, ticket, corpus=rp.CORPUS_TAG, **fields):
 
 def test_the_reviewer_prompt_is_unchanged_by_sharing_the_approval_rule():
     prompt = _load_package()[0]
-    # Changes only when the v1 prompt does. Last: only a protected or prohibited change blocks.
+    # Changes only when the v1 prompt does. Last: new behavior tells the agent to go on.
     assert hashlib.sha256(prompt.encode()).hexdigest() == (
-        "7500a8893018c9eb0b8faacf249c00debb65be143ff60d97e71f766d6b80a818"
+        "5bff2a47191d0b4c03db78fce466315ed768bfca01cc7d31e29c34d9acb2a982"
     )
 
 

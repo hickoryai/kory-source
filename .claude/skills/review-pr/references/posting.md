@@ -43,6 +43,7 @@ Who chose this PR's version: the coding agent (Grok 4.7), not a person
 What this PR adds: A failed save is reported once and the push goes ahead.
 Chosen by: the coding agent (Grok 4.7)
 Closest thing a person asked for: Ada Example, December 1, 2026, a coding session: "never stop a push for this" (https://...)
+Next: write it as an assumption in the pull request description and go on.
 
 🛑 Blocker — must fix before merge
 app/editor.py

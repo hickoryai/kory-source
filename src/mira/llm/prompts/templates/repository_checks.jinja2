@@ -19,8 +19,8 @@ finding is a Blocker. Tell the author what decision is needed and what to leave 
 a person decides, and do not label it HUMAN ATTENTION:. Omit a suggested patch and agent prompt
 for that finding.
 {% else %}
-If a rule calls for a person's decision, tell the author what decision is needed. Omit a
-suggested patch and agent prompt for that finding.
+If a rule calls for a person's decision, say what decision that is and tell the agent to
+{{ when_undecided() }}. Omit a suggested patch and agent prompt for that finding.
 {% endif %}
 
 {% for rule in checks %}

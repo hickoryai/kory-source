@@ -8,11 +8,18 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from mira.config import MiraConfig
+from mira.core.engine import ReviewEngine
+from mira.llm.prompts.review import build_conversation_prompt, build_review_prompt
+from mira.models import FileChangeType, FileDiff, HunkInfo, Severity
 from mira.registry import mcp
 from mira.registry.decision_evidence import Evidence
+from mira.registry.guidance import review_instructions
+from mira.registry.review_decisions import format_decisions, required_comments
 from mira.registry.text_checks import submit
 from tests.test_registry_text_check import (
     AGENT,
@@ -111,3 +118,105 @@ async def test_a_check_someone_asked_for_finishes_for_an_unknown_ticket(reg):  #
         "tickets": [],
     }
     assert check["contradictions"] == check["notes"] == []
+
+
+# --- The review of a pull request with a detail that no decision covers --------
+
+DIFF = """\
+diff --git a/app/save.py b/app/save.py
+--- a/app/save.py
++++ b/app/save.py
+@@ -1,2 +1,3 @@
+ import time
++RETRIES = 3
+ # end
+"""
+UNDECIDED = {
+    "path": "app/save.py",
+    "line": 2,
+    "severity": "blocker",
+    "category": "maintainability",
+    "title": "No recorded decision covers the number of retries",
+    "body": "Ask the owner how often to retry. Do not merge before they answer.",
+    "confidence": 0.95,
+    "existing_code": "RETRIES = 3",
+    "decision_required": True,
+}
+
+
+async def review(*comments: dict) -> list:
+    answer = {
+        "comments": list(comments),
+        "key_issues": [{"issue": c["title"], "path": c["path"], "line": 2} for c in comments],
+        "summary": "",
+        "metadata": {"reviewed_files": 1},
+    }
+    llm = MagicMock()
+    llm.review = llm.complete = AsyncMock(return_value=json.dumps(answer))
+    llm.complete_with_tools = AsyncMock(return_value=json.dumps(answer))
+    llm.walkthrough = AsyncMock(return_value="{}")
+    llm.count_tokens = MagicMock(return_value=100)
+    llm.usage = {}
+    config = MiraConfig()
+    config.review.self_critique = False
+    result = await ReviewEngine(config=config, llm=llm, registry_context=False).review_diff(DIFF)
+    return result.comments
+
+
+async def test_replay_a_detail_no_decision_covers_is_a_note():
+    """Workers once waited all night on questions like this one."""
+    [found] = await review(UNDECIDED)
+    assert found.severity < Severity.WARNING and not found.decision_required
+    first = found.body.splitlines()[0]
+    assert first.startswith("HUMAN ATTENTION:") and "safest reading" in first
+    assert "assumption in the pull request description" in found.agent_prompt
+    assert "Do not ask anyone" in found.agent_prompt
+
+
+async def test_replay_with_the_checks_on_it_still_blocks(monkeypatch):
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
+    found = await review(UNDECIDED)  # Each pass of the reviewer keeps its own.
+    assert found
+    assert all(c.severity == Severity.BLOCKER and c.decision_required for c in found)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"title": "The retry loop never ends", "decision_required": False},
+        {"title": "No recorded decision covers open access", "category": "security"},
+    ],
+)
+async def test_a_real_defect_never_becomes_a_note(change):
+    [found] = await review({**UNDECIDED, "body": "It never ends.", **change})
+    assert found.severity >= Severity.WARNING
+    assert "HUMAN ATTENTION" not in found.body
+
+
+def test_new_behavior_no_decision_covers_is_a_note_that_says_go_on():
+    row = {
+        "verdict": "extrapolated-without-approval",
+        "behavior": "A failed save is tried three times.",
+        "approval": "none",
+        "requested": False,
+        "file_anchor": "app/save.py:2",
+    }
+    payload = {"mode": "review", "registry": "ok", "rows": [row]}
+    section, blockers = format_decisions(payload)
+    assert required_comments(payload) == [] and blockers == ""
+    assert "does not block" in section and "write it as an assumption" in section
+
+
+def test_no_text_sends_an_agent_to_a_person_for_a_missing_decision():
+    hunk = HunkInfo(1, 2, 1, 3, "+RETRIES = 3")
+    files = [FileDiff(path="a.py", change_type=FileChangeType.MODIFIED, hunks=[hunk])]
+    texts = [
+        build_review_prompt(files, MiraConfig())[0]["content"],
+        str(build_conversation_prompt("Why three?", DIFF)),
+        (ROOT / "AGENTS.md").read_text(),
+        (ROOT / ".claude/skills/implement-work/SKILL.md").read_text(),
+    ]
+    for text in texts:
+        plain = " ".join(text.split())
+        assert "safest reading" in plain and "ask its human" not in plain
+    assert "tells the agent to go on" in review_instructions()

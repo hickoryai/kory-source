@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 Action = Literal["note", "ask", "stop"]
 CONFLICT_PREFIX = "cfl_"
+UNREQUESTED = "unrequested"
 PROTECTED = ("production_data", "access_control", "secrets")
 
 STEPS = """Work through these steps for each conflict and give the answers as "screening":
@@ -154,13 +155,16 @@ def outcomes(db: Any, object_id: str) -> dict[str, tuple[str, str]]:
     return {row[0]: (row[1], row[2]) for row in rows}
 
 
-def conflict_id(existing_id: str, clause: str, person: str) -> str:
+def conflict_id(existing_id: str, clause: str, person: str, relation: str = "") -> str:
     """One name for the same words of one person's work against the same decision.
 
-    It is the same in each of their texts. Another person's work gets its own question.
+    It is the same in each of their texts. Another person's work gets its own question, and
+    so does work nobody asked for: accepting it says nothing about a contradiction.
     """
     words = " ".join(clause.lower().split())
     named = f"{existing_id}\0{wording.identity(person)}\0{words}"
+    if relation == UNREQUESTED:
+        named += f"\0{UNREQUESTED}"
     return CONFLICT_PREFIX + hashlib.sha256(named.encode()).hexdigest()[:24]
 
 
@@ -174,7 +178,7 @@ def open_question(
     relation: str = "",
 ) -> str:
     """Name a conflict of ``person``'s work that they may answer. An earlier answer stays."""
-    key = conflict_id(existing_id, clause, person)
+    key = conflict_id(existing_id, clause, person, relation)
     db.execute(
         "INSERT INTO registry_conflict_settlements "
         "(id, existing_id, ticket, person, relation, choice, answered_by, answered_at, created_at) "
@@ -217,21 +221,25 @@ def question(db: Any, key: str) -> dict | None:
 
 
 def answered(
-    db: Any, existing_id: str, clause: str, person: str, ticket: str = ""
+    db: Any, existing_id: str, clause: str, person: str, ticket: str = "", relation: str = ""
 ) -> dict[str, Any]:
     """What was answered about ``person``'s work, as ``answer`` and ``related`` of ``screen``.
 
     ``answer`` is to the same words, ``related`` the newest one on the same ticket. An
-    answer never covers another person's work. Records of an agent whose person nobody
-    knows share their answers, under no name.
+    answer never covers another person's work. With no person nothing was answered:
+    ``person`` is then the record itself (``Registry._screened``). ``relation``: an answer
+    about unrequested work and one about a contradiction never stand in for each other.
     """
     person = wording.identity(person)
+    if not person:
+        return {"answer": "", "related": ""}
     # Without an exact quote nothing says that the words are the same.
-    key = conflict_id(existing_id, clause, person) if clause.strip() else ""
+    key = conflict_id(existing_id, clause, person, relation) if clause.strip() else ""
     rows = db.execute(
         "SELECT id, choice FROM registry_conflict_settlements WHERE existing_id = ? "
-        "AND person = ? AND choice <> '' AND (id = ? OR (ticket <> '' AND ticket = ?)) ORDER BY answered_at DESC",
-        (existing_id, person, key, ticket.upper()),
+        "AND person = ? AND choice <> '' AND (id = ? OR (ticket <> '' AND ticket = ?)) "
+        f"AND relation {'=' if relation == UNREQUESTED else '<>'} ? ORDER BY answered_at DESC",
+        (existing_id, person, key, ticket.upper(), UNREQUESTED),
     )
     return {
         "answer": next((choice for found, choice in rows if found == key), ""),

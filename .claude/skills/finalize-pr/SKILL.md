@@ -71,7 +71,8 @@ Each round:
 1. **Read the gate of this head**, with the review body and all inline findings. "No
    inline findings" is not "no findings". CI green is not review clean.
 2. **Sort the findings.** A Blocker blocks. A Warning gets one fix cycle. Fix nits and
-   clear bugs. Take design feedback to the user. A Blocker for a change
+   clear bugs. For a design detail that no decision covers, take the safest
+   reading, write it as an assumption in the PR body and go on. A Blocker for a change
    that breaks a protected rule or an explicit prohibition stays until you remove the
    change or cite the user's own live decision on it. Any other decision note is
    information: do not hold the PR or ask the user for it. A `HUMAN ATTENTION:` finding never
@@ -115,7 +116,8 @@ When the PR is ready, required CI is green and the gate holds on the head:
 
 ## Stop and ask
 
-- A finding asks for a design or behavior change, or conflicts with the ticket.
+- A finding conflicts with the ticket or with a person's live decision. A missing decision
+  is no such conflict: record the assumption and go on.
 - The same Blocker or Warning comes back for a third round.
 
 ## Do not

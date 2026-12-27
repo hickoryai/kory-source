@@ -21,7 +21,9 @@ Recording is best effort. On a failed write, say so in one line, keep the
 decision text in the chat reply, never in a PR body, and go on without retry
 loops or an approval question. A failed lookup also never blocks planning or
 edits. A real conflict with a recorded human decision is not such a failure:
-stop, quote both texts, and ask the person.
+stop, quote both texts, and ask the person. A detail that no decision covers is
+no conflict either: take the safest reading and list it in the plan as an
+assumption.
 
 ## Bind the ticket
 

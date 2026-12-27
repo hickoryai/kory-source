@@ -20,6 +20,7 @@ from mira.registry.review_decisions import (
 from tests.screening_steps import ACCESS_RULE, LARGE, PROHIBITION, SMALL
 
 BREAK = "  \n"
+GO_ON = "Next: write it as an assumption in the pull request description and go on."
 LINK = "https://tracker.example.test/ENG-12#comment-3"
 PR_LINK = "https://git.example.test/acme/app/pull/7"
 VERDICTS = (
@@ -118,7 +119,7 @@ def test_new_behavior_note_shape() -> None:
         + "What this PR adds: "
         "A failed save is reported once and the push goes ahead." + BREAK + "Chosen by: the coding "
         "agent (Grok 4.7)" + BREAK + "Closest thing a person asked for: Ada Example, December 1, "
-        f'2026, a coding session: "never stop a push for this" ({PR_LINK})'
+        f'2026, a coding session: "never stop a push for this" ({PR_LINK})' + BREAK + GO_ON
     )
 
 
@@ -127,7 +128,7 @@ def test_new_behavior_note_omits_the_closest_line_when_none() -> None:
     del row["closest_request"]
     text = section([row])
     assert "Closest thing" not in text
-    assert text.endswith("Chosen by: the coding agent (Grok 4.7)")
+    assert text.endswith("Chosen by: the coding agent (Grok 4.7)" + BREAK + GO_ON)
 
 
 def test_closest_line_is_left_out_when_every_field_is_blank() -> None:
@@ -505,3 +506,26 @@ def test_only_a_change_that_stops_the_merge_prints_as_a_blocker(node: bool) -> N
 def test_a_change_a_person_asked_for_prints_no_blocker(extra: dict[str, Any]) -> None:
     printed = format_decisions(review([addition(**extra)]))
     assert printed == ("## Decisions\n\nNo decision changes.", "")
+
+
+@pytest.mark.parametrize(
+    ("steps", "shown"),
+    [
+        (LARGE, True),
+        (PROHIBITION, True),
+        (ACCESS_RULE, True),
+        (None, True),
+        (SMALL, False),
+        ({**ACCESS_RULE, "same_subject": False}, False),
+        ({**LARGE, "standing_rule": False}, False),
+        ({**LARGE, "both_hold": True}, False),
+    ],
+)
+def test_only_a_real_and_large_conflict_prints(steps, shown) -> None:
+    row = conflict() if steps is None else conflict(screening=steps)
+    text = section([row])
+    assert ("Decision note" in text) is shown
+    assert ("Smaller ones were screened out." in text) is not shown
+    if node := shutil.which("node"):
+        script = _load_package()[2]
+        assert _run_node(node, script, review([row])) == render_stdout(review([row]))

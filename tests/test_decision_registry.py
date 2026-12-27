@@ -617,8 +617,17 @@ async def test_resolve_conflict_keep(reg):
     kept = reg.resolve_conflict(a["id"], "keep", HUMAN)
     assert (kept["status"], kept["status_reason"]) == ("retired", "conflicts_with_existing")
     assert reg.get(existing["id"])["status"] == "recorded"
-    # The same words against the same decision are settled. Nobody is asked again.
+    # Nobody knows whose work this is, so the answer stays with that record.
     again = await reg.put_object(claim(body="only admins may edit", branch="feat/b"), AGENT)
+    assert [c["action"] for c in again["conflicts"]] == ["ask"]
+
+
+async def test_a_kept_answer_covers_the_same_words_of_the_same_person(reg):
+    await approved(reg, branch="feat/old")
+    agent = Actor("agent", "worker", owner="pat@example.com")
+    a = (await reg.put_object(claim(body="only admins may edit"), agent))["object"]
+    reg.resolve_conflict(a["id"], "keep", HUMAN)
+    again = await reg.put_object(claim(body="only admins may edit", branch="feat/b"), agent)
     assert again["conflicts"] == []
     assert again["judgments"][0]["action"] == "note"
 

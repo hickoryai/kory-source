@@ -5,8 +5,8 @@ rule: no clock runs while it works, a reply holds one task that fits its tool,
 and a faulty answer comes back with its fault. Exact words are quoted only in
 the result, and only to the person who typed them (dec_f96be3e93103).
 
-A check is small: the text is compared with the closest decisions only, in at most
-``MAX_BATCHES`` prompts for each part of it. Each conflict is then screened
+A check is small: the text is compared with the ``MAX_DECISIONS`` closest decisions, and
+the result says how many were left out. Each conflict is then screened
 (``screening``), and only a large one is a finding. The rest are notes.
 
 While the decision checks are on (``decision_checks``), the text is compared with every
@@ -41,10 +41,8 @@ from mira.registry.service import Registry
 
 logger = logging.getLogger(__name__)
 
-# The closest decisions a text is compared with. A person has hundreds, and most share
-# nothing with the text.
+# The closest decisions a text is compared with. The owner set the number.
 MAX_DECISIONS = 24
-MAX_BATCHES = 2
 # An unfinished check is deleted this long after its last call. It never ends one.
 JOB_SECONDS = 2 * 60 * 60
 # Times a task goes back to the judge with its fault before it counts as failed.
@@ -226,14 +224,13 @@ def _stems(text: str) -> set[str]:
 
 
 def _closest(text: str, candidates: list[dict]) -> list[dict]:
-    """The decisions that share the most telling words with ``text``, closest first."""
+    """The decisions by how many telling words they share with ``text``, closest first."""
     mine = _stems(text)
     shared = [mine & _stems(_statement(row)) for row in candidates]
     common = Counter(word for words in shared for word in words)
     scored = [
         (sum(math.log(1 + len(candidates) / common[word]) for word in words), n)
         for n, words in enumerate(shared)
-        if words
     ]
     # Of two equally close, the newer one: ``candidates`` are oldest first.
     scored.sort(reverse=True)
@@ -398,23 +395,17 @@ def submit(
             scope = "no_owner_decisions"
     if not (candidates or sentences or request):
         nothing = _decision_check(reasons=[] if owned else [scope], strict=strict)
-        # With decisions, none shares a word with the text, or the owner's override is on.
         nothing.update(override=override, left_out=len(owned), scope=_scope_status(scope, tickets))
         return _result_page(job_id, nothing, 0, bytes_left)
     # The judge reads the exact stored words. Only ``_result`` quotes them, to their typist.
     parts = _parts(text, _TEXT_PART_BYTES, _PART_OVERLAP_BYTES)
-    statements, same = _distinct(candidates if strict else candidates[:MAX_DECISIONS])
-    batches = _batches(statements, _batch_bytes(parts))
-    if not strict:
-        batches = batches[:MAX_BATCHES]
-    compared = {key for batch in batches for key in batch}
-    compared.update(*(same.get(key, []) for key in compared))
-    chosen = [row for row in candidates if row["id"] in compared]
+    chosen = candidates if strict else candidates[:MAX_DECISIONS]
+    statements, same = _distinct(chosen)
     payload = {
         "kind": kind,
         "parts": parts,
-        "batches": batches,
-        "same": {key: ids for key, ids in same.items() if key in compared},
+        "batches": _batches(statements, _batch_bytes(parts)),
+        "same": same,
         "decisions": {row["id"]: [row["author"], row["source_url"]] for row in chosen},
         "dates": {row["id"]: row["decided_at"] or row["created_at"] for row in chosen},
         "left_out": len(owned) - len(chosen),
@@ -1069,7 +1060,13 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
     if strict:
         findings: list[dict] = []
         for found in additions:
-            said = screening.answered(reg.db, found["existing_id"], found["text_clause"], person)
+            said = screening.answered(
+                reg.db,
+                found["existing_id"],
+                found["text_clause"],
+                person,
+                relation=screening.UNREQUESTED,
+            )
             passed = said["answer"] == "supersede"
             (notes if passed else findings).append(
                 {**found, "step": "answered" if passed else "not_requested"}

@@ -1,4 +1,4 @@
-"""Tell an agent that it changes the installed Kory Source files in place. It stops nothing.
+"""Stop an agent from changing the installed Kory Source files in place.
 
 A change made in an installed copy is lost at the next install, and it can turn
 a check off without anyone noticing. In the Kory Source repository the same
@@ -18,7 +18,7 @@ from shell_commands import UNKNOWN, EvalDirectoryLimit, operations
 
 ADVICE = (
     "Kory Source installs this. Change the original in the Kory Source repository instead, then "
-    f"run its `{state.INSTALLER} --target <this repository>`. A change made here is lost then."
+    f"run its `{state.INSTALLER} --target <this repository>`. Do not work around this check."
 )
 _GLOB = re.compile(r"[*?\[]")
 
@@ -156,7 +156,7 @@ def _check_edit(edit: Edit, cwd: str, cache: dict) -> str | None:
         if kind is None:
             continue
         if edit.removes:
-            return f"{relative} holds Kory Source entries, and this deletes it. {ADVICE}"
+            return f"{relative} holds Kory Source entries, so it cannot be deleted. {ADVICE}"
         try:
             text = _read(Path(install.root) / relative)
         except OSError:
@@ -251,7 +251,7 @@ def _check_command(command: str, cwd: str, cache: dict) -> str | None:
 
 
 def check(payload: Payload, cwd: str) -> str | None:
-    """What this tool call does to the installed files, or None."""
+    """Why this tool call must not run, or None."""
     cache: dict[str, Install | None] = {}
     for edit in payload.edits:
         if reason := _check_edit(edit, payload.cwd or cwd, cache):

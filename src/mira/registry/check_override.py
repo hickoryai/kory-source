@@ -24,18 +24,22 @@ from mira.registry.model import Actor, Forbidden, RegistryError
 MAX_MINUTES = 365 * 24 * 60
 RECENT_USES = 50
 _LEAD = (
-    r"\W*(?:(?:please|ok|okay|yes|now|just|then|and|go ahead and|i want (?:you )?to|let me)\W+)*"
+    r"[\s*•-]*(?:(?:please|ok|okay|yes|now|just|then|and|go ahead and|i want (?:you )?to|let me)"
+    r"[\s,.:!-]+)*"
 )
 _TARGET = (
     r"(?:(?:all|the|my|our|your|these|those|this|that|any|every|of|past|earlier|owner)\s+)*"
     r"(?:(?:kory source|decision|registry)(?:['’]s)?\s+)*"
     r"(?:checks?|gates?|guards?|checking|kory source)"
 )
-# The order may say for whom or how long, or go on with another one. Any other word right
+_MINUTES = {"minute": 1, "hour": 60, "day": 24 * 60, "week": 7 * 24 * 60}
+_FOR_TIME = r"for\s+(?:the\s+next\s+)?(?P<count>an?|\d{1,6})\s+(?P<unit>minute|hour|day|week)s?"
+# The order may say for whom and for how long, or go on with another one. Any other word right
 # after the checks makes them part of a different object, such as "the checks page".
 _REST = (
-    r"(?:\s*$|\s*[,;:(–—-].*|\s+(?:off|and|so|please|now|today|again|completely|entirely|until|"
-    r"for\s+(?:me|my|this|now|today|the|an?|\d+)|on\s+(?:this|my))\b.*)"
+    r"(?:\s+(?:off|please|now|again|completely|entirely|for\s+me|for\s+my\s+work|for\s+now"
+    rf"|{_FOR_TIME}))*"
+    r"(?:\s*$|\s*[,;:(–—-]\s*(?P<more>.*)|\s+(?:and|so)\b(?P<next>.*))"
 )
 _ORDER = re.compile(
     _LEAD
@@ -50,19 +54,54 @@ _CONDITION = re.compile(
     r"provided|providing|assuming|should|would|could|might|may|only)\b",
     re.I,
 )
+# An end or a limit that the server cannot keep. The switch would stay on past it, or cover more.
+_LIMIT = re.compile(
+    r"\b(?:until|till|during|except|excluding|apart from|for|on|in|by|today|tonight|tomorrow|"
+    r"this|just|minutes?|hours?|days?|weeks?)\b",
+    re.I,
+)
+_LIMITS_THE_LAST = re.compile(r"\s*(?:but|only|just|unless|except|until|till|if|when|once)\b", re.I)
 
 
-def asks_for_it(text: str) -> bool:
-    """Whether a sentence of the owner's message tells us to switch the decision checks off.
+def _sentences(text: str) -> list[str]:
+    """The sentences of a message. A line break ends none, so a condition stays with its order.
 
-    It must open with the order, and the checks must be what is switched off. A question,
-    a condition or a remark about it is no order.
+    Quoted lines and code blocks are someone else's words or an example.
     """
-    return any(
-        _ORDER.fullmatch(part) and not _DENIES.search(part) and not _CONDITION.search(part)
-        for part in re.findall(r"[^.!?\n]+\??", text)
-        if not part.endswith("?")
-    )
+    text = re.sub(r"^[ \t]*(```|~~~).*?(?:^[ \t]*\1[^\n]*$|\Z)", "\n\n", text, flags=re.M | re.S)
+    text = re.sub(r"^[ \t]*>.*$", "\n", text, flags=re.M)
+    # The period of a list number ends no sentence either.
+    text = re.sub(r"^([ \t]*)\d+[.)][ \t]+", r"\1- ", text, flags=re.M)
+    # A blank line ends a sentence, unless the line before it introduces what follows.
+    parts = re.split(r"(?<![:,;\s])\s*\n\s*\n\s*", text)
+    return [
+        found for part in parts for found in re.findall(r"[^.!?]+[.!?]*", part) if found.strip()
+    ]
+
+
+def order(text: str) -> tuple[bool, int]:
+    """Whether the owner's message orders the decision checks off, and for how many minutes.
+
+    Zero minutes is until they turn them on again. A sentence must open with the order, and
+    the checks must be what is switched off. A question, a condition, a quote or a remark
+    about it is no order, and neither is one with a limit the server cannot keep.
+    """
+    sentences = _sentences(text)
+    for n, sentence in enumerate(sentences):
+        said = sentence.rstrip(".! \n\t")
+        if "?" in said or _DENIES.search(said) or _CONDITION.search(said):
+            continue
+        found = _ORDER.fullmatch(said)
+        if not found or _LIMIT.search(found["more"] or found["next"] or ""):
+            continue
+        if n + 1 < len(sentences) and _LIMITS_THE_LAST.match(sentences[n + 1]):
+            continue
+        if not found["unit"]:
+            return True, 0
+        count = 1 if found["count"].lower() in ("a", "an") else int(found["count"])
+        if count:
+            return True, count * _MINUTES[found["unit"].lower()]
+    return False, 0
 
 
 def person_of(actor: Actor) -> str:
@@ -78,10 +117,19 @@ def set_in_chat(
             "only the owner can set this: it needs a message they typed in this session, or their "
             "signed-in dashboard"
         )
-    # The gateway forwards the one message that gives the order. In a whole chain, an older
-    # order could be for another time.
-    if on and not (len(evidence.events) == 1 and asks_for_it(evidence.events[0].text)):
-        raise Forbidden("the owner's message does not ask to switch the decision checks off")
+    if on:
+        # The gateway forwards the one message that gives the order. In a whole chain, an older
+        # order could be for another time.
+        asked, limit = order(evidence.events[0].text) if len(evidence.events) == 1 else (False, 0)
+        if not asked:
+            raise Forbidden(
+                "the owner's message does not plainly ask to switch the decision checks off, or it "
+                "sets a limit that cannot be kept. A time such as `for 2 hours` can. The Decisions "
+                "page has the switch too"
+            )
+        if limit:
+            # What the agent passes may shorten the owner's time, never stretch it.
+            minutes = min(minutes, limit) if type(minutes) is int else limit
     return set_switch(db, on, evidence.subject, "chat", minutes=minutes)
 
 

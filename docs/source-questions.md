@@ -158,8 +158,8 @@ session's owner made or said, from any session, that the caller may read. That
 includes statements imported from session transcripts. An agent's record never
 counts. A new session with no messages of its own gets the same check. With the checks switched
 on in the server, every such decision is compared, unless the owner's own switch is on. By
-default at most 24 are compared: those that share the most words with the text. They take at most 2 prompts for
-each part of the text. The scope and the cited agent records take prompts of their own.
+default the 24 closest are compared: those that share the most words with the text, then the
+newest. The scope and the cited agent records take prompts of their own.
 `left_out` counts the others.
 The gateway must bind the session chain and owner to the call with verified
 `decisionEvidence`. Missing, invalid, or mismatched evidence returns `not_run`
