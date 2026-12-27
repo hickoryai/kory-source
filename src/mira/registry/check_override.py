@@ -62,8 +62,9 @@ _LIMIT = re.compile(
 )
 # A short sentence that only sets a limit for the one after it, such as "For this ticket only."
 _LIMITS_THE_NEXT = re.compile(
-    r"[\s*•-]*(?:for|during|only|unless|except|until|till|if|when|once|today|tonight)\b"
-    r"(?:\s+\S+){0,7}\s*",
+    r"[\s*•-]*(?:for|during|only|unless|except|until|till|if|when|whenever|once|after|"
+    r"before|while|as|on|in|by|at|from|starting|just|today|tonight|tomorrow|later|next|this\s+"
+    r"(?:ticket|time|week|morning|afternoon|evening|session|release|pr))\b\W*(?:\s+\S+){0,7}\s*",
     re.I,
 )
 _COURTESY = re.compile(

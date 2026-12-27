@@ -107,7 +107,18 @@ async def test_an_answered_conflict_does_not_come_back(reg):  # noqa: F811
     assert [note["step"] for note in again["notes"]] == ["answered"]
 
 
-async def test_a_persons_newest_word_wins(reg):  # noqa: F811
+async def test_a_newer_record_settles_the_older_one_and_replaces_nothing(reg):  # noqa: F811
+    """A model judged that they clash. Only a person marks a decision as replaced."""
+    old = await record(reg)
+    new = await record(reg, body="Backups go after one day.")
+    judged = {**reverse(), "existing_id": old, "screening": LARGE}
+    assert reg._screened(new, judged) == ("note", "newer_word")
+    assert [reg.get(key)["status"] for key in (old, new)] == ["recorded", "recorded"]
+
+
+@pytest.mark.parametrize("switch", ["off", "on"])
+async def test_a_persons_newest_word_wins(reg, monkeypatch, switch):  # noqa: F811
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", switch)
     older = await record(reg)
     newer = await record(reg, body="Backups go after one day.")
     check = await _check(reg, PROHIBITION, newer_id=newer)

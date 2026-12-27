@@ -1130,7 +1130,7 @@ def format_decisions(payload: Any) -> tuple[str, str]:
     if notes:
         lines.append("\n\n".join(notes))
     elif any(_screened_out(row) for row in rows):
-        lines.append(_ONLY_SMALL)
+        lines.append(_SOME_SMALL if unscreened else _ONLY_SMALL)
     elif not unscreened:
         lines.append("No decision changes.")
     if unscreened:
@@ -1198,6 +1198,7 @@ _NO_PLACE = "the pull request as a whole"
 _BLOCKS = "blocks the merge until settled"
 _NO_EFFECT = "for information, does not block"
 _ONLY_SMALL = "No large decision changes. Smaller ones were screened out."
+_SOME_SMALL = "Smaller decision changes were screened out."
 _NOT_SCREENED = "A possible conflict with a past decision was not screened, so it is not shown."
 _GO_ON = "Next: write it as an assumption in the pull request description and go on."
 _CONFLICT_TITLE = "This change departs from an earlier decision"

@@ -182,7 +182,9 @@ async def test_invalid_pack_retains_its_required_check_declaration(required):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("on", [False, True])
 @pytest.mark.parametrize("operator", [False, True])
-async def test_a_lens_never_asks_for_a_persons_decision(monkeypatch, on, operator):
+async def test_only_the_operator_or_the_switch_requires_a_persons_decision(
+    monkeypatch, on, operator
+):
     if on:
         monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
     pack = {**PACK, "human_decision_checks": ["reuse"] if operator else []}
@@ -211,4 +213,4 @@ async def test_a_lens_never_asks_for_a_persons_decision(monkeypatch, on, operato
     )
     files = diff("access.py", "@@ -1 +1,2 @@\n-pass\n+one()\n+two()\n")
     findings, _ = await repository_review_pass(llm, provider, info, files, files, "base", "")
-    assert [f.decision_required for f in findings] == [on or operator, False]
+    assert [f.decision_required for f in findings] == [on or operator, on]

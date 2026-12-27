@@ -385,13 +385,16 @@ def test_a_row_without_valid_steps_never_blocks(steps: Any) -> None:
 def test_a_conflict_nobody_screened_is_one_line(steps: Any, monkeypatch) -> None:
     alone = review([conflict(screening=steps)])
     mixed = review([conflict(screening=steps), conflict(behavior="B."), addition()])
+    small = review([conflict(screening=steps), conflict(behavior="B.", screening=SMALL)])
     line = "A possible conflict with a past decision was not screened, so it is not shown."
+    text = format_decisions(small)[0]
+    assert text == f"## Decisions\n\nSmaller decision changes were screened out.\n\n{line}"
     assert format_decisions(alone)[0] == f"## Decisions\n\n{line}"
     text = format_decisions(mixed)[0]
     assert text.count("Decision note") == 1 and text.endswith("\n\n" + line)
     if node := shutil.which("node"):
         script = _load_package()[2]
-        for payload in (alone, mixed):
+        for payload in (alone, mixed, small):
             assert _run_node(node, script, payload) == render_stdout(payload)
     monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
     assert "blocks the merge until settled" in format_decisions(alone)[0]

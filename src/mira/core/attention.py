@@ -103,6 +103,7 @@ _PROCEED = (
     "Take the safest reading, write it as an assumption in the pull request description and go "
     "on. Do not ask anyone."
 )
+_LABEL = re.compile(r"HUMAN ATTENTION\s*:[\s*_`]*", re.I)
 # A sentence that sends the agent to a person, or holds the merge.
 _HOLDS = re.compile(
     r"^\W*(?:please\s+)?(?:ask|wait|hold|stop|pause|confirm|check\s+with|get|obtain|request|have|"
@@ -158,9 +159,8 @@ def misses_a_decision(comment: ReviewComment) -> bool:
 
 def _as_undecided(comment: ReviewComment) -> ReviewComment:
     """The finding with one instruction, to go on. Its own request to ask or wait is left out."""
-    facts = [
-        s for s in _SENTENCE_END.split(comment.body or "") if s.strip() and not _HOLDS.search(s)
-    ]
+    said = _LABEL.sub("", comment.body or "")
+    facts = [s for s in _SENTENCE_END.split(said) if s.strip() and not _HOLDS.search(s)]
     told = f"HUMAN ATTENTION: No decision covers this. {_PROCEED}"
     return replace(comment, body="\n\n".join([told, *facts]), agent_prompt=_PROCEED)
 

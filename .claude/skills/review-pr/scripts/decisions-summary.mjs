@@ -18,6 +18,7 @@ const CHECKS_ON = (process.env.KORY_SOURCE_DECISION_CHECKS ?? "").trim().toLower
 const BLOCKS = "blocks the merge until settled";
 const NO_EFFECT = "for information, does not block";
 const ONLY_SMALL = "No large decision changes. Smaller ones were screened out.";
+const SOME_SMALL = "Smaller decision changes were screened out.";
 const NOT_SCREENED =
   "A possible conflict with a past decision was not screened, so it is not shown.";
 const GO_ON = "Next: write it as an assumption in the pull request description and go on.";
@@ -65,7 +66,7 @@ export function formatDecisions(input) {
   ];
   const lines = ["## Decisions", ""];
   if (notes.length > 0) lines.push(notes.join("\n\n"));
-  else if (hidden) lines.push(ONLY_SMALL);
+  else if (hidden) lines.push(waiting ? SOME_SMALL : ONLY_SMALL);
   else if (!waiting) lines.push("No decision changes.");
   if (waiting) lines.push(lines[lines.length - 1] === "" ? NOT_SCREENED : "\n" + NOT_SCREENED);
   return { section: lines.join("\n"), findings: findings.join("\n\n") };

@@ -85,6 +85,10 @@ def test_the_owners_typed_message_sets_it_at_once(reg):  # noqa: F811
         "Turn the decision checks off for 1 hour for 3 hours.",
         "Turn the decision checks off for 3 hours, for 1 hour.",
         "Thanks.",
+        "After the release. Turn the decision checks off.",
+        "Today. Turn the decision checks off.",
+        "This ticket only. Turn the decision checks off.",
+        "Tomorrow morning: turn the decision checks off.",
     ],
 )
 def test_a_message_that_does_not_ask_for_it_is_refused(reg, text):  # noqa: F811

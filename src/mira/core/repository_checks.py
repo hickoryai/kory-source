@@ -304,9 +304,9 @@ async def repository_review_pass(
             else:
                 continue
             # Only the operator's rule pack says that a person must decide before merge,
-            # unless the decision checks are on. A lens only advises.
+            # unless the decision checks are on.
             comment.decision_required = rule_id in pack.human_decision_checks or (
-                rule_id in check_ids and decision_checks.on() and comment.decision_required
+                decision_checks.on() and comment.decision_required
             )
             if comment.decision_required:
                 comment.suggestion = None

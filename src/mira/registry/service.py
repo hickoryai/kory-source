@@ -2836,7 +2836,7 @@ class Registry:
         """Screen a verdict that found a conflict. Link it only when a person should see it."""
         if judgment["relation"] == "none":
             return
-        outcome = self._screened(object_id, judgment, actor)
+        outcome = self._screened(object_id, judgment)
         judgment["action"], judgment["step"] = outcome
         if outcome.action != "note":
             self._add_rel(
@@ -2850,14 +2850,14 @@ class Registry:
                 existing_clause=judgment["existing_clause"],
             )
 
-    def _screened(self, object_id: str, judgment: dict, actor: Actor) -> _screening.Outcome:
+    def _screened(self, object_id: str, judgment: dict) -> _screening.Outcome:
         """How the conflict of two records ends. What the steps say is kept with the pair.
 
         The stored outcome never depends on the decision checks' switch, so turning them
         off releases what only they held.
 
-        The newest word of one person wins: their older record is marked replaced
-        when the newer one requires the opposite.
+        The newest word of one person wins, so their older record is no conflict. Only a
+        person marks a record as replaced.
         """
         new, old = self.get(object_id), self.get(judgment["existing_id"])
         steps = judgment.get("screening")
@@ -2878,9 +2878,6 @@ class Registry:
             stored = _screening.Outcome("note", step)
             if not decision_checks.on():
                 outcome = stored
-        live = old["status"] in LIVE_STATUSES and new["status"] in LIVE_STATUSES
-        if outcome.step == "newer_word" and judgment["relation"] == "reverses" and live:
-            self.supersede(new["id"], old["id"], actor)
         _screening.save(self.db, new["id"], old["id"], stored, self.clock())
         return outcome
 

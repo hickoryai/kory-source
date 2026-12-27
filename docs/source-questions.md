@@ -151,7 +151,7 @@ The MCP tool `check_text_decisions(text, session, ticket?, kind?)` reports what 
 or plan has to do with recorded decisions. By default it is optional: filing a ticket,
 offering a plan and starting work never need it, and nothing waits for it. With the
 [decision checks switched on](decision-checks-on.md) in the hooks, filing a ticket and offering
-`Create EPIC` need a check of that exact text that is over with no finding. `kind` accepts `ticket` and `plan` and defaults to
+`Create EPIC` need a check of that exact text that compared every decision and found no conflict. `kind` accepts `ticket` and `plan` and defaults to
 `plan`. The check compares the text with the live decisions closest to it that the verified
 session's owner made or said, from any session, that the caller may read. That
 includes statements imported from session transcripts. An agent's record never

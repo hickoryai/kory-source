@@ -195,9 +195,10 @@ async def test_replay_a_detail_no_decision_covers_is_a_note():
 
 async def test_the_note_keeps_the_facts_and_drops_the_request_to_wait():
     body = "The save is tried three times. Ask the owner how often. Hold the merge until then."
-    [found] = await review({**UNDECIDED, "body": body})
+    [found] = await review({**UNDECIDED, "body": f"HUMAN ATTENTION: Ask the owner now. {body}"})
     assert "The save is tried three times." in found.body
     assert "Ask the owner" not in found.body and "Hold the merge" not in found.body
+    assert found.body.count("HUMAN ATTENTION:") == 1
 
 
 async def test_replay_with_the_checks_on_it_still_blocks(monkeypatch):

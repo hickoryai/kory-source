@@ -1128,16 +1128,14 @@ def _screened(reg: Registry, payload: dict, existing_id: str, verdict: dict) -> 
         and wording.identity(authors[newer][0]) == wording.identity(authors[existing_id][0])
     ):
         newer = ""
-    outcome = screening.screen(
-        verdict.get("screening"),
-        replaced=bool(newer),
-        **screening.answered(
-            reg.db,
-            existing_id,
-            verdict["new_clause"],
-            payload.get("person", ""),
-            payload.get("ticket", ""),
-        ),
-        override=payload.get("override", False),
+    said = screening.answered(
+        reg.db,
+        existing_id,
+        verdict["new_clause"],
+        payload.get("person", ""),
+        payload.get("ticket", ""),
     )
-    return outcome
+    # It settles it with the decision checks on too.
+    ends = screening.settled if newer else screening.screen
+    override = payload.get("override", False)
+    return ends(verdict.get("screening"), replaced=bool(newer), override=override, **said)

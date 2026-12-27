@@ -188,7 +188,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `Create EPIC` and reporting a plan need no check. Of the shared hooks only the guard on the
   installed files refuses, as before; the others leave a note in `notes.jsonl`. The `Not checked` question, the `Plan check:` line and
   the refusals that could follow the owner's pick are off by default. With the checks switched on, a
-  text whose check is over with no finding also files without a question, and the log says that it was not checked. `check_text_decisions` is an
+  text whose check compared every decision and found no conflict also files without a question, and the log says that it was not checked. `check_text_decisions` is an
   optional report on the 24 closest decisions, and says how many it left out.
   A detail that no recorded decision covers is never a Blocker: the review leaves a note, and
   reviewer, rules and skills tell the agent to record its assumption and go on.

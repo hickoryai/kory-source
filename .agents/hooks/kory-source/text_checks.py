@@ -5,8 +5,8 @@ session: a question that offers ``Create EPIC``, a ``createEpic`` request, a
 request to the agent tickets route, and an issue the Linear CLI creates. The
 check is the agent's own ``check_text_decisions`` call, read from its result.
 
-A check that is over with no finding holds nothing, also when it could not mark the text
-checked: the log gets one line, and nobody is asked. A text with no such check goes on only
+A check that compared every decision and found no conflict holds nothing, also when it could
+not mark the text checked: the log gets one line, and nobody is asked. A text with no such check goes on only
 when the owner saw all of it, marked as not checked, and picked the option that files it.
 
 A worker's plan report is held too, when its ``Plan check:`` line is missing, gives no
@@ -122,10 +122,11 @@ HOW_TO_CHECK = (
     "change to the text needs a new check."
 )
 HOW_TO_GO_ON = (
-    "When the check is over with no finding, go on at once, also if it could not mark the text "
-    "checked. That needs no question: the hook writes down that the text was not checked. If the "
-    "tool is missing or its calls fail, tell the person that the decision checks are switched on "
-    "where Kory Source cannot be reached."
+    "When the check compared every decision and found no conflict, go on at once, also if it could "
+    "not mark the text checked. That needs no question: the hook writes down that the text was not "
+    "checked. If it did not compare every decision, run it again. If the tool is missing or keeps "
+    "failing, tell the person that the decision checks are switched on where Kory Source does not "
+    "answer."
 )
 NO_PICK = (
     "This CLI does not give its hooks the owner's answer, so text without a clean check cannot be "
@@ -289,29 +290,22 @@ def _verdict(result: dict) -> tuple[str, list]:
 
 
 def _over(result: dict) -> bool:
-    """Whether the check gave its last answer, and that answer names no finding."""
+    """Whether the check compared every decision and named no finding, clean or not.
+
+    A check that was refused, timed out or lost a judge may have missed a rule, so it is not over.
+    """
     check = result.get("decision_check")
     return (
         isinstance(check, dict)
         and check.get("contradictions") == []
         and check.get("agent_requirements") == []
-        and result.get("state") in ("succeeded", "failed")
+        and check.get("chain_trusted") is True
+        and _whole(check.get("total"))
+        and check.get("checked") == check.get("total")
+        and result.get("state") == "succeeded"
         and result.get("next_result_offset") is None
         and "item_fragment" not in result
     )
-
-
-def _broke(value: object, depth: int = 0) -> bool:
-    """Whether a tool result says that the call itself failed."""
-    value = _loaded(value)
-    if isinstance(value, list):
-        return any(_broke(item, depth + 1) for item in value)
-    if not isinstance(value, dict) or depth > 8:
-        return False
-    if value.get("isError") or value.get("is_error") or value.get("error"):
-        return True
-    nested = ("structuredContent", "content", "text", "result", "output")
-    return any(_broke(value.get(key), depth + 1) for key in nested)
 
 
 def after_tool(payload: Payload, cwd: str, holds: bool = True) -> str | None:
@@ -345,11 +339,9 @@ def after_tool(payload: Payload, cwd: str, holds: bool = True) -> str | None:
 
 
 def _note_check(payload: Payload, tool: str, given: dict) -> None:
-    broke = bool(payload.data.get("error")) or _broke(payload.result)
     result = None if payload.data.get("error") else _result(payload, payload.result)
-    if result is None and not (broke and tool == "check_text_decisions"):
+    if result is None:
         return
-    result = result or {}
     job = result.get("id")
     job = job if isinstance(job, str) and _JOB.fullmatch(job) else None
     with _open(payload.session) as session:
@@ -373,16 +365,14 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
         said = result.get("decision_check")
         counts = [said.get("checked"), said.get("total")] if isinstance(said, dict) else []
         before = checks.get(key, {})
-        over = broke if not job else _over(result)
         if verdict == "failed":
             old = before.get("found", []) if before.get("job") == job else []
             found = [*old, *(row for row in found if row not in old)]
             checks[key] = {"verdict": verdict, "found": found, "job": job, "counts": counts}
         elif (
             not before
-            # A call that failed while a check runs says nothing about that check.
             or before.get("verdict") == "unchecked"
-            and (job or not before.get("job"))
+            and job
             # A clean page cannot clear a finding on another page of the same job.
             or verdict == "clean"
             and (before.get("verdict") != "failed" or before.get("job") != job)
@@ -393,7 +383,7 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
             and before.get("verdict") == "clean"
             and before.get("job") != job
         ):
-            checks[key] = {"verdict": verdict, "job": job, "counts": counts, "over": over}
+            checks[key] = {"verdict": verdict, "job": job, "counts": counts, "over": _over(result)}
 
 
 # --- The judge's prompt --------------------------------------------------------------------
@@ -650,6 +640,7 @@ class Question:
         texts = [text for name in ("question", "prompt") for text in _strings(_get(data, name))]
         self.fields = [*texts, *_strings(_get(data, "header")), *_strings(self.options)]
         self.shown = [block for text in texts for block in _blocks(text)]
+        self.tickets = [found for text in texts for found in _split(text)[0]]
         self.hidden = any(map(_blocks, _strings(self.options)))
         self.open_code = any(map(_hides_a_card_line, texts))
 
@@ -1359,23 +1350,30 @@ def _open_texts(payload: Payload, texts: list, picks: bool, plan: bool = True) -
         if bad is None and picks and any(digest(form) in picked for form in forms):
             continue
         if bad is None and known and all(check.get("over") for check in known):
-            unmarked.append((text, known[0].get("counts") or [None, None]))
+            unmarked.append((text, known[0]["counts"]))
             continue
         found.append((name, text, bad or {}))
     if picks and not found:
         for text, (checked, total) in unmarked:
-            of = f"{checked} of {total} decisions compared" if total else "nothing was compared"
+            of = f"{checked} of {total} decisions compared"
             kind = "plan" if plan else "ticket"
             note = f"The {kind} {digest(text)[:12]} went on not checked: {of}, no finding."
             log(payload, "text_checks", note)
     return found
 
 
-def _needs_no_question(payload: Payload, shown: list[tuple[str, str]]) -> bool:
+def _needs_no_question(payload: Payload, asked: list[Question]) -> bool:
     """Whether a check of every shown ticket is over with no finding, so that it just files.
 
-    The card can go on with words of its own below the ticket, and can leave out its title.
+    The card can leave out the ticket's title. With no end line, it can go on with words of
+    its own below the ticket.
     """
+    shown = [
+        (form, ended)
+        for question in asked
+        for name, text, ended in question.tickets
+        for form in ((text, f"{name}\n\n{text}"),)
+    ]
     if not payload.session or not shown:
         return False
     with _open(payload.session) as session:
@@ -1386,7 +1384,10 @@ def _needs_no_question(payload: Payload, shown: list[tuple[str, str]]) -> bool:
         if key.startswith("ticket:") and (check.get("over") or check.get("verdict") == "clean")
         if check.get("verdict") != "failed"
     }
-    return all(over & _starts(text) or over & _starts(f"{name}\n\n{text}") for name, text in shown)
+    return all(
+        any(over & ({digest(text)} if ended else _starts(text)) for text in forms)
+        for forms, ended in shown
+    )
 
 
 def _starts(text: str) -> set[str]:
@@ -1421,10 +1422,10 @@ def _check_questions(payload: Payload) -> str | None:
         shown = [block for question in showing for block in question.shown]
         if bad := [row for row in _open_texts(payload, shown, False) if row[2]]:
             return _refusal(action, bad, payload.client)
-        if not offering and _needs_no_question(payload, shown):
+        if not offering and _needs_no_question(payload, showing):
             return (
                 f"{action} is refused, because nobody has to answer it. The check of this text is "
-                "over and named no conflict. File the ticket now. The hook writes down that it was "
+                "over and found no conflict. File the ticket now. The hook writes down that it was "
                 "not checked."
             )
         if not all(

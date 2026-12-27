@@ -29,7 +29,7 @@ the first one that settles it (`registry/screening.py`):
 | The two statements rule on different things | note |
 | The earlier one was a one-time pick, not a lasting rule | note |
 | A person can follow both | note |
-| The same person has a newer decision that asks for this | note. When a newer record is written, the older one is marked replaced |
+| The same person has a newer decision that asks for this | note. Both records stay; a person marks one as replaced with `supersede_decision` |
 | It breaks a rule on production data approval, access control or secrets | **stop** |
 | A person already answered these exact words with `supersede` | note |
 | The owner switched the decision checks off | note |

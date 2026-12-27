@@ -7,7 +7,7 @@ file the ticket at once.
 ## Check the plan before the offer
 
 A shared hook refuses a `Create EPIC` offer until a Kory Source check of the exact
-plan text is over and found nothing. Check each ticket text the same way before you file it.
+plan text compared every decision and found nothing. Check each ticket text the same way before you file it.
 
 1. Write the plan to a Markdown file. Name its full path in the handoff question,
    so the hook reads the same text the check read.
@@ -20,11 +20,12 @@ plan text is over and found nothing. Check each ticket text the same way before 
    never a pass.
 4. On a finding, fix the text and check it again, or ask the person a question
    that names both sides. That question does not offer `Create EPIC`.
-5. If the check is over with no finding but is not clean, or its call failed, go on:
-   offer the plan and file the tickets. Never ask the person whether to file without
-   a clean check. The hook logs that the text was not checked. If the tool is
-   missing, tell the person that the checks are switched on where Kory Source cannot
-   be reached.
+5. If the check compared every decision and found no conflict but is not clean, go
+   on: offer the plan and file the tickets. Never ask the person whether to file
+   without a clean check. The hook logs that the text was not checked. If the check
+   did not compare every decision, run it again. If the tool is missing or keeps
+   failing, tell the person that the checks are switched on where Kory Source does
+   not answer.
 
 ## Check your own plan
 
@@ -71,5 +72,5 @@ cannot prove who judged a prompt, so say so if anything but a separate delegate 
 Call `check_text_decisions` with `kind: "ticket"`, `ticket` set to the ticket it belongs
 to, and the title, a blank line and the body as `text`. The hook refuses
 `linear issue create`, and a create mutation through `linear api`, until a check of that
-exact text is over with no finding. Put a long body in a file first and pass `--description-file` in a
+exact text compared every decision and found nothing. Put a long body in a file first and pass `--description-file` in a
 separate command.
