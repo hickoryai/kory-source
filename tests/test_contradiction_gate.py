@@ -52,6 +52,16 @@ index 1111111..2222222 100644
 """
 
 
+SCREENING = {
+    "same_subject": True,
+    "standing_rule": True,
+    "both_hold": False,
+    "prohibits_exact_action": False,
+    "protected": "access_control",
+    "stakes": ["access"],
+}
+
+
 class SeatLLM:
     """The seat provider. ``complete`` is the boundary the registry judge calls."""
 
@@ -67,6 +77,7 @@ class SeatLLM:
                     "relation": "narrows",
                     "new_clause": NEW_CLAUSE,
                     "existing_clause": OLD_CLAUSE,
+                    "screening": SCREENING,
                 }
             )
         return json.dumps({"relation": "none", "new_clause": "", "existing_clause": ""})
@@ -189,6 +200,9 @@ async def test_replay_quotes_clauses_and_answers_do_not_cross_sessions(
             "relation": "narrows",
             "new_clause": NEW_CLAUSE,
             "existing_clause": OLD_CLAUSE,
+            "screening": SCREENING,
+            "action": "stop",
+            "step": "access_control",
         }
     ]
     held = gate.session_conflicts("sess-a")
@@ -216,7 +230,7 @@ async def test_replay_quotes_clauses_and_answers_do_not_cross_sessions(
     gate.resolve_conflict(deferred["object"]["id"], "defer", OPERATOR)
     assert gate.get(deferred["object"]["id"])["status"] == "recorded"
     deferred_hold = gate.session_conflicts("sess-c")
-    assert deferred_hold["unresolved"] is True
+    assert deferred_hold["unresolved"] is False
     assert deferred_hold["conflicts"][0]["answer"] == "defer"
     assert gate.session_conflicts("sess-b")["unresolved"] is True
     view = gate.conflict_views(gate.get(deferred["object"]["id"]))[0]
@@ -295,14 +309,14 @@ async def test_review_without_put_decision_quotes_the_pr_clause(gate: Registry, 
     assert len(seat.calls) == calls
 
 
-async def test_defer_keeps_push_blocked_until_keep_or_supersede(gate: Registry):
+async def test_any_answer_settles_the_session_that_asked(gate: Registry):
     await _approve(gate)
     first = await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
     other = await gate.put_object(_claim("sess-b", NARROW, branch="feat/b"), _agent("agent-b"))
     gate.resolve_conflict(first["object"]["id"], "defer", OPERATOR)
 
     held = gate.session_conflicts("sess-a")
-    assert held["unresolved"] is True
+    assert held["unresolved"] is False
     assert held["conflicts"][0]["answer"] == "defer"
     assert held["conflicts"][0]["object_id"] == first["object"]["id"]
     assert gate.session_conflicts("sess-b")["unresolved"] is True
@@ -323,7 +337,7 @@ async def test_deferred_merge_stays_flagged(gate: Registry):
     assert stored["status"] == "recorded"
     assert stored["realization"] == "merged_with_conflict"
     held = gate.session_conflicts("sess-a")
-    assert held["unresolved"] is True
+    assert held["unresolved"] is False
     assert held["conflicts"][0]["answer"] == "defer"
 
 

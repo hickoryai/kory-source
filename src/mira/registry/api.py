@@ -26,7 +26,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
-from mira.registry import process_map_decisions
+from mira.registry import check_override, process_map_decisions
 from mira.registry.access import (
     DENIED,
     AccessContext,
@@ -180,6 +180,11 @@ class QuestionBody(BaseModel):
     paths: list[str] = Field(default_factory=list)
     symbols: list[str] = Field(default_factory=list)
     as_of_commit: str | None = None
+
+
+class OverrideBody(BaseModel):
+    on: bool
+    minutes: int | None = None
 
 
 class ImportBody(BaseModel):
@@ -463,12 +468,28 @@ def session_conflicts(session: str, request: Request) -> dict:
     """Does this session still hold a conflict that blocks push?
 
     A configured push hook calls this, or the MCP tool of the same name,
-    before ``git push`` / ``gh pr create``. Defer lets the session continue
-    editing, but push and PR creation stay blocked until someone answers
-    keep or supersede. Another session's answer does not clear it. See
+    before ``git push`` / ``gh pr create``. Only a protected thing or an explicit
+    prohibition blocks, and any answer settles it. See
     ``docs/registry-conflict-gate.md``.
     """
-    return _call(_reg().session_conflicts, session, _access(request))
+    user = getattr(request.state, "user", None)
+    person = user.username if user is not None else ""
+    return _call(_reg().session_conflicts, session, _access(request), person)
+
+
+@router.get("/check-override")
+def check_override_state(request: Request) -> dict:
+    """The caller's own switch that lets their work past the decision checks."""
+    return check_override.state(_reg().db, _actor(request).sub)
+
+
+@router.put("/check-override")
+def set_check_override(body: OverrideBody, request: Request) -> dict:
+    """Set the caller's own switch, at once. Nobody can set another person's."""
+    person = _actor(request).sub
+    return _call(
+        check_override.set_switch, _reg().db, body.on, person, "dashboard", minutes=body.minutes
+    )
 
 
 @router.get("/conflict-prompts")

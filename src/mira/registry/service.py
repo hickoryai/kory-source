@@ -37,8 +37,10 @@ from typing import Any, TypeVar
 from mira.exceptions import LLMError
 from mira.registry import access as _access
 from mira.registry import blockers, decision_evidence, jev, jev_records, plain_text
+from mira.registry import check_override as _override
 from mira.registry import readable_words as _readable_words
 from mira.registry import recheck_state as _recheck_state
+from mira.registry import screening as _screening
 from mira.registry import search_rank as _search_rank
 from mira.registry import search_words as _search_words
 from mira.registry import split as _split
@@ -511,6 +513,15 @@ def is_person_record(obj: dict) -> bool:
     author at any tier, is not a person's record.
     """
     return obj.get("author_kind") == "human" and obj.get("authority_tier") == "explicit_human"
+
+
+def _same_person_later(new: dict, old: dict) -> bool:
+    """Whether one person made both records, ``new`` after ``old``."""
+    if not (is_person_record(new) and is_person_record(old)):
+        return False
+    who = [_wording.identity(r["decided_by"] or r["author"]) for r in (new, old)]
+    when = [r["decided_at"] or r["created_at"] for r in (new, old)]
+    return bool(who[0]) and who[0] == who[1] and when[0] > when[1]
 
 
 def work_status(obj: dict) -> str:
@@ -1681,7 +1692,8 @@ class Registry:
         result = {
             "object": obj,
             "conflict_check": obj["conflict_check"],
-            "conflicts": [j for j in judgments if j["relation"] != "none"],
+            # Only what is left after screening. The rest is a note in ``judgments``.
+            "conflicts": [j for j in judgments if j.get("action") in ("ask", "stop")],
             "judgments": judgments,
             "ignored_fields": ignored,
         }
@@ -2760,6 +2772,8 @@ class Registry:
                 "existing_title": cand["title"],
                 **{key: verdict[key] for key in ("relation", "new_clause", "existing_clause")},
             }
+            if verdict["relation"] != "none":
+                judgment["screening"] = verdict.get("screening")
             jev_records.judged(self, object_id, cand, verdict["relation"])
             outcome = "ok"
         except ServerJudgeDisabled:
@@ -2818,8 +2832,12 @@ class Registry:
         return saved
 
     def _link_conflict(self, object_id: str, judgment: dict, actor: Actor) -> None:
-        """The ``conflicts_with`` link of a verdict that found a conflict."""
-        if judgment["relation"] != "none":
+        """Screen a verdict that found a conflict. Link it only when a person should see it."""
+        if judgment["relation"] == "none":
+            return
+        outcome = self._screened(object_id, judgment, actor)
+        judgment["action"], judgment["step"] = outcome
+        if outcome.action != "note":
             self._add_rel(
                 object_id,
                 judgment["existing_id"],
@@ -2830,6 +2848,30 @@ class Registry:
                 new_clause=judgment["new_clause"],
                 existing_clause=judgment["existing_clause"],
             )
+
+    def _screened(self, object_id: str, judgment: dict, actor: Actor) -> _screening.Outcome:
+        """How the conflict of two records ends, kept with the pair.
+
+        The newest word of one person wins: their older record is marked replaced
+        when the newer one requires the opposite.
+        """
+        new, old = self.get(object_id), self.get(judgment["existing_id"])
+        steps = judgment.get("screening")
+        newest = _same_person_later(new, old)
+        outcome = _screening.screen(
+            steps,
+            replaced=newest,
+            answer=_screening.answered(
+                self.db, old["id"], judgment["new_clause"], new.get("ticket") or ""
+            ),
+        )
+        if steps is not None and outcome.action != "note" and not self._is_human(old):
+            outcome = _screening.Outcome("note", "agent_record")
+        live = old["status"] in LIVE_STATUSES and new["status"] in LIVE_STATUSES
+        if outcome.step == "newer_word" and judgment["relation"] == "reverses" and live:
+            self.supersede(new["id"], old["id"], actor)
+        _screening.save(self.db, new["id"], old["id"], outcome, self.clock())
+        return outcome
 
     @retried()
     def _set_conflict_check(self, object_id: str, value: str, reason: str = "") -> dict:
@@ -3342,13 +3384,15 @@ class Registry:
             )
         return views
 
-    def session_conflicts(self, session: str, access: AccessContext | None = None) -> dict:
-        """Whether ``session`` still blocks push on an open conflict.
+    def session_conflicts(
+        self, session: str, access: AccessContext | None = None, person: str = ""
+    ) -> dict:
+        """The open conflicts of ``session``, and whether one of them blocks push.
 
-        Keep and supersede clear this session. Defer leaves the conflict in
-        the list with ``answer`` ``defer`` and ``unresolved`` true, so push
-        and PR creation stay blocked while the session continues editing.
-        Another session's answer does not clear this one. ``pending_checks``
+        ``unresolved`` is true only for a conflict that stops work (``action``
+        ``stop``, see ``screening``) and that nobody answered. Any answer, defer
+        included, settles it. ``person`` is the caller: their override lets an
+        explicit prohibition pass, never a protected one. ``pending_checks``
         names this session's live records whose conflict check the background
         recheck has not finished yet; a conflict it finds appears here later.
         ``unfinished_checks`` names records whose judging stopped without a
@@ -3380,6 +3424,7 @@ class Registry:
             answer = self._answer(obj["id"], session)
             if answer is not None and answer["choice"] in ("keep", "supersede"):
                 continue
+            stops = _screening.stops(self.db, obj["id"])
             for rel in self._open_conflicts(obj["id"]):
                 try:
                     target = self.get(rel["target_id"])
@@ -3396,11 +3441,20 @@ class Registry:
                         "new_clause": rel["new_clause"],
                         "existing_clause": rel["existing_clause"],
                         "answer": None if answer is None else answer["choice"],
+                        "action": "stop" if rel["target_id"] in stops else "ask",
+                        "step": stops.get(rel["target_id"], ""),
                     }
                 )
+        stopped = [c for c in conflicts if c["action"] == "stop" and c["answer"] is None]
+        passed = [c for c in stopped if c["step"] == "prohibition"]
+        override = bool(passed) and bool(person) and _override.active(self.db, person)
+        if override:
+            _override.record(self.db, person, "session_conflicts", session)
+            stopped = [c for c in stopped if c not in passed]
         return {
             "session": session,
-            "unresolved": bool(conflicts),
+            "unresolved": bool(stopped),
+            "override": override,
             "conflicts": conflicts,
             "pending_checks": pending,
             "unfinished_checks": unfinished,
@@ -3518,6 +3572,18 @@ class Registry:
                 logger.warning("Registry review judge failed on %s: %s", cand["id"], exc)
                 return "error"
             if verdict["relation"] == "none":
+                return None
+            outcome = _screening.screen(
+                verdict.get("screening"),
+                answer=_screening.answered(self.db, cand["id"], verdict["new_clause"]),
+            )
+            if outcome.action == "note":
+                logger.info(
+                    "Review of %s: conflict with %s is a note (%s)",
+                    session,
+                    cand["id"],
+                    outcome.step,
+                )
                 return None
             cand["anchors"] = self.anchors(cand["id"])
             path, line = _hit_location(cand, hunks, repo)
@@ -4311,6 +4377,8 @@ class Registry:
         """
         if not actor.is_human:
             raise Forbidden("resolve_conflict needs a person; an agent token cannot answer")
+        if object_id.startswith(_screening.CONFLICT_PREFIX):
+            return self._answer_text_conflict(object_id, choice, actor, access, owner)
         object_id = self.current_id(object_id)
         with self._object_lock(object_id):
             obj = self.get_visible(object_id, access)
@@ -4327,12 +4395,13 @@ class Registry:
             self._require_affected_visible(object_id, [r["target_id"] for r in conflicts], access)
             now = self.clock()
             if choice == "defer":
-                # The record and its conflict stay open for merge. The answer is
-                # recorded for this object's session only. Defer does not clear
-                # session_conflicts, so push stays blocked.
+                # The record and its conflict stay as they are. The answer settles
+                # the question, so it is not asked again and blocks no push.
                 self._record_answer(object_id, obj["session"], "defer", actor)
+                self._settle_conflicts(obj, conflicts, choice, actor)
                 return self.get(object_id)
             self._record_answer(object_id, obj["session"], choice, actor)
+            self._settle_conflicts(obj, conflicts, choice, actor)
             if choice == "keep":
                 obj.update(
                     status="retired",
@@ -4386,6 +4455,46 @@ class Registry:
                         self._write(old)
                         self._lifecycle(old, "superseded", actor, owner)
             return self.get(object_id)
+
+    def _settle_conflicts(
+        self, obj: dict, conflicts: list[dict], choice: str, actor: Actor
+    ) -> None:
+        """Keep the answer with the words, so no other record or text asks again."""
+        for r in conflicts:
+            _screening.settle(
+                self.db,
+                r["target_id"],
+                r["new_clause"],
+                obj.get("ticket") or "",
+                obj.get("session") or "",
+                choice,
+                actor.owner or actor.sub,
+                self.clock(),
+            )
+
+    def _answer_text_conflict(
+        self,
+        key: str,
+        choice: str,
+        actor: Actor,
+        access: AccessContext | None,
+        owner: OwnerApproval | None,
+    ) -> dict:
+        """A person's answer to a conflict that a ticket or plan check found.
+
+        ``supersede``: the new ask wins and the older decision is marked replaced.
+        """
+        if choice not in ("keep", "supersede", "defer"):
+            raise RegistryError("choice must be keep, supersede, or defer")
+        found = _screening.question(self.db, key)
+        if found is None:
+            raise NotFound(f"no registry object {key}")
+        with self._object_lock(found["existing_id"]):
+            existing = self.get_visible(found["existing_id"], access)
+            if choice == "supersede":
+                self._replace(existing, actor, owner)
+            _screening.answer(self.db, key, choice, actor.owner or actor.sub, self.clock())
+        return {"id": key, "existing_id": existing["id"], "choice": choice}
 
     _EXPIRED = "status IN ('rejected', 'retired') AND status_reason = 'expired'"
     _RECOVERED_EVENT = "recovered_from_expiry"

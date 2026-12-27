@@ -273,7 +273,15 @@ def attribute(registry: Any, fields: dict, evidence: Evidence | None, access: An
 
 # Tools a Kory Code session may run on the owner's behalf when the gateway
 # forwards the owner's own matched message.
-OWNER_TOOLS = frozenset({"supersede_decision", "resolve_conflict", "link_work", "link_anchor"})
+OWNER_TOOLS = frozenset(
+    {
+        "supersede_decision",
+        "resolve_conflict",
+        "link_work",
+        "link_anchor",
+        "override_decision_checks",
+    }
+)
 MIN_OWNER_WORDS = 3
 
 

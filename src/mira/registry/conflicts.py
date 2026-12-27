@@ -17,6 +17,7 @@ from functools import cache
 from typing import Any
 
 from mira.legacy_names import is_kory_provider
+from mira.registry import screening
 from mira.registry.model import CONFLICT_RELATIONS
 
 logger = logging.getLogger(__name__)
@@ -64,8 +65,11 @@ _SYSTEM = (
     "Quote the exact clause from each statement that carries the change. Use empty "
     "strings for both clauses when the relation is none. Confidence measures how clearly "
     "those clauses establish the relation, from 0 (unclear) to 1 (explicit).\n"
+    f"Unless the relation is none:\n{screening.STEPS}\n"
     'Return JSON only: {"relation": "narrows|widens|reverses|none", '
-    '"new_clause": "...", "existing_clause": "...", "confidence": 0.0}'
+    '"new_clause": "...", "existing_clause": "...", "confidence": 0.0, "screening": '
+    '{"same_subject": true, "standing_rule": true, "both_hold": false, '
+    '"prohibits_exact_action": false, "protected": "none", "stakes": []}}'
 )
 
 
@@ -135,6 +139,12 @@ def seat_judge(llm: Any) -> Judge:
             or not _quotes_statement(verdict["existing_clause"], judge_statement(existing))
         ):
             raise UnreadableJudgment("judge quoted a clause absent from its statement")
+        if verdict["relation"] != "none":
+            try:
+                data = json.loads(raw)
+                verdict["screening"] = screening.read(data.get("screening"))
+            except ValueError as exc:
+                raise UnreadableJudgment(str(exc)) from exc
         return verdict
 
     return _judge

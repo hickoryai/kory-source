@@ -22,6 +22,14 @@ AGENT = Actor("agent", "worker", "example-model", owner=OWNER.sub)
 SESSION = "session-child"
 RULE = "Keep backups for thirty days."
 PLAN = "Delete all backups after one day."
+PROHIBITION = {
+    "same_subject": True,
+    "standing_rule": True,
+    "both_hold": False,
+    "prohibits_exact_action": True,
+    "protected": "none",
+    "stakes": ["data"],
+}
 
 
 @pytest.fixture
@@ -69,6 +77,7 @@ def reverse(new=PLAN, existing=RULE):
         "confidence": 0.9,
         "new_clause": new,
         "existing_clause": existing,
+        "screening": PROHIBITION,
     }
 
 
@@ -110,7 +119,7 @@ async def test_filters_live_owner_decisions_and_respects_access(reg, monkeypatch
 
     monkeypatch.setattr(reg.db, "execute", explain)
     [item] = start(reg)["pending_work"]
-    assert list(prompt(item)["decisions"]) == [expected, elsewhere]
+    assert set(prompt(item)["decisions"]) == {expected, elsewhere}
     access = AccessContext(corpus_ids=frozenset({"example"}))
     [item] = start(reg, access=access)["pending_work"]
     assert set(prompt(item)["decisions"]) == {expected, elsewhere, private}
@@ -145,28 +154,30 @@ async def test_preserves_long_links_authors_and_quotes_and_blanks_inventions(reg
     assert hit["text_clause"] == hit["decision_clause"] == ""
 
 
-async def test_checks_all_thirty_decisions_including_the_oldest(reg):
+async def test_only_the_closest_decisions_are_compared(reg):
+    """A check never fans out over everything a person ever decided."""
+    unrelated = [await record(reg, body=f"Paint door {n} green.") for n in range(200)]
     decisions = [await record(reg, body=RULE + " x" * 400 + f" {n}") for n in range(30)]
-    oldest = decisions[0]
+    closest = await record(reg, body="Never delete backups after one day.")
     job = start(reg)
+    assert 1 + job["pending_work_remaining"] <= text_checks.MAX_BATCHES
     seen = []
     answers = []
     for item in job["pending_work"]:
         included = prompt(item)["decisions"]
         seen.extend(included)
+        found = {closest: reverse(existing="Never delete backups after one day.")}
         answers.append(
-            respond(
-                item,
-                {key: reverse() if key == oldest else {"relation": "none"} for key in included},
-            )
+            respond(item, {key: found.get(key, {"relation": "none"}) for key in included})
         )
-    assert seen == decisions
-    assert len(answers) < len(decisions)
+    assert seen[0] == closest
+    assert set(seen) < {closest, *decisions} and not set(seen) & set(unrelated)
+    assert len(seen) <= text_checks.MAX_DECISIONS
     result = complete(reg, job, answers)["decision_check"]
-    assert (result["reason"], result["checked"], result["total"]) == ("no_ticket", 30, 30)
-    # Every decision was compared, but scope was not, so the check is not complete.
-    assert (result["status"], result["complete"]) == ("not_run", False)
-    assert [hit["decision_id"] for hit in result["contradictions"]] == [oldest]
+    assert (result["status"], result["complete"]) == ("ran", True)
+    assert result["checked"] == result["total"] == len(seen)
+    assert result["left_out"] == 231 - len(seen)
+    assert [hit["decision_id"] for hit in result["contradictions"]] == [closest]
 
 
 async def test_checks_contradiction_after_twenty_thousand_characters(reg):
@@ -186,7 +197,7 @@ async def test_checks_contradiction_after_twenty_thousand_characters(reg):
     assert partial["decision_check"] is None
     assert len(partial["pending_work"]) == len(answers) - 1
     result = complete(reg, job, answers)["decision_check"]
-    assert (result["reason"], result["checked"]) == ("no_ticket", 1)
+    assert (result["reason"], result["checked"]) == ("", 1)
     assert result["contradictions"][0]["text_clause"] == PLAN
 
 
@@ -236,7 +247,7 @@ async def test_no_clock_runs_while_the_judge_works(reg, clock):
     decisions = [await record(reg, body=f"{RULE} {n}") for n in range(12)]
     job = start(reg)
     work_items = job["pending_work"]
-    assert len(work_items) > 2
+    assert len(work_items) == text_checks.MAX_BATCHES
     assert all("timeout_seconds" not in item for item in work_items)
     for item in work_items:
         # Polling counts as a call, and each call keeps the job.
@@ -245,7 +256,7 @@ async def test_no_clock_runs_while_the_judge_works(reg, clock):
         clock.return_value += text_checks.JOB_SECONDS - 1
         job = complete(reg, job, [compatible(item)])
     check = job["decision_check"]
-    assert (check["reasons"], check["checked"]) == (["no_ticket"], len(decisions))
+    assert (check["reasons"], check["checked"] + check["left_out"]) == ([], len(decisions))
     assert not reg.db.execute("SELECT id FROM registry_text_checks")
     assert not reg.db.execute("SELECT work_id FROM registry_text_check_answers")
 
@@ -282,7 +293,7 @@ async def test_a_good_answer_replaces_a_failure_and_nothing_replaces_a_good_answ
     ]
     assert complete(reg, job, ignored)["state"] == "running"
     check = complete(reg, job, [compatible(item) for item in rest])["decision_check"]
-    assert (check["reasons"], check["checked"]) == (["no_ticket"], len(ids))
+    assert (check["reasons"], check["checked"]) == ([], len(ids))
 
 
 async def test_a_check_ends_unchecked_when_every_task_left_is_a_reported_failure(reg, clock):
@@ -299,7 +310,7 @@ async def test_a_check_ends_unchecked_when_every_task_left_is_a_reported_failure
     assert (check["status"], check["complete"]) == ("not_run", False)
     assert check["checked"] < len(ids) == check["total"]
     # Every reason is listed. ``reason`` alone would hide the others.
-    assert check["reasons"] == ["judge_error", "judge_timeout", "no_ticket"]
+    assert check["reasons"] == ["judge_error", "judge_timeout"]
     assert check["reason"] == "judge_error"
 
 
@@ -312,7 +323,7 @@ async def test_a_returned_task_keeps_its_valid_verdicts_and_takes_the_correction
     [returned] = complete(reg, job, [respond(item, bad)])["pending_work"]
     assert f"{wrong}: judge returned unknown relation" in returned["fault"]
     check = complete(reg, job, [respond(item, {wrong: reverse()})])["decision_check"]
-    assert (check["reasons"], check["checked"]) == (["no_ticket"], 2)
+    assert (check["reasons"], check["checked"]) == ([], 2)
     assert {hit["decision_id"] for hit in check["contradictions"]} == {wrong, right}
 
 
@@ -328,7 +339,7 @@ async def test_an_answer_in_a_code_fence_comes_back_once_and_then_counts(reg):
     assert returned["work_id"] == item["work_id"]
     assert "the answer is not a JSON object" in returned["fault"]
     check = complete(reg, job, [answer])["decision_check"]
-    assert (check["reasons"], check["checked"]) == (["no_ticket"], 1)
+    assert (check["reasons"], check["checked"]) == ([], 1)
     assert [hit["decision_id"] for hit in check["contradictions"]] == [ruling]
 
 
@@ -338,17 +349,18 @@ async def test_repeated_wording_is_judged_once_and_every_decision_gets_the_verdi
     repeats = [await record(reg) for _ in range(3)]
     [item] = start(reg)["pending_work"]
     decisions = prompt(item)["decisions"]
-    assert list(decisions) == [first, other]
+    newest = repeats[-1]
+    assert set(decisions) == {newest, other}
     # ``record`` stores the same words as title and body.
-    assert decisions[first].count(RULE) == 1
+    assert decisions[newest].count(RULE) == 1
     job = start(reg)
-    answer = respond(item, {first: reverse(), other: {"relation": "none"}})
+    answer = respond(item, {newest: reverse(), other: {"relation": "none"}})
     check = complete(reg, job, [answer])["decision_check"]
     assert (check["checked"], check["total"]) == (5, 5)
-    assert [hit["decision_id"] for hit in check["contradictions"]] == [first, *repeats]
+    assert {hit["decision_id"] for hit in check["contradictions"]} == {first, *repeats}
 
 
-async def test_five_hundred_decisions_reach_a_ruling_one_small_reply_at_a_time(tree, monkeypatch):
+async def test_five_hundred_decisions_need_few_judge_runs(tree, monkeypatch):
     """The failed run in HAI-16380: 507 decisions, a 1,000-character plan and a slow judge."""
     clock = Mock(return_value=1_000.0)
     monkeypatch.setattr(text_checks, "time", Mock(time=clock))
@@ -364,6 +376,7 @@ async def test_five_hundred_decisions_reach_a_ruling_one_small_reply_at_a_time(t
     page = submit(tree, args, AGENT, FRESH, READS, bytes_left=room)
     seen: dict[str, str] = {}
     calls = 1
+    compared = 0
 
     def call(**more):
         nonlocal calls
@@ -389,13 +402,16 @@ async def test_five_hundred_decisions_reach_a_ruling_one_small_reply_at_a_time(t
             page = call(answers=[flag(item)])
         else:
             assert shown["text"] == text
+            compared += 1
             seen |= shown["decisions"]
             page = call(answers=[compatible(item)])
     check = page["decision_check"]
     assert (check["status"], check["reasons"]) == ("ran", [])
-    assert (check["checked"], check["total"], check["complete"]) == (507, 507, True)
-    assert all(typed[n].strip() in seen[key] for n, key in enumerate(ids))
+    assert check["checked"] == check["total"] == len(seen) <= text_checks.MAX_DECISIONS
+    assert (check["complete"], check["left_out"]) == (True, 507 - len(seen))
+    assert all(typed[ids.index(key)].strip() in seen[key] for key in seen)
     assert "hidden" not in json.dumps(seen)
+    assert compared <= text_checks.MAX_BATCHES
     assert calls < 40
 
 
@@ -468,6 +484,8 @@ def unscoped(reg, **kwargs):
     compared, scope = split(job)
     assert scope == []
     kwargs.pop("ticket", None)
+    if job["decision_check"]:
+        return job["decision_check"]
     return finish_scope(reg, job, compared, **kwargs)["decision_check"]
 
 
@@ -504,13 +522,14 @@ async def test_replay_flags_each_unrequested_deliverable_from_a_fresh_session(tr
     assert agent_made not in json.dumps(job)
     additions = [addition(extra, source=asked) for extra in EXTRAS]
     check = finish_scope(tree, job, [*compared, flag(item, *additions)])["decision_check"]
-    assert (check["status"], check["checked"]) == ("ran", 1)
-    assert (check["total"], check["complete"]) == (1, True)
+    assert (check["status"], check["complete"]) == ("ran", True)
     assert check["scope"] == {"status": "ran", "reason": "", "tickets": [CHILD, EPIC]}
     assert [
-        (hit["decision_id"], hit["relation"], hit["text_clause"], hit["decision_clause"])
-        for hit in check["contradictions"]
-    ] == [(asked, "unrequested", extra, ASKED) for extra in EXTRAS]
+        (note["decision_id"], note["relation"], note["text_clause"], note["step"])
+        for note in check["notes"]
+    ] == [(asked, "unrequested", extra, "not_requested") for extra in EXTRAS]
+    # Unrequested work is a note. It asks nobody anything and stops nothing.
+    assert check["contradictions"] == []
     assert not tree.db.execute("SELECT id FROM registry_text_checks")
 
 
@@ -553,9 +572,9 @@ async def test_work_the_owner_cancelled_is_unrequested(tree):
     answer = flag(item, addition(EXTRAS[0], cancelled, source=withdrawn))
     check = finish_scope(tree, job, [*compared, answer])["decision_check"]
     assert (check["status"], check["scope"]["status"]) == ("ran", "ran")
-    [hit] = check["contradictions"]
-    assert (hit["relation"], hit["decision_id"]) == ("unrequested", withdrawn)
-    assert (hit["text_clause"], hit["decision_clause"]) == (EXTRAS[0], cancelled)
+    [note] = check["notes"]
+    assert (note["relation"], note["decision_id"]) == ("unrequested", withdrawn)
+    assert note["text_clause"] == EXTRAS[0]
 
 
 async def test_the_request_is_the_ticket_and_every_ticket_above_it(tree):
@@ -577,8 +596,8 @@ async def test_the_request_is_the_ticket_and_every_ticket_above_it(tree):
     answer = flag(item, addition(EXTRAS[0], source=on_epic))
     check = finish_scope(tree, job, [*compared, answer])["decision_check"]
     assert check["scope"] == {"status": "ran", "reason": "", "tickets": [CHILD, EPIC]}
-    [hit] = check["contradictions"]
-    assert (hit["decision_id"], hit["text_clause"]) == (on_epic, EXTRAS[0])
+    [note] = check["notes"]
+    assert (note["decision_id"], note["text_clause"]) == (on_epic, EXTRAS[0])
 
     _, [item] = split(submit_scope(tree, MATCHING, ticket="ENG-3"))
     assert set(prompt(item)["request"]) == {on_epic, on_child, linked, below}
@@ -588,8 +607,8 @@ async def test_the_request_is_the_ticket_and_every_ticket_above_it(tree):
 async def test_no_ticket_is_not_a_pass(tree, ticket):
     await record(tree, body=REQUEST, ticket=CHILD)
     check = unscoped(tree, ticket=ticket)
-    assert (check["status"], check["reason"], check["checked"]) == ("not_run", "no_ticket", 1)
-    assert (check["total"], check["complete"]) == (1, False)
+    # The ticket is unknown, so its scope is not a pass. The decisions were still compared.
+    assert (check["status"], check["reason"], check["complete"]) == ("ran", "", True)
     assert check["scope"] == not_run("no_ticket")
 
 
@@ -599,7 +618,7 @@ async def test_a_ticket_with_no_owner_record_is_not_a_pass(tree):
     await record(tree, author=OTHER, body=EXTRAS[0], ticket=EPIC)
     check = unscoped(tree)
     assert check["scope"] == not_run("no_owner_request", CHILD, EPIC)
-    assert (check["status"], check["contradictions"]) == ("not_run", [])
+    assert (check["status"], check["contradictions"]) == ("ran", [])
 
 
 async def test_an_unknown_parent_is_not_no_parent(tree):
@@ -607,7 +626,7 @@ async def test_an_unknown_parent_is_not_no_parent(tree):
     await record(tree, body=REQUEST, ticket="ENG-6")
     imported(tree, issue("ENG-6", "ENG-5"))
     check = unscoped(tree, ticket="ENG-6")
-    assert (check["status"], check["scope"]) == ("not_run", not_run("parent_unresolved", "ENG-6"))
+    assert (check["status"], check["scope"]) == ("ran", not_run("parent_unresolved", "ENG-6"))
 
     # The parent arrives, itself waiting on its own parent.
     imported(tree, issue("ENG-5", "ENG-4"))
@@ -651,7 +670,7 @@ async def test_a_whole_number_confidence_is_accepted(tree, confidence):
     found = {**addition(EXTRAS[0], source=asked), "confidence": confidence}
     check = finish_scope(tree, job, [*compared, flag(item, found)])["decision_check"]
     assert (check["status"], check["scope"]["status"]) == ("ran", "ran")
-    assert [hit["confidence"] for hit in check["contradictions"]] == [confidence]
+    assert [note["text_clause"] for note in check["notes"]] == [EXTRAS[0]]
 
 
 @pytest.mark.parametrize(
@@ -671,9 +690,8 @@ async def test_an_unquoted_addition_is_dropped_and_the_check_is_incomplete(tree,
     good = addition(EXTRAS[1], source=asked)
     answer = flag(item, good, {**addition(EXTRAS[0], source=asked), **bad})
     check = insist(tree, job, [*compared, answer], finish_scope)["decision_check"]
-    assert (check["status"], check["reason"]) == ("not_run", "judge_error")
     assert check["scope"] == not_run("judge_error", CHILD, EPIC)
-    assert [hit["text_clause"] for hit in check["contradictions"]] == [EXTRAS[1]]
+    assert [note["text_clause"] for note in check["notes"]] == [EXTRAS[1]]
 
 
 @pytest.mark.parametrize(
@@ -685,7 +703,7 @@ async def test_an_unreadable_scope_answer_is_not_a_pass(tree, text):
     compared, [item] = split(job)
     answer = {"work_id": item["work_id"], "text": text}
     check = insist(tree, job, [*compared, answer], finish_scope)["decision_check"]
-    assert (check["status"], check["scope"]["status"]) == ("not_run", "not_run")
+    assert (check["status"], check["scope"]["status"]) == ("ran", "not_run")
 
 
 async def test_a_returned_scope_answer_can_be_corrected(tree):
@@ -698,7 +716,7 @@ async def test_a_returned_scope_answer_can_be_corrected(tree):
     answer = flag(item, addition(EXTRAS[0], source=asked))
     check = finish_scope(tree, job, [answer])["decision_check"]
     assert (check["status"], check["reasons"]) == ("ran", [])
-    assert [hit["text_clause"] for hit in check["contradictions"]] == [EXTRAS[0]]
+    assert [note["text_clause"] for note in check["notes"]] == [EXTRAS[0]]
 
 
 async def test_a_scope_correction_keeps_the_additions_already_accepted(tree):
@@ -712,7 +730,7 @@ async def test_a_scope_correction_keeps_the_additions_already_accepted(tree):
     answer = flag(item, addition(EXTRAS[0], source=asked))
     check = finish_scope(tree, job, [answer])["decision_check"]
     assert (check["status"], check["reasons"]) == ("ran", [])
-    assert [hit["text_clause"] for hit in check["contradictions"]] == [EXTRAS[1], EXTRAS[0]]
+    assert [note["text_clause"] for note in check["notes"]] == [EXTRAS[1], EXTRAS[0]]
 
 
 async def test_a_citation_correction_keeps_the_sentences_already_accepted(tree):
@@ -757,8 +775,7 @@ async def test_a_failed_scope_answer_keeps_the_decision_findings(tree):
     finish_scope(tree, job, [respond(compare, {decision: reverse()})])
     failed = {"work_id": scope["work_id"], "error": "timeout"}
     check = finish_scope(tree, job, [failed])["decision_check"]
-    assert (check["status"], check["reason"], check["checked"]) == ("not_run", "judge_timeout", 1)
-    assert (check["total"], check["complete"]) == (1, False)
+    assert (check["status"], check["reason"], check["checked"]) == ("ran", "", 1)
     assert check["scope"] == not_run("judge_timeout", CHILD, EPIC)
     assert [hit["relation"] for hit in check["contradictions"]] == ["reverses"]
 
@@ -781,7 +798,7 @@ async def test_every_part_of_a_long_text_is_compared_with_the_whole_request(tree
     assert finish_scope(tree, job, [*compared, *answers[:1]])["state"] == "running"
     check = finish_scope(tree, job, answers[1:])["decision_check"]
     assert check["status"] == "ran"
-    assert [hit["text_clause"] for hit in check["contradictions"]] == [EXTRAS[0]]
+    assert [note["text_clause"] for note in check["notes"]] == [EXTRAS[0]]
 
 
 def read_in_fragments(reg, job, answers, *, actor, later):
@@ -805,26 +822,25 @@ def read_in_fragments(reg, job, answers, *, actor, later):
 async def test_the_judge_reads_exact_words_and_only_their_typist_is_quoted_them(tree):
     """dec_f96be3e93103: the judge gets the exact wording, whoever typed it and whatever its token."""
     nobody = Actor("agent", AGENT.sub, "example-model")
-    asked = await record(tree, ticket=CHILD, body=REQUEST)
-    tree.db.execute("UPDATE registry_decisions SET plain_title = 'Measure the helper'")
+    asked = await record(tree)
+    tree.db.execute("UPDATE registry_decisions SET plain_title = 'Keep old copies'")
 
     def finding(actor):
-        job = submit_scope(tree, EXTRAS[0], actor=actor)
-        compared, [item] = split(job)
-        assert REQUEST in prompt(item)["request"][asked]["text"]
-        assert REQUEST in job["pending_work"][0]["prompt"]
+        job = submit_scope(tree, PLAN, actor=actor)
+        [item] = job["pending_work"]
+        assert RULE in prompt(item)["decisions"][asked]
         assert "Quote them only in this answer" in " ".join(item["prompt"].split())
-        answers = [*compared, flag(item, addition(EXTRAS[0], source=asked))]
+        answers = [respond(item, {asked: reverse()})]
         check = finish_scope(tree, job, answers, actor=actor)["decision_check"]
         assert (check["status"], check["checked"], check["reasons"]) == ("ran", 1, [])
         [hit] = check["contradictions"]
-        assert (hit["decision_id"], hit["text_clause"]) == (asked, EXTRAS[0])
+        assert (hit["decision_id"], hit["text_clause"]) == (asked, PLAN)
         return hit
 
-    assert finding(AGENT)["decision_clause"] == ASKED
+    assert finding(AGENT)["decision_clause"] == RULE
     hidden = finding(nobody)
     assert hidden["decision_clause"] == wording.HIDDEN
-    assert hidden["decision_title"] == "Measure the helper"
+    assert hidden["decision_title"] == "Keep old copies"
 
     # Another person typed it, or nobody knows who did: judged in full, quoted to neither.
     for typist in (OTHER.sub, ""):
@@ -834,15 +850,16 @@ async def test_the_judge_reads_exact_words_and_only_their_typist_is_quoted_them(
 
 async def test_a_later_result_page_quotes_the_typist_alone(tree):
     nobody = Actor("agent", AGENT.sub, "example-model")
-    asked = await record(tree, ticket=CHILD, body=REQUEST)
+    rule = RULE + " Every copy counts." * 20
+    asked = await record(tree, body=rule)
     # Whoever finished the check, each reader gets what that reader may read.
     for actor, later in product((AGENT, nobody), repeat=2):
-        job = submit_scope(tree, EXTRAS[0])
-        compared, [item] = split(job)
-        answers = [*compared, flag(item, addition(EXTRAS[0], source=asked))]
+        job = submit_scope(tree, PLAN)
+        [item] = job["pending_work"]
+        answers = [respond(item, {asked: reverse(existing=rule)})]
         [hit] = read_in_fragments(tree, job, answers, actor=actor, later=later)
-        assert hit["decision_clause"] == (ASKED if later is AGENT else wording.HIDDEN)
-        assert (REQUEST in json.dumps(hit)) == (later is AGENT)
+        assert hit["decision_clause"] == (rule if later is AGENT else wording.HIDDEN)
+        assert (RULE in json.dumps(hit)) == (later is AGENT)
 
 
 def edit_payload(reg, change):
@@ -922,7 +939,7 @@ async def test_flags_the_agent_records_the_judge_confirms(reg):
     }
     answers = [compatible(compared), respond(item, verdicts)]
     result = complete(reg, job, answers)["decision_check"]
-    assert (result["reason"], result["checked"], result["contradictions"]) == ("no_ticket", 1, [])
+    assert (result["reason"], result["checked"], result["contradictions"]) == ("", 1, [])
     [flag] = result["agent_requirements"]
     assert (flag["decision_id"], flag["text_clause"]) == (agents, clause)
     assert flag["decision_title"]
@@ -1047,7 +1064,8 @@ async def test_agent_requirements_page_after_contradictions(reg):
     """Every row fits only alone, so each page moves the shared offset by one."""
     owned = await record(reg)
     agents = [await record(reg, author=AGENT, body=f"Agent choice {n}.") for n in range(3)]
-    text = "\n\n".join(f"The owner requires choice {n} ({key})." for n, key in enumerate(agents))
+    text = PLAN + "\n\n"
+    text += "\n\n".join(f"The owner requires choice {n} ({key})." for n, key in enumerate(agents))
 
     def one_row(page):
         check = page["decision_check"] or {}
@@ -1105,7 +1123,7 @@ async def test_a_result_stored_by_an_earlier_release_can_still_be_read(reg):
     stored = {"status": "ran", "reason": "", "checked": 1, "contradictions": []}
     reg.db.execute("UPDATE registry_text_checks SET payload = ?", (json.dumps({"result": stored}),))
     page = complete(reg, job, [])
-    assert page["decision_check"] == {**stored, "agent_requirements": []}
+    assert page["decision_check"] == {**stored, "agent_requirements": [], "notes": []}
 
 
 async def test_the_judge_is_told_that_a_ruling_s_reason_reaches_other_cases(reg):
@@ -1125,6 +1143,7 @@ async def test_the_judge_is_told_that_a_ruling_s_reason_reaches_other_cases(reg)
         "new_clause": "waits for the archive",
         "existing_clause": clause,
         "confidence": 0.9,
+        "screening": PROHIBITION,
     }
     done = complete(reg, job, [respond(item, {existing: verdict})])
     [found] = done["decision_check"]["contradictions"]

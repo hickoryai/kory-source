@@ -4,14 +4,21 @@ The judge reads the stored exact wording of every decision and always gets to
 rule: no clock runs while it works, a reply holds one task that fits its tool,
 and a faulty answer comes back with its fault. Exact words are quoted only in
 the result, and only to the person who typed them (dec_f96be3e93103).
+
+A check is small: the text is compared with the closest decisions only, in at most
+``MAX_BATCHES`` prompts for each part of it. Each conflict is then screened
+(``screening``), and only a large one is a finding. The rest are notes.
 """
 
 from __future__ import annotations
 
 import json
+import logging
+import math
 import re
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from datetime import UTC, datetime
 from functools import partial
@@ -20,13 +27,26 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from mira.registry import agent_requirements, wording
+from mira.registry import agent_requirements, check_override, screening, wording
 from mira.registry.access import AccessContext
 from mira.registry.conflicts import judge_statement, parse_judgment
 from mira.registry.decision_evidence import Evidence
 from mira.registry.model import Actor, NotFound, RegistryError
 from mira.registry.service import Registry
 
+logger = logging.getLogger(__name__)
+
+# The closest decisions a text is compared with. A person has hundreds, and most share
+# nothing with the text.
+MAX_DECISIONS = 24
+MAX_BATCHES = 2
+# With the owner's override on, only text about these is still compared, and only with
+# decisions about them.
+_PROTECTED = re.compile(
+    r"\b(?:access|permissions?|roles?|admins?|authori[sz]\w*|authenticat\w*|sign[- ]?in|logins?|"
+    r"secrets?|credentials?|passwords?|tokens?|keys?|prod(?:uction)?|approv\w*)\b",
+    re.I,
+)
 # An unfinished check is deleted this long after its last call. It never ends one.
 JOB_SECONDS = 2 * 60 * 60
 # Times a task goes back to the judge with its fault before it counts as failed.
@@ -59,7 +79,11 @@ Neither is another repository. A shared topic alone is no contradiction: when no
 submitted text does what the decision's own words or reason rule out, answer none.
 Return a JSON object keyed by decision ID. Use {"relation":"none"} for compatible decisions.
 For a contradiction also include "new_clause" and "existing_clause" as exact quotes from the two
-statements, and "confidence" as a number from zero to one. Include every decision ID."""
+statements, and "confidence" as a number from zero to one. Include every decision ID.
+"dates" says when each decision was made. When a later decision in this JSON itself asks for what
+the text does, name it as "newer_id" beside the clauses. Never name one that only shares the topic.
+"""
+    + screening.STEPS
     + _PRIVATE
 )
 _SCOPE_INSTRUCTIONS = (
@@ -196,6 +220,28 @@ def _batches(statements: dict[str, str], limit: int) -> list[dict[str, str]]:
     return batches
 
 
+def _stems(text: str) -> set[str]:
+    """The words of ``text``, cut so that "backup" and "backups" are one word."""
+    from mira.registry.service import _words
+
+    return {word.removesuffix("s")[:6] for word in _words(text)}
+
+
+def _closest(text: str, candidates: list[dict]) -> list[dict]:
+    """The decisions that share the most telling words with ``text``, closest first."""
+    mine = _stems(text)
+    shared = [mine & _stems(_statement(row)) for row in candidates]
+    common = Counter(word for words in shared for word in words)
+    scored = [
+        (sum(math.log(1 + len(candidates) / common[word]) for word in words), n)
+        for n, words in enumerate(shared)
+        if words
+    ]
+    # Of two equally close, the newer one: ``candidates`` are oldest first.
+    scored.sort(reverse=True)
+    return [candidates[n] for _, n in scored]
+
+
 def _sentence_batches(sentences: list[dict]) -> list[dict[str, dict]]:
     """Group the sentences to judge by size, each under its own id. None is cut."""
     batches: list[dict[str, dict]] = []
@@ -223,14 +269,14 @@ def _decision_check(
 ) -> dict:
     """The check object. ``ran`` only when every comparison and judgment was made.
 
-    Nothing selected, or anything left uncompared, is ``not_run``. ``complete``
-    says the same, so ``checked == total`` never reads as a finished check when
-    the scope comparison did not run or a cited record was not judged.
+    Nothing selected, or anything left uncompared, is ``not_run``. ``scope`` has a
+    status of its own: a ticket Kory Source does not know yet takes nothing away
+    from the comparison with past decisions.
     ``reasons`` lists every reason; ``reason`` is the first of them.
     """
     reasons = sorted(set(reasons))
     reason = reasons[0] if reasons else ""
-    complete = not reason and 0 < total == checked
+    complete = not reason and total == checked
     return {
         "status": "ran" if complete else "not_run",
         "reason": reason,
@@ -241,6 +287,9 @@ def _decision_check(
         "chain_trusted": chain_trusted,
         "contradictions": [],
         "agent_requirements": [],
+        "notes": [],
+        "left_out": 0,
+        "override": False,
         "scope": _scope_status(reason),
     }
 
@@ -331,25 +380,47 @@ def submit(
 
     _prune_expired_jobs(reg)
     job_id = "txt_" + uuid.uuid4().hex
-    candidates = reg.text_check_candidates(person, access)
-    sentences = agent_requirements.sentences(reg, text, access)
+    owned = reg.text_check_candidates(person, access)
+    override = check_override.active(reg.db, person)
     request: list[dict] = []
     tickets: list[str] = []
-    if candidates:
-        request, tickets, scope = _owner_request(reg, ticket.strip(), candidates, access)
+    sentences: list[dict] = []
+    if override:
+        check_override.record(reg.db, person, "text_check", ticket.strip() or evidence.session)
+        # Only what the override never covers is still compared.
+        guarded = [row for row in owned if _PROTECTED.search(_statement(row))]
+        candidates = _closest(text, guarded) if _PROTECTED.search(text) else []
+        scope = "override"
     else:
-        scope = "no_owner_decisions"
-        if not sentences:
-            return _result_page(job_id, _decision_check(reasons=[scope]), 0, bytes_left)
+        candidates = _closest(text, owned)
+        sentences = agent_requirements.sentences(reg, text, access)
+        if owned:
+            request, tickets, scope = _owner_request(reg, ticket.strip(), owned, access)
+        else:
+            scope = "no_owner_decisions"
+    if not (candidates or sentences or request):
+        nothing = _decision_check(reasons=[] if owned else [scope])
+        # With decisions, none shares a word with the text, or the owner's override is on.
+        nothing.update(override=override, left_out=len(owned), scope=_scope_status(scope, tickets))
+        return _result_page(job_id, nothing, 0, bytes_left)
     # The judge reads the exact stored words. Only ``_result`` quotes them, to their typist.
-    statements, same = _distinct(candidates)
     parts = _parts(text, _TEXT_PART_BYTES, _PART_OVERLAP_BYTES)
+    statements, same = _distinct(candidates[:MAX_DECISIONS])
+    batches = _batches(statements, _batch_bytes(parts))[:MAX_BATCHES]
+    compared = {key for batch in batches for key in batch}
+    compared.update(*(same.get(key, []) for key in compared))
+    chosen = [row for row in candidates if row["id"] in compared]
     payload = {
         "kind": kind,
         "parts": parts,
-        "batches": _batches(statements, _batch_bytes(parts)),
-        "same": same,
-        "decisions": {row["id"]: [row["author"], row["source_url"]] for row in candidates},
+        "batches": batches,
+        "same": {key: ids for key, ids in same.items() if key in compared},
+        "decisions": {row["id"]: [row["author"], row["source_url"]] for row in chosen},
+        "dates": {row["id"]: row["decided_at"] or row["created_at"] for row in chosen},
+        "left_out": len(owned) - len(chosen),
+        "ticket": ticket.strip(),
+        "session": evidence.session,
+        "override": override,
         "request": request,
         "scope": scope,
         "tickets": tickets,
@@ -397,6 +468,11 @@ def _verdicts(raw: str, before: dict, *, part: str, batch: dict[str, str]) -> di
             continue
         try:
             verdict = parse_judgment(answer[decision_id])
+            if verdict["relation"] != "none":
+                given = answer[decision_id]
+                verdict["screening"] = screening.read(given.get("screening"))
+                newer = given.get("newer_id")
+                verdict["newer_id"] = newer if newer in batch and newer != decision_id else ""
         except ValueError as exc:
             # The judge changed its answer, so the earlier one no longer stands.
             verdicts.pop(decision_id, None)
@@ -646,6 +722,7 @@ def work(
             )
         if not _open_count(payload, answers):
             result = _result(reg, payload, answers)
+            replaced = result.pop("replaced")
             page = _result_page(job_id, _for_reader(reg, result, actor), 0, bytes_left)
             if page["next_result_offset"] is None:
                 _delete_jobs(reg, [job_id])
@@ -663,12 +740,16 @@ def work(
                 reg.db.execute(
                     "DELETE FROM registry_text_check_answers WHERE job_id = ?", (job_id,)
                 )
-            return page
-        # Every call, a read of one fragment included, keeps the job.
-        reg.db.execute(
-            "UPDATE registry_text_checks SET deadline_at = ? WHERE id = ?",
-            (time.time() + JOB_SECONDS, job_id),
-        )
+        else:
+            # Every call, a read of one fragment included, keeps the job.
+            page = None
+            reg.db.execute(
+                "UPDATE registry_text_checks SET deadline_at = ? WHERE id = ?",
+                (time.time() + JOB_SECONDS, job_id),
+            )
+    if page is not None:
+        _mark_replaced(reg, replaced, actor, access)
+        return page
     return _work_page(job_id, payload, answers, bytes_left, fragment_offset)
 
 
@@ -713,7 +794,12 @@ def _tasks(payload: dict) -> Iterator[tuple[str, Callable[[], str]]]:
         return _SCOPE_INSTRUCTIONS + body(part, request=request)
 
     def compare(part: str, batch: dict[str, str]) -> str:
-        return _INSTRUCTIONS + body(part, decisions=batch)
+        dates = {
+            key: datetime.fromtimestamp(payload["dates"][key], UTC).isoformat(timespec="seconds")
+            for key in batch
+            if key in payload.get("dates", {})
+        }
+        return _INSTRUCTIONS + body(part, decisions=batch, dates=dates)
 
     for work_id, part, batch in _comparisons(payload):
         yield work_id, partial(compare, part, batch)
@@ -839,16 +925,19 @@ def _work_page(
 def _result_page(
     job_id: str, result: dict, offset: int, bytes_left: _BytesLeft, fragment_offset: int = 0
 ) -> dict:
-    # One offset walks both lists: contradictions first, then agent requirements.
-    # Results stored by an earlier release have no agent requirements.
-    found, flagged = result["contradictions"], result.get("agent_requirements", [])
-    hits = [*found, *flagged]
+    # One offset walks all lists: contradictions, then agent requirements, then notes.
+    # Results stored by an earlier release have only the first.
+    lists = {
+        name: result.get(name, []) for name in ("contradictions", "agent_requirements", "notes")
+    }
+    hits = [(name, row) for name, rows in lists.items() for row in rows]
     if offset and offset >= len(hits):
         raise RegistryError("invalid result_offset")
 
     def render(rows: list[dict], omitted: int) -> dict:
-        split = max(0, len(found) - offset)
-        flagged_left = min(omitted, len(flagged))
+        end = len(hits) - omitted
+        shown = [name for name, _ in hits[end - len(rows) : end]]
+        left = Counter(name for name, _ in hits[end:])
         return {
             "id": job_id,
             "state": "succeeded",
@@ -856,16 +945,17 @@ def _result_page(
             "pending_work_remaining": 0,
             "decision_check": {
                 **result,
-                "contradictions": rows[:split],
-                "agent_requirements": rows[split:],
+                **{
+                    name: [row for at, row in zip(shown, rows, strict=True) if at == name]
+                    for name in lists
+                },
             },
-            "contradictions_remaining": omitted - flagged_left,
-            "agent_requirements_remaining": flagged_left,
-            "next_result_offset": len(hits) - omitted if omitted else None,
+            **{f"{name}_remaining": left[name] for name in lists},
+            "next_result_offset": end if omitted else None,
         }
 
     return _fit_page(
-        islice(hits, offset, None),
+        (row for _, row in hits[offset:]),
         len(hits) - offset,
         render,
         _reply_room(bytes_left),
@@ -900,7 +990,10 @@ def _unrequested(payload: dict, answers: dict) -> tuple[list[dict], set[str]]:
 
 
 def _result(reg: Registry, payload: dict, answers: dict) -> dict:
-    """The finished check with the judge's exact quotes. Only ``_for_reader`` shows it."""
+    """The finished check with the judge's exact quotes. Only ``_for_reader`` shows it.
+
+    ``replaced`` lists each older decision with the newer one of the same person that won.
+    """
     metadata = payload["decisions"]
     # A record that repeats another's words shares its verdict.
     same = payload.get("same", {})
@@ -909,7 +1002,11 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
     # A job from an earlier release may name a record it never sent to the judge.
     incomplete = metadata.keys() - judged
     reasons = {"judge_error"} if incomplete else set()
+    if payload.get("scope") == "no_owner_decisions":
+        reasons.add("no_owner_decisions")
     hits = []
+    notes = []
+    replaced = []
     seen = set()
     for work_id, _, batch in _comparisons(payload):
         answer = answers[work_id]
@@ -932,8 +1029,13 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
             seen.add(key)
             for existing_id in (decision_id, *same.get(decision_id, [])):
                 author, source_url = metadata[existing_id]
-                hits.append(
+                outcome, newer = _screened(reg, payload, existing_id, verdict)
+                if outcome.step == "newer_word" and verdict["relation"] == "reverses":
+                    replaced.append((newer, existing_id))
+                (notes if outcome.action == "note" else hits).append(
                     {
+                        "action": outcome.action,
+                        "step": outcome.step,
                         "existing_id": existing_id,
                         "existing_clause": verdict["existing_clause"],
                         "relation": verdict["relation"],
@@ -948,7 +1050,6 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
     # Jobs stored by an earlier release have no scope comparison.
     if not unscoped and (absent := payload.get("scope", "no_ticket")):
         unscoped = {absent}
-    reasons |= unscoped
 
     cited = []
     for work_id, _ in _sentence_items(payload):
@@ -964,9 +1065,16 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
     )
     result["agent_requirements"] = agent_requirements.rows(reg.db, cited)
     result["scope"] = _scope_status(min(unscoped, default=""), payload.get("tickets", ()))
+    now = time.time()
+    ticket, session = payload.get("ticket", ""), payload.get("session", "")
     result["contradictions"] = [
         {
             "decision_id": hit["existing_id"],
+            "action": hit["action"],
+            "step": hit["step"],
+            "conflict_id": screening.open_question(
+                reg.db, hit["existing_id"], hit["text_clause"], ticket, session, now
+            ),
             "relation": hit["relation"],
             "confidence": hit["confidence"],
             "text_clause": hit["text_clause"],
@@ -975,6 +1083,63 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
             "author": hit["author"],
             "source_url": hit["source_url"],
         }
-        for hit in [*hits, *additions]
+        for hit in hits
     ]
+    # A note names the decision and the text. It quotes no one, so it needs no presentation.
+    result["notes"] = [
+        {
+            "decision_id": note["existing_id"],
+            "relation": note["relation"],
+            "text_clause": note["text_clause"],
+            "step": note.get("step", "not_requested"),
+        }
+        for note in [*notes, *additions]
+    ]
+    result["left_out"] = payload.get("left_out", 0)
+    result["override"] = payload.get("override", False)
+    result["replaced"] = replaced
+    logger.info(
+        "text check session=%s ticket=%s checked=%d left_out=%d override=%s findings=%s notes=%s",
+        session,
+        ticket,
+        result["checked"],
+        result["left_out"],
+        result["override"],
+        [(hit["existing_id"], hit["step"]) for hit in hits],
+        [(note["decision_id"], note["step"]) for note in result["notes"]],
+    )
     return result
+
+
+def _screened(
+    reg: Registry, payload: dict, existing_id: str, verdict: dict
+) -> tuple[screening.Outcome, str]:
+    """How one conflict ends, and the newer decision of the same person that settled it, if any."""
+    newer = verdict.get("newer_id", "")
+    dates, authors = payload.get("dates", {}), payload["decisions"]
+    if not (
+        newer in dates
+        and dates[newer] > dates.get(existing_id, math.inf)
+        and wording.identity(authors[newer][0]) == wording.identity(authors[existing_id][0])
+    ):
+        newer = ""
+    outcome = screening.screen(
+        verdict.get("screening"),
+        replaced=bool(newer),
+        answer=screening.answered(
+            reg.db, existing_id, verdict["new_clause"], payload.get("ticket", "")
+        ),
+        override=payload.get("override", False),
+    )
+    return outcome, newer
+
+
+def _mark_replaced(
+    reg: Registry, pairs: list[tuple[str, str]], actor: Actor, access: AccessContext
+) -> None:
+    """The newest word wins: the same person's older decision is marked replaced."""
+    for newer, older in dict.fromkeys(pairs):
+        try:
+            reg.supersede(newer, older, actor, access)
+        except RegistryError as exc:  # Someone already replaced or retired it.
+            logger.info("decision %s was not marked replaced by %s: %s", older, newer, exc)

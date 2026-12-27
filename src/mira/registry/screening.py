@@ -1,0 +1,187 @@
+"""The steps a possible conflict with a past decision goes through before a person sees it.
+
+A judge answers each step. ``screen`` then settles the conflict at the first step that
+ends it. Only what is left is worth a person's time, and only four things stop work:
+production data approval, access control, secrets, and an explicit prohibition by the
+owner that names the exact action. Everything else is a note.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+from typing import Any, Literal, NamedTuple, cast
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+logger = logging.getLogger(__name__)
+
+Action = Literal["note", "ask", "stop"]
+CONFLICT_PREFIX = "cfl_"
+
+STEPS = """Work through these steps for each conflict and give the answers as "screening":
+- "same_subject": true only when both statements rule on the same thing. Shared words, a shared
+  feature name or a shared topic are not enough.
+- "standing_rule": true when the existing statement is a lasting rule. False for a one-time pick,
+  such as a card tap that filed one ticket, approved one plan or merged one change.
+- "both_hold": true when a person could follow both statements at once, so the new one refines
+  the existing one or adds to it.
+- "prohibits_exact_action": true only when the existing statement explicitly forbids an action by
+  name and the new statement does that same action.
+- "protected": "production_data" when the existing statement requires approval before production
+  data is changed, "access_control" when it limits who may do or see something, "secrets" when it
+  protects credentials or keys, and the new statement breaks it. Otherwise "none".
+- "stakes": a list of what a wrong choice would cost: "money", "access", "safety", "data",
+  "hard_to_undo". An empty list when it could simply be changed back."""
+
+
+class Screening(BaseModel):
+    """A judge's answer to each step."""
+
+    model_config = ConfigDict(strict=True)
+
+    same_subject: bool
+    standing_rule: bool
+    both_hold: bool
+    prohibits_exact_action: bool
+    protected: Literal["none", "production_data", "access_control", "secrets"]
+    stakes: list[Literal["money", "access", "safety", "data", "hard_to_undo"]]
+
+
+class Outcome(NamedTuple):
+    action: Action
+    step: str  # The step that ended it.
+
+
+def read(value: Any) -> dict:
+    """The validated steps. Raises ``ValueError`` when one is missing or not valid."""
+    try:
+        return Screening.model_validate(value).model_dump()
+    except ValidationError as exc:
+        field = ".".join(map(str, exc.errors()[0]["loc"])) or "it"
+        raise ValueError(f'"screening": {field} is missing or not valid') from None
+
+
+def screen(
+    steps: dict | None, *, replaced: bool = False, answer: str = "", override: bool = False
+) -> Outcome:
+    """What happens to one conflict, and at which step that was settled.
+
+    ``replaced``: the same person has a newer recorded decision that asks for this.
+    ``answer``: what a person already answered to this conflict. ``override``: the
+    owner switched the decision checks off, which never covers protected things.
+    A conflict nobody screened is shown and stops nothing.
+    """
+    if steps is None:
+        return Outcome("note" if override or answer else "ask", "not_screened")
+    if not steps["same_subject"]:
+        return Outcome("note", "other_subject")
+    if not steps["standing_rule"]:
+        return Outcome("note", "one_time_pick")
+    if steps["both_hold"]:
+        return Outcome("note", "both_hold")
+    if replaced:
+        return Outcome("note", "newer_word")
+    if steps["protected"] != "none":
+        return Outcome("stop", cast(str, steps["protected"]))
+    if answer and answer != "keep":
+        return Outcome("note", "answered")
+    if override:
+        return Outcome("note", "override")
+    if steps["prohibits_exact_action"]:
+        return Outcome("stop", "prohibition")
+    if answer:
+        return Outcome("note", "answered")
+    if steps["stakes"]:
+        return Outcome("ask", "large")
+    return Outcome("note", "small")
+
+
+# --- What was decided about a conflict -------------------------------------------
+
+
+def save(db: Any, object_id: str, existing_id: str, outcome: Outcome, now: float) -> None:
+    """Keep the outcome of a pair of records. The notes stay here, also when nothing is shown."""
+    logger.info(
+        "decision conflict %s with %s: %s (%s)",
+        object_id,
+        existing_id,
+        outcome.action,
+        outcome.step,
+    )
+    db.execute(
+        "INSERT INTO registry_conflict_screens (object_id, existing_id, action, step, screened_at) "
+        "VALUES (?, ?, ?, ?, ?) ON CONFLICT (object_id, existing_id) DO UPDATE SET "
+        "action = excluded.action, step = excluded.step, screened_at = excluded.screened_at",
+        (object_id, existing_id, outcome.action, outcome.step, now),
+    )
+
+
+def stops(db: Any, object_id: str) -> dict[str, str]:
+    """The records whose conflict with ``object_id`` stops work, each with its step."""
+    rows = db.execute(
+        "SELECT existing_id, step FROM registry_conflict_screens WHERE object_id = ? AND action = 'stop'",
+        (object_id,),
+    )
+    return {row[0]: row[1] for row in rows}
+
+
+def conflict_id(existing_id: str, clause: str) -> str:
+    """One name for the same words against the same decision, whichever text they are in."""
+    words = " ".join(clause.lower().split())
+    return CONFLICT_PREFIX + hashlib.sha256(f"{existing_id}\0{words}".encode()).hexdigest()[:24]
+
+
+def open_question(
+    db: Any, existing_id: str, clause: str, ticket: str, session: str, now: float
+) -> str:
+    """Name a conflict a person may answer. An earlier answer to it stays."""
+    key = conflict_id(existing_id, clause)
+    db.execute(
+        "INSERT INTO registry_conflict_settlements "
+        "(id, existing_id, ticket, session, choice, answered_by, answered_at, created_at) "
+        "VALUES (?, ?, ?, ?, '', '', 0, ?) ON CONFLICT (id) DO NOTHING",
+        (key, existing_id, ticket.upper(), session, now),
+    )
+    return key
+
+
+def settle(
+    db: Any,
+    existing_id: str,
+    clause: str,
+    ticket: str,
+    session: str,
+    choice: str,
+    by: str,
+    now: float,
+) -> None:
+    key = open_question(db, existing_id, clause, ticket, session, now)
+    answer(db, key, choice, by, now)
+
+
+def answer(db: Any, key: str, choice: str, by: str, now: float) -> None:
+    db.execute(
+        "UPDATE registry_conflict_settlements SET choice = ?, answered_by = ?, answered_at = ? "
+        "WHERE id = ?",
+        (choice, by, now, key),
+    )
+
+
+def question(db: Any, key: str) -> dict | None:
+    rows = db.execute(
+        "SELECT existing_id, choice FROM registry_conflict_settlements WHERE id = ?", (key,)
+    )
+    return {"existing_id": rows[0][0], "choice": rows[0][1]} if rows else None
+
+
+def answered(db: Any, existing_id: str, clause: str, ticket: str = "") -> str:
+    """A person's newest answer to this conflict: the same words, or the same ticket. Or ''."""
+    # Without an exact quote nothing says that the words are the same.
+    key = conflict_id(existing_id, clause) if clause.strip() else ""
+    rows = db.execute(
+        "SELECT choice FROM registry_conflict_settlements WHERE existing_id = ? AND choice <> '' "
+        "AND (id = ? OR (ticket <> '' AND ticket = ?)) ORDER BY answered_at DESC LIMIT 1",
+        (existing_id, key, ticket.upper()),
+    )
+    return rows[0][0] if rows else ""

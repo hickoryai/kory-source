@@ -34,6 +34,7 @@ from mira.db import naming
 from mira.registry import (
     agent_network,
     call_timing,
+    check_override,
     compact_results,
     guidance,
     jev,
@@ -263,12 +264,16 @@ TOOLS = [
     ),
     _tool(
         "check_text_decisions",
-        "Check a ticket or plan against every live decision and recorded statement of the "
-        "verified session's owner that the caller may read, from any session. Pass ticket (such as "
+        "Compare a ticket or plan with the past decisions of the verified session's owner that "
+        "are closest to it. Never needed before work the owner asked for: file that at once. "
+        "contradictions holds only large conflicts, each with an action: ask is worth one short "
+        "question, stop breaks a protected rule or an explicit prohibition. notes holds every "
+        "conflict that was screened out, with the step that ended it. Neither notes nor a check "
+        "that did not finish hold up any work. Pass ticket (such as "
         "ENG-123) to also report work that the owner's records on that ticket and the tickets "
-        "above it do not ask for, as relation unrequested. For text not filed yet, pass the ticket "
+        "above it do not ask for, as notes with relation unrequested. For text not filed yet, pass the ticket "
         "it would belong to. scope says whether that comparison ran. "
-        "Only status=ran is a complete check: checked of total decisions were compared, and "
+        "checked of total decisions were compared, and left_out were further from the text. "
         "not_run is unchecked, never a pass. "
         "agent_requirements lists agent-authored records the text cites as requirements, as the "
         "submitting client judged from each sentence that names one. "
@@ -293,7 +298,7 @@ TOOLS = [
         "whose last answer was not accepted: read the fault and answer it again. Report error "
         "only when you cannot judge. A later answer replaces it only while state is running, and an "
         "error on the last open task ends the check. Pass next_result_offset "
-        "as result_offset to read the next page of contradictions and agent_requirements. "
+        "as result_offset to read the next page of contradictions, agent_requirements and notes. "
         "If item_fragment has "
         "a next_offset, pass it as fragment_offset with the same result_offset (if any) "
         "and concatenate the fragment text before decoding the item.",
@@ -556,11 +561,11 @@ TOOLS = [
     ),
     _tool(
         "resolve_conflict",
-        "A person answers an open conflict on one record. keep retires the new record "
-        "(reason conflicts_with_existing). supersede replaces the existing record with "
-        "it, with decided_by set to the person. defer leaves both as they are. The "
-        "answer binds to that record's session only. Refused for agent tokens and for "
-        "the author.",
+        "A person answers an open conflict. id is the record, or the conflict_id a text check "
+        "returned. keep retires the new record (reason conflicts_with_existing). supersede "
+        "replaces the existing record with it, with decided_by set to the person. defer leaves "
+        "both as they are. Every answer is kept, so the same conflict is never asked again. "
+        "Refused for agent tokens and for the author.",
         {
             "id": _STR,
             "choice": {"type": "string", "enum": ["keep", "supersede", "defer"]},
@@ -569,12 +574,21 @@ TOOLS = [
     ),
     _tool(
         "session_conflicts",
-        "Does this session hold a conflict that still blocks push? True until this "
-        "session's conflicting record is answered keep or supersede. Defer lets the session "
-        "continue editing, but push and gh pr create stay blocked. A second session "
-        "does not inherit the answer. Call before git push or gh pr create.",
+        "The large conflicts of this session with past decisions. unresolved is true, and blocks "
+        "push, only for an unanswered conflict with production data approval, access control, "
+        "secrets or an explicit prohibition. Every other conflict is information.",
         {"session": _STR},
         ["session"],
+    ),
+    _tool(
+        "override_decision_checks",
+        "The owner's switch that lets their own work past every decision check, in force at once "
+        "until they turn it back on. Set on only when the owner asked for exactly that in this "
+        "session: the gateway must forward their typed message. minutes turns the checks back on "
+        "by itself. Without on, returns the switch and its recorded uses. Production data "
+        "approval, access control and secrets stay enforced.",
+        {"on": _BOOL, "minutes": {"type": "integer", "minimum": 1}},
+        [],
     ),
     _tool(
         "conflict_prompt_counts",
@@ -1209,7 +1223,26 @@ async def _call_tool(
             )
         )
     if name == "session_conflicts":
-        return await _on_thread(reg.session_conflicts, str(args.get("session") or ""), access)
+        return await _on_thread(
+            reg.session_conflicts,
+            str(args.get("session") or ""),
+            access,
+            check_override.person_of(actor),
+        )
+    if name == "override_decision_checks":
+        if "on" not in args:
+            person = check_override.person_of(actor)
+            return await _on_thread(check_override.state, reg.db, person)
+        return await _on_thread(
+            functools.partial(
+                check_override.set_in_chat,
+                reg.db,
+                args["on"],
+                actor,
+                evidence,
+                minutes=args.get("minutes"),
+            )
+        )
     if name == "conflict_prompt_counts":
         return await _on_thread(reg.conflict_prompt_counts)
     if name == "put_work":

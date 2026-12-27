@@ -78,6 +78,16 @@ def _take_over(db: RegistryDB) -> str:
     return owner
 
 
+ACCESS_RULE = {
+    "same_subject": True,
+    "standing_rule": True,
+    "both_hold": False,
+    "prohibits_exact_action": False,
+    "protected": "access_control",
+    "stakes": [],
+}
+
+
 class Judge:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
@@ -93,6 +103,7 @@ class Judge:
                 "new_clause": NEW_CLAUSE,
                 "existing_clause": OLD_CLAUSE,
                 "confidence": 0.9,
+                "screening": ACCESS_RULE,
             }
         return {"relation": "none", "new_clause": "", "existing_clause": "", "confidence": 0.9}
 
