@@ -302,16 +302,19 @@ async def repository_review_pass(
                 comment.body = f"[{rule_id}] authz lens: {level}\n\n{comment.body}"
             else:
                 continue
-            if rule_id in pack.human_decision_checks or comment.decision_required:
-                # A person must decide it before merge: a Blocker, never a note.
-                comment.decision_required = True
+            # Only the operator's rule pack says that a person must decide before merge.
+            comment.decision_required = rule_id in pack.human_decision_checks
+            if comment.decision_required:
                 comment.suggestion = None
                 comment.agent_prompt = None
             comment.category = pack.category
             accepted.append(comment)
         result.comments = accepted
         findings = convert_to_review_comments(
-            result, valid_paths={file.path for file in files}, diff_files=files
+            result,
+            valid_paths={file.path for file in files},
+            diff_files=files,
+            decisions_block=True,
         )
         for finding in findings:
             finding.source_pass = REPOSITORY_CHECK_PASS

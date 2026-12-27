@@ -56,25 +56,14 @@ SUBMIT_REVIEW_TOOL = {
                                 "description": (
                                     "Imperative fix instructions for the LLM that will apply them. "
                                     "Name the file and line, the expected behavior, and one way to "
-                                    "verify. No courtesy prose. No triple-backtick fences. If a "
-                                    "person must decide before merge (product behavior, a risky "
-                                    "migration, security policy, or ambiguous intent), set "
-                                    "decision_required and say what must be decided; never "
-                                    "label it 'HUMAN ATTENTION:'. Start with a line "
-                                    "'HUMAN ATTENTION:' only for information that does not "
-                                    "block. Never use either about how the reviewer sorts or "
+                                    "verify. No courtesy prose. No triple-backtick fences. When "
+                                    "a person may want to decide something (product behavior, a "
+                                    "migration, ambiguous intent), start with a line "
+                                    "'HUMAN ATTENTION:' and say what. That is a note and never "
+                                    "blocks. Never use it about how the reviewer sorts or "
                                     "prints decisions (decision rows, verdict names, the "
                                     "Decisions section); file an ordinary finding instead. "
                                     "Never ask a person to choose a cap or a limit."
-                                ),
-                            },
-                            "decision_required": {
-                                "type": "boolean",
-                                "description": (
-                                    "True when this change cannot proceed until a person "
-                                    "decides (an owner's ruling is missing or the change "
-                                    "departs from one). The finding is always a Blocker. "
-                                    "Leave false for information a person may want to know."
                                 ),
                             },
                             "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
@@ -90,9 +79,7 @@ SUBMIT_REVIEW_TOOL = {
                                 "type": ["string", "null"],
                                 "description": (
                                     "The same fix as one plain-text paragraph: file, line, "
-                                    "expected behavior, and how to verify. With "
-                                    "decision_required, say what a person must decide and "
-                                    "that the agent must not change it until then."
+                                    "expected behavior, and how to verify."
                                 ),
                             },
                         },

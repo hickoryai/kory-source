@@ -176,12 +176,16 @@ def convert_to_review_comments(
     response: LLMReviewResponse,
     valid_paths: set[str] | None = None,
     diff_files: list[FileDiff] | None = None,
+    *,
+    decisions_block: bool = False,
 ) -> list[ReviewComment]:
     """Convert LLM response comments to ReviewComment models.
 
     Filters out comments with hallucinated file paths if valid_paths is provided.
     When diff_files is given, validates existing_code against actual hunk content,
     checks for no-op suggestions, and ensures line numbers are within diff ranges.
+    ``decision_required`` counts only with ``decisions_block``, where the operator's own
+    configuration set it. A model cannot stop a merge for a missing decision.
     """
     hunk_index: dict[str, str] = (
         {f.path: extract_hunk_lines(f) for f in diff_files} if diff_files else {}
@@ -192,7 +196,7 @@ def convert_to_review_comments(
     result: list[ReviewComment] = []
 
     for c in response.comments:
-        if c.decision_required:
+        if c.decision_required and decisions_block:
             # A finding a person must decide is never dropped for its place;
             # finish_review anchors it on a diff line.
             result.append(

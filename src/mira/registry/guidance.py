@@ -21,6 +21,7 @@ from functools import cache
 from importlib.resources import files
 from typing import Any
 
+from mira.registry import screening
 from mira.registry.access import AccessContext, CorpusPolicy, context_for_actor, current_policy
 from mira.registry.agent_keys import repo_allowed
 from mira.registry.model import Actor
@@ -31,6 +32,7 @@ logger = logging.getLogger(__name__)
 PACKAGE_REVISION = "v1"
 UNKNOWN = "unknown"
 _APPROVAL = "{{approval}}"
+_SCREENING = "{{screening}}"
 _REPO = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+")
 # These answer only from the approved corpus, for a repository the policy lists.
 _CORPUS_TOOLS = frozenset({"ask_source_question", "explain_pr_decisions"})
@@ -50,7 +52,10 @@ def _with_approval(name: str, indent: str = "") -> str:
 
 def review_instructions() -> str:
     """The automatic reviewer's prompt. The approval rule sits in a numbered list."""
-    return _with_approval("review.md", indent="   ")
+    text = _with_approval("review.md", indent="   ")
+    if text.count(_SCREENING) != 1:
+        raise ValueError("Incomplete guidance package: review.md")
+    return text.replace(_SCREENING, screening.STEPS)
 
 
 @cache

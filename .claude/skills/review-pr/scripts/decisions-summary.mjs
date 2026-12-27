@@ -1,9 +1,10 @@
 // Format the Decisions section.
 // The investigate review mode classifies. This script prints one short
-// plain-language note per behavior change, and the same change once more as a
-// Blocker under the section. Neither names registry ids or verdicts, and a
-// change a person asked for prints nothing. Kory Source's automatic review
-// posts its own inline Blockers, so it keeps only the section.
+// plain-language note per behavior change. A change that breaks a protected rule
+// or does what a person explicitly prohibited prints once more as a Blocker under
+// the section. Neither names registry ids or verdicts, and a change a person asked
+// for prints nothing. Kory Source's automatic review posts its own inline
+// Blockers, so it keeps only the section.
 
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -11,6 +12,7 @@ import { pathToFileURL } from "node:url";
 const UNCHECKED = "Decisions were not checked.";
 const CONFLICT_VERDICTS = new Set(["contradicted-without-approval"]);
 const NEW_BEHAVIOR_VERDICTS = new Set(["extrapolates", "extrapolated-without-approval"]);
+const PROTECTED = new Set(["production_data", "access_control", "secrets"]);
 const VERDICT_WORDS =
   /\b(?:contradicted-without-approval|extrapolated-without-approval|changed-with-approval|implicitly-superseded)\b/g;
 const REGISTRY_ID = /\b(?:reg|dec|cpt|evd|doc)_[A-Za-z0-9_]+/g;
@@ -44,7 +46,7 @@ export function formatDecisions(input) {
   const taken = new Set(conflicts.map((note) => note.key));
   additions = additions.filter((note) => !taken.has(note.key));
   const notes = [...conflicts.map(conflictNote), ...additions.map(additionNote)];
-  const findings = [...conflicts.map(conflictBlocker), ...additions.map(additionBlocker)];
+  const findings = conflicts.filter((note) => note.stops).map(conflictBlocker);
   const lines = ["## Decisions", ""];
   if (notes.length === 0) lines.push("No decision changes.");
   else lines.push(notes.join("\n\n"));
@@ -65,6 +67,15 @@ function isNewBehavior(row) {
   return row.requested !== true && row.approval !== "human";
 }
 
+// Whether the reviewer's steps say that this row stops the merge. A row without them is a note.
+function stops(row) {
+  const steps = field(row.screening);
+  if (steps.same_subject !== true || steps.standing_rule !== true || steps.both_hold !== false) {
+    return false;
+  }
+  return PROTECTED.has(steps.protected) || steps.prohibits_exact_action === true;
+}
+
 function mergeConflict(notes, row) {
   const change = behavior(row);
   const source = earlierOf(row);
@@ -77,11 +88,17 @@ function mergeConflict(notes, row) {
         note.earlier.push(earlier);
       }
       note.chooser = betterChooser(note.chooser, conflictChooser(row));
+      if (stops(row) && !note.stops) {
+        note.stops = true;
+        note.place = clean(row.file_anchor);
+      }
       return;
     }
   }
-  const place = clean(row.file_anchor);
-  notes.push({ key, behavior: change, earlier: [earlier], chooser: conflictChooser(row), place });
+  notes.push({
+    key, behavior: change, earlier: [earlier], chooser: conflictChooser(row),
+    place: clean(row.file_anchor), stops: stops(row),
+  });
 }
 
 function mergeAddition(notes, row) {
@@ -95,14 +112,12 @@ function mergeAddition(notes, row) {
       return;
     }
   }
-  const place = clean(row.file_anchor);
-  notes.push({
-    key, behavior: change, chooser: additionChooser(row), closest: near ? [near] : [], place,
-  });
+  notes.push({ key, behavior: change, chooser: additionChooser(row), closest: near ? [near] : [] });
 }
 
 function conflictNote(note) {
-  const title = "ℹ️ Decision note (blocks the merge until settled)";
+  const effect = note.stops ? "blocks the merge until settled" : "for information, does not block";
+  const title = `ℹ️ Decision note (${effect})`;
   return [title, ...conflictFacts(note)].join(HARD_BREAK);
 }
 
@@ -124,7 +139,7 @@ function conflictBlocker(note) {
 }
 
 function additionNote(note) {
-  const title = "ℹ️ New behavior nobody asked for (blocks the merge until settled)";
+  const title = "ℹ️ New behavior nobody asked for (for information, does not block)";
   return [title, ...additionFacts(note)].join(HARD_BREAK);
 }
 
@@ -134,15 +149,6 @@ function additionFacts(note) {
     `Chosen by: ${note.chooser || "not recorded"}`,
     ...note.closest.map((text) => `Closest thing a person asked for: ${text}`),
   ];
-}
-
-function additionBlocker(note) {
-  return blocker(
-    note,
-    "New behavior nobody asked for",
-    additionFacts(note),
-    "Remove this behavior, or have a person decide to keep it.",
-  );
 }
 
 function blocker(note, title, facts, remedy) {
