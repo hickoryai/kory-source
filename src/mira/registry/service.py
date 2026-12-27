@@ -3390,8 +3390,8 @@ class Registry:
         """The open conflicts of ``session``, and whether one of them blocks push.
 
         ``unresolved`` is true only for a conflict that stops work (``action``
-        ``stop``, see ``screening``) and that nobody answered. Any answer, defer
-        included, settles it. ``person`` is the caller: their override lets an
+        ``stop``, see ``screening``) and that nobody settled. Keep and supersede
+        settle it; defer settles all but a protected rule. ``person`` is the caller: their override lets an
         explicit prohibition pass, never a protected one. ``pending_checks``
         names this session's live records whose conflict check the background
         recheck has not finished yet; a conflict it finds appears here later.
@@ -3445,7 +3445,12 @@ class Registry:
                         "step": stops.get(rel["target_id"], ""),
                     }
                 )
-        stopped = [c for c in conflicts if c["action"] == "stop" and c["answer"] is None]
+        # Defer settles a prohibition. A protected rule stops until it is kept or replaced.
+        stopped = [
+            c
+            for c in conflicts
+            if c["action"] == "stop" and (c["answer"] is None or c["step"] != "prohibition")
+        ]
         passed = [c for c in stopped if c["step"] == "prohibition"]
         override = bool(passed) and bool(person) and _override.active(self.db, person)
         if override:
@@ -4395,8 +4400,8 @@ class Registry:
             self._require_affected_visible(object_id, [r["target_id"] for r in conflicts], access)
             now = self.clock()
             if choice == "defer":
-                # The record and its conflict stay as they are. The answer settles
-                # the question, so it is not asked again and blocks no push.
+                # The record and its conflict stay as they are. The question is not
+                # asked again, and only a protected rule still blocks a push.
                 self._record_answer(object_id, obj["session"], "defer", actor)
                 self._settle_conflicts(obj, conflicts, choice, actor)
                 return self.get(object_id)

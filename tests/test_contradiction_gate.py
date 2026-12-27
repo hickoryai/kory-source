@@ -24,7 +24,7 @@ from mira.registry.model import Actor
 from mira.registry.realization import observe_github
 from mira.registry.service import Registry
 from mira.registry.wording import HIDDEN
-from tests.screening_steps import ACCESS_RULE
+from tests.screening_steps import ACCESS_RULE, PROHIBITION
 
 REPO = "hickoryai/hickory-ai"
 PATH = "src/apps/perm.py"
@@ -58,6 +58,7 @@ class SeatLLM:
 
     def __init__(self) -> None:
         self.calls: list[list[dict[str, str]]] = []
+        self.steps = ACCESS_RULE
 
     async def complete(self, messages: list[dict[str, str]], json_mode: bool = True) -> str:
         self.calls.append(messages)
@@ -68,7 +69,7 @@ class SeatLLM:
                     "relation": "narrows",
                     "new_clause": NEW_CLAUSE,
                     "existing_clause": OLD_CLAUSE,
-                    "screening": ACCESS_RULE,
+                    "screening": self.steps,
                 }
             )
         return json.dumps({"relation": "none", "new_clause": "", "existing_clause": ""})
@@ -221,7 +222,7 @@ async def test_replay_quotes_clauses_and_answers_do_not_cross_sessions(
     gate.resolve_conflict(deferred["object"]["id"], "defer", OPERATOR)
     assert gate.get(deferred["object"]["id"])["status"] == "recorded"
     deferred_hold = gate.session_conflicts("sess-c")
-    assert deferred_hold["unresolved"] is False
+    assert deferred_hold["unresolved"] is True  # A rule about access stays enforced.
     assert deferred_hold["conflicts"][0]["answer"] == "defer"
     assert gate.session_conflicts("sess-b")["unresolved"] is True
     view = gate.conflict_views(gate.get(deferred["object"]["id"]))[0]
@@ -300,14 +301,18 @@ async def test_review_without_put_decision_quotes_the_pr_clause(gate: Registry, 
     assert len(seat.calls) == calls
 
 
-async def test_any_answer_settles_the_session_that_asked(gate: Registry):
+@pytest.mark.parametrize(("steps", "held_after_defer"), [(PROHIBITION, False), (ACCESS_RULE, True)])
+async def test_defer_settles_a_prohibition_and_never_a_protected_rule(
+    gate: Registry, seat: SeatLLM, steps: dict, held_after_defer: bool
+):
+    seat.steps = steps
     await _approve(gate)
     first = await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
     other = await gate.put_object(_claim("sess-b", NARROW, branch="feat/b"), _agent("agent-b"))
     gate.resolve_conflict(first["object"]["id"], "defer", OPERATOR)
 
     held = gate.session_conflicts("sess-a")
-    assert held["unresolved"] is False
+    assert held["unresolved"] is held_after_defer
     assert held["conflicts"][0]["answer"] == "defer"
     assert held["conflicts"][0]["object_id"] == first["object"]["id"]
     assert gate.session_conflicts("sess-b")["unresolved"] is True
@@ -328,7 +333,7 @@ async def test_deferred_merge_stays_flagged(gate: Registry):
     assert stored["status"] == "recorded"
     assert stored["realization"] == "merged_with_conflict"
     held = gate.session_conflicts("sess-a")
-    assert held["unresolved"] is False
+    assert held["unresolved"] is True
     assert held["conflicts"][0]["answer"] == "defer"
 
 

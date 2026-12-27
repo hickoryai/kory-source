@@ -107,8 +107,8 @@ that it was checked clean. The recheck retries the
 unanswered candidates after five minutes, then every hour.
 
 `unresolved` is the bit the hook blocks on. It is true only while a conflict whose
-`action` is `stop` has no answer. `keep`, `supersede` and `defer` each clear it. Another
-session's answer does not. `override` says whether the owner's switch is on.
+`action` is `stop` is not settled. `keep` and `supersede` clear it. `defer` clears an
+explicit prohibition, never a protected rule. Another session's answer does not. `override` says whether the owner's switch is on.
 
 HTTP, same body, dashboard session required by `/api/*` like the other
 registry reads:
@@ -137,6 +137,7 @@ POST /api/registry/objects/{id}/resolve
   who answered.
 - `defer`: the new record stays `recorded` and the session can continue
   editing, push and open a pull request. The conflict is settled and does not return.
+  A protected rule (production data approval, access control, secrets) still blocks.
 
 ## Prompt counter
 
