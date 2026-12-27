@@ -98,5 +98,17 @@ def test_an_empty_part_joins_and_a_test_that_only_set_up_does_not(tmp_path):
     assert "1 tests did not run" in _join(tmp_path).stderr
 
 
+def test_a_skip_in_teardown_neither_counts_as_a_run_nor_hides_a_failure(tmp_path):
+    (tmp_path / "test_one.py").write_text(
+        "import pytest\n\n\n@pytest.fixture\ndef late():\n    yield\n    pytest.skip('late')\n\n\n"
+        "def test_a(late):\n    assert False\n"
+    )
+    report = tmp_path / "reports" / "1.json"
+    _run_part(tmp_path, "1/1", "--setup-only")
+    assert json.loads(report.read_text())["outcomes"] == {}
+    assert _run_part(tmp_path, "1/1") == pytest.ExitCode.TESTS_FAILED
+    assert json.loads(report.read_text())["outcomes"] == {"test_one.py::test_a": "failed"}
+
+
 def test_a_suite_without_tests_still_fails(tmp_path):
     assert _run_part(tmp_path, "1/2") == pytest.ExitCode.NO_TESTS_COLLECTED

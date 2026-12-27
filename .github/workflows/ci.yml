@@ -125,14 +125,17 @@ jobs:
         shell: bash
 
       # `needs` only gives one result for all versions together, so read this version's jobs.
+      # A re-run of failed jobs leaves the others in an earlier attempt: the newest of each counts.
       - name: Every job this one stands for succeeded
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
           JOBS: python-(checks|tests) \(${{ matrix.python-version }}[,)]
         run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
-            --jq '.jobs[] | "\(.conclusion) \(.name)"' | grep -E "^[a-z_]+ $JOBS" | tee jobs.txt
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \
+            --jq '.jobs[] | [.run_attempt, .conclusion // "none", .name] | @tsv' | sort -n |
+            awk -F'\t' '{ last[$3] = $2 } END { for (name in last) print last[name], name }' |
+            grep -E "^[a-z_]+ $JOBS" | tee jobs.txt
           test "$(grep -c '^success ' jobs.txt)" = 5
           test "$(wc -l < jobs.txt)" = 5
         shell: bash
@@ -266,14 +269,17 @@ jobs:
         shell: bash
 
       # `needs` only gives one result for all versions together, so read this version's jobs.
+      # A re-run of failed jobs leaves the others in an earlier attempt: the newest of each counts.
       - name: Every job this one stands for succeeded
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
           JOBS: python-mysql-tests \(${{ matrix.mysql-version }}[,)]
         run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
-            --jq '.jobs[] | "\(.conclusion) \(.name)"' | grep -E "^[a-z_]+ $JOBS" | tee jobs.txt
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \
+            --jq '.jobs[] | [.run_attempt, .conclusion // "none", .name] | @tsv' | sort -n |
+            awk -F'\t' '{ last[$3] = $2 } END { for (name in last) print last[name], name }' |
+            grep -E "^[a-z_]+ $JOBS" | tee jobs.txt
           test "$(grep -c '^success ' jobs.txt)" = 6
           test "$(wc -l < jobs.txt)" = 6
         shell: bash

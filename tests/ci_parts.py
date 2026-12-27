@@ -88,7 +88,13 @@ class CiParts:
         phases = self.phases.setdefault(report.nodeid, {})
         phases[report.when] = phases.get(report.when, 0.0) + report.duration
         # A setup that passes is not yet a test that ran.
-        if report.when == "call" or not report.passed:
+        before = self.outcomes.get(report.nodeid)
+        if (
+            report.when == "call"
+            or (report.when == "setup" and not report.passed)
+            or before is not None
+            and (report.failed or (report.skipped and before == "passed"))
+        ):
             self.outcomes[report.nodeid] = report.outcome
 
     @pytest.hookimpl(trylast=True)
