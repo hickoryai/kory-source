@@ -7,8 +7,9 @@
 #
 # A Kory gate or Blocker-free 5/5 review of the exact head meets the normal bar.
 # In --ship mode a confirmed outage can waive a missing gate on the exact head,
-# after a fresh CI and findings read. An outage is a service that is down, or
-# reviews that have stalled on every PR of the repository. When the review is
+# after a fresh CI and findings read. An outage is a service that is down, one
+# that the owner declared down in Kory Code, or reviews that have stalled on
+# every PR of the repository. When the review is
 # absent and no waiver applies, a budget exit after 30 minutes prints
 # `waiting-for-kory`. Do not ship on unreadable reviews. KORY_SOURCE_MERGE_GATE=0|false|no|off does not change
 # the bar, and any unknown value prints one warning.
@@ -157,6 +158,8 @@ fi
 deadline=$(($(date +%s) + BUDGET))
 outage_head=""
 outage_reason=""
+# declared, down or stalled. The merge step needs it, so a waiver prints it on stderr.
+outage_basis=""
 full=""
 head_misses=0
 check_misses=0
@@ -276,9 +279,18 @@ while :; do
     python3 "$support/kory_source_ship_outage.py" authorize "$REPO" "$PR" "$full"; then
     if [ "$confirmed_outage" = 0 ]; then
       outage_reason=""
-      if python3 "$support/kory_source_ship_outage.py" probe; then
+      # Ask for a declaration first. A helper without `declared` fails here, and
+      # probe decides. Kory Code's probe also passes on a declaration and prints
+      # nothing. It reads that from the relay, so without the port it checks only
+      # the service, and a declaration that starts now cannot look like one.
+      if python3 "$support/kory_source_ship_outage.py" declared >/dev/null; then
+        outage_basis=declared
+        outage_reason="Kory Source was down"
+      elif env -u KORY_CODE_RELAY_PORT python3 "$support/kory_source_ship_outage.py" probe; then
+        outage_basis=down
         outage_reason="Kory Source was down"
       elif [ "$kory_wait" = done ] && python3 "$support/kory_source_ship_outage.py" stalled "$REPO"; then
+        outage_basis=stalled
         outage_reason="Kory Source reviews had stalled"
       fi
       if [ -n "$outage_reason" ]; then
@@ -287,6 +299,9 @@ while :; do
         outage_head="$full"
         continue
       fi
+    elif [ "$outage_basis" = declared ] &&
+      ! python3 "$support/kory_source_ship_outage.py" declared >/dev/null; then
+      : # The declaration ended after the first pass. Keep waiting.
     elif [ "$draft" = true ]; then
       echo "FEEDBACK outage-draft sha=$short head=$full"
       exit 0
@@ -295,6 +310,7 @@ while :; do
       if gh pr comment "$PR" --repo "$REPO" \
         --body "🤖 Bot note: Kory Source review for $full was skipped because $outage_reason at $skipped_at." \
         >/dev/null; then
+        echo "[wait-for-pr-feedback] outage waiver head=$full basis=$outage_basis" >&2
         echo "FEEDBACK complete sha=$short ci=$ci kory_head=waived kory_blockers=0 kory_warnings=0 head=$full bar=outage-waiver"
       else
         echo "FEEDBACK error outage-comment-failed head=$full — retry the waiter before merging"
