@@ -1562,3 +1562,12 @@ def test_a_fault_in_the_text_checks_leaves_the_saved_rule_check(claude):
         timeout=30,
     )
     assert json.loads(done.stdout)["decision"] == "block"
+
+
+def test_settled_clashes_allow_checked_ticket_filing_after_the_last_page(reader):
+    settled = finding("reverses", BODY) | {"settled_by": ["dec_23456789abcd"]}
+    reader.submit(TICKET)
+    reader.finish(checked(settled=[settled]), next_result_offset=1, settled_remaining=1)
+    assert reader.denied(reader.post({"title": TITLE, "body": BODY}))
+    reader.finish(checked(settled=[settled]), settled_remaining=0)
+    assert reader.denied(reader.post({"title": TITLE, "body": BODY})) is None

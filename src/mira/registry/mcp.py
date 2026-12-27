@@ -273,6 +273,8 @@ TOOLS = [
         "not_run is unchecked, never a pass. "
         "agent_requirements lists agent-authored records the text cites as requirements, as the "
         "submitting client judged from each sentence that names one. "
+        "A follow-up judge can identify a clash already settled by a newer owner decision on "
+        "the same ticket. Settled clashes appear in settled with supporting decision IDs. "
         "Requires verified session evidence. Returns a requester job "
         "whose pending_work the submitting client completes on its seats, one task per reply. "
         "Answer each with complete_text_decision_check until state is succeeded; no clock runs "
@@ -294,7 +296,7 @@ TOOLS = [
         "whose last answer was not accepted: read the fault and answer it again. Report error "
         "only when you cannot judge. A later answer replaces it only while state is running, and an "
         "error on the last open task ends the check. Pass next_result_offset "
-        "as result_offset to read the next page of contradictions and agent_requirements. "
+        "as result_offset to read the next page of contradictions, agent_requirements, and settled. "
         "If item_fragment has "
         "a next_offset, pass it as fragment_offset with the same result_offset (if any) "
         "and concatenate the fragment text before decoding the item.",
