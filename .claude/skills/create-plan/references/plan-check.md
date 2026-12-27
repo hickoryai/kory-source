@@ -1,0 +1,73 @@
+# Check a plan or ticket while the decision checks are on
+
+Read this only when the start of the session says that the Kory Source decision checks
+are switched on. They are off by default. Then nothing here applies: offer the plan and
+file the ticket at once.
+
+## Check the plan before the offer
+
+A shared hook refuses a `Create EPIC` offer until Kory Source checked the exact
+plan text and found nothing. Check each ticket text the same way before you file it.
+
+1. Write the plan to a Markdown file. Name its full path in the handoff question,
+   so the hook reads the same text the check read.
+2. Call `check_text_decisions` with that text, `kind: "plan"` and `ticket` set to
+   the plan's ticket. Without `ticket` the check cannot finish. Answer its work
+   items, then finish with `complete_text_decision_check`.
+3. The check is clean only with `status=ran`, `complete=true`, every decision
+   compared (`checked` equals a `total` above zero), `chain_trusted=true`, a
+   `scope` that ran, no finding and no further page. `not_run` is unchecked,
+   never a pass.
+4. On a finding, fix the text and check it again, or ask the person a question
+   that names both sides. That question does not offer `Create EPIC`.
+5. If the check cannot run or finish, show the person the full plan and every
+   ticket body in one structured question, each marked `Not checked`. The hook's
+   refusal gives the exact form. File only what the person picked there.
+
+## Check your own plan
+
+Do this when you report a plan to a coordinator or an owner instead of asking the
+handoff question, such as at a plan checkpoint.
+
+1. Write the exact plan to a Markdown file. Call `check_text_decisions` with that
+   text, `kind: "plan"` and `ticket` set to its ticket.
+2. Give each `pending_work` prompt to a separate delegate, unchanged. Never judge
+   your own plan. The shared hook names a private file that holds the prompt:
+   tell the delegate to read that whole file, do only what it says, and return
+   only the JSON. With no file named, pass the prompt itself.
+3. Use the delegate tool your instructions allow: the router's `delegate_task`
+   where it is offered, else the client's own subagent. Do not start another agent
+   CLI to get one.
+4. Send the answer with `complete_text_decision_check` and go on with the next
+   prompt. Pass a `fault` on to the delegate. Wait for each delegate in the same
+   turn, because the file is deleted when your turn ends.
+5. Start the report with one of these lines. Give the counts the check returned.
+   - `Plan check: clean, 12 of 12 decisions compared`, only for a check that is
+     clean as step 3 of the section above says.
+   - `Plan check: findings, 12 of 12 decisions compared`
+   - `Plan check: not checked, none compared: <reason>`. Use it when there is no
+     delegate, or the check cannot run or finish. Name the real reason. Give the
+     counts instead of `none compared` when some were compared.
+6. Fix a finding and check the new text. List each one that is left: the plan's
+   own clause, then the decision as `[<plain_title>](<url>)` with its
+   `plain_summary`, from `get_live_decisions` with its `ids`. Without a `url`, give
+   the title alone. Never quote `decision_clause` or any other stored wording.
+7. Put the plan last, under the heading `## Plan to approve`, exactly as checked.
+   If the report is too long, shorten the plan and check it again. Do not drop a
+   finding.
+8. Write the request to a file and send it with `curl -d @<file>`, so that the
+   hook can read it.
+
+The hook refuses the report when the line is missing, gives no reason for
+`not checked`, or is not what the check said, and when it cannot read a plan
+report. Correct the report and send it again. It sends a true `findings` or
+`not checked` line. Whoever approves the plan settles the findings. Kory Source
+cannot prove who judged a prompt, so say so if anything but a separate delegate did.
+
+## Check a ticket before you file it
+
+Call `check_text_decisions` with `kind: "ticket"`, `ticket` set to the ticket it belongs
+to, and the title, a blank line and the body as `text`. The hook refuses
+`linear issue create`, and a create mutation through `linear api`, until that exact text
+has a clean check. Put a long body in a file first and pass `--description-file` in a
+separate command.

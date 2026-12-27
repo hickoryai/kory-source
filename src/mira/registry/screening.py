@@ -3,7 +3,8 @@
 A judge answers each step. ``screen`` then settles the conflict at the first step that
 ends it. Only what is left is worth a person's time, and only four things stop work:
 production data approval, access control, secrets, and an explicit prohibition by the
-owner that names the exact action. Everything else is a note.
+owner that names the exact action. Everything else is a note. While the decision checks
+are on (``decision_checks``), every conflict that nobody settled stops work.
 """
 
 from __future__ import annotations
@@ -14,10 +15,13 @@ from typing import Any, Literal, NamedTuple, cast
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from mira import decision_checks
+
 logger = logging.getLogger(__name__)
 
 Action = Literal["note", "ask", "stop"]
 CONFLICT_PREFIX = "cfl_"
+PROTECTED = ("production_data", "access_control", "secrets")
 
 STEPS = """Work through these steps for each conflict and give the answers as "screening":
 - "same_subject": true only when both statements rule on the same thing. Shared words, a shared
@@ -77,7 +81,19 @@ def screen(
     they answered about the same decision on the same ticket, which never lets a
     prohibition pass. ``override``: the owner switched the decision checks off, which
     never covers protected things. A conflict nobody screened is a note.
+
+    With the decision checks on, only ``override`` or a ``supersede`` to these exact words
+    lets a conflict pass, whatever the steps say.
     """
+    outcome = _settled(steps, replaced, answer, related, override)
+    if outcome.action == "stop" or override or answer == "supersede" or not decision_checks.on():
+        return outcome
+    return Outcome("stop", "checks_on")
+
+
+def _settled(
+    steps: dict | None, replaced: bool, answer: str, related: str, override: bool
+) -> Outcome:
     if steps is None:
         return Outcome("note", "not_screened")
     if not steps["same_subject"]:

@@ -24,6 +24,7 @@
     ".agents/skills/select-plan",
     ".agents/skills/ship-pr",
     ".claude/skills/create-plan/SKILL.md",
+    ".claude/skills/create-plan/references/plan-check.md",
     ".claude/skills/finalize-pr/SKILL.md",
     ".claude/skills/finalize-pr/references/draft-first-loop.md",
     ".claude/skills/finalize-pr/references/review-loop-traps.md",

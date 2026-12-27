@@ -35,6 +35,12 @@ def _no_host_router_config(tmp_path_factory: pytest.TempPathFactory, monkeypatch
 
 
 @pytest.fixture(autouse=True)
+def _decision_checks_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test the default. A test of the other position sets the switch itself."""
+    monkeypatch.delenv("KORY_SOURCE_DECISION_CHECKS", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _no_host_workstation_token(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep a real workstation token on this machine out of every test."""
     monkeypatch.delenv("KORY_CODE_ROOT", raising=False)

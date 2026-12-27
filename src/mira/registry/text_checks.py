@@ -8,6 +8,10 @@ the result, and only to the person who typed them (dec_f96be3e93103).
 A check is small: the text is compared with the closest decisions only, in at most
 ``MAX_BATCHES`` prompts for each part of it. Each conflict is then screened
 (``screening``), and only a large one is a finding. The rest are notes.
+
+While the decision checks are on (``decision_checks``), the text is compared with every
+decision, every conflict and every unrequested part is a finding, and a check that
+missed anything, the comparison with the ticket included, is not complete.
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
+from mira import decision_checks
 from mira.registry import agent_requirements, check_override, screening, wording
 from mira.registry.access import AccessContext
 from mira.registry.conflicts import judge_statement, parse_judgment
@@ -259,17 +264,18 @@ def _decision_check(
     chain_trusted: bool = True,
     total: int = 0,
     checked: int = 0,
+    strict: bool = False,
 ) -> dict:
     """The check object. ``ran`` only when every comparison and judgment was made.
 
     Nothing selected, or anything left uncompared, is ``not_run``. ``scope`` has a
     status of its own: a ticket Kory Source does not know yet takes nothing away
-    from the comparison with past decisions.
+    from the comparison with past decisions. ``strict``: comparing nothing is no pass.
     ``reasons`` lists every reason; ``reason`` is the first of them.
     """
     reasons = sorted(set(reasons))
     reason = reasons[0] if reasons else ""
-    complete = not reason and total == checked
+    complete = not reason and total == checked and (total > 0 or not strict)
     return {
         "status": "ran" if complete else "not_run",
         "reason": reason,
@@ -378,7 +384,9 @@ def submit(
     request: list[dict] = []
     tickets: list[str] = []
     sentences: list[dict] = []
-    candidates = _closest(text, owned)
+    # The owner's override makes the check small again.
+    strict = decision_checks.on() and not override
+    candidates = owned if strict else _closest(text, owned)
     if override:
         check_override.record(reg.db, person, "text_check", ticket.strip() or evidence.session)
         scope = "override"  # The judge still finds what the override never covers.
@@ -389,14 +397,16 @@ def submit(
         else:
             scope = "no_owner_decisions"
     if not (candidates or sentences or request):
-        nothing = _decision_check(reasons=[] if owned else [scope])
+        nothing = _decision_check(reasons=[] if owned else [scope], strict=strict)
         # With decisions, none shares a word with the text, or the owner's override is on.
         nothing.update(override=override, left_out=len(owned), scope=_scope_status(scope, tickets))
         return _result_page(job_id, nothing, 0, bytes_left)
     # The judge reads the exact stored words. Only ``_result`` quotes them, to their typist.
     parts = _parts(text, _TEXT_PART_BYTES, _PART_OVERLAP_BYTES)
-    statements, same = _distinct(candidates[:MAX_DECISIONS])
-    batches = _batches(statements, _batch_bytes(parts))[:MAX_BATCHES]
+    statements, same = _distinct(candidates if strict else candidates[:MAX_DECISIONS])
+    batches = _batches(statements, _batch_bytes(parts))
+    if not strict:
+        batches = batches[:MAX_BATCHES]
     compared = {key for batch in batches for key in batch}
     compared.update(*(same.get(key, []) for key in compared))
     chosen = [row for row in candidates if row["id"] in compared]
@@ -412,6 +422,7 @@ def submit(
         "session": evidence.session,
         "person": person,
         "override": override,
+        "strict": strict,
         "request": request,
         "scope": scope,
         "tickets": tickets,
@@ -1033,6 +1044,9 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
     # Jobs stored by an earlier release have no scope comparison.
     if not unscoped and (absent := payload.get("scope", "no_ticket")):
         unscoped = {absent}
+    strict = payload.get("strict", False)
+    if strict:
+        reasons |= unscoped
 
     cited = []
     for work_id, _ in _sentence_items(payload):
@@ -1045,6 +1059,7 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
         reasons=reasons,
         total=len(metadata),
         checked=len(metadata) - len(incomplete),
+        strict=strict,
     )
     result["agent_requirements"] = agent_requirements.rows(reg.db, cited)
     result["scope"] = _scope_status(min(unscoped, default=""), payload.get("tickets", ()))
@@ -1054,8 +1069,8 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
     result["contradictions"] = [
         {
             "decision_id": hit["existing_id"],
-            "action": hit["action"],
-            "step": hit["step"],
+            "action": hit.get("action", "stop"),
+            "step": hit.get("step", "not_requested"),
             "conflict_id": screening.open_question(
                 reg.db, hit["existing_id"], hit["text_clause"], ticket, person, now
             ),
@@ -1067,7 +1082,7 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
             "author": hit["author"],
             "source_url": hit["source_url"],
         }
-        for hit in hits
+        for hit in [*hits, *(additions if strict else [])]
     ]
     # A note names the decision and the text. It quotes no one, so it needs no presentation.
     result["notes"] = [
@@ -1077,7 +1092,7 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
             "text_clause": note["text_clause"],
             "step": note.get("step", "not_requested"),
         }
-        for note in [*notes, *additions]
+        for note in [*notes, *([] if strict else additions)]
     ]
     result["left_out"] = payload.get("left_out", 0)
     result["override"] = payload.get("override", False)
@@ -1088,7 +1103,7 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
         result["checked"],
         result["left_out"],
         result["override"],
-        [(hit["existing_id"], hit["step"]) for hit in hits],
+        [(hit["decision_id"], hit["step"]) for hit in result["contradictions"]],
         [(note["decision_id"], note["step"]) for note in result["notes"]],
     )
     return result

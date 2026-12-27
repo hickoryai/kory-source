@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import yaml
 from pydantic import BaseModel, Field, model_validator
 
+from mira import decision_checks
 from mira.core.passes import agentic_review_loop
 from mira.exceptions import ResponseParseError
 from mira.index.context import ProviderSourceFetcher
@@ -19,7 +20,7 @@ from mira.llm.agentic_tools import AgenticToolExecutor
 from mira.llm.base import LLMProviderProtocol
 from mira.llm.prompts.repository_checks import build_repository_checks_prompt
 from mira.llm.response_parser import convert_to_review_comments, parse_llm_response
-from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL
+from mira.llm.tool_schemas import submit_review_tool
 from mira.models import REPOSITORY_CHECK_PASS, FileDiff, PRInfo, ReviewComment
 from mira.providers.base import BaseProvider
 
@@ -273,7 +274,7 @@ async def repository_review_pass(
         executor = AgenticToolExecutor(ProviderSourceFetcher(provider, info, info.head_sha), tree)
         check_ids = {rule.id for rule in pack.checks}
         lens_ids = {rule.id for rule in lenses}
-        tool = deepcopy(SUBMIT_REVIEW_TOOL)
+        tool = deepcopy(submit_review_tool())
         fields = tool["function"]["parameters"]["properties"]["comments"]["items"]["properties"]
         fields["category"]["enum"] = sorted(check_ids | lens_ids)
         fields["severity"]["enum"] = (
@@ -302,8 +303,11 @@ async def repository_review_pass(
                 comment.body = f"[{rule_id}] authz lens: {level}\n\n{comment.body}"
             else:
                 continue
-            # Only the operator's rule pack says that a person must decide before merge.
-            comment.decision_required = rule_id in pack.human_decision_checks
+            # Only the operator's rule pack says that a person must decide before merge,
+            # unless the decision checks are on.
+            comment.decision_required = rule_id in pack.human_decision_checks or (
+                decision_checks.on() and comment.decision_required
+            )
             if comment.decision_required:
                 comment.suggestion = None
                 comment.agent_prompt = None

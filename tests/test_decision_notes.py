@@ -431,13 +431,22 @@ def parity_payloads() -> list[dict[str, Any]]:
                 conflict(file_anchor="app/b.py:2", screening=ACCESS_RULE),
             ]
         ),
+        # The owner let these through. That never covers a protected rule.
+        *(
+            review([conflict(screening=steps, passed=True), addition(passed=True)])
+            for steps in (ACCESS_RULE, PROHIBITION, LARGE)
+        ),
         review([]),
         {"mode": "review", "registry": "unreachable", "rows": []},
     ]
 
 
+@pytest.mark.parametrize("switch", ["", "on"])
 @pytest.mark.parametrize("payload", parity_payloads())
-def test_printer_matches_packaged_node(payload: dict[str, Any]) -> None:
+def test_printer_matches_packaged_node(
+    payload: dict[str, Any], switch: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", switch)
     stdout = _node_stdout(payload)
     assert stdout == render_stdout(payload)
     assert split_cli(stdout) == format_decisions(payload)

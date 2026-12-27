@@ -111,7 +111,7 @@ def test_the_reviewer_prompt_is_unchanged_by_sharing_the_approval_rule():
     prompt = _load_package()[0]
     # Changes only when the v1 prompt does. Last: only a protected or prohibited change blocks.
     assert hashlib.sha256(prompt.encode()).hexdigest() == (
-        "e850e1017bd4d9a7f5f530f8d8ff07673610f8cabb99424be979b931a06b1b79"
+        "7500a8893018c9eb0b8faacf249c00debb65be143ff60d97e71f766d6b80a818"
     )
 
 

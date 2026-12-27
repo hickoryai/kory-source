@@ -30,6 +30,7 @@ from typing import Any
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 
+from mira import decision_checks
 from mira.db import naming
 from mira.registry import (
     agent_network,
@@ -658,6 +659,41 @@ TOOLS = [
     *roadmap_tools.TOOLS,
     *roadmap_feed.TOOLS,
 ]
+
+
+# What these tools say instead while the decision checks are on.
+_CHECKS_ON = {
+    "check_text_decisions": (
+        "Check a ticket or plan against every live decision and recorded statement of the "
+        "verified session's owner that the caller may read, from any session. Pass ticket (such "
+        "as ENG-123) to also report work that the owner's records on that ticket and the tickets "
+        "above it do not ask for, as relation unrequested. For text not filed yet, pass the "
+        "ticket it would belong to. scope says whether that comparison ran. Only status=ran is a "
+        "complete check: checked of total decisions were compared, and not_run is unchecked, "
+        "never a pass. agent_requirements lists agent-authored records the text cites as "
+        "requirements, as the submitting client judged from each sentence that names one. "
+        "Requires verified session evidence. Returns a requester job whose pending_work the "
+        "submitting client completes on its seats, one task per reply. Answer each with "
+        "complete_text_decision_check until state is succeeded; no clock runs while you judge. "
+        "Prompts carry people's exact words: quote them only in answers, and name a decision by "
+        "its ID anywhere else. If item_fragment is present, collect its JSON text using "
+        "fragment_offset before answering."
+    ),
+    "session_conflicts": (
+        "Does this session hold a conflict that still blocks push? True until this session's "
+        "conflicting record is answered keep or supersede. Defer lets the session continue "
+        "editing, but push and gh pr create stay blocked. A second session does not inherit the "
+        "answer. Call before git push or gh pr create."
+    ),
+}
+
+
+def _tools() -> list[dict]:
+    if not decision_checks.on():
+        return TOOLS
+    return [
+        {**tool, "description": _CHECKS_ON.get(tool["name"], tool["description"])} for tool in TOOLS
+    ]
 
 
 def _wants_work(args: dict) -> bool:
@@ -1835,7 +1871,7 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
     if method == "ping":
         return _result(msg_id, {})
     if method == "tools/list":
-        tools = agent_network.VERIFIED_WORKSTATION_TOOLS if actor.verified_workstation else TOOLS
+        tools = agent_network.VERIFIED_WORKSTATION_TOOLS if actor.verified_workstation else _tools()
         return _result(msg_id, {"tools": tools})
     if method == "tools/call":
         name = str(params.get("name") or "")

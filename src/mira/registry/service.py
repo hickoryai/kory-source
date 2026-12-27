@@ -34,6 +34,7 @@ from itertools import zip_longest
 from threading import BoundedSemaphore
 from typing import Any, TypeVar
 
+from mira import decision_checks
 from mira.exceptions import LLMError
 from mira.registry import access as _access
 from mira.registry import blockers, decision_evidence, jev, jev_records, plain_text
@@ -2865,7 +2866,9 @@ class Registry:
                 self.db, old["id"], judgment["new_clause"], new.get("ticket") or ""
             ),
         )
-        if steps is not None and outcome.action != "note" and not self._is_human(old):
+        # With the checks on, a conflict with an agent's record holds the work too.
+        held = decision_checks.on()
+        if steps is not None and outcome.action != "note" and not held and not self._is_human(old):
             outcome = _screening.Outcome("note", "agent_record")
         live = old["status"] in LIVE_STATUSES and new["status"] in LIVE_STATUSES
         if outcome.step == "newer_word" and judgment["relation"] == "reverses" and live:
@@ -3390,7 +3393,8 @@ class Registry:
         """The open conflicts of ``session``, and whether one of them blocks push.
 
         ``unresolved`` is true only for a conflict that stops work (``action``
-        ``stop``, see ``screening``) and that nobody settled. Keep and supersede
+        ``stop``, see ``screening``) and that nobody settled. With the decision checks on
+        (``decision_checks``) that is every open conflict. Keep and supersede
         settle it; defer leaves it open. ``person`` is the caller: their override lets an
         explicit prohibition pass, never a protected one. ``pending_checks``
         names this session's live records whose conflict check the background
@@ -3434,7 +3438,9 @@ class Registry:
                     continue
                 # A link from an earlier release waits for the background recheck.
                 action, step = screened.get(rel["target_id"], ("ask", "not_screened"))
-                if action == "note":
+                if decision_checks.on() and action != "stop":
+                    action = "stop"
+                elif action == "note":
                     continue
                 conflicts.append(
                     {
@@ -3454,7 +3460,9 @@ class Registry:
         passed = [
             c
             for c in stopped
-            if c["step"] == "prohibition" and person and self._works_for(c["object_id"], person)
+            if c["step"] not in _screening.PROTECTED
+            and person
+            and self._works_for(c["object_id"], person)
         ]
         override = bool(passed) and _override.active(self.db, person)
         if override:

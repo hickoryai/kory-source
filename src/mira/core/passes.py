@@ -28,7 +28,7 @@ from mira.llm.response_parser import (
     loads_lenient,
     parse_llm_response,
 )
-from mira.llm.tool_schemas import SUBMIT_CRITIQUE_TOOL, SUBMIT_REVIEW_TOOL
+from mira.llm.tool_schemas import SUBMIT_CRITIQUE_TOOL, submit_review_tool
 from mira.models import KeyIssue, ReviewComment, Severity, WalkthroughResult
 from mira.review_text import independent_of_checks_rule, is_ci_config_path, strip_check_status
 from mira.tracing import review_usage
@@ -81,7 +81,7 @@ async def agentic_review_loop(
     """
     from mira.llm.agentic_tools import AGENTIC_TOOLS
 
-    tools = [*AGENTIC_TOOLS, submit_tool or SUBMIT_REVIEW_TOOL]
+    tools = [*AGENTIC_TOOLS, submit_tool or submit_review_tool()]
     convo: list[dict] = [dict(m) for m in messages]
     if convo and convo[0].get("role") == "system":
         convo[0]["content"] = (
@@ -304,7 +304,7 @@ async def _security_scan_once(
         if not raw:
             raw = await sec_llm.complete_with_tools(
                 messages=messages,
-                tools=[SUBMIT_REVIEW_TOOL],
+                tools=[submit_review_tool()],
                 temperature=0.0,
             )
     except Exception as exc:
@@ -317,7 +317,7 @@ async def _security_scan_once(
             try:
                 raw = await fallback_llm.complete_with_tools(
                     messages=messages,
-                    tools=[SUBMIT_REVIEW_TOOL],
+                    tools=[submit_review_tool()],
                     temperature=0.0,
                 )
             except Exception as exc2:
@@ -378,7 +378,7 @@ async def dependency_review_pass(
     try:
         raw = await dep_llm.complete_with_tools(
             messages=messages,
-            tools=[SUBMIT_REVIEW_TOOL],
+            tools=[submit_review_tool()],
             temperature=0.0,
         )
     except Exception as exc:
@@ -391,7 +391,7 @@ async def dependency_review_pass(
             try:
                 raw = await llm.complete_with_tools(
                     messages=messages,
-                    tools=[SUBMIT_REVIEW_TOOL],
+                    tools=[submit_review_tool()],
                     temperature=0.0,
                 )
             except Exception as exc2:

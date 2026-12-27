@@ -113,7 +113,8 @@ def _start_report(root: Path, client: str) -> str:
         )
     if checks_on():
         parts.append(
-            "The Kory Source decision checks are switched on here. Before you offer `Create EPIC`, "
+            "The Kory Source decision checks are switched on here, so the rule that asked-for work "
+            "needs no decision check does not apply. Before you offer `Create EPIC`, "
             "file a ticket or report a plan, follow references/plan-check.md of the create-plan "
             "skill."
         )

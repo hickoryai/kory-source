@@ -1682,9 +1682,11 @@ def test_decision_row_confidence_is_the_reviewers_own() -> None:
 
 
 def test_the_reviewer_prompt_has_one_rule_for_decisions() -> None:
+    from mira.llm.prompts.review import _get_template_env
     from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL
 
-    template = Path("src/mira/llm/prompts/templates/review.jinja2").read_text()
+    env = _get_template_env()
+    template = env.get_template("review.jinja2").render()
     assert "needs a human decision, start" not in template
     assert "Start it with `HUMAN ATTENTION:`" not in template
     assert "say `HUMAN ATTENTION`" not in template

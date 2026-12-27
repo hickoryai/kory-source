@@ -8,8 +8,10 @@ A change that breaks a protected rule (production data approval, access control,
 secrets) or does what a person explicitly prohibited also becomes a
 required-decision finding: a Blocker that stays until the change is removed or a
 person's decision covers it (``mira.registry.required_decisions``). Every other
-note, new behavior included, is information and blocks nothing. It writes no
-registry objects.
+note, new behavior included, is information and blocks nothing. While the decision
+checks are on (``mira.decision_checks``), every change that contradicts an
+earlier decision, and new behavior nobody asked for, becomes such a finding. It writes
+no registry objects.
 
 The pass never holds a review back. It has a time limit, retries included, and
 a limit on the text it sends. When it cannot finish, for any reason, the review
@@ -41,6 +43,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any, Literal
 
+from mira import decision_checks
 from mira.exceptions import SendBudgetExceeded
 from mira.llm.kory import SendBudget, send_budget
 from mira.models import DecisionReviewReceipt, ReviewComment, ReviewResult, Severity
@@ -299,7 +302,9 @@ async def attach_review_decisions(
         send_budget.reset(limited)
     if reason and run.proved:
         result.comments = [*result.comments, *run.proved]
-        result.decisions_section = f"{UNCHECKED} {_PROVED_NOTE}"
+        result.decisions_section = (
+            f"{UNCHECKED} {_PROVED_NOTE_ON if decision_checks.on() else _PROVED_NOTE}"
+        )
     outcome: Literal["checked", "unchecked"] = "unchecked" if reason else "checked"
     result.decision_review = DecisionReviewReceipt(PACKAGE_REVISION, head, outcome, reason)
     logger.info(
@@ -340,6 +345,10 @@ async def _attempt(work: Coroutine[Any, Any, None], seconds: float, close_second
 _PROVED_NOTE = (
     "The check stopped early. A change it had already found to break a protected or "
     "prohibited rule is posted as a Blocker that a person must settle."
+)
+_PROVED_NOTE_ON = (
+    "The check stopped early. A change it had already found to depart from an earlier "
+    "decision is posted as a Blocker that a person must settle."
 )
 
 
@@ -392,16 +401,18 @@ async def _attach(
     async def submitted(payload: dict[str, Any]) -> None:
         """Keep the conflicts of a valid answer, whatever happens to the pass after it."""
         _check_submission(payload, reads, submit)
+        for row in payload["rows"]:
+            row.pop("passed", None)  # Only ``_apply_owner`` sets it.
         try:
             await asyncio.to_thread(_apply_owner, payload, registry, meta)
         except Exception:
             # What is prohibited then stays a Blocker.
             logger.warning("the owner's override could not be read", exc_info=True)
         if reads.context_read:
-            run.proved = required_comments(payload)
+            run.proved = required_comments(payload, finished=False)
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(_add_sources, payload, registry)
-                run.proved = required_comments(payload)
+                run.proved = required_comments(payload, finished=False)
         _check_verdicts(payload)
 
     try:
@@ -435,15 +446,17 @@ async def _attach(
     comments = required_comments(payload)
     result.comments = [*result.comments, *comments]
     if comments:
-        section += (
-            "\n\nA change above breaks a rule that stays enforced. "
-            "It is posted as a Blocker that a person must settle."
+        why = (
+            "No person approved a change above."
+            if decision_checks.on()
+            else "A change above breaks a rule that stays enforced."
         )
+        section += f"\n\n{why} It is posted as a Blocker that a person must settle."
     result.decisions_section = section
 
 
 def _apply_owner(payload: dict[str, Any], registry: Any, meta: Any) -> None:
-    """Let through each prohibited change that the owner's override or an earlier answer covers.
+    """Let through each change that would stop the merge and that the owner's override or an earlier answer covers.
 
     The override is the pull request author's own. Neither covers a protected rule.
     """
@@ -451,7 +464,8 @@ def _apply_owner(payload: dict[str, Any], registry: Any, meta: Any) -> None:
     override: bool | None = None
     person = ""
     for row in payload["rows"]:
-        if row["verdict"] not in _CONFLICT_VERDICTS or not _stops(row):
+        conflict = row["verdict"] in _CONFLICT_VERDICTS
+        if not (_stops(row) if conflict else _addition_stops(row)):
             continue
         if override is None:
             person = check_override.person_of_login(db, str(getattr(meta, "author", "") or ""))
@@ -459,10 +473,12 @@ def _apply_owner(payload: dict[str, Any], registry: Any, meta: Any) -> None:
         answer = screening.answered(
             db, _one_line(row.get("decision_id")), _one_line(row.get("pr_clause"))
         )["answer"]
-        settled = answer == "supersede"
-        if not (override or settled) or _stops(row, override=True):
+        settled = conflict and answer == "supersede"
+        if not (override or settled):
             continue
-        row["screening"] = {**row["screening"], "prohibits_exact_action": False}
+        row["passed"] = True
+        if conflict and _stops(row):
+            continue  # A protected rule. It stays enforced.
         if override and not settled:
             place = f"{meta.owner}/{meta.repo}#{meta.number}"
             check_override.record(db, person, "review", place)
@@ -1117,6 +1133,11 @@ def format_decisions(payload: Any) -> tuple[str, str]:
         for note in conflicts
         if note["stops"]
     ]
+    findings.extend(
+        _blocker(note, _ADDITION_TITLE, _addition_facts(note), _ADDITION_REMEDY)
+        for note in additions
+        if note["stops"]
+    )
     return "\n".join(lines), "\n\n".join(findings)
 
 
@@ -1137,7 +1158,6 @@ def _notes(rows: list[Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]
 
 _CONFLICT_VERDICTS = frozenset({"contradicted-without-approval"})
 _NEW_BEHAVIOR_VERDICTS = frozenset({"extrapolates", "extrapolated-without-approval"})
-_PROTECTED = ("production_data", "access_control", "secrets")
 _UNAPPROVED_VERDICTS = _CONFLICT_VERDICTS | _NEW_BEHAVIOR_VERDICTS
 _CHANGE_VERDICTS = _UNAPPROVED_VERDICTS | {"changed-with-approval", "implicitly-superseded"}
 _VERDICT_WORDS = re.compile(
@@ -1167,9 +1187,12 @@ _NOT_DESCRIBED = "The review did not describe this change in plain words."
 _NO_FACTS = "someone (name not recorded)"
 _UNNAMED_PERSON = "a person (name not recorded)"
 _NO_PLACE = "the pull request as a whole"
+_BLOCKS = "blocks the merge until settled"
 _NO_EFFECT = "for information, does not block"
 _CONFLICT_TITLE = "This change departs from an earlier decision"
 _CONFLICT_REMEDY = "Follow the earlier decision, or have a person decide to change it."
+_ADDITION_TITLE = "New behavior nobody asked for"
+_ADDITION_REMEDY = "Remove this behavior, or have a person decide to keep it."
 
 
 def _is_new_behavior(row: dict[str, Any]) -> bool:
@@ -1177,10 +1200,17 @@ def _is_new_behavior(row: dict[str, Any]) -> bool:
     return row.get("requested") is not True and row.get("approval") != "human"
 
 
-def _stops(row: dict[str, Any], *, override: bool = False) -> bool:
-    """Whether the reviewer's steps say that this row stops the merge.
+def _addition_stops(row: dict[str, Any]) -> bool:
+    """New behavior stops the merge only while the decision checks are on."""
+    new = _one_line(row.get("verdict")) in _NEW_BEHAVIOR_VERDICTS and _is_new_behavior(row)
+    return new and decision_checks.on() and row.get("passed") is not True
 
-    A row without them is a note. ``stops`` in decisions-summary.mjs is the same rule.
+
+def _stops(row: dict[str, Any]) -> bool:
+    """Whether the reviewer's steps say that this conflict stops the merge.
+
+    A row without them is a note, unless the decision checks are on. ``passed``: the owner
+    let it through, which never covers a protected rule. ``stops`` in decisions-summary.mjs is the same rule.
     """
     given = _field(row.get("screening"))
     protected = given.get("protected")
@@ -1189,10 +1219,10 @@ def _stops(row: dict[str, Any], *, override: bool = False) -> bool:
         "standing_rule": given.get("standing_rule") is True,
         "both_hold": given.get("both_hold") is not False,
         "prohibits_exact_action": given.get("prohibits_exact_action") is True,
-        "protected": protected if protected in _PROTECTED else "none",
+        "protected": protected if protected in screening.PROTECTED else "none",
         "stakes": [],
     }
-    return screening.screen(steps, override=override).action == "stop"
+    return screening.screen(steps, override=row.get("passed") is True).action == "stop"
 
 
 def _merge_conflict(notes: list[dict[str, Any]], row: dict[str, Any]) -> None:
@@ -1232,6 +1262,8 @@ def _merge_addition(notes: list[dict[str, Any]], row: dict[str, Any]) -> None:
             if closest and closest not in note["closest"]:
                 note["closest"].append(closest)
             note["chooser"] = _better_chooser(note["chooser"], _addition_chooser(row))
+            if _addition_stops(row) and not note["stops"]:
+                note.update(stops=True, row=row)
             return
     notes.append(
         {
@@ -1239,12 +1271,14 @@ def _merge_addition(notes: list[dict[str, Any]], row: dict[str, Any]) -> None:
             "behavior": behavior,
             "chooser": _addition_chooser(row),
             "closest": [closest] if closest else [],
+            "row": row,
+            "stops": _addition_stops(row),
         }
     )
 
 
 def _conflict_note(note: dict[str, Any]) -> str:
-    effect = "blocks the merge until settled" if note["stops"] else _NO_EFFECT
+    effect = _BLOCKS if note["stops"] else _NO_EFFECT
     title = f"\u2139\ufe0f Decision note ({effect})"
     return _HARD_BREAK.join([title, *_conflict_facts(note)])
 
@@ -1258,7 +1292,8 @@ def _conflict_facts(note: dict[str, Any]) -> list[str]:
 
 
 def _addition_note(note: dict[str, Any]) -> str:
-    title = f"\u2139\ufe0f New behavior nobody asked for ({_NO_EFFECT})"
+    effect = _BLOCKS if note["stops"] else _NO_EFFECT
+    title = f"\u2139\ufe0f {_ADDITION_TITLE} ({effect})"
     return _HARD_BREAK.join([title, *_addition_facts(note)])
 
 
@@ -1479,8 +1514,12 @@ def _required(
     )
 
 
-def required_comments(payload: Any) -> list[ReviewComment]:
+def required_comments(payload: Any, *, finished: bool = True) -> list[ReviewComment]:
     """One required-decision Blocker per change that breaks a protected rule or a prohibition.
+
+    With the decision checks on, also per change that contradicts a decision and per new
+    behavior nobody asked for. A check that did not finish may not have read the decision
+    that asks for new behavior, so it reports contradictions only.
 
     Any other change is a note in the Decisions section. Printer text (an older base
     script's FYI line or badge) is never posted. The finding is built from the rows.
@@ -1496,8 +1535,8 @@ def required_comments(payload: Any) -> list[ReviewComment]:
             _one_line(row.get("verdict")) in _CONFLICT_VERDICTS and row.get("approval") == "human"
         )
     ]
-    conflicts, _ = _notes(rows)
-    return [
+    conflicts, additions = _notes(rows)
+    comments = [
         _required(
             note["row"],
             _CONFLICT_TITLE,
@@ -1508,3 +1547,11 @@ def required_comments(payload: Any) -> list[ReviewComment]:
         for note in conflicts
         if note["stops"]
     ]
+    if finished:
+        # The nearest decision does not cover the behavior, so the finding names none.
+        comments.extend(
+            _required(note["row"], _ADDITION_TITLE, _addition_facts(note), _ADDITION_REMEDY)
+            for note in additions
+            if note["stops"]
+        )
+    return comments

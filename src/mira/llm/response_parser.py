@@ -8,6 +8,7 @@ import re
 
 from pydantic import BaseModel, Field, ValidationError
 
+from mira import decision_checks
 from mira.core.context import extract_hunk_lines
 from mira.exceptions import ResponseParseError
 from mira.llm.utils import strip_code_fences, strip_think_blocks
@@ -185,7 +186,8 @@ def convert_to_review_comments(
     When diff_files is given, validates existing_code against actual hunk content,
     checks for no-op suggestions, and ensures line numbers are within diff ranges.
     ``decision_required`` counts only with ``decisions_block``, where the operator's own
-    configuration set it. A model cannot stop a merge for a missing decision.
+    configuration set it, or while the decision checks are on. Otherwise a model cannot
+    stop a merge for a missing decision.
     """
     hunk_index: dict[str, str] = (
         {f.path: extract_hunk_lines(f) for f in diff_files} if diff_files else {}
@@ -194,6 +196,7 @@ def convert_to_review_comments(
         _build_diff_line_ranges(diff_files) if diff_files else {}
     )
     result: list[ReviewComment] = []
+    decisions_block = decisions_block or decision_checks.on()
 
     for c in response.comments:
         if c.decision_required and decisions_block:

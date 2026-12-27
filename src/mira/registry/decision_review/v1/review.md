@@ -40,15 +40,13 @@ who made the decision and what they approved.
 - `contradicted-without-approval`: the diff narrows, widens or reverses a
   live human decision without a human resolution. An agent record is not
   required. Use the actual diff clause and earlier human clause. Use
-  `approval: none` and fill in `screening`. Kory Source posts a Blocker only
-  when the steps say that the change breaks a protected rule or does what the
-  decision explicitly prohibits. Anything else is a note.
+  `approval: none` and fill in `screening`. {{conflict_effect}}
 - `extrapolates`: the diff adds behavior, a workflow, rule, mechanism or
   source of record a person did not ask for or approve. Carry the closest
   human request when known. Use this verdict even if a preliminary lookup
   says compatible. An implementation detail that carries out an approved
-  decision does not count as new behavior. Use `approval: none`. This is a
-  note. It never blocks.
+  decision does not count as new behavior. Use `approval: none`.
+  {{addition_effect}}
 - `changed-with-approval`: the diff carries out a later human decision
   that authorizes the change, including an extrapolation. Cite the
   approving decision and set `approval: human`. Keep the author of the
