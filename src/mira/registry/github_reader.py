@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
+from urllib.parse import quote
 
 TOKEN_SECONDS = 50 * 60
 
@@ -58,8 +59,8 @@ class GitHubReader:
         try:
             token = self._token_for(repo)
         except Exception as exc:
-            # The type only: this is the credential path, and the error is shown on
-            # the Rules page and in review notes.
+            # The type only: this is the credential path, and the error is stored
+            # with the job.
             raise GitReadError(f"no read token for {repo} ({type(exc).__name__})") from None
         with self._lock:
             self._tokens[repo] = (token, self._clock())
@@ -78,27 +79,39 @@ class GitHubReader:
             raise GitReadError(f"GitHub returned HTTP {resp.status_code}")
         return resp
 
+    def _json(self, repo: str, path: str) -> dict[str, Any]:
+        try:
+            data = self._get(repo, path, "application/vnd.github+json").json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            raise GitReadError("GitHub returned a malformed answer")
+        return data
+
     def head(self, repo: str) -> str:
-        meta = self._get(repo, "", "application/vnd.github+json").json()
+        meta = self._json(repo, "")
         branch = str(meta.get("default_branch") or "")
         if not branch:
             raise GitReadError("repository has no default branch")
-        sha = self._get(repo, f"/commits/{branch}", "application/vnd.github.sha").text.strip()
+        sha = self._get(
+            repo, f"/commits/{quote(branch, safe='')}", "application/vnd.github.sha"
+        ).text.strip()
         if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
             raise GitReadError("GitHub returned no head commit")
         return sha
 
     def tree(self, repo: str, commit: str) -> dict[str, TreeEntry]:
-        data = self._get(
-            repo, f"/git/trees/{commit}?recursive=1", "application/vnd.github+json"
-        ).json()
+        data = self._json(repo, f"/git/trees/{commit}?recursive=1")
         if data.get("truncated") or not isinstance(data.get("tree"), list):
             raise GitReadError("GitHub returned a truncated tree")
-        return {
-            e["path"]: TreeEntry(str(e["sha"]), str(e.get("mode") or "100644"))
-            for e in data["tree"]
-            if e.get("type") == "blob"
-        }
+        try:
+            return {
+                e["path"]: TreeEntry(str(e["sha"]), str(e.get("mode") or "100644"))
+                for e in data["tree"]
+                if e.get("type") == "blob"
+            }
+        except (AttributeError, KeyError, TypeError):
+            raise GitReadError("GitHub returned a malformed tree") from None
 
     def blob(self, repo: str, sha: str) -> str:
         return self._get(repo, f"/git/blobs/{sha}", "application/vnd.github.raw").text

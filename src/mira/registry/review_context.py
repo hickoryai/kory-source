@@ -62,7 +62,11 @@ async def build_review_context(
                     learned_rules = store.get_learned_rules_text()
                     for entry in store.list_review_context():
                         custom_rules.append({"title": entry.title, "content": entry.content})
+            except Exception as exc:
+                logger.warning("Repository rules lookup failed, continuing without: %s", exc)
 
+            # Global rules live in the dashboard database, not the repository index.
+            try:
                 from mira.dashboard.api import _app_db
 
                 if _app_db is not None:
@@ -75,8 +79,8 @@ async def build_review_context(
                                 "content": content if sep else title,
                             },
                         )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Global rules lookup failed, continuing without: %s", exc)
         return inputs, doc_context, cross_context, index_was_empty, learned_rules, custom_rules
 
     loop = asyncio.get_running_loop()

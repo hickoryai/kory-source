@@ -23,6 +23,7 @@ import {
 } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { toast } from "@/components/ui/sonner"
 import { Textarea } from "@/components/ui/textarea"
 import { DependenciesTable } from "@/components/dashboard/dependencies-table"
 import { api, type ReviewContextModel } from "@/lib/api"
@@ -102,44 +103,75 @@ function RepoDetailPageContent({
     content: string
   } | null>(null)
 
-  if (!contextLoaded && owner && repo) {
+  const [savingCtx, setSavingCtx] = useState(false)
+
+  useEffect(() => {
+    if (!owner || !repo) return
+    let current = true
     api
       .listContext(owner, repo, platform)
-      .then(setContextEntries)
-      .finally(() => setContextLoaded(true))
-  }
+      .then((entries) => {
+        if (!current) return
+        setContextEntries(entries)
+        setContextLoaded(true)
+      })
+      .catch((e) => {
+        if (!current) return
+        toast.error("Couldn't load review context", {
+          description: e instanceof Error ? e.message : String(e),
+        })
+      })
+    return () => {
+      current = false
+    }
+  }, [owner, repo, platform])
 
   const saveContext = async () => {
-    if (!editingCtx || !owner || !repo) return
-    if (editingCtx.id) {
-      const updated = await api.updateContext(
-        owner,
-        repo,
-        editingCtx.id,
-        editingCtx.title,
-        editingCtx.content,
-        platform,
-      )
-      setContextEntries((prev) =>
-        prev.map((e) => (e.id === updated.id ? updated : e)),
-      )
-    } else {
-      const created = await api.createContext(
-        owner,
-        repo,
-        editingCtx.title,
-        editingCtx.content,
-        platform,
-      )
-      setContextEntries((prev) => [...prev, created])
+    if (!editingCtx || !owner || !repo || savingCtx) return
+    setSavingCtx(true)
+    try {
+      if (editingCtx.id) {
+        const updated = await api.updateContext(
+          owner,
+          repo,
+          editingCtx.id,
+          editingCtx.title,
+          editingCtx.content,
+          platform,
+        )
+        setContextEntries((prev) =>
+          prev.map((e) => (e.id === updated.id ? updated : e)),
+        )
+      } else {
+        const created = await api.createContext(
+          owner,
+          repo,
+          editingCtx.title,
+          editingCtx.content,
+          platform,
+        )
+        setContextEntries((prev) => [...prev, created])
+      }
+      setEditingCtx(null)
+    } catch (e) {
+      toast.error("Couldn't save review context", {
+        description: e instanceof Error ? e.message : String(e),
+      })
+    } finally {
+      setSavingCtx(false)
     }
-    setEditingCtx(null)
   }
 
   const deleteCtx = async (id: number) => {
     if (!owner || !repo) return
-    await api.deleteContext(owner, repo, id, platform)
-    setContextEntries((prev) => prev.filter((e) => e.id !== id))
+    try {
+      await api.deleteContext(owner, repo, id, platform)
+      setContextEntries((prev) => prev.filter((e) => e.id !== id))
+    } catch (e) {
+      toast.error("Couldn't delete review context", {
+        description: e instanceof Error ? e.message : String(e),
+      })
+    }
   }
 
   const [indexing, setIndexing] = useState(false)
@@ -401,6 +433,7 @@ function RepoDetailPageContent({
                 </div>
                 <Button
                   size="sm"
+                  disabled={!contextLoaded}
                   onClick={() => setEditingCtx({ title: "", content: "" })}
                 >
                   <Plus className="mr-1 h-3 w-3" /> Add
@@ -429,7 +462,7 @@ function RepoDetailPageContent({
                     <Button
                       size="sm"
                       onClick={saveContext}
-                      disabled={!editingCtx.title.trim()}
+                      disabled={savingCtx || !editingCtx.title.trim()}
                     >
                       Save
                     </Button>
@@ -457,8 +490,7 @@ function RepoDetailPageContent({
                           {entry.title}
                         </p>
                         <pre className="whitespace-pre-wrap text-sm text-muted-foreground">
-                          {entry.content.slice(0, 200)}
-                          {entry.content.length > 200 && "..."}
+                          {entry.content}
                         </pre>
                       </div>
                       <div className="ml-4 flex gap-1">
@@ -466,6 +498,7 @@ function RepoDetailPageContent({
                           size="icon"
                           variant="ghost"
                           className="h-8 w-8"
+                          aria-label={`Edit ${entry.title}`}
                           onClick={() =>
                             setEditingCtx({
                               id: entry.id,
@@ -480,6 +513,7 @@ function RepoDetailPageContent({
                           size="icon"
                           variant="ghost"
                           className="h-8 w-8"
+                          aria-label={`Delete ${entry.title}`}
                           onClick={() => deleteCtx(entry.id)}
                         >
                           <Trash2 className="h-3 w-3" />
@@ -488,7 +522,7 @@ function RepoDetailPageContent({
                     </div>
                   ))}
                 </div>
-              ) : !editingCtx ? (
+              ) : contextLoaded && !editingCtx ? (
                 <p className="text-sm text-muted-foreground">
                   No context yet. Add architecture docs or coding guidelines
                   to improve review quality on this repo.

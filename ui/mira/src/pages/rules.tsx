@@ -1,5 +1,6 @@
 import { BookOpen, Globe, Pencil, Plus, Power, Trash2 } from "lucide-react"
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
+import { useSearchParams } from "react-router"
 
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Button } from "@/components/ui/button"
@@ -86,25 +87,51 @@ export function RulesPage() {
 
   // Per-repo rules
   const { data: repos } = useAsync(api.listRepos, [])
-  const [selectedRepo, setSelectedRepo] = useState<string>("")
-  const selected = repos?.find((r) => repoValue(r) === selectedRepo)
+  // A link can name the repository: /rules?repo=owner/name&platform=github
+  const [params] = useSearchParams()
+  const wanted = params.get("repo")
+  const wantedPlatform = params.get("platform")
+  const [picked, setPicked] = useState("")
+  const selected = repos?.find((r) =>
+    picked
+      ? repoValue(r) === picked
+      : `${r.owner}/${r.repo}` === wanted &&
+        (!wantedPlatform || r.platform === wantedPlatform),
+  )
+  const selectedRepo = selected ? repoValue(selected) : ""
+  // The selection when an answer arrives: a write to a repository the user has
+  // left must not change the rows or the editor now on screen.
+  const currentRepo = useRef("")
   const [repoRules, setRepoRules] = useState<RuleModel[]>([])
+  const [repoLoaded, setRepoLoaded] = useState(false)
   const [editingRepo, setEditingRepo] = useState<EditingRule | null>(null)
 
   useEffect(() => {
     if (!selected) return
+    currentRepo.current = repoValue(selected)
     let current = true
     api
       .listRepoRules(selected.owner, selected.repo, selected.platform)
-      .then((rules) => current && setRepoRules(rules))
-      .catch(() => {})
+      .then((rules) => {
+        if (!current) return
+        setRepoRules(rules)
+        setRepoLoaded(true)
+      })
+      .catch((e) => {
+        if (!current) return
+        toast.error("Couldn't load rules", {
+          description: e instanceof Error ? e.message : String(e),
+        })
+      })
     return () => {
       current = false
     }
   }, [selected])
 
   const selectRepo = (value: string) => {
-    setSelectedRepo(value)
+    currentRepo.current = value
+    setPicked(value)
+    setRepoLoaded(false)
     setRepoRules([])
     setEditingRepo(null)
   }
@@ -112,6 +139,7 @@ export function RulesPage() {
   const saveRepo = async () => {
     if (!editingRepo || !editingRepo.title.trim() || !selected) return
     const { owner, repo, platform } = selected
+    const stillSelected = () => currentRepo.current === selectedRepo
     try {
       if (editingRepo.id) {
         const updated = await api.updateRepoRule(
@@ -122,6 +150,7 @@ export function RulesPage() {
           editingRepo.content,
           platform,
         )
+        if (!stillSelected()) return
         setRepoRules((prev) =>
           prev.map((r) => (r.id === updated.id ? updated : r)),
         )
@@ -133,6 +162,7 @@ export function RulesPage() {
           editingRepo.content,
           platform,
         )
+        if (!stillSelected()) return
         setRepoRules((prev) => [created, ...prev])
       }
       setEditingRepo(null)
@@ -146,8 +176,15 @@ export function RulesPage() {
   const deleteRepo = async (id: number) => {
     if (!selected) return
     const { owner, repo, platform } = selected
-    await api.deleteRepoRule(owner, repo, id, platform)
-    setRepoRules((prev) => prev.filter((r) => r.id !== id))
+    try {
+      await api.deleteRepoRule(owner, repo, id, platform)
+      if (currentRepo.current !== selectedRepo) return
+      setRepoRules((prev) => prev.filter((r) => r.id !== id))
+    } catch (e) {
+      toast.error("Couldn't delete rule", {
+        description: e instanceof Error ? e.message : String(e),
+      })
+    }
   }
 
   return (
@@ -227,7 +264,7 @@ export function RulesPage() {
             </div>
             <Button
               size="sm"
-              disabled={!selectedRepo}
+              disabled={!repoLoaded}
               onClick={() => setEditingRepo({ title: "", content: "" })}
             >
               <Plus className="mr-1 h-3 w-3" /> Add
@@ -244,6 +281,7 @@ export function RulesPage() {
                 {(repos ?? []).map((r: RepoListItem) => (
                   <SelectItem key={repoValue(r)} value={repoValue(r)}>
                     {r.owner}/{r.repo}
+                    {r.platform !== "github" && ` (${r.platform})`}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -274,7 +312,7 @@ export function RulesPage() {
                 />
               ))}
             </div>
-          ) : selectedRepo && !editingRepo ? (
+          ) : selectedRepo && repoLoaded && !editingRepo ? (
             <p className="text-sm text-muted-foreground">
               No rules for this repo yet.
             </p>
@@ -369,6 +407,7 @@ function RuleItem({
           variant="ghost"
           className="h-8 w-8"
           onClick={onEdit}
+          aria-label={`Edit ${rule.title}`}
         >
           <Pencil className="h-3 w-3" />
         </Button>
@@ -377,6 +416,7 @@ function RuleItem({
           variant="ghost"
           className="h-8 w-8"
           onClick={onDelete}
+          aria-label={`Delete ${rule.title}`}
         >
           <Trash2 className="h-3 w-3" />
         </Button>
