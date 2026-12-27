@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS roadmap_pull_requests (
 );
 
 -- What a pull request belongs to: a work item (kind 'work', ref its id) or a
--- roadmap item (kind 'item', ref 'roadmap/item'). origin: branch, body, session.
+-- roadmap item (kind 'item', ref 'roadmap/item'). origin: branch, body, or session:<hash of the session>.
 -- A row may arrive before its pull request.
 CREATE TABLE IF NOT EXISTS roadmap_pr_refs (
     repo TEXT NOT NULL,
@@ -38,6 +38,18 @@ CREATE TABLE IF NOT EXISTS roadmap_deploys (
     sha TEXT NOT NULL,
     deployed_at DOUBLE PRECISION NOT NULL,
     PRIMARY KEY (repo, sha)
+);
+
+-- What a session reported while another writer held the roadmap lock. The next
+-- locked writer links it and removes the row.
+CREATE TABLE IF NOT EXISTS roadmap_pending_links (
+    session TEXT NOT NULL,
+    item TEXT NOT NULL,
+    ticket TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    pr TEXT NOT NULL,
+    linked_at DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (session, item, ticket, repo, pr)
 );
 
 ALTER TABLE registry_agent_sessions ADD COLUMN roadmap_item TEXT NOT NULL DEFAULT '';

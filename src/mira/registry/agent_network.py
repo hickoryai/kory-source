@@ -818,7 +818,7 @@ class AgentNetwork:
                 )
             if not allocating:
                 self._restore_capacity(principal, held)
-        self._note_roadmap_item(meta)
+        self._note_roadmap_item(meta, address)
         # A connection holding the old lease must notice at once.
         self.notifier.notify(address)
         for old in replaced:
@@ -837,7 +837,7 @@ class AgentNetwork:
             "moved_from": (moved_from or upgraded or {"id": ""})["id"],
         }
 
-    def _note_roadmap_item(self, meta: dict) -> None:
+    def _note_roadmap_item(self, meta: dict, session: str) -> None:
         """Link what a session that names a roadmap item reports. Never fails the session."""
         if not meta.get("roadmap_item"):
             return
@@ -847,6 +847,7 @@ class AgentNetwork:
             roadmap_signals.note_session(
                 self.db,
                 self.clock(),
+                session=session,
                 item=meta["roadmap_item"],
                 ticket=meta.get("ticket") or "",
                 repo=meta.get("repo") or "",
@@ -1144,11 +1145,20 @@ class AgentNetwork:
             if left and changes.get("roadmap_item", left) != left:
                 # The stored ticket and pull request belong to the item it left.
                 changes = {"ticket": "", "pr": ""} | changes
+            was = row["repo"]
+            if (
+                (row["roadmap_item"] or changes.get("roadmap_item"))
+                and was
+                and changes.get("repo", was) != was
+                and row["pr"].strip().lstrip("#").isdecimal()
+            ):
+                # A bare number names a pull request of the repository it was said in.
+                changes = {"pr": ""} | changes
             expires = self._extend(row, changes)
             if launch and "launch_request" in changes:
                 self.workstations.bind_launch(launch, row["id"])
         if {"roadmap_item", "ticket", "pr", "repo"} & changes.keys():
-            self._note_roadmap_item({**row, **changes})
+            self._note_roadmap_item({**row, **changes}, row["id"])
         return self._renewed(row, expires, workstation_id, launch)
 
     def _extend(self, row: dict, changes: dict | None = None) -> float:

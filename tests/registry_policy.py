@@ -85,6 +85,7 @@ ROADMAP_TABLES = (
     "roadmap_pull_requests",
     "roadmap_pr_refs",
     "roadmap_deploys",
+    "roadmap_pending_links",
 )
 
 

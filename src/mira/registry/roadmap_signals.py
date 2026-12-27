@@ -10,6 +10,7 @@ An item is named ``roadmap-key/item-key``.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from collections.abc import Iterable
@@ -172,6 +173,14 @@ def links(
     return out
 
 
+def _try_lock(db: RegistryDB) -> bool:
+    """Take the lock in this transaction only if it is free. SQLite writers already
+    serialize."""
+    if not db.server:
+        return True
+    return bool(db.execute("SELECT pg_try_advisory_xact_lock(?)", (LOCK_KEY,))[0][0])
+
+
 def settle(db: RegistryDB, now: float) -> int:
     """Mark released pull requests, then stamp each item that has shipped. Returns how many."""
     with _serial(db):
@@ -180,6 +189,7 @@ def settle(db: RegistryDB, now: float) -> int:
 
 def _settle(db: RegistryDB, now: float) -> int:
     with db.transaction():
+        _drain(db)
         db.execute(
             "UPDATE roadmap_pull_requests SET deployed_at = "
             "(SELECT d.deployed_at FROM roadmap_deploys d "
@@ -218,6 +228,11 @@ def _add_ref(db: RegistryDB, repo: str, number: int, kind: str, ref: str, origin
         "VALUES (?, ?, ?, ?, ?) ON CONFLICT (repo, pr_number, kind, ref, origin) DO NOTHING",
         [repo, number, kind, ref, origin],
     )
+
+
+def _origin(session: str) -> str:
+    """The origin of a link one session reported."""
+    return "session:" + hashlib.sha256(session.encode()).hexdigest()[:32]
 
 
 def _store_pull(
@@ -290,22 +305,25 @@ def observe_pull(
     unless a later revision (``revised_at``) has already been read."""
     repo = repo.lower()
     with _serial(db):
-        _store_pull(
-            db,
-            now,
-            repo,
-            number,
-            state=state,
-            url=url,
-            merge_sha=merge_sha,
-            merged_at=merged_at or 0.0,
-            reopened=action == "reopened",
-        )
-        read = db.execute(
+        held = db.execute(
             "SELECT refs_at FROM roadmap_pull_requests WHERE repo = ? AND pr_number = ?",
             [repo, number],
-        )[0][0]
-        if revised_at >= read:
+        )
+        current = not held or revised_at >= held[0][0]
+        # An older delivery changes nothing, except that a merge is final.
+        if current or state == rs.PULL_MERGED:
+            _store_pull(
+                db,
+                now,
+                repo,
+                number,
+                state=state,
+                url=url,
+                merge_sha=merge_sha,
+                merged_at=merged_at or 0.0,
+                reopened=action == "reopened",
+            )
+        if current:
             replaced = ["branch"] if body is None else ["branch", "body"]
             found = [("branch", "work", work_key(k)) for k in _BRANCH_KEY.findall(branch)]
             if body is not None:
@@ -359,31 +377,35 @@ def observe_merge(
             merge_sha=merge_sha,
             merged_at=merged_at or 0.0,
         )
-        # Items a session had already named for this pull request.
-        named = {
-            r[0]
-            for r in db.execute(
-                "SELECT ref FROM roadmap_pr_refs WHERE repo = ? AND pr_number = ? "
-                "AND kind = 'item' AND origin = 'session'",
-                [repo, number],
-            )
-        }
-        for ticket, item, session_repo, platform, pr in _select(
+        _drain(db)
+        for session, ticket, item, session_repo, platform, pr in _select(
             db,
-            "SELECT ticket, roadmap_item, repo, repo_platform, pr "
+            "SELECT id, ticket, roadmap_item, repo, repo_platform, pr "
             "FROM registry_agent_sessions WHERE id IN ({marks})",
             session_ids,
         ):
-            if session_repo.lower() != repo or platform not in ("", "github"):
-                continue
+            said = _pull_named(pr, session_repo or repo)
+            if session_repo:
+                if session_repo.lower() != repo or platform not in ("", "github"):
+                    continue
+            elif said != (repo, number):
+                continue  # Its repository is unknown: only its pull request can say.
             # A session that has moved on says nothing about this pull request.
-            said = _pull_named(pr, repo)
+            origin = _origin(session)
+            named = {
+                r[0]
+                for r in db.execute(
+                    "SELECT ref FROM roadmap_pr_refs WHERE repo = ? AND pr_number = ? "
+                    "AND kind = 'item' AND origin = ?",
+                    [repo, number, origin],
+                )
+            }
             if (said and said != (repo, number)) or (named and item and item not in named):
                 continue
             if work_key(ticket):
-                _add_ref(db, repo, number, "work", work_key(ticket), "session")
+                _add_ref(db, repo, number, "work", work_key(ticket), origin)
             if item:
-                _add_ref(db, repo, number, "item", item, "session")
+                _add_ref(db, repo, number, "item", item, origin)
     settle(db, now)
 
 
@@ -397,8 +419,44 @@ def _pull_named(pr: str, repo: str) -> tuple[str, int] | None:
     return None
 
 
-def note_session(db: RegistryDB, now: float, *, item: str, ticket: str, repo: str, pr: str) -> None:
-    """Keep what a session that names its item says, past the session's end."""
+def note_session(
+    db: RegistryDB, now: float, *, session: str, item: str, ticket: str, repo: str, pr: str
+) -> None:
+    """Keep what a session that names its item says, past the session's end.
+
+    A request is waiting, so this never waits for the lock: while another writer
+    holds it, the report is put by for that writer's successor to link.
+    """
+    said = (session, item, ticket, repo, pr)
+    with db.transaction():
+        if not _try_lock(db):
+            db.execute(
+                "INSERT INTO roadmap_pending_links (session, item, ticket, repo, pr, linked_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (session, item, ticket, repo, pr) DO NOTHING",
+                [*said, now],
+            )
+            return
+        _link_session(db, now, *said)
+        _settle(db, now)
+
+
+def _drain(db: RegistryDB) -> None:
+    """Link the reports put by while the lock was busy. Only under the lock."""
+    for session, item, ticket, repo, pr, at in db.execute(
+        "SELECT session, item, ticket, repo, pr, linked_at FROM roadmap_pending_links"
+    ):
+        _link_session(db, at, session, item, ticket, repo, pr)
+        db.execute(
+            "DELETE FROM roadmap_pending_links "
+            "WHERE session = ? AND item = ? AND ticket = ? AND repo = ? AND pr = ?",
+            [session, item, ticket, repo, pr],
+        )
+
+
+def _link_session(
+    db: RegistryDB, at: float, session: str, item: str, ticket: str, repo: str, pr: str
+) -> None:
     road, _, key = item.partition("/")
     found = db.execute(
         "SELECT i.id FROM roadmap_items i JOIN roadmap_roadmaps r ON r.id = i.roadmap_id "
@@ -407,17 +465,14 @@ def note_session(db: RegistryDB, now: float, *, item: str, ticket: str, repo: st
     )
     if not found:
         return
-    pull = _pull_named(pr, repo)
-    with _serial(db):
-        if work := work_key(ticket):
-            db.execute(
-                "INSERT INTO roadmap_work_links (id, item_id, work_id, origin, linked_at) "
-                "VALUES (?, ?, ?, 'session', ?) ON CONFLICT (item_id, work_id) DO NOTHING",
-                [f"rdw_{found[0][0]}_{work}", found[0][0], work, now],
-            )
-        if pull:
-            _add_ref(db, *pull, "item", item, "session")
-    settle(db, now)
+    if work := work_key(ticket):
+        db.execute(
+            "INSERT INTO roadmap_work_links (id, item_id, work_id, origin, linked_at) "
+            "VALUES (?, ?, ?, 'session', ?) ON CONFLICT (item_id, work_id) DO NOTHING",
+            [f"rdw_{found[0][0]}_{work}", found[0][0], work, at],
+        )
+    if pull := _pull_named(pr, repo):
+        _add_ref(db, *pull, "item", item, _origin(session))
 
 
 def observe_deploy(

@@ -319,7 +319,9 @@ that was not closed unmerged merged and reported released. A ticket's state is
 not a condition. The shipped time is the last release time. It is written once
 and not cleared, so with several pull requests an item ships when all that are
 linked so far are released. The rule is `released_at` in `roadmap_state.py`.
-It is stamped when a fact arrives. A link made by editing a ticket is picked up
+It is stamped when a fact arrives. A session's report never waits for another
+roadmap write: it is put by and linked by the next one, at the latest the hourly
+job. A link made by editing a ticket is picked up
 by the next hourly job.
 
 These signals never record a user test, a proof or a measured value, so they

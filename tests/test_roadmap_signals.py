@@ -6,11 +6,15 @@ Run on every database the registry supports. Everything here is made up."""
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from mira.registry import Actor, access, roadmap_read, roadmap_signals, roadmap_state
 from mira.registry.agent_network import AgentNetwork
+from mira.registry.db import RegistryDB
 from mira.registry.realization import observe_github, observe_merge
+from mira.registry.roadmap_import import LOCK_KEY
 from tests.registry_policy import policy, reader
 from tests.test_roadmap import (  # noqa: F401 - ``reg`` is a fixture
     NOW,
@@ -424,3 +428,79 @@ def test_marked_bodies_are_read_once_however_deep_the_tree(lib, monkeypatch):
     found = roadmap_signals.links(lib.db, {item: NAME}, lib.clock())
     assert parent in found[item].works
     assert len(calls) == 1
+
+
+def test_a_busy_lock_holds_no_session_and_loses_no_link(lib, monkeypatch):
+    monkeypatch.setattr(roadmap_signals, "_try_lock", lambda db: False)
+    held = session(lib, roadmap_item=NAME, ticket=TICKET, repo=REPO)
+    net = AgentNetwork(lib.db, clock=lib.clock)
+    net.renew(Actor("agent", "box-1", owner="pat@example.com"), {**held, "pr": "#7"})
+    pull(lib, branch="tidy")
+    monkeypatch.undo()
+    roadmap_signals.settle(lib.db, lib.clock())
+    assert TICKET.lower() in view_of(lib).work[ITEM]
+    assert [p["number"] for p in view_of(lib).pulls[ITEM]] == [7]
+    assert lib.db.execute("SELECT COUNT(*) FROM roadmap_pending_links")[0][0] == 0
+
+
+def test_register_and_renew_return_while_the_lock_is_held(lib):
+    if not lib.db.server:
+        pytest.skip("SQLite has no roadmap lock to hold")
+    other = RegistryDB(url=lib.db._url)
+    try:
+        with other.transaction():
+            other.execute("SELECT pg_advisory_xact_lock(?)", (LOCK_KEY,))
+            started = time.monotonic()
+            held = session(lib, roadmap_item=NAME, repo=REPO)
+            net = AgentNetwork(lib.db, clock=lib.clock)
+            net.renew(Actor("agent", "box-1", owner="pat@example.com"), {**held, "pr": "#7"})
+            assert time.monotonic() - started < 3
+    finally:
+        other.close()
+    pull(lib, branch="tidy")
+    assert [p["number"] for p in view_of(lib).pulls[ITEM]] == [7]
+
+
+@pytest.mark.parametrize(
+    ("pr", "linked"),
+    [
+        ("#12", True),
+        (f"https://github.com/{REPO}/pull/12", True),
+        ("https://github.com/example/other/pull/12", False),
+        ("", False),
+    ],
+)
+def test_a_session_with_no_repository_links_only_by_its_pull_request(lib, pr, linked):
+    held = session(lib, roadmap_item=NAME, pr=pr)
+    lib.db.execute("DELETE FROM roadmap_pr_refs")
+    reported_merge(lib, 12, held["session_id"])
+    assert bool(view_of(lib).pulls[ITEM]) is linked
+
+
+def test_an_old_closed_delivery_does_not_close_a_reopened_pull_request(lib):
+    link(lib)
+    pull(lib, 7)
+    merge(lib, 7)
+    deploy(lib, SHA)
+    lib.db.execute("UPDATE roadmap_items SET shipped_at = 0")
+    early, later = "2031-04-01T00:00:00Z", "2031-04-02T00:00:00Z"
+    pull(lib, 8, action="reopened", updated=later)
+    pull(lib, 8, action="closed", closed=True, updated=early)
+    roadmap_signals.settle(lib.db, lib.clock())
+    assert shipped_at(lib) == 0
+
+
+def test_a_new_repository_does_not_take_over_a_bare_number(lib):
+    held = session(lib, roadmap_item=NAME, repo="example/first", pr="#7")
+    net = AgentNetwork(lib.db, clock=lib.clock)
+    net.renew(Actor("agent", "box-1", owner="pat@example.com"), {**held, "repo": REPO})
+    pull(lib, branch="tidy")
+    assert view_of(lib).pulls[ITEM] == []
+
+
+def test_another_sessions_link_does_not_drop_a_reported_session(lib):
+    first = session(lib, roadmap_item=NAME, repo=REPO, pr="#12")
+    second = session(lib, roadmap_item="library/dl-shelf", repo=REPO)
+    reported_merge(lib, 12, first["session_id"], second["session_id"])
+    for key in (ITEM, "dl-shelf"):
+        assert [p["number"] for p in view_of(lib).pulls[key]] == [12]

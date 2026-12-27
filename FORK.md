@@ -1380,7 +1380,7 @@ Building and Shipped from sessions, pull requests, tickets and releases.
 
 - `src/mira/registry/roadmap_signals.py` and
   `migrations/050_roadmap_signals.sql` (new): `roadmap_pull_requests`,
-  `roadmap_pr_refs`, `roadmap_deploys` and
+  `roadmap_pr_refs`, `roadmap_deploys`, `roadmap_pending_links` and
   `registry_agent_sessions.roadmap_item`.
 - `roadmap_state.py`, `roadmap_read.py`, `realization.py`, `merge_api.py`
   (`/api/registry/observe-deploy`), `agent_network.py` and `__init__.py` call it.
