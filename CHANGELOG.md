@@ -166,9 +166,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   found nothing. If the check cannot finish, only the owner's pick on a question
   that shows the full text lets it through. See `docs/shared-tooling.md`.
 - **Workers check their own plan before they report it.** The `create-plan` skill has
-  a separate delegate judge the plan, and the report starts with the result. The shared
-  hook refuses a plan report whose result is missing or wrong. It keeps each judge prompt in
-  a private file until the check moves on. The judge now applies a ruling's reason to
+  the agent compare its plan with the saved decisions, and the report starts with the result. The shared
+  hook refuses a plan report whose result is missing or wrong. It keeps each check prompt in
+  a private file until the check moves on. The check needs no separate judge, helper or
+  delegate, so it works on every model. It now applies a ruling's reason to
   other features too, which also makes `Create EPIC` and ticket checks stricter. See
   `docs/shared-tooling.md`.
 - **Review token use is measured.** Each finished review writes one
