@@ -138,6 +138,50 @@ async def test_a_conflict_from_before_the_upgrade_waits_for_screening(gate, seat
     assert [(c["action"], c["step"]) for c in held["conflicts"]] == [("ask", "not_screened")]
 
 
+@pytest.mark.parametrize("switch", ["on", "off"])
+@pytest.mark.parametrize(
+    ("steps", "person", "held"),
+    [(PROHIBITION, "own", False), (PROHIBITION, "other", True), (ACCESS_RULE, "own", True)],
+)
+async def test_accepting_the_words_elsewhere_releases_an_open_conflict(
+    gate,  # noqa: F811
+    seat,  # noqa: F811
+    monkeypatch,
+    switch,
+    steps,
+    person,
+    held,
+):
+    seat.steps = steps
+    await _approve(gate)
+    out = await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
+    [open_] = gate.session_conflicts("sess-a")["conflicts"]
+    who = gate._whose(gate.get(out["object"]["id"])) if person == "own" else "someone.else"
+    said = (open_["existing_id"], open_["new_clause"], "", who, "supersede", who, 1.0)
+    monkeypatch.setenv(SWITCH, switch)
+    assert gate.session_conflicts("sess-a")["unresolved"] is True
+    screening.settle(gate.db, *said)
+    assert gate.session_conflicts("sess-a")["unresolved"] is held
+
+
+async def test_an_answered_conflict_that_still_holds_says_so(reg):  # noqa: F811
+    await record(reg)
+
+    async def check():
+        job = start(reg)
+        [item] = job["pending_work"]
+        verdicts = dict.fromkeys(prompt(item)["decisions"], {**reverse(), "screening": ACCESS_RULE})
+        done = complete(reg, job, [respond(item, verdicts)])
+        [found] = done["decision_check"]["contradictions"]
+        return found
+
+    first = await check()
+    assert (first["action"], first["answer"]) == ("stop", "")
+    reg.resolve_conflict(first["conflict_id"], "defer", OWNER)
+    again = await check()
+    assert (again["action"], again["answer"]) == ("stop", "defer")
+
+
 async def test_the_override_lets_a_screened_conflict_pass(gate, seat, monkeypatch):  # noqa: F811
     monkeypatch.setattr(gate, "_works_for", lambda *_: True)
     check_override.set_switch(gate.db, True, OWNER.sub, "dashboard")
@@ -233,12 +277,16 @@ def test_the_owners_override_covers_their_pull_request(reg):  # noqa: F811
     rows = [
         {**_row("Small.", DECISION), "screening": SMALL},
         {**_row("Access.", "dec_access"), "screening": ACCESS_RULE},
+        # Nothing says whether these two are protected rules.
+        {**_row("Bare.", "dec_bare"), "screening": None},
+        {**_row("Partial.", "dec_partial"), "screening": {**SMALL, "stakes": "money"}},
         _unrequested(PILOT[1]),
     ]
     payload = _review(*rows)
     meta = SimpleNamespace(author="pat", owner="example", repo="widget", number=7)
     _apply_owner(payload, reg, meta)
-    assert [c.decision_id for c in required_comments(payload)] == ["dec_access"]
+    left = [c.decision_id for c in required_comments(payload)]
+    assert left == ["dec_access", "dec_bare", "dec_partial"]
 
 
 def test_a_reviewer_may_ask_for_a_persons_decision():

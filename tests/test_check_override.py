@@ -193,6 +193,31 @@ async def test_a_text_check_passes_a_prohibition_and_never_an_access_rule(
     assert ("text_check", SESSION) in [(use["gate"], use["subject"]) for use in uses]
 
 
+@pytest.mark.parametrize("switch", ["off", "on"])
+@pytest.mark.parametrize("ends", ["time", "owner"])
+async def test_a_text_check_that_outlives_the_override_is_not_complete(
+    reg,  # noqa: F811
+    monkeypatch,
+    switch,
+    ends,
+):
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", switch)
+    await record(reg)
+    check_override.set_switch(reg.db, True, OWNER.sub, "dashboard", minutes=5)
+    evidence = Evidence(SESSION, OWNER.sub, ())
+    job = submit(reg, {"session": SESSION, "text": PLAN}, AGENT, evidence, DENIED)
+    [item] = job["pending_work"]
+    if ends == "time":
+        reg.db.execute("UPDATE registry_check_overrides SET expires_at = 1")
+    else:
+        check_override.set_switch(reg.db, False, OWNER.sub, "dashboard")
+    answers = dict.fromkeys(prompt(item)["decisions"], {**reverse(), "screening": PROHIBITION})
+    check = complete(reg, job, [respond(item, answers)])["decision_check"]
+    assert (check["status"], check["complete"], check["override"]) == ("not_run", False, False)
+    assert "override_ended" in check["reasons"]
+    assert [found["action"] for found in check["contradictions"]] == ["stop"]
+
+
 def test_a_review_passes_a_prohibition_for_the_pull_requests_own_author(reg):  # noqa: F811
     reg.db.execute(
         "INSERT INTO registry_github_logins (person, github_login) VALUES (?, ?)",

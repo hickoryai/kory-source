@@ -281,6 +281,7 @@ def _verdict(result: dict) -> tuple[str, list]:
         and check.get("complete") is True
         and _whole(check.get("total"))
         and check.get("checked") == check.get("total")
+        and not check.get("left_out")
         and check.get("chain_trusted") is True
         and isinstance(scope, dict)
         and scope.get("status") == "ran"
@@ -294,10 +295,20 @@ def _over(result: dict) -> bool:
     """Whether the check compared every decision and named no finding, clean or not.
 
     A check that was refused, timed out or lost a judge may have missed a rule, so it is not over.
+    Neither is one that left decisions out, or whose override ended before it did.
     """
     check = result.get("decision_check")
+    if not isinstance(check, dict):
+        return False
+    scope, reasons = check.get("scope"), check.get("reasons")
+    why = [
+        check.get("reason"),
+        *(reasons if isinstance(reasons, list) else []),
+        scope.get("reason") if isinstance(scope, dict) else None,
+    ]
     return (
-        isinstance(check, dict)
+        not any(str(reason or "").startswith(("judge_", "override_ended")) for reason in why)
+        and not check.get("left_out")
         and check.get("contradictions") == []
         and check.get("agent_requirements") == []
         and check.get("chain_trusted") is True

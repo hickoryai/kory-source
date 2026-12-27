@@ -371,6 +371,14 @@ def notes(agent: Agent) -> list[str]:
         (checked(chain_trusted=False), {}),
         (NOT_RUN, {"state": "failed"}),
         (checked(complete=False), {"state": "failed"}),
+        # The server compared only the closest decisions.
+        (checked(left_out=1), {}),
+        (checked(left_out=1, scope={"status": "not_run", "reason": "no_ticket"}), {}),
+        # Every decision was compared, but the judge of the requested work was lost.
+        (checked(status="not_run", reason="judge_timeout", complete=False), {}),
+        (checked(complete=False, reasons=["a_reason", "judge_error"]), {}),
+        (checked(scope={"status": "not_run", "reason": "judge_timeout"}), {}),
+        (checked(status="not_run", reason="override_ended", complete=False), {}),
     ],
 )
 def test_a_check_that_is_not_over_holds(claude, check, page):
@@ -385,6 +393,7 @@ def test_a_check_that_is_not_over_holds(claude, check, page):
         checked(complete=False),
         {k: v for k, v in checked().items() if k != "complete"},
         checked(scope={"status": "not_run", "reason": "no_ticket"}),
+        checked(complete=False, reasons=["ticket_unresolved"], left_out=0),
     ],
 )
 def test_a_check_that_is_over_with_no_finding_holds_nothing_and_is_logged(claude, check):

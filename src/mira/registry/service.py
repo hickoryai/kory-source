@@ -2856,8 +2856,8 @@ class Registry:
         The stored outcome never depends on the decision checks' switch, so turning them
         off releases what only they held.
 
-        The newest word of one person wins, so their older record is no conflict. Only a
-        person marks a record as replaced.
+        The newest word of one person wins, so their older record is no conflict, unless it is
+        a protected rule or prohibits exactly this. Only a person marks a record as replaced.
         """
         new, old = self.get(object_id), self.get(judgment["existing_id"])
         steps = judgment.get("screening")
@@ -3449,6 +3449,13 @@ class Registry:
                     action = "stop"
                 elif action == "note":
                     continue
+                # The same words may have been accepted later, in another session or in a text.
+                if not waits and step not in _screening.PROTECTED:
+                    said = _screening.answered(
+                        self.db, rel["target_id"], rel["new_clause"], self._whose(obj)
+                    )
+                    if said["answer"] == "supersede":
+                        continue
                 conflicts.append(
                     {
                         "object_id": obj["id"],

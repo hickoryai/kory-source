@@ -39,6 +39,8 @@ CARDS = [
     ("one approved merge read as a rule", {**PROHIBITION, "standing_rule": False}, {}, "note"),
     ("a detail added to an earlier answer", {**LARGE, "both_hold": True}, {}, "note"),
     ("a person's own newer word", LARGE, {"replaced": True}, "note"),
+    ("a person's newer word against a prohibition", PROHIBITION, {"replaced": True}, "stop"),
+    ("a person's newer word against an access rule", ACCESS_RULE, {"replaced": True}, "stop"),
     ("a choice that is easy to change back", SMALL, {}, "note"),
     ("a question answered before", LARGE, {"answer": "defer"}, "note"),
     ("the same question in other words on the ticket", LARGE, {"related": "defer"}, "note"),

@@ -250,6 +250,8 @@ record the caller may read, the check ends as `not_run` with reason
 `no_owner_decisions`, at once unless the text names an agent's record to judge.
 Failed comparisons yield `not_run` and keep any contradictions already found. The
 reason is `judge_timeout` for a reported timeout and `judge_error` for any other failure.
+A check that started under the owner's switch and ends after it was turned off is `not_run`
+with reason `override_ended`: some comparisons were never made, so run it again.
 
 The prompts carry each decision's exact stored words, whoever typed them and
 whether or not that is known. Only the verified caller, person and session that
@@ -261,7 +263,7 @@ in its answers. The server cannot enforce that.
 
 Each contradiction contains `decision_id`, `relation` (`narrows`, `widens` or
 `reverses`), `confidence`, `text_clause`, `decision_clause`, `decision_title`, `author`,
-`source_url`, `action`, `step` and `conflict_id`. Quotes must appear in the corresponding
+`source_url`, `action`, `step`, `conflict_id` and `answer`. Quotes must appear in the corresponding
 prompt statement and follow the registry's wording privacy rules.
 
 `contradictions` holds only what is worth a person's time: `action` is `ask` for a large
@@ -269,7 +271,10 @@ conflict, or `stop` for a protected rule or an explicit prohibition. Everything 
 `notes`, with the `step` that settled it. See
 [registry-conflict-gate.md](registry-conflict-gate.md#which-conflicts-a-person-sees).
 The person whose text it is, or the decision's author, answers one with `resolve_conflict`
-and its `conflict_id`. `supersede` replaces the author's own decision. Another author's stays
+and its `conflict_id`. `answer` is what that person said to the same words before, or empty.
+When it is set the conflict still holds the work: change the text, and do not ask again. A
+contradiction without an exact quote of the text goes back to the judge. If it is never
+corrected, the finding stays with an empty `conflict_id`. `supersede` replaces the author's own decision. Another author's stays
 in force, and only this conflict is settled.
 
 ### Agent records cited as requirements

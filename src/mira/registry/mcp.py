@@ -303,7 +303,8 @@ TOOLS = [
         "only when you cannot judge. A later answer replaces it only while state is running, and an "
         "error on the last open task ends the check. Pass next_result_offset "
         "as result_offset to read the next page of contradictions, agent_requirements, settled and "
-        "notes. "
+        "notes. A contradiction whose answer is set was already put to the person: it still holds "
+        "the work, so change the text and do not ask again. "
         "If item_fragment has "
         "a next_offset, pass it as fragment_offset with the same result_offset (if any) "
         "and concatenate the fragment text before decoding the item.",
@@ -566,11 +567,15 @@ TOOLS = [
     ),
     _tool(
         "resolve_conflict",
-        "A person answers an open conflict. id is the record, or the conflict_id a text check "
-        "returned. keep retires the new record (reason conflicts_with_existing). supersede "
-        "replaces the existing record with it, with decided_by set to the person. defer leaves "
-        "both as they are. Every answer is kept, so the same conflict is never asked again. "
-        "Refused for agent tokens and for the author.",
+        "A person answers an open conflict. Every answer is kept, so the same conflict is never "
+        "asked again. Refused for agent tokens. With the id of a record: keep retires it (reason "
+        "conflicts_with_existing), supersede replaces the existing record with it, with decided_by "
+        "set to the person, and defer leaves both as they are. Its author cannot answer. With the "
+        "conflict_id of a text check: only the person whose text it is or the earlier decision's "
+        "author can answer, and keep and defer change no record. supersede lets these exact words "
+        "pass, and replaces the earlier decision only when the person who answers made it. "
+        "Accepting work nobody asked for never replaces a decision. replaces in the reply says "
+        "whether one was replaced.",
         {
             "id": _STR,
             "choice": {"type": "string", "enum": ["keep", "supersede", "defer"]},

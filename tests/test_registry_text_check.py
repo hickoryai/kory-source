@@ -142,9 +142,23 @@ async def test_preserves_long_links_authors_and_quotes_and_blanks_inventions(reg
     job = start(reg, actor=long_owner, person=long_owner.sub)
     [item] = job["pending_work"]
     answer = respond(item, {decision: reverse("Invented text.", "Invented decision.")})
-    result = complete(reg, job, [answer], actor=long_owner, person=long_owner.sub)
+
+    def finish(reg, job, answers):
+        return complete(reg, job, answers, actor=long_owner, person=long_owner.sub)
+
+    # An invented quote of the text goes back to the judge. The finding outlives the retries,
+    # and nobody can answer it: the answer would cover any other clash too.
+    result = insist(reg, job, [answer], finish)
     [hit] = result["decision_check"]["contradictions"]
-    assert hit["text_clause"] == hit["decision_clause"] == ""
+    assert hit["text_clause"] == hit["decision_clause"] == hit["conflict_id"] == ""
+
+    job = start(reg, actor=long_owner, person=long_owner.sub)
+    [item] = job["pending_work"]
+    [returned] = finish(reg, job, [answer | {"work_id": item["work_id"]}])["pending_work"]
+    assert "exact quote of the text" in returned["fault"]
+    fixed = finish(reg, job, [respond(item, {decision: reverse(PLAN, clause)})])
+    [hit] = fixed["decision_check"]["contradictions"]
+    assert hit["text_clause"] == PLAN and hit["conflict_id"]
 
 
 async def test_only_the_closest_decisions_are_compared(reg):

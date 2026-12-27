@@ -510,6 +510,12 @@ def _verdicts(raw: str, before: dict, *, part: str, batch: dict[str, str]) -> di
         for decision_id in batch
         if decision_id not in verdicts
     ]
+    # The finding stays if this is never corrected, but nobody can answer it.
+    problems += [
+        f"{decision_id}: new_clause must be an exact quote of the text"
+        for decision_id, verdict in verdicts.items()
+        if verdict["relation"] != "none" and not verdict["new_clause"].strip()
+    ]
     return {"verdicts": verdicts, **_fault(problems)}
 
 
@@ -737,6 +743,9 @@ def work(
         payload = json.loads(encoded)
         if time.time() >= deadline:
             raise NotFound("no such text check")
+        if payload.get("override") and not check_override.active(reg.db, payload.get("person", "")):
+            # Some comparisons were never asked for, so this check cannot end complete.
+            payload.update(override=False, override_ended=True)
         if "result" in payload:
             page = _result_page(
                 job_id,
@@ -1241,6 +1250,8 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
     strict = payload.get("strict", False)
     if strict:
         reasons |= unscoped
+    if payload.get("override_ended"):
+        reasons.add("override_ended")
 
     cited = []
     for work_id, _ in _sentence_items(payload):
@@ -1298,9 +1309,16 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
             **_finding_row(hit),
             "action": hit.get("action", "stop"),
             "step": hit.get("step", "not_requested"),
+            # Without the exact words an answer would cover any other clash too.
             "conflict_id": screening.open_question(
                 reg.db, hit["existing_id"], hit["text_clause"], ticket, person, now, hit["relation"]
-            ),
+            )
+            if hit["text_clause"].strip()
+            else "",
+            # What the person said to these words before. It still holds the work.
+            "answer": screening.answered(
+                reg.db, hit["existing_id"], hit["text_clause"], person, relation=hit["relation"]
+            )["answer"],
         }
         for hit in findings
     ]

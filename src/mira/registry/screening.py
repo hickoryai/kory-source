@@ -78,7 +78,8 @@ def screen(
 ) -> Outcome:
     """What happens to one conflict, and at which step that was settled.
 
-    ``replaced``: the same person has a newer recorded decision that asks for this.
+    ``replaced``: the same person has a newer recorded decision that asks for this. It lifts
+    no protected rule and no prohibition.
     ``answer``: what the person whose work this is already answered to these exact words.
     ``related``: what they answered about the same decision on the same ticket, which never lets a
     prohibition pass. ``override``: the owner switched the decision checks off, which
@@ -109,8 +110,6 @@ def settled(
         return Outcome("note", "one_time_pick")
     if steps["both_hold"]:
         return Outcome("note", "both_hold")
-    if replaced:
-        return Outcome("note", "newer_word")
     if steps["protected"] != "none":
         return Outcome("stop", cast(str, steps["protected"]))
     if answer == "supersede":
@@ -119,6 +118,8 @@ def settled(
         return Outcome("note", "override")
     if steps["prohibits_exact_action"]:
         return Outcome("stop", "prohibition")
+    if replaced:
+        return Outcome("note", "newer_word")
     if answer or related:
         return Outcome("note", "answered")
     if steps["stakes"]:

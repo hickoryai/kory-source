@@ -23,6 +23,7 @@ const NOT_SCREENED =
   "A possible conflict with a past decision was not screened, so it is not shown.";
 const GO_ON = "Next: write it as an assumption in the pull request description and go on.";
 const PROTECTED = new Set(["production_data", "access_control", "secrets"]);
+const STAKES = new Set(["money", "access", "safety", "data", "hard_to_undo"]);
 const VERDICT_WORDS =
   /\b(?:contradicted-without-approval|extrapolated-without-approval|changed-with-approval|implicitly-superseded)\b/g;
 const REGISTRY_ID = /\b(?:reg|dec|cpt|evd|doc)_[A-Za-z0-9_]+/g;
@@ -96,13 +97,25 @@ function additionStops(row) {
 
 // Whether the reviewer's steps say that this conflict stops the merge. A row without them
 // is a note, unless the checks are on. `passed`: the owner let it through, which never
-// covers a protected rule.
+// covers a protected rule, or with the checks on a row without valid steps.
 function stops(row) {
   const steps = field(row.screening);
+  if (CHECKS_ON && !validSteps(steps)) return true;
   const real =
     steps.same_subject === true && steps.standing_rule === true && steps.both_hold === false;
   if (real && PROTECTED.has(steps.protected)) return true;
   return row.passed !== true && (CHECKS_ON || (real && steps.prohibits_exact_action === true));
+}
+
+function validSteps(steps) {
+  const answers = [
+    steps.same_subject, steps.standing_rule, steps.both_hold, steps.prohibits_exact_action,
+  ];
+  return (
+    answers.every((answer) => typeof answer === "boolean") &&
+    (steps.protected === "none" || PROTECTED.has(steps.protected)) &&
+    Array.isArray(steps.stakes) && steps.stakes.every((stake) => STAKES.has(stake))
+  );
 }
 
 // Whether the steps say that this conflict is not real or not large. Only a real, large one

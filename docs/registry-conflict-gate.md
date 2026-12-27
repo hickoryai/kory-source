@@ -30,7 +30,7 @@ the first one that settles it (`registry/screening.py`):
 | The two statements rule on different things | note |
 | The earlier one was a one-time pick, not a lasting rule | note |
 | A person can follow both | note |
-| The same person has a newer decision that asks for this | note. For two records. A text check asks a [follow-up judge](source-questions.md#check-a-ticket-or-plan) instead. Both records stay; a person marks one as replaced with `supersede_decision` |
+| The same person has a newer decision that asks for this | note, unless the older one is a protected rule or prohibits exactly this. For two records. A text check asks a [follow-up judge](source-questions.md#check-a-ticket-or-plan) instead. Both records stay; a person marks one as replaced with `supersede_decision` |
 | It breaks a rule on production data approval, access control or secrets | **stop** |
 | A person already answered these exact words with `supersede` | note |
 | The owner switched the decision checks off | note |
@@ -124,7 +124,7 @@ that it was checked clean. The recheck retries the
 unanswered candidates after five minutes, then every hour.
 
 `unresolved` is the bit the hook blocks on. It is true only while a conflict whose
-`action` is `stop` is not settled. `keep` and `supersede` clear it, `defer` does not. Another session's answer does not. `override` says whether the owner's switch is on.
+`action` is `stop` is not settled. `keep` and `supersede` clear it, `defer` does not. Another session's answer does not, except a `supersede` to the same words of the same person's work, which never clears a protected rule. `override` says whether the owner's switch is on.
 
 HTTP, same body, dashboard session required by `/api/*` like the other
 registry reads:

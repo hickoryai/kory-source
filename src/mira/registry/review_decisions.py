@@ -1225,8 +1225,15 @@ def _stops(row: dict[str, Any]) -> bool:
     """Whether the reviewer's steps say that this conflict stops the merge.
 
     A row without them is a note, unless the decision checks are on. ``passed``: the owner
-    let it through, which never covers a protected rule. ``stops`` in decisions-summary.mjs is the same rule.
+    let it through, which never covers a protected rule. With the checks on it does not cover
+    a row without valid steps either: nothing says whether that is a protected rule.
+    ``stops`` in decisions-summary.mjs is the same rule.
     """
+    if decision_checks.on():
+        try:
+            screening.read(row.get("screening"))
+        except ValueError:
+            return True
     given = _field(row.get("screening"))
     protected = given.get("protected")
     steps: dict[str, Any] = {
