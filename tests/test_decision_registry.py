@@ -593,6 +593,9 @@ async def test_narrows_returns_both_clauses_and_none_returns_nothing(reg):
             "relation": "narrows",
             "new_clause": "only admins may edit",
             "existing_clause": "engineers may edit",
+            "screening": None,
+            "action": "ask",
+            "step": "not_screened",
         }
     ]
     rel = reg.relationships(narrows["object"]["id"], direction="out", type="conflicts_with")[0]
@@ -608,7 +611,7 @@ async def test_narrows_returns_both_clauses_and_none_returns_nothing(reg):
     assert unrelated["conflict_check"] == "done"
 
 
-async def test_resolve_conflict_keep_and_supersede(reg):
+async def test_resolve_conflict_keep(reg):
     existing = await approved(reg, branch="feat/old")
     a = (await reg.put_object(claim(body="only admins may edit"), AGENT))["object"]
     with pytest.raises(Forbidden):
@@ -616,7 +619,14 @@ async def test_resolve_conflict_keep_and_supersede(reg):
     kept = reg.resolve_conflict(a["id"], "keep", HUMAN)
     assert (kept["status"], kept["status_reason"]) == ("retired", "conflicts_with_existing")
     assert reg.get(existing["id"])["status"] == "recorded"
+    # The same words against the same decision are settled. Nobody is asked again.
+    again = await reg.put_object(claim(body="only admins may edit", branch="feat/b"), AGENT)
+    assert again["conflicts"] == []
+    assert again["judgments"][0]["action"] == "note"
 
+
+async def test_resolve_conflict_supersede(reg):
+    existing = await approved(reg, branch="feat/old")
     b = (await reg.put_object(claim(body="only admins may edit", branch="feat/b"), HUMAN))["object"]
     with pytest.raises(Forbidden, match="author"):
         reg.resolve_conflict(b["id"], "supersede", HUMAN)
@@ -1250,6 +1260,7 @@ def test_mcp_tools_and_put_decision(mcp_client, reg):
         "get_context",
         "resolve_conflict",
         "session_conflicts",
+        "override_decision_checks",
         "conflict_prompt_counts",
         "put_work",
         "link_work",

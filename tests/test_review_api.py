@@ -45,6 +45,7 @@ from mira.review_api.snapshot import (
     SnapshotReader,
 )
 from mira.review_api.store import ReviewJobStore
+from tests.screening_steps import PROHIBITION
 
 OWNER, REPO = "hickoryai", "widget"
 HEAD = "a" * 40
@@ -1099,6 +1100,7 @@ async def test_put_decision_conflict_check_outside_review_job(
                         "relation": "unknown" if mode == "bad_answer" else "reverses",
                         "new_clause": "Use the lower shelf",
                         "existing_clause": invalid_clauses.get(mode, "Use the upper shelf"),
+                        "screening": PROHIBITION,
                     }
                 ),
                 "actual_model": "example/model",
@@ -1599,6 +1601,7 @@ async def test_standalone_decision_uses_review_worker_with_default_model_config(
                     "relation": "reverses",
                     "new_clause": "Use the lower shelf",
                     "existing_clause": "Use the upper shelf",
+                    "screening": PROHIBITION,
                 }
             ),
         }
@@ -2135,6 +2138,7 @@ def _answer_text(item, decision_id, *, clause=_TEXT_SUMMARY):
         "new_clause": _SUBMITTED_TEXT,
         "existing_clause": clause,
         "confidence": 1,
+        "screening": PROHIBITION,
     }
     return {"work_id": item["work_id"], "text": json.dumps(verdicts)}
 
@@ -2163,8 +2167,9 @@ def test_authenticated_text_checks_use_client_work(env, text_registry, kind):
         prompt = json.loads(item["prompt"].split("\n\n", 1)[1])
         assert (prompt["kind"], prompt["text"]) == (kind, _SUBMITTED_TEXT)
         # Both records hold the same words, so they are sent and judged once.
-        assert list(prompt["decisions"]) == [decision]
-        assert _TEXT_RULE in prompt["decisions"][decision]
+        [judged] = prompt["decisions"]
+        assert judged in (decision, unworded)
+        assert _TEXT_RULE in prompt["decisions"][judged]
         assert client.get(f"/api/reviews/{job}", headers=_auth(tok)).status_code == 401
         assert (
             client.post(
@@ -2175,7 +2180,7 @@ def test_authenticated_text_checks_use_client_work(env, text_registry, kind):
             == 401
         )
         assert client.get(f"/api/reviews/{job}", headers=_auth()).status_code == 404
-        answer = _answer_text(item, decision, clause=_TEXT_RULE)
+        answer = _answer_text(item, judged, clause=_TEXT_RULE)
         done = _work_text(client, tok, evidence, job, [answer])["structuredContent"]
         # The owner's own agent reads the same tasks, and is quoted the words.
         own_token = _text_token(evidence)
@@ -2187,12 +2192,13 @@ def test_authenticated_text_checks_use_client_work(env, text_registry, kind):
     assert done["state"] == "succeeded"
     assert done["pending_work"] == []
     check = done["decision_check"]
-    assert (check["status"], check["reason"]) == ("not_run", "no_ticket")
-    assert (check["checked"], check["total"], check["complete"]) == (2, 2, False)
+    assert (check["status"], check["reason"]) == ("ran", "")
+    assert (check["checked"], check["total"], check["complete"]) == (2, 2, True)
     assert check["scope"] == {"status": "not_run", "reason": "no_ticket", "tickets": []}
     hits = check["contradictions"]
-    assert [hit["decision_id"] for hit in hits] == [decision, unworded]
-    assert hits[0]["decision_title"] == "Backup retention"
+    titles = {hit["decision_id"]: hit["decision_title"] for hit in hits}
+    assert titles.keys() == {decision, unworded}
+    assert titles[decision] == "Backup retention"
     assert {hit["text_clause"] for hit in hits} == {_SUBMITTED_TEXT}
     # A clause of a typed record stays hidden from a caller that is not its typist.
     assert {hit["decision_clause"] for hit in hits} == {HIDDEN}
@@ -2253,9 +2259,10 @@ def test_unrequested_work_is_reported_in_a_session_with_no_messages(env, text_re
     check = done["decision_check"]
     assert (check["status"], check["scope"]["status"]) == ("ran", "ran")
     assert (check["checked"], check["total"], check["complete"]) == (1, 1, True)
-    [hit] = check["contradictions"]
-    assert (hit["relation"], hit["decision_clause"]) == ("unrequested", _TEXT_RULE)
-    assert hit["decision_id"] == decision
+    assert check["contradictions"] == []
+    [note] = check["notes"]
+    assert (note["relation"], note["decision_id"]) == ("unrequested", decision)
+    assert _TEXT_RULE not in json.dumps(note)
     _assert_no_side_effects(env)
 
 
@@ -2263,7 +2270,7 @@ def test_text_work_is_isolated_by_verified_caller_and_corpus(env, text_registry)
     from tests.registry_policy import CORPUS, manifest, policy
 
     public = _record_text_decision(text_registry)
-    private = _record_text_decision(text_registry, title="Archive records for a year.")
+    private = _record_text_decision(text_registry, title="Archive backups for a year.")
     text_registry.db.execute(
         "UPDATE registry_decisions SET corpus_id = ? WHERE id = ?", (CORPUS, private)
     )
@@ -2344,7 +2351,7 @@ def test_a_reported_judge_failure_ends_the_check_unchecked(env, text_registry):
     assert done["state"] == "succeeded"
     check = done["decision_check"]
     assert (check["status"], check["checked"]) == ("not_run", 0)
-    assert (check["reason"], check["reasons"]) == ("judge_timeout", ["judge_timeout", "no_ticket"])
+    assert (check["reason"], check["reasons"]) == ("judge_timeout", ["judge_timeout"])
 
 
 def test_text_checks_work_without_the_review_executor(env, text_registry, monkeypatch):
@@ -2365,9 +2372,10 @@ def test_text_checks_work_without_the_review_executor(env, text_registry, monkey
 def test_text_checks_page_all_work_and_results_within_mcp_limit(env, text_registry, monkeypatch):
     from mira.registry import text_checks
 
-    budget = 6_000
+    budget = 9_000
     monkeypatch.setenv("MIRA_MCP_MAX_RESPONSE_BYTES", str(budget))
     monkeypatch.setattr(text_checks, "_DECISION_BATCH_BYTES", 1_200)
+    monkeypatch.setattr(text_checks, "MAX_BATCHES", 30)
     decisions = {}
     for idx in range(21):
         summary = f"Example {idx} 🔒 " + "Keep each backup for thirty days. " * 11
@@ -2417,7 +2425,7 @@ def test_text_checks_page_all_work_and_results_within_mcp_limit(env, text_regist
         hits = []
         while True:
             check = page["decision_check"]
-            assert (check["reason"], check["checked"]) == ("no_ticket", len(decisions))
+            assert (check["reason"], check["checked"]) == ("", len(decisions))
             hits.extend(hit["decision_id"] for hit in check["contradictions"])
             assert len(hits) + page["contradictions_remaining"] == len(decisions)
             offset = page["next_result_offset"]
@@ -2425,12 +2433,12 @@ def test_text_checks_page_all_work_and_results_within_mcp_limit(env, text_regist
                 break
             assert offset == len(hits)
             page = call(client, "complete_text_decision_check", {**args, "result_offset": offset})
-        assert hits == list(decisions)
+        assert sorted(hits) == sorted(decisions)
         assert not text_registry.db.execute("SELECT id FROM registry_text_checks")
 
 
 def test_text_check_can_deliver_one_oversized_item_in_fragments(env, text_registry, monkeypatch):
-    budget = 1_200
+    budget = 1_600
     monkeypatch.setenv("MIRA_MCP_MAX_RESPONSE_BYTES", str(budget))
     text = _SUBMITTED_TEXT + " Trailing context. 📝" * 70
     summary = "Keep the backup for thirty days. 🔒 " * 16

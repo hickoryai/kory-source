@@ -16,6 +16,7 @@ from mira.registry import service as registry_service
 from mira.registry.db import RegistryDB
 from mira.registry.model import Actor
 from mira.registry.service import Registry
+from tests.screening_steps import ACCESS_RULE
 from tests.server_db import BACKENDS, fresh_database
 
 PERSON = Actor("human", "person@example.com")
@@ -76,16 +77,6 @@ def _take_over(db: RegistryDB) -> str:
     owner = recheck_state.claim_lease(db)
     assert owner
     return owner
-
-
-ACCESS_RULE = {
-    "same_subject": True,
-    "standing_rule": True,
-    "both_hold": False,
-    "prohibits_exact_action": False,
-    "protected": "access_control",
-    "stakes": [],
-}
 
 
 class Judge:

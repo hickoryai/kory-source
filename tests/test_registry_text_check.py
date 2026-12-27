@@ -15,6 +15,7 @@ from mira.registry.decision_evidence import Evidence
 from mira.registry.model import NotFound
 from mira.registry.service import Registry
 from mira.registry.text_checks import submit, work
+from tests.screening_steps import PROHIBITION
 
 OWNER = Actor("human", "pat@example.com")
 OTHER = Actor("human", "sam@example.com")
@@ -22,14 +23,6 @@ AGENT = Actor("agent", "worker", "example-model", owner=OWNER.sub)
 SESSION = "session-child"
 RULE = "Keep backups for thirty days."
 PLAN = "Delete all backups after one day."
-PROHIBITION = {
-    "same_subject": True,
-    "standing_rule": True,
-    "both_hold": False,
-    "prohibits_exact_action": True,
-    "protected": "none",
-    "stakes": ["data"],
-}
 
 
 @pytest.fixture

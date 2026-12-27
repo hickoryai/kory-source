@@ -49,10 +49,16 @@ from mira.providers.formatting import format_comment_body
 from mira.providers.github import GitHubProvider
 from mira.registry import required_decisions as rd
 from mira.registry.access import AccessDenied
-from mira.registry.review_decisions import UNCHECKED, required_comments, without_decision_pass
+from mira.registry.review_decisions import (
+    UNCHECKED,
+    format_decisions,
+    required_comments,
+    without_decision_pass,
+)
 from mira.review_api import gate_client
 from mira.review_api.snapshot import FrozenSnapshot, PullMeta
 from mira.review_publish import PublishOptions, render_review
+from tests.screening_steps import ACCESS_RULE, LARGE, SMALL
 from tests.server_db import BACKENDS, app_database
 from tests.test_repository_checks import PACK
 
@@ -220,6 +226,7 @@ def test_t2_contradicted_row_takes_the_same_path() -> None:
                 "file_anchor": "app/export.py:12",
                 "approval": "none",
                 "chosen_by": {"kind": "agent"},
+                "screening": ACCESS_RULE,
             },
             {
                 "verdict": "contradicted-without-approval",
@@ -284,7 +291,11 @@ def test_t3_the_parser_keeps_a_required_finding_outside_the_diff() -> None:
             LLMComment(path="docs/policy.md", line=3, title="ordinary", body="x"),
         ]
     )
-    [comment] = convert_to_review_comments(response, valid_paths={"app/export.py"})
+    # Without the operator's own rule pack, a model cannot stop a merge for a decision.
+    assert convert_to_review_comments(response, valid_paths={"app/export.py"}) == []
+    [comment] = convert_to_review_comments(
+        response, valid_paths={"app/export.py"}, decisions_block=True
+    )
     assert comment.decision_required
     assert comment.severity == Severity.BLOCKER
     assert (comment.path, comment.line) == ("docs/policy.md", 1)
@@ -1275,6 +1286,7 @@ def required_comments_from_row() -> ReviewComment:
                     "verdict": "contradicted-without-approval",
                     "decision_id": DECISION,
                     "behavior": "Changes the order.",
+                    "screening": ACCESS_RULE,
                 }
             ],
         }
@@ -1385,6 +1397,7 @@ def _row(behavior: str, decision_id: str) -> dict[str, Any]:
         "decision_id": decision_id,
         "behavior": behavior,
         "confidence": 0.8,
+        "screening": ACCESS_RULE,
     }
 
 
@@ -1675,13 +1688,13 @@ def test_the_reviewer_prompt_has_one_rule_for_decisions() -> None:
     assert "needs a human decision, start" not in template
     assert "Start it with `HUMAN ATTENTION:`" not in template
     assert "say `HUMAN ATTENTION`" not in template
-    assert "set `decision_required` to true" in template
-    assert "only for information a person should know that does not block" in template
+    assert "decision_required" not in template
+    assert "It is a note and never blocks the merge: a missing decision stops no work." in template
     props = SUBMIT_REVIEW_TOOL["function"]["parameters"]["properties"]["comments"]["items"][
         "properties"
     ]
     assert "when a human must decide" not in props["agent_prompt"]["description"]
-    assert "set decision_required" in props["body"]["description"]
+    assert "decision_required" not in props
 
 
 # ── A citation is bound to the exact reviewed head ──
@@ -2217,21 +2230,12 @@ def _review(*rows: dict) -> dict:
 
 @pytest.mark.parametrize("verdict", ["extrapolates", "extrapolated-without-approval"])
 @pytest.mark.parametrize("behavior", PILOT)
-def test_replay_unrequested_behavior_is_a_blocker_a_person_settles(
-    behavior: str, verdict: str
-) -> None:
-    [comment] = required_comments(_review(_unrequested(behavior, verdict=verdict)))
-    assert comment.decision_required and comment.severity == Severity.BLOCKER
-    assert (comment.path, comment.line) == ("app/export.py", 12)
-    assert behavior in comment.body and "Ada Example" in comment.body
-    assert "Example Model" in comment.body and "dec_nearest" not in comment.body
-    result = _result(comment)
-    finished = finish_review(result, DIFF)
-    assert finished.confidence <= 2
-    [row] = rd.dispositions(result, HEAD)
-    # The nearest decision does not cover it, so nothing recorded is departed from.
-    assert row["status"] == rd.STATUS_NEEDS_OWNER
-    assert _gate_counts_it(format_comment_body(finished.inline_comments[0], "kory-source"))
+def test_unrequested_behavior_is_a_note(behavior: str, verdict: str) -> None:
+    payload = _review(_unrequested(behavior, verdict=verdict, screening=ACCESS_RULE))
+    assert required_comments(payload) == []
+    section, findings = format_decisions(payload)
+    assert "New behavior nobody asked for (for information, does not block)" in section
+    assert behavior in section and "Ada Example" in section and findings == ""
 
 
 @pytest.mark.parametrize("behavior", PILOT)
@@ -2243,15 +2247,15 @@ def test_replay_with_a_persons_approval_does_not_block(behavior: str, approved: 
     assert required_comments(_review(_unrequested(behavior, **approved))) == []
 
 
-def test_unrequested_behavior_is_posted_once() -> None:
+@pytest.mark.parametrize("steps", [LARGE, SMALL, {**ACCESS_RULE, "standing_rule": False}, None])
+def test_a_departure_that_is_not_protected_or_prohibited_is_a_note(steps: dict | None) -> None:
+    payload = _review({**_row("Changes the order.", DECISION), "screening": steps})
+    assert required_comments(payload) == []
+    assert "Decision note (for information, does not block)" in format_decisions(payload)[0]
+
+
+def test_a_departure_blocks_once_and_new_behavior_does_not() -> None:
     first, second = PILOT
-    rows = [_unrequested(first), _row(first, DECISION), _unrequested(second), _unrequested(second)]
-    comments = required_comments(_review(*rows))
-    assert [c.decision_id for c in comments] == [DECISION, ""]
-    assert first in comments[0].body and second in comments[1].body
-
-
-def test_a_check_that_did_not_finish_posts_only_contradictions() -> None:
-    rows = [_row(PILOT[0], DECISION), _unrequested(PILOT[1])]
-    [comment] = required_comments(_review(*rows), finished=False)
-    assert comment.decision_id == DECISION
+    rows = [_unrequested(first), _row(first, DECISION), _unrequested(second)]
+    [comment] = required_comments(_review(*rows))
+    assert comment.decision_id == DECISION and first in comment.body

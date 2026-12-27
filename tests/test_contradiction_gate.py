@@ -24,6 +24,7 @@ from mira.registry.model import Actor
 from mira.registry.realization import observe_github
 from mira.registry.service import Registry
 from mira.registry.wording import HIDDEN
+from tests.screening_steps import ACCESS_RULE
 
 REPO = "hickoryai/hickory-ai"
 PATH = "src/apps/perm.py"
@@ -52,16 +53,6 @@ index 1111111..2222222 100644
 """
 
 
-SCREENING = {
-    "same_subject": True,
-    "standing_rule": True,
-    "both_hold": False,
-    "prohibits_exact_action": False,
-    "protected": "access_control",
-    "stakes": ["access"],
-}
-
-
 class SeatLLM:
     """The seat provider. ``complete`` is the boundary the registry judge calls."""
 
@@ -77,7 +68,7 @@ class SeatLLM:
                     "relation": "narrows",
                     "new_clause": NEW_CLAUSE,
                     "existing_clause": OLD_CLAUSE,
-                    "screening": SCREENING,
+                    "screening": ACCESS_RULE,
                 }
             )
         return json.dumps({"relation": "none", "new_clause": "", "existing_clause": ""})
@@ -200,7 +191,7 @@ async def test_replay_quotes_clauses_and_answers_do_not_cross_sessions(
             "relation": "narrows",
             "new_clause": NEW_CLAUSE,
             "existing_clause": OLD_CLAUSE,
-            "screening": SCREENING,
+            "screening": ACCESS_RULE,
             "action": "stop",
             "step": "access_control",
         }

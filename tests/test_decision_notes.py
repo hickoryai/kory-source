@@ -17,6 +17,7 @@ from mira.registry.review_decisions import (
     render_stdout,
     split_cli,
 )
+from tests.screening_steps import ACCESS_RULE, LARGE, PROHIBITION, SMALL
 
 BREAK = "  \n"
 LINK = "https://tracker.example.test/ENG-12#comment-3"
@@ -92,7 +93,7 @@ def section(rows: list[dict[str, Any]]) -> str:
 def test_conflict_note_shape() -> None:
     assert section([conflict()]) == (
         "## Decisions\n\n"
-        "ℹ️ Decision note (blocks the merge until settled)" + BREAK + "What this PR "
+        "ℹ️ Decision note (for information, does not block)" + BREAK + "What this PR "
         "changes: Editors can no longer change apps that were made from a chat."
         + BREAK
         + "Earlier "
@@ -112,7 +113,7 @@ def test_conflict_note_names_the_person_who_chose_this_version() -> None:
 def test_new_behavior_note_shape() -> None:
     assert section([addition()]) == (
         "## Decisions\n\n"
-        "ℹ️ New behavior nobody asked for (blocks the merge until settled)"
+        "ℹ️ New behavior nobody asked for (for information, does not block)"
         + BREAK
         + "What this PR adds: "
         "A failed save is reported once and the push goes ahead." + BREAK + "Chosen by: the coding "
@@ -171,9 +172,11 @@ def test_notes_show_no_ids_verdicts_or_approval_wording() -> None:
     assert "Pushes go ahead ()." in text
 
 
-def test_notes_say_they_block_and_ask_no_one_to_reply() -> None:
-    text = section([conflict(), addition()]).lower()
-    assert text.count("blocks the merge until settled") == text.count("block") == 2
+def test_only_a_note_that_stops_the_merge_says_so_and_none_asks_for_a_reply() -> None:
+    rows = [conflict(screening=ACCESS_RULE), conflict(behavior="B.", screening=LARGE), addition()]
+    text = section(rows).lower()
+    assert text.count("blocks the merge until settled") == 1
+    assert text.count("does not block") == 2 and text.count("block") == 3
     for phrase in ("must", "reply", "@", "reject", "ask", "kory source"):
         assert phrase not in text.replace("asked for", "")
 
@@ -202,7 +205,7 @@ def test_what_a_person_asked_for_is_not_flagged(row: dict[str, Any]) -> None:
 def test_pasted_rule_text_is_never_the_change() -> None:
     row = addition(behavior="")
     text = section([row])
-    assert "New behavior nobody asked for (blocks the merge until settled)" in text
+    assert "New behavior nobody asked for (for information, does not block)" in text
     assert "What this PR adds: The review did not describe this change in plain words." in text
     assert "A failed write is the same" not in text
     text = section([conflict(behavior="")])
@@ -354,6 +357,24 @@ def _node_stdout(payload: dict[str, Any]) -> str:
     return _run_node(node, _load_package()[2], payload)
 
 
+# Steps that are missing or not valid never stop a merge.
+BAD_STEPS: tuple[Any, ...] = (
+    None,
+    "yes",
+    {},
+    {**ACCESS_RULE, "both_hold": "false"},
+    {**ACCESS_RULE, "same_subject": 1},
+    {**ACCESS_RULE, "protected": "everything"},
+    {**PROHIBITION, "prohibits_exact_action": "true"},
+)
+
+
+@pytest.mark.parametrize("steps", BAD_STEPS)
+def test_a_row_without_valid_steps_is_only_a_note(steps: Any) -> None:
+    printed, findings = format_decisions(review([conflict(screening=steps)]))
+    assert "Decision note (for information, does not block)" in printed and findings == ""
+
+
 def parity_payloads() -> list[dict[str, Any]]:
     numeric = conflict(earlier={"person": "Ada Example", "date": 1795996800.0, "url": LINK})
     odd_dates = [
@@ -399,6 +420,17 @@ def parity_payloads() -> list[dict[str, Any]]:
                 conflict(behavior="Z.", earlier={}, human_clause="", source_url=""),
             ]
         ),
+        *(
+            review([conflict(screening=steps), addition(screening=ACCESS_RULE)])
+            for steps in (ACCESS_RULE, PROHIBITION, LARGE, SMALL, *BAD_STEPS)
+        ),
+        # The row that stops the merge gives a merged note its place.
+        review(
+            [
+                conflict(file_anchor="app/a.py:1", screening=SMALL),
+                conflict(file_anchor="app/b.py:2", screening=ACCESS_RULE),
+            ]
+        ),
         review([]),
         {"mode": "review", "registry": "unreachable", "rows": []},
     ]
@@ -435,29 +467,28 @@ def test_review_prompt_keeps_decision_mechanics_out_of_human_attention() -> None
         )
     ]
     system = build_review_prompt(files, MiraConfig())[0]["content"]
-    assert (
-        "Never use `HUMAN ATTENTION:` or `decision_required` about how the reviewer itself "
-        "sorts or prints" in system
-    )
+    assert "Never use `HUMAN ATTENTION:` about how the reviewer itself sorts or prints" in system
     schema = json.dumps(SUBMIT_REVIEW_TOOL)
-    assert "Never use either about how the reviewer sorts or" in schema
+    assert "Never use it about how the reviewer sorts or" in schema
+    # A model has no way to stop a merge for a missing decision.
+    assert "decision_required" not in schema + system
 
 
 @pytest.mark.parametrize("node", [False, True], ids=["python", "node"])
-def test_each_unapproved_change_also_prints_as_a_blocker(node: bool) -> None:
-    payload = review([conflict(file_anchor="app/edit.py"), addition(), addition()])
+def test_only_a_change_that_stops_the_merge_prints_as_a_blocker(node: bool) -> None:
+    stops = conflict(file_anchor="app/edit.py", screening=ACCESS_RULE)
+    payload = review([stops, conflict(behavior="B.", screening=LARGE), addition(), addition()])
     if node and not shutil.which("node"):
         pytest.skip("needs node")
     out = _run_node("node", _load_package()[2], payload) if node else render_stdout(payload)
     printed, findings = split_cli(out)
-    assert "does not block" not in out and "🛑" not in printed
-    first, second = findings.split("\n\n🛑 ")
-    assert first.startswith(
+    assert printed.count("does not block") == 2 and "🛑" not in printed
+    assert findings.count("🛑") == 1 and "New behavior" not in findings
+    assert findings.startswith(
         "🛑 Blocker — must fix before merge\napp/edit.py\n"
         "This change departs from an earlier decision\n\n"
     )
-    assert "Ada Example" in first
-    assert "New behavior nobody asked for" in second and "Closest thing" in second
+    assert "Ada Example" in findings
     assert "dec_" not in out and "reg_" not in out
 
 
