@@ -592,6 +592,7 @@ class Scripted:
             await asyncio.Event().wait()
         if existing["id"] in self.conflicts:
             clauses = {"new_clause": "No shelf rule", "existing_clause": "Shelf rule"}
+            clauses["screening"] = ACCESS_RULE
             return {"relation": "reverses", **clauses, "confidence": 0.9}
         return {"relation": "none", "new_clause": "", "existing_clause": "", "confidence": 0.9}
 

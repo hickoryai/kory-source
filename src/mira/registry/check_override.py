@@ -23,8 +23,9 @@ from mira.registry.model import Actor, Forbidden, RegistryError
 
 MAX_MINUTES = 365 * 24 * 60
 RECENT_USES = 50
-_ASKS = re.compile(
-    r"\b(?:overrid\w*|bypass\w*|disabl\w*|push past|get past|skip\w*|"
+_ORDER = re.compile(
+    r"\W*(?:(?:please|ok|okay|yes|now|just|then|and|go ahead and|i want (?:you )?to|let me)\W+)*"
+    r"(?:overrid\w*|bypass\w*|disabl\w*|push past|get past|skip\w*|"
     r"(?:turn|switch|shut)\w*(?: \w+){0,6}? off|(?:turn|switch|shut)\w* off)\b",
     re.I,
 )
@@ -35,10 +36,14 @@ _DENIES = re.compile(r"\b(?:not|never|no)\b|n['’]t\b", re.I)
 
 
 def asks_for_it(text: str) -> bool:
-    """Whether a sentence of the owner's message asks to switch the decision checks off."""
+    """Whether a sentence of the owner's message tells us to switch the decision checks off.
+
+    It must open with the order. A question, a condition or a remark about it is no order.
+    """
     return any(
-        _ASKS.search(part) and _CHECKS.search(part) and not _DENIES.search(part)
-        for part in re.split(r"[.!?\n]+", text)
+        _ORDER.match(part) and _CHECKS.search(part) and not _DENIES.search(part)
+        for part in re.findall(r"[^.!?\n]+\??", text)
+        if not part.endswith("?")
     )
 
 
@@ -55,7 +60,9 @@ def set_in_chat(
             "only the owner can set this: it needs a message they typed in this session, or their "
             "signed-in dashboard"
         )
-    if on and not any(asks_for_it(event.text) for event in evidence.events):
+    # The gateway forwards the one message that gives the order. In a whole chain, an older
+    # order could be for another time.
+    if on and not (len(evidence.events) == 1 and asks_for_it(evidence.events[0].text)):
         raise Forbidden("the owner's message does not ask to switch the decision checks off")
     return set_switch(db, on, evidence.subject, "chat", minutes=minutes)
 

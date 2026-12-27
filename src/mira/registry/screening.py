@@ -63,17 +63,23 @@ def read(value: Any) -> dict:
 
 
 def screen(
-    steps: dict | None, *, replaced: bool = False, answer: str = "", override: bool = False
+    steps: dict | None,
+    *,
+    replaced: bool = False,
+    answer: str = "",
+    related: str = "",
+    override: bool = False,
 ) -> Outcome:
     """What happens to one conflict, and at which step that was settled.
 
     ``replaced``: the same person has a newer recorded decision that asks for this.
-    ``answer``: what a person already answered to this conflict. ``override``: the
-    owner switched the decision checks off, which never covers protected things.
-    A conflict nobody screened is shown and stops nothing.
+    ``answer``: what a person already answered to these exact words. ``related``: what
+    they answered about the same decision on the same ticket, which never lets a
+    prohibition pass. ``override``: the owner switched the decision checks off, which
+    never covers protected things. A conflict nobody screened is a note.
     """
     if steps is None:
-        return Outcome("note" if override or answer else "ask", "not_screened")
+        return Outcome("note", "not_screened")
     if not steps["same_subject"]:
         return Outcome("note", "other_subject")
     if not steps["standing_rule"]:
@@ -84,13 +90,13 @@ def screen(
         return Outcome("note", "newer_word")
     if steps["protected"] != "none":
         return Outcome("stop", cast(str, steps["protected"]))
-    if answer and answer != "keep":
+    if answer == "supersede":
         return Outcome("note", "answered")
     if override:
         return Outcome("note", "override")
     if steps["prohibits_exact_action"]:
         return Outcome("stop", "prohibition")
-    if answer:
+    if answer or related:
         return Outcome("note", "answered")
     if steps["stakes"]:
         return Outcome("ask", "large")
@@ -117,13 +123,13 @@ def save(db: Any, object_id: str, existing_id: str, outcome: Outcome, now: float
     )
 
 
-def stops(db: Any, object_id: str) -> dict[str, str]:
-    """The records whose conflict with ``object_id`` stops work, each with its step."""
+def outcomes(db: Any, object_id: str) -> dict[str, tuple[str, str]]:
+    """The action and step of each screened conflict of ``object_id``."""
     rows = db.execute(
-        "SELECT existing_id, step FROM registry_conflict_screens WHERE object_id = ? AND action = 'stop'",
+        "SELECT existing_id, action, step FROM registry_conflict_screens WHERE object_id = ?",
         (object_id,),
     )
-    return {row[0]: row[1] for row in rows}
+    return {row[0]: (row[1], row[2]) for row in rows}
 
 
 def conflict_id(existing_id: str, clause: str) -> str:
@@ -133,15 +139,15 @@ def conflict_id(existing_id: str, clause: str) -> str:
 
 
 def open_question(
-    db: Any, existing_id: str, clause: str, ticket: str, session: str, now: float
+    db: Any, existing_id: str, clause: str, ticket: str, person: str, now: float
 ) -> str:
-    """Name a conflict a person may answer. An earlier answer to it stays."""
+    """Name a conflict of ``person``'s work that they may answer. An earlier answer stays."""
     key = conflict_id(existing_id, clause)
     db.execute(
         "INSERT INTO registry_conflict_settlements "
-        "(id, existing_id, ticket, session, choice, answered_by, answered_at, created_at) "
+        "(id, existing_id, ticket, person, choice, answered_by, answered_at, created_at) "
         "VALUES (?, ?, ?, ?, '', '', 0, ?) ON CONFLICT (id) DO NOTHING",
-        (key, existing_id, ticket.upper(), session, now),
+        (key, existing_id, ticket.upper(), person, now),
     )
     return key
 
@@ -151,12 +157,12 @@ def settle(
     existing_id: str,
     clause: str,
     ticket: str,
-    session: str,
+    person: str,
     choice: str,
     by: str,
     now: float,
 ) -> None:
-    key = open_question(db, existing_id, clause, ticket, session, now)
+    key = open_question(db, existing_id, clause, ticket, person, now)
     answer(db, key, choice, by, now)
 
 
@@ -170,18 +176,25 @@ def answer(db: Any, key: str, choice: str, by: str, now: float) -> None:
 
 def question(db: Any, key: str) -> dict | None:
     rows = db.execute(
-        "SELECT existing_id, choice FROM registry_conflict_settlements WHERE id = ?", (key,)
+        "SELECT existing_id, choice, person FROM registry_conflict_settlements WHERE id = ?",
+        (key,),
     )
-    return {"existing_id": rows[0][0], "choice": rows[0][1]} if rows else None
+    return dict(zip(("existing_id", "choice", "person"), rows[0], strict=True)) if rows else None
 
 
-def answered(db: Any, existing_id: str, clause: str, ticket: str = "") -> str:
-    """A person's newest answer to this conflict: the same words, or the same ticket. Or ''."""
+def answered(db: Any, existing_id: str, clause: str, ticket: str = "") -> dict[str, Any]:
+    """What a person answered, as ``answer`` and ``related`` of ``screen``.
+
+    ``answer`` is to the same words, ``related`` the newest one on the same ticket.
+    """
     # Without an exact quote nothing says that the words are the same.
     key = conflict_id(existing_id, clause) if clause.strip() else ""
     rows = db.execute(
-        "SELECT choice FROM registry_conflict_settlements WHERE existing_id = ? AND choice <> '' "
-        "AND (id = ? OR (ticket <> '' AND ticket = ?)) ORDER BY answered_at DESC LIMIT 1",
+        "SELECT id, choice FROM registry_conflict_settlements WHERE existing_id = ? "
+        "AND choice <> '' AND (id = ? OR (ticket <> '' AND ticket = ?)) ORDER BY answered_at DESC",
         (existing_id, key, ticket.upper()),
     )
-    return rows[0][0] if rows else ""
+    return {
+        "answer": next((choice for found, choice in rows if found == key), ""),
+        "related": rows[0][1] if rows else "",
+    }

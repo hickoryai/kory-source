@@ -24,21 +24,23 @@ the first one that settles it (`registry/screening.py`):
 | The two statements rule on different things | note |
 | The earlier one was a one-time pick, not a lasting rule | note |
 | A person can follow both | note |
-| The same person has a newer decision that asks for this | note, and the older record is marked replaced |
+| The same person has a newer decision that asks for this | note. When a newer record is written, the older one is marked replaced |
 | It breaks a rule on production data approval, access control or secrets | **stop** |
-| A person already answered this conflict with `supersede` or `defer` | note |
+| A person already answered these exact words with `supersede` | note |
 | The owner switched the decision checks off | note |
 | It does exactly what a person explicitly prohibited | **stop** |
-| A person already answered it with `keep` | note |
+| A person already answered it, or the same decision on the same ticket | note |
 | It could cost money, access, safety or data, or is hard to undo | ask once, stops nothing |
 | Anything else | note |
 
-Only `stop` holds work. A conflict nobody screened is shown and stops nothing. A missing
+Only `stop` holds work. A conflict nobody screened is a note. The upgrade queues open conflicts
+of an earlier release for screening, and until then they stop nothing. A missing
 decision, an unfinished check and an unknown ticket never stop anything. Notes are kept in
 the log and in `registry_conflict_screens`.
 
-An answer settles the same words against the same decision, and the same ticket against
-the same decision, in every session. That conflict does not come back.
+An answer holds in every session. A question that was answered does not come back, also when
+the same ticket words it differently. A prohibition passes only on `supersede` of those exact
+words, or on the owner's switch.
 
 ## The owner's switch
 
@@ -48,8 +50,8 @@ give), and never covers production data approval, access control or secrets.
 
 - Dashboard: the switch on the Decisions page, or `PUT /api/registry/check-override`
   with `{"on": true, "minutes": 60}`. `GET` shows the state and the newest 50 uses.
-- Chat: the MCP tool `override_decision_checks`. It needs a verified message in which the
-  owner asks for it. A quote that only an agent passes on is refused.
+- Chat: the MCP tool `override_decision_checks`. It needs one verified message in
+  which the owner orders it. A question or a remark about it is not enough. A quote that only an agent passes on is refused.
 
 Each switch and each check it passed is recorded in `registry_check_override_uses`.
 
@@ -107,8 +109,7 @@ that it was checked clean. The recheck retries the
 unanswered candidates after five minutes, then every hour.
 
 `unresolved` is the bit the hook blocks on. It is true only while a conflict whose
-`action` is `stop` is not settled. `keep` and `supersede` clear it. `defer` clears an
-explicit prohibition, never a protected rule. Another session's answer does not. `override` says whether the owner's switch is on.
+`action` is `stop` is not settled. `keep` and `supersede` clear it, `defer` does not. Another session's answer does not. `override` says whether the owner's switch is on.
 
 HTTP, same body, dashboard session required by `/api/*` like the other
 registry reads:
@@ -136,8 +137,7 @@ POST /api/registry/objects/{id}/resolve
   is added, and the old one becomes `superseded`. `decided_by` is the person
   who answered.
 - `defer`: the new record stays `recorded` and the session can continue
-  editing, push and open a pull request. The conflict is settled and does not return.
-  A protected rule (production data approval, access control, secrets) still blocks.
+  editing. The question does not return. A conflict that stops work still blocks a push.
 
 ## Prompt counter
 

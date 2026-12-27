@@ -24,6 +24,7 @@ from mira.registry.prompt import (
 )
 from mira.registry.realization import observe_github
 from mira.registry.service import Registry
+from tests.screening_steps import LARGE
 
 REPO = "hickoryai/hickory-ai"
 AGENT = Actor("agent", "claude-session-1", "claude-opus-5-5")
@@ -54,15 +55,12 @@ class ScriptedJudge:
         if self.fail:
             raise RuntimeError("seat unavailable")
         if "only admins" in new["body"]:
-            return parse_judgment(
-                json.dumps(
-                    {
-                        "relation": "narrows",
-                        "new_clause": "only admins may edit",
-                        "existing_clause": "engineers may edit",
-                    }
-                )
-            )
+            verdict = {
+                "relation": "narrows",
+                "new_clause": "only admins may edit",
+                "existing_clause": "engineers may edit",
+            }
+            return {**parse_judgment(json.dumps(verdict)), "screening": LARGE}
         return parse_judgment('{"relation": "none", "new_clause": "", "existing_clause": ""}')
 
 
@@ -593,9 +591,9 @@ async def test_narrows_returns_both_clauses_and_none_returns_nothing(reg):
             "relation": "narrows",
             "new_clause": "only admins may edit",
             "existing_clause": "engineers may edit",
-            "screening": None,
+            "screening": LARGE,
             "action": "ask",
-            "step": "not_screened",
+            "step": "large",
         }
     ]
     rel = reg.relationships(narrows["object"]["id"], direction="out", type="conflicts_with")[0]

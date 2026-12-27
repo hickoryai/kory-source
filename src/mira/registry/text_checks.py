@@ -40,12 +40,6 @@ logger = logging.getLogger(__name__)
 # nothing with the text.
 MAX_DECISIONS = 24
 MAX_BATCHES = 2
-# With the owner's override on, a text is still compared with decisions about these.
-_PROTECTED = re.compile(
-    r"\b(?:access|permissions?|roles?|admins?|authori[sz]\w*|authenticat\w*|sign[- ]?in|logins?|"
-    r"secrets?|credentials?|passwords?|tokens?|keys?|prod(?:uction)?|approv\w*)\b",
-    re.I,
-)
 # An unfinished check is deleted this long after its last call. It never ends one.
 JOB_SECONDS = 2 * 60 * 60
 # Times a task goes back to the judge with its fault before it counts as failed.
@@ -384,14 +378,11 @@ def submit(
     request: list[dict] = []
     tickets: list[str] = []
     sentences: list[dict] = []
+    candidates = _closest(text, owned)
     if override:
         check_override.record(reg.db, person, "text_check", ticket.strip() or evidence.session)
-        # Only what the override never covers is still compared.
-        guarded = [row for row in owned if _PROTECTED.search(_statement(row))]
-        candidates = _closest(text, guarded)
-        scope = "override"
+        scope = "override"  # The judge still finds what the override never covers.
     else:
-        candidates = _closest(text, owned)
         sentences = agent_requirements.sentences(reg, text, access)
         if owned:
             request, tickets, scope = _owner_request(reg, ticket.strip(), owned, access)
@@ -419,6 +410,7 @@ def submit(
         "left_out": len(owned) - len(chosen),
         "ticket": ticket.strip(),
         "session": evidence.session,
+        "person": person,
         "override": override,
         "request": request,
         "scope": scope,
@@ -722,7 +714,6 @@ def work(
         last: dict | None = None
         if not _open_count(payload, answers):
             result = _result(reg, payload, answers)
-            replaced = result.pop("replaced")
             last = _result_page(job_id, _for_reader(reg, result, actor), 0, bytes_left)
             if last["next_result_offset"] is None:
                 _delete_jobs(reg, [job_id])
@@ -747,7 +738,6 @@ def work(
                 (time.time() + JOB_SECONDS, job_id),
             )
     if last is not None:
-        _mark_replaced(reg, replaced, actor, access)
         return last
     return _work_page(job_id, payload, answers, bytes_left, fragment_offset)
 
@@ -989,10 +979,7 @@ def _unrequested(payload: dict, answers: dict) -> tuple[list[dict], set[str]]:
 
 
 def _result(reg: Registry, payload: dict, answers: dict) -> dict:
-    """The finished check with the judge's exact quotes. Only ``_for_reader`` shows it.
-
-    ``replaced`` lists each older decision with the newer one of the same person that won.
-    """
+    """The finished check with the judge's exact quotes. Only ``_for_reader`` shows it."""
     metadata = payload["decisions"]
     # A record that repeats another's words shares its verdict.
     same = payload.get("same", {})
@@ -1005,7 +992,6 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
         reasons.add("no_owner_decisions")
     hits: list[dict] = []
     notes: list[dict] = []
-    replaced = []
     seen = set()
     for work_id, _, batch in _comparisons(payload):
         answer = answers[work_id]
@@ -1028,9 +1014,7 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
             seen.add(key)
             for existing_id in (decision_id, *same.get(decision_id, [])):
                 author, source_url = metadata[existing_id]
-                outcome, newer = _screened(reg, payload, existing_id, verdict)
-                if outcome.step == "newer_word" and verdict["relation"] == "reverses":
-                    replaced.append((newer, existing_id))
+                outcome = _screened(reg, payload, existing_id, verdict)
                 (notes if outcome.action == "note" else hits).append(
                     {
                         "action": outcome.action,
@@ -1066,13 +1050,14 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
     result["scope"] = _scope_status(min(unscoped, default=""), payload.get("tickets", ()))
     now = time.time()
     ticket, session = payload.get("ticket", ""), payload.get("session", "")
+    person = payload.get("person", "")
     result["contradictions"] = [
         {
             "decision_id": hit["existing_id"],
             "action": hit["action"],
             "step": hit["step"],
             "conflict_id": screening.open_question(
-                reg.db, hit["existing_id"], hit["text_clause"], ticket, session, now
+                reg.db, hit["existing_id"], hit["text_clause"], ticket, person, now
             ),
             "relation": hit["relation"],
             "confidence": hit["confidence"],
@@ -1096,7 +1081,6 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
     ]
     result["left_out"] = payload.get("left_out", 0)
     result["override"] = payload.get("override", False)
-    result["replaced"] = replaced
     logger.info(
         "text check session=%s ticket=%s checked=%d left_out=%d override=%s findings=%s notes=%s",
         session,
@@ -1110,10 +1094,8 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
     return result
 
 
-def _screened(
-    reg: Registry, payload: dict, existing_id: str, verdict: dict
-) -> tuple[screening.Outcome, str]:
-    """How one conflict ends, and the newer decision of the same person that settled it, if any."""
+def _screened(reg: Registry, payload: dict, existing_id: str, verdict: dict) -> screening.Outcome:
+    """How one conflict ends. A newer decision of the same person settles it."""
     newer = verdict.get("newer_id", "")
     dates, authors = payload.get("dates", {}), payload["decisions"]
     if not (
@@ -1125,20 +1107,7 @@ def _screened(
     outcome = screening.screen(
         verdict.get("screening"),
         replaced=bool(newer),
-        answer=screening.answered(
-            reg.db, existing_id, verdict["new_clause"], payload.get("ticket", "")
-        ),
+        **screening.answered(reg.db, existing_id, verdict["new_clause"], payload.get("ticket", "")),
         override=payload.get("override", False),
     )
-    return outcome, newer
-
-
-def _mark_replaced(
-    reg: Registry, pairs: list[tuple[str, str]], actor: Actor, access: AccessContext
-) -> None:
-    """The newest word wins: the same person's older decision is marked replaced."""
-    for newer, older in dict.fromkeys(pairs):
-        try:
-            reg.supersede(newer, older, actor, access)
-        except RegistryError as exc:  # Someone already replaced or retired it.
-            logger.info("decision %s was not marked replaced by %s: %s", older, newer, exc)
+    return outcome

@@ -90,7 +90,7 @@ jobs:
           cd "$RUNNER_TEMP/target"
           echo '{"session_id": "ci", "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "rm -rf .agents"}}' > "$RUNNER_TEMP/call.json"
           # The hook lets the call go on and leaves a note.
-          $run .agents/hooks/kory-source/hook.py PreToolUse < "$RUNNER_TEMP/call.json" | tee "$RUNNER_TEMP/note.json"
+          $run .agents/hooks/kory-source/hook.py PreToolUse < "$RUNNER_TEMP/call.json" > "$RUNNER_TEMP/note.json"
           grep -q additionalContext "$RUNNER_TEMP/note.json"
 
   # Engineers run the shared skills on laptops. macOS runs the scripts with

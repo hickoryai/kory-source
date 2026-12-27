@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -21,6 +21,19 @@ export function CheckOverrideCard() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const state = changed ?? loaded.data
+
+  // The server turns the checks back on by itself. Read its state again then.
+  const expires = state?.on ? state.expires_at : null
+  useEffect(() => {
+    if (!expires) return
+    const wait = Math.max(1000, expires * 1000 - Date.now() + 1000)
+    // A longer timer than a browser can hold fires at once. A page is not open for 24 days.
+    if (wait > 2 ** 31 - 1) return
+    const timer = setTimeout(() => {
+      registryApi.checkOverride().then(setChanged, () => setError("Could not read the switch again."))
+    }, wait)
+    return () => clearTimeout(timer)
+  }, [expires])
 
   const set = async (on: boolean) => {
     setBusy(true)

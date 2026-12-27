@@ -46,7 +46,15 @@ def test_the_owners_typed_message_sets_it_at_once(reg):  # noqa: F811
     assert not off["on"] and not check_override.active(reg.db, OWNER.sub)
 
 
-@pytest.mark.parametrize("text", ["Looks good.", "Never turn the decision checks off."])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Looks good.",
+        "Never turn the decision checks off.",
+        "Should we turn the decision checks off?",
+        "We could disable the decision checks some day.",
+    ],
+)
 def test_a_message_that_does_not_ask_for_it_is_refused(reg, text):  # noqa: F811
     with pytest.raises(Forbidden):
         check_override.set_in_chat(reg.db, True, OWNER, typed(text))
@@ -76,7 +84,7 @@ def test_minutes_switch_the_checks_back_on(reg, monkeypatch):  # noqa: F811
     ("rule", "steps", "stopped"),
     [
         ("Never delete backups after one day.", PROHIBITION, False),
-        ("Only admins have access to delete backups.", ACCESS_RULE, True),
+        ("Only maintainers may delete backups.", ACCESS_RULE, True),
     ],
 )
 async def test_a_text_check_passes_a_prohibition_and_never_an_access_rule(
@@ -165,3 +173,19 @@ def test_the_dashboard_sets_only_the_callers_own_switch(reg):  # noqa: F811
         assert client.put(url, json={"on": True}).status_code == 401
     finally:
         set_registry(None)
+
+
+async def test_the_switch_covers_only_the_persons_own_session(reg):  # noqa: F811
+    async def judge(new, existing):
+        clauses = {"new_clause": "Delete", "existing_clause": "Never delete"}
+        return {"relation": "reverses", **clauses, "confidence": 0.9, "screening": PROHIBITION}
+
+    await record(reg, body="Never delete backups after one day.")
+    reg.judge = judge
+    await record(reg, "other-session", author=OTHER, body="Delete backups after one day.")
+    for person in (OWNER.sub, OTHER.sub):
+        check_override.set_switch(reg.db, True, person, "dashboard")
+    held = reg.session_conflicts("other-session", person=OWNER.sub)
+    assert (held["unresolved"], held["override"]) == (True, False)
+    passed = reg.session_conflicts("other-session", person=OTHER.sub)
+    assert (passed["unresolved"], passed["override"]) == (False, True)

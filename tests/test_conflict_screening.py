@@ -14,6 +14,7 @@ from mira.registry.text_checks import submit
 from tests.screening_steps import ACCESS_RULE, LARGE, PROHIBITION, SMALL
 from tests.test_registry_text_check import (
     AGENT,
+    OTHER,
     OWNER,
     PLAN,
     RULE,
@@ -36,11 +37,14 @@ CARDS = [
     ("a person's own newer word", LARGE, {"replaced": True}, "note"),
     ("a choice that is easy to change back", SMALL, {}, "note"),
     ("a question answered before", LARGE, {"answer": "defer"}, "note"),
+    ("the same question in other words on the ticket", LARGE, {"related": "defer"}, "note"),
     ("a conflict the owner kept", LARGE, {"answer": "keep"}, "note"),
     ("a prohibition the owner then lifted", PROHIBITION, {"answer": "supersede"}, "note"),
     ("a change that costs money", LARGE, {}, "ask"),
     ("an action the owner prohibited", PROHIBITION, {}, "stop"),
     ("the same action after the owner kept it", PROHIBITION, {"answer": "keep"}, "stop"),
+    ("the same action after the owner put it off", PROHIBITION, {"answer": "defer"}, "stop"),
+    ("another action after one was allowed", PROHIBITION, {"related": "supersede"}, "stop"),
     ("who may read a record", ACCESS_RULE, {}, "stop"),
     ("a key in a log", {**ACCESS_RULE, "protected": "secrets"}, {}, "stop"),
     ("a write to production", {**ACCESS_RULE, "protected": "production_data"}, {}, "stop"),
@@ -59,8 +63,7 @@ def test_the_override_passes_everything_but_a_protected_rule(steps):
 
 
 def test_a_conflict_nobody_screened_stops_nothing():
-    assert screening.screen(None).action == "ask"
-    assert screening.screen(None, override=True).action == "note"
+    assert screening.screen(None).action == "note"
 
 
 @pytest.mark.parametrize("change", [{"protected": "other"}, {"stakes": "money"}, {"both_hold": 1}])
@@ -104,13 +107,14 @@ async def test_an_answered_conflict_does_not_come_back(reg):  # noqa: F811
     assert [note["step"] for note in again["notes"]] == ["answered"]
 
 
-async def test_a_persons_newest_word_wins_and_replaces_the_older_one(reg):  # noqa: F811
+async def test_a_persons_newest_word_wins(reg):  # noqa: F811
     older = await record(reg)
     newer = await record(reg, body="Backups go after one day.")
     check = await _check(reg, PROHIBITION, newer_id=newer)
     assert check["contradictions"] == []
     assert [note["step"] for note in check["notes"]] == ["newer_word"]
-    assert reg.get(older)["status"] == "superseded"
+    # A judge's reading of an optional check changes no record.
+    assert reg.get(older)["status"] == "recorded"
     assert reg.get(newer)["status"] == "recorded"
 
 
@@ -127,3 +131,15 @@ async def test_an_agent_cannot_answer_a_conflict(reg):  # noqa: F811
     [found] = (await _check(reg, LARGE))["contradictions"]
     with pytest.raises(Exception, match="person"):
         reg.resolve_conflict(found["conflict_id"], "supersede", Actor("agent", "worker"))
+    with pytest.raises(Exception, match="only the person whose work"):
+        reg.resolve_conflict(found["conflict_id"], "defer", OTHER)
+    assert screening.question(reg.db, found["conflict_id"])["choice"] == ""
+
+
+async def test_an_answer_covers_only_its_own_prohibition(reg):  # noqa: F811
+    await record(reg)
+    [found] = (await _check(reg, PROHIBITION, ticket="ENG-7"))["contradictions"]
+    reg.resolve_conflict(found["conflict_id"], "supersede", OWNER)
+    said = screening.answered(reg.db, found["decision_id"], PLAN, "ENG-7")
+    other = screening.answered(reg.db, found["decision_id"], "Drop the archive.", "ENG-7")
+    assert (said["answer"], other["answer"], other["related"]) == ("supersede", "", "supersede")

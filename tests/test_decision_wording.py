@@ -37,6 +37,7 @@ from mira.registry.wording import (
     viewer_for_actor,
     viewer_for_user,
 )
+from tests.screening_steps import LARGE
 from tests.server_db import BACKENDS, fresh_database
 
 REPO = "example/widget"
@@ -812,6 +813,7 @@ def test_a_review_hit_never_quotes_a_persons_words(world):
             "relation": "reverses",
             "new_clause": "drop it",
             "existing_clause": f"Keep the {CANARY}",
+            "screening": LARGE,
         }
 
     reg.judge = judge

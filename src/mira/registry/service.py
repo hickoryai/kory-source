@@ -2861,7 +2861,7 @@ class Registry:
         outcome = _screening.screen(
             steps,
             replaced=newest,
-            answer=_screening.answered(
+            **_screening.answered(
                 self.db, old["id"], judgment["new_clause"], new.get("ticket") or ""
             ),
         )
@@ -3391,7 +3391,7 @@ class Registry:
 
         ``unresolved`` is true only for a conflict that stops work (``action``
         ``stop``, see ``screening``) and that nobody settled. Keep and supersede
-        settle it; defer settles all but a protected rule. ``person`` is the caller: their override lets an
+        settle it; defer leaves it open. ``person`` is the caller: their override lets an
         explicit prohibition pass, never a protected one. ``pending_checks``
         names this session's live records whose conflict check the background
         recheck has not finished yet; a conflict it finds appears here later.
@@ -3424,13 +3424,17 @@ class Registry:
             answer = self._answer(obj["id"], session)
             if answer is not None and answer["choice"] in ("keep", "supersede"):
                 continue
-            stops = _screening.stops(self.db, obj["id"])
+            screened = _screening.outcomes(self.db, obj["id"])
             for rel in self._open_conflicts(obj["id"]):
                 try:
                     target = self.get(rel["target_id"])
                 except NotFound:
                     continue
                 if not self._live_human(target) or not _access.visible(target, access):
+                    continue
+                # A link from an earlier release waits for the background recheck.
+                action, step = screened.get(rel["target_id"], ("ask", "not_screened"))
+                if action == "note":
                     continue
                 conflicts.append(
                     {
@@ -3441,18 +3445,18 @@ class Registry:
                         "new_clause": rel["new_clause"],
                         "existing_clause": rel["existing_clause"],
                         "answer": None if answer is None else answer["choice"],
-                        "action": "stop" if rel["target_id"] in stops else "ask",
-                        "step": stops.get(rel["target_id"], ""),
+                        "action": action,
+                        "step": step,
                     }
                 )
-        # Defer settles a prohibition. A protected rule stops until it is kept or replaced.
-        stopped = [
+        stopped = [c for c in conflicts if c["action"] == "stop"]
+        # A person's switch covers their own work, not another person's session.
+        passed = [
             c
-            for c in conflicts
-            if c["action"] == "stop" and (c["answer"] is None or c["step"] != "prohibition")
+            for c in stopped
+            if c["step"] == "prohibition" and person and self._works_for(c["object_id"], person)
         ]
-        passed = [c for c in stopped if c["step"] == "prohibition"]
-        override = bool(passed) and bool(person) and _override.active(self.db, person)
+        override = bool(passed) and _override.active(self.db, person)
         if override:
             _override.record(self.db, person, "session_conflicts", session)
             stopped = [c for c in stopped if c not in passed]
@@ -3580,7 +3584,7 @@ class Registry:
                 return None
             outcome = _screening.screen(
                 verdict.get("screening"),
-                answer=_screening.answered(self.db, cand["id"], verdict["new_clause"]),
+                **_screening.answered(self.db, cand["id"], verdict["new_clause"]),
             )
             if outcome.action == "note":
                 logger.info(
@@ -4401,7 +4405,7 @@ class Registry:
             now = self.clock()
             if choice == "defer":
                 # The record and its conflict stay as they are. The question is not
-                # asked again, and only a protected rule still blocks a push.
+                # asked again. A conflict that stops work still does.
                 self._record_answer(object_id, obj["session"], "defer", actor)
                 self._settle_conflicts(obj, conflicts, choice, actor)
                 return self.get(object_id)
@@ -4461,6 +4465,19 @@ class Registry:
                         self._lifecycle(old, "superseded", actor, owner)
             return self.get(object_id)
 
+    def _works_for(self, object_id: str, person: str) -> bool:
+        """Whether ``person`` wrote this record, or their agent did."""
+        who = _wording.identity(person)
+        obj = self.get(object_id)
+        if obj["author_kind"] == "human":
+            return _wording.identity(obj["decided_by"] or obj["author"]) == who
+        rows = self.db.execute(
+            "SELECT original_identity FROM registry_attributions "
+            "WHERE object_id = ? AND role = 'invoking_actor'",
+            (object_id,),
+        )
+        return any(_wording.identity(name) == who for (name,) in rows if name)
+
     def _settle_conflicts(
         self, obj: dict, conflicts: list[dict], choice: str, actor: Actor
     ) -> None:
@@ -4471,7 +4488,7 @@ class Registry:
                 r["target_id"],
                 r["new_clause"],
                 obj.get("ticket") or "",
-                obj.get("session") or "",
+                _wording.identity(actor.owner or actor.sub),
                 choice,
                 actor.owner or actor.sub,
                 self.clock(),
@@ -4487,7 +4504,9 @@ class Registry:
     ) -> dict:
         """A person's answer to a conflict that a ticket or plan check found.
 
-        ``supersede``: the new ask wins and the older decision is marked replaced.
+        Only the person whose text was checked and the decision's author may answer.
+        ``supersede``: the new ask wins. The author's own decision is marked replaced;
+        another author's stays in force for everyone else.
         """
         if choice not in ("keep", "supersede", "defer"):
             raise RegistryError("choice must be keep, supersede, or defer")
@@ -4496,7 +4515,11 @@ class Registry:
             raise NotFound(f"no registry object {key}")
         with self._object_lock(found["existing_id"]):
             existing = self.get_visible(found["existing_id"], access)
-            if choice == "supersede":
+            who = {_wording.identity(value) for value in (actor.sub, actor.owner) if value}
+            made = _wording.identity(existing["decided_by"] or existing["author"]) in who
+            if not made and found["person"] not in who:
+                raise Forbidden("only the person whose work this is about can answer it")
+            if choice == "supersede" and made:
                 self._replace(existing, actor, owner)
             _screening.answer(self.db, key, choice, actor.owner or actor.sub, self.clock())
         return {"id": key, "existing_id": existing["id"], "choice": choice}

@@ -458,8 +458,8 @@ def _apply_owner(payload: dict[str, Any], registry: Any, meta: Any) -> None:
             override = bool(person) and check_override.active(db, person)
         answer = screening.answered(
             db, _one_line(row.get("decision_id")), _one_line(row.get("pr_clause"))
-        )
-        settled = answer not in ("", "keep")
+        )["answer"]
+        settled = answer == "supersede"
         if not (override or settled) or _stops(row, override=True):
             continue
         row["screening"] = {**row["screening"], "prohibits_exact_action": False}

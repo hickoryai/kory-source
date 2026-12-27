@@ -153,8 +153,9 @@ and starting work never need it, and nothing waits for it. `kind` accepts `ticke
 `plan`. The check compares the text with the live decisions closest to it that the verified
 session's owner made or said, from any session, that the caller may read. That
 includes statements imported from session transcripts. An agent's record never
-counts. A new session with no messages of its own gets the same check. At most 24 decisions, in
-at most 2 prompts, are compared: those that share the most words with the text.
+counts. A new session with no messages of its own gets the same check. At most 24 decisions
+are compared: those that share the most words with the text. They take at most 2 prompts for
+each part of the text. The scope and the cited agent records take prompts of their own.
 `left_out` counts the others.
 The gateway must bind the session chain and owner to the call with verified
 `decisionEvidence`. Missing, invalid, or mismatched evidence returns `not_run`
@@ -254,7 +255,9 @@ prompt statement and follow the registry's wording privacy rules.
 conflict, or `stop` for a protected rule or an explicit prohibition. Everything else is in
 `notes`, with the `step` that settled it. See
 [registry-conflict-gate.md](registry-conflict-gate.md#which-conflicts-a-person-sees).
-A person answers one with `resolve_conflict` and its `conflict_id`, and it does not return.
+The person whose text it is, or the decision's author, answers one with `resolve_conflict`
+and its `conflict_id`. `supersede` replaces the author's own decision. Another author's stays
+in force, and only this conflict is settled.
 
 ### Agent records cited as requirements
 

@@ -333,7 +333,7 @@ export function DecisionsPage() {
         </p>
       </div>
 
-      <CheckOverrideCard />
+      <CheckOverrideCard key={userId} />
 
       <div className={cn("grid grid-cols-2 gap-2.5", hasMap ? "md:grid-cols-3 xl:grid-cols-6" : "md:grid-cols-4")}>
         <Tile failed={Boolean(counts.error)} value={counts.data?.recorded} label="Live" />

@@ -27,6 +27,21 @@ describe("Decision checks switch", () => {
     expect(screen.getByText(/text check, BAK-1/)).toBeTruthy()
   })
 
+  it("shows the checks on again when a timed switch runs out", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const until = Date.now() / 1000 + 60
+    const read = vi
+      .spyOn(registryApi, "checkOverride")
+      .mockResolvedValueOnce({ ...OFF, on: true, expires_at: until })
+      .mockResolvedValue(OFF)
+    render(<CheckOverrideCard />)
+    await screen.findByRole("button", { name: "Switch checks on" })
+    await vi.advanceTimersByTimeAsync(62_000)
+    await screen.findByRole("button", { name: "Switch checks off" })
+    expect(read).toHaveBeenCalledTimes(2)
+    vi.useRealTimers()
+  })
+
   it("keeps the state and says why when the change fails", async () => {
     vi.spyOn(registryApi, "checkOverride").mockResolvedValue(OFF)
     vi.spyOn(registryApi, "setCheckOverride").mockRejectedValue(new Error("not signed in"))

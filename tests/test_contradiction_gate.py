@@ -301,10 +301,8 @@ async def test_review_without_put_decision_quotes_the_pr_clause(gate: Registry, 
     assert len(seat.calls) == calls
 
 
-@pytest.mark.parametrize(("steps", "held_after_defer"), [(PROHIBITION, False), (ACCESS_RULE, True)])
-async def test_defer_settles_a_prohibition_and_never_a_protected_rule(
-    gate: Registry, seat: SeatLLM, steps: dict, held_after_defer: bool
-):
+@pytest.mark.parametrize("steps", [PROHIBITION, ACCESS_RULE])
+async def test_defer_leaves_a_stop_in_force(gate: Registry, seat: SeatLLM, steps: dict):
     seat.steps = steps
     await _approve(gate)
     first = await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
@@ -312,7 +310,7 @@ async def test_defer_settles_a_prohibition_and_never_a_protected_rule(
     gate.resolve_conflict(first["object"]["id"], "defer", OPERATOR)
 
     held = gate.session_conflicts("sess-a")
-    assert held["unresolved"] is held_after_defer
+    assert held["unresolved"] is True
     assert held["conflicts"][0]["answer"] == "defer"
     assert held["conflicts"][0]["object_id"] == first["object"]["id"]
     assert gate.session_conflicts("sess-b")["unresolved"] is True

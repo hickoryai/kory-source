@@ -49,10 +49,12 @@ A plan needs no decision check before `Create EPIC`, and a ticket needs none bef
 you file it. File what the person picked at once, exactly as they picked it. Never add
 a question because a check was not run or did not finish.
 
-Read the recorded decisions while you plan, as the steps above say. When one of them
-is a real conflict with a large cost (money, access, safety, data, hard to undo), put
-it to the person as one short question that names both sides, before the handoff. Name
-a smaller one in a line of the plan.
+Read the recorded decisions while you plan, as the steps above say. Screen a conflict
+before you mention it. Drop it when the two are about different things, the earlier one
+was a one-time pick, both can hold, the same person has a newer decision, or a person
+already answered it. If it is still there and could cost money, access, safety or data,
+or is hard to undo, name both sides in one short line of the plan. The handoff goes on:
+the person rules on it there. Leave out a smaller one.
 
 Call `check_text_decisions` only when a person asks for that check. Give each
 `pending_work` prompt to a separate delegate, unchanged. Report what it returns as
