@@ -55,6 +55,13 @@ def _matches(value: object, pattern: str) -> bool:
 def read_manifest(bundle: Path = BUNDLE) -> dict:
     try:
         manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise BundleError(f"the bundled Kory manifest is unreadable: {exc!r}") from exc
+    return _checked(manifest)
+
+
+def _checked(manifest: dict) -> dict:
+    try:
         archive, executable = manifest["archive"], manifest["executable"]
         usable = (
             _matches(manifest["version"], r"[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*")
@@ -66,8 +73,8 @@ def read_manifest(bundle: Path = BUNDLE) -> dict:
             and 0 < executable["size"] <= MAX_EXECUTABLE_BYTES
             and executable["mode"] == f"{MODE:04o}"
         )
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise BundleError(f"the bundled Kory manifest is unreadable: {exc!r}") from exc
+    except (KeyError, TypeError) as exc:
+        raise BundleError(f"the bundled Kory manifest is incomplete: {exc!r}") from exc
     if not usable:
         raise BundleError("the bundled Kory manifest has an unusable value")
     return manifest
@@ -134,6 +141,7 @@ def pack(archive: Path, release: Path, bundle: Path = BUNDLE) -> dict:
     packed = lzma.compress(data, check=lzma.CHECK_SHA256, filters=_FILTERS)
     if len(packed) > MAX_ARCHIVE_BYTES:
         raise BundleError(f"the compressed kory is over the size limit: {len(packed)} bytes")
+    # Checked before anything is written, so a refused release changes nothing.
     manifest = {
         "version": record["version"],
         "commit": record["commit"],
@@ -150,10 +158,11 @@ def pack(archive: Path, release: Path, bundle: Path = BUNDLE) -> dict:
             "mode": f"{MODE:04o}",
         },
     }
+    _checked(manifest)
     bundle.mkdir(parents=True, exist_ok=True)
     (bundle / ARCHIVE).write_bytes(packed)
     (bundle / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    return read_manifest(bundle)
+    return manifest
 
 
 def main(argv: list[str] | None = None) -> int:

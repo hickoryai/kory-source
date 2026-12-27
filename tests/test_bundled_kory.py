@@ -131,6 +131,16 @@ def test_only_a_release_that_matches_its_record_can_be_bundled(tmp_path):
         bundled_kory.pack(archive, record, tmp_path / "bundle")
     assert not (tmp_path / "bundle").exists()
 
+    # A release with an unusable record leaves the present copy as it was.
+    bundled_kory.pack(*_release(tmp_path), tmp_path / "bundle")
+    before = {path.name: path.read_bytes() for path in (tmp_path / "bundle").iterdir()}
+    for field, value in (("commit", "main"), ("version", "newest")):
+        archive, record = _release(tmp_path, b"another program")
+        record.write_text(json.dumps({**json.loads(record.read_text()), field: value}))
+        with pytest.raises(bundled_kory.BundleError, match="unusable value"):
+            bundled_kory.pack(archive, record, tmp_path / "bundle")
+        assert {path.name: path.read_bytes() for path in (tmp_path / "bundle").iterdir()} == before
+
 
 def test_the_source_audit_reads_inside_the_compressed_executable(tmp_path):
     (tmp_path / "ui/mira").mkdir(parents=True)
