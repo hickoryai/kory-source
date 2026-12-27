@@ -1131,7 +1131,7 @@ async def test_the_judge_is_told_that_a_ruling_s_reason_reaches_other_cases(reg)
     assert (found["decision_id"], found["decision_clause"]) == (existing, clause)
 
 
-def settlement_job(reg, rules, *, kind="plan", text=PLAN):
+def settlement_job(reg, rules, *, kind="plan", text=PLAN, clause=None):
     job = submit(
         reg,
         {"session": FRESH.session, "kind": kind, "text": text, "ticket": CHILD},
@@ -1139,13 +1139,20 @@ def settlement_job(reg, rules, *, kind="plan", text=PLAN):
         FRESH,
         READS,
     )
-    [comparison] = [item for item in job["pending_work"] if "decisions" in prompt(item)]
-    [scope] = [item for item in job["pending_work"] if "request" in prompt(item)]
-    marks = {
-        key: reverse(new=text, existing=rules[key]) if key in rules else {"relation": "none"}
-        for key in prompt(comparison)["decisions"]
-    }
-    return finish_scope(reg, job, [respond(comparison, marks), flag(scope)])
+    answers = []
+    for item in job["pending_work"]:
+        evidence = prompt(item)
+        if "request" in evidence:
+            answers.append(flag(item))
+            continue
+        marks = {
+            key: reverse(new=clause or text, existing=rules[key])
+            if key in rules
+            else {"relation": "none"}
+            for key in evidence["decisions"]
+        }
+        answers.append(respond(item, marks))
+    return finish_scope(reg, job, answers)
 
 
 @pytest.mark.parametrize("kind", ["plan", "ticket"])
@@ -1268,3 +1275,76 @@ async def test_unresolved_ticket_scope_leaves_clash_in_place(tree):
     assert check["scope"] == not_run("parent_unresolved", CHILD)
     assert [row["decision_id"] for row in check["contradictions"]] == [old]
     assert "settled" not in check
+
+
+async def test_settlement_prompt_requires_every_conflict_in_the_part_to_be_authorized(tree):
+    old = await record(tree, body="Keep all backups for thirty days.")
+    exception = "For this ticket, delete only test backups after one day."
+    new = await record(tree, ticket=CHILD, body=exception)
+    test_clause = "Delete test backups after one day."
+    production_clause = "Delete production backups after one day."
+    job = settlement_job(
+        tree,
+        {old: "Keep all backups for thirty days."},
+        text=f"{test_clause}\n{production_clause}",
+        clause=test_clause,
+    )
+    [item] = job["pending_work"]
+    evidence = prompt(item)
+    assert evidence["clash"]["text_clause"] == test_clause
+    assert evidence["text"] == f"{test_clause}\n{production_clause}"
+    assert set(evidence["newer"]) == {new}
+    instructions = " ".join(item["prompt"].split("\n\n", 1)[0].split())
+    assert 'Compare all of "text" with "older_decision"' in instructions
+    assert "Every conflicting behavior must be authorized" in instructions
+    check = finish_scope(tree, job, [respond(item, {"settled_by": []})])["decision_check"]
+    assert [row["decision_id"] for row in check["contradictions"]] == [old]
+    assert "settled" not in check
+
+
+@pytest.mark.parametrize("production_settled", [False, True])
+async def test_repeated_clause_needs_settlement_in_every_part(
+    tree, monkeypatch, production_settled
+):
+    monkeypatch.setattr(text_checks, "_TEXT_PART_BYTES", 160)
+    monkeypatch.setattr(text_checks, "_PART_OVERLAP_BYTES", 12)
+    old = await record(tree)
+    test_exception = "For this ticket, delete test backups after one day."
+    test_ruling = await record(tree, ticket=CHILD, body=test_exception)
+    production_exception = "For this ticket, delete production backups after one day."
+    production_ruling = None
+    if production_settled:
+        production_ruling = await record(tree, ticket=CHILD, body=production_exception)
+    clause = "Delete them after one day."
+    text = f"Test backups\n{clause}\n{'Context. ' * 12}\nProduction backups\n{clause}"
+    job = settlement_job(tree, {old: RULE}, text=text, clause=clause)
+    test_item, production_item = job["pending_work"]
+    assert "Test backups" in prompt(test_item)["text"]
+    assert "Production backups" in prompt(production_item)["text"]
+    assert prompt(test_item)["clash"] == prompt(production_item)["clash"]
+    job = finish_scope(
+        tree,
+        job,
+        [
+            respond(
+                test_item, {"settled_by": [{"decision_id": test_ruling, "clause": test_exception}]}
+            )
+        ],
+    )
+    assert job["pending_work"] == [production_item]
+    support = (
+        [{"decision_id": production_ruling, "clause": production_exception}]
+        if production_ruling
+        else []
+    )
+    check = finish_scope(tree, job, [respond(production_item, {"settled_by": support})])[
+        "decision_check"
+    ]
+    if production_settled:
+        assert check["contradictions"] == []
+        [settled] = check["settled"]
+        assert settled["settled_by"] == [test_ruling, production_ruling]
+    else:
+        [clash] = check["contradictions"]
+        assert clash["decision_id"] == old
+        assert "settled" not in check
