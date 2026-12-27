@@ -215,6 +215,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   statistics on the repository name, so a search in a small repository keeps its
   former, faster plan. MySQL and SQLite would not use the index, so they are
   unchanged.
+- **A ship stops relying on a declared outage that has ended.** When the Kory Code
+  helper confirms that the owner declared Kory Source down, the `ship-pr` waiter
+  checks the declaration again before it skips the review. If it ended, the ship keeps
+  waiting. It also prints what a waiver rests on, on stderr, and the skill asks for one
+  more check of a declaration right before the merge.
 - **A ship no longer waits for a reviewer that is up but posts nothing.** `ship-pr`
   could skip a missing review only when Kory Source failed its health check. It
   now also counts stalled reviews as an outage: no gate or 5/5 review on any pull
@@ -267,6 +272,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Code, a save from a turn the person interrupted no longer supports a claim in
   the next turn. A client that sends no `prompt_id` works as before. See
   `docs/shared-tooling.md`.
+- **A broad decision-history question no longer stops the server.** One question
+  over a file with many decisions built an answer of a hundred megabytes or more
+  and copied it as JSON in one step, which held up every other request for
+  seconds. A short answer now takes only the parts it shows before private words
+  are hidden. A source's rows are kept once and not once for each decision, and
+  the copy runs in small pieces. An answer over the reply limit is refused before
+  it is made into JSON. Short and full answers have the same content as before.
+  The `Source question timed out` log line now gives the time of every stage,
+  with the one that did not finish, and the size of the answer.
 - **The shared hooks read `chmod -R` on a folder and `env -S`.** `chmod -R` is
   refused on a folder that holds installed files, and on a folder above it. The
   command inside `env -S` or `env --split-string` is read as if it were written

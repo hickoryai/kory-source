@@ -261,6 +261,53 @@ def _cited(record_id: str, title: str, citations: dict) -> dict:
     return out
 
 
+def _quotes_read(quotes: list[dict]) -> list[dict]:
+    """Up to the first quote with words, where ``_first_quote`` stops reading."""
+    for count, quote in enumerate(quotes, 1):
+        if quote.get("quote"):
+            return quotes[:count]
+    return quotes
+
+
+def answer_parts(payload: dict) -> dict:
+    """The parts of a source question's answer that ``answer`` reads, in the same shape.
+
+    Taken before the answer is presented to its reader, so a short reply does not
+    pay for copying and redacting a whole one. No text is cut here: hiding a
+    person's words needs all of the text they may be in.
+    """
+    if payload.get("kind") not in ("pr_decisions", "decision_history"):
+        return payload
+    out = {k: v for k, v in payload.items() if k not in ("receipts", "coverage")}
+    out["narrative"] = [{"text": s.get("text")} for s in payload.get("narrative") or []]
+    if payload["kind"] == "pr_decisions":
+        findings = payload.get("findings") or []
+        out["findings_total"] = len(findings)
+        out["findings"] = [
+            {k: f[k] for k in ("decision", "verdict", "reasons") if k in f}
+            for f in findings[:ANSWER_FINDINGS]
+        ]
+        out.pop("graph", None)
+        shown = [f["decision"]["id"] for f in out["findings"]]
+    else:
+        graph = payload.get("graph") or {}
+        order = list(graph.get("history_order") or [])
+        shown = order[:ANSWER_FINDINGS]
+        nodes = graph.get("nodes") or {}
+        out["decisions_total"] = len(order)
+        out["graph"] = {"history_order": shown, "nodes": {i: nodes[i] for i in shown if i in nodes}}
+    citations = payload.get("citations") or {}
+    out["citations"] = {
+        i: {
+            "quotes": _quotes_read(citations[i].get("quotes") or []),
+            "revisions": citations[i].get("revisions") or [],
+        }
+        for i in shown
+        if i in citations
+    }
+    return out
+
+
 def answer(payload: dict) -> dict:
     """``ask_source_question``: a short cited answer. The graph comes with detail=full."""
     if payload.get("kind") not in ("pr_decisions", "decision_history"):
@@ -285,7 +332,7 @@ def answer(payload: dict) -> dict:
             }
             for f in findings[:ANSWER_FINDINGS]
         ]
-        out["findings_total"] = len(findings)
+        out["findings_total"] = payload.get("findings_total", len(findings))
     else:
         graph = payload.get("graph") or {}
         nodes = graph.get("nodes") or {}
@@ -297,7 +344,7 @@ def answer(payload: dict) -> dict:
             }
             for oid in order[:ANSWER_FINDINGS]
         ]
-        out["decisions_total"] = len(order)
+        out["decisions_total"] = payload.get("decisions_total", len(order))
     out["limits"] = list(payload.get("limits") or [])
     for key in ("judgment_status", "unjudged_matches", "matches_left_out", "judge_task"):
         if key in payload:
