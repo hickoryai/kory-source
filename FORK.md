@@ -138,6 +138,18 @@ migration 033 and `tests/test_shared_tooling_jobs.py`. `pyproject.toml`, the
 imports into the wheel, and `scripts/audit_public_image.py` accepts those two
 exact paths.
 
+## Parallel CI test parts (HAI-16720)
+
+New fork-owned files: `tests/ci_parts.py`, `tests/ci_part_seconds.json`,
+`tests/test_ci_parts.py` and `scripts/check_test_parts.py`. In `ci.yml` the `python`
+and `python-mysql` suites run as parallel parts, each with its own database server.
+The jobs with the old names join the parts and fail unless every collected test ran
+in exactly one of them. The MySQL test server keeps its data folder in memory.
+
+To balance the parts again, download the `test-parts-*` artifacts of one version of
+a CI run into a folder and copy the output of `scripts/check_test_parts.py <folder>
+--seconds` into `tests/ci_part_seconds.json`. A file without an entry still runs.
+
 ## Review-without-post API (HAI-12286)
 
 `POST /api/reviews` runs the normal engine against one exact PR snapshot and
