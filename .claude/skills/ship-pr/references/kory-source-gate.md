@@ -191,8 +191,9 @@ Right before that verdict the waiter prints what the waiver rests on, on stderr:
 
 The waiter checks a declaration again before it posts, but the declaration can still end
 after that. So for `basis=declared`, read the reviews, run the preflight, and then merge only
-if the declaration still holds. Do the same when you have no such line for this head, because
-the waiver can then rest on a declaration:
+if the declaration still holds. Do the same when you have no such line from the waiter run
+that printed this verdict for this head, because the waiver can then rest on a declaration.
+A line from an earlier run does not count:
 
 ```bash
 python3 "<support>/kory_source_ship_outage.py" declared &&

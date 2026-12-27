@@ -68,12 +68,13 @@ repository's default branch.
      <ship-pr>/scripts/ship-target.sh <n> <full-sha>
      ```
 
-   - After the preflight passes, use one of these two merge commands.
+   - After the preflight passes, use one of these two merge commands. Only the basis line
+     that the same waiter run printed with this verdict counts, for the same `head=`. A
+     line from an earlier run does not.
 
-     **For an outage waiver with `basis=declared`, or with no basis line for this head:**
-     without that line the waiver can rest on a declaration, so check for one. If `declared`
-     fails, nothing merges. Start the waiter again. See "Confirmed outage waiver" in the
-     gate reference.
+     **For an outage waiver with `basis=declared`, or with no such line:** without the line
+     the waiver can rest on a declaration, so check for one. If `declared` fails, nothing
+     merges. Start the waiter again. See "Confirmed outage waiver" in the gate reference.
 
      ```bash
      python3 "<support>/kory_source_ship_outage.py" declared &&

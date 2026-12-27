@@ -1108,6 +1108,7 @@ python3() { echo "report $3"; }
 @pytest.mark.parametrize("page", ["SKILL.md", "references/kory-source-gate.md"])
 def test_an_ended_declaration_stops_the_merge_command(shell, tmp_path, page):
     text = (SHIP / page).read_text()
+    assert "line from an earlier run does not" in " ".join(text.split())
     blocks = re.findall(r"```bash\n(.*?)```", text, re.S)
     (merge,) = (b for b in blocks if '_ship_outage.py" declared' in b)
     if page == "SKILL.md":
@@ -1116,7 +1117,7 @@ def test_an_ended_declaration_stops_the_merge_command(shell, tmp_path, page):
         assert "gh pr merge" not in preflight
         merges = [b for b in blocks if "gh pr merge" in b]
         assert len(merges) == 2 and merges[0] == merge
-        guarded = text.index("`basis=declared`, or with no basis line for this head:**")
+        guarded = text.index("`basis=declared`, or with no such line:**")
         plain = text.index(
             "For `bar=kory`, or an outage waiver with `basis=down` or `basis=stalled`:**"
         )
