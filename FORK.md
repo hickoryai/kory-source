@@ -138,6 +138,20 @@ migration 033 and `tests/test_shared_tooling_jobs.py`. `pyproject.toml`, the
 imports into the wheel, and `scripts/audit_public_image.py` accepts those two
 exact paths.
 
+## Parallel CI test parts (HAI-16720)
+
+New fork-owned files: `tests/ci_parts.py`, `tests/ci_part_seconds.json`,
+`tests/test_ci_parts.py` and `scripts/check_test_parts.py`. In `ci.yml` the `python`
+and `python-mysql` suites run as parallel parts, each with its own database server.
+The jobs with the old names join the parts and fail unless every collected test ran
+in exactly one of them. The MySQL test server keeps its data folder in memory. `tests/conftest.py` starts each
+file without a registry left by another file.
+
+To balance the parts again, download the `test-parts-*` artifacts of one version of
+a CI run into a folder. Run `python3 scripts/check_test_parts.py <folder> --seconds`
+and use its output to replace only the matching `postgres` or `mysql` entry in
+`tests/ci_part_seconds.json`. A file without an entry still runs.
+
 ## Review-without-post API (HAI-12286)
 
 `POST /api/reviews` runs the normal engine against one exact PR snapshot and
@@ -888,7 +902,7 @@ contract is in `docs/decision-scope.md`. The change stays inside the fork-owned
 file is edited.
 
 - `src/mira/registry/access.py`: the one rule, in SQL and in Python.
-- `src/mira/registry/migrations/050_personal_scope.sql` (new): one additive
+- `src/mira/registry/migrations/051_personal_scope.sql` (new): one additive
   column per record table.
 - `src/mira/registry/service.py`: writes set the owner, conflict checks keep
   Personal and shared decisions apart, and `set_scope` corrects a scope.
@@ -1402,6 +1416,18 @@ Proof of use and measured values sent to the Roadmap.
 - `roadmap_read.py`, `roadmap_write.py`, `roadmap_import.py`, `roadmap_tools.py`,
   `mcp.py` and `__init__.py` call it or read its columns.
 - `dashboard/auth.py`: the two routes verify their own token, as
+
+## Roadmap signals (HAI-16529)
+
+Building and Shipped from sessions, pull requests, tickets and releases.
+
+- `src/mira/registry/roadmap_signals.py` and
+  `migrations/050_roadmap_signals.sql` (new): `roadmap_pull_requests`,
+  `roadmap_pr_refs`, `roadmap_deploys`, `roadmap_pending_links` and
+  `registry_agent_sessions.roadmap_item`.
+- `roadmap_state.py`, `roadmap_read.py`, `realization.py`, `merge_api.py`
+  (`/api/registry/observe-deploy`), `agent_network.py` and `__init__.py` call it.
+- `dashboard/auth.py`: the release route verifies its own token, as
   `observe-merge` does.
 
 ## Roadmap foundation (HAI-16527)

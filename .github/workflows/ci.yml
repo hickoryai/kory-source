@@ -13,12 +13,45 @@ permissions:
   contents: read
 
 jobs:
-  python:
+  # Lint, format and types, on both Python versions.
+  python-checks:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: uv sync --extra dev --extra serve --extra bedrock --extra mysql
+
+      # Run the same pre-commit hooks contributors run locally. Single source
+      # of truth — if a hook is added/removed/version-bumped in
+      # `.pre-commit-config.yaml`, CI picks it up automatically and we don't
+      # have to also edit this workflow.
+      - name: Pre-commit hooks (lint, format, file hygiene)
+        run: uv run pre-commit run --all-files --show-diff-on-failure
+
+      - name: Type check (advisory — manual stage in pre-commit, non-blocking here)
+        continue-on-error: true
+        run: uv run pre-commit run --all-files --hook-stage manual mypy
+
+  # The suite on each Python version, in parallel parts. Every part has its own
+  # runner and database server. tests/ci_parts.py splits the files by measured time.
+  python-tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+        part: [1, 2, 3, 4]
 
     # Throwaway Postgres for the opt-in registry tests (concurrent importers,
     # transaction rollback). They skip when REGISTRY_TEST_POSTGRES_URL is unset.
@@ -51,19 +84,61 @@ jobs:
       - name: Install dependencies
         run: uv sync --extra dev --extra serve --extra bedrock --extra mysql
 
-      # Run the same pre-commit hooks contributors run locally. Single source
-      # of truth — if a hook is added/removed/version-bumped in
-      # `.pre-commit-config.yaml`, CI picks it up automatically and we don't
-      # have to also edit this workflow.
-      - name: Pre-commit hooks (lint, format, file hygiene)
-        run: uv run pre-commit run --all-files --show-diff-on-failure
-
-      - name: Type check (advisory — manual stage in pre-commit, non-blocking here)
-        continue-on-error: true
-        run: uv run pre-commit run --all-files --hook-stage manual mypy
-
       - name: Test
-        run: uv run pytest tests/ -v --ignore=tests/evals --ignore=tests/test_integration.py
+        run: >-
+          uv run python -m pytest tests/ -v --ignore=tests/evals --ignore=tests/test_integration.py
+          -p tests.ci_parts --ci-suite postgres --ci-part ${{ matrix.part }}/4
+          --ci-report test-parts/part-${{ matrix.part }}.json
+
+      - name: Keep the report for the job that joins the parts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-parts-postgres-${{ matrix.python-version }}-${{ matrix.part }}
+          path: test-parts/
+          retention-days: 7
+          overwrite: true
+
+  # One result per Python version, under the name the single job had. It passes only
+  # when every part passed and every test ran in exactly one part.
+  python:
+    needs: [python-checks, python-tests]
+    if: always()
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: test-parts-postgres-${{ matrix.python-version }}-*
+          path: test-parts
+
+      - name: Every test ran once and passed or was skipped
+        run: python3 scripts/check_test_parts.py test-parts | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+
+      # `needs` only gives one result for all versions together, so read this version's jobs.
+      # A re-run of failed jobs leaves the others in an earlier attempt: the newest of each counts.
+      - name: Every job this one stands for succeeded
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOBS: python-(checks|tests) \(${{ matrix.python-version }}[,)]
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \
+            --jq '.jobs[] | [.run_attempt, .conclusion // "none", .name] | @tsv' | sort -n |
+            awk -F'\t' '{ last[$3] = $2 } END { for (name in last) print last[name], name }' |
+            grep -E "^[a-z_]+ $JOBS" | tee jobs.txt
+          test "$(grep -c '^success ' jobs.txt)" = 5
+          test "$(wc -l < jobs.txt)" = 5
+        shell: bash
 
   # This repository holds the originals of the shared hooks and rules, at the
   # paths they are installed to. Installing them here must change nothing.
@@ -112,15 +187,18 @@ jobs:
 
   # The same suite against MySQL. Store tests parametrized over servers run
   # their MySQL case here; the Postgres cases run in the job above.
-  python-mysql:
+  python-mysql-tests:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         mysql-version: ["8.0", "8.4"]
+        part: [1, 2, 3, 4, 5, 6]
 
     # Throwaway server with synthetic credentials. The tests create and drop
     # their own databases, so the URL uses an account allowed to do that.
+    # Its files stay in memory: the tests create thousands of tables, and nothing
+    # has to survive the job.
     services:
       mysql:
         image: mysql:${{ matrix.mysql-version }}
@@ -130,6 +208,7 @@ jobs:
         ports:
           - 3306:3306
         options: >-
+          --tmpfs /var/lib/mysql
           --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -pregistry"
           --health-interval 5s
           --health-timeout 5s
@@ -150,7 +229,60 @@ jobs:
         run: uv sync --extra dev --extra serve --extra bedrock --extra mysql
 
       - name: Test
-        run: uv run pytest tests/ -v --ignore=tests/evals --ignore=tests/test_integration.py
+        run: >-
+          uv run python -m pytest tests/ -v --ignore=tests/evals --ignore=tests/test_integration.py
+          -p tests.ci_parts --ci-suite mysql --ci-part ${{ matrix.part }}/6
+          --ci-report test-parts/part-${{ matrix.part }}.json
+
+      - name: Keep the report for the job that joins the parts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-parts-mysql-${{ matrix.mysql-version }}-${{ matrix.part }}
+          path: test-parts/
+          retention-days: 7
+          overwrite: true
+
+  # One result per MySQL version, under the name the single job had. It passes only
+  # when every part passed and every test ran in exactly one part.
+  python-mysql:
+    needs: [python-mysql-tests]
+    if: always()
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mysql-version: ["8.0", "8.4"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: test-parts-mysql-${{ matrix.mysql-version }}-*
+          path: test-parts
+
+      - name: Every test ran once and passed or was skipped
+        run: python3 scripts/check_test_parts.py test-parts | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+
+      # `needs` only gives one result for all versions together, so read this version's jobs.
+      # A re-run of failed jobs leaves the others in an earlier attempt: the newest of each counts.
+      - name: Every job this one stands for succeeded
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOBS: python-mysql-tests \(${{ matrix.mysql-version }}[,)]
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \
+            --jq '.jobs[] | [.run_attempt, .conclusion // "none", .name] | @tsv' | sort -n |
+            awk -F'\t' '{ last[$3] = $2 } END { for (name in last) print last[name], name }' |
+            grep -E "^[a-z_]+ $JOBS" | tee jobs.txt
+          test "$(grep -c '^success ' jobs.txt)" = 6
+          test "$(wc -l < jobs.txt)" = 6
+        shell: bash
 
   ui:
     runs-on: ubuntu-latest
