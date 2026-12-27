@@ -5,6 +5,13 @@
 !pyproject.toml
 !README.md
 !LICENSE
+!bundled/
+bundled/*
+!bundled/kory/
+!bundled/kory/**
+!scripts/
+scripts/*
+!scripts/bundled_kory.py
 !src/
 src/*
 !src/mira/

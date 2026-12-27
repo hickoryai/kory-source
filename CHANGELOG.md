@@ -183,14 +183,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- **The bundled agent CLI is built from Kory App.** `kory` and its resource
-  helper come from one build of the newest Kory App commit, not the archived CLI
-  repository. That source is private, so the machine that builds the image needs
-  read access to it. The workflows mint a one-hour read token for that repository
-  alone from the `KORY_APP_READER_CLIENT_ID` variable and the
-  `KORY_APP_READER_PRIVATE_KEY` secret. Pull requests from forks and Dependabot
-  get no token and check the rest of the image. The build log no longer shows Cargo's output, which can
-  quote source lines.
+- **The bundled agent CLI is kept in this repository.** `kory` and its resource
+  helper are one Linux x86-64 executable from a Kory App release, stored in
+  `bundled/kory` with its version, source commit, sizes and checksums. The image
+  no longer builds them from the archived CLI repository, and tests run the real
+  program. Neither needs a credential or a release download, so pull requests
+  from forks and Dependabot get the full check. The `agent_cli` override and
+  `AGENT_CLI_REPO` are removed. An image with the reviewer programs can no longer
+  be built for ARM.
 - **Review blocks behavior nobody asked for.** New behavior that no person asked for or
   approved is now a Blocker, as a contradiction already was. It stays until the behavior is
   removed or a person's live decision covers it. The notes in the Decisions section no

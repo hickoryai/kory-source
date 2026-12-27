@@ -1,0 +1,16 @@
+{
+  "version": "1.55.0-main.16",
+  "commit": "933c72af1f8cf4ea690b323d657a6affa57f5d66",
+  "target": "x86_64-unknown-linux-gnu",
+  "release_archive_sha256": "c7672016b771469e7cb3164cdd3d4e1c0acc0f12c3c7676b6fc7eeb93a62c0aa",
+  "archive": {
+    "file": "kory-x86_64-unknown-linux-gnu.xz",
+    "size": 46952120,
+    "sha256": "253bae30c918722c0dfa5726ca279c12839294466dcf93b3e95229dc24c80cff"
+  },
+  "executable": {
+    "size": 261470944,
+    "sha256": "1e1e31dd332d1492be8175fec9a35cbf885331a8e2af4b7b16a535f5709d3dba",
+    "mode": "0755"
+  }
+}

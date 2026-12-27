@@ -4,10 +4,10 @@
     python3 scripts/resolve_reviewer_deps.py --output manifest.json
     python3 scripts/resolve_reviewer_deps.py --markdown manifest.json
 
-No version of these is written in the repository. Each release resolves:
+The agent CLI, which also carries the ACP session router, is the executable in
+``bundled/kory``; its source commit is read from the manifest there. No version
+of the rest is written in the repository. Each release resolves:
 
-* the newest commit on the main branch of Kory App, the source of the agent
-  CLI and its ACP session router (``git ls-remote``);
 * the newest published version of each agent package (the npm registry's
   ``latest`` tag);
 * the current digest of each base image tag (the registry's manifest digest).
@@ -20,29 +20,23 @@ changelog table are printed from it with ``--markdown``.
 
 ``--override name=value`` pins one entry instead of resolving it, for a
 release that must hold back a broken upstream. The manifest lists every
-override, so a pinned build is visible. ``--without-agent-cli`` leaves the agent
-CLI out, for a check that cannot read its source. Names: ``agent_cli``,
-a package name, or ``image.<key>``.
+override, so a pinned build is visible. Names: a package name or
+``image.<key>``.
 
-The repository location comes from ``AGENT_CLI_REPO``.
-That repository is private, so Git needs read access to it. Every other request
-is public, and all are read-only. Standard library only.
+Only public, read-only requests are made. Standard library only.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
-import subprocess
 import sys
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
-AGENT_CLI_REPO = os.environ.get("AGENT_CLI_REPO") or "https://github.com/hickoryai/kory-app"
-BRANCH = "main"
+BUNDLED_CLI = Path(__file__).resolve().parents[1] / "bundled" / "kory" / "manifest.json"
 # Package, then the Dockerfile build argument that takes its version.
 PACKAGES = {
     "@openai/codex": "CODEX_VERSION",
@@ -55,7 +49,6 @@ IMAGE_ARGS = {
     "node_ui": "NODE_UI_IMAGE",
     "node": "NODE_IMAGE",
     "python": "PYTHON_IMAGE",
-    "rust": "RUST_IMAGE",
 }
 _SHA = re.compile(r"[0-9a-f]{40}")
 _VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?")
@@ -94,23 +87,14 @@ def dockerfile_images(dockerfile: Path) -> dict[str, str]:
     return images
 
 
-def main_revision(repo: str) -> str:
+def bundled_cli_revision() -> str:
+    """The source commit of the Kory executable kept in this repository."""
     try:
-        done = subprocess.run(  # noqa: S603
-            ["git", "ls-remote", "--exit-code", repo, f"refs/heads/{BRANCH}"],  # noqa: S607
-            capture_output=True,
-            text=True,
-            timeout=_TIMEOUT,
-            check=True,
-        )
-    except (OSError, subprocess.SubprocessError):
-        # The address can carry a credential, and Git's error repeats it.
-        raise ResolveError(
-            f"cannot read {BRANCH} of the agent CLI repository (check Git read access)"
-        ) from None
-    revision = done.stdout.split()[0] if done.stdout.split() else ""
-    if not _SHA.fullmatch(revision):
-        raise ResolveError(f"the agent CLI repository returned no commit for {BRANCH}")
+        revision = json.loads(BUNDLED_CLI.read_text(encoding="utf-8"))["commit"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ResolveError(f"cannot read the bundled agent CLI's manifest: {exc!r}") from exc
+    if not isinstance(revision, str) or not _SHA.fullmatch(revision):
+        raise ResolveError("the bundled agent CLI's manifest has no usable commit")
     return revision
 
 
@@ -155,9 +139,7 @@ def image_digest(reference: str) -> str:
 
 
 def _check_override(name: str, value: str) -> None:
-    if name == "agent_cli":
-        ok = _SHA.fullmatch(value)
-    elif name in PACKAGES:
+    if name in PACKAGES:
         ok = _VERSION.fullmatch(value)
     elif name.startswith("image.") and name[6:] in IMAGE_ARGS:
         ok = "@" in value and _DIGEST.fullmatch(value.rsplit("@", 1)[1])
@@ -167,18 +149,12 @@ def _check_override(name: str, value: str) -> None:
         raise ResolveError(f"override {name} has an unusable value: {value}")
 
 
-def resolve(dockerfile: Path, overrides: dict[str, str], without_cli: bool = False) -> dict:
+def resolve(dockerfile: Path, overrides: dict[str, str]) -> dict:
     for name, value in overrides.items():
         _check_override(name, value)
     images = dockerfile_images(dockerfile)
-    if without_cli:
-        agent_cli = "unset"
-        # A pin for a program that is left out was not applied.
-        overrides = {name: value for name, value in overrides.items() if name != "agent_cli"}
-    else:
-        agent_cli = overrides.get("agent_cli") or main_revision(AGENT_CLI_REPO)
     return {
-        "agent_cli": agent_cli,
+        "agent_cli": bundled_cli_revision(),
         "packages": {name: overrides.get(name) or newest_package(name) for name in PACKAGES},
         "images": {
             key: overrides.get(f"image.{key}") or image_digest(tag) for key, tag in images.items()
@@ -200,7 +176,8 @@ def build_args(manifest: dict) -> list[str]:
 
 def markdown(manifest: dict) -> str:
     pinned = set(manifest.get("overrides") or ())
-    rows = [("Agent CLI and session router (main)", manifest["agent_cli"], "agent_cli")]
+    label = "Agent CLI and session router (from this repository)"
+    rows = [(label, manifest["agent_cli"], "agent_cli")]
     rows += [(name, manifest["packages"][name], name) for name in PACKAGES]
     rows += [(f"Base image `{key}`", manifest["images"][key], f"image.{key}") for key in IMAGE_ARGS]
     lines = ["| Bundled dependency | Resolved | Pinned by override |", "| --- | --- | --- |"]
@@ -216,9 +193,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dockerfile", type=Path, default=Path("Dockerfile"))
     parser.add_argument("--output", type=Path, help="write the manifest here")
     parser.add_argument("--override", action="append", default=[], metavar="NAME=VALUE")
-    parser.add_argument(
-        "--without-agent-cli", action="store_true", help="record the agent CLI as unset"
-    )
     parser.add_argument("--markdown", type=Path, metavar="MANIFEST", help="print a table")
     parser.add_argument("--build-args", type=Path, metavar="MANIFEST", help="print build args")
     args = parser.parse_args(argv)
@@ -235,7 +209,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"--override takes NAME=VALUE, not {item!r}")
         overrides[name] = value
     try:
-        manifest = resolve(args.dockerfile, overrides, args.without_agent_cli)
+        manifest = resolve(args.dockerfile, overrides)
     except ResolveError as exc:
         sys.stderr.write(f"resolve failed: {exc}\n")
         return 1

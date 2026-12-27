@@ -5,22 +5,10 @@
 ARG NODE_UI_IMAGE=node:20-slim
 ARG NODE_IMAGE=node:22-slim
 ARG PYTHON_IMAGE=python:3.12-slim
-ARG RUST_IMAGE=rust:1-slim-trixie
 
 # Export the effective (dockerignore-filtered) inputs for pre-publication review.
 FROM scratch AS build-context
 COPY . /
-
-# ── Reviewer sources ──────────────────────────────────────────────
-# Source tree of the agent CLI, which also carries the ACP session router
-# (`kory router serve`). It is empty here, so a plain `docker build .`
-# produces an image without it. scripts/build_reviewer_image.sh checks it out
-# at its newest main commit and passes the tree as the named build context
-# `agent-cli-src`. No repository address is recorded in this file, a build
-# argument, or the image history. The tree may be private: it is only ever
-# bind-mounted, so no layer holds it. The builder keeps its own copy of a named
-# context, so do not share that builder with untrusted builds.
-FROM scratch AS agent-cli-src
 
 # ── Stage 1: build the React UI ───────────────────────────────────
 FROM ${NODE_UI_IMAGE} AS ui-builder
@@ -38,43 +26,24 @@ COPY src/mira/ src/mira/
 COPY .agents/hooks/kory-source/install_state.py .agents/hooks/kory-source/toml_reader.py .agents/hooks/kory-source/
 RUN pip wheel --no-cache-dir --wheel-dir /wheels ".[serve,bedrock,mysql]"
 
-# ── Reviewer programs, built from source ──────────────────────────
-# The build reads its source from the named context and leaves its binaries
-# in /out: `kory` (the agent CLI and its router) and `router-resource-run`
-# (the router's resource guard). An empty context leaves /out empty. The
-# toolchain a source tree pins (rust-toolchain.toml) is installed by rustup on
-# first use.
-FROM ${RUST_IMAGE} AS reviewer-rust
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        build-essential ca-certificates clang cmake git libclang-dev libdbus-1-dev \
-        libprotobuf-dev libssl-dev libxcb1-dev pkg-config protobuf-compiler \
-    && rm -rf /var/lib/apt/lists/*
-ENV CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse
-
-# The source may be private and build logs public. Cargo's output can quote
-# source lines, so none of it is printed: build the recorded revision in its own
-# repository to see why it failed. Build output is removed in the same step, so
-# no layer or cache mount keeps it.
-FROM reviewer-rust AS agent-cli-build
-RUN --mount=type=bind,from=agent-cli-src,target=/src,rw \
-    --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    mkdir -p /out \
-    && if [ -f /src/Cargo.toml ]; then \
-         cd /src \
-         && { CARGO_TARGET_DIR=/target cargo build --locked --release \
-                -p goose-cli --bin kory -p kory-router --bin router-resource-run \
-                > /dev/null 2>&1 \
-              || { echo "the agent CLI did not build; its output is not shown" >&2; exit 1; }; } \
-         && install -m 0755 /target/release/kory /target/release/router-resource-run /out/ \
-         && rm -rf /target; \
-       fi
-
-# Only the programs. scripts/build_reviewer_image.sh builds this stage first and
-# passes the result back as the named context `agent-cli-programs`, so the image
-# build and its exported cache never see the source tree.
-FROM scratch AS agent-cli-programs
-COPY --from=agent-cli-build /out/ /
+# ── Reviewer programs ─────────────────────────────────────────────
+# `kory` (the agent CLI and its session router) and `router-resource-run` (the
+# router's resource guard, the same program under another name). Both come from
+# the copy in bundled/kory, which is checked before it is unpacked. Without
+# REVIEWER_AGENTS=1 nothing is unpacked, so a plain build has neither.
+FROM ${PYTHON_IMAGE} AS agent-cli
+ARG REVIEWER_AGENTS=0
+RUN --mount=type=bind,source=bundled/kory,target=/bundle/bundled/kory \
+    --mount=type=bind,source=scripts/bundled_kory.py,target=/bundle/scripts/bundled_kory.py \
+    set -eu; \
+    mkdir -p /out; \
+    if [ "${REVIEWER_AGENTS}" = "1" ]; then \
+      machine="$(uname -m)"; \
+      if [ "${machine}" != "x86_64" ]; then \
+        echo "the bundled kory runs on x86-64 only, not ${machine}" >&2; exit 1; \
+      fi; \
+      python /bundle/scripts/bundled_kory.py install /out; \
+    fi
 
 # ── ACP agents ────────────────────────────────────────────────────
 # The Codex CLI serves the optional codex-cli backend and is always installed.
@@ -143,16 +112,13 @@ COPY --from=agents /agents/bin/ /usr/local/bin/
 COPY --from=agents /agents/versions/ /etc/kory-source/agent-versions/
 
 # The reviewer programs. The copy is empty in a plain build.
-COPY --from=agent-cli-programs / /usr/local/bin/
+COPY --from=agent-cli /out/ /usr/local/bin/
 
 # What this image was built from. A release passes every value; a plain
 # build records `unset` for the reviewer programs. The file is what
 # `python -m mira.auto_review.reviewer_info` prints.
 ARG REVIEWER_AGENTS=0
 ARG AGENT_CLI_REVISION=unset
-# 0 only where the private agent CLI source cannot be read. The image then has
-# every other reviewer command, and is never released.
-ARG REVIEWER_CLI=1
 ARG NODE_IMAGE
 ARG PYTHON_IMAGE
 LABEL io.kory-source.dep.agent-cli="${AGENT_CLI_REVISION}"
@@ -176,15 +142,13 @@ RUN set -eu; \
     fi; \
     codex --version; \
     if [ "${REVIEWER_AGENTS}" = "1" ]; then \
-      if [ "${REVIEWER_CLI}" != "0" ]; then \
-        test -x /usr/local/bin/router-resource-run; \
-        kory --version; \
-        kory router --help > /dev/null; \
-        python -m mira.auto_review.reviewer_info --check; \
-      fi; \
+      test -x /usr/local/bin/router-resource-run; \
+      kory --version; \
+      kory router --help > /dev/null; \
       claude-agent-acp --version; \
       codex-acp --version; \
       /root/.grok/bin/grok --version; \
+      python -m mira.auto_review.reviewer_info --check; \
     fi
 # The Claude agent runs with the preset's automatic mode as root only when it
 # is told this is a sandbox. The router configuration and its logins are

@@ -1,26 +1,25 @@
 name: Reviewer image
 
 # Builds the image with the bundled reviewer exactly as a release does:
-# newest agent CLI commit (which carries the router), newest agent packages,
-# current base image digests. Then audits every layer and smoke-tests the
-# reviewer. The image is never pushed. Runs on changes to the image or the
-# reviewer, and on demand to check that the newest upstream versions still
-# build.
-#
-# A fork's or Dependabot's pull request gets no secrets, so it cannot read the
-# private agent CLI source. Its job checks everything else.
+# the agent CLI kept in this repository (which carries the router), newest
+# agent packages, current base image digests. Then audits every layer and
+# smoke-tests the reviewer. The image is never pushed. Runs on changes to the
+# image or the reviewer, and on demand to check that the newest upstream
+# versions still build. It needs no credential, so a pull request from a fork
+# or Dependabot gets the same check.
 on:
   pull_request:
     branches: [main]
     paths:
       - Dockerfile
       - .dockerignore
+      - bundled/kory/**
       - pyproject.toml
       - uv.lock
       - ui/mira/package-lock.json
       - scripts/audit_public_image.py
       - scripts/build_reviewer_image.sh
-      - scripts/fetch_agent_cli.sh
+      - scripts/bundled_kory.py
       - scripts/resolve_reviewer_deps.py
       - scripts/smoke_reviewer_image.sh
       - src/mira/auto_review/**
@@ -45,17 +44,13 @@ concurrency:
 
 jobs:
   build:
-    if: >-
-      github.event_name != 'pull_request'
-      || (github.event.pull_request.head.repo.full_name == github.repository
-      && github.actor != 'dependabot[bot]')
     runs-on: ubuntu-latest
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v7
 
-      # Two Rust release builds and the agent packages need more room than a
-      # fresh runner has.
+      # The agent packages and the saved image need more room than a fresh
+      # runner has.
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
@@ -66,40 +61,13 @@ jobs:
       - name: Expose the Actions cache to buildx
         uses: crazy-max/ghaction-github-runtime@v4
 
-      # The agent CLI source is private. GITHUB_TOKEN cannot read it.
-      # The app is installed on that one repository with read-only contents, and
-      # the token lasts an hour. Only the fetch step gets it.
-      - name: Mint a read token for the agent CLI source
-        id: agent-cli-token
-        # Pinned to a commit: this action handles the app's private key.
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
-        with:
-          client-id: ${{ vars.KORY_APP_READER_CLIENT_ID }}
-          private-key: ${{ secrets.KORY_APP_READER_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: kory-app
-          permission-contents: read
-
-      - name: Fetch the agent CLI source
-        env:
-          AGENT_CLI_TOKEN: ${{ steps.agent-cli-token.outputs.token }}
-          REVIEWER_OVERRIDES: ${{ inputs.overrides }}
-        run: scripts/fetch_agent_cli.sh "$RUNNER_TEMP/agent-cli.git"
-
       - name: Build with the newest bundled dependencies
         env:
           REVIEWER_OVERRIDES: ${{ inputs.overrides }}
           REVIEWER_MANIFEST: /tmp/reviewer-manifest.json
-          AGENT_CLI_REPO: ${{ runner.temp }}/agent-cli.git
-          # mode=min: this cache must never hold a step that read the source.
-          # Only a pull request writes a cache: no other pull request can read
-          # it. One written on main would reach every fork before the audit.
-          AGENT_CLI_BUILDX_ARGS: >-
-            --cache-from type=gha,scope=agent-cli
-            ${{ github.event_name == 'pull_request' && '--cache-to type=gha,mode=min,scope=agent-cli' || '' }}
           BUILDX_ARGS: >-
             --cache-from type=gha,scope=reviewer-image
-            ${{ github.event_name == 'pull_request' && '--cache-to type=gha,mode=max,scope=reviewer-image' || '' }}
+            --cache-to type=gha,mode=max,scope=reviewer-image
         run: scripts/build_reviewer_image.sh kory-source:reviewer-ci
 
       - name: Record what was bundled
@@ -113,37 +81,3 @@ jobs:
           docker save kory-source:reviewer-ci -o /tmp/candidate.tar
           python3 scripts/audit_public_image.py --image /tmp/candidate.tar
           rm -f /tmp/candidate.tar
-
-  build-without-agent-cli:
-    name: build (no private source)
-    if: >-
-      github.event_name == 'pull_request'
-      && (github.event.pull_request.head.repo.full_name != github.repository
-      || github.actor == 'dependabot[bot]')
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: docker/setup-buildx-action@v4
-
-      - name: Free disk space
-        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
-
-      - name: Build with the newest bundled dependencies, without the agent CLI
-        env:
-          REVIEWER_WITHOUT_CLI: "1"
-          REVIEWER_MANIFEST: /tmp/reviewer-manifest.json
-        run: scripts/build_reviewer_image.sh kory-source:public-ci
-
-      - name: Smoke test everything but the bundled agent CLI
-        run: scripts/smoke_reviewer_image.sh kory-source:public-ci --without-cli
-
-      - name: Audit image configuration, history, and all layers
-        run: |
-          docker save kory-source:public-ci -o /tmp/candidate.tar
-          python3 scripts/audit_public_image.py --image /tmp/candidate.tar
-
-      - name: Say what was not checked
-        run: |
-          echo "::warning::The bundled agent CLI was not built or run. After a review, a person with write access must run the Reviewer image workflow on this change from a branch in this repository."

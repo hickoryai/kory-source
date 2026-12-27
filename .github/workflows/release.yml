@@ -88,8 +88,8 @@ jobs:
             exit 1
           fi
 
-      # Two Rust release builds and the agent packages need more room than a
-      # fresh runner has.
+      # The agent packages and the saved image need more room than a fresh
+      # runner has.
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
 
@@ -98,29 +98,9 @@ jobs:
       - name: Expose the Actions cache to buildx
         uses: crazy-max/ghaction-github-runtime@v4
 
-      # The agent CLI source is private. GITHUB_TOKEN cannot read it.
-      # The app is installed on that one repository with read-only contents, and
-      # the token lasts an hour. Only the fetch step gets it.
-      - name: Mint a read token for the agent CLI source
-        id: agent-cli-token
-        # Pinned to a commit: this action handles the app's private key.
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
-        with:
-          client-id: ${{ vars.KORY_APP_READER_CLIENT_ID }}
-          private-key: ${{ secrets.KORY_APP_READER_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: kory-app
-          permission-contents: read
-
-      - name: Fetch the agent CLI source
-        env:
-          AGENT_CLI_TOKEN: ${{ steps.agent-cli-token.outputs.token }}
-          REVIEWER_OVERRIDES: ${{ inputs.overrides }}
-        run: scripts/fetch_agent_cli.sh "$RUNNER_TEMP/agent-cli.git"
-
-      # Every release bundles the newest agent CLI commit and its router, the
-      # newest agent packages, and the current base image digests. Nothing is
-      # pinned in the repository. A manual run may pin entries with
+      # Every release bundles the agent CLI kept in this repository, which
+      # carries the router, the newest agent packages, and the current base
+      # image digests. A manual run may pin a package or a base image with
       # `overrides`; the release notes mark each pinned entry.
       # Attestations stay off. A provenance or SBOM blob is not a layer of the
       # candidate the next step audits, and the registry history audit scans it.
@@ -132,11 +112,6 @@ jobs:
           KORY_SOURCE_VERSION: ${{ steps.meta.outputs.version }}
           REVIEWER_OVERRIDES: ${{ inputs.overrides }}
           REVIEWER_MANIFEST: /tmp/reviewer-manifest.json
-          AGENT_CLI_REPO: ${{ runner.temp }}/agent-cli.git
-          # mode=min: this cache must never hold a step that read the source.
-          AGENT_CLI_BUILDX_ARGS: >-
-            --cache-from type=gha,scope=agent-cli
-            --cache-to type=gha,mode=min,scope=agent-cli
           BUILDX_ARGS: >-
             --cache-from type=gha,scope=reviewer-image
             --cache-to type=gha,mode=max,scope=reviewer-image
