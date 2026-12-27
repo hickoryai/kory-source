@@ -493,6 +493,7 @@ class Ship:
         )
         assert not list(self.tmp.iterdir()), "scratch folders must not stay behind"
         self.calls = Path(f"{self.state_file}.log").read_text()
+        self.basis = re.findall(r"outage waiver (head=\S+ basis=\S+)\n", done.stderr)
         return done
 
     def wait(self, shell: str, *args: str, polls: int = 1, **env: str) -> str:
@@ -838,6 +839,8 @@ def test_a_declared_outage_waives_the_gate_in_the_usual_words(shell, ship, decla
     assert f"{ship.head} was skipped because Kory Source was down at " in ship.calls
     assert ship.calls.count("pr comment") == 1
     assert DECLARED_AT not in ship.calls
+    # The merge step reads this, so a declaration that ends later still stops the merge.
+    assert ship.basis == [f"head={ship.head} basis=declared"]
 
     ship.state["heads"] = [f"OPEN {ship.head} true"]
     line = ship.wait(shell, "--ship", "7", **declare(DECLARED_AT))
@@ -857,7 +860,7 @@ def test_a_declaration_that_ends_between_passes_keeps_the_ship_waiting(shell, sh
     ship.state["heads"] = [f"OPEN {ship.head} {draft}"]
     line = ship.wait(shell, "--ship", "7", polls=2, **declare(DECLARED_AT, ""))
     assert line.startswith("FEEDBACK waiting-for-kory ")
-    assert "pr comment" not in ship.calls
+    assert "pr comment" not in ship.calls and not ship.basis
 
 
 def test_without_a_declaration_the_other_outages_keep_their_words(shell, ship, declare):
@@ -865,10 +868,12 @@ def test_without_a_declaration_the_other_outages_keep_their_words(shell, ship, d
     line = ship.wait(shell, "--ship", "7", **declare(""), KORY_SOURCE_URL=_dead_service())
     assert line.endswith(f"head={ship.head} bar=outage-waiver")
     assert f"{ship.head} was skipped because Kory Source was down at " in ship.calls
+    assert ship.basis == [f"head={ship.head} basis=down"]
     ship.state["fleet"] = _fleet(_pull(), _pull(), _pull())
     line = ship.wait(shell, "--ship", "7", **declare(""))
     assert line.endswith(f"head={ship.head} bar=outage-waiver")
     assert f"{ship.head} was skipped because Kory Source reviews had stalled at " in ship.calls
+    assert ship.basis == [f"head={ship.head} basis=stalled"]
 
 
 def test_a_declared_outage_still_needs_a_ship_green_ci_and_no_blocker(shell, ship, declare):
