@@ -803,8 +803,10 @@ if command == "declared":
         answers.write_text(",".join(later))
     print(now, end="\\n" if now else "")
     sys.exit(0 if now else 1)
-if command == "probe" and now:
-    print(os.environ.get("PROBE_PRINTS", ""), end="")
+if command == "probe" and now and "PROBE_PRINTS" in os.environ:
+    print(now)
+    sys.exit(0)
+if command == "probe" and now and "KORY_CODE_RELAY_PORT" in os.environ:
     sys.exit(0)
 if command == "authorize":
     sys.exit(0)
@@ -826,6 +828,7 @@ def declare(ship, tmp_path):
         return {
             "KORY_CODE_ROOT": str(tmp_path / "kory-code"),
             "KORY_CODE_SESSION_ID": "s",
+            "KORY_CODE_RELAY_PORT": "1",
             "DECLARED": str(tmp_path / "declared"),
         }
 
@@ -850,10 +853,17 @@ def test_a_declared_outage_is_named_with_both_times(shell, ship, declare):
 
 def test_a_declaration_time_from_the_probe_also_counts(shell, ship, declare):
     # The declaration starts after the first `declared`, so the probe reports it.
-    env = declare("", DECLARED_AT) | {"PROBE_PRINTS": DECLARED_AT}
+    env = declare("", DECLARED_AT) | {"PROBE_PRINTS": "1"}
     line = ship.wait(shell, "--ship", "7", **env)
     assert line.endswith(" bar=outage-waiver outage=declared")
     assert f"declared Kory Source down at {DECLARED_AT}." in ship.calls
+
+
+def test_a_declaration_that_starts_before_the_probe_is_not_a_service_failure(shell, ship, declare):
+    # It starts after the first `declared` and ends before the next one.
+    line = ship.wait(shell, "--ship", "7", polls=2, **declare("", DECLARED_AT, ""))
+    assert "outage" not in line
+    assert "pr comment" not in ship.calls
 
 
 @pytest.mark.parametrize("draft", ["false", "true"])

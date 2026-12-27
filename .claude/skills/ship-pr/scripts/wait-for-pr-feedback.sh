@@ -279,11 +279,13 @@ while :; do
     python3 "$support/kory_source_ship_outage.py" authorize "$REPO" "$PR" "$full"; then
     if [ "$confirmed_outage" = 0 ]; then
       outage_reason=""
-      # Ask for a declaration first: a helper's probe can pass because of one and
-      # print nothing. A helper without `declared` fails here, and probe decides.
+      # Ask for a declaration first. A helper without `declared` fails here, and
+      # probe decides. Kory Code's probe also passes on a declaration and prints
+      # nothing. It reads that from the relay, so without the port it checks only
+      # the service, and a declaration that starts now cannot look like one.
       if outage_declared="$(python3 "$support/kory_source_ship_outage.py" declared)" && [ -n "$outage_declared" ]; then
         outage_reason="the owner declared Kory Source down"
-      elif outage_declared="$(python3 "$support/kory_source_ship_outage.py" probe)"; then
+      elif outage_declared="$(env -u KORY_CODE_RELAY_PORT python3 "$support/kory_source_ship_outage.py" probe)"; then
         outage_reason="Kory Source was down"
       elif [ "$kory_wait" = done ] && python3 "$support/kory_source_ship_outage.py" stalled "$REPO"; then
         outage_reason="Kory Source reviews had stalled"
