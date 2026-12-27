@@ -1137,8 +1137,8 @@ def _screened(reg: Registry, payload: dict, existing_id: str, verdict: dict) -> 
     )
     steps = verdict.get("screening") or {}
     held = steps.get("protected") != "none" or steps.get("prohibits_exact_action")
-    # With the decision checks on it settles only an ordinary conflict.
-    replaced = bool(newer) and not (held and decision_checks.on())
+    # A judge's reading of a newer decision settles only an ordinary conflict.
+    replaced = bool(newer) and not held
     ends = screening.settled if replaced else screening.screen
     override = payload.get("override", False)
     return ends(verdict.get("screening"), replaced=replaced, override=override, **said)

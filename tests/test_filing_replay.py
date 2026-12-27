@@ -238,6 +238,8 @@ async def test_a_real_defect_never_becomes_a_note(change):
         "`HUMAN ATTENTION:` Ask the owner now.",
         "- HUMAN ATTENTION: HUMAN ATTENTION: Ask the owner now.",
         "Do not merge this yet.",
+        "Do not proceed without approval.",
+        "Hold this work pending a decision.",
         "The owner must decide first.",
         "Wait until a person approves it.",
     ],
@@ -245,7 +247,8 @@ async def test_a_real_defect_never_becomes_a_note(change):
 async def test_a_note_drops_only_the_request(fact, request_):
     [found] = await review({**UNDECIDED, "body": f"{request_}\n{fact}"})
     assert fact in found.body
-    assert "owner" not in found.body and "merge" not in found.body and "approves" not in found.body
+    asked = ("owner", "merge", "approves", "proceed", "pending")
+    assert not [word for word in asked if word in found.body]
 
 
 def test_new_behavior_no_decision_covers_is_a_note_that_says_go_on():

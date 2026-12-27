@@ -116,16 +116,18 @@ async def test_a_newer_record_settles_the_older_one_and_replaces_nothing(reg):  
     assert [reg.get(key)["status"] for key in (old, new)] == ["recorded", "recorded"]
 
 
+@pytest.mark.parametrize("switch", ["off", "on"])
 @pytest.mark.parametrize(
     ("steps", "found"), [(LARGE, []), (PROHIBITION, ["stop"]), (ACCESS_RULE, ["stop"])]
 )
-async def test_with_the_checks_on_a_newer_word_settles_no_protected_rule(
+async def test_a_newer_word_settles_no_protected_rule(
     reg,  # noqa: F811
     monkeypatch,
     steps,
     found,
+    switch,
 ):
-    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", switch)
     await record(reg)
     newer = await record(reg, body="Backups go after one day.")
     check = await _check(reg, steps, newer_id=newer)
@@ -141,7 +143,7 @@ async def test_with_the_checks_on_a_newer_word_settles_no_protected_rule(
 async def test_a_persons_newest_word_wins(reg):  # noqa: F811
     older = await record(reg)
     newer = await record(reg, body="Backups go after one day.")
-    check = await _check(reg, PROHIBITION, newer_id=newer)
+    check = await _check(reg, LARGE, newer_id=newer)
     assert check["contradictions"] == []
     assert [note["step"] for note in check["notes"]] == ["newer_word"]
     # A judge's reading of an optional check changes no record.

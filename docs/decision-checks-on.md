@@ -29,7 +29,7 @@ off a check covers just the closest decisions.
 | Worker's plan report | no check | needs its true `Plan check:` line |
 | `check_text_decisions` | the 24 closest decisions | every decision of the owner |
 | Work the owner's request does not ask for | note | finding |
-| Text check: a conflict that a newer decision of the same person settles | note | note, except a protected rule or an explicit prohibition |
+| Text check: a conflict that a newer decision of the same person settles | note, except a protected rule or an explicit prohibition | the same |
 | A ticket Kory Source does not know | note in `scope` | the check is not complete |
 | Conflict of a record with a decision | note, or one question when it is large | blocks push until `keep` or `supersede` |
 | Review: a change that contradicts a decision | note, only when it is real and large | Blocker |
@@ -94,7 +94,7 @@ a finding. With no earlier check, the text has no answer (see the table).
 | Clean | `status=ran`, `complete=true`, more than zero decisions compared, all of them, the scope comparison ran, and no finding | the action goes on |
 | Failed | any contradiction, any work the owner's request does not ask for, or any agent record cited as a requirement | the agent fixes the text and checks it again, or asks the owner with both sides named |
 | Over, not clean | every decision was compared with no finding, but the check is not clean, for example because the scope comparison did not run | the action goes on, and `notes.jsonl` gets one line that it was not checked |
-| No answer | anything else: no check, a missing tool, a refusal, a timeout, an error, or a check that still runs or lost a judge | refused; the agent runs the check again. A check with zero decisions to compare is not repeated: the agent tells the person |
+| No answer | anything else: no check, a missing tool, a refusal, a timeout, an error, or a check that still runs or lost a judge | refused; the agent runs the check again. A check with the reason `no_owner_decisions` is not repeated: the agent tells the person |
 
 Nobody is asked whether to file a text without a clean check. A question with a `Not checked`
 ticket whose check is over is refused, and the refusal tells the agent to file it.

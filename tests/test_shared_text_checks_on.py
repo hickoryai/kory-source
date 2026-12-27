@@ -767,7 +767,9 @@ def test_the_kory_cli_is_told_that_a_finished_check_files(installed, tmp_path): 
 
 def test_a_check_with_no_decision_to_compare_is_not_repeated(reader):
     reader.check(TICKET, checked(total=0, checked=0))
-    assert "do not repeat it" in reader.denied(reader.post({"title": TITLE, "body": BODY}))
+    reason = reader.denied(reader.post({"title": TITLE, "body": BODY}))
+    assert "`no_owner_decisions`, do not repeat it" in reason
+    assert "any other reason, run it again, also when it counts zero" in reason
 
 
 def test_a_kory_cli_that_sends_results_can_file_checked_text(installed, tmp_path):  # noqa: F811

@@ -111,7 +111,10 @@ _HOLDS = re.compile(
     r"^\W*(?:please\s+)?(?:"
     r"(?:ask|check\s+with|wait\s+(?:for|until)|get|obtain|request|confirm\s+with|have|let)\b.*"
     rf"\b(?:{_PERSON}|decision|approval|ruling|answer|sign-?off)\b"
-    r"|(?:hold|stop|pause|block|do\s+not|don['’]t)\b.*\bmerg)"
+    r"|(?:hold|stop|pause|block|do\s+not|don['’]t)\b.*\bmerg"
+    r"|(?:hold|stop|pause|block|(?:do\s+not|don['’]t)\s+(?:proceed|continue|go\s+on|start|begin|"
+    r"build|implement|ship|deploy|release))\b.*\b(?:until|without|before|pending|for)\b.*"
+    rf"\b(?:{_PERSON}|decision|approval|ruling|answer|sign-?off)\b)"
     rf"|\b(?:before|until)\b.*\b(?:merg|{_PERSON}\s+{_RULES})"
     rf"|\b{_PERSON}\s+(?:must|should|needs?\s+to|has\s+to)\s+(?:first\s+)?{_RULES}",
     re.I,
