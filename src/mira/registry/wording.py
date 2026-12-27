@@ -310,14 +310,14 @@ def _spans_in_start(words: _Start, spans: Spans) -> Spans:
     return out
 
 
-def _mask_title(title: str, texts: Iterable[str], spans_of: Callable[[str], Spans]) -> str:
-    """Mask direct matches and matches in the full text a title was cut from."""
+def _title_spans(title: str, texts: Iterable[str], spans_of: Callable[[str], Spans]) -> Spans:
+    """Find direct matches and matches in the full text a title was cut from."""
     spans = list(spans_of(title))
     for text in texts:
         words = _start_of(title, text)
         if words:
             spans += _spans_in_start(words, spans_of(text))
-    return _mask(title, _merged(spans))
+    return spans
 
 
 # ── what is stored ───────────────────────────────────────────────────────
@@ -1253,6 +1253,17 @@ class Redactor:
         self._spans = {}
         self._titles = {}
         self.store.hidden_texts(self.infos)
+        work_with_quotes = [
+            oid for oid in work if any(words.person_only for _, words in self.infos[oid].hidden)
+        ]
+        for chunk in _chunks(work_with_quotes):
+            listed, bound = _id_list(chunk)
+            for oid, summary, body in self.store.db.execute(
+                f"SELECT id, summary, body FROM registry_work WHERE id IN ({listed})",
+                bound,
+            ):
+                self.infos[oid].summary = summary or ""
+                self.infos[oid].body = body or ""
         self.revs = self.store.revisions(evidence)
         for eid, start, end in spans:
             rows = self.store.db.execute(
@@ -1349,29 +1360,42 @@ class Redactor:
     def _hidden(self, info: _Info) -> list[str]:
         return [text for text, words in info.hidden if self._words_hidden(words)]
 
-    def _scrub_signed_quotes(
-        self, info: _Info, text: Any, *, title_sources: tuple[str, ...] = ()
-    ) -> Any:
-        """Hide signed-in quotes even in fields the viewer can otherwise read verbatim."""
-        hidden = [
+    def _hidden_signed_quotes(self, info: _Info) -> list[str]:
+        return [
             quote for quote, words in info.hidden if words.person_only and self._words_hidden(words)
         ]
+
+    def _scrub_signed_quotes(self, info: _Info, text: Any) -> Any:
+        """Hide signed-in quotes even in fields the viewer can otherwise read verbatim."""
+        hidden = self._hidden_signed_quotes(info)
         if not hidden:
             return text
         if isinstance(text, list):
             return [self._scrub_signed_quotes(info, item) for item in text]
         if not isinstance(text, str):
             return text
-        if title_sources:
-            return _mask_title(
-                text,
-                title_sources,
-                lambda item: _hidden_spans(item, hidden, include_unattributed_quotes=False),
-            )
         return _mask(text, _hidden_spans(text, hidden, include_unattributed_quotes=False))
 
-    def _signed_title(self, info: _Info, title: Any) -> Any:
-        return self._scrub_signed_quotes(info, title, title_sources=(info.summary, info.body))
+    def _signed_title_spans(self, info: _Info, title: str, *texts: str) -> Spans:
+        hidden = self._hidden_signed_quotes(info)
+        if not hidden:
+            return []
+        return _title_spans(
+            title,
+            (info.summary, info.body, *texts, *hidden),
+            lambda item: _hidden_spans(item, hidden, include_unattributed_quotes=False),
+        )
+
+    def _signed_title(self, info: _Info, title: Any, *texts: str) -> Any:
+        if not isinstance(title, str):
+            return title
+        spans = self._signed_title_spans(info, title, *texts)
+        if not spans:
+            return title
+        spans += _hidden_spans(
+            title, self._hidden(info), self.index, include_unattributed_quotes=False
+        )
+        return _mask(title, _merged(spans))
 
     def _scrub(self, info: _Info, text: Any) -> Any:
         if isinstance(text, list):
@@ -1387,18 +1411,23 @@ class Redactor:
             self._spans[key] = _hidden_spans(text, self._hidden(info), self.index)
         return self._spans[key]
 
-    def _plain(self, info: _Info, text: str) -> str:
+    def _plain(self, info: _Info, text: str, *, title: bool = False) -> str:
         """Written plain text, with any of a person's exact words it repeats hidden.
 
         Plain text is for every reader, so it may not carry the record's own
         hand-typed wording (or words it quotes) to anyone but their typist.
         """
         if self._own(info):
-            return self._scrub_signed_quotes(info, text)
+            return (
+                self._signed_title(info, text) if title else self._scrub_signed_quotes(info, text)
+            )
         hidden = self._hidden(info)
         if info.wording_source == HAND_TYPED:
             hidden += info.words
-        return scrub(text, hidden, self.index)
+        spans = _hidden_spans(text, hidden, self.index)
+        if title:
+            spans += self._signed_title_spans(info, text)
+        return _mask(text, _merged(spans))
 
     def _scrub_title(self, info: _Info, title: Any) -> Any:
         """A bot's title or plain title, also hiding what its own text hides at the same place.
@@ -1407,14 +1436,18 @@ class Redactor:
         cut short, or a quotation with no closing mark, no longer match, so
         what is left of them would stay readable.
         """
-        if info.wording_source != BOT_STEERING or not isinstance(title, str) or not title.strip():
-            return self._scrub(info, self._signed_title(info, title))
+        if not isinstance(title, str) or not title.strip():
+            return self._scrub(info, title)
+        signed = self._signed_title_spans(info, title)
+        if info.wording_source != BOT_STEERING:
+            return _mask(title, _merged([*signed, *self._spans_of(info, title)]))
         key = (info.id, title)
         if key in self._titles:
             return self._titles[key]
-        self._titles[key] = _mask_title(
+        spans = _title_spans(
             title, (info.summary, info.body), lambda text: self._spans_of(info, text)
         )
+        self._titles[key] = _mask(title, _merged([*spans, *signed]))
         return self._titles[key]
 
     def _title(self, info: _Info) -> tuple[str, bool]:
@@ -1423,7 +1456,7 @@ class Redactor:
             if info.wording_source == BOT_STEERING:
                 shown = self._scrub_title(info, info.plain_title)
             else:
-                shown = self._plain(info, self._signed_title(info, info.plain_title))
+                shown = self._plain(info, info.plain_title, title=True)
             if written(info.plain_title, shown):
                 return shown, True
         elif info.wording_source != HAND_TYPED:
@@ -1529,8 +1562,10 @@ class Redactor:
             )
             for key in WORDING_FIELDS:
                 if key in value:
-                    value[key] = self._scrub_signed_quotes(
-                        info, value[key], title_sources=texts if key == "title" else ()
+                    value[key] = (
+                        self._signed_title(info, value[key], *texts)
+                        if key == "title"
+                        else self._scrub_signed_quotes(info, value[key])
                     )
         if "existing_id" in value:
             if "existing_title" in value and _is_decision_id(value["existing_id"]):

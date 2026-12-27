@@ -559,6 +559,61 @@ async def test_signed_quote_hides_cut_off_title_and_marks_fully_masked_text(reg,
     assert own["wording"] == {"source": source, "visible": True, "text": QUOTE.strip()}
 
 
+async def test_truncated_title_uses_stored_signed_quote_when_other_wording_differs(reg):
+    title = "Please apply the requested"
+    oid = await decision(reg, title, "b1")
+    reg.db.execute(
+        "UPDATE registry_decisions SET summary = ?, body = ?, wording_source = ? WHERE id = ?",
+        ("Review the retry policy.", "Consider a longer delay.", PROMPT_ANSWER, oid),
+    )
+    await owner_call("link_anchor", {"id": oid, "path": "src/retry.py"}, signed_quote())
+    shown = present(reg.db, reg.get(oid), viewer_for_actor(AUTHOR))
+    assert "requested" not in shown["title"]
+    assert "requested" not in shown["plain_title"]
+    assert present(reg.db, reg.get(oid), viewer_for_actor(OWNER_ACTOR))["title"] == title
+
+
+async def test_title_only_work_uses_the_stored_summary_to_mask_truncated_quotes(reg):
+    target = await decision(reg, "Retry five times", "b1")
+    title = "Retry policy. Please apply the requested"
+    work = await reg.put_work(
+        {
+            "title": title,
+            "summary": f"Retry policy. {QUOTE.strip()}",
+            "ticket": "ABC-1",
+            "repo": REPO,
+        },
+        AUTHOR,
+    )
+    await owner_call(
+        "link_work", {"work_id": work["id"], "target_id": target, "type": "records"}, signed_quote()
+    )
+    abbreviated = {key: work[key] for key in ("id", "kind", "title")}
+    shown = present(reg.db, dict(abbreviated), viewer_for_actor(AUTHOR))
+    assert "Retry policy" in shown["title"]
+    assert "requested" not in shown["title"]
+    assert present(reg.db, abbreviated, viewer_for_actor(OWNER_ACTOR))["title"] == title
+
+
+async def test_overlapping_signed_quote_and_owner_message_are_both_masked_in_titles(reg):
+    title = "one two three four five six seven eight"
+    old = await decision(reg, title, "b1")
+    new = await decision(reg, "Use the new retry policy", "b2")
+    reg.db.execute(
+        "UPDATE registry_decisions SET plain_title = ?, wording_source = ? WHERE id = ?",
+        (title, PROMPT_ANSWER, old),
+    )
+    await owner_call(
+        "link_anchor",
+        {"id": old, "path": "src/retry.py"},
+        signed_quote(quote="one two three four five six"),
+    )
+    await owner_call("supersede_decision", {"new_id": new, "old_id": old}, chain(text=title))
+    shown = present(reg.db, reg.get(old), viewer_for_actor(AUTHOR))
+    for key in ("title", "plain_title"):
+        assert "seven" not in shown[key] and "eight" not in shown[key]
+
+
 async def test_signed_quote_is_private_in_evidence_history_and_mcp(reg, monkeypatch):
     secret = "a-synthetic-signing-secret-for-tests"
     monkeypatch.setenv("REGISTRY_JWT_SECRET", secret)
