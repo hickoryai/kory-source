@@ -750,13 +750,17 @@ def _blocks(field: str) -> list[tuple[str, str]]:
     """Each text ``field`` shows under its own ``Not checked`` line.
 
     Notes on decisions at the end can belong to the text or to the question. The owner saw
-    the text both ways, so it counts with and without them, and in no other form.
+    the text both ways, so it counts with and without them. A ticket's title can be only in
+    that line, so the text also counts with that title above it. It counts in no other form.
     """
     found = []
     for name, text, ended in _split(field)[0]:
-        found.append((name, text))
+        forms = [text]
         if not ended and (rest := _without_notes(text)) != text:
-            found.append((name, rest))
+            forms.append(rest)
+        if name.casefold() != "plan" and text.partition("\n")[0].strip() != name:
+            forms += [_clean(f"{name}\n\n{form}") for form in forms]
+        found += [(name, form) for form in forms]
     return found
 
 

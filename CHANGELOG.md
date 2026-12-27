@@ -265,7 +265,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **One tap on a filing card files the ticket.** The shared hook read everything
   under a `Not checked` line as the ticket's text, so a card with notes
   on the owner's decisions below it approved a text nobody would file. Such notes no
-  longer matter, and a line `### End of text` lets any other lines follow. A pick still
+  longer matter, and a line `### End of text` lets any other lines follow. A card that
+  has the ticket's title only in the `Not checked` line now counts too. A pick still
   files only text the card showed. See `docs/shared-tooling.md`.
 - **A false "I saved your rule" is held after an interrupted turn.** In Claude
   Code, a save from a turn the person interrupted no longer supports a claim in
