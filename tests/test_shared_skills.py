@@ -1116,7 +1116,11 @@ def test_an_ended_declaration_stops_the_merge_command(shell, tmp_path, page):
         assert "gh pr merge" not in preflight
         merges = [b for b in blocks if "gh pr merge" in b]
         assert len(merges) == 2 and merges[0] == merge
-        assert text.index(preflight) < text.index("`basis=declared`:**") < text.index(merge)
+        guarded = text.index("`basis=declared`, or with no basis line for this head:**")
+        plain = text.index(
+            "For `bar=kory`, or an outage waiver with `basis=down` or `basis=stalled`:**"
+        )
+        assert text.index(preflight) < guarded < text.index(merge) < plain
     merge = merge.replace("<support>", "a support")
     for name in set(re.findall(r"<[^>]+>", merge)):
         merge = merge.replace(name, "x")

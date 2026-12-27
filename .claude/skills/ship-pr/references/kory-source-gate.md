@@ -191,7 +191,8 @@ Right before that verdict the waiter prints what the waiver rests on, on stderr:
 
 The waiter checks a declaration again before it posts, but the declaration can still end
 after that. So for `basis=declared`, read the reviews, run the preflight, and then merge only
-if the declaration still holds:
+if the declaration still holds. Do the same when you have no such line for this head, because
+the waiver can then rest on a declaration:
 
 ```bash
 python3 "<support>/kory_source_ship_outage.py" declared &&
@@ -199,7 +200,7 @@ gh pr merge <n> --repo <owner/repo> <printed-method> --match-head-commit <full-s
 ```
 
 If `declared` fails, the declaration no longer holds. Do not merge. Start the waiter again.
-`down` and `stalled` need no such check.
+`basis=down` and `basis=stalled` need no such check.
 
 A Kory Code install knows its service and also checks the ship authorization of the
 session for that sha. Elsewhere, set `KORY_SOURCE_URL` to the address of your Kory Source

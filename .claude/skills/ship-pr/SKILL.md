@@ -70,15 +70,17 @@ repository's default branch.
 
    - After the preflight passes, use one of these two merge commands.
 
-     **For an outage waiver with `basis=declared`:** if `declared` fails, nothing merges.
-     Start the waiter again. See "Confirmed outage waiver" in the gate reference.
+     **For an outage waiver with `basis=declared`, or with no basis line for this head:**
+     without that line the waiver can rest on a declaration, so check for one. If `declared`
+     fails, nothing merges. Start the waiter again. See "Confirmed outage waiver" in the
+     gate reference.
 
      ```bash
      python3 "<support>/kory_source_ship_outage.py" declared &&
      gh pr merge <n> --repo <owner/repo> <printed-method> --match-head-commit <full-sha>
      ```
 
-     **For every other `complete` verdict:**
+     **For `bar=kory`, or an outage waiver with `basis=down` or `basis=stalled`:**
 
      ```bash
      gh pr merge <n> --repo <owner/repo> <printed-method> --match-head-commit <full-sha>
