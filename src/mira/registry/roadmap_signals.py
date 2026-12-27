@@ -50,6 +50,7 @@ class Links:
     ticket_flying: bool = False  # linked work is in progress or in review
     session: bool = False  # a live agent session works on it
     held: bool = False  # unreleased work in a switched-off repository keeps it from shipping
+    off_released: float = 0.0  # the last release there, which still dates a shipment
 
     def facts(self) -> list[rs.Pull]:
         return [rs.Pull(p["state"], p["deployed_at"]) for p in self.pulls]
@@ -201,6 +202,7 @@ def links(
                 and not (pulls[k]["state"] == rs.PULL_MERGED and pulls[k]["deployed_at"])
                 for k in keys & off
             ),
+            off_released=max((pulls[k]["deployed_at"] for k in keys & off), default=0.0),
             ticket_flying=bool(own & flying),
             session=name in named or bool(own & tickets),
         )
@@ -228,7 +230,7 @@ def _pending(db: RegistryDB) -> bool:
 def _released(db: RegistryDB, items: dict[str, str], now: float) -> dict[str, float]:
     """Item row id -> when it shipped, for those that have."""
     return {
-        row_id: at
+        row_id: max(at, found.off_released)
         for row_id, found in links(db, items, now).items()
         if not found.held and (at := rs.released_at(found.facts()))
     }

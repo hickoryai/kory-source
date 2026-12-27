@@ -623,6 +623,7 @@ def test_a_switched_off_repository_builds_nothing_but_holds_shipped(lib, monkeyp
     pull(lib)
     merge(lib)
     pull(lib, 8, repo="example/off")
+    merge(lib, 8, repo="example/off", sha=SHA2)
     session(lib, roadmap_item="library/dl-shelf", repo="example/off")
     key = RepositoryKey("github", "example", "off")
     for module in (repository_scope, roadmap_signals):
@@ -630,3 +631,5 @@ def test_a_switched_off_repository_builds_nothing_but_holds_shipped(lib, monkeyp
     assert not view_of(lib).rm.items["dl-shelf"].in_flight
     deploy(lib, SHA)
     assert shipped_at(lib) == 0
+    deploy(lib, SHA2, when="2031-04-20", repo="example/off")
+    assert shipped_at(lib) == at("2031-04-20")
