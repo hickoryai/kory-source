@@ -11,6 +11,7 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1584,6 +1585,21 @@ def test_group_concurrency_preserves_the_original_redirect_ranges(saved_rules):
     assert inner.in_pipeline
     assert not inner.input and inner.fed is None
     assert direct.input == "input.txt" and direct.fed is not None
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "cat < input.txt > output.txt",
+        '{ printf "%s" "$(cat <&-)"; } < input.txt > output.txt',
+        "cat 3<input.txt 0<&3 > output.txt",
+    ],
+)
+def test_eval_without_a_directory_move_preserves_original_file_operations(saved_rules, script):
+    text = f"eval {shlex.quote(script)}"
+    baseline = saved_rules.operations(text, "/example", follow_eval=False)
+    assert ("write", "output.txt", "/example") in baseline
+    assert saved_rules.operations(text, "/example") == baseline
 
 
 @pytest.mark.parametrize(
