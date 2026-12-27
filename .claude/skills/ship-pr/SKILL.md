@@ -38,9 +38,9 @@ repository's default branch.
    after ready. Order: [Draft-first loop](../finalize-pr/references/draft-first-loop.md).
    - A Blocker blocks. A Warning gets one fix cycle. A `HUMAN ATTENTION:` finding
      never blocks and needs no push. List it for the user.
-   - A Blocker for a change that breaks a protected rule or an explicit prohibition
-     has two ways out: remove the change, or ask the user and cite their live
-     decision on the finding. Your own record never settles it.
+   - A Blocker for a change that departs from a decision, or for behavior nobody
+     asked for, has two ways out: remove the change, or cite a person's live
+     decision on the finding. When none covers it, ask the user. Your own record never settles it.
    - A failed required check is a finding. Fix it with the review findings.
      Optional checks are informational. Never wait for them, rerun them or start
      a fix cycle for them.

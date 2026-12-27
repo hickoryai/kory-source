@@ -409,6 +409,11 @@ def submit(
         "same": same,
         "decisions": {row["id"]: [row["author"], row["source_url"]] for row in chosen},
         "dates": {row["id"]: row["decided_at"] or row["created_at"] for row in chosen},
+        "same_ticket": [
+            row["id"]
+            for row in chosen
+            if row["ticket"] and row["ticket"].upper() == ticket.strip().upper()
+        ],
         "left_out": len(owned) - len(chosen),
         "ticket": ticket.strip(),
         "session": evidence.session,
@@ -1119,11 +1124,11 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
 
 
 def _screened(reg: Registry, payload: dict, existing_id: str, verdict: dict) -> screening.Outcome:
-    """How one conflict ends. A newer decision of the same person settles it."""
+    """How one conflict ends. A newer decision of the same person on this ticket settles it."""
     newer = verdict.get("newer_id", "")
     dates, authors = payload.get("dates", {}), payload["decisions"]
     if not (
-        newer in dates
+        newer in payload.get("same_ticket", ())
         and dates[newer] > dates.get(existing_id, math.inf)
         and wording.identity(authors[newer][0]) == wording.identity(authors[existing_id][0])
     ):

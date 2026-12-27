@@ -74,9 +74,12 @@ Apply the owner's recorded rules and fix what you can. For a detail that no deci
 take the safest reading, write it as an assumption in the PR body and go on. Do
 not push only to clear such a row, and never ask a person to reply to the bot.
 
-A note is information. Only a change that breaks a rule on production data approval, access
-control or secrets, or that a person explicitly prohibited, also has an inline Blocker, and
-that one blocks. It is titled `This change departs from an earlier decision`. Remove the change, or ask your user. When they decide to keep it, reply on the
+A note is information. A change that departs from a decision, and behavior nobody asked for,
+also has an inline Blocker by default, and that one blocks. Where Kory Source runs with its
+decision checks off, only a change that breaks a rule on production data approval, access
+control or secrets, or that a person explicitly prohibited, has one. It is titled
+`This change departs from an earlier decision` or `New behavior nobody asked for`. Remove the
+change, cite a person's live decision that covers it, or ask your user. When they decide to keep it, reply on the
 finding with the id of their live decision and why it covers the change. An agent's record,
 a coordinator's answer and a merge never settle it.
 

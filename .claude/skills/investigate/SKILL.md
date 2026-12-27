@@ -235,7 +235,7 @@ Fields:
 - `behavior` — one or two plain sentences on what a person sees change. Describe behavior. Never paste rule, skill, or code text. Rows about the same behavior change use the same sentence, so the printer merges them into one note.
 - `requested` — `true` when a ticket, a session, a pull request, or a question pick shows that a person asked for this behavior. Otherwise `false`.
 - `earlier` — the earlier decision on a `contradicted-without-approval` row: `person` (a name, or `the coding agent, not a person` for an agent record), `date` (`YYYY-MM-DD`), `source` (`Kory Code`, `Linear`, or `GitHub`), `quote` (a short verbatim quote), and `url` (a link to that source, not to a registry object).
-- `screening` — on a `contradicted-without-approval` row, the answers to the [screening steps](references/review-verdicts.md#screening-steps). Without them the row is a note and blocks nothing.
+- `screening` — on a `contradicted-without-approval` row, the answers to the [screening steps](references/review-verdicts.md#screening-steps). Without them the row blocks only while the decision checks are on, which is the default.
 - `chosen_by` — who chose this pull request's version: `kind` (`person` or `agent`), `person` and `date` and `url` for a person, `model` for the coding agent.
 - `closest_request` — on an extrapolation row, the closest thing a person asked for, with the same fields as `earlier`. Omit it when there is none.
 

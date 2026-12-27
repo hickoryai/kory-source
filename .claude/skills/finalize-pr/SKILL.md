@@ -73,8 +73,8 @@ Each round:
 2. **Sort the findings.** A Blocker blocks. A Warning gets one fix cycle. Fix nits and
    clear bugs. For a design detail that no decision covers, take the safest
    reading, write it as an assumption in the PR body and go on. A Blocker for a change
-   that breaks a protected rule or an explicit prohibition stays until you remove the
-   change or cite the user's own live decision on it. Any other decision note is
+   that departs from a decision, or for behavior nobody asked for, stays until you remove
+   the change or cite a person's live decision on it. Any other decision note is
    information: do not hold the PR or ask the user for it. A `HUMAN ATTENTION:` finding never
    blocks: apply the owner's recorded rules, fix what you can, and list the
    rest in the report. A failed required check is a finding of the same round.

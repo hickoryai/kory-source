@@ -58,27 +58,26 @@ The note never blocks.
 
 ## Notes
 
-The printer turns rows into short plain-language notes. A person reads a note without knowing how the review works. Most notes are information and block nothing. Under the section it prints a noted change once more as a Blocker only when `screening` says that the change breaks a lasting rule on production data approval, access control or secrets, or does what a person explicitly prohibited. Such a Blocker stays until the change is removed, or a person's live decision covers it and the next review reads that decision. An agent's record, a coordinator's answer and a merge do not settle it. A row with no `screening` never blocks. The filter in `rubric.md` does not drop a note or its Blocker, lower it, or merge it away.
+The printer turns rows into short plain-language notes. A person reads a note without knowing how the review works. Under the section it prints each noted change once more as a Blocker. With `KORY_SOURCE_DECISION_CHECKS=off` most notes are information and block nothing: only a change is printed as a Blocker whose `screening` says that the change breaks a lasting rule on production data approval, access control or secrets, or does what a person explicitly prohibited. Such a Blocker stays until the change is removed, or a person's live decision covers it and the next review reads that decision. An agent's record, a coordinator's answer and a merge do not settle it. With the checks off, a row with no `screening` never blocks. The filter in `rubric.md` does not drop a note or its Blocker, lower it, or merge it away.
 
 A `contradicted-without-approval` row prints a decision note:
 
 ```
-ℹ️ Decision note (for information, does not block)
+ℹ️ Decision note (blocks the merge until settled)
 What this PR changes: <behavior change in plain words, one or two sentences>
 Earlier decision: <Person>, <date>, in <Kory Code / Linear / GitHub>: "<short quote>" (link)
 Who chose this PR's version: <Person, date (link)> or "the coding agent (<model>), not a person"
 ```
 
-The title says `(blocks the merge until settled)` instead when the note has a Blocker.
+The title says `(for information, does not block)` instead when the note has no Blocker.
 
-An `extrapolates` or `extrapolated-without-approval` row prints a new-behavior note. It never blocks:
+An `extrapolates` or `extrapolated-without-approval` row prints a new-behavior note. With the checks off it never blocks, its title says `(for information, does not block)`, and it ends with `Next: write it as an assumption in the pull request description and go on.`:
 
 ```
-ℹ️ New behavior nobody asked for (for information, does not block)
+ℹ️ New behavior nobody asked for (blocks the merge until settled)
 What this PR adds: <behavior in plain words>
 Chosen by: <the coding agent (<model>) | Person, date (link)>
 Closest thing a person asked for: <Person>, <date>, <source>: "<short quote>" (link)
-Next: write it as an assumption in the pull request description and go on.
 ```
 
 The printer leaves out the closest-ask line when the row has none.

@@ -1,4 +1,4 @@
-"""The switch for the decision checks. They are off unless the operator turns them on.
+"""The switch for the decision checks. They are on unless the operator turns them off.
 
 Off: a conflict with a past decision, or behavior nobody asked for, is a note. Only a
 protected rule or an explicit prohibition stops work (``screening``).
@@ -16,8 +16,8 @@ SWITCH = "KORY_SOURCE_DECISION_CHECKS"
 
 
 def on() -> bool:
-    """Whether the checks hold work. Any value but ``on`` leaves them off."""
-    return os.environ.get(SWITCH, "").strip().lower() == "on"
+    """Whether the checks hold work. Any value but ``off`` leaves them on."""
+    return os.environ.get(SWITCH, "").strip().lower() != "off"
 
 
 def when_undecided() -> str:

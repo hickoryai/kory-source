@@ -36,8 +36,8 @@ def _no_host_router_config(tmp_path_factory: pytest.TempPathFactory, monkeypatch
 
 @pytest.fixture(autouse=True)
 def _decision_checks_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test the default. A test of the other position sets the switch itself."""
-    monkeypatch.delenv("KORY_SOURCE_DECISION_CHECKS", raising=False)
+    """Turn the checks off. A test of the default, which is on, sets the switch itself."""
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "off")
 
 
 @pytest.fixture(autouse=True)

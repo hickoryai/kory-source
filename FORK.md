@@ -1067,13 +1067,14 @@ Tests: `tests/test_rules_resolve.py`, `test_rules_mirror.py`,
 `test_api_routes.py`, `test_nested_repo_rules.py`,
 `test_app_database_backends.py`, `test_decision_registry.py` (cap).
 
-## Decision checks leave notes
+## Decision checks have a switch
 
-By default, a decision check does not hold up work a person asked for. The exceptions are below.
+With the switch off, a decision check does not hold up work a person asked for. The exceptions
+are below.
 
-- `src/mira/decision_checks.py` (new): `KORY_SOURCE_DECISION_CHECKS`, off by default. `on`
-  restores the checks that hold work, in the server, the hooks and the review printer. See
-  `docs/decision-checks-on.md`. The points below describe the default.
+- `src/mira/decision_checks.py` (new): `KORY_SOURCE_DECISION_CHECKS`, on by default. `off`
+  turns the checks that hold work into notes, in the server, the hooks and the review printer.
+  See `docs/decision-checks-on.md`. The points below describe `off`.
 
 - `src/mira/registry/screening.py` (new): a judge answers fixed steps about each conflict,
   and `screen` turns them into `note`, `ask` or `stop`. Only a rule on production data
@@ -1093,7 +1094,7 @@ By default, a decision check does not hold up work a person asked for. The excep
   its assumption and go on.
 - `ui/mira/src/components/check-override.tsx` (new): the switch on the Decisions page.
 
-Tests: `tests/test_decision_checks_on.py`, `test_shared_text_checks_on.py` (the switch on),
+Tests: `tests/test_decision_checks_on.py`, `test_shared_text_checks_on.py` (the default),
 `tests/test_check_override.py`, `test_conflict_screening.py`,
 `test_filing_replay.py` (new) and the tests of each file above.
 

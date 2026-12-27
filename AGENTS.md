@@ -98,8 +98,9 @@ the Kory Source repository, not here.
 - Stop for a past decision only when Kory Source returns a conflict with `action`
   `stop`: production data approval, access control, secrets, or a person's explicit
   prohibition of this exact action.
-- The three rules above are the default. If the session start says that the decision checks
-  are switched on, follow what it says instead.
+- The decision checks are on by default, and the session start then says so. Follow what it
+  says. While they are on, asked-for work does need its check, and any conflict that nobody
+  settled has the action `stop`.
 - Do not edit or delete the installed files. If a session starts with a report
   that they are missing or old, tell the person.
 <!-- kory-source:end -->

@@ -88,7 +88,7 @@ def installed(repo, installer):
 class Session:
     """One agent session of ``client`` in ``root``, talking to the installed hook."""
 
-    switch: dict[str, str] = {}  # The decision checks are off by default.
+    switch: dict[str, str] = {"KORY_SOURCE_DECISION_CHECKS": "off"}
 
     def __init__(self, client: str, root: Path, home: Path, session: str = "s-1"):
         self.client, self.root, self.home, self.id = client, root, home, session
@@ -239,9 +239,9 @@ class Session:
 
 
 class Checked(Session):
-    """A session with the decision checks switched on: a turn is held once."""
+    """A session with the default, the decision checks on: a turn is held once."""
 
-    switch = {"KORY_SOURCE_DECISION_CHECKS": "on"}
+    switch: dict[str, str] = {}
 
     def stop(self, reply: str = "Done.", again: bool = False) -> str | None:
         fields: dict = {"last_assistant_message": reply, "stop_hook_active": again}
@@ -2254,7 +2254,9 @@ def test_hook_errors_let_the_agent_go_on(installed, stdin, event, tmp_path):
     env = {"PATH": os.environ["PATH"], "HOME": str(blocked), "XDG_STATE_HOME": str(blocked)}
     run = [sys.executable, str(installed / HOOK), event]
     done = subprocess.run(run, input=stdin, capture_output=True, text=True, env=env, timeout=30)
-    assert (done.returncode, done.stdout) == (0, "")
+    assert done.returncode == 0
+    # The start of a session still says that the decision checks are on.
+    assert done.stdout == "" or (event == "SessionStart" and "switched on here" in done.stdout)
 
 
 def test_a_note_that_cannot_be_written_holds_nothing(installed, tmp_path):
@@ -2371,3 +2373,11 @@ def test_not_claims(saved_rules, reply):
 def test_the_note_is_not_itself_a_claim(saved_rules, hold):
     text = saved_rules._message(["/m/rule.md"], True, hold)
     assert not saved_rules.claims_saved_rule(text.replace("Kory Source", "the registry"))
+
+
+@pytest.mark.parametrize("value", [None, "", "on", "0", "off", " OFF "])
+def test_the_hooks_hold_work_unless_the_switch_is_off(installed, tmp_path, value):
+    session = Session("claude", installed, tmp_path / "home")
+    session.switch = {} if value is None else {"KORY_SOURCE_DECISION_CHECKS": value}
+    told = session.start() or ""
+    assert ("decision checks are switched on here" in told) is ("off" not in (value or "").lower())

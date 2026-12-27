@@ -16,9 +16,10 @@ inherit it. A merge never resolves a conflict (HAI-12825).
 
 ## Which conflicts a person sees
 
-This is the default. With `KORY_SOURCE_DECISION_CHECKS=on` every conflict that is still open
-stops work too. A push is blocked while `session_conflicts` says `unresolved: true`. Conflicts
-settled as notes stay notes, and the owner's switch below still applies. See
+By default every conflict that is still open stops work. A push is blocked while
+`session_conflicts` says `unresolved: true`. Conflicts settled as notes stay notes, and the
+owner's switch below still applies. The rest of this section describes
+`KORY_SOURCE_DECISION_CHECKS=off`, where only the conflicts marked **stop** do. See
 [decision-checks-on.md](decision-checks-on.md).
 
 A judge that finds a conflict also answers fixed steps about it, and Kory Source stops at
@@ -29,7 +30,7 @@ the first one that settles it (`registry/screening.py`):
 | The two statements rule on different things | note |
 | The earlier one was a one-time pick, not a lasting rule | note |
 | A person can follow both | note |
-| The same person has a newer decision that asks for this | note. In a text check, not for a protected rule or an explicit prohibition. Both records stay; a person marks one as replaced with `supersede_decision` |
+| The same person has a newer decision that asks for this | note. In a text check, only one on the same ticket, and never for a protected rule or an explicit prohibition. Both records stay; a person marks one as replaced with `supersede_decision` |
 | It breaks a rule on production data approval, access control or secrets | **stop** |
 | A person already answered these exact words with `supersede` | note |
 | The owner switched the decision checks off | note |

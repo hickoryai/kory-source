@@ -1,8 +1,8 @@
 # Check a plan or ticket while the decision checks are on
 
 Read this only when the start of the session says that the Kory Source decision checks
-are switched on. They are off by default. Then nothing here applies: offer the plan and
-file the ticket at once.
+are switched on, which is the default. Without that line nothing here applies: offer the plan
+and file the ticket at once.
 
 ## Check the plan before the offer
 

@@ -126,8 +126,8 @@ HOW_TO_GO_ON = (
     "not mark the text checked. That needs no question: the hook writes down that the text was not "
     "checked. If its `reason` is `no_owner_decisions`, do not repeat it: tell the person that Kory "
     "Source found no recorded decision of theirs. If it missed decisions for any other reason, "
-    "run it again, also when it counts zero. If the tool is missing or keeps failing, tell the person that the decision checks "
-    "are switched on where Kory Source does not answer."
+    "run it again, also when it counts zero. If the tool is missing or keeps failing, tell the "
+    "person that the decision checks are switched on where Kory Source does not answer."
 )
 NO_PICK = (
     "This CLI does not give its hooks the owner's answer, so a pick on a question files nothing "

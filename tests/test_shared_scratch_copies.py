@@ -49,6 +49,7 @@ class Box:
             "HOME": str(self.temp.parent / "home"),
             "TMPDIR": str(self.temp),
             "KORY_CODE_SESSION_ID": "s-1",
+            "KORY_SOURCE_DECISION_CHECKS": "off",
         }
         done = subprocess.run(
             [sys.executable, str(self.root / ".agents/hooks/kory-source/hook.py"), "PreToolUse"],
@@ -658,3 +659,16 @@ def test_every_client_gets_the_note_and_goes_on(box, client):
         done = box.fire(payload)
         assert done.returncode == 0 and "decision" not in done.stdout
         assert "scratch copy" in done.stdout + done.stderr
+
+
+def test_by_default_a_scratch_copy_is_refused(box):
+    call = {
+        "session_id": "s-1",
+        "hook_event_name": "PreToolUse",
+        "cwd": str(box.root),
+        "tool_name": "Bash",
+        "tool_input": {"command": f"cp -r {box.other}/src /tmp/copy"},
+    }
+    done = box.fire(call, KORY_SOURCE_DECISION_CHECKS="")
+    assert done.returncode == 2
+    assert "Do not work around this check" in json.loads(done.stdout)["reason"]

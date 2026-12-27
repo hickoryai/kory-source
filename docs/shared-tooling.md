@@ -133,10 +133,10 @@ a live session loads it.
 ## What the hooks stop
 
 The [guard](#guard) on the installed files always refuses. No setting turns it off. By
-default no other shared hook refuses, holds or delays anything: it writes a note and lets
-the agent go on. `KORY_SOURCE_DECISION_CHECKS=on` in the environment of the agent CLI makes
-the others refuse and hold too: see [decision-checks-on.md](decision-checks-on.md). The rest
-of this page describes the default. The notes are
+default the others refuse and hold too: see [decision-checks-on.md](decision-checks-on.md).
+With `KORY_SOURCE_DECISION_CHECKS=off` in the environment of the agent CLI, no other shared
+hook refuses, holds or delays anything: it writes a note and lets the agent go on. The rest
+of this page describes that position. The notes are
 
 - one JSON line each in `~/.local/state/kory-source-hooks/notes.jsonl` (under
   `$XDG_STATE_HOME` when that is set). The file is rotated at 1 MB;

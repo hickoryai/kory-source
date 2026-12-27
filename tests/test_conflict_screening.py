@@ -129,21 +129,25 @@ async def test_a_newer_word_settles_no_protected_rule(
 ):
     monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", switch)
     await record(reg)
-    newer = await record(reg, body="Backups go after one day.")
-    check = await _check(reg, steps, newer_id=newer)
+    newer = await record(reg, body="Backups go after one day.", ticket="ENG-7")
+    check = await _check(reg, steps, newer_id=newer, ticket="eng-7")
     assert [row["action"] for row in check["contradictions"]] == found
     assert ("newer_word" in [note["step"] for note in check["notes"]]) is (not found)
     # Together with the owner's override it still passes no protected rule.
     check_override.set_switch(reg.db, True, OWNER.sub, "dashboard")
-    check = await _check(reg, steps, newer_id=newer)
+    check = await _check(reg, steps, newer_id=newer, ticket="eng-7")
     protected = steps is ACCESS_RULE
     assert [row["action"] for row in check["contradictions"]] == (["stop"] if protected else [])
 
 
 async def test_a_persons_newest_word_wins(reg):  # noqa: F811
     older = await record(reg)
-    newer = await record(reg, body="Backups go after one day.")
-    check = await _check(reg, LARGE, newer_id=newer)
+    newer = await record(reg, body="Backups go after one day.", ticket="ENG-7")
+    # On another ticket, or on none, it settles nothing.
+    for ticket in ("ENG-8", ""):
+        [found] = (await _check(reg, LARGE, newer_id=newer, ticket=ticket))["contradictions"]
+        assert found["decision_id"] == older
+    check = await _check(reg, LARGE, newer_id=newer, ticket="ENG-7")
     assert check["contradictions"] == []
     assert [note["step"] for note in check["notes"]] == ["newer_word"]
     # A judge's reading of an optional check changes no record.
@@ -152,10 +156,10 @@ async def test_a_persons_newest_word_wins(reg):  # noqa: F811
 
 
 async def test_a_newer_word_must_be_newer(reg):  # noqa: F811
-    newer = await record(reg, body="Backups go after one day.")
+    newer = await record(reg, body="Backups go after one day.", ticket="ENG-7")
     older = await record(reg)
-    [found] = (await _check(reg, PROHIBITION, newer_id=newer))["contradictions"]
-    assert (found["decision_id"], found["action"]) == (older, "stop")
+    [found] = (await _check(reg, LARGE, newer_id=newer, ticket="ENG-7"))["contradictions"]
+    assert (found["decision_id"], found["action"]) == (older, "ask")
     assert reg.get(older)["status"] == "recorded"
 
 

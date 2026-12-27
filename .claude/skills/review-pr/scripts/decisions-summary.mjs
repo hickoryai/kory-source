@@ -1,12 +1,12 @@
 // Format the Decisions section.
 // The investigate review mode classifies. This script prints one short
-// plain-language note per behavior change. A change that breaks a protected rule
-// or does what a person explicitly prohibited prints once more as a Blocker under
-// the section. Neither names registry ids or verdicts, and a change a person asked
-// for prints nothing. Kory Source's automatic review posts its own inline
-// Blockers, so it keeps only the section.
-// With KORY_SOURCE_DECISION_CHECKS=on, every change that departs from a decision and
-// all new behavior nobody asked for prints as a Blocker too.
+// plain-language note per behavior change. Every change that departs from a decision and
+// all new behavior nobody asked for prints once more as a Blocker under the section.
+// Neither names registry ids or verdicts, and a change a person asked for prints
+// nothing. Kory Source's automatic review posts its own inline Blockers, so it keeps
+// only the section.
+// With KORY_SOURCE_DECISION_CHECKS=off, only a change that breaks a protected rule or
+// does what a person explicitly prohibited prints as a Blocker.
 
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -14,7 +14,7 @@ import { pathToFileURL } from "node:url";
 const UNCHECKED = "Decisions were not checked.";
 const CONFLICT_VERDICTS = new Set(["contradicted-without-approval"]);
 const NEW_BEHAVIOR_VERDICTS = new Set(["extrapolates", "extrapolated-without-approval"]);
-const CHECKS_ON = (process.env.KORY_SOURCE_DECISION_CHECKS ?? "").trim().toLowerCase() === "on";
+const CHECKS_ON = (process.env.KORY_SOURCE_DECISION_CHECKS ?? "").trim().toLowerCase() !== "off";
 const BLOCKS = "blocks the merge until settled";
 const NO_EFFECT = "for information, does not block";
 const ONLY_SMALL = "No large decision changes. Smaller ones were screened out.";

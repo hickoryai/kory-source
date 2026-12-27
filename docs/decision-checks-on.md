@@ -1,17 +1,17 @@
-# The decision checks, switched on
+# The decision checks
 
 `KORY_SOURCE_DECISION_CHECKS` is the one switch for every check that compares work with
-recorded decisions. It is **off by default**, for every person and every repository. Off
-is what the other documents describe: the checks leave notes. The guard on the installed
+recorded decisions. It is **on by default**, for every person and every repository: a conflict
+holds the work until a person settles it. With `off` the checks leave notes. The guard on the installed
 files is not one of them. It refuses in both positions and has no switch: see
 [shared-tooling.md](shared-tooling.md#guard). Three more things stop work in
 both positions: a rule on production data approval, access control or secrets, an explicit
 prohibition of the exact action, and a check the operator listed in `human_decision_checks`.
 
-`on` (upper or lower case) turns the checks on. Any other value leaves them off. Three programs
-read it, each from its own environment:
+`off` (upper or lower case) turns the checks off. Any other value, or none, leaves them on.
+Three programs read it, each from its own environment:
 
-| Where | Set it in | What it turns on |
+| Where | Set it in | What it turns off |
 |---|---|---|
 | Kory Source server | the environment of the container. Restart it | review Blockers, push blocks, the full text check, the reviewer's instructions |
 | Shared hooks | the environment that starts the agent CLI | refusals before a plan or ticket is filed and of a scratch copy, the hold for a saved rule |
@@ -22,14 +22,14 @@ off a check covers just the closest decisions.
 
 ## What changes
 
-| Part | Off | On |
+| Part | Off | On (default) |
 |---|---|---|
 | Offering `Create EPIC`, filing an epic or a ticket | no check | refused until a check of that exact text is over with no finding |
 | Check that is over with no finding but could not mark the text checked | nothing | the text goes on, one line in `notes.jsonl`, no question |
 | Worker's plan report | no check | needs its true `Plan check:` line |
 | `check_text_decisions` | the 24 closest decisions | every decision of the owner |
 | Work the owner's request does not ask for | note | finding |
-| Text check: a conflict that a newer decision of the same person settles | note, except a protected rule or an explicit prohibition | the same |
+| Text check: a conflict that a newer decision of the same person on the same ticket settles | note, except a protected rule or an explicit prohibition | the same |
 | A ticket Kory Source does not know | note in `scope` | the check is not complete |
 | Conflict of a record with a decision | note, or one question when it is large | blocks push until `keep` or `supersede` |
 | Review: a change that contradicts a decision | note, only when it is real and large | Blocker |
@@ -44,7 +44,7 @@ server with the checks on: it lets that person's work pass the conflicts with re
 decisions and the findings on behavior nobody asked for. It does not cover production data
 approval, access control, secrets, a check listed in `human_decision_checks`, a decision that
 the reviewer itself asks for, or a conflict whose screening gave no answer. The hooks make no
-network call, so they do not know about it. Unset the variable to pass them.
+network call, so they do not know about it. Set the variable to `off` to pass them.
 
 A conflict that was settled as a note while the checks were off stays a note. One that was
 kept open blocks again when they are turned on. Turning them off releases every conflict that
@@ -53,8 +53,8 @@ only the switch held.
 At the start of a session the hook tells the agent that the checks are on. The steps for the
 agent are in `references/plan-check.md` of the `create-plan` skill.
 
-`tests/test_decision_checks_on.py` and `tests/test_shared_text_checks_on.py` test this
-position. The rest of the suite tests the default.
+`tests/test_decision_checks_on.py` and `tests/test_shared_text_checks_on.py` test the
+default. The rest of the suite runs with `off`.
 
 The rest of this page describes the hooks with the checks on.
 

@@ -466,7 +466,7 @@ def parity_payloads() -> list[dict[str, Any]]:
     ]
 
 
-@pytest.mark.parametrize("switch", ["", "on"])
+@pytest.mark.parametrize("switch", ["", "on", "off"])
 @pytest.mark.parametrize("payload", parity_payloads())
 def test_printer_matches_packaged_node(
     payload: dict[str, Any], switch: str, monkeypatch: pytest.MonkeyPatch
@@ -552,3 +552,15 @@ def test_only_a_real_and_large_conflict_prints(steps, shown) -> None:
     if node := shutil.which("node"):
         script = _load_package()[2]
         assert _run_node(node, script, review([row])) == render_stdout(review([row]))
+
+
+@pytest.mark.parametrize(("value", "blocks"), [(None, True), ("", True), ("off", False)])
+def test_new_behavior_blocks_unless_the_switch_is_off(monkeypatch, value, blocks) -> None:
+    if value is None:
+        monkeypatch.delenv("KORY_SOURCE_DECISION_CHECKS")
+    else:
+        monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", value)
+    payload = review([addition()])
+    assert ("🛑" in render_stdout(payload)) is blocks
+    if shutil.which("node"):
+        assert ("🛑" in _node_stdout(payload)) is blocks

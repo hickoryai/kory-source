@@ -39,11 +39,10 @@ What this PR changes: Editors can no longer change apps that were made from a ch
 Earlier decision: Ada Example, November 24, 2026, in Linear: "engineers can edit every app" (https://linear.app/...)
 Who chose this PR's version: the coding agent (Grok 4.7), not a person
 
-ℹ️ New behavior nobody asked for (for information, does not block)
+ℹ️ New behavior nobody asked for (blocks the merge until settled)
 What this PR adds: A failed save is reported once and the push goes ahead.
 Chosen by: the coding agent (Grok 4.7)
 Closest thing a person asked for: Ada Example, December 1, 2026, a coding session: "never stop a push for this" (https://...)
-Next: write it as an assumption in the pull request description and go on.
 
 🛑 Blocker — must fix before merge
 app/editor.py
@@ -54,6 +53,16 @@ Earlier decision: Ada Example, November 24, 2026, in Linear: "engineers can edit
 Who chose this PR's version: the coding agent (Grok 4.7), not a person
 
 Follow the earlier decision, or have a person decide to change it.
+
+🛑 Blocker — must fix before merge
+app/save.py
+New behavior nobody asked for
+
+What this PR adds: A failed save is reported once and the push goes ahead.
+Chosen by: the coding agent (Grok 4.7)
+Closest thing a person asked for: Ada Example, December 1, 2026, a coding session: "never stop a push for this" (https://...)
+
+Remove this behavior, or have a person decide to keep it.
 ```
 
 The rules for the notes are in `references/decisions.md`. A note never shows a registry id, a verdict name, approval wording, or pasted rule text. It never asks anyone to reply to the bot or act in Kory Source. Do not add a sentence that asks a person to approve, confirm, or act.

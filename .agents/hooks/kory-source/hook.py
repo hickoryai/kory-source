@@ -2,16 +2,17 @@
 """The one entry point of the shared Kory Source hooks: ``hook.py <event> [client]``.
 
 Every agent CLI runs this file from its own settings, with the event's JSON on stdin.
-``guard`` always refuses a change to the installed files. Nothing else here refuses a tool
-call, holds a turn or asks anyone anything. ``scratch_copies`` and ``saved_rules`` leave
-notes: a line in the log ``notes.jsonl`` in the state folder, and the same text for the
-agent. ``text_checks`` saves the prompt of a check the agent started. Codex sends the same
-JSON as Claude Code, so its settings name it where the difference matters.
+``guard`` always refuses a change to the installed files. By default ``scratch_copies``
+refuses, ``saved_rules`` holds a turn once, and ``text_checks`` holds an unchecked plan or
+ticket and a plan report without its true check result. An error in ``text_checks`` then
+refuses the offer or filing it looked at. Any other error lets the agent go on. Codex sends
+the same JSON as Claude Code, so its settings name it where the difference matters.
 
-One switch changes the rest. With ``KORY_SOURCE_DECISION_CHECKS=on`` in the environment,
-``scratch_copies`` refuses, ``saved_rules`` holds a turn once, and ``text_checks`` holds an
-unchecked plan or ticket and a plan report without its true check result. An error in ``text_checks``
-then refuses the offer or filing it looked at. Any other error lets the agent go on.
+One switch changes all but the guard. With ``KORY_SOURCE_DECISION_CHECKS=off`` in the
+environment, nothing else here refuses a tool call, holds a turn or asks anyone anything.
+``scratch_copies`` and ``saved_rules`` then leave notes: a line in the log ``notes.jsonl`` in
+the state folder, and the same text for the agent. ``text_checks`` only saves the prompt of a
+check the agent started.
 """
 
 from __future__ import annotations
@@ -47,8 +48,8 @@ sys.path.insert(0, str(HERE))
 
 
 def checks_on() -> bool:
-    """Whether the switch is on. It is off by default, for everyone and everywhere."""
-    return os.environ.get(SWITCH, "").strip().lower() == "on"
+    """Whether the decision checks hold work. Only the value ``off`` turns them off."""
+    return os.environ.get(SWITCH, "").strip().lower() != "off"
 
 
 def _may_file(command: str) -> bool:

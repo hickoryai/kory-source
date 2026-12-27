@@ -63,10 +63,10 @@ def on(_decision_checks_off, monkeypatch):
 
 @pytest.mark.parametrize(
     ("value", "expected"),
-    [(None, False), ("", False), ("off", False), ("1", False), ("true", False)]
-    + [("on", True), (" ON ", True)],
+    [(None, True), ("", True), ("on", True), ("0", True), ("false", True)]
+    + [("off", False), (" OFF ", False)],
 )
-def test_only_on_turns_the_checks_on(monkeypatch, value, expected):
+def test_only_off_turns_the_checks_off(monkeypatch, value, expected):
     if value is None:
         monkeypatch.delenv(SWITCH)
     else:
@@ -100,7 +100,7 @@ async def test_a_small_conflict_of_a_record_blocks_push(gate, seat, steps):  # n
 
 
 async def test_a_conflict_linked_while_the_checks_were_off_blocks(gate, seat, monkeypatch):  # noqa: F811
-    monkeypatch.delenv(SWITCH)
+    monkeypatch.setenv(SWITCH, "off")
     seat.steps = LARGE
     await _approve(gate)
     await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
@@ -123,7 +123,7 @@ async def test_turning_the_checks_off_releases_what_only_they_held(
     await _approve(gate)
     await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
     assert gate.session_conflicts("sess-a")["unresolved"] is True
-    monkeypatch.delenv(SWITCH)
+    monkeypatch.setenv(SWITCH, "off")
     assert gate.session_conflicts("sess-a")["unresolved"] is stopped
 
 
@@ -273,7 +273,7 @@ def test_the_instructions_say_what_blocks(monkeypatch):
         return review_instructions(), {t["name"]: t["description"] for t in _tools()}
 
     prompt_on, tools_on = texts()
-    monkeypatch.delenv(SWITCH)
+    monkeypatch.setenv(SWITCH, "off")
     prompt_off, tools_off = texts()
     assert "Kory Source posts a required-decision Blocker" in prompt_on
     assert "This is a note. It never blocks, and it tells the agent to go on." in prompt_off
