@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from mira.registry import check_override, screening
+from mira.registry import screening
 from mira.registry.access import DENIED
 from mira.registry.decision_evidence import Evidence
 from mira.registry.model import Actor
@@ -14,17 +14,21 @@ from mira.registry.text_checks import submit
 from tests.screening_steps import ACCESS_RULE, LARGE, PROHIBITION, SMALL
 from tests.test_registry_text_check import (
     AGENT,
+    CHILD,
     OTHER,
     OWNER,
     PLAN,
     RULE,
     SESSION,
     complete,
+    finish_scope,
     prompt,
     record,
     reg,  # noqa: F401
     respond,
     reverse,
+    submit_scope,
+    tree,  # noqa: F401
 )
 
 ONE_TIME = {**LARGE, "standing_rule": False}
@@ -116,85 +120,41 @@ async def test_a_newer_record_settles_the_older_one_and_replaces_nothing(reg):  
     assert [reg.get(key)["status"] for key in (old, new)] == ["recorded", "recorded"]
 
 
-@pytest.mark.parametrize("switch", ["off", "on"])
 @pytest.mark.parametrize(
-    ("steps", "found"), [(LARGE, []), (PROHIBITION, ["stop"]), (ACCESS_RULE, ["stop"])]
+    ("switch", "steps", "asked"),
+    [("off", LARGE, True), ("off", SMALL, False), ("on", LARGE, True), ("on", SMALL, True)],
 )
-async def test_a_newer_word_settles_no_protected_rule(
-    reg,  # noqa: F811
+async def test_the_settlement_judge_reads_only_what_would_reach_a_person(
+    tree,  # noqa: F811
     monkeypatch,
-    steps,
-    found,
     switch,
+    steps,
+    asked,
 ):
     monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", switch)
-    await record(reg)
-    newer = await record(reg, body="Backups go after one day.", ticket="ENG-7")
-    check = await _check(reg, steps, newer_id=newer, ticket="eng-7")
-    assert [row["action"] for row in check["contradictions"]] == found
-    assert ("newer_word" in [note["step"] for note in check["notes"]]) is (not found)
-    # Together with the owner's override it still passes no protected rule.
-    check_override.set_switch(reg.db, True, OWNER.sub, "dashboard")
-    check = await _check(reg, steps, newer_id=newer, ticket="eng-7")
-    protected = steps is ACCESS_RULE
-    assert [row["action"] for row in check["contradictions"]] == (["stop"] if protected else [])
-
-
-async def test_a_persons_newest_word_wins(reg):  # noqa: F811
-    older = await record(reg)
-    newer = await record(reg, body="Backups go after one day.", ticket="ENG-7")
-    # On another ticket, or on none, it settles nothing.
-    for ticket in ("ENG-8", ""):
-        [found] = (await _check(reg, LARGE, newer_id=newer, ticket=ticket))["contradictions"]
-        assert found["decision_id"] == older
-    check = await _check(reg, LARGE, newer_id=newer, ticket="ENG-7")
-    assert check["contradictions"] == []
-    assert [note["step"] for note in check["notes"]] == ["newer_word"]
-    # A judge's reading of an optional check changes no record.
-    assert reg.get(older)["status"] == "recorded"
-    assert reg.get(newer)["status"] == "recorded"
-
-
-async def test_a_newer_word_counts_from_any_batch_and_copy(reg, monkeypatch):  # noqa: F811
-    # With the checks on the oldest copy of a statement stands for all of them.
-    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
-    monkeypatch.setattr("mira.registry.text_checks._DECISION_BATCH_BYTES", 40)
-    old = await record(reg)
-    other = await record(reg, body="Backups go after one day.", ticket="ENG-8")
-    newer = await record(reg, body="Backups go after one day.", ticket="ENG-7")
-    args = {"session": SESSION, "text": PLAN, "ticket": "ENG-7"}
-    job = submit(reg, args, AGENT, Evidence(SESSION, OWNER.sub, ()), DENIED)
-    batches = {}
+    old = await record(tree)
+    newer = await record(tree, body="Backups go after one day.", ticket=CHILD)
+    job = submit_scope(tree, PLAN)
+    settlements = 0
     while job["state"] != "succeeded":
         [item, *_] = job["pending_work"]
         shown = prompt(item)
-        batches[tuple(shown["decisions"])] = shown
-        # Every comparison shows this ticket's own decision, and no other copy of it.
-        assert list(shown["replacements"]) == [newer]
-        assert "Backups go after one day." in shown["replacements"][newer]["text"]
-        answers = {key: {"relation": "none", "confidence": 0.9} for key in shown["decisions"]}
-        if old in answers:
-            answers[old] = {**reverse(), "screening": LARGE, "newer_id": newer}
-        job = complete(reg, job, [respond(item, answers)])
-    assert set(batches) == {(old,), (other,)}
+        if item["work_id"].endswith("_t"):
+            settlements += 1
+            clause = "Backups go after one day."
+            answer = {"settled_by": [{"decision_id": newer, "clause": clause}]}
+        elif "request" in shown:
+            answer = {"additions": []}
+        else:
+            answer = {key: {"relation": "none", "confidence": 0.9} for key in shown["decisions"]}
+            if old in answer:
+                answer[old] = {**reverse(), "screening": steps}
+        job = finish_scope(tree, job, [respond(item, answer)])
     check = job["decision_check"]
     assert check["contradictions"] == []
-    assert [note["step"] for note in check["notes"]] == ["newer_word"]
-
-
-async def test_the_same_words_said_again_replace_nothing(reg):  # noqa: F811
-    old = await record(reg)
-    again = await record(reg, ticket="ENG-7")
-    check = await _check(reg, LARGE, newer_id=again, ticket="ENG-7")
-    assert {row["decision_id"] for row in check["contradictions"]} == {old, again}
-
-
-async def test_a_newer_word_must_be_newer(reg):  # noqa: F811
-    newer = await record(reg, body="Backups go after one day.", ticket="ENG-7")
-    older = await record(reg)
-    [found] = (await _check(reg, LARGE, newer_id=newer, ticket="ENG-7"))["contradictions"]
-    assert (found["decision_id"], found["action"]) == (older, "ask")
-    assert reg.get(older)["status"] == "recorded"
+    assert settlements == asked
+    assert [row["settled_by"] for row in check.get("settled", [])] == [[newer]] * asked
+    assert len(check["notes"]) == (not asked)
 
 
 async def test_an_agent_cannot_answer_a_conflict(reg):  # noqa: F811

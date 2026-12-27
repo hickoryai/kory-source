@@ -111,14 +111,15 @@ _GOES = r"proceed|continue|go\s+on|go\s+ahead|start|begin|build|implement|ship|d
 # The work itself. "Stop retrying failed requests" is a fix, not a hold.
 _WORK = (
     r"(?:(?:on|with|all|any|this|that|the|further|your)\s+)*"
-    r"(?:work|changes?|pr|pull\s+request|implementation|task|fix|it|this|here)"
+    r"(?:work|changes?|pr|pull\s+request|implementation|task|fix|feature|migration|rollout|release|"
+    r"deployment|code|branch|it|this|here)"
 )
 _HOLDS = re.compile(
     r"^\W*(?:please\s+)?(?:"
     r"(?:ask|check\s+with|wait\s+(?:for|until)|get|obtain|request|confirm\s+with|have|let)\b.*"
     rf"\b(?:{_PERSON}|decision|approval|ruling|answer|sign-?off)\b"
     r"|(?:hold|stop|pause|block|do\s+not|don['’]t)\b.*\bmerg"
-    rf"|(?:hold|stop|pause|block|(?:do\s+not|don['’]t)\s+(?:{_GOES}))(?:\s+off)?(?:\s+{_WORK})?"
+    rf"|(?:hold|stop|pause|block|(?:do\s+not|don['’]t)\s+(?:{_GOES}))(?:\s+off)?(?:\s+{_WORK})*"
     rf"\s+(?:until|without|before|pending|for)\b.*"
     rf"\b(?:{_PERSON}|decision|approval|ruling|answer|sign-?off)\b)"
     rf"|\b(?:before|until)\b.*\b(?:merg|{_PERSON}\s+{_RULES})"

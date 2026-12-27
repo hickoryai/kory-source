@@ -30,7 +30,7 @@ the first one that settles it (`registry/screening.py`):
 | The two statements rule on different things | note |
 | The earlier one was a one-time pick, not a lasting rule | note |
 | A person can follow both | note |
-| The same person has a newer decision that asks for this | note. In a text check, only one on the same ticket, from the newest that fit in 6 KB, and never for a protected rule or an explicit prohibition. Both records stay; a person marks one as replaced with `supersede_decision` |
+| The same person has a newer decision that asks for this | note. For two records. A text check asks a [follow-up judge](source-questions.md#check-a-ticket-or-plan) instead. Both records stay; a person marks one as replaced with `supersede_decision` |
 | It breaks a rule on production data approval, access control or secrets | **stop** |
 | A person already answered these exact words with `supersede` | note |
 | The owner switched the decision checks off | note |

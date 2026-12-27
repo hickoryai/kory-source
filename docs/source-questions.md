@@ -201,34 +201,40 @@ The judge can always rule:
   says exactly what was wrong. Its valid verdicts, additions and citations are
   kept, so a correction may hold only the rest. After three returns the task counts as failed.
 - The check ends when every task has an answer or a failure. A reported failure
-  is an outage: the check ends `not_run`, which stops nothing.
+  is an outage: the check ends `not_run`, which is no pass.
 - No request or text is too large. One reply is at most 16,000 bytes, so that
   every coding tool shows it whole, and a larger item arrives in fragments.
 - Decisions with identical wording are sent once, and the verdict counts for
   each of them.
 
+After the comparisons, a follow-up judge can determine whether a strictly newer
+decision by the owner on the same ticket settles a specific clash. The
+`settled` list, when present, holds these clashes with their supporting decision
+IDs in `settled_by`. They hold nothing. The other clashes stay in `contradictions` and, with the
+decision checks on, still block filing. A clash that is only a note is not sent to this judge.
+
 A completed job has an empty `pending_work` array and a `decision_check` of
-`{status, reason, reasons, total, checked, complete, chain_trusted, contradictions, notes, agent_requirements, scope, left_out, override}`.
+`{status, reason, reasons, total, checked, complete, chain_trusted, contradictions, agent_requirements, settled, notes, scope, left_out, override}`.
 `reasons` lists everything that left the check incomplete, and `reason` is the first of them.
 `total` counts the selected decisions. While work is
 pending, `decision_check` is null. Invalid session evidence on submission
 returns the check object directly with `status: not_run` and
 `chain_trusted: false`. Each result page includes the overall check status
-and counts, plus the contradictions, then the agent requirements, that fit in
-that reply. `contradictions_remaining` and `agent_requirements_remaining` count
-the rest. Pass `next_result_offset` as
+and counts. It lists contradictions first, followed by agent requirements,
+settled clashes and notes. `contradictions_remaining`, `agent_requirements_remaining`,
+`settled_remaining` and `notes_remaining` count the rows left to read. Pass `next_result_offset` as
 `result_offset` to `complete_text_decision_check` until the offset is null.
 The registry deletes submitted text and answers when judging ends, keeps
 the result while it is being read, and closes the job after the final page.
 The next valid submission prunes jobs left idle for two hours.
 
-If a single work item or contradiction cannot fit, the page includes
+If a single work item or result row cannot fit, the page includes
 `item_fragment` with a piece of the item's JSON in `text`. Call the completion
 tool with `fragment_offset` set to the fragment's `next_offset` and keep
-the same `result_offset` for fragments of a contradiction. When
+the same `result_offset` for fragments of a result row. When
 `next_offset` is null, concatenate the pieces and decode the item. Answer the
 decoded work item or follow the final fragment page's `next_result_offset`
-for more contradictions.
+for more result rows.
 
 Decisions are grouped into prompts by size. Long text is split into
 overlapping parts, and each part is compared with every decision batch.
@@ -326,3 +332,14 @@ broad statement on an epic can excuse an addition to one of its children.
 Questions and text checks never import, approve, supersede, re-anchor, post
 to GitHub, or write to Linear. Tests assert every provenance table's row count
 is unchanged after a question.
+
+## The timeout log line
+
+A question that passes its budget logs one line. It gives the time of every
+stage, marks the one that did not finish, and gives the size in bytes of the
+whole answer before it was cut or presented. The size is `unknown` when the
+question stopped before its answer was built:
+
+```text
+Source question timed out: 25.01s (worker admission 0.00s, database connection 0.01s, anchored 0.31s, graph 0.12s, citations 9.80s, presentation 14.77s unfinished; answer 108455799 bytes) at presentation
+```

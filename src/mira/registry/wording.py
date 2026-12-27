@@ -44,6 +44,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from mira.registry import tables as _tables
+from mira.registry.answer_copy import SharedRow
 from mira.registry.decision_evidence import OWNER_WORD_SOURCES, SIGNED_IN_SESSION_QUOTE
 
 logger = logging.getLogger(__name__)
@@ -1193,6 +1194,7 @@ class Redactor:
         self._index = index
         self._spans: dict[tuple[str, str], Spans] = {}
         self._titles: dict[tuple[str, str], str] = {}
+        self._shared: set[tuple[str, int]] = set()
 
     @property
     def index(self) -> HandRuns:
@@ -1205,6 +1207,8 @@ class Redactor:
     def _collect(
         self, value: Any, ids: set[str], work: set[str], evidence: set[str], spans: set
     ) -> None:
+        if isinstance(value, SharedRow) and self._repeated(value, "collect"):
+            return
         if isinstance(value, dict):
             if (
                 value.get("kind") == "work"
@@ -1240,7 +1244,16 @@ class Redactor:
             for item in value:
                 self._collect(item, ids, work, evidence, spans)
 
+    def _repeated(self, row: SharedRow, step: str) -> bool:
+        """Whether ``step`` has handled this one object at another place in the answer."""
+        key = (step, id(row))
+        if key in self._shared:
+            return True
+        self._shared.add(key)
+        return False
+
     def present(self, payload: Any) -> Any:
+        self._shared.clear()  # Ids of objects, which only hold while ``payload`` does.
         ids: set[str] = set()
         work: set[str] = set()
         evidence: set[str] = set()
@@ -1546,6 +1559,8 @@ class Redactor:
                 self._walk(item, context)
             return
         if not isinstance(value, dict):
+            return
+        if isinstance(value, SharedRow) and self._repeated(value, "walk"):
             return
         if isinstance(value.get("object"), dict) and _is_decision_id(value["object"].get("id")):
             context = str(value["object"]["id"])

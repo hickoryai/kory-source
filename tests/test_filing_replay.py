@@ -243,6 +243,10 @@ async def test_a_real_defect_never_becomes_a_note(change):
         "Do not proceed without approval.",
         "Hold this work pending a decision.",
         "Stop until a person approves.",
+        "Hold all work on this PR until a ruling exists.",
+        "Do not ship this feature without approval.",
+        "Do not start the migration without sign-off.",
+        "Do not continue with this migration until the owner approves.",
         "The owner must decide first.",
         "Wait until a person approves it.",
     ],
@@ -252,6 +256,7 @@ async def test_a_note_drops_only_the_request(fact, request_):
     assert fact in found.body
     asked = ("owner", "merge", "approves", "proceed", "pending")
     assert not [word for word in asked if word in found.body.replace(fact, "")]
+    assert request_ not in found.body
 
 
 def test_new_behavior_no_decision_covers_is_a_note_that_says_go_on():

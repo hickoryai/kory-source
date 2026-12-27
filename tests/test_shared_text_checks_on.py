@@ -1736,3 +1736,12 @@ def test_an_outage_holds_the_turn_only_once(session):
     session.prompt()
     assert session.stop("Done.") is None
     assert memory.exists()
+
+
+def test_settled_clashes_allow_checked_ticket_filing_after_the_last_page(reader):
+    settled = finding("reverses", BODY) | {"settled_by": ["dec_23456789abcd"]}
+    reader.submit(TICKET)
+    reader.finish(checked(settled=[settled]), next_result_offset=1, settled_remaining=1)
+    assert reader.denied(reader.post({"title": TITLE, "body": BODY}))
+    reader.finish(checked(settled=[settled]), settled_remaining=0)
+    assert reader.denied(reader.post({"title": TITLE, "body": BODY})) is None
