@@ -1575,30 +1575,15 @@ def test_first_substitution_in_a_group_inherits_its_concurrency(saved_rules, tex
     assert getattr(inner, flag)
 
 
-@pytest.mark.parametrize(
-    ("redirect", "file", "inherited"),
-    [
-        ("", "input.txt", True),
-        (" 3<&0 <&3", "input.txt", True),
-        (" < other.txt", "other.txt", False),
-        (" 00< other.txt", "other.txt", False),
-        (" <&-", "", False),
-    ],
-)
-def test_eval_group_input_respects_substitution_redirects(saved_rules, redirect, file, inherited):
-    text = f'{{ printf "%s" "$(cat{redirect})"; cat direct; }} < input.txt'
-    commands = sys.modules["shell_commands"].parse(text, {}, eval_body=True)
+def test_group_concurrency_preserves_the_original_redirect_ranges(saved_rules):
+    parser = sys.modules["shell_commands"]
+    text = '{ printf "%s" "$(cat <&-)"; cat direct; } < input.txt | cat tail'
+    commands = parser.parse(text, {})
     inner = next(command for command in commands if command.words == ["cat"])
     direct = next(command for command in commands if command.words == ["cat", "direct"])
-    assert inner.input == file
-    assert (inner.fed is not None) is inherited
-    assert direct.input == "input.txt" and direct.fed is not None
-
-
-def test_group_substitutions_outside_eval_keep_the_original_input_reading(saved_rules):
-    commands = sys.modules["shell_commands"].parse('{ printf "%s" "$(cat)"; } < input.txt', {})
-    inner = next(command for command in commands if command.words == ["cat"])
+    assert inner.in_pipeline
     assert not inner.input and inner.fed is None
+    assert direct.input == "input.txt" and direct.fed is not None
 
 
 @pytest.mark.parametrize(
@@ -1609,51 +1594,15 @@ def test_group_substitutions_outside_eval_keep_the_original_input_reading(saved_
     ],
 )
 def test_newline_retains_pipeline_only_for_an_unfinished_stage(saved_rules, text, in_pipeline):
-    commands = sys.modules["shell_commands"].parse(text, {}, eval_body=True)
+    commands = sys.modules["shell_commands"].parse(text, {})
     move = next(command for command in commands if command.words == ["cd", "scratch"])
     assert move.in_pipeline is in_pipeline
-    assert (move.source is not None) is in_pipeline
 
 
 @pytest.mark.parametrize("redirect", ["0<&0", "3<&0 <&3"])
 def test_duplicating_stdin_keeps_its_pipeline_source(saved_rules, redirect):
     source, reader = sys.modules["shell_commands"].parse(f"printf data | cat {redirect}", {})
     assert reader.source is source.pipe
-
-
-def test_eval_stdin_closure_does_not_inherit_the_incoming_pipe(saved_rules):
-    source, reader = sys.modules["shell_commands"].parse(
-        "printf data | cat <&-", {}, eval_body=True
-    )
-    assert reader.source is not None and reader.source is not source.pipe
-    assert not reader.input and reader.fed is None
-
-
-def test_eval_moving_a_file_descriptor_preserves_its_input(saved_rules):
-    (command,) = sys.modules["shell_commands"].parse("cat 3<input.txt 0<&3-", {}, eval_body=True)
-    assert command.input == "input.txt"
-
-
-@pytest.mark.parametrize("operator", ["&>", "&>>", ">&"])
-def test_eval_combined_output_redirect_replaces_both_descriptors(saved_rules, operator):
-    text = f"printf data | cat 2<&0 {operator}output.txt 0<&2"
-    source, reader = sys.modules["shell_commands"].parse(text, {}, eval_body=True)
-    assert reader.source is not source.pipe
-
-
-@pytest.mark.parametrize(
-    ("text", "inline"),
-    [
-        ("cat 3<&0 <<<obsolete 0<&3\nprintf after", ""),
-        ("cat 3<&0 <<EOF 0<&3\nobsolete\nEOF\nprintf after", ""),
-        ("cat 3<<<first 0<&3 4<<<second\nprintf after", "first"),
-        ("cat 3<<EOF 0<&3\nfirst\nEOF\nprintf after", "first"),
-    ],
-)
-def test_eval_keeps_only_the_final_descriptors_inline_input(saved_rules, text, inline):
-    reader, following = sys.modules["shell_commands"].parse(text, {}, eval_body=True)
-    assert reader.stdin == inline
-    assert following.words == ["printf", "after"]
 
 
 def test_logical_cd_only_needs_directory_type_for_a_discarded_prefix(

@@ -84,15 +84,6 @@ class _EvalBudget:
         self.remaining -= 1
 
 
-class _EvalInput:
-    """A descriptor's input, shared by aliases and deferred heredoc bodies."""
-
-    def __init__(
-        self, source: object | None, path: str = "", inline: str = "", *, inherited: bool = False
-    ):
-        self.source, self.path, self.inline, self.inherited = source, path, inline, inherited
-
-
 class Command:
     def __init__(self) -> None:
         self.words: list[str] = []
@@ -112,8 +103,6 @@ class Command:
         self.source: object | None = None  # The pipe it reads, and the one it writes to.
         self.pipe: object | None = None
         self.opened: dict[str, str] = {}  # Its descriptors that read, each with its file.
-        self.stdin_redirected = False
-        self.stdin_binding: _EvalInput | None = None
         self.input = ""  # The file that its standard input reads, if any.
         self.fed: Command | None = None  # Holds the input redirect of its group.
         self.onto: Command | None = None  # Holds the output redirects of its group.
@@ -129,14 +118,12 @@ class _ShellPart(NamedTuple):
 
 
 class _Reader:
-    def __init__(self, text: str, names: dict[str, str], *, eval_body: bool = False):
+    def __init__(self, text: str, names: dict[str, str]):
         self.text, self.names, self.at = text, names, 0
-        self.eval_body = eval_body
         self.done: list[Command] = []
         self.now = Command()
-        self.eval_inputs: dict[str, _EvalInput] = {}
         self.command_start = 0  # Includes substitutions parsed before the command ends.
-        self.heredocs: list[tuple[str, Command, _EvalInput | None]] = []
+        self.heredocs: list[tuple[str, Command]] = []
         self.group: tuple[int, ...] = ()
         self.groups = self.blocks = 0
         self.number = ""  # Written before a redirect, as the 2 of ``2>file``.
@@ -181,7 +168,7 @@ class _Reader:
                 command.pipe = command.pipe or self.source
             for command in self.done[self.concurrent_first :]:
                 command.in_pipeline = True
-        elif mark == "\n" and self.first == len(self.done) and not (self.eval_body and self.closed):
+        elif mark == "\n" and self.first == len(self.done):
             if self.closed:
                 self.in_pipeline = bool(self.parts and self.parts[-1].in_pipeline)
                 self.concurrent_first = len(self.done)
@@ -198,12 +185,6 @@ class _Reader:
                 command.onto = command.onto or by
             if by.source and command.source is self.source:
                 command.source, command.input, command.fed = by.source, by.input, by
-        if self.eval_body and by.source:
-            # Substitutions emitted before the group's first command inherit stdin
-            # unless they opened, duplicated, or closed it explicitly.
-            for command in self.done[self.concurrent_first : self.first]:
-                if command.source is self.source and not command.stdin_redirected:
-                    command.source, command.input, command.fed = by.source, by.input, by
 
     def sure(self) -> bool:
         return not (self.blocks or self.skips or any(self.around))
@@ -247,7 +228,6 @@ class _Reader:
         if operator in (";", "&", "\n") and not continued:
             self.list_start = len(self.done)
         self.now = Command()
-        self.eval_inputs = {}
         self.command_start = len(self.done)
         # A line may break after an operator, which still joins the two commands.
         self.now.before = last.before if empty and operator == "\n" else operator
@@ -270,7 +250,7 @@ class _Reader:
 
     def skip_heredocs(self) -> None:
         """Called just after a newline: take the bodies of the heredocs before it."""
-        for mark, command, binding in self.heredocs:
+        for mark, command in self.heredocs:
             lines = []
             while self.at < len(self.text):
                 stop = self.text.find("\n", self.at)
@@ -280,13 +260,7 @@ class _Reader:
                 if line.strip("\t") == mark:
                     break
                 lines.append(line)
-            body = "\n".join(lines)
-            if binding is None:
-                command.stdin = body
-            else:
-                binding.inline = body
-                if command.stdin_binding is binding:
-                    command.stdin = body
+            command.stdin = "\n".join(lines)
         self.heredocs = []
 
     def expand(self) -> str:
@@ -305,7 +279,7 @@ class _Reader:
                 inner, self.at = text[start + 2 : stop - 1], stop
             if inner.split("2>")[0].strip() == _ROOT_COMMAND:
                 return self.names.get("ROOT/", UNKNOWN)
-            commands, group = parse(inner, self.names, eval_body=self.eval_body), self.enter()
+            commands, group = parse(inner, self.names), self.enter()
             for command in commands:
                 command.outer = command.outer if command.group else self.now.before
                 command.depth += self.now.depth
@@ -379,30 +353,6 @@ class _Reader:
         while self.text[self.at : self.at + 1] in (" ", "\t", "\r"):
             self.at += 1
 
-    def eval_redirect(self, op: str, number: str, target: str) -> _EvalInput:
-        inputs = self.eval_inputs
-        inputs.setdefault("0", _EvalInput(self.source, inherited=True))
-        descriptor = number or ("0" if op.startswith("<") else "1")
-        duplicates = op == "<&" or op == ">&" and bool(re.fullmatch(r"\d*-?", target))
-        source = target.removesuffix("-")
-        if duplicates and source.isdecimal():
-            source = source.lstrip("0") or "0"
-            binding = inputs.get(source) or _EvalInput(object())
-            if target.endswith("-"):
-                inputs[source] = _EvalInput(object())
-        else:
-            path = target if op in ("<", "<>") else ""
-            inline = target if op == "<<<" else ""
-            binding = _EvalInput(object(), path, inline)
-        inputs[descriptor] = binding
-        if op in ("&>", "&>>") or op == ">&" and not number and not duplicates:
-            inputs["1"] = inputs["2"] = binding
-        stdin = inputs["0"]
-        self.now.stdin_binding = stdin
-        self.now.stdin_redirected = not stdin.inherited
-        self.now.source, self.now.input, self.now.stdin = stdin.source, stdin.path, stdin.inline
-        return binding
-
     def redirect(self) -> None:
         self.now.redirected = True
         found = re.compile(r"&>>|&>|<<<|<<-|<<|<>|<&|>>|>\||>&|<|>").match(self.text, self.at)
@@ -411,12 +361,8 @@ class _Reader:
         self.at += len(op)
         self.blanks()
         target = self.word() if self.at < len(self.text) else ""
-        binding = None
-        if self.eval_body:
-            if number:
-                number = number.lstrip("0") or "0"
-            binding = self.eval_redirect(op, number, target)
-        elif op in ("<", "<>", "<<", "<<-", "<<<") or op == "<&" and target in self.now.opened:
+        opens = op in ("<", "<>", "<<", "<<-", "<<<") or op == "<&" and target in self.now.opened
+        if opens:
             files = self.now.opened
             file = files[target] if op == "<&" else target if op in ("<", "<>") else ""
             files[number or "0"] = file
@@ -424,8 +370,8 @@ class _Reader:
                 self.now.source = object()  # Its input is not the pipe before it.
                 self.now.input = file
         if op in ("<<", "<<-"):
-            self.heredocs.append((target, self.now, binding))
-        elif op == "<<<" and not self.eval_body:
+            self.heredocs.append((target, self.now))
+        elif op == "<<<":
             self.now.stdin = target
         elif op.startswith(("&>", ">")):
             files = self.now.onto_file
@@ -473,8 +419,8 @@ class _Reader:
         return self.done
 
 
-def parse(text: str, names: dict[str, str], *, eval_body: bool = False) -> list[Command]:
-    return _Reader(text, names, eval_body=eval_body).read()
+def parse(text: str, names: dict[str, str]) -> list[Command]:
+    return _Reader(text, names).read()
 
 
 def _split_string(text: str) -> list[str]:
@@ -988,7 +934,7 @@ def _steps(
     names = {"HOME": home, "TMPDIR": temp, **names, "PWD": cwd}
     found: list[Step] = []
     states = [_StepState(cwd, place)]
-    commands = parse(text, names, eval_body=place is not None)
+    commands = parse(text, names)
     dynamic = bool(budget and _DYNAMIC_TEXT.search(text))
     literal_moves = place is not None and bool(_LITERAL_CD_SCRIPT.fullmatch(text))
     last_target: dict[tuple[int, ...], int] = {}
