@@ -103,8 +103,15 @@ def test_a_skip_in_teardown_neither_counts_as_a_run_nor_hides_a_failure(tmp_path
         "import pytest\n\n\n@pytest.fixture\ndef late():\n    yield\n    pytest.skip('late')\n\n\n"
         "def test_a(late):\n    assert False\n"
     )
+    teardowns = tmp_path / "teardowns.txt"
+    (tmp_path / "conftest.py").write_text(
+        "def pytest_runtest_logreport(report):\n"
+        "    if report.when == 'teardown':\n"
+        f"        open({str(teardowns)!r}, 'a').write(report.outcome)\n"
+    )
     report = tmp_path / "reports" / "1.json"
-    _run_part(tmp_path, "1/1", "--setup-only")
+    assert _run_part(tmp_path, "1/1", "--setup-only") == 0
+    assert teardowns.read_text() == "skipped"
     assert json.loads(report.read_text())["outcomes"] == {}
     assert _run_part(tmp_path, "1/1") == pytest.ExitCode.TESTS_FAILED
     assert json.loads(report.read_text())["outcomes"] == {"test_one.py::test_a": "failed"}
