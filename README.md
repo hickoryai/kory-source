@@ -67,11 +67,12 @@ corpus readers: the dashboard's *Registry → Ask the source* tab, `POST /api/re
 Every pull request review, from the automatic gate, the CLI or a webhook, is finished
 and posted through one route; see [docs/review-pipeline.md](docs/review-pipeline.md).
 
-The `check_text_decisions` MCP tool checks a ticket or plan against the session
+The optional `check_text_decisions` MCP tool checks a ticket or plan against the session
 owner's recorded decisions, from any session. The submitting agent judges the comparisons and sends
 its answers back with `complete_text_decision_check` on the same MCP connection.
 Name a ticket and it also reports work that the owner's records on that ticket and the
-tickets above it do not ask for. The result says how many decisions were compared. See [docs/source-questions.md](docs/source-questions.md).
+tickets above it do not ask for. The result says how many decisions were compared. It is a report: filing a ticket or
+offering a plan never needs it. See [docs/source-questions.md](docs/source-questions.md).
 
 If your engineering team needs answers like *"which of our repos are exposed to this CVE?"* or *"what's the blast radius of changing this function?"*, those questions stop being multi-day investigations and start being one-click dashboard pages.
 

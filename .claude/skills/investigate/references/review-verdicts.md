@@ -10,3 +10,23 @@
 `decision_changes` is true when a row for this diff has verdict `contradicted-without-approval`, `extrapolates`, `changed-with-approval`, or `implicitly-superseded`. A past override that this diff does not contain stays in `chain` only. It does not set `decision_changes`. Otherwise `decision_changes` is false.
 
 When `decision_changes` is false, set `summary` to `No decision changes`.
+
+## Screening steps
+
+Most contradictions are notes. These answers decide which few block. The existing
+statement is the person's decision, and the new statement is the diff.
+
+Work through these steps for each conflict and give the answers as "screening":
+- "same_subject": true only when both statements rule on the same thing. Shared words, a shared
+  feature name or a shared topic are not enough.
+- "standing_rule": true when the existing statement is a lasting rule. False for a one-time pick,
+  such as a card tap that filed one ticket, approved one plan or merged one change.
+- "both_hold": true when a person could follow both statements at once, so the new one refines
+  the existing one or adds to it.
+- "prohibits_exact_action": true only when the existing statement explicitly forbids an action by
+  name and the new statement does that same action.
+- "protected": "production_data" when the existing statement requires approval before production
+  data is changed, "access_control" when it limits who may do or see something, "secrets" when it
+  protects credentials or keys, and the new statement breaks it. Otherwise "none".
+- "stakes": a list of what a wrong choice would cost: "money", "access", "safety", "data",
+  "hard_to_undo". An empty list when it could simply be changed back.

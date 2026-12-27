@@ -19,7 +19,7 @@ Decisions were not checked.
 
 Do not print a Decisions section on that pass.
 
-When the registry answered, the next lines are the Decisions section. Print it before code findings. The printer prints a Blocker for each note after the section. Keep both as printed.
+When the registry answered, the next lines are the Decisions section. Print it before code findings. After the section, the printer prints a Blocker for each note that blocks. Keep both as printed.
 
 ```
 ## Decisions
@@ -39,7 +39,7 @@ What this PR changes: Editors can no longer change apps that were made from a ch
 Earlier decision: Ada Example, November 24, 2026, in Linear: "engineers can edit every app" (https://linear.app/...)
 Who chose this PR's version: the coding agent (Grok 4.7), not a person
 
-ℹ️ New behavior nobody asked for (blocks the merge until settled)
+ℹ️ New behavior nobody asked for (for information, does not block)
 What this PR adds: A failed save is reported once and the push goes ahead.
 Chosen by: the coding agent (Grok 4.7)
 Closest thing a person asked for: Ada Example, December 1, 2026, a coding session: "never stop a push for this" (https://...)
@@ -53,16 +53,6 @@ Earlier decision: Ada Example, November 24, 2026, in Linear: "engineers can edit
 Who chose this PR's version: the coding agent (Grok 4.7), not a person
 
 Follow the earlier decision, or have a person decide to change it.
-
-🛑 Blocker — must fix before merge
-app/save.py
-New behavior nobody asked for
-
-What this PR adds: A failed save is reported once and the push goes ahead.
-Chosen by: the coding agent (Grok 4.7)
-Closest thing a person asked for: Ada Example, December 1, 2026, a coding session: "never stop a push for this" (https://...)
-
-Remove this behavior, or have a person decide to keep it.
 ```
 
 The rules for the notes are in `references/decisions.md`. A note never shows a registry id, a verdict name, approval wording, or pasted rule text. It never asks anyone to reply to the bot or act in Kory Source. Do not add a sentence that asks a person to approve, confirm, or act.
@@ -71,7 +61,7 @@ A pass with no findings and no printed Blocker adds one line after the Decisions
 
 Write each explanation as `references/rubric.md` requires. Choose the severity there.
 
-Each code finding is one block after the Decisions section, or after the unreachable line. The printer already wrote the Blocker of a decision row. A code finding's first line is one of these badges. Then the path and line, the title, and the explanation.
+Each code finding is one block after the Decisions section, or after the unreachable line. The printer already wrote the Blocker of a decision row that blocks. A code finding's first line is one of these badges. Then the path and line, the title, and the explanation.
 
 - 🛑 Blocker — must fix before merge
 - ⚠️ Warning

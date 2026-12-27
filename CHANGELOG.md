@@ -8,6 +8,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **The owner can switch the decision checks off.** The switch is on the Decisions page, and
+  the MCP tool `override_decision_checks` sets it from a chat on the owner's own verified
+  message. It works at once, covers only that person's work, and records each use. It never
+  covers production data approval, access control or secrets.
 - **Wide decision searches match words in memory.** On Postgres 13 or later each
   server keeps a compact copy of the word index and counts matches there, with the same
   results in the same order. Triggers record later changes, and a search counts those
@@ -156,16 +160,6 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   oldest review's age, and the model calls no worker has picked up. Each
   finished review writes one `review_finished` line with its role, outcome and
   times. See `docs/review-queue-metrics.md`.
-- **A shared hook holds unchecked plans and tickets.** An agent cannot offer
-  `Create EPIC` or file a ticket until Kory Source checked that exact text and
-  found nothing. If the check cannot finish, only the owner's pick on a question
-  that shows the full text lets it through. See `docs/shared-tooling.md`.
-- **Workers check their own plan before they report it.** The `create-plan` skill has
-  a separate delegate judge the plan, and the report starts with the result. The shared
-  hook refuses a plan report whose result is missing or wrong. It keeps each judge prompt in
-  a private file until the check moves on. The judge now applies a ruling's reason to
-  other features too, which also makes `Create EPIC` and ticket checks stricter. See
-  `docs/shared-tooling.md`.
 - **Review token use is measured.** Each finished review writes one
   `review_usage` line with its tokens, model calls, bytes, resends and lookup
   sizes, and sends the same numbers to Datadog when `MIRA_DATADOG_TRACING` is on.
@@ -183,15 +177,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- **Review blocks behavior nobody asked for.** New behavior that no person asked for or
-  approved is now a Blocker, as a contradiction already was. It stays until the behavior is
-  removed or a person's live decision covers it. The notes in the Decisions section no
-  longer say that these changes do not block. A decision check that cannot finish still
-  posts only the contradictions it proved.
-- **A plan report needs its true check result.** The shared hook refuses a worker's plan
-  report when its `Plan check:` line is missing, gives no reason for `not checked`, or
-  differs from what the last check of that text said. It also refuses a plan report it
-  cannot read. A true `findings` or `not checked` line is sent. See `docs/shared-tooling.md`.
+- **Decision checks no longer hold up asked-for work.** Filing a ticket, offering
+  `Create EPIC` and reporting a plan need no check, and the shared hooks refuse nothing:
+  each leaves a note in `notes.jsonl`. The `Not checked` question, the `Plan check:` line and
+  the refusals that could follow the owner's pick are gone. `check_text_decisions` is an
+  optional report on the 24 closest decisions, in at most two judge prompts.
+  Repositories with an older copy of the hooks keep the old behavior until they are updated.
+- **A decision conflict reaches a person only when it is real and large.** Each one is
+  screened first: same subject, lasting rule, both can hold, newer word of the same person,
+  size of the cost. An answer settles it for good, also `defer`. Only a rule on production data
+  approval, access control or secrets, or an explicit prohibition of the exact action, stops
+  work or a merge. Behavior nobody asked for is a note in a review again, and a review model
+  can no longer mark a finding as needing a person's decision. Migration 050.
 - **A verified workstation and team members can message each other by default.**
   The workstation counts as a team member for the team messaging rule and for
   nothing else, and its owner needs no dashboard account. A member who turned
@@ -252,12 +249,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   threads. GitHub reads load the TLS certificates once instead of for each
   request. A server stopped in the middle of a claim still requeues that review,
   so it is neither lost nor run twice.
-- **One tap on a filing card files the ticket.** The shared hook read everything
-  under a `Not checked` line as the ticket's text, so a card with notes
-  on the owner's decisions below it approved a text nobody would file. Such notes no
-  longer matter, and a line `### End of text` lets any other lines follow. A pick still
-  files only text the card showed. See `docs/shared-tooling.md`.
-- **A false "I saved your rule" is held after an interrupted turn.** In Claude
+- **A false "I saved your rule" gets a note after an interrupted turn.** In Claude
   Code, a save from a turn the person interrupted no longer supports a claim in
   the next turn. A client that sends no `prompt_id` works as before. See
   `docs/shared-tooling.md`.

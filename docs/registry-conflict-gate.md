@@ -12,9 +12,46 @@ person's record. An agent's record never replaces a person's decision on its
 own.
 
 An answer is stored on the new record's session. A second session does not
-inherit it. `defer` lets the session continue editing and leaves the record
-as it is. A merge never resolves a conflict (HAI-12825). Push and PR creation
-stay blocked until someone answers `keep` or `supersede`.
+inherit it. A merge never resolves a conflict (HAI-12825).
+
+## Which conflicts a person sees
+
+A judge that finds a conflict also answers fixed steps about it, and Kory Source stops at
+the first one that settles it (`registry/screening.py`):
+
+| Step | Result |
+|---|---|
+| The two statements rule on different things | note |
+| The earlier one was a one-time pick, not a lasting rule | note |
+| A person can follow both | note |
+| The same person has a newer decision that asks for this | note, and the older record is marked replaced |
+| It breaks a rule on production data approval, access control or secrets | **stop** |
+| A person already answered this conflict with `supersede` or `defer` | note |
+| The owner switched the decision checks off | note |
+| It does exactly what a person explicitly prohibited | **stop** |
+| A person already answered it with `keep` | note |
+| It could cost money, access, safety or data, or is hard to undo | ask once, stops nothing |
+| Anything else | note |
+
+Only `stop` holds work. A conflict nobody screened is shown and stops nothing. A missing
+decision, an unfinished check and an unknown ticket never stop anything. Notes are kept in
+the log and in `registry_conflict_screens`.
+
+An answer settles the same words against the same decision, and the same ticket against
+the same decision, in every session. That conflict does not come back.
+
+## The owner's switch
+
+The owner can switch the decision checks off for their own work, like turning off merge
+protection. It works at once, stays on until they turn it off (or for the `minutes` they
+give), and never covers production data approval, access control or secrets.
+
+- Dashboard: the switch on the Decisions page, or `PUT /api/registry/check-override`
+  with `{"on": true, "minutes": 60}`. `GET` shows the state and the newest 50 uses.
+- Chat: the MCP tool `override_decision_checks`. It needs a verified message in which the
+  owner asks for it. A quote that only an agent passes on is refused.
+
+Each switch and each check it passed is recorded in `registry_check_override_uses`.
 
 ## Assumption
 
@@ -69,10 +106,9 @@ finished polls until `pending_checks` is empty.
 that it was checked clean. The recheck retries the
 unanswered candidates after five minutes, then every hour.
 
-`unresolved` is the bit the hook blocks on. It stays true after `defer`:
-the conflict remains in the list with `answer` set to `defer`. It becomes
-false only after this session's record is answered `keep` or `supersede`.
-Another session's answer does not clear it.
+`unresolved` is the bit the hook blocks on. It is true only while a conflict whose
+`action` is `stop` has no answer. `keep`, `supersede` and `defer` each clear it. Another
+session's answer does not. `override` says whether the owner's switch is on.
 
 HTTP, same body, dashboard session required by `/api/*` like the other
 registry reads:
@@ -100,14 +136,15 @@ POST /api/registry/objects/{id}/resolve
   is added, and the old one becomes `superseded`. `decided_by` is the person
   who answered.
 - `defer`: the new record stays `recorded` and the session can continue
-  editing. Push and PR creation stay blocked until someone answers `keep`
-  or `supersede`. The conflict stays open for merge.
+  editing, push and open a pull request. The conflict is settled and does not return.
 
 ## Prompt counter
 
 ```
 GET /api/registry/conflict-prompts
 ```
+
+It counts judge calls. It is not the number of cards a person saw.
 
 MCP tool `conflict_prompt_counts` returns the same object:
 

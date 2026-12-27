@@ -73,9 +73,9 @@ does not wake for them:
 Apply the owner's recorded rules, fix what you can, and list the rest for your user. Do
 not push only to clear such a row, and never ask a person to reply to the bot.
 
-The note is not counted because the same change has its own inline Blocker, and that one
-blocks. It is titled `This change departs from an earlier decision` or `New behavior nobody
-asked for`. Remove the change, or ask your user. When they decide to keep it, reply on the
+A note is information. Only a change that breaks a rule on production data approval, access
+control or secrets, or that a person explicitly prohibited, also has an inline Blocker, and
+that one blocks. It is titled `This change departs from an earlier decision`. Remove the change, or ask your user. When they decide to keep it, reply on the
 finding with the id of their live decision and why it covers the change. An agent's record,
 a coordinator's answer and a merge never settle it.
 

@@ -43,6 +43,9 @@ function setup(maps: boolean) {
   const jobs = vi
     .spyOn(registryApi, "decisionJobs")
     .mockResolvedValue({ dec_1: [JOB], dec_2: [] })
+  vi.spyOn(registryApi, "checkOverride").mockResolvedValue({
+    on: false, set_at: null, expires_at: null, still_enforced: [], uses: [],
+  })
   vi.spyOn(registryApi, "detail").mockResolvedValue({ ...DECISIONS[0], anchors: [] } as never)
   vi.spyOn(registryApi, "chain").mockResolvedValue([])
   vi.spyOn(processMapApi, "list").mockResolvedValue(

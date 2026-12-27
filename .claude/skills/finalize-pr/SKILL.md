@@ -72,8 +72,9 @@ Each round:
    inline findings" is not "no findings". CI green is not review clean.
 2. **Sort the findings.** A Blocker blocks. A Warning gets one fix cycle. Fix nits and
    clear bugs. Take design feedback to the user. A Blocker for a change
-   that departs from a decision, or that nobody asked for, stays until you remove the
-   change or cite the user's own live decision on it. A `HUMAN ATTENTION:` finding never
+   that breaks a protected rule or an explicit prohibition stays until you remove the
+   change or cite the user's own live decision on it. Any other decision note is
+   information: do not hold the PR or ask the user for it. A `HUMAN ATTENTION:` finding never
    blocks: apply the owner's recorded rules, fix what you can, and list the
    rest in the report. A failed required check is a finding of the same round.
 3. **When a finding and the code disagree, read the code** on the pushed branch, and the

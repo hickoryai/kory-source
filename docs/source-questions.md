@@ -147,12 +147,15 @@ a token, the reply has the matches and no task.
 
 ## Check a ticket or plan
 
-Call the MCP tool `check_text_decisions(text, session, ticket?, kind?)` before filing a
-ticket or approving a plan. `kind` accepts `ticket` and `plan` and defaults to
-`plan`. The check compares the text with every live decision the verified
+The MCP tool `check_text_decisions(text, session, ticket?, kind?)` reports what a ticket
+or plan has to do with recorded decisions. It is optional: filing a ticket, offering a plan
+and starting work never need it, and nothing waits for it. `kind` accepts `ticket` and `plan` and defaults to
+`plan`. The check compares the text with the live decisions closest to it that the verified
 session's owner made or said, from any session, that the caller may read. That
 includes statements imported from session transcripts. An agent's record never
-counts. A new session with no messages of its own gets the same check.
+counts. A new session with no messages of its own gets the same check. At most 24 decisions, in
+at most 2 prompts, are compared: those that share the most words with the text.
+`left_out` counts the others.
 The gateway must bind the session chain and owner to the call with verified
 `decisionEvidence`. Missing, invalid, or mismatched evidence returns `not_run`
 with reason `unverified_session` and `chain_trusted: false`.
@@ -193,14 +196,14 @@ The judge can always rule:
   says exactly what was wrong. Its valid verdicts, additions and citations are
   kept, so a correction may hold only the rest. After three returns the task counts as failed.
 - The check ends when every task has an answer or a failure. A reported failure
-  is an outage: the check ends `not_run`, and the owner reads the full text.
+  is an outage: the check ends `not_run`, which stops nothing.
 - No request or text is too large. One reply is at most 16,000 bytes, so that
   every coding tool shows it whole, and a larger item arrives in fragments.
 - Decisions with identical wording are sent once, and the verdict counts for
   each of them.
 
 A completed job has an empty `pending_work` array and a `decision_check` of
-`{status, reason, reasons, total, checked, complete, chain_trusted, contradictions, agent_requirements, scope}`.
+`{status, reason, reasons, total, checked, complete, chain_trusted, contradictions, notes, agent_requirements, scope, left_out, override}`.
 `reasons` lists everything that left the check incomplete, and `reason` is the first of them.
 `total` counts the selected decisions. While work is
 pending, `decision_check` is null. Invalid session evidence on submission
@@ -224,12 +227,11 @@ for more contradictions.
 
 Decisions are grouped into prompts by size. Long text is split into
 overlapping parts, and each part is compared with every decision batch.
-No decision or portion of the text is discarded. `checked` counts decisions
+No portion of the text is discarded. `checked` counts decisions
 with a valid verdict for every required comparison. `status` is `ran`, and
-`complete` true, only when `checked` equals a `total` above zero and the
-[scope comparison](#work-the-owner-did-not-ask-for) ran. When only that one did
-not run, or an [agent record](#agent-records-cited-as-requirements) was not judged,
-`checked` still equals `total` and `complete` is false. When the owner has no
+`complete` true, only when `checked` equals a `total` above zero and every
+[agent record](#agent-records-cited-as-requirements) was judged. The
+[scope comparison](#work-the-owner-did-not-ask-for) has its own status. When the owner has no
 record the caller may read, the check ends as `not_run` with reason
 `no_owner_decisions`, at once unless the text names an agent's record to judge.
 Failed comparisons yield `not_run` and keep any contradictions already found. The
@@ -243,10 +245,16 @@ them. Anyone else gets a hidden mark with the decision's ID and plain title. The
 judge is the caller's own agent, so the prompts tell it to quote the words only
 in its answers. The server cannot enforce that.
 
-Each contradiction contains `decision_id`, `relation` (`narrows`, `widens`,
-`reverses`, or `unrequested`), `confidence`, `text_clause`, `decision_clause`,
-`decision_title`, `author`, and `source_url`. Quotes must appear in the
-corresponding prompt statement and follow the registry's wording privacy rules.
+Each contradiction contains `decision_id`, `relation` (`narrows`, `widens` or
+`reverses`), `confidence`, `text_clause`, `decision_clause`, `decision_title`, `author`,
+`source_url`, `action`, `step` and `conflict_id`. Quotes must appear in the corresponding
+prompt statement and follow the registry's wording privacy rules.
+
+`contradictions` holds only what is worth a person's time: `action` is `ask` for a large
+conflict, or `stop` for a protected rule or an explicit prohibition. Everything else is in
+`notes`, with the `step` that settled it. See
+[registry-conflict-gate.md](registry-conflict-gate.md#which-conflicts-a-person-sees).
+A person answers one with `resolve_conflict` and its `conflict_id`, and it does not return.
 
 ### Agent records cited as requirements
 
@@ -281,15 +289,15 @@ For each part of the text, one more work item compares it with the whole request
 and answers `{"additions": [{text_clause, request_id, request_clause, confidence}]}`.
 Each record carries its date, so work the owner has since cancelled counts as
 unrequested, and `decision_clause` then quotes the cancellation. Each addition is
-returned in `contradictions` with relation `unrequested`: `text_clause` quotes the
+returned in `notes` with relation `unrequested` and step `not_requested`: `text_clause` quotes the
 added work and `decision_clause` quotes the closest owner record. An addition
 without exact quotes is sent back to the judge. If it is never corrected, it is
-dropped and the check ends as `not_run`.
+dropped and `scope.status` is `not_run`.
 
 `scope` is `{status, reason, tickets}`. `tickets` lists the ticket and those above
-it that were read. When `scope.status` is `not_run`, the overall `status` is too, `complete` is false,
-and an empty `contradictions` list is not a pass. When this comparison cannot
-start, `scope.reason` is one of:
+it that were read. When `scope.status` is `not_run`, this comparison did not run. That is not
+a pass of the scope, and it does not change `status` or `complete`. When it cannot start,
+`scope.reason` is one of:
 
 - `no_ticket`: the call named no ticket.
 - `ticket_unresolved`: the caller can read no imported ticket with that key. A

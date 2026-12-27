@@ -1067,30 +1067,46 @@ Tests: `tests/test_rules_resolve.py`, `test_rules_mirror.py`,
 `test_api_routes.py`, `test_nested_repo_rules.py`,
 `test_app_database_backends.py`, `test_decision_registry.py` (cap).
 
+## Decision checks leave notes
+
+Work a person asked for is never held up by a decision check.
+
+- `src/mira/registry/screening.py` (new): a judge answers fixed steps about each conflict,
+  and `screen` turns them into `note`, `ask` or `stop`. Only a rule on production data
+  approval, access control or secrets, or an explicit prohibition of the exact action,
+  stops work. Migration 050 keeps outcomes and answers.
+- `src/mira/registry/check_override.py` (new): the owner's switch past the decision
+  checks, from the dashboard (`/api/registry/check-override`) or the MCP tool
+  `override_decision_checks`. Each use is recorded.
+- `src/mira/registry/text_checks.py`: an optional report on at most 24 decisions in at most
+  two prompts, in place of a required check on all of them.
+- `.agents/hooks/kory-source/`: no hook refuses or holds. Each writes to `notes.jsonl`.
+- `src/mira/registry/review_decisions.py` and both copies of `decisions-summary.mjs`:
+  only a stopping row is a Blocker. New behavior nobody asked for is a note.
+- `ui/mira/src/components/check-override.tsx` (new): the switch on the Decisions page.
+
+Tests: `tests/test_check_override.py`, `test_conflict_screening.py`,
+`test_filing_replay.py` (new) and the tests of each file above.
+
 ## Required decisions block the merge
 
 A finding that cannot proceed without a person's decision is a Blocker. The
-reviewer marks it with `decision_required` on `submit_review`; a decision row
-judged `contradicted-without-approval`, or `extrapolates` for behavior no person
-asked for or approved, becomes one too, at the confidence the reviewer gave that
-row (none given is shown as "not given", never made up). A repository-check rule that calls for a
-person's decision is marked the same way. All take one path: a Blocker never
+`decision_required` mark is set only for a check that the operator listed in
+`human_decision_checks`, and for a decision row judged `contradicted-without-approval`
+whose screening stops work, at the confidence the reviewer gave that
+row (none given is shown as "not given", never made up). All take one path: a Blocker never
 turned into a HUMAN ATTENTION note and never dropped by the noise filter, the
 dedupe or the critic. Its posted text never opens a line with
 `HUMAN ATTENTION:`, a legacy decision-row title or the FYI line, and it shows
 its finding id and the reviewer's confidence. The reviewer prompt, the
-security and repository-check prompts and the tool schema say the same
-thing: HUMAN ATTENTION is information that does not block;
-`decision_required` is the only way to say a person must decide before
-merge. One with no diff line is posted on the nearest changed line of its
+security and repository-check prompts and the tool schema say that
+HUMAN ATTENTION is information that does not block. A model cannot set
+`decision_required`. One with no diff line is posted on the nearest changed line of its
 file, else the first changed line of the diff, and names its true place.
-Informational notes and ordinary findings are unchanged. A new-behavior finding
-names no earlier decision, so its disposition is `needs_owner`. A check that did
+Informational notes and ordinary findings are unchanged. A check that did
 not finish posts only the contradictions it proved. The packaged printer also
-writes both kinds as Blockers, for a review that posts one body; the automatic
-review drops that text and posts each once, inline.
-This reverses the earlier rules that decision rows, and then new-behavior rows,
-never block.
+writes a stopping row as a Blocker, for a review that posts one body; the automatic
+review drops that text and posts it once, inline.
 
 Each required finding has a finding id fixed before anchoring (two findings
 on one line stay distinct; an exact duplicate gets a derived id), printed as

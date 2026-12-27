@@ -97,12 +97,12 @@ files. A test allows that one address there and no other organization text.
 An existing server stays exactly as it is. If `.mcp.json` or
 `.codex/config.toml` already has a server named `kory`, or any server at the
 same address, the script adds nothing to that file, and the guard does not
-protect the entry. The session-start report tells a client when its file has no
+watch the entry. The session-start report tells a client when its file has no
 entry.
 
 In `.codex/config.toml`, a key below the end marker still belongs to the marked
-table, because the markers are only comments. The guard refuses an edit that
-changes the server from outside the block. If the file already has one, the
+table, because the markers are only comments. The guard leaves a note on an edit
+that changes the server from outside the block. If the file already has one, the
 installer writes nothing and the session-start report says what to delete.
 
 **The address must be exactly the gateway address that the kory router
@@ -130,18 +130,34 @@ that file exists, it joins only if the file has a server with the network's name
 For `agy`, its plugin validator accepts the entry, but nobody has confirmed that
 a live session loads it.
 
-## Saved-rule check
+## Hooks leave notes
 
-When a turn ends, it is held once if
+No shared hook refuses, holds or delays anything. A hook that finds something writes a
+note and lets the agent go on. The notes are
+
+- one JSON line each in `~/.local/state/kory-source-hooks/notes.jsonl` (under
+  `$XDG_STATE_HOME` when that is set). The file is rotated at 1 MB;
+- given to the agent as context, where the client can show it.
+
+Filing a ticket, offering `Create EPIC` and reporting a plan have no hook at all. They
+need no decision check, and no question to the owner takes the place of one.
+
+What still protects production data, access and secrets is enforced where those are
+used, on the server, not in these hooks. A direct prohibition by a person, and the
+three rules above, also stop a merge: see
+[registry-conflict-gate.md](registry-conflict-gate.md).
+
+## Saved-rule note
+
+When a turn ends, a note is left if
 
 - this session wrote an agent memory file and no `put_decision` call recorded
   it, or
 - the reply says that a rule is saved, and no `put_decision` call succeeded in
   that turn.
 
-A memory is never blocked, changed or deleted. After the hold the agent calls
-`put_decision`. If that fails, it says so in one line and the turn ends. There
-is no second hold, so an outage cannot trap a session.
+The turn ends either way. The agent reads the note once, at the start of its next turn.
+A memory is never blocked, changed or deleted.
 
 Only a save on a server named `kory`, `kory-source` or `kory_source` counts, also
 through a wrapper tool that names the server or through `kory mcp-call`. A
@@ -153,22 +169,22 @@ A decision that covers a memory file names it in its body, on a line
 An interrupted turn sends no turn end, so its save must not support a claim in the
 next turn. The check drops such a save when a later event of the main agent has
 another `prompt_id`. A client that sends no such id keeps today's gap: a false claim
-in the turn after an interrupted save is not held.
+in the turn after an interrupted save gets no note.
 
 | Client | What it sends | False claim after an interrupted save |
 |---|---|---|
-| Claude Code 2.1.358, `claude -p` | a `prompt_id` on every event. It is new for each prompt, and stays the same for a message or a finished background task in the middle of a turn | held |
-| Claude Code, interactive terminal | not measured. If a message in the middle of a turn had a new id there, a true claim after it would be held once | held if it sends the same ids |
-| Codex 0.180.0 | a `turn_id` with each new prompt. Its other events are not measured | not held |
-| kory CLI 1.55.0 | no id of a prompt or turn | not held |
-| Grok 1.0.116, Antigravity (`agy`) 1.5.28 | not measured | not held |
+| Claude Code 2.1.358, `claude -p` | a `prompt_id` on every event. It is new for each prompt, and stays the same for a message or a finished background task in the middle of a turn | noted |
+| Claude Code, interactive terminal | not measured. If a message in the middle of a turn had a new id there, a true claim after it would get a note | noted if it sends the same ids |
+| Codex 0.180.0 | a `turn_id` with each new prompt. Its other events are not measured | no note |
+| kory CLI 1.55.0 | no id of a prompt or turn | no note |
+| Grok 1.0.116, Antigravity (`agy`) 1.5.28 | not measured | no note |
 
 A save by a subagent is not tied to a prompt, because a background subagent can
 finish after its turn, and a reply that reports its save is true. So a false claim
-after an interrupted turn in which a subagent saved is not held either.
+after an interrupted turn in which a subagent saved gets no note either.
 
 The check reads the reply with English patterns. It can miss an unusual wording,
-and it can hold a turn that made no such claim. That costs one extra reply. It
+and it can note a turn that made no such claim. It
 sees memory files that an agent's tool call wrote, not notes a CLI saves by
 itself in the background.
 
@@ -179,132 +195,10 @@ the command runs directly, such as `./save.sh`, is not seen.
 Session state is kept in `~/.local/state/kory-source-hooks/`. It holds file
 paths, hashes and times, never memory or reply text.
 
-## Plan and ticket check
+## Judge prompts of a text check
 
-Four actions are refused until every text in them has a clean Kory Source check
-in the same session:
-
-| Action | Text that is checked |
-|---|---|
-| a structured question that offers `Create EPIC` | the plan |
-| a `createEpic` request | the epic and every child |
-| a request to the agent tickets route, `/api/agent/tickets` | every ticket |
-| `linear issue create`, or `linear api` with `issueCreate` or `issueBatchCreate` | every ticket |
-
-A ticket's text is its title, a blank line, then its body. The hook reads the
-agent's own `check_text_decisions` and `complete_text_decision_check` calls. Any
-change to a text, apart from blank space around it, needs a new check. Only the
-check tools of the server named `kory`, `kory-source` or `kory_source` count.
-
-A check counts for the text, the `kind` and the `ticket` it was given:
-
-- A plan needs a check with `kind` `plan`, which is also what a check with no kind is. A
-  ticket needs one with `kind` `ticket`.
-- A request that names its parent ticket by its key, in `parentId` or `--parent`, needs a
-  check for that ticket. In any other request the hook cannot see the ticket. Then a clean
-  check for any ticket counts, unless a check for some ticket has a finding.
-- Only the newest check of a text for a kind and ticket speaks for it, also while that check
-  is not finished.
-
-A check call that fails or returns no job says nothing about the text. An earlier clean
-check of that exact text still counts, so a short outage cannot cancel it.
-
-| Verdict | When | Then |
-|---|---|---|
-| Clean | `status=ran`, `complete=true`, more than zero decisions compared, all of them, the scope comparison ran, and no finding | the action goes on |
-| Failed | any contradiction, any work the owner's request does not ask for, or any agent record cited as a requirement | the agent fixes the text and checks it again, or asks the owner with both sides named |
-| Not checked | everything else, such as `not_run`, a timeout, an error or a missing tool | only the owner can let it through |
-
-**Owner's pick.** For text that is not checked, the hook allows one structured
-question that shows every text in full in the question itself, each under its own line
-`### Not checked: plan` or `### Not checked: <ticket title>`. Text in an option's
-`preview` does not count as shown. The text may be anywhere in the question. If
-anything else follows it, end it with the line `### End of text`. Only notes on recorded
-decisions, `Owner said: "[<title>](<link>)" -> <reason>`, need no end line: when they are
-the last lines under a text, the pick counts for the text with them and without them.
-Inside a code block, none of these lines has a meaning. The hook refuses a question in
-which a code block that is never closed hides one of them. The owner's pick of
-`Create EPIC` or `File as shown` lets the agent file those exact texts. That
-option must be neither first nor recommended, because some clients answer for an
-absent owner with the first or the recommended option.
-
-**Where the plan is read.** In the question under a `Plan to approve` heading and in
-every Markdown file the question names, or else in this turn's reply. Each question
-that offers `Create EPIC` needs its own plan.
-Claude Code writes its reply to the transcript only after the hook ran, so there
-the plan must be in the question or in a file. A plan that is only in the reply
-counts for one offer, not for two in the same call. A `?preview=` link needs
-`KORY_CODE_ROOT`. Every one of these texts must have a clean check.
-
-**Requests the hook cannot read are refused.** Write the request to a file, then
-send it in a separate command with `curl -d @<file>` or `--description-file`. A
-retry on the tickets route passes only when it carries no title and no body. After a
-`cd` that may not run, such as one after `||`, name the file's full path.
-
-A `curl` whose URL only the shell knows, such as `"$URL"`, is read by its body. A
-body that looks like a ticket needs a clean check. A body that cannot be read is
-refused, so write the URL out. Any other body goes on.
-
-A `curl` config file (`-K`) may hold only options known to be harmless, such as
-headers, sign-in, certificates and time limits. One with any other option is refused,
-and so is one the hook cannot read.
-Write that file in an earlier command and name it by its path.
-
-**Errors.** If this hook breaks or takes too long, it refuses the offer or filing it
-was looking at and names the error. Every other shared hook lets the agent go on.
-If only the Kory Source check fails, such as an error, a timeout or a missing tool,
-the owner's question above always stays open.
-
-| Client | Reads the check | Reads the owner's pick |
-|---|---|---|
-| Claude Code 2.1.354 | yes, also a result it saved to a file because of its size | yes |
-| Codex 0.179.0 | yes | read from its documented answer format |
-| Grok 1.0.116, Antigravity (`agy`) 1.5.28 | tested with fixtures only | tested with fixtures only |
-| kory CLI 1.55.0 | only from build `7b3c716` on; older builds send their hooks no tool result | no |
-
-On an older build, the kory CLI's own agent cannot file a plan or ticket. On a newer
-one it can file text with a clean check, but not text that needs the owner's pick.
-An agent CLI that it runs has its own hooks and is not affected.
-
-It does not catch
-
-- a script file that files a ticket by itself, such as `python3 file.py`;
-- an inline script that hides the route or the call, such as one that builds the
-  route from parts. Only common ways to send a request are recognised;
-- a shell variable that is set in a part of the command that does not run;
-- a file that another process changes between the hook's read and the command's
-  read. The hook checks the content the file has when the hook runs;
-- a direct request to Linear's own API, or a Linear MCP tool;
-- a check made through the command line, such as `kory mcp-call`. That text
-  counts as not checked.
-
-A clean verdict shows that the client reported a clean check of that text. It is
-not a signature. The hook makes no network call. Its state holds hashes, kinds, ticket and
-job ids, verdicts and decision ids, never plan or ticket text. The only text it keeps is a
-judge's prompt, for a short time. See "Worker plan check".
-
-## Worker plan check
-
-A worker that reports its plan, instead of offering `Create EPIC`, checks the plan
-first. The `create-plan` skill has the steps. The report starts with a
-`Plan check:` line that says `clean`, `findings` or `not checked`, with how many
-decisions were compared out of the total.
-
-A report to `/api/agent/report` is a plan when it has a `Plan to approve` heading or a
-`Plan check:` line. The hook refuses to let a plan report go out when
-
-- the line is missing above the plan, or says `not checked` with no reason;
-- the line, or its counts, are not what the last check of that exact text said, or it says
-  `clean` or `findings` with no `Plan to approve` heading to compare;
-- the report cannot be read, for example because the same command writes its file. Write
-  the file first, then send it with `curl -d @<file>` in a command of its own.
-
-**A true `findings` or `not checked: <reason>` line is sent**, so that the plan can reach
-the owner. Any other report, such as "blocked" or "PR ready", is sent too. When the hook
-cannot tell whether a report is a plan, it adds a note after the send that starts with
-"If". A plan with neither mark is therefore sent, and its reader must treat it as not
-checked. If the hook itself breaks, the report is sent. An older kory CLI gives the hook no
-check results, so there it asks only for the line and a reason.
+`check_text_decisions` is an optional report that a person can ask for. A separate agent
+judges it.
 
 **Prompt files.** A judge must be a separate agent and must read each prompt word for
 word. So the hook saves the prompt that a check hands out, which holds decision
@@ -325,9 +219,9 @@ wording, and names the file to the agent.
 
 Kory Source hands out one prompt at a time.
 
-| Client | Prompt file and comparison | The note reaches the agent | A separate judge |
+| Client | Prompt file | The note reaches the agent | A separate judge |
 |---|---|---|---|
-| Claude Code 2.1.357 | file seen live, comparison tested with fixtures | seen live | not proved |
+| Claude Code 2.1.357 | seen live | seen live | not proved |
 | Codex | tested with fixtures in the captured format | not proved | not proved |
 | Grok, Antigravity (`agy`) | tested with fixtures only | not proved | not proved |
 | kory CLI 1.55.0 | no, it sends its hooks no tool result | not proved | not proved |
@@ -346,10 +240,9 @@ comes with the result, so start one judge and wait for its answer before you sta
 
 A worker that builds cannot be moved to Fable to get a judge: Kory Code refuses Fable for
 such a worker. A model whose account is at its limit falls back to another model, and that
-model's row then applies. With no judge, the report says `not checked`.
+model's row then applies. With no judge, the check stays unfinished, which stops nothing.
 
-The result line is the agent's own statement, and Kory Source cannot prove who judged a
-prompt.
+Kory Source cannot prove who judged a prompt.
 
 **Results with a real judge.** A Fable 5.2 session gave six prompts to six separate Opus 5.6
 judges. Each prompt held one plan and the same 59 decisions.
@@ -372,16 +265,16 @@ text outside a live check. They do not give a rate of missed conflicts or false 
 
 ## Guard
 
-In an installed repository, an agent cannot edit or delete the installed files,
-or the Kory Source part of a settings file or `AGENTS.md`. The rest of those
-files stays open. In this repository every edit is allowed.
+In an installed repository, an agent that edits or deletes the installed files, or the
+Kory Source part of a settings file or `AGENTS.md`, gets a note that the next update
+overwrites the change. The edit goes through. In this repository there is no note.
 
 The guard reads edit tools, patches and these shell commands: output
 redirection, `rm`, `rmdir`, `unlink`, `shred`, `trash`, `mv`, `cp`, `install`,
 `ln`, `rsync`, `tee`, `truncate`, `dd`, `chmod`, `find` with `-delete` or an
 `-exec` of a remover, in-place `sed`, `perl` and `ruby`, `git rm` and `git mv`.
 Bytes that are not UTF-8 in a settings file or `AGENTS.md` do not switch it off. If they
-are in the Kory Source part, only an edit that restores that part goes through.
+are in the Kory Source part, only an edit that restores that part gets no note.
 It follows `cd`, simple variables, `sudo` and `env` style wrappers, the folder of
 `env -C`, the command inside `env -S`, and `bash -c`. It follows a `cd`, `pushd` or `popd`
 only when the shell runs it, also through `command` or `builtin`. One behind `env`, `nice`,
@@ -395,7 +288,7 @@ parent component make the mode matter and the mode is unknown. It also accounts 
 using a physical destination when a logical move would fail. Changes inside
 a background `eval` or a non-final pipeline stage stay in that stage. The guard skips changes
 that cannot affect a file operation. When directory analysis reaches its limit, the guard
-refuses the command and asks for smaller shell calls. `chmod -R` is refused on a folder
+leaves a note that it could not read the command. `chmod -R` gets a note on a folder
 that holds installed files, which includes the repository and the folders above it. A folder
 that holds only a shared settings file or `AGENTS.md` stays open to it. A path through a `.agents/skills/` link counts as the file it leads to.
 
@@ -415,11 +308,11 @@ It does not catch
 
 ### Scratch copies in Kory Code
 
-Inside a Kory Code session, which sets `KORY_CODE_SESSION_ID`, the hooks also stop
-an agent from working in a scratch copy of a repository. A laptop session has no
+Inside a Kory Code session, which sets `KORY_CODE_SESSION_ID`, the hooks also leave a
+note when an agent works in a scratch copy of a repository. A laptop session has no
 checkout switch, so nothing here applies to it.
 
-Refused:
+A note is left for
 
 - `git clone`, `gh repo clone`, `git worktree add` or `move`, `git archive` that is
   unpacked or written to a file, also through a filter such as `gzip`, `git checkout-index --prefix`, and a
@@ -432,11 +325,11 @@ Refused:
 - file edits, commits and other git writes in a copy that is already in a temporary
   folder. The copy can still be read and deleted.
 
-The refusal names the approved way: move the session with
+The note names the usual way: move the session with
 `POST /api/agent/repository`, or start a session in the other repository when work
-has begun. There is no bypass.
+has begun. The command itself runs.
 
-Still allowed: notes, logs, patches, caches and untracked build output in a
+No note for: notes, logs, patches, caches and untracked build output in a
 temporary folder, reading another checkout with `git -C` or `git show`, and a
 temporary repository that a test makes itself.
 
@@ -466,4 +359,4 @@ Some clients run a repository's hooks only after the person trusts them:
 - **Grok**: run `/hooks-trust`, or start it with `--trust`.
 
 Until then those hooks do not run, and nothing reports it. An error inside a
-hook lets the agent go on, except in the plan and ticket check.
+hook lets the agent go on.
