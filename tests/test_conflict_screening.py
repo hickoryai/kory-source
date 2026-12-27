@@ -240,6 +240,43 @@ async def test_an_accepted_clash_needs_no_settlement_judge(tree, monkeypatch, sw
     )
 
 
+@pytest.mark.parametrize("switch", ["off", "on"])
+@pytest.mark.parametrize("failed", [False, True])
+async def test_accepting_a_clash_releases_its_open_settlement_task(
+    tree,  # noqa: F811
+    monkeypatch,
+    switch,
+    failed,
+):
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", switch)
+    _twice(monkeypatch, " Again.")
+    old = await record(tree)
+    await record(tree, body="Backups go after one day.", ticket=CHILD)
+    job = _judged(tree, submit_scope(tree, PLAN), [LARGE, LARGE])
+    assert len(job["pending_work"]) == 2
+    if failed:  # A follow-up that failed no longer counts either.
+        gone = {"work_id": job["pending_work"][0]["work_id"], "error": "timeout"}
+        assert len(finish_scope(tree, job, [gone])["pending_work"]) == 1
+    said = (old, reverse()["new_clause"], CHILD, OWNER.sub)
+    screening.settle(tree.db, *said, "supersede", OWNER.sub, 1.0)
+    done = finish_scope(tree, job, [])
+    assert done["state"] == "succeeded"
+    check = done["decision_check"]
+    assert (check["contradictions"], check["complete"]) == ([], True)
+    assert [note["step"] for note in check["notes"]] == ["answered"]
+
+
+async def test_a_clash_nobody_screened_is_not_settled_by_the_judge(tree, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
+    # A comparison stored by an earlier release has no screening.
+    monkeypatch.setattr(screening, "read", lambda value: None)
+    await record(tree)
+    await record(tree, body="Backups go after one day.", ticket=CHILD)
+    check = _judged(tree, submit_scope(tree, PLAN), [LARGE])["decision_check"]
+    assert [found["action"] for found in check["contradictions"]] == ["stop"]
+    assert "settled" not in check
+
+
 async def test_settlement_tasks_are_built_once_until_a_comparison_changes(
     tree,  # noqa: F811
     monkeypatch,
@@ -270,7 +307,11 @@ async def test_settlement_tasks_are_built_once_until_a_comparison_changes(
             {k: {**reverse(), "screening": LARGE} if RULE in str(v) else none for k, v in rows},
         )
 
-    job = finish_scope(tree, job, [*scope, verdict(base[0]), failed])
+    finish_scope(tree, job, scope)
+    built.clear()
+    finish_scope(tree, job, [])  # Comparisons are open: that there is no task yet is kept too.
+    assert built == []
+    job = finish_scope(tree, job, [verdict(base[0]), failed])
     assert len(job["pending_work"]) == 1
     built.clear()
     job = finish_scope(tree, job, [])

@@ -779,9 +779,10 @@ def work(
             )
         if settlements is None:
             settlements = _settlement_items(reg, payload, answers)
+        needed = _still_needed(reg, payload, answers, settlements)
         last: dict | None = None
-        if not _open_count(payload, answers, settlements):
-            result = _result(reg, payload, answers, settlements)
+        if not _open_count(payload, answers, needed):
+            result = _result(reg, payload, answers, needed)
             last = _result_page(job_id, _for_reader(reg, result, actor), 0, bytes_left)
             if last["next_result_offset"] is None:
                 _delete_jobs(reg, [job_id])
@@ -800,8 +801,8 @@ def work(
                     "DELETE FROM registry_text_check_answers WHERE job_id = ?", (job_id,)
                 )
         else:
-            if (settlements or None) != stored:
-                payload["settlements"] = settlements or None
+            if settlements != stored:
+                payload["settlements"] = settlements
                 reg.db.execute(
                     "UPDATE registry_text_checks SET payload = ? WHERE id = ?",
                     (json.dumps(payload), job_id),
@@ -813,9 +814,7 @@ def work(
             )
     if last is not None:
         return last
-    return _work_page(
-        job_id, payload, answers, bytes_left, fragment_offset, settlements=settlements
-    )
+    return _work_page(job_id, payload, answers, bytes_left, fragment_offset, settlements=needed)
 
 
 def _comparisons(payload: dict) -> Iterator[tuple[str, str, dict[str, str]]]:
@@ -1133,11 +1132,13 @@ def _only_a_person_settles(hit: dict) -> bool:
     """A protected rule or a prohibition of the exact action, in any place it was judged.
 
     The submitting agent runs the follow-up judge, so its reading never lifts one of these.
+    Without screening nobody knows whether it is one.
     """
     return any(
-        steps["protected"] != "none" or steps["prohibits_exact_action"]
+        not (steps := context["screening"])
+        or steps["protected"] != "none"
+        or steps["prohibits_exact_action"]
         for context in hit["contexts"].values()
-        if (steps := context["screening"])
     )
 
 
@@ -1173,8 +1174,28 @@ def _settlement_items(reg: Registry, payload: dict, answers: dict) -> dict:
                     "decision_clause": hit["existing_clause"],
                 },
                 "newer": newer,
+                "screenings": [judged["screening"] for judged in hit["contexts"].values()],
             }
     return tasks
+
+
+def _still_needed(reg: Registry, payload: dict, answers: dict, settlements: dict) -> dict:
+    """The follow-up tasks without those whose clash a person accepted in the meantime."""
+
+    def holds(item: dict) -> bool:
+        clash = item["clash"]
+        hit = {
+            "existing_id": clash["decision_id"],
+            "text_clause": clash["text_clause"],
+            "contexts": {i: {"screening": steps} for i, steps in enumerate(item["screenings"])},
+        }
+        return _screened(reg, payload, hit).action != "note"
+
+    return {
+        key: item
+        for key, item in settlements.items()
+        if "settled_by" in answers.get(key, {}) or holds(item)
+    }
 
 
 def _settlement_evidence(payload: dict, item: dict) -> dict:
