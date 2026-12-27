@@ -285,6 +285,7 @@ def test_a_release_report_counts_what_is_new(server, reg, keys_file):  # noqa: F
         ({"repo": "example/other"}, 403),
         ({"commit_shas": []}, 400),
         ({"commit_shas": ["abc1234"]}, 400),
+        ({"commit_shas": [f"{MERGE}\n"]}, 400),
         ({"commit_shas": [MERGE] * 1001}, 400),
         ({"deployed_at": "yesterday"}, 400),
         ({"deployed_at": "1970-01-01T00:00:00Z"}, 400),

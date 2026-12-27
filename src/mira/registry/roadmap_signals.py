@@ -13,18 +13,21 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Iterable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import Any
 
 from mira.registry import roadmap_inherit
 from mira.registry import roadmap_state as rs
 from mira.registry.db import RegistryDB
+from mira.registry.roadmap_import import LOCK_KEY, LOCK_WAIT_SECONDS
 from mira.registry.service import _work_status_sql
 from mira.registry.tables import work_key
 
 logger = logging.getLogger(__name__)
 
 _IN_BATCH = 500
+_FORK = "fork"
 _BRANCH_KEY = re.compile(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9]*-\d+(?![A-Za-z0-9])")
 _PR_URL = re.compile(r"^https://github\.com/([\w.-]+/[\w.-]+)/pull/([1-9]\d{0,9})/?$")
 
@@ -42,6 +45,14 @@ class Links:
         return [rs.Pull(p["state"], p["deployed_at"]) for p in self.pulls]
 
 
+def _serial(db: RegistryDB) -> AbstractContextManager[None]:
+    """One writer at a time, with loads and roadmap writes. A shipment is permanent,
+    so no link may change between reading an item's pull requests and stamping it."""
+    return db.transaction_holding(
+        "SELECT pg_advisory_xact_lock(?)", (LOCK_KEY,), seconds=LOCK_WAIT_SECONDS
+    )
+
+
 def _select(db: RegistryDB, sql: str, values: Iterable[Any], params: tuple = ()) -> list[tuple]:
     """``sql`` holds ``{marks}`` for an IN list; ``params`` come before it."""
     out: list[tuple] = []
@@ -53,7 +64,9 @@ def _select(db: RegistryDB, sql: str, values: Iterable[Any], params: tuple = ())
     return out
 
 
-def own_works(db: RegistryDB, items: dict[str, str]) -> dict[str, set[str]]:
+def own_works(
+    db: RegistryDB, items: dict[str, str], marked: dict[str, set[str]]
+) -> dict[str, set[str]]:
     """Each item's own work: the linked, and what a ticket body names."""
     works: dict[str, set[str]] = {row_id: set() for row_id in items}
     for row_id, work in _select(
@@ -61,7 +74,7 @@ def own_works(db: RegistryDB, items: dict[str, str]) -> dict[str, set[str]]:
     ):
         works[row_id].add(work)
     ids = {name: row_id for row_id, name in items.items()}
-    for work, names in roadmap_inherit.marked_work(db).items():
+    for work, names in marked.items():
         for name in names & ids.keys():
             works[ids[name]].add(work)
     return works
@@ -80,8 +93,9 @@ def links(
     if not items:
         return {}
     if works is None:
-        own = own_works(db, items)
-        below = roadmap_inherit.inherited(db, own)
+        marked = roadmap_inherit.marked_work(db)
+        own = own_works(db, items, marked)
+        below = roadmap_inherit.inherited(db, own, marked)
         works = {row_id: own[row_id] | below[row_id].keys() for row_id in items}
     every = set().union(*works.values()) if works else set()
     status = _work_status_sql("w.")
@@ -112,7 +126,7 @@ def links(
         for number, url, state, deployed_at in _select(
             db,
             "SELECT pr_number, url, state, deployed_at FROM roadmap_pull_requests "
-            "WHERE repo = ? AND pr_number IN ({marks})",
+            "WHERE state <> 'fork' AND repo = ? AND pr_number IN ({marks})",
             numbers,
             (repo,),
         ):
@@ -159,11 +173,12 @@ def links(
 
 
 def settle(db: RegistryDB, now: float) -> int:
-    """Mark released pull requests, then stamp each item that has shipped. Returns how many.
+    """Mark released pull requests, then stamp each item that has shipped. Returns how many."""
+    with _serial(db):
+        return _settle(db, now)
 
-    Call it after the write that brought a new fact has committed: of two facts
-    that arrive at once, the later caller then sees both.
-    """
+
+def _settle(db: RegistryDB, now: float) -> int:
     with db.transaction():
         db.execute(
             "UPDATE roadmap_pull_requests SET deployed_at = "
@@ -189,16 +204,9 @@ def settle(db: RegistryDB, now: float) -> int:
         for row_id, found in links(db, items, now).items()
         if (at := rs.released_at(found.facts()))
     }
-    stamped = 0
-    with db.transaction():
-        for row_id, at in sorted(released.items()):
-            if db.execute("SELECT 1 FROM roadmap_items WHERE id = ? AND shipped_at = 0", [row_id]):
-                db.execute(
-                    "UPDATE roadmap_items SET shipped_at = ? WHERE id = ? AND shipped_at = 0",
-                    [at, row_id],
-                )
-                stamped += 1
-    return stamped
+    for row_id, at in sorted(released.items()):
+        db.execute("UPDATE roadmap_items SET shipped_at = ? WHERE id = ?", [at, row_id])
+    return len(released)
 
 
 # ── facts arriving ───────────────────────────────────────────────────
@@ -236,8 +244,8 @@ def _store_pull(
     if state == rs.PULL_MERGED:
         db.execute(
             "UPDATE roadmap_pull_requests SET state = ?, merge_sha = ?, merged_at = ?, "  # noqa: S608
-            f"updated_at = ? WHERE {where} AND state <> ?",
-            [state, merge_sha.lower(), merged_at, now, repo, number, rs.PULL_MERGED],
+            f"updated_at = ? WHERE {where} AND state NOT IN (?, ?)",
+            [state, merge_sha.lower(), merged_at, now, repo, number, rs.PULL_MERGED, _FORK],
         )
         # A merge report may have given a short SHA, which no release matches.
         sha = merge_sha.lower()
@@ -251,9 +259,9 @@ def _store_pull(
             )
         return
     held = (
-        [rs.PULL_MERGED]
+        [rs.PULL_MERGED, _FORK]
         if reopened or state == rs.PULL_CLOSED
-        else [rs.PULL_MERGED, rs.PULL_CLOSED]
+        else [rs.PULL_MERGED, rs.PULL_CLOSED, _FORK]
     )
     marks = ", ".join("?" for _ in held)
     db.execute(
@@ -276,10 +284,12 @@ def observe_pull(
     body: str | None = None,
     merge_sha: str = "",
     merged_at: float | None = None,
+    revised_at: float = 0.0,
 ) -> None:
-    """One pull request as a webhook event shows it. Its branch and body links follow it."""
+    """One pull request as a webhook event shows it. Its branch and body links follow it,
+    unless a later revision (``revised_at``) has already been read."""
     repo = repo.lower()
-    with db.transaction():
+    with _serial(db):
         _store_pull(
             db,
             now,
@@ -291,20 +301,39 @@ def observe_pull(
             merged_at=merged_at or 0.0,
             reopened=action == "reopened",
         )
-        found = [("branch", "work", work_key(k)) for k in _BRANCH_KEY.findall(branch)]
-        replaced = ["branch"]
-        if body is not None:
-            found += [("body", "item", name) for name in roadmap_inherit.marked_items(body)]
-            replaced.append("body")
-        marks = ", ".join("?" for _ in replaced)
-        db.execute(
-            "DELETE FROM roadmap_pr_refs WHERE repo = ? AND pr_number = ? "  # noqa: S608
-            f"AND origin IN ({marks})",
-            [repo, number, *replaced],
-        )
-        for origin, kind, ref in found:
-            _add_ref(db, repo, number, kind, ref, origin)
+        read = db.execute(
+            "SELECT refs_at FROM roadmap_pull_requests WHERE repo = ? AND pr_number = ?",
+            [repo, number],
+        )[0][0]
+        if revised_at >= read:
+            replaced = ["branch"] if body is None else ["branch", "body"]
+            found = [("branch", "work", work_key(k)) for k in _BRANCH_KEY.findall(branch)]
+            if body is not None:
+                found += [("body", "item", n) for n in roadmap_inherit.marked_items(body)]
+            db.execute(
+                "UPDATE roadmap_pull_requests SET refs_at = ? WHERE repo = ? AND pr_number = ?",
+                [revised_at, repo, number],
+            )
+            marks = ", ".join("?" for _ in replaced)
+            db.execute(
+                "DELETE FROM roadmap_pr_refs WHERE repo = ? AND pr_number = ? "  # noqa: S608
+                f"AND origin IN ({marks})",
+                [repo, number, *replaced],
+            )
+            for origin, kind, ref in found:
+                _add_ref(db, repo, number, kind, ref, origin)
     settle(db, now)
+
+
+def observe_fork(db: RegistryDB, now: float, repo: str, number: int) -> None:
+    """A pull request from another repository. A merge report cannot make it count."""
+    repo = repo.lower()
+    with _serial(db):
+        _store_pull(db, now, repo, number, state=rs.PULL_OPEN)
+        db.execute(
+            "UPDATE roadmap_pull_requests SET state = ? WHERE repo = ? AND pr_number = ?",
+            [_FORK, repo, number],
+        )
 
 
 def observe_merge(
@@ -319,7 +348,7 @@ def observe_merge(
 ) -> None:
     """A merge a CI job reported. Its sessions say what the pull request belongs to."""
     repo = repo.lower()
-    with db.transaction():
+    with _serial(db):
         _store_pull(
             db,
             now,
@@ -330,16 +359,42 @@ def observe_merge(
             merge_sha=merge_sha,
             merged_at=merged_at or 0.0,
         )
-        for ticket, item in _select(
+        # Items a session had already named for this pull request.
+        named = {
+            r[0]
+            for r in db.execute(
+                "SELECT ref FROM roadmap_pr_refs WHERE repo = ? AND pr_number = ? "
+                "AND kind = 'item' AND origin = 'session'",
+                [repo, number],
+            )
+        }
+        for ticket, item, session_repo, platform, pr in _select(
             db,
-            "SELECT ticket, roadmap_item FROM registry_agent_sessions WHERE id IN ({marks})",
+            "SELECT ticket, roadmap_item, repo, repo_platform, pr "
+            "FROM registry_agent_sessions WHERE id IN ({marks})",
             session_ids,
         ):
+            if session_repo.lower() != repo or platform not in ("", "github"):
+                continue
+            # A session that has moved on says nothing about this pull request.
+            said = _pull_named(pr, repo)
+            if (said and said != (repo, number)) or (named and item and item not in named):
+                continue
             if work_key(ticket):
                 _add_ref(db, repo, number, "work", work_key(ticket), "session")
             if item:
                 _add_ref(db, repo, number, "item", item, "session")
     settle(db, now)
+
+
+def _pull_named(pr: str, repo: str) -> tuple[str, int] | None:
+    """The pull request a session's ``pr`` names: a GitHub URL, or a number in ``repo``."""
+    if url := _PR_URL.match(pr.strip()):
+        return url[1].lower(), int(url[2])
+    number = pr.strip().lstrip("#")
+    if repo and number.isdecimal() and 0 < int(number) < 2**31:
+        return repo.lower(), int(number)
+    return None
 
 
 def note_session(db: RegistryDB, now: float, *, item: str, ticket: str, repo: str, pr: str) -> None:
@@ -352,9 +407,8 @@ def note_session(db: RegistryDB, now: float, *, item: str, ticket: str, repo: st
     )
     if not found:
         return
-    pull = _PR_URL.match(pr.strip())
-    number = pr.strip().lstrip("#")
-    with db.transaction():
+    pull = _pull_named(pr, repo)
+    with _serial(db):
         if work := work_key(ticket):
             db.execute(
                 "INSERT INTO roadmap_work_links (id, item_id, work_id, origin, linked_at) "
@@ -362,9 +416,7 @@ def note_session(db: RegistryDB, now: float, *, item: str, ticket: str, repo: st
                 [f"rdw_{found[0][0]}_{work}", found[0][0], work, now],
             )
         if pull:
-            _add_ref(db, pull[1].lower(), int(pull[2]), "item", item, "session")
-        elif repo and number.isdecimal() and 0 < int(number) < 2**31:
-            _add_ref(db, repo.lower(), int(number), "item", item, "session")
+            _add_ref(db, *pull, "item", item, "session")
     settle(db, now)
 
 
@@ -375,7 +427,7 @@ def observe_deploy(
     repo = repo.lower()
     commits = sorted({s.lower() for s in shas})
     released = "SELECT COUNT(*) FROM roadmap_pull_requests WHERE repo = ? AND deployed_at <> 0"
-    with db.transaction():
+    with _serial(db):
         known = _select(
             db,
             "SELECT sha FROM roadmap_deploys WHERE repo = ? AND sha IN ({marks})",
@@ -389,8 +441,8 @@ def observe_deploy(
                 [repo, sha, deployed_at],
             )
         before = db.execute(released, [repo])[0][0]
-    shipped = settle(db, now)
-    after = db.execute(released, [repo])[0][0]
+        shipped = settle(db, now)
+        after = db.execute(released, [repo])[0][0]
     return {
         "commits": len(commits) - len(known),
         "pull_requests": after - before,

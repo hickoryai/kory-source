@@ -3,7 +3,9 @@
 -- roadmap item a session names. Times are epoch seconds (0 = none). No state is
 -- stored here: roadmap_state works it out from these facts.
 
--- One pull request. repo is owner/name in lower case. state: open, merged, closed.
+-- One pull request. repo is owner/name in lower case. state: open, merged, closed,
+-- or fork (from another repository: never counted). refs_at is the GitHub revision
+-- its branch and body links were read from.
 CREATE TABLE IF NOT EXISTS roadmap_pull_requests (
     repo TEXT NOT NULL,
     pr_number BIGINT NOT NULL,
@@ -13,6 +15,7 @@ CREATE TABLE IF NOT EXISTS roadmap_pull_requests (
     merged_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     deployed_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     updated_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    refs_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     PRIMARY KEY (repo, pr_number)
 );
 

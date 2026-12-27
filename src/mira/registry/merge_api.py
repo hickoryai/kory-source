@@ -149,13 +149,13 @@ def _deploy_payload(body: Any) -> dict[str, Any] | str:
     if not isinstance(body, dict):
         return "the body must be a JSON object"
     repo = body.get("repo")
-    if not isinstance(repo, str) or not _REPO.match(repo):
+    if not isinstance(repo, str) or not _REPO.fullmatch(repo):
         return "repo must be owner/name"
     shas = body.get("commit_shas")
     if (
         not isinstance(shas, list)
         or not 0 < len(shas) <= MAX_DEPLOY_COMMITS
-        or not all(isinstance(s, str) and _FULL_SHA.match(s) for s in shas)
+        or not all(isinstance(s, str) and _FULL_SHA.fullmatch(s) for s in shas)
     ):
         return f"commit_shas must be a list of 1 to {MAX_DEPLOY_COMMITS} full commit SHAs"
     from mira.registry.realization import merge_time

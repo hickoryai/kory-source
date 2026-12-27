@@ -111,7 +111,13 @@ def _roadmap_pull(registry: Any, repo: str, payload: dict[str, Any]) -> None:
     head = pr.get("head") or {}
     head_repo = (head.get("repo") or {}).get("full_name") or ""
     number = pr.get("number")
-    if not repo or head_repo.lower() != repo.lower() or not isinstance(number, int):
+    if not repo or not isinstance(number, int):
+        return
+    if head_repo.lower() != repo.lower():
+        try:
+            roadmap_signals.observe_fork(registry.db, registry.clock(), repo, number)
+        except Exception as exc:
+            logger.warning("Roadmap skipped a fork pull request: %s", type(exc).__name__)
         return
     merged = bool(pr.get("merged"))
     closed = pr.get("state") == "closed" or payload.get("action") == "closed"
@@ -128,6 +134,7 @@ def _roadmap_pull(registry: Any, repo: str, payload: dict[str, Any]) -> None:
             body=pr.get("body") or "",
             merge_sha=(pr.get("merge_commit_sha") or "") if merged else "",
             merged_at=merge_time(pr.get("merged_at")),
+            revised_at=merge_time(pr.get("updated_at")) or 0.0,
         )
     except Exception as exc:
         logger.warning("Roadmap skipped a pull request event: %s", type(exc).__name__)
@@ -153,18 +160,16 @@ def observe_merge(payload: dict[str, Any], registry: Any = None) -> dict[str, An
     if payload.get("pr_number"):
         from mira.registry import roadmap_signals
 
-        try:
-            roadmap_signals.observe_merge(
-                registry.db,
-                registry.clock(),
-                payload["repo"],
-                payload["pr_number"],
-                merge_sha=payload["merge_sha"],
-                merged_at=payload.get("merged_at"),
-                session_ids=payload.get("session_ids") or (),
-            )
-        except Exception as exc:  # The merge is applied; only the Roadmap misses it.
-            logger.warning("Roadmap skipped a reported merge: %s", type(exc).__name__)
+        # A failure reaches the caller, whose retry is safe: the merge above is applied once.
+        roadmap_signals.observe_merge(
+            registry.db,
+            registry.clock(),
+            payload["repo"],
+            payload["pr_number"],
+            merge_sha=payload["merge_sha"],
+            merged_at=payload.get("merged_at"),
+            session_ids=payload.get("session_ids") or (),
+        )
     logger.info(
         "Registry merge observed: %s %s -> %s at %s (pr %s): %d changed by %s",
         payload["repo"],

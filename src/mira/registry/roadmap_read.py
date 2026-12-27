@@ -26,7 +26,7 @@ from mira.registry import access as _access
 from mira.registry import roadmap_inherit
 from mira.registry import roadmap_signals as signals
 from mira.registry import roadmap_state as rs
-from mira.registry.access import AccessContext
+from mira.registry.access import AccessContext, current_policy
 from mira.registry.db import RegistryDB
 from mira.registry.model import NotFound
 from mira.registry.repository_scope import disabled_repositories, record_visible
@@ -467,8 +467,9 @@ class View:
         self._map_links(db, ids)
         work = child("roadmap_work_links", "work_id, linked_at", ("work", "linked_at"))
         names_of = {r["id"]: f"{r['road_key']}/{r['key']}" for r in rows}
-        own = signals.own_works(db, names_of)
-        inherited = roadmap_inherit.inherited(db, own)
+        marked = roadmap_inherit.marked_work(db)
+        own = signals.own_works(db, names_of, marked)
+        inherited = roadmap_inherit.inherited(db, own, marked)
         linked = signals.links(
             db, names_of, self.now, {i: own[i] | inherited[i].keys() for i in ids}
         )
@@ -523,7 +524,7 @@ class View:
                     proposed=bool(r["proposed"]),
                     exit_sentence=r["exit"],
                     milestone=r["milestone"],
-                    shipped_on=self._day(r["shipped"] or rs.released_at(found.facts())),
+                    shipped_on=self._day(r["shipped"]),
                     in_flight=rs.in_flight(found.ticket_flying, found.session, found.facts()),
                     brief=brief,
                     conversations=talks,
@@ -1345,6 +1346,10 @@ def _pull_rows(
             ("id",),
         )
     }
+    # A pull request has no corpus of its own: under a corpus policy, only a
+    # reader of the corpus sees any.
+    if current_policy() is not None and not access.has_corpus:
+        pulls = []
     disabled = disabled_repositories()
     rows, under = [], {t["ticket"].lower(): [] for t in tickets}
     for pull in pulls:

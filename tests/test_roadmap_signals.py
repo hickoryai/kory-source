@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import pytest
 
-from mira.registry import Actor, roadmap_read, roadmap_signals, roadmap_state
+from mira.registry import Actor, access, roadmap_read, roadmap_signals, roadmap_state
 from mira.registry.agent_network import AgentNetwork
 from mira.registry.realization import observe_github, observe_merge
-from tests.registry_policy import reader
+from tests.registry_policy import policy, reader
 from tests.test_roadmap import (  # noqa: F401 - ``reg`` is a fixture
     NOW,
     add,
@@ -66,7 +66,7 @@ def shipped_at(reg, key: str = ITEM) -> float:
 
 
 def pull(reg, number=7, *, action="opened", repo=REPO, head=None, branch="pat/LIB-900-cards",
-         body="", merged=False, closed=False, sha=SHA) -> None:  # fmt: skip
+         body="", merged=False, closed=False, sha=SHA, updated=None) -> None:  # fmt: skip
     payload = {
         "action": action,
         "repository": {"full_name": repo},
@@ -75,6 +75,7 @@ def pull(reg, number=7, *, action="opened", repo=REPO, head=None, branch="pat/LI
             "html_url": f"https://github.com/{repo}/pull/{number}",
             "head": {"ref": branch, "repo": {"full_name": head or repo}},
             "body": body,
+            "updated_at": updated,
             "state": "closed" if closed or merged else "open",
             "merged": merged,
             "merge_commit_sha": sha if merged else None,
@@ -261,6 +262,13 @@ def test_a_switched_off_repository_is_not_named_in_the_packet(lib, monkeypatch):
 
     (ticket,) = [t for t in packet()["tickets"] if t["ticket"] == TICKET]
     assert [(p["number"], p["state"]) for p in ticket["pull_requests"]] == [(7, "open")]
+    # Under a corpus policy, only a reader of the corpus sees pull requests.
+    with policy():
+        (mine,) = [t for t in packet()["tickets"] if t["ticket"] == TICKET]
+        assert [p["number"] for p in mine["pull_requests"]] == [7]
+        denied = roadmap_read.packet(view_of(lib), ITEM, access.DENIED, {})["parts"][5]["content"]
+        assert denied["pull_requests"] == []
+        assert all(not t["pull_requests"] for t in denied["tickets"])
     monkeypatch.setattr(roadmap_read, "record_visible", lambda obj, disabled=None: False)
     assert all(not t["pull_requests"] for t in packet()["tickets"])
     assert state(lib).state == roadmap_state.BUILDING
@@ -311,3 +319,108 @@ def test_a_full_merge_sha_replaces_a_reported_short_one(lib):
     merge(lib)
     deploy(lib, SHA)
     assert shipped_at(lib) == at("2031-04-19")
+
+
+def reported_merge(reg, number=12, *sessions) -> None:
+    observe_merge(
+        {
+            "repo": REPO,
+            "target_branch": "main",
+            "merge_sha": SHA,
+            "pr_number": number,
+            "session_ids": list(sessions),
+        },
+        registry=reg,
+    )
+
+
+def session(reg, **fields) -> dict:
+    net = AgentNetwork(reg.db, clock=reg.clock)
+    who = Actor("agent", "box-1", owner="pat@example.com")
+    said = net.register(who, fields)
+    return {"session_id": said["session_id"], "lease": said["lease"]}
+
+
+def test_a_merge_report_cannot_make_a_fork_pull_request_count(lib):
+    held = session(lib, roadmap_item=NAME, repo=REPO)
+    pull(lib, 12, head="someone/library")
+    reported_merge(lib, 12, held["session_id"])
+    deploy(lib, SHA)
+    assert shipped_at(lib) == 0
+    assert view_of(lib).pulls[ITEM] == []
+
+
+def test_a_merge_report_ignores_another_repositorys_session(lib):
+    held = session(lib, roadmap_item=NAME, repo="example/other")
+    reported_merge(lib, 12, held["session_id"])
+    deploy(lib, SHA)
+    assert shipped_at(lib) == 0
+
+
+@pytest.mark.parametrize("pr", ["#12", ""])
+def test_a_merge_report_does_not_follow_a_session_to_its_next_item(lib, pr):
+    held = session(lib, roadmap_item=NAME, repo=REPO, pr=pr or "#12")
+    net = AgentNetwork(lib.db, clock=lib.clock)
+    who = Actor("agent", "box-1", owner="pat@example.com")
+    net.renew(who, {**held, "roadmap_item": "library/dl-shelf", "pr": pr and "#99"})
+    reported_merge(lib, 12, held["session_id"])
+    deploy(lib, SHA)
+    assert view_of(lib).pulls["dl-shelf"] == []
+    assert shipped_at(lib, "dl-shelf") == 0
+
+
+def test_a_renewal_that_adds_the_repository_resolves_the_number(lib):
+    held = session(lib, roadmap_item=NAME, pr="#7")
+    net = AgentNetwork(lib.db, clock=lib.clock)
+    net.renew(Actor("agent", "box-1", owner="pat@example.com"), {**held, "repo": REPO})
+    pull(lib, branch="tidy")
+    assert [p["number"] for p in view_of(lib).pulls[ITEM]] == [7]
+
+
+def test_an_old_delivery_does_not_bring_back_a_removed_link(lib):
+    marker = f"Roadmap-Item: {NAME}"
+    early, later = "2031-04-01T00:00:00Z", "2031-04-02T00:00:00Z"
+    pull(lib, branch="tidy", body=marker, updated=early)
+    pull(lib, branch="tidy", body="", action="edited", updated=later)
+    pull(lib, branch="tidy", body=marker, updated=early)
+    assert view_of(lib).pulls[ITEM] == []
+
+
+def test_shipped_is_shown_only_once_stored(lib):
+    pull(lib)
+    merge(lib)
+    deploy(lib, SHA)
+    link(lib)
+    assert state(lib).state != roadmap_state.SHIPPED
+    roadmap_signals.settle(lib.db, lib.clock())
+    assert state(lib).state == roadmap_state.SHIPPED
+
+
+def test_a_failed_roadmap_write_fails_the_merge_report(lib, monkeypatch):
+    def fail(*args, **kwargs):
+        raise RuntimeError("busy")
+
+    monkeypatch.setattr(roadmap_signals, "observe_merge", fail)
+    with pytest.raises(RuntimeError):
+        reported_merge(lib)
+
+
+def test_marked_bodies_are_read_once_however_deep_the_tree(lib, monkeypatch):
+    link(lib)
+    parent = TICKET.lower()
+    for key in ("LIB-904", "LIB-905", "LIB-906"):
+        work(lib, key, "Todo")
+        lib.link_work(parent, key.lower(), "parent_of", Actor("human", "pat@example.com"))
+        parent = key.lower()
+    calls = []
+    real = lib.db.execute
+
+    def spy(sql, *args):
+        calls.extend([sql] if "LOWER(body) LIKE" in sql else [])
+        return real(sql, *args)
+
+    monkeypatch.setattr(lib.db, "execute", spy)
+    item = row_id(lib, ITEM)
+    found = roadmap_signals.links(lib.db, {item: NAME}, lib.clock())
+    assert parent in found[item].works
+    assert len(calls) == 1

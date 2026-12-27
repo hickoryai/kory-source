@@ -1084,7 +1084,7 @@ class AgentNetwork:
 
         said = {**row, **changes}
         if (row["roadmap_item"] or said["roadmap_item"]) and any(
-            said[name] != row[name] for name in ("roadmap_item", "ticket", "pr")
+            said[name] != row[name] for name in ("roadmap_item", "ticket", "pr", "repo")
         ):
             return False  # ``renew`` links what the session now reports.
         if "repo" in changes or "repo_platform" in args:
@@ -1147,7 +1147,7 @@ class AgentNetwork:
             expires = self._extend(row, changes)
             if launch and "launch_request" in changes:
                 self.workstations.bind_launch(launch, row["id"])
-        if {"roadmap_item", "ticket", "pr"} & changes.keys():
+        if {"roadmap_item", "ticket", "pr", "repo"} & changes.keys():
             self._note_roadmap_item({**row, **changes})
         return self._renewed(row, expires, workstation_id, launch)
 

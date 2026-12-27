@@ -43,20 +43,23 @@ def _select(db: RegistryDB, sql: str, values: Iterable[str]) -> list[tuple]:
     return out
 
 
-def _linked(db: RegistryDB, works: Iterable[str]) -> set[str]:
+def _item_names(db: RegistryDB) -> set[str]:
+    return {
+        f"{road}/{key}"
+        for road, key in db.execute(
+            "SELECT r.roadmap_key, i.item_key FROM roadmap_items i "
+            "JOIN roadmap_roadmaps r ON r.id = i.roadmap_id WHERE i.dropped = 0"
+        )
+    }
+
+
+def _linked(
+    db: RegistryDB, works: Iterable[str], marked: dict[str, set[str]], named: set[str]
+) -> set[str]:
     """Those of ``works`` with their own link to an item, on any roadmap."""
     works = set(works)
-    marked = {work: names for work, names in marked_work(db).items() if work in works}
-    named: set[str] = set()
-    if marked:
-        named = {
-            f"{road}/{key}"
-            for road, key in db.execute(
-                "SELECT r.roadmap_key, i.item_key FROM roadmap_items i "
-                "JOIN roadmap_roadmaps r ON r.id = i.roadmap_id WHERE i.dropped = 0"
-            )
-        }
-    return {work for work, names in marked.items() if names & named} | {
+    by_body = {work for work in works if marked.get(work, set()) & named}
+    return by_body | {
         r[0]
         for r in _select(
             db,
@@ -68,13 +71,19 @@ def _linked(db: RegistryDB, works: Iterable[str]) -> set[str]:
     }
 
 
-def inherited(db: RegistryDB, own: dict[str, set[str]]) -> dict[str, dict[str, tuple[str, str]]]:
-    """For each item's own work ids: child id -> (its parent, the linked work above it)."""
+def inherited(
+    db: RegistryDB, own: dict[str, set[str]], marked: dict[str, set[str]] | None = None
+) -> dict[str, dict[str, tuple[str, str]]]:
+    """For each item's own work ids: child id -> (its parent, the linked work above it).
+
+    ``marked`` is ``marked_work``'s answer, when the caller has read it.
+    """
     out: dict[str, dict[str, tuple[str, str]]] = {item: {} for item in own}
     children: dict[str, list[str]] = {}
     linked: set[str] = set()
     pending = set().union(*own.values()) if own else set()
     seen: set[str] = set()
+    named: set[str] | None = None  # the items that exist, read once when needed
     while pending:
         seen |= pending
         found = _select(
@@ -86,7 +95,11 @@ def inherited(db: RegistryDB, own: dict[str, set[str]]) -> dict[str, dict[str, t
         for parent, child in found:
             children.setdefault(parent, []).append(child)
         below = {child for _, child in found}
-        linked |= _linked(db, below)
+        if below:
+            if named is None:
+                marked = marked_work(db) if marked is None else marked
+                named = _item_names(db) if marked else set()
+            linked |= _linked(db, below, marked, named)
         # A linked child is walked only from its own link.
         pending = below - linked - seen
     for item, works in own.items():
