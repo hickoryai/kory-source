@@ -29,7 +29,9 @@ logger = logging.getLogger(__name__)
 
 _IN_BATCH = 500
 _FORK = "fork"
-_SETTLE_TRIES = 3
+# Held to put a report by, and from the last look for one until the stamp commits.
+_INTAKE_KEY = 1652_9001
+_INTAKE = "SELECT pg_advisory_xact_lock(?)"
 _BRANCH_KEY = re.compile(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9]*-\d+(?![A-Za-z0-9])")
 _PR_URL = re.compile(r"^https://github\.com/([\w.-]+/[\w.-]+)/pull/([1-9]\d{0,9})/?$")
 
@@ -77,10 +79,13 @@ def own_works(
 ) -> dict[str, set[str]]:
     """Each item's own work: the linked, and what a ticket body names."""
     works: dict[str, set[str]] = {row_id: set() for row_id in items}
-    for row_id, work in _select(
-        db, "SELECT item_id, work_id FROM roadmap_work_links WHERE item_id IN ({marks})", items
+    for row_id, work, origin in _select(
+        db,
+        "SELECT item_id, work_id, origin FROM roadmap_work_links WHERE item_id IN ({marks})",
+        items,
     ):
-        works[row_id].add(work)
+        if origin != "session" or enabled():
+            works[row_id].add(work)
     ids = {name: row_id for row_id, name in items.items()}
     for work, names in marked.items():
         for name in names & ids.keys():
@@ -195,6 +200,15 @@ def settle(db: RegistryDB, now: float) -> int:
         return _settle(db, now)
 
 
+def _released(db: RegistryDB, items: dict[str, str], now: float) -> dict[str, float]:
+    """Item row id -> when it shipped, for those that have."""
+    return {
+        row_id: at
+        for row_id, found in links(db, items, now).items()
+        if (at := rs.released_at(found.facts()))
+    }
+
+
 def _settle(db: RegistryDB, now: float) -> int:
     if not enabled():
         return 0
@@ -219,17 +233,14 @@ def _settle(db: RegistryDB, now: float) -> int:
     }
     if not items:
         return 0
-    for _ in range(_SETTLE_TRIES):
-        released = {
-            row_id: at
-            for row_id, found in links(db, items, now).items()
-            if (at := rs.released_at(found.facts()))
-        }
-        if not db.execute("SELECT 1 FROM roadmap_pending_links LIMIT 1"):
-            break
-        _drain(db)
-    else:
-        return 0  # Reports keep arriving: the next writer stamps.
+    released = _released(db, items, now)
+    if released:
+        if db.server:
+            db.execute(_INTAKE, (_INTAKE_KEY,))
+        # One put by while this was working may hold an item back.
+        if db.execute("SELECT 1 FROM roadmap_pending_links LIMIT 1"):
+            _drain(db)
+            released = _released(db, items, now)
     for row_id, at in sorted(released.items()):
         db.execute("UPDATE roadmap_items SET shipped_at = ? WHERE id = ?", [at, row_id])
     return len(released)
@@ -429,15 +440,17 @@ def note_session(db: RegistryDB, now: float, *, item: str, ticket: str, repo: st
     holds it, the report is put by for that writer's successor to link.
     """
     with db.transaction():
-        if not _try_lock(db):
-            db.execute(
-                "INSERT INTO roadmap_pending_links (id, item, ticket, repo, pr, linked_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                [uuid.uuid4().hex, item, ticket, repo, pr, now],
-            )
+        if _try_lock(db):
+            _link_session(db, now, item, ticket, repo, pr)
+            _settle(db, now)
             return
-        _link_session(db, now, item, ticket, repo, pr)
-        _settle(db, now)
+    # Only a stamp in progress holds this, for as long as it takes to commit.
+    with db.transaction_holding(_INTAKE, (_INTAKE_KEY,)):
+        db.execute(
+            "INSERT INTO roadmap_pending_links (id, item, ticket, repo, pr, linked_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [uuid.uuid4().hex, item, ticket, repo, pr, now],
+        )
 
 
 def _drain(db: RegistryDB) -> None:
@@ -458,7 +471,7 @@ def _link_session(db: RegistryDB, at: float, item: str, ticket: str, repo: str, 
     )
     if not found:
         return
-    if enabled() and (work := work_key(ticket)):
+    if work := work_key(ticket):
         db.execute(
             "INSERT INTO roadmap_work_links (id, item_id, work_id, origin, linked_at) "
             "VALUES (?, ?, ?, 'session', ?) ON CONFLICT (item_id, work_id) DO NOTHING",

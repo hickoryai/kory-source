@@ -562,8 +562,8 @@ def test_a_report_put_by_while_settling_is_read_before_the_stamp(lib, monkeypatc
             )
         return found
 
-    monkeypatch.setattr(roadmap_signals, "links", racing)
     merge(lib)
+    monkeypatch.setattr(roadmap_signals, "links", racing)
     deploy(lib, SHA)
     assert shipped_at(lib) == 0
 
@@ -580,3 +580,14 @@ def test_the_switch_leaves_status_to_tickets(lib, monkeypatch):
     monkeypatch.delenv("KORY_SOURCE_ROADMAP_SIGNALS")
     roadmap_signals.settle(lib.db, lib.clock())
     assert state(lib).state == roadmap_state.SHIPPED
+
+
+def test_a_ticket_reported_while_off_counts_once_on(lib, monkeypatch):
+    work(lib, TICKET, "In Progress")
+    monkeypatch.setenv("KORY_SOURCE_ROADMAP_SIGNALS", "off")
+    session(lib, roadmap_item=NAME, ticket=TICKET, repo=REPO)
+    assert TICKET.lower() not in view_of(lib).work[ITEM]
+    assert state(lib).state == roadmap_state.BRIEFED
+    monkeypatch.delenv("KORY_SOURCE_ROADMAP_SIGNALS")
+    assert TICKET.lower() in view_of(lib).work[ITEM]
+    assert state(lib).state == roadmap_state.BUILDING

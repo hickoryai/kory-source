@@ -40,13 +40,13 @@ def marked_work(db: RegistryDB) -> dict[str, set[str]]:
     return {work: names for work, body in found if (names := marked_items(body))}
 
 
-def _select(db: RegistryDB, sql: str, values: Iterable[str]) -> list[tuple]:
-    """``sql`` holds ``{marks}`` for an IN list."""
+def _select(db: RegistryDB, sql: str, values: Iterable[str], before: tuple = ()) -> list[tuple]:
+    """``sql`` holds ``{marks}`` for an IN list; ``before`` are the parameters ahead of it."""
     ordered = sorted(set(values))
     out: list[tuple] = []
     for start in range(0, len(ordered), _IN_BATCH):
         batch = ordered[start : start + _IN_BATCH]
-        out += db.execute(sql.format(marks=", ".join("?" for _ in batch)), batch)
+        out += db.execute(sql.format(marks=", ".join("?" for _ in batch)), [*before, *batch])
     return out
 
 
@@ -72,8 +72,9 @@ def _linked(
             db,
             "SELECT l.work_id FROM roadmap_work_links l "
             "JOIN roadmap_items i ON i.id = l.item_id "
-            "WHERE i.dropped = 0 AND l.work_id IN ({marks})",
+            "WHERE i.dropped = 0 AND l.origin <> ? AND l.work_id IN ({marks})",
             works,
+            ("" if signals_enabled() else "session",),
         )
     }
 
