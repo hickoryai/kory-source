@@ -394,8 +394,9 @@ wrappers differently from its parent. A move behind `env`, `nice`,
 is. So after `env cd DIR; rm hook.py` the guard checks `hook.py` in the folder before the `cd`,
 not in `DIR`. It also follows a folder change inside `eval` when the shell runs that `eval`
 itself. After a certain move, it checks later relative paths in the destination directory.
-If the move may fail or may be skipped, it also checks the starting directory. It follows
-explicit logical and physical `cd` modes and checks both destinations when a symlink and a
+If the move may fail or may be skipped, it also checks the starting directory. This
+includes conditional branches and loop bodies that may never run. It follows explicit
+logical and physical `cd` modes and checks both destinations when a symlink and a
 parent component make the mode matter and the mode is unknown. It also accounts for Bash
 using a physical destination when a logical move would fail. Changes inside
 a background `eval` or a non-final pipeline stage stay in that stage. The guard skips changes

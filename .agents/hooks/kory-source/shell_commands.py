@@ -108,6 +108,8 @@ class Command:
         self.fed: Command | None = None  # Holds the input redirect of its group.
         self.onto: Command | None = None  # Holds the output redirects of its group.
         self.conditional: list[_Conditional] = []
+        self.if_ends: list[tuple[tuple[int, ...], object]] = []
+        self.negated = False
         self.subshells: list[tuple[int, ...]] = []  # Parents of real subshells opening here.
 
 
@@ -155,6 +157,8 @@ class _Reader:
         self.operands: dict[tuple[tuple[int, ...], int], _Operand] = {}
         self.if_bodies: dict[tuple[tuple[int, ...], int], _Operand] = {}
         self.if_blocks: dict[tuple[tuple[int, ...], int], object] = {}
+        self.elif_blocks: dict[tuple[tuple[int, ...], int], _Operand] = {}
+        self.loop_blocks: dict[tuple[tuple[int, ...], int], str] = {}
 
     def open(self, end: str, concurrent_first: int) -> None:
         self.parts.append(
@@ -231,16 +235,33 @@ class _Reader:
             if keyword in _CLOSES or keyword in ("then", "elif", "else"):
                 self.finish_operand(self.operands.pop(context, None))
                 self.finish_operand(self.if_bodies.pop(context, None))
+            if keyword in ("elif", "else", "fi"):
+                self.finish_operand(self.elif_blocks.pop(context, None))
+            if keyword == "elif" and context in self.if_blocks:
+                self.elif_blocks[context] = _Operand(
+                    keyword, self.command_start, self.if_blocks[context]
+                )
             if keyword in ("then", "else") and context in self.if_blocks:
                 self.if_bodies[context] = _Operand(
                     keyword, self.command_start, self.if_blocks[context]
                 )
             if keyword == "fi":
-                self.if_blocks.pop(context, None)
+                branch = self.if_blocks.pop(context, None)
+                if branch is not None:
+                    last.if_ends.append((self.group, branch))
+            if keyword == "done":
+                self.loop_blocks.pop(context, None)
             self.blocks += words[0] in _OPENS
             self.blocks -= words[0] in _CLOSES and self.blocks > 0
             if keyword == "if":
                 self.if_blocks[self.group, self.blocks] = object()
+            if keyword in ("while", "until"):
+                self.loop_blocks[self.group, self.blocks] = keyword
+            if keyword == "do" and context in self.loop_blocks:
+                self.finish_operand(self.operands.pop(context, None))
+                self.if_bodies[context] = _Operand(self.loop_blocks[context], self.command_start)
+            if keyword == "!":
+                last.negated = not last.negated
             if words[0] in _BLOCKS:
                 self.open(_BLOCKS[words[0]], self.command_start)
             self.close(words[0])
@@ -338,6 +359,7 @@ class _Reader:
                     for control in command.conditional
                 ]
                 command.subshells = [(*group, *parent) for parent in command.subshells]
+                command.if_ends = [((*group, *owner), branch) for owner, branch in command.if_ends]
                 command.pipe = command.pipe or object()  # Its output becomes a word.
             self.done += commands
             return self.made(commands)
@@ -1022,26 +1044,30 @@ def _steps(
                 continue
             state.resume_at = 0
             if budget is not None:
-                for control in command.conditional:
+                for control in sorted(command.conditional, key=lambda control: -control.length):
                     status = state.move_status.get(control.owner)
-                    if control.operator == "then" and control.branch is not None:
-                        state.if_status.pop(control.branch, None)
-                        if status is not None:
-                            state.if_status[control.branch] = status
-                    if control.operator == "else":
+                    if control.operator in ("elif", "else"):
                         status = state.if_status.get(control.branch)
                     relevant = dynamic or (keep_end and not control.owner)
                     relevant = relevant or last_target.get(control.owner, -1) > index
-                    skip_on_success = control.operator in ("||", "else")
-                    if relevant and status is skip_on_success:
+                    skip_on_success = control.operator in ("||", "elif", "else", "until")
+                    may_skip = status is skip_on_success or (
+                        status is None and control.operator in ("then", "while", "until")
+                    )
+                    if relevant and may_skip:
                         # Keep the original interpretation alongside the short-circuited one.
                         budget.fork()
                         bypassed = state.fork()
                         bypassed.resume_at = index + control.length
+                        if control.operator == "then":
+                            bypassed.if_status.setdefault(control.branch, False)
                         successors.append(bypassed)
+                    if control.operator in ("then", "else"):
+                        state.if_status[control.branch] = True
                 for parent in command.subshells:
                     state.move_status.pop(parent, None)
-            state.move_status.pop(command.group, None)
+            if not command.if_ends:
+                state.move_status.pop(command.group, None)
             found.extend(
                 _read_step(
                     command,
@@ -1056,6 +1082,11 @@ def _steps(
                     successors,
                 )
             )
+        for state in successors:
+            if state.resume_at <= index + 1:
+                for owner, branch in command.if_ends:
+                    if state.if_status.pop(branch, None) is False:
+                        state.move_status[owner] = True
         if len(successors) > 1:
             states = list({state.key(): state for state in successors}.values())
         else:
@@ -1157,8 +1188,8 @@ def _read_step(
             budget.fork()
             stayed = state.fork()
             if uncertain_wrapper:
-                stayed.move_status[command.group] = False
-                state.move_status[command.group] = True
+                stayed.move_status[command.group] = command.negated
+                state.move_status[command.group] = not command.negated
             successors.append(stayed)
         pasts[command.group] = (here, stack)
         certain.move(command, words, back)
@@ -1200,7 +1231,7 @@ def _read_step(
             ):
                 successors.pop()
             if uncertain_wrapper:
-                state.move_status[command.group] = False
+                state.move_status[command.group] = command.negated
             for end in ends:
                 if end != initial:
                     budget.fork()
@@ -1212,7 +1243,7 @@ def _read_step(
                         else (True if uncertain_wrapper else None)
                     )
                     if status is not None:
-                        moved.move_status[command.group] = status
+                        moved.move_status[command.group] = status != command.negated
                     if end._replace(move_succeeded=None) != initial:
                         moved.folders[command.group], moved.pasts[command.group] = (
                             end.folder,

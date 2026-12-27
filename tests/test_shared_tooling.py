@@ -1396,6 +1396,56 @@ def test_wrapped_eval_moves_keep_the_start_when_shells_differ(saved_rules, tmp_p
     }
 
 
+@pytest.mark.parametrize(
+    ("condition", "body"),
+    [
+        ("command cd ./scratch", "while"),
+        ("! command cd ./scratch", "until"),
+    ],
+)
+def test_directory_analysis_keeps_the_path_where_a_loop_never_runs(
+    saved_rules, tmp_path, condition, body
+):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "work").mkdir()
+    (tmp_path / "work").mkdir()
+    text = f"{body} {condition}; do cd ./work; break; done; printf data > notes.txt"
+    found = saved_rules.operations(text, str(tmp_path))
+    assert str(tmp_path) in {os.path.normpath(folder) for _, _, folder in found}
+
+
+def test_completed_if_readings_do_not_accumulate(saved_rules, tmp_path):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    text = f"if command cd '{scratch}'; then :; fi; " * 10 + "printf data > notes.txt"
+    found = saved_rules.operations(text, str(tmp_path))
+    assert {os.path.normpath(folder) for _, _, folder in found} == {
+        str(tmp_path),
+        str(scratch),
+    }
+
+
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        ("if command cd '{scratch}'; then :; elif cd '{other}'; then :; fi", "scratch"),
+        ("! command cd '{scratch}' && cd '{other}'", "scratch"),
+        ("if command cd '{scratch}'; then cd '{other}'; fi || cd '{other}'", "."),
+    ],
+)
+def test_conditionals_keep_the_directory_when_a_later_move_is_skipped(
+    saved_rules, tmp_path, script, expected
+):
+    scratch = tmp_path / "scratch"
+    other = tmp_path / "other"
+    scratch.mkdir()
+    other.mkdir()
+    text = script.format(scratch=scratch, other=other) + "; printf data > notes.txt"
+    found = saved_rules.operations(text, str(tmp_path))
+    assert str(tmp_path / expected) in {os.path.normpath(folder) for _, _, folder in found}
+
+
 def test_eval_keeps_both_paths_after_an_opaque_command(saved_rules, tmp_path):
     (tmp_path / "scratch").mkdir()
     text = "unknown-program; eval 'cd ./scratch'; printf data > output.txt"
