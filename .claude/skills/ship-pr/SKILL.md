@@ -59,7 +59,9 @@ repository's default branch.
      `bar=outage-waiver` and zero Blockers.
    - Use the verdict's full `head=` sha for the final review read and the merge.
      For an outage waiver, add `--outage --report` to that read, so any Blocker on
-     the head still blocks.
+     the head still blocks. When the verdict ends with `outage=declared`, also run the
+     helper's `declared` right before the merge. If it fails, do not merge. Start the
+     waiter again. See "Confirmed outage waiver" in the gate reference.
    - Answer the opinion findings. This never blocks. See "Opinion findings at
      merge" in the gate reference.
    - Run the preflight. It prints the permitted merge method:

@@ -791,6 +791,100 @@ def test_only_a_ship_can_waive_a_review_and_only_in_a_confirmed_outage(shell, sh
     assert ship.wait(shell, "--ship", "7", **down).startswith("FEEDBACK outage-draft ")
 
 
+# Like the helper of a Kory Code install: it knows the declaration and leaves the
+# rest to the shared helper. Each `declared` call takes the next answer.
+DECLARING = """import os, runpy, sys
+from pathlib import Path
+answers = Path(os.environ["DECLARED"])
+now, *later = answers.read_text().split(",")
+command = sys.argv[1]
+if command == "declared":
+    if later:
+        answers.write_text(",".join(later))
+    print(now, end="\\n" if now else "")
+    sys.exit(0 if now else 1)
+if command == "probe" and now:
+    print(os.environ.get("PROBE_PRINTS", ""), end="")
+    sys.exit(0)
+if command == "authorize":
+    sys.exit(0)
+runpy.run_path(str(Path(__file__).with_name("shared.py")), run_name="__main__")
+"""
+DECLARED_AT = "2026-01-02T03:04:05.678Z"
+
+
+@pytest.fixture
+def declare(ship, tmp_path):
+    """Install a Kory Code release. The result sets the `declared` answers of one run."""
+    support = tmp_path / "kory-code/relay/current/skills/ship-pr/support"
+    shutil.copytree(SHIP / "support", support, ignore=shutil.ignore_patterns("__pycache__"))
+    (support / HELPERS[2]).rename(support / "shared.py")
+    (support / HELPERS[2]).write_text(DECLARING)
+
+    def answers(*times: str) -> dict[str, str]:
+        (tmp_path / "declared").write_text(",".join(times))
+        return {
+            "KORY_CODE_ROOT": str(tmp_path / "kory-code"),
+            "KORY_CODE_SESSION_ID": "s",
+            "DECLARED": str(tmp_path / "declared"),
+        }
+
+    return answers
+
+
+def test_a_declared_outage_is_named_with_both_times(shell, ship, declare):
+    line = ship.wait(shell, "--ship", "7", **declare(DECLARED_AT))
+    assert line.endswith(f"head={ship.head} bar=outage-waiver outage=declared")
+    said = (
+        rf"review for {ship.head} was skipped at \d{{4}}-\d\d-\d\dT\d\d:\d\d:\d\dZ "
+        rf"because the owner declared Kory Source down at {re.escape(DECLARED_AT)}\.\n"
+    )
+    assert re.search(said, ship.calls), ship.calls
+    assert ship.calls.count("pr comment") == 1
+
+    ship.state["heads"] = [f"OPEN {ship.head} true"]
+    line = ship.wait(shell, "--ship", "7", **declare(DECLARED_AT))
+    assert line.startswith("FEEDBACK outage-draft ")
+    assert "pr comment" not in ship.calls
+
+
+def test_a_declaration_time_from_the_probe_also_counts(shell, ship, declare):
+    # The declaration starts after the first `declared`, so the probe reports it.
+    env = declare("", DECLARED_AT) | {"PROBE_PRINTS": DECLARED_AT}
+    line = ship.wait(shell, "--ship", "7", **env)
+    assert line.endswith(" bar=outage-waiver outage=declared")
+    assert f"declared Kory Source down at {DECLARED_AT}." in ship.calls
+
+
+@pytest.mark.parametrize("draft", ["false", "true"])
+def test_a_declaration_that_ends_between_passes_keeps_the_ship_waiting(shell, ship, declare, draft):
+    ship.state["heads"] = [f"OPEN {ship.head} {draft}"]
+    line = ship.wait(shell, "--ship", "7", polls=2, **declare(DECLARED_AT, ""))
+    assert line.startswith("FEEDBACK waiting-for-kory ")
+    assert "pr comment" not in ship.calls
+
+
+def test_without_a_declaration_the_other_outages_keep_their_words(shell, ship, declare):
+    assert ship.wait(shell, "--ship", "7", **declare("")).startswith("FEEDBACK waiting-for-kory ")
+    line = ship.wait(shell, "--ship", "7", **declare(""), KORY_SOURCE_URL=_dead_service())
+    assert line.endswith(f"head={ship.head} bar=outage-waiver")
+    assert f"{ship.head} was skipped because Kory Source was down at " in ship.calls
+    ship.state["fleet"] = _fleet(_pull(), _pull(), _pull())
+    line = ship.wait(shell, "--ship", "7", **declare(""))
+    assert line.endswith(f"head={ship.head} bar=outage-waiver")
+    assert f"{ship.head} was skipped because Kory Source reviews had stalled at " in ship.calls
+
+
+def test_a_declared_outage_still_needs_a_ship_green_ci_and_no_blocker(shell, ship, declare):
+    assert ship.wait(shell, "7", **declare(DECLARED_AT)).startswith("FEEDBACK waiting-for-kory ")
+    ship.state["checks"] = [{"bucket": "pending"}]
+    assert ship.wait(shell, "--ship", "7", **declare(DECLARED_AT)).startswith("FEEDBACK none ")
+    ship.state["checks"] = [{"bucket": "pass"}]
+    ship.state["comments"] = [ship.finding("🛑 Blocker — must fix before merge", role="opinion")]
+    assert ship.wait(shell, "--ship", "7", **declare(DECLARED_AT)).startswith("FEEDBACK kory ")
+    assert "pr comment" not in ship.calls
+
+
 def _ago(minutes: float) -> str:
     at = datetime.now(timezone.utc) - timedelta(minutes=minutes)  # noqa: UP017
     return at.strftime("%Y-%m-%dT%H:%M:%SZ")
