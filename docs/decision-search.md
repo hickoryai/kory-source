@@ -201,13 +201,17 @@ linked texts are unchanged, and only if no private wording that changed since
 shares six words in a row with the record. Every search first brings the private
 wording up to date from the database, whichever server instance wrote it.
 
-A server that starts prepares these answers for every decision in the
-background, newest first, on its own thread and for at most about half of one
-core. Until it finishes, a search prepares the ones it needs and is slower. At most
-300,000 are kept (`KEPT_SHARED`), the most recently used. On PostgreSQL a
-search uses an unchanged answer without reading the texts, so raise the limit before
-there are as many decisions, or searches read the texts of the rest each time. SQLite
-and MySQL read the texts for every answer, to check that it still holds.
+A server that starts prepares these answers in the background, for up to 300,000
+decisions (`KEPT_SHARED`), newest first, on its own thread and for at most about
+half of one core. Until it finishes, a search prepares the ones it needs and is
+slower.
+
+It keeps at most that many shared answers, the most recently used. On PostgreSQL a
+search reads a decision's texts only when its answer is missing or has to be checked
+again. It then keeps the answer, also for an older decision that the start skipped.
+With more decisions than the limit, answers push each other out and searches read
+texts more often, so raise the limit before that. SQLite and MySQL read the texts for
+every answer, to check that it still holds.
 
 A review's own searches (its decision check and its prompt tool) are the
 exception. They find the same matches, in the order that counts all words, so
