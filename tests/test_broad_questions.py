@@ -58,25 +58,86 @@ def test_sizes_in_pieces_are_the_sizes_of_the_json(value):
     assert json_sizes(value) == (len(body.encode()), len(json.dumps(text)) - 2)
 
 
+LONG = [
+    ["a", "é", 1] * 300,
+    {f"k{n}": n for n in range(700)},
+    SharedRow({f'"{n}': "ü" for n in range(700)}),
+    [*range(600), {"x": [1]}, *range(600)],
+    {**dict.fromkeys(range(600), "v"), "nested": {"y": ["z"] * 600}},
+]
+
+
+@pytest.mark.parametrize("value", LONG)
+def test_a_long_container_is_measured_exactly_and_stops_part_way(value):
+    body = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+    assert json_sizes(value) == (len(body.encode()), len(json.dumps(_compact(value))) - 2)
+    calls = []
+
+    def second_call_stops():
+        calls.append(1)
+        if len(calls) == 2:
+            raise TimeoutError
+
+    with pytest.raises(TimeoutError):
+        json_sizes(value, second_call_stops)
+
+
 def test_the_measured_size_is_the_size_of_the_reply():
     payload = json_copy(ODD)
     size = len(JSONResponse(mcp._tool_success("id-1", payload)).body)
     assert mcp._reply_size("id-1", payload) == size
 
 
-async def test_a_whole_answer_is_refused_at_the_byte_where_it_no_longer_fits(
+@pytest.mark.parametrize("kind", ["short", "full", "judge", "matches", "judged", "judged full"])
+async def test_every_answer_is_refused_at_the_byte_where_it_no_longer_fits(
     reg,  # noqa: F811
     world,  # noqa: F811
     monkeypatch,
+    kind,
 ):
+    """Also refused before the reply is made, and not on the event loop."""
     monkeypatch.setattr(mcp, "context_for_actor", lambda actor: rp.reader())
-    reply = await _ask(READERS[0], "full")
+    history = {"question": "why sessions last days", "repo": REPO, "paths": [PATH]}
+    arguments = {
+        "short": history,
+        "full": {**history, "detail": "full"},
+        "judge": {**history, "detail": "full", "judge": True},
+        "matches": {"question": "sessions last days"},
+        "judged": {"question": "why?", "judgment_token": "t"},
+        "judged full": {"question": "why?", "judgment_token": "t", "detail": "full"},
+    }[kind]
+
+    async def judged(*args):
+        return {"kind": "judged", "answer": ["é" * 500], "read_only": True}
+
+    async def found(*args, **kwargs):
+        return {"judgment_status": "unjudged", "matches": [{"id": "dec_1", "title": "é" * 50}]}
+
+    monkeypatch.setattr(mcp, "_judged_question", judged)
+    monkeypatch.setattr(mcp, "_question_matches", found)
+    reply = await _call("ask_source_question", arguments, READERS[0])
+    assert not reply["isError"]
     size = len(JSONResponse({"jsonrpc": "2.0", "id": 1, "result": reply}).body)
     monkeypatch.setattr(mcp.mcp_limits, "max_response_bytes", lambda: size)
-    assert await _ask(READERS[0], "full") == reply
+    assert await _call("ask_source_question", arguments, READERS[0]) == reply
+
+    made, measured = [], []
+    success, reply_size = mcp._tool_success, mcp._reply_size
+
+    def make(msg_id, payload):
+        made.append(payload)
+        return success(msg_id, payload)
+
+    def measure(*args):
+        measured.append(threading.current_thread() is threading.main_thread())
+        return reply_size(*args)
+
+    monkeypatch.setattr(mcp, "_tool_success", make)
+    monkeypatch.setattr(mcp, "_reply_size", measure)
     monkeypatch.setattr(mcp.mcp_limits, "max_response_bytes", lambda: size - 1)
-    refused = await _ask(READERS[0], "full")
+    refused = await _call("ask_source_question", arguments, READERS[0])
     assert refused["isError"] and f"answer is {size} bytes" in refused["content"][0]["text"]
+    assert not any(made) and measured and not any(measured)
 
 
 def test_a_shared_row_has_no_field_that_hiding_words_reads():
@@ -169,9 +230,14 @@ async def test_a_question_does_not_wait_for_the_threads_other_calls_hold(
 
 async def _workers_exit() -> None:
     """Wait for the workers of timed-out questions, which run on after the reply."""
-    for _ in range(questions._QUESTION_CONCURRENCY):
-        assert await asyncio.to_thread(questions._question_slots.acquire, timeout=10)
-    questions._question_slots.release(questions._QUESTION_CONCURRENCY)
+    taken = []
+    try:
+        for _ in range(questions._QUESTION_CONCURRENCY):
+            taken.append(await asyncio.to_thread(questions._question_slots.acquire, timeout=10))
+    finally:
+        if any(taken):
+            questions._question_slots.release(sum(taken))
+    assert all(taken)
 
 
 @pytest.mark.parametrize("module", [questions, mcp])
@@ -209,7 +275,7 @@ async def test_measuring_an_answer_stops_with_the_question_and_holds_its_slot(
         assert sum(free) == questions._QUESTION_CONCURRENCY - 1
     finally:
         release.set()
-    await _workers_exit()
+        await _workers_exit()
     assert ended == ["QuestionTimeout" if module is questions else "DecisionSearchTimeout"]
     assert len(presented) == (0 if module is questions else 1)
 
@@ -292,9 +358,10 @@ async def test_the_timeout_log_names_every_stage_and_the_answer_size(broad, monk
     monkeypatch.setattr(questions, "QUESTION_SECONDS", 6.0)
     monkeypatch.setattr(mcp, "_present_for", stuck)
     caplog.set_level(logging.WARNING, logger="mira.registry.questions")
-    result = await _ask(Actor("human", rp.READER_SUB), "short")
-    # The worker runs on after the reply. Wait for it before the database closes.
-    await _workers_exit()
+    try:
+        result = await _ask(Actor("human", rp.READER_SUB), "short")
+    finally:
+        await _workers_exit()  # Before the database closes.
     assert "within its 6s budget at presentation; narrow it" in json.dumps(result)
     [line] = [m for m in caplog.messages if m.startswith("Source question timed out:")]
     for stage in ("worker admission", "database connection", "anchored", "graph", "citations"):

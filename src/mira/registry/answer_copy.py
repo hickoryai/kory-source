@@ -13,10 +13,13 @@ object. Each function here handles it once.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from itertools import islice
 from typing import Any
 
 _PLAIN = (str, int, float, bool, type(None))
+# Members measured between two looks at the deadline.
+_CHUNK = 256
 
 
 class SharedRow(dict):
@@ -67,30 +70,45 @@ def json_sizes(
     piece and stops the work by raising.
     """
     check()
+    if not isinstance(value, dict | list | tuple):
+        return _piece(value)
     shared = {} if _shared is None else _shared
-    if isinstance(value, SharedRow):
-        if id(value) not in shared:
-            shared[id(value)] = _piece(value)
+    if isinstance(value, SharedRow) and id(value) in shared:
         return shared[id(value)]
-    if isinstance(value, dict):
-        items: Any = value.values()
-    elif isinstance(value, list | tuple):
-        items = value
-    else:
-        return _piece(value)
-    if all(type(item) in _PLAIN for item in items):
-        return _piece(value)
     body = text = 2 + max(0, len(value) - 1)  # The brackets and the commas.
-    for item in items:
-        item_body, item_text = json_sizes(item, check, shared)
-        body += item_body
-        text += item_text
-    if isinstance(value, dict):
-        for key in value:
-            key_body, key_text = _piece({key: 0})
-            body += key_body - 3  # Without the braces and the zero.
-            text += key_text - 3
+    for count, chunk in enumerate(_chunks(value)):
+        if count:
+            check()
+        items = chunk.values() if isinstance(chunk, dict) else chunk
+        if all(type(item) in _PLAIN for item in items):
+            chunk_body, chunk_text = _piece(chunk)
+            extra = 2 + len(chunk) - 1  # Its own brackets and commas, counted above.
+            body += chunk_body - extra
+            text += chunk_text - extra
+            continue
+        for item in items:
+            item_body, item_text = json_sizes(item, check, shared)
+            body += item_body
+            text += item_text
+        if isinstance(chunk, dict):
+            for key in chunk:
+                key_body, key_text = _piece({key: 0})
+                body += key_body - 3  # Without the braces and the zero.
+                text += key_text - 3
+    if isinstance(value, SharedRow):
+        shared[id(value)] = (body, text)
     return body, text
+
+
+def _chunks(value: dict | list | tuple) -> Iterator[dict | list]:
+    """``value`` in parts of the same kind, of at most ``_CHUNK`` members."""
+    if isinstance(value, dict):
+        pairs = iter(value.items())
+        while part := dict(islice(pairs, _CHUNK)):
+            yield part
+    else:
+        for start in range(0, len(value), _CHUNK):
+            yield list(value[start : start + _CHUNK])
 
 
 def _piece(value: Any) -> tuple[int, int]:

@@ -1054,8 +1054,8 @@ class _AnswerTooLarge(Exception):
         self.size = size
 
 
-# Raises ``_AnswerTooLarge``. The second argument raises once the question's time is up.
-_Fits = Callable[[dict, Callable[[], None]], None]
+# Raises ``_AnswerTooLarge``. The optional second argument raises once the question's time is up.
+_Fits = Callable[..., None]
 
 
 async def call_tool(
@@ -1089,8 +1089,8 @@ async def _call_tool(
     gateway_call: bool = False,
 ) -> Any:
     """Run one tool. With ``short_answer`` a source question's answer holds only
-    what ``compact_results.answer`` reads. ``fits`` refuses a question's whole
-    answer that is over the reply limit, on the question's own worker."""
+    what ``compact_results.answer`` reads. ``fits`` refuses a question's
+    answer that is over the reply limit, off the event loop."""
     from mira.registry import get_registry
 
     if name in agent_network.TOOL_NAMES:
@@ -1402,8 +1402,8 @@ async def _tool_reply(
     def bytes_left(payload: dict) -> int:
         return limit - len(JSONResponse(_tool_success(msg_id, payload)).body)
 
-    def fits(payload: dict, check: Callable[[], None]) -> None:
-        size = _reply_size(msg_id, payload, check)
+    def fits(payload: dict, check: Callable[[], None] = lambda: None) -> None:
+        size = _reply_size(msg_id, _shape(name, args, payload), check)
         if size > limit:
             raise _AnswerTooLarge(size)
 
@@ -1439,9 +1439,7 @@ async def _tool_reply(
             value = await _call_tool(name, args, actor, evidence, gateway_call=signed)
         elif name == "ask_source_question":
             short = not compact_results.wants_full(args)
-            value = await _call_tool(
-                name, args, actor, evidence, short_answer=short, fits=None if short else fits
-            )
+            value = await _call_tool(name, args, actor, evidence, short_answer=short, fits=fits)
         elif name == "explain_pr_decisions":
             value = await _call_tool(name, args, actor, evidence, fits=fits)
         else:
@@ -1564,6 +1562,13 @@ def _answer_presenter(
     return present_answer
 
 
+async def _fitting(payload: dict, fits: _Fits | None) -> dict:
+    """``payload``, measured off the event loop when no question worker measured all of it."""
+    if fits is not None:
+        await asyncio.to_thread(fits, payload)
+    return payload
+
+
 async def _ask_source_question(
     reg: Any,
     args: dict,
@@ -1579,7 +1584,7 @@ async def _ask_source_question(
     question = str(args.get("question") or "").strip()
     if args.get("judgment_token") is not None or args.get("judgments") is not None:
         QuestionService._require(access)
-        return await _judged_question(reg, args, question, actor, access)
+        return await _fitting(await _judged_question(reg, args, question, actor, access), fits)
     judge = args.get("judge") is True
     service = QuestionService(reg, present_answer=_answer_presenter(actor, short=short, fits=fits))
     repo, pr_number = service.resolve(
@@ -1606,14 +1611,14 @@ async def _ask_source_question(
         )
         # Not ``matches``: a reader may take those ids for part of this answer.
         found["unjudged_matches"] = found.pop("matches", [])
-        return {**answer, **found}
+        return await _fitting({**answer, **found}, fits)
     answer = await ask
     if answer.get("kind") != "needs_context":
         return answer
     found = await _question_matches(
         reg, question, repo, actor, access, judge=judge and repo is not None, as_of=as_of
     )
-    return {**answer, **found, "detail": compact_results.DETAIL_SHORT}
+    return await _fitting({**answer, **found, "detail": compact_results.DETAIL_SHORT}, fits)
 
 
 async def _question_matches(
