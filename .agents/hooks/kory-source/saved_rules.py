@@ -3,7 +3,9 @@
 Two things are looked at when a turn ends: an agent memory file this session wrote
 that no ``put_decision`` call recorded, and a reply that says a rule was saved
 when no ``put_decision`` call succeeded this turn. The turn ends either way. The
-note goes to the log and to the agent at the start of its next turn.
+note goes to the log and to the agent at the start of its next turn. With the decision
+checks switched on (``hook.checks_on``) the turn is held instead, once, so an unreachable
+Kory Source cannot trap a session.
 
 State is one small file per session under ``$XDG_STATE_HOME/kory-source-hooks``.
 It holds paths, hashes, times and the note, never memory or reply text. ``notes.jsonl``
@@ -428,7 +430,7 @@ def start_turn(payload: Payload) -> str | None:
     if not payload.session:
         return None
     with _open(payload.session) as session:
-        session["started"] = time.time()
+        session.update(held=False, started=time.time())
         note = session.pop("note", None)
     _prune()
     return note
@@ -490,7 +492,7 @@ def after_tool(payload: Payload, root: Path) -> None:
         _note(root)
 
 
-def _message(paths: list[str], claimed: bool) -> str:
+def _message(paths: list[str], claimed: bool, hold: bool) -> str:
     lines = []
     if paths:
         lines.append("These agent memories were saved with no Kory Source record:")
@@ -503,7 +505,7 @@ def _message(paths: list[str], claimed: bool) -> str:
         [
             *lines,
             "",
-            "Next, beside the work the person asked for:",
+            "Before you finish:" if hold else "Next, beside the work the person asked for:",
             "1. Call the Kory Source `put_decision` tool once for each rule. State the rule in one "
             "plain sentence. For a memory file, put `Memory file: <file name>` on its own line of "
             "the body. Pass the person's exact words as `quote` only if they said them in this "
@@ -513,27 +515,42 @@ def _message(paths: list[str], claimed: bool) -> str:
             "line that the Kory Source save failed, and finish. Do not retry, and do not ask the "
             "person about it.",
             "If a rule already has a record, do not save it again. Name that record instead.",
+            *(["This check holds a turn only once."] if hold else []),
         ]
     )
 
 
-def end_turn(payload: Payload, root: Path) -> None:
-    """Leave a note for the next turn when this one saved a rule with no record. Hold nothing."""
+def end_turn(payload: Payload, root: Path, hold: bool = False) -> str | None:
+    """Look at a turn that saved a rule with no record. Leave a note, or with ``hold`` hold it.
+
+    Returns why the turn must go on, and only once that is on disk.
+    """
     if not payload.session:
-        return
+        return None  # Nothing can remember a hold, so it could repeat for ever.
     with _open(payload.session) as session:
         _drop_interrupted(payload, session)
-        note = _unrecorded(payload, root, session) if payload.finished else None
-        session.update(saved=False, tools=False, early=[])
-        session.pop("tied", None)
-        if note:
-            session["note"] = note
-    if note:
-        log(payload, "saved_rules", note)
-        _note(root)
+        if payload.turn_flag is False or not payload.finished:
+            session["held"] = False  # The client says that this is the first end of a new turn.
+        look = payload.finished and not (hold and session.get("held"))
+        found = _unrecorded(payload, root, session, hold) if look else None
+        if found and hold:
+            session["held"] = True
+        else:
+            session.update(saved=False, tools=False, early=[])
+            session.pop("tied", None)
+            if payload.turn_flag is None:
+                session["held"] = False
+        if found and not hold:
+            session["note"] = found
+    if not found:
+        return None
+    if not hold:
+        log(payload, "saved_rules", found)
+    _note(root)
+    return found if hold else None
 
 
-def _unrecorded(payload: Payload, root: Path, session: dict) -> str | None:
+def _unrecorded(payload: Payload, root: Path, session: dict, hold: bool = False) -> str | None:
     recorded, asked = session.get("recorded", {}), session.setdefault("asked", {})
     open_files = {}
     for path in session.get("pending", []):
@@ -551,4 +568,4 @@ def _unrecorded(payload: Payload, root: Path, session: dict) -> str | None:
     if not open_files and not claimed:
         return None
     asked.update(open_files)
-    return _message(sorted(open_files), claimed)
+    return _message(sorted(open_files), claimed, hold)

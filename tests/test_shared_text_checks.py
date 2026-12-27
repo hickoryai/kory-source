@@ -199,7 +199,7 @@ def test_nothing_holds_a_plan_a_ticket_or_a_report(agent, check):
         agent.check(PLAN, check)
         agent.check(TICKET, check, job="txt_" + "b" * 32)
     for name, call in calls_of_a_project(agent).items():
-        assert agent.noted(call) is None, name
+        assert agent._noted(call) is None, name
         done = agent.fire("PostToolUse", **call)
         assert (done.returncode, done.stdout, done.stderr) == (0, "", ""), name
     assert agent.stop() is None
@@ -208,10 +208,10 @@ def test_nothing_holds_a_plan_a_ticket_or_a_report(agent, check):
 def test_nothing_refuses_a_filing_after_the_owner_s_pick(claude):
     """A text that the owner saw is filed, also when its card had other words or no title line."""
     card = claude.ask(f"File this ticket? {TITLE}", "File as shown", "Do not file")
-    assert claude.noted(card) is None
+    assert claude._noted(card) is None
     claude.answer(card, "File as shown")
     for name, call in filing_calls(claude).items():
-        assert claude.noted(call) is None, name
+        assert claude._noted(call) is None, name
 
 
 def test_the_state_holds_no_text(claude):

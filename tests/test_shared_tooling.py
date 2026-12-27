@@ -88,6 +88,8 @@ def installed(repo, installer):
 class Session:
     """One agent session of ``client`` in ``root``, talking to the installed hook."""
 
+    switch: dict[str, str] = {}  # The decision checks are off by default.
+
     def __init__(self, client: str, root: Path, home: Path, session: str = "s-1"):
         self.client, self.root, self.home, self.id = client, root, home, session
         self.ids: dict = {}  # Sent with every event: a prompt id, and an agent id for a subagent.
@@ -99,7 +101,7 @@ class Session:
         return done.stdout
 
     def fire(self, event: str, *args: str, **fields) -> subprocess.CompletedProcess[str]:
-        env = {"PATH": os.environ["PATH"], "HOME": str(self.home)}
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.home), **self.switch}
         base: dict = {"cwd": str(self.root)}
         if self.client in ("claude", "codex"):
             base |= {"session_id": self.id, "hook_event_name": event}
@@ -166,7 +168,13 @@ class Session:
         return [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
 
     def noted(self, tool: dict) -> str | None:
-        """The note a tool call leaves. No call is ever stopped."""
+        """The note a tool call leaves. With the checks switched on it is a refusal instead."""
+        on = Checked(self.client, self.root, self.home, self.id).denied(tool)
+        note = self._noted(tool)
+        assert bool(on) == bool(note) and (not note or note in on)
+        return note
+
+    def _noted(self, tool: dict) -> str | None:
         before = len(self._log())
         done = self.fire("PreToolUse", **tool)
         assert done.returncode == 0
@@ -245,6 +253,59 @@ class Session:
         new = [line["note"] for line in self._log()[before:]]
         assert len(new) <= 1
         return new[0] if new else None
+
+
+class Checked(Session):
+    """A session with the decision checks switched on: a call is refused, a turn held once."""
+
+    switch = {"KORY_SOURCE_DECISION_CHECKS": "on"}
+
+    def denied(self, tool: dict) -> str | None:
+        done = self.fire("PreToolUse", **tool)
+        if not done.stdout:
+            assert done.returncode == 0, done.stderr
+            return None
+        answer = json.loads(done.stdout)
+        assert answer["decision"] == "deny"
+        # agy reads a deny only from a hook that exits 0. The others block on exit 2.
+        assert done.returncode == (0 if self.client == "agy" else 2)
+        return answer["reason"]
+
+    def memory(self, name: str = "scoring-pr-scope.md", text: str = "Score by scope.\n") -> Path:
+        """Write a memory file the way an agent does: the tool runs, then its hook."""
+        file = self.home / ".claude/projects/-work-repo/memory" / name
+        tool = self.write(file, text)
+        assert self.denied(tool) is None  # a memory is never blocked
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+        self.fire("PostToolUse", **tool)
+        return file
+
+    def stop(self, reply: str = "Done.", again: bool = False) -> str | None:
+        fields: dict = {"last_assistant_message": reply, "stop_hook_active": again}
+        if self.client == "grok":
+            fields = {"lastAssistantMessage": reply, "stopHookActive": again, "reason": "end_turn"}
+        elif self.client == "kory":
+            fields = {"last_assistant_message": reply}
+        elif self.client == "agy":
+            transcript = self.home / "transcript.jsonl"
+            steps = [
+                {"source": "MODEL", "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "x"}]},
+                {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": reply},
+            ]
+            transcript.write_text("\n".join(map(json.dumps, steps)))
+            fields = {
+                "transcriptPath": str(transcript),
+                "continuationActive": again,
+                "terminationReason": "NO_TOOL_CALL",
+            }
+        done = self.fire("Stop", **fields)
+        assert done.returncode == 0
+        if not done.stdout:
+            return None
+        answer = json.loads(done.stdout)
+        assert answer["decision"] == ("continue" if self.client == "agy" else "block")
+        return answer["reason"]
 
 
 @pytest.fixture(params=CLIENTS)
@@ -2333,6 +2394,7 @@ def test_not_claims(saved_rules, reply):
     assert not saved_rules.claims_saved_rule(reply)
 
 
-def test_the_note_is_not_itself_a_claim(saved_rules):
-    text = saved_rules._message(["/m/rule.md"], True)
+@pytest.mark.parametrize("hold", [False, True])
+def test_the_note_is_not_itself_a_claim(saved_rules, hold):
+    text = saved_rules._message(["/m/rule.md"], True, hold)
     assert not saved_rules.claims_saved_rule(text.replace("Kory Source", "the registry"))

@@ -202,6 +202,12 @@ class Payload:
         return [Edit(path)] if re.search(r"delete|remove", self.tool, re.I) else []
 
     @property
+    def turn_flag(self) -> bool | None:
+        """Whether a hook already kept this turn going, or None when the client does not say."""
+        value = _first(self.data, ("stop_hook_active", "stopHookActive", "continuationActive"))
+        return value if isinstance(value, bool) else None
+
+    @property
     def finished(self) -> bool:
         """Whether this ``Stop`` is a normal end, not a cancel, an error or a closing session."""
         if self.client == "agy":
