@@ -107,6 +107,21 @@ class Command:
         self.input = ""  # The file that its standard input reads, if any.
         self.fed: Command | None = None  # Holds the input redirect of its group.
         self.onto: Command | None = None  # Holds the output redirects of its group.
+        self.conditional: list[_Conditional] = []
+        self.subshells: list[tuple[int, ...]] = []  # Parents of real subshells opening here.
+
+
+class _Conditional(NamedTuple):
+    operator: str
+    owner: tuple[int, ...]
+    length: int
+    branch: object | None = None
+
+
+class _Operand(NamedTuple):
+    operator: str
+    start: int
+    branch: object | None = None
 
 
 class _ShellPart(NamedTuple):
@@ -137,6 +152,9 @@ class _Reader:
         self.closed = False  # It is a whole group, so what follows are its redirects.
         self.skips = False  # This pipeline is after ``&&`` or ``||``, so it may not run.
         self.around: list[bool] = []  # The same for each subshell around it.
+        self.operands: dict[tuple[tuple[int, ...], int], _Operand] = {}
+        self.if_bodies: dict[tuple[tuple[int, ...], int], _Operand] = {}
+        self.if_blocks: dict[tuple[tuple[int, ...], int], object] = {}
 
     def open(self, end: str, concurrent_first: int) -> None:
         self.parts.append(
@@ -155,6 +173,8 @@ class _Reader:
     def close(self, end: str) -> None:
         if self.parts and self.parts[-1].end == end:
             part = self.parts.pop()
+            if end == ")" and part.concurrent_first < len(self.done):
+                self.done[part.concurrent_first].subshells.append(self.group)
             self.first, self.source = part.first, part.source
             self.concurrent_first = part.concurrent_first
             self.in_pipeline, self.list_start = part.in_pipeline, part.list_start
@@ -194,12 +214,33 @@ class _Reader:
         self.groups += 1
         return (*self.group, self.groups)
 
+    def finish_operand(self, operand: _Operand | None) -> None:
+        if operand is not None and operand.start < len(self.done):
+            self.done[operand.start].conditional.append(
+                _Conditional(
+                    operand.operator, self.group, len(self.done) - operand.start, operand.branch
+                )
+            )
+
     def end(self, operator: str = "") -> None:
         words, last = self.now.words, self.now
         empty = not words and not last.writes
         while words:
+            context = (self.group, self.blocks)
+            keyword = words[0]
+            if keyword in _CLOSES or keyword in ("then", "elif", "else"):
+                self.finish_operand(self.operands.pop(context, None))
+                self.finish_operand(self.if_bodies.pop(context, None))
+            if keyword in ("then", "else") and context in self.if_blocks:
+                self.if_bodies[context] = _Operand(
+                    keyword, self.command_start, self.if_blocks[context]
+                )
+            if keyword == "fi":
+                self.if_blocks.pop(context, None)
             self.blocks += words[0] in _OPENS
             self.blocks -= words[0] in _CLOSES and self.blocks > 0
+            if keyword == "if":
+                self.if_blocks[self.group, self.blocks] = object()
             if words[0] in _BLOCKS:
                 self.open(_BLOCKS[words[0]], self.command_start)
             self.close(words[0])
@@ -226,6 +267,11 @@ class _Reader:
             for command in self.done[self.list_start :]:
                 command.background = True
         continued = empty and operator == "\n" and last.before in ("&&", "||", "|", "|&")
+        context = (self.group, self.blocks)
+        if operator not in ("(", "|", "|&") and not continued:
+            self.finish_operand(self.operands.pop(context, None))
+        if operator in ("&&", "||"):
+            self.operands[context] = _Operand(operator, len(self.done))
         if operator in (";", "&", "\n") and not continued:
             self.list_start = len(self.done)
         self.now = Command()
@@ -287,6 +333,11 @@ class _Reader:
                 command.sure = command.sure and self.sure()
                 command.in_pipeline = command.in_pipeline or self.in_pipeline
                 command.group = (*group, *command.group)
+                command.conditional = [
+                    control._replace(owner=(*group, *control.owner))
+                    for control in command.conditional
+                ]
+                command.subshells = [(*group, *parent) for parent in command.subshells]
                 command.pipe = command.pipe or object()  # Its output becomes a word.
             self.done += commands
             return self.made(commands)
@@ -769,6 +820,7 @@ class _StepState:
         self.pasts: dict[tuple[int, ...], tuple[str, tuple[str, ...]]] = {(): (UNKNOWN, ())}
         self.starts: dict[int, str] = {}
         self.move_status: dict[tuple[int, ...], bool] = {}
+        self.if_status: dict[object, bool] = {}
         self.resume_at = 0
         if place:
             self.certain.known[()] = (place.known, False, False)
@@ -788,6 +840,7 @@ class _StepState:
             self.certain.lost.copy(),
         )
         state.move_status = self.move_status.copy()
+        state.if_status = self.if_status.copy()
         return state
 
     def key(self) -> tuple:
@@ -798,6 +851,7 @@ class _StepState:
             tuple(self.certain.known.items()),
             tuple(self.certain.lost.items()),
             tuple(sorted(self.move_status.items())),
+            frozenset(self.if_status.items()),
             self.resume_at,
         )
 
@@ -933,26 +987,6 @@ def _eval_cd_paths(words: list[str], path: str, *, stable_directories: bool) -> 
     return (path,) if logical == physical else (logical, physical)
 
 
-def _after_pipeline(commands: list[Command], index: int) -> int:
-    """Find the next command outside the conditionally executed pipeline or block."""
-    first = commands[index]
-    subshell = None
-    for next_index in range(index + 1, len(commands)):
-        following = commands[next_index]
-        if following.group[: len(first.group)] != first.group:
-            return next_index
-        if following.outer in ("|", "|&") and len(following.group) > len(first.group):
-            subshell = following.group[: len(first.group) + 1]
-        if subshell is not None and following.group[: len(subshell)] == subshell:
-            continue
-        if following.depth > first.depth:
-            continue
-        if following.before in ("|", "|&"):
-            continue
-        return next_index
-    return len(commands)
-
-
 def _steps(
     text: str,
     cwd: str,
@@ -982,28 +1016,31 @@ def _steps(
         directory_used = directory_used or last_target.get(command.group, -1) > index
         concurrent = command.background or command.in_pipeline
         successors: list[_StepState] = []
-        skip_until = None
         for state in states:
             successors.append(state)
             if index < state.resume_at:
                 continue
             state.resume_at = 0
-            status = state.move_status.get(command.group)
-            if (
-                budget is not None
-                and directory_used
-                and (
-                    (command.before == "&&" and status is False)
-                    or (command.before == "||" and status is True)
-                )
-            ):
-                # Keep the original interpretation as well as the short-circuited one.
-                budget.fork()
-                bypassed = state.fork()
-                if skip_until is None:
-                    skip_until = _after_pipeline(commands, index)
-                bypassed.resume_at = skip_until
-                successors.append(bypassed)
+            if budget is not None:
+                for control in command.conditional:
+                    status = state.move_status.get(control.owner)
+                    if control.operator == "then" and control.branch is not None:
+                        state.if_status.pop(control.branch, None)
+                        if status is not None:
+                            state.if_status[control.branch] = status
+                    if control.operator == "else":
+                        status = state.if_status.get(control.branch)
+                    relevant = dynamic or (keep_end and not control.owner)
+                    relevant = relevant or last_target.get(control.owner, -1) > index
+                    skip_on_success = control.operator in ("||", "else")
+                    if relevant and status is skip_on_success:
+                        # Keep the original interpretation alongside the short-circuited one.
+                        budget.fork()
+                        bypassed = state.fork()
+                        bypassed.resume_at = index + control.length
+                        successors.append(bypassed)
+                for parent in command.subshells:
+                    state.move_status.pop(parent, None)
             state.move_status.pop(command.group, None)
             found.extend(
                 _read_step(
