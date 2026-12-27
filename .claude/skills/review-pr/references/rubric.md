@@ -2,7 +2,7 @@
 
 These steps follow the review prompts of Kory Source.
 
-Do these steps in order on the frozen diff. Print with `posting.md`. A `contradicted-without-approval` row and an `extrapolates` row from `decisions.md` stay in the Decisions section. They are not review comments. They have no severity badge. Findings stay empty. They survive every drop in this file. They are not blockers. They do not need approval. A `changed-with-approval` row, an `implicitly-superseded` row, a `compatible` row, and an `insufficient-evidence` row are not findings. Do not file one.
+Do these steps in order on the frozen diff. Print with `posting.md`. A `contradicted-without-approval` row and an `extrapolates` row from `decisions.md` that the printer notes are Blockers. The printer writes both the note and the Blocker, so do not write a second finding for the same change. They survive every drop in this file. Only removing the change or a person's live decision settles one. A `changed-with-approval` row, an `implicitly-superseded` row, a `compatible` row, and an `insufficient-evidence` row are not findings. Do not file one.
 
 ## 1. Choose files
 
@@ -146,7 +146,7 @@ A later head also drops a nitpick, a style preference, and a suggestion that is 
 
 ## 8. Grade the evidence
 
-Grade each remaining code finding. A decision row is not a finding.
+Grade each remaining code finding. The printer already graded the decision rows.
 
 The grades are:
 

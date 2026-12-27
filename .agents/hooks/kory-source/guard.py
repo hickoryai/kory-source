@@ -31,11 +31,22 @@ def _braces(path: str) -> list[str]:
     return [full for part in found.group(1).split(",") for full in _braces(head + part + tail)]
 
 
+def _fits(name: str, pattern: str) -> bool:
+    # As in the shell, a pattern matches a name that starts with a dot only if it has the dot too.
+    return fnmatch.fnmatchcase(name, pattern) and (name[:1] != "." or pattern[:1] == ".")
+
+
+def _covers(folder: list[str], path: list[str]) -> bool:
+    """Whether ``path`` is ``folder`` or is below it. The parts of ``folder`` can be patterns."""
+    return len(folder) <= len(path) and all(map(_fits, path, folder))
+
+
 class Install:
     """One installed repository and the paths Kory Source put in it."""
 
     def __init__(self, root: Path):
         self.root = str(root)
+        self.parts = [part for part in self.root.split("/") if part]
         copy, merged = state.shared_files(root)
         # A server entry the installer did not write is the repository's own.
         written = state.lock_record(root)["entries"]
@@ -76,6 +87,9 @@ class Install:
             return None
         if relative != "." and self.owns(relative):
             return relative
+        if mode == "chmod-tree":
+            folder = [] if relative == "." else relative.split("/")
+            return next((p for p in sorted(self.files) if _covers(folder, p.split("/"))), None)
         known = set(self.files)
         if mode in ("remove", "write"):
             known |= set(self.merged)
@@ -201,6 +215,9 @@ def _check_command(command: str, cwd: str, cache: dict) -> str | None:
                 # with and without the known end of the folder.
                 ends = {text.rsplit(UNKNOWN, 1)[-1].strip("/") for text in (path, full)}
                 targets = [(i, os.path.normpath(end)) for i, _ in here for end in ends if end]
+                if mode == "chmod-tree":
+                    # Such as "$BUILD/.": nothing says that it is this repository.
+                    targets = [target for target in targets if target[1] != "."]
             else:
                 fixed = _GLOB.split(full, maxsplit=1)[0] if _GLOB.search(full) else full
                 targets = [
@@ -209,6 +226,16 @@ def _check_command(command: str, cwd: str, cache: dict) -> str | None:
                     else (install, relative)
                     for install, relative in _installs(fixed, cache)
                 ]
+                if mode == "chmod-tree":
+                    # A folder above a repository holds its files too. A pattern there can also
+                    # lead into the repository, such as "../re*/.agents".
+                    for spelling in (os.path.normpath(full), os.path.realpath(full)):
+                        parts = [part for part in spelling.split("/") if part]
+                        targets += [
+                            (install, "/".join(parts[len(install.parts) :]) or ".")
+                            for install, _ in here
+                            if all(map(_fits, install.parts, parts))
+                        ]
             for install, relative in targets:
                 if hit := install.hits(relative, mode):
                     note = "" if hit not in install.merged else " Use an edit tool for your part."

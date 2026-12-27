@@ -11,7 +11,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from mira.registry import worker_pool
-from mira.registry.agent_network import MessagingUnavailable, claimed_owner, resolve_person
+from mira.registry.agent_network import (
+    MessagingUnavailable,
+    claimed_owner,
+    machine_registration,
+    resolve_person,
+    session_principal,
+)
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
 from mira.registry.repo_rules.mirror import RulesReadError
 from mira.registry.repository_scope import record_visible
@@ -55,6 +61,11 @@ ProgressState = Literal[
 REPORT_FRESH_SECONDS = 90
 STALL_SECONDS = 300
 WAKE_GRACE_SECONDS = 180
+# How long a workstation is not offered a ticket it could not start. Only failed
+# launches in a row make the wait longer.
+RELEASE_WAIT_SECONDS = 60
+MAX_RELEASE_WAIT_SECONDS = 1800
+WARN_LAUNCH_FAILURES = 3
 # States a session with no pull request may report once its work is over.
 NO_PR_STATES = ("stopped", "pr_missing", "session_idle")
 NOTHING_CHANGED = "The install changed nothing, but the repository is not current"
@@ -81,9 +92,13 @@ COLUMNS = (
     "wake_progress",
     "wake_at",
     "stall_reason",
+    "released_by",
+    "release_count",
+    "retry_at",
     "created_at",
     "updated_at",
 )
+NO_RELEASE = {"released_by": "", "release_count": 0, "retry_at": 0}
 SELECT = f"SELECT {', '.join(COLUMNS)} FROM registry_ticket_assignments"
 
 
@@ -239,18 +254,25 @@ class TicketDispatch:
         )
 
     def _grant(self, box: dict, repository: str) -> tuple[str, str] | None:
-        owner = self.boxes._owner(box)
-        if not owner or owner not in self.net.members():
+        members = self.net.members()
+        owner = self.boxes._owner(box, members)
+        if not self.boxes.accepts_owner(box["id"], owner, members):
             return None
         grants = self.db.execute(
             "SELECT owner, id FROM registry_ticket_authorizations WHERE workstation_id = ? "
             "AND repository = ? AND owner = ?",
             (box["id"], repository, owner),
         )
-        return grants[0] if grants else None
+        if grants:
+            return grants[0]
+        if box["id"] in dedicated_workstations():
+            # Always on, for every repository. A claim saves this id and is
+            # compared with it later, so it is the same on every call.
+            return owner, uuid.uuid5(uuid.NAMESPACE_URL, f"dedicated:{box['id']}").hex
+        return None
 
     def _listed(self, workstation_id: str) -> bool:
-        """Whether this box may take tickets once its owner allows it.
+        """Whether this box may take tickets. A personal one also needs its owner's switch.
 
         With a dedicated pool configured, every registered box may. Without one,
         only the boxes in ``KORY_SOURCE_TICKET_WORKSTATIONS``.
@@ -272,6 +294,23 @@ class TicketDispatch:
         is_owner = bool(owner and user == owner)
         if not (is_owner or is_admin):
             return None
+        eligible = [
+            repo
+            for repo in sorted(self.config.repositories)
+            if self._repo_allowed(repo) and self._advertises(box, repo)
+        ]
+        if box["id"] in dedicated_workstations():
+            if not self._listed(box["id"]):
+                return None
+            # No switch. It is off only for an owner Source refuses.
+            accepted = self.boxes.accepts_owner(box["id"], owner, self.net.members())
+            return {
+                "always_on": accepted,
+                "can_enable": False,
+                "can_revoke": False,
+                "repositories": eligible if accepted else [],
+                "eligible_repositories": eligible,
+            }
         rows = self.db.execute(
             "SELECT repository FROM registry_ticket_authorizations "
             "WHERE workstation_id = ? ORDER BY repository",
@@ -280,14 +319,11 @@ class TicketDispatch:
         if not rows and not self._listed(box["id"]):
             return None
         return {
+            "always_on": False,
             "can_enable": is_owner and self._listed(box["id"]),
             "can_revoke": True,
             "repositories": [repo for (repo,) in rows],
-            "eligible_repositories": [
-                repo
-                for repo in sorted(self.config.repositories)
-                if self._repo_allowed(repo) and self._advertises(box, repo)
-            ],
+            "eligible_repositories": eligible,
         }
 
     def authorize(
@@ -299,6 +335,8 @@ class TicketDispatch:
             if box is None:
                 raise NotFound("Unknown workstation")
             access = self.authorization(box, user, is_admin)
+            if access and workstation_id in dedicated_workstations():
+                raise RegistryError("A dedicated workstation has no ticket execution switch")
             if access is None or (enabled and not access["can_enable"]):
                 raise Forbidden("Only the workstation owner can enable ticket execution")
             if enabled:
@@ -319,6 +357,7 @@ class TicketDispatch:
                     (workstation_id, repository),
                 )
             return self.authorization(box, user, is_admin) or {
+                "always_on": False,
                 "can_enable": False,
                 "can_revoke": True,
                 "repositories": [],
@@ -563,6 +602,10 @@ class TicketDispatch:
             return None
         return self._grant(box, repo)
 
+    def _waiting(self, workstation_id: str, row: dict) -> bool:
+        """Whether this box gave the ticket back too recently to have it again."""
+        return row["released_by"] == workstation_id and self.net.clock() < row["retry_at"]
+
     def candidate(self, row: dict) -> tuple[str, str, str] | None:
         """The box for this ticket now. Claim rechecks under lock.
 
@@ -575,6 +618,8 @@ class TicketDispatch:
         if dedicated_workstations():
             return self._pool_candidate(row)
         for workstation_id in self.config.candidates:
+            if self._waiting(workstation_id, row):
+                continue
             if not (grant := self._eligible_grant(workstation_id, row)):
                 continue
             box = self.boxes._get(workstation_id)
@@ -597,10 +642,16 @@ class TicketDispatch:
 
     def _pool_candidate(self, row: dict) -> tuple[str, str, str] | None:
         grants = {}
-        for (workstation_id,) in self.db.execute(
-            "SELECT workstation_id FROM registry_ticket_authorizations WHERE repository = ?",
-            (row["repository"],),
-        ):
+        switched_on = {
+            workstation_id
+            for (workstation_id,) in self.db.execute(
+                "SELECT workstation_id FROM registry_ticket_authorizations WHERE repository = ?",
+                (row["repository"],),
+            )
+        }
+        for workstation_id in dedicated_workstations() | switched_on:
+            if self._waiting(workstation_id, row):
+                continue
             grant = self._eligible_grant(workstation_id, row)
             if grant and self._free_checkout(workstation_id):
                 grants[workstation_id] = grant
@@ -644,8 +695,8 @@ class TicketDispatch:
             or not box
             or not self.boxes._connected(box, self.net.clock())
             or box["connection_id"] != binding.connection_id
-            or owner not in members
             or owner != self.boxes._owner(box, members)
+            or not self.boxes.accepts_owner(workstation_id, owner, members)
         ):
             raise Forbidden("A live, verified workstation and owner binding is required")
         return owner
@@ -743,6 +794,7 @@ class TicketDispatch:
                 ticket=issue["identifier"],
                 ticket_url=issue["url"],
                 stall_reason="",
+                **(NO_RELEASE if row["released_by"] != workstation_id else {}),
             )
             worker_pool.record_start(self.boxes, f"ticket:{row['claim_id']}", workstation_id)
             return {**self._worker_view(row), "launch_allowed": True}
@@ -828,7 +880,7 @@ class TicketDispatch:
             session = self.net._get_session(original)
             if (
                 not session
-                or session["principal"] != proof.registration_principal
+                or not self._registered_by(session, proof.registration_principal, identity)
                 or not self._matches_session(row, session, issue)
                 or session["status"] != "live"
                 or session["expires_at"] <= self.net.clock()
@@ -840,6 +892,23 @@ class TicketDispatch:
             row, issue, original_session=original, include_inactive=True
         )
         return not conflicting_session and not number
+
+    @staticmethod
+    def _registered_by(session: dict, principal: str, identity: Actor) -> bool:
+        """Whether the first-prompt evidence names who registered this session.
+
+        A verified machine registers under its own kind of principal, which the
+        evidence cannot carry. For its session the evidence names the machine, or
+        the worker that reports the session. ``_matches_session`` then requires
+        that machine's recovered workstation and owner to be the claim's.
+        """
+        if session["principal"] == principal:
+            return True
+        machine = machine_registration(session)
+        return bool(machine) and principal in (
+            machine,
+            session_principal(Actor("agent", identity.sub, owner=identity.owner)),
+        )
 
     def receipt(
         self,
@@ -885,7 +954,7 @@ class TicketDispatch:
                         )
                     )
                 # The worker durably fences this claim before sending this receipt.
-                return self.view(self._update(row, status="released", stall_reason=reason))
+                return self.view(self._release(row, reason))
             session = self.net._get_session(session_id)
             if session is None:
                 raise StartRefused("registration_pending", "Session has not registered yet", 409)
@@ -902,8 +971,34 @@ class TicketDispatch:
                 started_at=self.net.clock(),
                 progress_at=self.net.clock(),
                 stall_reason="",
+                **NO_RELEASE,
             )
             return self.view(row)
+
+    def _release(self, row: dict, reason: str) -> dict:
+        """Queue the ticket again, and let newer ones go first on this box."""
+        failures, wait = row["release_count"], RELEASE_WAIT_SECONDS
+        if reason == "launch_failed":
+            failures += 1
+            # The exponent is capped so that a long run of failures stays a small number.
+            wait = min(wait * 2 ** min(failures - 1, 10), MAX_RELEASE_WAIT_SECONDS)
+            if failures >= WARN_LAUNCH_FAILURES:
+                logger.warning(
+                    "Ticket %s failed to launch %d times in a row on workstation %s; "
+                    "next offer there in %d seconds",
+                    row["ticket"],
+                    failures,
+                    row["workstation_id"],
+                    wait,
+                )
+        return self._update(
+            row,
+            status="released",
+            stall_reason=reason,
+            released_by=row["workstation_id"],
+            release_count=failures,
+            retry_at=self.net.clock() + wait,
+        )
 
     def _finished(self, row: dict) -> bool:
         """Shipped, or an update job whose started session had nothing to change."""
@@ -913,7 +1008,9 @@ class TicketDispatch:
         return job is not None and job["state"] == "current"
 
     def _matches_session(self, row: dict, session: dict, issue: dict | None = None) -> bool:
-        owner = resolve_person(claimed_owner(session), self.net.members())
+        members = self.net.members()
+        session = self.net.with_workstation(session, members)
+        owner = resolve_person(claimed_owner(session), members)
         tickets = {row["ticket"].lower(), row["issue_id"], row["ticket_url"].lower()}
         if issue:
             tickets.update((issue["identifier"].lower(), issue["url"].lower()))

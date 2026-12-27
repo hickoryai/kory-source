@@ -594,12 +594,29 @@ def test_migrations_apply_on_a_database_already_at_026(tmp_path):
         ):
             conn.execute(f"DROP TABLE {table}")
         conn.execute("ALTER TABLE registry_jev_calls DROP COLUMN after_first_ms")
-        conn.execute("ALTER TABLE registry_ticket_assignments DROP COLUMN started_at")
+        for column in ("started_at", "released_by", "release_count", "retry_at"):
+            conn.execute(f"ALTER TABLE registry_ticket_assignments DROP COLUMN {column}")
         conn.execute("ALTER TABLE registry_workstation_pools DROP COLUMN ahead_read_at")
         conn.execute("ALTER TABLE roadmap_items DROP COLUMN file_proposed")
+        conn.execute("ALTER TABLE roadmap_work_links DROP COLUMN linked_at")
+        for column in ("brands_json",):
+            conn.execute(f"ALTER TABLE roadmap_roadmaps DROP COLUMN {column}")
+        for column in ("week_on", "uses", "sender", "sender_owner"):
+            conn.execute(f"ALTER TABLE roadmap_proofs DROP COLUMN {column}")
+        for column in ("measured_at", "sender", "sender_owner"):
+            conn.execute(f"ALTER TABLE roadmap_measure_values DROP COLUMN {column}")
+        for column in ("proof_brands", "proof_uses"):
+            conn.execute(f"ALTER TABLE roadmap_briefs DROP COLUMN {column}")
         conn.execute("ALTER TABLE registry_agent_sessions DROP COLUMN roadmap_item")
         for column in ("file_proposed", "decided_question", "decided_result"):
             conn.execute(f"ALTER TABLE roadmap_milestones DROP COLUMN {column}")
+        for column in ("note", "system_approved_by", "system_approved_at"):
+            conn.execute(f"ALTER TABLE roadmap_briefs DROP COLUMN {column}")
+        conn.execute("ALTER TABLE roadmap_initiatives DROP COLUMN file_measure_json")
+        conn.execute("ALTER TABLE roadmap_user_tests DROP COLUMN recorded_by")
+        conn.execute("ALTER TABLE registry_workstation_recovery_bindings DROP COLUMN machine_owner")
+        conn.execute("DROP INDEX registry_decisions_search_stale")
+        conn.execute("ALTER TABLE registry_decisions DROP COLUMN search_indexed_at")
     db = RegistryDB(path=str(path))
     assert db.execute("SELECT COUNT(*) FROM map_maps") == [(0,)]
     assert db.execute("SELECT MAX(version) FROM registry_schema_migrations")[0][0] >= 28
@@ -642,6 +659,14 @@ def test_the_brief_counts_the_whole_job_not_the_capped_lists(reg):
         )
     one = pr.read_job(reg.db, "acme", "j1", DENIED)
     assert one["work_truncated"] is True
+    assert len(one["work"]) == cap
+    assert (
+        one["work_total"]
+        == reg.db.execute(
+            "SELECT COUNT(*) FROM map_work_links WHERE node_id = ? AND state = 'placed'", [job]
+        )[0][0]
+    )
+    assert one["work_total"] > cap
     assert one["agent_brief"]["open_work"] == 1
     data = pr.read_map(reg.db, "acme", DENIED)
     assert next(n for n in data["nodes"] if n["ext_id"] == "j1")["open_work"] == 1

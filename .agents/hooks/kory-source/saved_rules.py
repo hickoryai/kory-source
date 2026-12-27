@@ -416,6 +416,22 @@ def start_turn(payload: Payload) -> None:
         _prune()
 
 
+def _drop_interrupted(payload: Payload, session: dict) -> None:
+    """Forget a save from an earlier prompt. That turn was interrupted, so no ``Stop`` came.
+
+    ``tied`` is what the main agent saved under one prompt id. A save with no such id is in
+    ``saved`` and ``early``, and only a turn end clears it. ``UserPromptSubmit`` clears neither:
+    it also comes with a message or a finished background task in the middle of a turn.
+    """
+    if payload.prompt and session.get("tied", {}).get("prompt") != payload.prompt:
+        session.pop("tied", None)
+
+
+def _early(session: dict) -> list[list[str]]:
+    """The lists of file names that saves announced before the files were written."""
+    return [session.get("early", []), session.get("tied", {}).get("early", [])]
+
+
 def after_tool(payload: Payload, root: Path) -> None:
     """Note a memory file this call wrote, or a decision it saved."""
     if not payload.session:
@@ -431,15 +447,22 @@ def after_tool(payload: Payload, root: Path) -> None:
         pending = session.setdefault("pending", [])
         recorded = session.setdefault("recorded", {})
         early = session.setdefault("early", [])
+        _drop_interrupted(payload, session)
         for path in written:
-            if os.path.basename(path) in early:
+            name = os.path.basename(path)
+            announced = [names for names in _early(session) if name in names]
+            if announced:
                 # The decision was saved first and named this file.
-                early.remove(os.path.basename(path))
+                announced[0].remove(name)
                 recorded[path] = _digest(path)
             elif path not in pending:
                 pending.append(path)
         if saved:
-            session["saved"] = True
+            if payload.prompt:
+                tied = session.setdefault("tied", {"prompt": payload.prompt, "early": []})
+                early = tied["early"]
+            else:
+                session["saved"] = True
             named = [path for path in pending if _names(str(text), path)]
             for path in named:
                 recorded[path] = _digest(path)
@@ -482,9 +505,11 @@ def end_turn(payload: Payload, root: Path) -> str | None:
     if not payload.session:
         return None  # Nothing can remember the hold, so a hold could repeat for ever.
     with _open(payload.session) as session:
+        _drop_interrupted(payload, session)
         reason = _hold(payload, root, session)
         if reason is None:
             session.update(saved=False, tools=False, early=[])
+            session.pop("tied", None)
             if payload.turn_flag is None:
                 session["held"] = False
     if reason:
@@ -507,7 +532,8 @@ def _hold(payload: Payload, root: Path, session: dict) -> str | None:
         if digest and digest not in (recorded.get(path), asked.get(path)):
             open_files[path] = digest
     session["pending"] = []
-    claimed = not session.get("saved") and claims_saved_rule(payload.reply)
+    supported = session.get("saved") or session.get("tied")
+    claimed = not supported and claims_saved_rule(payload.reply)
     if claimed and payload.client == "kory" and not session.get("tools"):
         # The kory CLI may run another agent CLI, whose own hooks saw the tool calls and checked
         # the reply. Its answer repeats here, together with the text from before a hold.

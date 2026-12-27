@@ -36,6 +36,7 @@ from mira.auto_review.diagnostics import validated_failure_reason
 from mira.auto_review.queue_metrics import QueueSnapshot
 from mira.auto_review.reviewer_routing import prompt_models, router_line_cut
 from mira.dashboard.db import AppDatabase
+from mira.db.write_log import write_transaction
 from mira.tracing import datadog
 from mira.tracing.review_usage import ReviewUsage
 
@@ -768,16 +769,21 @@ class AutoReviewStore:
             )
             return [((p, o, r, n), title, state) for p, o, r, n, title, state in cur.fetchall()]
 
-    def queue_activity(self, keys: list[ReviewPRKey]) -> dict[ReviewPRKey, QueueActivity]:
+    def queue_activity(
+        self, keys: list[ReviewPRKey], bounds: tuple[float, float] | None = None
+    ) -> dict[ReviewPRKey, QueueActivity]:
         """Summarize all known rounds for the requested PRs using the unique key prefix."""
         activity = {}
+        wait = _WAIT_SECONDS
+        if bounds:
+            wait = f"CASE WHEN started_at >= ? AND started_at < ? THEN {wait} END"
         with self._cursor() as cur:
             for offset in range(0, len(keys), 200):
                 by_repo: dict[tuple[str, str, str], list[int]] = {}
                 for platform, owner, repo, number in keys[offset : offset + 200]:
                     by_repo.setdefault((platform, owner, repo), []).append(number)
                 predicates = []
-                params: list[str | int] = []
+                params: list[str | int | float] = list(bounds * 2) if bounds else []
                 for repo_key, numbers in by_repo.items():
                     placeholders = ", ".join("?" for _ in numbers)
                     predicates.append(
@@ -789,8 +795,8 @@ class AutoReviewStore:
                     "SELECT platform, owner, repo, pr_number, "  # noqa: S608
                     "MAX(CASE WHEN state = 'running' THEN 1 ELSE 0 END), "
                     "MAX(CASE WHEN state = 'queued' THEN 1 ELSE 0 END), "
-                    "MAX(created_at), COUNT(" + _WAIT_SECONDS + "), "
-                    "AVG(" + _WAIT_SECONDS + ") "
+                    "MAX(created_at), COUNT(" + wait + "), "
+                    "AVG(" + wait + ") "
                     f"FROM {_REQUEST_HISTORY} AS history WHERE {where} "
                     "GROUP BY platform, owner, repo, pr_number",
                     tuple(params),
@@ -849,21 +855,24 @@ class AutoReviewStore:
             )
             return [StatusFinding(*row) for row in cur.fetchall()]
 
-    def recent_wait_totals(
-        self, since: float, until: float
-    ) -> list[tuple[str, str, str, int, float]]:
-        """Return count and total seconds per repository for the recent wait average."""
+    def wait_slots(self, since: float, until: float) -> list[tuple[str, str, str, int, int, float]]:
+        """Return quarter-hour start time, sample count and wait seconds per repo."""
+        slot = (
+            "CAST(started_at / 900 AS INTEGER)"
+            if self._db._backend == "sqlite"
+            else "FLOOR(started_at / 900)"
+        )
         with self._cursor() as cur:
             cur.execute(
-                "SELECT platform, owner, repo, COUNT(" + _WAIT_SECONDS + "), "
-                "SUM(" + _WAIT_SECONDS + ") "
-                f"FROM {_REQUEST_HISTORY} AS history WHERE started_at >= ? AND started_at <= ? "
-                "GROUP BY platform, owner, repo",
+                f"SELECT platform, owner, repo, {slot}, COUNT({_WAIT_SECONDS}), "
+                f"SUM({_WAIT_SECONDS}) FROM {_REQUEST_HISTORY} AS history "
+                "WHERE started_at >= ? AND started_at < ? "
+                "GROUP BY platform, owner, repo, 4",
                 (since, until),
             )
             return [
-                (p, o, r, int(count), float(total))
-                for p, o, r, count, total in cur.fetchall()
+                (p, o, r, int(start) * 900, int(count), float(total))
+                for p, o, r, start, count, total in cur.fetchall()
                 if count
             ]
 
@@ -882,7 +891,7 @@ class AutoReviewStore:
 
             with (
                 closing(mysql.connect(self._db._url)) as db,
-                db.transaction(),
+                write_transaction(db),
                 db.cursor() as cursor,
             ):
                 cursor.lock_for_transaction(key)
@@ -891,7 +900,7 @@ class AutoReviewStore:
 
         from mira.db.postgres import connect
 
-        with closing(connect(self._db._url)) as conn, conn.transaction(), conn.cursor() as cur:
+        with closing(connect(self._db._url)) as conn, write_transaction(conn), conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (key,))
             yield _PgCursor(cur)
 
@@ -1656,7 +1665,7 @@ class AutoReviewStore:
 
         from mira.db.postgres import connect
 
-        with closing(connect(self._db._url)) as conn, conn.transaction(), conn.cursor() as cur:
+        with closing(connect(self._db._url)) as conn, write_transaction(conn), conn.cursor() as cur:
             cur.execute("LOCK TABLE auto_review_requests IN ACCESS EXCLUSIVE MODE")
             keys = self._postgres_queue_keys(cur)
             expected = f"UNIQUE ({_HEAD_ROLE_KEY})"
@@ -1690,7 +1699,7 @@ class AutoReviewStore:
 
         with (
             closing(mysql.connect(self._db._url)) as conn,
-            conn.transaction(),
+            write_transaction(conn),
             conn.cursor() as cur,
         ):
             cur.lock_for_transaction("auto_review_requests:restore_key")

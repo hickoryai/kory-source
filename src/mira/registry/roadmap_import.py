@@ -194,6 +194,16 @@ def parse_file(payload: Any) -> dict:
         "starts_on": _date(head.get("starts_on"), "roadmap.starts_on"),
         "timezone": zone,
     }
+    brands: list[str] = []
+    for i, raw in enumerate(_list(head.get("brands"), "roadmap.brands")):
+        brand = _text(raw, f"roadmap.brands[{i}]", required=True)
+        # What the feed refuses could never be counted.
+        if len(brand) > 200 or "[hidden]" in brand:
+            raise RegistryError(f"roadmap.brands[{i}] must be at most 200 characters of text")
+        if brand.casefold() in {b.casefold() for b in brands}:
+            raise RegistryError(f"roadmap.brands[{i}] is listed twice")
+        brands.append(brand)
+    roadmap["brands_json"] = json.dumps(brands) if brands else ""
     people = []
     for i, raw in enumerate(_list(body.get("people"), "people")):
         raw = _dict(raw, f"people[{i}]")
@@ -410,8 +420,11 @@ def _sync_links(
     key_cols: tuple[str, ...],
     want: dict[tuple, dict],
     counts: dict,
+    on_insert: dict | None = None,
 ) -> None:
-    """Make one owner's file-made link rows match the file. Other rows stay."""
+    """Make one owner's file-made link rows match the file. Other rows stay.
+
+    ``on_insert`` is written with a new row only, so a reload keeps it."""
     cols = ("id", "origin", *key_cols, *next(iter(want.values()), {}))
     have = {
         tuple(row[c] for c in key_cols): row
@@ -421,7 +434,8 @@ def _sync_links(
         row = have.get(key)
         values = {owner_col: owner_id, **dict(zip(key_cols, key, strict=True)), **extra}
         if row is None:
-            _insert(db, table, {"id": _new_id(prefix), "origin": "file", **values})
+            row = {"id": _new_id(prefix), "origin": "file", **values, **(on_insert or {})}
+            _insert(db, table, row)
             counts["added"] += 1
         elif any(row.get(c) != v for c, v in extra.items()):
             if row["origin"] == "file":
@@ -452,6 +466,7 @@ ITEM_HISTORY = (
     ("roadmap_packet_parts", "item_id"),
     ("roadmap_date_moves", "subject_id"),
     ("roadmap_owner_history", "subject_id"),
+    ("roadmap_events", "subject_id"),
 )
 # Rows a load writes too. One another writer made is history.
 SHARED = (
@@ -530,7 +545,7 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
     found = _rows(
         db,
         "roadmap_roadmaps",
-        ("id", "name", "starts_on", "timezone", "people_json", "leader"),
+        ("id", "name", "starts_on", "timezone", "people_json", "leader", "brands_json"),
         "roadmap_key = ?",
         [head["key"]],
     )
@@ -540,6 +555,7 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
         "timezone": head["timezone"],
         "people_json": json.dumps(data["people"], sort_keys=True),
         "leader": head["leader"],
+        "brands_json": head["brands_json"],
     }
     report["created"] = not found
     if found:
@@ -579,12 +595,14 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
         "measure_source",
         "sort_order",
         "dropped",
+        "file_measure_json",
     )
     have = {
         row["initiative_key"]: row
         for row in _rows(db, "roadmap_initiatives", cols, "roadmap_id = ?", [roadmap_id])
     }
     ids: dict[str, str] = {}
+    parents = {ini["parent"] for ini in data["initiatives"]}
     for ini in data["initiatives"]:
         old = have.get(ini["key"])
         measure = ini["measure"]
@@ -596,14 +614,17 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
             "goal": ini["goal"],
             "starts_on": ini["starts_on"],
             "ends_on": ini["ends_on"],
-            "measure_name": measure["name"],
-            "measure_unit": measure["unit"],
-            "measure_start": measure["start"],
-            "measure_target": measure["target"],
-            "measure_source": measure["source"],
             "sort_order": ini["order"],
             "dropped": 0,
         }
+        # A measure set in place stays until the file's own measure changes, or the
+        # file leaves the initiative unable to hold one.
+        fields = {f"measure_{k}": measure[k] for k in ("name", "unit", "start", "target", "source")}
+        file_measure = json.dumps(fields, sort_keys=True)
+        starts, ends = ini["starts_on"], ini["ends_on"]
+        holds = ini["key"] not in parents and bool(starts and ends and starts < ends)
+        if old is None or not holds or old["file_measure_json"] != file_measure:
+            values |= {**fields, "file_measure_json": file_measure}
         if old is None or old["file_owner"] != ini["owner"]:
             values["owner"] = values["file_owner"] = ini["owner"]
         if old is not None:
@@ -744,6 +765,7 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
             ("work_id",),
             {(work,): {} for work in item["work"]},
             counts["links"],
+            on_insert={"linked_at": now},
         )
 
     # ── rows the file no longer lists ──
@@ -799,7 +821,9 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
     }
     for row in list(gone.values()):
         if db.execute(
-            "SELECT 1 FROM roadmap_owner_history WHERE subject_id = ?", [row["id"]]
+            "SELECT 1 FROM roadmap_owner_history WHERE subject_id = ? "
+            "UNION ALL SELECT 1 FROM roadmap_events WHERE subject_id = ?",
+            [row["id"], row["id"]],
         ) or any(
             db.execute(
                 f"SELECT 1 FROM {table} WHERE {col} = ? AND origin <> 'file' LIMIT 1",  # noqa: S608
@@ -896,7 +920,11 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
         if (
             row["decision_result"]
             or row["decided_result"]
-            or db.execute("SELECT 1 FROM roadmap_date_moves WHERE subject_id = ?", [row["id"]])
+            or db.execute(
+                "SELECT 1 FROM roadmap_date_moves WHERE subject_id = ? "
+                "UNION ALL SELECT 1 FROM roadmap_events WHERE subject_id = ?",
+                [row["id"], row["id"]],
+            )
         ):
             report["kept_milestones"].append(key)
             if not row["dropped"]:

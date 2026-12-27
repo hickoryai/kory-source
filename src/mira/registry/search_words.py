@@ -26,6 +26,13 @@ rows an older release wrote during a rolling deploy) by comparing
 ``registry_search_docs.updated_at`` with the decision's. Until the first full
 pass completes, searches use the former scan (:func:`ready`). After that,
 searches read current text for any rows that still need indexing.
+
+``registry_decisions.search_indexed_at`` (migration 046) repeats that time on the
+decision's own row. A partial index holds the rows where it differs from
+``updated_at``, and any too long for the count's index, so a search learns in one
+lookup that nothing is stale and counts its scope from an index alone
+(:func:`scope_counts`). MySQL keeps the join.
+Only the registry jobs notice index rows that someone deletes by hand.
 """
 
 from __future__ import annotations
@@ -34,11 +41,12 @@ import logging
 import re
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from heapq import nsmallest
 from itertools import islice
 from typing import Any
 
+from mira.registry import search_postings as _postings
 from mira.registry import wording as _wording
 from mira.registry.search_rank import Stems
 
@@ -52,6 +60,29 @@ _CURRENT_DOC = (
 )
 # State row in ``registry_split_state`` once every decision has been indexed.
 READY = "search_words_ready_at"
+# State row there once ``search_indexed_at`` has been filled and the table vacuumed.
+FILLED = "search_indexed_filled_at"
+# A decision whose index rows are not known to be current.
+_STALE = "search_indexed_at <> updated_at"
+# Every column that a search's scope, its repository filter and the test for readable
+# wording read, so that the count never visits the table.
+_COUNTED = (
+    *("status", "corpus_id", "source_system", "wording_source", "typed_by"),
+    *("repo", "scope", "repo_platform", "source_id"),
+)
+# PostgreSQL refuses an index row of more than 2,704 bytes, and so the save of its
+# decision. No rule limits these texts, so the index leaves out a decision where they
+# are longer than this together: 600 characters are 2,400 bytes at most.
+_FITS = f"{' + '.join(f'LENGTH({name})' for name in _COUNTED)} <= 600"
+# A decision that the count index cannot answer for. ``scope_counts`` joins if there is one.
+_NOT_COUNTED = f"({_STALE} OR NOT ({_FITS}))"
+# The predicates are word for word the ones the queries use, so PostgreSQL can use both.
+COUNT_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS registry_decisions_search_scope ON registry_decisions "
+    f"({', '.join(_COUNTED)}) WHERE {_FITS}",
+    "CREATE INDEX IF NOT EXISTS registry_decisions_search_stale ON registry_decisions (id) "
+    f"WHERE {_NOT_COUNTED}",
+)
 # Longer tokens (digests, encoded blobs) are not words anyone searches for.
 MAX_WORD = 48
 # The top of a stem's word range: higher than any word that starts with it.
@@ -71,10 +102,13 @@ _CHUNK = 50
 # Decisions reindexed per statement batch, and index rows per INSERT.
 _BATCH = 100
 _ROWS_PER_INSERT = 400
+# Decisions whose ``search_indexed_at`` is filled per statement.
+_FILL_BATCH = 500
 # Arbitrary constant: the advisory lock that keeps one catch-up pass at a time.
 LOCK_KEY = 1282_5020
 
 _ready_cache: dict[int, bool] = {}
+_filled_cache: dict[int, bool] = {}
 
 
 class Timer:
@@ -86,6 +120,8 @@ class Timer:
         # What the ``candidates`` step spent its time on. Each may run several times.
         self.parts: dict[str, float] = {}
         self.counts: dict[str, int] = {}
+        # Where the matches were counted, and why there.
+        self.matcher = ("sql", "scope")
 
     def mark(self, step: str) -> None:
         now = time.monotonic()
@@ -109,11 +145,12 @@ class Timer:
         parts = ", ".join(f"{k} {v:.3f}s" for k, v in self.parts.items())
         facts = ", ".join(f"{k}={v}" for k, v in {**counts, **self.counts}.items())
         logger.info(
-            "Decision word search: %.3fs (%s); %s; candidates: %s",
+            "Decision word search: %.3fs (%s); %s; candidates: %s; matcher=%s reason=%s",
             time.monotonic() - self._start,
             steps,
             facts,
             parts or "none",
+            *self.matcher,
         )
 
 
@@ -189,6 +226,14 @@ def reindex(db: Any, ids: Iterable[str]) -> int:
                     + ", ".join("(?, ?)" for _ in rows),
                     [v for row in rows for v in (row[0], float(row[6] or 0))],
                 )
+                if not db.mysql:
+                    # Only where it differs: a new row version discards the kept
+                    # answers about this decision (``wording.text_stamps``).
+                    db.execute(
+                        "UPDATE registry_decisions SET search_indexed_at = updated_at "
+                        f"WHERE id IN ({marks}) AND {_STALE}",  # noqa: S608
+                        batch,
+                    )
             done += len(rows)
     return done
 
@@ -206,39 +251,107 @@ def pending(db: Any, limit: int) -> list[str]:
 
 def ready(db: Any) -> bool:
     """Whether every decision has been indexed once, so searches may use the index."""
+    return _recorded(db, READY, _ready_cache)
+
+
+def filled(db: Any) -> bool:
+    """Whether searches may count without the join. Never true on MySQL.
+
+    This only picks the faster read. ``scope_counts`` joins whenever a row is not
+    known to be current, so a late or early answer here changes no result.
+    """
+    return not db.mysql and _recorded(db, FILLED, _filled_cache)
+
+
+def _recorded(db: Any, name: str, cache: dict[int, bool]) -> bool:
     key = id(getattr(db, "wording_cache_key", None) or db)
-    if _ready_cache.get(key):
+    if cache.get(key):
         return True
     try:
-        rows = db.execute("SELECT value FROM registry_split_state WHERE name = ?", (READY,))
+        rows = db.execute("SELECT value FROM registry_split_state WHERE name = ?", (name,))
     except Exception:  # noqa: BLE001 - a database without migration 020 scans as before
         logger.debug("search word index state unreadable", exc_info=True)
         return False
     found = bool(rows and float(rows[0][0] or 0) > 0)
     if found:
-        _ready_cache[key] = True
+        cache[key] = True
     return found
 
 
 def mark_ready(db: Any, now: float) -> None:
     """Record that every decision is indexed; searches then read the index."""
+    _record(db, READY, now)
+
+
+def mark_filled(db: Any, now: float) -> None:
+    """Record that ``search_indexed_at`` is filled; searches then count without the join."""
+    _record(db, FILLED, now)
+
+
+def _record(db: Any, name: str, now: float) -> None:
     with db.transaction():
-        if not db.execute("SELECT 1 FROM registry_split_state WHERE name = ?", (READY,)):
+        if not db.execute("SELECT 1 FROM registry_split_state WHERE name = ?", (name,)):
             # Any positive value; a fresh registry records the earliest one.
             db.execute(
                 "INSERT INTO registry_split_state (name, value) VALUES (?, ?)",
-                (READY, max(now, 1.0)),
+                (name, max(now, 1.0)),
             )
+
+
+def _fill_batch(db: Any) -> int:
+    """Record on up to ``_FILL_BATCH`` decisions that their index rows are current.
+
+    One statement tests that and writes it. It skips a row that a save holds: the
+    save records its own. Returns how many rows it wrote.
+
+    The test for current index rows is outside the inner read. Inside it, PostgreSQL
+    joins and sorts every remaining decision again for each batch.
+    """
+    skip = " FOR UPDATE SKIP LOCKED" if db.postgres else ""
+    return db.execute_rowcount(
+        "UPDATE registry_decisions SET search_indexed_at = updated_at WHERE id IN ("  # noqa: S608
+        f"SELECT id FROM registry_decisions WHERE {_STALE} ORDER BY id LIMIT ?{skip}) "
+        f"AND EXISTS ({_CURRENT_DOC})",
+        (_FILL_BATCH,),
+    )
+
+
+def _any(db: Any, predicate: str) -> bool:
+    """Whether any decision is ``_STALE``, or ``_NOT_COUNTED``.
+
+    PostgreSQL expects most rows to match this predicate. Without the order it then
+    expects a scan of the table to meet one at once, and reads all of it for none.
+    Only the partial index gives the order without a sort or a look at every row.
+    """
+    return bool(
+        db.execute(f"SELECT 1 FROM registry_decisions WHERE {predicate} ORDER BY id LIMIT 1")  # noqa: S608
+    )
+
+
+def _vacuum(db: Any) -> None:
+    """Let the count skip the table again after the fill rewrote every row.
+
+    On a connection of its own, so that saves do not wait for the registry's.
+    """
+    if not db.postgres:
+        return
+    from mira.db.postgres import connect
+
+    with closing(connect(db._url)) as conn:
+        conn.execute("SET statement_timeout = 0")
+        conn.execute("VACUUM (ANALYZE) registry_decisions")
 
 
 def catch_up(db: Any, *, budget_seconds: float = 20.0, now: float | None = None) -> dict:
     """Index decisions nothing reindexed yet, in short committed batches.
 
     One instance at a time. Marks the index ready once a pass finds nothing
-    left. Returns ``{"indexed": n, "pending": more_left, "total": decisions}``.
+    left. Then fills ``search_indexed_at`` where it is missing: on every row
+    once, and later on rows that an older release saved during a deploy.
+    Returns ``{"indexed": n, "filled": n, "pending": more_left, "total": decisions}``.
     """
     started = time.monotonic()
-    indexed = 0
+    indexed = marked = 0
     more = False
     with db.import_lock(LOCK_KEY) as locked:
         if not locked:
@@ -253,8 +366,24 @@ def catch_up(db: Any, *, budget_seconds: float = 20.0, now: float | None = None)
                 break
         if not more and not ready(db):
             mark_ready(db, time.time() if now is None else now)
+        while not more and not db.mysql:
+            count = _fill_batch(db)
+            marked += count
+            if count < _FILL_BATCH:
+                # A row that a save held is left for the next pass.
+                if not filled(db) and not _any(db, _STALE):
+                    _vacuum(db)
+                    mark_filled(db, time.time() if now is None else now)
+                break
+            more = time.monotonic() - started >= budget_seconds
+        _postings.prune(db, time.time() if now is None else now)
     total = db.execute("SELECT COUNT(*) FROM registry_decisions")
-    return {"indexed": indexed, "pending": more, "total": int(total[0][0]) if total else 0}
+    return {
+        "indexed": indexed,
+        "filled": marked,
+        "pending": more,
+        "total": int(total[0][0]) if total else 0,
+    }
 
 
 def scope_counts(
@@ -263,13 +392,27 @@ def scope_counts(
     params: Sequence[Any],
     readable: str = EVERYTHING,
     readable_params: Sequence[Any] = (),
+    timer: Timer | None = None,
 ) -> tuple[int, bool, int]:
     """How many decisions are in scope, whether any has no current index rows, and
     how many have original wording the viewer may not read (see ``candidates``).
 
-    One read answers all three. Asked alone, with a LIMIT, whether a stale row exists
-    makes PostgreSQL look each decision up in turn, and usually there is none.
+    Usually no decision at all is stale. One lookup in a partial index tells that, and
+    then an index alone answers the rest. If any may be stale or has too long a source
+    id or name for that index, or before the first fill, one read joins the index rows
+    and answers all three. Run both statements in one snapshot. ``timer`` logs which way
+    it went, as ``joined``.
     """
+    joined = not filled(db) or _any(db, _NOT_COUNTED)
+    if timer is not None:
+        timer.add(joined=int(joined))
+    if not joined:
+        [(total, may_read)] = db.execute(
+            f"SELECT COUNT(*), COUNT(CASE WHEN {readable} THEN 1 END) "  # noqa: S608
+            f"FROM registry_decisions WHERE ({where}) AND {_FITS}",
+            [*readable_params, *params],
+        )
+        return int(total), False, int(total) - int(may_read)
     [(total, current, may_read)] = db.execute(
         "SELECT COUNT(*), COUNT(s.object_id), COUNT(d.may_read) FROM "  # noqa: S608
         f"(SELECT id, updated_at, CASE WHEN {readable} THEN 1 END AS may_read "
@@ -341,6 +484,13 @@ def candidates(
         # Only the first read is wide. If the scope or hidden words took too many
         # of the best, the next one reads every match.
         with timer.part("matches"):
+            found = None
+            if wide and limit == first:
+                kept = [term[:MAX_WORD] for term in terms]
+                found, reason = _postings.find(db, kept, inner)
+                timer.matcher = ("sql" if found is None else "memory", reason)
+            elif timer.matcher[0] == "memory":
+                timer.matcher = ("memory", "widening")
             rows, more = _top_matches(
                 db,
                 terms,
@@ -349,6 +499,7 @@ def candidates(
                 limit,
                 wide=wide and limit == first,
                 inner=inner,
+                found=found,
             )
         hits.update((r[0], r[1]) for r in rows)
         return rows, more
@@ -470,6 +621,7 @@ def _top_matches(
     *,
     wide: bool,
     inner: int,
+    found: _postings.Found | None = None,
 ) -> tuple[list[tuple], bool]:
     """``(id, stems matched, confidence, created_at, readable)`` of the best matches.
 
@@ -483,10 +635,23 @@ def _top_matches(
     many stems as the ``inner``-th best are looked up. All others match fewer, so
     they come later. ``inner`` is ``limit`` scaled up for the decisions that the scope
     then drops. A narrow scope drops most matches, so there the scope is
-    applied before the grouping.
+    applied before the grouping. ``found`` is what that grouping gives, when it was
+    done in memory (``search_postings``).
     """
     readable, readable_params = test
     where, params, stale = scope
+    may_read = f"CASE WHEN {readable} THEN 1 ELSE 0 END"
+    if found is not None:
+        current = f"AND EXISTS ({_CURRENT_DOC}) " if stale else ""
+        rows = db.execute(
+            f"SELECT c.object_id, c.hits, confidence, created_at, {may_read} AS may_read "  # noqa: S608
+            "FROM unnest(?::text[], ?::bigint[]) AS c(object_id, hits) "
+            "JOIN registry_decisions ON registry_decisions.id = c.object_id "
+            f"WHERE ({where}) {current}"
+            "ORDER BY c.hits DESC, confidence DESC, created_at DESC, c.object_id LIMIT ?",
+            [*readable_params, found.ids, found.hits, *params, limit],
+        )
+        return rows, not rows or found.counted > inner or len(rows) == limit
     # One bit per stem: a server can add those up per decision in parallel and
     # without a sort, which COUNT(DISTINCT) needs. SQLite has no BIT_OR.
     bits = db.server and len(terms) <= _MAX_BITS
@@ -499,7 +664,6 @@ def _top_matches(
     matched = "BIT_OR(m.term)" if bits else "COUNT(DISTINCT m.term)"
     hits = " + ".join(f"((g.matched >> {i}) & 1)" for i in range(len(terms)))
     hits = hits if bits else "g.matched"
-    may_read = f"CASE WHEN {readable} THEN 1 ELSE 0 END"
     if wide:
         current = f"AND EXISTS ({_CURRENT_DOC}) " if stale else ""
         rows = db.execute(

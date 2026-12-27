@@ -12,7 +12,84 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   tickets now move roadmap items: a session can name its item (`roadmap_item`),
   so can a `Roadmap-Item:` line in a ticket or pull request body, and release
   pipelines report production commits to `POST /api/registry/observe-deploy`
-  (migration 042). A merge alone never ships. See `docs/roadmap.md`.
+  (migration 050). A merge alone never ships. See `docs/roadmap.md`.
+- **Wide decision searches match words in memory.** On Postgres 13 or later each
+  server keeps a compact copy of the word index and counts matches there, with the same
+  results in the same order. Triggers record later changes, and a search counts those
+  decisions from the database (migration 049). On any doubt the search counts in the
+  database as before. The `Decision word search` log line shows `matcher=` and
+  `reason=`. One row in the database turns it off without a release. A release before
+  049 cannot start on a database that has it, as with every migration. See
+  `docs/decision-search.md`.
+- Dashboard and Activity share a date picker that starts with the last seven
+  local calendar days. Charts count every review and issue in the selection.
+  The Review Time chart compares average review and wait times.
+  Activity searches, sorts and pages all matching PRs on the server. The queue
+  and open security alerts stay live.
+- Vulnerabilities, Learnings, Contributors, Packages and Map show complete
+  totals. Dates and contribution days follow the viewer's time zone. PostgreSQL
+  now stores contribution times with double precision to preserve day boundaries.
+
+- **Child tickets count on their parent's Roadmap item.** A ticket filed under
+  an item's ticket, at any depth, counts on that item unless it has its own link
+  to an item. The work packet shows done and open counts, names the parent of
+  each inherited ticket and marks those created after the link was made
+  (migration 047). See `docs/roadmap.md`.
+- **The review worker hands assigned tickets to the relay.** With `KORY_CODE_ROOT`
+  set, it asks the relay on its machine every 20 seconds to take the tickets
+  assigned to that workstation. The relay claims and starts them. A slow ticket
+  delays no other ticket and no review. A relay that is not set up for tickets
+  starts nothing. `KORY_SOURCE_WORKER_TICKETS=0` stops it.
+- **A shared machine reads review status with nobody signed in.** `get_review_status`
+  also answers a recovered machine's own account, for repositories in the corpus
+  policy. The account gets no corpus access and no other tool. See
+  `docs/workstation-recovery.md`.
+- **A ticket assigned to a shared machine starts.** Dispatch now accepts a live
+  session of the verified machine that recovered the assigned workstation, for
+  the same owner. Before, such a session was refused at its first prompt. See
+  `docs/ticket-dispatch.md`.
+- **A ticket that cannot start no longer holds up newer ones.** A workstation that
+  gives a ticket back is offered the next one and waits before it gets that ticket
+  again: one minute, and up to 30 after failed launches in a row (migration 045).
+  See `docs/ticket-dispatch.md`.
+- **Roadmap milestones, work packets and write actions.** The Roadmap page gets
+  the Milestones view and a work packet page, with prepared chat messages for
+  each action. New agent tools read a roadmap and change owners, dates, work
+  packets, briefs, user tests, milestone decisions and measures, each with an
+  access check and an audit row (migration 043). See `docs/roadmap.md`.
+- **Roadmap Calendar, Graph, and Team and fleets.** The Calendar shows two weeks,
+  a month, a quarter or a year. The Graph shows which deliverables need which and
+  the path that decides a date. Team and fleets shows each person's initiatives,
+  boxes and live agent sessions, and gives each person their own section.
+- **Wide decision searches no longer join every decision to count them.** The new
+  column `registry_decisions.search_indexed_at` and two indexes (migration 046) let
+  a search count its scope from an index, with the same results in the same order.
+  The registry jobs fill the column in the background after the upgrade. During the
+  fill, and until each server has checked the decisions again, searches can be
+  slower. The `Decision word search` log line shows `joined=0` or `joined=1`. MySQL
+  counts as before. See `docs/decision-search.md`.
+- **A database lock holder can be found.** Every server connection is named
+  `kory:<process>:<job>` (`application_name` on PostgreSQL, the `program_name`
+  connection attribute on MySQL), and a PostgreSQL write transaction carries the
+  job that runs it. Each server write transaction logs one line when it opens
+  and one when it ends, with its database session id, job, duration and result.
+  The lines are on by default; `KORY_SOURCE_WRITE_LOG=off` stops them.
+- **Import claims and supersede checks no longer block each other.** They shared
+  one database lock key. A unique index now also keeps one import item leased at
+  a time (migration 042). A release before 042 cannot start on a database that
+  has it, as with every migration.
+- **A shared machine's own account can own its workstation.** An owner with no
+  dashboard account can recover its workstation and take dispatched tickets
+  there, once the gateway has signed an agent session for the same machine and
+  owner. Anyone else without an account is still refused (migration 044). See
+  `docs/workstation-recovery.md`.
+- **A dedicated workstation always takes tickets.** It needs no Ticket execution
+  switch, and the Agents page shows it as always on. Personal workstations keep
+  their owner's switch. See `docs/ticket-dispatch.md`.
+- **Roadmap proof of use and measured values.** Agents and feeds send weekly use
+  by brand and measured values (`record_roadmap_proof`, `record_roadmap_value`,
+  and two `POST` routes). A brief sets the level a week must reach, so In use,
+  Met and On target come from evidence (migration 048). See `docs/roadmap.md`.
 - **Roadmap Overview and Initiatives.** The Roadmap page shows Today, four
   answers, a timeline, the company initiative table, fleets, a filtered
   initiative list, a side panel and a page per initiative.
@@ -90,7 +167,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that shows the full text lets it through. See `docs/shared-tooling.md`.
 - **Workers check their own plan before they report it.** The `create-plan` skill has
   a separate delegate judge the plan, and the report starts with the result. The shared
-  hook notes a missing or wrong result and refuses nothing. It keeps each judge prompt in
+  hook refuses a plan report whose result is missing or wrong. It keeps each judge prompt in
   a private file until the check moves on. The judge now applies a ruling's reason to
   other features too, which also makes `Create EPIC` and ticket checks stricter. See
   `docs/shared-tooling.md`.
@@ -111,6 +188,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Review blocks behavior nobody asked for.** New behavior that no person asked for or
+  approved is now a Blocker, as a contradiction already was. It stays until the behavior is
+  removed or a person's live decision covers it. The notes in the Decisions section no
+  longer say that these changes do not block. A decision check that cannot finish still
+  posts only the contradictions it proved.
+- **A plan report needs its true check result.** The shared hook refuses a worker's plan
+  report when its `Plan check:` line is missing, gives no reason for `not checked`, or
+  differs from what the last check of that text said. It also refuses a plan report it
+  cannot read. A true `findings` or `not checked` line is sent. See `docs/shared-tooling.md`.
 - **A verified workstation and team members can message each other by default.**
   The workstation counts as a team member for the team messaging rule and for
   nothing else, and its owner needs no dashboard account. A member who turned
@@ -160,6 +246,33 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A cited decision is judged when the model provider has no key.** A citation on
+  a finding that needs a person's decision went to the configured model provider.
+  With no key for it, every citation was answered "could not be judged". A server
+  that runs automatic reviews now uses the seats that run the gate review in that
+  case. A configured provider that has its key is still used.
+- **The server keeps answering while the review runner and sign-in read the
+  database.** Claiming a review, running and posting it, checking a dashboard
+  request's sign-in and the decision resolution sweep now read and write in
+  threads. GitHub reads load the TLS certificates once instead of for each
+  request. A server stopped in the middle of a claim still requeues that review,
+  so it is neither lost nor run twice.
+- **One tap on a filing card files the ticket.** The shared hook read everything
+  under a `Not checked` line as the ticket's text, so a card with notes
+  on the owner's decisions below it approved a text nobody would file. Such notes no
+  longer matter, and a line `### End of text` lets any other lines follow. A pick still
+  files only text the card showed. See `docs/shared-tooling.md`.
+- **A false "I saved your rule" is held after an interrupted turn.** In Claude
+  Code, a save from a turn the person interrupted no longer supports a claim in
+  the next turn. A client that sends no `prompt_id` works as before. See
+  `docs/shared-tooling.md`.
+- **The shared hooks read `chmod -R` on a folder and `env -S`.** `chmod -R` is
+  refused on a folder that holds installed files, and on a folder above it. The
+  command inside `env -S` or `env --split-string` is read as if it were written
+  without it. See `docs/shared-tooling.md`.
+- **The shared hooks read `chmod --reference` and `env -C`.** Every file after
+  `chmod --reference=FILE` is now checked, not only those after the first. A
+  command behind `env -C DIR` or `env --chdir DIR` is read in that folder.
 - **The shared hooks read four more command forms.** They now see a copy made with
   `cp -r -f`, a `chmod` mode that starts with a dash such as `-r`, and a command
   behind `env -u NAME`. They follow `cd -`, `popd` and a `pushd` with no folder to

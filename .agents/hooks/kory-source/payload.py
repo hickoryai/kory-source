@@ -155,6 +155,9 @@ class Payload:
             self.input["resolvedPath"] = data["resolvedPath"]
         session = _text(data, ("session_id", "sessionId", "conversationId"))
         self.session = session.strip() if session else ""
+        # Claude Code only. A subagent's call has the id of the prompt that started the subagent,
+        # which may be over, so it says nothing about the prompt the main agent is in.
+        self.prompt = None if data.get("agent_id") else _text(data, ("prompt_id",)) or None
         spaces = data.get("workspacePaths")
         cwd = _text(data, ("cwd", "working_dir")) or (spaces[0] if spaces else None)
         self.cwd = cwd if isinstance(cwd, str) and cwd else None

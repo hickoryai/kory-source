@@ -209,4 +209,6 @@ that names none has no reading, so it comes after every known room.
 replaces it about once a minute. If the file is missing, unreadable, malformed
 or expired, the worker logs the reason once and polls without the header. With
 `KORY_CODE_ROOT` unset it sends no header and logs nothing. The token goes only
-to `KORY_SOURCE_URL`: a poll never follows a redirect, and answers do not carry it.
+to `KORY_SOURCE_URL` and, for [tickets](ticket-dispatch.md#the-worker-asks-the-relay-claims),
+to the relay on the same machine that issued it. Neither request follows a redirect,
+and answers do not carry it.

@@ -1,11 +1,12 @@
 """Findings that need a person's decision block the merge.
 
 A reviewer finding marked ``decision_required``, and a decision row that
-contradicts an earlier decision with no approval, is one kind of finding: a
-Blocker at the reviewer's own confidence. It is never turned into a note,
-whatever its wording or its draft badge. Its posted text never opens a line
-with ``HUMAN ATTENTION:``, a legacy decision-row title or the FYI line, so a
-merge gate that reads Blocker badges counts it.
+contradicts an earlier decision or adds behavior nobody asked for, with no
+person's approval, is one kind of finding: a Blocker at the reviewer's own
+confidence. It is never turned into a note, whatever its wording or its draft
+badge. Its posted text never opens a line with ``HUMAN ATTENTION:``, a legacy
+decision-row title or the FYI line, so a merge gate that reads Blocker badges
+counts it.
 
 Each one has a disposition bound to the reviewed head:
 
@@ -42,6 +43,7 @@ import re
 from dataclasses import asdict, replace
 from typing import Any
 
+from mira.exceptions import LLMError
 from mira.models import ReviewComment, ReviewResult, Severity
 
 logger = logging.getLogger(__name__)
@@ -660,8 +662,25 @@ class ProviderReader:
             return None
 
 
+def _lacks_key(llm: Any) -> bool:
+    """Whether every call would fail because the provider's API key is not set."""
+    from mira.llm.base import OpenAICompatibleProvider, _get_api_key
+
+    if not isinstance(llm, OpenAICompatibleProvider):
+        return False
+    try:
+        _get_api_key(llm.config, llm.profile)
+    except LLMError:
+        return True
+    return False
+
+
 def citation_llm() -> Any:
-    """A review seat for one citation judgment, or None when there is none."""
+    """The model for one citation judgment, or None when there is none.
+
+    The configured review provider judges it. When that provider has no key, or
+    is kory, the automatic review seats judge it.
+    """
     try:
         from mira.auto_review.config import trial_mira_config
         from mira.auto_review.runner import active_store, seat_transport
@@ -672,12 +691,17 @@ def citation_llm() -> Any:
         from mira.llm.kory import KoryProvider
 
         config = llm_config_for("review", load_config().llm)
-        if not is_kory_provider(config.provider):
-            return create_llm(config)
         store = active_store()
+        if not is_kory_provider(config.provider):
+            llm = create_llm(config)
+            if store is None or not _lacks_key(llm):
+                return llm
         if store is None:
             return None
-        seat_config = trial_mira_config().llm.model_copy(update={"kory_max_retries": 0})
+        # Each call may reach another worker, so none relies on a kept session.
+        seat_config = trial_mira_config().llm.model_copy(
+            update={"kory_max_retries": 0, "kory_conversations": False}
+        )
         return KoryProvider(seat_config, transport=seat_transport(store), relay=False)
     except Exception:
         logger.warning("no seat for a citation judgment", exc_info=True)
@@ -1206,10 +1230,12 @@ async def reconcile_resolutions(store: Any, provider_for: Any, *, limit: int = 2
     ``provider_for(installation_id)`` returns a GitHub writer. Returns how many
     due records became fully published. Never raises.
     """
+    import asyncio
+
     from mira.models import PRInfo
 
     try:
-        rows = store.unpublished_resolutions(limit=limit)
+        rows = await asyncio.to_thread(store.unpublished_resolutions, limit=limit)
     except Exception:
         logger.warning("unpublished resolutions not read", exc_info=True)
         return 0
@@ -1218,7 +1244,7 @@ async def reconcile_resolutions(store: Any, provider_for: Any, *, limit: int = 2
         heads.setdefault((row.owner, row.repo, row.pr_number, row.head_sha), row)
     # Heads a writer marked after it lost its hold mid-write.
     try:
-        dirty = store.dirty_publications(limit=limit)
+        dirty = await asyncio.to_thread(store.dirty_publications, limit=limit)
     except Exception:
         dirty = []
     for lock_key in dirty:
@@ -1226,17 +1252,18 @@ async def reconcile_resolutions(store: Any, provider_for: Any, *, limit: int = 2
         if parsed is None:
             continue
         owner, repo, number, head = parsed
-        any_row = next(iter(store.dispositions_for_head(owner, repo, number, head)), None)
+        on_head = await asyncio.to_thread(store.dispositions_for_head, owner, repo, number, head)
+        any_row = next(iter(on_head), None)
         if any_row is not None:
             heads.setdefault((owner, repo, number, head), any_row)
     published = 0
     for (owner, repo, number, head), row in heads.items():
         try:
             # The head's stored GitHub installation; a review-API record has none.
-            installation = max(
-                (r.installation_id for r in store.dispositions_for_head(owner, repo, number, head)),
-                default=row.installation_id,
+            on_head = await asyncio.to_thread(
+                store.dispositions_for_head, owner, repo, number, head
             )
+            installation = max((r.installation_id for r in on_head), default=row.installation_id)
             provider = provider_for(installation)
             pr_info = PRInfo(
                 title="",
@@ -1252,6 +1279,6 @@ async def reconcile_resolutions(store: Any, provider_for: Any, *, limit: int = 2
         except Exception:
             logger.warning("resolutions on %s not published", head, exc_info=True)
     for row in rows:
-        if _state(store, row) == PUBLISHED:
+        if await asyncio.to_thread(_state, store, row) == PUBLISHED:
             published += 1
     return published

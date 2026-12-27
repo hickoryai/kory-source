@@ -52,6 +52,7 @@ export interface Item {
   last_proof: string | null
   shipped_on: string | null
   parts_ready: number
+  next: { text: string; by: string; tone: string }
 }
 
 export interface NeedRow {
@@ -93,6 +94,8 @@ export interface Measure {
   target: number
   value: number | null
   value_on: string | null
+  /** Where the value of value_on came from. */
+  value_source?: string
   started: boolean
   progress: number | null
   expected: number | null
@@ -150,6 +153,8 @@ export interface Milestone {
   track: Verdict
   target: Verdict
   decision: { question: string; owner: Person | null; result: string | null } | null
+  briefs_approved: number
+  steps: Step[]
 }
 
 export interface Session {
@@ -246,12 +251,35 @@ export interface Proof {
   level: string
   last_seen: string | null
   records: ProofRecord[]
+  /** The level a week must reach; null when none is set. */
+  brands_needed?: number | null
+  uses_needed?: number | null
+  /** The roadmap's brands; empty when its file lists none. */
+  brands?: string[]
+  brands_total?: number | null
+  /** The latest week with any use, and the brands seen in it. */
+  week?: string | null
+  brands_passed?: number
+  brands_used?: string[]
 }
 
 export interface Ticket {
   ticket: string
   title: string
   status: string
+  /** The parent ticket this one counts through, "" when hidden, null for a linked ticket. */
+  inherited_from?: string | null
+  /** Created after the item was linked to the ticket above it. */
+  added_later?: boolean
+  /** Its linked pull requests, on the work packet only. */
+  pull_requests?: PullRequest[]
+}
+
+export interface PullRequest {
+  repo: string
+  number: number
+  url: string
+  state: "open" | "merged" | "deployed" | "closed"
 }
 
 export type PageItem = Item & {
@@ -265,6 +293,7 @@ export type PageItem = Item & {
 export interface InitiativePage extends Head {
   neighbors: { previous: { key: string; name: string }; next: { key: string; name: string } } | null
   milestone_decisions: Milestone[]
+  needs_types: string[]
   initiative: Initiative & { sponsor: Person | null; company: { key: string; name: string } | null }
   children: Initiative[]
   items: PageItem[]
@@ -277,15 +306,31 @@ export interface Packet extends Head {
   item: Item
   moves: { on: string; from: string; to: string }[]
   forecast: string | null
+  /** The initiative's verdicts. */
+  verdicts: { track: Verdict; target: Verdict }
+  needs_types: string[]
+  history: HistoryRow[]
+  decisions: string[]
   journey_step: { number: number; title: string } | null
   parts: { number: number; name: string; status: string; content: Record<string, unknown> }[]
   needs: Edge[]
   unblocks: Edge[]
 }
 
+export interface HistoryRow {
+  action: string
+  person: Person | null
+  via: string
+  reason: string
+  decision: string
+  at: string
+}
+
 export interface MilestonePage extends Head {
   milestone: Milestone
-  deliverables: (Item & { proof: Proof })[]
+  needs_types: string[]
+  journey: { title: string; items: (Item & { proof: Proof })[] }[]
+  deliverables: (Item & { proof: Proof; agents: number })[]
   critical_path: string[]
 }
 
@@ -306,6 +351,7 @@ export const roadmapApi = {
     fetchJson<InitiativeList>(`${base}/${seg(key)}/initiatives${query({ filter, person })}`),
   initiative: (key: string, initiative: string) =>
     fetchJson<InitiativePage>(`${base}/${seg(key)}/initiatives/${seg(initiative)}`),
+  milestones: (key: string) => fetchJson<Head & { milestones: Milestone[] }>(`${base}/${seg(key)}/milestones`),
   milestone: (key: string, milestone: string) =>
     fetchJson<MilestonePage>(`${base}/${seg(key)}/milestones/${seg(milestone)}`),
   packet: (key: string, item: string) =>

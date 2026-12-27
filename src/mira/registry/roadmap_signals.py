@@ -16,17 +16,15 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
+from mira.registry import roadmap_inherit
 from mira.registry import roadmap_state as rs
 from mira.registry.db import RegistryDB
-from mira.registry.service import _OPERATIVE_REL, _work_status_sql
+from mira.registry.service import _work_status_sql
 from mira.registry.tables import work_key
 
 logger = logging.getLogger(__name__)
 
 _IN_BATCH = 500
-_NAME = r"[A-Za-z0-9._:-]+/[A-Za-z0-9._:-]+"
-# A line of a ticket or pull request body that names a roadmap item.
-_MARKER = re.compile(rf"(?im)^[ \t]*Roadmap-Item:[ \t]*`?({_NAME})`?[ \t]*\r?$")
 _BRANCH_KEY = re.compile(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9]*-\d+(?![A-Za-z0-9])")
 _PR_URL = re.compile(r"^https://github\.com/([\w.-]+/[\w.-]+)/pull/([1-9]\d{0,9})/?$")
 
@@ -44,10 +42,6 @@ class Links:
         return [rs.Pull(p["state"], p["deployed_at"]) for p in self.pulls]
 
 
-def marked_items(text: str) -> set[str]:
-    return set(_MARKER.findall(text or ""))
-
-
 def _select(db: RegistryDB, sql: str, values: Iterable[Any], params: tuple = ()) -> list[tuple]:
     """``sql`` holds ``{marks}`` for an IN list; ``params`` come before it."""
     out: list[tuple] = []
@@ -59,50 +53,36 @@ def _select(db: RegistryDB, sql: str, values: Iterable[Any], params: tuple = ())
     return out
 
 
-def _works(db: RegistryDB, items: dict[str, str]) -> dict[str, set[str]]:
-    """Each item's work: the linked, what a ticket body names, and their child work."""
+def own_works(db: RegistryDB, items: dict[str, str]) -> dict[str, set[str]]:
+    """Each item's own work: the linked, and what a ticket body names."""
     works: dict[str, set[str]] = {row_id: set() for row_id in items}
     for row_id, work in _select(
         db, "SELECT item_id, work_id FROM roadmap_work_links WHERE item_id IN ({marks})", items
     ):
         works[row_id].add(work)
     ids = {name: row_id for row_id, name in items.items()}
-    for work, body in db.execute(
-        "SELECT id, body FROM registry_work WHERE LOWER(body) LIKE ? AND status <> 'retired'",
-        ["%roadmap-item:%"],
-    ):
-        for name in marked_items(body):
-            if name in ids:
-                works[ids[name]].add(work)
-    children: dict[str, set[str]] = {}
-    seen: set[str] = set()
-    pending = set().union(*works.values()) if works else set()
-    while pending:
-        seen |= pending
-        found = _select(
-            db,
-            "SELECT r.source_id, r.target_id FROM registry_relationships r "  # noqa: S608
-            f"WHERE r.type = 'parent_of' AND {_OPERATIVE_REL} AND r.source_id IN ({{marks}})",
-            pending,
-        )
-        for parent, child in found:
-            children.setdefault(parent, set()).add(child)
-        pending = {child for _, child in found} - seen
-    for own in works.values():
-        stack = list(own)
-        while stack:
-            for child in children.get(stack.pop(), ()):
-                if child not in own:
-                    own.add(child)
-                    stack.append(child)
+    for work, names in roadmap_inherit.marked_work(db).items():
+        for name in names & ids.keys():
+            works[ids[name]].add(work)
     return works
 
 
-def links(db: RegistryDB, items: dict[str, str], now: float) -> dict[str, Links]:
-    """What is linked to each item. ``items`` is item row id -> its name."""
+def links(
+    db: RegistryDB,
+    items: dict[str, str],
+    now: float,
+    works: dict[str, set[str]] | None = None,
+) -> dict[str, Links]:
+    """What is linked to each item. ``items`` is item row id -> its name.
+
+    ``works`` is each item's work, inherited work too, when the caller has it.
+    """
     if not items:
         return {}
-    works = _works(db, items)
+    if works is None:
+        own = own_works(db, items)
+        below = roadmap_inherit.inherited(db, own)
+        works = {row_id: own[row_id] | below[row_id].keys() for row_id in items}
     every = set().union(*works.values()) if works else set()
     status = _work_status_sql("w.")
     flying = {
@@ -314,7 +294,7 @@ def observe_pull(
         found = [("branch", "work", work_key(k)) for k in _BRANCH_KEY.findall(branch)]
         replaced = ["branch"]
         if body is not None:
-            found += [("body", "item", name) for name in marked_items(body)]
+            found += [("body", "item", name) for name in roadmap_inherit.marked_items(body)]
             replaced.append("body")
         marks = ", ".join("?" for _ in replaced)
         db.execute(
@@ -377,9 +357,9 @@ def note_session(db: RegistryDB, now: float, *, item: str, ticket: str, repo: st
     with db.transaction():
         if work := work_key(ticket):
             db.execute(
-                "INSERT INTO roadmap_work_links (id, item_id, work_id, origin) "
-                "VALUES (?, ?, ?, 'session') ON CONFLICT (item_id, work_id) DO NOTHING",
-                [f"rdw_{found[0][0]}_{work}", found[0][0], work],
+                "INSERT INTO roadmap_work_links (id, item_id, work_id, origin, linked_at) "
+                "VALUES (?, ?, ?, 'session', ?) ON CONFLICT (item_id, work_id) DO NOTHING",
+                [f"rdw_{found[0][0]}_{work}", found[0][0], work, now],
             )
         if pull:
             _add_ref(db, pull[1].lower(), int(pull[2]), "item", item, "session")

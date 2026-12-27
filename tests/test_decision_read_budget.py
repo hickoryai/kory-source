@@ -213,7 +213,11 @@ def test_one_read_counts_the_scope_and_finds_a_stale_row_in_it(
                 "UPDATE registry_decisions SET updated_at = updated_at + 1 WHERE id = ?", (row_id,)
             )
         else:
+            # As a row that the table split copied.
             reg.db.execute(f"DELETE FROM {search_words.DOCS} WHERE object_id = ?", (row_id,))
+            reg.db.execute(
+                "UPDATE registry_decisions SET search_indexed_at = -1 WHERE id = ?", (row_id,)
+            )
         assert search_words.scope_counts(reg.db, "1=1", []) == (total, True, 0)
         assert search_words.scope_counts(reg.db, "id = ?", [row_id]) == (1, True, 0)
         # A stale row outside the scope does not slow a search that cannot return it.

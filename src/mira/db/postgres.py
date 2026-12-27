@@ -14,6 +14,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
 
+from mira.db import naming
 from mira.db.url import backend
 from mira.tracing import datadog
 
@@ -42,8 +43,10 @@ def connect(url: str, *, timeout: int | None = None, connect_timeout: int | None
         import psycopg
 
         limit = timeout if timeout is not None else connect_timeout
-        kwargs = {} if limit is None else {"connect_timeout": limit}
+        kwargs: dict[str, Any] = {} if limit is None else {"connect_timeout": limit}
         started = time.monotonic()
+        # Shown in ``pg_stat_activity`` and the server's log; wins over the URL's.
+        kwargs["application_name"] = naming.connection_name()
         conn = psycopg.connect(url, autocommit=True, **kwargs)
         try:
             # One limit covers both. A connection made at its very end still

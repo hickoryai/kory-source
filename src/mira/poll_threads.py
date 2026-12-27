@@ -5,6 +5,7 @@ shares. A loop that polls there, once for each open stream or waiting call,
 queues for a connection lock on those threads, and unrelated requests then wait
 for a thread. Each kind of loop below polls on its own two threads instead: one
 uses the connection while the next is ready. More would only wait for the lock.
+Review claims have one thread, which keeps their order.
 
 A stream also answers its client's frames (a check-in, an acknowledgement). Those
 may wait a few seconds for a lock, so they have threads of their own as well.
@@ -35,6 +36,8 @@ _streams = ThreadPoolExecutor(max_workers=2, thread_name_prefix="stream-poll")
 _stream_frames = ThreadPoolExecutor(max_workers=2, thread_name_prefix="stream-frame")
 # Review calls waiting for a seat's answer. They use the app connection.
 _seat_calls = ThreadPoolExecutor(max_workers=2, thread_name_prefix="seat-poll")
+# The review runner's claims, one at a time. A busy shared pool delays none.
+_review_claims = ThreadPoolExecutor(max_workers=1, thread_name_prefix="review-claim")
 
 
 async def _run(executor: ThreadPoolExecutor, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
@@ -97,3 +100,8 @@ async def stream_frame(fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
 async def seat_poll(fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
     """Run one read of a review call that waits for its answer."""
     return await _run(_seat_calls, fn, *args, **kwargs)
+
+
+async def review_claim(fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+    """Run the review runner's check for a newer release and its claim."""
+    return await _run(_review_claims, fn, *args, **kwargs)

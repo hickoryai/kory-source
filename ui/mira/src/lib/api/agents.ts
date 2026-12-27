@@ -69,6 +69,8 @@ export interface WorkstationRepository {
 // Whether this workstation takes tickets from the dispatcher, per repository.
 // Absent on a workstation where the feature is not configured; off by default.
 export interface TicketExecution {
+  // A dedicated workstation takes tickets for every eligible repository. No switch.
+  always_on?: boolean
   can_enable: boolean
   can_revoke: boolean
   // Keys of the repositories ticket execution is enabled for.

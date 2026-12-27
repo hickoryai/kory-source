@@ -14,6 +14,8 @@ import time
 from contextlib import closing
 from typing import Any
 
+from mira.db.write_log import write_transaction
+
 logger = logging.getLogger(__name__)
 
 # Arbitrary constant: the advisory lock that lets one server build at a time.
@@ -132,7 +134,7 @@ def _add_statistics(conn: Any) -> bool:
         (STATISTICS,),
     ).fetchone():
         return False
-    with conn.transaction():
+    with write_transaction(conn):
         conn.execute(f"CREATE STATISTICS {STATISTICS} ON {STATISTICS_ON} FROM registry_decisions")
         conn.execute("ANALYZE registry_decisions")
     return True

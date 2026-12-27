@@ -89,6 +89,7 @@ class Session:
 
     def __init__(self, client: str, root: Path, home: Path, session: str = "s-1"):
         self.client, self.root, self.home, self.id = client, root, home, session
+        self.ids: dict = {}  # Sent with every event: a prompt id, and an agent id for a subagent.
         home.mkdir(exist_ok=True)
 
     def start(self) -> str:
@@ -109,7 +110,7 @@ class Session:
             base = {"session_id": self.id, "event": event, "working_dir": str(self.root)}
         done = subprocess.run(
             [sys.executable, str(self.root / HOOK), event, *args],
-            input=json.dumps(base | fields),
+            input=json.dumps(base | self.ids | fields),
             capture_output=True,
             text=True,
             env=env,
@@ -1186,6 +1187,68 @@ def test_a_patch_is_predicted_as_codex_applies_it(saved_rules, text, patch, afte
         "cd .agents && pushd /tmp && (popd && rm -rf hooks)",
         "env -u FOO rm AGENTS.md",
         "env --unset FOO -u BAR A=b rm AGENTS.md",
+        "chmod --reference=/etc/shadow .agents/hooks/kory-source/hook.py",
+        "chmod --reference /etc/shadow .agents/hooks/kory-source/hook.py",
+        "chmod .agents/hooks/kory-source/hook.py --reference /etc/shadow",
+        "chmod --ref=/etc/shadow -- .agents/hooks/kory-source/hook.py",
+        "chmod -R --reference=/etc/shadow .agents/hooks/kory-source/hook.py",
+        "env -C .agents/hooks/kory-source rm hook.py",
+        "env -C.agents/hooks/kory-source rm hook.py",
+        "env --chdir .agents/hooks/kory-source rm hook.py",
+        "env --chdir=.agents/hooks/kory-source rm hook.py",
+        "env --chd=.agents/hooks/kory-source rm hook.py",
+        "env -iC .agents/hooks/kory-source A=b chmod 000 hook.py",
+        "env -C .agents/hooks/kory-source tee hook.py < /dev/null",
+        "env -C /tmp -C .agents/hooks/kory-source rm hook.py",
+        "sudo env -C .agents env -C hooks rm -rf kory-source",
+        "env -C .agents/hooks/kory-source sh -c 'rm hook.py'",
+        "env -C .agents/hooks sh -c 'cd kory-source && rm hook.py'",
+        "env -C /tmp true && rm AGENTS.md",
+        "env -C /tmp true > AGENTS.md",
+        'env -C "$BUILD" rm .agents/hooks/kory-source/hook.py',
+        "chmod -R 000 .agents",
+        "chmod --recursive -x .",
+        "chmod --recurs 000 .agents/",
+        "chmod -R --reference=/etc/shadow .agents",
+        "chmod -vR 000 .agen*",
+        "chmod -R 000 .agen*/hooks",
+        "chmod -R 000 .agents/skills/ship-pr",
+        "cd .agents && chmod -R 000 hooks",
+        "cd .agents && chmod -R 000 *",
+        "chmod -R 000 ..",
+        "chmod -R 000 ../re*",
+        "chmod -R 000 ../re*/.agents",
+        "chmod -R 000 ../*/.agents/hooks",
+        "chmod -R 000 $PWD/../*/.agen*",
+        "chmod -R 000 $PWD",
+        "cd / && chmod -R 000 .",
+        'chmod -R 000 "$SOMEWHERE/.agents"',
+        "env -S 'rm AGENTS.md'",
+        "env -S'rm AGENTS.md'",
+        "env --split-string='rm AGENTS.md'",
+        "env --split-string 'rm AGENTS.md'",
+        "env --split='rm AGENTS.md'",
+        "env -iS 'A=b rm AGENTS.md'",
+        "env -S 'rm notes.md' AGENTS.md",
+        "env -S '-u FOO -S \"rm AGENTS.md\"'",
+        "env -C .agents/hooks/kory-source -S 'rm hook.py'",
+        "env -S '-C .agents/hooks/kory-source rm hook.py'",
+        "env -S 'sh -c \"echo x > AGENTS.md\"'",
+        "env -S 'tee AGENTS.md' < /dev/null",
+        "env -S 'cat notes.md' > .agents/hooks/kory-source/hook.py",
+        "env -S 'chmod -R 000 .agents'",
+        "env -S 'rm ${SOMEWHERE}/AGENTS.md'",
+        "env -S 'cd /tmp'; rm AGENTS.md",
+        "env -S 'env cd /tmp'; rm AGENTS.md",
+        "env -S 'nice cd /tmp'; rm AGENTS.md",
+        "env -S 'command cd /tmp'; rm AGENTS.md",
+        "env -S '/usr/bin/cd /tmp'; rm AGENTS.md",
+        "env -S 'A=b\u00a0x rm AGENTS.md'",
+        "command cd .agents/hooks/kory-source; rm hook.py",
+        "builtin cd .agents/hooks/kory-source; rm hook.py",
+        "command pushd .agents/hooks/kory-source; rm hook.py",
+        "env -C .agents/hooks/kory-source nice rm hook.py",
+        "nice cd /tmp > AGENTS.md",
         "find .agents -name '*.py' -delete",
         "find . -name AGENTS.md -exec rm {} +",
         "git rm -r .agents",
@@ -1199,6 +1262,72 @@ def test_guard_blocks_known_shell_mutations(installed, tmp_path, command):
 
 
 @pytest.mark.parametrize(
+    "start",
+    [
+        "env",
+        "env A=b",
+        "env -C /tmp",
+        "nice",
+        "nice -n 5",
+        "sudo",
+        "sudo -u root",
+        "nohup",
+        "timeout 1",
+        "xargs",
+        "exec",
+        "command -v",
+        "command -V",
+        "command -pv",
+        "command A=b",
+        "command env",
+        "env command",
+        "builtin command -v",
+        # After ``--`` comes the name of the command, also when it looks like an option.
+        "command -- -p",
+        "command -- -v",
+        "command -- --",
+        "command -p -- -p",
+        "command -- A=b",
+        "builtin -- -p",
+        "builtin -- --",
+        "sudo nice",
+        "/usr/bin/env",
+        "/usr/bin/command",
+        "/usr/bin/",
+    ],
+)
+def test_a_wrapper_that_cannot_move_the_shell_leaves_its_folder(
+    installed, tmp_path, saved_rules, start
+):
+    """Only the shell's own ``cd`` moves it. A program, or a lookup of the name, does not."""
+    session = Session("claude", installed, tmp_path / "home")
+    start += "" if start.endswith("/") else " "  # /usr/bin/cd is a program too.
+    for command in (
+        f"{start}cd /tmp; rm AGENTS.md",
+        f"{start}cd /tmp && rm AGENTS.md",
+        f"{start}pushd /tmp; rm AGENTS.md",
+        f"{start}cd .agents; rm {HOOK}",
+        f"cd .agents/hooks/kory-source; {start}cd /tmp; rm hook.py",
+        f"cd .agents/hooks/kory-source; pushd /tmp; {start}popd; popd; rm hook.py",
+    ):
+        assert session.denied(session.shell(command)), command
+    found = sys.modules["shell_commands"].runs(f"{start}cd /tmp; gh pr create", "/r")
+    assert [run.folder for run in found if run.words[0] == "gh"] == ["/r"]
+
+
+@pytest.mark.parametrize(
+    "start",
+    ["", "command", "command -p", "command -p --", "command -- command -p", "builtin", "builtin --"]
+    + ["builtin command"],
+)
+def test_a_cd_of_the_shell_itself_is_followed(saved_rules, start):
+    text = f"{start} cd /tmp; rm a"
+    assert saved_rules.operations(text, "/r") == [("remove", "a", "/tmp")]
+    found = sys.modules["shell_commands"].runs(text, "/r")
+    assert [run.folder for run in found] == ["/tmp"]
+
+
+@pytest.mark.parametrize(
     ("command", "paths"),
     [
         ("chmod 644 a b", ["a", "b"]),
@@ -1209,11 +1338,39 @@ def test_guard_blocks_known_shell_mutations(installed, tmp_path, command):
         ("chmod a -w", ["a"]),
         ("chmod -022 a", ["a"]),
         ("chmod -- -w a", ["a"]),
+        ("chmod --reference=f a b", ["a", "b"]),
+        ("chmod --reference f a b", ["a", "b"]),
+        ("chmod a --reference f b", ["a", "b"]),
+        ("chmod --ref f -R -- a -b", ["a", "-b"]),
+        ("chmod --recursive 755 a", ["a"]),
+        ("chmod 755 -- --reference=f", ["--reference=f"]),
     ],
 )
 def test_a_chmod_mode_is_never_taken_as_a_file(saved_rules, command, paths):
     found = saved_rules.operations(command, "/r")
-    assert found == [("chmod", path, "/r") for path in paths]
+    mode = "chmod-tree" if "-R" in command or "--recursive" in command else "chmod"
+    assert found == [(mode, path, "/r") for path in paths]
+
+
+@pytest.mark.parametrize(
+    ("text", "words"),
+    [
+        ("  rm\ta  b ", ["rm", "a", "b"]),
+        ("rm 'a b' \"c d\" e'f'\"g\"", ["rm", "a b", "c d", "efg"]),
+        ("rm '' \"\"", ["rm", "", ""]),
+        (r"""rm a\_b "a\_b" 'a\_b' """, ["rm", "a", "b", "a b", r"a\_b"]),
+        (r'''rm a\tb \#c \$d \'e "\""''', ["rm", "a\tb", "#c", "$d", "'e", '"']),
+        (r"rm 'a\'b\\c\n'", ["rm", r"a'b\c\n"]),
+        ("rm a#b #c d", ["rm", "a#b"]),
+        ("rm a\u00a0b\u2028c\x1cd e", ["rm", "a\u00a0b\u2028c\x1cd", "e"]),
+        ("rm '#a' \"#b\"", ["rm", "#a", "#b"]),
+        (r"rm a\c b", ["rm", "a"]),
+        ("rm '${A}' ${A}/b", ["rm", "${A}", "\ufffc/b"]),
+    ],
+)
+def test_env_split_string_is_read_as_env_reads_it(saved_rules, text, words):
+    """Captured: each result is what `env -S` of GNU coreutils 8.32 ran, but for the variable."""
+    assert sys.modules["shell_commands"]._split_string(text) == words
 
 
 @pytest.mark.parametrize(
@@ -1228,6 +1385,32 @@ def test_a_chmod_mode_is_never_taken_as_a_file(saved_rules, command, paths):
         "rm .agents/own.json",
         "chmod -r notes.md",
         "chmod -R 755 build",
+        "chmod -R 755 *",
+        "chmod -R 755 .codex",
+        "chmod -R 755 .agents/own .agents/hooks/kory-source/__pycache__",
+        "chmod -R 755 ../other /tmp/repo",
+        "chmod -R 755 ../re*/build ../*/.agents/own ../other*/.agents",
+        'chmod -R 755 "$BUILD" "$BUILD/." "$BUILD"/*',
+        'cd "$BUILD" && chmod -R 755 .',
+        "chmod 755 . .agents",
+        "chmod -- 755 -R .agents",
+        "env -S 'cat AGENTS.md'",
+        "env -S 'rm notes.md'",
+        "env -S '-C /tmp rm AGENTS.md'",
+        "env -S 'echo x > AGENTS.md'",
+        "env -S 'rm notes.md # AGENTS.md'",
+        "env -S 'rm notes.md \\c AGENTS.md'",
+        "env -S 'cd .agents/hooks/kory-source'; rm hook.py",
+        # Only a file of the same name in the repository's own folder, which is not installed.
+        "env cd .agents/hooks/kory-source; rm hook.py",
+        "command cd /tmp; rm AGENTS.md",
+        "command -p cd /tmp; rm AGENTS.md",
+        "command -- cd /tmp; rm AGENTS.md",
+        "builtin cd /tmp; rm AGENTS.md",
+        "builtin -- cd /tmp; rm AGENTS.md",
+        "builtin command cd /tmp; rm AGENTS.md",
+        "command pushd /tmp; rm AGENTS.md",
+        "command pushd /tmp; command popd; rm notes.md",
         "cd && rm AGENTS.md",
         "pushd /tmp && rm AGENTS.md",
         "cd /tmp && pushd /var && popd && rm AGENTS.md",
@@ -1236,6 +1419,14 @@ def test_a_chmod_mode_is_never_taken_as_a_file(saved_rules, command, paths):
         "cd .agents && cd /tmp && cd - && rm own.json",
         "cd /tmp && cd - && rm notes.md /tmp/AGENTS.md",
         "env -u FOO rm notes.md",
+        "chmod --reference=AGENTS.md notes.md",
+        "chmod --reference AGENTS.md notes.md",
+        "env -C .agents/hooks/kory-source cat hook.py",
+        "env -C /tmp rm AGENTS.md",
+        "env --chdir=/tmp rm AGENTS.md",
+        "env -C /tmp sh -c 'rm AGENTS.md'",
+        "env -C .agents/hooks/kory-source true && rm hook.py",
+        "env -C .agents/hooks/kory-source echo > hook.py",
         "cp hooks.txt .agents/",
         "sed -n 1,5p AGENTS.md 2>/dev/null",
         "sed 's/a/b/' AGENTS.md > /tmp/out.md",
@@ -1383,6 +1574,86 @@ def test_each_turn_needs_its_own_save_and_each_version_its_own_record(session):
     session.prompt()
     session.memory(text="Score by risk.\n")
     assert "scoring-pr-scope.md" in session.stop("Done.")
+
+
+def _interrupted_save(session: Session, body: str = "Score by scope.") -> None:
+    """A turn that saved a decision and that the person interrupted: no ``Stop`` is sent."""
+    session.ids = {"prompt_id": "p-1"}
+    session.prompt()
+    session.save(body)
+    session.ids = {"prompt_id": "p-2"}
+    session.prompt()
+
+
+@pytest.fixture
+def claude(installed, tmp_path):
+    return Session("claude", installed, tmp_path / "home")
+
+
+def test_a_save_in_an_interrupted_turn_does_not_support_a_later_claim(claude):
+    _interrupted_save(claude)
+    assert "The reply claims" in claude.stop(SAVED_REPLY)
+
+
+def test_a_new_save_after_an_interrupted_one_supports_a_claim(claude):
+    _interrupted_save(claude)
+    claude.save()
+    assert claude.stop(SAVED_REPLY) is None
+
+
+def test_a_message_during_the_turn_keeps_its_save(claude):
+    """Captured: a message or a finished background task mid-turn comes under the same id."""
+    claude.ids = {"prompt_id": "p-1"}
+    claude.prompt()
+    claude.save()
+    claude.prompt()
+    assert claude.stop(SAVED_REPLY) is None
+
+
+def test_a_save_after_a_hold_supports_the_claim(claude):
+    _interrupted_save(claude)
+    assert claude.stop(SAVED_REPLY)
+    claude.save()
+    assert claude.stop(SAVED_REPLY, again=True) is None
+    # That turn ended, so its save supports nothing later.
+    claude.ids = {"prompt_id": "p-3"}
+    claude.prompt()
+    assert claude.stop(SAVED_REPLY)
+
+
+@pytest.mark.parametrize("ended", [True, False])
+def test_a_save_by_a_subagent_supports_a_claim(claude, ended):
+    """Captured: a subagent sends the id of the prompt that started it, also after that turn."""
+    claude.ids = {"prompt_id": "p-1"}
+    claude.prompt()
+    if ended:
+        assert claude.stop("Started.") is None
+    claude.ids = {"prompt_id": "p-1", "agent_id": "a-1"}
+    claude.save()
+    claude.ids = {"prompt_id": "p-2" if ended else "p-1"}
+    claude.prompt()
+    assert claude.stop(SAVED_REPLY) is None
+
+
+def test_a_subagent_save_outlives_an_interrupted_one(claude):
+    claude.ids = {"prompt_id": "p-1", "agent_id": "a-1"}
+    claude.save()
+    _interrupted_save(claude)
+    assert claude.stop(SAVED_REPLY) is None
+
+
+def test_a_file_named_by_an_interrupted_save_needs_its_own_record(claude):
+    _interrupted_save(claude, "Memory file: scoring-pr-scope.md")
+    claude.memory()
+    assert "scoring-pr-scope.md" in claude.stop("Done.")
+
+
+def test_a_client_that_sends_no_prompt_id_keeps_an_interrupted_save(session):
+    """Nothing tells its new prompt from a message in the same turn, so no claim is held."""
+    session.prompt()
+    session.save()
+    session.prompt()
+    assert session.stop(SAVED_REPLY) is None
 
 
 def test_a_save_that_names_another_file_does_not_cover_a_memory(session):

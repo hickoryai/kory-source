@@ -953,24 +953,25 @@ async def test_valid_json_prints_blockers_on_hunk_lines(monkeypatch: pytest.Monk
     assert {ref for _path, ref in reader.refs} == {BASE}
     assert HEAD not in {ref for _path, ref in reader.refs}
     assert SCRIPT_PATH not in {path for path, _ref in reader.refs}
-    section, findings = format_decisions(payload)
-    assert findings == ""
+    section, _findings = format_decisions(payload)
     assert result.decisions_section.startswith(section)
     assert "posted as a Blocker that a person must settle" in result.decisions_section
     assert result.decisions_section.startswith("## Decisions")
-    assert "Decision note (for information, does not block)" in section
+    assert "Decision note (blocks the merge until settled)" in section
     assert "contradicted-without-approval" not in section
     assert "reg_" not in section
     assert "approval" not in section.lower()
     # The extrapolation has no plain behavior sentence. It still prints, with the
     # placeholder, and its pasted clause is not shown.
     assert "adds a second approval store" not in section
-    assert "New behavior nobody asked for (does not block)" in section
+    assert "New behavior nobody asked for (blocks the merge until settled)" in section
     assert "What this PR adds: The review did not describe this change in plain words." in section
-    # The unapproved contradiction is a required-decision Blocker.
+    # Each unapproved row is one required-decision Blocker.
     assert result.comments[0] == existing
     required = result.comments[1:]
-    assert len(required) == 1
+    assert len(required) == 2
+    assert required[1].decision_required and required[1].severity == Severity.BLOCKER
+    assert (required[1].path, required[1].line) == ("app/store.py", 10)
     assert required[0].decision_required
     assert required[0].severity == Severity.BLOCKER
     assert (required[0].path, required[0].line) == ("app/policy.py", 40)
@@ -1012,7 +1013,7 @@ async def test_anchor_falls_back_to_a_hunk_line(monkeypatch: pytest.MonkeyPatch)
     payload = review([contradiction(file_anchor="nope.py:9")], head=HEAD, base=BASE)
     result, _reader = await _run(_files(), _review_seat(payload))
     assert result.decisions_section.startswith("## Decisions")
-    assert "Decision note (for information, does not block)" in result.decisions_section
+    assert "Decision note (blocks the merge until settled)" in result.decisions_section
     [required] = result.comments
     assert required.path == "nope.py"
     finished = finish_review(result, DIFF)
@@ -1093,8 +1094,7 @@ async def test_python_printer_runs_only_when_node_is_absent(
     monkeypatch.setattr("mira.registry.review_decisions._run_node", _spy)
     payload = review([contradiction()], head=HEAD, base=BASE)
     result, reader = await _run(_files(), _review_seat(payload))
-    section, findings = format_decisions(payload)
-    assert findings == ""
+    section, _findings = format_decisions(payload)
     assert result.decisions_section.startswith(section)
     assert [c.decision_required for c in result.comments] == [True]
     assert result == expected

@@ -20,6 +20,7 @@ import psycopg
 import pytest
 
 from mira.dashboard.db import AppDatabase, _hash_password
+from mira.db import naming
 from mira.index import pg_store
 from mira.registry.db import RegistryDB
 
@@ -414,7 +415,7 @@ def test_registry_transaction_on_a_live_socket_keeps_the_same_connection() -> No
 
     assert opened == []
     assert first.statements == ["SELECT 1"]
-    assert first.settings == [("300000", "300000")]
+    assert first.settings == [("300000", "300000", naming.connection_name())]
     assert first.enters == 1
     assert first.exits == 1
     assert db._conn is first

@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from mira.dashboard.auth import ASSOCIATION_HEADER
+from mira.db import naming
 from mira.registry.agent_network import get_network
 from mira.registry.agents_api import _call, _user
 from mira.registry.shared_tooling_jobs import SCAN_SECONDS
@@ -195,6 +196,7 @@ def pause(body: Pause, request: Request) -> dict:
     return _call(service.switch, body.paused)
 
 
+@naming.as_job("ticket-reconciliation")
 async def run_ticket_reconciliation(interval: float = 30) -> None:
     scanned = float("-inf")
 

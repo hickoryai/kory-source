@@ -10,9 +10,12 @@ every write raises ``ReadOnlyViolation`` before any request is made.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import functools
 import logging
 import os
+import ssl
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -35,6 +38,13 @@ _COMPARE_MAX_FILES = 300
 
 def _api_url() -> str:
     return os.environ.get("MIRA_GITHUB_API_URL", "https://api.github.com").rstrip("/")
+
+
+@functools.lru_cache(maxsize=1)
+def _tls_context() -> ssl.SSLContext:
+    """The TLS settings every reader shares. Loading the certificates takes long
+    enough to stall the event loop, so call this in a thread."""
+    return httpx.create_ssl_context()
 
 
 class ReadOnlyViolation(MiraError):
@@ -121,8 +131,11 @@ class SnapshotReader:
         self._token = token
         self._transport = transport
 
-    def _client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(transport=self._transport, timeout=30, follow_redirects=True)
+    async def _client(self) -> httpx.AsyncClient:
+        if self._transport is not None:
+            return httpx.AsyncClient(transport=self._transport, timeout=30, follow_redirects=True)
+        tls = await asyncio.to_thread(_tls_context)
+        return httpx.AsyncClient(verify=tls, timeout=30, follow_redirects=True)
 
     async def _get(self, path: str, *, params: dict[str, Any] | None = None) -> httpx.Response:
         started = time.monotonic()
@@ -130,7 +143,7 @@ class SnapshotReader:
         headers = {"Authorization": f"token {token}", "Accept": "application/vnd.github+json"}
         url = f"{_api_url()}/repos/{self.owner}/{self.repo}{path}"
         try:
-            async with self._client() as client:
+            async with await self._client() as client:
                 return await client.get(url, headers=headers, params=params)
         except httpx.HTTPError as exc:
             raise SnapshotError("github_unavailable", f"GitHub request failed: {exc}") from exc

@@ -18,6 +18,7 @@ import uuid
 from functools import partial
 from typing import Any
 
+from mira.db import naming
 from mira.review_api.runner import JobOutcome, ReaderFactory, run_job
 from mira.review_api.settings import ReviewApiSettings
 from mira.review_api.store import ReviewJob, ReviewJobStore
@@ -110,6 +111,7 @@ class ReviewExecutor:
         self._tasks.pop(job_id, None)
         self._requester.discard(job_id)
 
+    @naming.as_job("api-review")
     async def _loop(self) -> None:
         while True:
             try:

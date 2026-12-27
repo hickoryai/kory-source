@@ -42,8 +42,11 @@ def _with_database(url: str, name: str) -> str:
 
 
 @contextmanager
-def fresh_database(kind: str) -> Iterator[str]:
-    """Yield the URL of a new, empty database on the ``kind`` server."""
+def fresh_database(kind: str, options: str = "") -> Iterator[str]:
+    """Yield the URL of a new, empty database on the ``kind`` server.
+
+    ``options`` are added to PostgreSQL's ``CREATE DATABASE``.
+    """
     base = server_url(kind)
     if not base:
         pytest.skip(f"{ENV[kind]} not set")
@@ -52,7 +55,7 @@ def fresh_database(kind: str) -> Iterator[str]:
         import psycopg
 
         with psycopg.connect(base, autocommit=True) as admin:
-            admin.execute(f"CREATE DATABASE {name}")
+            admin.execute(f"CREATE DATABASE {name} {options}")
         try:
             yield _with_database(base, name)
         finally:

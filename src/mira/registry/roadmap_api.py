@@ -24,6 +24,7 @@ SESSION_FIELDS = (
     "id",
     "owner",
     "workstation",
+    "workstation_id",
     "repo",
     "ticket",
     "pr",
@@ -120,7 +121,12 @@ def milestones(key: str, request: Request) -> dict:
 
 @router.get("/{key}/milestones/{milestone}")
 def milestone(key: str, milestone: str, request: Request) -> dict:
-    return _view(request, key, lambda v: roadmap_read.milestone_page(v, milestone))
+    fleet, access = _fleet(request), _access(request)
+    return _view(
+        request,
+        key,
+        lambda v: roadmap_read.milestone_page(v, milestone, v.readable_fleet(fleet, access)),
+    )
 
 
 @router.get("/{key}/items/{item}/packet")
@@ -152,7 +158,12 @@ def calendar(
 
 @router.get("/{key}/graph")
 def graph(key: str, request: Request, milestone: str = "") -> dict:
-    return _view(request, key, lambda v: roadmap_read.graph(v, milestone))
+    fleet, access = _fleet(request), _access(request)
+    return _view(
+        request,
+        key,
+        lambda v: roadmap_read.graph(v, milestone, v.readable_fleet(fleet, access)),
+    )
 
 
 @router.get("/{key}/team")

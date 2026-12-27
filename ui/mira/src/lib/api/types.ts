@@ -179,10 +179,46 @@ export interface ActivityEventModel extends ReviewEventModel {
   author_avatar_url: string
 }
 
+/** Unix seconds; `end` is not included. `timezone` is an IANA name. */
+export interface DateWindow {
+  start: number
+  end: number
+  timezone: string
+}
+
+export type ActivitySortKey =
+  | "repo"
+  | "pr_number"
+  | "reviews"
+  | "last_reviewed"
+  | "avg_wait"
+  | "avg_review"
+  | "last_queued"
+  | "comments"
+  | "severity"
+
+export interface ActivityQuery {
+  dateWindow: DateWindow
+  /** Counts from 1. */
+  page: number
+  /** PRs per page. */
+  limit: number
+  sort: ActivitySortKey
+  direction: "asc" | "desc"
+  repo?: string
+  q?: string
+}
+
+/** One page of PRs. */
 export interface ActivityResponse {
+  /** PRs matching the query, across all pages. */
+  total: number
+  /** The latest review in the dates, one per PR. */
   events: ActivityEventModel[]
   repos: string[]
+  /** Every PR on this page, in sorted order, completed ones included. */
   queue_prs: ActivityQueuePRModel[]
+  /** Totals over the reviews in the dates. */
   review_summaries: ActivityReviewSummaryModel[]
 }
 
@@ -208,7 +244,7 @@ export interface ActivityQueuePRModel {
   pr_number: number
   pr_title: string
   status: "Completed" | "Waiting" | "In-Flight"
-  last_queued_at: number
+  last_queued_at: number | null
   wait_rounds: number
   avg_wait_ms: number | null
   latest_review: ActivityEventModel | null
@@ -217,7 +253,22 @@ export interface ActivityQueuePRModel {
 export interface ReviewQueueStatsModel {
   awaiting: number
   in_flight: number
+  /** Covers the requested dates. The name predates the date picker. */
   avg_wait_ms_24h: number | null
+}
+
+export interface TimeSeriesPointModel {
+  avg_review_ms: number | null
+  avg_wait_ms: number | null
+  date: string
+  reviews: number
+  comments: number
+  blockers: number
+  warnings: number
+  suggestions: number
+  lines_changed: number
+  tokens_used: number
+  categories: Record<string, number>
 }
 
 export interface ReviewCommentModel {
@@ -279,8 +330,8 @@ export interface ReviewStatsModel {
 export interface OrgStatsModel {
   total_repos: number
   total_files: number
-  total_edges: number
-  total_groups: number
+  total_edges: number | null
+  total_groups: number | null
   review_stats: ReviewStatsModel
 }
 
@@ -470,7 +521,8 @@ export interface ContributorDetail {
   contributor: ContributorListItem
   heatmap: HeatmapDay[]
   repos: ContributorRepoBreakdown[]
-  quality: ReviewQuality
+  /** Null when a repository's reviews could not be read. */
+  quality: ReviewQuality | null
 }
 
 export interface ContributionWindow {

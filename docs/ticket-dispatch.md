@@ -5,8 +5,8 @@ and stable Linear issue UUID. A workstation relay owns the local session and
 Auto-ship grant. Ticket dispatch is on by default and starts work only once the
 organization, repositories and workstations below are configured and an owner
 has authorized the repository. See [Stopping dispatch](#stopping-dispatch) for
-the kill switch. The existing review worker keeps polling its review queue
-independently.
+the kill switch. The review worker asks the relay to take assigned tickets, beside
+its review polling. See [The worker asks, the relay claims](#the-worker-asks-the-relay-claims).
 
 ## Configuration
 
@@ -29,13 +29,22 @@ Supply these settings at runtime.
 | `KORY_SOURCE_TICKET_LINEAR_CREATE_KEY` | Linear credential that may read, create and update issues in the mapped teams. Only shared files update jobs use it. |
 | `KORY_SOURCE_AUTO_REVIEW_TOKEN` | Existing review worker bearer. |
 
-The owner authorizes ticket execution by repository on the workstation's Agents
+A dedicated workstation always takes tickets, for every repository above that it
+advertises. It has no switch, and nobody has to sign in for it.
+
+On a personal workstation, the owner authorizes ticket execution by repository on the workstation's Agents
 bar. Owners and administrators can revoke it. Enabling it again creates a new
 authorization after revocation. Existing claims stay bound to the original
 authorization. A workstation must keep its registration stream connected and
 check in with repository availability and checkout capacity. Pending starts and
 active assignments count against the dispatch capacity, even while the worker
 is recovering a session.
+
+The owner needs a dashboard account, with one exception: a shared machine's own
+account, on the workstation it
+[recovered without one](workstation-recovery.md#who-may-recover). Any other owner
+without an account, or whose account was removed, is refused, on a dedicated
+workstation too.
 
 A workstation can also report how much of its coding accounts' plans is used, and
 its owner can set a personal reserve. See
@@ -45,9 +54,9 @@ its owner can set a personal reserve. See
 
 **With `KORY_SOURCE_DEDICATED_WORKSTATIONS` set**, a ticket goes to the
 workstation with the most overall room, by the rules in
-[Worker pool](worker-pool.md). Every registered workstation can take tickets
-once its owner turns on Ticket execution, so the switch is on each one and
-`KORY_SOURCE_TICKET_WORKSTATIONS` is not used.
+[Worker pool](worker-pool.md). A dedicated workstation always can. Any other
+registered workstation can once its owner turns on Ticket execution, so the
+switch is on each of those. `KORY_SOURCE_TICKET_WORKSTATIONS` is not used.
 
 - A dedicated workstation takes one ticket for each free checkout it reports. A
   ticket counts until a check-in after its session started.
@@ -60,6 +69,21 @@ once its owner turns on Ticket execution, so the switch is on each one and
 **Without it**, a ticket goes to the first workstation in
 `KORY_SOURCE_TICKET_WORKSTATIONS` with a free seat, and account reports are not
 read.
+
+### After a ticket is given back
+
+A workstation that sends a `not_started` receipt is not offered that ticket again
+until a wait ends, and cannot claim it. Meanwhile it is offered the next ticket,
+and another workstation may take the released one at once.
+
+| Reason | Wait |
+| --- | --- |
+| `launch_failed` | 1 minute, doubling with each failed launch in a row there, up to 30 minutes. |
+| `capacity_lost`, `policy_denied` | 1 minute each time. They do not change the count of failed launches. |
+
+A started session, or a claim by another workstation, clears the count and the
+wait. Source remembers only the last workstation that gave a ticket back. From the
+third failed launch in a row it logs a warning.
 
 ## Stopping dispatch
 
@@ -288,7 +312,59 @@ checks for other work even when the original matches. Policy checks leave the
 assignment untouched. An unknown start outcome holds the claim until the
 worker reconciles it using the receipt contract below.
 
+### A shared machine's sessions
+
+A session on a [verified shared workstation](agent-network.md#verified-shared-workstations)
+registers as the machine and stores no workstation ID. Source finds its
+workstation through the link that [recovery](workstation-recovery.md) saved: the
+signed machine must be the one that recovered that workstation, and the signed
+owner must be the workstation's owner. A reported workstation name is never used.
+A machine that has not completed recovery has no link, so its sessions are refused.
+
+The first prompt, the `started` receipt and the message that wakes a stalled
+session use this link. Progress reports compare the claim, not the session. For
+these sessions, `registration_sub` and `registration_owner` name either the
+machine and its owner, or the worker that signed in for this call and its owner.
+Any other name is refused. Every other check is the same as for a personal
+workstation, whose sessions must still be named by their own registering agent.
+
+## The worker asks, the relay claims
+
+On a workstation with a relay, the relay is the only one that claims a ticket. It
+polls Source, claims, starts the session and sends receipts and progress, but only
+when asked on its loopback route. `python -m mira.auto_review.worker` asks it when
+`KORY_CODE_ROOT` names the relay's data folder and the relay is on the same machine.
+The worker calls none of Source's ticket routes and starts no session.
+
+`POST /api/internal/ticket-dispatch` on the relay takes the
+`X-Kory-Source-Workstation-Association` header with the token from
+`workstation/association.json`, and one of two bodies. The review bearer is not sent.
+
+| Body | Answer |
+| --- | --- |
+| `{}` | `{"assignments":[…]}`: the IDs the relay holds, and those Source offers. |
+| `{"assignment_id":"…"}` | HTTP 200 with `started` or `shipped`, or HTTP 202 with `pending`. |
+
+- Every 20 seconds the worker sends `{}`, then sends each ID that came back. The
+  relay settles or reports on an ID it already holds.
+- Each ID is its own request of at most 180 seconds, with at most four open at once
+  and one per ID. The other IDs wait, oldest first, and the next one is sent as soon
+  as a request ends. A request that hangs delays no other ID, no round and no review.
+- An answer that is lost or late is asked for again. The relay's journal returns
+  the same session.
+- HTTP 503 or 404 means that the relay is not set up for tickets. The worker logs
+  that once and asks again after a minute.
+- While dispatch is stopped the worker still asks, so that held claims settle.
+  Source offers nothing then, so nothing new starts.
+- The worker does not ask while Source has answered no review poll for two minutes.
+
+This is on by default. `KORY_SOURCE_WORKER_TICKETS=0` in the worker's environment
+stops it, as does any value other than `1`.
+
 ## Review worker handoff
+
+A worker that claims tickets itself, without the relay's route above, uses these
+endpoints.
 
 Send the review worker bearer **and** the current
 `X-Kory-Source-Workstation-Association` token issued at workstation check-in.

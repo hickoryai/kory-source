@@ -175,6 +175,18 @@ def test_a_ticket_body_names_its_item_and_child_work_counts(lib):
     assert state(lib).state == roadmap_state.BUILDING
 
 
+def test_a_child_that_names_another_item_counts_only_there(lib):
+    link(lib)
+    work(lib, "LIB-903", "In Progress")
+    lib.db.execute(
+        "UPDATE registry_work SET body = ? WHERE id = 'lib-903'",
+        ["Roadmap-Item: library/dl-shelf"],
+    )
+    lib.link_work(TICKET.lower(), "lib-903", "parent_of", Actor("human", "pat@example.com"))
+    assert "lib-903" not in view_of(lib).work[ITEM]
+    assert "lib-903" in view_of(lib).work["dl-shelf"]
+
+
 def test_a_fork_pull_request_is_ignored(lib):
     pull(lib, head="someone/library", body=f"Roadmap-Item: {NAME}")
     assert state(lib).state == roadmap_state.BRIEFED

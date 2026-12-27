@@ -66,3 +66,6 @@ ui/mira/.vite/
 .claude/*
 !.claude/settings.json
 !.claude/skills/
+
+# npm cache and debug logs, when npm is pointed at the checkout
+.npm-cache/

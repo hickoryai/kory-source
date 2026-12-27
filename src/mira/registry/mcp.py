@@ -30,6 +30,7 @@ from typing import Any
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 
+from mira.db import naming
 from mira.registry import (
     agent_network,
     call_timing,
@@ -41,6 +42,8 @@ from mira.registry import (
     process_map_place,
     process_map_tools,
     question_judgments,
+    roadmap_feed,
+    roadmap_tools,
     search_rank,
     ticket_tools,
     tool_memory,
@@ -636,6 +639,8 @@ TOOLS = [
     *workstations.TOOLS,
     *ticket_tools.TOOLS,
     *process_map_tools.TOOLS,
+    *roadmap_tools.TOOLS,
+    *roadmap_feed.TOOLS,
 ]
 
 
@@ -1043,6 +1048,16 @@ async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | No
     return value.payload if isinstance(value, (_DecisionPage, _Presented)) else value
 
 
+def _is_machine_account(actor: Actor) -> bool:
+    """Whether the signed ``owner`` is a recovered shared machine's own account.
+
+    Only for ``get_review_status``, on a call the gateway signed (``gateway_call``).
+    """
+    return actor.kind == "agent" and agent_network.get_network().workstations.is_machine_account(
+        actor.owner
+    )
+
+
 async def _call_tool(
     name: str,
     args: dict,
@@ -1052,6 +1067,7 @@ async def _call_tool(
     bytes_left: Callable[[dict], int] | None = None,
     present_work: bool = False,
     save: SaveBudget | None = None,
+    gateway_call: bool = False,
 ) -> Any:
     from mira.registry import get_registry
 
@@ -1090,6 +1106,9 @@ async def _call_tool(
     if name in process_map_tools.TOOL_NAMES:
         payload = await _on_thread(process_map_tools.call_tool, reg, name, args, actor, access)
         return _Presented(_present_for(reg, payload, actor))
+    if name in roadmap_tools.TOOL_NAMES:
+        payload = await _on_thread(roadmap_tools.call_tool, reg, name, args, actor, access)
+        return _Presented(_present_for(reg, payload, actor))
     if name == "ask_source_question":
         return _Presented(await _ask_source_question(reg, args, actor, access))
     if name == "request_review":
@@ -1099,7 +1118,10 @@ async def _call_tool(
     if name == "get_review_status":
         from mira.auto_review.requests import status_from_mcp
 
-        return _Presented(await status_from_mcp(args, access))
+        async def machine_account() -> bool:
+            return gateway_call and await _on_thread(_is_machine_account, actor)
+
+        return _Presented(await status_from_mcp(args, access, machine_account=machine_account))
     if name == "explain_pr_decisions":
         from mira.registry.questions import QuestionService
 
@@ -1350,6 +1372,14 @@ async def _tool_reply(
     try:
         evidence = _tool_evidence(name, params, actor, claims)
         args = params.get("arguments") or {}
+        if name in roadmap_feed.TOOL_NAMES:
+            # The sender rule reads the token's claims, which `_call_tool` does not take.
+            from mira.registry import get_registry
+
+            sent = await _on_thread(
+                roadmap_feed.call_tool, get_registry(), name, args, actor, claims
+            )
+            return _tool_success(msg_id, sent)
         if name in _REVIEW_TOOLS and "repos" in (claims or {}):
             from mira.registry.agent_keys import repo_allowed
 
@@ -1363,6 +1393,12 @@ async def _tool_reply(
             value = await _call_tool(name, args, actor, evidence, present_work=True)
         elif name in ("put_decision", "put_work"):
             value = await _call_tool(name, args, actor, evidence, save=save)
+        elif name == "get_review_status":
+            # A repository-scoped token is never the gateway's.
+            signed = "repos" not in (claims or {}) and ticket_tools.proves_call(
+                (claims or {}).get("gateway_proof"), name, args
+            )
+            value = await _call_tool(name, args, actor, evidence, gateway_call=signed)
         else:
             value = await _call_tool(name, args, actor, evidence)
     except (RegistryError, RegistryBusy, KeyError, ValueError) as exc:
@@ -1783,7 +1819,7 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
         # Decision searches and reads by id have their own slots and deadline:
         # a long question or context read never makes them wait or refuses them.
         # ``name`` is one of the fixed tool names checked above.
-        with datadog.span("mira.mcp.tool", resource=name):
+        with datadog.span("mira.mcp.tool", resource=name), naming.job(f"mcp {name}"):
             if name in mcp_limits.HEAVY_TOOLS and not _bounded_read_call(
                 name, params.get("arguments") or {}
             ):

@@ -5590,7 +5590,7 @@ class Registry:
         if reader is not None:
             reader.timer = timer
         total, stale, hidden = _search_words.scope_counts(
-            self.db, where, params, readable, readable_params
+            self.db, where, params, readable, readable_params, timer
         )
         timer.mark("count")
         found = _search_words.candidates(

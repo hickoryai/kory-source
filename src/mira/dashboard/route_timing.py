@@ -33,6 +33,7 @@ from starlette.requests import ClientDisconnect
 from starlette.routing import Match
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from mira.db import naming
 from mira.tracing import datadog
 
 logger = logging.getLogger(__name__)
@@ -161,6 +162,30 @@ def _with_trace_header(message: Message, trace_id: str) -> Message:
         return {**message, "headers": headers}
     except Exception:
         return message
+
+
+def job_label(scope: Scope) -> str:
+    """``METHOD /route/{template}`` of a request: never the path it asked for."""
+    method = str(scope.get("method", "")).upper()
+    if scope["type"] == "websocket":
+        method = "WS"
+    elif method not in _METHODS:
+        method = "OTHER"
+    return f"{method} {route_template(scope)}"
+
+
+class JobMiddleware:
+    """Pure ASGI middleware: label a request's database work with its route."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        with naming.job(lambda: job_label(scope)):
+            await self.app(scope, receive, send)
 
 
 class RouteTimingMiddleware:

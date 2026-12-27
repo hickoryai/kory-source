@@ -338,6 +338,65 @@ def test_the_routes_return_the_fixture_roadmap(reg):
     mine = get("/library/people/sam@example.com")
     assert [r["key"] for r in mine["rows"]] == ["rounds"]
     assert mine["next_item"]["key"] == "dl-van"
+    assert mine["history"] is False
+    assert [i["key"] for i in mine["next_items"]] == [
+        i["key"] for i in mine["items"] if i["state"] not in ("in_use", "met")
+    ][:5]
+    assert len(mine["next_items"][0]["ready"]) == 5
+    assert mine["next_items"][0]["next"]["text"]
+
+
+def test_team_counts_briefs_due_soon_and_graph_counts_agents(reg, monkeypatch):
+    work(reg, "LIB-1", "In Progress")
+    load(reg)
+    fake_agents(monkeypatch, SESSION)
+    api = client(reg)
+
+    def briefs() -> dict:
+        team = api.get("/api/registry/roadmaps/library/team").json()
+        return {p["person"]["id"]: p["briefs_to_write"] for p in team["people"]}
+
+    before = briefs()
+    reg.db.execute("UPDATE roadmap_items SET due_on = '2031-12-01' WHERE item_key = 'dl-van'")
+    assert briefs()["sam@example.com"] == before["sam@example.com"] - 1
+
+    reg.db.execute("UPDATE roadmap_items SET item_kind = 'deliverable' WHERE item_key = 'cp-cards'")
+    nodes = api.get("/api/registry/roadmaps/library/graph").json()["nodes"]
+    agents = {n["key"]: n["agents"] for n in nodes}
+    assert agents["cp-cards"] == 1 and agents["dl-shelf"] == 0
+
+
+def test_the_graph_has_a_box_for_every_step_of_the_deciding_path(reg):
+    load(reg)
+    # dl-holds needs cp-guide, which needs cp-cards: the path reaches past the direct need.
+    # The other deliverables of M1 are shipped, so the path runs through dl-holds.
+    reg.db.execute(
+        "UPDATE roadmap_items SET shipped_at = ? WHERE item_key IN ('dl-van', 'dl-shelf')",
+        [at("2031-04-01")],
+    )
+    reg.db.execute("DELETE FROM roadmap_needs WHERE target_item_id = ?", [row_id(reg, "dl-holds")])
+    for number, (source, target) in enumerate([("cp-guide", "dl-holds"), ("cp-cards", "cp-guide")]):
+        reg.db.execute(
+            "INSERT INTO roadmap_needs (id, source_item_id, target_item_id) VALUES (?, ?, ?)",
+            [f"t_need_{number}", row_id(reg, source), row_id(reg, target)],
+        )
+    graph = client(reg).get("/api/registry/roadmaps/library/graph?milestone=M1").json()
+    path = graph["critical_path"]
+    assert path == ["cp-cards", "cp-guide", "dl-holds"]
+    assert set(path) <= {n["key"] for n in graph["nodes"]}
+    assert set(zip(path, path[1:], strict=False)) <= {(e["from"], e["to"]) for e in graph["edges"]}
+
+
+def test_a_box_shows_another_persons_agent_only_when_it_proved_the_box(reg, monkeypatch):
+    work(reg, "LIB-1", "In Progress")
+    load(reg)
+    box = {"id": "w1", "name": "box", "owner": "sam@example.com", "capacity": None}
+    named = {**SESSION, "id": "s2"}
+    fake_agents(monkeypatch, {**SESSION, "workstation_id": "w1"}, named, boxes=[box])
+    team = client(reg).get("/api/registry/roadmaps/library/team").json()
+    seen = {p["person"]["id"]: [s["id"] for s in p["sessions"]] for p in team["people"]}
+    assert seen["sam@example.com"] == ["s1"]
+    assert seen["pat@example.com"] == ["s1", "s2"]
 
 
 def test_work_in_progress_makes_a_briefed_item_building(reg):
@@ -520,12 +579,12 @@ def test_a_need_across_roadmaps_shows_from_both_sides(reg):
     assert "shared/dl-card" in [e["item"] for e in packet["needs"]]
 
 
-def fake_agents(monkeypatch, *sessions):
+def fake_agents(monkeypatch, *sessions, boxes=()):
     """The agent directory, returning more fields than the roadmap may pass on."""
     from mira.registry import agents_api
 
     class Network:
-        workstations = SimpleNamespace(directory=lambda who, *, is_admin: [])
+        workstations = SimpleNamespace(directory=lambda who, *, is_admin: list(boxes))
 
         def find(self, actor, filters):
             return {"items": [dict(s) for s in sessions]}
@@ -1193,3 +1252,93 @@ def test_tests_stored_at_the_same_time_read_in_one_order(reg):
             )
         view = roadmap_read.View(reg.db, "library", NOW[0])
         assert [t.passed for t in view.rm.all_items["cp-cards"].tests] == [True, False]
+
+
+def child_of(reg, parent: str, key: str, status: str, day: str) -> None:
+    """A ticket filed under another on ``day``."""
+    NOW[0] = at(day)
+    work(reg, key, status)
+    reg.link_work(parent.lower(), key.lower(), "parent_of", PERSON)
+    NOW[0] = at("2031-04-20")
+
+
+def steps(reg, key: str) -> dict:
+    page = client(reg).get(f"/api/registry/roadmaps/library/items/{key}/packet")
+    return page.json()["parts"][5]["content"]
+
+
+def test_child_tickets_count_on_their_parents_item_unless_linked_elsewhere(reg):
+    work(reg, "LIB-1", "Done")
+    load(reg)
+    child_of(reg, "LIB-1", "LIB-10", "Done", "2031-04-21")
+    child_of(reg, "LIB-1", "LIB-11", "Backlog", "2031-04-22")
+    child_of(reg, "LIB-11", "LIB-12", "In Review", "2031-04-23")
+    child_of(reg, "LIB-1", "LIB-13", "Duplicate", "2031-04-24")
+    # LIB-2 is linked to cp-guide: it and its child stay there.
+    child_of(reg, "LIB-1", "LIB-2", "Todo", "2031-04-25")
+    child_of(reg, "LIB-2", "LIB-20", "Todo", "2031-04-26")
+
+    found = steps(reg, "cp-cards")
+    assert [(t["ticket"], t["inherited_from"]) for t in found["tickets"]] == [
+        ("LIB-1", None),
+        ("LIB-13", "LIB-1"),
+        ("LIB-12", "LIB-11"),
+        ("LIB-11", "LIB-1"),
+        ("LIB-10", "LIB-1"),
+    ]
+    assert found["counts"] == {"done": 2, "open": 2}
+    assert [t["ticket"] for t in steps(reg, "cp-guide")["tickets"]] == ["LIB-2", "LIB-20"]
+    view = roadmap_read.View(reg.db, "library", NOW[0])
+    assert view.session_items({"ticket": "LIB-12"}) == {"cp-cards"}
+
+
+def test_a_ticket_made_after_the_link_is_marked_added_later(reg):
+    work(reg, "LIB-1", "Todo")
+    child_of(reg, "LIB-1", "LIB-10", "Todo", "2031-04-19")
+    load(reg)
+    child_of(reg, "LIB-1", "LIB-11", "Todo", "2031-04-21")
+    NOW[0] = at("2031-04-22")
+    load(reg)  # keeps the time of the first link
+
+    def marks() -> dict:
+        return {t["ticket"]: t["added_later"] for t in steps(reg, "cp-cards")["tickets"]}
+
+    assert marks() == {"LIB-1": False, "LIB-11": True, "LIB-10": False}
+    # A link made before times were recorded marks nothing.
+    reg.db.execute("UPDATE roadmap_work_links SET linked_at = 0")
+    assert not any(marks().values())
+
+
+def test_an_imported_ticket_with_no_source_time_is_not_marked(reg):
+    work(reg, "LIB-1", "Todo")
+    load(reg)
+    child_of(reg, "LIB-1", "LIB-10", "Todo", "2031-04-21")
+    reg.db.execute(
+        "UPDATE registry_work SET source_system = 'mira_learned_rule', source_id = 'x' WHERE id = 'lib-10'"
+    )
+    assert [t["added_later"] for t in steps(reg, "cp-cards")["tickets"]] == [False, False]
+
+
+def test_a_child_in_progress_makes_a_briefed_item_building(reg):
+    load(reg)
+    facts(reg)
+    shelf = row_id(reg, "dl-shelf")
+    work(reg, "LIB-9", "Todo")
+    add(reg, "work_links", item_id=shelf, work_id="lib-9", origin="x")
+    child_of(reg, "LIB-9", "LIB-90", "In Progress", "2031-04-20")
+    view = roadmap_read.View(reg.db, "library", NOW[0])
+    assert view.rm.state("dl-shelf").state == "building"
+
+
+def test_a_reader_is_not_shown_or_counted_a_hidden_child(reg):
+    work(reg, "LIB-1", "Done")
+    load(reg)
+    child_of(reg, "LIB-1", "LIB-10", "Todo", "2031-04-21")
+    child_of(reg, "LIB-10", "LIB-11", "Done", "2031-04-22")
+    reg.db.execute("UPDATE registry_work SET corpus_id = 'private' WHERE id = 'lib-10'")
+    found = steps(reg, "cp-cards")
+    assert [(t["ticket"], t["inherited_from"]) for t in found["tickets"]] == [
+        ("LIB-1", None),
+        ("LIB-11", ""),
+    ]
+    assert found["counts"] == {"done": 2, "open": 0}

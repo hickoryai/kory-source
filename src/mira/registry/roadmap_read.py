@@ -11,16 +11,19 @@ today's facts with the last day snapshot at or before the asked day.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import date, datetime, timedelta
 from typing import Any
 from uuid import uuid4
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from mira.registry import access as _access
+from mira.registry import roadmap_inherit
 from mira.registry import roadmap_signals as signals
 from mira.registry import roadmap_state as rs
 from mira.registry.access import AccessContext
@@ -36,6 +39,8 @@ HIDDEN = "[hidden]"
 # Response fields that hold words a person or a file wrote. Ids and keys are not here.
 _FREE_TEXT = frozenset(
     [
+        "brands",
+        "brands_used",
         "check",
         "detail",
         "exit",
@@ -51,6 +56,7 @@ _FREE_TEXT = frozenset(
         "text",
         "title",
         "used_by",
+        "value_source",
     ]
 )
 _DECISION_ID = re.compile(r"\b(?:dec|reg)_[0-9a-f]{6,}\b")
@@ -58,11 +64,21 @@ _TICKET_KEY = re.compile(r"\b[A-Za-z][A-Za-z0-9]*-\d+\b")
 
 FRIDAY = 4
 LATER_ROWS = 8
+# A person's section lists this many of their next items.
+NEXT_ITEMS = 5
+# Team counts items with no brief that are due within this many days.
+BRIEF_LEAD_DAYS = 60
 YEAR_AHEAD_DAYS = 150  # the timeline reaches at least this far past today
 YEAR_TAIL_DAYS = 45  # and this far past the last milestone
 SINCE = ("yesterday", "friday")
 FILTERS = ("all", "needs", "behind", "below", "no_owner")
 _IN_BATCH = 500
+# When a ticket was made. An imported ticket with no source time has none: the
+# day the mirror read it is not guessed to be it.
+_CREATED_SQL = (
+    "(CASE WHEN w.source_created_at > 0 THEN w.source_created_at "
+    "WHEN w.source_system = '' THEN w.created_at ELSE 0 END)"
+)
 
 
 def _rows(db: RegistryDB, sql: str, ids: list, cols: tuple[str, ...]) -> list[dict]:
@@ -101,23 +117,32 @@ class View:
 
     def __init__(self, db: RegistryDB, key: str, now: float) -> None:
         head = db.execute(
-            "SELECT id, roadmap_key, name, starts_on, timezone, people_json, leader "
+            "SELECT id, roadmap_key, name, starts_on, timezone, people_json, leader, brands_json "
             "FROM roadmap_roadmaps WHERE roadmap_key = ?",
             [key],
         )
         if not head:
             raise NotFound(f"no roadmap {key!r}")
-        self.db = db
-        self.now = now
-        self.id, self.key, self.name, starts_on, zone, people, leader = head[0]
+        self.db, self.now = db, now
+        self.id, self.key, self.name, starts_on, zone, people, leader, brands = head[0]
+        self.brands: list[str] = json.loads(brands or "[]")
         self.zone = ZoneInfo(zone)
         self.today = datetime.fromtimestamp(now, self.zone).date()
         self.people = {p["id"]: p["name"] for p in json.loads(people or "[]")}
         self.item_ids: dict[str, str] = {}  # item key -> row id
         self.links: dict[str, list[tuple[str, str]]] = {}  # row id -> (map key, job)
-        self.work: dict[str, list[str]] = {}  # item key -> work ids
+        self.work: dict[str, list[str]] = {}  # item key -> work ids, inherited ones too
+        # item key -> inherited work id -> (its parent, when the link above it was made)
+        self.inherited: dict[str, dict[str, tuple[str, float]]] = {}
         self.pulls: dict[str, list[dict]] = {}  # item key -> linked pull requests
         self.initiative_ids: dict[str, str] = {}
+        self.levels: dict[str, tuple[int, int]] = {}  # item key -> (brands, uses)
+        self.usage: dict[str, list[dict]] = {}  # item key -> weekly records
+        self.item_brands: dict[str, list[str]] = {}  # item key -> its own roadmap's brands
+        self.brand_lists = {self.id: self.brands}  # roadmap row id -> brands
+        self.zones = {self.id: self.zone}  # roadmap row id -> its calendar
+        self.item_zones: dict[str, ZoneInfo] = {}  # item key -> its own roadmap's calendar
+        self.value_sources: dict[tuple[str, date], str] = {}  # (initiative, day)
 
         initiatives, names = self._initiatives([self.id])
         item_rows = self._item_rows("i.roadmap_id IN ({marks})", [self.id])
@@ -152,6 +177,16 @@ class View:
         outside_ids = sorted({r["roadmap_id"] for r in outside_rows})
         outside_initiatives, outside_names = self._initiatives(outside_ids)
         names |= outside_names
+        for row in _rows(
+            db,
+            "SELECT id, brands_json, timezone FROM roadmap_roadmaps WHERE id IN ({marks})",
+            outside_ids,
+            ("id", "brands", "zone"),
+        ):
+            self.brand_lists[row["id"]] = json.loads(row["brands"] or "[]")
+            # Another roadmap's bad zone must not break this one.
+            with suppress(ValueError, ZoneInfoNotFoundError):
+                self.zones[row["id"]] = ZoneInfo(row["zone"])
 
         items = self._items(item_rows, names, outside=False)
         outside = self._items(outside_rows, names, outside=True)
@@ -228,6 +263,47 @@ class View:
     def _day(self, stamp: float) -> date | None:
         return self._on(stamp) if stamp else None
 
+    def _proofs(self, key: str, rows: list[dict]) -> list[rs.Proof]:
+        """One-day records as stored, and one proof for each week that reached the level."""
+        zone = self.item_zones.get(key, self.zone)
+
+        def on(stamp: float) -> date:
+            return datetime.fromtimestamp(stamp, zone).date()
+
+        out = [
+            rs.Proof(on(p["at"]), bool(p["met"]), p["by"], p["source"])
+            for p in rows
+            if p["at"] and not p["week"]
+        ]
+        self.usage[key] = [p for p in rows if p["week"]]
+        brands, uses = self.levels.get(key, (0, 0))
+        if not (brands and uses):
+            return out
+        for week, found in self.weeks(key).items():
+            passed = [p for p in found.values() if p["uses"] >= uses]
+            if len(passed) >= brands:
+                arrived = max(on(p["at"]) for p in passed)
+                sources = ", ".join(sorted({p["source"] for p in passed}))
+                day = min(week + timedelta(days=6), arrived)
+                out.append(rs.Proof(day, True, f"{len(passed)} brands", sources))
+        return out
+
+    def weeks(self, key: str) -> dict[date, dict[str, dict]]:
+        """Each week's highest record of each brand, brands of the item's roadmap only."""
+        listed = {b.casefold() for b in self.item_brands.get(key, [])}
+        out: dict[date, dict[str, dict]] = {}
+        for p in self.usage.get(key, []):
+            brand = p["by"].casefold()
+            if listed and brand not in listed:
+                continue
+            found = out.setdefault(_required(p["week"]), {})
+            if brand not in found or (p["uses"], -p["at"]) > (
+                found[brand]["uses"],
+                -found[brand]["at"],
+            ):
+                found[brand] = p
+        return out
+
     def _map_links(self, db: RegistryDB, owner_ids: list[str]) -> None:
         """The Map jobs of initiatives or items, by row id."""
         for link in _rows(
@@ -275,10 +351,11 @@ class View:
         values = _by(
             _rows(
                 self.db,
-                "SELECT initiative_id, measured_on, measured_value FROM roadmap_measure_values "
+                "SELECT initiative_id, measured_on, measured_value, source "
+                "FROM roadmap_measure_values "
                 "WHERE initiative_id IN ({marks})",
                 [r["id"] for r in rows],
-                ("id", "on", "value"),
+                ("id", "on", "value", "source"),
             ),
             "id",
         )
@@ -297,6 +374,8 @@ class View:
                 )
             if r["roadmap"] == self.id:
                 self.initiative_ids[r["key"]] = r["id"]
+                for v in values.get(r["id"], []):
+                    self.value_sources[r["key"], _required(v["on"])] = v["source"]
             out.append(
                 rs.Initiative(
                     key=names[r["id"]],
@@ -361,15 +440,22 @@ class View:
             "drafted_at",
             "approved_by",
             "approved_at",
+            "note",
+            "system_approved_by",
+            "system_approved_at",
+            "proof_brands",
+            "proof_uses",
         )
         briefs = child("roadmap_briefs", ", ".join(brief_cols), brief_cols)
         proofs = child(
-            "roadmap_proofs", "seen_at, used_by, met, source", ("at", "by", "met", "source")
+            "roadmap_proofs",
+            "seen_at, used_by, met, source, week_on, uses",
+            ("at", "by", "met", "source", "week", "uses"),
         )
         tests = child(
             "roadmap_user_tests",
-            "tester, result, note, tested_at",
-            ("tester", "result", "note", "at"),
+            "tester, result, note, tested_at, recorded_by",
+            ("tester", "result", "note", "at", "by"),
         )
         parts = child("roadmap_packet_parts", "part, content_json", ("part", "content"))
         moves = child(
@@ -379,24 +465,38 @@ class View:
             col="subject_id",
         )
         self._map_links(db, ids)
+        work = child("roadmap_work_links", "work_id, linked_at", ("work", "linked_at"))
         names_of = {r["id"]: f"{r['road_key']}/{r['key']}" for r in rows}
-        linked = signals.links(db, names_of, self.now)
+        own = signals.own_works(db, names_of)
+        inherited = roadmap_inherit.inherited(db, own)
+        linked = signals.links(
+            db, names_of, self.now, {i: own[i] | inherited[i].keys() for i in ids}
+        )
         out = []
         for r in rows:
             row_id = r["id"]
             key = f"{r['road_key']}/{r['key']}" if outside else r["key"]
             self.item_ids[key] = row_id
             found = linked[row_id]
-            self.work[key] = sorted(found.works)
+            self.item_brands[key] = self.brand_lists.get(r["roadmap_id"], [])
+            self.item_zones[key] = self.zones.get(r["roadmap_id"], self.zone)
+            linked_at = {w["work"]: w["linked_at"] for w in work.get(row_id, [])}
+            self.work[key] = sorted(own[row_id] | inherited[row_id].keys())
+            self.inherited[key] = {
+                child_id: (parent, linked_at.get(root, 0))
+                for child_id, (parent, root) in inherited[row_id].items()
+            }
             self.pulls[key] = found.pulls
             brief = rs.Brief()
             if row_id in briefs:
                 b = briefs[row_id][0]
+                self.levels[key] = (b.pop("proof_brands"), b.pop("proof_uses"))
                 brief = rs.Brief(
                     drafted_on=self._day(b.pop("drafted_at")),
                     approved_on=self._day(b.pop("approved_at"))
                     if b["status"] == "approved"
                     else None,
+                    system_approved_on=self._day(b.pop("system_approved_at")),
                     **{k: v for k, v in b.items() if k not in ("id", "drafted_at", "approved_at")},
                 )
             content = {p["part"]: json.loads(p["content"]) for p in parts.get(row_id, [])}
@@ -429,11 +529,9 @@ class View:
                     conversations=talks,
                     requirements=content.get(2, {}),
                     setup=content.get(5, {}),
-                    proofs=[
-                        rs.Proof(self._on(p["at"]), bool(p["met"]), p["by"], p["source"])
-                        for p in proofs.get(row_id, [])
-                        if p["at"]
-                    ],
+                    test_plan=content.get(7, {}),
+                    proofs=self._proofs(key, proofs.get(row_id, [])),
+                    proof_today=datetime.fromtimestamp(self.now, self.item_zones[key]).date(),
                     tests=sorted(
                         (
                             rs.UserTest(
@@ -442,6 +540,7 @@ class View:
                                 t["tester"],
                                 t["note"],
                                 t["at"],
+                                t["by"],
                             )
                             for t in tests.get(row_id, [])
                             if t["at"]
@@ -511,7 +610,10 @@ class View:
         }
 
     def measure(self, key: str) -> dict | None:
-        return self.rm.measure(key)
+        found = self.rm.measure(key)
+        if found is not None:
+            found["value_source"] = self.value_sources.get((key, found["value_on"]), "")
+        return found
 
     def initiative(self, key: str, needs: list[dict], changes: dict, fleet: dict | None) -> dict:
         """The one row shape of an initiative, leaf or parent."""
@@ -884,6 +986,7 @@ def _timeline(view: View) -> list[dict]:
 def milestone_summary(view: View, key: str) -> dict:
     found = view.rm.milestone(key)
     ms = found["milestone"]
+    briefs = sum(1 for k in found["items"] if view.rm.state(k).brief == "approved")
     return {
         "key": ms.key,
         "name": ms.name,
@@ -893,6 +996,8 @@ def milestone_summary(view: View, key: str) -> dict:
         "days_left": (ms.due_on - view.today).days if ms.due_on else None,
         "deliverables": len(found["items"]),
         "in_use": found["in_use"],
+        "briefs_approved": briefs,
+        "steps": [view._step(k) for k in found["items"]],
         "late": found["late"],
         "forecast": found["forecast"],
         "track": found["track"].as_dict(),
@@ -1210,12 +1315,13 @@ def _visible_tickets(view: View, works: list[str], access: AccessContext) -> dic
     for start in range(0, len(ordered), _IN_BATCH):
         batch = ordered[start : start + _IN_BATCH]
         marks = ", ".join("?" for _ in batch)
-        for work, ticket, title, group in view.db.execute(
-            f"SELECT w.id, w.ticket, w.title, {status} FROM registry_work w "  # noqa: S608
+        for work, ticket, title, group, created in view.db.execute(
+            f"SELECT w.id, w.ticket, w.title, {status}, {_CREATED_SQL} "  # noqa: S608
+            "FROM registry_work w "
             f"WHERE w.id IN ({marks}) AND w.status <> 'retired' AND {pred}",
             [*batch, *params],
         ):
-            out[work] = {"ticket": ticket, "title": title, "status": group}
+            out[work] = {"ticket": ticket, "title": title, "status": group, "created": created}
     return out
 
 
@@ -1258,6 +1364,39 @@ def _pull_rows(
         if not held:
             rows.append(row)
     return [{**t, "pull_requests": under[t["ticket"].lower()]} for t in tickets], rows
+
+
+def _item_tickets(view: View, key: str, visible: dict[str, dict]) -> list[dict]:
+    """One item's tickets the reader may see: the linked, then the inherited, newest first.
+
+    An inherited ticket names its parent ticket ("" when the reader may not see
+    it) and says whether it was created after the item was linked.
+    """
+    inherited = view.inherited[key]
+    linked, below = [], []
+    for work in view.work[key]:
+        if work not in visible:
+            continue
+        ticket = {k: v for k, v in visible[work].items() if k != "created"}
+        if work not in inherited:
+            linked.append({**ticket, "inherited_from": None, "added_later": False})
+            continue
+        parent, linked_at = inherited[work]
+        created = visible[work]["created"]
+        row = {
+            **ticket,
+            "inherited_from": visible[parent]["ticket"] if parent in visible else "",
+            "added_later": bool(linked_at) and created > linked_at,
+        }
+        below.append((created, work, row))
+    return linked + [row for *_, row in sorted(below, key=lambda b: b[:2], reverse=True)]
+
+
+def _ticket_counts(tickets: list[dict]) -> dict:
+    """Canceled and duplicate tickets are in neither count. Backlog is open."""
+    done = sum(1 for t in tickets if t["status"] == "done")
+    canceled = sum(1 for t in tickets if t["status"] == "canceled")
+    return {"done": done, "open": len(tickets) - done - canceled}
 
 
 def _decision_ids(view: View, tickets: list[dict], access: AccessContext) -> list[str]:
@@ -1336,7 +1475,7 @@ def initiative_page(view: View, key: str, access: AccessContext, fleet: dict) ->
                 **view.item(k),
                 "moves": [{"on": on, "from": a, "to": b} for on, a, b in item.moves],
                 "proof": _proof(view, k),
-                "tickets": [visible[w] for w in view.work[k] if w in visible],
+                "tickets": _item_tickets(view, k, visible),
                 **_edges(view, k),
             }
         )
@@ -1388,6 +1527,7 @@ def initiative_page(view: View, key: str, access: AccessContext, fleet: dict) ->
         **_head(view),
         "neighbors": None if beside is None else {"previous": beside[0], "next": beside[1]},
         "milestone_decisions": decided,
+        "needs_types": _needs_types(view, initiative=key),
         "initiative": {
             **view.initiative(key, needs, changed, fleet),
             "sponsor": sponsor,
@@ -1405,9 +1545,26 @@ def initiative_page(view: View, key: str, access: AccessContext, fleet: dict) ->
 
 def _proof(view: View, key: str) -> dict:
     item, z = view.rm.all_items[key], view.rm.state(key)
+    brands, uses = view.levels.get(key, (0, 0))
+    # The latest week that holds any use, up to today.
+    weeks = {
+        week: found
+        for week, found in view.weeks(key).items()
+        if week <= view.today and any(p["uses"] for p in found.values())
+    }
+    latest = max(weeks, default=None)
+    counted = list(weeks[latest].values()) if latest else []
     return {
         "check": item.brief.proof_check,
         "level": item.brief.proof_level,
+        "brands_needed": brands or None,
+        "uses_needed": uses or None,
+        "brands": view.item_brands.get(key, []),
+        "brands_total": len(view.item_brands.get(key, [])) or None,
+        "week": latest,
+        # Brands that reached the level that week, and brands with any use.
+        "brands_passed": sum(1 for p in counted if uses and p["uses"] >= uses),
+        "brands_used": sorted(p["by"] for p in counted if p["uses"]),
         "last_seen": z.last_seen,
         "records": [
             {"on": p.seen_on, "used_by": p.used_by, "met": p.met, "source": p.source}
@@ -1417,11 +1574,120 @@ def _proof(view: View, key: str) -> dict:
     }
 
 
+def history(view: View, row_id: str) -> list[dict]:
+    """The changes made in place to one initiative, item or milestone, newest first."""
+    rows = view.db.execute(
+        "SELECT action, person, session_id, via, reason, decision_id, before_json, after_json, "
+        "created_at FROM roadmap_events WHERE subject_id = ? ORDER BY created_at DESC, id DESC",
+        [row_id],
+    )
+    return [
+        {
+            "action": action,
+            "person": view.person(person),
+            "session": session,
+            "via": via,
+            "reason": reason,
+            "decision": decision,
+            "before": json.loads(before),
+            "after": json.loads(after),
+            "at": datetime.fromtimestamp(at, view.zone).isoformat(timespec="minutes"),
+        }
+        for action, person, session, via, reason, decision, before, after, at in rows
+    ]
+
+
+# ── versions ─────────────────────────────────────────────────────────
+# A change names the version it read, so one made on old facts is refused.
+
+BRIEF_FIELDS = (
+    "result",
+    "journey",
+    "proof_check",
+    "proof_level",
+    "outcome_check",
+    "builds_on",
+    "lives_at",
+    "look",
+    "proposes",
+)
+
+
+def _version(value: Any) -> str:
+    text = json.dumps(value, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def _row_version(db: RegistryDB, sql: str, params: list) -> str:
+    return _version([list(r) for r in db.execute(sql, params)])
+
+
+def item_version(db: RegistryDB, row_id: str) -> str:
+    sql = "SELECT owner, due_on, proposed FROM roadmap_items WHERE id = ?"
+    return _row_version(db, sql, [row_id])
+
+
+def initiative_version(db: RegistryDB, row_id: str) -> str:
+    sql = (
+        "SELECT owner, measure_name, measure_unit, measure_start, measure_target, measure_source "
+        "FROM roadmap_initiatives WHERE id = ?"
+    )
+    return _row_version(db, sql, [row_id])
+
+
+def milestone_version(db: RegistryDB, row_id: str) -> str:
+    sql = (
+        "SELECT due_on, proposed, decision_question, decision_result "
+        "FROM roadmap_milestones WHERE id = ?"
+    )
+    return _row_version(db, sql, [row_id])
+
+
+def brief_version(db: RegistryDB, item_id: str) -> str:
+    cols = ("status", *BRIEF_FIELDS, "proof_brands", "proof_uses")
+    sql = f"SELECT {', '.join(cols)} FROM roadmap_briefs WHERE item_id = ?"  # noqa: S608
+    return _row_version(db, sql, [item_id])
+
+
+def part_version(db: RegistryDB, item_id: str, part: int) -> str:
+    """Parts 3 and 4 are one brief, so they share its version."""
+    if part in (3, 4):
+        return brief_version(db, item_id)
+    sql = "SELECT content_json FROM roadmap_packet_parts WHERE item_id = ? AND part = ?"
+    return _row_version(db, sql, [item_id, part])
+
+
+def milestone_row(view: View, key: str) -> str:
+    found = view.db.execute(
+        "SELECT id FROM roadmap_milestones WHERE roadmap_id = ? AND milestone_key = ? "
+        "AND dropped = 0",
+        [view.id, key],
+    )
+    if not found:
+        raise NotFound(f"no milestone {key!r}")
+    return found[0][0]
+
+
+def _needs_types(view: View, **match: str) -> list[str]:
+    """The "Needs you" types of one initiative or milestone, for its actions."""
+    ((field, key),) = match.items()
+    rows = view.rm.needs_you()
+    return list(dict.fromkeys(r["type"] for r in rows if r.get(field) == key and not r.get("item")))
+
+
+def _item_needs(view: View, key: str) -> list[str]:
+    """The same for one item, which also needs an owner when it has none."""
+    found = [r["type"] for r in view.rm.needs_you() if r.get("item") == key]
+    if not view.rm.owner_of(key) and not view.rm.state(key).live:
+        found.append("No owner")
+    return list(dict.fromkeys(found))
+
+
 def milestones(view: View) -> dict:
     return {**_head(view), "milestones": _timeline(view)}
 
 
-def milestone_page(view: View, key: str) -> dict:
+def milestone_page(view: View, key: str, fleet: dict) -> dict:
     rm = view.rm
     ms = next((m for m in rm.milestones if m.key == key), None)
     if ms is None:
@@ -1430,6 +1696,7 @@ def milestone_page(view: View, key: str) -> dict:
     return {
         **_head(view),
         "milestone": milestone_summary(view, key),
+        "needs_types": _needs_types(view, milestone=key),
         "journey": [
             {
                 "title": step["title"],
@@ -1442,7 +1709,13 @@ def milestone_page(view: View, key: str) -> dict:
             for step in ms.journey
         ],
         "deliverables": [
-            {**view.item(k), "proof": _proof(view, k), **_edges(view, k)} for k in keys
+            {
+                **view.item(k),
+                "proof": _proof(view, k),
+                **_edges(view, k),
+                "agents": len(_sessions(view, {k}, fleet)),
+            }
+            for k in keys
         ],
         "critical_path": rm.chain(key),
     }
@@ -1451,11 +1724,23 @@ def milestone_page(view: View, key: str) -> dict:
 def _steps(view: View, key: str, tickets: list[dict], access: AccessContext, fleet: dict) -> dict:
     """Part 6: each ticket with its pull requests, the others, then the live sessions."""
     held, others = _pull_rows(view, key, tickets, access)
-    return {"tickets": held, "pull_requests": others, "sessions": _sessions(view, {key}, fleet)}
+    return {
+        "tickets": held,
+        "counts": _ticket_counts(tickets),
+        "pull_requests": others,
+        "sessions": _sessions(view, {key}, fleet),
+    }
 
 
-def packet(view: View, key: str, access: AccessContext, fleet: dict) -> dict:
-    """One item's work packet: the eight parts, each Ready, Waiting or Missing."""
+def packet(
+    view: View, key: str, access: AccessContext, fleet: dict, *, as_stored: bool = False
+) -> dict:
+    """One item's work packet: the eight parts, each Ready, Waiting or Missing.
+
+    ``as_stored`` is for a caller that writes parts back: the page hides the
+    answer of a conversation not yet held, and writing the list back without it
+    would erase it.
+    """
     rm = view.rm
     if key not in rm.items:
         raise NotFound(f"no item {key!r}")
@@ -1464,7 +1749,7 @@ def packet(view: View, key: str, access: AccessContext, fleet: dict) -> dict:
     status = rm.parts(key)
     brief = item.brief
     visible = _visible_tickets(view, view.work[key], access)
-    tickets = [visible[w] for w in view.work[key] if w in visible]
+    tickets = _item_tickets(view, key, visible)
     content: list[dict[str, Any]] = [
         {
             "conversations": [
@@ -1472,7 +1757,9 @@ def packet(view: View, key: str, access: AccessContext, fleet: dict) -> dict:
                     "role": c.role,
                     "who": c.who,
                     "topic": c.topic,
-                    "answer": c.answer if c.held_on and c.held_on <= view.today else "",
+                    "answer": c.answer
+                    if as_stored or (c.held_on and c.held_on <= view.today)
+                    else "",
                     "planned_on": c.planned_on,
                     "held_on": c.held_on,
                 }
@@ -1485,30 +1772,37 @@ def packet(view: View, key: str, access: AccessContext, fleet: dict) -> dict:
             "journey": brief.journey,
             "proof_check": brief.proof_check,
             "proof_level": brief.proof_level,
+            "proof_brands": view.levels.get(key, (0, 0))[0] or None,
+            "proof_uses": view.levels.get(key, (0, 0))[1] or None,
             "outcome_check": brief.outcome_check,
             "status": z.brief,
             "approved_by": view.person(brief.approved_by),
             "approved_on": brief.approved_on,
+            "note": brief.note,
         },
         {
             "builds_on": brief.builds_on,
             "lives_at": brief.lives_at,
             "look": brief.look,
             "proposes": brief.proposes,
+            "system_approved_by": view.person(brief.system_approved_by),
+            "system_approved_on": brief.system_approved_on,
         },
         item.setup,
         _steps(view, key, tickets, access, fleet),
         {
+            **item.test_plan,
             "tests": [
                 {
                     "on": t.tested_on,
                     "tester": t.tester,
+                    "recorded_by": "" if t.recorded_by == t.tester else t.recorded_by,
                     "result": "pass" if t.passed else "fail",
                     "note": t.note,
                 }
                 for t in item.tests
                 if t.tested_on <= view.today
-            ]
+            ],
         },
         _proof(view, key),
     ]
@@ -1527,6 +1821,11 @@ def packet(view: View, key: str, access: AccessContext, fleet: dict) -> dict:
         "item": view.item(key),
         "moves": [{"on": on, "from": a, "to": b} for on, a, b in item.moves],
         "forecast": None if z.shipped else rm.forecast(key),
+        "verdicts": {
+            "track": rm.track(item.initiative).as_dict(),
+            "target": rm.target(item.initiative).as_dict(),
+        },
+        "needs_types": _item_needs(view, key),
         "journey_step": step,
         "ready": 5 - len(missing),
         "missing": missing,
@@ -1534,6 +1833,7 @@ def packet(view: View, key: str, access: AccessContext, fleet: dict) -> dict:
             {"number": i + 1, "name": rs.PART_NAMES[i], "status": status[i], "content": content[i]}
             for i in range(8)
         ],
+        "history": view.readable(history(view, view.item_ids[key]), access),
         "map_jobs": _map_jobs(view, view.item_ids[key]),
         "decisions": _decision_ids(view, tickets, access),
         **_edges(view, key),
@@ -1556,7 +1856,7 @@ def calendar(view: View, start: date, end: date) -> dict:
     }
 
 
-def graph(view: View, milestone: str) -> dict:
+def graph(view: View, milestone: str, fleet: dict) -> dict:
     """Deliverables and the needs between them. ``critical_path`` decides the next date."""
     rm = view.rm
     if milestone and all(m.key != milestone for m in rm.milestones):
@@ -1568,14 +1868,33 @@ def graph(view: View, milestone: str) -> dict:
     nodes |= {e for n in edges for e in (n.source, n.target)}
     nxt = rm.next_milestone()
     decides = milestone or (nxt.key if nxt else "")
+    path = rm.chain(decides) if decides else []
+    # The deciding path can reach past the direct needs: each step is still a box.
+    nodes |= set(path)
+    steps = set(zip(path, path[1:], strict=False))
+    edges += [n for n in rm.needs if (n.source, n.target) in steps and n not in edges]
     return {
         **_head(view),
         "milestones": _timeline(view),
-        "nodes": [{**view.item(k), "outside": k not in rm.items} for k in sorted(nodes)],
+        "nodes": [
+            {
+                **view.item(k),
+                "outside": k not in rm.items,
+                "agents": len(_sessions(view, {k}, fleet)),
+            }
+            for k in sorted(nodes)
+        ],
         "edges": [{"from": n.source, "to": n.target, "result": n.result} for n in edges],
-        "critical_path": rm.chain(decides) if decides else [],
+        "critical_path": path,
         "left_out": len([k for k in rm.items if k not in nodes]),
     }
+
+
+def _brief_to_write(view: View, key: str) -> bool:
+    """No brief yet, not shipped, and due soon enough that it should be written now."""
+    z = view.rm.state(key)
+    soon = view.today + timedelta(days=BRIEF_LEAD_DAYS)
+    return z.brief == "none" and not z.shipped and view.rm.items[key].due_on <= soon
 
 
 def team(view: View, fleet: dict) -> dict:
@@ -1592,6 +1911,9 @@ def team(view: View, fleet: dict) -> dict:
         mine = [k for k in rm.items if view.is_person(rm.owner_of(k), pid)]
         states = [rm.state(k) for k in mine]
         own_boxes = [b for b in boxes if view.is_person(str(b.get("owner") or ""), pid)]
+        # Another person's agent can run on one of these boxes. It counts only
+        # when it proved the box: a name alone can be any machine.
+        box_ids = {b.get("id") for b in own_boxes} - {None, ""}
         own_sessions = [
             {
                 **s,
@@ -1608,7 +1930,7 @@ def team(view: View, fleet: dict) -> dict:
                 ],
             }
             for s in sessions
-            if view.is_person(str(s.get("owner") or ""), pid)
+            if view.is_person(str(s.get("owner") or ""), pid) or s.get("workstation_id") in box_ids
         ]
         free = [b["capacity"]["free"] for b in own_boxes if b.get("capacity")]
         people.append(
@@ -1626,6 +1948,7 @@ def team(view: View, fleet: dict) -> dict:
                 ],
                 "late": sum(1 for z in states if z.late_days),
                 "unused": sum(1 for k in mine if rm.unused(k)),
+                "briefs_to_write": sum(1 for k in mine if _brief_to_write(view, k)),
                 "workstations": own_boxes,
                 "sessions": own_sessions,
                 "shipped_this_week": [
@@ -1648,6 +1971,7 @@ def person_section(view: View, pid: str, fleet: dict) -> dict:
         key=lambda o: (o.due_on, o.order),
     )
     open_items = [o.key for o in mine if not rm.state(o.key).live]
+    next_items = [{**view.item(k), "ready": rm.parts(k)[:5]} for k in open_items[:NEXT_ITEMS]]
     found = next(
         (p for p in team(view, fleet)["people"] if view.is_person(p["person"]["id"], pid)), None
     )
@@ -1663,5 +1987,7 @@ def person_section(view: View, pid: str, fleet: dict) -> dict:
             if view.is_person(i.owner, pid)
         ],
         "next_item": view.item(open_items[0]) if open_items else None,
+        "next_items": next_items,
+        "history": changed["available"],
         "items": [view.item(o.key) for o in mine],
     }

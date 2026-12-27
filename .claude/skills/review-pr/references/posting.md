@@ -19,7 +19,7 @@ Decisions were not checked.
 
 Do not print a Decisions section on that pass.
 
-When the registry answered, the next lines are the Decisions section. Print it before code findings. Findings stay empty. A note is not a review comment. It has no severity badge. It never blocks. It asks no one to act.
+When the registry answered, the next lines are the Decisions section. Print it before code findings. The printer prints a Blocker for each note after the section. Keep both as printed.
 
 ```
 ## Decisions
@@ -34,24 +34,44 @@ When there are notes, replace that line with the printer's notes, one blank line
 ```
 ## Decisions
 
-ℹ️ Decision note (for information, does not block)
+ℹ️ Decision note (blocks the merge until settled)
 What this PR changes: Editors can no longer change apps that were made from a chat.
 Earlier decision: Ada Example, November 24, 2026, in Linear: "engineers can edit every app" (https://linear.app/...)
 Who chose this PR's version: the coding agent (Grok 4.7), not a person
 
-ℹ️ New behavior nobody asked for (does not block)
+ℹ️ New behavior nobody asked for (blocks the merge until settled)
 What this PR adds: A failed save is reported once and the push goes ahead.
 Chosen by: the coding agent (Grok 4.7)
 Closest thing a person asked for: Ada Example, December 1, 2026, a coding session: "never stop a push for this" (https://...)
+
+🛑 Blocker — must fix before merge
+app/editor.py
+This change departs from an earlier decision
+
+What this PR changes: Editors can no longer change apps that were made from a chat.
+Earlier decision: Ada Example, November 24, 2026, in Linear: "engineers can edit every app" (https://linear.app/...)
+Who chose this PR's version: the coding agent (Grok 4.7), not a person
+
+Follow the earlier decision, or have a person decide to change it.
+
+🛑 Blocker — must fix before merge
+app/save.py
+New behavior nobody asked for
+
+What this PR adds: A failed save is reported once and the push goes ahead.
+Chosen by: the coding agent (Grok 4.7)
+Closest thing a person asked for: Ada Example, December 1, 2026, a coding session: "never stop a push for this" (https://...)
+
+Remove this behavior, or have a person decide to keep it.
 ```
 
 The rules for the notes are in `references/decisions.md`. A note never shows a registry id, a verdict name, approval wording, or pasted rule text. It never asks anyone to reply to the bot or act in Kory Source. Do not add a sentence that asks a person to approve, confirm, or act.
 
-A pass with no findings adds one line after the Decisions section, or after the unreachable line: `No findings.`
+A pass with no findings and no printed Blocker adds one line after the Decisions section, or after the unreachable line: `No findings.`
 
 Write each explanation as `references/rubric.md` requires. Choose the severity there.
 
-Each code finding is one block after the Decisions section, or after the unreachable line. A decision row is not one of these badges. A code finding's first line is one of these badges. Then the path and line, the title, and the explanation.
+Each code finding is one block after the Decisions section, or after the unreachable line. The printer already wrote the Blocker of a decision row. A code finding's first line is one of these badges. Then the path and line, the title, and the explanation.
 
 - 🛑 Blocker — must fix before merge
 - ⚠️ Warning
@@ -109,4 +129,4 @@ No findings.
 Model: Grok 4.7
 ```
 
-The first line starts with the `🤖` robot marker. The marker shows that an agent wrote the post. The record script refuses a section without it, and the comment hook refuses an unmarked post. The head sha is the frozen `headSha`. Keep the three sentences. Do not print a Decisions section, a decisions line, a registry id, or a human quote in this shape. This body goes into the PR description and a PR comment, and a PR never carries them. Show the decision notes in chat for the author instead. When there are findings, print them in place of `No findings.` Use the badges above. The author section always ends with the model footer, because that line ends the recorded section. When the session reports no model, print `Model: unknown`. Do not omit the footer. The caller posts this body. This file does not post it.
+The first line starts with the `🤖` robot marker. The marker shows that an agent wrote the post. The record script refuses a section without it, and the comment hook refuses an unmarked post. The head sha is the frozen `headSha`. Keep the three sentences. Do not print a Decisions section, a decisions line, a registry id, or a human quote in this shape. This body goes into the PR description and a PR comment, and a PR never carries them. Show the decision notes and their Blockers in chat for the author instead. When there are findings, print them in place of `No findings.` Use the badges above. The author section always ends with the model footer, because that line ends the recorded section. When the session reports no model, print `Model: unknown`. Do not omit the footer. The caller posts this body. This file does not post it.

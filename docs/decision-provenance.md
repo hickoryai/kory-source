@@ -163,6 +163,9 @@ header grant nothing.
   PR reviewer, and an account's admin flag still grants nothing by itself.
   Anyone the deployment lets sign in to the dashboard then sees every imported
   ticket and decision, so set it only where that audience is approved.
+- One call needs no membership: a recovered shared machine's own account may read
+  [review status](review-pipeline.md#see-where-a-review-stands) for a repository
+  in the manifest. It reads nothing in the corpus.
 - The policy is read per request: removing a member denies their next call even
   with an unexpired token.
 - Every service read and mutation takes an `access` context. Without

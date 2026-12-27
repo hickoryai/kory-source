@@ -67,6 +67,8 @@ class _Kept:
 
 _LOCK = threading.Lock()
 _KEPT: weakref.WeakKeyDictionary[Any, _Kept] = weakref.WeakKeyDictionary()
+# Set to end the background pass that runs for a database.
+_WARMING: weakref.WeakKeyDictionary[Any, threading.Event] = weakref.WeakKeyDictionary()
 
 
 def _distinct(texts: Iterable[str]) -> str:
@@ -213,8 +215,10 @@ def _store(answers: OrderedDict, used: dict, most: int) -> None:
         answers.popitem(last=False)
 
 
-def warm(db: Any) -> None:
-    """Check every decision once, newest first, using at most about half of one core."""
+def warm(db: Any, stop: threading.Event | None = None) -> None:
+    """Check every decision once, newest first, using at most about half of one core.
+
+    Ends early when ``stop`` is set."""
     with db.reader() as reader:
         ids = [
             row[0]
@@ -224,6 +228,8 @@ def warm(db: Any) -> None:
         ]
     runs = None
     for start in range(0, len(ids), _WARM_BATCH):
+        if stop is not None and stop.is_set():
+            return
         began = time.monotonic()
         with db.reader() as reader:
             # The answers say which private wording they are from, and a search
@@ -235,11 +241,21 @@ def warm(db: Any) -> None:
 
 
 def warm_in_background(db: Any) -> None:
-    """``warm`` on a thread of its own, so it never takes one that requests share."""
+    """``warm`` on a thread of its own, so it never takes one that requests share.
+
+    A pass that still runs for ``db`` ends, so two never work at once. The new one
+    passes quickly over the answers that still hold.
+    """
+    stop = threading.Event()
+    with _LOCK:
+        before = _WARMING.get(db)
+        _WARMING[db] = stop
+    if before is not None:
+        before.set()
 
     def run() -> None:
         try:
-            warm(db)
+            warm(db, stop)
         except Exception:  # noqa: BLE001 - a search checks what this did not reach
             logger.info("Stopped checking decisions for hidden words early", exc_info=True)
 

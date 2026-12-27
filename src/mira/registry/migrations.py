@@ -77,7 +77,42 @@ def _search_words_on_empty(db: Any) -> None:
     search_words.mark_ready(db, 0.0)
 
 
-STEPS: dict[int, Callable[[Any], None]] = {20: _search_words_on_empty}
+def _search_count_indexes(db: Any) -> None:
+    """The indexes that a wide search's count reads (migration 046).
+
+    MySQL has no index-only count over these text columns and keeps the join.
+    A registry with no records has nothing to fill, so it counts this way at once.
+    """
+    from mira.registry import search_words
+
+    if db.mysql:
+        return
+    for statement in search_words.COUNT_INDEXES:
+        db.execute(statement)
+    for table in ("registry_decisions", "registry_objects"):
+        if db.execute(f"SELECT 1 FROM {table} LIMIT 1"):  # noqa: S608 - fixed names
+            return
+    search_words.mark_filled(db, 0.0)
+
+
+def _search_copy(db: Any) -> None:
+    """The change log that lets a server match words in memory (migration 049)."""
+    from mira.registry import search_postings
+
+    if not db.postgres:
+        return
+    # Older servers have no 64-bit transaction ids. Without the flag they match in SQL.
+    if int(db.execute("SELECT current_setting('server_version_num')")[0][0]) < 130000:
+        return
+    for statement in search_postings.SCHEMA:
+        db.execute(statement)
+
+
+STEPS: dict[int, Callable[[Any], None]] = {
+    20: _search_words_on_empty,
+    46: _search_count_indexes,
+    49: _search_copy,
+}
 _FILE = re.compile(r"^(?P<version>\d{3})_(?P<name>[a-z0-9_]+)\.sql$")
 
 

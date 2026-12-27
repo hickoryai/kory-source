@@ -2,7 +2,7 @@
 
 import type { ReactNode } from "react"
 
-import type { Group, Initiative, Person, Verdict } from "@/lib/api/roadmap"
+import type { Group, Initiative, Item, Person, Verdict } from "@/lib/api/roadmap"
 
 import {
   dated,
@@ -205,6 +205,31 @@ export function Pick({
     >
       {children}
     </button>
+  )
+}
+
+const LIFE: [GlyphName, string][] = [
+  ["todo", "To come"],
+  ["briefed", "Briefed"],
+  ["building", "Building"],
+  ["shipped", "Shipped"],
+  ["use", "In use"],
+  ["met", "Met"],
+]
+const LEVEL = { to_come: 0, briefed: 1, building: 2, shipped: 3, in_use: 4, met: 5 }
+
+/** Where one item is between To come and Met. */
+export function Lifeline({ item, started }: { item: Item; started: boolean }) {
+  const level = LEVEL[item.state]
+  return (
+    <div className="life">
+      {LIFE.map(([name, label], i) => (
+        <div key={name} className={i === level ? "on" : ""}>
+          <Glyph name={i === level && item.late_days ? "late" : i <= level && started ? name : "todo"} kind={item.kind} />
+          {label}
+        </div>
+      ))}
+    </div>
   )
 }
 

@@ -1,18 +1,19 @@
 """Exercise the dispatcher with registered workstations and read-only evidence fixtures."""
 
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 from dataclasses import replace
 from threading import Barrier
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
-from mira.registry import set_registry, ticket_api
-from mira.registry.agent_network import AgentNetwork
+from mira.registry import set_registry, ticket_api, workstation_recovery
+from mira.registry.agent_network import AgentNetwork, session_principal
 from mira.registry.db import RegistryDB
-from mira.registry.model import Actor, Forbidden, NotFound
+from mira.registry.model import Actor, Forbidden, NotFound, RegistryError, TicketDispatchBinding
 from mira.registry.service import Registry
 from mira.registry.ticket_dispatch import (
     REPORT_FRESH_SECONDS,
@@ -401,6 +402,135 @@ def test_unknown_start_reconnect_fenced_release_and_delayed_registration(network
             session_id="",
             reason="launch_failed",
         )
+
+
+def fail_start(service, claim, box, reason="launch_failed"):
+    return service.receipt(
+        claim["id"],
+        box["workstation_id"],
+        claim["claim_id"],
+        outcome="not_started",
+        session_id="",
+        reason=reason,
+    )
+
+
+def test_a_ticket_that_never_launches_does_not_hold_up_a_newer_one(network):
+    net, _ = network
+    box = connect(net)
+    service = dispatch(net, Evidence(), box)
+    authorize(service, box)
+    queue(service)
+    net.clock.now += 1
+    newer = queue(service, 2)
+    offered = []
+    for _ in range(5):
+        checkin(net, box)
+        ((offer,),) = services_offers(service, box)
+        offered.append(offer)
+        if offer == newer["id"]:
+            break
+        fail_start(service, service.claim(offer, box["workstation_id"]), box)
+        net.clock.now += 20
+    assert newer["id"] in offered
+
+
+def wait_after(service, row, box, reason):
+    """Claim and give back the ticket. Returns the seconds until this box may have it again."""
+    net, box_id = service.net, box["workstation_id"]
+    checkin(net, box)
+    claim = service.claim(row["id"], box_id)
+    result = fail_start(service, claim, box, reason)
+    assert (result["status"], result["stall_reason"]) == ("released", reason)
+    # A repeated receipt is the same release, so it adds nothing.
+    assert fail_start(service, claim, box, reason) == result
+    released_at = net.clock.now
+    ((retry_at,),) = net.db.execute(
+        "SELECT retry_at FROM registry_ticket_assignments WHERE id = ?", (row["id"],)
+    )
+    net.clock.now = retry_at - 1
+    checkin(net, box)
+    assert services_offers(service, box) == [[]]
+    with pytest.raises(StartRefused, match="unavailable"):
+        service.claim(row["id"], box_id)
+    net.clock.now = retry_at
+    checkin(net, box)
+    assert services_offers(service, box) == [[row["id"]]]
+    return retry_at - released_at
+
+
+@pytest.fixture(params=["list", "dedicated"])
+def lone_box(request, network, monkeypatch):
+    net, _ = network
+    box = connect(net)
+    if request.param == "dedicated":
+        monkeypatch.setenv("KORY_SOURCE_DEDICATED_WORKSTATIONS", box["workstation_id"])
+    service = dispatch(net, Evidence(), box)
+    if request.param == "list":  # A dedicated box has no switch.
+        authorize(service, box)
+    return service, box
+
+
+def test_failed_launches_in_a_row_wait_longer_up_to_a_limit(lone_box, caplog):
+    service, box = lone_box
+    row = queue(service)
+    waits = [wait_after(service, row, box, "launch_failed") for _ in range(7)]
+    assert waits == [60, 120, 240, 480, 960, 1800, 1800]
+    said = [r.getMessage() for r in caplog.records if "failed to launch" in r.getMessage()]
+    assert len(said) == 5
+    assert "3 times" in said[0]
+
+
+@pytest.mark.parametrize("reason", ["capacity_lost", "policy_denied"])
+def test_lost_capacity_and_a_denied_policy_always_wait_one_minute(lone_box, caplog, reason):
+    service, box = lone_box
+    row = queue(service)
+    assert [wait_after(service, row, box, reason) for _ in range(6)] == [60] * 6
+    assert "failed to launch" not in caplog.text
+    # Between two failed launches it neither adds to their count nor clears it.
+    reasons = ["launch_failed", "launch_failed", reason, reason, "launch_failed"]
+    waits = [wait_after(service, row, box, each) for each in reasons]
+    assert waits == [60, 120, 60, 60, 240]
+
+
+def test_another_workstation_may_take_a_released_ticket_at_once(network):
+    net, _ = network
+    first, second = connect(net), connect(net)
+    service = dispatch(net, Evidence(), first, second)
+    authorize(service, first)
+    authorize(service, second)
+    row = queue(service)
+    for _ in range(3):
+        fail_start(service, service.claim(row["id"], first["workstation_id"]), first)
+        net.clock.now += 1800
+        checkin(net, first)
+        checkin(net, second)
+    fail_start(service, service.claim(row["id"], first["workstation_id"]), first)
+    assert services_offers(service, first, second) == [[], [row["id"]]]
+    # Its claim starts a new count, for itself and for the first one.
+    fail_start(service, service.claim(row["id"], second["workstation_id"]), second)
+    assert release(net, row) == (second["workstation_id"], 1, net.clock.now + 60)
+
+
+def release(net, row):
+    ((*saved,),) = net.db.execute(
+        "SELECT released_by, release_count, retry_at FROM registry_ticket_assignments WHERE id = ?",
+        (row["id"],),
+    )
+    return tuple(saved)
+
+
+def test_a_started_session_clears_the_failed_launches(network):
+    net, _ = network
+    box = connect(net)
+    service = dispatch(net, Evidence(), box)
+    authorize(service, box)
+    row = queue(service)
+    wait_after(service, row, box, "launch_failed")
+    claim = service.claim(row["id"], box["workstation_id"])
+    assert release(net, row)[:2] == (box["workstation_id"], 1)
+    assert start(service, claim, box)["status"] == "started"
+    assert release(net, row) == ("", 0, 0)
 
 
 def report(service, claim, box, seq, state, *, progress=1, number=0, merge_sha=""):
@@ -911,7 +1041,6 @@ def pooled(network, monkeypatch):
     dedicated, a, b = connect(net, free=3), connect(net, free=3), connect(net, owner=OTHER, free=3)
     monkeypatch.setenv("KORY_SOURCE_DEDICATED_WORKSTATIONS", dedicated["workstation_id"])
     service = dispatch(net, Evidence())
-    authorize(service, dedicated)
     authorize(service, a)
     authorize(service, b, user=OTHER)
     return net, service, dedicated, a, b
@@ -1027,3 +1156,189 @@ def test_the_ticket_switch_is_on_every_owned_box_once_a_pool_is_named(pooled):
     assert service.authorization(row, OTHER, False)["can_enable"] is True
     assert service.authorization(row, OWNER, False) is None
     assert service.authorization(row, "admin", True)["can_enable"] is False
+
+
+def test_a_dedicated_box_always_takes_tickets_without_a_switch(pooled, monkeypatch):
+    net, service, dedicated, a, b = pooled
+    wid = dedicated["workstation_id"]
+    box = net.workstations._get(wid)
+    assert service.authorization(box, OWNER, False) == {
+        "always_on": True,
+        "can_enable": False,
+        "can_revoke": False,
+        "repositories": [REPO],
+        "eligible_repositories": [REPO],
+    }
+    for enabled in (True, False):
+        with pytest.raises(RegistryError, match="no ticket execution switch"):
+            authorize(service, dedicated, enabled=enabled)
+    # The authorization a claim saved still matches when the session launches.
+    claim = service.claim(queue(service)["id"], wid)
+    ids = (claim["id"], wid, claim["claim_id"])
+    assert claim["launch_allowed"] and claim["authorization_id"]
+    assert service.launch_policy(*ids, privileged=False)["allowed"]
+    start(service, claim, dedicated)
+    # A repository that the box offers, but dispatch is not configured for.
+    checkin(net, dedicated, repo="example/unconfigured")
+    assert service.authorization(net.workstations._get(wid), OWNER, False)["repositories"] == []
+    # The administrator's pause stops it like any other box.
+    checkin(net, dedicated, free=3)
+    waiting = queue(service, 2)
+    assert services_offers(service, dedicated) == [[waiting["id"]]]
+    service.switch(True)
+    assert services_offers(service, dedicated) == [[]]
+    service.switch(False)
+    # Outside the pool it is a personal box again, and off.
+    monkeypatch.setenv("KORY_SOURCE_DEDICATED_WORKSTATIONS", a["workstation_id"])
+    assert services_offers(service, dedicated) == [[]]
+
+
+def test_a_dedicated_box_shows_no_ticket_setting_without_repositories(pooled):
+    net, service, dedicated, a, b = pooled
+    reviews_only = TicketDispatch(net, replace(service.config, repositories={}), Evidence())
+    box = net.workstations._get(dedicated["workstation_id"])
+    assert reviews_only.authorization(box, OWNER, False) is None
+
+
+def test_a_dedicated_box_of_a_removed_member_takes_no_tickets(pooled):
+    net, service, dedicated, a, b = pooled
+    queue(service)
+    net.members = lambda: {"admin"}
+    assert services_offers(service, dedicated) == [[]]
+    shown = service.authorization(net.workstations._get(dedicated["workstation_id"]), "admin", True)
+    assert not shown["always_on"] and shown["repositories"] == []
+
+
+# ── a shared machine's own account ──────────────────────────────────────
+
+MACHINE_ACCOUNT = "shared-machine"  # not a dashboard account
+
+
+def recover(net, box, owner):
+    """Complete recovery with a proof the gateway would sign for this owner's machine."""
+    machine = Actor("agent", f"machine-{owner}", owner=owner, verified_workstation=True)
+    challenge = ""
+    for _ in ("challenge", "complete"):
+        now = int(time.time())
+        proof = workstation_recovery.RecoveryProof(
+            owner=owner,
+            machine_sha256=workstation_recovery._sha(machine.sub),
+            machine_principal=session_principal(machine),
+            principal_sha256="p",
+            jti_sha256=uuid4().hex,
+            issued_at=now,
+            expires_at=now + 60,
+        )
+        done = workstation_recovery._recover(
+            net.workstations, box["workstation_id"], proof, challenge
+        )
+        challenge = done.get("challenge", "")
+    return {**box, "secret": done["secret"]}
+
+
+def grant_row(net, box, owner):
+    """The stored authorization. Only a signed-in owner can create one through the API."""
+    net.db.execute(
+        "INSERT INTO registry_ticket_authorizations (workstation_id, repository, owner, id) "
+        "VALUES (?, ?, ?, ?)",
+        (box["workstation_id"], REPO, owner, f"grant-{owner}"),
+    )
+
+
+def worker(box, owner):
+    binding = TicketDispatchBinding(box["workstation_id"], box["connection_id"])
+    return Actor("agent", f"worker-{owner}", owner=owner, ticket_dispatch=binding)
+
+
+@pytest.mark.parametrize("dedicated", [False, True])
+def test_only_a_recovered_machine_account_takes_tickets_without_a_dashboard_account(
+    network, monkeypatch, dedicated
+):
+    net, _ = network
+    machine, person = connect(net, owner=MACHINE_ACCOUNT), connect(net, owner="no-account")
+    if dedicated:
+        monkeypatch.setenv(
+            "KORY_SOURCE_DEDICATED_WORKSTATIONS",
+            f"{machine['workstation_id']},{person['workstation_id']}",
+        )
+    service = dispatch(net, Evidence(), person, machine)
+    if not dedicated:
+        grant_row(net, machine, MACHINE_ACCOUNT)
+        grant_row(net, person, "no-account")
+    row = queue(service)
+    # Before recovery neither owner is accepted.
+    assert services_offers(service, person, machine) == [[], []]
+    for box, owner in ((machine, MACHINE_ACCOUNT), (person, "no-account")):
+        with pytest.raises(Forbidden):
+            service.poll(box["workstation_id"], identity=worker(box, owner))
+        with pytest.raises(Forbidden):
+            recover(net, box, owner)
+
+    net.register(
+        Actor(
+            "agent",
+            f"machine-{MACHINE_ACCOUNT}",
+            owner=MACHINE_ACCOUNT,
+            session="s-workstation-example",
+            verified_workstation=True,
+        ),
+        {},
+    )
+    machine = connect(net, owner=MACHINE_ACCOUNT, box=recover(net, machine, MACHINE_ACCOUNT))
+    identity = worker(machine, MACHINE_ACCOUNT)
+    polled = service.poll(machine["workstation_id"], identity=identity)
+    assert [offer["id"] for offer in polled["offers"]] == [row["id"]]
+    assert services_offers(service, person, machine) == [[], [row["id"]]]
+    with pytest.raises(Forbidden):
+        service.poll(person["workstation_id"], identity=worker(person, "no-account"))
+    # The machine's account is accepted on its own workstation only.
+    with pytest.raises(Forbidden):
+        service.poll(person["workstation_id"], identity=worker(person, MACHINE_ACCOUNT))
+    claim = service.claim(row["id"], machine["workstation_id"], identity=identity)
+    assert claim["launch_allowed"] and claim["authorized_owner"] == MACHINE_ACCOUNT
+
+
+def test_a_removed_member_takes_no_tickets_after_recovery(network):
+    net, _ = network
+    members = {OWNER}
+    net.members = lambda: set(members)
+    box = connect(net, box=recover(net, connect(net), OWNER))
+    service = dispatch(net, Evidence(), box)
+    authorize(service, box)
+    row = queue(service)
+    assert services_offers(service, box) == [[row["id"]]]
+    members.clear()
+    assert services_offers(service, box) == [[]]
+    with pytest.raises(Forbidden):
+        service.poll(box["workstation_id"], identity=worker(box, OWNER))
+
+
+def test_a_machine_account_that_gained_and_lost_an_account_takes_no_tickets(network):
+    net, _ = network
+    members = {OWNER}
+    net.members = lambda: set(members)
+    box = connect(net, owner=MACHINE_ACCOUNT)
+    signed = Actor(
+        "agent",
+        f"machine-{MACHINE_ACCOUNT}",
+        owner=MACHINE_ACCOUNT,
+        session="s-workstation-example",
+        verified_workstation=True,
+    )
+    net.register(signed, {})
+    box = connect(net, owner=MACHINE_ACCOUNT, box=recover(net, box, MACHINE_ACCOUNT))
+    service = dispatch(net, Evidence(), box)
+    members.add(MACHINE_ACCOUNT)
+    authorize(service, box, user=MACHINE_ACCOUNT)
+    row = queue(service)
+    assert services_offers(service, box) == [[row["id"]]]
+    net.workstations.record_removed_account(MACHINE_ACCOUNT)
+    members.remove(MACHINE_ACCOUNT)
+    assert services_offers(service, box) == [[]]
+    with pytest.raises(Forbidden):
+        service.poll(box["workstation_id"], identity=worker(box, MACHINE_ACCOUNT))
+    with pytest.raises(Forbidden):
+        recover(net, box, MACHINE_ACCOUNT)
+    # Given an account again, it is an ordinary member.
+    members.add(MACHINE_ACCOUNT)
+    assert services_offers(service, box) == [[row["id"]]]

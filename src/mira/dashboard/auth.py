@@ -60,6 +60,8 @@ _REGISTRY_OBSERVE_MERGE = "/api/registry/observe-merge"
 # Release reports, verified the same way as merge reports.
 _REGISTRY_OBSERVE_DEPLOY = "/api/registry/observe-deploy"
 _TICKET_INTAKE = "/api/registry/ticket-dispatch/intake"
+# Each verifies its own registry token, as observe-merge does.
+_ROADMAP_FEED = ("/api/registry/roadmap-proof", "/api/registry/roadmap-values")
 
 
 class LoginRequest(BaseModel):
@@ -285,6 +287,17 @@ def create_auth_router(db: AppDatabase) -> APIRouter:
             return JSONResponse(status_code=403, content={"error": "Admin access required"})
         if user_id == user.id:
             return JSONResponse(status_code=400, content={"error": "Cannot delete yourself"})
+        removed = next((u.username for u in db.list_users() if u.id == user_id), "")
+        if removed:
+            # Before the removal: if this fails, the account stays and can be removed again.
+            try:
+                _record_removed_account(removed)
+            except Exception:
+                logger.exception("Could not record a removed account")
+                return JSONResponse(
+                    status_code=503,
+                    content={"error": "The account was not removed. Try again shortly."},
+                )
         db.delete_user(user_id)
         return {"ok": True}
 
@@ -299,6 +312,13 @@ def create_auth_router(db: AppDatabase) -> APIRouter:
         return {"ok": True}
 
     return router
+
+
+def _record_removed_account(username: str) -> None:
+    """A removed account may not own a workstation as a shared machine's own account."""
+    from mira.registry.agent_network import get_network
+
+    get_network().workstations.record_removed_account(username)
 
 
 def _verified_workstation(token: str) -> str:
@@ -339,6 +359,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 _REGISTRY_OBSERVE_MERGE,
                 _REGISTRY_OBSERVE_DEPLOY,
                 _TICKET_INTAKE,
+                *_ROADMAP_FEED,
             )
             and request.method == "POST"
         ):
@@ -403,7 +424,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if self.provider != session_provider:
             return JSONResponse(status_code=401, content={"error": "Sign in again"})
 
-        user = self.db.validate_session(token)
+        user = await asyncio.to_thread(self.db.validate_session, token)
         if not user:
             return JSONResponse(status_code=401, content={"error": "Session expired"})
 
@@ -423,6 +444,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if not assertion:
             return JSONResponse(status_code=401, content={"error": "Not authenticated"})
         try:
+            # Reads only the signing keys in memory; a background thread fetches them.
             subject, email, is_admin = self.iap.identity(assertion)
         except jwt.PyJWKClientConnectionError:
             return JSONResponse(status_code=503, content={"error": "Sign-in is unavailable"})
@@ -436,7 +458,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
             and request.headers.get("x-requested-with") != "XMLHttpRequest"
         ):
             return JSONResponse(status_code=403, content={"error": "Cross-site request refused"})
-        user = self.db.iap_user(subject, email, is_admin)
+        user = await asyncio.to_thread(self.db.iap_user, subject, email, is_admin)
         if user is None:
             return JSONResponse(
                 status_code=403,

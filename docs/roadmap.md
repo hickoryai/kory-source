@@ -15,6 +15,7 @@ view, count, verdict and list.
 | Milestone | A dated point for a whole process, sometimes with a decision. |
 | Leader | The one person per roadmap who approves new systems. |
 | Item | A checkpoint or a deliverable, in the API and the tables. |
+| Owner side | An item's owner (or, when the item has none, its initiative's owner), then the sponsor of its company initiative, then the roadmap's leader. |
 
 ## States
 
@@ -24,7 +25,7 @@ view, count, verdict and list.
 | Briefed | The brief is approved. |
 | Building | Briefed, work packet parts 1 to 5 are Ready, and linked work is under way (below). |
 | Shipped | It has a shipped time. |
-| In use | Shipped, the user test passed, and a proof that meets its level is 30 days old or less. |
+| In use | Shipped, the user test passed, and a proof that meets its level is 30 days old or less. See [Proof and values](#proof-and-values). |
 | Met | In use, and the initiative's measure is at target. |
 
 `Late` is a flag: past the current date and not yet Shipped.
@@ -69,11 +70,115 @@ The Roadmap page has one tab per loaded roadmap. It shows real time only.
 - **Overview:** Today (everyone or one person), four answers, the timeline, the
   initiatives grouped by company initiative, and the fleets.
 - **Initiatives:** filters, sorting, a side panel and one page per initiative.
-- **Milestones, Calendar, Graph, Team and fleets:** placeholders for now.
+- **Milestones:** each milestone's journey, deliverables, decision and what it
+  needs.
+- **Work packet:** the eight parts of one item, its next action and its history.
+  "Open work packet" in an item's side panel leads here.
+- **Calendar:** two weeks, month, quarter and year, counted from today. A day
+  opens a panel with everything dated on it.
+- **Graph:** deliverables in columns by milestone, the needs between them and the
+  path that decides a date.
+- **Team and fleets:** each person's initiatives, boxes, live sessions and what
+  shipped this week, the items with no owner, and a section per person. A session
+  names an item only through its ticket; otherwise it reads `No agent work
+  linked`.
 
 The timeline's history comes from the daily snapshots, so it starts with the
-first one. The work packet page and the actions that change a roadmap are not
-built yet.
+first one.
+
+The pages change nothing. Each action on them is a prepared chat message to copy
+into an agent chat; the agent then uses the tools below.
+
+## Child tickets
+
+A ticket filed under an item's ticket counts on that item, at every depth. The
+parent is the ticket mirror's parent link or a `parent_of` link. A child with its
+own link to an item (the load file, a session, or a `Roadmap-Item:` line in its
+body) counts only there, and its children follow it. An inherited
+ticket counts like a linked one: in progress or in review it is work under way,
+and a live session on it is an agent on the item. No state and no definition of
+done changes.
+
+The work packet lists the linked tickets, then the inherited ones, newest first,
+each with the parent it comes through (not named when you may not see it). It
+counts done and open tickets among those you may see. Canceled and duplicate
+tickets are in neither count.
+
+An inherited ticket created after the item's ticket was linked is marked **Added
+later**. Nothing is marked under a link made before the link time was recorded,
+or for an imported ticket with no source creation time.
+
+## Changing a roadmap
+
+Changes are made only through agent tools. There are no edit forms that save and
+no write routes for them. Proof and measured values are sent in: see
+[Proof and values](#proof-and-values).
+
+| Tool | Does |
+|---|---|
+| `get_roadmap` | Lists roadmaps, or one roadmap's needs, initiatives and milestones with their versions. |
+| `get_roadmap_milestone` | One milestone, with its version and history. |
+| `get_work_packet` | One item's eight parts, with versions and history. |
+| `set_roadmap_owner` | Assigns or clears an owner or sponsor. |
+| `move_roadmap_date` | Moves an item or milestone date. |
+| `edit_work_packet` | Writes part 1, 2, 3, 4, 5 or 7. Parts 6 and 8 are read only. |
+| `review_work_brief` | Approves requirements or agent setup; approves or sends back a brief. |
+| `review_new_system` | Approves a proposed new system or screen location, or names an existing one. |
+| `record_user_test` | Records pass or fail for a shipped item. |
+| `record_milestone_decision` | Records the answer to a milestone's question. |
+| `set_roadmap_measure` | Sets an initiative's measure and target, not its values. |
+
+### Who may change what
+
+Only a token of kind `agent` can change a roadmap; any other is refused. Reads
+are open as before. A gateway that wraps these tools must sign Roadmap writes as
+`kind=agent` with the `owner` and `session` claims.
+
+A change is made for the person in the agent token's verified `owner` claim.
+That email address must be the `id` of one of the roadmap's people, ignoring
+case, so a roadmap that agents change uses email addresses as ids. The token
+must also name an agent session. A name passed as an argument grants nothing,
+and neither does being a dashboard admin.
+
+| Change | Who |
+|---|---|
+| Owner of an item or of an initiative | The leader, or the sponsor of its company initiative. |
+| Sponsor of a company initiative | The leader. |
+| Item date | Owner side. A reason is required. |
+| Milestone date | The leader. A reason is required. |
+| Packet parts 1 to 5, not yet approved | Any person of the roadmap. |
+| Packet parts 1 to 5, once approved | Owner side. |
+| Naming the tester and script (part 7) | Owner side. |
+| Proposing a new system or screen location | Any person of the roadmap. |
+| Approving or refusing that proposal | The leader only. |
+| Approving requirements, setup or a brief; sending a brief back | Owner side. |
+| User test result | The tester named in part 7, or the owner side. |
+| Milestone decision result | The decision's owner, or the leader. |
+| Measure and target | The initiative's owner, its sponsor or the leader. |
+
+### Rules of a change
+
+- It names the version it read. A stale version is refused.
+- Text that holds `[hidden]` is refused: saving it would lose the real text.
+- A `decision_id` must be a decision the caller can read.
+- Editing approved content clears its approval.
+- Part 1 counts as approved once the brief is. Editing it leaves the brief
+  approved.
+- A user test result keeps the tester part 7 names. When someone else records
+  it, the packet shows who.
+- Empty requirements, setup or a brief cannot be approved.
+- Recording a milestone decision result answers the current question. A result
+  a load set aside for an earlier question stays set aside.
+- A brief that proposes a new system waits for the leader. Once approved, it
+  waits for approval as a brief. A proposal that waits can only be dropped by the
+  leader.
+- A brief that was sent back shows "No brief yet" with the note, until it is
+  edited.
+- Approving records the person the agent acts for. The tools tell an agent to
+  approve only when that person said so; the server cannot check that.
+- Each change writes one `roadmap_events` row: the person, the agent, the session
+  id, that it came through an agent, the reason, the decision id and the values
+  before and after. The work packet page shows an item's rows.
 
 ## Loading
 
@@ -103,6 +208,10 @@ built yet.
   A measure value the file stops listing is removed too, so keep every value
   the file should still count. A kept item loses the conflict note the file
   made.
+- An item, initiative or milestone changed by a tool has history, so it is kept.
+- A measure name, unit, start, target or source set by a tool stays until the
+  file's own measure changes, or the file leaves the initiative unable to hold
+  one.
 - `removed_needs` names each item of another roadmap that needed a removed item.
 - `work_not_found` and `map_jobs_not_found` name links whose other end is not in
   the registry yet. The links are stored and apply when it arrives.
@@ -119,7 +228,8 @@ are dashboard usernames.
 {
   "format": "kory-roadmap/1",
   "roadmap": {"key": "library", "name": "River Libraries", "timezone": "Pacific/Auckland",
-              "starts_on": "2031-02-03", "leader": "sam@example.com"},
+              "starts_on": "2031-02-03", "leader": "sam@example.com",
+              "brands": ["North", "South"]},
   "people": [{"id": "pat@example.com", "name": "Pat"}, {"id": "sam@example.com", "name": "Sam"}],
   "initiatives": [{
     "key": "lending", "name": "Easy borrowing", "goal": "Readers borrow without waiting",
@@ -191,7 +301,7 @@ An item is named `roadmap-key/item-key`. Its work is:
 
 1. the tickets in the load file's `work` list;
 2. any ticket whose body has a line `Roadmap-Item: roadmap-key/item-key`;
-3. the child work of those (`link_work` `parent_of`, or the Linear parent);
+3. the child tickets of those, as under [Child tickets](#child-tickets);
 4. the ticket of a session that registered with that `roadmap_item`. This link
    stays after the session ends, and a load keeps it.
 
@@ -230,8 +340,68 @@ The sign-in rule is that of `observe-merge`: a token whose `repos` claim covers
 of it.** A repeated report changes nothing. The answer is
 `{"commits": n, "pull_requests": n, "shipped_items": n}`: what was new.
 
-## Facts that nothing writes yet
+## Proof and values
 
-Briefs, proofs, user tests and work packet content have tables and are read by
-the state function. No route or tool writes them in this release, so until one
-does no item reads Briefed, Building, In use or Met.
+Proof that staff use an item, and the values of a measure, are sent in. A person
+or a feed sends them; nothing reads them from another system yet.
+
+| Tool on `/mcp` | Route | Each record |
+|---|---|---|
+| `record_roadmap_proof` | `POST /api/registry/roadmap-proof` | `item`, `brand`, `week` (its Monday), `count`, `source` |
+| `record_roadmap_value` | `POST /api/registry/roadmap-values` | `initiative`, `value`, `at` (ISO-8601 with offset), `source` |
+
+`batch` is the sender's name for one call, at most 200 characters. A retry with
+the same name is not applied again, so it cannot undo a later correction. The
+name cannot be reused for other records.
+
+Both take the same body. A route takes a bearer token from
+`POST /api/registry/token`.
+
+```json
+{"roadmap": "library", "repo": "example/repository",
+ "batch": "usage-2031-05-12-1",
+ "records": [{"item": "dl-shelf", "brand": "North", "week": "2031-05-12",
+              "count": 14, "source": "usage log"}]}
+```
+
+A call holds up to 500 records. It is stored whole or not at all, and the answer
+counts the records `stored`, `unchanged` and `ignored`.
+
+### Who may send
+
+Any token whose `repos` claim covers the `repo` the call names, as for a release
+report. A roadmap record names no repository, so such a token can send to every
+roadmap. No agent session and no person of the roadmap is needed. A dashboard
+sign-in and a token without `repos` cannot send. The rule is `check_sender` in
+`roadmap_feed.py`. Each record stores the sender and the key's `owner`, and each
+call writes one history row for each item or initiative it changed.
+
+### Proof
+
+- The level is in part 3 of the work packet: `proof_brands` brands must each
+  reach `proof_uses` uses in one week. Set both or neither. Changing them clears
+  the brief's approval. Without a level, records are stored and none counts.
+- A rule such as "5 days in a row" is entered as 5 uses in a week by one brand.
+  The order of the days is not checked.
+- A roadmap file may list `roadmap.brands`. An unknown brand is then refused, and
+  the pages show the total. Without a list any brand is accepted.
+- There is one record for each item, brand, week and source. A new count replaces
+  the old one, and 0 takes it back. Sources are not added: the highest count of a
+  brand in a week is used.
+- Whether a week passes is worked out on read, so it follows the current level.
+  Its proof is dated the day the last record that reached the level arrived, and
+  never later than the week's Sunday.
+- Proof older than 30 days falls back to Shipped.
+
+### Measured values
+
+- One value is kept for each calendar day in the roadmap's timezone: the one
+  measured latest. An older one is `ignored`, and a different value or source
+  at the same instant is refused.
+- A load keeps a value sent this way.
+- A value shows its age. Age does not change the Target verdict.
+
+### Entering one by hand
+
+The measure card and part 8 of the work packet have a small form. It prepares a
+chat message to copy; the agent then calls the tool. The page saves nothing.
