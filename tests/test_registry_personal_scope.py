@@ -415,6 +415,41 @@ def test_a_quote_that_approved_a_personal_change_is_private(world):
         assert rest(client, "GET", url, None, OWNER).status_code == 200
 
 
+@pytest.mark.parametrize("personal_first", [False, True])
+def test_the_same_quote_on_a_personal_change_leaves_a_shared_approval_alone(world, personal_first):
+    """Each call stores its own quote, in either order."""
+    from mira.registry.decision_evidence import SignedInSessionQuote
+
+    reg, client = world["reg"], client_of(world["reg"])
+
+    def replace(name: str, **fields) -> str:
+        old, new = (put(reg, f"{name} {n}", **fields)["id"] for n in "ab")
+        known = quotes()
+        quote = SignedInSessionQuote("sess-1", OWNER, "Replace the older one, please.")
+        assert reg.supersede(new, old, PERSON, mine(), owner=quote)["applied"]
+        [added] = quotes() - known  # both records of one call share it
+        return f"/api/registry/evidence/{added}"
+
+    def quotes() -> set[str]:
+        rows = reg.db.execute(
+            "SELECT evidence_id FROM registry_source_revisions WHERE source_type = ?",
+            ("signed_in_session_quote",),
+        )
+        return {row[0] for row in rows}
+
+    if personal_first:
+        private = replace("Mine", scope="personal")
+        shared = replace("Shared")
+    else:
+        shared = replace("Shared")
+        before = rest(client, "GET", shared, None)
+        private = replace("Mine", scope="personal")
+        assert rest(client, "GET", shared, None).text == before.text
+    assert rest(client, "GET", shared, None).status_code == 200
+    assert rest(client, "GET", private, None).status_code == 404
+    assert rest(client, "GET", private, None, OWNER).status_code == 200
+
+
 def test_a_plan_check_treats_a_cited_personal_decision_as_missing(world):
     from mira.registry import text_checks
     from mira.registry.decision_evidence import Evidence

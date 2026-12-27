@@ -4024,7 +4024,7 @@ class Registry:
                 SourceRevision(
                     "registry",
                     SIGNED_IN_SESSION_QUOTE,
-                    canonical_sha256([corpus[0], owner.session]),
+                    canonical_sha256([corpus[0], owner.session, owner.action]),
                     owner.quote,
                     source_labels={
                         "subject": owner.subject,
