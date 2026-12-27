@@ -72,7 +72,7 @@ owner's recorded decisions, from any session. The submitting agent judges the co
 its answers back with `complete_text_decision_check` on the same MCP connection.
 Name a ticket and it also reports work that the owner's records on that ticket and the
 tickets above it do not ask for. The result says how many decisions were compared. It is a report: filing a ticket or
-offering a plan never needs it. See [docs/source-questions.md](docs/source-questions.md).
+offering a plan never needs it, unless you turn the decision checks on with `KORY_SOURCE_DECISION_CHECKS=on` (default off, see [docs/decision-checks-on.md](docs/decision-checks-on.md)). See [docs/source-questions.md](docs/source-questions.md).
 
 If your engineering team needs answers like *"which of our repos are exposed to this CVE?"* or *"what's the blast radius of changing this function?"*, those questions stop being multi-day investigations and start being one-click dashboard pages.
 

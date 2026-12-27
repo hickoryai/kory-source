@@ -132,7 +132,9 @@ a live session loads it.
 
 ## Hooks leave notes
 
-No shared hook refuses, holds or delays anything. A hook that finds something writes a
+By default no shared hook refuses, holds or delays anything. `KORY_SOURCE_DECISION_CHECKS=on`
+in the environment of the agent CLI makes them refuse and hold again: see
+[decision-checks-on.md](decision-checks-on.md). The rest of this page describes the default. A hook that finds something writes a
 note and lets the agent go on. The notes are
 
 - one JSON line each in `~/.local/state/kory-source-hooks/notes.jsonl` (under

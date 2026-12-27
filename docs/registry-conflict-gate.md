@@ -16,6 +16,9 @@ inherit it. A merge never resolves a conflict (HAI-12825).
 
 ## Which conflicts a person sees
 
+This is the default. With `KORY_SOURCE_DECISION_CHECKS=on` every open conflict stops work: see
+[decision-checks-on.md](decision-checks-on.md).
+
 A judge that finds a conflict also answers fixed steps about it, and Kory Source stops at
 the first one that settles it (`registry/screening.py`):
 

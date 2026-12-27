@@ -8,6 +8,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **One switch for all decision checks, off by default.** `KORY_SOURCE_DECISION_CHECKS=on`
+  makes the server, the shared hooks and the review printer hold work until a person settles
+  each conflict: a clean check before a plan or ticket is filed, a true `Plan check:` line,
+  Blockers for contradictions and for behavior nobody asked for, and blocked pushes. Without
+  it they leave notes. See `docs/decision-checks-on.md`.
 - **The owner can switch the decision checks off.** The switch is on the Decisions page, and
   the MCP tool `override_decision_checks` sets it from a chat on the owner's own verified
   message. It works at once, covers only that person's work, and records each use. It never
@@ -180,7 +185,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Decision checks no longer hold up asked-for work.** Filing a ticket, offering
   `Create EPIC` and reporting a plan need no check, and the shared hooks refuse nothing:
   each leaves a note in `notes.jsonl`. The `Not checked` question, the `Plan check:` line and
-  the refusals that could follow the owner's pick are gone. `check_text_decisions` is an
+  the refusals that could follow the owner's pick are off by default. `check_text_decisions` is an
   optional report on the 24 closest decisions, in at most two judge prompts.
   Repositories with an older copy of the hooks keep the old behavior until they are updated.
 - **A decision conflict reaches a person only when it is real and large.** Each one is

@@ -148,7 +148,8 @@ a token, the reply has the matches and no task.
 ## Check a ticket or plan
 
 The MCP tool `check_text_decisions(text, session, ticket?, kind?)` reports what a ticket
-or plan has to do with recorded decisions. It is optional: filing a ticket, offering a plan
+or plan has to do with recorded decisions. It is optional unless the
+[decision checks are switched on](decision-checks-on.md): filing a ticket, offering a plan
 and starting work never need it, and nothing waits for it. `kind` accepts `ticket` and `plan` and defaults to
 `plan`. The check compares the text with the live decisions closest to it that the verified
 session's owner made or said, from any session, that the caller may read. That

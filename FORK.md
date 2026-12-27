@@ -1069,7 +1069,11 @@ Tests: `tests/test_rules_resolve.py`, `test_rules_mirror.py`,
 
 ## Decision checks leave notes
 
-Work a person asked for is never held up by a decision check.
+By default, work a person asked for is never held up by a decision check.
+
+- `src/mira/decision_checks.py` (new): `KORY_SOURCE_DECISION_CHECKS`, off by default. `on`
+  restores the checks that hold work, in the server, the hooks and the review printer. See
+  `docs/decision-checks-on.md`. The points below describe the default.
 
 - `src/mira/registry/screening.py` (new): a judge answers fixed steps about each conflict,
   and `screen` turns them into `note`, `ask` or `stop`. Only a rule on production data
@@ -1085,7 +1089,8 @@ Work a person asked for is never held up by a decision check.
   only a stopping row is a Blocker. New behavior nobody asked for is a note.
 - `ui/mira/src/components/check-override.tsx` (new): the switch on the Decisions page.
 
-Tests: `tests/test_check_override.py`, `test_conflict_screening.py`,
+Tests: `tests/test_decision_checks_on.py`, `test_shared_text_checks_on.py` (the switch on),
+`tests/test_check_override.py`, `test_conflict_screening.py`,
 `test_filing_replay.py` (new) and the tests of each file above.
 
 ## Required decisions block the merge
@@ -1100,8 +1105,8 @@ dedupe or the critic. Its posted text never opens a line with
 `HUMAN ATTENTION:`, a legacy decision-row title or the FYI line, and it shows
 its finding id and the reviewer's confidence. The reviewer prompt, the
 security and repository-check prompts and the tool schema say that
-HUMAN ATTENTION is information that does not block. A model cannot set
-`decision_required`. One with no diff line is posted on the nearest changed line of its
+HUMAN ATTENTION is information that does not block. A model can set
+`decision_required` only while the decision checks are on. One with no diff line is posted on the nearest changed line of its
 file, else the first changed line of the diff, and names its true place.
 Informational notes and ordinary findings are unchanged. A check that did
 not finish posts only the contradictions it proved. The packaged printer also

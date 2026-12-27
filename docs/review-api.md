@@ -267,7 +267,9 @@ Errors use one shape:
 - A finding with `decision_required: true` needs a person's decision before
   merge. Only three things set it: a change that breaks a recorded rule on production data
   approval, access control or secrets, one that does what a person explicitly
-  prohibited, and a check the operator listed in `human_decision_checks`. It is always a
+  prohibited, and a check the operator listed in `human_decision_checks`. With the
+  [decision checks switched on](decision-checks-on.md), any contradiction, behavior nobody
+  asked for and the reviewer itself set it too. It is always a
   `blocker`. Its `disposition` is `open`
   (it departs from a recorded decision) or `needs_owner` (no decision covers
   it); other findings have `decision_required: false` and `disposition: null`.
