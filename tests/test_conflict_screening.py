@@ -1,0 +1,129 @@
+"""Which conflicts reach a person: a replay of the kinds of card people were shown."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from mira.registry import screening
+from mira.registry.access import DENIED
+from mira.registry.decision_evidence import Evidence
+from mira.registry.model import Actor
+from mira.registry.text_checks import submit
+from tests.screening_steps import ACCESS_RULE, LARGE, PROHIBITION, SMALL
+from tests.test_registry_text_check import (
+    AGENT,
+    OWNER,
+    PLAN,
+    RULE,
+    SESSION,
+    complete,
+    prompt,
+    record,
+    reg,  # noqa: F401
+    respond,
+    reverse,
+)
+
+ONE_TIME = {**LARGE, "standing_rule": False}
+# What each card was about, the judge's answers, and what happens to it now.
+CARDS = [
+    ("two features that share a word", {**LARGE, "same_subject": False}, {}, "note"),
+    ("an earlier tap that filed one ticket", ONE_TIME, {}, "note"),
+    ("one approved merge read as a rule", {**PROHIBITION, "standing_rule": False}, {}, "note"),
+    ("a detail added to an earlier answer", {**LARGE, "both_hold": True}, {}, "note"),
+    ("a person's own newer word", LARGE, {"replaced": True}, "note"),
+    ("a choice that is easy to change back", SMALL, {}, "note"),
+    ("a question answered before", LARGE, {"answer": "defer"}, "note"),
+    ("a conflict the owner kept", LARGE, {"answer": "keep"}, "note"),
+    ("a prohibition the owner then lifted", PROHIBITION, {"answer": "supersede"}, "note"),
+    ("a change that costs money", LARGE, {}, "ask"),
+    ("an action the owner prohibited", PROHIBITION, {}, "stop"),
+    ("the same action after the owner kept it", PROHIBITION, {"answer": "keep"}, "stop"),
+    ("who may read a record", ACCESS_RULE, {}, "stop"),
+    ("a key in a log", {**ACCESS_RULE, "protected": "secrets"}, {}, "stop"),
+    ("a write to production", {**ACCESS_RULE, "protected": "production_data"}, {}, "stop"),
+]
+
+
+@pytest.mark.parametrize(("steps", "context", "action"), [card[1:] for card in CARDS])
+def test_replay_of_the_card_kinds(steps, context, action):
+    assert screening.screen(steps, **context).action == action
+
+
+@pytest.mark.parametrize("steps", [card[1] for card in CARDS])
+def test_the_override_passes_everything_but_a_protected_rule(steps):
+    protected = steps["protected"] != "none"
+    assert (screening.screen(steps, override=True).action == "stop") is protected
+
+
+def test_a_conflict_nobody_screened_stops_nothing():
+    assert screening.screen(None).action == "ask"
+    assert screening.screen(None, override=True).action == "note"
+
+
+@pytest.mark.parametrize("change", [{"protected": "other"}, {"stakes": "money"}, {"both_hold": 1}])
+def test_an_invalid_answer_is_refused(change):
+    with pytest.raises(ValueError, match="screening"):
+        screening.read({**LARGE, **change})
+
+
+def test_the_review_skill_has_the_same_steps():
+    skill = Path(__file__).parent.parent / ".claude/skills/investigate/references"
+    assert screening.STEPS in (skill / "review-verdicts.md").read_text()
+
+
+async def _check(reg, steps, *, ticket="", **verdict):  # noqa: F811
+    args = {"session": SESSION, "text": PLAN, "ticket": ticket}
+    job = submit(reg, args, AGENT, Evidence(SESSION, OWNER.sub, ()), DENIED)
+    [item] = job["pending_work"]
+    answers = {
+        key: {**reverse(), "screening": steps, **verdict}
+        if shown == RULE
+        else {"relation": "none", "confidence": 0.9}
+        for key, shown in _shown(item).items()
+    }
+    return complete(reg, job, [respond(item, answers)])["decision_check"]
+
+
+def _shown(item) -> dict[str, str]:
+    return {
+        key: next(text for text in (RULE, "Backups go after one day.") if text in str(value))
+        for key, value in prompt(item)["decisions"].items()
+    }
+
+
+async def test_an_answered_conflict_does_not_come_back(reg):  # noqa: F811
+    await record(reg)
+    [found] = (await _check(reg, LARGE))["contradictions"]
+    assert found["action"] == "ask"
+    reg.resolve_conflict(found["conflict_id"], "defer", OWNER)
+    again = await _check(reg, LARGE)
+    assert again["contradictions"] == []
+    assert [note["step"] for note in again["notes"]] == ["answered"]
+
+
+async def test_a_persons_newest_word_wins_and_replaces_the_older_one(reg):  # noqa: F811
+    older = await record(reg)
+    newer = await record(reg, body="Backups go after one day.")
+    check = await _check(reg, PROHIBITION, newer_id=newer)
+    assert check["contradictions"] == []
+    assert [note["step"] for note in check["notes"]] == ["newer_word"]
+    assert reg.get(older)["status"] == "superseded"
+    assert reg.get(newer)["status"] == "recorded"
+
+
+async def test_a_newer_word_must_be_newer(reg):  # noqa: F811
+    newer = await record(reg, body="Backups go after one day.")
+    older = await record(reg)
+    [found] = (await _check(reg, PROHIBITION, newer_id=newer))["contradictions"]
+    assert (found["decision_id"], found["action"]) == (older, "stop")
+    assert reg.get(older)["status"] == "recorded"
+
+
+async def test_an_agent_cannot_answer_a_conflict(reg):  # noqa: F811
+    await record(reg)
+    [found] = (await _check(reg, LARGE))["contradictions"]
+    with pytest.raises(Exception, match="person"):
+        reg.resolve_conflict(found["conflict_id"], "supersede", Actor("agent", "worker"))

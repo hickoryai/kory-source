@@ -1184,7 +1184,7 @@ def _stops(row: dict[str, Any], *, override: bool = False) -> bool:
     """
     given = _field(row.get("screening"))
     protected = given.get("protected")
-    steps = {
+    steps: dict[str, Any] = {
         "same_subject": given.get("same_subject") is True,
         "standing_rule": given.get("standing_rule") is True,
         "both_hold": given.get("both_hold") is not False,

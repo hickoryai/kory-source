@@ -40,8 +40,7 @@ logger = logging.getLogger(__name__)
 # nothing with the text.
 MAX_DECISIONS = 24
 MAX_BATCHES = 2
-# With the owner's override on, only text about these is still compared, and only with
-# decisions about them.
+# With the owner's override on, a text is still compared with decisions about these.
 _PROTECTED = re.compile(
     r"\b(?:access|permissions?|roles?|admins?|authori[sz]\w*|authenticat\w*|sign[- ]?in|logins?|"
     r"secrets?|credentials?|passwords?|tokens?|keys?|prod(?:uction)?|approv\w*)\b",
@@ -389,7 +388,7 @@ def submit(
         check_override.record(reg.db, person, "text_check", ticket.strip() or evidence.session)
         # Only what the override never covers is still compared.
         guarded = [row for row in owned if _PROTECTED.search(_statement(row))]
-        candidates = _closest(text, guarded) if _PROTECTED.search(text) else []
+        candidates = _closest(text, guarded)
         scope = "override"
     else:
         candidates = _closest(text, owned)
@@ -720,11 +719,12 @@ def work(
                 "answer = excluded.answer",
                 (job_id, work_id, json.dumps(answer)),
             )
+        last: dict | None = None
         if not _open_count(payload, answers):
             result = _result(reg, payload, answers)
             replaced = result.pop("replaced")
-            page = _result_page(job_id, _for_reader(reg, result, actor), 0, bytes_left)
-            if page["next_result_offset"] is None:
+            last = _result_page(job_id, _for_reader(reg, result, actor), 0, bytes_left)
+            if last["next_result_offset"] is None:
                 _delete_jobs(reg, [job_id])
             else:
                 # Freeze ordering for later pages and drop the submitted text
@@ -742,14 +742,13 @@ def work(
                 )
         else:
             # Every call, a read of one fragment included, keeps the job.
-            page = None
             reg.db.execute(
                 "UPDATE registry_text_checks SET deadline_at = ? WHERE id = ?",
                 (time.time() + JOB_SECONDS, job_id),
             )
-    if page is not None:
+    if last is not None:
         _mark_replaced(reg, replaced, actor, access)
-        return page
+        return last
     return _work_page(job_id, payload, answers, bytes_left, fragment_offset)
 
 
@@ -1004,8 +1003,8 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
     reasons = {"judge_error"} if incomplete else set()
     if payload.get("scope") == "no_owner_decisions":
         reasons.add("no_owner_decisions")
-    hits = []
-    notes = []
+    hits: list[dict] = []
+    notes: list[dict] = []
     replaced = []
     seen = set()
     for work_id, _, batch in _comparisons(payload):
