@@ -10,6 +10,7 @@ import time
 
 import pytest
 
+from mira.core.repository_control import RepositoryKey
 from mira.registry import Actor, access, roadmap_read, roadmap_signals, roadmap_state
 from mira.registry.agent_network import AgentNetwork
 from mira.registry.db import RegistryDB
@@ -613,3 +614,19 @@ def test_a_first_link_put_by_while_settling_ships_in_the_same_pass(lib, monkeypa
     monkeypatch.setattr(roadmap_signals, "links", racing)
     deploy(lib, SHA)
     assert shipped_at(lib) == at("2031-04-19")
+
+
+def test_a_switched_off_repository_builds_nothing_but_holds_shipped(lib, monkeypatch):
+    from mira.registry import repository_scope
+
+    link(lib)
+    pull(lib)
+    merge(lib)
+    pull(lib, 8, repo="example/off")
+    session(lib, roadmap_item="library/dl-shelf", repo="example/off")
+    key = RepositoryKey("github", "example", "off")
+    for module in (repository_scope, roadmap_signals):
+        monkeypatch.setattr(module, "disabled_repositories", lambda: {key})
+    assert not view_of(lib).rm.items["dl-shelf"].in_flight
+    deploy(lib, SHA)
+    assert shipped_at(lib) == 0

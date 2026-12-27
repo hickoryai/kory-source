@@ -331,7 +331,8 @@ its `pr` names that pull request; a session with no `repo` must give the full UR
 `KORY_SOURCE_ROADMAP_SIGNALS=off` turns these signals off: status follows tickets
 only. Facts are still recorded and count when it is on again.
 
-A pull request of a switched-off repository is not counted.
+Sessions and pull requests of a switched-off repository are not counted, but an
+unreleased pull request there still holds Shipped back.
 
 These signals never record a user test, a proof or a measured value, so they
 never set In use or Met.

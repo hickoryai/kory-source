@@ -21,7 +21,11 @@ from typing import Any
 from mira.registry import roadmap_inherit
 from mira.registry import roadmap_state as rs
 from mira.registry.db import RegistryDB
-from mira.registry.repository_scope import disabled_repositories, record_visible
+from mira.registry.repository_scope import (
+    disabled_repositories,
+    endpoint_visible_sql,
+    record_visible,
+)
 from mira.registry.roadmap_import import LOCK_KEY, LOCK_WAIT_SECONDS
 from mira.registry.service import _work_status_sql
 from mira.registry.tables import work_key
@@ -45,6 +49,7 @@ class Links:
     pulls: list[dict] = field(default_factory=list)  # repo, number, url, state, deployed_at, works
     ticket_flying: bool = False  # linked work is in progress or in review
     session: bool = False  # a live agent session works on it
+    held: bool = False  # unreleased work in a switched-off repository keeps it from shipping
 
     def facts(self) -> list[rs.Pull]:
         return [rs.Pull(p["state"], p["deployed_at"]) for p in self.pulls]
@@ -138,9 +143,6 @@ def links(
     pulls: dict[tuple[str, int], dict] = {}
     disabled = disabled_repositories()
     for repo, numbers in wanted.items():
-        # A switched-off repository moves no item.
-        if not record_visible({"repo": repo, "repo_platform": "github"}, disabled):
-            continue
         for number, url, state, deployed_at in _select(
             db,
             "SELECT pr_number, url, state, deployed_at FROM roadmap_pull_requests "
@@ -167,10 +169,19 @@ def links(
             if (repo, int(number)) in pulls:
                 pulls[repo, int(number)]["works"].add(ref)
 
+    # A switched-off repository moves no item: its sessions and pull requests are not
+    # counted. One of its pull requests still unreleased does hold Shipped back.
+    off = {
+        key
+        for key in pulls
+        if not record_visible({"repo": key[0], "repo_platform": "github"}, disabled)
+    }
+    visible, visible_params = endpoint_visible_sql()
     live = db.execute(
-        "SELECT ticket, roadmap_item FROM registry_agent_sessions "
-        "WHERE status = 'live' AND expires_at > ? AND (ticket <> '' OR roadmap_item <> '')",
-        [now],
+        "SELECT ticket, roadmap_item FROM registry_agent_sessions "  # noqa: S608
+        "WHERE status = 'live' AND expires_at > ? AND (ticket <> '' OR roadmap_item <> '') "
+        f"AND {visible}",
+        [now, *visible_params],
     )
     live = live if enabled() else []
     tickets = {str(t).strip().lower() for t, _ in live if t}
@@ -184,7 +195,12 @@ def links(
             keys |= refs.get(("work", work), set())
         out[row_id] = Links(
             works=own,
-            pulls=[pulls[k] for k in sorted(keys) if k in pulls],
+            pulls=[pulls[k] for k in sorted(keys) if k in pulls and k not in off],
+            held=any(
+                pulls[k]["state"] != rs.PULL_CLOSED
+                and not (pulls[k]["state"] == rs.PULL_MERGED and pulls[k]["deployed_at"])
+                for k in keys & off
+            ),
             ticket_flying=bool(own & flying),
             session=name in named or bool(own & tickets),
         )
@@ -214,7 +230,7 @@ def _released(db: RegistryDB, items: dict[str, str], now: float) -> dict[str, fl
     return {
         row_id: at
         for row_id, found in links(db, items, now).items()
-        if (at := rs.released_at(found.facts()))
+        if not found.held and (at := rs.released_at(found.facts()))
     }
 
 
@@ -247,12 +263,11 @@ def _settle(db: RegistryDB, now: float) -> int:
     if _pending(db):
         _drain(db)
         released = _released(db, items, now)
-    if released:
-        if db.server:
-            db.execute(_INTAKE, (_INTAKE_KEY,))
-        if _pending(db):  # None can arrive from here until the stamp commits.
-            _drain(db)
-            released = _released(db, items, now)
+    if db.server:
+        db.execute(_INTAKE, (_INTAKE_KEY,))
+    if _pending(db):  # None can arrive from here until the stamp commits.
+        _drain(db)
+        released = _released(db, items, now)
     for row_id, at in sorted(released.items()):
         db.execute("UPDATE roadmap_items SET shipped_at = ? WHERE id = ?", [at, row_id])
     return len(released)
