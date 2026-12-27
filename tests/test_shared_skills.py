@@ -1105,6 +1105,23 @@ python3() { echo "report $3"; }
         assert said == want, (heads, api)
 
 
+@pytest.mark.parametrize("page", ["SKILL.md", "references/kory-source-gate.md"])
+def test_an_ended_declaration_stops_the_merge_command(shell, tmp_path, page):
+    text = (SHIP / page).read_text()
+    blocks = re.findall(r"```bash\n(.*?)```", text, re.S)
+    (merge,) = (b for b in blocks if "ship_outage.py declared" in b)
+    if page == "SKILL.md":
+        assert text.index("ship-target.sh <n>") < text.index(merge)
+    for name in set(re.findall(r"<[^>]+>", merge)):
+        merge = merge.replace(name, "x")
+    for code, merged in ((0, True), (1, False)):
+        stubs = f"python3() {{ return {code}; }}\ngh() {{ echo merged; }}\n"
+        done = subprocess.run(
+            [shell, "-c", stubs + merge], capture_output=True, text=True, env=_env(tmp_path)
+        )
+        assert (done.stdout == "merged\n") is merged, done.stderr
+
+
 def test_a_push_after_a_complete_verdict_needs_a_new_verdict():
     page = " ".join((SHIP / "references/kory-source-gate.md").read_text().split())
     assert "that verdict no longer holds. Start the waiter again" in page
