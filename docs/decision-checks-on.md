@@ -29,7 +29,7 @@ off a check covers just the closest decisions.
 | Worker's plan report | no check | needs its true `Plan check:` line |
 | `check_text_decisions` | the 24 closest decisions | every decision of the owner |
 | Work the owner's request does not ask for | note | finding |
-| Text check: a conflict that a newer decision of the same person settles | note | note |
+| Text check: a conflict that a newer decision of the same person settles | note | note, except a protected rule or an explicit prohibition |
 | A ticket Kory Source does not know | note in `scope` | the check is not complete |
 | Conflict of a record with a decision | note, or one question when it is large | blocks push until `keep` or `supersede` |
 | Review: a change that contradicts a decision | note, only when it is real and large | Blocker |

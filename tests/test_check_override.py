@@ -110,6 +110,8 @@ def test_a_message_that_does_not_ask_for_it_is_refused(reg, text):  # noqa: F811
         "I want you to push past the decision checks.",
         "Turn the decision checks off. Thanks!",
         "This is taking too long. Turn the decision checks off.",
+        "On second thought. Turn the decision checks off.",
+        "In this PR, the tests pass. Turn the decision checks off.",
     ],
 )
 def test_a_direct_order_sets_it(reg, text):  # noqa: F811

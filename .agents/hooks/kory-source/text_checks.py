@@ -383,7 +383,12 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
             and before.get("verdict") == "clean"
             and before.get("job") != job
         ):
-            checks[key] = {"verdict": verdict, "job": job, "counts": counts, "over": _over(result)}
+            checks[key] = {
+                "verdict": verdict,
+                "job": job,
+                "counts": counts,
+                "compared_all": _over(result),
+            }
 
 
 # --- The judge's prompt --------------------------------------------------------------------
@@ -1349,7 +1354,7 @@ def _open_texts(payload: Payload, texts: list, picks: bool, plan: bool = True) -
             continue
         if bad is None and picks and any(digest(form) in picked for form in forms):
             continue
-        if bad is None and known and all(check.get("over") for check in known):
+        if bad is None and known and all(check.get("compared_all") for check in known):
             unmarked.append((text, known[0]["counts"]))
             continue
         found.append((name, text, bad or {}))
@@ -1381,7 +1386,8 @@ def _needs_no_question(payload: Payload, asked: list[Question]) -> bool:
     over = {
         key.rpartition(":")[2]
         for key, check in checks.items()
-        if key.startswith("ticket:") and (check.get("over") or check.get("verdict") == "clean")
+        if key.startswith("ticket:")
+        and (check.get("compared_all") or check.get("verdict") == "clean")
         if check.get("verdict") != "failed"
     }
     return all(
