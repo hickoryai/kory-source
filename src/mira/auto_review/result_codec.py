@@ -88,7 +88,6 @@ def load_result(text: str) -> ReviewResult | None:
             total_paths=list(data.get("total_paths", [])),
             actual_models=list(data.get("actual_models", [])),
             decisions_section=data.get("decisions_section", ""),
-            rules_section=data.get("rules_section", ""),
             required_check_incomplete=data.get("required_check_incomplete", False),
             decision_review=DecisionReviewReceipt(**decision_review) if decision_review else None,
         )

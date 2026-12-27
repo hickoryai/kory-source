@@ -1,13 +1,7 @@
 import { deleteJson, fetchJson, patchJson, postJson, putJson } from "./http"
-import type {
-  LearnedRuleModel,
-  OrgLearnedRuleModel,
-  RuleModel,
-  RuleRepositoryDetail,
-  RuleRepositorySummary,
-} from "./types"
+import type { LearnedRuleModel, OrgLearnedRuleModel, RuleModel } from "./types"
 
-// Learned rules (feedback and its approvals) and read-only repository rules.
+// Custom rules (global + per-repo) and learned rules.
 const platformQuery = (platform?: string) => platform ? `?platform=${encodeURIComponent(platform)}` : ""
 
 export const rulesApi = {
@@ -66,18 +60,49 @@ export const rulesApi = {
   deleteLearnedRule: (owner: string, repo: string, id: number, platform?: string) =>
     deleteJson(`/api/learned-rules/${owner}/${repo}/${id}${platformQuery(platform)}`),
 
-  // Repository rules come from Git and are read-only here.
-  listRuleRepositories: () =>
-    fetchJson<RuleRepositorySummary[]>("/api/rules/repositories"),
-
-  getRuleRepository: (owner: string, repo: string, platform = "github") =>
-    fetchJson<RuleRepositoryDetail>(
-      `/api/rules/repositories/${owner}/${repo}?platform=${encodeURIComponent(platform)}`
-    ),
-
-  // Dashboard rules that still apply to repositories in preparation (read-only).
+  // Global rules
   listGlobalRules: () => fetchJson<RuleModel[]>("/api/rules/global"),
 
-  listRepoRules: (owner: string, repo: string) =>
-    fetchJson<RuleModel[]>(`/api/repos/${owner}/${repo}/rules`),
+  createGlobalRule: (title: string, content: string) =>
+    postJson<RuleModel>("/api/rules/global", { title, content }),
+
+  updateGlobalRule: (id: number, title: string, content: string) =>
+    putJson<RuleModel>(`/api/rules/global/${id}`, { title, content }),
+
+  deleteGlobalRule: (id: number) => deleteJson(`/api/rules/global/${id}`),
+
+  toggleGlobalRule: (id: number) =>
+    patchJson<RuleModel>(`/api/rules/global/${id}/toggle`),
+
+  // Per-repo rules
+  listRepoRules: (owner: string, repo: string, platform?: string) =>
+    fetchJson<RuleModel[]>(`/api/repos/${owner}/${repo}/rules${platformQuery(platform)}`),
+
+  createRepoRule: (
+    owner: string,
+    repo: string,
+    title: string,
+    content: string,
+    platform?: string
+  ) =>
+    postJson<RuleModel>(`/api/repos/${owner}/${repo}/rules${platformQuery(platform)}`, {
+      title,
+      content,
+    }),
+
+  updateRepoRule: (
+    owner: string,
+    repo: string,
+    id: number,
+    title: string,
+    content: string,
+    platform?: string
+  ) =>
+    putJson<RuleModel>(`/api/repos/${owner}/${repo}/rules/${id}${platformQuery(platform)}`, {
+      title,
+      content,
+    }),
+
+  deleteRepoRule: (owner: string, repo: string, id: number, platform?: string) =>
+    deleteJson(`/api/repos/${owner}/${repo}/rules/${id}${platformQuery(platform)}`),
 }
