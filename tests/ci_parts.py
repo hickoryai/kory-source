@@ -15,6 +15,7 @@ the parts reads it with ``scripts/check_test_parts.py``.
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from pathlib import Path
 
@@ -42,10 +43,11 @@ def split_files(tests: Counter[str], seconds: dict[str, float], parts: int) -> d
 
 
 def parse_part(value: str) -> tuple[int, int]:
-    part, _, parts = value.partition("/")
-    if not (part.isdigit() and parts.isdigit() and 1 <= int(part) <= int(parts)):
+    found = re.fullmatch(r"([0-9]+)/([0-9]+)", value)
+    part, parts = (int(n) for n in found.groups()) if found else (0, 0)
+    if not 1 <= part <= parts:
         raise pytest.UsageError(f"--ci-part must look like 2/4, not {value!r}")
-    return int(part), int(parts)
+    return part, parts
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -85,12 +87,15 @@ class CiParts:
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         phases = self.phases.setdefault(report.nodeid, {})
         phases[report.when] = phases.get(report.when, 0.0) + report.duration
-        before = self.outcomes.get(report.nodeid)
-        if before is None or before == "passed" or report.failed:
+        # A setup that passes is not yet a test that ran.
+        if report.when == "call" or not report.passed:
             self.outcomes[report.nodeid] = report.outcome
 
     @pytest.hookimpl(trylast=True)
-    def pytest_sessionfinish(self, exitstatus: int) -> None:
+    def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
+        if exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED and self.collected:
+            # More parts than files: this part is empty, the suite is not.
+            exitstatus = session.exitstatus = pytest.ExitCode.OK
         if not self.report:
             return
         path = Path(self.report)

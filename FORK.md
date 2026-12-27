@@ -148,8 +148,9 @@ in exactly one of them. The MySQL test server keeps its data folder in memory. `
 file without a registry left by another file.
 
 To balance the parts again, download the `test-parts-*` artifacts of one version of
-a CI run into a folder and copy the output of `scripts/check_test_parts.py <folder>
---seconds` into `tests/ci_part_seconds.json`. A file without an entry still runs.
+a CI run into a folder. Run `python3 scripts/check_test_parts.py <folder> --seconds`
+and use its output to replace only the matching `postgres` or `mysql` entry in
+`tests/ci_part_seconds.json`. A file without an entry still runs.
 
 ## Review-without-post API (HAI-12286)
 

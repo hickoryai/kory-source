@@ -3,7 +3,8 @@
 
 Exits 1 unless every part is there, passed and collected the same tests, and
 every collected test ran in exactly one part. ``--seconds`` instead prints the
-measured seconds per file, for ``tests/ci_part_seconds.json``.
+measured seconds per file of a complete run, for one suite of
+``tests/ci_part_seconds.json``.
 """
 
 from __future__ import annotations
@@ -68,12 +69,12 @@ def main() -> int:
     parser.add_argument("--seconds", action="store_true", help="Print the seconds per file.")
     args = parser.parse_args()
     reports = [json.loads(p.read_text()) for p in sorted(args.folder.rglob("*.json"))]
-    if args.seconds:
-        print(json.dumps(file_seconds(reports), indent=2))
-        return 0
-    if reports:
-        print(summary(reports))
     found = problems(reports)
+    if args.seconds:
+        if not found:
+            print(json.dumps(file_seconds(reports), indent=2))
+    elif reports:
+        print(summary(reports))
     for line in found:
         print(f"Error: {line}", file=sys.stderr)
     return 1 if found else 0

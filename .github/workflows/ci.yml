@@ -104,6 +104,9 @@ jobs:
   python:
     needs: [python-checks, python-tests]
     if: always()
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -121,13 +124,18 @@ jobs:
         run: python3 scripts/check_test_parts.py test-parts | tee -a "$GITHUB_STEP_SUMMARY"
         shell: bash
 
+      # `needs` only gives one result for all versions together, so read this version's jobs.
       - name: Every job this one stands for succeeded
         if: always()
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          GH_TOKEN: ${{ github.token }}
+          JOBS: python-(checks|tests) \(${{ matrix.python-version }}[,)]
         run: |
-          echo "$RESULTS"
-          for result in $RESULTS; do test "$result" = success; done
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+            --jq '.jobs[] | "\(.conclusion) \(.name)"' | grep -E "^[a-z_]+ $JOBS" | tee jobs.txt
+          test "$(grep -c '^success ' jobs.txt)" = 5
+          test "$(wc -l < jobs.txt)" = 5
+        shell: bash
 
   # This repository holds the originals of the shared hooks and rules, at the
   # paths they are installed to. Installing them here must change nothing.
@@ -237,6 +245,9 @@ jobs:
   python-mysql:
     needs: [python-mysql-tests]
     if: always()
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -254,13 +265,18 @@ jobs:
         run: python3 scripts/check_test_parts.py test-parts | tee -a "$GITHUB_STEP_SUMMARY"
         shell: bash
 
+      # `needs` only gives one result for all versions together, so read this version's jobs.
       - name: Every job this one stands for succeeded
         if: always()
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          GH_TOKEN: ${{ github.token }}
+          JOBS: python-mysql-tests \(${{ matrix.mysql-version }}[,)]
         run: |
-          echo "$RESULTS"
-          for result in $RESULTS; do test "$result" = success; done
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+            --jq '.jobs[] | "\(.conclusion) \(.name)"' | grep -E "^[a-z_]+ $JOBS" | tee jobs.txt
+          test "$(grep -c '^success ' jobs.txt)" = 6
+          test "$(wc -l < jobs.txt)" = 6
+        shell: bash
 
   ui:
     runs-on: ubuntu-latest
