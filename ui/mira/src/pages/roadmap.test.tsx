@@ -298,6 +298,22 @@ describe("Milestones and the work packet", () => {
     ])
   })
 
+  it("shows pull requests under their ticket and on their own", async () => {
+    const pull = (number: number, state: string) => ({ repo: "example/library", number, url: `https://github.com/example/library/pull/${number}`, state })
+    const tickets = [{ ticket: "LIB-1", title: "Shelf list", status: "done", pull_requests: [pull(7, "deployed")] }]
+    const content = { tickets, pull_requests: [pull(9, "merged")], sessions: [] }
+    vi.spyOn(roadmapApi, "packet").mockResolvedValue({
+      ...PACKET,
+      parts: PACKET.parts.map((p) => (p.number === 6 ? { ...p, content } : p)),
+    })
+    mount("/roadmap?packet=dl-shelf")
+    const link = await screen.findByRole("link", { name: "example/library #7" })
+    expect(link.getAttribute("href")).toBe("https://github.com/example/library/pull/7")
+    expect(link.parentElement?.textContent).toBe("example/library #7 · Released")
+    expect(screen.getByRole("link", { name: "example/library #9" })).toBeTruthy()
+    expect(screen.getByText("Merged, not released")).toBeTruthy()
+  })
+
   it("only shows the chat an action would start, and copies it", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } })

@@ -8,6 +8,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Building and Shipped set from agent work.** Sessions, pull requests and
+  tickets now move roadmap items: a session can name its item (`roadmap_item`),
+  so can a `Roadmap-Item:` line in a ticket or pull request body, and release
+  pipelines report production commits to `POST /api/registry/observe-deploy`
+  (migration 050). A merge alone never ships. `KORY_SOURCE_ROADMAP_SIGNALS=off` turns it off. See `docs/roadmap.md`.
 - **Wide decision searches match words in memory.** On Postgres 13 or later each
   server keeps a compact copy of the word index and counts matches there, with the same
   results in the same order. Triggers record later changes, and a search counts those

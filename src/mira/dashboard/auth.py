@@ -57,6 +57,8 @@ _BOX_REVIEW_WORK = re.compile(r"/api/auto-review/work(?:/[^/]+(?:/hand-back)?)?"
 _REGISTRY_TOKEN = "/api/registry/token"
 # CI merge reports. The route verifies its repo-scoped registry JWT itself.
 _REGISTRY_OBSERVE_MERGE = "/api/registry/observe-merge"
+# Release reports, verified the same way as merge reports.
+_REGISTRY_OBSERVE_DEPLOY = "/api/registry/observe-deploy"
 _TICKET_INTAKE = "/api/registry/ticket-dispatch/intake"
 # Each verifies its own registry token, as observe-merge does.
 _ROADMAP_FEED = ("/api/registry/roadmap-proof", "/api/registry/roadmap-values")
@@ -352,7 +354,13 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
         if (
             request.url.path
-            in (_REGISTRY_TOKEN, _REGISTRY_OBSERVE_MERGE, _TICKET_INTAKE, *_ROADMAP_FEED)
+            in (
+                _REGISTRY_TOKEN,
+                _REGISTRY_OBSERVE_MERGE,
+                _REGISTRY_OBSERVE_DEPLOY,
+                _TICKET_INTAKE,
+                *_ROADMAP_FEED,
+            )
             and request.method == "POST"
         ):
             return await call_next(request)
