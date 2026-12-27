@@ -58,12 +58,24 @@ def test_sizes_in_pieces_are_the_sizes_of_the_json(value):
     assert json_sizes(value) == (len(body.encode()), len(json.dumps(text)) - 2)
 
 
-def test_a_reply_is_refused_at_the_byte_where_it_no_longer_fits():
+def test_the_measured_size_is_the_size_of_the_reply():
     payload = json_copy(ODD)
     size = len(JSONResponse(mcp._tool_success("id-1", payload)).body)
-    fits = mcp._answer_reply("id-1", "ask_source_question", payload, size)
-    assert fits == mcp._tool_success("id-1", payload)
-    refused = mcp._answer_reply("id-1", "ask_source_question", payload, size - 1)["result"]
+    assert mcp._reply_size("id-1", payload) == size
+
+
+async def test_a_whole_answer_is_refused_at_the_byte_where_it_no_longer_fits(
+    reg,  # noqa: F811
+    world,  # noqa: F811
+    monkeypatch,
+):
+    monkeypatch.setattr(mcp, "context_for_actor", lambda actor: rp.reader())
+    reply = await _ask(READERS[0], "full")
+    size = len(JSONResponse({"jsonrpc": "2.0", "id": 1, "result": reply}).body)
+    monkeypatch.setattr(mcp.mcp_limits, "max_response_bytes", lambda: size)
+    assert await _ask(READERS[0], "full") == reply
+    monkeypatch.setattr(mcp.mcp_limits, "max_response_bytes", lambda: size - 1)
+    refused = await _ask(READERS[0], "full")
     assert refused["isError"] and f"answer is {size} bytes" in refused["content"][0]["text"]
 
 
@@ -125,7 +137,7 @@ async def _call(name: str, arguments: dict, actor: Actor) -> dict:
     return (await mcp.handle_message(message, actor))["result"]
 
 
-async def test_a_question_does_not_wait_for_the_threads_registry_calls_hold(
+async def test_a_question_does_not_wait_for_the_threads_other_calls_hold(
     reg,  # noqa: F811
     world,  # noqa: F811
     monkeypatch,
@@ -133,20 +145,73 @@ async def test_a_question_does_not_wait_for_the_threads_registry_calls_hold(
     monkeypatch.setattr(mcp, "context_for_actor", lambda actor: rp.reader())
     monkeypatch.setattr(questions, "default_snapshot", snapshot())
     loop = asyncio.get_running_loop()
-    release, held = threading.Event(), threading.Event()
+    release = threading.Event()
     loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
-    blocked = loop.run_in_executor(None, lambda: (held.set(), release.wait(30)))
+    # Every shared thread and both threads that make decision replies.
+    pools = [None, mcp._reply_executor, mcp._reply_executor]
+    held = [threading.Event() for _ in pools]
+    blocked = [
+        loop.run_in_executor(pool, lambda on=on: (on.set(), release.wait(30)))
+        for pool, on in zip(pools, held, strict=True)
+    ]
     try:
-        assert await loop.run_in_executor(mcp._reply_executor, held.wait, 5)
-        history = await asyncio.wait_for(_ask(READERS[0], "short"), 10)
+        assert all(on.wait(5) for on in held)
+        history = await asyncio.wait_for(_ask(READERS[0], "full"), 10)
         explained = await asyncio.wait_for(
             _call("explain_pr_decisions", {"repo": REPO, "pr_number": 7}, READERS[0]), 10
         )
     finally:
         release.set()
-        await blocked
+        await asyncio.gather(*blocked)
     assert history["structuredContent"]["kind"] == "decision_history"
     assert explained["structuredContent"]["kind"] == "pr_decisions"
+
+
+async def _workers_exit() -> None:
+    """Wait for the workers of timed-out questions, which run on after the reply."""
+    for _ in range(questions._QUESTION_CONCURRENCY):
+        assert await asyncio.to_thread(questions._question_slots.acquire, timeout=10)
+    questions._question_slots.release(questions._QUESTION_CONCURRENCY)
+
+
+@pytest.mark.parametrize("module", [questions, mcp])
+async def test_measuring_an_answer_stops_with_the_question_and_holds_its_slot(
+    reg,  # noqa: F811
+    world,  # noqa: F811
+    monkeypatch,
+    module,
+):
+    """``questions`` measures the answer for the log, ``mcp`` measures the reply."""
+    monkeypatch.setattr(mcp, "context_for_actor", lambda actor: rp.reader())
+    monkeypatch.setattr(questions, "QUESTION_SECONDS", 1.5)
+    release, ended, presented = threading.Event(), [], []
+    present_for = mcp._present_for
+
+    def slow(value, check):
+        assert release.wait(10)
+        try:
+            return json_sizes(value, check)
+        except Exception as exc:
+            ended.append(type(exc).__name__)
+            raise
+
+    def seen(*args):
+        presented.append(1)
+        return present_for(*args)
+
+    monkeypatch.setattr(module, "json_sizes", slow)
+    monkeypatch.setattr(mcp, "_present_for", seen)
+    try:
+        result = await asyncio.wait_for(_ask(READERS[0], "full"), 8)
+        assert "at presentation; narrow it" in json.dumps(result)
+        free = [questions._question_slots.acquire(blocking=False) for _ in range(2)]
+        questions._question_slots.release(sum(free))
+        assert sum(free) == questions._QUESTION_CONCURRENCY - 1
+    finally:
+        release.set()
+    await _workers_exit()
+    assert ended == ["QuestionTimeout" if module is questions else "DecisionSearchTimeout"]
+    assert len(presented) == (0 if module is questions else 1)
 
 
 # ── a question as broad as production's ─────────────────────────────────
@@ -229,9 +294,7 @@ async def test_the_timeout_log_names_every_stage_and_the_answer_size(broad, monk
     caplog.set_level(logging.WARNING, logger="mira.registry.questions")
     result = await _ask(Actor("human", rp.READER_SUB), "short")
     # The worker runs on after the reply. Wait for it before the database closes.
-    for _ in range(questions._QUESTION_CONCURRENCY):
-        assert await asyncio.to_thread(questions._question_slots.acquire, timeout=10)
-    questions._question_slots.release(questions._QUESTION_CONCURRENCY)
+    await _workers_exit()
     assert "within its 6s budget at presentation; narrow it" in json.dumps(result)
     [line] = [m for m in caplog.messages if m.startswith("Source question timed out:")]
     for stage in ("worker admission", "database connection", "anchored", "graph", "citations"):

@@ -243,7 +243,8 @@ class QuestionService:
                 if self.present_answer is not None:
                     with span("mira.registry.question_stage", resource="presentation"):
                         budget.check("presentation")
-                        budget.answer_bytes = json_sizes(result)[0]
+                        budget.answer_bytes = json_sizes(result, budget.expire)[0]
+                        budget.expire()
                         result = self.present_answer(reader, result)
                         budget.done("presentation")
                 return result

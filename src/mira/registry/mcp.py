@@ -112,8 +112,6 @@ DEFAULT_DECISION_LIMIT = 5
 # A free-text question with no repository still gets this many decision matches.
 QUESTION_MATCHES = 5
 _DETAIL_TOOLS = {"search_decisions", "get_live_decisions", "get_context", "ask_source_question"}
-# Their answers can be far over the size limit, so they are measured off the event loop.
-_QUESTION_TOOLS = {"ask_source_question", "explain_pr_decisions"}
 _SEARCH_CONCURRENCY = 2
 _SEARCH_SLOT_WAIT_SECONDS = 1.5
 _search_slots = BoundedSemaphore(_SEARCH_CONCURRENCY)
@@ -1048,6 +1046,18 @@ def _work_context(
         return _Presented(_present_for(reader, payload, actor))
 
 
+class _AnswerTooLarge(Exception):
+    """A question's whole answer would make a reply over the size limit."""
+
+    def __init__(self, size: int) -> None:
+        super().__init__(size)
+        self.size = size
+
+
+# Raises ``_AnswerTooLarge``. The second argument raises once the question's time is up.
+_Fits = Callable[[dict, Callable[[], None]], None]
+
+
 async def call_tool(
     name: str, args: dict, actor: Actor, evidence: OwnerApproval | None = None
 ) -> Any:
@@ -1074,11 +1084,13 @@ async def _call_tool(
     bytes_left: Callable[[dict], int] | None = None,
     present_work: bool = False,
     short_answer: bool = False,
+    fits: _Fits | None = None,
     save: SaveBudget | None = None,
     gateway_call: bool = False,
 ) -> Any:
     """Run one tool. With ``short_answer`` a source question's answer holds only
-    what ``compact_results.answer`` reads."""
+    what ``compact_results.answer`` reads. ``fits`` refuses a question's whole
+    answer that is over the reply limit, on the question's own worker."""
     from mira.registry import get_registry
 
     if name in agent_network.TOOL_NAMES:
@@ -1120,7 +1132,9 @@ async def _call_tool(
         payload = await _on_thread(roadmap_tools.call_tool, reg, name, args, actor, access)
         return _Presented(_present_for(reg, payload, actor))
     if name == "ask_source_question":
-        return _Presented(await _ask_source_question(reg, args, actor, access, short=short_answer))
+        return _Presented(
+            await _ask_source_question(reg, args, actor, access, short=short_answer, fits=fits)
+        )
     if name == "request_review":
         from mira.auto_review.requests import from_mcp
 
@@ -1136,7 +1150,7 @@ async def _call_tool(
         from mira.registry.questions import QuestionService
 
         answer = await QuestionService(
-            reg, present_answer=lambda reader, payload: _present_for(reader, payload, actor)
+            reg, present_answer=_answer_presenter(actor, fits=fits)
         ).explain_pr_decisions(
             str(args["repo"]),
             int(args["pr_number"]),
@@ -1388,6 +1402,11 @@ async def _tool_reply(
     def bytes_left(payload: dict) -> int:
         return limit - len(JSONResponse(_tool_success(msg_id, payload)).body)
 
+    def fits(payload: dict, check: Callable[[], None]) -> None:
+        size = _reply_size(msg_id, payload, check)
+        if size > limit:
+            raise _AnswerTooLarge(size)
+
     try:
         evidence = _tool_evidence(name, params, actor, claims)
         args = params.get("arguments") or {}
@@ -1420,9 +1439,15 @@ async def _tool_reply(
             value = await _call_tool(name, args, actor, evidence, gateway_call=signed)
         elif name == "ask_source_question":
             short = not compact_results.wants_full(args)
-            value = await _call_tool(name, args, actor, evidence, short_answer=short)
+            value = await _call_tool(
+                name, args, actor, evidence, short_answer=short, fits=None if short else fits
+            )
+        elif name == "explain_pr_decisions":
+            value = await _call_tool(name, args, actor, evidence, fits=fits)
         else:
             value = await _call_tool(name, args, actor, evidence)
+    except _AnswerTooLarge as exc:
+        return _oversize_reply(msg_id, name, exc.size, limit)
     except (RegistryError, RegistryBusy, KeyError, ValueError) as exc:
         save.outcome = _refused_outcome(exc)
         if isinstance(exc, AccessDenied):
@@ -1439,8 +1464,6 @@ async def _tool_reply(
         payload = _shape(name, args, value.payload)
         if name == "get_context":
             return await _context_reply(msg_id, args, payload, actor, claims, limit)
-        if name in _QUESTION_TOOLS:
-            return await _in_pool(_reply_executor, _answer_reply, msg_id, name, payload, limit)
         return _tool_success(msg_id, payload)
     payload = value if isinstance(value, dict) else {"items": value}
     if name == "put_decision" or (name == "put_work" and not args.get("id")):
@@ -1526,8 +1549,29 @@ def _shape(name: str, args: dict, payload: dict) -> dict:
     return payload
 
 
+def _answer_presenter(
+    actor: Actor, *, short: bool = False, fits: _Fits | None = None
+) -> Callable[[Any, dict], dict]:
+    """How a question's worker makes its answer ready, while it holds its slot and deadline."""
+
+    def present_answer(reader: Any, payload: dict) -> dict:
+        parts = compact_results.answer_parts(payload) if short else payload
+        shown = _present_for(reader, parts, actor)
+        if fits is not None:
+            fits(shown, reader.db.check_search_deadline)
+        return shown
+
+    return present_answer
+
+
 async def _ask_source_question(
-    reg: Any, args: dict, actor: Actor, access: Any, *, short: bool = False
+    reg: Any,
+    args: dict,
+    actor: Actor,
+    access: Any,
+    *,
+    short: bool = False,
+    fits: _Fits | None = None,
 ) -> dict:
     """Answer a source question, with its decision matches and judging where asked."""
     from mira.registry.questions import QuestionService
@@ -1537,12 +1581,7 @@ async def _ask_source_question(
         QuestionService._require(access)
         return await _judged_question(reg, args, question, actor, access)
     judge = args.get("judge") is True
-
-    def present_answer(reader: Any, payload: dict) -> dict:
-        parts = compact_results.answer_parts(payload) if short else payload
-        return _present_for(reader, parts, actor)
-
-    service = QuestionService(reg, present_answer=present_answer)
+    service = QuestionService(reg, present_answer=_answer_presenter(actor, short=short, fits=fits))
     repo, pr_number = service.resolve(
         question,
         args.get("repo") or None,
@@ -1750,14 +1789,11 @@ def _oversize_reply(msg_id: Any, name: str, size: int, limit: int) -> dict:
     return _tool_error(msg_id, mcp_limits.oversize_text(name, size, limit))
 
 
-def _answer_reply(msg_id: Any, name: str, payload: dict, limit: int) -> dict:
-    """A question's reply. One over the limit is refused before it is made into JSON."""
+def _reply_size(msg_id: Any, payload: dict, check: Callable[[], None] = lambda: None) -> int:
+    """The bytes of a successful reply with ``payload``, without making it into JSON."""
     empty = len(JSONResponse(_tool_success(msg_id, {})).body)
-    body, text = json_sizes(payload)
-    size = empty - 2 * len("{}") + body + text
-    if size > limit:
-        return _oversize_reply(msg_id, name, size, limit)
-    return _tool_success(msg_id, payload)
+    body, text = json_sizes(payload, check)
+    return empty - 2 * len("{}") + body + text
 
 
 def _tool_error(msg_id: Any, text: str) -> dict:

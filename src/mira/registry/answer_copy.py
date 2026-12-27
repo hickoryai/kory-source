@@ -13,6 +13,7 @@ object. Each function here handles it once.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 _PLAIN = (str, int, float, bool, type(None))
@@ -54,12 +55,18 @@ def _copy_dict(value: dict, shared: dict[int, SharedRow]) -> dict:
     }
 
 
-def json_sizes(value: Any, _shared: dict[int, tuple[int, int]] | None = None) -> tuple[int, int]:
+def json_sizes(
+    value: Any,
+    check: Callable[[], None] = lambda: None,
+    _shared: dict[int, tuple[int, int]] | None = None,
+) -> tuple[int, int]:
     """The bytes of ``value`` as compact JSON, and as that JSON inside a JSON string.
 
     A tool reply holds its answer both ways: ``structuredContent`` is UTF-8 JSON
-    and ``content[0].text`` is ASCII JSON as a string.
+    and ``content[0].text`` is ASCII JSON as a string. ``check`` runs before each
+    piece and stops the work by raising.
     """
+    check()
     shared = {} if _shared is None else _shared
     if isinstance(value, SharedRow):
         if id(value) not in shared:
@@ -75,7 +82,7 @@ def json_sizes(value: Any, _shared: dict[int, tuple[int, int]] | None = None) ->
         return _piece(value)
     body = text = 2 + max(0, len(value) - 1)  # The brackets and the commas.
     for item in items:
-        item_body, item_text = json_sizes(item, shared)
+        item_body, item_text = json_sizes(item, check, shared)
         body += item_body
         text += item_text
     if isinstance(value, dict):
