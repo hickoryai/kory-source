@@ -7,12 +7,14 @@ tickets, then a worker. It must meet no refusal, no added question and no judge 
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from mira.config import MiraConfig
+from mira.core import attention
 from mira.core.engine import ReviewEngine
 from mira.llm.prompts.review import build_conversation_prompt, build_review_prompt
 from mira.models import FileChangeType, FileDiff, HunkInfo, Severity
@@ -257,6 +259,14 @@ async def test_a_note_drops_only_the_request(fact, request_):
     asked = ("owner", "merge", "approves", "proceed", "pending")
     assert not [word for word in asked if word in found.body.replace(fact, "")]
     assert request_ not in found.body
+
+
+def test_a_long_sentence_that_is_no_hold_is_read_fast():
+    words = "hold " + "on this " * 5000
+    started = time.perf_counter()
+    assert not attention._HOLDS.search(words + "retry.")
+    assert time.perf_counter() - started < 5  # The nested pattern never came back.
+    assert attention._HOLDS.search(words + "until a ruling exists.")
 
 
 def test_new_behavior_no_decision_covers_is_a_note_that_says_go_on():

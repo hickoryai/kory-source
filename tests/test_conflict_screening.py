@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from mira.registry import screening
+from mira.registry import screening, text_checks
 from mira.registry.access import DENIED
 from mira.registry.decision_evidence import Evidence
 from mira.registry.model import Actor
@@ -155,6 +155,134 @@ async def test_the_settlement_judge_reads_only_what_would_reach_a_person(
     assert settlements == asked
     assert [row["settled_by"] for row in check.get("settled", [])] == [[newer]] * asked
     assert len(check["notes"]) == (not asked)
+
+
+def _twice(monkeypatch, end=""):
+    """Compare the submitted text as two parts. Decisions keep their own parts."""
+    parts = text_checks._parts
+
+    def split(text, size, overlap=0):
+        return [text, text + end] if text == PLAN else parts(text, size, overlap)
+
+    monkeypatch.setattr(text_checks, "_parts", split)
+
+
+def _judged(reg, job, screenings):  # noqa: F811
+    """Answer the comparisons. ``screenings``: the steps for each task that shows the rule."""
+    left = iter(screenings)
+    answers = []
+    for item in job["pending_work"]:
+        shown = prompt(item)
+        if "request" in shown:
+            answers.append(respond(item, {"additions": []}))
+            continue
+        marks = {}
+        for key, words in shown["decisions"].items():
+            marks[key] = {"relation": "none", "confidence": 0.9}
+            if RULE in str(words):
+                marks[key] = {**reverse(), "screening": next(left)}
+        answers.append(respond(item, marks))
+    return finish_scope(reg, job, answers)
+
+
+@pytest.mark.parametrize("switch", ["off", "on"])
+@pytest.mark.parametrize(
+    ("steps", "step"), [(ACCESS_RULE, "access_control"), (PROHIBITION, "prohibition")]
+)
+async def test_the_settlement_judge_never_lifts_a_stop(
+    tree,  # noqa: F811
+    monkeypatch,
+    switch,
+    steps,
+    step,
+):
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", switch)
+    await record(tree)
+    await record(tree, body="Backups go after one day.", ticket=CHILD)
+    check = _judged(tree, submit_scope(tree, PLAN), [steps])["decision_check"]
+    [found] = check["contradictions"]
+    assert (found["action"], found["step"]) == ("stop", step)
+    assert "settled" not in check
+
+
+@pytest.mark.parametrize("switch", ["off", "on"])
+@pytest.mark.parametrize("order", [(ACCESS_RULE, LARGE), (LARGE, ACCESS_RULE)])
+async def test_the_strictest_answer_about_repeated_words_counts(
+    tree,  # noqa: F811
+    monkeypatch,
+    switch,
+    order,
+):
+    """Two tasks can show the same words. Neither answer hides the other."""
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", switch)
+    _twice(monkeypatch)
+    await record(tree)
+    await record(tree, body="Backups go after one day.", ticket=CHILD)
+    check = _judged(tree, submit_scope(tree, PLAN), order)["decision_check"]
+    [found] = check["contradictions"]
+    assert (found["action"], found["step"]) == ("stop", "access_control")
+    assert "settled" not in check
+
+
+@pytest.mark.parametrize("switch", ["off", "on"])
+async def test_an_accepted_clash_needs_no_settlement_judge(tree, monkeypatch, switch):  # noqa: F811
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", switch)
+    old = await record(tree)
+    await record(tree, body="Backups go after one day.", ticket=CHILD)
+    said = (old, reverse()["new_clause"], CHILD, OWNER.sub)
+    screening.settle(tree.db, *said, "supersede", OWNER.sub, 1.0)
+    done = _judged(tree, submit_scope(tree, PLAN), [LARGE])
+    assert done["state"] == "succeeded"
+    check = done["decision_check"]
+    assert (check["contradictions"], [note["step"] for note in check["notes"]]) == (
+        [],
+        ["answered"],
+    )
+
+
+async def test_settlement_tasks_are_built_once_until_a_comparison_changes(
+    tree,  # noqa: F811
+    monkeypatch,
+):
+    built = []
+    build = text_checks._settlement_items
+
+    def counted(*args):
+        tasks = build(*args)
+        built.append(len(tasks))
+        return tasks
+
+    monkeypatch.setattr(text_checks, "_settlement_items", counted)
+    _twice(monkeypatch, " Again.")
+    clause = "Backups go after one day."
+    await record(tree)
+    newer = await record(tree, body=clause, ticket=CHILD)
+    job = submit_scope(tree, PLAN)
+    base = [item for item in job["pending_work"] if "decisions" in prompt(item)]
+    failed = {"work_id": base[1]["work_id"], "error": "timeout"}
+    scope = [respond(i, {"additions": []}) for i in job["pending_work"] if i not in base]
+
+    def verdict(item):
+        rows = prompt(item)["decisions"].items()
+        none = {"relation": "none", "confidence": 0.9}
+        return respond(
+            item,
+            {k: {**reverse(), "screening": LARGE} if RULE in str(v) else none for k, v in rows},
+        )
+
+    job = finish_scope(tree, job, [*scope, verdict(base[0]), failed])
+    assert len(job["pending_work"]) == 1
+    built.clear()
+    job = finish_scope(tree, job, [])
+    assert built == []
+    job = finish_scope(tree, job, [verdict(base[1])])  # The failed comparison is corrected.
+    assert built == [2]
+    support = {"settled_by": [{"decision_id": newer, "clause": clause}]}
+    while job["state"] != "succeeded":
+        job = finish_scope(tree, job, [respond(job["pending_work"][0], support)])
+    assert built == [2]
+    check = job["decision_check"]
+    assert (check["contradictions"], len(check["settled"])) == ([], 1)
 
 
 async def test_an_agent_cannot_answer_a_conflict(reg):  # noqa: F811

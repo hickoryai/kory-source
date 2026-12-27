@@ -15,7 +15,7 @@ from mira.registry.decision_evidence import Evidence
 from mira.registry.model import NotFound
 from mira.registry.service import Registry
 from mira.registry.text_checks import submit, work
-from tests.screening_steps import PROHIBITION
+from tests.screening_steps import LARGE, PROHIBITION
 
 OWNER = Actor("human", "pat@example.com")
 OTHER = Actor("human", "sam@example.com")
@@ -1167,7 +1167,7 @@ def settlement_job(reg, rules, *, kind="plan", text=PLAN, clause=None):
             answers.append(flag(item))
             continue
         marks = {
-            key: reverse(new=clause or text, existing=rules[key])
+            key: {**reverse(new=clause or text, existing=rules[key]), "screening": LARGE}
             if key in rules
             else {"relation": "none"}
             for key in evidence["decisions"]

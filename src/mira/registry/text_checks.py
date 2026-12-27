@@ -626,7 +626,8 @@ def _prepare_answer(
     try:
         if match[2] == "t":
             work_id = message.work_id
-            judge = partial(_settlement_verdict, newer=settlements[work_id]["newer"])
+            evidence = _settlement_evidence(payload, settlements[work_id])
+            judge = partial(_settlement_verdict, newer=evidence["newer"])
         elif match[2] == "r":
             index = int(match[1], 16)
             judge = partial(_citations, batch=payload.get("sentences", [])[index])
@@ -761,10 +762,11 @@ def work(
                 (job_id,),
             )
         }
-        settlements = None
+        # Kept with the job, so that one answer per call does not build them again each time.
+        stored = settlements = payload.get("settlements")
         for message in messages:
             if message.work_id.endswith("_t") and settlements is None:
-                settlements = _settlement_items(payload, answers)
+                settlements = _settlement_items(reg, payload, answers)
             work_id, answer = _prepare_answer(payload, message, answers, settlements or {})
             if not work_id.endswith("_t") and answers.get(work_id) != answer:
                 settlements = None
@@ -776,7 +778,7 @@ def work(
                 (job_id, work_id, json.dumps(answer)),
             )
         if settlements is None:
-            settlements = _settlement_items(payload, answers)
+            settlements = _settlement_items(reg, payload, answers)
         last: dict | None = None
         if not _open_count(payload, answers, settlements):
             result = _result(reg, payload, answers, settlements)
@@ -798,6 +800,12 @@ def work(
                     "DELETE FROM registry_text_check_answers WHERE job_id = ?", (job_id,)
                 )
         else:
+            if (settlements or None) != stored:
+                payload["settlements"] = settlements or None
+                reg.db.execute(
+                    "UPDATE registry_text_checks SET payload = ? WHERE id = ?",
+                    (json.dumps(payload), job_id),
+                )
             # Every call, a read of one fragment included, keeps the job.
             reg.db.execute(
                 "UPDATE registry_text_checks SET deadline_at = ? WHERE id = ?",
@@ -865,11 +873,12 @@ def _tasks(payload: dict, settlements: dict) -> Iterator[tuple[str, Callable[[],
         yield work_id, partial(scope, part)
     for work_id, sentences in _sentence_items(payload):
         yield work_id, partial(agent_requirements.prompt, sentences)
-    for work_id, evidence in settlements.items():
-        yield work_id, partial(_settlement_prompt, evidence)
+    for work_id, item in settlements.items():
+        yield work_id, partial(_settlement_prompt, payload, item)
 
 
-def _settlement_prompt(evidence: dict) -> str:
+def _settlement_prompt(payload: dict, item: dict) -> str:
+    evidence = _settlement_evidence(payload, item)
     return _SETTLEMENT_INSTRUCTIONS + "\n\n" + json.dumps(evidence, ensure_ascii=False)
 
 
@@ -1102,18 +1111,38 @@ def _comparison_findings(payload: dict, answers: dict) -> tuple[list[dict], set[
                         "source_url": source_url,
                         "contexts": {},
                     }
-                hits[key]["contexts"][part, batch[decision_id]] = verdict.get("screening")
+                # By task: two tasks may show the same words and screen them differently.
+                hits[key]["contexts"][work_id] = {
+                    "text": part,
+                    "judged_id": decision_id,
+                    "decision": batch[decision_id],
+                    "screening": verdict.get("screening"),
+                }
     return list(hits.values()), incomplete, reasons
 
 
-def _settlement_id(hit: dict, context: tuple[str, str]) -> str:
+def _settlement_id(hit: dict, context: dict) -> str:
     # Bind the answer to the exact clash, even if a failed comparison is retried
     # while other settlement tasks are open.
-    key = json.dumps([_finding_row(hit), context], sort_keys=True)
+    shown = (context["text"], context["decision"])
+    key = json.dumps([_finding_row(hit), shown], sort_keys=True)
     return f"wrk_{sha256(key.encode()).hexdigest()}_t"
 
 
-def _settlement_items(payload: dict, answers: dict) -> dict:
+def _only_a_person_settles(hit: dict) -> bool:
+    """A protected rule or a prohibition of the exact action, in any place it was judged.
+
+    The submitting agent runs the follow-up judge, so its reading never lifts one of these.
+    """
+    return any(
+        steps["protected"] != "none" or steps["prohibits_exact_action"]
+        for context in hit["contexts"].values()
+        if (steps := context["screening"])
+    )
+
+
+def _settlement_items(reg: Registry, payload: dict, answers: dict) -> dict:
+    """The follow-up tasks: where each one's words are, and which newer decisions it may cite."""
     if not payload.get("same_ticket") or _base_open_count(payload, answers):
         return {}
     dates = payload["settlement_dates"]
@@ -1125,37 +1154,45 @@ def _settlement_items(payload: dict, answers: dict) -> dict:
     hits, _, _ = _comparison_findings(payload, answers)
     tasks = {}
     for hit in hits:
-        if _worst(hit, override=payload.get("override", False)).action == "note":
-            continue  # It holds nothing, so there is nothing to settle.
+        if _only_a_person_settles(hit) or _screened(reg, payload, hit).action == "note":
+            continue  # The judge may not settle it, or it holds nothing.
         older = dates.get(hit["existing_id"])
         if older is None or not (hit["text_clause"].strip() and hit["existing_clause"].strip()):
             continue
-        newer = {
-            entry["id"]: {
-                "date": datetime.fromtimestamp(dates[entry["id"]], UTC).isoformat(),
-                "text": entry["text"],
-            }
-            for entry in entries
-            if dates[entry["id"]] > older
-        }
+        newer = [entry["id"] for entry in entries if dates[entry["id"]] > older]
         if not newer:
             continue
-        for context in hit["contexts"]:
-            part, decision = context
+        for work_id, context in hit["contexts"].items():
             tasks[_settlement_id(hit, context)] = {
-                "kind": payload["kind"],
-                "ticket": payload["tickets"][0],
+                "work_id": work_id,
+                "judged_id": context["judged_id"],
                 "clash": {
                     "decision_id": hit["existing_id"],
                     "relation": hit["relation"],
                     "text_clause": hit["text_clause"],
                     "decision_clause": hit["existing_clause"],
                 },
-                "text": part,
-                "older_decision": decision,
                 "newer": newer,
             }
     return tasks
+
+
+def _settlement_evidence(payload: dict, item: dict) -> dict:
+    """What the follow-up judge reads. The job stores only where the words are."""
+    part, batch = (int(index, 16) for index in item["work_id"].split("_")[1:])
+    texts = {entry["id"]: entry["text"] for entry in payload["request"]}
+    dates = payload["settlement_dates"]
+    return {
+        "kind": payload["kind"],
+        "ticket": payload["tickets"][0],
+        "clash": item["clash"],
+        "text": payload["parts"][part],
+        "older_decision": payload["batches"][batch][item["judged_id"]],
+        "newer": {
+            key: {"date": datetime.fromtimestamp(dates[key], UTC).isoformat(), "text": texts[key]}
+            for key in item["newer"]
+        },
+    }
 
 
 def _finding_row(hit: dict) -> dict:
@@ -1209,11 +1246,11 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
         row = {**hit, "action": outcome.action, "step": outcome.step}
         evidence = [
             answers.get(_settlement_id(hit, context), {}).get("settled_by", [])
-            for context in hit["contexts"]
+            for context in hit["contexts"].values()
         ]
         if outcome.action == "note":
             notes.append(row)
-        elif settlements and all(evidence):
+        elif settlements and all(evidence) and not _only_a_person_settles(hit):
             supporting_ids = dict.fromkeys(key for ids in evidence for key in ids)
             result.setdefault("settled", []).append(
                 {**_finding_row(hit), "settled_by": list(supporting_ids)}
@@ -1273,8 +1310,10 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
 
 def _worst(hit: dict, **context) -> screening.Outcome:
     """How one conflict ends. Where its words were judged more than once, the strictest counts."""
-    ends = [screening.screen(steps, **context) for steps in hit["contexts"].values()]
-    return max(ends, key=lambda outcome: ("note", "ask", "stop").index(outcome.action))
+    ends = [screening.screen(judged["screening"], **context) for judged in hit["contexts"].values()]
+    order = ("note", "ask", "stop")
+    # The switch stops everything, so a rule that stops by itself is the better reason to show.
+    return max(ends, key=lambda end: (order.index(end.action), end.step != "checks_on"))
 
 
 def _screened(reg: Registry, payload: dict, hit: dict) -> screening.Outcome:

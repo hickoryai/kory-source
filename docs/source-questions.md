@@ -211,7 +211,10 @@ After the comparisons, a follow-up judge can determine whether a strictly newer
 decision by the owner on the same ticket settles a specific clash. The
 `settled` list, when present, holds these clashes with their supporting decision
 IDs in `settled_by`. They hold nothing. The other clashes stay in `contradictions` and, with the
-decision checks on, still block filing. A clash that is only a note is not sent to this judge.
+decision checks on, still block filing. This judge is not asked about a clash that is
+only a note, or that the person already accepted. It is also never asked about a rule on
+production data approval, access control or secrets, or an explicit prohibition of the exact
+action: only a person settles those.
 
 A completed job has an empty `pending_work` array and a `decision_check` of
 `{status, reason, reasons, total, checked, complete, chain_trusted, contradictions, agent_requirements, settled, notes, scope, left_out, override}`.

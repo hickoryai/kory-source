@@ -108,11 +108,11 @@ _LABEL = re.compile(r"^(?:[\s>*_`#-]*HUMAN ATTENTION\s*:[\s*_`]*)+", re.I)
 _PERSON = r"(?:owner|human|person|people|someone|somebody|maintainers?|admins?)"
 _RULES = r"(?:decid|approv|confirm|answer|choos|agree)"
 _GOES = r"proceed|continue|go\s+on|go\s+ahead|start|begin|build|implement|ship|deploy|release"
-# The work itself. "Stop retrying failed requests" is a fix, not a hold.
+# A word that names the work itself. "Stop retrying failed requests" is a fix, not a hold.
+# One flat list: a repeat inside the repeat of ``_HOLDS`` takes exponential time.
 _WORK = (
-    r"(?:(?:on|with|all|any|this|that|the|further|your)\s+)*"
-    r"(?:work|changes?|pr|pull\s+request|implementation|task|fix|feature|migration|rollout|release|"
-    r"deployment|code|branch|it|this|here)"
+    r"(?:on|with|all|any|this|that|the|further|your|work|changes?|pr|pull\s+request|"
+    r"implementation|task|fix|feature|migration|rollout|release|deployment|code|branch|it|here)"
 )
 _HOLDS = re.compile(
     r"^\W*(?:please\s+)?(?:"
