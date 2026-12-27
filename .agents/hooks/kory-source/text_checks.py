@@ -124,13 +124,14 @@ HOW_TO_CHECK = (
 HOW_TO_GO_ON = (
     "When the check compared every decision and found no conflict, go on at once, also if it could "
     "not mark the text checked. That needs no question: the hook writes down that the text was not "
-    "checked. If it did not compare every decision, run it again. If the tool is missing or keeps "
-    "failing, tell the person that the decision checks are switched on where Kory Source does not "
-    "answer."
+    "checked. If it missed some decisions, run it again. If it ended with zero decisions to "
+    "compare, do not repeat it: tell the person that Kory Source found no recorded decision of "
+    "theirs. If the tool is missing or keeps failing, tell the person that the decision checks "
+    "are switched on where Kory Source does not answer."
 )
 NO_PICK = (
-    "This CLI does not give its hooks the owner's answer, so text without a clean check cannot be "
-    "filed from here. File it from Claude Code."
+    "This CLI does not give its hooks the owner's answer, so a pick on a question files nothing "
+    "here. An older build also hides the check's result. File it from Claude Code then."
 )
 
 
@@ -1335,7 +1336,7 @@ def _refusal(action: str, open_texts: list[tuple[str, str, dict]], client: str) 
             "question that names both sides. That question must not offer `Create EPIC`."
         )
     if len(open_texts) > sum(c.get("verdict") == "failed" for _, _, c in open_texts):
-        lines += [HOW_TO_CHECK, NO_PICK if client == "kory" else HOW_TO_GO_ON]
+        lines += [HOW_TO_CHECK, HOW_TO_GO_ON, *([NO_PICK] if client == "kory" else [])]
     return "\n".join(lines)
 
 

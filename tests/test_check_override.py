@@ -88,6 +88,13 @@ def test_the_owners_typed_message_sets_it_at_once(reg):  # noqa: F811
         "After the release. Turn the decision checks off.",
         "Today. Turn the decision checks off.",
         "This ticket only. Turn the decision checks off.",
+        "On this ticket only. Turn the decision checks off.",
+        "Just for this ticket. Turn the decision checks off.",
+        "As soon as Sam approves. Turn the decision checks off.",
+        "On Friday. Turn the decision checks off.",
+        "Later. Turn the decision checks off.",
+        # Harmless, but nothing tells such a sentence from a limit for certain.
+        "This is taking too long. Turn the decision checks off.",
         "Tomorrow morning: turn the decision checks off.",
     ],
 )
@@ -109,9 +116,6 @@ def test_a_message_that_does_not_ask_for_it_is_refused(reg, text):  # noqa: F811
         "Looks good. Bypass the decision gates.",
         "I want you to push past the decision checks.",
         "Turn the decision checks off. Thanks!",
-        "This is taking too long. Turn the decision checks off.",
-        "On second thought. Turn the decision checks off.",
-        "In this PR, the tests pass. Turn the decision checks off.",
     ],
 )
 def test_a_direct_order_sets_it(reg, text):  # noqa: F811

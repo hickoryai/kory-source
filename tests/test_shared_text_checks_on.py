@@ -750,8 +750,24 @@ def test_a_plan_named_after_the_end_line_still_needs_its_check(claude):
 def test_the_kory_cli_cannot_file_unchecked_text(installed, tmp_path):  # noqa: F811
     kory = Agent("kory", installed, tmp_path / "home")
     kory.check(PLAN)
-    assert "File it from Claude Code" in kory.denied(kory.offer())
-    assert "File it from Claude Code" in kory.denied(shown_question(kory))
+    assert "File it from Claude Code then" in kory.denied(kory.offer())
+    assert "File it from Claude Code then" in kory.denied(shown_question(kory))
+
+
+def test_the_kory_cli_is_told_that_a_finished_check_files(installed, tmp_path):  # noqa: F811
+    kory = Agent("kory", installed, tmp_path / "home")
+    kory.reads = True
+    ticket = {"title": TITLE, "body": BODY}
+    kory.submit(TICKET)
+    reason = kory.denied(kory.post(ticket))
+    assert "needs no question" in reason and "without a clean check cannot be" not in reason
+    kory.finish(NOT_MARKED)
+    assert kory.denied(kory.post(ticket)) is None
+
+
+def test_a_check_with_no_decision_to_compare_is_not_repeated(reader):
+    reader.check(TICKET, checked(total=0, checked=0))
+    assert "do not repeat it" in reader.denied(reader.post({"title": TITLE, "body": BODY}))
 
 
 def test_a_kory_cli_that_sends_results_can_file_checked_text(installed, tmp_path):  # noqa: F811
@@ -763,7 +779,7 @@ def test_a_kory_cli_that_sends_results_can_file_checked_text(installed, tmp_path
     assert kory.denied(kory.offer()) is None
     kory.check(TICKET)
     assert kory.denied(kory.post({"title": TITLE, "body": BODY})) is None
-    assert "File it from Claude Code" in kory.denied(shown_question(kory))
+    assert "File it from Claude Code then" in kory.denied(shown_question(kory))
 
 
 @pytest.mark.parametrize(

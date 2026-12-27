@@ -60,15 +60,12 @@ _LIMIT = re.compile(
     r"this|just|minutes?|hours?|days?|weeks?)\b",
     re.I,
 )
-# A short sentence that only sets a limit for the one after it, such as "For this ticket only."
-_LIMITS_THE_NEXT = re.compile(
-    r"[\s*•-]*(?:for|during|only|unless|except|until|till|if|when|whenever|once|after|"
-    r"before|while|starting|today|tonight|tomorrow|this\s+"
-    r"(?:ticket|time|week|morning|afternoon|evening|session|release|pr))\b\W*(?:\s+\S+){0,7}\s*",
-    re.I,
-)
+# The only other sentences a message with the order may hold. No list of words can tell whether
+# any other one limits the order, delays it or takes it back.
 _COURTESY = re.compile(
-    r"\W*(?:thanks|thank you|thx|please|cheers)(?:\s+(?:a lot|so much))?\W*", re.I
+    r"\W*(?:hi|hello|hey|ok|okay|yes|thanks|thank you|thx|please|cheers|great|perfect|"
+    r"(?:looks|sounds|all) good)(?:\s+(?:there|again|a lot|so much|to me))?\W*",
+    re.I,
 )
 
 
@@ -93,15 +90,13 @@ def order(text: str) -> tuple[bool, int]:
 
     Zero minutes is until they turn them on again. A sentence must open with the order, and
     the checks must be what is switched off. A question, a condition, a quote or a remark
-    about it is no order, and neither is one with a limit the server cannot keep. The order
-    must also end the message: what follows could limit it or take it back.
+    about it is no order, and neither is one with a limit the server cannot keep. The message
+    may hold nothing else but a greeting or thanks.
     """
-    sentences = _sentences(text)
-    while sentences and _COURTESY.fullmatch(sentences[-1]):
-        sentences.pop()
-    if not sentences or (len(sentences) > 1 and _LIMITS_THE_NEXT.fullmatch(sentences[-2])):
+    sentences = [part for part in _sentences(text) if not _COURTESY.fullmatch(part)]
+    if len(sentences) != 1:
         return False, 0
-    said = sentences[-1].rstrip(".! \n\t")
+    said = sentences[0].rstrip(".! \n\t")
     if "?" in said or _DENIES.search(said) or _CONDITION.search(said):
         return False, 0
     found = _ORDER.fullmatch(said)
@@ -135,9 +130,9 @@ def set_in_chat(
         asked, limit = order(evidence.events[0].text) if len(evidence.events) == 1 else (False, 0)
         if not asked:
             raise Forbidden(
-                "the owner's message does not end with a plain order to switch the decision checks "
-                "off, or it sets a limit that cannot be kept. A time such as `for 2 hours` can. "
-                "The Decisions page has the switch too"
+                "the owner's message must hold only a plain order to switch the decision checks "
+                "off. It may name a time, such as `for 2 hours`, and no other limit. The "
+                "Decisions page has the switch too"
             )
         if limit:
             # What the agent passes may shorten the owner's time, never stretch it.

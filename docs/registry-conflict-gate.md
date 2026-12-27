@@ -62,8 +62,8 @@ give), and never covers production data approval, access control or secrets.
   with `{"on": true, "minutes": 60}`. `GET` shows the state and the newest 50 uses.
 - Chat: the MCP tool `override_decision_checks`. It needs one verified message in
   which the owner orders it. A question, a condition, a quoted line or a remark about it is not
-  enough. The order must end the message, because a later sentence could limit it or take it
-  back. A time such as `for 2 hours` is kept. Any other limit, such as `until the release`
+  enough. The message may hold nothing else but a greeting or thanks, because another sentence could
+  limit the order or take it back. A time such as `for 2 hours` is kept. Any other limit, such as `until the release`
   or `for this ticket`, is refused, because the server cannot keep it. A quote that only an
   agent passes on is refused.
 

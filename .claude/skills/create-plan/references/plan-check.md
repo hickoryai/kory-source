@@ -23,7 +23,9 @@ plan text compared every decision and found nothing. Check each ticket text the 
 5. If the check compared every decision and found no conflict but is not clean, go
    on: offer the plan and file the tickets. Never ask the person whether to file
    without a clean check. The hook logs that the text was not checked. If the check
-   did not compare every decision, run it again. If the tool is missing or keeps
+   missed some decisions, run it again. If it ended with zero decisions to compare,
+   do not repeat it: tell the person that Kory Source found no recorded decision of
+   theirs. If the tool is missing or keeps
    failing, tell the person that the checks are switched on where Kory Source does
    not answer.
 

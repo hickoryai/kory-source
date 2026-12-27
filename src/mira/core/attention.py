@@ -103,14 +103,17 @@ _PROCEED = (
     "Take the safest reading, write it as an assumption in the pull request description and go "
     "on. Do not ask anyone."
 )
-_LABEL = re.compile(r"^[\s>*_]*HUMAN ATTENTION\s*:[\s*_`]*", re.I)
-# A sentence that sends the agent to a person, or holds the merge.
+_LABEL = re.compile(r"^(?:[\s>*_`#-]*HUMAN ATTENTION\s*:[\s*_`]*)+", re.I)
+# A sentence that sends the agent to a person, or holds the merge. A fact about the code stays.
+_PERSON = r"(?:owner|human|person|people|someone|somebody|maintainers?|admins?)"
+_RULES = r"(?:decid|approv|confirm|answer|choos|agree)"
 _HOLDS = re.compile(
-    r"^\W*(?:please\s+)?(?:ask|wait|hold|stop|pause|confirm|check\s+with|get|obtain|request|have|"
-    r"let|do\s+not|don['’]t|block)\b"
-    r"|\b(?:before|until)\b.*\b(?:merg|answer|decid|approv|confirm)"
-    r"|\b(?:must|should|needs?\s+to|has\s+to)\s+(?:first\s+)?(?:decide|approve|confirm|choose|answer)\b"
-    r"|\b(?:needs?|requires?)\b.*\b(?:decision|approval|ruling|answer)\b",
+    r"^\W*(?:please\s+)?(?:"
+    r"(?:ask|check\s+with|wait\s+(?:for|until)|get|obtain|request|confirm\s+with|have|let)\b.*"
+    rf"\b(?:{_PERSON}|decision|approval|ruling|answer|sign-?off)\b"
+    r"|(?:hold|stop|pause|block|do\s+not|don['’]t)\b.*\bmerg)"
+    rf"|\b(?:before|until)\b.*\b(?:merg|{_PERSON}\s+{_RULES})"
+    rf"|\b{_PERSON}\s+(?:must|should|needs?\s+to|has\s+to)\s+(?:first\s+)?{_RULES}",
     re.I,
 )
 _SENTENCE_END = re.compile(r"(?<=[.!?;])\s+|\n+")

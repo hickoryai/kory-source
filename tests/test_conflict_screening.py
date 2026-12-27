@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from mira.registry import screening
+from mira.registry import check_override, screening
 from mira.registry.access import DENIED
 from mira.registry.decision_evidence import Evidence
 from mira.registry.model import Actor
@@ -131,6 +131,11 @@ async def test_with_the_checks_on_a_newer_word_settles_no_protected_rule(
     check = await _check(reg, steps, newer_id=newer)
     assert [row["action"] for row in check["contradictions"]] == found
     assert ("newer_word" in [note["step"] for note in check["notes"]]) is (not found)
+    # Together with the owner's override it still passes no protected rule.
+    check_override.set_switch(reg.db, True, OWNER.sub, "dashboard")
+    check = await _check(reg, steps, newer_id=newer)
+    protected = steps is ACCESS_RULE
+    assert [row["action"] for row in check["contradictions"]] == (["stop"] if protected else [])
 
 
 async def test_a_persons_newest_word_wins(reg):  # noqa: F811
