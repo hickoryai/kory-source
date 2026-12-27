@@ -5,9 +5,9 @@ session: a question that offers ``Create EPIC``, a ``createEpic`` request, a
 request to the agent tickets route, and an issue the Linear CLI creates. The
 check is the agent's own ``check_text_decisions`` call, read from its result.
 
-A text that could not be checked may be filed only when the owner saw all of it,
-marked as not checked, and picked the option that files it. An agent never files
-unchecked text by itself.
+A check that is over with no finding holds nothing, also when it could not mark the text
+checked: the log gets one line, and nobody is asked. A text with no such check goes on only
+when the owner saw all of it, marked as not checked, and picked the option that files it.
 
 A worker's plan report is held too, when its ``Plan check:`` line is missing, gives no
 reason for ``not checked``, or is not what the check said. A true ``findings`` or ``not
@@ -35,7 +35,7 @@ from typing import NamedTuple
 from urllib.parse import unquote
 
 from payload import Payload
-from saved_rules import KORY, WRAPPERS, _open, _state_folder
+from saved_rules import KORY, WRAPPERS, _open, _state_folder, log
 from shell_commands import SHELLS, UNKNOWN, Run, Unreadable, runs, scripts
 
 _CHECK = r"(check_text_decisions|complete_text_decision_check)"
@@ -121,12 +121,11 @@ HOW_TO_CHECK = (
     "blank line, then its body. Finish the job with `complete_text_decision_check`. Any later "
     "change to the text needs a new check."
 )
-HOW_TO_ASK = (
-    "If the check cannot run or finish, show the owner every text in full in the text of one "
-    "structured question, not in an option's `preview`. Start each text with its own line, `### Not checked: plan` or "
-    "`### Not checked: <ticket title>`, and end it with the line `### End of text` if anything else follows it. Offer `Create EPIC` or `File as shown` as an "
-    "option that is neither first nor recommended. Only that pick by the owner lets you file, and "
-    "only the texts shown."
+HOW_TO_GO_ON = (
+    "When the check is over with no finding, go on at once, also if it could not mark the text "
+    "checked. That needs no question: the hook writes down that the text was not checked. If the "
+    "tool is missing or its calls fail, tell the person that the decision checks are switched on "
+    "where Kory Source cannot be reached."
 )
 NO_PICK = (
     "This CLI does not give its hooks the owner's answer, so text without a clean check cannot be "
@@ -289,6 +288,32 @@ def _verdict(result: dict) -> tuple[str, list]:
     return ("clean" if clean else "unchecked"), []
 
 
+def _over(result: dict) -> bool:
+    """Whether the check gave its last answer, and that answer names no finding."""
+    check = result.get("decision_check")
+    return (
+        isinstance(check, dict)
+        and check.get("contradictions") == []
+        and check.get("agent_requirements") == []
+        and result.get("state") in ("succeeded", "failed")
+        and result.get("next_result_offset") is None
+        and "item_fragment" not in result
+    )
+
+
+def _broke(value: object, depth: int = 0) -> bool:
+    """Whether a tool result says that the call itself failed."""
+    value = _loaded(value)
+    if isinstance(value, list):
+        return any(_broke(item, depth + 1) for item in value)
+    if not isinstance(value, dict) or depth > 8:
+        return False
+    if value.get("isError") or value.get("is_error") or value.get("error"):
+        return True
+    nested = ("structuredContent", "content", "text", "result", "output")
+    return any(_broke(value.get(key), depth + 1) for key in nested)
+
+
 def after_tool(payload: Payload, cwd: str, holds: bool = True) -> str | None:
     """Note what a check said, or that the owner picked to file the texts a question showed.
 
@@ -320,9 +345,11 @@ def after_tool(payload: Payload, cwd: str, holds: bool = True) -> str | None:
 
 
 def _note_check(payload: Payload, tool: str, given: dict) -> None:
+    broke = bool(payload.data.get("error")) or _broke(payload.result)
     result = None if payload.data.get("error") else _result(payload, payload.result)
-    if result is None:
+    if result is None and not (broke and tool == "check_text_decisions"):
         return
+    result = result or {}
     job = result.get("id")
     job = job if isinstance(job, str) and _JOB.fullmatch(job) else None
     with _open(payload.session) as session:
@@ -346,12 +373,16 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
         said = result.get("decision_check")
         counts = [said.get("checked"), said.get("total")] if isinstance(said, dict) else []
         before = checks.get(key, {})
+        over = broke if not job else _over(result)
         if verdict == "failed":
             old = before.get("found", []) if before.get("job") == job else []
             found = [*old, *(row for row in found if row not in old)]
             checks[key] = {"verdict": verdict, "found": found, "job": job, "counts": counts}
         elif (
             not before
+            # A call that failed while a check runs says nothing about that check.
+            or before.get("verdict") == "unchecked"
+            and (job or not before.get("job"))
             # A clean page cannot clear a finding on another page of the same job.
             or verdict == "clean"
             and (before.get("verdict") != "failed" or before.get("job") != job)
@@ -362,7 +393,7 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
             and before.get("verdict") == "clean"
             and before.get("job") != job
         ):
-            checks[key] = {"verdict": verdict, "job": job, "counts": counts}
+            checks[key] = {"verdict": verdict, "job": job, "counts": counts, "over": over}
 
 
 # --- The judge's prompt --------------------------------------------------------------------
@@ -1308,12 +1339,7 @@ def _refusal(action: str, open_texts: list[tuple[str, str, dict]], client: str) 
             "question that names both sides. That question must not offer `Create EPIC`."
         )
     if len(open_texts) > sum(c.get("verdict") == "failed" for _, _, c in open_texts):
-        lines += [HOW_TO_CHECK, NO_PICK if client == "kory" else HOW_TO_ASK]
-        if client not in ("claude", "kory"):
-            lines.append(
-                "If the owner already picked and this still refuses, this CLI did not give the "
-                "answer to the hook. File it from Claude Code."
-            )
+        lines += [HOW_TO_CHECK, NO_PICK if client == "kory" else HOW_TO_GO_ON]
     return "\n".join(lines)
 
 
@@ -1323,7 +1349,7 @@ def _open_texts(payload: Payload, texts: list, picks: bool, plan: bool = True) -
         return [(row[0], row[1], {}) for row in texts]
     with _open(payload.session) as session:
         checks, picked = session.get("checks", {}), session.get("picked", [])
-    found = []
+    found, unmarked = [], []
     for name, text, *parent in texts:
         forms = _forms(text) if plan else [text]  # A ticket's title is part of its text.
         known = _about(checks, forms, "plan" if plan else "ticket", *parent)
@@ -1332,7 +1358,46 @@ def _open_texts(payload: Payload, texts: list, picks: bool, plan: bool = True) -
             continue
         if bad is None and picks and any(digest(form) in picked for form in forms):
             continue
+        if bad is None and known and all(check.get("over") for check in known):
+            unmarked.append((text, known[0].get("counts") or [None, None]))
+            continue
         found.append((name, text, bad or {}))
+    if picks and not found:
+        for text, (checked, total) in unmarked:
+            of = f"{checked} of {total} decisions compared" if total else "nothing was compared"
+            kind = "plan" if plan else "ticket"
+            note = f"The {kind} {digest(text)[:12]} went on not checked: {of}, no finding."
+            log(payload, "text_checks", note)
+    return found
+
+
+def _needs_no_question(payload: Payload, shown: list[tuple[str, str]]) -> bool:
+    """Whether a check of every shown ticket is over with no finding, so that it just files.
+
+    The card can go on with words of its own below the ticket, and can leave out its title.
+    """
+    if not payload.session or not shown:
+        return False
+    with _open(payload.session) as session:
+        checks = session.get("checks", {})
+    over = {
+        key.rpartition(":")[2]
+        for key, check in checks.items()
+        if key.startswith("ticket:") and (check.get("over") or check.get("verdict") == "clean")
+        if check.get("verdict") != "failed"
+    }
+    return all(over & _starts(text) or over & _starts(f"{name}\n\n{text}") for name, text in shown)
+
+
+def _starts(text: str) -> set[str]:
+    """The digest of each run of whole lines from the start of ``text``."""
+    found, read = set(), hashlib.sha256()
+    for line in _clean(text).splitlines(keepends=True):
+        if line.strip():
+            here = read.copy()
+            here.update(line.rstrip().encode("utf-8", "replace"))
+            found.add(here.hexdigest())
+        read.update(line.encode("utf-8", "replace"))
     return found
 
 
@@ -1356,10 +1421,20 @@ def _check_questions(payload: Payload) -> str | None:
         shown = [block for question in showing for block in question.shown]
         if bad := [row for row in _open_texts(payload, shown, False) if row[2]]:
             return _refusal(action, bad, payload.client)
+        if not offering and _needs_no_question(payload, shown):
+            return (
+                f"{action} is refused, because nobody has to answer it. The check of this text is "
+                "over and named no conflict. File the ticket now. The hook writes down that it was "
+                "not checked."
+            )
         if not all(
             q.pick_is_deliberate and q.shown and all(text for _, text in q.shown) for q in showing
         ):
-            return f"{action} is refused. {HOW_TO_ASK}"
+            return (
+                f"{action} is refused, because its answer would let nothing through: it must show "
+                "each text in full in the question itself, not in a `preview`, and the option that "
+                f"files must be neither first nor recommended. {HOW_TO_CHECK} {HOW_TO_GO_ON}"
+            )
     for question in offering:
         if reason := _check_offer(payload, question, action, len(offering) == 1):
             return reason
@@ -1378,7 +1453,7 @@ def _check_offer(payload: Payload, question: Question, action: str, only: bool) 
             f"{action} is refused, because the hook cannot find the plan it is about. Put the plan "
             "in a Markdown file and name the file's full path in the question, or put the plan in "
             f"the question under the heading `## Plan to approve`. {HOW_TO_CHECK}"
-            + (f" {HOW_TO_ASK}" if question.hidden else "")
+            + (" Text in an option's `preview` does not count." if question.hidden else "")
         )
     keys = {digest(text) for _, text in shown}
     plans = [row for row in plans if not keys & set(map(digest, _forms(row[1])))]

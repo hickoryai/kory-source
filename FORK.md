@@ -1088,7 +1088,7 @@ By default, a decision check does not hold up work a person asked for. The excep
   positions of the switch. The other hooks write to `notes.jsonl`.
 - `src/mira/registry/review_decisions.py` and both copies of `decisions-summary.mjs`:
   only a stopping row is a Blocker. New behavior nobody asked for is a note, and a conflict
-  that is not real or not large does not print. `core/attention.py` makes a finding whose
+  that is not real or not large does not print. One line says when a conflict was not screened. `core/attention.py` makes a finding whose
   point is a missing decision a note too. Prompts, rules and skills tell the agent to record
   its assumption and go on.
 - `ui/mira/src/components/check-override.tsx` (new): the switch on the Decisions page.

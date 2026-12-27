@@ -349,17 +349,16 @@ def test_a_finding_counts_when_incomplete_and_until_a_clean_check(claude):
     assert claude.denied(claude.offer()) is None
 
 
+def notes(agent: Agent) -> list[str]:
+    file = Path(agent.home, ".local/state/kory-source/hooks/notes.jsonl")
+    files = [file] if file.exists() else list(Path(agent.home).rglob("notes.jsonl"))
+    return [json.loads(line)["note"] for f in files for line in f.read_text().splitlines()]
+
+
 @pytest.mark.parametrize(
     ("check", "page"),
     [
-        (NOT_RUN, {}),
-        (checked(total=0, checked=0), {}),
-        (checked(checked=2), {}),
-        (checked(complete=False), {}),
-        ({k: v for k, v in checked().items() if k != "complete"}, {}),
         ({k: v for k, v in checked().items() if k != "agent_requirements"}, {}),
-        (checked(chain_trusted=False), {}),
-        (checked(scope={"status": "not_run", "reason": "no_ticket"}), {}),
         (checked(), {"next_result_offset": 2}),
         (checked(), {"contradictions_remaining": 1}),
         (checked(), {"agent_requirements_remaining": 1}),
@@ -368,9 +367,86 @@ def test_a_finding_counts_when_incomplete_and_until_a_clean_check(claude):
         (checked(), {"id": "txt_" + "b" * 32}),
     ],
 )
-def test_anything_short_of_a_finished_check_is_not_a_pass(claude, check, page):
+def test_a_check_that_is_not_over_holds(claude, check, page):
     claude.check(PLAN, check, **page)
     assert claude.denied(claude.offer())
+    assert notes(claude) == []
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        NOT_RUN,
+        checked(total=0, checked=0),
+        checked(checked=2),
+        checked(complete=False),
+        {k: v for k, v in checked().items() if k != "complete"},
+        checked(chain_trusted=False),
+        checked(scope={"status": "not_run", "reason": "no_ticket"}),
+    ],
+)
+def test_a_check_that_is_over_with_no_finding_holds_nothing_and_is_logged(claude, check):
+    claude.check(PLAN, check)
+    assert claude.denied(claude.offer()) is None
+    [line] = notes(claude)
+    assert "went on not checked" in line and "report" not in line
+
+
+# The card a person got for a ticket they had asked for.
+ASKED_ABOUT_THE_CHECK = (
+    "Kory Source found no conflict in 586 decisions but cannot mark this text checked. "
+    "No recorded decision covers filing this ticket without a clean check. File it?"
+)
+NOT_MARKED = checked(
+    status="not_run",
+    reason="ticket_unresolved",
+    total=586,
+    checked=586,
+    complete=False,
+    scope={"status": "not_run", "reason": "ticket_unresolved", "tickets": []},
+)
+
+
+@pytest.mark.parametrize("shown", [TICKET, BODY], ids=["title and body", "body"])
+def test_replay_an_asked_for_ticket_files_with_no_card(reader, shown):
+    reader.check(TICKET, NOT_MARKED)
+    card = f"### Not checked: {TITLE}\n{shown}\n\n{ASKED_ABOUT_THE_CHECK}"
+    refused = reader.denied(reader.ask(card, "Do not file", "File as shown"))
+    assert "nobody has to answer it" in refused and "File the ticket now" in refused
+    assert notes(reader) == []
+    assert reader.denied(reader.post({"title": TITLE, "body": BODY})) is None
+    [line] = notes(reader)
+    assert "not checked: 586 of 586 decisions compared, no finding" in line
+    assert reader.denied(reader.post({"title": TITLE, "body": "Another text."}))
+
+
+def test_a_card_for_a_ticket_with_a_finding_still_names_the_finding(claude):
+    found = finding("reverses", "Send it on Monday.")
+    claude.check(TICKET, NOT_MARKED | {"contradictions": [found]})
+    card = f"### Not checked: {TITLE}\n{TICKET}\n\n{ASKED_ABOUT_THE_CHECK}"
+    assert claude.denied(claude.post({"title": TITLE, "body": BODY}))
+    assert "nobody has to" not in (claude.denied(claude.ask(card, "No", "File as shown")) or "")
+
+
+def test_the_hook_never_tells_an_agent_to_ask_about_the_check():
+    folder = Path(HOOK).parent
+    texts = [
+        (Path(__file__).parent.parent / folder / f).read_text()
+        for f in ("text_checks.py", "hook.py")
+    ]
+    texts.append(
+        Path(__file__)
+        .parent.parent.joinpath(".claude/skills/create-plan/references/plan-check.md")
+        .read_text()
+    )
+    for text in texts:
+        plain = " ".join(text.replace('"', "").split())
+        for asks in (
+            "show the owner every text",
+            "show the person the full plan",
+            "marked `Not checked`",
+        ):
+            assert asks not in plain
 
 
 def test_an_error_or_an_unfinished_job_is_not_a_pass(reader):
@@ -384,6 +460,13 @@ def test_an_error_or_an_unfinished_job_is_not_a_pass(reader):
     }
     reader.fire("PostToolUse", **tool, **{key: failed})
     assert "not checked" in reader.denied(reader.offer())
+    # The failed call says nothing about the check that still runs. With none, it ends the matter.
+    ticket = reader._server_tool(
+        "check_text_decisions", {"text": TICKET, "session": "s", "kind": "ticket"}
+    )
+    reader.fire("PostToolUse", **ticket, **{key: failed})
+    assert reader.denied(reader.post({"title": TITLE, "body": BODY})) is None
+    assert "nothing was compared" in notes(reader)[-1]
 
 
 def test_claude_reads_a_result_that_was_saved_to_a_file(claude):
@@ -715,10 +798,12 @@ def test_a_clean_plan_the_question_does_not_show_is_not_the_plan(claude):
 
 
 @pytest.mark.parametrize("fault", ["missing", "error", "timeout", "refused", "unfinished"])
-def test_a_check_that_cannot_run_always_leaves_the_owner_s_question(reader, fault):
-    """No fault of the check itself may leave the agent with no way to the owner."""
+def test_a_check_that_cannot_run_never_leaves_the_agent_stuck(reader, fault):
+    """A check that is over files. With no check, or one still running, the owner's pick counts."""
     if fault == "error":
-        tool = reader._server_tool("check_text_decisions", {"text": TICKET, "session": "s"})
+        tool = reader._server_tool(
+            "check_text_decisions", {"text": TICKET, "session": "s", "kind": "ticket"}
+        )
         reader.fire("PostToolUse", **tool, error="service unavailable")
     elif fault == "refused":
         reader.submit(TICKET, {"error": "session proof refused"})
@@ -727,11 +812,12 @@ def test_a_check_that_cannot_run_always_leaves_the_owner_s_question(reader, faul
     elif fault == "unfinished":
         reader.submit(TICKET)
     ticket = {"title": TITLE, "body": BODY}
-    assert "show the owner every text in full" in reader.denied(reader.post(ticket))
-    text = f"File it?\n\n### Not checked: {TITLE}\n{TICKET}"
-    asked = reader.ask(text, "Do not file", "File as shown")
-    assert reader.denied(asked) is None
-    reader.answer(asked, "File as shown")
+    if fault in ("missing", "unfinished"):
+        reason = reader.denied(reader.post(ticket))
+        assert "check_text_decisions" in reason and "needs no question" in reason
+        asked = reader.ask(f"File it?\n\n{SHOWN}", "Do not file", "File as shown")
+        assert reader.denied(asked) is None
+        reader.answer(asked, "File as shown")
     assert reader.denied(reader.post(ticket)) is None
 
 

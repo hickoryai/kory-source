@@ -127,15 +127,25 @@ async def test_turning_the_checks_off_releases_what_only_they_held(
     assert gate.session_conflicts("sess-a")["unresolved"] is stopped
 
 
-async def test_the_override_waits_for_screening(gate, seat, monkeypatch):  # noqa: F811
+async def test_a_conflict_from_before_the_upgrade_waits_for_screening(gate, seat):  # noqa: F811
+    seat.steps = ACCESS_RULE
+    await _approve(gate)
+    await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
+    assert gate.session_conflicts("sess-a")["unresolved"] is True
+    gate.db.execute("DELETE FROM registry_conflict_screens")
+    held = gate.session_conflicts("sess-a")
+    assert held["unresolved"] is False
+    assert [(c["action"], c["step"]) for c in held["conflicts"]] == [("ask", "not_screened")]
+
+
+async def test_the_override_lets_a_screened_conflict_pass(gate, seat, monkeypatch):  # noqa: F811
     monkeypatch.setattr(gate, "_works_for", lambda *_: True)
     check_override.set_switch(gate.db, True, OWNER.sub, "dashboard")
     seat.steps = LARGE
     await _approve(gate)
     await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
+    assert gate.session_conflicts("sess-a")["unresolved"] is True
     assert gate.session_conflicts("sess-a", person=OWNER.sub)["unresolved"] is False
-    gate.db.execute("DELETE FROM registry_conflict_screens")
-    assert gate.session_conflicts("sess-a", person=OWNER.sub)["unresolved"] is True
 
 
 async def test_a_text_is_compared_with_every_decision(reg):  # noqa: F811
@@ -188,7 +198,7 @@ async def test_unrequested_work_is_a_finding(tree):  # noqa: F811
     assert [note["step"] for note in check["notes"]] == ["answered"]
 
 
-async def test_the_owners_override_makes_the_text_check_small_again(reg):  # noqa: F811
+async def test_the_owners_override_still_compares_every_decision(reg):  # noqa: F811
     for n in range(30):
         await record(reg, body=f"Paint door {n} green.")
     rule = await record(reg)
@@ -196,10 +206,10 @@ async def test_the_owners_override_makes_the_text_check_small_again(reg):  # noq
     job = start(reg)
     [item] = job["pending_work"]
     shown = prompt(item)["decisions"]
-    assert rule in shown and len(shown) == 24
+    assert rule in shown and len(shown) == 31
     answers = {**dict.fromkeys(shown, {"relation": "none"}), rule: reverse()}
     check = complete(reg, job, [respond(item, answers)])["decision_check"]
-    assert (check["contradictions"], check["complete"], check["left_out"]) == ([], True, 7)
+    assert (check["contradictions"], check["complete"], check["left_out"]) == ([], True, 0)
 
 
 def test_each_unapproved_change_of_a_review_is_a_blocker():

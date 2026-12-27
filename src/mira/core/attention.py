@@ -103,6 +103,15 @@ _PROCEED = (
     "Take the safest reading, write it as an assumption in the pull request description and go "
     "on. Do not ask anyone."
 )
+# A sentence that sends the agent to a person, or holds the merge.
+_HOLDS = re.compile(
+    r"^\W*(?:please\s+)?(?:ask|wait|hold|stop|pause|confirm|check\s+with|get|obtain|request|have|"
+    r"let|do\s+not|don['’]t|block)\b"
+    r"|\b(?:before|until)\b.*\b(?:merg|answer|decid|approv|confirm)"
+    r"|\b(?:must|should|needs?\s+to|has\s+to)\s+(?:first\s+)?(?:decide|approve|confirm|choose|answer)\b"
+    r"|\b(?:needs?|requires?)\b.*\b(?:decision|approval|ruling|answer)\b",
+    re.I,
+)
 _SENTENCE_END = re.compile(r"(?<=[.!?;])\s+|\n+")
 
 
@@ -147,6 +156,15 @@ def misses_a_decision(comment: ReviewComment) -> bool:
     )
 
 
+def _as_undecided(comment: ReviewComment) -> ReviewComment:
+    """The finding with one instruction, to go on. Its own request to ask or wait is left out."""
+    facts = [
+        s for s in _SENTENCE_END.split(comment.body or "") if s.strip() and not _HOLDS.search(s)
+    ]
+    told = f"HUMAN ATTENTION: No decision covers this. {_PROCEED}"
+    return replace(comment, body="\n\n".join([told, *facts]), agent_prompt=_PROCEED)
+
+
 def attention_as_notes(
     comments: list[ReviewComment], key_issues: list[KeyIssue]
 ) -> tuple[list[ReviewComment], list[KeyIssue]]:
@@ -171,8 +189,7 @@ def attention_as_notes(
             kept.append(settle(comment))
             continue
         if misses_a_decision(comment):
-            told = f"HUMAN ATTENTION: No decision covers this. {_PROCEED}"
-            comment = replace(comment, body=f"{told}\n\n{comment.body}", agent_prompt=_PROCEED)
+            comment = _as_undecided(comment)
         if not needs_attention(comment):
             ordinary.add((comment.path, comment.line))
             kept.append(comment)

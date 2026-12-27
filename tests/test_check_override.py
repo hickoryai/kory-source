@@ -77,6 +77,14 @@ def test_the_owners_typed_message_sets_it_at_once(reg):  # noqa: F811
         "Disable the decision checks today.",
         "Disable the decision checks for this ticket.",
         "Disable the decision checks and turn them on again in an hour.",
+        "Turn the decision checks off. For one hour.",
+        "Turn the decision checks off. Actually, don't.",
+        "Turn the decision checks off. Scratch that.",
+        "Turn the decision checks off for an hour. For this ticket only.",
+        "For this ticket only. Turn the decision checks off.",
+        "Turn the decision checks off for 1 hour for 3 hours.",
+        "Turn the decision checks off for 3 hours, for 1 hour.",
+        "Thanks.",
     ],
 )
 def test_a_message_that_does_not_ask_for_it_is_refused(reg, text):  # noqa: F811
@@ -96,6 +104,8 @@ def test_a_message_that_does_not_ask_for_it_is_refused(reg, text):  # noqa: F811
         "- Turn the decision checks off for now",
         "Looks good. Bypass the decision gates.",
         "I want you to push past the decision checks.",
+        "Turn the decision checks off. Thanks!",
+        "This is taking too long. Turn the decision checks off.",
     ],
 )
 def test_a_direct_order_sets_it(reg, text):  # noqa: F811
@@ -115,6 +125,14 @@ def test_a_time_the_owner_names_is_kept(reg, monkeypatch, text, minutes, kept): 
     monkeypatch.setattr(check_override.time, "time", lambda: 1000.0)
     state = check_override.set_in_chat(reg.db, True, OWNER, typed(text), minutes=minutes)
     assert state["expires_at"] == 1000 + kept * 60
+
+
+@pytest.mark.parametrize("minutes", [True, "30", 1.5, 0, -1])
+def test_a_time_that_is_not_valid_is_refused(reg, minutes):  # noqa: F811
+    order = typed("Turn the decision checks off for an hour.")
+    with pytest.raises(RegistryError):
+        check_override.set_in_chat(reg.db, True, OWNER, order, minutes=minutes)
+    assert not check_override.active(reg.db, OWNER.sub)
 
 
 def test_an_agent_or_a_passed_on_quote_cannot_set_it(reg):  # noqa: F811

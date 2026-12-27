@@ -1125,11 +1125,16 @@ def format_decisions(payload: Any) -> tuple[str, str]:
     notes = [_conflict_note(note) for note in conflicts]
     notes.extend(_addition_note(note) for note in additions)
     lines = ["## Decisions", ""]
-    if not notes:
-        hidden = any(_screened_out(row) for row in payload["rows"] if isinstance(row, dict))
-        lines.append(_ONLY_SMALL if hidden else "No decision changes.")
-    else:
+    rows = [row for row in payload["rows"] if isinstance(row, dict)]
+    unscreened = any(_unscreened(row) for row in rows)
+    if notes:
         lines.append("\n\n".join(notes))
+    elif any(_screened_out(row) for row in rows):
+        lines.append(_ONLY_SMALL)
+    elif not unscreened:
+        lines.append("No decision changes.")
+    if unscreened:
+        lines.append(_NOT_SCREENED if lines[-1] == "" else "\n" + _NOT_SCREENED)
     findings = [
         _blocker(note, _CONFLICT_TITLE, _conflict_facts(note), _CONFLICT_REMEDY)
         for note in conflicts
@@ -1151,7 +1156,7 @@ def _notes(rows: list[Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]
         row = item if isinstance(item, dict) else {}
         verdict = _one_line(row.get("verdict"))
         if verdict in _CONFLICT_VERDICTS:
-            if not _screened_out(row):
+            if not (_screened_out(row) or _unscreened(row)):
                 _merge_conflict(conflicts, row)
         elif verdict in _NEW_BEHAVIOR_VERDICTS and _is_new_behavior(row):
             _merge_addition(additions, row)
@@ -1193,6 +1198,7 @@ _NO_PLACE = "the pull request as a whole"
 _BLOCKS = "blocks the merge until settled"
 _NO_EFFECT = "for information, does not block"
 _ONLY_SMALL = "No large decision changes. Smaller ones were screened out."
+_NOT_SCREENED = "A possible conflict with a past decision was not screened, so it is not shown."
 _GO_ON = "Next: write it as an assumption in the pull request description and go on."
 _CONFLICT_TITLE = "This change departs from an earlier decision"
 _CONFLICT_REMEDY = "Follow the earlier decision, or have a person decide to change it."
@@ -1233,7 +1239,7 @@ def _stops(row: dict[str, Any]) -> bool:
 def _screened_out(row: dict[str, Any]) -> bool:
     """Whether the reviewer's steps say that this conflict is not real or not large.
 
-    Only a real, large one reaches a person. A row without its steps still prints.
+    Only a real, large one reaches a person.
     ``screenedOut`` in decisions-summary.mjs is the same rule.
     """
     if _one_line(row.get("verdict")) not in _CONFLICT_VERDICTS or decision_checks.on():
@@ -1250,6 +1256,27 @@ def _screened_out(row: dict[str, Any]) -> bool:
         and given.get("prohibits_exact_action") is False
         and given.get("stakes") == []
     )
+
+
+def _unscreened(row: dict[str, Any]) -> bool:
+    """Whether the steps do not show that this conflict is real and large. One line says so.
+
+    ``unscreened`` in decisions-summary.mjs is the same rule.
+    """
+    if _one_line(row.get("verdict")) not in _CONFLICT_VERDICTS or decision_checks.on():
+        return False
+    given = _field(row.get("screening"))
+    real = (
+        given.get("same_subject") is True
+        and given.get("standing_rule") is True
+        and given.get("both_hold") is False
+    )
+    large = (
+        given.get("protected") in screening.PROTECTED
+        or given.get("prohibits_exact_action") is True
+        or (isinstance(given.get("stakes"), list) and bool(given["stakes"]))
+    )
+    return not (real and large) and not _screened_out(row)
 
 
 def _merge_conflict(notes: list[dict[str, Any]], row: dict[str, Any]) -> None:

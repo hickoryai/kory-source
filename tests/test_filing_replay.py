@@ -34,6 +34,7 @@ from tests.test_registry_text_check import (
     respond,
 )
 from tests.test_shared_text_checks import CLIENTS, EPIC, TICKETS, Agent
+from tests.test_shared_text_checks_on import ASKED_ABOUT_THE_CHECK, NOT_MARKED
 from tests.test_shared_tooling import installed, installer, repo  # noqa: F401
 
 ROOT = Path(__file__).parent.parent
@@ -77,6 +78,24 @@ def test_nothing_stands_between_the_pick_and_the_first_worker(
     done = agent.fire("Stop")
     assert stops == []
     assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
+
+
+@pytest.mark.parametrize("client", CLIENTS)
+def test_an_asked_for_ticket_files_when_the_check_could_not_mark_it(
+    client,
+    installed,  # noqa: F811
+    tmp_path,
+):
+    """A person got the card below for a ticket they had asked for. They do not want it."""
+    agent = Agent(client, installed, tmp_path / "home")
+    title, body = CHILDREN[0]["title"], CHILDREN[0]["body"]
+    agent.check(f"{title}\n\n{body}", NOT_MARKED)
+    card = f"### Not checked: {title}\n{body}\n\n{ASKED_ABOUT_THE_CHECK}"
+    for call in (agent.post(CHILDREN[0]), agent.ask(card, "Do not file", "File as shown")):
+        for event in ("PreToolUse", "PostToolUse"):
+            done = agent.fire(event, **call)
+            # Nothing refuses the filing, and nothing asks for such a card.
+            assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
 
 
 @pytest.mark.parametrize(
@@ -171,6 +190,14 @@ async def test_replay_a_detail_no_decision_covers_is_a_note():
     assert first.startswith("HUMAN ATTENTION:") and "safest reading" in first
     assert "assumption in the pull request description" in found.agent_prompt
     assert "Do not ask anyone" in found.agent_prompt
+    assert "Ask the owner" not in found.body and "Do not merge" not in found.body
+
+
+async def test_the_note_keeps_the_facts_and_drops_the_request_to_wait():
+    body = "The save is tried three times. Ask the owner how often. Hold the merge until then."
+    [found] = await review({**UNDECIDED, "body": body})
+    assert "The save is tried three times." in found.body
+    assert "Ask the owner" not in found.body and "Hold the merge" not in found.body
 
 
 async def test_replay_with_the_checks_on_it_still_blocks(monkeypatch):
@@ -185,6 +212,8 @@ async def test_replay_with_the_checks_on_it_still_blocks(monkeypatch):
     [
         {"title": "The retry loop never ends", "decision_required": False},
         {"title": "No recorded decision covers open access", "category": "security"},
+        {"title": "Restore records not covered by any decision", "decision_required": False},
+        {"title": "Missing owner decision crashes the save", "decision_required": False},
     ],
 )
 async def test_a_real_defect_never_becomes_a_note(change):
@@ -219,4 +248,10 @@ def test_no_text_sends_an_agent_to_a_person_for_a_missing_decision():
     for text in texts:
         plain = " ".join(text.split())
         assert "safest reading" in plain and "ask its human" not in plain
+    # A rule that exists already is not such a detail.
+    reply = " ".join(
+        (ROOT / "src/mira/llm/prompts/templates/thread_reply.jinja2").read_text().split()
+    )
+    for plain in (" ".join(texts[1].replace("\\n", " ").split()), reply):
+        assert "an explicit prohibition, stay in force" in plain
     assert "tells the agent to go on" in review_instructions()

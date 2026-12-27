@@ -381,9 +381,10 @@ def submit(
     request: list[dict] = []
     tickets: list[str] = []
     sentences: list[dict] = []
-    # The owner's override makes the check small again.
-    strict = decision_checks.on() and not override
-    candidates = owned if strict else _closest(text, owned)
+    # With the checks on every decision is compared. The owner's override lets the findings pass.
+    every = decision_checks.on()
+    strict = every and not override
+    candidates = owned if every else _closest(text, owned)
     if override:
         check_override.record(reg.db, person, "text_check", ticket.strip() or evidence.session)
         scope = "override"  # The judge still finds what the override never covers.
@@ -399,7 +400,7 @@ def submit(
         return _result_page(job_id, nothing, 0, bytes_left)
     # The judge reads the exact stored words. Only ``_result`` quotes them, to their typist.
     parts = _parts(text, _TEXT_PART_BYTES, _PART_OVERLAP_BYTES)
-    chosen = candidates if strict else candidates[:MAX_DECISIONS]
+    chosen = candidates if every else candidates[:MAX_DECISIONS]
     statements, same = _distinct(chosen)
     payload = {
         "kind": kind,

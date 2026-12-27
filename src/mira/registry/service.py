@@ -3402,7 +3402,7 @@ class Registry:
 
         ``unresolved`` is true only for a conflict that stops work (``action``
         ``stop``, see ``screening``) and that nobody settled. With the decision checks on
-        (``decision_checks``) that is every open conflict. Keep and supersede
+        (``decision_checks``) that is every open conflict that was screened. Keep and supersede
         settle it; defer leaves it open. ``person`` is the caller: their override lets an
         explicit prohibition pass, never a protected one. ``pending_checks``
         names this session's live records whose conflict check the background
@@ -3444,9 +3444,11 @@ class Registry:
                     continue
                 if not self._live_human(target) or not _access.visible(target, access):
                     continue
-                # A link from an earlier release waits for the background recheck.
+                # A link from an earlier release waits for the background recheck, also with
+                # the decision checks on.
+                waits = rel["target_id"] not in screened
                 action, step = screened.get(rel["target_id"], ("ask", "not_screened"))
-                if decision_checks.on() and action != "stop":
+                if decision_checks.on() and not waits:
                     action = "stop"
                 elif action == "note":
                     continue

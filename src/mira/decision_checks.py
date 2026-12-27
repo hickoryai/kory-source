@@ -36,11 +36,13 @@ _KIND = r"(?:recorded|live|past|earlier|existing|human|owner(?:['’]s)?|person(
 _MISSING = re.compile(
     rf"^\W*(?:there\s+is\s+)?no\s+(?:{_KIND}\s+)*{_DECISION}\s+(?:that\s+)?"
     r"(?:covers?|settles?|approves?|asks?\s+for)\b"
-    rf"|^\W*(?:there\s+is\s+)?(?:no|missing)\s+(?:{_KIND}\s+)+{_DECISION}\b"
-    rf"|\bnot\s+covered\s+by\s+(?:an?|any)\s+(?:{_KIND}\s+)*{_DECISION}\b",
+    rf"|^\W*(?:there\s+is\s+)?(?:no|missing)\s+(?:{_KIND}\s+)+{_DECISION}"
+    r"(?:\s+(?:for|on|about|whether)\b|\W*$)"
+    rf"|\b(?:is|are)\s+not\s+covered\s+by\s+(?:an?|any)\s+(?:{_KIND}\s+)*{_DECISION}\W*$",
     re.I,
 )
 
 
 def names_a_missing_decision(title: str) -> bool:
+    """A title that only mentions such a decision, as a defect may, does not count."""
     return bool(_MISSING.search(title))

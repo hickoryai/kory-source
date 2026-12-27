@@ -60,7 +60,15 @@ _LIMIT = re.compile(
     r"this|just|minutes?|hours?|days?|weeks?)\b",
     re.I,
 )
-_LIMITS_THE_LAST = re.compile(r"\s*(?:but|only|just|unless|except|until|till|if|when|once)\b", re.I)
+# A short sentence that only sets a limit for the one after it, such as "For this ticket only."
+_LIMITS_THE_NEXT = re.compile(
+    r"[\s*•-]*(?:for|during|only|unless|except|until|till|if|when|once|today|tonight)\b"
+    r"(?:\s+\S+){0,7}\s*",
+    re.I,
+)
+_COURTESY = re.compile(
+    r"\W*(?:thanks|thank you|thx|please|cheers)(?:\s+(?:a lot|so much))?\W*", re.I
+)
 
 
 def _sentences(text: str) -> list[str]:
@@ -84,24 +92,27 @@ def order(text: str) -> tuple[bool, int]:
 
     Zero minutes is until they turn them on again. A sentence must open with the order, and
     the checks must be what is switched off. A question, a condition, a quote or a remark
-    about it is no order, and neither is one with a limit the server cannot keep.
+    about it is no order, and neither is one with a limit the server cannot keep. The order
+    must also end the message: what follows could limit it or take it back.
     """
     sentences = _sentences(text)
-    for n, sentence in enumerate(sentences):
-        said = sentence.rstrip(".! \n\t")
-        if "?" in said or _DENIES.search(said) or _CONDITION.search(said):
-            continue
-        found = _ORDER.fullmatch(said)
-        if not found or _LIMIT.search(found["more"] or found["next"] or ""):
-            continue
-        if n + 1 < len(sentences) and _LIMITS_THE_LAST.match(sentences[n + 1]):
-            continue
-        if not found["unit"]:
-            return True, 0
-        count = 1 if found["count"].lower() in ("a", "an") else int(found["count"])
-        if count:
-            return True, count * _MINUTES[found["unit"].lower()]
-    return False, 0
+    while sentences and _COURTESY.fullmatch(sentences[-1]):
+        sentences.pop()
+    if not sentences or (len(sentences) > 1 and _LIMITS_THE_NEXT.fullmatch(sentences[-2])):
+        return False, 0
+    said = sentences[-1].rstrip(".! \n\t")
+    if "?" in said or _DENIES.search(said) or _CONDITION.search(said):
+        return False, 0
+    found = _ORDER.fullmatch(said)
+    if not found or _LIMIT.search(found["more"] or found["next"] or ""):
+        return False, 0
+    if not found["unit"]:
+        return True, 0
+    count = 1 if found["count"].lower() in ("a", "an") else int(found["count"])
+    # Of two times, nothing says which one the owner means.
+    if not count or len(re.findall(_FOR_TIME, said, re.I)) > 1:
+        return False, 0
+    return True, count * _MINUTES[found["unit"].lower()]
 
 
 def person_of(actor: Actor) -> str:
@@ -123,22 +134,27 @@ def set_in_chat(
         asked, limit = order(evidence.events[0].text) if len(evidence.events) == 1 else (False, 0)
         if not asked:
             raise Forbidden(
-                "the owner's message does not plainly ask to switch the decision checks off, or it "
-                "sets a limit that cannot be kept. A time such as `for 2 hours` can. The Decisions "
-                "page has the switch too"
+                "the owner's message does not end with a plain order to switch the decision checks "
+                "off, or it sets a limit that cannot be kept. A time such as `for 2 hours` can. "
+                "The Decisions page has the switch too"
             )
         if limit:
             # What the agent passes may shorten the owner's time, never stretch it.
-            minutes = min(minutes, limit) if type(minutes) is int else limit
+            _check_minutes(minutes)
+            minutes = limit if minutes is None else min(minutes, limit)
     return set_switch(db, on, evidence.subject, "chat", minutes=minutes)
+
+
+def _check_minutes(minutes: Any) -> None:
+    if minutes is not None and (type(minutes) is not int or not 0 < minutes <= MAX_MINUTES):
+        raise RegistryError(f"minutes must be a whole number from 1 to {MAX_MINUTES}")
 
 
 def set_switch(db: Any, on: bool, person: str, source: str, *, minutes: Any = None) -> dict:
     """Set ``person``'s switch. ``minutes`` turns the checks back on by itself."""
     if type(on) is not bool:
         raise RegistryError("on must be true or false")
-    if minutes is not None and (type(minutes) is not int or not 0 < minutes <= MAX_MINUTES):
-        raise RegistryError(f"minutes must be a whole number from 1 to {MAX_MINUTES}")
+    _check_minutes(minutes)
     person = wording.identity(person)
     if not person:
         raise Forbidden("no person is named")

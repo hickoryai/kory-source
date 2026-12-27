@@ -61,6 +61,7 @@ def conflict(**extra: Any) -> dict[str, Any]:
         "human_clause": "engineers can edit every app",
         "pr_clause": "does not grant engineers edit on chat-made apps",
         "approval": "none",
+        "screening": LARGE,
     }
     row.update(extra)
     return row
@@ -263,6 +264,7 @@ def test_missing_names_and_legacy_rows_still_read_plainly() -> None:
         "author_kind": "agent",
         "human_clause": "keep the old rule",
         "source_url": LINK,
+        "screening": LARGE,
     }
     text = section([row])
     assert f'Earlier decision: someone (name not recorded): "keep the old rule" ({LINK})' in text
@@ -309,6 +311,8 @@ def test_registry_fills_the_earlier_decision() -> None:
         {"decision_id": "reg_missing", "verdict": "contradicted-without-approval"},
         "not a row",
     ]
+    for row in rows[:4]:
+        row["screening"] = LARGE
     payload = review(rows)
     _add_sources(payload, _Registry({"reg_a": record, "reg_b": agent, "reg_missing": None}))
     assert rows[0]["earlier"] == {
@@ -340,6 +344,7 @@ def test_agent_record_never_prints_a_guessed_person() -> None:
             "verdict": "contradicted-without-approval",
             "behavior": "Editors lose access to every app.",
             "earlier": {"person": "Guessed Name", "quote": "keep the old rule"},
+            "screening": LARGE,
         }
     ]
     payload = review(rows)
@@ -371,9 +376,25 @@ BAD_STEPS: tuple[Any, ...] = (
 
 
 @pytest.mark.parametrize("steps", BAD_STEPS)
-def test_a_row_without_valid_steps_is_only_a_note(steps: Any) -> None:
+def test_a_row_without_valid_steps_never_blocks(steps: Any) -> None:
     printed, findings = format_decisions(review([conflict(screening=steps)]))
-    assert "Decision note (for information, does not block)" in printed and findings == ""
+    assert "blocks the merge" not in printed and findings == ""
+
+
+@pytest.mark.parametrize("steps", BAD_STEPS[:5])
+def test_a_conflict_nobody_screened_is_one_line(steps: Any, monkeypatch) -> None:
+    alone = review([conflict(screening=steps)])
+    mixed = review([conflict(screening=steps), conflict(behavior="B."), addition()])
+    line = "A possible conflict with a past decision was not screened, so it is not shown."
+    assert format_decisions(alone)[0] == f"## Decisions\n\n{line}"
+    text = format_decisions(mixed)[0]
+    assert text.count("Decision note") == 1 and text.endswith("\n\n" + line)
+    if node := shutil.which("node"):
+        script = _load_package()[2]
+        for payload in (alone, mixed):
+            assert _run_node(node, script, payload) == render_stdout(payload)
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
+    assert "blocks the merge until settled" in format_decisions(alone)[0]
 
 
 def parity_payloads() -> list[dict[str, Any]]:
@@ -514,7 +535,6 @@ def test_a_change_a_person_asked_for_prints_no_blocker(extra: dict[str, Any]) ->
         (LARGE, True),
         (PROHIBITION, True),
         (ACCESS_RULE, True),
-        (None, True),
         (SMALL, False),
         ({**ACCESS_RULE, "same_subject": False}, False),
         ({**LARGE, "standing_rule": False}, False),
@@ -522,7 +542,7 @@ def test_a_change_a_person_asked_for_prints_no_blocker(extra: dict[str, Any]) ->
     ],
 )
 def test_only_a_real_and_large_conflict_prints(steps, shown) -> None:
-    row = conflict() if steps is None else conflict(screening=steps)
+    row = conflict(screening=steps)
     text = section([row])
     assert ("Decision note" in text) is shown
     assert ("Smaller ones were screened out." in text) is not shown

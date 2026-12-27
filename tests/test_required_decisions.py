@@ -2254,9 +2254,9 @@ def test_a_departure_that_is_not_protected_or_prohibited_is_a_note(steps: dict |
     payload = _review({**_row("Changes the order.", DECISION), "screening": steps})
     assert required_comments(payload) == []
     section, blockers = format_decisions(payload)
-    # A small one, or one that is no real conflict, does not even print.
+    # Only a real, large one prints.
     printed = "Decision note (for information, does not block)" in section
-    assert blockers == "" and printed is (steps is None or steps is LARGE)
+    assert blockers == "" and printed is (steps is LARGE)
 
 
 def test_a_departure_blocks_once_and_new_behavior_does_not() -> None:

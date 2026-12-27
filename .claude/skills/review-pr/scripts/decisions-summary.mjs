@@ -18,6 +18,8 @@ const CHECKS_ON = (process.env.KORY_SOURCE_DECISION_CHECKS ?? "").trim().toLower
 const BLOCKS = "blocks the merge until settled";
 const NO_EFFECT = "for information, does not block";
 const ONLY_SMALL = "No large decision changes. Smaller ones were screened out.";
+const NOT_SCREENED =
+  "A possible conflict with a past decision was not screened, so it is not shown.";
 const GO_ON = "Next: write it as an assumption in the pull request description and go on.";
 const PROTECTED = new Set(["production_data", "access_control", "secrets"]);
 const VERDICT_WORDS =
@@ -42,11 +44,13 @@ export function formatDecisions(input) {
   const conflicts = [];
   let additions = [];
   let hidden = false;
+  let waiting = false;
   for (const item of input.rows) {
     const row = item && typeof item === "object" && !Array.isArray(item) ? item : {};
     const verdict = oneLine(row.verdict);
     if (CONFLICT_VERDICTS.has(verdict)) {
       if (screenedOut(row)) hidden = true;
+      else if (unscreened(row)) waiting = true;
       else mergeConflict(conflicts, row);
     } else if (NEW_BEHAVIOR_VERDICTS.has(verdict) && isNewBehavior(row)) {
       mergeAddition(additions, row);
@@ -60,8 +64,10 @@ export function formatDecisions(input) {
     ...additions.filter((note) => note.stops).map(additionBlocker),
   ];
   const lines = ["## Decisions", ""];
-  if (notes.length === 0) lines.push(hidden ? ONLY_SMALL : "No decision changes.");
-  else lines.push(notes.join("\n\n"));
+  if (notes.length > 0) lines.push(notes.join("\n\n"));
+  else if (hidden) lines.push(ONLY_SMALL);
+  else if (!waiting) lines.push("No decision changes.");
+  if (waiting) lines.push(lines[lines.length - 1] === "" ? NOT_SCREENED : "\n" + NOT_SCREENED);
   return { section: lines.join("\n"), findings: findings.join("\n\n") };
 }
 
@@ -96,7 +102,7 @@ function stops(row) {
 }
 
 // Whether the steps say that this conflict is not real or not large. Only a real, large one
-// reaches a person. A row without its steps still prints.
+// reaches a person.
 function screenedOut(row) {
   if (CHECKS_ON) return false;
   const steps = field(row.screening);
@@ -107,6 +113,18 @@ function screenedOut(row) {
     steps.protected === "none" && steps.prohibits_exact_action === false &&
     Array.isArray(steps.stakes) && steps.stakes.length === 0
   );
+}
+
+// Whether the steps do not show that this conflict is real and large. One line says so.
+function unscreened(row) {
+  if (CHECKS_ON || screenedOut(row)) return false;
+  const steps = field(row.screening);
+  const real =
+    steps.same_subject === true && steps.standing_rule === true && steps.both_hold === false;
+  const large =
+    PROTECTED.has(steps.protected) || steps.prohibits_exact_action === true ||
+    (Array.isArray(steps.stakes) && steps.stakes.length > 0);
+  return !(real && large);
 }
 
 function mergeConflict(notes, row) {

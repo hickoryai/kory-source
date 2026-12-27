@@ -1139,6 +1139,7 @@ def test_a_named_model_outranks_the_plain_agent_label():
     plain = {"kind": "agent"}
     model = plain | {"model": "Example Model"}
     person = {"kind": "person", "person": "Example Person"}
+    steps = {"same_subject": True, "standing_rule": True, "both_hold": False, "stakes": ["money"]}
     for verdict in ("contradicted-without-approval", "extrapolates"):
         for choosers, shown in (
             ([plain, model], "(Example Model)"),
@@ -1147,7 +1148,8 @@ def test_a_named_model_outranks_the_plain_agent_label():
             ([model, person], "Example Person"),
             ([person, model], "Example Person"),
         ):
-            rows = [{"verdict": verdict, "behavior": "B", "chosen_by": who} for who in choosers]
+            row = {"verdict": verdict, "behavior": "B", "screening": steps}
+            rows = [row | {"chosen_by": who} for who in choosers]
             given = json.dumps({"mode": "review", "registry": "ok", "rows": rows})
             run = {"input": given, "capture_output": True, "text": True}
             assert shown in subprocess.run(["node", script], **run).stdout, (verdict, choosers)
