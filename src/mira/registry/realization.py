@@ -111,8 +111,8 @@ def _roadmap_pull(registry: Any, repo: str, payload: dict[str, Any]) -> None:
     head = pr.get("head") or {}
     head_repo = (head.get("repo") or {}).get("full_name") or ""
     number = pr.get("number")
-    if not repo or not isinstance(number, int):
-        return
+    if not repo or not head_repo or not isinstance(number, int):
+        return  # With no head repository there is no saying whether it is a fork.
     if head_repo.lower() != repo.lower():
         try:
             roadmap_signals.observe_fork(registry.db, registry.clock(), repo, number)

@@ -324,6 +324,13 @@ roadmap write: it is put by and linked by the next one, at the latest the hourly
 job. A link made by editing a ticket is picked up
 by the next hourly job.
 
+A pull request counts only once the webhook has shown it is from this repository,
+so a repository needs the GitHub App. A merge report links a session only when
+its `pr` names that pull request; a session with no `repo` must give the full URL.
+
+`KORY_SOURCE_ROADMAP_SIGNALS=off` turns these signals off: status follows tickets
+only. Facts are still recorded and count when it is on again.
+
 These signals never record a user test, a proof or a measured value, so they
 never set In use or Met.
 

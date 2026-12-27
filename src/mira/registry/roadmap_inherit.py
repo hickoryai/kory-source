@@ -8,6 +8,7 @@ means: add a new way of linking work to it.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Iterable
 
@@ -20,12 +21,18 @@ _NAME = r"[A-Za-z0-9._:-]+/[A-Za-z0-9._:-]+"
 _MARKER = re.compile(rf"(?im)^[ \t]*Roadmap-Item:[ \t]*`?({_NAME})`?[ \t]*\r?$")
 
 
+def signals_enabled() -> bool:
+    return os.environ.get("KORY_SOURCE_ROADMAP_SIGNALS", "").strip().lower() not in ("0", "off")
+
+
 def marked_items(text: str) -> set[str]:
     return set(_MARKER.findall(text or ""))
 
 
 def marked_work(db: RegistryDB) -> dict[str, set[str]]:
     """Ticket work id -> the items its body names."""
+    if not signals_enabled():
+        return {}
     found = db.execute(
         "SELECT id, body FROM registry_work WHERE LOWER(body) LIKE ? AND status <> 'retired'",
         ["%roadmap-item:%"],

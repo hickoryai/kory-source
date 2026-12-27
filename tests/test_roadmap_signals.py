@@ -200,7 +200,8 @@ def test_a_fork_pull_request_is_ignored(lib):
 def test_a_merge_report_links_by_its_sessions(lib):
     net = AgentNetwork(lib.db, clock=lib.clock)
     who = Actor("agent", "box-1", owner="pat@example.com")
-    said = net.register(who, {"roadmap_item": NAME, "repo": REPO})
+    said = net.register(who, {"roadmap_item": NAME, "repo": REPO, "pr": "#12"})
+    pull(lib, 12, branch="tidy")
     observe_merge(
         {
             "repo": REPO,
@@ -325,7 +326,9 @@ def test_a_full_merge_sha_replaces_a_reported_short_one(lib):
     assert shipped_at(lib) == at("2031-04-19")
 
 
-def reported_merge(reg, number=12, *sessions) -> None:
+def reported_merge(reg, number=12, *sessions, seen=True) -> None:
+    if seen:
+        pull(reg, number, branch="tidy")
     observe_merge(
         {
             "repo": REPO,
@@ -464,7 +467,7 @@ def test_register_and_renew_return_while_the_lock_is_held(lib):
 @pytest.mark.parametrize(
     ("pr", "linked"),
     [
-        ("#12", True),
+        ("#12", False),
         (f"https://github.com/{REPO}/pull/12", True),
         ("https://github.com/example/other/pull/12", False),
         ("", False),
@@ -501,6 +504,79 @@ def test_a_new_repository_does_not_take_over_a_bare_number(lib):
 def test_another_sessions_link_does_not_drop_a_reported_session(lib):
     first = session(lib, roadmap_item=NAME, repo=REPO, pr="#12")
     second = session(lib, roadmap_item="library/dl-shelf", repo=REPO)
+    net = AgentNetwork(lib.db, clock=lib.clock)
+    net.renew(Actor("agent", "box-1", owner="pat@example.com"), {**second, "pr": "#12"})
+    lib.db.execute("DELETE FROM roadmap_pr_refs WHERE ref = 'library/dl-shelf'")
     reported_merge(lib, 12, first["session_id"], second["session_id"])
     for key in (ITEM, "dl-shelf"):
         assert [p["number"] for p in view_of(lib).pulls[key]] == [12]
+
+
+def test_a_merge_report_alone_ships_nothing(lib):
+    held = session(lib, roadmap_item=NAME, repo=REPO, pr="#12")
+    deploy(lib, SHA)
+    reported_merge(lib, 12, held["session_id"], seen=False)
+    assert shipped_at(lib) == 0
+    pull(lib, 12, head="someone/library")
+    roadmap_signals.settle(lib.db, lib.clock())
+    assert shipped_at(lib) == 0
+
+
+def test_an_event_with_no_head_repository_does_not_mark_a_fork(lib):
+    link(lib)
+    observe_github(
+        "pull_request",
+        {
+            "action": "opened",
+            "repository": {"full_name": REPO},
+            "pull_request": {"number": 7, "head": {"ref": "x", "repo": None}, "state": "open"},
+        },
+        registry=lib,
+    )
+    pull(lib)
+    assert [p["number"] for p in view_of(lib).pulls[ITEM]] == [7]
+
+
+def test_a_newer_open_snapshot_reopens_before_the_reopen_arrives(lib):
+    link(lib)
+    early, later = "2031-04-01T00:00:00Z", "2031-04-02T00:00:00Z"
+    pull(lib, action="closed", closed=True, updated=early)
+    pull(lib, action="synchronize", updated=later)
+    assert [p["state"] for p in view_of(lib).pulls[ITEM]] == ["open"]
+
+
+def test_a_report_put_by_while_settling_is_read_before_the_stamp(lib, monkeypatch):
+    link(lib)
+    pull(lib)
+    pull(lib, 8, branch="tidy")
+    real, queued = roadmap_signals.links, []
+
+    def racing(db, *args, **kwargs):
+        found = real(db, *args, **kwargs)
+        if not queued:
+            queued.append(True)
+            db.execute(
+                "INSERT INTO roadmap_pending_links (id, item, ticket, repo, pr, linked_at) "
+                "VALUES ('p', ?, '', ?, '#8', 0)",
+                [NAME, REPO],
+            )
+        return found
+
+    monkeypatch.setattr(roadmap_signals, "links", racing)
+    merge(lib)
+    deploy(lib, SHA)
+    assert shipped_at(lib) == 0
+
+
+def test_the_switch_leaves_status_to_tickets(lib, monkeypatch):
+    monkeypatch.setenv("KORY_SOURCE_ROADMAP_SIGNALS", "off")
+    link(lib)
+    session(lib, roadmap_item=NAME, repo=REPO)
+    pull(lib)
+    merge(lib)
+    deploy(lib, SHA)
+    assert state(lib).state == roadmap_state.BRIEFED
+    assert shipped_at(lib) == 0
+    monkeypatch.delenv("KORY_SOURCE_ROADMAP_SIGNALS")
+    roadmap_signals.settle(lib.db, lib.clock())
+    assert state(lib).state == roadmap_state.SHIPPED
