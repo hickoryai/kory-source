@@ -316,12 +316,22 @@ class ImportWorkStore:
                 return self._lease(row, body)
 
     def _erase(self, row: dict, body: dict, code: str) -> None:
-        """End work that no worker may get. Only what ``admitted`` reads stays of its body."""
+        """End work that no worker may get. Only what ``admitted`` reads stays of its body.
+
+        Its waiter may have ended it meanwhile. The text goes then too, and that reason stays.
+        """
         kept = ("model", "allow_model_fallback", "requested_model")
         self.db.execute(
-            "UPDATE registry_import_work SET state = 'failed', error_code = ?, body_json = ? "
-            "WHERE id = ? AND state = 'pending'",
-            (code, json.dumps({key: body[key] for key in kept if key in body}), row["id"]),
+            # MySQL sets the columns in this order, so ``state`` is last.
+            "UPDATE registry_import_work SET body_json = ?, result_json = '{}', "
+            "error_code = CASE WHEN state = 'pending' THEN ? ELSE error_code END, state = 'failed' "
+            "WHERE id = ? AND state IN ('pending', 'failed') AND attempt = ?",
+            (
+                json.dumps({key: body[key] for key in kept if key in body}),
+                code,
+                row["id"],
+                row["attempt"],
+            ),
         )
 
     def _lease(self, row: dict, body: dict) -> dict | None:

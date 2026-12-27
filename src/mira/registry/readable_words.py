@@ -149,7 +149,7 @@ class Reader:
     def _own(self, kept: _Kept, ids: list[str], infos: dict[str, Any], stamps: dict) -> dict:
         """Answers for decisions that hold this reader's own words."""
         redactor = _wording.Redactor(self.db, self.viewer, index=self.runs)
-        who = self.viewer.identities
+        who = (self.viewer.identities, self.viewer.is_agent)
         with _LOCK:
             known = {i: kept.own.get((who, i)) for i in ids}
         out = self._unchanged(known, stamps)

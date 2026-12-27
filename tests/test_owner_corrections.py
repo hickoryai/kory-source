@@ -406,6 +406,32 @@ def test_a_claim_does_not_revive_work_whose_waiter_ended(reg, monkeypatch):
     assert (row["state"], row["error_code"], row["attempt"]) == ("failed", "waiter_ended", 0)
 
 
+def test_text_made_personal_is_erased_also_when_its_waiter_ended(reg, monkeypatch):
+    store, work_id, pair = _queued_pair(reg)
+
+    def both():
+        reg.db.execute(
+            "UPDATE registry_import_work SET state = 'failed', error_code = 'waiter_ended'"
+        )
+        _make_personal(reg, pair[0])
+
+    _while_waiting(reg, monkeypatch, both)
+    assert store.claim() is None
+    row = store.get(work_id)
+    assert (row["state"], row["error_code"]) == ("failed", "waiter_ended")
+    assert row["body_json"] == '{"model": "m-1"}'
+
+
+def test_a_refused_retry_keeps_nothing_of_the_first_answer(reg):
+    store, work_id, pair = _queued_pair(reg)
+    assert store.answer(store.claim()["work_id"], {"error": "timeout", "detail": "slow seat"})
+    assert store.get(work_id)["state"] == "pending"
+    _make_personal(reg, pair[0])
+    assert store.claim() is None
+    row = store.get(work_id)
+    assert (row["error_code"], row["result_json"]) == ("became_personal", "{}")
+
+
 def test_a_claim_that_meets_a_held_decision_leaves_the_work_for_later(reg, monkeypatch):
     store, work_id, _ = _queued_pair(reg)
 

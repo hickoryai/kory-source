@@ -393,6 +393,28 @@ def test_evidence_that_began_in_a_personal_decision_is_not_opened_by_a_shared_li
     assert rest(client, "GET", url, None, OWNER).status_code == 200
 
 
+def test_a_quote_that_approved_a_personal_change_is_private(world):
+    """Its stored source is named by session, not by the decision."""
+    from mira.registry.decision_evidence import SignedInSessionQuote
+
+    reg, client = world["reg"], client_of(world["reg"])
+    old, new = (put(reg, f"Reports {n}", scope="personal")["id"] for n in "ab")
+    quote = SignedInSessionQuote("sess-1", OWNER, "Replace my first reports preference.")
+    assert reg.supersede(new, old, PERSON, mine(), owner=quote)["applied"]
+    found = {
+        row[0]
+        for row in reg.db.execute(
+            "SELECT evidence_id FROM registry_source_revisions WHERE source_type = ?",
+            ("signed_in_session_quote",),
+        )
+    }
+    assert found
+    for evidence_id in found:
+        url = f"/api/registry/evidence/{evidence_id}"
+        assert rest(client, "GET", url, None).status_code == 404
+        assert rest(client, "GET", url, None, OWNER).status_code == 200
+
+
 def test_a_plan_check_treats_a_cited_personal_decision_as_missing(world):
     from mira.registry import text_checks
     from mira.registry.decision_evidence import Evidence
