@@ -230,6 +230,8 @@ async def test_a_real_defect_never_becomes_a_note(change):
         "The job deletes the row before the export is confirmed.",
         "The endpoint requires admin approval.",
         "Get requests are retried three times.",
+        "Stop events are emitted for approval workflows.",
+        "Stop retrying failed requests for owner approval.",
     ],
 )
 @pytest.mark.parametrize(
@@ -240,6 +242,7 @@ async def test_a_real_defect_never_becomes_a_note(change):
         "Do not merge this yet.",
         "Do not proceed without approval.",
         "Hold this work pending a decision.",
+        "Stop until a person approves.",
         "The owner must decide first.",
         "Wait until a person approves it.",
     ],
@@ -248,7 +251,7 @@ async def test_a_note_drops_only_the_request(fact, request_):
     [found] = await review({**UNDECIDED, "body": f"{request_}\n{fact}"})
     assert fact in found.body
     asked = ("owner", "merge", "approves", "proceed", "pending")
-    assert not [word for word in asked if word in found.body]
+    assert not [word for word in asked if word in found.body.replace(fact, "")]
 
 
 def test_new_behavior_no_decision_covers_is_a_note_that_says_go_on():

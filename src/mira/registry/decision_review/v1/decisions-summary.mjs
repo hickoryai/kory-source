@@ -42,7 +42,7 @@ const NO_PLACE = "the pull request as a whole";
 
 export function formatDecisions(input) {
   if (!isReview(input)) return { section: UNCHECKED, findings: "" };
-  const conflicts = [];
+  let conflicts = [];
   let additions = [];
   let hidden = false;
   let waiting = false;
@@ -57,6 +57,9 @@ export function formatDecisions(input) {
       mergeAddition(additions, row);
     }
   }
+  // One note per change. A conflict that no longer blocks never hides new behavior that does.
+  const blocking = new Set(additions.filter((note) => note.stops).map((note) => note.key));
+  conflicts = conflicts.filter((note) => note.stops || !blocking.has(note.key));
   const taken = new Set(conflicts.map((note) => note.key));
   additions = additions.filter((note) => !taken.has(note.key));
   const notes = [...conflicts.map(conflictNote), ...additions.map(additionNote)];

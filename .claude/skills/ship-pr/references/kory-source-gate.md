@@ -70,8 +70,8 @@ does not wake for them:
   `Contradicts what a human said`, or one that says `FYI — for the author`.
 - **A finding that opens with `HUMAN ATTENTION:`**.
 
-Apply the owner's recorded rules and fix what you can. For a detail that no decision covers,
-take the safest reading, write it as an assumption in the PR body and go on. Do
+Apply the owner's recorded rules and fix what you can. When such a row names a detail that no decision
+covers, take the safest reading, write it as an assumption in the PR body and go on. Do
 not push only to clear such a row, and never ask a person to reply to the bot.
 
 A note is information. A change that departs from a decision, and behavior nobody asked for,

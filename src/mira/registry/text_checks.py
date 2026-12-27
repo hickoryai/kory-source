@@ -57,6 +57,7 @@ _REPLY_OVERHEAD_BYTES = 1_000
 _TEXT_PART_BYTES = 32_000
 _DECISION_BATCH_BYTES = 12_000
 _PART_OVERLAP_BYTES = 512
+_REPLACEMENT_BYTES = 6_000
 _WORK_ID = re.compile(r"wrk_([0-9a-f]+)_([0-9a-f]+|s|r)")
 _PRIVATE = """
 The statements are people's exact words. Quote them only in this answer. Anywhere else, name a
@@ -76,8 +77,10 @@ submitted text does what the decision's own words or reason rule out, answer non
 Return a JSON object keyed by decision ID. Use {"relation":"none"} for compatible decisions.
 For a contradiction also include "new_clause" and "existing_clause" as exact quotes from the two
 statements, and "confidence" as a number from zero to one. Include every decision ID.
-"dates" says when each decision was made. When a later decision in this JSON itself asks for what
-the text does, name it as "newer_id" beside the clauses. Never name one that only shares the topic.
+"dates" says when each decision was made. "replacements", when given, holds decisions of the same
+person on this text's own ticket, each with its date. When one of them is later than the
+contradicted decision and itself asks for what the text does, name its ID as "newer_id" beside the
+clauses. Never name one that only shares the topic, or an ID that is not in "replacements".
 """
     + screening.STEPS
     + _PRIVATE
@@ -185,15 +188,34 @@ def _distinct(candidates: list[dict]) -> tuple[dict[str, str], dict[str, list[st
     return {decision_id: statement for statement, decision_id in first.items()}, same
 
 
-def _batch_bytes(parts: list[str]) -> int:
-    """How many bytes of decisions fit in one reply beside the text.
+def _replacements(owned: list[dict], ticket: str) -> dict[str, dict]:
+    """The person's decisions on this ticket, newest first: only these can replace an older one.
+
+    Every comparison shows them, whichever batch or copy the older one is in. One that does
+    not fit is left out, so it settles nothing.
+    """
+    found: dict[str, dict] = {}
+    used = 0
+    for row in reversed(owned):
+        if not ticket or (row["ticket"] or "").upper() != ticket.upper():
+            continue
+        entry = {"at": row["decided_at"] or row["created_at"], "text": _statement(row)}
+        size = _json_size(json.dumps({row["id"]: entry}, ensure_ascii=False))
+        if used + size <= _REPLACEMENT_BYTES:
+            found[row["id"]] = entry
+            used += size
+    return found
+
+
+def _batch_bytes(parts: list[str], shown: int = 0) -> int:
+    """How many bytes of decisions fit in one reply beside the text and ``shown`` other bytes.
 
     Long text leaves little room. Its tasks keep the full batch and are read in
     fragments, which takes fewer calls than many small batches.
     """
     # A prompt is JSON inside JSON.
     text = max(_json_size(json.dumps(part, ensure_ascii=False)) for part in parts)
-    room = _REPLY_BYTES - _REPLY_OVERHEAD_BYTES - _json_size(_INSTRUCTIONS) - text
+    room = _REPLY_BYTES - _REPLY_OVERHEAD_BYTES - _json_size(_INSTRUCTIONS) - text - shown
     full = _DECISION_BATCH_BYTES
     return min(room, full) if room >= full // 2 else full
 
@@ -402,18 +424,16 @@ def submit(
     parts = _parts(text, _TEXT_PART_BYTES, _PART_OVERLAP_BYTES)
     chosen = candidates if every else candidates[:MAX_DECISIONS]
     statements, same = _distinct(chosen)
+    replacements = _replacements(owned, ticket.strip())
+    shown = _json_size(json.dumps(replacements, ensure_ascii=False))
     payload = {
         "kind": kind,
         "parts": parts,
-        "batches": _batches(statements, _batch_bytes(parts)),
+        "batches": _batches(statements, _batch_bytes(parts, shown)),
         "same": same,
         "decisions": {row["id"]: [row["author"], row["source_url"]] for row in chosen},
         "dates": {row["id"]: row["decided_at"] or row["created_at"] for row in chosen},
-        "same_ticket": [
-            row["id"]
-            for row in chosen
-            if row["ticket"] and row["ticket"].upper() == ticket.strip().upper()
-        ],
+        "replacements": replacements,
         "left_out": len(owned) - len(chosen),
         "ticket": ticket.strip(),
         "session": evidence.session,
@@ -451,7 +471,9 @@ def _fault(problems: Iterable[str]) -> dict:
     return {"fault": "; ".join(problems[:5]) + more}
 
 
-def _verdicts(raw: str, before: dict, *, part: str, batch: dict[str, str]) -> dict:
+def _verdicts(
+    raw: str, before: dict, *, part: str, batch: dict[str, str], replacements: dict[str, dict]
+) -> dict:
     """The valid verdicts, added to those of the task's earlier answers."""
     try:
         answer = json.loads(raw)
@@ -470,8 +492,10 @@ def _verdicts(raw: str, before: dict, *, part: str, batch: dict[str, str]) -> di
             if verdict["relation"] != "none":
                 given = answer[decision_id]
                 verdict["screening"] = screening.read(given.get("screening"))
-                newer = given.get("newer_id")
-                verdict["newer_id"] = newer if newer in batch and newer != decision_id else ""
+                newer = str(given.get("newer_id") or "")
+                # The same words said again replace nothing.
+                again = replacements.get(newer, {"text": statement})["text"] == statement
+                verdict["newer_id"] = "" if again else newer
         except ValueError as exc:
             # The judge changed its answer, so the earlier one no longer stands.
             verdicts.pop(decision_id, None)
@@ -598,7 +622,8 @@ def _prepare_answer(
         else:
             batch_index = int(match[2], 16)
             part, batch = payload["parts"][index], payload["batches"][batch_index]
-            judge = partial(_verdicts, part=part, batch=batch)
+            replacements = payload.get("replacements", {})
+            judge = partial(_verdicts, part=part, batch=batch, replacements=replacements)
             work_id = f"wrk_{index:x}_{batch_index:x}"
     except (IndexError, ValueError):
         raise NotFound("no such text check work item") from None
@@ -790,13 +815,21 @@ def _tasks(payload: dict) -> Iterator[tuple[str, Callable[[], str]]]:
         }
         return _SCOPE_INSTRUCTIONS + body(part, request=request)
 
+    def when(at: float) -> str:
+        return datetime.fromtimestamp(at, UTC).isoformat(timespec="seconds")
+
     def compare(part: str, batch: dict[str, str]) -> str:
-        dates = {
-            key: datetime.fromtimestamp(payload["dates"][key], UTC).isoformat(timespec="seconds")
-            for key in batch
-            if key in payload.get("dates", {})
+        made = payload.get("dates", {})
+        shown: dict[str, dict] = {
+            "decisions": batch,
+            "dates": {key: when(made[key]) for key in batch if key in made},
         }
-        return _INSTRUCTIONS + body(part, decisions=batch, dates=dates)
+        if replacements := payload.get("replacements"):
+            shown["replacements"] = {
+                key: {"date": when(entry["at"]), "text": entry["text"]}
+                for key, entry in replacements.items()
+            }
+        return _INSTRUCTIONS + body(part, **shown)
 
     for work_id, part, batch in _comparisons(payload):
         yield work_id, partial(compare, part, batch)
@@ -1126,13 +1159,9 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
 def _screened(reg: Registry, payload: dict, existing_id: str, verdict: dict) -> screening.Outcome:
     """How one conflict ends. A newer decision of the same person on this ticket settles it."""
     newer = verdict.get("newer_id", "")
-    dates, authors = payload.get("dates", {}), payload["decisions"]
-    if not (
-        newer in payload.get("same_ticket", ())
-        and dates[newer] > dates.get(existing_id, math.inf)
-        and wording.identity(authors[newer][0]) == wording.identity(authors[existing_id][0])
-    ):
-        newer = ""
+    # Every decision of a check is one person's (``text_check_candidates``).
+    replacement = payload.get("replacements", {}).get(newer)
+    later = bool(replacement) and replacement["at"] > payload["dates"].get(existing_id, math.inf)
     said = screening.answered(
         reg.db,
         existing_id,
@@ -1143,7 +1172,7 @@ def _screened(reg: Registry, payload: dict, existing_id: str, verdict: dict) -> 
     steps = verdict.get("screening") or {}
     held = steps.get("protected") != "none" or steps.get("prohibits_exact_action")
     # A judge's reading of a newer decision settles only an ordinary conflict.
-    replaced = bool(newer) and not held
+    replaced = later and not held
     ends = screening.settled if replaced else screening.screen
     override = payload.get("override", False)
     return ends(verdict.get("screening"), replaced=replaced, override=override, **said)

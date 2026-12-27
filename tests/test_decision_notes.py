@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from mira.registry import review_decisions
 from mira.registry.review_decisions import (
     _add_sources,
     _load_package,
@@ -461,6 +462,7 @@ def parity_payloads() -> list[dict[str, Any]]:
             review([conflict(screening=steps, passed=True), addition(passed=True)])
             for steps in (ACCESS_RULE, PROHIBITION, LARGE)
         ),
+        review([conflict(passed=True), addition(behavior=conflict()["behavior"])]),
         review([]),
         {"mode": "review", "registry": "unreachable", "rows": []},
     ]
@@ -564,3 +566,19 @@ def test_new_behavior_blocks_unless_the_switch_is_off(monkeypatch, value, blocks
     assert ("🛑" in render_stdout(payload)) is blocks
     if shutil.which("node"):
         assert ("🛑" in _node_stdout(payload)) is blocks
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_a_settled_conflict_hides_no_new_behavior_that_blocks(monkeypatch, passed) -> None:
+    monkeypatch.delenv("KORY_SOURCE_DECISION_CHECKS")
+    same = {"behavior": "Backups go after one day."}
+    old = conflict(file_anchor="app/old.py", passed=passed, **same)
+    payload = review([old, addition(file_anchor="app/new.py", **same)])
+    printed = [render_stdout(payload)]
+    if shutil.which("node"):
+        printed.append(_node_stdout(payload))
+    place = "app/new.py" if passed else "app/old.py"
+    for text in printed:
+        assert text.count("\u2139") == 1 and text.count("🛑") == 1 and f"\n{place}\n" in text
+    [found] = review_decisions.required_comments(payload)
+    assert ("New behavior" in found.title) is passed

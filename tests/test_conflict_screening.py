@@ -155,6 +155,40 @@ async def test_a_persons_newest_word_wins(reg):  # noqa: F811
     assert reg.get(newer)["status"] == "recorded"
 
 
+async def test_a_newer_word_counts_from_any_batch_and_copy(reg, monkeypatch):  # noqa: F811
+    # With the checks on the oldest copy of a statement stands for all of them.
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
+    monkeypatch.setattr("mira.registry.text_checks._DECISION_BATCH_BYTES", 40)
+    old = await record(reg)
+    other = await record(reg, body="Backups go after one day.", ticket="ENG-8")
+    newer = await record(reg, body="Backups go after one day.", ticket="ENG-7")
+    args = {"session": SESSION, "text": PLAN, "ticket": "ENG-7"}
+    job = submit(reg, args, AGENT, Evidence(SESSION, OWNER.sub, ()), DENIED)
+    batches = {}
+    while job["state"] != "succeeded":
+        [item, *_] = job["pending_work"]
+        shown = prompt(item)
+        batches[tuple(shown["decisions"])] = shown
+        # Every comparison shows this ticket's own decision, and no other copy of it.
+        assert list(shown["replacements"]) == [newer]
+        assert "Backups go after one day." in shown["replacements"][newer]["text"]
+        answers = {key: {"relation": "none", "confidence": 0.9} for key in shown["decisions"]}
+        if old in answers:
+            answers[old] = {**reverse(), "screening": LARGE, "newer_id": newer}
+        job = complete(reg, job, [respond(item, answers)])
+    assert set(batches) == {(old,), (other,)}
+    check = job["decision_check"]
+    assert check["contradictions"] == []
+    assert [note["step"] for note in check["notes"]] == ["newer_word"]
+
+
+async def test_the_same_words_said_again_replace_nothing(reg):  # noqa: F811
+    old = await record(reg)
+    again = await record(reg, ticket="ENG-7")
+    check = await _check(reg, LARGE, newer_id=again, ticket="ENG-7")
+    assert {row["decision_id"] for row in check["contradictions"]} == {old, again}
+
+
 async def test_a_newer_word_must_be_newer(reg):  # noqa: F811
     newer = await record(reg, body="Backups go after one day.", ticket="ENG-7")
     older = await record(reg)

@@ -71,8 +71,9 @@ Each round:
 1. **Read the gate of this head**, with the review body and all inline findings. "No
    inline findings" is not "no findings". CI green is not review clean.
 2. **Sort the findings.** A Blocker blocks. A Warning gets one fix cycle. Fix nits and
-   clear bugs. For a design detail that no decision covers, take the safest
-   reading, write it as an assumption in the PR body and go on. A Blocker for a change
+   clear bugs. When a finding that does not block names a design detail that no
+   decision covers, take the safest reading, write it as an assumption in the PR body and
+   go on. A Blocker for a change
    that departs from a decision, or for behavior nobody asked for, stays until you remove
    the change or cite a person's live decision on it. Any other decision note is
    information: do not hold the PR or ask the user for it. A `HUMAN ATTENTION:` finding never

@@ -1160,6 +1160,9 @@ def _notes(rows: list[Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]
                 _merge_conflict(conflicts, row)
         elif verdict in _NEW_BEHAVIOR_VERDICTS and _is_new_behavior(row):
             _merge_addition(additions, row)
+    # One note per change. A conflict that no longer blocks never hides new behavior that does.
+    blocking = {note["key"] for note in additions if note["stops"]}
+    conflicts = [note for note in conflicts if note["stops"] or note["key"] not in blocking]
     taken = {note["key"] for note in conflicts}
     return conflicts, [note for note in additions if note["key"] not in taken]
 

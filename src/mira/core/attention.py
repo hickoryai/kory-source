@@ -107,13 +107,19 @@ _LABEL = re.compile(r"^(?:[\s>*_`#-]*HUMAN ATTENTION\s*:[\s*_`]*)+", re.I)
 # A sentence that sends the agent to a person, or holds the merge. A fact about the code stays.
 _PERSON = r"(?:owner|human|person|people|someone|somebody|maintainers?|admins?)"
 _RULES = r"(?:decid|approv|confirm|answer|choos|agree)"
+_GOES = r"proceed|continue|go\s+on|go\s+ahead|start|begin|build|implement|ship|deploy|release"
+# The work itself. "Stop retrying failed requests" is a fix, not a hold.
+_WORK = (
+    r"(?:(?:on|with|all|any|this|that|the|further|your)\s+)*"
+    r"(?:work|changes?|pr|pull\s+request|implementation|task|fix|it|this|here)"
+)
 _HOLDS = re.compile(
     r"^\W*(?:please\s+)?(?:"
     r"(?:ask|check\s+with|wait\s+(?:for|until)|get|obtain|request|confirm\s+with|have|let)\b.*"
     rf"\b(?:{_PERSON}|decision|approval|ruling|answer|sign-?off)\b"
     r"|(?:hold|stop|pause|block|do\s+not|don['’]t)\b.*\bmerg"
-    r"|(?:hold|stop|pause|block|(?:do\s+not|don['’]t)\s+(?:proceed|continue|go\s+on|start|begin|"
-    r"build|implement|ship|deploy|release))\b.*\b(?:until|without|before|pending|for)\b.*"
+    rf"|(?:hold|stop|pause|block|(?:do\s+not|don['’]t)\s+(?:{_GOES}))(?:\s+off)?(?:\s+{_WORK})?"
+    rf"\s+(?:until|without|before|pending|for)\b.*"
     rf"\b(?:{_PERSON}|decision|approval|ruling|answer|sign-?off)\b)"
     rf"|\b(?:before|until)\b.*\b(?:merg|{_PERSON}\s+{_RULES})"
     rf"|\b{_PERSON}\s+(?:must|should|needs?\s+to|has\s+to)\s+(?:first\s+)?{_RULES}",
