@@ -757,7 +757,7 @@ class _Place(NamedTuple):
     known: str
     lost: bool
     past: tuple[str, tuple[str, ...]]
-    skipped_move: bool = False
+    move_succeeded: bool | None = None
 
 
 class _StepState:
@@ -768,7 +768,8 @@ class _StepState:
         self.certain = _Folders(cwd)
         self.pasts: dict[tuple[int, ...], tuple[str, tuple[str, ...]]] = {(): (UNKNOWN, ())}
         self.starts: dict[int, str] = {}
-        self.skipped_moves: set[tuple[int, ...]] = set()
+        self.move_status: dict[tuple[int, ...], bool] = {}
+        self.resume_at = 0
         if place:
             self.certain.known[()] = (place.known, False, False)
             self.certain.lost[()] = place.lost
@@ -786,17 +787,18 @@ class _StepState:
             self.certain.known.copy(),
             self.certain.lost.copy(),
         )
-        state.skipped_moves = self.skipped_moves.copy()
+        state.move_status = self.move_status.copy()
         return state
 
-    def key(self) -> tuple[tuple, ...]:
+    def key(self) -> tuple:
         return (
             tuple(self.folders.items()),
             tuple(self.pasts.items()),
             tuple(self.starts.items()),
             tuple(self.certain.known.items()),
             tuple(self.certain.lost.items()),
-            tuple(sorted(self.skipped_moves)),
+            tuple(sorted(self.move_status.items())),
+            self.resume_at,
         )
 
     def end(self) -> _Place:
@@ -806,7 +808,7 @@ class _StepState:
             self.certain.known[()][0],
             self.certain.lost[()],
             self.pasts[()],
-            () in self.skipped_moves,
+            self.move_status.get(()),
         )
 
 
@@ -931,6 +933,26 @@ def _eval_cd_paths(words: list[str], path: str, *, stable_directories: bool) -> 
     return (path,) if logical == physical else (logical, physical)
 
 
+def _after_pipeline(commands: list[Command], index: int) -> int:
+    """Find the next command outside the conditionally executed pipeline or block."""
+    first = commands[index]
+    subshell = None
+    for next_index in range(index + 1, len(commands)):
+        following = commands[next_index]
+        if following.group[: len(first.group)] != first.group:
+            return next_index
+        if following.outer in ("|", "|&") and len(following.group) > len(first.group):
+            subshell = following.group[: len(first.group) + 1]
+        if subshell is not None and following.group[: len(subshell)] == subshell:
+            continue
+        if following.depth > first.depth:
+            continue
+        if following.before in ("|", "|&"):
+            continue
+        return next_index
+    return len(commands)
+
+
 def _steps(
     text: str,
     cwd: str,
@@ -960,8 +982,29 @@ def _steps(
         directory_used = directory_used or last_target.get(command.group, -1) > index
         concurrent = command.background or command.in_pipeline
         successors: list[_StepState] = []
+        skip_until = None
         for state in states:
             successors.append(state)
+            if index < state.resume_at:
+                continue
+            state.resume_at = 0
+            status = state.move_status.get(command.group)
+            if (
+                budget is not None
+                and directory_used
+                and (
+                    (command.before == "&&" and status is False)
+                    or (command.before == "||" and status is True)
+                )
+            ):
+                # Keep the original interpretation as well as the short-circuited one.
+                budget.fork()
+                bypassed = state.fork()
+                if skip_until is None:
+                    skip_until = _after_pipeline(commands, index)
+                bypassed.resume_at = skip_until
+                successors.append(bypassed)
+            state.move_status.pop(command.group, None)
             found.extend(
                 _read_step(
                     command,
@@ -1019,10 +1062,6 @@ def _read_step(
 ) -> list[Step]:
     folders, certain, pasts, starts = state.folders, state.certain, state.pasts, state.starts
     group = command.group
-    if command.before != "&&":
-        state.skipped_moves.discard(group)
-    # A skipped wrapper can fail, preventing the next move in an && list from running.
-    may_skip = group in state.skipped_moves
     while group not in folders:
         group = group[:-1]
     folder = starts.get(id(command), folders[group])
@@ -1077,17 +1116,13 @@ def _read_step(
                 )
             )
         )
-        if (
-            budget is not None
-            and directory_used
-            and (uncertain_wrapper or may_skip or uncertain_eval_move)
-        ):
+        if budget is not None and directory_used and (uncertain_wrapper or uncertain_eval_move):
             budget.fork()
             stayed = state.fork()
             if uncertain_wrapper:
-                stayed.skipped_moves.add(command.group)
+                stayed.move_status[command.group] = False
+                state.move_status[command.group] = True
             successors.append(stayed)
-        state.skipped_moves.discard(command.group)
         pasts[command.group] = (here, stack)
         certain.move(command, words, back)
         folders[command.group] = destinations[0]
@@ -1120,7 +1155,6 @@ def _read_step(
             if (
                 ends
                 and initial not in ends
-                and not may_skip
                 and command.words[0] == "eval"
                 and _LITERAL_CD_SCRIPT.fullmatch(script)
                 and _certain_command(command)
@@ -1129,15 +1163,20 @@ def _read_step(
             ):
                 successors.pop()
             if uncertain_wrapper:
-                state.skipped_moves.add(command.group)
+                state.move_status[command.group] = False
             for end in ends:
                 if end != initial:
                     budget.fork()
                     moved = state.fork()
-                    moved.skipped_moves.discard(command.group)
-                    if end.skipped_move:
-                        moved.skipped_moves.add(command.group)
-                    if end._replace(skipped_move=False) != initial:
+                    moved.move_status.pop(command.group, None)
+                    status = (
+                        end.move_succeeded
+                        if end.move_succeeded is not None
+                        else (True if uncertain_wrapper else None)
+                    )
+                    if status is not None:
+                        moved.move_status[command.group] = status
+                    if end._replace(move_succeeded=None) != initial:
                         moved.folders[command.group], moved.pasts[command.group] = (
                             end.folder,
                             end.past,
