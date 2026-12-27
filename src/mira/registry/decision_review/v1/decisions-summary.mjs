@@ -1,8 +1,9 @@
 // Format the Decisions section.
 // The investigate review mode classifies. This script prints one short
-// plain-language note per behavior change. Notes never block, never name
-// registry ids or verdicts, and a change a person asked for prints nothing.
-// Findings are always empty. A note is not a review comment.
+// plain-language note per behavior change, and the same change once more as a
+// Blocker under the section. Neither names registry ids or verdicts, and a
+// change a person asked for prints nothing. Kory Source's automatic review
+// posts its own inline Blockers, so it keeps only the section.
 
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -24,6 +25,8 @@ const HARD_BREAK = "  \n";
 const NOT_DESCRIBED = "The review did not describe this change in plain words.";
 const NO_FACTS = "someone (name not recorded)";
 const UNNAMED_PERSON = "a person (name not recorded)";
+const BADGE = "🛑 Blocker — must fix before merge";
+const NO_PLACE = "the pull request as a whole";
 
 export function formatDecisions(input) {
   if (!isReview(input)) return { section: UNCHECKED, findings: "" };
@@ -41,10 +44,11 @@ export function formatDecisions(input) {
   const taken = new Set(conflicts.map((note) => note.key));
   additions = additions.filter((note) => !taken.has(note.key));
   const notes = [...conflicts.map(conflictNote), ...additions.map(additionNote)];
+  const findings = [...conflicts.map(conflictBlocker), ...additions.map(additionBlocker)];
   const lines = ["## Decisions", ""];
   if (notes.length === 0) lines.push("No decision changes.");
   else lines.push(notes.join("\n\n"));
-  return { section: lines.join("\n"), findings: "" };
+  return { section: lines.join("\n"), findings: findings.join("\n\n") };
 }
 
 function isReview(input) {
@@ -76,7 +80,8 @@ function mergeConflict(notes, row) {
       return;
     }
   }
-  notes.push({ key, behavior: change, earlier: [earlier], chooser: conflictChooser(row) });
+  const place = clean(row.file_anchor);
+  notes.push({ key, behavior: change, earlier: [earlier], chooser: conflictChooser(row), place });
 }
 
 function mergeAddition(notes, row) {
@@ -90,27 +95,58 @@ function mergeAddition(notes, row) {
       return;
     }
   }
-  notes.push({ key, behavior: change, chooser: additionChooser(row), closest: near ? [near] : [] });
+  const place = clean(row.file_anchor);
+  notes.push({
+    key, behavior: change, chooser: additionChooser(row), closest: near ? [near] : [], place,
+  });
 }
 
 function conflictNote(note) {
-  const lines = [
-    "ℹ️ Decision note (for information, does not block)",
+  const title = "ℹ️ Decision note (blocks the merge until settled)";
+  return [title, ...conflictFacts(note)].join(HARD_BREAK);
+}
+
+function conflictFacts(note) {
+  return [
     `What this PR changes: ${note.behavior || NOT_DESCRIBED}`,
+    ...note.earlier.map((text) => `Earlier decision: ${text}`),
+    `Who chose this PR's version: ${note.chooser || "not recorded"}`,
   ];
-  for (const text of note.earlier) lines.push(`Earlier decision: ${text}`);
-  lines.push(`Who chose this PR's version: ${note.chooser || "not recorded"}`);
-  return lines.join(HARD_BREAK);
+}
+
+function conflictBlocker(note) {
+  return blocker(
+    note,
+    "This change departs from an earlier decision",
+    conflictFacts(note),
+    "Follow the earlier decision, or have a person decide to change it.",
+  );
 }
 
 function additionNote(note) {
-  const lines = [
-    "ℹ️ New behavior nobody asked for (does not block)",
+  const title = "ℹ️ New behavior nobody asked for (blocks the merge until settled)";
+  return [title, ...additionFacts(note)].join(HARD_BREAK);
+}
+
+function additionFacts(note) {
+  return [
     `What this PR adds: ${note.behavior || NOT_DESCRIBED}`,
     `Chosen by: ${note.chooser || "not recorded"}`,
+    ...note.closest.map((text) => `Closest thing a person asked for: ${text}`),
   ];
-  for (const text of note.closest) lines.push(`Closest thing a person asked for: ${text}`);
-  return lines.join(HARD_BREAK);
+}
+
+function additionBlocker(note) {
+  return blocker(
+    note,
+    "New behavior nobody asked for",
+    additionFacts(note),
+    "Remove this behavior, or have a person decide to keep it.",
+  );
+}
+
+function blocker(note, title, facts, remedy) {
+  return [BADGE, note.place || NO_PLACE, title, "", facts.join(HARD_BREAK), "", remedy].join("\n");
 }
 
 function behavior(row) {

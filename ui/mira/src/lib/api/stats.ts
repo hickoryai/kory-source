@@ -1,27 +1,22 @@
 import { fetchJson } from "./http"
-import type { OrgStatsModel, ReviewQueueStatsModel } from "./types"
+import type { DateWindow, OrgStatsModel, ReviewQueueStatsModel, TimeSeriesPointModel } from "./types"
 
-// Org-wide stats and time-series.
+function windowQuery({ start, end, timezone }: DateWindow) {
+  return new URLSearchParams({ start: String(start), end: String(end), timezone })
+}
+
+// Org-wide stats and time-series for the chosen dates.
 export const statsApi = {
-  getReviewQueueStats: () => fetchJson<ReviewQueueStatsModel>("/api/stats/review-queue"),
+  getReviewQueueStats: (dateWindow: DateWindow) =>
+    fetchJson<ReviewQueueStatsModel>(`/api/stats/review-queue?${windowQuery(dateWindow)}`),
 
-  getOrgStats: (period?: "day" | "week" | "month") =>
-    fetchJson<OrgStatsModel>(
-      period ? `/api/stats?period=${period}` : "/api/stats"
-    ),
+  getOrgStats: (dateWindow: DateWindow) =>
+    fetchJson<OrgStatsModel>(`/api/stats?${windowQuery(dateWindow)}`),
 
-  getTimeseries: (period: "day" | "week" | "month" = "day") =>
-    fetchJson<
-      {
-        date: string
-        reviews: number
-        comments: number
-        blockers: number
-        warnings: number
-        suggestions: number
-        lines_changed: number
-        tokens_used: number
-        categories: Record<string, number>
-      }[]
-    >(`/api/stats/timeseries?period=${period}`),
+  /** `period` sets the bar size inside the chosen dates. */
+  getTimeseries: (period: "day" | "week" | "month", dateWindow: DateWindow) => {
+    const qs = windowQuery(dateWindow)
+    qs.set("period", period)
+    return fetchJson<TimeSeriesPointModel[]>(`/api/stats/timeseries?${qs}`)
+  },
 }

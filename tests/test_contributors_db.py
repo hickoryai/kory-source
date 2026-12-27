@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterator
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -131,6 +133,85 @@ def test_get_contributor_days_respects_range(db: AppDatabase) -> None:
     assert [d.day for d in days] == [new_day]
 
 
+def _commit_at(db: AppDatabase, *stamps: str) -> int:
+    """Record one commit per ISO timestamp; returns the contributor id."""
+    for i, stamp in enumerate(stamps):
+        db.record_contribution_for_login(
+            "github",
+            "alice",
+            "o",
+            "r",
+            "commit",
+            f"commit:{i}",
+            event_at=datetime.fromisoformat(stamp).timestamp(),
+        )
+    contributor = db.get_contributor_by_login("github", "alice")
+    assert contributor is not None
+    return contributor.id
+
+
+@pytest.mark.parametrize(
+    ("zone", "stamps", "expected"),
+    [
+        # 23:59:59 and 00:00 local fall on either side of a Mountain time midnight.
+        (
+            "America/Denver",
+            ["2026-01-11T03:00:00+00:00", "2026-01-11T06:59:59+00:00", "2026-01-11T07:00:00+00:00"],
+            [("2026-01-10", 2), ("2026-01-11", 1)],
+        ),
+        # Half-hour and 45-minute offsets.
+        (
+            "Asia/Kolkata",
+            ["2026-01-10T18:29:59+00:00", "2026-01-10T18:30:00+00:00"],
+            [("2026-01-10", 1), ("2026-01-11", 1)],
+        ),
+        (
+            "Asia/Kathmandu",
+            ["2026-01-10T18:14:59+00:00", "2026-01-10T18:15:00+00:00"],
+            [("2026-01-10", 1), ("2026-01-11", 1)],
+        ),
+        # The 23-hour day that starts daylight saving time.
+        (
+            "America/Denver",
+            [
+                "2026-03-08T06:59:59+00:00",
+                "2026-03-08T07:00:00+00:00",
+                "2026-03-09T05:59:59+00:00",
+                "2026-03-09T06:00:00+00:00",
+            ],
+            [("2026-03-07", 1), ("2026-03-08", 2), ("2026-03-09", 1)],
+        ),
+        # The 25-hour day that ends it.
+        (
+            "America/Denver",
+            [
+                "2026-11-01T05:59:59+00:00",
+                "2026-11-01T06:00:00+00:00",
+                "2026-11-02T06:59:59+00:00",
+                "2026-11-02T07:00:00+00:00",
+            ],
+            [("2026-10-31", 1), ("2026-11-01", 2), ("2026-11-02", 1)],
+        ),
+    ],
+)
+def test_contributor_days_follow_the_local_day(
+    db: AppDatabase, zone: str, stamps: list[str], expected: list[tuple[str, int]]
+) -> None:
+    contributor_id = _commit_at(db, *stamps)
+    days = db.get_contributor_days(contributor_id, "2026-01-01", "2026-12-31", zone)
+    assert [(d.day, d.total) for d in days] == expected
+    # A one-day range holds exactly that local day.
+    for day, total in expected:
+        [only] = db.get_contributor_days(contributor_id, day, day, zone)
+        assert (only.day, only.commits, only.total) == (day, total, total)
+
+
+def test_list_contributors_has_no_row_limit(db: AppDatabase) -> None:
+    for i in range(505):
+        db.upsert_contributor("github", f"dev-{i}")
+    assert len(db.list_contributors()) == 505
+
+
 # ── IndexStore review-quality attribution ──
 
 
@@ -240,7 +321,47 @@ def test_api_get_contributor_detail(patched_api: AppDatabase) -> None:
     assert any(d.total > 0 for d in detail.heatmap)
     assert detail.repos[0].owner == "o"
     # No indexed repos → quality is zeroed but well-formed.
+    assert detail.quality is not None
     assert detail.quality.accept_rate == 0.0
+
+
+def test_api_contributor_heatmap_uses_the_viewer_zone(patched_api: AppDatabase) -> None:
+    now = time.time()
+    patched_api.record_contribution_for_login(
+        "github", "alice", "o", "r", "commit", "commit:a", event_at=now
+    )
+    # These zones are 25 hours apart, so at least one differs from the UTC day.
+    for zone in ("Pacific/Kiritimati", "Pacific/Pago_Pago"):
+        [day] = api.get_contributor("alice", _admin_request(), tz=zone).heatmap
+        assert day.day == datetime.fromtimestamp(now, ZoneInfo(zone)).date().isoformat()
+
+
+@pytest.mark.parametrize("zone", ["Nowhere/Town", "", "../etc/passwd", "America"])
+def test_api_contributor_rejects_an_unknown_zone(patched_api: AppDatabase, zone: str) -> None:
+    from fastapi import HTTPException
+
+    patched_api.upsert_contributor("github", "alice")
+    with pytest.raises(HTTPException) as exc:
+        api.get_contributor("alice", _admin_request(), tz=zone)
+    assert exc.value.status_code == 422
+    assert "Unknown time zone" in exc.value.detail
+
+
+def test_api_contributor_quality_is_absent_when_a_repo_cannot_be_read(
+    patched_api: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    patched_api.upsert_contributor("github", "alice")
+    patched_api.register_repo("o", "good")
+    patched_api.register_repo("o", "bad")
+    real_open = IndexStore.open
+
+    def flaky_open(owner: str, repo: str, **kwargs):  # type: ignore[no-untyped-def]
+        if repo == "bad":
+            raise RuntimeError("index unavailable")
+        return real_open(owner, repo, **kwargs)
+
+    monkeypatch.setattr(IndexStore, "open", flaky_open)
+    assert api.get_contributor("alice", _admin_request()).quality is None
 
 
 def test_api_get_contributor_404(patched_api: AppDatabase) -> None:
@@ -306,3 +427,23 @@ def test_api_summary_requires_admin(patched_api: AppDatabase) -> None:
     with pytest.raises(HTTPException) as exc:
         api.contributors_summary(_viewer_request())
     assert exc.value.status_code == 403
+
+
+def test_postgres_upgrades_single_precision_event_times() -> None:
+    from tests.server_db import fresh_database
+
+    with fresh_database("postgres") as url:
+        db = AppDatabase(url, admin_password="fixture")
+        with db._pg_conn.cursor() as cur:
+            cur.execute("ALTER TABLE contributions ALTER COLUMN event_at TYPE REAL")
+        db.close()
+        upgraded = AppDatabase(url, admin_password="fixture")
+        try:
+            assert upgraded._backend == "postgres"
+            contributor = _commit_at(upgraded, "2026-01-11T06:59:59+00:00")
+            days = upgraded.get_contributor_days(
+                contributor, "2026-01-10", "2026-01-10", "America/Denver"
+            )
+            assert [day.total for day in days] == [1]
+        finally:
+            upgraded.close()

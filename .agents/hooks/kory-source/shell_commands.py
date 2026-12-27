@@ -8,9 +8,18 @@ from __future__ import annotations
 
 import os
 import re
+from copy import copy
+from typing import NamedTuple
 
 # Stands for text only the shell knows, such as an unset variable's value.
 UNKNOWN = "\ufffc"
+_EVAL_FORK_LIMIT = 128
+_DYNAMIC_TEXT = re.compile(r"[$`~]")
+_LITERAL_CD = (
+    r"[ \t]*cd[ \t]+(?:(?:-L|-P)[ \t]+)?"
+    r"""(?:[-./A-Za-z0-9_]+|'[^'\r\n]+'|"[^"$\\`!\r\n]+")[ \t]*"""
+)
+_LITERAL_CD_SCRIPT = re.compile(rf"{_LITERAL_CD}(?:[;\n]{_LITERAL_CD})*(?:[;\n][ \t]*)?")
 _ASSIGN = re.compile(r"([A-Za-z_]\w*)=(.*)", re.S)
 _KEYWORDS = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "}", "time"}
 # A pipe before or after one of these is for every command up to its end.
@@ -29,6 +38,10 @@ _WRAPPER_VALUES = {
     "timeout": {"-s", "-k"},
     "xargs": {"-I", "-n", "-P", "-L", "-d"},
 }
+# The wrappers that run a command in the shell itself, with the options that keep it so. Any other
+# option, such as the -v of ``command -v cd``, only looks the name up or fails.
+_IN_SHELL = {"command": re.compile(r"-p+|--"), "builtin": re.compile(r"--")}
+_MOVES = {"cd", "pushd", "popd"}
 # The folder ``env`` runs its command in: -CDIR, -C DIR, --chdir=DIR or --chdir DIR. GNU takes
 # the start of a long name too.
 _ENV_FOLDER = re.compile(r"-[iv0]*C(?P<short>.*)|--c(?:h(?:d(?:ir?)?)?)?(?P<long>=.*)?", re.S)
@@ -55,10 +68,27 @@ class Unreadable(Exception):
     """A text cannot be read before the shell runs the command."""
 
 
+class EvalDirectoryLimit(Exception):
+    """Too many possible directory changes for the shared guard to check."""
+
+
+class _EvalBudget:
+    """Limit the total work spent forking directory readings in one analysis."""
+
+    def __init__(self) -> None:
+        self.remaining = _EVAL_FORK_LIMIT
+
+    def fork(self) -> None:
+        if self.remaining == 0:
+            raise EvalDirectoryLimit
+        self.remaining -= 1
+
+
 class Command:
     def __init__(self) -> None:
         self.words: list[str] = []
         self.writes: list[tuple[str, str]] = []  # (mode, path) of each output redirect
+        self.redirected = False  # Includes descriptor redirects without file targets.
         self.output: list[str] = []  # The one of them that takes standard output, if any.
         self.onto_file: dict[str, str] = {}  # Its descriptors that write to a file.
         self.stdin = ""
@@ -68,6 +98,8 @@ class Command:
         self.in_block = False  # In an if, a loop, a case, a function or braces.
         self.depth = 0  # How many such blocks the operator before it is in.
         self.sure = True  # It runs whatever the commands before it return.
+        self.background = False  # Its enclosing command list runs asynchronously.
+        self.in_pipeline = False  # Syntactic membership, even if stdin is redirected.
         self.source: object | None = None  # The pipe it reads, and the one it writes to.
         self.pipe: object | None = None
         self.opened: dict[str, str] = {}  # Its descriptors that read, each with its file.
@@ -76,42 +108,76 @@ class Command:
         self.onto: Command | None = None  # Holds the output redirects of its group.
 
 
+class _ShellPart(NamedTuple):
+    end: str
+    first: int
+    concurrent_first: int
+    source: object | None
+    in_pipeline: bool
+    list_start: int
+
+
 class _Reader:
     def __init__(self, text: str, names: dict[str, str]):
         self.text, self.names, self.at = text, names, 0
         self.done: list[Command] = []
         self.now = Command()
+        self.command_start = 0  # Includes substitutions parsed before the command ends.
         self.heredocs: list[tuple[str, Command]] = []
         self.group: tuple[int, ...] = ()
         self.groups = self.blocks = 0
         self.number = ""  # Written before a redirect, as the 2 of ``2>file``.
-        self.parts: list[tuple[str, int, object | None]] = []  # (end, first command, pipe)
+        self.parts: list[_ShellPart] = []
         self.source: object | None = None
         self.first = 0  # Where this part of a pipeline starts in ``done``.
+        self.concurrent_first = 0  # Also includes first-command substitutions in a group.
+        self.in_pipeline = False
+        self.list_start = 0  # Where this and-or list starts in ``done``.
         self.closed = False  # It is a whole group, so what follows are its redirects.
         self.skips = False  # This pipeline is after ``&&`` or ``||``, so it may not run.
         self.around: list[bool] = []  # The same for each subshell around it.
 
-    def open(self, end: str) -> None:
-        self.parts.append((end, len(self.done), self.source))
+    def open(self, end: str, concurrent_first: int) -> None:
+        self.parts.append(
+            _ShellPart(
+                end,
+                len(self.done),
+                concurrent_first,
+                self.source,
+                self.in_pipeline,
+                self.list_start,
+            )
+        )
+        self.list_start = concurrent_first
         self.closed = False
 
     def close(self, end: str) -> None:
-        if self.parts and self.parts[-1][0] == end:
-            _, self.first, self.source = self.parts.pop()
+        if self.parts and self.parts[-1].end == end:
+            part = self.parts.pop()
+            self.first, self.source = part.first, part.source
+            self.concurrent_first = part.concurrent_first
+            self.in_pipeline, self.list_start = part.in_pipeline, part.list_start
             self.closed = True
 
     def connect(self, mark: str) -> None:
         """Called after each separator: what the next command reads."""
         if mark in ("|", "|&"):
             self.source = object()
+            self.in_pipeline = True
             for command in self.done[self.first :]:
                 command.pipe = command.pipe or self.source
+            for command in self.done[self.concurrent_first :]:
+                command.in_pipeline = True
         elif mark == "\n" and self.first == len(self.done):
+            if self.closed:
+                self.in_pipeline = bool(self.parts and self.parts[-1].in_pipeline)
+                self.concurrent_first = len(self.done)
             return  # A line may end just after its ``|``.
         else:
-            self.source = self.parts[-1][2] if self.parts else None
-        self.first, self.closed = len(self.done), False
+            self.source = self.parts[-1].source if self.parts else None
+            self.in_pipeline = bool(self.parts and self.parts[-1].in_pipeline)
+        self.first = self.concurrent_first = len(self.done)
+        self.closed = False
 
     def redirect_group(self, by: Command) -> None:
         for command in self.done[self.first :]:
@@ -134,7 +200,7 @@ class _Reader:
             self.blocks += words[0] in _OPENS
             self.blocks -= words[0] in _CLOSES and self.blocks > 0
             if words[0] in _BLOCKS:
-                self.open(_BLOCKS[words[0]])
+                self.open(_BLOCKS[words[0]], self.command_start)
             self.close(words[0])
             if words[0] not in _KEYWORDS:
                 break
@@ -153,8 +219,16 @@ class _Reader:
             self.redirect_group(last)
         if words or self.now.writes:
             last.source = last.source or self.source
+            last.in_pipeline = self.in_pipeline
             self.done.append(last)
+        if operator == "&":
+            for command in self.done[self.list_start :]:
+                command.background = True
+        continued = empty and operator == "\n" and last.before in ("&&", "||", "|", "|&")
+        if operator in (";", "&", "\n") and not continued:
+            self.list_start = len(self.done)
         self.now = Command()
+        self.command_start = len(self.done)
         # A line may break after an operator, which still joins the two commands.
         self.now.before = last.before if empty and operator == "\n" else operator
         self.now.depth = last.depth if empty and operator == "\n" else self.blocks
@@ -164,7 +238,7 @@ class _Reader:
             self.around.append(self.skips)
             self.skips = False
             self.now.outer = last.outer if last.before == "(" else last.before
-            self.open(")")
+            self.open(")", self.command_start)
         elif operator == ")":
             self.group = self.group[:-1]
             self.skips = self.around.pop() if self.around else False
@@ -210,6 +284,7 @@ class _Reader:
                 command.outer = command.outer if command.group else self.now.before
                 command.depth += self.now.depth
                 command.sure = command.sure and self.sure()
+                command.in_pipeline = command.in_pipeline or self.in_pipeline
                 command.group = (*group, *command.group)
                 command.pipe = command.pipe or object()  # Its output becomes a word.
             self.done += commands
@@ -279,6 +354,7 @@ class _Reader:
             self.at += 1
 
     def redirect(self) -> None:
+        self.now.redirected = True
         found = re.compile(r"&>>|&>|<<<|<<-|<<|<>|<&|>>|>\||>&|<|>").match(self.text, self.at)
         op = found.group() if found else ">"
         number, self.number = self.number, ""
@@ -379,18 +455,25 @@ def _split_string(text: str) -> list[str]:
     return words if word is None else [*words, word]
 
 
-def _unwrap(words: list[str], folder: str = "") -> tuple[list[str], str]:
-    """A command without its wrappers, and the folder it runs in when the shell is in ``folder``."""
-    split = False  # Whether ``env -S`` made these words, also when they hold more wrappers.
+def _unwrap(words: list[str], folder: str = "") -> tuple[list[str], str, bool]:
+    """A command without its wrappers, the folder it runs in when the shell is in ``folder``, and
+    whether the shell runs it itself.
+
+    There are no words for a ``cd``, ``pushd`` or ``popd`` that does not move the shell.
+    """
+    in_shell = True  # Whether the shell runs the command itself, whatever wrappers follow.
     while words and (name := os.path.basename(words[0])) in _WRAPPERS:
+        keeps = _IN_SHELL.get(words[0])  # By the full word: /usr/bin/command is a program.
+        in_shell = in_shell and keeps is not None
         words, start = words[1:], folder
         while words and (words[0].startswith("-") or _ASSIGN.fullmatch(words[0])):
+            in_shell = in_shell and bool(keeps and keeps.fullmatch(words[0]))
             if name == "env" and (text := _ENV_SPLIT.fullmatch(words[0])):
                 given = text["short"] or (text["long"] or "")[1:]
                 size = 1 if text["short"] or text["long"] is not None else 2
                 given = given if size == 1 else "".join(words[1:2])
                 # The new words can hold options of ``env`` too.
-                words, split = _split_string(given) + words[size:], True
+                words = _split_string(given) + words[size:]
                 continue
             size = 2 if words[0] in _WRAPPER_VALUES.get(name, ()) else 1
             if name == "env" and (into := _ENV_FOLDER.fullmatch(words[0])):
@@ -399,12 +482,15 @@ def _unwrap(words: list[str], folder: str = "") -> tuple[list[str], str]:
                     to, size = "".join(words[1:2]), 2
                 # The last one counts. An unknown folder may be anywhere, not only below this one.
                 folder = to if to.startswith(UNKNOWN) else os.path.join(start, to)
+            ends = keeps and words[0] == "--"
             words = words[size:]
+            if ends:
+                break  # The next word is the command, even when it looks like an option.
         if name == "timeout":
             words = words[1:]
-    if split and words and os.path.basename(words[0]) in ("cd", "pushd", "popd"):
-        words = []  # ``env`` starts a program, so the shell stays in its folder.
-    return words, folder
+    if words and os.path.basename(words[0]) in _MOVES and not (in_shell and words[0] in _MOVES):
+        words = []  # A program, or a lookup of the name: the shell stays in its folder.
+    return words, folder, in_shell
 
 
 def _plain(args: list[str]) -> list[str]:
@@ -498,7 +584,7 @@ def scripts(text: str, depth: int = 0) -> list[str]:
     """The words and input of each interpreter ``text`` runs. Such a program can write by itself."""
     found: list[str] = []
     for command in parse(text, {"HOME": os.path.expanduser("~")}):
-        words, _ = _unwrap(command.words)
+        words, _, _ = _unwrap(command.words)
         name = os.path.basename(words[0]) if words else ""
         if _INTERPRETER.fullmatch(name):
             found.append("\n".join([*words, command.stdin]))
@@ -584,9 +670,12 @@ class _Folders:
             self.lost[group] = self.lost[around]
         return self.known[group][0]
 
+    def end(self) -> None:
+        """The text ends, and so does its last list of commands."""
+        self._step((), ";", 0)
+
     def move(self, command: Command, words: list[str], back: str | None = None) -> None:
         """Follow a ``cd``, ``pushd`` or ``popd``. ``back`` is the folder it returns to, if known."""
-        folder = self.known[command.group][0]
         name, plain = os.path.basename(words[0]), _plain(words[1:])
         to = "".join(plain[:1])
         dashed = any(w[:1] == "-" for w in words[1:])
@@ -600,6 +689,11 @@ class _Folders:
         to = UNKNOWN if lost else to or os.path.expanduser("~")
         if back is not None:
             to, lost = back, False
+        self.land(command, to, lost)
+
+    def land(self, command: Command, to: str, lost: bool) -> None:
+        """``command`` leaves the shell in ``to``, if it runs. ``lost``: its last move may not."""
+        folder = self.known[command.group][0]
         pipe = ("|", "|&")
         if command.in_block or command.before in ("||", *pipe) or command.after in ("&", *pipe):
             to, lost = UNKNOWN, True
@@ -619,11 +713,11 @@ def runs(text: str, cwd: str, depth: int = 0) -> list[Run]:
     for command in parse(text, {"HOME": os.path.expanduser("~"), "PWD": cwd}):
         folder = folders.enter(command)
         settled = settled and all(path == "/dev/null" for _, path in command.writes)
-        words, inside = _unwrap(command.words, folder)
+        words, inside, _ = _unwrap(command.words, folder)
         if not words:
             continue
         name = os.path.basename(words[0])
-        if name in ("cd", "pushd", "popd"):
+        if name in _MOVES:
             folders.move(command, words)
         elif name in SHELLS | {"eval"} and depth < 4:
             flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
@@ -652,74 +746,370 @@ class Step:
         self.sure = command.sure
 
 
+class _Place(NamedTuple):
+    """A possible directory, certainty and directory stack after a command."""
+
+    folder: str
+    known: str
+    lost: bool
+    past: tuple[str, tuple[str, ...]]
+
+
+class _StepState:
+    """Directory and redirection state for one possible execution of a shell."""
+
+    def __init__(self, cwd: str, place: _Place | None):
+        self.folders = {(): cwd}
+        self.certain = _Folders(cwd)
+        self.pasts: dict[tuple[int, ...], tuple[str, tuple[str, ...]]] = {(): (UNKNOWN, ())}
+        self.starts: dict[int, str] = {}
+        if place:
+            self.certain.known[()] = (place.known, False, False)
+            self.certain.lost[()] = place.lost
+            self.pasts[()] = place.past
+
+    def fork(self) -> _StepState:
+        state = copy(self)
+        state.folders, state.pasts, state.starts = (
+            self.folders.copy(),
+            self.pasts.copy(),
+            self.starts.copy(),
+        )
+        state.certain = copy(self.certain)
+        state.certain.known, state.certain.lost = (
+            self.certain.known.copy(),
+            self.certain.lost.copy(),
+        )
+        return state
+
+    def key(self) -> tuple[tuple, ...]:
+        return (
+            tuple(self.folders.items()),
+            tuple(self.pasts.items()),
+            tuple(self.starts.items()),
+            tuple(self.certain.known.items()),
+            tuple(self.certain.lost.items()),
+        )
+
+    def end(self) -> _Place:
+        self.certain.end()
+        return _Place(
+            self.folders[()], self.certain.known[()][0], self.certain.lost[()], self.pasts[()]
+        )
+
+
 def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int = 0) -> list[Step]:
     """Every simple command of ``text`` in order, also inside ``bash -c`` and ``eval``."""
+    return _steps(text, cwd, names or {}, depth, budget=None)[0]
+
+
+def _eval_text(words: list[str]) -> str:
+    return " ".join(words[2:] if words[1:2] == ["--"] else words[1:])
+
+
+def _shell_text(command: Command, words: list[str]) -> str:
+    flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
+    return command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])
+
+
+def _has_file_target(command: Command, names: dict[str, str], depth: int) -> bool:
+    words, folder, in_shell = _unwrap(command.words)
+    if step_operations(Step(words, command, "", folder)):
+        return True
+    if not words or depth == 4:
+        return False
+    name = os.path.basename(words[0])
+    if name == "eval":
+        script = _eval_text(words) if in_shell and words[0] == "eval" else " ".join(words[1:])
+    elif name in SHELLS:
+        script = _shell_text(command, words)
+    else:
+        return False
+    return bool(_DYNAMIC_TEXT.search(script)) or any(
+        _has_file_target(inner, names, depth + 1) for inner in parse(script, names.copy())
+    )
+
+
+def _certain_command(command: Command) -> bool:
+    return (
+        command.sure
+        and not command.in_block
+        and command.before not in ("&&", "||", "|", "|&")
+        and command.after not in ("&", "|", "|&")
+        and not (command.redirected or command.onto or command.fed)
+    )
+
+
+def _keeps_directories(command: Command, names: dict[str, str], depth: int) -> bool:
+    """Whether a later move may still rely on the directories currently on disk."""
+    words, _, in_shell = _unwrap(command.words)
+    if not words or command.writes or command.onto:
+        return False
+    if words[0] in _READERS:
+        return True
+    if depth == 4 or not in_shell or words[0] != "eval":
+        return False
+    script = _eval_text(words)
+    return not _DYNAMIC_TEXT.search(script) and all(
+        _keeps_directories(inner, names, depth + 1) for inner in parse(script, names.copy())
+    )
+
+
+def _certain_move(
+    command: Command, words: list[str], folder: str, here: str, raw: str, to: str, lost: bool
+) -> bool:
+    if not _certain_command(command) or lost or here != folder or UNKNOWN in to:
+        return False
+    # The literal eval check has already proved the operand passes through unchanged.
+    # CDPATH can still select a different directory for a bare relative path.
+    if words[0] != "cd" or words[1:-1] not in ([], ["-L"], ["-P"]):
+        return False
+    if not words[-1].startswith(("/", "./", "../")):
+        return False
+    if words[1:-1] == ["-L"]:
+        return _logical_cd_destination(raw) == to
+    if words[1:-1] != ["-P"] and _logical_cd_destination(raw) is None:
+        return False
+    return _enterable(raw) and _enterable(to)
+
+
+def _enterable(path: str) -> bool:
+    return os.path.isdir(path) and os.access(path, os.X_OK)
+
+
+def _logical_cd_destination(path: str) -> str | None:
+    """Check each logical prefix a parent component would remove."""
+    if not os.path.isabs(path):
+        path = os.path.join(os.getcwd(), path)
+    root = "//" if path.startswith("//") and not path.startswith("///") else "/"
+    directory = root
+    for part in path.split(os.sep):
+        if part == "..":
+            if not os.path.isdir(directory):
+                return None
+            directory = os.path.dirname(directory)
+        elif part not in ("", "."):
+            directory = os.path.join(directory, part)
+    return directory if _enterable(directory) else None
+
+
+def _eval_cd_paths(words: list[str], path: str, *, stable_directories: bool) -> tuple[str, ...]:
+    """Keep the working-directory spellings a subsequent logical move can use."""
+    if words[0] != "cd" or UNKNOWN in path:
+        return (path,)
+    cut = words.index("--") if "--" in words else len(words)
+    modes = [
+        mode
+        for flag in words[1:cut]
+        if re.fullmatch(r"-[LPe@]+", flag)
+        for mode in flag
+        if mode in "LP"
+    ]
+    logical, physical = os.path.normpath(path), os.path.realpath(path)
+    if modes[-1:] == ["P"]:
+        return (physical,)
+    if modes[-1:] == ["L"]:
+        if logical != physical and (
+            not stable_directories or (_logical_cd_destination(path) is None and _enterable(path))
+        ):
+            # Bash may fall back to a physical move, and earlier commands can change
+            # which route is usable by the time cd runs.
+            return (logical, physical)
+        return (logical,)
+    return (path,) if logical == physical else (logical, physical)
+
+
+def _steps(
+    text: str,
+    cwd: str,
+    names: dict[str, str],
+    depth: int,
+    budget: _EvalBudget | None,
+    place: _Place | None = None,
+    keep_end: bool = False,
+    stable_directories: bool = True,
+) -> tuple[list[Step], list[_Place]]:
     home = os.path.expanduser("~")
     temp = os.environ.get("TMPDIR") or "/tmp"
-    names = {"HOME": home, "TMPDIR": temp, **(names or {}), "PWD": cwd}
+    names = {"HOME": home, "TMPDIR": temp, **names, "PWD": cwd}
     found: list[Step] = []
-    folders = {(): cwd}
-    certain = _Folders(cwd)
-    # By subshell, as ``folders``: the folder before this one, and the list of ``pushd``.
-    # Both are lost once a change of folder may not have run.
-    pasts: dict[tuple[int, ...], tuple[str, tuple[str, ...]]] = {(): (UNKNOWN, ())}
-    starts: dict[int, str] = {}  # Where a group starts, which is where its redirects open.
-    for command in parse(text, names):
-        group = command.group
-        while group not in folders:
-            group = group[:-1]
-        folder = starts.get(id(command), folders[group])
-        for by in (command.onto, command.fed):
-            if by and id(by) not in starts:
-                near = by.group
-                while near not in folders:
-                    near = near[:-1]
-                starts[id(by)] = folders[near]
-        here = certain.enter(command)
-        words, inside = _unwrap(command.words, folder)
-        this = Step(words, command, folder, inside)
-        if command.onto and not command.output:
-            this.output = [(path, starts[id(command.onto)]) for path in command.onto.output]
-        if command.fed:
-            this.input = (command.input, starts[id(command.fed)])
-        found.append(this)
-        name = os.path.basename(words[0]) if words else ""
-        inner: list[Step] = []
-        if name in ("cd", "pushd", "popd"):
-            to = (_plain(words[1:]) or [home])[0]
-            last, stack = (UNKNOWN, ()) if certain.lost[command.group] else pasts[group]
-            back = None
-            if name == "cd":
-                if "-" in words[1:]:
-                    to = back = last
-            elif any(w[:1] in ("-", "+") for w in words[1:]):
-                to = UNKNOWN  # It turns the list, or changes only the list.
-            elif name == "pushd" and len(words) > 1:
-                stack = (here, *stack)
-            elif len(words) > 1 or not stack:
-                to = UNKNOWN  # It fails.
-            else:
-                to = back = stack[0]
-                stack = (here, *stack[1:]) if name == "pushd" else stack[1:]
-            pasts[command.group] = (here, stack)
-            certain.move(command, words, back)
-            # An unknown folder may be anywhere, not only below this one.
-            to = to if to.startswith(UNKNOWN) else os.path.join(folder, to)
-            folders[command.group] = to
-        elif name == "eval" and depth < 4:
-            inner = steps(" ".join(words[1:]), folder, names, depth + 1)
-        elif name in SHELLS and depth < 4:
-            flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
-            script = command.stdin if flag is None else "".join(words[flag + 1 : flag + 2])
-            inner = steps(script, inside, names, depth + 1)
-        for step in inner:
-            step.sure = step.sure and this.sure
-            if not step.source:
-                step.source, step.input = this.source, this.input
-            if not step.pipe and not step.output:
-                step.pipe, step.output = this.pipe, this.output
-        found += inner
-    return found
+    states = [_StepState(cwd, place)]
+    commands = parse(text, names)
+    dynamic = bool(budget and _DYNAMIC_TEXT.search(text))
+    literal_moves = place is not None and bool(_LITERAL_CD_SCRIPT.fullmatch(text))
+    last_target: dict[tuple[int, ...], int] = {}
+    if budget and not dynamic:
+        for index, command in enumerate(commands):
+            if _has_file_target(command, names, depth):
+                for size in range(len(command.group) + 1):
+                    last_target[command.group[:size]] = index
+    for index, command in enumerate(commands):
+        directory_used = dynamic or (keep_end and not command.group)
+        directory_used = directory_used or last_target.get(command.group, -1) > index
+        concurrent = command.background or command.in_pipeline
+        successors: list[_StepState] = []
+        for state in states:
+            successors.append(state)
+            found.extend(
+                _read_step(
+                    command,
+                    state,
+                    names,
+                    depth,
+                    budget,
+                    place is not None,
+                    literal_moves,
+                    directory_used,
+                    stable_directories and not (dynamic or concurrent),
+                    successors,
+                )
+            )
+        if len(successors) > 1:
+            states = list({state.key(): state for state in successors}.values())
+        else:
+            states = successors
+        if budget and stable_directories:
+            stable_directories = _keeps_directories(command, names, depth)
+    ends = list(dict.fromkeys(state.end() for state in states)) if keep_end else []
+    return found, ends
+
+
+def _read_step(
+    command: Command,
+    state: _StepState,
+    names: dict[str, str],
+    depth: int,
+    budget: _EvalBudget | None,
+    inside_eval: bool,
+    literal_moves: bool,
+    directory_used: bool,
+    stable_directories: bool,
+    successors: list[_StepState],
+) -> list[Step]:
+    folders, certain, pasts, starts = state.folders, state.certain, state.pasts, state.starts
+    group = command.group
+    while group not in folders:
+        group = group[:-1]
+    folder = starts.get(id(command), folders[group])
+    for by in (command.onto, command.fed):
+        if by and id(by) not in starts:
+            near = by.group
+            while near not in folders:
+                near = near[:-1]
+            starts[id(by)] = folders[near]
+    here = certain.enter(command)
+    words, inside, in_shell = _unwrap(command.words, folder)
+    this = Step(words, command, folder, inside)
+    if command.onto and not command.output:
+        this.output = [(path, starts[id(command.onto)]) for path in command.onto.output]
+    if command.fed:
+        this.input = (command.input, starts[id(command.fed)])
+    name = os.path.basename(words[0]) if words else ""
+    inner: list[Step] = []
+    if name in _MOVES:
+        to = (_plain(words[1:]) or [os.path.expanduser("~")])[0]
+        last, stack = (UNKNOWN, ()) if certain.lost[command.group] else pasts[group]
+        back = None
+        if name == "cd":
+            if "-" in words[1:]:
+                to = back = last
+        elif any(w[:1] in ("-", "+") for w in words[1:]):
+            to = UNKNOWN  # It turns the list, or changes only the list.
+        elif name == "pushd" and len(words) > 1:
+            stack = (here, *stack)
+        elif len(words) > 1 or not stack:
+            to = UNKNOWN  # It fails.
+        else:
+            to = back = stack[0]
+            stack = (here, *stack[1:]) if name == "pushd" else stack[1:]
+        # An unknown folder may be anywhere, not only below this one.
+        to = to if to.startswith(UNKNOWN) else os.path.join(folder, to)
+        destinations = (
+            _eval_cd_paths(words, to, stable_directories=stable_directories)
+            if inside_eval and budget and directory_used
+            else (to,)
+        )
+        if (
+            inside_eval
+            and budget
+            and directory_used
+            and (
+                not literal_moves
+                or not stable_directories
+                or (len(destinations) > 1 and os.path.realpath(destinations[0]) != destinations[1])
+                or not _certain_move(
+                    command, words, folder, here, to, destinations[0], certain.lost[command.group]
+                )
+            )
+        ):
+            budget.fork()
+            successors.append(state.fork())
+        pasts[command.group] = (here, stack)
+        certain.move(command, words, back)
+        folders[command.group] = destinations[0]
+        if destinations != (to,):
+            known, moved, maybe = certain.known[command.group]
+            if UNKNOWN not in known:
+                certain.known[command.group] = (destinations[0], moved, maybe)
+            if budget and len(destinations) > 1:
+                budget.fork()
+                physical = state.fork()
+                physical.folders[command.group] = destinations[1]
+                if UNKNOWN not in known:
+                    physical.certain.known[command.group] = (destinations[1], moved, maybe)
+                successors.append(physical)
+    elif name == "eval" and depth < 4:
+        if budget is not None and in_shell and words[0] == "eval":
+            script = _eval_text(words)
+            initial = _Place(folder, here, certain.lost[command.group], pasts[group])
+            keep_end = directory_used and command.after not in ("&", "|", "|&")
+            inner, ends = _steps(
+                script,
+                folder,
+                names,
+                depth + 1,
+                budget,
+                initial,
+                keep_end,
+                stable_directories,
+            )
+            if (
+                ends
+                and initial not in ends
+                and command.words[0] == "eval"
+                and _LITERAL_CD_SCRIPT.fullmatch(script)
+                and _certain_command(command)
+                and not initial.lost
+                and not any(end.lost or UNKNOWN in end.known for end in ends)
+            ):
+                successors.pop()
+            for end in ends:
+                if end != initial:
+                    budget.fork()
+                    moved = state.fork()
+                    moved.folders[command.group], moved.pasts[command.group] = end.folder, end.past
+                    moved.certain.land(command, end.known, end.lost)
+                    successors.append(moved)
+        else:
+            inner, _ = _steps(
+                " ".join(words[1:]), folder, names, depth + 1, budget, stable_directories=False
+            )
+    elif name in SHELLS and depth < 4:
+        inner, _ = _steps(
+            _shell_text(command, words),
+            inside,
+            names,
+            depth + 1,
+            budget,
+            stable_directories=stable_directories,
+        )
+    for step in inner:
+        step.sure = step.sure and this.sure
+        if not step.source:
+            step.source, step.input = this.source, this.input
+        if not step.pipe and not step.output:
+            step.pipe, step.output = this.pipe, this.output
+    return [this, *inner]
 
 
 def step_operations(step: Step) -> list[tuple[str, str, str]]:
@@ -733,7 +1123,9 @@ def step_operations(step: Step) -> list[tuple[str, str, str]]:
     return found + [(mode, path, here) for mode, path in _operations(words)]
 
 
-def operations(text: str, cwd: str, root: str | None = None) -> list[tuple[str, str, str]]:
+def operations(
+    text: str, cwd: str, root: str | None = None, *, follow_eval: bool = True
+) -> list[tuple[str, str, str]]:
     """Every ``(mode, path, folder)`` of ``text``.
 
     ``mode`` is ``remove``, ``write``, ``append``, ``chmod``, ``chmod-tree`` for
@@ -741,4 +1133,24 @@ def operations(text: str, cwd: str, root: str | None = None) -> list[tuple[str, 
     ``folder`` is where a relative path starts: ``cd`` in the command is followed.
     """
     names = {"ROOT/": root, "CLAUDE_PROJECT_DIR": root} if root else {}
-    return [found for step in steps(text, cwd, names) for found in step_operations(step)]
+    original = steps(text, cwd, names)
+    found = [operation for step in original for operation in step_operations(step)]
+    if not follow_eval:
+        return found
+    if (
+        not found
+        and not _DYNAMIC_TEXT.search(text)
+        and not any(step.words[:2] == ["eval", "--"] for step in original)
+    ):
+        # A different directory cannot add file operations to the same literal text.
+        return found
+    alternatives, _ = _steps(text, cwd, names, 0, budget=_EvalBudget())
+    possible = [operation for step in alternatives for operation in step_operations(step)]
+    possible_set = set(possible)
+    kept = [operation for operation in found if operation in possible_set]
+    seen = set(kept)
+    for operation in possible:
+        if operation not in seen:
+            seen.add(operation)
+            kept.append(operation)
+    return kept

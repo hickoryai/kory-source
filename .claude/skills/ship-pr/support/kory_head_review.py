@@ -35,9 +35,10 @@ without it, the waiter reports that the gate is missing unless the ship
 qualifies for the confirmed outage waiver.
 
 Severity badges live on the inline comments (``providers/formatting.py``).
-A gate Blocker blocks the ship. A decision row lives in the Decisions
-section. Findings stay empty. It is not a review comment and it is not a
-Blocker. An older comment titled ``Contradicts a human decision``,
+A gate Blocker blocks the ship. That includes the inline Blocker of a change
+that departs from an earlier decision or that nobody asked for. The note about
+it in the Decisions section is not counted a second time. An older comment
+titled ``Contradicts a human decision``,
 ``Extrapolates without a human approval``, or ``Contradicts what a human
 said``, or a body that contains ``FYI — for the author``, is the same kind
 of row, including when an older badge line is also present. That title is

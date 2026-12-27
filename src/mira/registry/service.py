@@ -67,7 +67,14 @@ from mira.registry.conflicts import (
     judge_of_public,
 )
 from mira.registry.db import SEARCH_SECONDS, RegistryDB, is_unique_violation
-from mira.registry.decision_evidence import Evidence
+from mira.registry.decision_evidence import (
+    OWNER_WORD_SOURCES,
+    SIGNED_IN_SESSION_QUOTE,
+    Evidence,
+    OwnerApproval,
+    SignedInSessionQuote,
+    canonical_sha256,
+)
 from mira.registry.live_set import group_records
 from mira.registry.model import (
     ANCESTRY_TYPES,
@@ -1357,11 +1364,11 @@ class Registry:
         actor: Actor,
         access: AccessContext | None = None,
         *,
-        owner: Evidence | None = None,
+        owner: OwnerApproval | None = None,
     ) -> dict:
         """Tie an object to a symbol. ``anchor_id`` is the index symbol anchor.
 
-        With ``owner``, the owner's matched message is stored as the approval.
+        With ``owner``, the supplied approval evidence is stored with the link.
         """
         obj = self.get_visible(object_id, access)
         object_id = obj["id"]
@@ -2110,11 +2117,11 @@ class Registry:
         actor: Actor,
         access: AccessContext | None = None,
         *,
-        owner: Evidence | None = None,
+        owner: OwnerApproval | None = None,
     ) -> dict:
         """Link work to a decision, child work, or dependency.
 
-        With ``owner``, the owner's matched message is stored as the approval.
+        With ``owner``, the supplied approval evidence is stored with the link.
         """
         work, target = self.get_visible(work_id, access), self.get_visible(target_id, access)
         work_id, target_id = work["id"], target["id"]
@@ -2139,7 +2146,12 @@ class Registry:
         self._add_rel(work_id, target_id, type, actor)
         if owner is not None:
             words = self._owner_approved(work, "work_linked", actor, owner)
-            self._rel_receipt(work_id, target_id, type, actor, "linked on owner's words", words)
+            stance = (
+                "linked on signed-in session quote"
+                if isinstance(owner, SignedInSessionQuote)
+                else "linked on owner's words"
+            )
+            self._rel_receipt(work_id, target_id, type, actor, stance, words)
         if type == "records":
             # A decision linked to a ticket's work follows the ticket's pull request.
             self.follow_tickets_of([work_id])
@@ -3759,7 +3771,7 @@ class Registry:
         obj: dict,
         event: str,
         actor: Actor | None,
-        owner: Evidence | None = None,
+        owner: OwnerApproval | None = None,
         words_out: list[str] | None = None,
         *,
         labels: dict[str, Any] | None = None,
@@ -3772,8 +3784,8 @@ class Registry:
         ``registry_decisions`` row stays the current projection. Returns the event
         evidence id. Claims only; ``actor=None`` is the registry's own automation.
 
-        With ``owner`` (the owner's own message, bound by the gateway token), the
-        message is stored too and the owner is its ``approver``. The message is
+        With ``owner``, the gateway-bound approval is stored too and the named
+        person is its ``approver``. This evidence is
         listed first in the version's approval evidence unless the event is a
         request (``_REQUEST_EVENTS``), so it never becomes the approval of a
         record it asks to link or replace. ``words_out`` receives the stored
@@ -3791,7 +3803,7 @@ class Registry:
         obj: dict,
         event: str,
         actor: Actor | None,
-        owner: Evidence | None = None,
+        owner: OwnerApproval | None = None,
         words_out: list[str] | None = None,
         *,
         labels: dict[str, Any] | None = None,
@@ -3838,6 +3850,18 @@ class Registry:
         )
         revision = int(rows[0][0] or 0) + 1
         words = self._owner_words(owner, obj["id"], revision, corpus) if owner else []
+        if event in self._REQUEST_EVENTS and isinstance(owner, SignedInSessionQuote):
+            store.add_decision_evidence(
+                obj["id"],
+                words[0],
+                role="directive",
+                quote=owner.quote,
+                start=0,
+                end=len(owner.quote),
+                corpus_id=corpus[0],
+                revision=revision,
+                reason="request for this lifecycle change",
+            )
         if words_out is not None:
             words_out.extend(words)
         approval = event in self._APPROVAL_EVENTS or (
@@ -3887,38 +3911,58 @@ class Registry:
         return eid
 
     def _owner_words(
-        self, owner: Evidence, object_id: str, revision: int, corpus: tuple[str, str]
+        self, owner: OwnerApproval, object_id: str, revision: int, corpus: tuple[str, str]
     ) -> list[str]:
-        """Store the owner's matched messages, word for word, with the owner as approver."""
+        """Store the approval evidence with the named person as approver."""
         from mira.registry.attribution import Attribution
         from mira.registry.provenance import ProvenanceStore, SourceRevision
 
         store = ProvenanceStore(self)
-        words = []
-        for event in owner.events:
-            ref = f"{event.session}#{event.event}"
-            eid, _ = store.record_revision(
+        if isinstance(owner, SignedInSessionQuote):
+            sources = [
                 SourceRevision(
                     "registry",
-                    "owner_message",
-                    ref,
-                    event.text,
-                    source_url=f"session:{ref}",
+                    SIGNED_IN_SESSION_QUOTE,
+                    canonical_sha256([corpus[0], owner.session]),
+                    owner.quote,
                     source_labels={
                         "subject": owner.subject,
-                        "session": event.session,
-                        "event": event.event,
-                        "caller_session": owner.session,
+                        "session": owner.session,
+                        "passed_by": "signed_in_agent",
+                        "typing_verified": False,
                     },
-                ),
-                corpus=corpus,
-            )
+                )
+            ]
+            reason = "quote passed by a signed-in agent; typing unverified"
+        else:
+            sources = []
+            for event in owner.events:
+                ref = f"{event.session}#{event.event}"
+                sources.append(
+                    SourceRevision(
+                        "registry",
+                        "owner_message",
+                        ref,
+                        event.text,
+                        source_url=f"session:{ref}",
+                        source_labels={
+                            "subject": owner.subject,
+                            "session": event.session,
+                            "event": event.event,
+                            "caller_session": owner.session,
+                        },
+                    )
+                )
+            reason = "the owner's own message, bound to the gateway's person token"
+        words = []
+        for source in sources:
+            eid, _ = store.record_revision(source, corpus=corpus)
             att = Attribution(
                 "approver",
                 eid,
                 object_id,
                 revision,
-                reason="the owner's own message, bound to the gateway's person token",
+                reason=reason,
             )
             att.set("actor_kind", "human", "stated", pointer="/source_labels/subject")
             att.set("original_identity", owner.subject, "stated", pointer="/source_labels/subject")
@@ -3933,10 +3977,10 @@ class Registry:
             words.append(eid)
         return words
 
-    def _owner_approved(self, obj: dict, event: str, actor: Actor, owner: Evidence) -> str:
-        """Store the owner's words on ``obj``: a new version for a claim, else the message.
+    def _owner_approved(self, obj: dict, event: str, actor: Actor, owner: OwnerApproval) -> str:
+        """Store approval evidence on ``obj``, with a new version for a claim.
 
-        Returns the evidence id of the owner's message.
+        Returns the evidence id of the first source.
         """
         if obj["kind"] in CLAIM_KINDS:
             words: list[str] = []
@@ -3947,7 +3991,7 @@ class Registry:
         return self._owner_words(owner, obj["id"], revision, corpus)[0]
 
     def _current_words(self, object_id: str) -> str:
-        """The owner's message on the object's current version, or ``''``."""
+        """The owner approval quoted on the object's current version, or ``''``."""
         rows = self.db.execute(
             "SELECT v.approval_evidence FROM registry_decision_versions v "
             "JOIN registry_decisions o ON o.id = v.object_id AND o.decision_revision = v.revision "
@@ -3961,7 +4005,7 @@ class Registry:
         rev = self.db.execute(
             "SELECT source_type FROM registry_source_revisions WHERE evidence_id = ?", (first,)
         )
-        return first if rev and rev[0][0] == "owner_message" else ""
+        return first if rev and rev[0][0] in OWNER_WORD_SOURCES else ""
 
     def _rel_receipt(
         self,
@@ -4089,15 +4133,14 @@ class Registry:
         actor: Actor,
         access: AccessContext | None = None,
         *,
-        owner: Evidence | None = None,
+        owner: OwnerApproval | None = None,
     ) -> dict:
         """``new_id`` replaces ``old_id``. The link is active when it is written.
 
         An agent's record never silently replaces a person's. The old record is
         superseded now when it is an agent's own record, when a person makes the
-        call, when the new record is a person's, or with ``owner`` (the owner's
-        own words asking for it; the message is the evidence of the link and of
-        the replaced record's new version). A person's call is recorded as a
+        call, when the new record is a person's, or with ``owner`` approval evidence
+        for the link and the replaced record's new version. A person's call is recorded as a
         ``supersede_chosen`` version on the new record and cited by the link. Otherwise nothing is replaced and
         an open ``conflicts_with`` finding is recorded for a person to answer.
         The cycle check covers the union of ``supersedes`` and ``corrects``.
@@ -4117,7 +4160,7 @@ class Registry:
         type: str,
         actor: Actor,
         access: AccessContext | None,
-        owner: Evidence | None = None,
+        owner: OwnerApproval | None = None,
     ) -> dict:
         new_id, old_id = self.current_id(new_id), self.current_id(old_id)
         with self._object_lock(new_id):
@@ -4174,7 +4217,7 @@ class Registry:
                     self._replace(old, actor)
             return {"new": self.get(new_id), "old": self.get(old_id), "applied": True}
 
-    def _replace(self, old: dict | str, actor: Actor, owner: Evidence | None = None) -> None:
+    def _replace(self, old: dict | str, actor: Actor, owner: OwnerApproval | None = None) -> None:
         """Supersede ``old`` from its current row, never from a caller's snapshot.
 
         Locks the target, re-reads it, and changes it only if it is still
@@ -4257,13 +4300,13 @@ class Registry:
         actor: Actor,
         access: AccessContext | None = None,
         *,
-        owner: Evidence | None = None,
+        owner: OwnerApproval | None = None,
     ) -> dict:
         """A person answers keep, supersede, or defer for this record's session.
 
         keep retires this record and leaves the existing one in force.
         supersede replaces the existing record with this one. With ``owner``,
-        the owner's matched message is stored as the evidence on each record
+        the gateway-bound approval is stored as evidence on each record
         the answer changes. Defer changes no record.
         """
         if not actor.is_human:
@@ -4321,6 +4364,8 @@ class Registry:
             self._write(obj)
             approval = self._lifecycle(obj, "resolved_supersede", actor, owner)
             words = self._current_words(object_id) if owner else ""
+            if isinstance(owner, SignedInSessionQuote):
+                approval = words
             for r in conflicts:
                 target = r["target_id"]
                 self._set_rel_status(

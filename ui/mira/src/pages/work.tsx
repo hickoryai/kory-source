@@ -31,7 +31,8 @@ import { isTicketKey, workKey, workKeyLabel, workPath } from "@/lib/decision-lin
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
 import { jobOptions, groupByJob } from "@/lib/work-job"
-import { PRIORITY_NAMES, STATUS_NAMES, TONES, dueDate, eventDate, priorityName } from "@/lib/work-format"
+import { PRIORITY_NAMES, STATUS_NAMES, TONES, dueDate, priorityName } from "@/lib/work-format"
+import { localShortDate } from "@/lib/local-time"
 import { agentName, whoOf, type Who } from "@/lib/who"
 
 // Kory Source Work page (fork-owned; see FORK.md). Work imported from a
@@ -918,7 +919,7 @@ function WorkDetail({
             <div key={e.key} className="flex gap-2 py-1.5 text-[13px]">
               <WhoMark who={e.who} />
               <div className="min-w-0 break-words">
-                {e.text} <span className="text-xs text-muted-foreground">{eventDate(e.at)}</span>
+                {e.text} <span className="text-xs text-muted-foreground">{localShortDate(e.at)}</span>
               </div>
             </div>
           ))}

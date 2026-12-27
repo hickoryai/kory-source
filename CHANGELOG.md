@@ -6,15 +6,24 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Changed
-
-- **The dashboard takes the shared Kory look.** One ground under a translucent
-  288px menu, new color, radius and font tokens for dark and light, a green leaf
-  in light mode and an amber leaf in dark mode. The product menu now matches
-  Kory Code's: `kory_code` first, then `kory_source`, with the tick at the right
-  edge of its row.
-
 ### Added
+
+- **Wide decision searches match words in memory.** On Postgres 13 or later each
+  server keeps a compact copy of the word index and counts matches there, with the same
+  results in the same order. Triggers record later changes, and a search counts those
+  decisions from the database (migration 049). On any doubt the search counts in the
+  database as before. The `Decision word search` log line shows `matcher=` and
+  `reason=`. One row in the database turns it off without a release. A release before
+  049 cannot start on a database that has it, as with every migration. See
+  `docs/decision-search.md`.
+- Dashboard and Activity share a date picker that starts with the last seven
+  local calendar days. Charts count every review and issue in the selection.
+  The Review Time chart compares average review and wait times.
+  Activity searches, sorts and pages all matching PRs on the server. The queue
+  and open security alerts stay live.
+- Vulnerabilities, Learnings, Contributors, Packages and Map show complete
+  totals. Dates and contribution days follow the viewer's time zone. PostgreSQL
+  now stores contribution times with double precision to preserve day boundaries.
 
 - **Child tickets count on their parent's Roadmap item.** A ticket filed under
   an item's ticket, at any depth, counts on that item unless it has its own link
@@ -153,7 +162,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that shows the full text lets it through. See `docs/shared-tooling.md`.
 - **Workers check their own plan before they report it.** The `create-plan` skill has
   a separate delegate judge the plan, and the report starts with the result. The shared
-  hook notes a missing or wrong result and refuses nothing. It keeps each judge prompt in
+  hook refuses a plan report whose result is missing or wrong. It keeps each judge prompt in
   a private file until the check moves on. The judge now applies a ruling's reason to
   other features too, which also makes `Create EPIC` and ticket checks stricter. See
   `docs/shared-tooling.md`.
@@ -174,6 +183,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Review blocks behavior nobody asked for.** New behavior that no person asked for or
+  approved is now a Blocker, as a contradiction already was. It stays until the behavior is
+  removed or a person's live decision covers it. The notes in the Decisions section no
+  longer say that these changes do not block. A decision check that cannot finish still
+  posts only the contradictions it proved.
+- **A plan report needs its true check result.** The shared hook refuses a worker's plan
+  report when its `Plan check:` line is missing, gives no reason for `not checked`, or
+  differs from what the last check of that text said. It also refuses a plan report it
+  cannot read. A true `findings` or `not checked` line is sent. See `docs/shared-tooling.md`.
 - **A verified workstation and team members can message each other by default.**
   The workstation counts as a team member for the team messaging rule and for
   nothing else, and its owner needs no dashboard account. A member who turned
@@ -191,6 +209,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   statistics on the repository name, so a search in a small repository keeps its
   former, faster plan. MySQL and SQLite would not use the index, so they are
   unchanged.
+- **A ship stops relying on a declared outage that has ended.** When the Kory Code
+  helper confirms that the owner declared Kory Source down, the `ship-pr` waiter
+  checks the declaration again before it skips the review. If it ended, the ship keeps
+  waiting. It also prints what a waiver rests on, on stderr, and the skill asks for one
+  more check of a declaration right before the merge.
 - **A ship no longer waits for a reviewer that is up but posts nothing.** `ship-pr`
   could skip a missing review only when Kory Source failed its health check. It
   now also counts stalled reviews as an outage: no gate or 5/5 review on any pull
@@ -223,6 +246,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A cited decision is judged when the model provider has no key.** A citation on
+  a finding that needs a person's decision went to the configured model provider.
+  With no key for it, every citation was answered "could not be judged". A server
+  that runs automatic reviews now uses the seats that run the gate review in that
+  case. A configured provider that has its key is still used.
 - **The server keeps answering while the review runner and sign-in read the
   database.** Claiming a review, running and posting it, checking a dashboard
   request's sign-in and the decision resolution sweep now read and write in

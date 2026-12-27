@@ -37,7 +37,10 @@ repository's default branch.
    `outage-draft`. Then run `gh pr ready <n>` and earn the bar again on the head
    after ready. Order: [Draft-first loop](../finalize-pr/references/draft-first-loop.md).
    - A Blocker blocks. A Warning gets one fix cycle. A `HUMAN ATTENTION:` finding
-     and a decision row never block and need no push. List them for the user.
+     never blocks and needs no push. List it for the user.
+   - A Blocker for a change that departs from a decision, or that nobody asked for,
+     has two ways out: remove the change, or ask the user and cite their live
+     decision on the finding. Your own record never settles it.
    - A failed required check is a finding. Fix it with the review findings.
      Optional checks are informational. Never wait for them, rerun them or start
      a fix cycle for them.
@@ -56,13 +59,31 @@ repository's default branch.
      `bar=outage-waiver` and zero Blockers.
    - Use the verdict's full `head=` sha for the final review read and the merge.
      For an outage waiver, add `--outage --report` to that read, so any Blocker on
-     the head still blocks.
+     the head still blocks. The waiter's `outage waiver` line on stderr names the basis.
    - Answer the opinion findings. This never blocks. See "Opinion findings at
      merge" in the gate reference.
    - Run the preflight. It prints the permitted merge method:
 
      ```bash
      <ship-pr>/scripts/ship-target.sh <n> <full-sha>
+     ```
+
+   - After the preflight passes, use one of these two merge commands. Only the basis line
+     that the same waiter run printed with this verdict counts, for the same `head=`. A
+     line from an earlier run does not.
+
+     **For an outage waiver with `basis=declared`, or with no such line:** without the line
+     the waiver can rest on a declaration, so check for one. If `declared` fails, nothing
+     merges. Start the waiter again. See "Confirmed outage waiver" in the gate reference.
+
+     ```bash
+     python3 "<support>/kory_source_ship_outage.py" declared &&
+     gh pr merge <n> --repo <owner/repo> <printed-method> --match-head-commit <full-sha>
+     ```
+
+     **For `bar=kory`, or an outage waiver with `basis=down` or `basis=stalled`:**
+
+     ```bash
      gh pr merge <n> --repo <owner/repo> <printed-method> --match-head-commit <full-sha>
      ```
 

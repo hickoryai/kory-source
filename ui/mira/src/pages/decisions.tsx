@@ -24,7 +24,7 @@ import {
   STATUS_LABELS,
   decidedAt,
   previewOf,
-  easternDate,
+  decisionDate,
   shortRepo,
 } from "@/lib/decision-format"
 import { decisionPath, workPath } from "@/lib/decision-links"
@@ -430,7 +430,7 @@ export function DecisionsPage() {
                             <JobPill jobs={jobsOf(obj.id)} error={jobsRun.error} />
                           </td>
                         )}
-                        <td className="whitespace-nowrap px-3 py-2.5">{easternDate(decidedAt(obj))}</td>
+                        <td className="whitespace-nowrap px-3 py-2.5">{decisionDate(decidedAt(obj))}</td>
                         <td className="px-3 py-2.5">
                           <StatusPill status={obj.status} />
                         </td>
@@ -470,7 +470,7 @@ export function DecisionsPage() {
                       </div>
                     )}
                     <div className="mt-0.5 text-xs text-muted-foreground">
-                      {easternDate(decidedAt(obj))}
+                      {decisionDate(decidedAt(obj))}
                     </div>
                     <div className="mt-1">
                       <StatusPill status={obj.status} />

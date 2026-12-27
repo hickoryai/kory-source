@@ -255,4 +255,4 @@ When the registry cannot be read, return `registry` `unreachable`, `rows` empty,
 }
 ```
 
-This JSON is the contract for the review-pr Decisions summary. review-pr does not cap these rows. It prints a `contradicted-without-approval` row and an `extrapolates` row as plain-language notes in the Decisions section only. Findings stay empty. They have no severity badge. They are not blockers. They do not need approval. The coding agent tells its user about them. The agent does not wait. A `changed-with-approval` row is a recorded change. An `implicitly-superseded` row is history. A `compatible` row is not a change.
+This JSON is the contract for the review-pr Decisions summary. review-pr does not cap these rows. It prints a `contradicted-without-approval` row and an `extrapolates` row as a plain-language note in the Decisions section and as a Blocker, except a row that a person asked for or approved. The Blocker stays until the change is removed or a person's live decision covers it. A `changed-with-approval` row is a recorded change. An `implicitly-superseded` row is history. A `compatible` row is not a change.
