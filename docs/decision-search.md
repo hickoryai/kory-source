@@ -207,8 +207,11 @@ half of one core. Until it finishes, a search prepares the ones it needs and is
 slower.
 
 It keeps at most that many shared answers, the most recently used. On PostgreSQL a
-search reads a decision's texts only when its answer is missing or has to be checked
-again. It then keeps the answer, also for an older decision that the start skipped.
+search uses a current shared answer without reading the decision's texts. It reads them
+when that answer is missing or has to be checked again. A reader who typed words in the
+decision also needs an answer of their own, so the search reads the texts when that one
+is missing or has to be checked again, even if the shared answer is current. A search
+keeps the answers it prepares, also for an older decision that the start skipped.
 With more decisions than the limit, answers push each other out and searches read
 texts more often, so raise the limit before that. SQLite and MySQL read the texts for
 every answer, to check that it still holds.
