@@ -60,22 +60,27 @@ repository's default branch.
    - Use the verdict's full `head=` sha for the final review read and the merge.
      For an outage waiver, add `--outage --report` to that read, so any Blocker on
      the head still blocks. The waiter's `outage waiver` line on stderr names the basis.
-     If it is missing, do not merge. Start the waiter again.
    - Answer the opinion findings. This never blocks. See "Opinion findings at
      merge" in the gate reference.
    - Run the preflight. It prints the permitted merge method:
 
      ```bash
      <ship-pr>/scripts/ship-target.sh <n> <full-sha>
+     ```
+
+   - After the preflight passes, use one of these two merge commands.
+
+     **For an outage waiver with `basis=declared`:** if `declared` fails, nothing merges.
+     Start the waiter again. See "Confirmed outage waiver" in the gate reference.
+
+     ```bash
+     python3 "<support>/kory_source_ship_outage.py" declared &&
      gh pr merge <n> --repo <owner/repo> <printed-method> --match-head-commit <full-sha>
      ```
 
-     For an outage waiver with `basis=declared`, merge only through this command, after
-     the preflight. If `declared` fails, nothing merges. Start the waiter again. See
-     "Confirmed outage waiver" in the gate reference.
+     **For every other `complete` verdict:**
 
      ```bash
-     python3 <support>/kory_source_ship_outage.py declared &&
      gh pr merge <n> --repo <owner/repo> <printed-method> --match-head-commit <full-sha>
      ```
 

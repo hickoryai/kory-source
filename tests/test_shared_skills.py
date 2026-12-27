@@ -1109,17 +1109,24 @@ python3() { echo "report $3"; }
 def test_an_ended_declaration_stops_the_merge_command(shell, tmp_path, page):
     text = (SHIP / page).read_text()
     blocks = re.findall(r"```bash\n(.*?)```", text, re.S)
-    (merge,) = (b for b in blocks if "ship_outage.py declared" in b)
+    (merge,) = (b for b in blocks if '_ship_outage.py" declared' in b)
     if page == "SKILL.md":
-        assert text.index("ship-target.sh <n>") < text.index(merge)
+        # In reading order: the preflight alone, the guarded merge, then the plain one.
+        (preflight,) = (b for b in blocks if "ship-target.sh" in b)
+        assert "gh pr merge" not in preflight
+        merges = [b for b in blocks if "gh pr merge" in b]
+        assert len(merges) == 2 and merges[0] == merge
+        assert text.index(preflight) < text.index("`basis=declared`:**") < text.index(merge)
+    merge = merge.replace("<support>", "a support")
     for name in set(re.findall(r"<[^>]+>", merge)):
         merge = merge.replace(name, "x")
-    for code, merged in ((0, True), (1, False)):
-        stubs = f"python3() {{ return {code}; }}\ngh() {{ echo merged; }}\n"
+    for code, merged in ((0, ["merged"]), (1, [])):
+        stubs = f'python3() {{ echo "$#|$1|$2"; return {code}; }}\ngh() {{ echo merged; }}\n'
         done = subprocess.run(
             [shell, "-c", stubs + merge], capture_output=True, text=True, env=_env(tmp_path)
         )
-        assert (done.stdout == "merged\n") is merged, done.stderr
+        helper = "2|a support/kory_source_ship_outage.py|declared"
+        assert done.stdout.splitlines() == [helper, *merged], done.stderr
 
 
 def test_a_push_after_a_complete_verdict_needs_a_new_verdict():

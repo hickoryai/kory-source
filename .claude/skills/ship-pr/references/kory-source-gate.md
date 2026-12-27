@@ -194,12 +194,12 @@ after that. So for `basis=declared`, read the reviews, run the preflight, and th
 if the declaration still holds:
 
 ```bash
-python3 <support>/kory_source_ship_outage.py declared &&
+python3 "<support>/kory_source_ship_outage.py" declared &&
 gh pr merge <n> --repo <owner/repo> <printed-method> --match-head-commit <full-sha>
 ```
 
-If `declared` fails, the declaration no longer holds. Do not merge. Start the waiter again. Do the
-same when the line is missing or names another head. `down` and `stalled` need no such check.
+If `declared` fails, the declaration no longer holds. Do not merge. Start the waiter again.
+`down` and `stalled` need no such check.
 
 A Kory Code install knows its service and also checks the ship authorization of the
 session for that sha. Elsewhere, set `KORY_SOURCE_URL` to the address of your Kory Source
