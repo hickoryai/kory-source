@@ -1079,7 +1079,7 @@ are below.
 - `src/mira/registry/screening.py` (new): a judge answers fixed steps about each conflict,
   and `screen` turns them into `note`, `ask` or `stop`. Only a rule on production data
   approval, access control or secrets, an explicit prohibition of the exact action, or a
-  check the operator listed in `human_decision_checks` stops work. Migration 050 keeps outcomes and answers.
+  check the operator listed in `human_decision_checks` stops work. Migration 051 keeps outcomes and answers.
 - `src/mira/registry/check_override.py` (new): the owner's switch past the decision
   checks, from the dashboard (`/api/registry/check-override`) or the MCP tool
   `override_decision_checks`. Each use is recorded.
@@ -1410,6 +1410,18 @@ Proof of use and measured values sent to the Roadmap.
 - `roadmap_read.py`, `roadmap_write.py`, `roadmap_import.py`, `roadmap_tools.py`,
   `mcp.py` and `__init__.py` call it or read its columns.
 - `dashboard/auth.py`: the two routes verify their own token, as
+
+## Roadmap signals (HAI-16529)
+
+Building and Shipped from sessions, pull requests, tickets and releases.
+
+- `src/mira/registry/roadmap_signals.py` and
+  `migrations/050_roadmap_signals.sql` (new): `roadmap_pull_requests`,
+  `roadmap_pr_refs`, `roadmap_deploys`, `roadmap_pending_links` and
+  `registry_agent_sessions.roadmap_item`.
+- `roadmap_state.py`, `roadmap_read.py`, `realization.py`, `merge_api.py`
+  (`/api/registry/observe-deploy`), `agent_network.py` and `__init__.py` call it.
+- `dashboard/auth.py`: the release route verifies its own token, as
   `observe-merge` does.
 
 ## Roadmap foundation (HAI-16527)

@@ -271,6 +271,15 @@ export interface Ticket {
   inherited_from?: string | null
   /** Created after the item was linked to the ticket above it. */
   added_later?: boolean
+  /** Its linked pull requests, on the work packet only. */
+  pull_requests?: PullRequest[]
+}
+
+export interface PullRequest {
+  repo: string
+  number: number
+  url: string
+  state: "open" | "merged" | "deployed" | "closed"
 }
 
 export type PageItem = Item & {

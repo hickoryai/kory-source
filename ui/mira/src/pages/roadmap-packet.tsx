@@ -3,7 +3,7 @@
 
 import type { ReactNode } from "react"
 
-import { roadmapApi, type Item, type Packet, type Proof as ProofData, type Ticket } from "@/lib/api/roadmap"
+import { roadmapApi, type Item, type Packet, type Proof as ProofData, type PullRequest, type Ticket } from "@/lib/api/roadmap"
 import { useAsync } from "@/lib/hooks"
 
 import { Actions } from "./roadmap-actions"
@@ -202,11 +202,31 @@ function Setup({ content }: { content: Content }) {
   )
 }
 
+const PULL: Record<PullRequest["state"], string> = {
+  open: "Open",
+  merged: "Merged, not released",
+  deployed: "Released",
+  closed: "Closed",
+}
+
+function PullName({ pull }: { pull: PullRequest }) {
+  const name = `${pull.repo} #${pull.number}`
+  return pull.url.startsWith("https://") ? (
+    <a href={pull.url} target="_blank" rel="noreferrer">
+      {name}
+    </a>
+  ) : (
+    <>{name}</>
+  )
+}
+
 function Steps({ content }: { content: Content }) {
   const tickets = list<Ticket>(content.tickets)
   const sessions = list<{ id: string; owner: string; workstation: string; pr: string }>(content.sessions)
   const counts = content.counts as { done: number; open: number } | undefined
-  if (!tickets.length && !sessions.length) return <Quiet>No ticket or agent session is linked yet.</Quiet>
+  const others = list<PullRequest>(content.pull_requests)
+  if (!tickets.length && !others.length && !sessions.length)
+    return <Quiet>No ticket, pull request or agent session is linked yet.</Quiet>
   return (
     <>
       {counts && tickets.length > 0 && (
@@ -230,8 +250,26 @@ function Steps({ content }: { content: Content }) {
                 ` · Inherited from ${t.inherited_from || "a parent ticket"}`}
               {t.added_later && <span className="c-amb"> · Added later</span>}
             </small>
+            {t.pull_requests?.map((pull) => (
+              <small key={`${pull.repo}#${pull.number}`}>
+                <PullName pull={pull} /> · {PULL[pull.state]}
+              </small>
+            ))}
           </span>
           <span>{t.status}</span>
+          <span />
+        </div>
+      ))}
+      {others.map((pull) => (
+        <div key={`${pull.repo}#${pull.number}`} className="sp1">
+          <i />
+          <span>
+            Pull request
+            <small>
+              <PullName pull={pull} />
+            </small>
+          </span>
+          <span>{PULL[pull.state]}</span>
           <span />
         </div>
       ))}

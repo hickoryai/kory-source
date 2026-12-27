@@ -310,6 +310,7 @@ NO_DECISION_TEXT = {
     ("GET", "/api/registry/check-override"),
     ("PUT", "/api/registry/check-override"),
     ("POST", "/api/registry/observe-merge"),
+    ("POST", "/api/registry/observe-deploy"),
     ("GET", "/api/registry/agents"),
     ("GET", "/api/registry/agents/{session_id}"),
     ("POST", "/api/registry/agents/{session_id}/messages"),

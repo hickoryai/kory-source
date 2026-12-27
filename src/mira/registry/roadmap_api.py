@@ -30,6 +30,7 @@ SESSION_FIELDS = (
     "pr",
     "task",
     "client",
+    "roadmap_item",
 )
 
 
