@@ -78,9 +78,10 @@ blocks. It is titled `This change departs from an earlier decision` or `New beha
 asked for`. Remove the change, or ask your user. When they decide to keep it, cite their
 live decision in the PR-level summary that starts with `🤖`. Do not reply inline. Copy the
 finding's `rdf_…@<head>` reference and the reviewer's tag from the finding, and add the
-decision id and why it covers the change. One comment settles one finding, so give each
-further finding its own. An agent's record, a coordinator's answer and a merge never settle
-it.
+decision id and why it covers the change. Kory Source reads one finding per comment. When
+more than one is kept, the summary cites only the first. Post a separate PR-level comment
+for each other one, which also starts with `🤖` and has the same four parts. An agent's
+record, a coordinator's answer and a merge never settle it.
 
 ## The 30 minutes
 
