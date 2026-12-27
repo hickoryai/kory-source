@@ -1446,6 +1446,44 @@ def test_conditionals_keep_the_directory_when_a_later_move_is_skipped(
     assert str(tmp_path / expected) in {os.path.normpath(folder) for _, _, folder in found}
 
 
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        ("while command cd '{scratch}'; do cd '{other}'; done || cd '{other}'", "."),
+        ("until ! command cd '{scratch}'; do cd '{other}'; done || cd '{other}'", "."),
+        ("for item in; do cd '{other}'; done", "."),
+        ("select item in; do cd '{other}'; done", "."),
+        ("! {{ :; command cd '{scratch}'; }} && cd '{other}'", "scratch"),
+        ("! if command cd '{scratch}'; then :; fi && cd '{other}'", "."),
+        ("! while command cd '{scratch}'; do cd '{other}'; done && cd '{other}'", "."),
+        ("! until ! command cd '{scratch}'; do cd '{other}'; done && cd '{other}'", "."),
+        ("! (command cd '{scratch}') && cd '{other}'", "."),
+        ("if command cd '{scratch}'; then :; fi || cd '{other}'", "scratch"),
+        ("(command cd '{scratch}') || cd '{other}'", "."),
+    ],
+)
+def test_compound_exit_status_keeps_possible_directories(saved_rules, tmp_path, script, expected):
+    scratch = tmp_path / "scratch"
+    other = tmp_path / "other"
+    scratch.mkdir()
+    other.mkdir()
+    text = script.format(scratch=scratch, other=other) + "; printf data > notes.txt"
+    found = saved_rules.operations(text, str(tmp_path))
+    assert str(tmp_path / expected) in {os.path.normpath(folder) for _, _, folder in found}
+
+
+def test_known_status_does_not_move_through_a_skipped_operand(saved_rules, tmp_path):
+    scratch = tmp_path / "scratch"
+    (scratch / "work").mkdir(parents=True)
+    (tmp_path / "work").mkdir()
+    text = f"command cd '{scratch}' && cd ./work; printf data > notes.txt"
+    found = saved_rules.operations(text, str(tmp_path))
+    assert {os.path.normpath(folder) for _, _, folder in found} == {
+        str(tmp_path),
+        str(scratch / "work"),
+    }
+
+
 def test_eval_keeps_both_paths_after_an_opaque_command(saved_rules, tmp_path):
     (tmp_path / "scratch").mkdir()
     text = "unknown-program; eval 'cd ./scratch'; printf data > output.txt"
