@@ -20,6 +20,7 @@ from mira.registry.access import (
     operator_context,
     require_import,
 )
+from mira.registry.busy import RegistryBusy
 from mira.registry.db import is_unique_violation
 
 POLL_SECONDS = 0.5
@@ -221,10 +222,13 @@ class ImportWorkStore:
 
         A unique index holds that. A release from before this lock had its own
         key can lease between this one's check and its update; the loser gets
-        nothing now and asks again.
+        nothing now and asks again. So does one that meets a held decision: the
+        same poll may have a review to hand out.
         """
         try:
             return self._claim()
+        except RegistryBusy:
+            return None
         except Exception as exc:
             if not is_unique_violation(exc):
                 raise
@@ -276,7 +280,7 @@ class ImportWorkStore:
             rows = self.db.execute(
                 "SELECT "
                 + ", ".join("w." + col for col in _COLUMNS)
-                + " FROM registry_import_work w JOIN registry_import_runs r ON r.run_id = w.run_id "
+                + ", r.source_system FROM registry_import_work w JOIN registry_import_runs r ON r.run_id = w.run_id "
                 "WHERE w.state = 'pending' AND w.corpus_id = ? AND w.policy_sha256 = ? "
                 "AND r.corpus_id = w.corpus_id AND r.policy_version = ? AND r.status = 'running' "
                 "AND r.extractor IN (?, ?) "
@@ -294,36 +298,46 @@ class ImportWorkStore:
             )
             if not rows:
                 return None
-            row = dict(zip(_COLUMNS, rows[0], strict=True))
-            if not self.admitted(row):
-                return None
+            *stored, source = rows[0]
+            row = dict(zip(_COLUMNS, stored, strict=True))
             body = json.loads(row["body_json"])
             decisions = body.pop(_DECISIONS, [])
-            if decisions:
-                # Queued while shared, maybe minutes ago or for an earlier lease. Nothing
-                # that holds a decision's lock waits for the claim lock.
-                with self.registry._object_locks(decisions):
-                    if not self._all_shared(decisions):
-                        self.db.execute(
-                            "UPDATE registry_import_work SET state = 'failed', "
-                            "error_code = 'became_personal', body_json = '{}' WHERE id = ?",
-                            (row["id"],),
-                        )
-                        return None
-                    return self._lease(row, body)
-            return self._lease(row, body)
-        return None
+            # Only work about decisions names any. It was queued while they were shared,
+            # maybe minutes ago or for an earlier lease. Nothing that holds a decision's
+            # lock waits for the claim lock. All that is read before this wait can be old.
+            with self.registry._object_locks(decisions):
+                # An older release queued corrections without the ids: refused too.
+                named = bool(decisions) or source != CORRECTION_SYSTEM
+                if not named or not self._all_shared(decisions):
+                    self._erase(row, body, "became_personal" if named else "decisions_unknown")
+                    return None
+                if not self.admitted(row):
+                    return None
+                return self._lease(row, body)
+
+    def _erase(self, row: dict, body: dict, code: str) -> None:
+        """End work that no worker may get. Only what ``admitted`` reads stays of its body."""
+        kept = ("model", "allow_model_fallback", "requested_model")
+        self.db.execute(
+            "UPDATE registry_import_work SET state = 'failed', error_code = ?, body_json = ? "
+            "WHERE id = ? AND state = 'pending'",
+            (code, json.dumps({key: body[key] for key in kept if key in body}), row["id"]),
+        )
 
     def _lease(self, row: dict, body: dict) -> dict | None:
-        now = time.time()  # after any wait for a lock
+        """Lease ``row``, unless its deadline passed or its waiter ended it meanwhile."""
+        now = time.time()
         if row["deadline_at"] <= now:
             return None
         attempt = row["attempt"] + 1
         lease = min(row["deadline_at"], now + float(body["timeout_seconds"]) + 30)
-        self.db.execute(
-            "UPDATE registry_import_work SET state = 'leased', attempt = ?, lease_until = ? WHERE id = ?",
-            (attempt, lease, row["id"]),
+        leased = self.db.execute_rowcount(
+            "UPDATE registry_import_work SET state = 'leased', attempt = ?, lease_until = ? "
+            "WHERE id = ? AND state = 'pending' AND attempt = ?",
+            (attempt, lease, row["id"], row["attempt"]),
         )
+        if not leased:
+            return None
         body["timeout_seconds"] = max(1, min(float(body["timeout_seconds"]), lease - now - 30))
         return {
             "work_id": f"{row['id']}:{attempt}",
