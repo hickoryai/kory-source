@@ -665,7 +665,9 @@ TOOLS = [
 _CHECKS_ON = {
     "check_text_decisions": (
         "Check a ticket or plan against every live decision and recorded statement of the "
-        "verified session's owner that the caller may read, from any session. Pass ticket (such "
+        "verified session's owner that the caller may read, from any session. While the owner's "
+        "own override is active it compares only the closest ones: read override and left_out. "
+        "Pass ticket (such "
         "as ENG-123) to also report work that the owner's records on that ticket and the tickets "
         "above it do not ask for, as relation unrequested. For text not filed yet, pass the "
         "ticket it would belong to. scope says whether that comparison ran. Only status=ran is a "

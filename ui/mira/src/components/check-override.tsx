@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -13,6 +13,10 @@ const NAMES: Record<string, string> = {
   switched_off: "Checks switched on",
 }
 
+// The longest wait a browser timer can hold. A longer one would fire at once.
+const LONGEST = 2 ** 31 - 1
+const RETRY = 5000
+
 const when = (seconds: number) => new Date(seconds * 1000).toLocaleString()
 
 export function CheckOverrideCard() {
@@ -21,21 +25,44 @@ export function CheckOverrideCard() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const state = changed ?? loaded.data
+  // Counts the changes made here, so that a read that started before one is dropped.
+  const changes = useRef(0)
 
   // The server turns the checks back on by itself. Read its state again then.
   const expires = state?.on ? state.expires_at : null
   useEffect(() => {
     if (!expires) return
-    const wait = Math.max(1000, expires * 1000 - Date.now() + 1000)
-    // A longer timer than a browser can hold fires at once. A page is not open for 24 days.
-    if (wait > 2 ** 31 - 1) return
-    const timer = setTimeout(() => {
-      registryApi.checkOverride().then(setChanged, () => setError("Could not read the switch again."))
-    }, wait)
-    return () => clearTimeout(timer)
+    let timer: ReturnType<typeof setTimeout>
+    let stopped = false
+    const wait = (least: number) => {
+      const left = expires * 1000 - Date.now() + 1000
+      timer = setTimeout(left > LONGEST ? () => wait(1000) : read, Math.min(LONGEST, Math.max(least, left)))
+    }
+    const read = async () => {
+      const before = changes.current
+      const current = () => !stopped && before === changes.current
+      try {
+        const next = await registryApi.checkOverride()
+        if (!current()) return
+        setError("")
+        setChanged(next)
+        // This clock can be ahead of the server's. Then the switch has not run out there yet.
+        if (next.on && next.expires_at === expires) wait(RETRY)
+      } catch {
+        if (!current()) return
+        setError("Could not read the switch again.")
+        wait(RETRY)
+      }
+    }
+    wait(1000)
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+    }
   }, [expires])
 
   const set = async (on: boolean) => {
+    changes.current += 1
     setBusy(true)
     setError("")
     try {

@@ -8,7 +8,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from mira.registry import check_override, install, set_registry
+from mira.registry import check_override, install, screening, set_registry
 from mira.registry.access import DENIED
 from mira.registry.decision_evidence import Evidence, SignedInSessionQuote, canonical_sha256
 from mira.registry.model import Forbidden, RegistryError
@@ -53,12 +53,33 @@ def test_the_owners_typed_message_sets_it_at_once(reg):  # noqa: F811
         "Never turn the decision checks off.",
         "Should we turn the decision checks off?",
         "We could disable the decision checks some day.",
+        "Disabling the decision checks sounds risky.",
+        "Skipped decision checks are listed below.",
+        "Skip the decision checks if the build fails.",
+        "Turn the decision checks off once Sam approves.",
+        "Disable logging for the decision checks.",
+        "Skip the decision checks page in the docs.",
     ],
 )
 def test_a_message_that_does_not_ask_for_it_is_refused(reg, text):  # noqa: F811
     with pytest.raises(Forbidden):
         check_override.set_in_chat(reg.db, True, OWNER, typed(text))
     assert not check_override.active(reg.db, OWNER.sub)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Turn the decision checks off.",
+        "ok, switch off all of the Kory Source checks now",
+        "Override the checks and file the tickets.",
+        "Please skip the decision checks for me today, this is urgent.",
+        "Looks good. Bypass the decision gates.",
+        "I want you to push past the decision checks.",
+    ],
+)
+def test_a_direct_order_sets_it(reg, text):  # noqa: F811
+    assert check_override.set_in_chat(reg.db, True, OWNER, typed(text))["on"]
 
 
 def test_an_agent_or_a_passed_on_quote_cannot_set_it(reg):  # noqa: F811
@@ -133,6 +154,51 @@ def test_a_review_passes_a_prohibition_for_the_pull_requests_own_author(reg):  #
     other = {"rows": rows()}
     _apply_owner(other, reg, SimpleNamespace(**{**vars(meta), "author": "someone-else"}))
     assert [_stops(row) for row in other["rows"]] == [True, True]
+
+
+def test_a_review_blocker_stays_when_the_use_cannot_be_recorded(reg, monkeypatch):  # noqa: F811
+    reg.db.execute(
+        "INSERT INTO registry_github_logins (person, github_login) VALUES (?, ?)",
+        (OWNER.sub, "pat"),
+    )
+    check_override.set_switch(reg.db, True, OWNER.sub, "dashboard")
+    meta = SimpleNamespace(author="pat", owner="example", repo="widget", number=7)
+    row = {
+        "verdict": "contradicted-without-approval",
+        "decision_id": "dec_1",
+        "pr_clause": "deletes",
+        "screening": PROHIBITION,
+    }
+
+    def fail(*_):
+        raise OSError("no space")
+
+    monkeypatch.setattr(check_override, "record", fail)
+    with pytest.raises(OSError):
+        _apply_owner({"rows": [row]}, reg, meta)
+    assert _stops(row)
+
+
+def test_an_answer_passes_only_that_persons_pull_request(reg):  # noqa: F811
+    for person, login in ((OWNER.sub, "pat"), (OTHER.sub, "sam")):
+        reg.db.execute(
+            "INSERT INTO registry_github_logins (person, github_login) VALUES (?, ?)",
+            (person, login),
+        )
+    for person in (OTHER.sub, ""):
+        screening.settle(reg.db, "dec_1", "deletes", "", person, "supersede", OTHER.sub, 1.0)
+    stops = {}
+    for author in ("pat", "sam", "unknown"):
+        row = {
+            "verdict": "contradicted-without-approval",
+            "decision_id": "dec_1",
+            "pr_clause": "deletes",
+            "screening": PROHIBITION,
+        }
+        meta = SimpleNamespace(author=author, owner="example", repo="widget", number=7)
+        _apply_owner({"rows": [row]}, reg, meta)
+        stops[author] = _stops(row)
+    assert stops == {"pat": True, "sam": False, "unknown": True}
 
 
 async def test_the_tool_needs_the_gateway_verified_message(reg):  # noqa: F811

@@ -23,25 +23,43 @@ from mira.registry.model import Actor, Forbidden, RegistryError
 
 MAX_MINUTES = 365 * 24 * 60
 RECENT_USES = 50
-_ORDER = re.compile(
+_LEAD = (
     r"\W*(?:(?:please|ok|okay|yes|now|just|then|and|go ahead and|i want (?:you )?to|let me)\W+)*"
-    r"(?:overrid\w*|bypass\w*|disabl\w*|push past|get past|skip\w*|"
-    r"(?:turn|switch|shut)\w*(?: \w+){0,6}? off|(?:turn|switch|shut)\w* off)\b",
-    re.I,
 )
-_CHECKS = re.compile(
-    r"\b(?:checks?|gates?|guards?|kory source|rules?|decisions?|protection)\b", re.I
+_TARGET = (
+    r"(?:(?:all|the|my|our|your|these|those|this|that|any|every|of|past|earlier|owner)\s+)*"
+    r"(?:(?:kory source|decision|registry)(?:['’]s)?\s+)*"
+    r"(?:checks?|gates?|guards?|checking|kory source)"
+)
+# The order may say for whom or how long, or go on with another one. Any other word right
+# after the checks makes them part of a different object, such as "the checks page".
+_REST = (
+    r"(?:\s*$|\s*[,;:(–—-].*|\s+(?:off|and|so|please|now|today|again|completely|entirely|until|"
+    r"for\s+(?:me|my|this|now|today|the|an?|\d+)|on\s+(?:this|my))\b.*)"
+)
+_ORDER = re.compile(
+    _LEAD
+    + rf"(?:(?:override|bypass|disable|skip|push past|get past)\s+{_TARGET}"
+    + rf"|(?:turn|switch|shut)\s+(?:off\s+{_TARGET}|{_TARGET}\s+off))"
+    + _REST,
+    re.I | re.S,
 )
 _DENIES = re.compile(r"\b(?:not|never|no)\b|n['’]t\b", re.I)
+_CONDITION = re.compile(
+    r"\b(?:if|when|whenever|once|unless|after|before|while|as soon as|as long as|in case|"
+    r"provided|providing|assuming|should|would|could|might|may|only)\b",
+    re.I,
+)
 
 
 def asks_for_it(text: str) -> bool:
     """Whether a sentence of the owner's message tells us to switch the decision checks off.
 
-    It must open with the order. A question, a condition or a remark about it is no order.
+    It must open with the order, and the checks must be what is switched off. A question,
+    a condition or a remark about it is no order.
     """
     return any(
-        _ORDER.match(part) and _CHECKS.search(part) and not _DENIES.search(part)
+        _ORDER.fullmatch(part) and not _DENIES.search(part) and not _CONDITION.search(part)
         for part in re.findall(r"[^.!?\n]+\??", text)
         if not part.endswith("?")
     )

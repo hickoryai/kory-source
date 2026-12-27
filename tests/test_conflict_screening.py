@@ -140,6 +140,25 @@ async def test_an_answer_covers_only_its_own_prohibition(reg):  # noqa: F811
     await record(reg)
     [found] = (await _check(reg, PROHIBITION, ticket="ENG-7"))["contradictions"]
     reg.resolve_conflict(found["conflict_id"], "supersede", OWNER)
-    said = screening.answered(reg.db, found["decision_id"], PLAN, "ENG-7")
-    other = screening.answered(reg.db, found["decision_id"], "Drop the archive.", "ENG-7")
+    said = screening.answered(reg.db, found["decision_id"], PLAN, OWNER.sub, "ENG-7")
+    other = screening.answered(
+        reg.db, found["decision_id"], "Drop the archive.", OWNER.sub, "ENG-7"
+    )
     assert (said["answer"], other["answer"], other["related"]) == ("supersede", "", "supersede")
+
+
+def test_an_answer_covers_only_that_persons_work(reg):  # noqa: F811
+    asked = {
+        person: screening.open_question(reg.db, "dec_1", PLAN, "ENG-7", person, 1.0)
+        for person in (OWNER.sub, OTHER.sub)
+    }
+    assert len(set(asked.values())) == 2
+    screening.answer(reg.db, asked[OTHER.sub], "supersede", OTHER.sub, 2.0)
+    none = {"answer": "", "related": ""}
+    assert screening.answered(reg.db, "dec_1", PLAN, OWNER.sub, "ENG-7") == none
+    assert screening.answered(reg.db, "dec_1", PLAN, "", "ENG-7") == none
+    nobody = screening.open_question(reg.db, "dec_1", PLAN, "ENG-7", "", 1.0)
+    screening.answer(reg.db, nobody, "supersede", OTHER.sub, 2.0)
+    assert screening.answered(reg.db, "dec_1", PLAN, OWNER.sub, "ENG-7") == none
+    said = screening.answered(reg.db, "dec_1", PLAN, OTHER.sub.upper(), "ENG-7")
+    assert said == {"answer": "supersede", "related": "supersede"}

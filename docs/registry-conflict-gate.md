@@ -16,7 +16,9 @@ inherit it. A merge never resolves a conflict (HAI-12825).
 
 ## Which conflicts a person sees
 
-This is the default. With `KORY_SOURCE_DECISION_CHECKS=on` every open conflict stops work: see
+This is the default. With `KORY_SOURCE_DECISION_CHECKS=on` every conflict that is still open
+stops work too. A push is blocked while `session_conflicts` says `unresolved: true`. Conflicts
+settled as notes stay notes, and the owner's switch below still applies. See
 [decision-checks-on.md](decision-checks-on.md).
 
 A judge that finds a conflict also answers fixed steps about it, and Kory Source stops at
@@ -41,7 +43,8 @@ of an earlier release for screening, and until then they stop nothing. A missing
 decision, an unfinished check and an unknown ticket never stop anything. Notes are kept in
 the log and in `registry_conflict_screens`.
 
-An answer holds in every session. A question that was answered does not come back, also when
+An answer holds in every session, for the work of the person it was about. Another person's work
+gets its own question. A question that was answered does not come back, also when
 the same ticket words it differently. A prohibition passes only on `supersede` of those exact
 words, or on the owner's switch.
 
@@ -54,7 +57,7 @@ give), and never covers production data approval, access control or secrets.
 - Dashboard: the switch on the Decisions page, or `PUT /api/registry/check-override`
   with `{"on": true, "minutes": 60}`. `GET` shows the state and the newest 50 uses.
 - Chat: the MCP tool `override_decision_checks`. It needs one verified message in
-  which the owner orders it. A question or a remark about it is not enough. A quote that only an agent passes on is refused.
+  which the owner orders it. A question, a condition or a remark about it is not enough. A quote that only an agent passes on is refused.
 
 Each switch and each check it passed is recorded in `registry_check_override_uses`.
 

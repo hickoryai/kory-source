@@ -2,20 +2,20 @@
 
 `KORY_SOURCE_DECISION_CHECKS` is the one switch for every check that compares work with
 recorded decisions. It is **off by default**, for every person and every repository. Off
-is what the other documents describe: the checks leave notes, and only a rule on
-production data approval, access control or secrets, or an explicit prohibition of the
-exact action, stops work.
+is what the other documents describe: the checks leave notes. Three things stop work in
+both positions: a rule on production data approval, access control or secrets, an explicit
+prohibition of the exact action, and a check the operator listed in `human_decision_checks`.
 
-`on` (upper or lower case) turns the checks on. Any other value leaves them off. Two places
+`on` (upper or lower case) turns the checks on. Any other value leaves them off. Three programs
 read it, each from its own environment:
 
 | Where | Set it in | What it turns on |
 |---|---|---|
 | Kory Source server | the environment of the container. Restart it | review Blockers, push blocks, the full text check, the reviewer's instructions |
 | Shared hooks | the environment that starts the agent CLI | refusals before a plan or ticket is filed, the guards, the hold for a saved rule |
+| `decisions-summary.mjs` of the `review-pr` skill | the shell that runs it | which rows it prints as Blockers |
 
-`decisions-summary.mjs` of the `review-pr` skill reads it from the shell that runs it. Set
-both places to the same value: the hooks accept only a complete check, and with the server
+Set all three to the same value: the hooks accept only a complete check, and with the server
 off a check covers just the closest decisions.
 
 ## What changes
@@ -37,12 +37,15 @@ off a check covers just the closest decisions.
 | A turn that ends with a saved rule but no record | note | held once |
 
 The owner's [own switch](registry-conflict-gate.md#the-owners-switch) still works on the
-server with the checks on: it lets that person's work pass everything except production
-data approval, access control and secrets. The hooks make no network call, so they do not
-know about it. Unset the variable to pass them.
+server with the checks on: it lets that person's work pass the conflicts with recorded
+decisions and the findings on behavior nobody asked for. It does not cover production data
+approval, access control, secrets, a check listed in `human_decision_checks`, a decision that
+the reviewer itself asks for, or a conflict that still waits for screening. The hooks make no
+network call, so they do not know about it. Unset the variable to pass them.
 
 A conflict that was settled as a note while the checks were off stays a note. One that was
-kept open blocks again when they are turned on.
+kept open blocks again when they are turned on. Turning them off releases every conflict that
+only the switch held.
 
 At the start of a session the hook tells the agent that the checks are on. The steps for the
 agent are in `references/plan-check.md` of the `create-plan` skill.
@@ -55,7 +58,8 @@ The rest of this page describes the hooks with the checks on.
 ## Plan and ticket check
 
 Four actions are refused until every text in them has a clean Kory Source check
-in the same session:
+in the same session. For a text that is `Not checked`, the owner's pick described below
+also lets those exact words through:
 
 | Action | Text that is checked |
 |---|---|
@@ -107,7 +111,8 @@ that offers `Create EPIC` needs its own plan.
 Claude Code writes its reply to the transcript only after the hook ran, so there
 the plan must be in the question or in a file. A plan that is only in the reply
 counts for one offer, not for two in the same call. A `?preview=` link needs
-`KORY_CODE_ROOT`. Every one of these texts must have a clean check.
+`KORY_CODE_ROOT`. Every one of these texts must have a clean check
+or the owner's pick.
 
 **Requests the hook cannot read are refused.** Write the request to a file, then
 send it in a separate command with `curl -d @<file>` or `--description-file`. A

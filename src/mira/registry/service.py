@@ -2851,7 +2851,10 @@ class Registry:
             )
 
     def _screened(self, object_id: str, judgment: dict, actor: Actor) -> _screening.Outcome:
-        """How the conflict of two records ends, kept with the pair.
+        """How the conflict of two records ends. What the steps say is kept with the pair.
+
+        The stored outcome never depends on the decision checks' switch, so turning them
+        off releases what only they held.
 
         The newest word of one person wins: their older record is marked replaced
         when the newer one requires the opposite.
@@ -2859,21 +2862,26 @@ class Registry:
         new, old = self.get(object_id), self.get(judgment["existing_id"])
         steps = judgment.get("screening")
         newest = _same_person_later(new, old)
-        outcome = _screening.screen(
-            steps,
-            replaced=newest,
-            **_screening.answered(
-                self.db, old["id"], judgment["new_clause"], new.get("ticket") or ""
-            ),
+        said = _screening.answered(
+            self.db,
+            old["id"],
+            judgment["new_clause"],
+            next(iter(self._people_of(new)), ""),
+            new.get("ticket") or "",
         )
-        # With the checks on, a conflict with an agent's record holds the work too.
-        held = decision_checks.on()
-        if steps is not None and outcome.action != "note" and not held and not self._is_human(old):
-            outcome = _screening.Outcome("note", "agent_record")
+        outcome = _screening.screen(steps, replaced=newest, **said)
+        stored = _screening.settled(steps, newest, **said)
+        if stored.action != "note" and not self._is_human(old):
+            # A protected rule keeps its name: with the checks on it holds the work, and the
+            # owner's override does not cover it.
+            step = stored.step if stored.step in _screening.PROTECTED else "agent_record"
+            stored = _screening.Outcome("note", step)
+            if not decision_checks.on():
+                outcome = stored
         live = old["status"] in LIVE_STATUSES and new["status"] in LIVE_STATUSES
         if outcome.step == "newer_word" and judgment["relation"] == "reverses" and live:
             self.supersede(new["id"], old["id"], actor)
-        _screening.save(self.db, new["id"], old["id"], outcome, self.clock())
+        _screening.save(self.db, new["id"], old["id"], stored, self.clock())
         return outcome
 
     @retried()
@@ -3456,11 +3464,12 @@ class Registry:
                     }
                 )
         stopped = [c for c in conflicts if c["action"] == "stop"]
-        # A person's switch covers their own work, not another person's session.
+        # A person's switch covers their own work, not another person's session. A conflict
+        # that waits for screening may break a protected rule, so it is not covered yet.
         passed = [
             c
             for c in stopped
-            if c["step"] not in _screening.PROTECTED
+            if c["step"] not in (*_screening.PROTECTED, "not_screened")
             and person
             and self._works_for(c["object_id"], person)
         ]
@@ -3590,10 +3599,7 @@ class Registry:
                 return "error"
             if verdict["relation"] == "none":
                 return None
-            outcome = _screening.screen(
-                verdict.get("screening"),
-                **_screening.answered(self.db, cand["id"], verdict["new_clause"]),
-            )
+            outcome = _screening.screen(verdict.get("screening"))
             if outcome.action == "note":
                 logger.info(
                     "Review of %s: conflict with %s is a note (%s)",
@@ -4475,28 +4481,33 @@ class Registry:
 
     def _works_for(self, object_id: str, person: str) -> bool:
         """Whether ``person`` wrote this record, or their agent did."""
-        who = _wording.identity(person)
-        obj = self.get(object_id)
+        return _wording.identity(person) in self._people_of(self.get(object_id))
+
+    def _people_of(self, obj: dict) -> list[str]:
+        """Whose work this record is: its author, or the person whose agent wrote it."""
         if obj["author_kind"] == "human":
-            return _wording.identity(obj["decided_by"] or obj["author"]) == who
-        rows = self.db.execute(
-            "SELECT original_identity FROM registry_attributions "
-            "WHERE object_id = ? AND role = 'invoking_actor'",
-            (object_id,),
-        )
-        return any(_wording.identity(name) == who for (name,) in rows if name)
+            names = [obj["decided_by"] or obj["author"]]
+        else:
+            rows = self.db.execute(
+                "SELECT original_identity FROM registry_attributions "
+                "WHERE object_id = ? AND role = 'invoking_actor' ORDER BY original_identity",
+                (obj["id"],),
+            )
+            names = [name for (name,) in rows]
+        return [_wording.identity(name) for name in names if name]
 
     def _settle_conflicts(
         self, obj: dict, conflicts: list[dict], choice: str, actor: Actor
     ) -> None:
-        """Keep the answer with the words, so no other record or text asks again."""
+        """Keep the answer with the words, so no other text of the same person's work asks again."""
+        person = next(iter(self._people_of(obj)), "")
         for r in conflicts:
             _screening.settle(
                 self.db,
                 r["target_id"],
                 r["new_clause"],
                 obj.get("ticket") or "",
-                _wording.identity(actor.owner or actor.sub),
+                person,
                 choice,
                 actor.owner or actor.sub,
                 self.clock(),
@@ -4514,7 +4525,8 @@ class Registry:
 
         Only the person whose text was checked and the decision's author may answer.
         ``supersede``: the new ask wins. The author's own decision is marked replaced;
-        another author's stays in force for everyone else.
+        another author's stays in force for everyone else. Work nobody asked for contradicts
+        nothing, so accepting it never replaces what they did ask for.
         """
         if choice not in ("keep", "supersede", "defer"):
             raise RegistryError("choice must be keep, supersede, or defer")
@@ -4527,7 +4539,7 @@ class Registry:
             made = _wording.identity(existing["decided_by"] or existing["author"]) in who
             if not made and found["person"] not in who:
                 raise Forbidden("only the person whose work this is about can answer it")
-            if choice == "supersede" and made:
+            if choice == "supersede" and made and found["relation"] != "unrequested":
                 self._replace(existing, actor, owner)
             _screening.answer(self.db, key, choice, actor.owner or actor.sub, self.clock())
         return {"id": key, "existing_id": existing["id"], "choice": choice}

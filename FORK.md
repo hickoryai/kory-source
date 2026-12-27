@@ -1069,7 +1069,7 @@ Tests: `tests/test_rules_resolve.py`, `test_rules_mirror.py`,
 
 ## Decision checks leave notes
 
-By default, work a person asked for is never held up by a decision check.
+By default, a decision check does not hold up work a person asked for. The exceptions are below.
 
 - `src/mira/decision_checks.py` (new): `KORY_SOURCE_DECISION_CHECKS`, off by default. `on`
   restores the checks that hold work, in the server, the hooks and the review printer. See
@@ -1077,8 +1077,8 @@ By default, work a person asked for is never held up by a decision check.
 
 - `src/mira/registry/screening.py` (new): a judge answers fixed steps about each conflict,
   and `screen` turns them into `note`, `ask` or `stop`. Only a rule on production data
-  approval, access control or secrets, or an explicit prohibition of the exact action,
-  stops work. Migration 050 keeps outcomes and answers.
+  approval, access control or secrets, an explicit prohibition of the exact action, or a
+  check the operator listed in `human_decision_checks` stops work. Migration 050 keeps outcomes and answers.
 - `src/mira/registry/check_override.py` (new): the owner's switch past the decision
   checks, from the dashboard (`/api/registry/check-override`) or the MCP tool
   `override_decision_checks`. Each use is recorded.

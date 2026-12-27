@@ -109,6 +109,35 @@ async def test_a_conflict_linked_while_the_checks_were_off_blocks(gate, seat, mo
     assert gate.session_conflicts("sess-a")["unresolved"] is True
 
 
+@pytest.mark.parametrize(
+    ("steps", "stopped"), [(SMALL, False), (LARGE, False), (ACCESS_RULE, True)]
+)
+async def test_turning_the_checks_off_releases_what_only_they_held(
+    gate,  # noqa: F811
+    seat,  # noqa: F811
+    monkeypatch,
+    steps,
+    stopped,
+):
+    seat.steps = steps
+    await _approve(gate)
+    await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
+    assert gate.session_conflicts("sess-a")["unresolved"] is True
+    monkeypatch.delenv(SWITCH)
+    assert gate.session_conflicts("sess-a")["unresolved"] is stopped
+
+
+async def test_the_override_waits_for_screening(gate, seat, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(gate, "_works_for", lambda *_: True)
+    check_override.set_switch(gate.db, True, OWNER.sub, "dashboard")
+    seat.steps = LARGE
+    await _approve(gate)
+    await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
+    assert gate.session_conflicts("sess-a", person=OWNER.sub)["unresolved"] is False
+    gate.db.execute("DELETE FROM registry_conflict_screens")
+    assert gate.session_conflicts("sess-a", person=OWNER.sub)["unresolved"] is True
+
+
 async def test_a_text_is_compared_with_every_decision(reg):  # noqa: F811
     unrelated = [await record(reg, body=f"Paint door {n} green.") for n in range(40)]
     rule = await record(reg, body="Never delete backups after one day.")
@@ -148,6 +177,15 @@ async def test_unrequested_work_is_a_finding(tree):  # noqa: F811
     [found] = check["contradictions"]
     assert (found["decision_id"], found["relation"]) == (asked, "unrequested")
     assert check["notes"] == []
+    # Accepting the addition settles it, and what the owner did ask for stays in force.
+    tree.resolve_conflict(found["conflict_id"], "supersede", OWNER)
+    assert tree.get(asked)["status"] == "recorded"
+    job = submit_scope(tree, "\n".join([MATCHING, EXTRAS[0], "Same plan, sent again."]))
+    compared, [item] = split(job)
+    answers = [*compared, flag(item, addition(EXTRAS[0], source=asked))]
+    check = finish_scope(tree, job, answers)["decision_check"]
+    assert check["contradictions"] == []
+    assert [note["step"] for note in check["notes"]] == ["answered"]
 
 
 async def test_the_owners_override_makes_the_text_check_small_again(reg):  # noqa: F811

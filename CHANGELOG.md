@@ -12,7 +12,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   makes the server, the shared hooks and the review printer hold work until a person settles
   each conflict: a clean check before a plan or ticket is filed, a true `Plan check:` line,
   Blockers for contradictions and for behavior nobody asked for, and blocked pushes. Without
-  it they leave notes. See `docs/decision-checks-on.md`.
+  it they leave notes, except for rules on production data approval, access control or
+  secrets, explicit prohibitions of the exact action, and checks the operator listed in
+  `human_decision_checks`. See `docs/decision-checks-on.md`.
 - **The owner can switch the decision checks off.** The switch is on the Decisions page, and
   the MCP tool `override_decision_checks` sets it from a chat on the owner's own verified
   message. It works at once, covers only that person's work, and records each use. It never

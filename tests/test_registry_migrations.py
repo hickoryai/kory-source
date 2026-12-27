@@ -589,7 +589,12 @@ def test_050_queues_only_open_conflicts_for_screening(tmp_path, monkeypatch, kin
         with closing(RegistryDB(**target)) as db:
             reg = Registry(db)
             ids = {}
-            for title, status in (("Open", "active"), ("Kept", "kept_existing"), ("None", "")):
+            for title, status in (
+                ("Open", "active"),
+                ("Limit", "active"),
+                ("Kept", "kept_existing"),
+                ("None", ""),
+            ):
                 made = asyncio.run(
                     reg.put_object(
                         {"title": title, "repo": "example/widget", "session": title, "branch": "b"},
@@ -606,11 +611,19 @@ def test_050_queues_only_open_conflicts_for_screening(tmp_path, monkeypatch, kin
                         (status, ids[title]),
                     )
             db.execute("UPDATE registry_decisions SET conflict_check = 'done'")
+            db.execute(
+                "UPDATE registry_decisions SET conflict_check = 'partial', "
+                "conflict_check_reason = 'candidate_limit' WHERE id = ?",
+                (ids["Limit"],),
+            )
         monkeypatch.setattr(migrations, "available", lambda: known)
         with closing(RegistryDB(**target)) as db:
             checks = dict(db.execute("SELECT id, conflict_check FROM registry_decisions"))
+            reasons = dict(db.execute("SELECT id, conflict_check_reason FROM registry_decisions"))
+            assert reasons[ids["Open"]] == reasons[ids["Limit"]] == "timeout"
             assert {title: checks[key] for title, key in ids.items()} == {
                 "Open": "partial",
+                "Limit": "partial",
                 "Kept": "done",
                 "None": "done",
             }

@@ -16,6 +16,7 @@ from typing import Any, Literal, NamedTuple, cast
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from mira import decision_checks
+from mira.registry import wording
 
 logger = logging.getLogger(__name__)
 
@@ -77,23 +78,28 @@ def screen(
     """What happens to one conflict, and at which step that was settled.
 
     ``replaced``: the same person has a newer recorded decision that asks for this.
-    ``answer``: what a person already answered to these exact words. ``related``: what
-    they answered about the same decision on the same ticket, which never lets a
+    ``answer``: what the person whose work this is already answered to these exact words.
+    ``related``: what they answered about the same decision on the same ticket, which never lets a
     prohibition pass. ``override``: the owner switched the decision checks off, which
     never covers protected things. A conflict nobody screened is a note.
 
     With the decision checks on, only ``override`` or a ``supersede`` to these exact words
     lets a conflict pass, whatever the steps say.
     """
-    outcome = _settled(steps, replaced, answer, related, override)
+    outcome = settled(steps, replaced, answer, related, override)
     if outcome.action == "stop" or override or answer == "supersede" or not decision_checks.on():
         return outcome
     return Outcome("stop", "checks_on")
 
 
-def _settled(
-    steps: dict | None, replaced: bool, answer: str, related: str, override: bool
+def settled(
+    steps: dict | None,
+    replaced: bool = False,
+    answer: str = "",
+    related: str = "",
+    override: bool = False,
 ) -> Outcome:
+    """``screen`` with the decision checks off. This is what is stored, so the switch can change."""
     if steps is None:
         return Outcome("note", "not_screened")
     if not steps["same_subject"]:
@@ -148,22 +154,32 @@ def outcomes(db: Any, object_id: str) -> dict[str, tuple[str, str]]:
     return {row[0]: (row[1], row[2]) for row in rows}
 
 
-def conflict_id(existing_id: str, clause: str) -> str:
-    """One name for the same words against the same decision, whichever text they are in."""
+def conflict_id(existing_id: str, clause: str, person: str) -> str:
+    """One name for the same words of one person's work against the same decision.
+
+    It is the same in each of their texts. Another person's work gets its own question.
+    """
     words = " ".join(clause.lower().split())
-    return CONFLICT_PREFIX + hashlib.sha256(f"{existing_id}\0{words}".encode()).hexdigest()[:24]
+    named = f"{existing_id}\0{wording.identity(person)}\0{words}"
+    return CONFLICT_PREFIX + hashlib.sha256(named.encode()).hexdigest()[:24]
 
 
 def open_question(
-    db: Any, existing_id: str, clause: str, ticket: str, person: str, now: float
+    db: Any,
+    existing_id: str,
+    clause: str,
+    ticket: str,
+    person: str,
+    now: float,
+    relation: str = "",
 ) -> str:
     """Name a conflict of ``person``'s work that they may answer. An earlier answer stays."""
-    key = conflict_id(existing_id, clause)
+    key = conflict_id(existing_id, clause, person)
     db.execute(
         "INSERT INTO registry_conflict_settlements "
-        "(id, existing_id, ticket, person, choice, answered_by, answered_at, created_at) "
-        "VALUES (?, ?, ?, ?, '', '', 0, ?) ON CONFLICT (id) DO NOTHING",
-        (key, existing_id, ticket.upper(), person, now),
+        "(id, existing_id, ticket, person, relation, choice, answered_by, answered_at, created_at) "
+        "VALUES (?, ?, ?, ?, ?, '', '', 0, ?) ON CONFLICT (id) DO NOTHING",
+        (key, existing_id, ticket.upper(), wording.identity(person), relation, now),
     )
     return key
 
@@ -192,23 +208,30 @@ def answer(db: Any, key: str, choice: str, by: str, now: float) -> None:
 
 def question(db: Any, key: str) -> dict | None:
     rows = db.execute(
-        "SELECT existing_id, choice, person FROM registry_conflict_settlements WHERE id = ?",
+        "SELECT existing_id, choice, person, relation FROM registry_conflict_settlements "
+        "WHERE id = ?",
         (key,),
     )
-    return dict(zip(("existing_id", "choice", "person"), rows[0], strict=True)) if rows else None
+    names = ("existing_id", "choice", "person", "relation")
+    return dict(zip(names, rows[0], strict=True)) if rows else None
 
 
-def answered(db: Any, existing_id: str, clause: str, ticket: str = "") -> dict[str, Any]:
-    """What a person answered, as ``answer`` and ``related`` of ``screen``.
+def answered(
+    db: Any, existing_id: str, clause: str, person: str, ticket: str = ""
+) -> dict[str, Any]:
+    """What was answered about ``person``'s work, as ``answer`` and ``related`` of ``screen``.
 
-    ``answer`` is to the same words, ``related`` the newest one on the same ticket.
+    ``answer`` is to the same words, ``related`` the newest one on the same ticket. An
+    answer never covers another person's work. Records of an agent whose person nobody
+    knows share their answers, under no name.
     """
+    person = wording.identity(person)
     # Without an exact quote nothing says that the words are the same.
-    key = conflict_id(existing_id, clause) if clause.strip() else ""
+    key = conflict_id(existing_id, clause, person) if clause.strip() else ""
     rows = db.execute(
         "SELECT id, choice FROM registry_conflict_settlements WHERE existing_id = ? "
-        "AND choice <> '' AND (id = ? OR (ticket <> '' AND ticket = ?)) ORDER BY answered_at DESC",
-        (existing_id, key, ticket.upper()),
+        "AND person = ? AND choice <> '' AND (id = ? OR (ticket <> '' AND ticket = ?)) ORDER BY answered_at DESC",
+        (existing_id, person, key, ticket.upper()),
     )
     return {
         "answer": next((choice for found, choice in rows if found == key), ""),

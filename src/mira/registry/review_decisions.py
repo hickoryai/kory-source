@@ -458,7 +458,8 @@ async def _attach(
 def _apply_owner(payload: dict[str, Any], registry: Any, meta: Any) -> None:
     """Let through each change that would stop the merge and that the owner's override or an earlier answer covers.
 
-    The override is the pull request author's own. Neither covers a protected rule.
+    Both are the pull request author's own. Neither covers a protected rule. A use of the
+    override is recorded first: when that fails, the change stays a Blocker.
     """
     db = registry.db
     override: bool | None = None
@@ -471,17 +472,17 @@ def _apply_owner(payload: dict[str, Any], registry: Any, meta: Any) -> None:
             person = check_override.person_of_login(db, str(getattr(meta, "author", "") or ""))
             override = bool(person) and check_override.active(db, person)
         answer = screening.answered(
-            db, _one_line(row.get("decision_id")), _one_line(row.get("pr_clause"))
+            db, _one_line(row.get("decision_id")), _one_line(row.get("pr_clause")), person
         )["answer"]
-        settled = conflict and answer == "supersede"
+        settled = bool(person) and conflict and answer == "supersede"
         if not (override or settled):
             continue
-        row["passed"] = True
-        if conflict and _stops(row):
+        if conflict and _stops({**row, "passed": True}):
             continue  # A protected rule. It stays enforced.
         if override and not settled:
             place = f"{meta.owner}/{meta.repo}#{meta.number}"
             check_override.record(db, person, "review", place)
+        row["passed"] = True
 
 
 def _check_submission(

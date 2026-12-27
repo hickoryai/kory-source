@@ -1066,13 +1066,24 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
     now = time.time()
     ticket, session = payload.get("ticket", ""), payload.get("session", "")
     person = payload.get("person", "")
+    if strict:
+        findings: list[dict] = []
+        for found in additions:
+            said = screening.answered(reg.db, found["existing_id"], found["text_clause"], person)
+            passed = said["answer"] == "supersede"
+            (notes if passed else findings).append(
+                {**found, "step": "answered" if passed else "not_requested"}
+            )
+        hits += findings
+    else:
+        notes += additions
     result["contradictions"] = [
         {
             "decision_id": hit["existing_id"],
             "action": hit.get("action", "stop"),
             "step": hit.get("step", "not_requested"),
             "conflict_id": screening.open_question(
-                reg.db, hit["existing_id"], hit["text_clause"], ticket, person, now
+                reg.db, hit["existing_id"], hit["text_clause"], ticket, person, now, hit["relation"]
             ),
             "relation": hit["relation"],
             "confidence": hit["confidence"],
@@ -1082,7 +1093,7 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
             "author": hit["author"],
             "source_url": hit["source_url"],
         }
-        for hit in [*hits, *(additions if strict else [])]
+        for hit in hits
     ]
     # A note names the decision and the text. It quotes no one, so it needs no presentation.
     result["notes"] = [
@@ -1092,7 +1103,7 @@ def _result(reg: Registry, payload: dict, answers: dict) -> dict:
             "text_clause": note["text_clause"],
             "step": note.get("step", "not_requested"),
         }
-        for note in [*notes, *([] if strict else additions)]
+        for note in notes
     ]
     result["left_out"] = payload.get("left_out", 0)
     result["override"] = payload.get("override", False)
@@ -1122,7 +1133,13 @@ def _screened(reg: Registry, payload: dict, existing_id: str, verdict: dict) -> 
     outcome = screening.screen(
         verdict.get("screening"),
         replaced=bool(newer),
-        **screening.answered(reg.db, existing_id, verdict["new_clause"], payload.get("ticket", "")),
+        **screening.answered(
+            reg.db,
+            existing_id,
+            verdict["new_clause"],
+            payload.get("person", ""),
+            payload.get("ticket", ""),
+        ),
         override=payload.get("override", False),
     )
     return outcome

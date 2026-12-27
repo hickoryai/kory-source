@@ -148,14 +148,17 @@ a token, the reply has the matches and no task.
 ## Check a ticket or plan
 
 The MCP tool `check_text_decisions(text, session, ticket?, kind?)` reports what a ticket
-or plan has to do with recorded decisions. It is optional unless the
-[decision checks are switched on](decision-checks-on.md): filing a ticket, offering a plan
-and starting work never need it, and nothing waits for it. `kind` accepts `ticket` and `plan` and defaults to
+or plan has to do with recorded decisions. By default it is optional: filing a ticket,
+offering a plan and starting work never need it, and nothing waits for it. With the
+[decision checks switched on](decision-checks-on.md) in the hooks, filing a ticket and offering
+`Create EPIC` need a clean check of that exact text first, or the owner's pick on a
+`Not checked` question. `kind` accepts `ticket` and `plan` and defaults to
 `plan`. The check compares the text with the live decisions closest to it that the verified
 session's owner made or said, from any session, that the caller may read. That
 includes statements imported from session transcripts. An agent's record never
-counts. A new session with no messages of its own gets the same check. At most 24 decisions
-are compared: those that share the most words with the text. They take at most 2 prompts for
+counts. A new session with no messages of its own gets the same check. With the checks switched
+on in the server, every such decision is compared, unless the owner's own switch is on. By
+default at most 24 are compared: those that share the most words with the text. They take at most 2 prompts for
 each part of the text. The scope and the cited agent records take prompts of their own.
 `left_out` counts the others.
 The gateway must bind the session chain and owner to the call with verified
