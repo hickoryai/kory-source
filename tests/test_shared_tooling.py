@@ -258,6 +258,11 @@ def test_installs_only_the_listed_files_and_a_second_run_changes_nothing(repo, i
     assert _snapshot(repo) == before
 
 
+def test_installed_investigate_skill_fits_the_consumer_limit(installed):
+    skill = installed / ".claude/skills/investigate/SKILL.md"
+    assert len(skill.read_text(encoding="utf-8")) <= 20_000
+
+
 def test_keeps_a_repository_s_own_settings_and_rules(repo, installer):
     own_hook = {"type": "command", "command": "./own.sh"}
     ours = {"type": "command", "command": "python3 old/hooks/kory-source/hook.py Stop"}
