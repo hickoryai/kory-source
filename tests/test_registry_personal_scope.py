@@ -1673,6 +1673,25 @@ def test_a_restored_decision_and_its_retired_override_cannot_be_split(world, rep
         reg.set_scope(new, "personal", PERSON, mine())
 
 
+def test_who_retired_an_override_does_not_change_its_audience_guard(world):
+    """The link says that a retirement ended it, whatever the person is called."""
+    reg = world["reg"]
+    person = Actor("human", "registry-migration", owner=OWNER)
+    old, new = (put(reg, f"Cycle {n}", scope="personal")["id"] for n in "ab")
+    reg.supersede(new, old, PERSON, mine())
+    reg.retire(new, person, context_for_actor(person))
+    with pytest.raises(RegistryError, match="share that one first"):
+        reg.set_scope(old, "org", PERSON, mine())
+
+
+def test_a_link_that_never_took_effect_does_not_limit_a_scope_change(world):
+    reg = world["reg"]
+    old, new = (put(reg, f"Cycle {n}", scope="personal")["id"] for n in "ab")
+    reg._add_rel(new, old, "supersedes", PERSON)
+    reg._set_rel_status(new, old, "supersedes", "withdrawn", "registry-migration")
+    assert reg.set_scope(old, "org", PERSON, mine())["scope"] == "org"
+
+
 def test_a_replacement_linked_while_a_retire_waits_is_restored(world, monkeypatch):
     """The link is new since the retire read which decisions to lock."""
     reg = world["reg"]

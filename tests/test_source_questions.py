@@ -547,7 +547,7 @@ async def test_http_routes_serve_members_and_404_everyone_else(reg, world, monke
         ).status_code
         == 404
     )
-    assert admin.post(f"/api/registry/objects/{world['D']}/retire").status_code == 404
+    assert admin.post(f"/api/registry/objects/{world['D']}/retire", json={}).status_code == 404
 
 
 async def test_mcp_tools_use_the_verified_token_sub(reg, world, monkeypatch):

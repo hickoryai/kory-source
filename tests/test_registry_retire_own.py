@@ -6,6 +6,7 @@ Every person, session, and source here is synthetic.
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 from fastapi import FastAPI, Request
@@ -243,6 +244,16 @@ def test_a_restored_decision_can_be_replaced_again(reg):
     assert [n["id"] for n in reg.chain(old)] == [old, two]
 
 
+def test_the_history_follows_a_live_replacement_before_one_retired_long_ago(reg):
+    """Retiring did not end the replacement's link before this behavior existed."""
+    old, gone, live = (put(reg, t, OWNER) for t in ("Weekly", "Daily", "Hourly"))
+    reg.supersede(gone, old, OWNER)
+    reg.db.execute("UPDATE registry_decisions SET status = 'retired' WHERE id = ?", (gone,))
+    assert [n["id"] for n in reg.chain(old)] == [old, gone]
+    reg._add_rel(live, old, "supersedes", OWNER)
+    assert [n["id"] for n in reg.chain(old)] == [old, live]
+
+
 async def test_a_restored_decision_is_checked_against_what_came_meanwhile(reg, monkeypatch):
     woken = []
     monkeypatch.setattr(
@@ -317,3 +328,29 @@ def test_a_hidden_record_reads_as_missing_to_someone_who_is_not_its_owner(reg):
     assert client(OTHER).post(f"/api/registry/objects/{hidden}/retire", json={}).status_code == 404
     with pytest.raises(Forbidden):
         reg.retire(hidden, OTHER, LINEAR_READER)
+
+
+@pytest.mark.parametrize(
+    "sent",
+    [
+        {},
+        {"data": {"reason": "x"}},
+        {"content": '{"reason": "x"}', "headers": {"content-type": "text/plain"}},
+        {"content": '{"reason": "x"}'},
+    ],
+    ids=["no-body", "form", "text", "no-type"],
+)
+def test_a_page_of_another_origin_cannot_retire_with_the_owners_session(reg, sent):
+    """Each of these is what a browser sends across origins without a preflight."""
+    old, new = put(reg, "Ship weekly", OTHER), put(reg, "Ship daily", OWNER)
+    reg.supersede(new, old, OWNER)
+    http = client(OWNER)
+    url = f"/api/registry/objects/{new}/retire"
+    assert http.post(url, **sent).status_code == 415
+    if "content" in sent:
+        batch = {**sent, "content": json.dumps({"ids": [new], "action": "retire"})}
+        res = http.post("/api/registry/objects/batch-decision", **batch)
+        assert res.status_code == 422
+    assert [status(reg, old), status(reg, new)] == ["superseded", "recorded"]
+    assert http.post(url, json={}).status_code == 200
+    assert [status(reg, old), status(reg, new)] == ["recorded", "retired"]

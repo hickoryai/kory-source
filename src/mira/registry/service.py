@@ -179,8 +179,8 @@ _WRITE_CHECK_SAVE_SECONDS = 0.5
 QUEUED = "queued"
 # The judge would run on somebody else's computer, so a Personal decision is not sent.
 PRIVATE = "personal"
-# Who settled the links that waited for a person before records replaced proposals.
-_MIGRATION = "registry-migration"
+# The ``relation`` of a replacement link that ended because its source was retired.
+_REPLACEMENT_RETIRED = "replacement_retired"
 # A write's own ``pending`` (blank reason) lasts at most ``_WRITE_CHECK_SECONDS``.
 # One older than this was never saved (a failed save or an error), so the
 # recheck takes it like a queued one.
@@ -4255,7 +4255,8 @@ class Registry:
     def _restore_replaced(self, object_id: str, actor: Actor) -> bool:
         """Make the decisions the just-retired ``object_id`` replaced apply again.
 
-        Each active link to one is marked ``withdrawn``, so it stays as history.
+        Each active link to one is marked ``withdrawn``, so it stays as history,
+        with ``_REPLACEMENT_RETIRED`` to tell it from one that never took effect.
         A decision that was itself retired stays retired. One that another
         record still replaces stays superseded until that one is retired too.
 
@@ -4281,6 +4282,11 @@ class Registry:
             for link in links:
                 old_id, type = link["target_id"], link["type"]
                 self._set_rel_status(object_id, old_id, type, "withdrawn", actor.sub)
+                self.db.execute(
+                    "UPDATE registry_relationships SET relation = ? "
+                    "WHERE source_id = ? AND target_id = ? AND type = ?",
+                    (_REPLACEMENT_RETIRED, object_id, old_id, type),
+                )
                 self._rel_receipt(object_id, old_id, type, actor, "replacement retired")
                 old = self.get(old_id)
                 if old["status"] != "superseded" or self._still_replaced(old_id):
@@ -4298,12 +4304,19 @@ class Registry:
         return queued
 
     def _still_replaced(self, object_id: str) -> bool:
-        """Whether an active link from a record nobody retired replaces ``object_id``."""
+        """Whether a link in force replaces ``object_id``."""
         return any(
-            r["status"] == "active" and self.get(r["source_id"])["status"] != "retired"
+            self._in_force(r)
             for type in ANCESTRY_TYPES
             for r in self.relationships(object_id, direction="in", type=type)
         )
+
+    def _in_force(self, rel: dict) -> bool:
+        """Whether an ancestry link still replaces its target.
+
+        A record retired before retiring ended its links left them active.
+        """
+        return rel["status"] == "active" and self.get(rel["source_id"])["status"] != "retired"
 
     def supersede(
         self,
@@ -4615,12 +4628,12 @@ class Registry:
         """Whether this link replaces a decision, or did until its source was retired.
 
         The replaced decision's versions say that it ended and applied again, so
-        a retired replacement must not be hidden from its readers either. A link
-        that ``settle_waiting_links`` withdrew never replaced anything.
+        a retired replacement must not be hidden from its readers either. Any
+        other withdrawn link never replaced anything (``settle_waiting_links``).
         """
         return rel["type"] in ANCESTRY_TYPES and (
             rel["status"] == "active"
-            or (rel["status"] == "withdrawn" and rel["resolved_by"] not in ("", _MIGRATION))
+            or (rel["status"] == "withdrawn" and rel["relation"] == _REPLACEMENT_RETIRED)
         )
 
     def _replacement_ends(self, object_id: str) -> set[str]:
@@ -4935,7 +4948,7 @@ class Registry:
         an open ``conflicts_with`` finding when it is a person's. Returns the
         number settled; safe to run repeatedly.
         """
-        system = Actor("agent", _MIGRATION)
+        system = Actor("agent", "registry-migration")
         rows = self.db.execute(
             f"SELECT {', '.join(_REL_COLS)} FROM registry_relationships "
             "WHERE status = 'withdrawn' AND relation = 'awaiting_person' "
@@ -4944,7 +4957,7 @@ class Registry:
         settled = 0
         for rel in (self._rel(r) for r in rows):
             new_id, old_id, type = rel["source_id"], rel["target_id"], rel["type"]
-            self._set_rel_status(new_id, old_id, type, "withdrawn", _MIGRATION)
+            self._set_rel_status(new_id, old_id, type, "withdrawn", "registry-migration")
             self.db.execute(
                 "UPDATE registry_relationships SET relation = '' "
                 "WHERE source_id = ? AND target_id = ? AND type = ?",
@@ -6515,11 +6528,11 @@ class Registry:
 
         Legacy view: it follows the first edge each way. ``history_graph`` walks
         every ancestry and cross-link edge for completeness claims. A link still
-        in force comes before a withdrawn one.
+        in force (``_in_force``) comes before one that is history.
         """
 
-        def withdrawn(rel: dict) -> bool:
-            return rel["status"] in INACTIVE_REL_STATUSES
+        def ended(rel: dict) -> bool:
+            return not self._in_force(rel)
 
         object_id = self.get_visible(object_id, access)["id"]
         older, newer = [], []
@@ -6533,7 +6546,7 @@ class Registry:
             ]
             if not rels:
                 break
-            node = min(rels, key=withdrawn)["target_id"]
+            node = min(rels, key=ended)["target_id"]
             seen.add(node)
             older.append(node)
         node = object_id
@@ -6545,7 +6558,7 @@ class Registry:
             ]
             if not rels:
                 break
-            node = min(rels, key=withdrawn)["source_id"]
+            node = min(rels, key=ended)["source_id"]
             seen.add(node)
             newer.append(node)
         nodes = [self.get(i) for i in [*reversed(older), object_id, *newer]]

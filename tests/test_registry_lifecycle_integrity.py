@@ -348,6 +348,10 @@ async def test_two_replacements_retired_at_once_restore_the_decision_once(server
             for t in threads:
                 t.join()
             assert errors == []
+            assert regs[0].db.execute(
+                "SELECT COUNT(*) FROM registry_source_revisions WHERE source_id = ?",
+                (f"{old}:restored",),
+            ) == [(1,)]
             assert [regs[0].get(i)["status"] for i in (old, one, two)] == [
                 "recorded",
                 "retired",

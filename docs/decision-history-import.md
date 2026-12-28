@@ -145,7 +145,9 @@ stays live for want of a person's click:
   quotes another person, or that another person confirmed, is that person's. An
   imported author counts only as an email address. `Registry.may_retire` decides.
   Everyone else is refused, except admins on the dashboard. A Personal decision
-  reads as missing to everyone else (`docs/decision-scope.md`).
+  reads as missing to everyone else (`docs/decision-scope.md`). `POST
+  /api/registry/objects/{id}/retire` takes `application/json` only, so that a page
+  of another site cannot send it with the person's session.
 - **Retiring a decision restores the one it replaced.** The link becomes
   `withdrawn` and the earlier decision is `recorded` again, with a `restored`
   lifecycle event. Its conflict check runs again, because nothing recorded in

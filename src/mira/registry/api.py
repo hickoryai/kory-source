@@ -21,7 +21,7 @@ from collections.abc import Callable, Coroutine
 from contextlib import nullcontext
 from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
@@ -199,6 +199,17 @@ def _actor(request: Request, *, admin: bool = False) -> Actor:
     if admin and not user.is_admin:
         raise HTTPException(status_code=403, detail="Admin access required")
     return Actor(kind="human", sub=user.username)
+
+
+def _json_only(request: Request) -> None:
+    """Refuse what a page of another origin can send with the session cookie.
+
+    A browser sends JSON to another origin only after a preflight, which the
+    dashboard's CORS rules refuse. A form or a request without a body needs none.
+    """
+    kind = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if kind != "application/json":
+        raise HTTPException(status_code=415, detail="send this request as application/json")
 
 
 def _access(request: Request) -> AccessContext:
@@ -457,7 +468,7 @@ def batch_decision(body: BatchDecisionBody, request: Request) -> dict:
     }
 
 
-@router.post("/objects/{object_id}/retire")
+@router.post("/objects/{object_id}/retire", dependencies=[Depends(_json_only)])
 def retire(object_id: str, request: Request, body: RetireBody | None = None) -> dict:
     """A person withdraws their own decision; an admin may withdraw any."""
     return _call(
