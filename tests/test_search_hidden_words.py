@@ -11,7 +11,7 @@ import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -961,28 +961,38 @@ def test_a_search_waits_for_a_side_read_only_until_its_deadline(wide):
         go.set()
 
 
-def test_the_log_counts_the_time_of_side_reads(wide, monkeypatch):
+def test_the_log_times_each_read_where_it_runs(wide, monkeypatch):
     """As before side reads, ``words`` and ``stamps`` are what the statements took."""
-    timers, calls = [], {"words": 0, "stamps": 0}
-    lock, batch, stamps = threading.Lock(), search_words._batch, wording.text_stamps
+    part, active, scopes, reads = search_words.Timer.part, threading.local(), [], []
 
-    def slowly(name, read):
-        def slow(*args, **options):
-            with lock:
-                calls[name] += 1
-            time.sleep(0.1)
+    @contextmanager
+    def scoped(self, name):
+        scopes.append(scope := (name, object()))
+        active.scope = scope
+        try:
+            with part(self, name):
+                yield
+        finally:
+            active.scope = None
+
+    def seen(name, read):
+        def wrapped(*args, **options):
+            reads.append((name, getattr(active, "scope", None), threading.current_thread().name))
             return read(*args, **options)
 
-        return slow
+        return wrapped
 
-    monkeypatch.setattr(search_words, "_batch", slowly("words", batch))
-    monkeypatch.setattr(wording, "text_stamps", slowly("stamps", stamps))
-    monkeypatch.setattr(search_words.Timer, "log", lambda self, **_: timers.append(self))
+    monkeypatch.setattr(search_words.Timer, "part", scoped)
+    monkeypatch.setattr(search_words, "_batch", seen("words", search_words._batch))
+    monkeypatch.setattr(wording, "text_stamps", seen("stamps", wording.text_stamps))
     ranked(wide, "filler gauge", OTHER, limit=50)
-    [timer] = timers
-    assert calls["words"] > 1 and calls["stamps"] > 1
-    for name, count in calls.items():
-        assert timer.parts[name] >= 0.1 * count
+    for kind in ("words", "stamps"):
+        mine = [(scope, thread) for name, scope, thread in reads if name == kind]
+        assert len(mine) > 1
+        # Each read has a scope of its own, and there is no other scope of its name.
+        assert {scope for scope, _ in mine} == {scope for scope in scopes if scope[0] == kind}
+        assert len({scope for scope, _ in mine}) == len(mine)
+        assert any(thread.startswith("search-side") for _, thread in mine)
 
 
 def test_a_late_side_read_frees_the_slot_it_took(wide, monkeypatch):
