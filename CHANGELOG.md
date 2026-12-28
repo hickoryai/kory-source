@@ -270,6 +270,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   threads. GitHub reads load the TLS certificates once instead of for each
   request. A server stopped in the middle of a claim still requeues that review,
   so it is neither lost nor run twice.
+- **A plan report cannot claim a check that the hook did not see.** An older kory CLI
+  gives its hooks no tool results, and the shared hook then sent any `Plan check:` line.
+  It now sends only `not checked` with a reason from such a CLI. The shared skills also
+  say that a contradiction always prints its Blocker, and that a decision that settles a
+  finding goes in the PR summary comment.
 - **One tap on a filing card files the ticket.** The shared hook read everything
   under a `Not checked` line as the ticket's text, so a card with notes
   on the owner's decisions below it approved a text nobody would file. Such notes no

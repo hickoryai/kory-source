@@ -583,8 +583,11 @@ def _lacks(payload: Payload, text: str) -> str | None:
         with _open(payload.session) as session:
             checks = session.get("checks", {})
             results = results or session.get("results", False)
-    if payload.client == "kory" and not results and not checks:
-        return None  # An older kory CLI gives its hooks no result to compare with.
+    if payload.client == "kory" and not results and not checks and said != "not checked":
+        return (  # An older kory CLI. Whoever reads the report would believe the line.
+            f"its line says `{said}`, but this CLI gives its hooks no check result, so nothing "
+            "here shows that. Say `not checked` with this reason."
+        )
     plan = _headed(text)
     if not plan:
         if said == "not checked":

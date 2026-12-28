@@ -75,9 +75,13 @@ not push only to clear such a row, and never ask a person to reply to the bot.
 
 The note is not counted because the same change has its own inline Blocker, and that one
 blocks. It is titled `This change departs from an earlier decision` or `New behavior nobody
-asked for`. Remove the change, or ask your user. When they decide to keep it, reply on the
-finding with the id of their live decision and why it covers the change. An agent's record,
-a coordinator's answer and a merge never settle it.
+asked for`. Remove the change, or ask your user. When they decide to keep it, cite their
+live decision in the PR-level summary that starts with `🤖`. Do not reply inline. Copy the
+finding's `rdf_…@<head>` reference and the reviewer's tag from the finding, and add the
+decision id and why it covers the change. Kory Source reads one finding per comment. When
+more than one is kept, the summary cites only the first. Post a separate PR-level comment
+for each other one, which also starts with `🤖` and has the same four parts. An agent's
+record, a coordinator's answer and a merge never settle it.
 
 ## The 30 minutes
 
