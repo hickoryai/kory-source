@@ -557,8 +557,24 @@ _REBUILDING: weakref.WeakSet = weakref.WeakSet()
 
 def _stamp(db: Any) -> tuple:
     """Any write moves updated_at to the newest; any change of text, typist or
-    classification (which does not touch updated_at) changes the lengths."""
-    return tuple(db.execute(_STAMP_SQL)[0])
+    classification (which does not touch updated_at) changes the lengths.
+
+    PostgreSQL would unpack every text to count its characters, and each read of
+    decisions runs this, a search three times. There the stored versions of the rows
+    are compared instead. Any write to a row makes a new one, also a write that keeps
+    the lengths or has an older updated_at. ``_catch_up`` then finds what changed.
+    """
+    return tuple(db.execute(_stamp_sql(db))[0])
+
+
+def _stamp_sql(db: Any) -> str:
+    if not db.postgres:
+        return _STAMP_SQL
+    return (
+        "SELECT COUNT(*), COALESCE(MAX(updated_at), 0), "
+        f"COALESCE(SUM(hashtextextended({_version('registry_decisions')}, 0)), 0) "
+        f"FROM registry_decisions WHERE {_HAND_ROWS}"
+    )
 
 
 def _signatures(db: Any) -> dict[str, tuple]:
