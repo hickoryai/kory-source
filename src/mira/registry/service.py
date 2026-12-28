@@ -7018,24 +7018,50 @@ class Registry:
         return out
 
     def anchor_index(self, access: AccessContext | None = None) -> list[dict]:
+        """Every anchor with its records. ``anchor_page`` reads part of a long list."""
+        rows = []
+        for rank in range(len(KINDS)):
+            source, params = self._anchor_source(rank, access)
+            # Without an order, a record this reader may not see can change it.
+            rows += self.db.execute(f"{source} ORDER BY a.object_id", params)
+        rows.sort(key=lambda r: (r[0], r[1], r[2], r[5]))
+        return self._anchor_groups(rows)
+
+    def anchor_page(
+        self, limit: int, offset: int = 0, access: AccessContext | None = None
+    ) -> tuple[list[dict], int]:
+        """``limit`` records of the anchor list from ``offset``, and how many it holds.
+
+        A page counts records, not anchors: one file can have thousands. An anchor
+        cut by a page goes on in the next one. The database orders and cuts the
+        list, so the server's other requests do not wait for that.
+        """
+        parts = [self._anchor_source(rank, access) for rank in range(len(KINDS))]
+        union = " UNION ALL ".join(source for source, _ in parts)
+        params = [value for _, bound in parts for value in bound]
+        total = self.db.execute(f"SELECT COUNT(*) FROM ({union}) listed", params)[0][0]
+        rows = self.db.execute(
+            f"SELECT * FROM ({union}) listed ORDER BY repo, path, qualified_name, "
+            "repo_platform, kind_rank, object_id LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        )
+        return self._anchor_groups(rows), total
+
+    def _anchor_source(self, rank: int, access: AccessContext | None) -> tuple[str, list]:
+        """The visible anchors of the records of one kind, a row for each record."""
         from mira.registry.repository_scope import endpoint_visible_sql
 
         pred, params = _access.visible_sql(access, "o")
         anchor_pred, anchor_params = endpoint_visible_sql("a")
-        rows = []
-        for kind in KINDS:
-            rows += [
-                (*row, kind)
-                for row in self.db.execute(
-                    "SELECT a.repo, a.path, a.qualified_name, a.symbol_kind, a.anchor_id, a.repo_platform, "
-                    f"a.object_id, o.title, o.status FROM registry_anchors a "
-                    f"JOIN {_tables.table(kind)} o ON o.id = a.object_id WHERE {pred} AND {anchor_pred} "
-                    # Without an order, a record this reader may not see can change it.
-                    "ORDER BY a.object_id",
-                    [*params, *anchor_params],
-                )
-            ]
-        rows.sort(key=lambda r: (r[0], r[1], r[2], r[5]))
+        return (
+            "SELECT a.repo, a.path, a.qualified_name, a.symbol_kind, a.anchor_id, "
+            f"a.repo_platform, a.object_id, o.title, o.status, {rank} AS kind_rank "
+            f"FROM registry_anchors a JOIN {_tables.table(KINDS[rank])} o ON o.id = a.object_id "
+            f"WHERE {pred} AND {anchor_pred}",
+            [*params, *anchor_params],
+        )
+
+    def _anchor_groups(self, rows: list[tuple]) -> list[dict]:
         grouped: dict[tuple, dict] = {}
         for row in rows:
             anchor = self._current_anchor(row[:6])
@@ -7047,7 +7073,7 @@ class Registry:
             )
             entry = grouped.setdefault(key, {**anchor, "objects": []})
             entry["objects"].append(
-                {"id": row[6], "title": row[7], "status": row[8], "kind": row[9]}
+                {"id": row[6], "title": row[7], "status": row[8], "kind": KINDS[row[9]]}
             )
         return list(grouped.values())
 

@@ -481,7 +481,9 @@ export interface DecisionNotice {
 export const registryApi = {
   queue: () => fetchJson<RegistryObject[]>(`${base}/queue`),
   concepts: () => fetchJson<RegistryObject[]>(`${base}/concepts`),
-  anchors: () => fetchJson<AnchorGroup[]>(`${base}/anchors`),
+  /** `limit` records of the anchor list, grouped by anchor, and how many records it holds. */
+  anchors: (limit: number, offset: number) =>
+    fetchPage<AnchorGroup>(`${base}/anchors?limit=${limit}&offset=${offset}`),
   conceptMembers: (concept: string) =>
     fetchJson<RegistryObject[]>(`${base}/objects?concept=${id(concept)}`),
   detail: (objectId: string) => fetchJson<RegistryDetail>(`${base}/objects/${id(objectId)}`),

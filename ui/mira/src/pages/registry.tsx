@@ -111,7 +111,6 @@ export function RegistryPage() {
 
   const queue = useAsync(() => registryApi.queue(), [refreshKey])
   const concepts = useAsync(() => registryApi.concepts(), [refreshKey])
-  const anchors = useAsync(() => registryApi.anchors(), [refreshKey])
 
   const run = async (action: () => Promise<unknown>) => {
     setActionError(null)
@@ -217,24 +216,7 @@ export function RegistryPage() {
               <CardDescription>Paths shown are where the index resolves each anchor today.</CardDescription>
             </CardHeader>
             <CardContent className="space-y-3">
-              {anchors.data?.length === 0 && <p className="text-sm text-muted-foreground">No anchors yet.</p>}
-              {anchors.data?.map((a) => (
-                <div key={`${a.repo}:${a.path}:${a.qualified_name}`} className="border-b pb-3 last:border-0">
-                  <p className="font-mono text-sm">
-                    {a.repo} {a.path} {a.qualified_name}
-                    {a.resolution_status && (
-                      <Badge className="ml-2" variant={a.resolution_status === "dangling" ? "destructive" : "outline"}>
-                        {a.resolution_status}
-                      </Badge>
-                    )}
-                  </p>
-                  {a.objects.map((o) => (
-                    <button key={o.id} className="block text-left text-xs hover:underline" onClick={() => setOpenId(o.id)}>
-                      {o.id} · {o.kind} · {o.status} · {o.title}
-                    </button>
-                  ))}
-                </div>
-              ))}
+              <AnchorList key={refreshKey} onOpen={setOpenId} />
             </CardContent>
           </Card>
         </TabsContent>
@@ -243,6 +225,65 @@ export function RegistryPage() {
 
       {openId && <ObjectPanel key={`${openId}-${refreshKey}`} objectId={openId} onOpen={setOpenId} />}
     </div>
+  )
+}
+
+const ANCHOR_PAGE = 100
+
+/** Mounted, and so read, only while the Anchors tab is open. */
+function AnchorList({ onOpen }: { onOpen: (id: string) => void }) {
+  const [offset, setOffset] = useState(0)
+  const page = useAsync(() => registryApi.anchors(ANCHOR_PAGE, offset), [offset])
+  const total = page.data?.total ?? 0
+  return (
+    <>
+      {page.error && <p className="text-sm text-destructive">{page.error}</p>}
+      {page.data?.total === 0 && <p className="text-sm text-muted-foreground">No anchors yet.</p>}
+      {page.data?.items.map((a) => (
+        <div key={`${a.repo}:${a.path}:${a.qualified_name}`} className="border-b pb-3 last:border-0">
+          <p className="font-mono text-sm">
+            {a.repo} {a.path} {a.qualified_name}
+            {a.resolution_status && (
+              <Badge className="ml-2" variant={a.resolution_status === "dangling" ? "destructive" : "outline"}>
+                {a.resolution_status}
+              </Badge>
+            )}
+          </p>
+          {a.objects.map((o) => (
+            <button key={o.id} className="block text-left text-xs hover:underline" onClick={() => onOpen(o.id)}>
+              {o.id} · {o.kind} · {o.status} · {o.title}
+            </button>
+          ))}
+        </div>
+      ))}
+      {total > ANCHOR_PAGE && (
+        <div className="flex items-center justify-between text-xs text-muted-foreground">
+          <span>
+            {page.loading
+              ? "Loading..."
+              : `${offset + 1}–${Math.min(offset + ANCHOR_PAGE, total)} of ${total} records`}
+          </span>
+          <span className="flex gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={offset === 0 || page.loading}
+              onClick={() => setOffset(offset - ANCHOR_PAGE)}
+            >
+              Previous
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={offset + ANCHOR_PAGE >= total || page.loading}
+              onClick={() => setOffset(offset + ANCHOR_PAGE)}
+            >
+              Next
+            </Button>
+          </span>
+        </div>
+      )}
+    </>
   )
 }
 

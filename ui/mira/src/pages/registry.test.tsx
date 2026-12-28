@@ -1,0 +1,54 @@
+import { cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { afterEach, beforeEach, expect, it, vi } from "vitest"
+
+import { registryApi, type AnchorGroup } from "@/lib/api/registry"
+
+import { RegistryPage } from "./registry"
+
+vi.mock("@/lib/auth", () => ({ useAuth: () => ({ user: null }) }))
+
+const group = (n: number): AnchorGroup => ({
+  repo: "example/widget", path: `src/${n}.py`, qualified_name: "run",
+  symbol_kind: "function", anchor_id: "", resolution_status: "",
+  objects: [{ id: `dec_${n}`, title: `Choice ${n}`, status: "recorded", kind: "decision" }],
+})
+
+beforeEach(() => {
+  vi.spyOn(registryApi, "queue").mockResolvedValue([])
+  vi.spyOn(registryApi, "concepts").mockResolvedValue([])
+})
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+})
+
+const openTab = () => fireEvent.mouseDown(screen.getByRole("tab", { name: "Anchors" }), { button: 0 })
+
+it("reads anchors only once their tab is open, a page at a time", async () => {
+  const anchors = vi
+    .spyOn(registryApi, "anchors")
+    .mockImplementation(async (_limit, offset) => ({ items: [group(offset)], total: 250 }))
+  render(<RegistryPage />)
+  await screen.findByText("No open conflicts.")
+  expect(anchors).not.toHaveBeenCalled()
+
+  openTab()
+  expect(await screen.findByText(/Choice 0/)).toBeTruthy()
+  expect(screen.getByText("1–100 of 250 records")).toBeTruthy()
+  expect(anchors.mock.calls).toEqual([[100, 0]])
+
+  fireEvent.click(screen.getByRole("button", { name: "Next" }))
+  expect(await screen.findByText(/Choice 100/)).toBeTruthy()
+  fireEvent.click(screen.getByRole("button", { name: "Next" }))
+  expect(await screen.findByText("201–250 of 250 records")).toBeTruthy()
+  expect(screen.getByRole("button", { name: "Next" }).hasAttribute("disabled")).toBe(true)
+})
+
+it("shows a failed read as an error, not as an empty list", async () => {
+  vi.spyOn(registryApi, "anchors").mockRejectedValue(new Error("Database unavailable"))
+  render(<RegistryPage />)
+  openTab()
+  expect(await screen.findByText("Database unavailable")).toBeTruthy()
+  expect(screen.queryByText("No anchors yet.")).toBeNull()
+})

@@ -217,3 +217,85 @@ def test_reader_routes_use_unlimited_readers_and_leave_the_writer_alone(reg, wor
     assert reg.db._readers
     assert all(r.read_only and not r._search_limited for r, _ in reg.db._readers)
     assert all(r.search_deadline is None for r, _ in reg.db._readers)
+
+
+def _records(groups):
+    """Every record of an anchor list with its anchor, in list order."""
+    return [
+        (g["repo_platform"], g["repo"], g["path"], g["qualified_name"], tuple(o.items()))
+        for g in groups
+        for o in g["objects"]
+    ]
+
+
+@pytest.fixture
+def anchored(reg):
+    """Anchors of uneven size: one file holds more records than a page."""
+    for n in range(23):
+        paths = ["src/busy.py", f"src/{n % 5}.py"] + (["src/Busy.py"] if n % 4 == 0 else [])
+        asyncio.run(
+            reg.put_object(
+                {
+                    "kind": "decision",
+                    "title": f"Choice {n}",
+                    "plain_title": f"Choice {n}",
+                    "plain_summary": f"Summary {n}",
+                    "repo": REPO,
+                    "branch": "main",
+                    "session": f"session-{n}",
+                    "anchors": [
+                        {"path": p, "qualified_name": "run" if n % 2 else ""} for p in paths
+                    ],
+                },
+                AGENT,
+            )
+        )
+    return reg
+
+
+@pytest.mark.parametrize("size", [1, 7, 200])
+def test_anchor_pages_hold_the_whole_list_once_and_in_order(anchored, size):
+    whole = _records(_client().get("/api/registry/anchors").json())
+    assert len(whole) > 50
+    pages = []
+    for offset in range(0, len(whole) + size, size):
+        response = _client().get(f"/api/registry/anchors?limit={size}&offset={offset}")
+        assert response.headers["X-Total-Count"] == str(len(whole))
+        page = _records(response.json())
+        assert len(page) <= size
+        pages += page
+    assert pages == whole
+
+
+def test_an_anchor_page_reads_only_the_records_it_shows(anchored, monkeypatch):
+    """The whole list once held the server for 43 s. A page's work must not grow with it."""
+    from mira.registry import wording
+
+    read = []
+    infos = wording.Store.infos
+
+    def counted(self, ids):
+        ids = list(ids)
+        read.append(len(ids))
+        return infos(self, ids)
+
+    monkeypatch.setattr(wording.Store, "infos", counted)
+    page = _client().get("/api/registry/anchors?limit=3&offset=4").json()
+    assert len(_records(page)) == 3
+    assert max(read) <= 3
+
+
+def test_an_anchor_page_counts_and_shows_only_what_the_reader_may_see(anchored, monkeypatch):
+    from mira.core.repository_control import RepositoryKey
+    from mira.registry import repository_scope
+
+    assert anchored.anchor_page(5, 0, DENIED)[1] == len(_records(anchored.anchor_index(DENIED)))
+    off = frozenset({RepositoryKey("github", *REPO.split("/"))})
+    monkeypatch.setattr(repository_scope, "disabled_repositories", lambda: off)
+    assert anchored.anchor_index(DENIED) == []
+    assert anchored.anchor_page(5, 0, DENIED) == ([], 0)
+
+
+@pytest.mark.parametrize("query", ["limit=0", "limit=201", "limit=5&offset=-1"])
+def test_an_anchor_page_refuses_a_bad_range(reg, query):
+    assert _client().get(f"/api/registry/anchors?{query}").status_code == 422
