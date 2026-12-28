@@ -52,3 +52,26 @@ it("shows a failed read as an error, not as an empty list", async () => {
   expect(await screen.findByText("Database unavailable")).toBeTruthy()
   expect(screen.queryByText("No anchors yet.")).toBeNull()
 })
+
+it("keeps rows, range and buttons on the page that loaded when the next one fails", async () => {
+  const anchors = vi
+    .spyOn(registryApi, "anchors")
+    .mockImplementation(async (_limit, offset) => ({ items: [group(offset)], total: 250 }))
+  render(<RegistryPage />)
+  openTab()
+  await screen.findByText("1–100 of 250 records")
+
+  anchors.mockRejectedValueOnce(new Error("Database unavailable"))
+  fireEvent.click(screen.getByRole("button", { name: "Next" }))
+  expect(await screen.findByText("Database unavailable")).toBeTruthy()
+  expect(await screen.findByText("1–100 of 250 records")).toBeTruthy()
+  expect(screen.getByText(/Choice 0/)).toBeTruthy()
+  expect(screen.getByRole("button", { name: "Previous" }).hasAttribute("disabled")).toBe(true)
+
+  fireEvent.click(screen.getByRole("button", { name: "Next" }))
+  expect(await screen.findByText("101–200 of 250 records")).toBeTruthy()
+  expect(screen.getByText(/Choice 100/)).toBeTruthy()
+  expect(screen.queryByText(/Choice 0 *$/)).toBeNull()
+  expect(screen.queryByText("Database unavailable")).toBeNull()
+  expect(anchors.mock.calls.map(([, offset]) => offset)).toEqual([0, 100, 100])
+})

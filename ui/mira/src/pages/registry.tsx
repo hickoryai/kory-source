@@ -232,9 +232,15 @@ const ANCHOR_PAGE = 100
 
 /** Mounted, and so read, only while the Anchors tab is open. */
 function AnchorList({ onOpen }: { onOpen: (id: string) => void }) {
-  const [offset, setOffset] = useState(0)
-  const page = useAsync(() => registryApi.anchors(ANCHOR_PAGE, offset), [offset])
+  // A new object for each click, so asking again for a page that failed reads it again.
+  const [wanted, setWanted] = useState({ offset: 0 })
+  const page = useAsync(
+    async () => ({ ...(await registryApi.anchors(ANCHOR_PAGE, wanted.offset)), offset: wanted.offset }),
+    [wanted],
+  )
   const total = page.data?.total ?? 0
+  // The offset of the rows on screen: a failed read leaves the page before it there.
+  const offset = page.data?.offset ?? 0
   return (
     <>
       {page.error && <p className="text-sm text-destructive">{page.error}</p>}
@@ -268,7 +274,7 @@ function AnchorList({ onOpen }: { onOpen: (id: string) => void }) {
               size="sm"
               variant="outline"
               disabled={offset === 0 || page.loading}
-              onClick={() => setOffset(offset - ANCHOR_PAGE)}
+              onClick={() => setWanted({ offset: offset - ANCHOR_PAGE })}
             >
               Previous
             </Button>
@@ -276,7 +282,7 @@ function AnchorList({ onOpen }: { onOpen: (id: string) => void }) {
               size="sm"
               variant="outline"
               disabled={offset + ANCHOR_PAGE >= total || page.loading}
-              onClick={() => setOffset(offset + ANCHOR_PAGE)}
+              onClick={() => setWanted({ offset: offset + ANCHOR_PAGE })}
             >
               Next
             </Button>
