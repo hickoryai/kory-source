@@ -100,8 +100,9 @@ Each round:
 1. `gh pr ready <n>` when the draft is clean. It can start another CI run on the same sha.
    Check that the run registered before you trust a green read.
 2. Wait again. On a required CI failure or a finding, fix and push. The PR stays ready.
-3. After every push the new head needs its own gate review. Post the comments as section 4,
-   step 5 says, then request it.
+3. After every push the new head needs its own gate review. Follow section 4, step 5 after
+   each push. When the user's live decision keeps a deviation and the round needs no push,
+   follow it on the current head. Post the comments before you request the re-review.
 
 Order and edge cases: [Draft-first loop](references/draft-first-loop.md).
 

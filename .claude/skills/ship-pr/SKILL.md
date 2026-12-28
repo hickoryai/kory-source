@@ -47,9 +47,11 @@ repository's default branch.
    - **Batch every fix into one push.** Collect the Blockers, the Warnings and
      every failed required check. Fix, test, record the pass, then push once.
    - Post one PR-level summary per batch that starts with `🤖`. Do not reply inline.
-     The summary cites the first kept deviation. Each further one gets its own
-     PR-level comment that starts with `🤖`. Follow the citation rule under
-     "Severities" in the [gate reference](references/kory-source-gate.md).
+     The summary cites the first kept deviation. When the round has no fix batch,
+     post that citation in its own PR-level comment that starts with `🤖`, without a
+     push. Each further one gets its own PR-level comment that starts with `🤖`.
+     Follow the citation rule under "Severities" in the
+     [gate reference](references/kory-source-gate.md).
    - Then request the re-review with Kory Source's `request_review` MCP tool or a
      separate PR comment that says only `@kory-source re-review`. Never push to get
      a review.
