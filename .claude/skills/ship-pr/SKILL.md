@@ -31,8 +31,11 @@ repository's default branch.
    and push as separate commands. Reasons and recipes:
    [Rebase only when needed](references/rebase-only-when-needed.md).
 2. **Open the PR as a draft.** If none exists, run
-   `gh pr create --draft --body-file <body.md>`. The body holds the author
-   section and what the repository's PR template asks. Kory Source reviews drafts.
+   `gh pr create --draft --body-file <session-folder>/body.md`. The body holds the
+   author section and what the repository's PR template asks. Write the file in
+   [this session's own folder](references/repository.md#session-folder),
+   `${TMPDIR:-/tmp}/kory-session-<session id>`, never at a shared path such as
+   `/tmp/body.md`. Kory Source reviews drafts.
 3. **Loop on the draft until the Kory gate is clean**, or the ship waiter prints
    `outage-draft`. Then run `gh pr ready <n>` and earn the bar again on the head
    after ready. Order: [Draft-first loop](../finalize-pr/references/draft-first-loop.md).

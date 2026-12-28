@@ -2,7 +2,7 @@
 """The one entry point of the shared Kory Source hooks: ``hook.py <event> [client]``.
 
 Every agent CLI runs this file from its own settings, with the event's JSON on
-stdin. ``guard`` and ``scratch_copies`` check a tool call before it runs.
+stdin. ``guard``, ``scratch_copies`` and ``body_files`` check a tool call before it runs.
 ``saved_rules`` checks a turn before it ends. ``text_checks`` refuses a plan or ticket
 only while its check has a finding, and a plan report without its true check result.
 An error in any of them lets the agent go on. Codex sends the same JSON as Claude Code, so
@@ -126,6 +126,10 @@ def run(event: str, data: dict, client: str = "") -> int:
             import scratch_copies
 
             reason = scratch_copies.check(payload, str(ROOT))
+        if not reason:
+            import body_files
+
+            reason = body_files.check(payload, str(ROOT))
         return _deny(payload.client, reason) if reason else 0
     import saved_rules
 

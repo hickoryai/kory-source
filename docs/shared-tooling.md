@@ -470,6 +470,48 @@ It reads the command text. It does not see a copy that a script file or a progra
 such as `python3 -c` makes, or one made file by file. It knows an unpacked copy with
 no `.git` only by its `.agents/hooks` or `.agents/skills` folder.
 
+### Text files for GitHub
+
+Sessions on one machine that all write `/tmp/body.md` publish each other's text. So the
+hooks refuse a `gh pr` or `gh issue` command whose `--body-file` (`-F`) is a file other
+sessions can write too, in every client. `gh api` with `--input <file>`
+or `-F <field>=@<file>`, and a file sent with `--body-file - < <file>`, count the same.
+
+Accepted:
+
+- a file in a folder named `kory-session-<session id>` or `<session id>`. The skills use
+  `${TMPDIR:-/tmp}/kory-session-<session id>`. The id is `KORY_CODE_SESSION_ID`, or the
+  session id that the client sends to its hooks, so a plain CLI session has one too;
+- a file that `mktemp` makes in the same command;
+- a file in a git checkout. Two sessions in one checkout still share it.
+
+Everything else is refused, such as `/tmp/body.md` or a file in the home folder. The refusal
+prints the folder to use.
+
+The hooks do not work out what a shell would do. They also refuse a command when they cannot be
+sure which file it sends, even if that file is harmless. Write the path in one of these ways:
+
+- written out in full. A relative path works too, if nothing in the command changes the folder;
+- with `HOME`, `TMPDIR`, `KORY_CODE_SESSION_ID` or `CLAUDE_CODE_SESSION_ID`, if the command does
+  not set that variable;
+- with a variable that the same command sets once, from `mktemp` or `mktemp -d`: `$f`, or a file
+  right in that folder, `$d/body.md`. `$TMPDIR` needs to be set, or be written `${TMPDIR:-/tmp}`.
+
+Any other variable, a wildcard, or a `gh` command with a text file inside `eval`, `env -S` or
+`bash -c` is refused.
+
+In a command that can publish text (`gh pr` or `gh issue` with `create`, `edit`, `comment`,
+`review` or `merge`, and every `gh api`), an unknown value can also hide an option that names a
+file. So write out the number, and put quotes around other variables:
+
+- refused: `gh pr edit $N --title $T`, `gh pr edit 7 $ARGS`, `gh api "$URL"`,
+  `gh api <path> -F page="$P"`;
+- accepted: `gh pr edit 7 --title "$T"`, `gh api "repos/acme/app/pulls/$N"`,
+  `gh api <path> -f title="$T"`.
+
+This checks a path, nothing more. It does not see `--body "$(cat /tmp/body.md)"`, a pipe
+into `gh`, a script that runs `gh`, or a path that only the shell knows.
+
 ### Report at session start
 
 When a session starts, the hook compares the installed files with

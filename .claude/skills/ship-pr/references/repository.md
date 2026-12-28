@@ -51,6 +51,21 @@ rm -rf "$d"
 A laptop needs `git`, `gh` with a sign-in, and `python3` 3.9 or later. The review
 scripts also need `node`. The shell scripts run on the bash 3.2 of macOS.
 
+## Session folder
+
+`<session-folder>` in these skills is `${TMPDIR:-/tmp}/kory-session-<session id>`. Other
+sessions on the machine write to `/tmp` too, so a shared name such as `/tmp/body.md` can
+publish their text on your pull request.
+
+- **Kory Code:** the session id is `$KORY_CODE_SESSION_ID`.
+- **Claude Code elsewhere:** it is `$CLAUDE_CODE_SESSION_ID`.
+- **Another CLI, or when that variable is empty:** use a folder that `mktemp -d` makes, in the
+  same command as `gh`. Or run the `gh` command: the shared hook refuses a shared path and
+  prints the folder to use.
+
+Make it with `mkdir -p`. Keep every file there whose text goes to GitHub: the description,
+the author review and each comment.
+
 ## Checks before and after a ship
 
 1. The GitHub origin, the session's repository and the requested PR must agree.
