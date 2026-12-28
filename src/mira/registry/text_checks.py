@@ -481,7 +481,7 @@ def _verdicts(raw: str, before: dict, *, part: str, batch: dict[str, str]) -> di
     if not isinstance(answer, dict):
         return {"verdicts": verdicts, **_fault(["the answer is not a JSON object"])}
 
-    wrong, unscreened = {}, []
+    wrong, unscreened = {}, {}
     for decision_id, statement in batch.items():
         if decision_id not in answer:
             continue
@@ -498,7 +498,7 @@ def _verdicts(raw: str, before: dict, *, part: str, batch: dict[str, str]) -> di
             except ValueError as exc:
                 # Without its steps a clash is still a clash, and counts as not screened.
                 verdict["screening"] = None
-                unscreened.append(f"{decision_id}: {str(exc)[:200]}")
+                unscreened[decision_id] = str(exc)[:200]
         if verdict["new_clause"] not in part:
             verdict["new_clause"] = ""
         if verdict["existing_clause"] not in statement:
@@ -510,7 +510,13 @@ def _verdicts(raw: str, before: dict, *, part: str, batch: dict[str, str]) -> di
         if decision_id not in verdicts
     ]
     # The finding stays if either of these is never corrected.
-    problems += unscreened
+    # A reply that leaves a decision out keeps its earlier verdict, and what that one lacks.
+    missing = '"screening" is missing or not valid'
+    problems += [
+        f"{decision_id}: {unscreened.get(decision_id, missing)}"
+        for decision_id, verdict in verdicts.items()
+        if verdict["relation"] != "none" and verdict.get("screening") is None
+    ]
     # Without its exact words nobody can answer it.
     problems += [
         f"{decision_id}: new_clause must be an exact quote of the text"

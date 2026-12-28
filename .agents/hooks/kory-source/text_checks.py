@@ -879,10 +879,9 @@ def _picked(payload: Payload) -> list[tuple[str, str]]:
         answer = [a for a in _answers(result, question, only) if not a.startswith("user_note:")]
         approves = len(answer) == 1 and _label(answer[0]) in (_OFFER, _FILE)
         if approves and question.pick_is_deliberate and question.offers(_label(answer[0])):
-            files = _label(answer[0]) == _FILE  # This option files tickets and offers no plan.
-            texts += [
-                (kind, text) for _, text, kind in question.shown if kind == "ticket" or not files
-            ]
+            # One option files tickets, the other approves the plan. Neither does both.
+            picked = "ticket" if _label(answer[0]) == _FILE else "plan"
+            texts += [(kind, text) for _, text, kind in question.shown if kind == picked]
     return texts
 
 
@@ -1495,7 +1494,7 @@ def _open_texts(payload: Payload, texts: list, picks: bool, plan: bool = True) -
 
 
 def _checked_for(payload: Payload, asked: list[Question]) -> str | None:
-    """The parents the shown tickets were checked for, when no check is open or has a finding.
+    """Each shown ticket with the parent it was checked for, when no check is open or has a finding.
 
     None when any of them is not checked in full, every word the card shows. An unclear card
     shows the title again or leaves it out, and either form counts.
@@ -1505,7 +1504,7 @@ def _checked_for(payload: Payload, asked: list[Question]) -> str | None:
         return None
     with _open(payload.session) as session:
         checks = session.get("checks", {})
-    parents: list[str] = []
+    found = []
     for ticket in shown:
         texts = [ticket.text]
         if not ticket.ended:  # Notes on decisions at the end can belong to the card.
@@ -1513,19 +1512,21 @@ def _checked_for(payload: Payload, asked: list[Question]) -> str | None:
         forms = {digest(ticket_text(ticket.name, text)) for text in texts}
         if ticket.unclear:
             forms |= set(map(digest, texts))
-        known = {
-            key.split(":")[1]: check
+        # Two forms can be checked under one parent, so every check counts.
+        known = [
+            (key.split(":")[1], check)
             for key, check in checks.items()
             if key.startswith("ticket:") and key.rpartition(":")[2] in forms
-        }
-        over = [
-            check.get("scope_only") is True or check.get("verdict") == "clean"
-            for check in known.values()
         ]
-        if not over or not all(over):
+        if not known or not all(
+            check.get("scope_only") is True or check.get("verdict") == "clean" for _, check in known
+        ):
             return None
-        parents += [parent for parent in known if parent not in parents]
-    return " or ".join(filter(None, parents)) or "no parent"
+        parents = dict.fromkeys(
+            f"for {parent}" if parent else "for no parent" for parent, _ in known
+        )
+        found.append(f"{ticket.name!r} {' and '.join(parents)}")
+    return ", ".join(found)
 
 
 def _check_questions(payload: Payload) -> str | None:
@@ -1542,11 +1543,11 @@ def _check_questions(payload: Payload) -> str | None:
         texts = [row[:2] for row in shown if (row[2] == "plan") is plan]
         if bad := _findings(_open_texts(payload, texts, False, plan)):
             return _refusal(action, bad)
-    if not offering and (parent := _checked_for(payload, showing)):
+    if not offering and (over := _checked_for(payload, showing)):
         return (
-            f"{action} is refused, because nobody has to answer it. The check of this exact text "
-            f"for {parent} is over and found no conflict. File the ticket now, with that text and "
-            "that parent. For any other text or parent, run its check first."
+            f"{action} is refused, because nobody has to answer it. The check of each exact text is "
+            f"over and found no conflict: {over}. File the ticket now, with that text and one of "
+            "the parents it was checked for. For any other text or parent, run its check first."
         )
     if unclear := [name for q in showing for name in q.unclear]:
         return (

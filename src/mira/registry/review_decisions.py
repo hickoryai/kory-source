@@ -1237,7 +1237,11 @@ def _stops(row: dict[str, Any]) -> bool:
     """
     steps = _steps(row)
     if steps is None:
-        return decision_checks.on()
+        if decision_checks.on():
+            return True
+        steps = _known_stop(row)
+        if steps is None:
+            return False
     answer = "supersede" if row.get("passed") is True else ""
     return screening.screen(steps, answer=answer).action == "stop"
 
@@ -1248,6 +1252,24 @@ def _steps(row: dict[str, Any]) -> dict | None:
         return screening.read(row.get("screening"))
     except ValueError:
         return None
+
+
+def _known_stop(row: dict[str, Any]) -> dict | None:
+    """The steps of a row that is not complete and still shows a protected rule or a prohibition.
+
+    Such a conflict stops the merge whatever it would cost, so ``stakes`` can be missing.
+    """
+    given = _field(row.get("screening"))
+    real = (
+        given.get("same_subject") is True
+        and given.get("standing_rule") is True
+        and given.get("both_hold") is False
+    )
+    protected = given.get("protected")
+    prohibits = given.get("prohibits_exact_action") is True
+    if not real or not (protected in screening.PROTECTED or (protected == "none" and prohibits)):
+        return None
+    return screening.read({**given, "prohibits_exact_action": prohibits, "stakes": []})
 
 
 def _screened_out(row: dict[str, Any]) -> bool:
@@ -1269,7 +1291,7 @@ def _unscreened(row: dict[str, Any]) -> bool:
     """
     if _one_line(row.get("verdict")) not in _CONFLICT_VERDICTS or decision_checks.on():
         return False
-    return _steps(row) is None
+    return _steps(row) is None and _known_stop(row) is None
 
 
 def _merge_conflict(notes: list[dict[str, Any]], row: dict[str, Any]) -> None:

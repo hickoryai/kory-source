@@ -359,13 +359,27 @@ def test_the_instructions_say_what_blocks(monkeypatch):
 
 
 @pytest.mark.parametrize("switch", ["on", "off"])
-@pytest.mark.parametrize("missing", ["stakes", "same_subject", "protected"])
-def test_incomplete_steps_count_as_not_screened(monkeypatch, switch, missing):
+@pytest.mark.parametrize(
+    ("steps", "missing", "known"),
+    [
+        (ACCESS_RULE, "stakes", True),
+        (ACCESS_RULE, "prohibits_exact_action", True),
+        (PROHIBITION, "stakes", True),
+        (ACCESS_RULE, "same_subject", False),
+        (ACCESS_RULE, "protected", False),
+        (PROHIBITION, "protected", False),
+        (LARGE, "stakes", False),
+    ],
+)
+def test_incomplete_steps_stop_only_for_a_rule_they_show(
+    monkeypatch, switch, steps, missing, known
+):
+    """What a protected rule or a prohibition would cost changes nothing, so it can be missing."""
     monkeypatch.setenv(SWITCH, switch)
-    steps = {key: value for key, value in ACCESS_RULE.items() if key != missing}
+    steps = {key: value for key, value in steps.items() if key != missing}
     payload = _review({**_row("Anyone may export.", DECISION), "screening": steps})
     section, findings = format_decisions(payload)
-    assert bool(findings) == bool(required_comments(payload)) == (switch == "on")
+    assert bool(findings) == bool(required_comments(payload)) == (known or switch == "on")
     done = subprocess.run(
         ["node", str(PRINTER)],
         input=json.dumps(payload),
@@ -402,7 +416,8 @@ async def test_a_new_summary_keeps_the_wait_for_a_person(monkeypatch, switch):
         )
 
     rows = [comment("Who may export?", True), comment("Pick a name", False)]
+    rows[0].body = "Ada must pick admins or everyone."
     await regenerate_summary(Model(), rows, [], "t", "d", fallback="x", indexing_llm=Model())
-    assert "Who may export? (WAITS FOR A PERSON)" in asked[0]
+    assert "Who may export? (WAITS FOR A PERSON) Ada must pick admins or everyone." in asked[0]
     assert "Pick a name (WAITS" not in asked[0]
     assert "must ask its human and wait" in asked[0]

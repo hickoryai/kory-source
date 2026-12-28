@@ -107,7 +107,8 @@ anything else follows it, end it with the line `### End of text`. Only notes on 
 decisions, `Owner said: "[<title>](<link>)" -> <reason>`, need no end line: when they are
 the last lines under a text, the pick counts for the text with them and without them.
 Inside a code block, none of these lines has a meaning. After the owner's pick of
-`Create EPIC` or `File as shown`, those exact texts go on with no note. The pick counts
+`Create EPIC` that exact plan goes on with no note, and after `File as shown` those exact
+tickets do. The pick counts
 only when that option is neither first nor recommended, because some clients answer for
 an absent owner with the first or the recommended option. A pick never clears a finding.
 

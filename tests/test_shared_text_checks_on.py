@@ -606,8 +606,11 @@ def test_the_owner_s_pick_lets_only_the_shown_texts_through(reader):
     reader.answer(asked, "Refine the plan")
     assert reader.flagged(reader.post(ticket))
     reader.answer(asked, "Create EPIC")
-    assert reader.flagged(reader.post(ticket)) is None
     assert reader.flagged(reader.offer()) is None
+    assert reader.flagged(reader.post(ticket))  # It approves the plan and files no ticket.
+    asked = shown_question(reader, "Refine the plan", "File as shown")
+    reader.answer(asked, "File as shown")
+    assert reader.flagged(reader.post(ticket)) is None
     assert reader.flagged(reader.post(ticket | {"body": "Send it on Friday."}))
 
 
@@ -1993,7 +1996,7 @@ def test_a_check_of_the_first_lines_does_not_answer_a_longer_card(claude, end):
 def test_the_refusal_names_the_parent_that_was_checked(claude):
     claude.check(TICKET, about={"ticket": "ENG-7"})
     asked = claude.ask(SHOWN, "Do not file", "File as shown")
-    assert "for ENG-7 is over" in claude.denied(asked)
+    assert f"{TITLE!r} for ENG-7." in claude.denied(asked)
     # Under one more parent, nothing says yet that the text has no finding there.
     claude.submit(TICKET, job="txt_" + "b" * 32, ticket="ENG-8")
     assert claude.denied(asked) is None
@@ -2014,3 +2017,24 @@ def test_the_end_of_a_turn_deletes_its_prompts_when_the_log_cannot_be_written(cl
     log.mkdir(parents=True)
     assert claude.stop(SAVED_REPLY) is None
     assert prompts(claude) == []
+
+
+def test_the_refusal_keeps_each_ticket_with_its_own_parent(claude):
+    claude.check(TICKET, about={"ticket": ""})
+    claude.check("Other\n\nMore.", job="txt_" + "b" * 32, about={"ticket": "ENG-7"})
+    card = f"{SHOWN}\n\n### Not checked ticket: Other\nMore."
+    told = claude.denied(claude.ask(card, "Do not file", "File as shown"))
+    assert f"{TITLE!r} for no parent, 'Other' for ENG-7." in told
+
+
+@pytest.mark.parametrize("first", ["open", "clean"])
+def test_every_check_of_an_unclear_card_counts(claude, first):
+    """Two readings of one card can be checked under the same parent."""
+    texts = {"open": "Alpha\n\nMore.", "clean": "Alpha\n\nAlpha\n\nMore."}
+    for n, state in enumerate(sorted(texts, key=lambda state: state != first)):
+        job = "txt_" + str(n) * 32
+        claude.submit(texts[state], job=job, kind="ticket")
+        if state == "clean":
+            claude.finish(checked(), job)
+    asked = claude.ask("### Not checked: Alpha\nAlpha\n\nMore.", "Do not file", "File as shown")
+    assert "File the ticket now" not in claude.denied(asked)

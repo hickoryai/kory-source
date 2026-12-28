@@ -677,7 +677,8 @@ async def regenerate_summary(
 
     filed_lines = []
     for c in comments:
-        waits = " (WAITS FOR A PERSON)" if c.decision_required else ""
+        # The title need not say what to decide, or who decides it.
+        waits = f" (WAITS FOR A PERSON) {c.body[:600]}" if c.decision_required else ""
         filed_lines.append(
             f"- {c.path}:{c.line} [{c.severity.name} / {c.category}] {c.title}{waits}"
         )

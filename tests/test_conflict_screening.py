@@ -279,11 +279,11 @@ async def test_accepting_a_clash_releases_its_open_settlement_task(
 
 async def test_a_clash_nobody_screened_holds_until_it_is_settled(tree, monkeypatch):  # noqa: F811
     monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
-    # A comparison stored by an earlier release has no screening.
-    monkeypatch.setattr(screening, "read", lambda value: None)
+    # The judge gets no second try at the steps it left out.
+    monkeypatch.setattr(text_checks, "MAX_RETRIES", 0)
     await record(tree)
     await record(tree, body="Backups go after one day.", ticket=CHILD)
-    check = _settled(tree, _judged(tree, submit_scope(tree, PLAN), [LARGE]))
+    check = _settled(tree, _judged(tree, submit_scope(tree, PLAN), [None]))
     assert [found["action"] for found in check["contradictions"]] == ["stop"]
     assert "settled" not in check
 
@@ -479,3 +479,24 @@ async def test_a_ticket_with_line_breaks_writes_one_log_line(reg, caplog):  # no
     await _check(reg, LARGE, ticket="ENG-7\ntext check session=forged")
     lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("text check")]
     assert lines and all("\n" not in line for line in lines)
+
+
+@pytest.mark.parametrize("later", ["{}", "the other one", "no conflict"])
+async def test_a_retry_that_leaves_out_a_clash_keeps_its_fault(reg, monkeypatch, later):  # noqa: F811
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
+    old = await record(reg)
+    other = await record(reg, body="Backups go after one day.")
+    args = {"session": SESSION, "text": PLAN, "ticket": ""}
+    job = submit(reg, args, AGENT, Evidence(SESSION, OWNER.sub, ()), DENIED)
+    bare = {key: value for key, value in reverse().items() if key != "screening"}
+    none = {"relation": "none", "confidence": 0.9}
+    [item] = job["pending_work"]
+    job = complete(reg, job, [respond(item, {old: bare, other: {"relation": "odd"}})])
+    given = {"{}": {}, "the other one": {other: none}, "no conflict": {old: none, other: none}}
+    [item] = job["pending_work"]
+    job = complete(reg, job, [respond(item, given[later])])
+    if later == "no conflict":
+        assert job["state"] == "succeeded" and job["decision_check"]["contradictions"] == []
+        return
+    [item] = job["pending_work"]
+    assert f'{old}: "screening" is missing or not valid' in item["fault"]

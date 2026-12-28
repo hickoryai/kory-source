@@ -151,7 +151,8 @@ The MCP tool `check_text_decisions(text, session, ticket?, kind?)` reports what 
 or plan has to do with recorded decisions. With the
 [decision checks on](decision-checks-on.md), the default, agents check each text first. The
 hooks refuse to file a ticket or offer `Create EPIC` only while the check of that exact text has
-a finding. When the check is missing, failed or not finished, the action goes on with a note.
+a finding, also one that an unfinished check already returned. A check that is missing, failed
+or not finished and has returned no finding lets the action go on with a note.
 Nothing waits for an outage. With the checks switched off it is optional: filing a ticket, offering a plan and
 starting work never need it, and nothing waits for it. `kind` accepts `ticket` and `plan` and defaults to
 `plan`. The check compares the text with the live decisions closest to it that the verified

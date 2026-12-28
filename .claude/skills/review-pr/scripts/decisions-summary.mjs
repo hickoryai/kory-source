@@ -101,13 +101,25 @@ function additionStops() {
 // protected rule, or with the checks on a row without valid steps.
 function stops(row) {
   const steps = field(row.screening);
-  if (!validSteps(steps)) return CHECKS_ON;
+  if (!validSteps(steps) && (CHECKS_ON || !knownStop(steps))) return CHECKS_ON;
   const real =
     steps.same_subject === true && steps.standing_rule === true && steps.both_hold === false;
   if (!real) return false;
   if (PROTECTED.has(steps.protected)) return true;
   if (row.passed === true) return false;
   return steps.prohibits_exact_action === true || (CHECKS_ON && steps.stakes.length > 0);
+}
+
+// Whether steps that are not complete still show a protected rule or a prohibition. Such a
+// conflict stops the merge whatever it would cost, so `stakes` can be missing.
+function knownStop(steps) {
+  const real =
+    steps.same_subject === true && steps.standing_rule === true && steps.both_hold === false;
+  return (
+    real &&
+    (PROTECTED.has(steps.protected) ||
+      (steps.protected === "none" && steps.prohibits_exact_action === true))
+  );
 }
 
 function validSteps(steps) {
@@ -134,7 +146,8 @@ function screenedOut(row) {
 
 // Whether nothing says if this conflict is real and large. One line says so.
 function unscreened(row) {
-  return !CHECKS_ON && !validSteps(field(row.screening));
+  const steps = field(row.screening);
+  return !CHECKS_ON && !validSteps(steps) && !knownStop(steps);
 }
 
 function mergeConflict(notes, row) {
