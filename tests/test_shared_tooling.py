@@ -1478,7 +1478,7 @@ def test_compound_exit_status_keeps_possible_directories(saved_rules, tmp_path, 
         ("select item in a; do cd ./scratch; done </dev/null", (".", "scratch")),
         (
             "for item in a b; do command cd ./scratch; done || cd ./other",
-            (".", "scratch", "other", "scratch/other"),
+            ("scratch", "other", "scratch/other", "scratch/scratch"),
         ),
         ("(command true) 2>&9 || cd '{other}'", (".", "other")),
         ("(command cd ./scratch); " * 8 + ":", (".",)),
@@ -1486,12 +1486,96 @@ def test_compound_exit_status_keeps_possible_directories(saved_rules, tmp_path, 
 )
 def test_compound_status_review_cases(saved_rules, tmp_path, script, expected):
     (tmp_path / "scratch" / "other").mkdir(parents=True)
+    (tmp_path / "scratch" / "scratch").mkdir()
     other = tmp_path / "other"
     other.mkdir()
     text = script.format(other=other) + "; printf data > notes.txt"
     found = saved_rules.operations(text, str(tmp_path))
     assert {os.path.normpath(folder) for _, _, folder in found} == {
         str(tmp_path / folder) for folder in expected
+    }
+
+
+def test_repeatable_loop_reads_each_iteration_from_the_previous_folder(saved_rules, tmp_path):
+    (tmp_path / "scratch" / "scratch").mkdir(parents=True)
+    script = "for item in a b; do cd ./scratch; printf data > during.txt; done; : > after.txt"
+    found = saved_rules.operations(script, str(tmp_path))
+    directories = {(path, os.path.normpath(folder)) for _, path, folder in found}
+    assert ("during.txt", str(tmp_path / "scratch")) in directories
+    assert ("during.txt", str(tmp_path / "scratch" / "scratch")) in directories
+    assert ("after.txt", str(tmp_path / "scratch" / "scratch")) in directories
+
+
+def test_repeatable_loop_keeps_the_folder_if_a_later_move_fails(saved_rules, tmp_path):
+    (tmp_path / "scratch").mkdir()
+    script = "for item in a b; do cd ./scratch; done; : > after.txt"
+    found = saved_rules.operations(script, str(tmp_path))
+    assert ("after.txt", str(tmp_path / "scratch")) in {
+        (path, os.path.normpath(folder)) for _, path, folder in found
+    }
+
+
+def test_repeatable_loop_carries_its_stack_past_the_loop(saved_rules, tmp_path):
+    (tmp_path / "scratch" / "scratch").mkdir(parents=True)
+    script = "for item in a b; do pushd ./scratch; done; popd; : > after.txt"
+    found = saved_rules.operations(script, str(tmp_path))
+    assert ("after.txt", str(tmp_path / "scratch")) in {
+        (path, os.path.normpath(folder)) for _, path, folder in found
+    }
+
+
+def test_repeatable_loop_keeps_a_folder_reached_before_break(saved_rules, tmp_path):
+    (tmp_path / "scratch").mkdir()
+    (tmp_path / "other").mkdir()
+    script = "for item in a b; do cd ./scratch; break; cd ../other; done; : > after.txt"
+    found = saved_rules.operations(script, str(tmp_path))
+    assert {os.path.normpath(folder) for _, _, folder in found} == {str(tmp_path / "scratch")}
+
+
+def test_repeatable_loop_uses_the_directory_analysis_limit(saved_rules, tmp_path, monkeypatch):
+    parser = sys.modules["shell_commands"]
+    monkeypatch.setattr(parser, "_EVAL_FORK_LIMIT", 1)
+    script = "for item in a b c; do cd ./scratch; done; : > after.txt"
+    with pytest.raises(parser.EvalDirectoryLimit):
+        saved_rules.operations(script, str(tmp_path))
+
+
+def test_sibling_subshell_redirect_cleanup_is_linear(saved_rules, tmp_path, monkeypatch):
+    parser = sys.modules["shell_commands"]
+    initialize = parser._StepState.__init__
+    closed_groups = []
+
+    class Starts(dict):
+        def pop(self, group, default=None):
+            closed_groups.append(group)
+            return super().pop(group, default)
+
+        def items(self):
+            pytest.fail("subshell cleanup must not scan enclosing redirect starts")
+
+    def init(state, *args):
+        initialize(state, *args)
+        state.starts = Starts()
+
+    monkeypatch.setattr(parser._StepState, "__init__", init)
+    for size in (8, 16):
+        closed_groups.clear()
+        script = "; ".join(f"(cd ./scratch; printf data) > output-{n}" for n in range(size))
+        assert saved_rules.operations(script, str(tmp_path)) == [
+            ("write", f"output-{n}", str(tmp_path)) for n in range(size)
+        ]
+        assert len(closed_groups) == size
+        assert all(len(group) == 1 for group in closed_groups)
+
+
+@pytest.mark.parametrize("word", ["true", "false"])
+def test_subshell_command_resolution_keeps_both_outcomes(saved_rules, tmp_path, word):
+    (tmp_path / "other").mkdir()
+    script = f"(command {word}) || cd ./other; : > notes.txt"
+    found = saved_rules.operations(script, str(tmp_path))
+    assert {os.path.normpath(folder) for _, _, folder in found} == {
+        str(tmp_path),
+        str(tmp_path / "other"),
     }
 
 
@@ -1899,10 +1983,10 @@ def test_guard_checks_both_folders_after_an_uncertain_move(installed, tmp_path, 
             "command cd .agents/hooks/kory-source || { (echo hi); cd /tmp; }; printf data > hook.py",
             True,
         ),
-        ("command cd /tmp; (command true) && cd /var; printf data > AGENTS.md", False),
+        ("command cd /tmp; (command true) && cd /var; printf data > AGENTS.md", True),
         (
             "command cd .agents/hooks/kory-source; (command false) || cd /tmp; printf data > hook.py",
-            False,
+            True,
         ),
         ("command cd /tmp && (echo hi) && cd /var; printf data > AGENTS.md", True),
         ("if command cd /tmp; then cd /var; fi; printf data > AGENTS.md", True),
@@ -1932,8 +2016,8 @@ def test_guard_checks_both_folders_after_an_uncertain_move(installed, tmp_path, 
         "successful-or-braces-newline",
         "successful-or-braces-assignment",
         "successful-or-braces-subshell",
-        "subshell-clears-failure",
-        "subshell-clears-success",
+        "subshell-keeps-possible-failure",
+        "subshell-keeps-possible-success",
         "bypassed-subshell-retains-failure",
         "failed-if-condition",
         "failed-if-and-condition",

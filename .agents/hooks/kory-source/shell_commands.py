@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections import deque
 from copy import copy
 from typing import NamedTuple
 
@@ -126,12 +127,19 @@ class _Operand(NamedTuple):
     branch: object | None = None
 
 
+class _Loop(NamedTuple):
+    kind: str
+    branch: object
+    start: int
+    count: int | None = None
+
+
 class _CompoundEnd(NamedTuple):
     group: tuple[int, ...]
     subshell: bool
     negated: bool
     branch: object | None = None
-    loop: str = ""
+    loop: _Loop | None = None
     redirected: bool = False
 
 
@@ -168,7 +176,7 @@ class _Reader:
         self.bodies: dict[tuple[tuple[int, ...], int], _Operand] = {}
         self.if_blocks: dict[tuple[tuple[int, ...], int], object] = {}
         self.elif_blocks: dict[tuple[tuple[int, ...], int], _Operand] = {}
-        self.loop_blocks: dict[tuple[tuple[int, ...], int], tuple[str, object]] = {}
+        self.loop_blocks: dict[tuple[tuple[int, ...], int], _Loop] = {}
 
     def open(self, end: str, concurrent_first: int, negated: bool) -> None:
         self.parts.append(
@@ -186,7 +194,7 @@ class _Reader:
         self.closed = False
 
     def close(
-        self, end: str, command: Command, branch: object | None = None, loop: str = ""
+        self, end: str, command: Command, branch: object | None = None, loop: _Loop | None = None
     ) -> None:
         if self.parts and self.parts[-1].end == end:
             part = self.parts.pop()
@@ -259,7 +267,7 @@ class _Reader:
             context = (self.group, self.blocks)
             keyword = words[0]
             branch = None
-            loop_kind = ""
+            loop = None
             if keyword in _CLOSES or keyword in ("then", "elif", "else"):
                 self.finish_operand(self.operands.pop(context, None))
                 self.finish_operand(self.bodies.pop(context, None))
@@ -278,34 +286,46 @@ class _Reader:
             if keyword == "done":
                 loop = self.loop_blocks.pop(context, None)
                 if loop is not None:
-                    loop_kind, branch = loop
+                    branch = loop.branch
             self.blocks += words[0] in _OPENS
             self.blocks -= words[0] in _CLOSES and self.blocks > 0
             if keyword == "if":
                 self.if_blocks[self.group, self.blocks] = object()
             if keyword in ("while", "until"):
-                self.loop_blocks[self.group, self.blocks] = (keyword, object())
+                self.loop_blocks[self.group, self.blocks] = _Loop(
+                    keyword, object(), self.command_start
+                )
             if keyword in ("for", "select"):
+                count = None
                 if words[2:] == ["in"]:
                     loop_kind = "empty"
                 elif keyword == "select":
                     loop_kind = "select"
-                elif words[2:3] != ["in"] or any(UNKNOWN in word for word in words[3:]):
+                elif words[2:3] != ["in"] or any(
+                    re.search(r"[\ufffc$*?\[{}]", word) for word in words[3:]
+                ):
                     loop_kind = "maybe-empty"
                 else:
-                    loop_kind = "single" if len(words) == 4 else "repeatable"
-                self.loop_blocks[self.group, self.blocks] = (loop_kind, object())
+                    count = len(words) - 3
+                    loop_kind = "single" if count == 1 else "repeatable"
+                self.loop_blocks[self.group, self.blocks] = _Loop(
+                    loop_kind, object(), self.command_start, count
+                )
             if keyword == "do" and context in self.loop_blocks:
                 self.finish_operand(self.operands.pop(context, None))
-                loop, branch = self.loop_blocks[context]
-                if loop not in ("single", "repeatable"):
-                    self.bodies[context] = _Operand(loop, self.command_start, branch)
+                current = self.loop_blocks[context]
+                if current.kind not in ("while", "until"):
+                    self.loop_blocks[context] = current._replace(start=self.command_start)
+                if current.kind not in ("single", "repeatable"):
+                    self.bodies[context] = _Operand(
+                        current.kind, self.command_start, current.branch
+                    )
             if keyword == "!":
                 last.negated = not last.negated
             if words[0] in _BLOCKS:
                 self.open(_BLOCKS[words[0]], self.command_start, last.negated)
                 last.negated = False
-            self.close(words[0], last, branch, loop_kind)
+            self.close(words[0], last, branch, loop)
             if words[0] not in _KEYWORDS:
                 break
             words.pop(0)
@@ -883,7 +903,11 @@ class _StepState:
         self.folders = {(): cwd}
         self.certain = _Folders(cwd)
         self.pasts: dict[tuple[int, ...], tuple[str, tuple[str, ...]]] = {(): (UNKNOWN, ())}
-        self.starts: dict[Command, str] = {}
+        self.starts: dict[tuple[int, ...], dict[Command, str]] = {}
+        self.iterations: dict[object, int] = {}
+        self.loop_status: dict[object, bool | None] = {}
+        self.loop_places: set[tuple[int, ...]] = set()
+        self.break_loop: object | None = None
         self.move_status: dict[tuple[int, ...], bool] = {}
         self.block_status: dict[object, bool] = {}  # Whether a body has run in this block.
         self.active_subshells: set[tuple[int, ...]] = set()
@@ -898,7 +922,7 @@ class _StepState:
         state.folders, state.pasts, state.starts = (
             self.folders.copy(),
             self.pasts.copy(),
-            self.starts.copy(),
+            {group: entries.copy() for group, entries in self.starts.items()},
         )
         state.certain = copy(self.certain)
         state.certain.known, state.certain.lost = (
@@ -907,6 +931,9 @@ class _StepState:
         )
         state.move_status = self.move_status.copy()
         state.block_status = self.block_status.copy()
+        state.iterations = self.iterations.copy()
+        state.loop_status = self.loop_status.copy()
+        state.loop_places = self.loop_places.copy()
         state.active_subshells = self.active_subshells.copy()
         return state
 
@@ -914,7 +941,13 @@ class _StepState:
         return (
             tuple(self.folders.items()),
             tuple(self.pasts.items()),
-            tuple(self.starts.items()),
+            frozenset(
+                (group, frozenset(entries.items())) for group, entries in self.starts.items()
+            ),
+            frozenset(self.iterations.items()),
+            frozenset(self.loop_status.items()),
+            frozenset(self.loop_places),
+            self.break_loop,
             tuple(self.certain.known.items()),
             tuple(self.certain.lost.items()),
             tuple(sorted(self.move_status.items())),
@@ -933,7 +966,9 @@ class _StepState:
             self.move_status.get(()),
         )
 
-    def close(self, command: Command, skipped: bool) -> None:
+    def close(
+        self, command: Command, skipped: bool, repeat: list[tuple[_Loop, _StepState]] | None
+    ) -> bool:
         for end in command.compound_ends:
             if skipped and not end.subshell:
                 continue
@@ -946,21 +981,44 @@ class _StepState:
                 self.move_status.pop(owner, None)
                 self.folders.pop(owner, None)
                 self.pasts.pop(owner, None)
+                self.loop_places.discard(owner)
                 self.certain.known.pop(owner, None)
                 self.certain.lost.pop(owner, None)
-                self.starts = {by: start for by, start in self.starts.items() if by.group != owner}
+                self.starts.pop(owner, None)
                 owner = owner[:-1]
             body_skipped = self.block_status.pop(end.branch, None) is False
-            if body_skipped:
-                # EOF can give select a failure status even before its first iteration.
-                status = None if end.loop == "select" else True
-            elif end.loop and end.loop != "single":
-                # One analyzed iteration does not establish how a later iteration ends.
-                status = None
+            loop = end.loop
+            if loop:
+                completed = self.iterations.pop(loop.branch, 0) + 1
+                previous_status = self.loop_status.pop(loop.branch, True)
+                if body_skipped:
+                    # EOF can give select a failure status even before its first iteration.
+                    status = None if loop.kind == "select" else previous_status
+                elif self.break_loop is loop.branch:
+                    self.break_loop = None
+                elif repeat is not None and loop.kind not in ("single", "empty"):
+                    can_repeat = loop.count is None or completed < loop.count
+                    if loop.kind == "select" and command.input == "/dev/null":
+                        can_repeat = False
+                    if can_repeat:
+                        next_iteration = self if loop.count is not None else self.fork()
+                        if loop.count is not None:
+                            next_iteration.iterations[loop.branch] = completed
+                        next_iteration.loop_status[loop.branch] = status
+                        repeat.append((loop, next_iteration))
+                        if next_iteration is self:
+                            return False
+                    if loop.kind == "select":
+                        status = None
+            elif body_skipped:
+                status = True
+            if loop and owner in self.starts:
+                self.starts[owner].pop(command, None)
             if status is None or end.redirected or command.in_pipeline or command.background:
                 self.move_status.pop(owner, None)
             else:
                 self.move_status[owner] = status != end.negated
+        return True
 
 
 def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int = 0) -> list[Step]:
@@ -1098,7 +1156,6 @@ def _steps(
     temp = os.environ.get("TMPDIR") or "/tmp"
     names = {"HOME": home, "TMPDIR": temp, **names, "PWD": cwd}
     found: list[Step] = []
-    states = [_StepState(cwd, place)]
     commands = parse(text, names)
     dynamic = bool(budget and _DYNAMIC_TEXT.search(text))
     literal_moves = place is not None and bool(_LITERAL_CD_SCRIPT.fullmatch(text))
@@ -1112,7 +1169,37 @@ def _steps(
     subshells = {group for command in commands for group in command.subshells}
     for group in sorted(subshells, key=len):
         last_target[group] = max(last_target.get(group, -1), last_target.get(group[:-1], -1))
-    for index, command in enumerate(commands):
+    loop_members = set()
+    loop_transfers: dict[int, list[tuple[int, _Loop]]] = {}
+    if budget:
+        for index, command in enumerate(commands):
+            for end in command.compound_ends:
+                if end.loop and (
+                    dynamic
+                    or (keep_end and not end.group)
+                    or last_target.get(end.group, -1) >= end.loop.start
+                ):
+                    last_target[end.group] = max(index, last_target.get(end.group, -1))
+                    for member in range(end.loop.start, index + 1):
+                        loop_members.add(member)
+                        inner = commands[member]
+                        if (
+                            inner.words[:1] in (["break"], ["continue"])
+                            and inner.group == end.group
+                        ):
+                            loop_transfers.setdefault(member, []).append((index, end.loop))
+    # A replay starts inside the already-entered loop. Enclosing short-circuit
+    # operands are tested only on entry to the compound command.
+    pending: deque[tuple[int, list[_StepState], int]] = deque([(0, [_StepState(cwd, place)], -1)])
+    seen_iterations = set()
+    ends: dict[_Place, None] = {}
+    while pending:
+        index, states, replay_end = pending.popleft()
+        if index == len(commands):
+            if keep_end:
+                ends.update(dict.fromkeys(state.end() for state in states))
+            continue
+        command = commands[index]
         directory_used = dynamic or (keep_end and not command.group)
         directory_used = directory_used or last_target.get(command.group, -1) > index
         concurrent = command.background or command.in_pipeline
@@ -1126,6 +1213,13 @@ def _steps(
             state.resume_at = 0
             if budget is not None:
                 for control in sorted(command.conditional, key=lambda control: -control.length):
+                    if replay_end >= 0 and index + control.length > replay_end:
+                        continue
+                    if control.branch in state.loop_status and control.operator in (
+                        "maybe-empty",
+                        "select",
+                    ):
+                        continue
                     status = state.move_status.get(control.owner)
                     if control.operator in ("elif", "else"):
                         status = state.block_status.get(control.branch, False)
@@ -1159,10 +1253,38 @@ def _steps(
                 if state in skipped:
                     continue
                 for group in command.subshells:
-                    state.active_subshells.add(group)
-                    state.move_status.pop(group[:-1], None)
+                    if group not in state.active_subshells:
+                        state.active_subshells.add(group)
+                        state.move_status.pop(group[:-1], None)
             if not any(not end.subshell for end in command.compound_ends):
                 state.move_status.pop(command.group, None)
+            if budget and index in loop_transfers and not concurrent:
+                count = command.words[1:2] or ["1"]
+                destinations = loop_transfers[index]
+                known = count[0].isascii() and count[0].isdecimal() and len(count[0]) < 10
+                if known:
+                    levels = int(count[0])
+                    destinations = (
+                        destinations[min(levels, len(destinations)) - 1 :][:1] if levels else []
+                    )
+                for target, loop in destinations:
+                    jumped = state
+                    if not known:
+                        budget.fork()
+                        jumped = state.fork()
+                        successors.append(jumped)
+                    jumped.resume_at = target
+                    jumped.move_status[command.group] = True
+                    for inner_end, inner in loop_transfers[index]:
+                        if inner_end >= target:
+                            break
+                        jumped.iterations.pop(inner.branch, None)
+                        jumped.loop_status.pop(inner.branch, None)
+                        jumped.block_status.pop(inner.branch, None)
+                    if command.words[0] == "break":
+                        jumped.break_loop = loop.branch
+                if known and destinations:
+                    continue
             found.extend(
                 _read_step(
                     command,
@@ -1175,19 +1297,44 @@ def _steps(
                     directory_used,
                     stable_directories and not (dynamic or concurrent),
                     successors,
+                    index in loop_members,
                 )
             )
-        for state in successors:
-            if state.resume_at <= index + 1:
-                state.close(command, skipped=state in skipped)
-        if len(successors) > 1:
-            states = list({state.key(): state for state in successors}.values())
-        else:
-            states = successors
+        repeat: list[tuple[_Loop, _StepState]] = []
+        next_states = [
+            state
+            for state in successors
+            if state.resume_at > index + 1
+            or state.close(
+                command,
+                skipped=state in skipped,
+                repeat=repeat if budget and index in loop_members else None,
+            )
+        ]
         if budget and stable_directories:
             stable_directories = _keeps_directories(command, names, depth)
-    ends = list(dict.fromkeys(state.end() for state in states)) if keep_end else []
-    return found, ends
+        if next_states:
+            pending.appendleft(
+                (
+                    index + 1,
+                    list({state.key(): state for state in next_states}.values())
+                    if len(next_states) > 1
+                    else next_states,
+                    -1,
+                )
+            )
+        if budget:
+            replay: dict[int, list[_StepState]] = {}
+            for loop, state in repeat:
+                state.resume_at = 0
+                key = loop, state.key(), stable_directories
+                if key in seen_iterations:
+                    continue
+                seen_iterations.add(key)
+                budget.fork()
+                replay.setdefault(loop.start, []).append(state)
+            pending.extend((start, batch, index) for start, batch in replay.items())
+    return found, list(ends)
 
 
 def _child_steps(
@@ -1220,39 +1367,42 @@ def _read_step(
     directory_used: bool,
     stable_directories: bool,
     successors: list[_StepState],
+    in_loop: bool,
 ) -> list[Step]:
     folders, certain, pasts, starts = state.folders, state.certain, state.pasts, state.starts
     group = command.group
     while group not in folders:
         group = group[:-1]
-    folder = starts.get(command, folders[group])
+    entries = starts.get(command.group)
+    folder = entries.get(command, folders[group]) if entries is not None else folders[group]
+    if entries is not None and not any(end.loop for end in command.compound_ends):
+        entries.pop(command, None)
     for by in (command.onto, command.fed):
-        if by and by not in starts:
-            near = by.group
-            while near not in folders:
-                near = near[:-1]
-            starts[by] = folders[near]
+        if by:
+            entries = starts.setdefault(by.group, {})
+            if by not in entries:
+                near = by.group
+                while near not in folders:
+                    near = near[:-1]
+                entries[by] = folders[near]
     here = certain.enter(command)
     words, inside, in_shell, uncertain_wrapper = _unwrap(command.words, folder)
     this = Step(words, command, folder, inside)
     if command.onto and not command.output:
-        this.output = [(path, starts[command.onto]) for path in command.onto.output]
+        this.output = [
+            (path, starts[command.onto.group][command.onto]) for path in command.onto.output
+        ]
     if command.fed:
-        this.input = (command.input, starts[command.fed])
+        this.input = (command.input, starts[command.fed.group][command.fed])
     name = os.path.basename(words[0]) if words else ""
     inner: list[Step] = []
-    # An explicit command lookup bypasses shell functions named true or false.
-    if (
-        budget is not None
-        and stable_directories
-        and any(end.subshell for end in command.compound_ends)
-        and command.words in (["command", "true"], ["command", "false"])
-        and not (command.redirected or command.onto or command.fed)
-    ):
-        state.move_status[command.group] = (name == "true") != command.negated
     if name in _MOVES:
         to = (_plain(words[1:]) or [os.path.expanduser("~")])[0]
-        last, stack = (UNKNOWN, ()) if certain.lost[command.group] else pasts[group]
+        tracked_stack = in_loop or group in state.loop_places
+        last, stack = (
+            (UNKNOWN, ()) if certain.lost[command.group] and not tracked_stack else pasts[group]
+        )
+        previous_folder = folder if tracked_stack else here
         back = None
         if name == "cd":
             if "-" in words[1:]:
@@ -1260,12 +1410,12 @@ def _read_step(
         elif any(w[:1] in ("-", "+") for w in words[1:]):
             to = UNKNOWN  # It turns the list, or changes only the list.
         elif name == "pushd" and len(words) > 1:
-            stack = (here, *stack)
+            stack = (previous_folder, *stack)
         elif len(words) > 1 or not stack:
             to = UNKNOWN  # It fails.
         else:
             to = back = stack[0]
-            stack = (here, *stack[1:]) if name == "pushd" else stack[1:]
+            stack = (previous_folder, *stack[1:]) if name == "pushd" else stack[1:]
         # An unknown folder may be anywhere, not only below this one.
         to = to if to.startswith(UNKNOWN) else os.path.join(folder, to)
         destinations = (
@@ -1286,14 +1436,23 @@ def _read_step(
                 )
             )
         )
-        if budget is not None and directory_used and (uncertain_wrapper or uncertain_eval_move):
+        # Later iterations can encounter a missing directory even when the
+        # first move succeeded. It may be created by the shell before that move.
+        uncertain_loop_move = in_loop and not _enterable(to)
+        if (
+            budget is not None
+            and directory_used
+            and (uncertain_wrapper or uncertain_eval_move or uncertain_loop_move)
+        ):
             budget.fork()
             stayed = state.fork()
             if uncertain_wrapper:
                 stayed.move_status[command.group] = command.negated
                 state.move_status[command.group] = not command.negated
             successors.append(stayed)
-        pasts[command.group] = (here, stack)
+        if tracked_stack:
+            state.loop_places.add(command.group)
+        pasts[command.group] = (previous_folder, stack)
         certain.move(command, words, back)
         folders[command.group] = destinations[0]
         if destinations != (to,):

@@ -395,7 +395,8 @@ is. So after `env cd DIR; rm hook.py` the guard checks `hook.py` in the folder b
 not in `DIR`. It also follows a folder change inside `eval` when the shell runs that `eval`
 itself. After a certain move, it checks later relative paths in the destination directory.
 If the move may fail or may be skipped, it also checks the starting directory. This
-includes conditional branches and loop bodies that may never run. The guard uses known
+includes conditional branches and loop bodies that may never run. The guard carries each
+possible directory and directory stack into later loop iterations. It uses known
 exit statuses of compound commands to follow `&&` and `||` and keeps both paths when
 the status is unknown. It follows explicit
 logical and physical `cd` modes and checks both destinations when a symlink and a
