@@ -271,6 +271,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A wide decision search on PostgreSQL makes independent reads at the same time.**
+  It reads the matched words, and checks that kept answers about hidden words are
+  current, on other pooled connections that see its own snapshot (at most four more for a
+  server). A search also no longer tests every record's repository once for
+  each disabled repository. Results, order, access and time limits do not change. See
+  `docs/decision-search.md`.
 - **On PostgreSQL, a search uses unchanged, prepared answers without reading the
   texts, for more decisions.** A server kept at most 100,000 prepared hidden-word
   answers, fewer than there can be decisions. It now keeps up to 300,000, and the
