@@ -6,10 +6,12 @@ import { registryApi, type DecisionNotice } from "@/lib/api/registry"
 
 import { DecisionNotices } from "./decision-notices"
 
-vi.mock("@/lib/auth", () => ({ useAuth: () => ({ user: { id: 1 } }) }))
+const reader = vi.hoisted(() => ({ id: 1 }))
+vi.mock("@/lib/auth", () => ({ useAuth: () => ({ user: { id: reader.id } }) }))
 
 afterEach(() => {
   cleanup()
+  reader.id = 1
   vi.restoreAllMocks()
 })
 
@@ -57,4 +59,20 @@ it("shows nothing when there is no notice", async () => {
   const { container } = show()
   await waitFor(() => expect(read).toHaveBeenCalled())
   expect(container.innerHTML).toBe("")
+})
+
+it("shows another account its own notice of a change the first one dismissed", async () => {
+  vi.spyOn(registryApi, "notices").mockResolvedValue({ items: [NOTICE] })
+  vi.spyOn(registryApi, "dismissNotice").mockResolvedValue({ ok: true })
+  const page = () => (
+    <MemoryRouter>
+      <DecisionNotices />
+    </MemoryRouter>
+  )
+  const { rerender } = render(page())
+  fireEvent.click(await screen.findByRole("button", { name: /Dismiss/ }))
+  await waitFor(() => expect(screen.queryByRole("region")).toBeNull())
+  reader.id = 2
+  rerender(page())
+  expect(await screen.findByRole("region")).toBeTruthy()
 })

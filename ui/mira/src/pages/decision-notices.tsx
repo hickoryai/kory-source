@@ -19,7 +19,12 @@ const keyOf = (notice: DecisionNotice) => `${notice.new_id} ${notice.old_id}`
 /** Changes other people confirmed to the reader's decisions, until dismissed. */
 export function DecisionNotices() {
   const { user } = useAuth()
-  const notices = useAsync(() => registryApi.notices(), [user?.id])
+  // A new account starts afresh: what one reader dismissed, another may not have.
+  return <ReaderNotices key={user?.id} />
+}
+
+function ReaderNotices() {
+  const notices = useAsync(() => registryApi.notices(), [])
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set())
   const [failed, setFailed] = useState(false)
   const items = (notices.data?.items ?? []).filter((notice) => !dismissed.has(keyOf(notice)))

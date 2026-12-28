@@ -10,7 +10,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import threading
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -26,6 +28,7 @@ from mira.registry import (
 )
 from mira.registry.access import context_for_actor
 from mira.registry.db import RegistryDB
+from mira.registry.model import GitHubCaller
 from mira.registry.service import Registry
 from tests import registry_policy as rp
 from tests import test_decision_wording as dw
@@ -327,6 +330,161 @@ def test_a_rewritten_earlier_decision_is_asked_about_again(reg, client, rules):
     assert save(client)["challenge"] == "compare"
 
 
+# ── a decision that changes meanwhile ───────────────────────────────────
+
+
+def edit(reg, object_id: str) -> None:
+    reg.db.execute("UPDATE registry_decisions SET body = 'Changed.' WHERE id = ?", (object_id,))
+
+
+def before_the_save(monkeypatch, reg, act) -> None:
+    """Run ``act`` after the last check outside the save, just before the save itself."""
+    store = reg.put_object
+
+    async def later(*args, **kwargs):
+        act()
+        return await store(*args, **kwargs)
+
+    monkeypatch.setattr(reg, "put_object", later)
+
+
+def test_an_edit_just_before_a_confirmed_save_stops_it(reg, client, rules, monkeypatch):
+    asked = ask(client, rules, "reverses")
+    before_the_save(monkeypatch, reg, lambda: edit(reg, rules["outage"]))
+    args = {"id": asked["id"], "choice": "supersede"}
+    assert "changed" in call(client, SAM, "resolve_conflict", args, kind="human", ok=False)
+    assert CHANGE not in titles(reg) and held(reg) == 0
+    assert {reg.get(i)["status"] for i in rules.values()} == {"recorded"}
+    assert not reg.db.execute("SELECT 1 FROM registry_decision_notices")
+
+
+@pytest.mark.parametrize("when", ["before the last answer", "before the save"])
+def test_an_edit_stops_a_save_that_changed_nothing(reg, client, rules, monkeypatch, when):
+    reply = save(client)
+    if when == "before the save":
+        before_the_save(monkeypatch, reg, lambda: edit(reg, rules["record"]))
+    else:
+        edit(reg, rules["record"])
+    [item] = reply["pending_work"]
+    shown = json.loads(item["prompt"].rsplit("\n\n", 1)[1])
+    text = json.dumps({i: {"relation": "none"} for i in shown["decisions"]})
+    args = {"job_id": reply["id"], "answers": [{"work_id": item["work_id"], "text": text}]}
+    assert "changed" in call(client, SAM, "complete_text_decision_check", args, ok=False)
+    assert CHANGE not in titles(reg) and held(reg) == 0
+
+
+def test_a_finished_comparison_takes_no_other_answer(reg, client, rules, monkeypatch):
+    """A second call cannot turn a save that is already under way into a reversal."""
+    reply = save(client)
+    [item] = reply["pending_work"]
+    failed = [{"work_id": item["work_id"], "error": "timeout"}]
+    people, actor = frozenset({SAM}), agent_of(SAM)
+
+    def take(answers):
+        args = {"job_id": reply["id"], "answers": answers}
+        return challenges._take_answers(reg, args, people, actor, context_for_actor(actor), None)
+
+    assert take(failed) is None
+    found = {i: {"relation": "none"} for i in rules.values()}
+    found[rules["outage"]] = verdict("reverses", CLAUSES["outage"])
+    assert take([{"work_id": item["work_id"], "text": json.dumps(found)}]) is None
+    assert save(client)["message"] == challenges._CLEAR_MESSAGE
+    done = call(client, SAM, "complete_text_decision_check", {"job_id": reply["id"]})
+    assert done["challenge"] == "no_change"
+
+
+def test_a_question_is_never_saved_as_a_change_of_nothing(reg, client, rules):
+    asked = ask(client, rules, "reverses")
+    row = challenges._row(reg, "id = ?", asked["id"])
+    with pytest.raises(challenges._Changed):
+        asyncio.run(challenges._save(reg, row, [], agent_of(SAM), None))
+    assert CHANGE not in titles(reg)
+
+
+@pytest.mark.parametrize("again", ["next page", "same save"])
+def test_a_decision_that_became_personal_is_not_shown_again(reg, client, rules, again):
+    reply = save(client)
+    secret = rules["record"]
+    assert secret in json.dumps(reply)
+    reg.db.execute("UPDATE registry_decisions SET scope = 'personal' WHERE id = ?", (secret,))
+    if again == "same save":
+        shown = json.dumps(save(client))
+        assert rules["outage"] in shown
+    else:
+        args = {"job_id": reply["id"]}
+        shown = call(client, SAM, "complete_text_decision_check", args, ok=False)
+        assert held(reg) == 0
+    assert secret not in shown and RULES["record"] not in shown
+
+
+def test_reading_a_comparison_again_does_not_keep_its_text_longer(reg, client, rules):
+    reply = save(client)
+
+    def deadline():
+        return reg.db.execute("SELECT deadline_at FROM registry_challenges")
+
+    before = deadline()
+    call(client, SAM, "complete_text_decision_check", {"job_id": reply["id"]})
+    assert deadline() == before
+
+
+def test_the_same_save_sent_twice_at_once_makes_one_question(reg, client, rules, monkeypatch):
+    find, both = area_authors.find, threading.Barrier(2, timeout=10)
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
+    monkeypatch.setattr(area_authors, "find", lambda *a: (find(*a), both.wait())[0])
+    actor = agent_of(SAM)
+    args = {"title": CHANGE, "body": CHANGE, "repo": REPO, "session": "now", "branch": "b"}
+    args["anchors"] = [{"path": AREA}]
+
+    async def twice():
+        access = context_for_actor(actor)
+        sent = (
+            challenges.screen(reg, args, actor, None, access, save_budget.SaveBudget())
+            for _ in range(2)
+        )
+        return await asyncio.gather(*sent)
+
+    first, second = asyncio.run(twice())
+    assert first["id"] == second["id"] and held(reg) == 1
+
+
+def test_a_question_that_does_not_fit_is_read_in_pages(reg, client, rules):
+    asked = ask(client, rules)
+    row, access = challenges._row(reg, "id = ?", asked["id"]), context_for_actor(agent_of(SAM))
+    whole = {c["decision_id"]: c for c in asked["changes"]}
+    one = max(len(json.dumps(c)) for c in asked["changes"])
+
+    def read(limit: int) -> dict:
+        def room(page):
+            return limit - len(json.dumps(page))
+
+        got, offset, fragment, text = {}, 0, 0, ""
+        for _ in range(500):
+            page = challenges._state(reg, row, access, room, offset, fragment)
+            assert room(page) >= 0
+            got |= {c["decision_id"]: c for c in page["changes"]}
+            piece = page.get("item_fragment")
+            if piece:
+                text += piece["text"]
+                fragment = piece["next_offset"] or 0
+                if fragment:
+                    continue
+                item = json.loads(text)
+                got[item["decision_id"]], text = item, ""
+            if "next_result_offset" not in page:
+                return got
+            assert "next_result_offset" in page["message"]
+            offset = page["next_result_offset"]
+        raise AssertionError("the question never ended")
+
+    frame = len(json.dumps({**asked, "changes": []})) + len(challenges._MORE_MESSAGE) + 80
+    assert read(frame + one + 20) == whole  # whole changes, one or so a page
+    assert read(frame + 200) == whole  # less than one change a page
+    args = {"job_id": asked["id"], "result_offset": 2}
+    [last] = call(client, SAM, "complete_text_decision_check", args)["changes"]
+    assert last == asked["changes"][2]
+
+
 # ── who is challenged ───────────────────────────────────────────────────
 
 
@@ -347,6 +505,57 @@ def test_an_area_without_a_named_author_is_not_challenged(reg, client):
 
 def test_an_unknown_saver_is_not_challenged(client, rules):
     assert saved_at_once(save(client, ""))
+
+
+@pytest.mark.parametrize("kind", ["rule", "constraint", "requirement"])
+def test_an_old_kind_that_saves_a_decision_is_challenged(reg, client, rules, kind):
+    actor = agent_of(SAM)
+    args = {"title": CHANGE, "body": CHANGE, "repo": REPO, "kind": kind}
+    args |= {"session": "now", "branch": "b", "anchors": [{"path": AREA}]}
+    budget = save_budget.SaveBudget()
+    sent = challenges.screen(reg, args, actor, None, context_for_actor(actor), budget)
+    assert asyncio.run(sent)["challenge"] == "compare"
+
+
+def test_a_repository_scoped_token_is_not_held(reg, client, rules):
+    """It may not answer a comparison, so its save could never end."""
+    args = {"title": CHANGE, "repo": REPO, "session": "now", "branch": "b"}
+    args["anchors"] = [{"path": AREA}]
+    token = dw._token(SAM, sub=f"session-of-{SAM}", repos=[REPO])
+    result = dw._tool(client, token, "put_decision", args)
+    assert not result.get("isError"), result
+    assert saved_at_once(json.loads(result["content"][0]["text"])) and held(reg) == 0
+
+
+def test_github_access_does_not_make_another_save(reg, client, rules):
+    """A later grant is no other writer, and the stored save holds no grant."""
+    args = {"title": CHANGE, "body": CHANGE, "repo": REPO, "session": "now", "branch": "b"}
+    args["anchors"] = [{"path": AREA}]
+    ids = []
+    for until in (1.0, 2.0):
+        github = GitHubCaller(7, "sam-dev", write_repository=("example", "x"), write_until=until)
+        actor = replace(agent_of(SAM), github=github)
+        budget = save_budget.SaveBudget()
+        sent = challenges.screen(reg, args, actor, None, context_for_actor(actor), budget)
+        ids.append(asyncio.run(sent)["id"])
+    assert ids[0] == ids[1]
+    row = challenges._row(reg, "id = ?", ids[0])
+    assert "github" not in row["payload"]["actor"]
+    assert challenges._writer(row, actor) == actor
+
+
+def test_a_question_names_all_it_changes_or_is_not_confirmed(reg, client, rules, monkeypatch):
+    asked = ask(client, rules, "reverses")
+    select = reg._select_visible
+
+    def narrower(access, where="1=1", params=(), **kwargs):
+        rows = select(access, where, params, **kwargs)
+        return [row for row in rows if row["id"] != rules["record"]]
+
+    monkeypatch.setattr(reg, "_select_visible", narrower)
+    args = {"id": asked["id"], "choice": "supersede"}
+    assert "access" in call(client, SAM, "resolve_conflict", args, kind="human", ok=False)
+    assert CHANGE not in titles(reg) and held(reg) == 1
 
 
 def test_words_find_the_area_when_nothing_is_anchored(reg, client):
@@ -462,6 +671,14 @@ def test_old_changes_and_other_files_do_not_count(reg, client, rules, history):
     assert save(client)["challenge"] == "compare"
 
 
+def test_a_path_that_differs_only_in_case_is_another_file(reg, client, rules, history):
+    login(reg, SAM, "sam-dev")
+    history("sam-dev", 9, path="ovens/Schedule.py")
+    history("alex-dev", 3)
+    assert save(client)["challenge"] == "compare"
+    assert save(client, anchors=[{"path": "Ovens/"}, {"path": AREA}])["challenge"] == "compare"
+
+
 def test_a_directory_anchor_covers_its_files(reg, client, rules, history):
     login(reg, SAM, "sam-dev")
     history("sam-dev", 2)
@@ -525,6 +742,52 @@ def test_a_failed_area_lookup_does_not_hold_a_save(client, rules, monkeypatch):
     assert saved_at_once(save(client))
 
 
+def test_an_unconfirmed_question_never_lets_the_save_through(reg, client, rules, monkeypatch):
+    """The question may be stored, so the decision must not be stored beside it."""
+    hold = challenges._hold
+
+    def slow_commit(*args):
+        reply = hold(*args)
+        time.sleep(1.5)  # its COMMIT was sent; the answer is late
+        return reply
+
+    monkeypatch.setattr(challenges, "_hold", slow_commit)
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 1.0)
+    monkeypatch.setattr(save_budget, "COMMIT_SECONDS", 0.1)
+    args = {"title": CHANGE, "body": CHANGE, "repo": REPO, "session": "now", "branch": "b2"}
+    args["anchors"] = [{"path": AREA}]
+    refused = call(client, SAM, "put_decision", args, ok=False)
+    assert "Nothing was saved" in refused and CHANGE not in titles(reg)
+    monkeypatch.undo()
+    monkeypatch.setenv("REGISTRY_JWT_SECRET", dw.SECRET)
+
+
+def test_a_save_whose_caller_left_leaves_no_question(reg, client, rules, monkeypatch):
+    find, started, go = area_authors.find, threading.Event(), threading.Event()
+    monkeypatch.setattr(area_authors, "find", lambda *a: (started.set(), go.wait(10), find(*a))[2])
+    actor = agent_of(SAM)
+    args = {"title": CHANGE, "repo": REPO, "session": "now", "branch": "b"}
+    args["anchors"] = [{"path": AREA}]
+
+    async def leave():
+        budget = save_budget.SaveBudget()
+        sent = challenges.screen(reg, args, actor, None, context_for_actor(actor), budget)
+        task = asyncio.create_task(sent)
+        await asyncio.to_thread(started.wait, 10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(leave())
+    go.set()
+    # Both lookup threads are free again only after the abandoned one has ended.
+    done = threading.Barrier(3, timeout=10)
+    for _ in range(2):
+        challenges._executor.submit(done.wait)
+    done.wait()
+    assert held(reg) == 0
+
+
 def test_the_lookup_is_part_of_the_saves_own_limit(client, rules, monkeypatch):
     """A save whose time went to the lookup stores nothing and says so."""
     monkeypatch.setattr(save_budget, "RECORD_SECONDS", 0.5)
@@ -586,6 +849,60 @@ def test_the_earlier_author_is_told_once_at_their_next_session_start(reg, client
     assert new in message["body"] and SAM in message["body"]
     assert all(old in message["body"] for old in rules.values())
     assert start(ALEX) == []
+
+
+def told_at(reg) -> set[float]:
+    return {row[0] for row in reg.db.execute("SELECT told_at FROM registry_decision_notices")}
+
+
+@pytest.mark.parametrize("fails", ["second claim", "send"])
+def test_a_failed_telling_is_told_whole_to_the_next_session(reg, client, rules, monkeypatch, fails):
+    confirmed(client, rules)
+    from mira.registry.agent_network import AgentNetwork
+
+    if fails == "send":
+        monkeypatch.setattr(AgentNetwork, "send", lambda *_: 1 / 0)
+    else:
+        execute, claims = RegistryDB.execute_rowcount, []
+
+        def second_fails(self, sql, params=()):
+            if "SET told_at" in sql:
+                claims.append(sql)
+                if len(claims) == 2:
+                    raise RuntimeError("no")
+            return execute(self, sql, params)
+
+        monkeypatch.setattr(RegistryDB, "execute_rowcount", second_fails)
+    call(client, ALEX, "register_agent_session", {})
+    assert told_at(reg) == {0}
+    monkeypatch.undo()
+    monkeypatch.setenv("REGISTRY_JWT_SECRET", dw.SECRET)
+    session = call(client, ALEX, "register_agent_session", {})
+    args = {"session_id": session["session_id"], "lease": session["lease"]}
+    [message] = call(client, ALEX, "receive_agent_messages", args)["items"]
+    assert all(old in message["body"] for old in rules.values())
+    assert 0 not in told_at(reg)
+
+
+@pytest.mark.parametrize("which", ["old", "new"])
+def test_a_notice_ends_when_either_decision_becomes_personal(reg, client, rules, which):
+    new = confirmed(client, rules)
+    hidden = [new] if which == "new" else list(rules.values())
+    for object_id in hidden:
+        reg.db.execute(
+            "UPDATE registry_decisions SET scope = 'personal', author = ? WHERE id = ?",
+            (ALEX, object_id),
+        )
+    assert notices(client, ALEX) == []
+    call(client, ALEX, "register_agent_session", {})
+    assert told_at(reg) == {0}
+
+
+def test_a_long_backlog_of_notices_is_read_in_batches(reg, client, rules, monkeypatch):
+    confirmed(client, rules)
+    before = notices(client, ALEX)
+    monkeypatch.setattr(decision_notices, "_IN_BATCH", 1)
+    assert len(before) == 3 and notices(client, ALEX) == before
 
 
 def test_a_notice_that_fails_never_stops_a_session(client, rules, monkeypatch):

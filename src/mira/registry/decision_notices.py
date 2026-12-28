@@ -11,10 +11,11 @@ import logging
 from collections.abc import Iterable
 from typing import Any
 
+from mira.registry import access as _access
 from mira.registry import wording
 from mira.registry.access import AccessContext, context_for_actor
 from mira.registry.model import LIVE_STATUSES, Actor
-from mira.registry.service import Registry
+from mira.registry.service import _IN_BATCH, Registry
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +45,7 @@ def _waiting(
     """Notices to ``people`` with no ``column`` time, oldest first.
 
     One is left out while its new decision is not live, because the earlier one then
-    stands, and while this reader may not read both decisions.
+    stands, and while this reader may not read both decisions or one is Personal.
     """
     names = sorted(people)
     if not names:
@@ -57,12 +58,12 @@ def _waiting(
         names,
     )
     ids = sorted({i for row in rows for i in row[1:3]})
-    if not ids:
-        return []
-    slots = ", ".join("?" for _ in ids)
-    readable = {
-        row["id"]: row["status"] for row in reg._select_visible(access, f"id IN ({slots})", ids)
-    }
+    readable = {}
+    for start in range(0, len(ids), _IN_BATCH):
+        batch = ids[start : start + _IN_BATCH]
+        where = f"id IN ({', '.join('?' for _ in batch)}) AND {_access.SHARED_SQL}"
+        for row in reg._select_visible(access, where, batch):
+            readable[row["id"]] = row["status"]
     keys = ("notice", "new_id", "old_id", "relation", "by", "created_at")
     return [
         dict(zip(keys, row, strict=True))
@@ -113,26 +114,23 @@ def _tell(network: Any, actor: Actor, address: str) -> None:
     notices = _waiting(reg, [person], context_for_actor(actor), "told_at")
     if not notices:
         return
-    # Claimed first, so two sessions that start together do not both tell them.
-    now, claimed = reg.clock(), []
-    for notice in notices:
-        if reg.db.execute_rowcount(
-            "UPDATE registry_decision_notices SET told_at = ? WHERE id = ? AND told_at = 0",
-            (now, notice["notice"]),
-        ):
-            claimed.append(notice)
-    if not claimed:
-        return
-    try:
+    # The claims and the message commit together, under the lock that sending takes: a
+    # failure tells nothing and claims nothing, and two sessions do not both tell.
+    with network._locked():
+        now = reg.clock()
+        claimed = [
+            notice
+            for notice in notices
+            if network.db.execute_rowcount(
+                "UPDATE registry_decision_notices SET told_at = ? WHERE id = ? AND told_at = 0",
+                (now, notice["notice"]),
+            )
+        ]
+        if not claimed:
+            return
         sender = Actor("agent", SENDER, owner=person)
         network.send(sender, {"to": address, "body": _message(reg, claimed)})
-    except Exception:
-        for notice in claimed:
-            reg.db.execute(
-                "UPDATE registry_decision_notices SET told_at = 0 WHERE id = ? AND told_at = ?",
-                (notice["notice"], now),
-            )
-        raise
+    network.notifier.notify(address)  # ``send`` did so before the message was committed
 
 
 def _message(reg: Registry, notices: list[dict]) -> str:

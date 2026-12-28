@@ -168,15 +168,17 @@ def _frequent(reg: Registry, paths: list[Path]) -> frozenset[str]:
         owner, name = full_name.split("/", 1)
         touches = " OR ".join("r.total_paths LIKE ? ESCAPE '!'" for _ in files)
         rows = db._rows(
-            "SELECT LOWER(p.author), COUNT(*) FROM pull_requests p "
+            "SELECT LOWER(p.author), r.total_paths FROM pull_requests p "
             "JOIN pr_review_progress r ON r.platform = 'github' AND r.owner = p.owner "
             "AND r.repo = p.repo AND r.pr_number = p.number "
             "WHERE LOWER(p.owner) = ? AND LOWER(p.repo) = ? AND p.merged_at >= ? "
-            f"AND ({touches}) GROUP BY LOWER(p.author)",  # noqa: S608 - placeholders only
+            f"AND ({touches})",  # noqa: S608 - placeholders only
             (owner, name, time.time() - YEAR_SECONDS, *map(_in_json_list, files)),
         )
-        for author, count in rows:
-            merged[author] = merged.get(author, 0) + int(count)
+        for author, changed in rows:
+            # LIKE ignores case on SQLite, and a file name does not.
+            if any(_covers(file, path) for path in json.loads(changed) for file in files):
+                merged[author] = merged.get(author, 0) + 1
     total = sum(merged.values())
     people = {
         str(login).lower(): wording.identity(person)

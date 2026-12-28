@@ -1141,6 +1141,7 @@ async def _call_tool(
     fits: _Fits | None = None,
     save: SaveBudget | None = None,
     gateway_call: bool = False,
+    can_compare: bool = True,
 ) -> Any:
     """Run one tool. With ``short_answer`` a source question's answer holds only
     what ``compact_results.answer`` reads. ``fits`` refuses a question's
@@ -1225,7 +1226,16 @@ async def _call_tool(
     if name == "put_decision":
         chain = evidence if isinstance(evidence, Evidence) else None
         save = save or SaveBudget()
-        held = await challenges.screen(reg, args, actor, chain, access, save, bytes_left=bytes_left)
+        held = await challenges.screen(
+            reg,
+            args,
+            actor,
+            chain,
+            access,
+            save,
+            bytes_left=bytes_left,
+            can_compare=can_compare,
+        )
         if held is not None:
             save.outcome = "challenged"
             return _Presented(held)
@@ -1520,7 +1530,16 @@ async def _tool_reply(
         elif name == "get_context" and (args.get("work_id") or args.get("ticket")):
             value = await _call_tool(name, args, actor, evidence, present_work=True)
         elif name in ("put_decision", "put_work"):
-            value = await _call_tool(name, args, actor, evidence, save=save, bytes_left=bytes_left)
+            value = await _call_tool(
+                name,
+                args,
+                actor,
+                evidence,
+                save=save,
+                bytes_left=bytes_left,
+                # `complete_text_decision_check` refuses a repository-scoped credential.
+                can_compare="repos" not in (claims or {}),
+            )
         elif name == "get_review_status":
             # A repository-scoped token is never the gateway's.
             signed = "repos" not in (claims or {}) and ticket_tools.proves_call(
