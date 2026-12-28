@@ -21,7 +21,9 @@ reading any text. Elsewhere the texts are read again and compared. Each search b
 to date from the database first (``wording.hand_index``).
 
 A server that starts goes through every decision once in the background
-(``warm``), so the searches after a release find most answers kept.
+(``warm``), so the searches after a release find most answers kept. It also
+prepares the answers of those whose words are in a decision, as their agents
+ask for them.
 """
 
 from __future__ import annotations
@@ -201,6 +203,29 @@ class Reader:
             out[object_id] = entry or (self.mark, text, _answer(redactor, info), (), stamp)
         return {(who, object_id): entry for object_id, entry in out.items()}
 
+    def typed_in(self, ids: list[str]) -> dict[_wording.Viewer, list[str]]:
+        """Whose agents need an answer of their own about which of ``ids``.
+
+        Read from the kept shared answers. It names only as many new answers as there is
+        still room for, so preparing them pushes out none that a search made.
+        """
+        out: dict[_wording.Viewer, list[str]] = {}
+        with _LOCK:
+            kept = _KEPT.setdefault(self._key(), _Kept())
+            room = KEPT_OWN - len(kept.own)
+            for object_id in ids:
+                entry = kept.shared.get(object_id)
+                for who in {_wording.identity(name) for name in entry[3]} if entry else ():
+                    if not who:
+                        continue
+                    viewer = _wording.Viewer(frozenset({who}), is_agent=True)
+                    if ((viewer.identities, viewer.is_agent), object_id) not in kept.own:
+                        if room <= 0:
+                            continue
+                        room -= 1
+                    out.setdefault(viewer, []).append(object_id)
+        return out
+
     def _unchanged(self, known: dict[str, tuple | None], stamps: dict) -> dict[str, tuple]:
         """The kept answers whose stamp says that none of their texts changed.
 
@@ -256,6 +281,7 @@ def _store(answers: OrderedDict, used: dict, most: int) -> None:
 def warm(db: Any, stop: threading.Event | None = None) -> None:
     """Check every decision once, newest first, using at most about half of one core.
 
+    Where a decision holds somebody's words, also prepare the answer for their agents.
     Ends early when ``stop`` is set."""
     with db.reader() as reader:
         ids = [
@@ -265,6 +291,7 @@ def warm(db: Any, stop: threading.Event | None = None) -> None:
             )
         ]
     runs = None
+    typists: dict[_wording.Viewer, _wording.HandRuns] = {}
     for start in range(0, len(ids), _WARM_BATCH):
         if stop is not None and stop.is_set():
             return
@@ -274,7 +301,14 @@ def warm(db: Any, stop: threading.Event | None = None) -> None:
             # looks at what changed since, so it need not be read for each batch.
             if runs is None or not runs.follows(runs.mark):
                 runs = _wording.hand_index(reader, _wording.NOBODY)
-            Reader(reader, _wording.NOBODY, runs).words(ids[start : start + _WARM_BATCH])
+            batch = ids[start : start + _WARM_BATCH]
+            everyone = Reader(reader, _wording.NOBODY, runs)
+            everyone.words(batch)
+            for viewer, theirs in everyone.typed_in(batch).items():
+                known = typists.get(viewer)
+                if known is None or not known.follows(known.mark):
+                    known = typists[viewer] = _wording.hand_index(reader, viewer)
+                Reader(reader, viewer, known).words(theirs)
         time.sleep(time.monotonic() - began)
 
 

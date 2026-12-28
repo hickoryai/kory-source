@@ -446,6 +446,65 @@ def test_a_started_server_has_checked_every_record(make, monkeypatch):
     assert not seen
 
 
+def own_answers_made(monkeypatch) -> list[str]:
+    """The ids that a search has to work out a reader's own answer for."""
+    made: list[str] = []
+    answer = readable_words._answer
+
+    def spy(redactor, info):
+        if redactor.viewer != NOBODY:
+            made.append(info.id)
+        return answer(redactor, info)
+
+    monkeypatch.setattr(readable_words, "_answer", spy)
+    return made
+
+
+AGENT_OF_TYPIST = Viewer(frozenset({TYPIST}), is_agent=True)
+
+
+def test_a_started_server_has_the_answers_of_those_whose_words_are_quoted(make, monkeypatch):
+    """Their first search on a topic made each one, in no logged step (HAI-16766)."""
+    reg = make([*((f"Gauge {i}", "So {said}.") for i in range(5)), ("Gauge B", "Plain.")])
+    readable_words.warm(reg.db)
+    who = (AGENT_OF_TYPIST.identities, True)
+    assert set(kept(reg).own) == {(who, f"dec_{i:012x}") for i in range(1, 6)}
+    made = own_answers_made(monkeypatch)
+    got = {v: ranked(reg, "gauge zeppelin", v) for v in (AGENT_OF_TYPIST, OTHER, NOBODY)}
+    assert not made
+    # The same answers as a server that prepared none.
+    readable_words._KEPT.clear()
+    assert got == {v: ranked(reg, "gauge zeppelin", v) for v in got}
+    assert len(made) == 5
+    # Nobody else is given them.
+    assert "zeppelin" not in repr([e[2] for e in kept(reg).shared.values()])
+    assert ranked(reg, "zeppelin", OTHER)[0] == []
+
+
+def test_preparing_answers_pushes_out_none_that_a_search_made(make, monkeypatch):
+    reg = make([(f"Gauge {i}", "So {said}.") for i in range(6)])
+    monkeypatch.setattr(readable_words, "KEPT_OWN", 4)
+    typist = READERS["typist"]
+    readable_words.Reader(reg.db, typist).words([f"dec_{i:012x}" for i in (1, 2, 3)])
+    searched = set(kept(reg).own)
+    readable_words.warm(reg.db)
+    newest = ((AGENT_OF_TYPIST.identities, True), "dec_000000000006")
+    assert len(searched) == 3 and set(kept(reg).own) == {*searched, newest}
+    # Full: a second pass checks those again and adds none.
+    readable_words.warm(reg.db)
+    assert set(kept(reg).own) == {*searched, newest}
+
+
+def test_a_prepared_answer_is_made_again_after_a_change(make, monkeypatch):
+    reg = make([("Gauge A", "So {said}."), ("Gauge B", "So {said}.")])
+    readable_words.warm(reg.db)
+    row = reg.get("dec_000000000001")
+    reg._write({**row, "body": f"Now with a walrus, {SAID}."})
+    made = own_answers_made(monkeypatch)
+    assert ranked(reg, "walrus", AGENT_OF_TYPIST)[0] == ["Gauge A"]
+    assert set(made) <= {"dec_000000000001"} and made
+
+
 def test_a_started_server_prepares_as_many_answers_as_it_keeps(make, monkeypatch):
     """Any other limit in the startup query leaves decisions for each search to read."""
     # It was 100,000 when there were 130,000 decisions.
