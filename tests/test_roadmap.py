@@ -1423,3 +1423,27 @@ def test_a_child_ticket_sits_where_its_parent_does_unless_linked_itself(reg):
         [row_id(reg, "dl-shelf")],
     )
     assert context(reg, "LIB-7")["steps"][-1]["key"] == "dl-shelf"
+
+
+def test_several_tickets_are_answered_in_one_read(reg, monkeypatch):
+    work(reg, "LIB-1", "Done")
+    work(reg, "LIB-2", "Done")
+    load(reg)
+    reg.db.execute("UPDATE registry_work SET corpus_id = 'private' WHERE id = 'lib-2'")
+    reads = []
+    visible = roadmap_read._visible_tickets
+    monkeypatch.setattr(
+        roadmap_read, "_visible_tickets", lambda *a: reads.append(a[1]) or visible(*a)
+    )
+
+    response = client(reg).get(
+        "/api/registry/roadmaps/library/decision-contexts",
+        params={"ticket": ["LIB-1", "LIB-2", "LIB-404"]},
+    )
+
+    assert response.status_code == 200, response.text
+    found = response.json()
+    assert list(found) == ["LIB-1", "LIB-2", "LIB-404"]
+    assert found["LIB-1"]["steps"][-1]["key"] == "cp-cards"
+    assert found["LIB-2"] == found["LIB-404"] == NO_CONTEXT
+    assert reads == [["lib-1", "lib-2", "lib-404"]]

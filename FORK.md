@@ -1371,7 +1371,8 @@ unreviewed.
 What a decision is part of, and what waits on that work.
 
 - `roadmap_read.py` and `roadmap_api.py`: `decision_context` and
-  `/{key}/decisions/{ticket}/context`.
+  `/{key}/decisions/{ticket}/context`, with `/{key}/decision-contexts` for
+  several tickets.
 
 ## Roadmap child tickets (HAI-16592)
 

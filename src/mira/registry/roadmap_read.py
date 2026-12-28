@@ -1845,22 +1845,24 @@ def packet(
     }
 
 
-def decision_context(view: View, ticket: str, access: AccessContext) -> dict:
-    """What a decision asked on ``ticket`` is part of, and what waits on that work.
+def decision_contexts(view: View, tickets: list[str], access: AccessContext) -> dict[str, dict]:
+    """What a decision asked on each of ``tickets`` is part of, and what waits on that work.
 
     ``steps`` runs from the company initiative down to the item that counts the
     ticket. ``sets_free`` names the unshipped items that need it, the soonest
     first, and ``more`` counts those behind them. Nothing is guessed: a ticket
     that no item counts, or that the reader may not see, has no steps.
     """
+    works = {ticket: work_key(ticket) for ticket in tickets}
+    visible = _visible_tickets(view, [w for w in works.values() if w], access)
+    return {t: _decision_context(view, w if w in visible else "") for t, w in works.items()}
+
+
+def _decision_context(view: View, work: str) -> dict:
     rm = view.rm
-    none: dict[str, Any] = {"steps": [], "sets_free": [], "more": 0}
-    work = work_key(ticket)
-    if not work or work not in _visible_tickets(view, [work], access):
-        return none
-    held = [k for k in rm.items if work in view.work[k]]
+    held = [k for k in rm.items if work in view.work[k]] if work else []
     if not held:
-        return none
+        return {"steps": [], "sets_free": [], "more": 0}
     # An item linked to the ticket itself, before one that counts it through a parent.
     key = next((k for k in held if work not in view.inherited[k]), held[0])
     item = rm.items[key]
