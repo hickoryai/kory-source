@@ -997,7 +997,11 @@ def _entries(body: dict) -> list[Filed]:
     if children is None and not tickets or any(body.get(key) for key in own):
         tickets.append(body)
     if children is not None and not isinstance(children, list):
-        children = [children]  # Not a list, so it is read as one ticket that is no object.
+        try:
+            found = _all(tickets, one)
+        except Partly as exc:
+            found = exc.found
+        raise Partly("its children are not a list", found)
     return _all([*tickets, *(children or [])], one)
 
 

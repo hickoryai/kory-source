@@ -272,6 +272,23 @@ def test_an_unreadable_ticket_does_not_hide_a_finding_on_another(claude, way):
     assert "found a problem" in claude.denied(call)
 
 
+@pytest.mark.parametrize("own", ["epic", "top-level"])
+def test_children_that_are_no_list_are_unreadable_and_not_a_ticket(claude, own):
+    """A finding on the object alone refuses nothing. One on a readable ticket still does."""
+    ticket = {"title": "Parent", "body": "Do it."}
+    body = {"children": {"title": TITLE, "body": BODY}}
+    body |= {"epic": ticket} if own == "epic" else ticket
+    (claude.root / "request.json").write_text(json.dumps(body))
+    call = claude.shell(f"curl {TICKETS} -d @request.json")
+    claude.check(TICKET, FOUND)
+    assert claude.denied(call) is None
+    told = note(claude.fire("PostToolUse", **call))
+    assert "its children are not a list" in told
+    assert "'Parent'" in told and f"'{TITLE}'" not in told
+    claude.check("Parent\n\nDo it.", FOUND, job="txt_" + "f" * 32)
+    assert "found a problem" in claude.denied(call)
+
+
 def test_a_ticket_card_does_not_stand_for_the_plan_of_an_offer(claude):
     asked = claude.ask(f"Build it?\n\n{SHOWN}", "Refine the plan", "Create EPIC")
     assert "cannot find in the question" in claude.flagged(asked)
