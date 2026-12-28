@@ -5,6 +5,7 @@ import json
 import threading
 import time
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
@@ -663,6 +664,90 @@ async def test_expired_import_response_cannot_deliver_a_prompt(queue):
         next_item = await asyncio.to_thread(next_store.claim)
     assert [message["type"] for message in sent] == ["http.response.start"]
     assert next_item["work_id"] == f"{work_id}:2"
+
+
+@pytest.mark.parametrize("expiry", ["policy", "operator", "headers"])
+async def test_import_returns_claim_if_headers_fail_before_prompt(queue, monkeypatch, expiry):
+    from mira.registry import import_work
+
+    store, _ = queue
+    work_id = enqueue(queue)
+    response = routes._ImportResponse(store, store.claim())
+    policy = import_work.current_policy()
+    if expiry != "headers":
+        deadline = time.time() + 0.7
+        if expiry == "policy":
+            policy = replace(policy, expires_at=deadline)
+        else:
+            grants = tuple(
+                replace(member, expires_at=deadline) for member in policy.import_operators
+            )
+            policy = replace(policy, import_operators=grants)
+        monkeypatch.setattr(import_work, "current_policy", lambda _now: policy)
+        with store.sending(response.work_id) as expires_at:
+            assert expires_at is not None and expires_at - time.monotonic() <= 0.7
+
+    offered = []
+
+    async def send(message):
+        offered.append(message["type"])
+        if expiry == "headers":
+            raise OSError("client disconnected before headers")
+        await asyncio.Future()
+
+    expected = OSError if expiry == "headers" else TimeoutError
+    with pytest.raises(expected):
+        await response({"type": "http"}, None, send)
+    assert offered == ["http.response.start"]
+    row = store.get(work_id)
+    assert (row["state"], row["attempt"]) == ("pending", 0)
+
+
+async def test_import_response_locks_its_run_without_holding_the_claim_lock(queue, monkeypatch):
+    from mira.registry.import_work import _CLAIM_LOCK
+
+    store, run = queue
+    if not store.db.server:
+        pytest.skip("SQLite holds the write lock for both operations")
+    monkeypatch.setattr(routes, "IMPORT_SEND_SECONDS", 8.0)
+    enqueue(queue)
+    response = routes._ImportResponse(store, store.claim())
+    reached_body = asyncio.Event()
+    resume_body = asyncio.Event()
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            reached_body.set()
+            await resume_body.wait()
+
+    with closing(store.db.sibling()) as db:
+        db.limit_lock_waits(0.15)
+        other = ImportWorkStore(Registry(db))
+
+        def stop_run():
+            with db.transaction():
+                db.execute(
+                    "UPDATE registry_import_runs SET status = 'incomplete' WHERE run_id = ?",
+                    (run["run_id"],),
+                )
+
+        def poll():
+            with db.transaction():
+                db.execute("SELECT pg_advisory_xact_lock(?)", (_CLAIM_LOCK,))
+            return other.claim()
+
+        task = asyncio.create_task(response({"type": "http"}, None, send))
+        try:
+            await asyncio.wait_for(reached_body.wait(), timeout=3)
+            with pytest.raises(RegistryBusy):
+                await asyncio.to_thread(stop_run)
+            assert await asyncio.wait_for(asyncio.to_thread(poll), timeout=2) is None
+            assert not task.done()
+        finally:
+            resume_body.set()
+            await task
+        stop_run()
+        assert not other.admitted(store.get(response.work_id.partition(":")[0]))
 
 
 async def test_an_import_whose_worker_was_lost_is_overdue_too(queue, busy):

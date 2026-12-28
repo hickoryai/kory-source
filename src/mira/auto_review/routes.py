@@ -303,14 +303,17 @@ class _ImportResponse(JSONResponse):
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         respond = super().__call__
         started = False
+        body_offered = False
 
         async def send_response(deadline: float) -> None:
             async def send_before_deadline(message: Message) -> None:
-                nonlocal started
+                nonlocal started, body_offered
                 if time.monotonic() >= deadline:
                     raise TimeoutError("import handoff expired")
                 if message["type"] == "http.response.start":
                     started = True
+                elif message["type"] == "http.response.body":
+                    body_offered = True
                 await send(message)
 
             async with asyncio.timeout(max(0, deadline - time.monotonic())):
@@ -331,6 +334,8 @@ class _ImportResponse(JSONResponse):
                 return
         except Exception as exc:
             if started:
+                if not body_offered:
+                    await to_thread.run_sync(_put_back, self.imports, self.work_id)
                 raise
             if not isinstance(exc, (busy.RegistryBusy, TimeoutError)):
                 logger.warning("could not hand off import %s", self.work_id, exc_info=True)

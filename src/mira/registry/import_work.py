@@ -84,21 +84,25 @@ class ImportWorkStore:
         return dict(zip(_COLUMNS, rows[0], strict=True)) if rows else None
 
     def admitted(self, row: dict) -> bool:
-        policy = current_policy()
-        if (
-            policy is None
-            or policy.corpus_id != row["corpus_id"]
-            or policy.manifest_sha256 != row["policy_sha256"]
-        ):
-            return False
+        return self._admission_expires_at(row) is not None
+
+    def _admission_expires_at(self, row: dict, *, lock_run: bool = False) -> float | None:
+        locking = " FOR SHARE" if lock_run and self.db.server else ""
         runs = self.db.execute(
             "SELECT corpus_id, policy_version, status, stream, operator_principal, extractor, "
             "extractor_model, source_system "
-            "FROM registry_import_runs WHERE run_id = ?",
+            f"FROM registry_import_runs WHERE run_id = ?{locking}",  # noqa: S608
             (row["run_id"],),
         )
-        if not runs:
-            return False
+        now = time.time()
+        policy = current_policy(now)
+        if (
+            not runs
+            or policy is None
+            or policy.corpus_id != row["corpus_id"]
+            or policy.manifest_sha256 != row["policy_sha256"]
+        ):
+            return None
         corpus, version, status, stream, principal, extractor, model, source = runs[0]
         if source == "slack":
             channel_scope = stream.rsplit(":", 2)
@@ -125,19 +129,25 @@ class ImportWorkStore:
             and body.get("model") == "auto"
             and body.get("requested_model") == model
         )
-        return (
+        if not (
             corpus == policy.corpus_id
             and version == policy.policy_version
             and status == "running"
             and in_scope
-            and any(
-                m.key == principal and (not m.expires_at or m.expires_at > time.time())
-                for m in policy.import_operators
-            )
             and extractor == (CORRECTION_EXTRACTOR if source == CORRECTION_SYSTEM else EXTRACTOR)
             and (not allow_model_fallback or source == "session_history")
             and model_matches
+        ):
+            return None
+        expires_at = max(
+            (
+                grant.expires_at or policy.expires_at
+                for grant in policy.import_operators
+                if grant.key == principal
+            ),
+            default=0.0,
         )
+        return min(expires_at, policy.expires_at) if expires_at > now else None
 
     def _all_shared(self, decisions: Sequence[str]) -> bool:
         """Whether every one is still shared. A caller that acts on it holds their locks.
@@ -364,18 +374,20 @@ class ImportWorkStore:
     def sending(self, wire_id: str) -> Iterator[float | None]:
         """Fence the claim and decisions through handoff. Yield its monotonic deadline."""
         work_id, _, attempt = wire_id.partition(":")
-        # Serialize with claim before taking the work row and decision locks.
-        with self.db.transaction_holding("SELECT pg_advisory_xact_lock(?)", (_CLAIM_LOCK,)):
+        # The row fences retries. Import pages lock decisions before updating
+        # their run checkpoint, so take the parent lock after the decision locks.
+        with self.db.transaction():
             row = self.get(work_id, lock=True)
             if row is None or row["state"] != "leased" or str(row["attempt"]) != attempt:
                 yield None
                 return
             decisions = json.loads(row["body_json"]).get(_DECISIONS, [])
             with self.registry._object_locks(decisions):
-                if not self.admitted(row) or not self._all_shared(decisions):
+                admission_expires = self._admission_expires_at(row, lock_run=True)
+                if admission_expires is None or not self._all_shared(decisions):
                     yield None
                     return
-                expires_at = min(row["lease_until"], row["deadline_at"])
+                expires_at = min(row["lease_until"], row["deadline_at"], admission_expires)
                 remaining = expires_at - time.time()
                 yield time.monotonic() + remaining if remaining > 0 else None
 
