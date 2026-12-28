@@ -184,6 +184,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   oldest review's age, and the model calls no worker has picked up. Each
   finished review writes one `review_finished` line with its role, outcome and
   times. See `docs/review-queue-metrics.md`.
+- **The agent answers its own plan or ticket check.** The check needs no separate judge,
+  helper or delegate: the agent that wrote the text compares it with the saved decisions, and a
+  clash it reports still blocks while the decision checks are on. If a repository already has the
+  shared tooling, run `scripts/install_shared_tooling.py` for it again to update its hook and
+  skills. See `docs/decision-checks-on.md`.
 - **Review token use is measured.** Each finished review writes one
   `review_usage` line with its tokens, model calls, bytes, resends and lookup
   sizes, and sends the same numbers to Datadog when `MIRA_DATADOG_TRACING` is on.
@@ -270,6 +275,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **On PostgreSQL, a search uses unchanged, prepared answers without reading the
+  texts, for more decisions.** A server kept at most 100,000 prepared hidden-word
+  answers, fewer than there can be decisions. It now keeps up to 300,000, and the
+  check after a start covers as many. SQLite and MySQL still read the texts to check
+  each answer. See `docs/decision-search.md`.
 - **A cited decision is judged when the model provider has no key.** A citation on
   a finding that needs a person's decision went to the configured model provider.
   With no key for it, every citation was answered "could not be judged". A server
@@ -287,6 +297,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   say that an unresolved contradiction prints a Blocker by default, and with the checks off
   only when it breaks a protected rule or an explicit prohibition. A decision that settles a
   finding goes in the PR summary comment.
+- **One tap on a filing card files the ticket.** The shared hook read everything
+  under a `Not checked` line as the ticket's text, so a card with notes
+  on the owner's decisions below it approved a text nobody would file. Such notes no
+  longer matter, and a line `### End of text` lets any other lines follow. A card that
+  has the ticket's title only in the `Not checked` line now counts too. A pick still
+  files only text the card showed. See `docs/decision-checks-on.md`.
 - **A false "I saved your rule" gets a note after an interrupted turn.** In Claude
   Code, a save from a turn the person interrupted no longer supports a claim in
   the next turn. A client that sends no `prompt_id` works as before. See

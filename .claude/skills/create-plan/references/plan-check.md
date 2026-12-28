@@ -13,7 +13,8 @@ plan text compared every decision and found nothing. Check each ticket text the 
    so the hook reads the same text the check read.
 2. Call `check_text_decisions` with that text, `kind: "plan"` and `ticket` set to
    the plan's ticket. Without `ticket` the check cannot finish. Answer its work
-   items, then finish with `complete_text_decision_check`.
+   items yourself, then finish with `complete_text_decision_check`. The check
+   needs no separate judge, helper or delegate.
 3. The check is clean only with `status=ran`, `complete=true`, every decision
    compared (`checked` equals a `total` above zero), `chain_trusted=true`, a
    `scope` that ran, no finding and no further page. `not_run` is unchecked,
@@ -36,23 +37,22 @@ handoff question, such as at a plan checkpoint.
 
 1. Write the exact plan to a Markdown file. Call `check_text_decisions` with that
    text, `kind: "plan"` and `ticket` set to its ticket.
-2. Give each `pending_work` prompt to a separate delegate, unchanged. Never judge
-   your own plan. The shared hook names a private file that holds the prompt:
-   tell the delegate to read that whole file, do only what it says, and return
-   only the JSON. With no file named, pass the prompt itself.
-3. Use the delegate tool your instructions allow: the router's `delegate_task`
-   where it is offered, else the client's own subagent. Do not start another agent
-   CLI to get one.
-4. Send the answer with `complete_text_decision_check` and go on with the next
-   prompt. Pass a `fault` on to the delegate. Wait for each delegate in the same
+2. Answer each `pending_work` prompt yourself, in this session. Do not start a
+   separate judge, helper or delegate for it. The shared hook names a private file
+   that holds the prompt: read that whole file and do only what it says. With no
+   file named, read the prompt in the reply.
+3. Compare the plan as written, not as you meant it. Report a real clash even
+   when it stops your own plan.
+4. Send the JSON with `complete_text_decision_check` and go on with the next
+   prompt. On a `fault`, correct the answer and send it again. Finish in the same
    turn, because the file is deleted when your turn ends.
 5. Start the report with one of these lines. Give the counts the check returned.
    - `Plan check: clean, 12 of 12 decisions compared`, only for a check that is
      clean as step 3 of the section above says.
    - `Plan check: findings, 12 of 12 decisions compared`
-   - `Plan check: not checked, none compared: <reason>`. Use it when there is no
-     delegate, or the check cannot run or finish. Name the real reason. Give the
-     counts instead of `none compared` when some were compared.
+   - `Plan check: not checked, none compared: <reason>`. Use it when the
+     check cannot run or finish. Having no separate judge is never a reason. Name
+     the real reason. Give the counts instead of `none compared` when some were compared.
 6. Fix a finding and check the new text. List each one that is left: the plan's
    own clause, then the decision as `[<plain_title>](<url>)` with its
    `plain_summary`, from `get_live_decisions` with its `ids`. Without a `url`, give
@@ -66,8 +66,7 @@ handoff question, such as at a plan checkpoint.
 The hook refuses the report when the line is missing, gives no reason for
 `not checked`, or is not what the check said, and when it cannot read a plan
 report. Correct the report and send it again. It sends a true `findings` or
-`not checked` line. Whoever approves the plan settles the findings. Kory Source
-cannot prove who judged a prompt, so say so if anything but a separate delegate did.
+`not checked` line. Whoever approves the plan settles the findings.
 
 ## Check a ticket before you file it
 

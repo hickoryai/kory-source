@@ -166,7 +166,8 @@ The gateway must bind the session chain and owner to the call with verified
 `decisionEvidence`. Missing, invalid, or mismatched evidence returns `not_run`
 with reason `unverified_session` and `chain_trusted: false`.
 
-The submitting agent judges the comparisons on its own seat. Both submission
+The submitting agent judges the comparisons itself, in its own session. It needs no separate
+judge, helper or delegate. Both submission
 and completion use the existing registry `POST /mcp` connection and its
 evidence-bound registry credential. Use the current signed
 `decisionEvidence` on each call. A refreshed credential may contain more
@@ -208,7 +209,7 @@ The judge can always rule:
 - Decisions with identical wording are sent once, and the verdict counts for
   each of them.
 
-After the comparisons, a follow-up judge can determine whether a strictly newer
+After the comparisons, a follow-up prompt can determine whether a strictly newer
 decision by the owner on the same ticket settles a specific clash. The
 `settled` list, when present, holds these clashes with their supporting decision
 IDs in `settled_by`. They hold nothing. The other clashes stay in `contradictions` and, with the

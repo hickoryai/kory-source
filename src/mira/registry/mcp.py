@@ -279,10 +279,11 @@ TOOLS = [
         "not_run is unchecked, never a pass. "
         "agent_requirements lists agent-authored records the text cites as requirements, as the "
         "submitting client judged from each sentence that names one. "
-        "A follow-up judge can identify a clash already settled by a newer owner decision on "
+        "A follow-up task can identify a clash already settled by a newer owner decision on "
         "the same ticket. Settled clashes appear in settled with supporting decision IDs. "
         "Requires verified session evidence. Returns a requester job "
-        "whose pending_work the submitting client completes on its seats, one task per reply. "
+        "whose pending_work you answer yourself, in this session, one task per reply. It needs no "
+        "separate judge, helper or delegate. "
         "Answer each with complete_text_decision_check until state is succeeded; no clock runs "
         "while you judge. Prompts carry people's exact words: quote them only in answers, and "
         "name a decision by its ID anywhere else. If item_fragment is "
@@ -297,7 +298,7 @@ TOOLS = [
     ),
     _tool(
         "complete_text_decision_check",
-        "Read a ticket or plan check and optionally submit one or more judge answers. "
+        "Read a ticket or plan check and optionally submit one or more of your answers. "
         "Requires the submitting registry caller and verified session. A task with fault is one "
         "whose last answer was not accepted: read the fault and answer it again. Report error "
         "only when you cannot judge. A later answer replaces it only while state is running, and an "

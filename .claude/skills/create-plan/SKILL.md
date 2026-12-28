@@ -58,9 +58,9 @@ already answered it. If it is still there and could cost money, access, safety o
 or is hard to undo, name both sides in one short line of the plan. The handoff goes on:
 the person rules on it there. Leave out a smaller one.
 
-Call `check_text_decisions` only when a person asks for that check. Give each
-`pending_work` prompt to a separate delegate, unchanged. Report what it returns as
-notes, and say how many decisions were compared.
+Call `check_text_decisions` only when a person asks for that check. Answer each
+`pending_work` prompt yourself, in this session: it needs no separate judge, helper or
+delegate. Report what it returns as notes, and say how many decisions were compared.
 
 ## Report a plan
 
