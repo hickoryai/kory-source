@@ -316,6 +316,8 @@ def test_every_route_and_tool_is_accounted_for():
         "complete_text_decision_check",
         "list_missing_plain_summaries",
         "set_decision_plain_summary",
+        # It stores page and monitor owners only, and reads no decision.
+        "set_area_owners",
         "save_pair_comparison",
         "supersede_decision",
         "link_anchor",
@@ -1723,7 +1725,7 @@ def test_the_migration_changes_no_stored_scope(world):
         "search_copy",
         "roadmap_signals",
     ]
-    assert migrations.migrate(db) == [51, 52]
+    assert migrations.migrate(db) == [51, 52, 53]
     if not db.mysql:
         catalog = (
             "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?"

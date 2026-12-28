@@ -8,6 +8,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Changes to another author's area are asked about first.** When an agent saves a
+  repository or organization decision in an area that its person did not build,
+  `put_decision` stores nothing. The agent compares the text with the area's
+  decisions, and the person confirms or drops a change to them. A confirmed change
+  replaces only what it reverses, and the earlier author sees a notice on the Decisions
+  page and at their next session start (migration 053). A change to nobody's area, a
+  Personal decision and a save whose lookup is slow go through as before. Nothing here
+  blocks a push. See `docs/decision-challenges.md`.
 - **Registry access can follow GitHub write permission.** A gateway token may
   name the caller's GitHub account (`github_id`, `github_login`). An account that can
   write to any repository in the corpus policy reads imported history.

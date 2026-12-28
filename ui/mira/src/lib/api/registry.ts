@@ -465,6 +465,17 @@ function workParams(query: WorkQuery, page: boolean): URLSearchParams {
   return params
 }
 
+/** A change another person confirmed to one of the reader's own decisions. */
+export interface DecisionNotice {
+  new_id: string
+  new_title: string
+  old_id: string
+  old_title: string
+  relation: "narrows" | "widens" | "reverses"
+  by: string
+  created_at: number
+}
+
 export const registryApi = {
   queue: () => fetchJson<RegistryObject[]>(`${base}/queue`),
   concepts: () => fetchJson<RegistryObject[]>(`${base}/concepts`),
@@ -493,6 +504,12 @@ export const registryApi = {
           `${base}/decision-jobs?ids=${ids.map(id).join(",")}`,
         ),
   decisionCounts: () => fetchJson<DecisionCounts>(`${base}/decision-counts`),
+  notices: () => fetchJson<{ items: DecisionNotice[] }>(`${base}/notices`),
+  dismissNotice: (notice: DecisionNotice) =>
+    postJson<{ ok: boolean }>(`${base}/notices/seen`, {
+      new_id: notice.new_id,
+      old_id: notice.old_id,
+    }),
   retire: (objectId: string) => postJson<RegistryObject>(`${base}/objects/${id(objectId)}/retire`, {}),
   confirm: (objectId: string) => postJson<RegistryObject>(`${base}/objects/${id(objectId)}/confirm`, {}),
   batchDecision: (ids: string[], action: "confirm" | "retire", reason = "") =>

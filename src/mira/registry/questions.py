@@ -75,7 +75,14 @@ VERDICTS = (
 _RANK = {v: i for i, v in enumerate(VERDICTS)}
 _UNCERTAIN_ANCHORS = ("pending", "ambiguous", "dangling", "unsupported")
 # Relationship states that are audit history only: never a current verdict.
-_INACTIVE_LINKS = ("rejected", "withdrawn", "kept_existing", "superseded_existing")
+# ``kept_both``: a person confirmed the narrower or wider decision, and both apply.
+_INACTIVE_LINKS = (
+    "rejected",
+    "withdrawn",
+    "kept_existing",
+    "superseded_existing",
+    "kept_both",
+)
 _RELATIONSHIP_VERDICTS = (
     "confirmed_supersession",
     "agent_supersession",

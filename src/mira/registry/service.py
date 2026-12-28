@@ -256,6 +256,16 @@ async def _decision_db_call(fn: Callable[..., _T], *args: Any) -> _T:
     )
 
 
+@dataclass(frozen=True)
+class ConfirmedSave:
+    """What a save that waited for an answer adds to an ordinary one."""
+
+    # The idempotency key of the call that first sent the record.
+    key: str
+    # Runs in the transaction that stores the record; returns the record as it left it.
+    finish: Callable[[dict], dict]
+
+
 def _write_key(fields: dict, obj: dict, actor: Actor, evidence: Evidence | None) -> str:
     """The idempotency key of a claim write, or ``""`` when it quotes nothing.
 
@@ -1677,6 +1687,7 @@ class Registry:
         evidence: Evidence | None = None,
         access: AccessContext | None = None,
         save: SaveBudget | None = None,
+        confirmed: ConfirmedSave | None = None,
     ) -> dict:
         """Record an object as what happened. Claims run the conflict check against
         people's records at write time and keep any conflict found with the record.
@@ -1688,13 +1699,16 @@ class Registry:
         The write ends within ``save``'s limits: ``SaveTimedOut`` means nothing
         was or will be stored. Once it is stored this returns the record, even
         if the check fails or a later step is slow.
+
+        ``confirmed`` is a save that waited for its person's answer
+        (``challenges``): its last step commits with the record, or neither does.
         """
         save = save or SaveBudget()
         kind = str(fields.get("kind") or "decision")
         kind = "decision" if kind in LEGACY_CLAIM_KINDS else kind
         try:
             obj, ignored, existing = await self._record_in_time(
-                save, kind, fields, actor, evidence, access
+                save, kind, fields, actor, evidence, access, confirmed
             )
         except SaveTimedOut:
             blockers.log_later(self.db, save.lock_wait)
@@ -1807,6 +1821,7 @@ class Registry:
         actor: Actor,
         evidence: Evidence | None,
         access: AccessContext | None,
+        confirmed: ConfirmedSave | None = None,
     ) -> tuple[dict, list[str], bool]:
         if kind not in KINDS or kind in IMPORT_ONLY_KINDS:
             raise RegistryError(
@@ -1836,27 +1851,10 @@ class Registry:
             obj = self._blank(kind, actor, object_id=key)
         else:
             obj = self._blank(kind, actor)
-        for key in _CALLER_FIELDS & stored:
-            if fields.get(key) not in (None, ""):
-                obj[key] = fields[key]
-        if not actor.is_human:
-            # An agent's token sub is its session id, not a name. Its record
-            # names nobody; readers show the agent from its attribution rows
-            # (``provenance.agent_name``), which keep the session id. Cleared
-            # after the caller fields, so no caller field can name an author.
-            obj.update(author="", decided_by="")
-        if isinstance(obj["alternatives"], str):
-            obj["alternatives"] = [obj["alternatives"]]
-        if _access.is_personal(obj):
-            obj["scope_owner"] = _wording.identity(
-                actor.owner or (actor.sub if actor.is_human else "")
-            )
-        self._validate(obj)
-        if kind in CLAIM_KINDS and not (obj["session"] and obj["branch"]):
-            raise RegistryError(f"a {kind} needs both session and branch")
-        if obj["basis"] not in _CALLER_BASES:
-            raise RegistryError(f"basis must be one of {', '.join(_CALLER_BASES)}")
+        self._fill(obj, fields, actor)
         key = _write_key(fields, obj, actor, evidence) if kind in CLAIM_KINDS else ""
+        if confirmed is not None:
+            key = confirmed.key
         save.object_id = obj["id"]
         if not key:
             with self.db.save_limits(save):
@@ -1864,6 +1862,8 @@ class Registry:
                     # The record and who wrote it are saved together, or neither is.
                     with self.db.transaction():
                         new = self._store_new(kind, fields, actor, evidence, access, obj)
+                        if confirmed is not None:
+                            new = confirmed.finish(new)
                         save.record = new, ignored, False
                 except Exception as exc:
                     if kind != "work" or self.db.in_transaction or not is_unique_violation(exc):
@@ -1887,8 +1887,51 @@ class Registry:
                 save.record = self.get_visible(object_id, access), ignored, True
                 return save.record
             stored_obj = self._store_new(kind, fields, actor, evidence, access, obj)
+            if confirmed is not None:
+                stored_obj = confirmed.finish(stored_obj)
             save.record = stored_obj, ignored, False
         return stored_obj, ignored, False
+
+    def _fill(self, obj: dict, fields: dict, actor: Actor) -> None:
+        """Put the caller's fields on a blank record and refuse what may not be stored."""
+        for key in _CALLER_FIELDS & obj.keys():
+            if fields.get(key) not in (None, ""):
+                obj[key] = fields[key]
+        if not actor.is_human:
+            # An agent's token sub is its session id, not a name. Its record
+            # names nobody; readers show the agent from its attribution rows
+            # (``provenance.agent_name``), which keep the session id. Cleared
+            # after the caller fields, so no caller field can name an author.
+            obj.update(author="", decided_by="")
+        if isinstance(obj["alternatives"], str):
+            obj["alternatives"] = [obj["alternatives"]]
+        if _access.is_personal(obj):
+            obj["scope_owner"] = _wording.identity(
+                actor.owner or (actor.sub if actor.is_human else "")
+            )
+        self._validate(obj)
+        if obj["kind"] in CLAIM_KINDS and not (obj["session"] and obj["branch"]):
+            raise RegistryError(f"a {obj['kind']} needs both session and branch")
+        if obj["basis"] not in _CALLER_BASES:
+            raise RegistryError(f"basis must be one of {', '.join(_CALLER_BASES)}")
+
+    def draft(
+        self, fields: dict, actor: Actor, evidence: Evidence | None = None
+    ) -> tuple[dict, str, bool]:
+        """The decision ``put_object`` would store, its write key, and whether that is taken.
+
+        Stores nothing. Raises what the save would raise about the fields.
+        """
+        obj = self._blank("decision", actor)
+        self._fill(obj, fields, actor)
+        key = _write_key(fields, obj, actor, evidence)
+        return obj, key, bool(key) and self.write_key_taken(key)
+
+    def write_key_taken(self, key: str) -> bool:
+        """Whether a save with this idempotency key is stored."""
+        return bool(
+            self.db.execute("SELECT 1 FROM registry_write_keys WHERE key_sha256 = ?", (key,))
+        )
 
     def _store_new(
         self,
@@ -2752,10 +2795,7 @@ class Registry:
                 or not still(new, old)
             ):
                 return "changed"
-            if any(
-                r["target_id"] == old_id and r["status"] != "active"
-                for r in self.relationships(new_id, direction="out", type="conflicts_with")
-            ):
+            if self._conflict_answered(new_id, old_id):
                 return "answered"
             self._add_rel(
                 new_id,
@@ -2977,9 +3017,20 @@ class Registry:
             return self.get(object_id)
         return saved
 
+    def _conflict_answered(self, new_id: str, old_id: str) -> bool:
+        return any(
+            r["target_id"] == old_id and r["status"] != "active"
+            for r in self.relationships(new_id, direction="out", type="conflicts_with")
+        )
+
     def _link_conflict(self, object_id: str, judgment: dict, actor: Actor) -> None:
-        """The ``conflicts_with`` link of a verdict that found a conflict."""
-        if judgment["relation"] != "none":
+        """The ``conflicts_with`` link of a verdict that found a conflict.
+
+        One that a person already answered is never opened again.
+        """
+        if judgment["relation"] != "none" and not self._conflict_answered(
+            object_id, judgment["existing_id"]
+        ):
             self._add_rel(
                 object_id,
                 judgment["existing_id"],

@@ -296,9 +296,18 @@ def _clean_up_agents() -> Any:
     return net
 
 
+def _delete_expired_challenges() -> None:
+    """Delete the text of saves that nobody confirmed in time (``challenges``)."""
+    registry = get_registry(create=False)
+    if registry is not None and registry.db.can_write:
+        from mira.registry import challenges
+
+        challenges.delete_expired(registry)
+
+
 @naming.as_job("agent-cleanup")
 async def _agent_cleanup_loop(interval: float | None = None) -> None:
-    """Clean up the agent network even when nobody calls it.
+    """Clean up the agent network, and saves nobody confirmed, even when nobody calls.
 
     Renewals stop cleaning up themselves once a pass has succeeded, and start
     again when this loop ends. A failed pass is logged and the next one runs.
@@ -318,6 +327,13 @@ async def _agent_cleanup_loop(interval: float | None = None) -> None:
                 raise
             except Exception as exc:
                 logger.warning("Agent session clean-up failed: %s", exc)
+            try:
+                await asyncio.to_thread(_delete_expired_challenges)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # The type only: a database error can quote the held text.
+                logger.warning("Expired challenge clean-up failed: %s", type(exc).__name__)
             await asyncio.sleep(CLEANUP_INTERVAL_SECONDS if interval is None else interval)
     finally:
         if net is not None:
