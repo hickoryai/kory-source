@@ -42,6 +42,28 @@ _WRAPPER_VALUES = {
 }
 # Extra wrapper syntax used when identifying the executable of a publishing call.
 _PUBLISH_WRAPPER_VALUES = {
+    "sudo": {
+        "-C",
+        "-D",
+        "-h",
+        "-p",
+        "-r",
+        "-R",
+        "-t",
+        "-T",
+        "-U",
+        "--chdir",
+        "--chroot",
+        "--close-from",
+        "--command-timeout",
+        "--group",
+        "--host",
+        "--other-user",
+        "--prompt",
+        "--role",
+        "--type",
+        "--user",
+    },
     "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
     "doas": {"-u", "-C"},
     "time": {"-f", "-o", "--format", "--output"},

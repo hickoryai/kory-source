@@ -134,6 +134,8 @@ def test_refuses_a_file_that_other_sessions_can_write(fire, command):
         "/usr/bin/xargs -n 1 gh pr view",
         'f=$(mktemp body.XXXXXX); gh pr create --body-file "$f"',
         f"printf text > {OWN}/body.md; gh pr edit 7 -F {OWN}/body.md",
+        f"gh pr create -F {OWN}/body.md; ln -s /tmp/example.md {OWN}/body.md",
+        f"gh pr create -F {OWN}/body.md | cat; ln -s /tmp/example.md {OWN}/body.md | cat",
     ],
 )
 def test_accepts_the_sessions_own_text(fire, command):
@@ -189,6 +191,12 @@ def test_accepts_the_sessions_own_text(fire, command):
         "env xargs --arg-file /tmp/args gh issue",
         f"ln -s /tmp/example.md {OWN}/body.md; gh pr create -F {OWN}/body.md",
         f"mv /tmp/link {OWN}; gh pr create -F {OWN}/link/body.md",
+        f"gh pr create -F {OWN}/body.md & ln -s /tmp/example.md {OWN}/body.md",
+        f"gh pr create -F {OWN}/body.md | ln -s /tmp/example.md {OWN}/body.md",
+        f"git -c core.quotePath=false -C {OWN} mv old-link body.md; gh pr create -F {OWN}/body.md",
+        'f=$(mktemp sub/file.XXXXXX); mv /tmp/link sub; gh pr create -F "$f"',
+        f'd=$(mktemp -dp {OWN}); ln -s /tmp/example.md {OWN}; gh pr create -F "$d/body.md"',
+        f"env -C /tmp -S 'gh pr create --body-file {OWN}/body.md'",
         "gh pr edit $N --title x",
         'gh pr edit "$N" --title x',
         "gh pr edit 7 --title $T",
@@ -262,7 +270,12 @@ def test_a_call_without_a_session_id_is_told_to_make_a_new_file(fire):
 
 
 def test_escaped_gh_and_wrapped_gh_still_check_the_file(fire):
-    for command in (r"\g\h p\r cre\ate -F /tmp/body.md", "env gh pr create -F /tmp/body.md"):
+    for command in (
+        r"\g\h p\r cre\ate -F /tmp/body.md",
+        "env gh pr create -F /tmp/body.md",
+        "sudo -p prompt --user agent --group staff gh pr create -F /tmp/body.md",
+        f"find . -exec gh pr create -F /tmp/body.md \\; -exec gh pr create -F {OWN}/body.md \\;",
+    ):
         assert "other agent sessions" in fire(command)
 
 

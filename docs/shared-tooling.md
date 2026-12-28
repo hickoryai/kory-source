@@ -500,8 +500,8 @@ sure which file it sends, even if that file is harmless. Write the path in one o
   result. `$TMPDIR` needs to be set, or be written `${TMPDIR:-/tmp}`.
 
 Any other variable, a wildcard, or a `gh` command with a text file inside `eval`, `env -S` or
-`bash -c` is refused. If an earlier command such as `ln` or `mv` may replace a component
-of the file path, write and publish in separate tool calls.
+`bash -c` is refused. If a command such as `ln` or `mv` may replace a path component
+before or during publication, write and publish in separate tool calls.
 
 In a command that can publish text (`gh pr` or `gh issue` with `create`, `edit`, `comment`,
 `review` or `merge`, and every `gh api`), an unknown value can also hide an option that names a

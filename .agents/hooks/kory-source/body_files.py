@@ -16,6 +16,7 @@ import secrets
 import shlex
 import subprocess
 from copy import copy
+from itertools import takewhile
 
 from payload import Payload
 from shell_commands import SHELLS, UNKNOWN, Command, _operations, _unwrap, parse
@@ -38,7 +39,7 @@ _NAMES = {
 _MADE = secrets.token_hex(16)
 # A file that ``mktemp`` made, or a file right in the folder that it made. If the command skips
 # ``mktemp``, the variable is empty, and such a path names nothing that a session can write.
-_MADE_PATH = rf"(?P<absolute>/)?{_MADE}(?P<kind>[fd]) ?"
+_MADE_PATH = rf"(?P<temp>/?{_MADE}\d+(?P<kind>[fd]) ?)"
 _OWN = re.compile(rf"{_MADE_PATH}(?:/(?P<child>(?!\.\.?$)[^/]+))?")
 _BARE = UNKNOWN + "\0"  # A value can become several unquoted words.
 _UNCERTAIN_PATH = re.compile(rf"[{UNKNOWN}$`*?\[{{~]")
@@ -48,12 +49,20 @@ _ID = re.compile(r"\w[\w.-]*")
 # The variables that a path may hold, besides one that holds a file of ``mktemp``.
 _KNOWN = ("HOME", "TMPDIR", "KORY_CODE_SESSION_ID", "CLAUDE_CODE_SESSION_ID")
 _HEREDOC = re.compile(r"<<-?[ \t]*[\\'\"]?(\w+)['\"]?([^\n]*)\n(?:.*?\n)??[ \t]*\1(?=\s|$)", re.S)
-_ENV_TEXT = re.compile(r"-[a-zA-Z0]*S|--s[a-z-]*=?")
 # These can change the folder that a relative path starts in.
 _MOVES = {"cd", "pushd", "popd", "chdir", "eval", "source"}
 _GROUPS = {"pr", "issue", "api"}
 _PUBLISH = {"create", "new", "edit", "comment", "review", "merge"}
 _REPLACES_PATH = {"ln", "mv", "cp", "install", "rsync"}
+_GIT_VALUES = {
+    "-c",
+    "--config-env",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--super-prefix",
+    "--attr-source",
+}
 UNCLEAR = "?"  # In place of a path: some file, but which one is not clear.
 
 
@@ -104,6 +113,7 @@ class _Names(dict):
     def __init__(self, text: str):
         super().__init__()
         self.text = text
+        self.locations: dict[str, str] = {}
         for name in _KNOWN:
             value = os.environ.get(name, "")
             if name == "TMPDIR" and not re.search(r"\$\{?TMPDIR(?!:-/tmp\})", text):
@@ -131,8 +141,15 @@ class _Names(dict):
     def __setitem__(self, name: str, value: str) -> None:
         # If the command skips this step, a value from the environment stays.
         value = value.removesuffix(_BARE)
-        made = re.fullmatch(_MADE_PATH, value) and name not in os.environ and self._settled(name, 1)
+        made = value in self.locations and name not in os.environ and self._settled(name, 1)
         super().__setitem__(name, value if made else UNKNOWN)
+
+    def temp_location(self, value: str) -> str | None:
+        """The known parent and a unique filename for comparison, without losing a literal child."""
+        match = _OWN.fullmatch(value)
+        if not match or not (location := self.locations.get(match["temp"])):
+            return None
+        return os.path.join(location, match["child"]) if match["child"] else location
 
     def temp_output(self, text: str, commands: list[Command]) -> str:
         """Mark only stdout from a single literal, file-creating mktemp."""
@@ -178,13 +195,16 @@ class _Names(dict):
         ):
             return UNKNOWN
         path = os.path.join(folder or "", template or "tmp.XXXXXXXXXX") + suffix
+        parent = os.path.dirname(path)
+        if _UNCERTAIN_PATH.search(parent):
+            return UNKNOWN
         # Shell field splitting and globbing still matter when the result is unquoted.
-        return (
-            ("/" if os.path.isabs(path) else "")
-            + _MADE
-            + kind
-            + (" " if re.search(r"[ \t\n*?\[]", path) else "")
-        )
+        tag = f"{_MADE}{len(self.locations)}{kind}"
+        marker = ("/" if os.path.isabs(path) else "") + tag
+        if re.search(r"[ \t\n*?\[]", path):
+            marker += " "
+        self.locations[marker] = os.path.join(parent, tag)
+        return marker
 
 
 def _gh_files(args: list[str], appended: bool = False) -> list[str]:
@@ -225,40 +245,42 @@ def _files(command: Command, depth: int = 0) -> list[tuple[str, bool]]:
     if not words:
         return []
     seen: set[str] = set()
-    unwrapped, _, _, _ = _unwrap(words, seen=seen)
-    name = os.path.basename(unwrapped[0]) if unwrapped else ""
-    if "env -S" not in seen and depth < 4 and name == "find":
+    words, _, _, _ = _unwrap(words, seen=seen)
+    if not words:
+        return []
+    name = os.path.basename(words[0])
+    split = "env -S" in seen
+    if depth < 4 and name == "find":
         found = []
-        for at, word in enumerate(unwrapped[:-1]):
+        tail = iter(words[1:])
+        for word in tail:
             if word in ("-exec", "-execdir", "-ok", "-okdir"):
                 child = copy(command)
-                child.words = unwrapped[at + 1 :]
-                found.extend((path, False) for path, _ in _files(child, depth + 1))
+                child.words = [
+                    arg.replace("{}", UNKNOWN)
+                    for arg in takewhile(lambda arg: arg not in (";", "+"), tail)
+                ]
+                found.extend(
+                    (UNCLEAR if split else path, False) for path, _ in _files(child, depth + 1)
+                )
         return found
     plain = not seen
-    script = ""
-    if "env -S" in seen:
-        script = " ".join(_ENV_TEXT.sub(" ", word, count=1) for word in words[1:])
-    elif unwrapped:
-        words = unwrapped
-        name = os.path.basename(words[0])
-    else:
-        return []
-    if not script and (name in SHELLS or name == "eval"):
-        script = " ".join(words[1:])
-    if not script and (name == "gh" or UNKNOWN in name or "$" in name):
+    if name == "gh" or UNKNOWN in name or "$" in name:
         found = []
         args = _gh_files(words[1:], appended="xargs" in seen)
         for path in args if name == "gh" or {*words[1:2]} & _GROUPS else []:
+            if split:
+                path = UNCLEAR
             if path in _STDIN:
                 if command.source and not command.input:
                     continue  # A pipe or a text in the command. This check does not follow it.
                 path = command.input or UNCLEAR
             found.append((path, plain and name == "gh"))
         return found
-    if not (script or name in SHELLS) or depth == 4:
+    if not (name in SHELLS or name == "eval") or depth == 4:
         return []
     # A command inside a text is no plain form, whatever file it names.
+    script = " ".join(words[1:])
     inner = [*parse(script, _Names(script)), *parse(command.stdin, _Names(command.stdin))]
     inner = [part for part in inner if not (part.words and part.words[0].startswith("-"))] + [
         _without_options(part) for part in inner if part.words and part.words[0].startswith("-")
@@ -292,14 +314,34 @@ def _in_checkout(full: str) -> bool:
     return result.returncode == 0 and result.stdout.strip() == "true"
 
 
-def _path_changes(command: Command, folder: str, moves: bool) -> list[str]:
+def _git_command(words: list[str], folder: str) -> tuple[list[str], str]:
+    """Find the Git subcommand and the directory selected by its global options."""
+    left = iter(words[1:])
+    for option in left:
+        if option == "-C" or option.startswith("-C"):
+            path = option[2:] or next(left, "")
+            folder = os.path.join(folder, path)
+        elif option in _GIT_VALUES:
+            next(left, None)
+            if option == "--work-tree":
+                folder = UNKNOWN
+        elif option.startswith("--work-tree="):
+            folder = UNKNOWN
+        elif not option.startswith("-"):
+            return [words[0], option, *left], folder
+    return [], folder
+
+
+def _path_changes(command: Command, folder: str, moves: bool, names: _Names) -> list[str]:
     words, inside, _, _ = _unwrap(command.words, folder, seen=set())
     if not words:
         return []
     name = os.path.basename(words[0])
+    if name == "git":
+        words, inside = _git_command(words, inside)
     if name not in _REPLACES_PATH and not (name == "git" and words[1:2] == ["mv"]):
         return []
-    targets = [target for _, target in _operations(words)]
+    targets = [names.temp_location(target) or target for _, target in _operations(words)]
     return [
         UNKNOWN
         if moves and (inside != folder or not os.path.isabs(target))
@@ -310,6 +352,8 @@ def _path_changes(command: Command, folder: str, moves: bool) -> list[str]:
 
 def _may_change(full: str, changes: list[str]) -> bool:
     """Check the lexical path and the current target of each of its components."""
+    if not changes:
+        return False
     while full != os.path.dirname(full):
         paths = {os.path.normpath(full), os.path.realpath(full)}
         if any(
@@ -320,6 +364,18 @@ def _may_change(full: str, changes: list[str]) -> bool:
             return True
         full = os.path.dirname(full)
     return False
+
+
+def _pipeline_end(commands: list[Command], start: int) -> int:
+    for index in range(start, len(commands)):
+        command = commands[index]
+        if not command.in_pipeline or (
+            command.words
+            and not (command.group or command.in_block)
+            and command.before in (";", "\n", "&&", "||", "&")
+        ):
+            return index
+    return len(commands)
 
 
 def _shared(path: str, folder: str, ids: list[str]) -> str | None:
@@ -355,18 +411,27 @@ def check(payload: Payload, root: str) -> str | None:
     ids, commands = _ids(payload), parse(text, names, temp_output=names.temp_output)
     folder = payload.command_cwd or root
     moves = any(_MOVES & {*part.words} or part.words[:1] == ["."] for part in commands)
+    replacements = [_path_changes(command, folder, moves, names) for command in commands]
     changes: list[str] = []
-    for command in commands:
-        for path, plain in _files(command):
+    for index, command in enumerate(commands):
+        files = _files(command)
+        later = []
+        if files and command.background:
+            later = [path for group in replacements[index + 1 :] for path in group]
+        elif files and command.in_pipeline:
+            end = _pipeline_end(commands, index + 1)
+            later = [path for group in replacements[index + 1 : end] for path in group]
+        for path, plain in files:
             # A relative path needs a folder that nothing in this command changes.
             settled = os.path.isabs(path) or plain and not moves
-            full = os.path.join(folder, path)
+            location = names.temp_location(path)
+            full = os.path.join(folder, location or path)
             made = _OWN.fullmatch(path)
-            safe_temp = made and (made["kind"] == "d" or not made["child"])
+            safe_temp = location and made and (made["kind"] == "d" or not made["child"])
             if (
                 not settled
                 or _UNCERTAIN_PATH.search(path)
-                or _may_change(full, changes)
+                or _may_change(full, changes + later)
                 or (_MADE in path and not safe_temp)
             ):
                 return (
@@ -380,5 +445,5 @@ def check(payload: Payload, root: str) -> str | None:
                     f"`gh` would publish the text of {full}, a file that other agent sessions on "
                     f"this machine can write too. {_advice(ids)}"
                 )
-        changes.extend(_path_changes(command, folder, moves))
+        changes.extend(replacements[index])
     return None
