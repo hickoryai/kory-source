@@ -424,9 +424,9 @@ def _unpack(packed: _Runs) -> array:
 def _mark_of(run: int, who: str) -> int:
     """What ``who`` holding the run with this hash adds to the mark.
 
-    In halves, as Python hashes a number to 61 bits and two runs could look the same.
+    Use fixed-width bytes so Python's integer hash cannot fold distinct run keys together.
     """
-    return hash((run >> 32, run & 0xFFFFFFFF, who))
+    return hash((run.to_bytes(8, "little", signed=True), who))
 
 
 def _hand_runs(typed_by: Any, source: Any, texts: list[Any]) -> tuple[str, _Runs]:
