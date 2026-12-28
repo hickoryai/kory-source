@@ -1518,3 +1518,10 @@ Upstream file: `src/mira/providers/github.py`. `get_account_permission` returns
 the account id and its permission from one answer, so a reused username is not
 trusted. It asks by the repository's verified id, so a repository that takes the
 name during the lookup does not answer (HAI-16796).
+
+## Registry anchors a page at a time (HAI-16799)
+
+`Registry.anchor_page` lets the database order and cut the anchor list.
+`GET /api/registry/anchors` uses it when a caller sends `limit`, and
+`ui/mira/src/pages/registry.tsx` does so once the Anchors tab is open. No upstream file
+changes.
