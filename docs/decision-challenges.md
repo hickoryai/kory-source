@@ -40,7 +40,8 @@ compared, named or counted.
    whose agent sent the decision can answer, with the same proof as for any conflict.
 
 A held decision is not a decision: no search, review or push check reads it. It is deleted
-when it is answered, 2 hours after the last comparison, or 7 days after the question.
+when it is answered, 2 hours after the last comparison, or 7 days after the question. The
+agent clean-up job of each server deletes what is past its time, also when nobody calls.
 
 ## What a confirmed change does
 

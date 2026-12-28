@@ -8,11 +8,13 @@ another author, and that nobody asked its writer about.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 
 import pytest
 
+from mira import registry
 from mira.dashboard.db import AppDatabase
 from mira.registry import (
     Actor,
@@ -247,10 +249,31 @@ def test_no_answer_saves_nothing_and_the_text_is_deleted(reg, client, rules, mon
     monkeypatch.setattr(challenges, "_now", lambda: now + challenges.ANSWER_SECONDS + 1)
     args = {"id": asked["id"], "choice": "supersede"}
     assert "no such" in call(client, SAM, "resolve_conflict", args, kind="human", ok=False)
-    save(client, title="An unrelated oven note about the schedule")
     assert titles(reg) == before
-    rows = reg.db.execute("SELECT id FROM registry_challenges")
-    assert asked["id"] not in {r[0] for r in rows}
+
+
+@pytest.mark.parametrize("agents", ["clean", "broken"])
+def test_the_background_job_deletes_an_expired_text(reg, client, rules, monkeypatch, agents):
+    """With no later save, and also while the agents' own clean-up fails."""
+    ask(client, rules)
+    save(client, KIM)
+    now = time.time()
+    if agents == "broken":
+        monkeypatch.setattr(registry, "_clean_up_agents", lambda: 1 / 0)
+
+    async def one_pass() -> None:
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(0.5):
+                await registry._agent_cleanup_loop(60)
+
+    asyncio.run(one_pass())
+    assert held(reg) == 2  # neither is past its time
+    monkeypatch.setattr(challenges, "_now", lambda: now + challenges.COMPARE_SECONDS + 60)
+    asyncio.run(one_pass())
+    assert held(reg) == 1  # the question to a person has 7 days
+    monkeypatch.setattr(challenges, "_now", lambda: now + challenges.ANSWER_SECONDS + 60)
+    asyncio.run(one_pass())
+    assert held(reg) == 0
 
 
 def test_the_same_save_again_returns_the_same_question(reg, client, rules):
@@ -355,6 +378,37 @@ def test_a_personal_decision_leaves_no_trace_in_a_challenge(reg, client, rules):
         reg.db.execute(f"DELETE FROM {table}")  # noqa: S608
     after = shown(save(client))
     assert after == before and secret not in after and "teal" not in after
+
+
+@pytest.mark.parametrize("other", ["tied", "matched"])
+def test_the_savers_own_personal_decision_never_makes_them_an_author(reg, client, other):
+    """Its words match the new text better than the other person's shared decision."""
+    mine = put(reg, CHANGE, SAM, scope="personal", anchors=[])
+    human = Actor("human", SAM)
+    typed = {"title": CHANGE, "body": CHANGE, "repo": REPO, "session": "s", "branch": "b"}
+    said = asyncio.run(
+        reg.put_object({**typed, "scope": "personal"}, human, access=context_for_actor(human))
+    )["object"]["id"]
+    if other == "tied":
+        theirs, anchors = put(reg, RULES["outage"]), [{"path": AREA}]
+    else:
+        alex, anchors = Actor("human", ALEX), []
+        fields = {**typed, "title": RULES["outage"], "body": RULES["outage"]}
+        theirs = asyncio.run(reg.put_object(fields, alex, access=context_for_actor(alex)))[
+            "object"
+        ]["id"]
+
+    actor = agent_of(SAM)
+    draft, _, _ = reg.draft({**typed, "title": CHANGE}, actor)
+    access = context_for_actor(actor)
+    assert SAM in access.people  # Sam's agent may read both Personal decisions
+    near, _ = reg._human_word_candidates(area_authors._words(CHANGE), set(), 8, access, draft)
+    assert not {mine, said} & {row["id"] for row in near}
+
+    reply = save(client, anchors=anchors)
+    assert reply["challenge"] == "compare"
+    shown = json.dumps(reply)
+    assert theirs in shown and mine not in shown and said not in shown
 
 
 def test_a_personal_decision_alone_names_no_author(reg, client):

@@ -167,7 +167,6 @@ def _hold(
     }
     reply = _compare_reply(challenge, bytes_left)
     with reg.db.save_limits(limit), reg.db.transaction():
-        reg.db.execute("DELETE FROM registry_challenges WHERE deadline_at <= ?", (_now(),))
         columns = list(challenge)
         reg.db.execute(
             f"INSERT INTO registry_challenges ({', '.join(columns)}) "  # noqa: S608
@@ -453,6 +452,13 @@ def _answerable(
             "send put_decision again"
         )
     return row, changes
+
+
+def delete_expired(reg: Registry) -> int:
+    """Delete every held save whose time is up. A background job of each server calls it."""
+    return reg.db.execute_rowcount(
+        "DELETE FROM registry_challenges WHERE deadline_at <= ?", (_now(),)
+    )
 
 
 def _delete(reg: Registry, challenge_id: str) -> bool:

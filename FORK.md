@@ -1481,6 +1481,8 @@ confirms it. See `docs/decision-challenges.md`.
   `resolve_conflict` carry the question. `set_area_owners` is new.
 - `src/mira/registry/service.py`: `put_object` takes a confirmed save, `draft` builds a
   decision without storing it, and an answered conflict is never opened again.
+- `src/mira/registry/__init__.py`: the agent clean-up job deletes a held save whose time
+  is up.
 - `src/mira/registry/api.py`, `ui/mira/src/pages/decision-notices.tsx` (new): the notices.
 
 No upstream file changes.
