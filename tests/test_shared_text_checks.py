@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -50,6 +51,16 @@ def finding(relation: str, clause: str) -> dict:
 UNREQUESTED = checked(contradictions=[finding("unrequested", "Add the monthly report.")])
 NOT_RUN = checked(
     status="not_run", reason="judge_timeout", checked=0, complete=False, scope={"status": "not_run"}
+)
+
+
+# What Kory Source returns when it compared every decision and only the owner's request is unknown.
+SCOPE_ONLY = checked(
+    status="not_run",
+    reason="no_ticket",
+    reasons=["no_ticket"],
+    complete=False,
+    scope={"status": "not_run", "reason": "no_ticket", "tickets": []},
 )
 
 
@@ -200,7 +211,7 @@ def test_only_a_finding_refuses(agent, state):
     check = {
         "failed": NOT_RUN,
         "partial": checked(checked=2, complete=False),
-        "no request": checked(scope={"status": "not_run", "reason": "no_ticket"}),
+        "no request": SCOPE_ONLY,
     }.get(state)
     calls = {PLAN: agent.offer(), TICKET: agent.post({"title": TITLE, "body": BODY})}
     for text, call in calls.items():
@@ -216,6 +227,58 @@ def test_only_a_finding_refuses(agent, state):
         # A later check that does not finish does not clear it.
         agent.check(text, NOT_RUN, job="txt_" + "c" * 32)
         assert "found a problem" in agent.denied(call)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"chain_trusted": False},
+        {"scope": {"status": "ran", "reason": ""}},
+        {"reasons": ["judge_error", "no_ticket"]},
+        {"checked": 2},
+    ],
+)
+def test_only_full_evidence_says_that_every_decision_was_compared(claude, changes):
+    claude.check(PLAN, SCOPE_ONLY)
+    offer = claude.offer()
+    assert "Every decision was compared" in claude.flagged(offer)
+    claude.check(PLAN, SCOPE_ONLY | changes, job="txt_" + "d" * 32)
+    told = claude.flagged(offer)
+    assert "Went on without a finished" in told and "Every decision" not in told
+    claude.check(PLAN, SCOPE_ONLY, job="txt_" + "e" * 32, next_result_offset=5)
+    assert "Went on without a finished" in claude.flagged(offer)
+
+
+@pytest.mark.parametrize("way", ["two commands", "one request", "hidden URL", "linear api"])
+def test_an_unreadable_ticket_does_not_hide_a_finding_on_another(claude, way):
+    """One command files a ticket that can be read and one whose body only the shell knows."""
+    child = {"title": TITLE, "body": BODY}
+    good = json.dumps(child)
+    both = json.dumps(json.dumps({"children": [child, {"title": "Other", "body": "TEXT"}]}))
+    both = re.sub(r"([$`])", r"\\\1", both).replace("TEXT", "$TEXT")
+    names = json.dumps({"i": {"issues": [{"title": TITLE, "description": BODY}, {"title": 1}]}})
+    query = "mutation($i: X!) { issueBatchCreate(input: $i) { success } }"
+    command = {
+        "two commands": f"curl {TICKETS} -d @- <<< \"$X\"; curl {TICKETS} -d '{good}'",
+        "one request": f"curl {TICKETS} -d {both}",
+        "hidden URL": f'curl "$URL" -d {both}',
+        "linear api": f"linear api '{query}' --variables-json '{names}'",
+    }[way]
+    call = claude.shell(command)
+    assert claude.denied(call) is None
+    told = note(claude.fire("PostToolUse", **call))
+    assert "cannot be read here" in told and f"'{TITLE}'" in told
+    claude.check(TICKET, FOUND)
+    assert "found a problem" in claude.denied(call)
+
+
+def test_a_ticket_card_does_not_stand_for_the_plan_of_an_offer(claude):
+    asked = claude.ask(f"Build it?\n\n{SHOWN}", "Refine the plan", "Create EPIC")
+    assert "cannot find in the question" in claude.flagged(asked)
+    asked = claude.ask(
+        f"Build it?\n\n### Not checked: plan\n{PLAN}", "Refine the plan", "Create EPIC"
+    )
+    assert claude.flagged(asked) is None
 
 
 def test_a_finding_on_a_shown_ticket_is_refused(reader):
@@ -1401,9 +1464,9 @@ def report(agent: Agent, summary: str, command: str = "") -> dict:
     return agent.shell(command or f'curl -s -X POST "{REPORT}" -d @{file}')
 
 
-def lacking(agent: Agent, line: str, plan: str = PLAN) -> str:
-    """What the report of ``plan`` lacks, as a note or a refusal, or ""."""
-    return agent.flagged(report(agent, f"{line}\n\n## Plan to approve\n{plan}")) or ""
+def refused(agent: Agent, line: str, plan: str = PLAN) -> str:
+    """Why the report of ``plan`` is not sent, or "" when it is."""
+    return agent.denied(report(agent, f"{line}\n\n## Plan to approve\n{plan}")) or ""
 
 
 def send(agent: Agent, line: str, plan: str = PLAN, command: str = "") -> str:
@@ -1413,17 +1476,17 @@ def send(agent: Agent, line: str, plan: str = PLAN, command: str = "") -> str:
     return note(agent.fire("PostToolUse", **tool))
 
 
-def test_a_plan_report_with_no_result_is_noted(agent):
-    assert "no `Plan check:` line" in lacking(agent, "Here is my plan.")
+def test_a_plan_report_with_no_result_is_refused(agent):
+    assert "no `Plan check:` line" in refused(agent, "Here is my plan.")
 
 
 def test_a_result_line_inside_the_plan_is_not_the_reports_own(claude):
     claude.check(plan := f"{PLAN}\n\n{CLEAN}")
-    assert "no `Plan check:` line" in lacking(claude, "Here is my plan.", plan)
+    assert "no `Plan check:` line" in refused(claude, "Here is my plan.", plan)
 
 
 def test_a_plan_that_names_a_pull_request_is_still_a_plan(claude):
-    assert "not checked" in lacking(claude, CLEAN + "\nAfter https://github.com/o/r/pull/7")
+    assert "not checked" in refused(claude, CLEAN + "\nAfter https://github.com/o/r/pull/7")
 
 
 def test_a_true_result_is_sent_with_no_note(reader):
@@ -1447,7 +1510,7 @@ def test_a_clash_the_agent_finds_itself_still_blocks(reader):
     hand_out(reader)
     reader.finish(FOUND)
     assert reader.flagged(reader.offer())
-    assert "findings" in lacking(reader, CLEAN)
+    assert "findings" in refused(reader, CLEAN)
 
 
 def test_the_refusal_tells_the_agent_to_answer_the_check_itself(claude):
@@ -1458,10 +1521,10 @@ def test_the_refusal_tells_the_agent_to_answer_the_check_itself(claude):
 def test_an_unfinished_check_is_reported_as_not_checked_with_its_reason(reader):
     """The check started and handed out a prompt, and it was never finished."""
     hand_out(reader)
-    assert "reason" in lacking(reader, "Plan check: not checked, none compared")
+    assert "reason" in refused(reader, "Plan check: not checked, none compared")
     line = "Plan check: not checked, none compared: the service stopped answering"
     assert send(reader, line) == ""
-    assert "not checked" in lacking(reader, CLEAN)
+    assert "not checked" in refused(reader, CLEAN)
     assert reader.flagged(reader.offer())  # What needs a clean check still does.
 
 
@@ -1477,25 +1540,25 @@ def test_an_unfinished_check_is_reported_as_not_checked_with_its_reason(reader):
         (checked(), "Plan check: fine", "no `Plan check:` line"),
     ],
 )
-def test_a_result_the_hook_did_not_see_is_flagged(reader, check, line, said):
+def test_a_result_the_hook_did_not_see_is_refused(reader, check, line, said):
     if check:
         reader.check(PLAN, check)
-    told = lacking(reader, line)
+    told = refused(reader, line)
     assert said in told and "dec_" not in told and "monthly" not in told
 
 
-def test_a_result_of_an_older_plan_is_noted(claude):
+def test_a_result_of_an_older_plan_is_refused(claude):
     claude.check(PLAN)
-    assert "not checked" in lacking(claude, CLEAN, PLAN + "\n3. Add a yearly report.")
+    assert "not checked" in refused(claude, CLEAN, PLAN + "\n3. Add a yearly report.")
 
 
 @pytest.mark.parametrize("said", ["clean", "findings"])
-def test_a_result_with_no_plan_to_compare_is_noted(claude, said):
+def test_a_result_with_no_plan_to_compare_is_refused(claude, said):
     claude.check(PLAN)
     line = f"Plan check: {said}, 3 of 3 decisions compared"
-    assert "heading" in (claude.flagged(report(claude, line)) or "")
+    assert "heading" in (claude.denied(report(claude, line)) or "")
     unchecked = "Plan check: not checked, none compared: no access"
-    assert claude.flagged(report(claude, unchecked)) is None
+    assert claude.denied(report(claude, unchecked)) is None
 
 
 @pytest.mark.parametrize(
@@ -1511,7 +1574,7 @@ def test_a_result_with_no_plan_to_compare_is_noted(claude, said):
         "script",
     ],
 )
-def test_a_plan_report_that_cannot_be_read_is_noted(claude, way):
+def test_a_plan_report_that_cannot_be_read_is_refused(claude, way):
     claude.check(PLAN)
     text = f"{CLEAN}\n\n## Plan to approve\n{PLAN}"
     (claude.root / "r.md").write_text(text)
@@ -1531,8 +1594,8 @@ def test_a_plan_report_that_cannot_be_read_is_noted(claude, way):
         "wget after a readable report": f'curl "{REPORT}" -d @blocked.json; {wget}',
         "script": f'python3 -c "{code}"',
     }[way]
-    why = claude.flagged(claude.shell(command)) or ""
-    assert "cannot read this report" in why
+    why = claude.denied(claude.shell(command)) or ""
+    assert why.startswith("This plan report is refused, because it cannot be read")
     assert "curl -d @<file>" in why
 
 
@@ -1576,10 +1639,11 @@ def test_a_report_that_was_read_is_judged_next_to_one_that_was_not(claude, other
     command = f'curl "{REPORT}" -d @body; {other}'
     for line, why in (
         (CLEAN, "the last check here says `not checked`"),
-        ("Plan check: not checked: the tool is missing", "cannot read this report"),
+        ("Plan check: not checked: the tool is missing", "because it cannot be read"),
     ):
         body.write_text(json.dumps({"summary": f"{line}\n\n## Plan to approve\n{PLAN}"}))
-        said = claude.flagged(claude.shell(command)) or ""
+        said = claude.denied(claude.shell(command)) or ""
+        assert said.startswith("This plan report is refused")
         assert why in said
 
 
@@ -1607,8 +1671,8 @@ def test_nothing_unread_can_be_added_to_a_true_report_next_to_it(claude, more, c
         f"{CLEAN}\n\n## Plan to approve\n{PLAN}",
         f'curl "{REPORT}" -d @{claude.root / "report.json"} {more}',
     )
-    why = claude.flagged(tool) or ""
-    assert ("cannot read this report" in why) is not sent
+    why = claude.denied(tool) or ""
+    assert ("because it cannot be read" in why) is not sent
     assert bool(why) is not sent
 
 
@@ -1639,9 +1703,10 @@ def test_a_report_file_written_by_the_same_command_is_read_after_the_send(claude
     claude.check(PLAN)
     file = claude.root / "new.json"
     tool = claude.shell(f'jq -n --rawfile summary r.md . > {file}; curl "{REPORT}" -d @{file}')
-    assert claude.denied(tool) is None
+    assert claude.denied(tool) is None  # Nothing says yet that it is a plan.
     file.write_text(json.dumps({"summary": f"{CLEAN}\n\n## Plan to approve\n{PLAN}"}))
     assert note(claude.fire("PostToolUse", **tool)) == ""
+    assert "This plan report is refused" in (claude.denied(tool) or "")
 
 
 @pytest.mark.parametrize(
@@ -1663,25 +1728,25 @@ def test_a_kory_cli_without_results_cannot_claim_a_verdict(installed, tmp_path, 
     kory = Agent("kory", installed, tmp_path / "home")
     kory.check(PLAN)
     line = f"Plan check: {said}, 3 of 3 decisions compared"
-    assert "gives its hooks no check result" in lacking(kory, line)
-    assert "gives its hooks no check result" in (kory.flagged(report(kory, line)) or "")
+    assert "gives its hooks no check result" in refused(kory, line)
+    assert "gives its hooks no check result" in (kory.denied(report(kory, line)) or "")
 
 
 def test_a_kory_cli_without_results_can_send_a_plan_as_not_checked(installed, tmp_path):  # noqa: F811
     kory = Agent("kory", installed, tmp_path / "home")
     kory.check(PLAN)
     assert send(kory, "Plan check: not checked, none compared: the hook sees no result") == ""
-    assert "no reason" in lacking(kory, "Plan check: not checked")
+    assert "no reason" in refused(kory, "Plan check: not checked")
 
 
 def test_a_kory_cli_that_sends_results_is_held_to_its_check(installed, tmp_path):  # noqa: F811
     kory = Agent("kory", installed, tmp_path / "home")
     kory.fire("PostToolUse", **kory.shell("ls"), tool_output="README.md")
-    assert "last check here says `not checked`" in lacking(kory, CLEAN)
-    assert lacking(kory, "Plan check: not checked: the tool is missing") == ""
+    assert "last check here says `not checked`" in refused(kory, CLEAN)
+    assert refused(kory, "Plan check: not checked: the tool is missing") == ""
     kory.reads = True
     kory.check(PLAN, FOUND)
-    assert "findings" in lacking(kory, CLEAN)
+    assert "findings" in refused(kory, CLEAN)
     kory.check(PLAN, job="txt_" + "b" * 32)
     assert send(kory, CLEAN) == ""
 

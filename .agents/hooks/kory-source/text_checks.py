@@ -8,8 +8,9 @@ Decision checks fail open. Only a finding refuses, and the agent then corrects i
 A text whose check is missing, unfinished or failed goes on, and so does a request that cannot
 be read here. The agent gets a note afterwards that says what was not checked.
 
-A worker's plan report is refused only when it hides a finding of its check. A note names
-anything else that its ``Plan check:`` line lacks.
+A worker's plan report is held too, when its ``Plan check:`` line is missing, gives no
+reason for ``not checked``, or is not what the check said. A true ``findings`` or ``not
+checked`` line is sent, so that the plan can reach the owner.
 
 State holds hashes, kinds, ticket and job ids, verdicts and decision ids, never plan or ticket text.
 A check's prompt is the one exception. It is in a private file of its own until
@@ -26,7 +27,7 @@ import os
 import re
 import stat
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from posixpath import normpath
 from typing import NamedTuple
@@ -45,6 +46,8 @@ _WORK = re.compile(r"wrk_[0-9a-f]+_(?:[0-9a-f]+|s|r)")
 _PROMPT_SECONDS = 2 * 60 * 60  # As long as Kory Source keeps a check nobody continues.
 _REPORT = re.compile(r"/api/agent/report/?(?:[?#].*)?$")
 _RESULT = re.compile(r"^\W*Plan check:[ \t]*(clean|findings|not checked)\b([^\n]*)", re.I | re.M)
+# A plan's marks as a command holds them, where a line break can be an escape.
+_NAMES_PLAN = re.compile(r"#[ \t]+Plan to approve\b|(?:\b|\\[nr])Plan check:", re.I)
 _COUNTS = re.compile(r"(\d+) of (\d+)")
 _SAID = {"clean": "clean", "failed": "findings"}
 # Claude Code gives a hook only this message when a result is too large to show.
@@ -72,6 +75,8 @@ _PLAN_LINE = re.compile(r"^\W*Plan check:", re.I | re.M)
 _PREVIEW = re.compile(r"\?preview=([\w-]+)/(\w[\w.-]*\.md)\b")
 _PATH = r"(?<![\w./~-])((?:~?/|\.{1,2}/)?[\w.-]+(?:/[\w.-]+)*"
 _PLAN_FILE = re.compile(_PATH + r"\.md)\b")
+# A file that can hold a report. In JSON its line breaks are escapes.
+_REPORT_FILE = re.compile(_PATH + r"\.(?:md|json|txt))\b")
 # A relay can answer for an owner who is away, and says so.
 _NOT_OWNER = re.compile(r"\bunattended\b|\bnot the owner\b", re.I)
 _ROUTE = re.compile(r"/api/agent/(tickets?)$")
@@ -283,6 +288,26 @@ def _verdict(result: dict) -> tuple[str, list]:
     return ("clean" if clean else "unchecked"), []
 
 
+def _only_scope_missing(result: dict) -> bool:
+    """Whether every decision was compared, none clashed, and only the scope check did not run."""
+    check = result.get("decision_check")
+    scope = check.get("scope") if isinstance(check, dict) else None
+    return (
+        isinstance(scope, dict)
+        and scope.get("status") == "not_run"
+        and bool(scope.get("reason"))
+        and check.get("reasons") == [scope["reason"]]
+        and result.get("state") == "succeeded"
+        and result.get("next_result_offset") is None
+        and "item_fragment" not in result
+        and _whole(check.get("total"))
+        and check.get("checked") == check.get("total")
+        and check.get("chain_trusted") is True
+        and check.get("contradictions") == []
+        and check.get("agent_requirements") == []
+    )
+
+
 def after_tool(payload: Payload, cwd: str) -> str | None:
     """Note what a check said, or that the owner picked to file the texts a question showed.
 
@@ -357,6 +382,8 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
             and before.get("job") != job
         ):
             checks[key] = {"verdict": verdict, "job": job, "counts": counts}
+            if _only_scope_missing(result):
+                checks[key]["scope_only"] = True
 
 
 # --- The check's prompt --------------------------------------------------------------------
@@ -505,25 +532,39 @@ def _is_plan(text: str) -> bool:
     return bool(_PLAN.search(text) or _PLAN_LINE.search(text))
 
 
+def _names_plan(command: str, folder: str) -> bool:
+    """Whether a report that cannot be read is a plan, by its command or a file that one names."""
+    if _NAMES_PLAN.search(command):
+        return True
+    for name in dict.fromkeys(_REPORT_FILE.findall(command)):
+        with contextlib.suppress(Unreadable):
+            text = _read(name, folder)
+            if _is_plan(text) or not name.endswith(".md") and _NAMES_PLAN.search(text):
+                return True
+    return False
+
+
 def _refuse_report(payload: Payload, cwd: str) -> str | None:
-    """Why a plan report that hides a finding must not be sent. Any other report goes on."""
+    """Why a plan report must not be sent as it is. Any other report goes on."""
     command = payload.command or ""
-    if "/api/agent/report" not in command or not payload.session:
+    if "/api/agent/report" not in command:
         return None
-    reports, _ = _reported(command, payload.command_cwd or cwd, sent=False)
-    plans = [(text, plan) for text in reports if _is_plan(text) and (plan := _headed(text))]
-    with _open(payload.session) as session:
-        checks = session.get("checks", {})
-    for text, plan in plans:
-        line = _RESULT.search(text[: _PLAN.search(text).start()])
-        check = next(iter(_about(checks, _forms(plan), "plan")), {})
-        if check.get("verdict") == "failed" and (not line or line.group(1).lower() != "findings"):
-            return (
-                "This plan report is refused, because the last check of this exact text here found "
-                f"a problem and the report does not say `Plan check: findings`. {CORRECT} See "
-                "`Check your own plan` in the `create-plan` skill."
-            )
-    return None
+    folder = payload.command_cwd or cwd
+    reports, hidden = _reported(command, folder, sent=False)
+    plans = [text for text in reports if _is_plan(text)]
+    wrong = [why for text in plans if (why := _lacks(payload, text))]
+    if not wrong:
+        if not hidden or not (plans or _names_plan(command, folder)):
+            return None
+        return (
+            f"This plan report is refused, because it cannot be read: {hidden}. Write the request "
+            "to a file first. Then send that file in a command of its own with `curl -d @<file>`."
+        )
+    return (
+        f"This plan report is refused: {' '.join(wrong)} See `Check your own plan` in the "
+        "`create-plan` skill, correct the report and send it again. A true `findings` line, or "
+        "`not checked` with its reason, is sent."
+    )
 
 
 def _report_note(payload: Payload, cwd: str) -> str | None:
@@ -535,8 +576,7 @@ def _report_note(payload: Payload, cwd: str) -> str | None:
     lacks = [
         why
         for text in reports
-        if (_PLAN.search(text) or not re.search(r"/pull/\d", text))
-        and (why := _lacks(payload, text))
+        if not re.search(r"/pull/\d", text) and (why := _lacks(payload, text))
     ]
     notes = []
     if lacks:
@@ -914,10 +954,33 @@ def _plans(payload: Payload, question: Question, only: bool) -> list[tuple[str, 
 Filed = tuple[str, str, str]
 
 
+class Partly(Unreadable):
+    """Some tickets cannot be read. ``found`` holds the ones that can."""
+
+    def __init__(self, why: str, found: list[Filed]):
+        super().__init__(why)
+        self.found = found
+
+
+def _all(items: Iterable, read: Callable[..., list[Filed]]) -> list[Filed]:
+    """What ``read`` finds in every item. Raises ``Partly`` when it cannot read one."""
+    found: list[Filed] = []
+    why = ""
+    for item in items:
+        try:
+            found += read(item)
+        except Unreadable as exc:
+            found += getattr(exc, "found", [])
+            why = why or str(exc)
+    if why:
+        raise Partly(why, found)
+    return found
+
+
 def _entries(body: dict) -> list[Filed]:
     """The name, checked text and parent of each ticket in one request to the tickets route."""
 
-    def one(data: object) -> Filed:
+    def one(data: object) -> list[Filed]:
         if not isinstance(data, dict):
             raise Unreadable("a ticket in it is not an object")
         words, more = data.get("body"), data.get("description")
@@ -926,16 +989,16 @@ def _entries(body: dict) -> list[Filed]:
         words = words or more
         text = ticket_text(data.get("title"), words)
         parent = ticket_id(data.get("parentId")) or ticket_id(body.get("parentId"))
-        return str(data["title"]).strip(), text, parent
+        return [(str(data["title"]).strip(), text, parent)]
 
     children = body.get("children")
-    if children is not None and not isinstance(children, list):
-        raise Unreadable("its children are not a list")
-    epic = [one(body["epic"])] if isinstance(body.get("epic"), dict) else []
+    tickets = [body["epic"]] if isinstance(body.get("epic"), dict) else []
     own = ("title", "body", "description")
-    if children is None and not epic or any(body.get(key) for key in own):
-        epic.append(one(body))
-    return epic + [one(child) for child in children or []]
+    if children is None and not tickets or any(body.get(key) for key in own):
+        tickets.append(body)
+    if children is not None and not isinstance(children, list):
+        children = [children]  # Not a list, so it is read as one ticket that is no object.
+    return _all([*tickets, *(children or [])], one)
 
 
 def _request(raw: str, route: str) -> list[Filed]:
@@ -1022,8 +1085,9 @@ def _hidden(run: Run, data: list[tuple[str, str]], config: bool) -> list[Filed]:
     try:
         return _request(raw, "tickets")
     except Unreadable as exc:
-        raise Unreadable(
-            f"{why} and its body can be a ticket, but {exc}. If it files none, write the URL out"
+        raise Partly(
+            f"{why} and its body can be a ticket, but {exc}. If it files none, write the URL out",
+            getattr(exc, "found", []),
         ) from None
 
 
@@ -1188,21 +1252,25 @@ def _linear_api(run: Run, words: list[str]) -> list[Filed]:
     ]
     if UNKNOWN in query and not calls:
         raise Unreadable("its query is built by the shell")
-    found = []
-    for at in calls:
+
+    def issue(data: object) -> list[Filed]:
+        if not isinstance(data, dict) or data.get("descriptionData"):
+            raise Unreadable("the mutation's title and description cannot be read")
+        text = ticket_text(data.get("title"), data.get("description"))
+        return [(str(data["title"]).strip(), text, ticket_id(data.get("parentId")))]
+
+    def call(at: int) -> list[Filed]:
         tokens = read[at + 1 :]
         if tokens[:1] != [("mark", "(")]:
-            continue  # The name of the operation, not the call.
+            return []  # The name of the operation, not the call.
         given = _graphql(tokens, names)
         given = _loaded(given.get("input", given)) if isinstance(given, dict) else given
         issues = given.get("issues", [given]) if isinstance(given, dict) else given
         if not isinstance(issues, list) or not issues:
             raise Unreadable("the mutation's issues cannot be read")
-        for issue in issues:
-            if not isinstance(issue, dict) or issue.get("descriptionData"):
-                raise Unreadable("the mutation's title and description cannot be read")
-            text = ticket_text(issue.get("title"), issue.get("description"))
-            found.append((str(issue["title"]).strip(), text, ticket_id(issue.get("parentId"))))
+        return _all(issues, issue)
+
+    found = _all(calls, call)
     if calls and not found:
         raise Unreadable("the mutation cannot be read")
     return found
@@ -1230,33 +1298,39 @@ def _linear_create(run: Run, words: list[str]) -> list[Filed]:
     return [(str(title).strip(), ticket_text(title, body), ticket_id(parent))]
 
 
-def filings(command: str, cwd: str) -> list[Filed]:
-    """The name, text and parent of every ticket ``command`` files. Raises when one cannot be read."""
-    found = []
-    for run in runs(command, cwd):
-        name, words = os.path.basename(run.words[0]), run.words[1:]
-        if name == "curl":
-            found += _curl(run)
-        elif name == "linear":
-            plain = [at for at, word in enumerate(words) if not word.startswith("-")]
-            for at in plain[:2]:  # A global option may take a value before the subcommand.
-                if words[at] in ("issue", "i") and words[at + 1 : at + 2] == ["create"]:
-                    found += _linear_create(run, words[at + 2 :])
-                    break
-                if words[at] == "api":
-                    found += _linear_api(run, words[at + 1 :])
-                    break
-        elif name in _SEND_CLIENTS:
-            sends = any(re.match(r"--(?:post|body|method|raw)|POST$", word) for word in words)
-            for route, maybe in map(_route, words):
-                if route == "tickets" or route and "createEpic" in command or maybe and sends:
-                    raise Unreadable(f"`{name}` is not read here: use `curl`")
-        elif name in SHELLS | {"eval"}:
-            raise Unreadable("it runs too many shells inside each other")
+def _filed(run: Run, command: str) -> list[Filed]:
+    """The tickets one simple command of ``command`` files."""
+    name, words = os.path.basename(run.words[0]), run.words[1:]
+    if name == "curl":
+        return _curl(run)
+    if name == "linear":
+        plain = [at for at, word in enumerate(words) if not word.startswith("-")]
+        for at in plain[:2]:  # A global option may take a value before the subcommand.
+            if words[at] in ("issue", "i") and words[at + 1 : at + 2] == ["create"]:
+                return _linear_create(run, words[at + 2 :])
+            if words[at] == "api":
+                return _linear_api(run, words[at + 1 :])
+    elif name in _SEND_CLIENTS:
+        sends = any(re.match(r"--(?:post|body|method|raw)|POST$", word) for word in words)
+        for route, maybe in map(_route, words):
+            if route == "tickets" or route and "createEpic" in command or maybe and sends:
+                raise Unreadable(f"`{name}` is not read here: use `curl`")
+    elif name in SHELLS | {"eval"}:
+        raise Unreadable("it runs too many shells inside each other")
+    return []
+
+
+def filings(command: str, cwd: str) -> tuple[list[Filed], str]:
+    """Every ticket ``command`` files that can be read, and why one more cannot be, or ""."""
+    found, why = [], ""
+    try:
+        found = _all(runs(command, cwd), lambda run: _filed(run, command))
+    except Unreadable as exc:
+        found, why = getattr(exc, "found", []), str(exc)
     texts = (_JOINED.sub("", unquote(script)) for script in scripts(command))
-    if any(_SENDS.search(text) and _IN_SCRIPT.search(text) for text in texts):
-        raise Unreadable("a script sends it: use `curl` or `linear issue create` directly")
-    return found
+    if not why and any(_SENDS.search(text) and _IN_SCRIPT.search(text) for text in texts):
+        why = "a script sends it: use `curl` or `linear issue create` directly"
+    return found, why
 
 
 # --- The gate -------------------------------------------------------------------
@@ -1303,9 +1377,8 @@ def _went_on(payload: Payload, texts: list, plan: bool) -> str | None:
     compared, unchecked = [], []
     for name, text, _ in rows:
         known = _about(checks, _forms(text) if plan else [text], "plan" if plan else "ticket")
-        counts = [check.get("counts") or [] for check in known]
-        full = [c for c in counts if len(c) == 2 and all(map(_whole, c)) and c[0] == c[1]]
-        (compared if full and len(full) == len(counts) else unchecked).append(name)
+        full = known and all(check.get("scope_only") is True for check in known)
+        (compared if full else unchecked).append(name)
     notes = []
     if compared:
         notes.append(
@@ -1322,18 +1395,19 @@ def _went_on(payload: Payload, texts: list, plan: bool) -> str | None:
 
 def _filing_note(payload: Payload, cwd: str) -> str | None:
     """What a filing that went on lacks."""
-    try:
-        texts = filings(payload.command or "", payload.command_cwd or cwd)
-    except Unreadable as exc:
-        return (
-            f"If this command filed a ticket, its text cannot be read here: {exc}. Next time, "
+    texts, hidden = filings(payload.command or "", payload.command_cwd or cwd)
+    notes = []
+    if hidden:
+        notes.append(
+            f"If this command filed a ticket, its text cannot be read here: {hidden}. Next time, "
             "write the request to a file first, and its URL in full. Then send that file in a "
             "command of its own, with `curl -d @<file>` or `linear issue create --title <title> "
             "--description-file <file>`. "
             f"{FINISH_LATER} {HOW_TO_CHECK}"
         )
     rows = [(f"ticket {name!r}", *rest) for name, *rest in texts]
-    return _went_on(payload, rows, plan=False)
+    notes.append(_went_on(payload, rows, plan=False))
+    return " ".join(filter(None, notes)) or None
 
 
 def _offer_note(payload: Payload) -> str | None:
@@ -1346,8 +1420,8 @@ def _offer_note(payload: Payload) -> str | None:
         except Unreadable as exc:
             found = [(f"the plan ({exc})", "")]
         plans += found
-        # A text under a `Not checked` line needs no note: the question says it itself.
-        if not found and not any(text for _, text in question.shown):
+        # A plan under a `Not checked` line needs no note: the question says it itself.
+        if not found and not any(n.casefold() == "plan" and text for n, text in question.shown):
             plans.append(("the plan, which the hook cannot find in the question or its files", ""))
     return _went_on(payload, plans, plan=True)
 
@@ -1396,16 +1470,14 @@ def _check_questions(payload: Payload) -> str | None:
 
 
 def refuse(payload: Payload, cwd: str) -> str | None:
-    """Why this offer, filing or plan report must not go on: its check has a finding."""
+    """Why this offer, filing or plan report must not go on as it is, or None."""
     command = payload.command
     if command is None:
         return _check_questions(payload)
     if reason := _refuse_report(payload, cwd):
         return reason
-    try:
-        texts = filings(command, payload.command_cwd or cwd)
-    except Unreadable:
-        return None  # A note after the command says so.
+    # A note after the command names a ticket that cannot be read.
+    texts, _ = filings(command, payload.command_cwd or cwd)
     rows = [(f"ticket {name!r}", *rest) for name, *rest in texts]
     if bad := _findings(_open_texts(payload, rows, True, plan=False)):
         return _refusal("This ticket filing", bad)

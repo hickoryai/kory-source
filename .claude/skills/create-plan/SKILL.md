@@ -49,8 +49,7 @@ Then ask one more question with the options `Mock it first` and
 flow, including a new flow on an existing screen. Recommend `Plan as written`
 only when it changes what already exists. On `Mock it first`, show a
 self-contained mock, iterate on it with the human, and fold the answers into the
-plan. The mock is the human's choice, never a gate. Without an answer, plan with
-your recommended picks and name them. These questions are not the
+plan. The mock is the human's choice, never a gate. These questions are not the
 handoff and never use its labels.
 
 ## Check the plan before the offer
@@ -108,10 +107,11 @@ handoff question, such as at a plan checkpoint.
 8. Write the request to a file and send it with `curl -d @<file>`, so that the
    hook can read it.
 
-The hook refuses the report only when it hides a finding of that check. After any
-other report it says what the line lacks. Do not hold a report or the work for an
-unfinished check: report `not checked`, go on, and correct the plan if the check
-finds something.
+The hook refuses the report when the line is missing, gives no reason for
+`not checked`, or is not what the check said, and when it cannot read a plan
+report. Correct the report and send it again. It sends a true `findings` or
+`not checked` line, so do not hold a report or the work for an unfinished check.
+Correct the plan if the check finds something later.
 
 ## Hand off
 
@@ -144,8 +144,10 @@ An explicit bounded request already decides the scope of one ticket and one PR
 in this repository. State assumptions and a brief plan. Do not ask the human to
 approve that same plan. The handoff is a structured choice, not a second review
 of the text. Offer it once, and not again after it is accepted. Offer it when the
-scope is broader than one PR. Choose an open product or architecture point yourself,
-record it and name it. Do not write application files during planning to
+scope is broader than one PR. Choose an open product detail yourself, record it and
+name it. A protected architecture choice, such as a redesign of a core system, needs
+the owner's approval: ask for it and plan the rest meanwhile. Do not write application
+files during planning to
 avoid the handoff, and do not change router authorization state.
 
 ## Authority

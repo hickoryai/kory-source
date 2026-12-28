@@ -57,8 +57,8 @@ repository's default branch.
    - Then request the re-review with Kory Source's `request_review` MCP tool or a
      separate PR comment that says only `@kory-source re-review`. Never push to get
      a review.
-   - Fix nits and clear bugs. Decide design feedback yourself, record the choice with
-     `put_decision` and name it in the report.
+   - Fix nits and clear bugs. Take design feedback to the user and go on with the
+     other findings meanwhile.
 4. **Merge on green required CI and the review bar**, both on this exact head.
    Read the gate reference again on the final head.
    - Start `scripts/wait-for-pr-feedback.sh --ship <n>` and act on its verdict
@@ -170,8 +170,8 @@ Contract and traps: [Waiting on a PR](references/ci-wait.md).
 
 A helper agent can run the fix loop. Give it the gate rule, the push rules, the
 one-summary rule and these stops: a finding that needs a design choice, a real
-test failure it cannot explain, and a rebase conflict. On those it reports to you
-and does not act. You decide them. They do not go to the user.
+test failure it cannot explain, and a rebase conflict. On those it reports and
+does not act.
 
 ## Several PRs
 

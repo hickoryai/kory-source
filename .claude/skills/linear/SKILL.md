@@ -21,7 +21,7 @@ CLI. If a host turned Linear off for this session, do not work around it. Say so
   linear issue create --assignee "$ASSIGNEE" --team <TEAM> --project "<project>" --title "<title>" --description "<what and why>"
   ```
 
-- Always give a project. When it is unclear, choose the closest one and say so. Projects belong to
+- Always give a project. Ask the user when it is unclear. Projects belong to
   teams, so list only the started projects of the ticket's team. Another team's
   project makes the create fail.
 

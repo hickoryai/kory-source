@@ -8,8 +8,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **Decision checks fail open.** The shared hook refuses a plan, a ticket or a plan report
-  only while its check has a finding. A missing, unfinished or failed check no longer holds
+- **Decision checks fail open.** The shared hook refuses a plan or a ticket
+  only while its check has a finding. A plan report still needs a true `Plan check:` line,
+  and `not checked` with a reason is one. A missing, unfinished or failed check no longer holds
   anything: the agent gets a note and goes on. The shared skills tell the agent to correct a
   conflict itself, to choose and record a point no decision covers, and to ask the owner only
   when no correction works. See `docs/shared-tooling.md`.

@@ -293,9 +293,7 @@ first. The `create-plan` skill has the steps. The report starts with a
 decisions were compared out of the total.
 
 A report to `/api/agent/report` is a plan when it has a `Plan to approve` heading or a
-`Plan check:` line. The hook refuses a plan report only when the last check of that exact
-text has a finding and the line does not say `findings`. After the send, a note tells the
-agent when
+`Plan check:` line. The hook refuses to let a plan report go out when
 
 - the line is missing above the plan, or says `not checked` with no reason;
 - the line, or its counts, are not what the last check of that exact text said, or it says
@@ -303,11 +301,13 @@ agent when
 - the report cannot be read, for example because the same command writes its file. Write
   the file first, then send it with `curl -d @<file>` in a command of its own.
 
-Any other report, such as "blocked" or "PR ready", is sent too. The hook cannot always tell
-whether a report is a plan, so its note starts with "If". The reader of a plan with neither
-mark must treat it as not checked. If the hook itself breaks, the report is sent. An older
-kory CLI gives the hook no check results, so there the line says `not checked` with that
-reason.
+**A true `findings` or `not checked: <reason>` line is sent**, so that the plan can reach
+the owner. Any other report, such as "blocked" or "PR ready", is sent too. When the hook
+cannot tell whether a report is a plan, it adds a note after the send that starts with
+"If". A plan with neither mark is therefore sent, and its reader must treat it as not
+checked. If the hook itself breaks, the report is sent. An older kory CLI gives the hook no
+check results, so there it sends only `not checked` with a reason, and refuses `clean` and
+`findings`.
 
 **Who answers.** The coding agent that wrote the plan or ticket compares it with the saved
 decisions itself, in its own session. The check needs no separate judge, helper or delegate,
