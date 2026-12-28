@@ -40,7 +40,7 @@ from mira.delta_scope import (
     scrub_walkthrough,
     strip_description_completeness,
 )
-from mira.exceptions import ResponseParseError
+from mira.exceptions import ResponseParseError, ReviewTurnTimeout
 from mira.index.context import ProviderSourceFetcher
 from mira.index.manifests import _is_lockfile_path, is_manifest
 from mira.index.store import IndexStore
@@ -1091,19 +1091,24 @@ class ReviewEngine:
                     repo_tree=list(self._agentic_repo_tree),
                 )
 
-        security_task = _asyncio.create_task(
-            security_review_pass(
-                self.llm,
-                filtered,
-                _security_relevant_files(filtered),
-                pr_title,
-                security_llm=self.security_llm,
-                agentic_executor_factory=_security_executor_factory,
-                incremental=incremental,
-            )
-            if self.config.review.security_pass
-            else _asyncio.sleep(0, result=[])
-        )
+        async def _run_security_pass() -> list[ReviewComment] | ReviewTurnTimeout:
+            if not self.config.review.security_pass:
+                return []
+            try:
+                return await security_review_pass(
+                    self.llm,
+                    filtered,
+                    _security_relevant_files(filtered),
+                    pr_title,
+                    security_llm=self.security_llm,
+                    agentic_executor_factory=_security_executor_factory,
+                    incremental=incremental,
+                )
+            except ReviewTurnTimeout as exc:
+                # Finish the parallel passes so their answers are available after requeue.
+                return exc
+
+        security_task = _asyncio.create_task(_run_security_pass())
 
         # Dependency-overlap pass: only when the PR touches a manifest file, so
         # most PRs pay nothing. When it does, fetch the repo's existing package
@@ -1186,6 +1191,8 @@ class ReviewEngine:
             ),
         )
 
+        if isinstance(security_comments, ReviewTurnTimeout):
+            raise security_comments
         all_comments: list[ReviewComment] = []
         all_key_issues: list[KeyIssue] = []
         summaries: list[str] = []

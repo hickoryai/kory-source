@@ -257,19 +257,30 @@ async def security_review_pass(
         budget,
     )
     sem = asyncio.Semaphore(load_config().review.max_concurrent_chunks)
+    timeout: ReviewTurnTimeout | None = None
 
     async def _bounded(chunk_files_list: list) -> list[ReviewComment]:
+        nonlocal timeout
         async with sem:
-            return await _security_scan_once(
-                sec_llm,
-                llm,
-                chunk_files_list,
-                pr_title,
-                executor=agentic_executor_factory() if agentic_executor_factory else None,
-                incremental=incremental,
-            )
+            if timeout is not None:
+                return []
+            try:
+                return await _security_scan_once(
+                    sec_llm,
+                    llm,
+                    chunk_files_list,
+                    pr_title,
+                    executor=agentic_executor_factory() if agentic_executor_factory else None,
+                    incremental=incremental,
+                )
+            except ReviewTurnTimeout as exc:
+                timeout = timeout or exc
+                return []
 
+    # Let active calls finish and save their answers before returning to the queue.
     results = await asyncio.gather(*[_bounded(c.files) for c in chunks])
+    if timeout is not None:
+        raise timeout
     return [c for chunk_comments in results for c in chunk_comments]
 
 

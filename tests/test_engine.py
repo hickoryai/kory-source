@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 from types import SimpleNamespace
@@ -2583,6 +2584,51 @@ class TestAgenticSecurityPass(TestAgenticToolsOnIndexedRepos):
         main_llm.complete_with_tools.assert_called_once()
         assert len(out) == 1
         assert out[0].source_pass == "security"
+
+    @pytest.mark.asyncio
+    async def test_security_timeout_drains_active_chunks_before_propagating(self, monkeypatch):
+        from mira.core import passes
+        from mira.exceptions import ReviewTurnTimeout
+
+        files = [_empty_filediff(path) for path in ("timeout.py", "active.py", "queued.py")]
+        config = MiraConfig()
+        config.review.max_concurrent_chunks = 2
+        monkeypatch.setattr(passes, "load_config", lambda: config)
+        monkeypatch.setattr(
+            "mira.core.chunker.chunk_files",
+            lambda *args, **kwargs: [SimpleNamespace(files=[file]) for file in files],
+        )
+        active = asyncio.Event()
+        timed_out = asyncio.Event()
+        finish_active = asyncio.Event()
+        finished = asyncio.Event()
+        called = []
+
+        async def scan(_sec_llm, _fallback_llm, chunk, _title, **_kwargs):
+            path = chunk[0].path
+            called.append(path)
+            if path == "timeout.py":
+                await active.wait()
+                timed_out.set()
+                raise ReviewTurnTimeout("kory_timeout", seconds=1)
+            active.set()
+            await finish_active.wait()
+            finished.set()
+            return []
+
+        monkeypatch.setattr(passes, "_security_scan_once", scan)
+        llm = MagicMock(spec=LLMProvider)
+        task = asyncio.create_task(passes.security_review_pass(llm, files, files, security_llm=llm))
+        try:
+            await asyncio.wait_for(timed_out.wait(), timeout=2)
+            assert not task.done()
+        finally:
+            finish_active.set()
+        with pytest.raises(ReviewTurnTimeout) as error:
+            await asyncio.wait_for(task, timeout=2)
+        assert error.value.code == "kory_timeout"
+        assert finished.is_set()
+        assert called == ["timeout.py", "active.py"]
 
 
 class TestReviewProgressMerge:
