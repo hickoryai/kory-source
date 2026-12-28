@@ -302,7 +302,7 @@ class SharedToolingJobs:
         )
 
     def finished_state(self, job: dict) -> str:
-        """``current``, ``not_installed`` or ``archived`` when a session has nothing to do."""
+        """Why a session has nothing to do: current, not_installed or archived. Else ""."""
         try:
             installed = installed_version(self.reader, job["repository"])
         except GitReadError:
