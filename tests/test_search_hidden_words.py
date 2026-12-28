@@ -8,14 +8,16 @@ is a leak. Every person and phrase here is synthetic.
 from __future__ import annotations
 
 import random
+import threading
 import time
-from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 
 import pytest
 
-from mira.registry import Actor, readable_words, search_rank, search_words, wording
-from mira.registry.db import RegistryDB
+from mira.registry import Actor, readable_words, search_rank, search_words, side_reads, wording
+from mira.registry.db import DecisionSearchTimeout, RegistryDB
 from mira.registry.prompt import search_approved
 from mira.registry.question_judgments import COUNTED
 from mira.registry.review_decisions import _DecisionReads
@@ -283,7 +285,7 @@ def test_one_readers_answer_is_never_given_to_another(make):
     for viewer, titles in [(typist, ["Gauge B", "Kept"]), (OTHER, []), (NOBODY, [])] * 2:
         assert sorted(ranked(reg, "zeppelin", viewer)[0]) == titles
     # Whoever typed the words has an answer apart from everyone else's.
-    assert set(kept(reg).own) == {(typist.identities, "dec_000000000001")}
+    assert set(kept(reg).own) == {((typist.identities, typist.is_agent), "dec_000000000001")}
     answers = {entry[2] for entry in kept(reg).shared.values()}
     assert "zeppelin" in repr(kept(reg).own) and "zeppelin" not in repr(answers)
 
@@ -442,6 +444,255 @@ def test_a_started_server_has_checked_every_record(make, monkeypatch):
         for query in ("zeppelin", "gauge release", "filler 7"):
             assert ranked(reg, query, viewer, limit=200)[0]
     assert not seen
+
+
+def own_answers_made(monkeypatch) -> list[str]:
+    """The ids that a search has to work out a reader's own answer for."""
+    made: list[str] = []
+    answer = readable_words._answer
+
+    def spy(redactor, info):
+        if redactor.viewer != NOBODY:
+            made.append(info.id)
+        return answer(redactor, info)
+
+    monkeypatch.setattr(readable_words, "_answer", spy)
+    return made
+
+
+AGENT_OF_TYPIST = Viewer(frozenset({TYPIST}), is_agent=True)
+
+
+def test_a_started_server_has_the_answers_of_those_whose_words_are_quoted(make, monkeypatch):
+    """Their first search on a topic made each one, in no logged step (HAI-16766)."""
+    reg = make([*((f"Gauge {i}", "So {said}.") for i in range(5)), ("Gauge B", "Plain.")])
+    readable_words.warm(reg.db)
+    who = (AGENT_OF_TYPIST.identities, True)
+    assert set(kept(reg).own) == {(who, f"dec_{i:012x}") for i in range(1, 6)}
+    made = own_answers_made(monkeypatch)
+    got = {v: ranked(reg, "gauge zeppelin", v) for v in (AGENT_OF_TYPIST, OTHER, NOBODY)}
+    assert not made
+    # The same answers as a server that prepared none.
+    readable_words._KEPT.clear()
+    assert got == {v: ranked(reg, "gauge zeppelin", v) for v in got}
+    assert len(made) == 5
+    # Nobody else is given them.
+    assert "zeppelin" not in repr([e[2] for e in kept(reg).shared.values()])
+    assert ranked(reg, "zeppelin", OTHER)[0] == []
+
+
+def test_preparing_answers_pushes_out_none_that_a_search_made(make, monkeypatch):
+    reg = make([(f"Gauge {i}", "So {said}.") for i in range(6)])
+    monkeypatch.setattr(readable_words, "KEPT_OWN", 4)
+    typist = READERS["typist"]
+    readable_words.Reader(reg.db, typist).words([f"dec_{i:012x}" for i in (1, 2, 3)])
+    searched = set(kept(reg).own)
+    readable_words.warm(reg.db)
+    newest = ((AGENT_OF_TYPIST.identities, True), "dec_000000000006")
+    assert len(searched) == 3 and set(kept(reg).own) == {*searched, newest}
+    # Full: a second pass checks those again and adds none.
+    readable_words.warm(reg.db)
+    assert set(kept(reg).own) == {*searched, newest}
+
+
+def before_prepared_answers_are_kept(monkeypatch, act) -> list[int]:
+    """Run ``act`` once, after the startup pass made answers and before it stores them."""
+    prepare, own, ran = readable_words.Reader.prepare, readable_words.Reader._own, []
+    preparing: list[int] = []
+
+    def watched(self, *args):
+        preparing.append(1)
+        prepare(self, *args)
+        preparing.clear()
+
+    def race(self, *args):
+        made = own(self, *args)
+        if preparing and not ran:
+            ran.append(1)
+            assert readable_words._LOCK.acquire(blocking=False), "held over reads"
+            readable_words._LOCK.release()
+            act()
+        return made
+
+    monkeypatch.setattr(readable_words.Reader, "prepare", watched)
+    monkeypatch.setattr(readable_words.Reader, "_own", race)
+    return ran
+
+
+def test_a_search_that_takes_the_last_room_keeps_its_answers(make, monkeypatch):
+    """The search runs after the startup pass counted the room and before it stores."""
+    reg = make([(f"Gauge {i}", "So {said}.") for i in range(6)])
+    monkeypatch.setattr(readable_words, "KEPT_OWN", 3)
+    typist, ids = READERS["typist"], [f"dec_{i:012x}" for i in (1, 2, 3)]
+    ran = before_prepared_answers_are_kept(
+        monkeypatch, lambda: readable_words.Reader(reg.db, typist).words(ids)
+    )
+    readable_words.warm(reg.db)
+    assert ran
+    assert set(kept(reg).own) == {((typist.identities, typist.is_agent), i) for i in ids}
+
+
+def test_the_newest_answers_get_the_room_a_search_leaves(make, monkeypatch):
+    """Whoever's words they hold: one person's older answer never goes before another's."""
+    reg = make([("Gauge 1", "So {said}."), ("Gauge 2", f"So {ELSE}."), ("Gauge 3", "So {said}.")])
+    sam = "sam@example.com"
+    add(reg, 9, "Kept too", ELSE, wording_source=HAND_TYPED, typed_by=sam)
+    monkeypatch.setattr(readable_words, "KEPT_OWN", 3)
+    typist = READERS["typist"]
+    ran = before_prepared_answers_are_kept(
+        monkeypatch, lambda: readable_words.Reader(reg.db, typist).words(["dec_000000000001"])
+    )
+    readable_words.warm(reg.db)
+    assert ran
+    assert set(kept(reg).own) == {
+        ((typist.identities, False), "dec_000000000001"),
+        ((frozenset({sam}), True), "dec_000000000002"),
+        ((AGENT_OF_TYPIST.identities, True), "dec_000000000003"),
+    }
+
+
+@pytest.mark.parametrize("again", [False, True], ids=["first pass", "later pass"])
+def test_a_newer_answer_that_a_search_made_is_not_replaced(make, monkeypatch, again):
+    reg = make([("Gauge A", "So {said}."), ("Gauge B", "So {said}.")])
+    first = "dec_000000000001"
+    if again:
+        readable_words.warm(reg.db)
+        reg._write({**reg.get(first), "body": f"Once, {SAID}."})
+
+    def edit_and_search():
+        reg._write({**reg.get(first), "body": f"Now with a walrus, {SAID}."})
+        assert ranked(reg, "walrus", AGENT_OF_TYPIST)[0] == ["Gauge A"]
+        newer.append(kept(reg).own[(AGENT_OF_TYPIST.identities, True), first])
+
+    newer: list[tuple] = []
+
+    def elsewhere():
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(edit_and_search).result(timeout=30)
+
+    before_prepared_answers_are_kept(monkeypatch, elsewhere)
+    readable_words.warm(reg.db)
+    assert newer and kept(reg).own[(AGENT_OF_TYPIST.identities, True), first] is newer[0]
+    made = own_answers_made(monkeypatch)
+    assert ranked(reg, "walrus", AGENT_OF_TYPIST)[0] == ["Gauge A"]
+    assert not made
+
+
+def test_the_startup_pass_reads_no_more_for_more_people(make, monkeypatch):
+    """One read of the stamps and one of the texts, however many people it prepares for."""
+    people = [f"person{i}@example.com" for i in range(5)]
+    said = [f"always keep the {w} lantern beside {w} kettles" for w in ("red", "tin", "old", "big")]
+    said.append("never lend the narrow ladder to passing travellers")
+    counts, reads = [], []
+    execute = RegistryDB.execute
+
+    def watched(self, sql, params=()):
+        if "alternatives FROM registry_decisions" in sql or " quote, section FROM" in sql:
+            reads.append("text")
+        elif "WITH links AS MATERIALIZED" in sql:
+            reads.append("stamp")
+        return execute(self, sql, params)
+
+    for owners in (1, 5):
+        # The last record holds the words of two people when there are more than one.
+        rows = [(f"Gauge {i}", f"So {said[i % owners]}.") for i in range(5)]
+        rows.append(("Gauge Q", f"So {said[0]}. And {said[owners - 1]}."))
+        reg = make(rows)
+        for i in range(owners):
+            typed = {"wording_source": HAND_TYPED, "typed_by": people[i]}
+            add(reg, 20 + i, f"Kept {i}", said[i], **typed)
+        monkeypatch.setattr(RegistryDB, "execute", watched)
+        for state in ("nothing kept", "shared kept", "older wording"):
+            if state == "shared kept":
+                kept(reg).own.clear()
+            if state == "older wording":
+                # Private wording that none of them holds: the kept answers are looked at again.
+                typed = {"wording_source": HAND_TYPED, "typed_by": people[0]}
+                add(reg, 30, "Kept last", "every harbour pilot whistles before dawn", **typed)
+            reads.clear()
+            readable_words.warm(reg.db)
+            counts.append(sorted(reads))
+            assert len(kept(reg).own) == (6 if owners == 1 else 7)
+        monkeypatch.setattr(RegistryDB, "execute", execute)
+        prepared = {key: entry[2] for key, entry in kept(reg).own.items()}
+        readable_words._KEPT.clear()
+        for ((who, agent), object_id), words in prepared.items():
+            fresh = readable_words.Reader(reg.db, Viewer(who, is_agent=agent)).words([object_id])
+            assert fresh == {object_id: words}
+    assert counts[:3] == counts[3:]
+
+
+def test_preparing_looks_up_only_each_persons_own_decisions(make, monkeypatch):
+    """Copying the batch's texts for each person grows with people times decisions."""
+    reg = make([(f"Gauge {i}", "So {said}.") for i in range(4)])
+    own, asked = readable_words.Reader._own, []
+
+    class LookupOnly:
+        def __init__(self, infos):
+            self.infos = infos
+
+        def __contains__(self, object_id):
+            return object_id in self.infos
+
+        def __getitem__(self, object_id):
+            return self.infos[object_id]
+
+        def get(self, object_id):
+            asked.append(object_id)
+            return self.infos.get(object_id)
+
+    monkeypatch.setattr(
+        readable_words.Reader,
+        "_own",
+        lambda self, known, infos, stamps: own(self, known, LookupOnly(infos), stamps),
+    )
+    readable_words.warm(reg.db)
+    # Not the fifth, which nobody quotes.
+    assert sorted(asked) == [f"dec_{i:012x}" for i in range(1, 5)]
+    assert len(kept(reg).own) == 4
+
+
+def test_searches_push_out_prepared_answers_first(make, monkeypatch):
+    reg = make([(f"Gauge {i}", "So {said}.") for i in range(6)])
+    monkeypatch.setattr(readable_words, "KEPT_OWN", 4)
+    typist = READERS["typist"]
+    readable_words.Reader(reg.db, typist).words(["dec_000000000001", "dec_000000000002"])
+    searched = set(kept(reg).own)
+    readable_words.warm(reg.db)
+    assert len(kept(reg).own) == 4
+    readable_words.Reader(reg.db, typist).words(["dec_000000000003", "dec_000000000004"])
+    assert len(kept(reg).own) == 4 and searched < set(kept(reg).own)
+
+
+def test_a_prepared_answer_is_made_again_after_a_change(make, monkeypatch):
+    reg = make([("Gauge A", "So {said}."), ("Gauge B", "So {said}.")])
+    readable_words.warm(reg.db)
+    row = reg.get("dec_000000000001")
+    reg._write({**row, "body": f"Now with a walrus, {SAID}."})
+    made = own_answers_made(monkeypatch)
+    assert ranked(reg, "walrus", AGENT_OF_TYPIST)[0] == ["Gauge A"]
+    assert set(made) <= {"dec_000000000001"} and made
+
+
+def test_a_started_server_prepares_as_many_answers_as_it_keeps(make, monkeypatch):
+    """Any other limit in the startup query leaves decisions for each search to read."""
+    # It was 100,000 when there were 130,000 decisions.
+    assert readable_words.KEPT_SHARED == 300_000
+    reg = make([(f"Gauge {i}", "Plain.") for i in range(6)])
+    rows = reg.db.execute("SELECT id FROM registry_decisions ORDER BY created_at DESC")
+    newest = [row[0] for row in rows]
+    asked: list[str] = []
+    shared = readable_words.Reader._shared
+
+    def spy(self, ids):
+        asked.extend(ids)
+        return shared(self, ids)
+
+    monkeypatch.setattr(readable_words.Reader, "_shared", spy)
+    monkeypatch.setattr(readable_words, "KEPT_SHARED", 4)
+    readable_words.warm(reg.db)
+    assert len(newest) == 7 and asked == newest[:4]
+    assert set(kept(reg).shared) == set(newest[:4])
 
 
 def test_the_background_check_notices_a_change_between_batches(make, monkeypatch):
@@ -814,3 +1065,253 @@ def test_a_reviews_judge_keeps_its_rows_and_order(make):
     # The prompt's search needs every word, so it finds none, as before.
     assert judged(reg, "gauge zeppelin") == (["Gauge B", "Gauge C", "Gauge A"], [])
     assert judged(reg, "gauge") == (["Gauge C", "Gauge B", "Gauge A"],) * 2
+
+
+@pytest.fixture
+def wide(make, monkeypatch):
+    """A registry whose searches make side reads, however few decisions match."""
+    reg = make([("Gauge B", "So {said}."), ("Gauge A", "Plain."), *FILLER])
+    if not reg.db.postgres:
+        pytest.skip("only PostgreSQL shares snapshots")
+    monkeypatch.setattr(readable_words, "_AHEAD_MIN", 1)
+    monkeypatch.setattr(search_words, "_DETAILS", 40)
+    return reg
+
+
+def answers(reg: Registry) -> dict:
+    return {
+        (query, name): ranked(reg, query, viewer, limit=50)
+        for query in ("gauge zeppelin", "filler gauge")
+        for name, viewer in READERS.items()
+    }
+
+
+def test_a_wide_search_reads_stamps_and_words_at_the_same_time(wide, monkeypatch):
+    """HAI-16745: one after the other, they took half of a wide search."""
+    monkeypatch.setattr(readable_words, "_AHEAD_MIN", 10_000)
+    monkeypatch.setattr(search_words, "_DETAILS", 10_000)
+    expected = answers(wide)
+    monkeypatch.setattr(readable_words, "_AHEAD_MIN", 100)
+    monkeypatch.setattr(search_words, "_DETAILS", 100)
+    batch, stamps = search_words._batch, wording.text_stamps
+    # Two halves of the stamps and the first words: each waits until all three have begun.
+    together, stamped, own = threading.Barrier(3, timeout=20), [], []
+
+    def text_stamps(db, ids):
+        if len(stamped) < 2:
+            stamped.append(db)
+            together.wait()
+        return stamps(db, ids)
+
+    def words(db, *args, **options):
+        if not own:
+            own.append(db)
+            together.wait()
+        return batch(db, *args, **options)
+
+    monkeypatch.setattr(wording, "text_stamps", text_stamps)
+    monkeypatch.setattr(search_words, "_batch", words)
+    assert ranked(wide, "filler gauge", OTHER, limit=50) == expected["filler gauge", "someone else"]
+    assert len({id(db) for db in (*stamped, *own)}) == 3
+    assert answers(wide) == expected
+
+
+def test_side_reads_see_the_searchs_own_snapshot(wide):
+    """A save between two reads must not give an old answer a new stamp."""
+
+    def bodies(db):
+        return db.execute("SELECT id, body FROM registry_decisions ORDER BY id")
+
+    with wide.db.reader(deadline=time.monotonic() + 30) as db, db.transaction(snapshot=True):
+        ids = [row[0] for row in bodies(db)]
+        before = bodies(db), wording.text_stamps(db, ids)
+        used, began, go = [], threading.Event(), threading.Event()
+
+        def read(other):
+            used.append(other)
+            began.set()
+            assert go.wait(20)
+            return bodies(other), wording.text_stamps(other, ids)
+
+        with side_reads.SideReads(db) as side:
+            result = side.begin(read)
+            try:
+                assert began.wait(20)
+                wide.db.execute(
+                    "UPDATE registry_decisions SET body = 'New.' WHERE title = 'Gauge B'"
+                )
+            finally:
+                go.set()
+            assert result() == before
+        assert used != [db]
+    assert wording.text_stamps(wide.db, ids) != before[1]
+
+
+@pytest.mark.parametrize("trouble", ["no connection", "no thread"])
+def test_a_search_answers_when_side_reads_cannot_run(wide, monkeypatch, trouble):
+    expected = answers(wide)
+    if trouble == "no connection":
+
+        def refused(self):
+            def beside():
+                raise OSError("too many connections")
+
+            return beside
+
+        monkeypatch.setattr(RegistryDB, "share_snapshot", refused)
+        assert answers(wide) == expected
+        return
+    with ThreadPoolExecutor(1) as busy:
+        done = threading.Event()
+        busy.submit(done.wait, 60)
+        monkeypatch.setattr(side_reads, "_pool", busy)
+        try:
+            assert answers(wide) == expected
+        finally:
+            done.set()
+
+
+def test_a_search_waits_for_a_side_read_only_until_its_deadline(wide):
+    began, go = threading.Event(), threading.Event()
+
+    def stuck(db):
+        began.set()
+        go.wait(60)
+
+    try:
+        with wide.db.reader(deadline=time.monotonic() + 2) as db, db.transaction(snapshot=True):
+            result = side_reads.SideReads(db).begin(stuck)
+            assert began.wait(20)
+            with pytest.raises(DecisionSearchTimeout):
+                result()
+            assert not go.is_set()
+    finally:
+        go.set()
+
+
+def test_the_log_times_each_read_where_it_runs(wide, monkeypatch):
+    """As before side reads, ``words`` and ``stamps`` are what the statements took."""
+    part, active, scopes, reads = search_words.Timer.part, threading.local(), [], []
+
+    @contextmanager
+    def scoped(self, name):
+        scopes.append(scope := (name, object()))
+        active.scope = scope
+        try:
+            with part(self, name):
+                yield
+        finally:
+            active.scope = None
+
+    def seen(name, read):
+        def wrapped(*args, **options):
+            reads.append((name, getattr(active, "scope", None), threading.current_thread().name))
+            return read(*args, **options)
+
+        return wrapped
+
+    monkeypatch.setattr(search_words.Timer, "part", scoped)
+    monkeypatch.setattr(search_words, "_batch", seen("words", search_words._batch))
+    monkeypatch.setattr(wording, "text_stamps", seen("stamps", wording.text_stamps))
+    ranked(wide, "filler gauge", OTHER, limit=50)
+    for kind in ("words", "stamps"):
+        mine = [(scope, thread) for name, scope, thread in reads if name == kind]
+        assert len(mine) > 1
+        # Each read has a scope of its own, and there is no other scope of its name.
+        assert {scope for scope, _ in mine} == {scope for scope in scopes if scope[0] == kind}
+        assert len({scope for scope, _ in mine}) == len(mine)
+        assert any(thread.startswith("search-side") for _, thread in mine)
+
+
+def test_a_late_side_read_frees_the_slot_it_took(wide, monkeypatch):
+    first, second = threading.Semaphore(1), threading.Semaphore(0)
+    began, go = threading.Event(), threading.Event()
+
+    def read(db):
+        began.set()
+        return go.wait(20)
+
+    monkeypatch.setattr(side_reads, "_free", first)
+    with (
+        wide.db.reader(deadline=time.monotonic() + 30) as db,
+        db.transaction(snapshot=True),
+        side_reads.SideReads(db) as side,
+    ):
+        result = side.begin(read)
+        try:
+            assert began.wait(20)
+            monkeypatch.setattr(side_reads, "_free", second)
+        finally:
+            go.set()
+        assert result()
+    assert first.acquire(timeout=20)
+    assert not second.acquire(blocking=False)
+
+
+def test_a_side_reads_own_timeout_ends_the_search(wide):
+    def late(db):
+        raise DecisionSearchTimeout()
+
+    with wide.db.reader(deadline=time.monotonic() + 30) as db, db.transaction(snapshot=True):
+        result = side_reads.SideReads(db).begin(late)
+        with pytest.raises(DecisionSearchTimeout):
+            result()
+
+
+def test_a_read_that_finds_no_free_thread_is_not_queued(wide, monkeypatch):
+    expected = answers(wide)
+    monkeypatch.setattr(side_reads, "_free", threading.Semaphore(0))
+    for owner, name in ((RegistryDB, "share_snapshot"), (side_reads._pool, "submit")):
+        monkeypatch.setattr(owner, name, lambda *a, name=name: pytest.fail(name))
+    assert answers(wide) == expected
+
+
+def test_a_failed_search_leaves_no_side_read_behind(wide, monkeypatch):
+    """A read that starts after its search ended could not join the snapshot."""
+    slots = threading.Semaphore(4)
+    monkeypatch.setattr(side_reads, "_free", slots)
+    opened, share = [], RegistryDB.share_snapshot
+
+    def counted(self):
+        beside = share(self)
+
+        def opening():
+            opened.append(self)
+            return beside()
+
+        return opening
+
+    def broken(db, *args, **options):
+        raise RuntimeError("first words")
+
+    monkeypatch.setattr(RegistryDB, "share_snapshot", counted)
+    monkeypatch.setattr(search_words, "_batch", broken)
+    done = threading.Event()
+    with ThreadPoolExecutor(1) as busy:
+        busy.submit(done.wait, 60)
+        monkeypatch.setattr(side_reads, "_pool", busy)
+        try:
+            with pytest.raises(RuntimeError, match="first words"):
+                ranked(wide, "filler gauge", OTHER, limit=50)
+            # The search handed reads over, and gave every slot back.
+            assert busy._work_queue.qsize() > 0
+            assert slots._value == 4
+        finally:
+            done.set()
+    assert opened == []
+
+
+def test_a_user_who_may_not_share_a_snapshot_still_gets_answers(wide, monkeypatch):
+    expected = answers(wide)
+    execute, asked = RegistryDB.execute, []
+
+    def refused(self, sql, params=()):
+        assert "SELECT pg_export_snapshot" not in sql
+        if "has_function_privilege" in sql:
+            asked.append(execute(self, sql, params))
+            return [(False,)]
+        return execute(self, sql, params)
+
+    monkeypatch.setattr(RegistryDB, "execute", refused)
+    assert answers(wide) == expected
+    assert asked and all(rows == [(True,)] for rows in asked)

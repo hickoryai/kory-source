@@ -493,6 +493,7 @@ class Ship:
         )
         assert not list(self.tmp.iterdir()), "scratch folders must not stay behind"
         self.calls = Path(f"{self.state_file}.log").read_text()
+        self.basis = re.findall(r"outage waiver (head=\S+ basis=\S+)\n", done.stderr)
         return done
 
     def wait(self, shell: str, *args: str, polls: int = 1, **env: str) -> str:
@@ -791,6 +792,100 @@ def test_only_a_ship_can_waive_a_review_and_only_in_a_confirmed_outage(shell, sh
     assert ship.wait(shell, "--ship", "7", **down).startswith("FEEDBACK outage-draft ")
 
 
+# Like the helper of a Kory Code install: it knows the declaration and leaves the
+# rest to the shared helper. Each `declared` call takes the next answer.
+DECLARING = """import os, runpy, sys
+from pathlib import Path
+answers = Path(os.environ["DECLARED"])
+now, *later = answers.read_text().split(",")
+command = sys.argv[1]
+if command == "declared":
+    if later:
+        answers.write_text(",".join(later))
+    print(now, end="\\n" if now else "")
+    sys.exit(0 if now else 1)
+if command == "probe" and now and "KORY_CODE_RELAY_PORT" in os.environ:
+    sys.exit(0)
+if command == "authorize":
+    sys.exit(0)
+runpy.run_path(str(Path(__file__).with_name("shared.py")), run_name="__main__")
+"""
+DECLARED_AT = "2026-01-02T03:04:05.678Z"
+
+
+@pytest.fixture
+def declare(ship, tmp_path):
+    """Install a Kory Code release. The result sets the `declared` answers of one run."""
+    support = tmp_path / "kory-code/relay/current/skills/ship-pr/support"
+    shutil.copytree(SHIP / "support", support, ignore=shutil.ignore_patterns("__pycache__"))
+    (support / HELPERS[2]).rename(support / "shared.py")
+    (support / HELPERS[2]).write_text(DECLARING)
+
+    def answers(*times: str) -> dict[str, str]:
+        (tmp_path / "declared").write_text(",".join(times))
+        return {
+            "KORY_CODE_ROOT": str(tmp_path / "kory-code"),
+            "KORY_CODE_SESSION_ID": "s",
+            "KORY_CODE_RELAY_PORT": "1",
+            "DECLARED": str(tmp_path / "declared"),
+        }
+
+    return answers
+
+
+def test_a_declared_outage_waives_the_gate_in_the_usual_words(shell, ship, declare):
+    line = ship.wait(shell, "--ship", "7", **declare(DECLARED_AT))
+    assert line.endswith(f"head={ship.head} bar=outage-waiver")
+    assert f"{ship.head} was skipped because Kory Source was down at " in ship.calls
+    assert ship.calls.count("pr comment") == 1
+    assert DECLARED_AT not in ship.calls
+    # The merge step reads this, so a declaration that ends later still stops the merge.
+    assert ship.basis == [f"head={ship.head} basis=declared"]
+
+    ship.state["heads"] = [f"OPEN {ship.head} true"]
+    line = ship.wait(shell, "--ship", "7", **declare(DECLARED_AT))
+    assert line.startswith("FEEDBACK outage-draft ")
+    assert "pr comment" not in ship.calls
+
+
+def test_a_declaration_that_starts_before_the_probe_is_not_a_service_failure(shell, ship, declare):
+    # It starts after the first `declared` and ends before the next one.
+    line = ship.wait(shell, "--ship", "7", polls=2, **declare("", DECLARED_AT, ""))
+    assert "outage" not in line
+    assert "pr comment" not in ship.calls
+
+
+@pytest.mark.parametrize("draft", ["false", "true"])
+def test_a_declaration_that_ends_between_passes_keeps_the_ship_waiting(shell, ship, declare, draft):
+    ship.state["heads"] = [f"OPEN {ship.head} {draft}"]
+    line = ship.wait(shell, "--ship", "7", polls=2, **declare(DECLARED_AT, ""))
+    assert line.startswith("FEEDBACK waiting-for-kory ")
+    assert "pr comment" not in ship.calls and not ship.basis
+
+
+def test_without_a_declaration_the_other_outages_keep_their_words(shell, ship, declare):
+    assert ship.wait(shell, "--ship", "7", **declare("")).startswith("FEEDBACK waiting-for-kory ")
+    line = ship.wait(shell, "--ship", "7", **declare(""), KORY_SOURCE_URL=_dead_service())
+    assert line.endswith(f"head={ship.head} bar=outage-waiver")
+    assert f"{ship.head} was skipped because Kory Source was down at " in ship.calls
+    assert ship.basis == [f"head={ship.head} basis=down"]
+    ship.state["fleet"] = _fleet(_pull(), _pull(), _pull())
+    line = ship.wait(shell, "--ship", "7", **declare(""))
+    assert line.endswith(f"head={ship.head} bar=outage-waiver")
+    assert f"{ship.head} was skipped because Kory Source reviews had stalled at " in ship.calls
+    assert ship.basis == [f"head={ship.head} basis=stalled"]
+
+
+def test_a_declared_outage_still_needs_a_ship_green_ci_and_no_blocker(shell, ship, declare):
+    assert ship.wait(shell, "7", **declare(DECLARED_AT)).startswith("FEEDBACK waiting-for-kory ")
+    ship.state["checks"] = [{"bucket": "pending"}]
+    assert ship.wait(shell, "--ship", "7", **declare(DECLARED_AT)).startswith("FEEDBACK none ")
+    ship.state["checks"] = [{"bucket": "pass"}]
+    ship.state["comments"] = [ship.finding("🛑 Blocker — must fix before merge", role="opinion")]
+    assert ship.wait(shell, "--ship", "7", **declare(DECLARED_AT)).startswith("FEEDBACK kory ")
+    assert "pr comment" not in ship.calls
+
+
 def _ago(minutes: float) -> str:
     at = datetime.now(timezone.utc) - timedelta(minutes=minutes)  # noqa: UP017
     return at.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1010,6 +1105,35 @@ python3() { echo "report $3"; }
         assert said == want, (heads, api)
 
 
+@pytest.mark.parametrize("page", ["SKILL.md", "references/kory-source-gate.md"])
+def test_an_ended_declaration_stops_the_merge_command(shell, tmp_path, page):
+    text = (SHIP / page).read_text()
+    assert "line from an earlier run does not" in " ".join(text.split())
+    blocks = re.findall(r"```bash\n(.*?)```", text, re.S)
+    (merge,) = (b for b in blocks if '_ship_outage.py" declared' in b)
+    if page == "SKILL.md":
+        # In reading order: the preflight alone, the guarded merge, then the plain one.
+        (preflight,) = (b for b in blocks if "ship-target.sh" in b)
+        assert "gh pr merge" not in preflight
+        merges = [b for b in blocks if "gh pr merge" in b]
+        assert len(merges) == 2 and merges[0] == merge
+        guarded = text.index("`basis=declared`, or with no such line:**")
+        plain = text.index(
+            "For `bar=kory`, or an outage waiver with `basis=down` or `basis=stalled`:**"
+        )
+        assert text.index(preflight) < guarded < text.index(merge) < plain
+    merge = merge.replace("<support>", "a support")
+    for name in set(re.findall(r"<[^>]+>", merge)):
+        merge = merge.replace(name, "x")
+    for code, merged in ((0, ["merged"]), (1, [])):
+        stubs = f'python3() {{ echo "$#|$1|$2"; return {code}; }}\ngh() {{ echo merged; }}\n'
+        done = subprocess.run(
+            [shell, "-c", stubs + merge], capture_output=True, text=True, env=_env(tmp_path)
+        )
+        helper = "2|a support/kory_source_ship_outage.py|declared"
+        assert done.stdout.splitlines() == [helper, *merged], done.stderr
+
+
 def test_a_push_after_a_complete_verdict_needs_a_new_verdict():
     page = " ".join((SHIP / "references/kory-source-gate.md").read_text().split())
     assert "that verdict no longer holds. Start the waiter again" in page
@@ -1151,3 +1275,27 @@ def test_a_named_model_outranks_the_plain_agent_label():
             given = json.dumps({"mode": "review", "registry": "ok", "rows": rows})
             run = {"input": given, "capture_output": True, "text": True}
             assert shown in subprocess.run(["node", script], **run).stdout, (verdict, choosers)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        *(f".claude/skills/{name}/SKILL.md" for name in ("create-plan", "implement-work")),
+        *(f".claude/skills/{name}/SKILL.md" for name in ("investigate", "review-work")),
+        *(f".claude/skills/{name}/SKILL.md" for name in ("integrate-plan", "finalize-pr")),
+        ".claude/skills/ship-pr/SKILL.md",
+    ],
+)
+def test_a_skill_makes_the_owner_the_last_resort(path):
+    """Decision checks fail open: correct a conflict first, and hold nothing without one."""
+    text = " ".join((ROOT / path).read_text(encoding="utf-8").split())
+    asks = [
+        said
+        for said in re.split(r"(?<=[.:]) ", text)
+        if re.match(r"(?:- )?Ask the (?:owner|user)", said)
+    ]
+    assert asks or "question to the owner is the last resort" in text
+    for said in asks:
+        assert re.search(r"last resort|only when", said), said
+    for old in ("stop, quote both texts", "goes back to the human", "however long that takes"):
+        assert old not in text

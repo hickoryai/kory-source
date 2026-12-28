@@ -406,7 +406,7 @@ def test_a_recovered_machine_and_its_sessions_are_one_listing(
     # Registering again, as after an update or a restart, adds no listing.
     assert register(source, tokens[0], workstation="renamed")["session_id"] == agents[0]
     assert listed_ids(source, browser, tokens[0]) == dict.fromkeys(agents, wid)
-    # The stored session has no link, so dispatch and start matching do not change.
+    # The stored session has no link, so start matching does not change.
     assert {source.net._get_session(agent)["workstation_id"] for agent in agents} == {""}
 
 

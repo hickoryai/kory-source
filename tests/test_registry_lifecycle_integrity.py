@@ -180,13 +180,13 @@ def test_a_failed_receipt_rolls_back_the_whole_supersession(reg, monkeypatch):
     ) == [(0,)]
 
 
-@pytest.mark.parametrize(("method", "kwargs"), [("confirm", {}), ("retire", {"admin": True})])
-def test_confirm_and_retire_roll_back_on_failure(reg, monkeypatch, method, kwargs):
+@pytest.mark.parametrize("method", ["confirm", "retire"])
+def test_confirm_and_retire_roll_back_on_failure(reg, monkeypatch, method):
     d = _corpus_decision(reg, "d", "D")
     before = reg.get(d)
     monkeypatch.setattr(reg, "_lifecycle", lambda *a, **k: (_ for _ in ()).throw(RuntimeError()))
     with pytest.raises(RuntimeError):
-        getattr(reg, method)(d, HUMAN, rp.reader(), **kwargs)
+        getattr(reg, method)(d, HUMAN, rp.page_admin(rp.reader()))
     after = reg.get(d)
     assert (after["status"], after["authority_tier"], after["decided_by"]) == (
         before["status"],
@@ -335,7 +335,7 @@ async def test_two_replacements_retired_at_once_restore_the_decision_once(server
             def go(r, oid, barrier=barrier):
                 try:
                     barrier.wait()
-                    r.retire(oid, HUMAN)
+                    r.retire(oid, HUMAN, rp.page_admin())
                 except BaseException as exc:  # pragma: no cover - reported by the assert
                     errors.append(exc)
 

@@ -30,14 +30,17 @@ import hashlib
 import hmac
 import json
 import re
+import secrets
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from mira.registry.access import session_subject
 
 META_NAME = "decisionEvidence"
 CLAIM = "decision_evidence_sha256"
+SIGNED_IN_SESSION_QUOTE = "signed_in_session_quote"
+OWNER_WORD_SOURCES = frozenset({"owner_message", SIGNED_IN_SESSION_QUOTE})
 _QUOTED = re.compile(r'"([^"\n]+)"|“([^”]+)”|(?<!\w)\x27([^\x27\n]+)\x27(?!\w)|‘([^’]+)’')
 # An event id may contain colons (a question-card answer's does), so the
 # ``:<start>-<end>`` offsets suffix is read only from the end.
@@ -73,6 +76,24 @@ class Evidence:
 
 
 @dataclass(frozen=True)
+class SignedInSessionQuote:
+    """Words forwarded by a signed-in agent without verification of who typed them.
+
+    One is built per tool call. ``action`` keeps that call's stored quote apart
+    from another call that repeats the same words, so a change to a Personal
+    decision never hides the approval of a shared one.
+    """
+
+    session: str
+    subject: str
+    quote: str
+    action: str = field(default_factory=lambda: secrets.token_hex(8), compare=False)
+
+
+OwnerApproval = Evidence | SignedInSessionQuote
+
+
+@dataclass(frozen=True)
 class Match:
     author: str
     source_url: str
@@ -84,28 +105,36 @@ def canonical_sha256(value: Any) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _meta_value(meta: Any) -> Any:
+def _meta_value(meta: Any, *, require_prefix: bool = False) -> Any:
     """The one ``<prefix>/decisionEvidence`` value, or None when absent or ambiguous."""
     if not isinstance(meta, dict):
         return None
     keys = [k for k in meta if isinstance(k, str) and k.rpartition("/")[2] == META_NAME]
-    return meta[keys[0]] if len(keys) == 1 else None
+    if len(keys) != 1 or (require_prefix and not keys[0].rpartition("/")[0]):
+        return None
+    return meta[keys[0]]
 
 
 def _text(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _bound_value(params: Any, claims: dict | None, *, require_prefix: bool = False) -> Any:
+    expected = _text((claims or {}).get(CLAIM)).lower()
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    value = _meta_value(meta, require_prefix=require_prefix)
+    if expected and value is not None and hmac.compare_digest(canonical_sha256(value), expected):
+        return value
+    return None
+
+
 def trusted_evidence(params: Any, claims: dict | None) -> Evidence | None:
     """The forwarded chain when the verified token binds it, else None."""
     try:
-        expected = _text((claims or {}).get(CLAIM)).lower()
-        value = _meta_value(params.get("_meta") if isinstance(params, dict) else None)
-        if not expected or value is None:
+        value = _bound_value(params, claims)
+        if not isinstance(value, dict) or value.get("kind") == SIGNED_IN_SESSION_QUOTE:
             return None
-        if not hmac.compare_digest(canonical_sha256(value), expected):
-            return None
-        if not isinstance(value, dict) or not isinstance(value.get("events"), list):
+        if not isinstance(value.get("events"), list):
             return None
         session = _text(value.get("session")).strip()
         subject = session_subject(value.get("subject"))
@@ -257,6 +286,39 @@ MIN_OWNER_WORDS = 3
 
 def _words(text: str) -> int:
     return sum(any(char.isalpha() for char in word) for word in text.split())
+
+
+def signed_in_quote_approval(
+    params: Any, claims: dict | None, actor: Any
+) -> SignedInSessionQuote | None:
+    """Read the signed-in agent's quote only under a token for the named person."""
+    try:
+        value = _bound_value(params, claims, require_prefix=True)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(value, dict) or value.keys() != {
+        "kind",
+        "subject",
+        "session",
+        "quote",
+        "typing_verified",
+    }:
+        return None
+    if value["kind"] != SIGNED_IN_SESSION_QUOTE or value["typing_verified"] is not False:
+        return None
+    if not getattr(actor, "is_human", False):
+        return None
+    subject = session_subject(value["subject"])
+    if not subject or subject != session_subject(getattr(actor, "owner", "")):
+        return None
+    session = _text(value["session"]).strip()
+    token_session = _text(getattr(actor, "session", "")).strip()
+    quote = _text(value["quote"])
+    if not session or (token_session and token_session != session):
+        return None
+    if "\x00" in session or "\x00" in quote or _words(quote) < MIN_OWNER_WORDS:
+        return None
+    return SignedInSessionQuote(session, subject, quote)
 
 
 def owner_approval(evidence: Evidence | None, actor: Any) -> Evidence | None:

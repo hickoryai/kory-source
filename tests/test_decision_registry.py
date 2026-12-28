@@ -24,6 +24,7 @@ from mira.registry.prompt import (
 )
 from mira.registry.realization import observe_github
 from mira.registry.service import Registry
+from tests import registry_policy as rp
 
 REPO = "hickoryai/hickory-ai"
 AGENT = Actor("agent", "claude-session-1", "claude-opus-5-5")
@@ -201,7 +202,7 @@ async def test_live_objects_reach_the_prompt_labelled_by_who_said_them(reg):
     proposal = (await reg.put_object(claim(title="Agent rule", body="x"), AGENT))["object"]
     decision = await approved(reg, title="Person rule", body="y")
     gone = await approved(reg, title="Retired rule", body="z")
-    reg.retire(gone["id"], HUMAN, admin=True)
+    reg.retire(gone["id"], HUMAN, access=rp.page_admin())
 
     class PR:
         owner, repo = REPO.split("/")
@@ -478,7 +479,7 @@ async def test_expiry_recovery_restores_the_state_each_row_would_have_had(reg, c
     assert reg.unresolved(conflicting) == [f"conflicts_with {person['id']}"]
     # A record a person rejected keeps its state.
     rejected = (await reg.put_object(claim(title="Rejected", body="Never."), AGENT))["object"]
-    rejected = reg.retire(rejected["id"], HUMAN, reason="rejected", admin=True)
+    rejected = reg.retire(rejected["id"], HUMAN, reason="rejected", access=rp.page_admin())
 
     expired = [replaced, plain, human, agent, conflicting]
     for obj in expired:
@@ -1009,7 +1010,7 @@ def test_decision_cursor_requires_restart_after_a_ranked_record_is_retired(mcp_c
     args = {"query": "garden", "limit": 1}
     first = decision_search_rpc(mcp_client, "search_decisions", **args).json()["result"]
     page = first["structuredContent"]
-    reg.retire(page["items"][0]["id"], HUMAN, admin=True)
+    reg.retire(page["items"][0]["id"], HUMAN, access=rp.page_admin())
     result = decision_search_rpc(
         mcp_client, "search_decisions", **args, cursor=page["next_cursor"]
     ).json()["result"]
@@ -1272,6 +1273,8 @@ def test_mcp_tools_and_put_decision(mcp_client, reg):
         "check_ticket_dispatch_policy",
         "report_ticket_dispatch_receipt",
         "report_ticket_dispatch_progress",
+        "record_roadmap_proof",
+        "record_roadmap_value",
         "get_map_job",
         "search_map",
         "place_work",
@@ -1404,6 +1407,7 @@ def _diff_lines(path: str) -> int | None:
 # dedupe against older threads and the critic: one import and two lines, with
 # the logic in mira.registry.required_decisions. engine.py measures 650
 # (252 insertions, 398 deletions), and the cap moves to 651.
+# The Git rules change (HAI-15772) was later reverted in full.
 # HAI-16065 moves review context and rule loading into registry.review_context.
 # Replacing the inline blocks with one call leaves 734 changed lines
 # (211 insertions, 523 deletions). The cap moves to 735.

@@ -13,7 +13,8 @@ directions:
 - limits are reported (``truncated``) instead of silently shortening the walk;
 - invisible endpoints (another corpus, no access) are omitted and counted only
   as ``hidden_links`` so the caller knows the history is incomplete without
-  learning what was hidden.
+  learning what was hidden. A link to somebody else's Personal decision is left
+  out without a count, because the count would say that the decision exists.
 """
 
 from __future__ import annotations
@@ -87,6 +88,7 @@ def walk(
     truncated: list[str] = []
     # Every record read so far, or None for one that is absent or not visible.
     seen: dict[str, dict | None] = {}
+    private: set[str] = set()
 
     def read(ids: list[str]) -> None:
         new = [i for i in dict.fromkeys(ids) if i not in seen]
@@ -94,6 +96,8 @@ def walk(
         for i in new:
             obj = found.get(i)
             seen[i] = obj if obj is not None and _access.visible(obj, access) else None
+            if obj is not None and not _access.personal_visible(obj, access):
+                private.add(i)
 
     read(start)
     for oid in start:
@@ -120,7 +124,7 @@ def walk(
         for node, rel, other in links:
             other_obj = seen[other]
             if other_obj is None:
-                hidden += 1
+                hidden += other not in private
                 continue
             key = pair_key(rel["source_id"], rel["target_id"], rel["type"]) or rel["id"]
             if key not in edges:

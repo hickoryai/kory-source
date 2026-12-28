@@ -331,6 +331,23 @@ class Workstations:
             )
         )
 
+    def is_machine_account(self, owner: str) -> bool:
+        """Whether ``owner``, exactly as signed, is a recovered machine's own account.
+
+        Recovery saved that fact with the machine's workstation (``machine_owner``)
+        after it checked the machine's signed identity.
+        """
+        return bool(
+            owner
+            and self.db.execute(
+                "SELECT 1 FROM registry_workstation_recovery_bindings b "
+                "JOIN registry_workstations w ON w.id = b.workstation_id "
+                "WHERE w.owner_key = ? AND w.owner_claim = ? AND b.machine_owner = 1",
+                (_sha(owner), owner),
+            )
+            and not self.is_persons_name(owner, self.net.members())
+        )
+
     def record_removed_account(self, username: str) -> None:
         """Remember a removed dashboard account, so it never passes as a machine's own.
 

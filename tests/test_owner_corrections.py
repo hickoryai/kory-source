@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import contextmanager
 
 import pytest
 
 from mira.registry.access import AccessDenied
 from mira.registry.attribution import Attribution, github_account, linear_actor
+from mira.registry.busy import RegistryBusy
 from mira.registry.db import RegistryDB
 from mira.registry.import_work import (
     CORRECTION_EXTRACTOR,
@@ -344,16 +346,169 @@ def _correction_run(reg) -> dict:
 
 
 def test_the_correction_run_uses_the_existing_worker_admission(reg):
-    store = ImportWorkStore(reg)
-    run_row = _correction_run(reg)
-    body = {"prompt": "judge", "model": "m-1", "timeout_seconds": 10}
-    work_id = store.enqueue(run_row["run_id"], rp.CORPUS, body, time.time() + 100)
+    store, work_id, pair = _queued_pair(reg)
     claimed = store.claim()
     assert claimed and claimed["work_id"].startswith(work_id)
     rp.install(manifest("off"))
     assert not store.admitted(store.get(work_id))
+    body = {"prompt": "judge", "model": "m-1", "timeout_seconds": 10}
     with pytest.raises(AccessDenied):
-        store.enqueue(run_row["run_id"], rp.CORPUS, body, time.time() + 100)
+        store.enqueue(store.get(work_id)["run_id"], rp.CORPUS, body, time.time() + 100, pair)
+
+
+def _queued_pair(reg) -> tuple[ImportWorkStore, str, list[str]]:
+    """Work for a worker that holds the text of two shared decisions."""
+    pair = [
+        imported(reg, text, source="linear", who=OWNER_LINEAR, at=at)["id"]
+        for text, at in (("Cache tokens.", 100), ("Do not cache tokens.", 200))
+    ]
+    body = {"prompt": "Cache tokens.", "model": "m-1", "timeout_seconds": 10}
+    store, run_id = ImportWorkStore(reg), _correction_run(reg)["run_id"]
+    return store, store.enqueue(run_id, rp.CORPUS, body, time.time() + 100, pair), pair
+
+
+@pytest.mark.parametrize("which", [0, 1])
+@pytest.mark.parametrize("leased_before", [False, True])
+def test_a_worker_gets_no_queued_text_of_a_decision_made_personal(reg, which, leased_before):
+    store, work_id, pair = _queued_pair(reg)
+    if leased_before:
+        claimed = store.claim()
+        assert claimed["body"]["prompt"] == "Cache tokens."
+        assert not set(pair) & set(str(claimed).split("'"))  # The ids stay in the service.
+        reg.db.execute("UPDATE registry_import_work SET lease_until = 1")
+    _make_personal(reg, pair[which])
+    assert store.claim() is None
+    row = store.get(work_id)
+    assert (row["state"], row["error_code"]) == ("failed", "became_personal")
+    assert row["body_json"] == '{"model": "m-1"}'
+    assert store.claim() is None
+
+
+def _while_waiting(reg, monkeypatch, change) -> None:
+    """``change`` happens while the next claim waits for the decisions' locks."""
+    locks = reg._object_locks
+
+    @contextmanager
+    def slow(ids):
+        with locks(ids):
+            change()
+            yield
+
+    monkeypatch.setattr(reg, "_object_locks", slow)
+
+
+def test_a_claim_does_not_revive_work_whose_waiter_ended(reg, monkeypatch):
+    store, work_id, _ = _queued_pair(reg)
+    ended = "UPDATE registry_import_work SET state = 'failed', error_code = 'waiter_ended'"
+    _while_waiting(reg, monkeypatch, lambda: reg.db.execute(ended))
+    assert store.claim() is None
+    row = store.get(work_id)
+    assert (row["state"], row["error_code"], row["attempt"]) == ("failed", "waiter_ended", 0)
+
+
+def test_text_made_personal_is_erased_also_when_its_waiter_ended(reg, monkeypatch):
+    store, work_id, pair = _queued_pair(reg)
+
+    def both():
+        reg.db.execute(
+            "UPDATE registry_import_work SET state = 'failed', error_code = 'waiter_ended'"
+        )
+        _make_personal(reg, pair[0])
+
+    _while_waiting(reg, monkeypatch, both)
+    assert store.claim() is None
+    row = store.get(work_id)
+    assert (row["state"], row["error_code"]) == ("failed", "waiter_ended")
+    assert row["body_json"] == '{"model": "m-1"}'
+
+
+def test_a_refused_retry_keeps_nothing_of_the_first_answer(reg):
+    store, work_id, pair = _queued_pair(reg)
+    assert store.answer(store.claim()["work_id"], {"error": "timeout", "detail": "slow seat"})
+    assert store.get(work_id)["state"] == "pending"
+    _make_personal(reg, pair[0])
+    assert store.claim() is None
+    row = store.get(work_id)
+    assert (row["error_code"], row["result_json"]) == ("became_personal", "{}")
+
+
+def test_a_claim_that_meets_a_held_decision_leaves_the_work_for_later(reg, monkeypatch):
+    store, work_id, _ = _queued_pair(reg)
+
+    def held():
+        raise RegistryBusy
+
+    with monkeypatch.context() as patch:
+        _while_waiting(reg, patch, held)
+        assert store.claim() is None
+    assert (store.get(work_id)["state"], store.get(work_id)["attempt"]) == ("pending", 0)
+    assert store.claim()["work_id"] == f"{work_id}:1"
+
+
+def test_a_claim_reads_the_admission_after_its_wait(reg, monkeypatch):
+    store, work_id, _ = _queued_pair(reg)
+    _while_waiting(reg, monkeypatch, lambda: rp.install(manifest("off")))
+    assert store.claim() is None
+    assert store.get(work_id)["attempt"] == 0
+
+
+def test_a_correction_queued_without_its_decisions_is_refused(reg):
+    """As an older release queued it. Nothing tells whether its text may still go out."""
+    store, run_id = ImportWorkStore(reg), _correction_run(reg)["run_id"]
+    body = {"prompt": "Cache tokens.", "model": "m-1", "timeout_seconds": 10}
+    work_id = store.enqueue(run_id, rp.CORPUS, body, time.time() + 100)
+    assert store.claim() is None
+    row = store.get(work_id)
+    assert (row["state"], row["error_code"]) == ("failed", "decisions_unknown")
+    assert "Cache" not in row["body_json"]
+
+
+def test_the_waiter_is_told_that_a_decision_became_personal(reg):
+    from mira.llm.kory import RouterTransportError
+
+    store, _, pair = _queued_pair(reg)
+    reg.db.execute("DELETE FROM registry_import_work")
+    [(run_id,)] = reg.db.execute(
+        "SELECT run_id FROM registry_import_runs WHERE source_system = ?", (CORRECTION_SYSTEM,)
+    )
+    body = {"prompt": "Cache tokens.", "model": "m-1", "timeout_seconds": 10}
+    ask = store.transport(run_id, rp.CORPUS, lambda: time.monotonic() + 100, pair)
+
+    async def waits():
+        waiter = asyncio.create_task(ask({"timeout": 10, "body": body}))
+        await asyncio.sleep(0.05)
+        _make_personal(reg, pair[0])
+        assert store.claim() is None
+        await waiter
+
+    with pytest.raises(RouterTransportError, match="became_personal"):
+        asyncio.run(waits())
+
+
+def test_the_wait_for_a_decisions_lock_counts_against_the_import_deadline(reg, monkeypatch):
+    from mira.llm.kory import RouterTransportError
+
+    store, _, pair = _queued_pair(reg)
+    reg.db.execute("DELETE FROM registry_import_work")
+    end, locks = [time.monotonic() + 100], reg._object_locks
+
+    @contextmanager
+    def slow(ids):
+        with locks(ids):
+            end[0] = time.monotonic() - 1  # The deadline passed during the wait.
+            yield
+
+    monkeypatch.setattr(reg, "_object_locks", slow)
+    [(run_id,)] = reg.db.execute(
+        "SELECT run_id FROM registry_import_runs WHERE source_system = ?", (CORRECTION_SYSTEM,)
+    )
+    ask = store.transport(run_id, rp.CORPUS, lambda: end[0], pair)
+    body = {"prompt": "Cache tokens.", "model": "m-1", "timeout_seconds": 10}
+    with pytest.raises(RouterTransportError):
+        asyncio.run(ask({"timeout": 10, "body": body}))
+    [(deadline, attempt)] = reg.db.execute("SELECT deadline_at, attempt FROM registry_import_work")
+    assert deadline <= time.time() and attempt == 0
+    assert store.claim() is None
 
 
 @pytest.mark.parametrize("author_kind", ["", "unknown"])
@@ -637,6 +792,53 @@ def test_a_record_that_changes_author_while_judged_is_not_retired(reg):
     assert (rel["target_id"], rel["status"]) == (agent["id"], "active")
 
 
+def _make_personal(reg, object_id: str) -> None:
+    reg.db.execute(
+        "UPDATE registry_decisions SET scope = 'personal', scope_owner = ? WHERE id = ?",
+        (OWNER_EMAIL, object_id),
+    )
+
+
+@pytest.mark.parametrize("which", ["new", "old"])
+@pytest.mark.parametrize("mode", ["apply", "preview"])
+@pytest.mark.parametrize("author_kind", ["agent", "human"])
+def test_a_record_made_personal_while_judged_changes_nothing(reg, which, mode, author_kind):
+    rp.install(manifest(mode))
+    old = imported(
+        reg, "Cache tokens.", source="linear", who=MATE_LINEAR, at=100, author_kind=author_kind
+    )
+    new = imported(reg, "Do not cache tokens.", source="linear", who=OWNER_LINEAR, at=200)
+    judge = Judge()
+
+    async def becomes_personal(later, existing):
+        _make_personal(reg, {"new": new, "old": old}[which]["id"])
+        return await judge(later, existing)
+
+    run(reg, becomes_personal)
+    assert len(judge.calls) == 1
+    assert reg.get(old["id"])["status"] == "recorded"
+    assert not reg.relationships(new["id"], direction="out")
+    assert preview_counts(reg, rp.CORPUS) == {}
+    run(reg, judge)
+    assert len(judge.calls) == 1  # The next run does not read it.
+
+
+def test_a_record_made_personal_after_its_page_was_read_is_not_judged(reg, monkeypatch):
+    imported(reg, "Cache tokens.", source="linear", who=OWNER_LINEAR, at=100)
+    new = imported(reg, "Do not cache tokens.", source="linear", who=OWNER_LINEAR, at=200)
+    pages = OwnerCorrections._pages
+
+    def then_personal(self, *args):
+        for page in pages(self, *args):
+            _make_personal(reg, new["id"])
+            yield page
+
+    monkeypatch.setattr(OwnerCorrections, "_pages", then_personal)
+    judge = Judge()
+    run(reg, judge)
+    assert not judge.calls
+
+
 def test_a_refused_conflict_link_is_recorded_and_the_pass_goes_on(reg, monkeypatch):
     mate = imported(
         reg, "Use queue A.", source="linear", who=MATE_LINEAR, at=100, status="recorded"
@@ -853,7 +1055,7 @@ def test_the_judge_provider_gets_the_kory_timeout_and_no_retries(reg, monkeypatc
     oc = OwnerCorrections(reg, access=rp.operator(), model="m-1")
     judge = oc._transport_judge({"run_id": "run_x", "corpus_id": rp.CORPUS})
     with pytest.raises(RuntimeError, match="stop here"):
-        asyncio.run(judge({}, {}))
+        asyncio.run(judge({"id": "dec_1"}, {"id": "dec_2"}))
     config = seen["config"]
     assert (config.provider, config.model) == ("kory", "m-1")
     assert (config.kory_timeout_seconds, config.kory_max_retries) == (300, 0)

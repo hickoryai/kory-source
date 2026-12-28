@@ -1,4 +1,5 @@
 import type { RegistryObject } from "@/lib/api/registry"
+import { localDate } from "@/lib/local-time"
 
 // Words and dates the Decisions page and the shared decision panel both use
 // (fork-owned; see FORK.md).
@@ -9,20 +10,21 @@ export const STATUS_LABELS: Record<string, string> = {
   retired: "Retired",
 }
 
-const EASTERN_DATE = new Intl.DateTimeFormat("en-US", {
-  timeZone: "America/New_York",
-  month: "short",
-  day: "numeric",
-  year: "numeric",
-})
+/** Who a decision is for. Only its owner and admins see a Personal one. */
+export const SCOPE_LABELS: Record<string, string> = {
+  personal: "Personal",
+  repo: "Repository",
+  org: "Organization",
+}
 
 /** When the claim was made: the source's own time for imported history. */
 export function decidedAt(obj: RegistryObject): number {
   return obj.source_created_at && obj.source_created_at > 0 ? obj.source_created_at : obj.created_at
 }
 
-export function easternDate(epoch: number): string {
-  return epoch > 0 ? EASTERN_DATE.format(new Date(epoch * 1000)) : "Unknown date"
+/** The day of a decision in the viewer's time zone. */
+export function decisionDate(epoch: number): string {
+  return localDate(epoch) || "Unknown date"
 }
 
 export function shortRepo(repo: string): string {

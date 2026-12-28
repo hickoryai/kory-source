@@ -65,13 +65,24 @@ Prose that says "warning" is not a badge.
 Two kinds of row never block, whatever their badge. The waiter does not count them and
 does not wake for them:
 
-- **A decision row.** It is in the Decisions section, or in an older comment titled
+- **A decision note.** It is in the Decisions section, or in an older comment titled
   `Contradicts a human decision`, `Extrapolates without a human approval` or
   `Contradicts what a human said`, or one that says `FYI — for the author`.
 - **A finding that opens with `HUMAN ATTENTION:`**.
 
 Apply the owner's recorded rules, fix what you can, and list the rest for your user. Do
 not push only to clear such a row, and never ask a person to reply to the bot.
+
+The note is not counted because the same change has its own inline Blocker, and that one
+blocks. It is titled `This change departs from an earlier decision` or `New behavior nobody
+asked for`. Change the code so that the conflict is gone. Ask your user only when no correction
+resolves it, and say which ones you tried. When they decided to keep the change, cite their
+live decision in the PR-level summary that starts with `🤖`. Do not reply inline. Copy the
+finding's `rdf_…@<head>` reference and the reviewer's tag from the finding, and add the
+decision id and why it covers the change. Kory Source reads one finding per comment. When
+more than one is kept, the summary cites only the first. Post a separate PR-level comment
+for each other one, which also starts with `🤖` and has the same four parts. An agent's
+record, a coordinator's answer and a merge never settle it.
 
 ## The 30 minutes
 
@@ -151,7 +162,7 @@ Then one line per finding: `blocker path:line title`.
 
 ## Confirmed outage waiver
 
-Only an authorized ship with `--ship` can use it. Either of these confirms an outage:
+Only an authorized ship with `--ship` can use it. Any of these confirms an outage:
 
 1. **Down.** Two health requests to Kory Source fail, two seconds apart. A refused or
    lost connection, a timeout or HTTP 5xx is a failure. A DNS or TLS error is not.
@@ -161,18 +172,41 @@ Only an authorized ship with `--ship` can use it. Either of these confirms an ou
    - No gate or 5/5 review was posted on any PR in the last 60 minutes.
    - At least 3 open PR heads, committed in the last 12 hours, have waited 30 minutes or
      more without one.
+3. **Declared.** The owner said in Kory Code that Kory Source is down, and that
+   declaration covers this ship. The health check can still pass. Only a Kory Code install
+   can tell. An agent never declares an outage.
 
 The next gate or 5/5 review on any PR ends a stall. One missing review while other PRs get
 theirs is not a stall, so keep waiting. A repository with fewer than 3 waiting PRs cannot
 prove one. Missing, partial or malformed GitHub data never proves one.
 
-In both cases the waiter then reads CI, the head and all findings again. A Blocker of any
+In every case the waiter then reads CI, the head and all findings again. A Blocker of any
 role on that head still blocks. The author self-review of that head is still required.
 
 On a draft it prints `outage-draft`. On a ready PR it posts one comment with the head, the
 reason and the time, then prints `bar=outage-waiver`. That comment is the record of the
 skip. Before the merge, read the reviews again with `--outage --report`. A gate review that
 arrived gets the normal treatment.
+
+Right before that verdict the waiter prints what the waiver rests on, on stderr:
+
+```
+[wait-for-pr-feedback] outage waiver head=<full sha> basis=declared|down|stalled
+```
+
+The waiter checks a declaration again before it posts, but the declaration can still end
+after that. So for `basis=declared`, read the reviews, run the preflight, and then merge only
+if the declaration still holds. Do the same when you have no such line from the waiter run
+that printed this verdict for this head, because the waiver can then rest on a declaration.
+A line from an earlier run does not count:
+
+```bash
+python3 "<support>/kory_source_ship_outage.py" declared &&
+gh pr merge <n> --repo <owner/repo> <printed-method> --match-head-commit <full-sha>
+```
+
+If `declared` fails, the declaration no longer holds. Do not merge. Start the waiter again.
+`basis=down` and `basis=stalled` need no such check.
 
 A Kory Code install knows its service and also checks the ship authorization of the
 session for that sha. Elsewhere, set `KORY_SOURCE_URL` to the address of your Kory Source

@@ -7,6 +7,7 @@ call for a head that already posted returns the existing review id.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -27,6 +28,7 @@ from mira.auto_review.store import (
 from mira.core.review_finish import BLOCKER_CEILING
 from mira.exceptions import StaleReviewError, UnanchoredReviewError
 from mira.models import PRInfo, ReviewResult, Severity
+from mira.off_loop import finish
 from mira.review_publish import (
     PublishOptions,
     RenderedReview,
@@ -318,15 +320,16 @@ async def post_if_current(
     unfinished decision check never holds a review back: the review says that
     decisions were not checked, and posts.
     """
-    existing = store.get(request_id)
+    existing = await finish(store.get, request_id)
     if existing is None:
         return None
     if existing.state == "posted" and existing.posted_review_id not in {"", "pending"}:
         return int(existing.posted_review_id or 0)
     if lease_owner is not None and existing.lease_owner != lease_owner:
         return None
-    if not store.repository_allows(existing):
-        store.mark_skipped(
+    if not await finish(store.repository_allows, existing):
+        await finish(
+            store.mark_skipped,
             request_id,
             "repository_disabled",
             "The repository was disabled.",
@@ -334,7 +337,9 @@ async def post_if_current(
         )
         return None
     result.actual_models = list(
-        dict.fromkeys(result.actual_models + actual_models_from_work(store, request_id))
+        dict.fromkeys(
+            result.actual_models + await finish(actual_models_from_work, store, request_id)
+        )
     )
     preference = review_routing_context.get()
     routing = preference.audit(result.actual_models) if preference else None
@@ -350,7 +355,8 @@ async def post_if_current(
             body=f"{rendered.body}\n\n{marker}",
             body_with_all_findings=f"{rendered.body_with_all_findings}\n\n{marker}",
         )
-    if not store.begin_post(
+    if not await finish(
+        store.begin_post,
         request_id,
         result_json=dump_result(result),
         lease_owner=lease_owner if lease_owner is not None else existing.lease_owner,
@@ -359,13 +365,17 @@ async def post_if_current(
     if result.required_check_incomplete and not any(
         comment.severity == Severity.BLOCKER for comment in result.comments
     ):
-        if role == "gate" and store.repository_allows(existing):
+        if role == "gate" and await finish(store.repository_allows, existing):
             try:
                 await publish_gate_status(provider, pr_info, result, head_sha, raise_transient=True)
             except Exception as exc:
-                _defer(store, existing, result, exc)
-        store.cancel_post(existing.id, lease_owner=existing.lease_owner)
-        store.retry_seat_failure(existing, REQUIRED_CHECK_INCOMPLETE)
+                await finish(_defer, store, existing, result, exc)
+
+        def retry_later() -> None:
+            store.cancel_post(existing.id, lease_owner=existing.lease_owner)
+            store.retry_seat_failure(existing, REQUIRED_CHECK_INCOMPLETE)
+
+        await finish(retry_later)
         return None
     try:
         adopted = await find_posted_review(
@@ -374,13 +384,14 @@ async def post_if_current(
     except Exception as exc:
         if existing.verify_pending_post or is_transient_post_error(exc):
             # Posting blind could duplicate a review an earlier attempt left.
-            _defer(store, existing, result, exc)
+            await finish(_defer, store, existing, result, exc)
         logger.warning(
             "auto review: could not list reviews request=%s, posting: %s", request_id, exc
         )
         adopted = None
-    if not store.repository_allows(existing):
-        store.mark_skipped(
+    if not await finish(store.repository_allows, existing):
+        await finish(
+            store.mark_skipped,
             request_id,
             "repository_disabled",
             "The repository was disabled.",
@@ -415,18 +426,26 @@ async def post_if_current(
             on_published=posted.append,
         )
     except StaleReviewError:
-        store.cancel_post(request_id, lease_owner=existing.lease_owner)
+        await finish(store.cancel_post, request_id, lease_owner=existing.lease_owner)
         return None
     except Exception as exc:
         if isinstance(exc, UnanchoredReviewError) and not is_transient_post_error(exc):
             # Retryable: the next pull request event queues this head again.
-            store.mark_skipped(
-                request_id, UNANCHORED_POST_FAILED_CODE, str(exc), lease_owner=existing.lease_owner
+            await finish(
+                store.mark_skipped,
+                request_id,
+                UNANCHORED_POST_FAILED_CODE,
+                str(exc),
+                lease_owner=existing.lease_owner,
             )
             raise
         if not is_transient_post_error(exc):
-            store.mark_skipped(
-                request_id, "post_failed", str(exc), lease_owner=existing.lease_owner
+            await finish(
+                store.mark_skipped,
+                request_id,
+                "post_failed",
+                str(exc),
+                lease_owner=existing.lease_owner,
             )
             raise
         # GitHub can create the review and still answer with a server error.
@@ -448,17 +467,36 @@ async def post_if_current(
                 lines_changed,
                 rendered.confidence,
             )
-        _defer(store, existing, result, exc)
-    if not _mark_posted(
-        store, existing, pr_info, result, review_id, routing, lines_changed, rendered.confidence
-    ):
-        return None
-    if role == "gate" and store.repository_allows(existing):
-        await publish_gate_status(provider, pr_info, result, head_sha)
-    # Recorded after the first gate status, so a citation's refreshed status
-    # (which needs this record) always follows it.
-    if posted and store.repository_allows(existing):
-        _record_required(store, existing, pr_info, result, head_sha, role, posted[0])
+        await finish(_defer, store, existing, result, exc)
+    marked = recorded = False
+
+    def record() -> None:
+        nonlocal recorded
+        if marked and posted and not recorded:
+            recorded = True
+            _record_required(store, existing, pr_info, result, head_sha, role, posted[0])
+
+    def mark() -> bool:
+        nonlocal marked
+        marked = _mark_posted(
+            store, existing, pr_info, result, review_id, routing, lines_changed, rendered.confidence
+        )
+        if role != "gate":
+            record()
+        return marked
+
+    try:
+        if not await finish(mark):
+            return None
+        if role == "gate" and await finish(store.repository_allows, existing):
+            await publish_gate_status(provider, pr_info, result, head_sha)
+        # Recorded after the first gate status, so a citation's refreshed status
+        # (which needs this record) always follows it.
+        await finish(record)
+    except asyncio.CancelledError:
+        # A posted head is never posted again, so nothing later would record these.
+        await finish(record)
+        raise
     return review_id
 
 
@@ -471,7 +509,12 @@ def _record_required(
     role: str,
     published: Any,
 ) -> None:
-    """Record each posted required-decision finding for this head. Never raises."""
+    """Record each posted required-decision finding for this head, if the repository is still on.
+
+    A finding that cannot be recorded never raises.
+    """
+    if not store.repository_allows(existing):
+        return
     try:
         from mira.registry.required_decisions import record_posted
 
@@ -539,11 +582,19 @@ async def _adopt(
         head_sha,
         role,
     )
-    if not _mark_posted(
-        store, existing, pr_info, result, review_id, routing, lines_changed, confidence
+    if not await finish(
+        _mark_posted,
+        store,
+        existing,
+        pr_info,
+        result,
+        review_id,
+        routing,
+        lines_changed,
+        confidence,
     ):
         return None
-    if role == "gate" and store.repository_allows(existing):
+    if role == "gate" and await finish(store.repository_allows, existing):
         await publish_gate_status(
             provider, pr_info, result, head_sha, adopted_confidence=confidence
         )

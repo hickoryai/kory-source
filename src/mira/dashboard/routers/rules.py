@@ -22,16 +22,6 @@ from mira.dashboard.api import (
 from mira.dashboard.repository_scope import open_visible_store, resolve_visible_repo
 from mira.db.url import is_server
 
-RULES_IN_GIT = (
-    "Repository rules come from Git. Edit AGENTS.md in the repository and merge the "
-    "change; the Rules page shows the merged rules."
-)
-
-
-def _rules_are_in_git() -> HTTPException:
-    """Dashboard rule writes ended when rules moved to Git (mira.registry.repo_rules)."""
-    return HTTPException(status_code=410, detail=RULES_IN_GIT)
-
 
 @router.get("/api/repos/{owner:path}/{repo}/context", response_model=list[ReviewContextModel])
 def list_context(owner: str, repo: str, platform: str = "") -> list[ReviewContextModel]:
@@ -50,22 +40,47 @@ def list_context(owner: str, repo: str, platform: str = "") -> list[ReviewContex
 
 
 @router.post("/api/repos/{owner:path}/{repo}/context", response_model=ReviewContextModel)
-def create_context(owner: str, repo: str, body: ReviewContextCreate) -> ReviewContextModel:
-    raise _rules_are_in_git()
+def create_context(
+    owner: str, repo: str, body: ReviewContextCreate, platform: str = ""
+) -> ReviewContextModel:
+    with open_visible_store(owner, repo, platform) as store:
+        e = store.upsert_review_context(title=body.title, content=body.content)
+        return ReviewContextModel(
+            id=e.id,
+            title=e.title,
+            content=e.content,
+            created_at=e.created_at,
+            updated_at=e.updated_at,
+        )
 
 
 @router.put(
     "/api/repos/{owner:path}/{repo}/context/{context_id}", response_model=ReviewContextModel
 )
 def update_context(
-    owner: str, repo: str, context_id: int, body: ReviewContextCreate
+    owner: str, repo: str, context_id: int, body: ReviewContextCreate, platform: str = ""
 ) -> ReviewContextModel:
-    raise _rules_are_in_git()
+    with open_visible_store(owner, repo, platform) as store:
+        existing = store.get_review_context(context_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="Context not found")
+        e = store.upsert_review_context(
+            title=body.title, content=body.content, context_id=context_id
+        )
+        return ReviewContextModel(
+            id=e.id,
+            title=e.title,
+            content=e.content,
+            created_at=e.created_at,
+            updated_at=e.updated_at,
+        )
 
 
 @router.delete("/api/repos/{owner:path}/{repo}/context/{context_id}")
-def delete_context(owner: str, repo: str, context_id: int) -> dict:
-    raise _rules_are_in_git()
+def delete_context(owner: str, repo: str, context_id: int, platform: str = "") -> dict:
+    with open_visible_store(owner, repo, platform) as store:
+        store.delete_review_context(context_id)
+        return {"ok": True}
 
 
 @router.get(
@@ -94,27 +109,27 @@ def list_repo_learned_rules(owner: str, repo: str, platform: str = "") -> list[L
 
 
 @router.get("/api/learned-rules", response_model=list[OrgLearnedRuleModel])
-def list_org_learned_rules(limit: int = 500, status: str = "") -> list[OrgLearnedRuleModel]:
+def list_org_learned_rules(status: str = "") -> list[OrgLearnedRuleModel]:
     """Learned rules across every repo in the org.
 
     `status` filters by approval state ('pending'|'approved'|'rejected');
-    empty returns all so admins can manage the full set.
+    empty returns all so admins can manage the full set. No row limit applies,
+    because the page counts the rows it gets.
     """
     db_url = os.environ.get("DATABASE_URL", "")
-    capped = max(1, min(limit, 2000))
     status_filter = status or None
     excluded = _api._app_db.disabled_repository_keys()
     if is_server(db_url):
         from mira.index.pg_store import list_learned_rules_org_wide
 
         rows = list_learned_rules_org_wide(
-            db_url, limit=capped, status=status_filter, excluded=excluded
+            db_url, limit=None, status=status_filter, excluded=excluded
         )
     else:
         from mira.index.store import list_learned_rules_org_wide_sqlite
 
         rows = list_learned_rules_org_wide_sqlite(
-            limit=capped, status=status_filter, excluded=excluded
+            limit=None, status=status_filter, excluded=excluded
         )
     return [
         OrgLearnedRuleModel(
@@ -300,18 +315,43 @@ def list_repo_rules(owner: str, repo: str, platform: str = "") -> list[RuleModel
 
 
 @router.post("/api/repos/{owner:path}/{repo}/rules", response_model=RuleModel)
-def create_repo_rule(owner: str, repo: str, body: RuleCreate) -> RuleModel:
-    raise _rules_are_in_git()
+def create_repo_rule(owner: str, repo: str, body: RuleCreate, platform: str = "") -> RuleModel:
+    with open_visible_store(owner, repo, platform) as store:
+        e = store.upsert_review_context(title=body.title, content=body.content)
+        return RuleModel(
+            id=e.id,
+            title=e.title,
+            content=e.content,
+            enabled=True,
+            created_at=e.created_at,
+            updated_at=e.updated_at,
+        )
 
 
 @router.put("/api/repos/{owner:path}/{repo}/rules/{rule_id}", response_model=RuleModel)
-def update_repo_rule(owner: str, repo: str, rule_id: int, body: RuleCreate) -> RuleModel:
-    raise _rules_are_in_git()
+def update_repo_rule(
+    owner: str, repo: str, rule_id: int, body: RuleCreate, platform: str = ""
+) -> RuleModel:
+    with open_visible_store(owner, repo, platform) as store:
+        existing = store.get_review_context(rule_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="Rule not found")
+        e = store.upsert_review_context(title=body.title, content=body.content, context_id=rule_id)
+        return RuleModel(
+            id=e.id,
+            title=e.title,
+            content=e.content,
+            enabled=True,
+            created_at=e.created_at,
+            updated_at=e.updated_at,
+        )
 
 
 @router.delete("/api/repos/{owner:path}/{repo}/rules/{rule_id}")
-def delete_repo_rule(owner: str, repo: str, rule_id: int) -> dict:
-    raise _rules_are_in_git()
+def delete_repo_rule(owner: str, repo: str, rule_id: int, platform: str = "") -> dict:
+    with open_visible_store(owner, repo, platform) as store:
+        store.delete_review_context(rule_id)
+        return {"ok": True}
 
 
 @router.get("/api/rules/global", response_model=list[RuleModel])
@@ -332,193 +372,49 @@ def list_global_rules() -> list[RuleModel]:
 
 @router.post("/api/rules/global", response_model=RuleModel)
 def create_global_rule(body: RuleCreate) -> RuleModel:
-    raise _rules_are_in_git()
+    r = _api._app_db.upsert_global_rule(title=body.title, content=body.content)
+    return RuleModel(
+        id=r.id,
+        title=r.title,
+        content=r.content,
+        enabled=r.enabled,
+        created_at=r.created_at,
+        updated_at=r.updated_at,
+    )
 
 
 @router.put("/api/rules/global/{rule_id}", response_model=RuleModel)
 def update_global_rule(rule_id: int, body: RuleCreate) -> RuleModel:
-    raise _rules_are_in_git()
+    existing = _api._app_db.get_global_rule(rule_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Rule not found")
+    r = _api._app_db.upsert_global_rule(title=body.title, content=body.content, rule_id=rule_id)
+    return RuleModel(
+        id=r.id,
+        title=r.title,
+        content=r.content,
+        enabled=r.enabled,
+        created_at=r.created_at,
+        updated_at=r.updated_at,
+    )
 
 
 @router.delete("/api/rules/global/{rule_id}")
 def delete_global_rule(rule_id: int) -> dict:
-    raise _rules_are_in_git()
+    _api._app_db.delete_global_rule(rule_id)
+    return {"ok": True}
 
 
 @router.patch("/api/rules/global/{rule_id}/toggle", response_model=RuleModel)
 def toggle_global_rule(rule_id: int) -> RuleModel:
-    raise _rules_are_in_git()
-
-
-# ── Git rules browser (read-only) ──────────────────────────────────────────
-# Rules come from each repository's default branch (mira.registry.repo_rules). These routes
-# read the stored snapshots only: no GitHub call, no write. A repository not
-# registered on the dashboard is a 404.
-
-
-def _web_base() -> str:
-    explicit = os.environ.get("MIRA_GITHUB_WEB_URL", "").rstrip("/")
-    if explicit:
-        return explicit
-    api = (os.environ.get("MIRA_GITHUB_API_URL") or "https://api.github.com").rstrip("/")
-    if api == "https://api.github.com":
-        return "https://github.com"
-    return api.removesuffix("/api/v3")
-
-
-def _blob_url(owner: str, repo: str, revision: str, path: str, line: int = 0) -> str:
-    if not revision or not path:
-        return ""
-    anchor = f"#L{line}" if line else ""
-    return f"{_web_base()}/{owner}/{repo}/blob/{revision}/{path}{anchor}"
-
-
-def _state(row: dict | None) -> str:
-    return "git_only" if row and row.get("cutover_revision") else "preparing"
-
-
-def _loads(text: str | None) -> dict:
-    import json
-
-    try:
-        return json.loads(text) if text else {}
-    except ValueError:
-        return {}
-
-
-def _repo_summary(record: object, row: dict | None) -> dict:
-    from mira.registry.repo_rules.mirror import freshness
-
-    platform = getattr(record, "platform", "github")
-    inventory = _loads((row or {}).get("inventory"))
-    fresh = freshness(row).to_json()
-    if platform != "github":
-        fresh = {"status": "unavailable", "reason": "Rules are read from Git on GitHub only"}
-    return {
-        "platform": platform,
-        "owner": getattr(record, "owner", ""),
-        "repo": getattr(record, "repo", ""),
-        "revision": (row or {}).get("revision", ""),
-        "synced_at": float((row or {}).get("synced_at") or 0),
-        "checked_at": float((row or {}).get("checked_at") or 0),
-        "error": (row or {}).get("error", ""),
-        "freshness": fresh,
-        "state": _state(row),
-        "cutover_revision": (row or {}).get("cutover_revision", ""),
-        "cutover_at": float((row or {}).get("cutover_at") or 0),
-        "summary": _loads((row or {}).get("summary")),
-        "unmatched": int(inventory.get("unmatched") or 0),
-        "inventory_error": inventory.get("error", ""),
-    }
-
-
-@router.get("/api/rules/repositories")
-def list_rule_repositories() -> list[dict]:
-    """Every registered repository with its Git rule snapshot status."""
-    db = _api._app_db
-    rows = {(r["platform"], r["owner"], r["repo"]): r for r in db.list_rule_sources()}
-    return [
-        _repo_summary(rec, rows.get((rec.platform, rec.owner, rec.repo)))
-        for rec in db.list_visible_repos()
-    ]
-
-
-@router.get("/api/rules/repositories/{owner:path}/{repo}")
-def get_rule_repository(owner: str, repo: str, platform: str = "github") -> dict:
-    """One repository's merged Git rules, grouped by scope, with gaps and inventory."""
-    from mira.registry.repo_rules import inventory as inv
-    from mira.registry.repo_rules.resolve import RuleSet, parse_rules, scope_label
-
-    db = _api._app_db
-    record = resolve_visible_repo(owner, repo, platform)
-    owner, repo = record.owner, record.repo
-    row = db.get_rule_source(owner, repo, platform)
-    out = _repo_summary(record, row)
-    revision = out["revision"]
-
-    def url(path: str, line: int = 0) -> str:
-        return _blob_url(owner, repo, revision, path, line)
-
-    ruleset = RuleSet.from_json(_loads((row or {}).get("ruleset")))
-    scopes: dict[str, list[dict]] = {}
-    for source in ruleset.sources:
-        rules = [
-            {
-                "id": r.id,
-                "title": r.title,
-                "section": r.section,
-                "line": r.line,
-                "text": r.text,
-                "url": url(r.path, r.line),
-            }
-            for r in parse_rules(source)
-        ]
-        entry = {
-            "path": source.path,
-            "kind": source.kind,
-            "section": source.section,
-            "line": source.line,
-            "via": list(source.via),
-            "url": url(source.path, source.line if source.section else 0),
-            "rules": rules,
-        }
-        for scope in source.scopes:
-            scopes.setdefault(scope, []).append(entry)
-    out["scopes"] = [
-        {"scope": scope, "label": scope_label(scope).replace("`", ""), "sources": scopes[scope]}
-        for scope in sorted(scopes, key=lambda s: (s.count("/") + bool(s), s))
-    ]
-    out["links"] = [
-        {
-            "path": link.path,
-            "line": link.line,
-            "target": link.target,
-            "kind": link.kind,
-            "resolved": link.resolved,
-            "section": link.section,
-            "url": url(link.path, link.line),
-        }
-        for link in ruleset.links
-        if link.kind in ("illustrative", "external", "scope")
-    ]
-    out["gaps"] = [
-        {
-            "path": gap.path,
-            "line": gap.line,
-            "target": gap.target,
-            "reason": gap.reason,
-            "detail": gap.detail,
-            "description": gap.describe(),
-            "scopes": list(gap.scopes),
-            "url": url(gap.path, gap.line),
-        }
-        for gap in ruleset.gaps
-    ]
-    report = inv.from_json(_loads((row or {}).get("inventory")))
-    out["inventory"] = {
-        "parity": bool(report and report.parity),
-        "error": report.error if report else "",
-        "revision": report.revision if report else "",
-        "matches": [
-            {
-                "kind": m.kind,
-                "id": m.id,
-                "title": m.title,
-                "content": m.content,
-                "status": m.status,
-                "missing": m.missing,
-                "locations": [
-                    {
-                        "path": loc.path,
-                        "line": loc.line,
-                        "section": loc.section,
-                        "scopes": list(loc.scopes),
-                        "url": url(loc.path, loc.line),
-                    }
-                    for loc in m.locations
-                ],
-            }
-            for m in (report.matches if report else [])
-        ],
-    }
-    return out
+    r = _api._app_db.toggle_global_rule(rule_id)
+    if not r:
+        raise HTTPException(status_code=404, detail="Rule not found")
+    return RuleModel(
+        id=r.id,
+        title=r.title,
+        content=r.content,
+        enabled=r.enabled,
+        created_at=r.created_at,
+        updated_at=r.updated_at,
+    )

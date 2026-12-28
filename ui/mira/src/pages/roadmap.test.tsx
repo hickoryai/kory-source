@@ -253,6 +253,67 @@ describe("Milestones and the work packet", () => {
     expect(document.querySelector("input, textarea, select")).toBeNull()
   })
 
+  it("keeps the passing records when a newer week is below the level", async () => {
+    const content = {
+      week: "2031-04-14",
+      brands_needed: 2,
+      uses_needed: 5,
+      brands_passed: 1,
+      records: [{ on: "2031-04-13", used_by: "2 brands", met: true, source: "log" }],
+    }
+    const parts = PACKET.parts.map((p) => (p.number === 8 ? { ...p, content } : p))
+    vi.spyOn(roadmapApi, "packet").mockResolvedValue({ ...PACKET, parts })
+    mount("/roadmap?packet=dl-shelf")
+    expect(await screen.findByText(/1 brand reached 5 uses/)).toBeTruthy()
+    expect(screen.getByText(/2 brands \(level passed\)/)).toBeTruthy()
+  })
+
+  it("claims no level where none is set", async () => {
+    const parts = PACKET.parts.map((p) => (p.number === 8 ? { ...p, content: { records: [], brands_used: ["North"] } } : p))
+    const item = { ...SHELF, shipped_on: "2031-04-01", last_proof: null }
+    vi.spyOn(roadmapApi, "packet").mockResolvedValue({ ...PACKET, item, parts })
+    mount("/roadmap?packet=dl-shelf")
+    expect(await screen.findByText("Seen, no level set")).toBeTruthy()
+    expect(screen.queryByText(/below the level/)).toBeNull()
+  })
+
+  it("marks inherited and added-later tickets and counts them", async () => {
+    const tickets = [
+      { ticket: "LIB-1", title: "Shelf list", status: "done", inherited_from: null, added_later: false },
+      { ticket: "LIB-10", title: "Sort returns", status: "todo", inherited_from: "LIB-1", added_later: true },
+      { ticket: "LIB-11", title: "Label shelves", status: "todo", inherited_from: "", added_later: false },
+    ]
+    const content = { tickets, counts: { done: 1, open: 2 }, sessions: [] }
+    vi.spyOn(roadmapApi, "packet").mockResolvedValue({
+      ...PACKET,
+      parts: PACKET.parts.map((p) => (p.number === 6 ? { ...p, content } : p)),
+    })
+    mount("/roadmap?packet=dl-shelf")
+    expect(await screen.findByText("Tickets: 1 done · 2 open")).toBeTruthy()
+    const small = [...document.querySelectorAll(".sp1 small")].map((e) => e.textContent)
+    expect(small).toEqual([
+      "LIB-1",
+      "LIB-10 · Inherited from LIB-1 · Added later",
+      "LIB-11 · Inherited from a parent ticket",
+    ])
+  })
+
+  it("shows pull requests under their ticket and on their own", async () => {
+    const pull = (number: number, state: string) => ({ repo: "example/library", number, url: `https://github.com/example/library/pull/${number}`, state })
+    const tickets = [{ ticket: "LIB-1", title: "Shelf list", status: "done", pull_requests: [pull(7, "deployed")] }]
+    const content = { tickets, pull_requests: [pull(9, "merged")], sessions: [] }
+    vi.spyOn(roadmapApi, "packet").mockResolvedValue({
+      ...PACKET,
+      parts: PACKET.parts.map((p) => (p.number === 6 ? { ...p, content } : p)),
+    })
+    mount("/roadmap?packet=dl-shelf")
+    const link = await screen.findByRole("link", { name: "example/library #7" })
+    expect(link.getAttribute("href")).toBe("https://github.com/example/library/pull/7")
+    expect(link.parentElement?.textContent).toBe("example/library #7 · Released")
+    expect(screen.getByRole("link", { name: "example/library #9" })).toBeTruthy()
+    expect(screen.getByText("Merged, not released")).toBeTruthy()
+  })
+
   it("only shows the chat an action would start, and copies it", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } })

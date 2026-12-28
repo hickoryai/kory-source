@@ -182,3 +182,17 @@ def fake_history_classifier(monkeypatch):
 def _no_decision_check_delay(monkeypatch: pytest.MonkeyPatch) -> None:
     """An unfinished decision check is tried again at once."""
     monkeypatch.setattr("mira.registry.review_decisions.RETRY_DELAY_SECONDS", 0.0)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _no_registry_from_another_file():
+    """Start each file without a process-wide registry.
+
+    A background thread of a stopped worker can open one after its test cleaned up.
+    A file must not depend on which files run before it, since CI splits them.
+    """
+    from mira.registry import set_registry
+
+    set_registry(None)
+    yield
+    set_registry(None)

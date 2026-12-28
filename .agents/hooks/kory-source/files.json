@@ -30,6 +30,7 @@
     ".claude/skills/implement-work/SKILL.md",
     ".claude/skills/integrate-plan/SKILL.md",
     ".claude/skills/investigate/SKILL.md",
+    ".claude/skills/investigate/references/attribution.md",
     ".claude/skills/investigate/references/review-verdicts.md",
     ".claude/skills/linear/SKILL.md",
     ".claude/skills/review-pr/SKILL.md",

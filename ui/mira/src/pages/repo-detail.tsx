@@ -5,7 +5,7 @@ import {
   RefreshCw,
   X,
 } from "lucide-react"
-import { useEffect, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { Link, useParams, useSearchParams } from "react-router"
 
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
@@ -20,6 +20,7 @@ import {
 } from "@/components/ui/card"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { DependenciesTable } from "@/components/dashboard/dependencies-table"
+import { EntryList, type EntrySource } from "@/components/dashboard/entry-list"
 import { api } from "@/lib/api"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 import { repositoryHref, splitRepoKey } from "@/lib/repo-key"
@@ -89,11 +90,16 @@ function RepoDetailPageContent({
         .catch(() => [] as never),
     [owner, repo, platform],
   )
-  const { data: context } = useAsync(
-    () => api.listContext(owner, repo, platform),
+  const contextSource = useMemo<EntrySource>(
+    () => ({
+      list: () => api.listContext(owner, repo, platform),
+      create: (title, content) => api.createContext(owner, repo, title, content, platform),
+      update: (id, title, content) =>
+        api.updateContext(owner, repo, id, title, content, platform),
+      remove: (id) => api.deleteContext(owner, repo, id, platform),
+    }),
     [owner, repo, platform],
   )
-  const contextEntries = context ?? []
 
   const [indexing, setIndexing] = useState(false)
   const [indexStatus, setIndexStatus] = useState("")
@@ -335,58 +341,21 @@ function RepoDetailPageContent({
           </Card>
         </TabsContent>
 
-        {/* Review Context: legacy dashboard rules, read-only */}
-        <TabsContent value="context">
-          <Card>
-            <CardHeader>
-              <div className="flex items-center gap-2">
-                <CardTitle>Review Context</CardTitle>
-                <Badge variant="secondary" className="tabular-nums">
-                  {contextEntries.length}
-                </Badge>
-              </div>
-              <CardDescription>
-                Rules for this repository now come from the AGENTS.md files
-                merged on its default branch. These dashboard entries are
-                read-only. They keep applying to reviews until the repository
-                switches to Git-only rules. See{" "}
-                <Link
-                  to={`/rules?repo=${encodeURIComponent(`${owner}/${repo}`)}`}
-                  className="underline underline-offset-4"
-                >
-                  Rules
-                </Link>{" "}
-                for the merged rules and what is still missing from Git.
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              {contextEntries.length > 0 ? (
-                <div className="space-y-6">
-                  {contextEntries.map((entry) => (
-                    <div key={entry.id} className="flex items-start">
-                      <Avatar className="mt-0.5 h-9 w-9">
-                        <AvatarFallback className="text-xs">
-                          <BookOpen className="h-4 w-4" />
-                        </AvatarFallback>
-                      </Avatar>
-                      <div className="ml-4 min-w-0 flex-1 space-y-1">
-                        <p className="text-sm font-medium leading-none">
-                          {entry.title}
-                        </p>
-                        <pre className="whitespace-pre-wrap text-sm text-muted-foreground">
-                          {entry.content}
-                        </pre>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <p className="text-sm text-muted-foreground">
-                  No dashboard rules for this repository.
-                </p>
-              )}
-            </CardContent>
-          </Card>
+        {/* Review Context */}
+        <TabsContent
+          value="context"
+          forceMount // keeps a draft while another tab is open
+          className="data-[state=inactive]:hidden"
+        >
+          <EntryList
+            source={contextSource}
+            title="Review Context"
+            description="Docs, guidelines, and API contracts injected into PR reviews for this repo"
+            empty="No context yet. Add architecture docs or coding guidelines to improve review quality on this repo."
+            icon={<BookOpen className="h-4 w-4" />}
+            titlePlaceholder="Title (e.g. Architecture Overview)"
+            contentPlaceholder="Markdown content..."
+          />
         </TabsContent>
 
         {/* Dependencies — packages declared in manifests (npm, pip, docker, etc.) */}

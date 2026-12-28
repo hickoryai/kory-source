@@ -104,6 +104,9 @@ attributions.
   chose records relationship evidence whose `approving_evidence_id` is that
   event. The per-kind record tables stay
   the mutable current projection.
+- A source revision is refused, whole, to a caller who may not read a Personal
+  decision linked to it, also when a shared decision cites it. See
+  `docs/decision-scope.md`.
 - Legacy rows keep their status; `evidence_for` returns a legacy projection
   that marks quote, invoker and approval evidence unknown.
 
@@ -163,6 +166,9 @@ header grant nothing.
   PR reviewer, and an account's admin flag still grants nothing by itself.
   Anyone the deployment lets sign in to the dashboard then sees every imported
   ticket and decision, so set it only where that audience is approved.
+- One call needs no membership: a recovered shared machine's own account may read
+  [review status](review-pipeline.md#see-where-a-review-stands) for a repository
+  in the manifest. It reads nothing in the corpus.
 - The policy is read per request: removing a member denies their next call even
   with an unexpired token.
 - Every service read and mutation takes an `access` context. Without

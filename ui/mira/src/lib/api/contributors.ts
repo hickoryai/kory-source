@@ -23,9 +23,13 @@ export const contributorsApi = {
   },
 
   getContributor: (login: string, period?: StatsPeriod) => {
-    const qs = period ? `?period=${period}` : ""
+    // The year grid groups events by day in the viewer's own time zone.
+    const params = new URLSearchParams({
+      tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    })
+    if (period) params.set("period", period)
     return fetchJson<ContributorDetail>(
-      `/api/contributors/${encodeURIComponent(login)}${qs}`
+      `/api/contributors/${encodeURIComponent(login)}?${params.toString()}`
     )
   },
 

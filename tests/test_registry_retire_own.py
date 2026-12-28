@@ -12,10 +12,11 @@ from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from mira.registry import Actor, Forbidden, install, set_registry
-from mira.registry.access import AccessContext
+from mira.registry.access import AccessContext, context_for_actor
 from mira.registry.db import RegistryDB
 from mira.registry.decision_evidence import Event, Evidence
 from mira.registry.service import Registry
+from tests import registry_policy as rp
 from tests.test_author_names import USER, _import, setup  # noqa: F401  (setup is a fixture)
 
 REPO = "example/widget"
@@ -48,6 +49,10 @@ def put(reg: Registry, title: str, actor: Actor, **kwargs) -> str:
     return asyncio.run(reg.put_object(fields, actor, **kwargs))["object"]["id"]
 
 
+def own(actor: Actor) -> AccessContext:
+    return context_for_actor(actor)
+
+
 def status(reg: Registry, object_id: str) -> str:
     return reg.get(object_id)["status"]
 
@@ -69,7 +74,7 @@ def client(person: Actor, *, admin: bool = False) -> TestClient:
 
 def test_a_person_retires_a_decision_they_made(reg):
     made = put(reg, "Ship weekly", OWNER)
-    out = reg.retire(made, OWNER, reason="changed my mind")
+    out = reg.retire(made, OWNER, own(OWNER), reason="changed my mind")
     assert (out["status"], out["status_reason"]) == ("retired", "changed my mind")
     assert out["decided_by"] == OWNER.sub
 
@@ -77,22 +82,22 @@ def test_a_person_retires_a_decision_they_made(reg):
 def test_a_person_retires_a_decision_their_agent_recorded(reg):
     made = put(reg, "Cache the list", OWNERS_AGENT)
     assert reg.get(made)["author_kind"] == "agent"
-    assert reg.retire(made, OWNER)["status"] == "retired"
+    assert reg.retire(made, OWNER, own(OWNER))["status"] == "retired"
 
 
 @pytest.mark.parametrize("writer", [OWNER, OWNERS_AGENT, NOBODYS_AGENT])
 def test_an_admin_retires_any_decision_and_another_person_none(reg, writer):
     made = put(reg, "Ship weekly", writer)
     with pytest.raises(Forbidden):
-        reg.retire(made, OTHER)
+        reg.retire(made, OTHER, own(OTHER))
     assert status(reg, made) == "recorded"
-    assert reg.retire(made, ADMIN, admin=True)["status"] == "retired"
+    assert reg.retire(made, ADMIN, rp.page_admin())["status"] == "retired"
 
 
 def test_an_agent_token_cannot_retire_even_its_owners_decision(reg):
     made = put(reg, "Ship weekly", OWNERS_AGENT)
     with pytest.raises(Forbidden, match="only a person"):
-        reg.retire(made, OWNERS_AGENT)
+        reg.retire(made, OWNERS_AGENT, own(OWNERS_AGENT))
     assert status(reg, made) == "recorded"
 
 
@@ -100,9 +105,9 @@ def test_a_person_token_named_by_user_id_stands_for_its_owner(reg):
     """A gateway's person token: ``sub`` is a user id and ``owner`` the email."""
     token = Actor("human", "user-id-1", owner=OWNER.sub)
     by_token, by_agent = put(reg, "Ship weekly", token), put(reg, "Cache it", OWNERS_AGENT)
-    assert reg.may_retire(reg.get(by_token), OWNER)
-    assert reg.may_retire(reg.get(by_agent), token)
-    assert not reg.may_retire(reg.get(by_token), Actor("human", "user-id-2", owner=OTHER.sub))
+    assert reg.may_retire(reg.get(by_token), own(OWNER))
+    assert reg.may_retire(reg.get(by_agent), own(token))
+    assert not reg.may_retire(reg.get(by_token), own(Actor("human", "user-id-2", owner=OTHER.sub)))
 
 
 def test_a_quoted_persons_decision_is_theirs_not_the_recorders(reg):
@@ -111,16 +116,16 @@ def test_a_quoted_persons_decision_is_theirs_not_the_recorders(reg):
     made = put(reg, "Ship on Monday", OWNERS_AGENT, fields={"quote": words}, evidence=said)
     assert reg.get(made)["author"] == OTHER.sub
     with pytest.raises(Forbidden):
-        reg.retire(made, OWNER)
-    assert reg.retire(made, OTHER)["status"] == "retired"
+        reg.retire(made, OWNER, own(OWNER))
+    assert reg.retire(made, OTHER, own(OTHER))["status"] == "retired"
 
 
 def test_a_confirmed_decision_belongs_to_the_person_who_took_it(reg):
     made = put(reg, "Ship weekly", OWNERS_AGENT)
     reg.confirm(made, ADMIN)
     with pytest.raises(Forbidden):
-        reg.retire(made, OWNER)
-    assert reg.retire(made, ADMIN)["status"] == "retired"
+        reg.retire(made, OWNER, own(OWNER))
+    assert reg.retire(made, ADMIN, own(ADMIN))["status"] == "retired"
 
 
 @pytest.mark.parametrize(
@@ -136,7 +141,7 @@ def test_an_imported_author_counts_only_as_an_email(reg, identity, allowed):
     }
     reg.import_items("linear", [item], NOBODYS_AGENT)
     obj = reg.by_source("linear", "EX-1#d1")
-    assert reg.may_retire(obj, Actor("human", identity or "owner")) is allowed
+    assert reg.may_retire(obj, own(Actor("human", identity or "owner"))) is allowed
 
 
 def test_a_session_imported_agent_decision_belongs_to_the_sessions_owner(setup):  # noqa: F811
@@ -148,8 +153,8 @@ def test_a_session_imported_agent_decision_belongs_to_the_sessions_owner(setup):
         (row["id"],),
     )
     obj = registry.get(row["id"])
-    assert registry.may_retire(obj, Actor("human", USER))
-    assert not registry.may_retire(obj, OTHER)
+    assert registry.may_retire(obj, own(Actor("human", USER)))
+    assert not registry.may_retire(obj, own(OTHER))
 
 
 def test_only_decisions_have_an_owner(reg):
@@ -179,7 +184,7 @@ def test_retiring_an_override_restores_the_decision_it_replaced(reg, link):
     getattr(reg, link)(new, old, OWNER)
     assert status(reg, old) == "superseded"
 
-    reg.retire(new, OWNER)
+    reg.retire(new, OWNER, own(OWNER))
 
     restored = reg.get(old)
     assert (restored["status"], restored["status_reason"]) == ("recorded", "")
@@ -196,7 +201,7 @@ def test_retiring_an_override_restores_the_decision_it_replaced(reg, link):
 def test_the_batch_action_restores_too(reg):
     old, new = put(reg, "Ship weekly", OTHER), put(reg, "Ship daily", OWNER)
     reg.supersede(new, old, OWNER)
-    [done] = reg.batch_decision([new], "retire", OWNER)
+    [done] = reg.batch_decision([new], "retire", OWNER, access=own(OWNER))
     assert done["ok"] and status(reg, old) == "recorded"
 
 
@@ -204,7 +209,7 @@ def test_an_earlier_decision_that_was_itself_retired_stays_retired(reg):
     old, new = put(reg, "Ship weekly", OTHER), put(reg, "Ship daily", OWNER)
     reg.supersede(new, old, OWNER)
     reg.db.execute("UPDATE registry_decisions SET status = 'retired' WHERE id = ?", (old,))
-    reg.retire(new, OWNER)
+    reg.retire(new, OWNER, own(OWNER))
     assert status(reg, old) == "retired"
 
 
@@ -212,9 +217,9 @@ def test_only_the_decision_replaced_directly_comes_back(reg):
     first, second, third = (put(reg, t, OWNER) for t in ("Weekly", "Daily", "Hourly"))
     reg.supersede(second, first, OWNER)
     reg.supersede(third, second, OWNER)
-    reg.retire(third, OWNER)
+    reg.retire(third, OWNER, own(OWNER))
     assert [status(reg, i) for i in (first, second)] == ["superseded", "recorded"]
-    reg.retire(second, OWNER)
+    reg.retire(second, OWNER, own(OWNER))
     assert status(reg, first) == "recorded"
 
 
@@ -222,16 +227,16 @@ def test_a_decision_two_records_replace_waits_for_both(reg):
     old, one, two = (put(reg, t, OWNER) for t in ("Weekly", "Daily", "Hourly"))
     reg.supersede(one, old, OWNER)
     reg._add_rel(two, old, "corrects", OWNER)
-    reg.retire(one, OWNER)
+    reg.retire(one, OWNER, own(OWNER))
     assert status(reg, old) == "superseded"
-    reg.retire(two, OWNER)
+    reg.retire(two, OWNER, own(OWNER))
     assert status(reg, old) == "recorded"
 
 
 def test_a_restored_decision_can_be_replaced_again(reg):
     old, one, two = (put(reg, t, OWNER) for t in ("Weekly", "Daily", "Hourly"))
     reg.supersede(one, old, OWNER)
-    reg.retire(one, OWNER)
+    reg.retire(one, OWNER, own(OWNER))
     reg.supersede(two, old, OWNER)
     assert status(reg, old) == "superseded"
     # The history follows the link in force, not the withdrawn one.
@@ -261,7 +266,7 @@ async def test_a_restored_decision_is_checked_against_what_came_meanwhile(reg, m
 
     reg.judge = judge
     woken.clear()
-    reg.retire(new, OWNER)
+    reg.retire(new, OWNER, own(OWNER))
 
     assert reg.get(old)["conflict_check"] == "pending"
     assert reg.conflict_check_reason(old) == "queued"
@@ -275,7 +280,7 @@ async def test_a_restored_decision_is_checked_against_what_came_meanwhile(reg, m
 def test_with_no_judge_a_restored_decision_says_its_check_did_not_run(reg):
     old, new = put(reg, "Ship weekly", OTHER), put(reg, "Ship daily", OWNER)
     reg.supersede(new, old, OWNER)
-    reg.retire(new, OWNER)
+    reg.retire(new, OWNER, own(OWNER))
     assert reg.get(old)["conflict_check"] == "not_run"
     assert reg.conflict_check_reason(old) == "no_model_available"
 

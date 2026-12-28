@@ -18,18 +18,15 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
-from datetime import UTC
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from mira.core.repository_control import RepositoryControl, RepositoryKey
 from mira.db.url import backend
 from mira.db.write_log import write_transaction
 
 logger = logging.getLogger(__name__)
-
-_RULE_SOURCE_NUMBERS = frozenset(
-    {"synced_at", "checked_at", "attempt_at", "error_since", "pending_since", "cutover_at"}
-)
 
 _REPOSITORY_CONTROLS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS github_pending_pushes (
@@ -138,31 +135,6 @@ CREATE TABLE IF NOT EXISTS pending_uninstalls (
     installation_id INTEGER PRIMARY KEY,
     owner TEXT NOT NULL,
     created_at REAL NOT NULL DEFAULT 0
-);
-
--- One snapshot of each repository's Git rules at its default-branch head.
--- See mira.registry.repo_rules.mirror. cutover_revision is set once, when every active
--- dashboard rule has a verified Git equivalent, and never cleared.
-CREATE TABLE IF NOT EXISTS repository_rule_sources (
-    platform TEXT NOT NULL DEFAULT 'github',
-    owner TEXT NOT NULL,
-    repo TEXT NOT NULL,
-    revision TEXT NOT NULL DEFAULT '',
-    synced_at REAL NOT NULL DEFAULT 0,
-    checked_at REAL NOT NULL DEFAULT 0,
-    attempt_at REAL NOT NULL DEFAULT 0,
-    error TEXT NOT NULL DEFAULT '',
-    error_since REAL NOT NULL DEFAULT 0,
-    pending_revision TEXT NOT NULL DEFAULT '',
-    pending_since REAL NOT NULL DEFAULT 0,
-    ruleset TEXT NOT NULL DEFAULT '',
-    files TEXT NOT NULL DEFAULT '',
-    inventory TEXT NOT NULL DEFAULT '',
-    summary TEXT NOT NULL DEFAULT '',
-    cutover_revision TEXT NOT NULL DEFAULT '',
-    cutover_at REAL NOT NULL DEFAULT 0,
-    read_id TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (platform, owner, repo)
 );
 
 CREATE TABLE IF NOT EXISTS global_rules (
@@ -364,31 +336,6 @@ CREATE TABLE IF NOT EXISTS pending_uninstalls (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- One snapshot of each repository's Git rules at its default-branch head.
--- See mira.registry.repo_rules.mirror. cutover_revision is set once, when every active
--- dashboard rule has a verified Git equivalent, and never cleared.
-CREATE TABLE IF NOT EXISTS repository_rule_sources (
-    platform TEXT NOT NULL DEFAULT 'github',
-    owner TEXT NOT NULL,
-    repo TEXT NOT NULL,
-    revision TEXT NOT NULL DEFAULT '',
-    synced_at DOUBLE PRECISION NOT NULL DEFAULT 0,
-    checked_at DOUBLE PRECISION NOT NULL DEFAULT 0,
-    attempt_at DOUBLE PRECISION NOT NULL DEFAULT 0,
-    error TEXT NOT NULL DEFAULT '',
-    error_since DOUBLE PRECISION NOT NULL DEFAULT 0,
-    pending_revision TEXT NOT NULL DEFAULT '',
-    pending_since DOUBLE PRECISION NOT NULL DEFAULT 0,
-    ruleset TEXT NOT NULL DEFAULT '',
-    files TEXT NOT NULL DEFAULT '',
-    inventory TEXT NOT NULL DEFAULT '',
-    summary TEXT NOT NULL DEFAULT '',
-    cutover_revision TEXT NOT NULL DEFAULT '',
-    cutover_at DOUBLE PRECISION NOT NULL DEFAULT 0,
-    read_id TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (platform, owner, repo)
-);
-
 CREATE TABLE IF NOT EXISTS global_rules (
     id SERIAL PRIMARY KEY,
     title TEXT NOT NULL,
@@ -439,7 +386,7 @@ CREATE TABLE IF NOT EXISTS contributions (
     deletions INTEGER NOT NULL DEFAULT 0,
     changed_files INTEGER NOT NULL DEFAULT 0,
     merged BOOLEAN NOT NULL DEFAULT FALSE,
-    event_at REAL NOT NULL DEFAULT 0,
+    event_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     event_day TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL DEFAULT 0,
     UNIQUE (owner, repo, kind, external_key)
@@ -615,7 +562,7 @@ class Contributor:
 class ContributionDay:
     """One day's contribution counts for a contributor (heatmap cell)."""
 
-    day: str  # 'YYYY-MM-DD' UTC
+    day: str  # 'YYYY-MM-DD' in the zone the caller asked for
     commits: int = 0
     prs_opened: int = 0
     prs_merged: int = 0
@@ -632,10 +579,11 @@ _CONTRIB_KIND_COLUMNS = {
 }
 
 
-def _epoch_to_day(event_at: float) -> str:
-    """UTC 'YYYY-MM-DD' for an epoch timestamp — the heatmap bucket key."""
-    from datetime import datetime
+_DAY_SLOT_SECONDS = 900
 
+
+def _epoch_to_day(event_at: float) -> str:
+    """UTC 'YYYY-MM-DD' for an epoch timestamp — the stored ``event_day``."""
     return datetime.fromtimestamp(event_at, tz=UTC).strftime("%Y-%m-%d")
 
 
@@ -847,6 +795,15 @@ class AppDatabase:
                     # schema above already has it.
                     logger.info("App database: MySQL")
                     return
+                # float4 rounds current epoch seconds by up to a minute, sometimes
+                # moving a contribution across local midnight. Widen old tables once.
+                cur.execute(
+                    "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_attribute "
+                    "WHERE attrelid = 'contributions'::regclass AND attname = 'event_at' "
+                    "AND atttypid = 'real'::regtype) THEN "
+                    "ALTER TABLE contributions ALTER COLUMN event_at TYPE DOUBLE PRECISION; "
+                    "END IF; END $$"
+                )
                 cur.execute(
                     "DO $$ BEGIN "
                     "IF NOT EXISTS (SELECT 1 FROM information_schema.key_column_usage "
@@ -1117,7 +1074,9 @@ class AppDatabase:
 
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
-            with self._sqlite_conn:
+            # First sign-ins arrive in parallel threads, and they share one connection:
+            # without the lock, one that fails rolls back another's account.
+            with self._sqlite_lock, self._sqlite_conn:
                 return resolve(self._sqlite_conn.cursor(), "?")
         with self._pg_cursor() as cur:
             return resolve(cur, "%s")
@@ -2484,9 +2443,8 @@ class AppDatabase:
         sort: str = "commits",
         since: float | None = None,
         include_bots: bool = False,
-        limit: int = 500,
     ) -> list[dict[str, Any]]:
-        """Cross-repo leaderboard: one aggregated row per contributor."""
+        """Cross-repo leaderboard: one aggregated row for every contributor."""
         order = self._CONTRIB_SORTS.get(sort, self._CONTRIB_SORTS["commits"])
         params: list[Any] = []
         join_cond = f"co.contributor_id = c.id AND {_visible_github_repo('co')}"
@@ -2495,7 +2453,6 @@ class AppDatabase:
             params.append(since)
         where = "" if include_bots else f"WHERE c.is_bot = {self._false_sql}"
         having = "HAVING COUNT(co.id) > 0" if since is not None else ""
-        params.append(limit)
         sql = (
             "SELECT c.id, c.provider, c.external_login, c.display_name, c.avatar_url, c.is_bot, "
             "SUM(CASE WHEN co.kind='pr_opened' THEN 1 ELSE 0 END) AS prs_opened, "
@@ -2509,7 +2466,7 @@ class AppDatabase:
             f"FROM contributors c LEFT JOIN contributions co ON {join_cond} "
             f"{where} "
             "GROUP BY c.id, c.provider, c.external_login, c.display_name, c.avatar_url, c.is_bot "
-            f"{having} ORDER BY {order} LIMIT ?"
+            f"{having} ORDER BY {order}"
         )
         rows = self._rows(sql, tuple(params))
         return [
@@ -2564,30 +2521,45 @@ class AppDatabase:
         }
 
     def get_contributor_days(
-        self, contributor_id: int, start_day: str, end_day: str
+        self, contributor_id: int, start_day: str, end_day: str, zone: str = "UTC"
     ) -> list[ContributionDay]:
-        """Daily totals from visible events in [start_day, end_day]."""
+        """Daily totals from visible events in [start_day, end_day], as days in ``zone``.
+
+        The database counts events in 15-minute slots and each slot is then
+        placed in its local day. Every current time zone's offset is a multiple
+        of 15 minutes, so a slot never spans two local days.
+        """
+        tz = ZoneInfo(zone)
+        start = datetime.combine(date.fromisoformat(start_day), datetime.min.time(), tz)
+        end = datetime.combine(
+            date.fromisoformat(end_day) + timedelta(days=1), datetime.min.time(), tz
+        )
+        # A server CAST rounds to the nearest integer, and SQLite may be built without FLOOR.
+        slot = (
+            f"CAST(event_at / {_DAY_SLOT_SECONDS} AS INTEGER)"
+            if self._backend == "sqlite"
+            else f"FLOOR(event_at / {_DAY_SLOT_SECONDS})"
+        )
         rows = self._rows(
-            "SELECT event_day, "
+            f"SELECT {slot} AS slot, "
             "SUM(CASE WHEN kind='commit' THEN 1 ELSE 0 END), "
             "SUM(CASE WHEN kind='pr_opened' THEN 1 ELSE 0 END), "
             "SUM(CASE WHEN kind='pr_merged' THEN 1 ELSE 0 END), "
             "SUM(CASE WHEN kind='review' THEN 1 ELSE 0 END), COUNT(*) "
-            "FROM contributions WHERE contributor_id=? AND event_day>=? AND event_day<=? "
-            f"AND {_visible_github_repo('contributions')} GROUP BY event_day ORDER BY event_day",
-            (contributor_id, start_day, end_day),
+            "FROM contributions WHERE contributor_id=? AND event_at>=? AND event_at<? "
+            f"AND {_visible_github_repo('contributions')} GROUP BY slot ORDER BY slot",
+            (contributor_id, start.timestamp(), end.timestamp()),
         )
-        return [
-            ContributionDay(
-                day=r[0],
-                commits=int(r[1] or 0),
-                prs_opened=int(r[2] or 0),
-                prs_merged=int(r[3] or 0),
-                reviews=int(r[4] or 0),
-                total=int(r[5] or 0),
-            )
-            for r in rows
-        ]
+        days: dict[str, ContributionDay] = {}
+        for r in rows:
+            key = datetime.fromtimestamp(int(r[0]) * _DAY_SLOT_SECONDS, tz).date().isoformat()
+            day = days.setdefault(key, ContributionDay(day=key))
+            day.commits += int(r[1] or 0)
+            day.prs_opened += int(r[2] or 0)
+            day.prs_merged += int(r[3] or 0)
+            day.reviews += int(r[4] or 0)
+            day.total += int(r[5] or 0)
+        return list(days.values())
 
     def get_contributor_repo_breakdown(
         self, contributor_id: int, since: float | None = None
@@ -3012,217 +2984,6 @@ class AppDatabase:
                     return cur
 
                 return copy(run)
-
-    # ── Repository rule snapshots (mira.registry.repo_rules.mirror) ──
-
-    _RULE_SOURCE_COLUMNS = (
-        "platform",
-        "owner",
-        "repo",
-        "revision",
-        "synced_at",
-        "checked_at",
-        "attempt_at",
-        "error",
-        "error_since",
-        "pending_revision",
-        "pending_since",
-        "ruleset",
-        "files",
-        "inventory",
-        "summary",
-        "cutover_revision",
-        "cutover_at",
-        "read_id",
-    )
-    _RULE_SOURCE_LIGHT = tuple(c for c in _RULE_SOURCE_COLUMNS if c not in ("ruleset", "files"))
-
-    def _rule_source_query(self, sql: str, params: tuple) -> list[tuple]:
-        if self._backend == "sqlite":
-            assert self._sqlite_conn is not None
-            with self._sqlite_lock:
-                return self._sqlite_conn.execute(sql.replace("%s", "?"), params).fetchall()
-        with self._pg_cursor() as cur:
-            cur.execute(sql, params)
-            return list(cur.fetchall())
-
-    def _rule_source_write(self, sql: str, params: tuple) -> None:
-        if self._backend == "sqlite":
-            assert self._sqlite_conn is not None
-            with self._sqlite_lock:
-                self._sqlite_conn.execute(sql.replace("%s", "?"), params)
-                self._sqlite_conn.commit()
-            return
-        with self._pg_cursor() as cur:
-            cur.execute(sql, params)
-
-    def get_rule_source(
-        self, owner: str, repo: str, platform: str = "github", *, full: bool = True
-    ) -> dict[str, Any] | None:
-        """The stored rule snapshot row, or None. ``full=False`` skips the large columns."""
-        cols = self._RULE_SOURCE_COLUMNS if full else self._RULE_SOURCE_LIGHT
-        rows = self._rule_source_query(
-            f"SELECT {', '.join(cols)} FROM repository_rule_sources "
-            "WHERE platform=%s AND owner=%s AND repo=%s",
-            (platform, owner, repo),
-        )
-        return dict(zip(cols, rows[0], strict=True)) if rows else None
-
-    def list_rule_sources(self) -> list[dict[str, Any]]:
-        """Every snapshot row without the large columns, sorted by repository."""
-        cols = self._RULE_SOURCE_LIGHT
-        rows = self._rule_source_query(
-            f"SELECT {', '.join(cols)} FROM repository_rule_sources ORDER BY platform, owner, repo",
-            (),
-        )
-        return [dict(zip(cols, r, strict=True)) for r in rows]
-
-    def save_rule_source(self, row: dict[str, Any]) -> None:
-        """Insert or replace one snapshot row. Never touches the cutover columns."""
-        cols = [c for c in self._RULE_SOURCE_COLUMNS if c not in ("cutover_revision", "cutover_at")]
-        values = tuple(row.get(c, "" if c not in _RULE_SOURCE_NUMBERS else 0) for c in cols)
-        updates = ", ".join(
-            f"{c}=excluded.{c}" for c in cols if c not in ("platform", "owner", "repo")
-        )
-        self._rule_source_write(
-            f"INSERT INTO repository_rule_sources ({', '.join(cols)}) "
-            f"VALUES ({', '.join(['%s'] * len(cols))}) "
-            f"ON CONFLICT (platform, owner, repo) DO UPDATE SET {updates}",
-            values,
-        )
-
-    def update_rule_source(
-        self,
-        owner: str,
-        repo: str,
-        fields: dict[str, Any],
-        platform: str = "github",
-        *,
-        read_since: float | None = None,
-        revision: str | None = None,
-    ) -> None:
-        """Update named columns of an existing row (never the cutover or key columns).
-
-        With ``read_since``, a read that began at that time writes only if no read
-        that began later has already been saved (``checked_at`` is a read's start),
-        so an older read on another instance never replaces a newer snapshot. With
-        ``revision``, it writes only if the row still holds that revision: an update
-        that leaves the snapshot columns alone must not relabel another read's
-        snapshot.
-        """
-        allowed = set(self._RULE_SOURCE_COLUMNS) - {
-            "platform",
-            "owner",
-            "repo",
-            "cutover_revision",
-            "cutover_at",
-        }
-        cols = [c for c in fields if c in allowed]
-        if not cols:
-            return
-        guard, extra = "", ()
-        if read_since is not None:
-            guard, extra = guard + " AND checked_at<=%s", (*extra, read_since)
-        if revision is not None:
-            guard, extra = guard + " AND revision=%s", (*extra, revision)
-        self._rule_source_write(
-            f"UPDATE repository_rule_sources SET {', '.join(f'{c}=%s' for c in cols)} "
-            f"WHERE platform=%s AND owner=%s AND repo=%s{guard}",
-            (*(fields[c] for c in cols), platform, owner, repo, *extra),
-        )
-
-    def ensure_rule_source(self, owner: str, repo: str, platform: str = "github") -> None:
-        """Create an empty row if none exists; an existing row is left alone."""
-        self._rule_source_write(
-            "INSERT INTO repository_rule_sources (platform, owner, repo) VALUES (%s, %s, %s) "
-            "ON CONFLICT (platform, owner, repo) DO NOTHING",
-            (platform, owner, repo),
-        )
-
-    def clear_rule_source_pending(
-        self,
-        owner: str,
-        repo: str,
-        read_id: str,
-        revision: str,
-        read_since: float,
-        platform: str = "github",
-    ) -> None:
-        """The read ``read_id``, begun at ``read_since``, saw ``revision`` and was saved.
-
-        Clears a pending merge the read covers: one at that revision, or one seen
-        before the read began (the read saw the branch after it). A merge seen while
-        the read was running stays pending for the next read. Does nothing unless
-        the row is still the one that read wrote.
-        """
-        self._rule_source_write(
-            "UPDATE repository_rule_sources SET pending_revision='', pending_since=0 "
-            "WHERE platform=%s AND owner=%s AND repo=%s AND read_id=%s "
-            "AND pending_revision<>'' AND (pending_revision=%s OR pending_since<=%s)",
-            (platform, owner, repo, read_id, revision, read_since),
-        )
-
-    def record_rule_source_failure(
-        self,
-        owner: str,
-        repo: str,
-        error: str,
-        at: float,
-        read_since: float,
-        platform: str = "github",
-    ) -> None:
-        """A read that began at ``read_since`` failed at ``at``.
-
-        Keeps the snapshot. Records nothing if a read that began later has already
-        been saved, so a slow failure never marks a newer snapshot as erroring. A
-        recorded failure takes ``checked_at`` too: a read that began before it saw
-        the branch earlier, so it must not clear the error or look fresh. It also
-        clears ``read_id``: the snapshot's read is no longer the latest, so that
-        read can no longer clear pending merges or latch the cutover.
-        """
-        self.ensure_rule_source(owner, repo, platform)
-        self._rule_source_write(
-            "UPDATE repository_rule_sources SET attempt_at=%s, checked_at=%s, error=%s, "
-            "read_id='', error_since=CASE WHEN error_since=0 THEN %s ELSE error_since END "
-            "WHERE platform=%s AND owner=%s AND repo=%s AND checked_at<=%s",
-            (at, read_since, error, at, platform, owner, repo, read_since),
-        )
-
-    def record_rule_source_pending(
-        self, owner: str, repo: str, revision: str, at: float, platform: str = "github"
-    ) -> None:
-        """A merge to the default branch was seen; it counts as catching up until synced."""
-        self._rule_source_write(
-            "INSERT INTO repository_rule_sources (platform, owner, repo, pending_revision, "
-            "pending_since) VALUES (%s, %s, %s, %s, %s) ON CONFLICT (platform, owner, repo) "
-            "DO UPDATE SET pending_revision=excluded.pending_revision, "
-            "pending_since=excluded.pending_since",
-            (platform, owner, repo, revision, at),
-        )
-
-    def latch_rule_cutover(
-        self,
-        owner: str,
-        repo: str,
-        revision: str,
-        at: float,
-        platform: str = "github",
-        *,
-        read_id: str,
-    ) -> None:
-        """Switch a repository to Git-only rules. Set once; a later call changes nothing.
-
-        Atomic against the row that proved parity: it applies only while that read
-        is still the latest one, successful, at ``revision``. A later read on another
-        instance, saved or failed, takes ``read_id`` away; the next successful read
-        with parity latches instead.
-        """
-        self._rule_source_write(
-            "UPDATE repository_rule_sources SET cutover_revision=%s, cutover_at=%s "
-            "WHERE platform=%s AND owner=%s AND repo=%s AND cutover_revision='' "
-            "AND read_id=%s AND revision=%s AND error=''",
-            (revision, at, platform, owner, repo, read_id, revision),
-        )
 
     def close(self) -> None:
         if self._sqlite_conn:

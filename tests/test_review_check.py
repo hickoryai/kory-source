@@ -388,12 +388,18 @@ async def test_github_5xx_is_retried_with_growing_delays(
     "headers",
     [
         {"retry-after": "120"},
-        {"x-ratelimit-remaining": "0", "x-ratelimit-reset": str(int(time.time()) + 3600)},
+        {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "in an hour"},
     ],
 )
 async def test_rate_limit_pauses_every_write(store, github, auth, publisher, headers) -> None:
+    if "x-ratelimit-reset" in headers:
+        # Set here, not at collection: a long test job would let the hour pass.
+        headers = {**headers, "x-ratelimit-reset": str(int(time.time()) + 3600)}
     push(store, number=PR)
     push(store, OLD, number=PR + 1)
+    if "x-ratelimit-reset" in headers:
+        # Read the clock here: a slow run reaches this test over an hour after it was collected.
+        headers = {**headers, "x-ratelimit-reset": str(int(time.time()) + 3600)}
     github.fail = [httpx.Response(403, headers=headers)]
     await publisher.run(auth)
     assert len(github.writes) == 1

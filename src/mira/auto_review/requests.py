@@ -9,6 +9,7 @@ import logging
 import re
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from typing import Any
 
@@ -120,8 +121,14 @@ async def from_mcp(args: dict, access: Any) -> dict:
 MAX_STATUS_PULL_REQUESTS = 100
 
 
-async def status_from_mcp(args: dict, access: Any) -> dict:
-    """Where the review of each pull request stands. Reads stored records only."""
+async def status_from_mcp(
+    args: dict, access: Any, *, machine_account: Callable[[], Awaitable[bool]] | None = None
+) -> dict:
+    """Where the review of each pull request stands. Reads stored records only.
+
+    A corpus reader may ask. So may a recovered shared machine's own account, as
+    ``machine_account`` answers for this one call; it gets no corpus access.
+    """
     from mira.registry.access import AccessDenied, current_policy
 
     repo = args.get("repo")
@@ -137,7 +144,9 @@ async def status_from_mcp(args: dict, access: Any) -> dict:
             f"Expected 1 to {MAX_STATUS_PULL_REQUESTS} positive pull request numbers."
         )
     policy = current_policy()
-    if not policy or not access.can_read(policy.corpus_id) or not policy.admits_repository(repo):
+    if not policy or not policy.admits_repository(repo):
+        raise AccessDenied()
+    if not access.can_read(policy.corpus_id) and not (machine_account and await machine_account()):
         raise AccessDenied()
     # The policy matches names without case. Reviews are stored under its spelling.
     name = next((n for _, n in policy.repositories if n.lower() == repo.lower()), repo)

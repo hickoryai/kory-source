@@ -15,12 +15,16 @@ import logging
 import os
 import re
 import time
+from concurrent.futures import CancelledError as ThreadCancelled
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
+from anyio import CancelScope, from_thread, to_thread
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.types import Message, Receive, Scope, Send
 
 from mira.auto_review.config import ENV_TOKEN, MAX_ASSOCIATION_CHARS, set_paused, switch_view
 from mira.auto_review.reviewer_routing import prompt_models
@@ -42,6 +46,8 @@ router = APIRouter(prefix="/api/auto-review", tags=["auto-review"])
 IMPORT_WAIT_SECONDS = 120
 # How long a poll may wait for a held lock to undo an import claim.
 PUT_BACK_SECONDS = 2.0
+# Bound how long handing an import response to the server can hold scope locks.
+IMPORT_SEND_SECONDS = 2.0
 
 WORK_ERRORS = ("seat_exhausted", "workstation_outage", "model_mismatch", "timeout")
 # A seat worker names itself here on every poll and answer. The first worker
@@ -290,6 +296,78 @@ def _put_back(imports: ImportWorkStore, work_id: str) -> None:
         logger.warning("import %s was not sent and keeps its lease", work_id, exc_info=True)
 
 
+class _ImportResponse(JSONResponse):
+    def __init__(self, imports: ImportWorkStore, item: dict) -> None:
+        super().__init__(item)
+        self.imports = imports
+        self.work_id = item["work_id"]
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        respond = super().__call__
+        started = False
+        body_offered = False
+        cancelled = False
+        sender: asyncio.Task[None] | None = None
+
+        async def send_response(deadline: float) -> None:
+            nonlocal sender
+            if cancelled:
+                raise asyncio.CancelledError
+            sender = asyncio.current_task()
+
+            async def send_before_deadline(message: Message) -> None:
+                nonlocal started, body_offered
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("import handoff expired")
+                if message["type"] == "http.response.start":
+                    started = True
+                elif message["type"] == "http.response.body":
+                    body_offered = True
+                await send(message)
+
+            async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                await respond(scope, receive, send_before_deadline)
+
+        def handoff() -> bool:
+            # The transaction stays on this thread while the server accepts the
+            # response on the event loop. Scope changes take these same locks.
+            try:
+                with self.imports.sending(self.work_id) as expires_at:
+                    if expires_at is None:
+                        return False
+                    deadline = min(expires_at, time.monotonic() + IMPORT_SEND_SECONDS)
+                    from_thread.run(send_response, deadline)
+                    return True
+            except ThreadCancelled:
+                raise asyncio.CancelledError from None
+            finally:
+                if not body_offered:
+                    _put_back(self.imports, self.work_id)
+
+        delivery = asyncio.create_task(to_thread.run_sync(handoff))
+        try:
+            if await asyncio.shield(delivery):
+                return
+        except asyncio.CancelledError:
+            cancelled = True
+            if sender is not None:
+                sender.cancel()
+            # The delivery thread returns the claim after its transaction exits.
+            with CancelScope(shield=True):
+                while not delivery.done():
+                    with suppress(Exception, asyncio.CancelledError):
+                        await asyncio.shield(delivery)
+                with suppress(asyncio.CancelledError):
+                    delivery.exception()
+            raise
+        except Exception as exc:
+            if started:
+                raise
+            if not isinstance(exc, (busy.RegistryBusy, TimeoutError)):
+                logger.warning("could not hand off import %s", self.work_id, exc_info=True)
+        await Response(status_code=204)(scope, receive, send)
+
+
 def _claim_import(imports: ImportWorkStore, turn: str) -> dict | None:
     """Claim an import and record its turn. ``turn`` is what this poll read at its start."""
     item = imports.claim()
@@ -331,7 +409,7 @@ def _next_work(
             # A busy or unreachable registry must not stop the reviews.
             logger.warning("could not send an overdue import", exc_info=True)
         if item is not None:
-            return JSONResponse(item)
+            return _ImportResponse(imports, item)
     # Otherwise review work this worker is not already running comes first.
     # In-flight review rows stay pending until answered, so the worker's own
     # ids are excluded. The claim keeps a call another worker took out of
@@ -341,7 +419,7 @@ def _next_work(
     if imports is not None:
         if work is None:
             if (item := _claim_import(imports, turn)) is not None:
-                return JSONResponse(item)
+                return _ImportResponse(imports, item)
         elif turn and not work.is_close:
             store.end_import_turn(turn)
     if work is None:

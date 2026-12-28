@@ -87,7 +87,8 @@ TOOLS = [
         "Write part 1, 2, 3, 4, 5 or 7 of a work packet; only the fields given change. "
         "1: conversations [{role, topic, who, answer, planned_on, held_on}]. "
         "2: requirements [text], questions [{question, who, answer}]. "
-        "3: result, journey, proof_check, proof_level, outcome_check. "
+        "3: result, journey, proof_check, proof_level, outcome_check, proof_brands and "
+        "proof_uses (a week of proof counts when that many brands each reach that many uses). "
         "4: builds_on, lives_at, look, proposes (a new system or screen location; the leader "
         "must approve it). 5: repository, boxes, ticket, decisions, skills, data_access. "
         "7: tester, where, script [text]. Editing approved content clears its approval.",

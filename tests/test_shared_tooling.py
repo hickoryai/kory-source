@@ -11,6 +11,7 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -255,6 +256,11 @@ def test_installs_only_the_listed_files_and_a_second_run_changes_nothing(repo, i
     before = _snapshot(repo)
     assert installer.install(repo) == []
     assert _snapshot(repo) == before
+
+
+def test_installed_investigate_skill_fits_the_consumer_limit(installed):
+    skill = installed / ".claude/skills/investigate/SKILL.md"
+    assert len(skill.read_text(encoding="utf-8")) <= 20_000
 
 
 def test_keeps_a_repository_s_own_settings_and_rules(repo, installer):
@@ -1206,6 +1212,49 @@ def test_a_patch_is_predicted_as_codex_applies_it(saved_rules, text, patch, afte
         "env -C /tmp true && rm AGENTS.md",
         "env -C /tmp true > AGENTS.md",
         'env -C "$BUILD" rm .agents/hooks/kory-source/hook.py',
+        "chmod -R 000 .agents",
+        "chmod --recursive -x .",
+        "chmod --recurs 000 .agents/",
+        "chmod -R --reference=/etc/shadow .agents",
+        "chmod -vR 000 .agen*",
+        "chmod -R 000 .agen*/hooks",
+        "chmod -R 000 .agents/skills/ship-pr",
+        "cd .agents && chmod -R 000 hooks",
+        "cd .agents && chmod -R 000 *",
+        "chmod -R 000 ..",
+        "chmod -R 000 ../re*",
+        "chmod -R 000 ../re*/.agents",
+        "chmod -R 000 ../*/.agents/hooks",
+        "chmod -R 000 $PWD/../*/.agen*",
+        "chmod -R 000 $PWD",
+        "cd / && chmod -R 000 .",
+        'chmod -R 000 "$SOMEWHERE/.agents"',
+        "env -S 'rm AGENTS.md'",
+        "env -S'rm AGENTS.md'",
+        "env --split-string='rm AGENTS.md'",
+        "env --split-string 'rm AGENTS.md'",
+        "env --split='rm AGENTS.md'",
+        "env -iS 'A=b rm AGENTS.md'",
+        "env -S 'rm notes.md' AGENTS.md",
+        "env -S '-u FOO -S \"rm AGENTS.md\"'",
+        "env -C .agents/hooks/kory-source -S 'rm hook.py'",
+        "env -S '-C .agents/hooks/kory-source rm hook.py'",
+        "env -S 'sh -c \"echo x > AGENTS.md\"'",
+        "env -S 'tee AGENTS.md' < /dev/null",
+        "env -S 'cat notes.md' > .agents/hooks/kory-source/hook.py",
+        "env -S 'chmod -R 000 .agents'",
+        "env -S 'rm ${SOMEWHERE}/AGENTS.md'",
+        "env -S 'cd /tmp'; rm AGENTS.md",
+        "env -S 'env cd /tmp'; rm AGENTS.md",
+        "env -S 'nice cd /tmp'; rm AGENTS.md",
+        "env -S 'command cd /tmp'; rm AGENTS.md",
+        "env -S '/usr/bin/cd /tmp'; rm AGENTS.md",
+        "env -S 'A=b\u00a0x rm AGENTS.md'",
+        "command cd .agents/hooks/kory-source; rm hook.py",
+        "builtin cd .agents/hooks/kory-source; rm hook.py",
+        "command pushd .agents/hooks/kory-source; rm hook.py",
+        "env -C .agents/hooks/kory-source nice rm hook.py",
+        "nice cd /tmp > AGENTS.md",
         "find .agents -name '*.py' -delete",
         "find . -name AGENTS.md -exec rm {} +",
         "git rm -r .agents",
@@ -1216,6 +1265,897 @@ def test_guard_blocks_known_shell_mutations(installed, tmp_path, command):
     assert Session("claude", installed, tmp_path / "home").denied(
         {"tool_name": "Bash", "tool_input": {"command": command}}
     )
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        "env",
+        "env A=b",
+        "env -C /tmp",
+        "nice",
+        "nice -n 5",
+        "sudo",
+        "sudo -u root",
+        "nohup",
+        "timeout 1",
+        "xargs",
+        "exec",
+        "command -v",
+        "command -V",
+        "command -pv",
+        "command A=b",
+        "command env",
+        "env command",
+        "builtin command -v",
+        # After ``--`` comes the name of the command, also when it looks like an option.
+        "command -- -p",
+        "command -- -v",
+        "command -- --",
+        "command -p -- -p",
+        "command -- A=b",
+        "builtin -- -p",
+        "builtin -- --",
+        "sudo nice",
+        "/usr/bin/env",
+        "/usr/bin/command",
+        "/usr/bin/",
+    ],
+)
+def test_a_wrapper_that_cannot_move_the_shell_leaves_its_folder(
+    installed, tmp_path, saved_rules, start
+):
+    """Only the shell's own ``cd`` moves it. A program, or a lookup of the name, does not."""
+    session = Session("claude", installed, tmp_path / "home")
+    start += "" if start.endswith("/") else " "  # /usr/bin/cd is a program too.
+    for command in (
+        f"{start}cd /tmp; rm AGENTS.md",
+        f"{start}cd /tmp && rm AGENTS.md",
+        f"{start}pushd /tmp; rm AGENTS.md",
+        f"{start}cd .agents; rm {HOOK}",
+        f"cd .agents/hooks/kory-source; {start}cd /tmp; rm hook.py",
+        f"cd .agents/hooks/kory-source; pushd /tmp; {start}popd; popd; rm hook.py",
+    ):
+        assert session.denied(session.shell(command)), command
+    found = sys.modules["shell_commands"].runs(f"{start}cd /tmp; gh pr create", "/r")
+    assert [run.folder for run in found if run.words[0] == "gh"] == ["/r"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "eval 'cd {D}'; rm hook.py",
+        "eval cd {D}; rm hook.py",
+        "eval 'cd' '{D}'; rm hook.py",
+        "eval 'cd {D}' && rm hook.py",
+        "eval 'cd {D}; ls'; rm hook.py",
+        "eval 'true && cd {D}'; rm hook.py",
+        "eval \"eval 'cd {D}'\"; rm hook.py",
+        "eval 'pushd {D}'; rm hook.py",
+        "eval 'command cd {D}'; rm hook.py",
+        "command eval 'cd {D}'; rm hook.py",
+        "command -p eval 'cd {D}'; rm hook.py",
+        "builtin eval 'cd {D}'; rm hook.py",
+        "A=b eval 'cd {D}'; rm hook.py",
+        "{{ eval 'cd {D}'; }}; rm hook.py",
+        "(eval 'cd {D}'; rm hook.py)",
+        "bash -c \"eval 'cd {D}'; rm hook.py\"",
+        "X='cd {D}'; eval \"$X\"; rm hook.py",
+        "eval 'cd {D}'; echo x > hook.py",
+        "eval 'cd .agents'; eval 'cd hooks/kory-source'; rm hook.py",
+        # The folder before and the list of ``pushd`` go in and out of the text too.
+        "cd /tmp; eval 'cd -'; rm AGENTS.md",
+        "eval 'cd /tmp'; cd -; rm AGENTS.md",
+        "pushd /tmp; eval popd; rm AGENTS.md",
+        "eval 'pushd /tmp'; popd; rm AGENTS.md",
+        "cd {D}; eval 'pushd /tmp; pushd /var'; popd; eval popd; rm hook.py",
+    ],
+)
+def test_a_cd_inside_eval_is_followed(installed, tmp_path, command):
+    session = Session("claude", installed, tmp_path / "home")
+    command = command.format(D=".agents/hooks/kory-source")
+    assert session.denied(session.shell(command)), command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "eval 'cd ./missing'; rm AGENTS.md",
+        "eval 'cd /tmp' | cat; rm AGENTS.md",
+        "(eval 'cd /tmp'); rm AGENTS.md",
+        "true || eval 'cd /tmp'; rm AGENTS.md",
+        "false && eval 'cd /tmp'; rm AGENTS.md",
+        "eval 'cd /tmp' & rm AGENTS.md",
+        "env eval 'cd /tmp'; rm AGENTS.md",
+        "env eval 'rm AGENTS.md'",
+        "command -v eval 'cd /tmp'; rm AGENTS.md",
+    ],
+)
+def test_an_uncertain_eval_move_keeps_the_starting_directory(installed, tmp_path, command):
+    session = Session("claude", installed, tmp_path / "home")
+    assert session.denied(session.shell(command)), command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "eval 'cd ./scratch'; printf data > AGENTS.md",
+        "cd .agents/hooks/kory-source; eval 'cd ../../..'; printf data > hook.py",
+    ],
+)
+def test_a_certain_eval_move_checks_only_the_destination(installed, tmp_path, command):
+    (installed / "scratch").mkdir()
+    session = Session("claude", installed, tmp_path / "home")
+    assert not session.denied(session.shell(command)), command
+
+
+@pytest.mark.parametrize(
+    "evaluation", ["command eval 'cd ./scratch'", "eval 'command cd ./scratch'"]
+)
+def test_wrapped_eval_moves_keep_the_start_when_shells_differ(saved_rules, tmp_path, evaluation):
+    (tmp_path / "scratch").mkdir()
+    found = saved_rules.operations(f"{evaluation}; printf data > output.txt", str(tmp_path))
+    assert {os.path.normpath(folder) for _, _, folder in found} == {
+        str(tmp_path),
+        str(tmp_path / "scratch"),
+    }
+
+
+@pytest.mark.parametrize(
+    ("condition", "body"),
+    [
+        ("command cd ./scratch", "while"),
+        ("! command cd ./scratch", "until"),
+    ],
+)
+def test_directory_analysis_keeps_the_path_where_a_loop_never_runs(
+    saved_rules, tmp_path, condition, body
+):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "work").mkdir()
+    (tmp_path / "work").mkdir()
+    text = f"{body} {condition}; do cd ./work; break; done; printf data > notes.txt"
+    found = saved_rules.operations(text, str(tmp_path))
+    assert str(tmp_path) in {os.path.normpath(folder) for _, _, folder in found}
+
+
+def test_completed_if_readings_do_not_accumulate(saved_rules, tmp_path):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    text = f"if command cd '{scratch}'; then :; fi; " * 10 + "printf data > notes.txt"
+    found = saved_rules.operations(text, str(tmp_path))
+    assert {os.path.normpath(folder) for _, _, folder in found} == {
+        str(tmp_path),
+        str(scratch),
+    }
+
+
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        ("if command cd '{scratch}'; then :; elif cd '{other}'; then :; fi", "scratch"),
+        ("! command cd '{scratch}' && cd '{other}'", "scratch"),
+        ("if command cd '{scratch}'; then cd '{other}'; fi || cd '{other}'", "."),
+    ],
+)
+def test_conditionals_keep_the_directory_when_a_later_move_is_skipped(
+    saved_rules, tmp_path, script, expected
+):
+    scratch = tmp_path / "scratch"
+    other = tmp_path / "other"
+    scratch.mkdir()
+    other.mkdir()
+    text = script.format(scratch=scratch, other=other) + "; printf data > notes.txt"
+    found = saved_rules.operations(text, str(tmp_path))
+    assert str(tmp_path / expected) in {os.path.normpath(folder) for _, _, folder in found}
+
+
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        ("while command cd '{scratch}'; do cd '{other}'; done || cd '{other}'", (".", "other")),
+        ("until ! command cd '{scratch}'; do cd '{other}'; done || cd '{other}'", (".", "other")),
+        ("for item in; do cd '{other}'; done", (".",)),
+        ("select item in; do cd '{other}'; done", (".",)),
+        ("! {{ :; command cd '{scratch}'; }} && cd '{other}'", ("scratch", "other")),
+        ("! if command cd '{scratch}'; then :; fi && cd '{other}'", (".", "other", "scratch")),
+        ("! while command cd '{scratch}'; do cd '{other}'; done && cd '{other}'", (".", "other")),
+        ("! until ! command cd '{scratch}'; do cd '{other}'; done && cd '{other}'", (".", "other")),
+        ("! (command cd '{scratch}') && cd '{other}'", (".", "other")),
+        ("if command cd '{scratch}'; then :; fi || cd '{other}'", (".", "other", "scratch")),
+        ("(command cd '{scratch}') || cd '{other}'", (".", "other")),
+    ],
+)
+def test_compound_exit_status_keeps_possible_directories(saved_rules, tmp_path, script, expected):
+    scratch = tmp_path / "scratch"
+    other = tmp_path / "other"
+    scratch.mkdir()
+    other.mkdir()
+    text = script.format(scratch=scratch, other=other) + "; printf data > notes.txt"
+    found = saved_rules.operations(text, str(tmp_path))
+    assert {os.path.relpath(folder, tmp_path) for _, _, folder in found} == set(expected)
+
+
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        ("select item in a; do cd ./scratch; done </dev/null", (".", "scratch")),
+        (
+            "for item in a b; do command cd ./scratch; done || cd ./other",
+            ("scratch", "other", "scratch/other", "scratch/scratch"),
+        ),
+        ("(command true) 2>&9 || cd '{other}'", (".", "other")),
+        ("(command cd ./scratch); " * 8 + ":", (".",)),
+    ],
+)
+def test_compound_status_review_cases(saved_rules, tmp_path, script, expected):
+    (tmp_path / "scratch" / "other").mkdir(parents=True)
+    (tmp_path / "scratch" / "scratch").mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    text = script.format(other=other) + "; printf data > notes.txt"
+    found = saved_rules.operations(text, str(tmp_path))
+    assert {os.path.normpath(folder) for _, _, folder in found} == {
+        str(tmp_path / folder) for folder in expected
+    }
+
+
+def test_repeatable_loop_reads_each_iteration_from_the_previous_folder(saved_rules, tmp_path):
+    (tmp_path / "scratch" / "scratch").mkdir(parents=True)
+    script = "for item in a b; do cd ./scratch; printf data > during.txt; done; : > after.txt"
+    found = saved_rules.operations(script, str(tmp_path))
+    directories = {(path, os.path.normpath(folder)) for _, path, folder in found}
+    assert ("during.txt", str(tmp_path / "scratch")) in directories
+    assert ("during.txt", str(tmp_path / "scratch" / "scratch")) in directories
+    assert ("after.txt", str(tmp_path / "scratch" / "scratch")) in directories
+
+
+def test_repeatable_loop_keeps_the_folder_if_a_later_move_fails(saved_rules, tmp_path):
+    (tmp_path / "scratch").mkdir()
+    script = "for item in a b; do cd ./scratch; done; : > after.txt"
+    found = saved_rules.operations(script, str(tmp_path))
+    assert ("after.txt", str(tmp_path / "scratch")) in {
+        (path, os.path.normpath(folder)) for _, path, folder in found
+    }
+
+
+def test_repeatable_loop_carries_its_stack_past_the_loop(saved_rules, tmp_path):
+    (tmp_path / "scratch" / "scratch").mkdir(parents=True)
+    script = "for item in a b; do pushd ./scratch; done; popd; : > after.txt"
+    found = saved_rules.operations(script, str(tmp_path))
+    assert ("after.txt", str(tmp_path / "scratch")) in {
+        (path, os.path.normpath(folder)) for _, path, folder in found
+    }
+
+
+def test_repeatable_loop_keeps_a_folder_reached_before_break(saved_rules, tmp_path):
+    (tmp_path / "scratch").mkdir()
+    (tmp_path / "other").mkdir()
+    script = "for item in a b; do cd ./scratch; break; cd ../other; done; : > after.txt"
+    found = saved_rules.operations(script, str(tmp_path))
+    assert {os.path.normpath(folder) for _, _, folder in found} == {str(tmp_path / "scratch")}
+
+
+def test_repeatable_loop_uses_the_directory_analysis_limit(saved_rules, tmp_path, monkeypatch):
+    parser = sys.modules["shell_commands"]
+    monkeypatch.setattr(parser, "_EVAL_FORK_LIMIT", 1)
+    script = "for item in a b c; do cd ./scratch; done; : > after.txt"
+    with pytest.raises(parser.EvalDirectoryLimit):
+        saved_rules.operations(script, str(tmp_path))
+
+
+@pytest.mark.parametrize("nested", ["", "for inner in x y; do if probe; then break; fi; done; "])
+def test_counted_loop_convergence_keeps_all_reachable_branches(
+    saved_rules, tmp_path, monkeypatch, nested
+):
+    parser = sys.modules["shell_commands"]
+    read_step = parser._read_step
+    transitions = {"a": ("a", "b"), "b": ("c",), "c": ("d",), "d": ("d",)}
+
+    def read(
+        command,
+        state,
+        names,
+        depth,
+        budget,
+        inside_eval,
+        literal_moves,
+        directory_used,
+        stable_directories,
+        successors,
+        in_loop,
+    ):
+        steps = read_step(
+            command,
+            state,
+            names,
+            depth,
+            budget,
+            inside_eval,
+            literal_moves,
+            directory_used,
+            stable_directories,
+            successors,
+            in_loop,
+        )
+        if budget is not None and command.words == ["advance"]:
+            start = os.path.basename(state.folders[()])
+            first, *others = transitions[start]
+            for folder in others:
+                budget.fork()
+                alternate = state.fork()
+                alternate.folders[()] = str(tmp_path / folder)
+                successors.append(alternate)
+            state.folders[()] = str(tmp_path / first)
+        return steps
+
+    monkeypatch.setattr(parser, "_read_step", read)
+    script = f"for item in a b c d; do {nested}advance; done; : > notes.txt"
+    assert {
+        os.path.basename(folder)
+        for _, _, folder in saved_rules.operations(script, str(tmp_path / "a"))
+    } == set(transitions)
+
+
+@pytest.mark.parametrize(("outer", "inner"), [(12, 12), (70, 2)])
+def test_stationary_counted_loops_converge(saved_rules, tmp_path, outer, inner):
+    outer_words = " ".join(map(str, range(outer)))
+    inner_words = " ".join(map(str, range(inner)))
+    script = (
+        f"for a in {outer_words}; do for b in {inner_words}; "
+        'do echo "$a$b"; done; done; : > notes.txt'
+    )
+    assert saved_rules.operations(script, str(tmp_path)) == [("write", "notes.txt", str(tmp_path))]
+
+
+def test_returning_loop_folders_converge(saved_rules, tmp_path):
+    (tmp_path / "sub").mkdir()
+    script = "while read -r x; do cd ./sub; printf data; cd ..; done; : > notes.txt"
+    assert {
+        os.path.normpath(folder) for _, _, folder in saved_rules.operations(script, str(tmp_path))
+    } == {str(tmp_path)}
+
+
+def test_loop_keeps_logical_and_physical_folders(saved_rules, tmp_path):
+    (tmp_path / "other" / "sub").mkdir(parents=True)
+    (tmp_path / "sub").symlink_to(tmp_path / "other" / "sub", target_is_directory=True)
+    script = "for item in a b; do cd ./sub; cd ..; done; : > notes.txt"
+    folders = {
+        os.path.realpath(folder) for _, _, folder in saved_rules.operations(script, str(tmp_path))
+    }
+    assert {str(tmp_path), str(tmp_path / "other")} <= folders
+
+
+@pytest.mark.parametrize("transfer", ["break", "continue"])
+def test_loop_transfer_records_redirect_in_each_folder(saved_rules, tmp_path, transfer):
+    (tmp_path / "other").mkdir()
+    script = f"for item in a; do command cd ./other; {transfer} > notes.txt; done"
+    assert {
+        os.path.normpath(folder) for _, _, folder in saved_rules.operations(script, str(tmp_path))
+    } == {str(tmp_path), str(tmp_path / "other")}
+
+
+def test_sibling_subshell_redirect_cleanup_is_linear(saved_rules, tmp_path, monkeypatch):
+    parser = sys.modules["shell_commands"]
+    initialize = parser._StepState.__init__
+    closed_groups = []
+
+    class Starts(dict):
+        def pop(self, group, default=None):
+            closed_groups.append(group)
+            return super().pop(group, default)
+
+        def items(self):
+            pytest.fail("subshell cleanup must not scan enclosing redirect starts")
+
+    def init(state, *args):
+        initialize(state, *args)
+        state.starts = Starts()
+
+    monkeypatch.setattr(parser._StepState, "__init__", init)
+    for size in (8, 16):
+        closed_groups.clear()
+        script = "; ".join(f"(cd ./scratch; printf data) > output-{n}" for n in range(size))
+        assert saved_rules.operations(script, str(tmp_path)) == [
+            ("write", f"output-{n}", str(tmp_path)) for n in range(size)
+        ]
+        assert len(closed_groups) == size
+        assert all(len(group) == 1 for group in closed_groups)
+
+
+@pytest.mark.parametrize("word", ["true", "false"])
+def test_subshell_command_resolution_keeps_both_outcomes(saved_rules, tmp_path, word):
+    (tmp_path / "other").mkdir()
+    script = f"(command {word}) || cd ./other; : > notes.txt"
+    found = saved_rules.operations(script, str(tmp_path))
+    assert {os.path.normpath(folder) for _, _, folder in found} == {
+        str(tmp_path),
+        str(tmp_path / "other"),
+    }
+
+
+def test_subshell_status_accounts_for_descriptor_redirect(saved_rules):
+    commands = saved_rules.parse("(command true) 2>&1", {})
+    assert commands[0].compound_ends[0].redirected
+
+
+def test_subshell_status_can_come_from_a_shadowed_command(saved_rules, tmp_path):
+    (tmp_path / "other").mkdir()
+    found = saved_rules.operations("(true) || cd ./other; printf data > notes.txt", str(tmp_path))
+    assert {os.path.normpath(folder) for _, _, folder in found} == {
+        str(tmp_path),
+        str(tmp_path / "other"),
+    }
+
+
+def test_known_status_does_not_move_through_a_skipped_operand(saved_rules, tmp_path):
+    scratch = tmp_path / "scratch"
+    (scratch / "work").mkdir(parents=True)
+    (tmp_path / "work").mkdir()
+    text = f"command cd '{scratch}' && cd ./work; printf data > notes.txt"
+    found = saved_rules.operations(text, str(tmp_path))
+    assert {os.path.normpath(folder) for _, _, folder in found} == {
+        str(tmp_path),
+        str(scratch / "work"),
+    }
+
+
+def test_eval_keeps_both_paths_after_an_opaque_command(saved_rules, tmp_path):
+    (tmp_path / "scratch").mkdir()
+    text = "unknown-program; eval 'cd ./scratch'; printf data > output.txt"
+    found = saved_rules.operations(text, str(tmp_path))
+    assert {os.path.normpath(folder) for _, _, folder in found} == {
+        str(tmp_path),
+        str(tmp_path / "scratch"),
+    }
+
+
+def test_eval_keeps_the_start_when_the_operand_may_expand(saved_rules, tmp_path):
+    destination = tmp_path / "scratch{a,b}"
+    destination.mkdir()
+    unquoted = "eval 'cd ./scratch{a,b}'; printf data > output.txt"
+    quoted = """eval 'cd "./scratch{a,b}"'; printf data > output.txt"""
+
+    def directories(text):
+        return {
+            os.path.normpath(folder) for _, _, folder in saved_rules.operations(text, str(tmp_path))
+        }
+
+    assert directories(unquoted) == {str(tmp_path), str(destination)}
+    assert directories(quoted) == {str(destination)}
+
+
+@pytest.mark.parametrize("text", ["eval 'cd ./scratch; ('", "eval 'cd ./scratch' 1>&9"])
+def test_eval_keeps_the_start_when_shell_parsing_or_redirection_can_fail(
+    saved_rules, tmp_path, text
+):
+    (tmp_path / "scratch").mkdir()
+    found = saved_rules.operations(f"{text}; printf data > output.txt", str(tmp_path))
+    assert ("write", "output.txt", str(tmp_path)) in found
+
+
+@pytest.mark.parametrize("option", ["", "-L ", "-P "])
+def test_eval_with_a_symlink_and_parent_component(saved_rules, tmp_path, option):
+    logical = tmp_path / "logical"
+    physical = tmp_path / "physical"
+    logical.mkdir()
+    (physical / "target").mkdir(parents=True)
+    (logical / "link").symlink_to(physical / "target", target_is_directory=True)
+    text = f"eval 'cd {option}./logical/link/..'; printf data > output.txt"
+    found = {
+        os.path.normpath(folder) for _, _, folder in saved_rules.operations(text, str(tmp_path))
+    }
+    if not option:
+        assert found == {str(tmp_path), str(logical), str(physical)}
+    else:
+        assert found == {str(logical if option == "-L " else physical)}
+
+
+def test_successive_eval_moves_keep_both_working_directory_spellings(saved_rules, tmp_path):
+    logical = tmp_path / "logical"
+    physical = tmp_path / "physical"
+    logical.mkdir()
+    (physical / "target").mkdir(parents=True)
+    (logical / "link").symlink_to(physical / "target", target_is_directory=True)
+    text = "eval 'cd ./logical/link'; eval 'cd -L ./..'; printf data > output.txt"
+    found = {
+        os.path.normpath(folder) for _, _, folder in saved_rules.operations(text, str(tmp_path))
+    }
+    assert found == {str(logical), str(physical)}
+
+
+def test_eval_keeps_physical_fallback_for_a_logical_move(saved_rules, tmp_path):
+    logical = tmp_path / "logical"
+    physical = tmp_path / "physical"
+    logical.mkdir()
+    (physical / "target").mkdir(parents=True)
+    (physical / "only").mkdir()
+    (logical / "link").symlink_to(physical / "target", target_is_directory=True)
+    text = "eval 'cd -L ./logical/link/../only'; printf data > output.txt"
+    found = {
+        os.path.normpath(folder) for _, _, folder in saved_rules.operations(text, str(tmp_path))
+    }
+    assert found == {str(tmp_path), str(logical / "only"), str(physical / "only")}
+
+
+@pytest.mark.parametrize("physical_prefix_exists", [True, False])
+def test_eval_checks_intermediate_prefixes_for_a_logical_move(
+    saved_rules, tmp_path, physical_prefix_exists
+):
+    logical = tmp_path / "logical"
+    physical = tmp_path / "physical"
+    (logical / "final").mkdir(parents=True)
+    (physical / "final").mkdir(parents=True)
+    (physical / "target").mkdir()
+    (logical / "link").symlink_to(physical / "target", target_is_directory=True)
+    if physical_prefix_exists:
+        (physical / "intermediate").mkdir()
+    text = "eval 'cd -L ./logical/link/../intermediate/../final'; printf data > output.txt"
+    found = {
+        os.path.normpath(folder) for _, _, folder in saved_rules.operations(text, str(tmp_path))
+    }
+    assert str(tmp_path) in found
+    assert str(logical / "final") in found
+    assert (str(physical / "final") in found) == physical_prefix_exists
+    prefix = (
+        "mkdir logical/intermediate" if physical_prefix_exists else "mkdir physical/intermediate"
+    )
+    changed = saved_rules.operations(f"{prefix}; {text}", str(tmp_path))
+    assert {os.path.normpath(folder) for _, _, folder in changed} == {
+        str(tmp_path),
+        str(logical / "final"),
+        str(physical / "final"),
+    }
+
+
+def test_eval_keeps_physical_fallback_when_a_prior_command_can_change_the_logical_route(
+    saved_rules, tmp_path
+):
+    logical = tmp_path / "logical"
+    physical = tmp_path / "physical"
+    (logical / "only").mkdir(parents=True)
+    (physical / "only").mkdir(parents=True)
+    (physical / "target").mkdir()
+    (logical / "link").symlink_to(physical / "target", target_is_directory=True)
+    text = "unknown-program; eval 'cd -L ./logical/link/../only'; printf data > output.txt"
+    found = {
+        os.path.normpath(folder) for _, _, folder in saved_rules.operations(text, str(tmp_path))
+    }
+    assert found == {str(tmp_path), str(logical / "only"), str(physical / "only")}
+
+
+def test_a_later_write_does_not_make_earlier_eval_directories_unstable(saved_rules, tmp_path):
+    start = tmp_path / "start"
+    physical = tmp_path / "physical"
+    start.mkdir()
+    (physical / "target").mkdir(parents=True)
+    (start / "alias").symlink_to(physical / "target", target_is_directory=True)
+    text = "eval 'cd -L ./alias; cd -L ..; printf data > output.txt'"
+    found = {os.path.normpath(folder) for _, _, folder in saved_rules.operations(text, str(start))}
+    assert str(start) in found
+    assert str(physical) not in found
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "{evaluation} | unknown-program",
+        "unknown-program | ({evaluation}) < input.txt",
+        "({evaluation}) & unknown-program",
+        "{{ {evaluation}; }} & unknown-program",
+        "{evaluation} && true & unknown-program",
+        "{evaluation} & unknown-program",
+    ],
+)
+def test_eval_keeps_physical_route_when_a_concurrent_peer_can_change_directories(
+    saved_rules, tmp_path, command
+):
+    start = tmp_path / "start"
+    physical = tmp_path / "physical"
+    start.mkdir()
+    (physical / "target").mkdir(parents=True)
+    (start / "alias").symlink_to(physical / "target", target_is_directory=True)
+    evaluation = "eval 'cd -L ./alias; cd -L ..; printf data > output.txt'"
+    text = command.format(evaluation=evaluation)
+    found = {os.path.normpath(folder) for _, _, folder in saved_rules.operations(text, str(start))}
+    assert {str(start), str(physical)} <= found
+
+
+def test_background_group_does_not_mark_an_earlier_list(saved_rules):
+    parser = sys.modules["shell_commands"]
+    commands = parser.parse("printf first; (printf second) & printf third", {})
+    assert [command.background for command in commands] == [False, True, False]
+
+
+@pytest.mark.parametrize(
+    ("text", "flag"),
+    [
+        ("{ printf '%s' \"$(printf inner)\"; } | cat", "in_pipeline"),
+        ("{ printf '%s' \"$(printf inner)\" & printf next; }", "background"),
+    ],
+)
+def test_first_substitution_in_a_group_inherits_its_concurrency(saved_rules, text, flag):
+    commands = sys.modules["shell_commands"].parse(text, {})
+    inner = next(command for command in commands if command.words == ["printf", "inner"])
+    assert getattr(inner, flag)
+
+
+def test_group_concurrency_preserves_the_original_redirect_ranges(saved_rules):
+    parser = sys.modules["shell_commands"]
+    text = '{ printf "%s" "$(cat <&-)"; cat direct; } < input.txt | cat tail'
+    commands = parser.parse(text, {})
+    inner = next(command for command in commands if command.words == ["cat"])
+    direct = next(command for command in commands if command.words == ["cat", "direct"])
+    assert inner.in_pipeline
+    assert not inner.input and inner.fed is None
+    assert direct.input == "input.txt" and direct.fed is not None
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "cat < input.txt > output.txt",
+        '{ printf "%s" "$(cat <&-)"; } < input.txt > output.txt',
+        "cat 3<input.txt 0<&3 > output.txt",
+    ],
+)
+def test_eval_without_a_directory_move_preserves_original_file_operations(saved_rules, script):
+    text = f"eval {shlex.quote(script)}"
+    baseline = saved_rules.operations(text, "/example", follow_eval=False)
+    assert ("write", "output.txt", "/example") in baseline
+    assert saved_rules.operations(text, "/example") == baseline
+
+
+@pytest.mark.parametrize(
+    ("text", "in_pipeline"),
+    [
+        ("printf data | { X=$(printf inner); }\ncd scratch", False),
+        ("printf data |\ncd scratch", True),
+    ],
+)
+def test_newline_retains_pipeline_only_for_an_unfinished_stage(saved_rules, text, in_pipeline):
+    commands = sys.modules["shell_commands"].parse(text, {})
+    move = next(command for command in commands if command.words == ["cd", "scratch"])
+    assert move.in_pipeline is in_pipeline
+
+
+@pytest.mark.parametrize("redirect", ["0<&0", "3<&0 <&3"])
+def test_duplicating_stdin_keeps_its_pipeline_source(saved_rules, redirect):
+    source, reader = sys.modules["shell_commands"].parse(f"printf data | cat {redirect}", {})
+    assert reader.source is source.pipe
+
+
+def test_logical_cd_only_needs_directory_type_for_a_discarded_prefix(
+    saved_rules, tmp_path, monkeypatch
+):
+    parser = sys.modules["shell_commands"]
+    discarded = tmp_path / "discarded"
+    discarded.mkdir()
+    access = os.access
+
+    def without_search(path, mode):
+        return path != str(discarded) and access(path, mode)
+
+    monkeypatch.setattr(parser.os, "access", without_search)
+    path = os.path.join(tmp_path, "discarded", "..")
+    assert parser._logical_cd_destination(path) == str(tmp_path)
+
+
+def test_each_eval_can_contribute_a_separate_directory(saved_rules):
+    text = "eval 'cd first'; eval 'cd second'; printf data > output.txt"
+    found = saved_rules.operations(text, "/example")
+    assert set(found) == {
+        ("write", "output.txt", "/example"),
+        ("write", "output.txt", "/example/first"),
+        ("write", "output.txt", "/example/second"),
+        ("write", "output.txt", "/example/first/second"),
+    }
+
+
+def test_eval_option_terminator_does_not_hide_a_directory_change(saved_rules):
+    text = "eval -- 'cd child'; printf data > output.txt"
+    assert ("write", "output.txt", "/example/child") in saved_rules.operations(text, "/example")
+
+
+def test_eval_preserves_a_directory_reached_before_a_later_move(saved_rules):
+    text = "eval 'cd first; cd second'; printf data > output.txt"
+    assert ("write", "output.txt", "/example/first") in saved_rules.operations(text, "/example")
+
+
+@pytest.mark.parametrize(
+    ("move", "limit", "legacy_folder"),
+    [("eval 'cd child'", 0, "/example"), ("command cd child; command cd /other", 1, "/other")],
+)
+def test_guard_refuses_at_the_directory_analysis_limit(
+    saved_rules, installed, monkeypatch, move, limit, legacy_folder
+):
+    parser = sys.modules["shell_commands"]
+    guard = _module("guard", ROOT / ".agents/hooks/kory-source/guard.py")
+    text = f"{move}; printf data > output.txt"
+    monkeypatch.setattr(parser, "_EVAL_FORK_LIMIT", limit)
+    payload = guard.Payload({"tool_name": "Bash", "tool_input": {"command": text}})
+    assert "Split the command into smaller shell calls" in guard.check(payload, str(installed))
+    assert saved_rules.operations(text, "/example", follow_eval=False) == [
+        ("write", "output.txt", legacy_folder)
+    ]
+
+
+def test_literal_eval_without_a_file_target_needs_no_directory_forks(saved_rules, monkeypatch):
+    monkeypatch.setattr(sys.modules["shell_commands"], "_EVAL_FORK_LIMIT", 0)
+    assert saved_rules.operations("eval 'cd child'; pwd", "/example") == []
+
+
+def test_trailing_eval_after_a_write_needs_no_directory_forks(saved_rules, monkeypatch):
+    parser = sys.modules["shell_commands"]
+
+    def unexpected_fork(self):
+        pytest.fail("directory fork after the last file target")
+
+    monkeypatch.setattr(parser._EvalBudget, "fork", unexpected_fork)
+    text = "printf data > output.txt; eval 'cd child'; eval 'cd other'"
+    assert parser.operations(text, "/example") == [("write", "output.txt", "/example")]
+
+
+@pytest.mark.parametrize("operator", ["&", "| cat;"])
+def test_an_isolated_eval_keeps_its_directory_changes_local(saved_rules, operator):
+    text = f"eval 'cd child; printf data > inner.txt' {operator} printf data > outer.txt"
+    found = saved_rules.operations(text, "/example")
+    assert ("write", "inner.txt", "/example/child") in found
+    assert ("write", "outer.txt", "/example") in found
+    assert ("write", "outer.txt", "/example/child") not in found
+
+
+@pytest.mark.parametrize(
+    "start",
+    ["", "command", "command -p", "command -p --", "command -- command -p", "builtin", "builtin --"]
+    + ["builtin command"],
+)
+def test_a_cd_of_the_shell_itself_is_followed(saved_rules, start):
+    text = f"{start} cd /tmp; rm a"
+    assert saved_rules.operations(text, "/r", follow_eval=False) == [("remove", "a", "/tmp")]
+    found = sys.modules["shell_commands"].runs(text, "/r")
+    assert [run.folder for run in found] == ["/tmp"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "command cd /tmp; rm AGENTS.md",
+        "command -p cd /tmp; rm AGENTS.md",
+        "command -- cd /tmp; rm AGENTS.md",
+        "command -p -- cd /tmp; rm AGENTS.md",
+        "command -- command -p cd /tmp; rm AGENTS.md",
+        "builtin command cd /tmp; rm AGENTS.md",
+        "command builtin cd /tmp; rm AGENTS.md",
+        "builtin -- cd /tmp; rm AGENTS.md",
+        "command pushd /tmp; rm AGENTS.md",
+        "pushd .; cd .agents/hooks/kory-source; command popd; rm hook.py",
+        "command cd /tmp && rm AGENTS.md",
+        "command cd /tmp; echo x > AGENTS.md",
+        "cd .agents; command cd /tmp; rm hooks/kory-source/hook.py",
+        "command cd /tmp; sh -c 'rm AGENTS.md'",
+        "(command cd /tmp; rm AGENTS.md)",
+        "bash -c 'command cd /tmp; rm AGENTS.md'",
+        "zsh -c 'command cd /tmp; rm AGENTS.md'",
+        "command cd /tmp; bash -c 'command cd .agents/hooks/kory-source; rm hook.py'",
+        "command cd .agents/hooks/kory-source; zsh -c 'command cd /tmp; rm hook.py'",
+        "command cd .agents; zsh -c 'command cd /tmp; rm hooks/kory-source/hook.py'",
+        "eval 'command cd /tmp; rm AGENTS.md'",
+        "eval 'command cd /tmp'; rm AGENTS.md",
+    ],
+)
+def test_guard_checks_both_folders_after_an_uncertain_move(installed, tmp_path, command):
+    session = Session("claude", installed, tmp_path / "home")
+    assert session.denied(session.shell(command))
+
+
+@pytest.mark.parametrize(
+    ("command", "denied"),
+    [
+        ("command cd .agents; command cd /tmp; printf data > hooks/kory-source/hook.py", True),
+        ("eval 'command cd .agents'; printf data > hooks/kory-source/hook.py", True),
+        (
+            "cd .agents/hooks/kory-source; eval 'command pushd /tmp'; cd /var; popd; "
+            "printf data > hook.py",
+            True,
+        ),
+        ("command cd /tmp && cd /var; printf data > AGENTS.md", True),
+        ("eval 'command cd /tmp' && cd /var; printf data > AGENTS.md", True),
+        ("command cd /tmp && { echo hi; cd /var; }; printf data > AGENTS.md", True),
+        ("command cd /tmp && {\ncd /var\n}\nprintf data > AGENTS.md", True),
+        ("command cd /tmp && { X=1; cd /var; }; printf data > AGENTS.md", True),
+        ("command cd /tmp && { (echo hi); cd /var; }; printf data > AGENTS.md", True),
+        ("command cd /tmp && if true; then cd /var; fi; printf data > AGENTS.md", True),
+        ("command cd /tmp && echo hi | cd /var; printf data > AGENTS.md", True),
+        ("command cd .agents/hooks/kory-source || cd /tmp; printf data > hook.py", True),
+        (
+            "command cd .agents/hooks/kory-source || { echo hi; cd /tmp; }; printf data > hook.py",
+            True,
+        ),
+        ("command cd .agents/hooks/kory-source || {\ncd /tmp\n}\nprintf data > hook.py", True),
+        ("command cd .agents/hooks/kory-source || { X=1; cd /tmp; }; printf data > hook.py", True),
+        (
+            "command cd .agents/hooks/kory-source || { (echo hi); cd /tmp; }; printf data > hook.py",
+            True,
+        ),
+        ("command cd /tmp; (command true) && cd /var; printf data > AGENTS.md", True),
+        (
+            "command cd .agents/hooks/kory-source; (command false) || cd /tmp; printf data > hook.py",
+            True,
+        ),
+        ("command cd /tmp && (echo hi) && cd /var; printf data > AGENTS.md", True),
+        ("if command cd /tmp; then cd /var; fi; printf data > AGENTS.md", True),
+        ("if command cd /tmp && true; then cd /var; fi; printf data > AGENTS.md", True),
+        (
+            "if command cd .agents/hooks/kory-source; then true; else cd /tmp; fi; "
+            "printf data > hook.py",
+            True,
+        ),
+        ("command cd .agents; command cd /tmp; printf data > notes.md", False),
+        ("command cd .agents; cd /tmp; printf data > AGENTS.md", False),
+    ],
+    ids=[
+        "mixed-moves",
+        "eval-move",
+        "eval-stack",
+        "failed-and",
+        "failed-eval-and",
+        "failed-and-braces",
+        "failed-and-braces-newline",
+        "failed-and-braces-assignment",
+        "failed-and-braces-subshell",
+        "failed-and-if",
+        "failed-and-pipeline",
+        "successful-or",
+        "successful-or-braces",
+        "successful-or-braces-newline",
+        "successful-or-braces-assignment",
+        "successful-or-braces-subshell",
+        "subshell-keeps-possible-failure",
+        "subshell-keeps-possible-success",
+        "bypassed-subshell-retains-failure",
+        "failed-if-condition",
+        "failed-if-and-condition",
+        "successful-if-skips-else",
+        "harmless-in-every-folder",
+        "certain-move",
+    ],
+)
+def test_guard_checks_every_possible_folder(installed, tmp_path, command, denied):
+    session = Session("claude", installed, tmp_path / "home")
+    assert bool(session.denied(session.shell(command))) is denied
+
+
+@pytest.mark.skipif(shutil.which("zsh") is None, reason="zsh is not installed")
+@pytest.mark.parametrize("prefix", ["command cd", "command pushd", "builtin -- cd", "builtin cd"])
+def test_guard_considers_the_folder_zsh_uses(saved_rules, tmp_path, prefix):
+    (tmp_path / "other").mkdir()
+    command = f"{prefix} other; : > probe"
+    subprocess.run(["zsh", "-f", "-c", command], cwd=tmp_path, check=True, capture_output=True)
+    (written,) = tmp_path.rglob("probe")
+    assert ("write", "probe", str(written.parent)) in saved_rules.operations(
+        command, str(tmp_path), str(tmp_path)
+    )
+
+
+def test_guard_reuses_child_readings_when_parent_folders_converge(saved_rules, monkeypatch):
+    shell_commands = sys.modules["shell_commands"]
+    read_steps = shell_commands._steps
+    analyzed = []
+
+    def track_analysis(text, cwd, names, depth, budget, *args, **kwargs):
+        if budget is not None:
+            analyzed.append(text)
+        return read_steps(text, cwd, names, depth, budget, *args, **kwargs)
+
+    monkeypatch.setattr(shell_commands, "_steps", track_analysis)
+    inner = "command cd other; cd /r; : > probe"
+    middle = f"command cd other; cd /r; bash -c {shlex.quote(inner)}"
+    outer = f"command cd other; cd /r; bash -c {shlex.quote(middle)}"
+
+    assert saved_rules.operations(outer, "/r", "/r") == [("write", "probe", "/r")]
+    assert analyzed == [outer, middle, inner]
 
 
 @pytest.mark.parametrize(
@@ -1239,7 +2179,29 @@ def test_guard_blocks_known_shell_mutations(installed, tmp_path, command):
 )
 def test_a_chmod_mode_is_never_taken_as_a_file(saved_rules, command, paths):
     found = saved_rules.operations(command, "/r")
-    assert found == [("chmod", path, "/r") for path in paths]
+    mode = "chmod-tree" if "-R" in command or "--recursive" in command else "chmod"
+    assert found == [(mode, path, "/r") for path in paths]
+
+
+@pytest.mark.parametrize(
+    ("text", "words"),
+    [
+        ("  rm\ta  b ", ["rm", "a", "b"]),
+        ("rm 'a b' \"c d\" e'f'\"g\"", ["rm", "a b", "c d", "efg"]),
+        ("rm '' \"\"", ["rm", "", ""]),
+        (r"""rm a\_b "a\_b" 'a\_b' """, ["rm", "a", "b", "a b", r"a\_b"]),
+        (r'''rm a\tb \#c \$d \'e "\""''', ["rm", "a\tb", "#c", "$d", "'e", '"']),
+        (r"rm 'a\'b\\c\n'", ["rm", r"a'b\c\n"]),
+        ("rm a#b #c d", ["rm", "a#b"]),
+        ("rm a\u00a0b\u2028c\x1cd e", ["rm", "a\u00a0b\u2028c\x1cd", "e"]),
+        ("rm '#a' \"#b\"", ["rm", "#a", "#b"]),
+        (r"rm a\c b", ["rm", "a"]),
+        ("rm '${A}' ${A}/b", ["rm", "${A}", "\ufffc/b"]),
+    ],
+)
+def test_env_split_string_is_read_as_env_reads_it(saved_rules, text, words):
+    """Captured: each result is what `env -S` of GNU coreutils 8.32 ran, but for the variable."""
+    assert sys.modules["shell_commands"]._split_string(text) == words
 
 
 @pytest.mark.parametrize(
@@ -1254,6 +2216,34 @@ def test_a_chmod_mode_is_never_taken_as_a_file(saved_rules, command, paths):
         "rm .agents/own.json",
         "chmod -r notes.md",
         "chmod -R 755 build",
+        "chmod -R 755 *",
+        "chmod -R 755 .codex",
+        "chmod -R 755 .agents/own .agents/hooks/kory-source/__pycache__",
+        "chmod -R 755 ../other /tmp/repo",
+        "chmod -R 755 ../re*/build ../*/.agents/own ../other*/.agents",
+        'chmod -R 755 "$BUILD" "$BUILD/." "$BUILD"/*',
+        'cd "$BUILD" && chmod -R 755 .',
+        "chmod 755 . .agents",
+        "chmod -- 755 -R .agents",
+        "env -S 'cat AGENTS.md'",
+        "env -S 'rm notes.md'",
+        "env -S '-C /tmp rm AGENTS.md'",
+        "env -S 'echo x > AGENTS.md'",
+        "env -S 'rm notes.md # AGENTS.md'",
+        "env -S 'rm notes.md \\c AGENTS.md'",
+        "env -S 'cd .agents/hooks/kory-source'; rm hook.py",
+        # Only a file of the same name in the repository's own folder, which is not installed.
+        "env cd .agents/hooks/kory-source; rm hook.py",
+        "eval 'cd /tmp'; rm notes.md",
+        "env eval 'cd .agents/hooks/kory-source'; rm hook.py",
+        "command -v eval 'cd .agents/hooks/kory-source'; rm hook.py",
+        "/usr/bin/eval 'cd .agents/hooks/kory-source'; rm hook.py",
+        "(eval 'cd .agents/hooks/kory-source'); rm hook.py",
+        "builtin cd /tmp; rm AGENTS.md",
+        "command cd /tmp; rm notes.md",
+        "command cd /tmp; rm /tmp/AGENTS.md",
+        "command cd /tmp; ls",
+        "command pushd /tmp; command popd; rm notes.md",
         "cd && rm AGENTS.md",
         "pushd /tmp && rm AGENTS.md",
         "cd /tmp && pushd /var && popd && rm AGENTS.md",

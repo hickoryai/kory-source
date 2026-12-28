@@ -45,8 +45,8 @@ who made the decision and what they approved.
   source of record a person did not ask for or approve. Carry the closest
   human request when known. Use this verdict even if a preliminary lookup
   says compatible. An implementation detail that carries out an approved
-  decision does not count as new behavior. Use `approval: none`. This is an
-  informational note.
+  decision does not count as new behavior. Use `approval: none`. Kory Source
+  posts a required-decision Blocker, unless `requested` is true.
 - `changed-with-approval`: the diff carries out a later human decision
   that authorizes the change, including an extrapolation. Cite the
   approving decision and set `approval: human`. Keep the author of the

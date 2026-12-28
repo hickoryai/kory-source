@@ -71,8 +71,10 @@ Each round:
 1. **Read the gate of this head**, with the review body and all inline findings. "No
    inline findings" is not "no findings". CI green is not review clean.
 2. **Sort the findings.** A Blocker blocks. A Warning gets one fix cycle. Fix nits and
-   clear bugs. Take design feedback to the user. A decision row or a `HUMAN ATTENTION:`
-   finding never blocks: apply the owner's recorded rules, fix what you can, and list the
+   clear bugs. Take design feedback to the user and go on with the other findings meanwhile.
+   A Blocker for a change that departs from a decision, or that nobody asked for, stays
+   until you change the code so that the conflict is gone, or cite the user's own live decision on it. A `HUMAN ATTENTION:` finding never
+   blocks: apply the owner's recorded rules, fix what you can, and list the
    rest in the report. A failed required check is a finding of the same round.
 3. **When a finding and the code disagree, read the code** on the pushed branch, and the
    path the caller really reaches:
@@ -82,8 +84,10 @@ Each round:
    ```
 
 4. **Push the batch once**, after step 2 records the commit. Never push to get a review.
-5. **Post one PR-level summary** that starts with `🤖`. Do not reply inline. A kept
-   deviation names the finding, the code and the reason. Then request the re-review with
+5. **Post one PR-level summary** that starts with `🤖`. Do not reply inline. The
+   summary cites the first kept deviation. Each further one gets its own PR-level comment
+   that starts with `🤖`. Follow the citation rule under "Severities" in the
+   [gate reference](../ship-pr/references/kory-source-gate.md). Then request the re-review with
    Kory Source's `request_review` MCP tool or a separate PR comment that says only
    `@kory-source re-review`. Do not ask for another reviewer.
 6. **Wait with `<ship-pr>/scripts/wait-for-pr-feedback.sh <n>`** in the background. How to
@@ -96,7 +100,9 @@ Each round:
 1. `gh pr ready <n>` when the draft is clean. It can start another CI run on the same sha.
    Check that the run registered before you trust a green read.
 2. Wait again. On a required CI failure or a finding, fix and push. The PR stays ready.
-3. After every push the new head needs its own gate review. Request it.
+3. After every push the new head needs its own gate review. Follow section 4, step 5 after
+   each push. When the user's live decision keeps a deviation and the round needs no push,
+   follow it on the current head. Post the comments before you request the re-review.
 
 Order and edge cases: [Draft-first loop](references/draft-first-loop.md).
 
@@ -110,10 +116,15 @@ When the PR is ready, required CI is green and the gate holds on the head:
 - Report the full PR URL, the CI state, the Kory state with any open Warnings, and "ready
   for your review. I did not merge. `/ship-pr` merges it."
 
-## Stop and ask
+## When a finding does not go away
 
-- A finding asks for a design or behavior change, or conflicts with the ticket.
-- The same Blocker or Warning comes back for a third round.
+- It conflicts with the ticket or a decision: follow the owner's decisions, correct the
+  code or the ticket text, record it and go on. Ask the user only as a last resort, when no
+  correction resolves a real conflict. Name the decision, quote both sides and say which
+  corrections you tried.
+- Take these to the user too: a design or behavior change, and a Blocker or Warning that
+  comes back for a third round.
+- Go on with the other findings until the user answers.
 
 ## Do not
 

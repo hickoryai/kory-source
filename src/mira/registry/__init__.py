@@ -214,7 +214,28 @@ def _index_search_words(registry: Any) -> dict | None:
             done.get("total", 0),
             "more pending" if done.get("pending") else "complete",
         )
+    if done.get("filled"):
+        logger.info(
+            "Decision index times: %d filled in %.1fs, %s",
+            done["filled"],
+            time.monotonic() - started,
+            "more pending" if done.get("pending") else "complete",
+        )
     return done
+
+
+def _warm_after_fill(registry: Any) -> bool:
+    """Check decisions for hidden words again once the index times are filled.
+
+    The fill writes every decision's row, which discards the answers kept about it
+    (``readable_words``). Any server may have run it. Returns whether that is done.
+    """
+    from mira.registry import readable_words, search_words
+
+    if registry is None or not search_words.filled(registry.db):
+        return False
+    readable_words.warm_in_background(registry.db)
+    return True
 
 
 async def _stage(name: str, fn: Any, *args: Any, **kwargs: Any) -> Any:
@@ -236,13 +257,21 @@ def _job(name: str) -> Any:
 
 
 @naming.as_job("search-words")
-async def _search_words_loop(interval: float = SEARCH_WORDS_INTERVAL_SECONDS) -> None:
-    """Keep the word index complete: rows copied or written by an older release."""
+async def _search_words_loop(
+    interval: float = SEARCH_WORDS_INTERVAL_SECONDS, *, warm_again: bool = False
+) -> None:
+    """Keep the word index complete: rows copied or written by an older release.
+
+    ``warm_again``: this server's first check for hidden words began before the
+    index times were filled (``_warm_after_fill``).
+    """
     while True:
         try:
             registry = get_registry(create=False)
             with _job("search_words"):
                 done = await asyncio.to_thread(_index_search_words, registry)
+            if warm_again:
+                warm_again = not await asyncio.to_thread(_warm_after_fill, registry)
             # A long backfill continues at once; a complete index waits.
             if done and done.get("pending") and not done.get("locked"):
                 await asyncio.sleep(1.0)
@@ -382,24 +411,19 @@ async def _recheck_conflicts_loop(interval: float = RECHECK_INTERVAL_SECONDS) ->
 @naming.as_job("registry-jobs")
 async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> None:
     """Create the registry at startup; then hourly: recover records the former
-    expiry rejected, mirror learned rules and AGENTS.md rules. Repository rule
-    snapshots (``mira.registry.repo_rules``) sync on their own hourly loop.
+    expiry rejected, mirror learned rules and AGENTS.md rules.
 
     The event-loop stall probe (``mira.loop_lag``) runs for as long as the jobs do.
     """
     from mira import loop_lag
-    from mira.registry.repo_rules.mirror import run_forever as sync_repository_rules
     from mira.registry.ticket_api import run_ticket_reconciliation
 
     lag_task = asyncio.create_task(loop_lag.watch())
-    # Repository rules sync hourly whether or not a registry is configured.
-    rules_task = asyncio.create_task(sync_repository_rules())
     ticket_task = asyncio.create_task(run_ticket_reconciliation())
     try:
         await _run_jobs(interval, initial_delay)
     finally:
         lag_task.cancel()
-        rules_task.cancel()
         ticket_task.cancel()
         await asyncio.gather(lag_task, ticket_task, return_exceptions=True)
 
@@ -434,9 +458,15 @@ async def _run_server_jobs(interval: float, initial_delay: float) -> None:
             else None
         )
     )
+    # Wide decision searches match words in this server's memory once a copy is built.
+    from mira.registry import search_postings
+
+    stop_copy = search_postings.start(registry.db) if registry is not None else None
     try:
         await _run_registry_jobs(registry, interval, initial_delay)
     finally:
+        if stop_copy is not None:
+            await asyncio.to_thread(stop_copy)
         cleanup_task.cancel()
         await asyncio.gather(cleanup_task, return_exceptions=True)
 
@@ -454,7 +484,12 @@ async def _run_registry_jobs(registry: Any, interval: float, initial_delay: floa
             else None
         )
     )
+    warm_again = False
     if registry is not None:
+        # Only PostgreSQL keeps answers by row version, which the fill changes.
+        from mira.registry.search_words import filled
+
+        warm_again = registry.db.postgres and not await asyncio.to_thread(filled, registry.db)
         # The wording index every decision read scrubs against; built once now
         # so the first person to open a decision does not wait for it.
         # Then which decisions hide nothing, on a thread of its own.
@@ -490,7 +525,7 @@ async def _run_registry_jobs(registry: Any, interval: float, initial_delay: floa
     except Exception as exc:
         logger.warning("Refreshing registry confidence at startup failed: %s", exc)
     await asyncio.sleep(initial_delay)
-    search_words_task = asyncio.create_task(_search_words_loop())
+    search_words_task = asyncio.create_task(_search_words_loop(warm_again=warm_again))
     search_words_task.add_done_callback(
         lambda t: (
             logger.warning("Decision word index stopped: %s", t.exception())
@@ -544,7 +579,12 @@ async def _run_registry_jobs(registry: Any, interval: float, initial_delay: floa
 def _roadmap_snapshots(registry: Any) -> int:
     """Today's and this week's roadmap state, for "what changed since"."""
     from mira.registry.roadmap_read import write_snapshots
+    from mira.registry.roadmap_signals import settle
 
+    try:
+        settle(registry.db, registry.clock())
+    except Exception as exc:
+        logger.warning("Roadmap shipped facts failed: %s", type(exc).__name__)
     try:
         return write_snapshots(registry.db, registry.clock())
     except Exception as exc:
@@ -580,6 +620,7 @@ def install(app: Any) -> None:
     from mira.registry.process_map_api import router as process_map_router
     from mira.registry.process_map_api import work_router as process_map_work_router
     from mira.registry.roadmap_api import router as roadmap_router
+    from mira.registry.roadmap_feed import router as roadmap_feed_router
     from mira.registry.shell_cache import ShellRevalidationMiddleware
     from mira.registry.slack_events import router as slack_events_router
     from mira.registry.ticket_api import router as ticket_router
@@ -594,6 +635,7 @@ def install(app: Any) -> None:
     app.include_router(APIRouter(lifespan=jev_settings.lifespan))
     app.include_router(token_router)
     app.include_router(merge_router)
+    app.include_router(roadmap_feed_router)
     app.include_router(agents_router)
     app.include_router(ticket_router)
     app.include_router(router)

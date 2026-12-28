@@ -194,6 +194,16 @@ def parse_file(payload: Any) -> dict:
         "starts_on": _date(head.get("starts_on"), "roadmap.starts_on"),
         "timezone": zone,
     }
+    brands: list[str] = []
+    for i, raw in enumerate(_list(head.get("brands"), "roadmap.brands")):
+        brand = _text(raw, f"roadmap.brands[{i}]", required=True)
+        # What the feed refuses could never be counted.
+        if len(brand) > 200 or "[hidden]" in brand:
+            raise RegistryError(f"roadmap.brands[{i}] must be at most 200 characters of text")
+        if brand.casefold() in {b.casefold() for b in brands}:
+            raise RegistryError(f"roadmap.brands[{i}] is listed twice")
+        brands.append(brand)
+    roadmap["brands_json"] = json.dumps(brands) if brands else ""
     people = []
     for i, raw in enumerate(_list(body.get("people"), "people")):
         raw = _dict(raw, f"people[{i}]")
@@ -410,8 +420,11 @@ def _sync_links(
     key_cols: tuple[str, ...],
     want: dict[tuple, dict],
     counts: dict,
+    on_insert: dict | None = None,
 ) -> None:
-    """Make one owner's file-made link rows match the file. Other rows stay."""
+    """Make one owner's file-made link rows match the file. Other rows stay.
+
+    ``on_insert`` is written with a new row only, so a reload keeps it."""
     cols = ("id", "origin", *key_cols, *next(iter(want.values()), {}))
     have = {
         tuple(row[c] for c in key_cols): row
@@ -421,7 +434,8 @@ def _sync_links(
         row = have.get(key)
         values = {owner_col: owner_id, **dict(zip(key_cols, key, strict=True)), **extra}
         if row is None:
-            _insert(db, table, {"id": _new_id(prefix), "origin": "file", **values})
+            row = {"id": _new_id(prefix), "origin": "file", **values, **(on_insert or {})}
+            _insert(db, table, row)
             counts["added"] += 1
         elif any(row.get(c) != v for c, v in extra.items()):
             if row["origin"] == "file":
@@ -531,7 +545,7 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
     found = _rows(
         db,
         "roadmap_roadmaps",
-        ("id", "name", "starts_on", "timezone", "people_json", "leader"),
+        ("id", "name", "starts_on", "timezone", "people_json", "leader", "brands_json"),
         "roadmap_key = ?",
         [head["key"]],
     )
@@ -541,6 +555,7 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
         "timezone": head["timezone"],
         "people_json": json.dumps(data["people"], sort_keys=True),
         "leader": head["leader"],
+        "brands_json": head["brands_json"],
     }
     report["created"] = not found
     if found:
@@ -750,6 +765,7 @@ def _load_structure(db: RegistryDB, data: dict, actor: str, now: float) -> dict:
             ("work_id",),
             {(work,): {} for work in item["work"]},
             counts["links"],
+            on_insert={"linked_at": now},
         )
 
     # ── rows the file no longer lists ──

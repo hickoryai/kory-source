@@ -144,7 +144,8 @@ stays live for want of a person's click:
   session named them, or it was read from their session history. A decision that
   quotes another person, or that another person confirmed, is that person's. An
   imported author counts only as an email address. `Registry.may_retire` decides.
-  Everyone else is refused, except admins.
+  Everyone else is refused, except admins on the dashboard. A Personal decision
+  reads as missing to everyone else (`docs/decision-scope.md`).
 - **Retiring a decision restores the one it replaced.** The link becomes
   `withdrawn` and the earlier decision is `recorded` again, with a `restored`
   lifecycle event. Its conflict check runs again, because nothing recorded in

@@ -23,9 +23,9 @@ view, count, verdict and list.
 |---|---|
 | To come | None of the states below. |
 | Briefed | The brief is approved. |
-| Building | Briefed, work packet parts 1 to 5 are Ready, and linked work is in progress or in review. |
+| Building | Briefed, work packet parts 1 to 5 are Ready, and linked work is under way (below). |
 | Shipped | It has a shipped time. |
-| In use | Shipped, the user test passed, and a proof that meets its level is 30 days old or less. |
+| In use | Shipped, the user test passed, and a proof that meets its level is 30 days old or less. See [Proof and values](#proof-and-values). |
 | Met | In use, and the initiative's measure is at target. |
 
 `Late` is a flag: past the current date and not yet Shipped.
@@ -89,10 +89,30 @@ first one.
 The pages change nothing. Each action on them is a prepared chat message to copy
 into an agent chat; the agent then uses the tools below.
 
+## Child tickets
+
+A ticket filed under an item's ticket counts on that item, at every depth. The
+parent is the ticket mirror's parent link or a `parent_of` link. A child with its
+own link to an item (the load file, a session, or a `Roadmap-Item:` line in its
+body) counts only there, and its children follow it. An inherited
+ticket counts like a linked one: in progress or in review it is work under way,
+and a live session on it is an agent on the item. No state and no definition of
+done changes.
+
+The work packet lists the linked tickets, then the inherited ones, newest first,
+each with the parent it comes through (not named when you may not see it). It
+counts done and open tickets among those you may see. Canceled and duplicate
+tickets are in neither count.
+
+An inherited ticket created after the item's ticket was linked is marked **Added
+later**. Nothing is marked under a link made before the link time was recorded,
+or for an imported ticket with no source creation time.
+
 ## Changing a roadmap
 
-Changes are made only through agent tools. There are no edit forms and no write
-routes.
+Changes are made only through agent tools. There are no edit forms that save and
+no write routes for them. Proof and measured values are sent in: see
+[Proof and values](#proof-and-values).
 
 | Tool | Does |
 |---|---|
@@ -208,7 +228,8 @@ are dashboard usernames.
 {
   "format": "kory-roadmap/1",
   "roadmap": {"key": "library", "name": "River Libraries", "timezone": "Pacific/Auckland",
-              "starts_on": "2031-02-03", "leader": "sam@example.com"},
+              "starts_on": "2031-02-03", "leader": "sam@example.com",
+              "brands": ["North", "South"]},
   "people": [{"id": "pat@example.com", "name": "Pat"}, {"id": "sam@example.com", "name": "Sam"}],
   "initiatives": [{
     "key": "lending", "name": "Easy borrowing", "goal": "Readers borrow without waiting",
@@ -274,8 +295,127 @@ The hourly registry job writes one row per day and per week for each roadmap.
 "Changed since" compares today's facts with the last daily row on or before the
 asked day. Before the first such row, `changes.available` is `false`.
 
-## Facts that nothing writes yet
+## Signals from agent work
 
-Shipped times, proofs and measured values from tools have no writer yet. Until
-shipped times have one, a loaded item reads To come, Briefed, Building or Late, and a user
-test cannot be recorded on it.
+An item is named `roadmap-key/item-key`. Its work is:
+
+1. the tickets in the load file's `work` list;
+2. any ticket whose body has a line `Roadmap-Item: roadmap-key/item-key`;
+3. the child tickets of those, as under [Child tickets](#child-tickets);
+4. the ticket of a session that registered with that `roadmap_item`. This link
+   stays after the session ends, and a load keeps it.
+
+Its pull requests are those whose head branch holds one of those ticket keys,
+whose body has the `Roadmap-Item:` line, or that a session naming the item
+reported in `pr`. One that neither has reported yet is not counted. They arrive from the GitHub App webhook and from
+`observe-merge`. A pull request from a fork is ignored by the webhook. Pull
+requests that closed before this release are not read.
+
+**Under way** is any of: linked work in progress or in review, a live session on
+the item, a linked pull request that is open, or one merged and not yet released.
+
+**Shipped** needs at least one linked pull request, and every linked pull request
+that was not closed unmerged merged and reported released. A ticket's state is
+not a condition. The shipped time is the last release time. It is written once
+and not cleared, so with several pull requests an item ships when all that are
+linked so far are released. The rule is `released_at` in `roadmap_state.py`.
+It is stamped when a fact arrives. A session's report never waits for another
+roadmap write: it is put by and linked by the next one, at the latest the hourly
+job. A link made by editing a ticket is picked up
+by the next hourly job.
+
+A pull request counts only once the webhook has shown it is from this repository,
+so a repository needs the GitHub App. A merge report links a session only when
+its `pr` names that pull request; a session with no `repo` must give the full URL.
+
+`KORY_SOURCE_ROADMAP_SIGNALS=off` turns these signals off: status follows tickets
+only. Facts are still recorded and count when it is on again.
+
+Sessions and pull requests of a switched-off repository are not counted, but an
+unreleased pull request there still holds Shipped back.
+
+These signals never record a user test, a proof or a measured value, so they
+never set In use or Met.
+
+### Reporting a release
+
+    POST /api/registry/observe-deploy
+    Authorization: Bearer <token from POST /api/registry/token>
+
+    {"repo": "example/library",
+     "commit_shas": ["<full 40 or 64 hex SHA>"],
+     "deployed_at": "2031-05-16T10:00:00Z"}
+
+Call it when a production release is live. `commit_shas` lists the commits in
+the release, 1 to 1000 per request. A pull request is released when its merge
+commit is listed, so a merge reported with a short `merge_sha` never matches.
+The sign-in rule is that of `observe-merge`: a token whose `repos` claim covers
+`repo`. `deployed_at` must be a time that has passed. **Whoever holds an agent API key for a repository can report a release
+of it.** A repeated report changes nothing. The answer is
+`{"commits": n, "pull_requests": n, "shipped_items": n}`: what was new.
+
+## Proof and values
+
+Proof that staff use an item, and the values of a measure, are sent in. A person
+or a feed sends them; nothing reads them from another system yet.
+
+| Tool on `/mcp` | Route | Each record |
+|---|---|---|
+| `record_roadmap_proof` | `POST /api/registry/roadmap-proof` | `item`, `brand`, `week` (its Monday), `count`, `source` |
+| `record_roadmap_value` | `POST /api/registry/roadmap-values` | `initiative`, `value`, `at` (ISO-8601 with offset), `source` |
+
+`batch` is the sender's name for one call, at most 200 characters. A retry with
+the same name is not applied again, so it cannot undo a later correction. The
+name cannot be reused for other records.
+
+Both take the same body. A route takes a bearer token from
+`POST /api/registry/token`.
+
+```json
+{"roadmap": "library", "repo": "example/repository",
+ "batch": "usage-2031-05-12-1",
+ "records": [{"item": "dl-shelf", "brand": "North", "week": "2031-05-12",
+              "count": 14, "source": "usage log"}]}
+```
+
+A call holds up to 500 records. It is stored whole or not at all, and the answer
+counts the records `stored`, `unchanged` and `ignored`.
+
+### Who may send
+
+Any token whose `repos` claim covers the `repo` the call names, as for a release
+report. A roadmap record names no repository, so such a token can send to every
+roadmap. No agent session and no person of the roadmap is needed. A dashboard
+sign-in and a token without `repos` cannot send. The rule is `check_sender` in
+`roadmap_feed.py`. Each record stores the sender and the key's `owner`, and each
+call writes one history row for each item or initiative it changed.
+
+### Proof
+
+- The level is in part 3 of the work packet: `proof_brands` brands must each
+  reach `proof_uses` uses in one week. Set both or neither. Changing them clears
+  the brief's approval. Without a level, records are stored and none counts.
+- A rule such as "5 days in a row" is entered as 5 uses in a week by one brand.
+  The order of the days is not checked.
+- A roadmap file may list `roadmap.brands`. An unknown brand is then refused, and
+  the pages show the total. Without a list any brand is accepted.
+- There is one record for each item, brand, week and source. A new count replaces
+  the old one, and 0 takes it back. Sources are not added: the highest count of a
+  brand in a week is used.
+- Whether a week passes is worked out on read, so it follows the current level.
+  Its proof is dated the day the last record that reached the level arrived, and
+  never later than the week's Sunday.
+- Proof older than 30 days falls back to Shipped.
+
+### Measured values
+
+- One value is kept for each calendar day in the roadmap's timezone: the one
+  measured latest. An older one is `ignored`, and a different value or source
+  at the same instant is refused.
+- A load keeps a value sent this way.
+- A value shows its age. Age does not change the Target verdict.
+
+### Entering one by hand
+
+The measure card and part 8 of the work packet have a small form. It prepares a
+chat message to copy; the agent then calls the tool. The page saves nothing.

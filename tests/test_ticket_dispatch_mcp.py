@@ -15,6 +15,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from mira.registry import set_registry, ticket_api
 from mira.registry.auth import (
+    AGENT_MESSAGING_AUDIENCE,
     STREAM_AUDIENCE,
     TICKET_DISPATCH_AUDIENCE,
     WORKSTATION_STREAM_AUDIENCE,
@@ -23,6 +24,7 @@ from mira.registry.model import Actor
 from mira.registry.ticket_dispatch import STALL_SECONDS, DispatchConfig, TicketDispatch
 from tests.test_agent_network import SECRET_A, Source, build_source
 from tests.test_ticket_dispatch import (
+    MACHINE_ACCOUNT,
     ORGANIZATION,
     OTHER,
     OWNER,
@@ -36,8 +38,10 @@ from tests.test_ticket_dispatch import (
     configure,
     connect,
     dispatch,
+    grant_row,
     messages,
     queue,
+    recover,
     start,
 )
 
@@ -551,3 +555,174 @@ def test_mcp_progress_retries_wake_once_and_verify_ship(dispatch_mcp):
     service.evidence.pull_state["merge_commit_sha"] = SHA
     service.reconcile()
     assert service.detail("session-1")["status"] == "shipped"
+
+
+# ── a shared machine's own sessions ─────────────────────────────────────
+
+MACHINE = f"machine-{MACHINE_ACCOUNT}"  # the machine `recover` binds
+
+
+def machine_session(worker, binding, *, sub=MACHINE, owner=MACHINE_ACCOUNT, **metadata):
+    """Register one session as the gateway signs it for a verified machine."""
+    now = int(time.time())
+    token = worker.sign(
+        {
+            "aud": AGENT_MESSAGING_AUDIENCE,
+            "kind": "agent",
+            "model": "example-model-1",
+            "sub": sub,
+            "owner": owner,
+            "session": binding,
+            "verified_workstation": True,
+            "iat": now,
+            "exp": now + 300,
+        }
+    )
+    return worker.source.ok(token, "register_agent_session", **metadata)["session_id"]
+
+
+@pytest.fixture
+def shared_machine(dispatch_mcp, gateway_key, monkeypatch):
+    """A worker on a recovered shared machine that holds a claim."""
+    source, _, a, b, _, _ = dispatch_mcp
+    box = connect(source.net, owner=MACHINE_ACCOUNT)
+    worker = Worker(source, gateway_key, box, "machine-account-id", MACHINE_ACCOUNT)
+    machine_session(worker, "earlier")
+    box = connect(source.net, owner=MACHINE_ACCOUNT, box=recover(source.net, box, MACHINE_ACCOUNT))
+    service = dispatch(source.net, Evidence(), box, a, b)
+    monkeypatch.setattr(ticket_api, "dispatcher", lambda *, evidence=None: service)
+    grant_row(source.net, box, MACHINE_ACCOUNT)
+    worker = replace(worker, box=box)
+    return service, worker, worker.ok(CLAIM, assignment_id=queue(service)["id"])
+
+
+def first_prompt(worker, claim, session, registrar, owner=MACHINE_ACCOUNT):
+    proof = original_session(claim, session, Actor("agent", registrar, owner=owner))
+    return replace(worker, original=proof).ok(
+        POLICY,
+        assignment_id=claim["id"],
+        claim_id=claim["claim_id"],
+        operation="first_prompt",
+    )["allowed"]
+
+
+def started(claim, session):
+    return {
+        "assignment_id": claim["id"],
+        "claim_id": claim["claim_id"],
+        "outcome": "started",
+        "session_id": session,
+    }
+
+
+# The proof names the machine that registered the session, or the worker that
+# reports it when the gateway builds the proof from the worker's sign-in.
+@pytest.mark.parametrize("registrar", [MACHINE, "machine-account-id"])
+def test_a_shared_machines_session_runs_its_ticket(shared_machine, registrar):
+    service, worker, claim = shared_machine
+    net = service.net
+    session = machine_session(worker, "ticket", repo=REPO, ticket=claim["ticket"])
+    assert first_prompt(worker, claim, session, registrar)
+    assert worker.ok(RECEIPT, **started(claim, session))["status"] == "started"
+    assert first_prompt(worker, claim, session, registrar)
+    fence = {"assignment_id": claim["id"], "claim_id": claim["claim_id"]}
+    report = {**fence, "progress": 1, "pr_number": 12}
+    assert worker.ok(PROGRESS, sequence=1, state="working", **report)["pr"] == PR
+
+    # The recovery message reaches the same session.
+    net.clock.now += STALL_SECONDS
+    checkin(net, worker.box)
+    machine_session(worker, "ticket", repo=REPO, ticket=claim["ticket"])
+    worker.ok(PROGRESS, sequence=2, state="checks_failed", **report)
+    service.reconcile()
+    assert service.detail(session)["stall_reason"] == ""
+    assert len(messages(net)) == 1
+    # Nothing is saved on the session: the link is read from the recovery binding.
+    assert net._get_session(session)["workstation_id"] == ""
+
+
+@pytest.mark.parametrize(
+    "case", ["machine", "owner", "ticket", "repository", "ordinary", "unrecovered", "rebound"]
+)
+def test_only_the_recovered_machines_own_session_runs_its_ticket(shared_machine, case):
+    service, worker, claim = shared_machine
+    net = service.net
+    sub, owner = MACHINE, MACHINE_ACCOUNT
+    metadata = {"repo": REPO, "ticket": claim["ticket"], "workstation": "same display name"}
+    if case == "machine":
+        sub = "machine-other"
+    elif case == "owner":
+        owner = OTHER
+    elif case == "ticket":
+        metadata["ticket"] = "EX-2"
+    elif case == "repository":
+        metadata["repo"] = "example/other"
+    elif case == "unrecovered":
+        net.db.execute("DELETE FROM registry_workstation_recovery_bindings")
+        # Its owner needs an account here, or the call is refused before the session is read.
+        worker.source.members.add(MACHINE_ACCOUNT)
+    elif case == "rebound":
+        # The machine belongs to another workstation of the same owner.
+        other = connect(net, owner=MACHINE_ACCOUNT)
+        net.db.execute(
+            "UPDATE registry_workstation_recovery_bindings SET workstation_id = ?",
+            (other["workstation_id"],),
+        )
+        worker.source.members.add(MACHINE_ACCOUNT)
+    if case == "ordinary":
+        # Any ordinary token may carry the machine's name as its subject.
+        session = "ordinary-session"
+        net.register(Actor("agent", sub, owner=owner), {"session_id": session, **metadata})
+    else:
+        session = machine_session(worker, "ticket", sub=sub, owner=owner, **metadata)
+    assert worker.ok(POLL)["unconfirmed"][0]["id"] == claim["id"]
+    for registrar in {sub, MACHINE, worker.sub}:
+        for registration_owner in {owner, MACHINE_ACCOUNT}:
+            assert not first_prompt(worker, claim, session, registrar, registration_owner)
+    assert worker.error(RECEIPT, **started(claim, session)) == "forbidden"
+
+
+def test_a_shared_machines_first_prompt_needs_a_matching_live_proof(shared_machine):
+    service, worker, claim = shared_machine
+    session = machine_session(worker, "ticket", repo=REPO, ticket=claim["ticket"])
+    assert first_prompt(worker, claim, session, MACHINE)
+    assert not first_prompt(worker, claim, session, "another-agent")
+    assert not first_prompt(worker, claim, session, MACHINE, OTHER)
+    assert not first_prompt(worker, claim, session, worker.sub, OTHER)
+    second = machine_session(worker, "second", repo=REPO, ticket=claim["ticket"])
+    assert not first_prompt(worker, claim, session, MACHINE)  # conflicting work
+    service.net.db.execute("DELETE FROM registry_agent_sessions WHERE id = ?", (second,))
+    service.net.clock.now += 91
+    checkin(service.net, worker.box)
+    assert not first_prompt(worker, claim, session, MACHINE)
+
+
+def test_a_workers_own_name_does_not_pass_for_a_personal_session(dispatch_mcp):
+    source, service, a, _, worker, _ = dispatch_mcp
+    claim = worker.ok(CLAIM, assignment_id=queue(service)["id"])
+    metadata = {"repo": REPO, "ticket": claim["ticket"]}
+    # Its owner's personal workstation still needs the session's own registrar.
+    source.net.register(
+        Actor("agent", "runner", owner=OWNER),
+        {"session_id": "s", "workstation_association": a["association"], **metadata},
+    )
+    assert not first_prompt(worker, claim, "s", worker.sub, OWNER)
+    assert first_prompt(worker, claim, "s", "runner", OWNER)
+
+
+def test_another_workstations_worker_cannot_use_the_shared_machines_session(
+    shared_machine, dispatch_mcp
+):
+    _, worker, claim = shared_machine
+    session = machine_session(worker, "ticket", repo=REPO, ticket=claim["ticket"])
+    outsider = dispatch_mcp[4]
+    args = {"assignment_id": claim["id"], "claim_id": claim["claim_id"]}
+    assert outsider.error(RECEIPT, **started(claim, session)) == "not_found"
+    assert outsider.error(POLICY, operation="first_prompt", **args) == "not_found"
+    # Nor can it bring that session to a ticket of its own.
+    own = outsider.ok(CLAIM, assignment_id=queue(shared_machine[0], 2)["id"])
+    session = machine_session(worker, "own", repo=REPO, ticket=own["ticket"])
+    for registrar in (MACHINE, outsider.sub, worker.sub):
+        for owner in (OWNER, MACHINE_ACCOUNT):
+            assert not first_prompt(outsider, own, session, registrar, owner)
+    assert outsider.error(RECEIPT, **started(own, session)) == "forbidden"

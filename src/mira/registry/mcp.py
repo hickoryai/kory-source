@@ -42,6 +42,7 @@ from mira.registry import (
     process_map_place,
     process_map_tools,
     question_judgments,
+    roadmap_feed,
     roadmap_tools,
     search_rank,
     ticket_tools,
@@ -49,6 +50,7 @@ from mira.registry import (
     workstations,
 )
 from mira.registry.access import AccessDenied, context_for_actor, operator_context
+from mira.registry.answer_copy import SharedRow, json_copy, json_sizes
 from mira.registry.auth import (
     TICKET_DISPATCH_AUDIENCE,
     AuthError,
@@ -61,7 +63,9 @@ from mira.registry.decision_evidence import (
     CLAIM,
     OWNER_TOOLS,
     Evidence,
+    OwnerApproval,
     owner_approval,
+    signed_in_quote_approval,
     trusted_evidence,
 )
 from mira.registry.model import (
@@ -223,7 +227,12 @@ TOOLS = [
                 "maxLength": 320,
                 "description": "What it says, in plain words.",
             },
-            "scope": {"type": "string", "enum": ["repo", "org"]},
+            "scope": {
+                "type": "string",
+                "enum": ["repo", "org", "personal"],
+                "description": "Who it is for. A personal one is read by its owner, "
+                "their own agents, and admins signed in to the page.",
+            },
             "repo": {"type": "string", "description": "owner/name of the branch's repository."},
             "session": _STR,
             "branch": _STR,
@@ -269,8 +278,11 @@ TOOLS = [
         "not_run is unchecked, never a pass. "
         "agent_requirements lists agent-authored records the text cites as requirements, as the "
         "submitting client judged from each sentence that names one. "
+        "A follow-up task can identify a clash already settled by a newer owner decision on "
+        "the same ticket. Settled clashes appear in settled with supporting decision IDs. "
         "Requires verified session evidence. Returns a requester job "
-        "whose pending_work the submitting client completes on its seats, one task per reply. "
+        "whose pending_work you answer yourself, in this session, one task per reply. It needs no "
+        "separate judge, helper or delegate. "
         "Answer each with complete_text_decision_check until state is succeeded; no clock runs "
         "while you judge. Prompts carry people's exact words: quote them only in answers, and "
         "name a decision by its ID anywhere else. If item_fragment is "
@@ -285,12 +297,12 @@ TOOLS = [
     ),
     _tool(
         "complete_text_decision_check",
-        "Read a ticket or plan check and optionally submit one or more judge answers. "
+        "Read a ticket or plan check and optionally submit one or more of your answers. "
         "Requires the submitting registry caller and verified session. A task with fault is one "
         "whose last answer was not accepted: read the fault and answer it again. Report error "
         "only when you cannot judge. A later answer replaces it only while state is running, and an "
         "error on the last open task ends the check. Pass next_result_offset "
-        "as result_offset to read the next page of contradictions and agent_requirements. "
+        "as result_offset to read the next page of contradictions, agent_requirements, and settled. "
         "If item_fragment has "
         "a next_offset, pass it as fragment_offset with the same result_offset (if any) "
         "and concatenate the fragment text before decoding the item.",
@@ -639,6 +651,7 @@ TOOLS = [
     *ticket_tools.TOOLS,
     *process_map_tools.TOOLS,
     *roadmap_tools.TOOLS,
+    *roadmap_feed.TOOLS,
 ]
 
 
@@ -1041,21 +1054,51 @@ def _work_context(
         return _Presented(_present_for(reader, payload, actor))
 
 
-async def call_tool(name: str, args: dict, actor: Actor, evidence: Evidence | None = None) -> Any:
+class _AnswerTooLarge(Exception):
+    """A question's whole answer would make a reply over the size limit."""
+
+    def __init__(self, size: int) -> None:
+        super().__init__(size)
+        self.size = size
+
+
+# Raises ``_AnswerTooLarge``. The optional second argument raises once the question's time is up.
+_Fits = Callable[..., None]
+
+
+async def call_tool(
+    name: str, args: dict, actor: Actor, evidence: OwnerApproval | None = None
+) -> Any:
     value = await _call_tool(name, args, actor, evidence)
     return value.payload if isinstance(value, (_DecisionPage, _Presented)) else value
+
+
+def _is_machine_account(actor: Actor) -> bool:
+    """Whether the signed ``owner`` is a recovered shared machine's own account.
+
+    Only for ``get_review_status``, on a call the gateway signed (``gateway_call``).
+    """
+    return actor.kind == "agent" and agent_network.get_network().workstations.is_machine_account(
+        actor.owner
+    )
 
 
 async def _call_tool(
     name: str,
     args: dict,
     actor: Actor,
-    evidence: Evidence | None,
+    evidence: OwnerApproval | None,
     *,
     bytes_left: Callable[[dict], int] | None = None,
     present_work: bool = False,
+    short_answer: bool = False,
+    fits: _Fits | None = None,
     save: SaveBudget | None = None,
+    gateway_call: bool = False,
 ) -> Any:
+    """Run one tool. With ``short_answer`` a source question's answer holds only
+    what ``compact_results.answer`` reads. ``fits`` refuses a question's
+    answer that is over the reply limit, off the event loop."""
     from mira.registry import get_registry
 
     if name in agent_network.TOOL_NAMES:
@@ -1097,7 +1140,9 @@ async def _call_tool(
         payload = await _on_thread(roadmap_tools.call_tool, reg, name, args, actor, access)
         return _Presented(_present_for(reg, payload, actor))
     if name == "ask_source_question":
-        return _Presented(await _ask_source_question(reg, args, actor, access))
+        return _Presented(
+            await _ask_source_question(reg, args, actor, access, short=short_answer, fits=fits)
+        )
     if name == "request_review":
         from mira.auto_review.requests import from_mcp
 
@@ -1105,12 +1150,15 @@ async def _call_tool(
     if name == "get_review_status":
         from mira.auto_review.requests import status_from_mcp
 
-        return _Presented(await status_from_mcp(args, access))
+        async def machine_account() -> bool:
+            return gateway_call and await _on_thread(_is_machine_account, actor)
+
+        return _Presented(await status_from_mcp(args, access, machine_account=machine_account))
     if name == "explain_pr_decisions":
         from mira.registry.questions import QuestionService
 
         answer = await QuestionService(
-            reg, present_answer=lambda reader, payload: _present_for(reader, payload, actor)
+            reg, present_answer=_answer_presenter(actor, fits=fits)
         ).explain_pr_decisions(
             str(args["repo"]),
             int(args["pr_number"]),
@@ -1119,12 +1167,14 @@ async def _call_tool(
         )
         return _Presented(answer)
     if name == "put_decision":
-        return await reg.put_object(args, actor, evidence=evidence, access=access, save=save)
+        chain = evidence if isinstance(evidence, Evidence) else None
+        return await reg.put_object(args, actor, evidence=chain, access=access, save=save)
     if name in _TEXT_CHECK_TOOLS:
         from mira.registry import text_checks
 
         handler = text_checks.submit if name == "check_text_decisions" else text_checks.work
-        return await _on_thread(handler, reg, args, actor, evidence, access, bytes_left=bytes_left)
+        chain = evidence if isinstance(evidence, Evidence) else None
+        return await _on_thread(handler, reg, args, actor, chain, access, bytes_left=bytes_left)
     if name in ("search_decisions", "get_live_decisions"):
         grouped = name == "get_live_decisions"
         if grouped and args.get("ids") is not None:
@@ -1189,7 +1239,7 @@ async def _call_tool(
     if name == "session_conflicts":
         return await _on_thread(reg.session_conflicts, str(args.get("session") or ""), access)
     if name == "conflict_prompt_counts":
-        return await _on_thread(reg.conflict_prompt_counts)
+        return await _on_thread(reg.conflict_prompt_counts, access)
     if name == "put_work":
         if args.get("id"):
             return await _on_thread(reg.update_work, args["id"], args, actor, access)
@@ -1225,7 +1275,9 @@ def _present(payload: dict, actor: Actor) -> dict:
 
 
 def _present_for(reg: Any, payload: dict, actor: Actor) -> dict:
-    shown = present(reg.db, json.loads(json.dumps(payload, default=str)), viewer_for_actor(actor))
+    # In small pieces: an answer can be hundreds of megabytes, and one JSON pass
+    # over it would stop every other request on the server.
+    shown = present(reg.db, json_copy(payload), viewer_for_actor(actor))
     with datadog.span("mira.mcp.attribution"):
         return _with_agent_names(reg, shown, actor)
 
@@ -1240,6 +1292,8 @@ def _with_agent_names(reg: Any, payload: Any, actor: Actor) -> Any:
     rows: list[dict] = []
 
     def walk(value: Any) -> None:
+        if isinstance(value, SharedRow):
+            return  # A fact about a source, never a decision's record.
         if isinstance(value, list):
             for item in value:
                 walk(item)
@@ -1273,21 +1327,24 @@ def _error(msg_id: Any, code: int, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}}
 
 
-def _tool_evidence(name: str, params: Any, actor: Actor, claims: dict | None) -> Evidence | None:
-    """Trusted evidence for this call. Raises when a bound owner message does not hold.
+def _tool_evidence(
+    name: str, params: Any, actor: Actor, claims: dict | None
+) -> OwnerApproval | None:
+    """Trusted evidence for this call. Raises when bound owner approval does not verify.
 
     ``put_decision`` uses the chain to label who said the record and
     ``check_text_decisions`` uses it to scope the check. On the owner
-    tools a token that binds evidence is the gateway acting on the owner's own
-    words: the change goes through only when that message verifies, and the
-    message is stored as the approval. A token without the claim (a Kory chat
+    tools a token that binds evidence can carry an owner event or a signed-in
+    agent's quote. Verified evidence is stored as the approval. A token without the claim (a Kory chat
     confirmation, a dashboard session) is unchanged.
     """
     if name == "put_decision" or name in _TEXT_CHECK_TOOLS:
         return trusted_evidence(params, claims)
     if name not in OWNER_TOOLS or not (claims or {}).get(CLAIM):
         return None
-    owner = owner_approval(trusted_evidence(params, claims), actor)
+    owner = owner_approval(trusted_evidence(params, claims), actor) or signed_in_quote_approval(
+        params, claims, actor
+    )
     if owner is None:
         raise Forbidden(f"{name} refused: the owner's quoted message did not verify")
     return owner
@@ -1353,9 +1410,22 @@ async def _tool_reply(
     def bytes_left(payload: dict) -> int:
         return limit - len(JSONResponse(_tool_success(msg_id, payload)).body)
 
+    def fits(payload: dict, check: Callable[[], None] = lambda: None) -> None:
+        size = _reply_size(msg_id, _shape(name, args, payload), check)
+        if size > limit:
+            raise _AnswerTooLarge(size)
+
     try:
         evidence = _tool_evidence(name, params, actor, claims)
         args = params.get("arguments") or {}
+        if name in roadmap_feed.TOOL_NAMES:
+            # The sender rule reads the token's claims, which `_call_tool` does not take.
+            from mira.registry import get_registry
+
+            sent = await _on_thread(
+                roadmap_feed.call_tool, get_registry(), name, args, actor, claims
+            )
+            return _tool_success(msg_id, sent)
         if name in _REVIEW_TOOLS and "repos" in (claims or {}):
             from mira.registry.agent_keys import repo_allowed
 
@@ -1369,8 +1439,21 @@ async def _tool_reply(
             value = await _call_tool(name, args, actor, evidence, present_work=True)
         elif name in ("put_decision", "put_work"):
             value = await _call_tool(name, args, actor, evidence, save=save)
+        elif name == "get_review_status":
+            # A repository-scoped token is never the gateway's.
+            signed = "repos" not in (claims or {}) and ticket_tools.proves_call(
+                (claims or {}).get("gateway_proof"), name, args
+            )
+            value = await _call_tool(name, args, actor, evidence, gateway_call=signed)
+        elif name == "ask_source_question":
+            short = not compact_results.wants_full(args)
+            value = await _call_tool(name, args, actor, evidence, short_answer=short, fits=fits)
+        elif name == "explain_pr_decisions":
+            value = await _call_tool(name, args, actor, evidence, fits=fits)
         else:
             value = await _call_tool(name, args, actor, evidence)
+    except _AnswerTooLarge as exc:
+        return _oversize_reply(msg_id, name, exc.size, limit)
     except (RegistryError, RegistryBusy, KeyError, ValueError) as exc:
         save.outcome = _refused_outcome(exc)
         if isinstance(exc, AccessDenied):
@@ -1472,18 +1555,46 @@ def _shape(name: str, args: dict, payload: dict) -> dict:
     return payload
 
 
-async def _ask_source_question(reg: Any, args: dict, actor: Actor, access: Any) -> dict:
+def _answer_presenter(
+    actor: Actor, *, short: bool = False, fits: _Fits | None = None
+) -> Callable[[Any, dict], dict]:
+    """How a question's worker makes its answer ready, while it holds its slot and deadline."""
+
+    def present_answer(reader: Any, payload: dict) -> dict:
+        parts = compact_results.answer_parts(payload) if short else payload
+        shown = _present_for(reader, parts, actor)
+        if fits is not None:
+            fits(shown, reader.db.check_search_deadline)
+        return shown
+
+    return present_answer
+
+
+async def _fitting(payload: dict, fits: _Fits | None) -> dict:
+    """``payload``, measured off the event loop when no question worker measured all of it."""
+    if fits is not None:
+        await asyncio.to_thread(fits, payload)
+    return payload
+
+
+async def _ask_source_question(
+    reg: Any,
+    args: dict,
+    actor: Actor,
+    access: Any,
+    *,
+    short: bool = False,
+    fits: _Fits | None = None,
+) -> dict:
     """Answer a source question, with its decision matches and judging where asked."""
     from mira.registry.questions import QuestionService
 
     question = str(args.get("question") or "").strip()
     if args.get("judgment_token") is not None or args.get("judgments") is not None:
         QuestionService._require(access)
-        return await _judged_question(reg, args, question, actor, access)
+        return await _fitting(await _judged_question(reg, args, question, actor, access), fits)
     judge = args.get("judge") is True
-    service = QuestionService(
-        reg, present_answer=lambda reader, payload: _present_for(reader, payload, actor)
-    )
+    service = QuestionService(reg, present_answer=_answer_presenter(actor, short=short, fits=fits))
     repo, pr_number = service.resolve(
         question,
         args.get("repo") or None,
@@ -1508,14 +1619,14 @@ async def _ask_source_question(reg: Any, args: dict, actor: Actor, access: Any) 
         )
         # Not ``matches``: a reader may take those ids for part of this answer.
         found["unjudged_matches"] = found.pop("matches", [])
-        return {**answer, **found}
+        return await _fitting({**answer, **found}, fits)
     answer = await ask
     if answer.get("kind") != "needs_context":
         return answer
     found = await _question_matches(
         reg, question, repo, actor, access, judge=judge and repo is not None, as_of=as_of
     )
-    return {**answer, **found, "detail": compact_results.DETAIL_SHORT}
+    return await _fitting({**answer, **found, "detail": compact_results.DETAIL_SHORT}, fits)
 
 
 async def _question_matches(
@@ -1686,6 +1797,18 @@ def _tool_success(msg_id: Any, payload: dict) -> dict:
     )
 
 
+def _oversize_reply(msg_id: Any, name: str, size: int, limit: int) -> dict:
+    logger.warning("MCP tool %s answer of %d bytes refused (limit %d)", name, size, limit)
+    return _tool_error(msg_id, mcp_limits.oversize_text(name, size, limit))
+
+
+def _reply_size(msg_id: Any, payload: dict, check: Callable[[], None] = lambda: None) -> int:
+    """The bytes of a successful reply with ``payload``, without making it into JSON."""
+    empty = len(JSONResponse(_tool_success(msg_id, {})).body)
+    body, text = json_sizes(payload, check)
+    return empty - 2 * len("{}") + body + text
+
+
 def _tool_error(msg_id: Any, text: str) -> dict:
     return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
 
@@ -1700,8 +1823,7 @@ async def _bounded_tool_reply(
         with datadog.span("mira.mcp.serialize"):
             size = len(JSONResponse(reply).body)
         if size > limit:
-            logger.warning("MCP tool %s answer of %d bytes refused (limit %d)", name, size, limit)
-            reply = _tool_error(msg_id, mcp_limits.oversize_text(name, size, limit))
+            reply = _oversize_reply(msg_id, name, size, limit)
             size = len(JSONResponse(reply).body)
         measured.response_bytes = timer.reply_bytes = size
         if timer.outcome != "busy":

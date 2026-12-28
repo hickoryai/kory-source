@@ -154,7 +154,7 @@ def _undo_016(conn: Any) -> None:
         "registry_agent_sessions",
     ):
         conn.execute(f"ALTER TABLE {table} DROP COLUMN repo_platform")
-    for column in ("workstation_id", "launch_request", "listed_only", "moved_to"):
+    for column in ("workstation_id", "launch_request", "listed_only", "moved_to", "roadmap_item"):
         conn.execute(f"ALTER TABLE registry_agent_sessions DROP COLUMN {column}")
 
     conn.execute("ALTER TABLE map_work_links DROP COLUMN on_behalf_of")
@@ -164,6 +164,15 @@ def _undo_016(conn: Any) -> None:
         conn.execute(f"ALTER TABLE registry_ticket_assignments DROP COLUMN {column}")
     conn.execute("ALTER TABLE registry_workstation_pools DROP COLUMN ahead_read_at")
     conn.execute("ALTER TABLE roadmap_items DROP COLUMN file_proposed")
+    conn.execute("ALTER TABLE roadmap_work_links DROP COLUMN linked_at")
+    for column in ("brands_json",):
+        conn.execute(f"ALTER TABLE roadmap_roadmaps DROP COLUMN {column}")
+    for column in ("week_on", "uses", "sender", "sender_owner"):
+        conn.execute(f"ALTER TABLE roadmap_proofs DROP COLUMN {column}")
+    for column in ("measured_at", "sender", "sender_owner"):
+        conn.execute(f"ALTER TABLE roadmap_measure_values DROP COLUMN {column}")
+    for column in ("proof_brands", "proof_uses"):
+        conn.execute(f"ALTER TABLE roadmap_briefs DROP COLUMN {column}")
     for column in ("file_proposed", "decided_question", "decided_result"):
         conn.execute(f"ALTER TABLE roadmap_milestones DROP COLUMN {column}")
     for column in ("note", "system_approved_by", "system_approved_at"):

@@ -138,6 +138,20 @@ migration 033 and `tests/test_shared_tooling_jobs.py`. `pyproject.toml`, the
 imports into the wheel, and `scripts/audit_public_image.py` accepts those two
 exact paths.
 
+## Parallel CI test parts (HAI-16720)
+
+New fork-owned files: `tests/ci_parts.py`, `tests/ci_part_seconds.json`,
+`tests/test_ci_parts.py` and `scripts/check_test_parts.py`. In `ci.yml` the `python`
+and `python-mysql` suites run as parallel parts, each with its own database server.
+The jobs with the old names join the parts and fail unless every collected test ran
+in exactly one of them. The MySQL test server keeps its data folder in memory. `tests/conftest.py` starts each
+file without a registry left by another file.
+
+To balance the parts again, download the `test-parts-*` artifacts of one version of
+a CI run into a folder. Run `python3 scripts/check_test_parts.py <folder> --seconds`
+and use its output to replace only the matching `postgres` or `mysql` entry in
+`tests/ci_part_seconds.json`. A file without an entry still runs.
+
 ## Review-without-post API (HAI-12286)
 
 `POST /api/reviews` runs the normal engine against one exact PR snapshot and
@@ -880,6 +894,24 @@ The contract is in `docs/worker-pool.md`. One upstream file is edited.
 - `tests/test_worker_pool.py` (new), `tests/test_ticket_dispatch.py`,
   `tests/test_auto_review.py` and `tests/test_registry_migrations.py`.
 
+## Personal decisions (HAI-16644)
+
+A Personal decision is read only by its owner and by dashboard admins. The
+contract is in `docs/decision-scope.md`. The change stays inside the fork-owned
+`registry` package, one migration, and fork-owned dashboard files. No upstream
+file is edited.
+
+- `src/mira/registry/access.py`: the one rule, in SQL and in Python.
+- `src/mira/registry/migrations/051_personal_scope.sql` (new): one additive
+  column per record table.
+- `src/mira/registry/service.py`: writes set the owner, conflict checks keep
+  Personal and shared decisions apart, and `set_scope` corrects a scope.
+- `src/mira/registry/api.py`: the `scope` filter and the correction route.
+- `ui/mira/src/pages/decisions.tsx` and
+  `ui/mira/src/components/dashboard/decision-detail.tsx`: the label, the filter
+  and the correction control.
+- `tests/test_registry_personal_scope.py` (new): one privacy test per read path.
+
 ## Decision wording privacy (HAI-15390)
 
 A decision's hand-typed wording reaches only the person who typed it. Each
@@ -1020,60 +1052,13 @@ Fork-owned, with no upstream drift:
   database.
 - `tests/test_work_edit_and_speed.py` (new).
 
-## Repository rules from Git (HAI-15772)
-
-Reviews use the `AGENTS.md` rules merged on each repository's default branch,
-and the Rules page browses them read-only. Dashboard rules are frozen and keep
-applying until a repository's Git rules cover every one at whole-repository
-scope; then that repository is Git-only for good. The contract is in
-`docs/repository-rules.md`.
-
-Fork-owned, inside the `registry` package:
-
-- `src/mira/registry/repo_rules/` (new): `resolve.py` (pure resolver: scope,
-  link classification, caps, gaps, prompt blocks), `mirror.py` (snapshots,
-  freshness, hourly and push sync), `inventory.py` (scoped equivalence and the
-  Git-only latch), `review.py` (one pinned revision per review and the engine's
-  hooks);
-- `src/mira/registry/__init__.py`: `run_jobs` starts the hourly rule sync;
-- `src/mira/registry/realization.py`: a push webhook syncs that repository's
-  rules, with or without a registry;
-- `src/mira/core/repository_checks.py`: the rule pack is read at the pinned
-  revision;
-- `src/mira/review_api/snapshot.py`, `src/mira/review_publish.py`,
-  `src/mira/auto_review/result_codec.py`: pinned pack reads, and the rules note
-  on the posted review.
-
-Dashboard pages and their storage:
-
-- `src/mira/dashboard/db.py`: table `repository_rule_sources` and its methods;
-- `src/mira/dashboard/routers/rules.py`: `GET /api/rules/repositories[/…]`;
-  dashboard rule and review-context writes return 410;
-- `ui/mira/src/pages/rules.tsx` (rewritten, read-only), `rules.test.tsx`
-  (new), `repo-detail.tsx` (review context read-only), `lib/api/rules.ts`,
-  `lib/api/repos.ts`, `lib/api/types.ts`.
-
-Upstream files touched, and why:
-
-- `src/mira/core/engine.py`: 9 call sites into `repo_rules.review` (pin the
-  revision, per-chunk and critic rule blocks, pinned pack read, dashboard rules
-  off once Git-only, the rules note). The registry test's cap moves to 648.
-- `src/mira/models.py`: `ReviewResult.rules_section`.
-- `src/mira/providers/base.py`, `github.py`: `get_default_branch_file` takes
-  an optional pinned `ref`.
-
-Tests: `tests/test_rules_resolve.py`, `test_rules_mirror.py`,
-`test_rules_inventory.py`, `test_rules_review.py`, `test_rules_api.py` (new);
-`test_api_routes.py`, `test_nested_repo_rules.py`,
-`test_app_database_backends.py`, `test_decision_registry.py` (cap).
-
 ## Required decisions block the merge
 
 A finding that cannot proceed without a person's decision is a Blocker. The
 reviewer marks it with `decision_required` on `submit_review`; a decision row
-judged `contradicted-without-approval` (with no human approval) becomes one
-too, at the confidence the reviewer gave that row (none given is shown as
-"not given", never made up). A repository-check rule that calls for a
+judged `contradicted-without-approval`, or `extrapolates` for behavior no person
+asked for or approved, becomes one too, at the confidence the reviewer gave that
+row (none given is shown as "not given", never made up). A repository-check rule that calls for a
 person's decision is marked the same way. All take one path: a Blocker never
 turned into a HUMAN ATTENTION note and never dropped by the noise filter, the
 dedupe or the critic. Its posted text never opens a line with
@@ -1084,8 +1069,13 @@ thing: HUMAN ATTENTION is information that does not block;
 `decision_required` is the only way to say a person must decide before
 merge. One with no diff line is posted on the nearest changed line of its
 file, else the first changed line of the diff, and names its true place.
-Informational notes, ordinary findings and new-behavior rows are unchanged.
-This reverses the earlier rule that decision rows never block.
+Informational notes and ordinary findings are unchanged. A new-behavior finding
+names no earlier decision, so its disposition is `needs_owner`. A check that did
+not finish posts only the contradictions it proved. The packaged printer also
+writes both kinds as Blockers, for a review that posts one body; the automatic
+review drops that text and posts each once, inline.
+This reverses the earlier rules that decision rows, and then new-behavior rows,
+never block.
 
 Each required finding has a finding id fixed before anchoring (two findings
 on one line stay distinct; an exact duplicate gets a derived id), printed as
@@ -1286,6 +1276,17 @@ and queued for one connection.
   `src/mira/registry/db.py`: the waits and steps it reports. No upstream file and
   no schema changes.
 
+## Broad questions in small pieces (HAI-16656)
+
+One broad source question copied its whole answer as JSON in one step, which held
+up every other request.
+
+- `src/mira/registry/answer_copy.py` (new): copies and measures an answer in small
+  pieces, with a source's repeated rows held once.
+- `src/mira/registry/compact_results.py`, `src/mira/registry/questions.py`,
+  `src/mira/registry/mcp.py` and `src/mira/registry/wording.py` use it. No upstream
+  file and no schema changes.
+
 ## Lock waits off the shared connection (HAI-16517, HAI-16536)
 
 A write that waited for a lock held the connection that every other registry
@@ -1342,6 +1343,54 @@ unreviewed.
 - `src/mira/platforms/github/webhook.py`: `_auto_review_status` calls
   `enqueue_head`.
 - `src/mira/review_api/snapshot.py`: `recent_open_pulls`. No schema changes.
+
+## Decision search in memory (HAI-16668)
+
+- `src/mira/registry/search_postings.py` and `migrations/049_search_copy.sql` (new):
+  the copy, its change log and the process that builds it.
+- `migrations.py` creates the PostgreSQL part. `search_words.py` asks for the matches
+  and prunes the log. `registry/__init__.py` starts and stops the copy.
+
+## Side reads in wide decision searches (HAI-16745)
+
+- `src/mira/registry/side_reads.py` (new): reads of a search's own snapshot on other
+  pooled connections. `db.py` shares the snapshot. `search_words.py` and
+  `readable_words.py` hand reads to it.
+- `repository_scope.py`: one test clears records of repositories that are not disabled.
+- `readable_words.py`: a started server also prepares the answers of those whose words a
+  decision holds, for their agents (HAI-16766).
+
+## Roadmap child tickets (HAI-16592)
+
+A child of a linked ticket counts on that item.
+
+- `src/mira/registry/roadmap_inherit.py` and
+  `migrations/047_roadmap_link_time.sql` (new):
+  `roadmap_work_links.linked_at`.
+- `roadmap_read.py`, `roadmap_import.py` and the work packet page call or show it.
+
+## Roadmap proof and values (HAI-16535)
+
+Proof of use and measured values sent to the Roadmap.
+
+- `src/mira/registry/roadmap_feed.py` and `migrations/048_roadmap_feed.sql`
+  (new).
+- `roadmap_read.py`, `roadmap_write.py`, `roadmap_import.py`, `roadmap_tools.py`,
+  `mcp.py` and `__init__.py` call it or read its columns.
+- `dashboard/auth.py`: the two routes verify their own token, as
+
+## Roadmap signals (HAI-16529)
+
+Building and Shipped from sessions, pull requests, tickets and releases.
+
+- `src/mira/registry/roadmap_signals.py` and
+  `migrations/050_roadmap_signals.sql` (new): `roadmap_pull_requests`,
+  `roadmap_pr_refs`, `roadmap_deploys`, `roadmap_pending_links` and
+  `registry_agent_sessions.roadmap_item`.
+- `roadmap_state.py`, `roadmap_read.py`, `realization.py`, `merge_api.py`
+  (`/api/registry/observe-deploy`), `agent_network.py` and `__init__.py` call it.
+- `dashboard/auth.py`: the release route verifies its own token, as
+  `observe-merge` does.
 
 ## Roadmap foundation (HAI-16527)
 
@@ -1401,3 +1450,21 @@ No upstream file changes.
 - `roadmap_read.py` and `roadmap_api.py`: the graph counts live sessions per box,
   team counts briefs due within 60 days, and a person's section adds their next
   items. No migration and no write.
+
+## Database work off the event loop (HAI-16657)
+
+The review runner and dashboard sign-in read the database in threads, so a slow
+read no longer stops every other request.
+
+- `src/mira/off_loop.py` (new): `finish` runs one step in a thread and holds a
+  cancellation until the step has ended.
+- `src/mira/poll_threads.py`: one thread for the runner's claims.
+- `src/mira/auto_review/runner.py`, `poster.py`: every store call of a claim, a
+  review and its post. `AutoReviewExecutor.stop` waits up to
+  `STOP_CLAIM_SECONDS` for a claim in flight before it requeues its reviews.
+- `src/mira/registry/required_decisions.py`: the reads of the resolution sweep.
+- `src/mira/review_api/snapshot.py`: GitHub readers share one TLS context.
+
+Upstream files: `src/mira/dashboard/auth.py` (the middleware's two reads),
+`src/mira/dashboard/db.py` (a lock around a SQLite account write) and
+`src/mira/analysis/feedback.py` (the comment read on a server database).

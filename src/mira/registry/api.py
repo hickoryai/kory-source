@@ -127,6 +127,10 @@ class BatchDecisionBody(BaseModel):
     reason: str = ""
 
 
+class ScopeBody(BaseModel):
+    scope: str
+
+
 class ResolveBody(BaseModel):
     choice: str
 
@@ -197,10 +201,6 @@ def _actor(request: Request, *, admin: bool = False) -> Actor:
     return Actor(kind="human", sub=user.username)
 
 
-def _is_admin(request: Request) -> bool:
-    return bool(getattr(getattr(request.state, "user", None), "is_admin", False))
-
-
 def _access(request: Request) -> AccessContext:
     """The caller's corpus context, from the session only. Never from the request body.
 
@@ -262,13 +262,15 @@ def search(
     who: str | None = None,
     job: str | None = None,
     on_job: Annotated[bool | None, Query()] = None,
+    scope: str | None = None,
     limit: int = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[dict]:
     """One page of matching records; ``X-Total-Count`` carries the full match count.
 
     ``kind`` may repeat to match any of several kinds. ``who`` is ``person``,
-    ``agent`` or ``unknown`` (see ``WHO_FILTERS``). Each item carries the
+    ``agent`` or ``unknown`` (see ``WHO_FILTERS``). ``scope`` is ``org``,
+    ``repo`` or ``personal``. Each item carries the
     visible ``concepts`` it belongs to. The body stays a plain list so callers
     that read only the first page keep working.
     """
@@ -283,6 +285,7 @@ def search(
         "who": who,
         "job": job,
         "on_job": on_job,
+        "scope": scope or None,
         "access": ctx,
         "viewer": viewer_for_user(request.state.user),
     }
@@ -324,10 +327,11 @@ def detail(object_id: str, request: Request) -> dict:
     ctx = _access(request)
     with _reg().work_reader() as reader:
         obj = _with_agents(reader, [_call(reader.detail, object_id, ctx)], ctx)[0]
-        obj["can_retire"] = obj["status"] == "recorded" and reader.may_retire(
-            obj, _actor(request), admin=_is_admin(request)
-        )
-        return obj
+        return {
+            **obj,
+            "can_retire": obj["status"] == "recorded" and reader.may_retire(obj, ctx),
+            "can_set_scope": reader.may_set_scope(obj, ctx),
+        }
 
 
 @_decisions_get("/objects/{object_id}/chain")
@@ -445,7 +449,6 @@ def batch_decision(body: BatchDecisionBody, request: Request) -> dict:
         actor,
         body.reason,
         _access(request),
-        admin=_is_admin(request),
     )
     return {
         "results": results,
@@ -463,8 +466,13 @@ def retire(object_id: str, request: Request, body: RetireBody | None = None) -> 
         _actor(request),
         _access(request),
         reason=body.reason if body else "",
-        admin=_is_admin(request),
     )
+
+
+@router.post("/objects/{object_id}/scope")
+def set_scope(object_id: str, body: ScopeBody, request: Request) -> dict:
+    """Correct who a decision is for. Its owner or an admin."""
+    return _call(_reg().set_scope, object_id, body.scope, _actor(request), _access(request))
 
 
 @router.post("/objects/{object_id}/resolve")
@@ -492,9 +500,9 @@ def session_conflicts(session: str, request: Request) -> dict:
 
 
 @router.get("/conflict-prompts")
-def conflict_prompts() -> dict:
+def conflict_prompts(request: Request) -> dict:
     """Judge-prompt volume and the keep / supersede / defer split."""
-    return _reg().conflict_prompt_counts()
+    return _reg().conflict_prompt_counts(_access(request))
 
 
 @router.get("/expiry-recovery")

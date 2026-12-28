@@ -83,6 +83,9 @@ the best in Python from their matching words, the same way on SQLite, Postgres
 and MySQL. Cursors work as before. If the ranked results change between pages,
 restart the search.
 
+On Postgres that first count of a wide scope normally runs in the server's own
+memory; see [Matching in memory](#matching-in-memory).
+
 Every write of a decision's text reindexes it in the same transaction. The
 registry jobs check every minute for decisions the index does not have, or
 has at an older `updated_at`, and index them in short batches. These are rows
@@ -90,6 +93,24 @@ copied by the table split, or written by an older release during a rolling
 deploy. A registry with records uses the former text scan until that backfill
 first completes. A new, empty registry uses the index from the start. Each
 indexed search logs one `Decision word search` line with its step times.
+
+Before matching, a search counts the decisions in its scope and how many of them
+have wording the reader may not read. It also has to know whether any index row is
+stale. `registry_decisions.search_indexed_at` holds the `updated_at` that the index
+rows were made from. A small index holds only the rows where the two differ, so one
+lookup shows that nothing is stale, and the counts then come from a second index
+without reading the table. If any row may be stale, the search joins every decision
+in scope to its index row instead. It also does so while any decision has a
+repository, source id and other scope fields of more than 600 characters together,
+because PostgreSQL limits the size of an index row. Both ways give the same numbers, read in the
+search's own snapshot, and nothing is remembered between searches. The log line has
+`joined=1` when the join ran and `joined=0` when it did not. MySQL always joins.
+
+After the upgrade that adds the column (migration 046), the registry jobs fill it in
+batches of 500 that skip rows a save holds, one server at a time. Then they vacuum
+the table once and record that the fill is done. Searches join until then. The fill
+writes every decision's row, which discards the answers of the next section, so each
+server prepares those again when it sees that record.
 
 Decision searches and reads by id use their own pooled read connections, not
 the registry's shared connection, so a write, an import, a split pass or the
@@ -104,6 +125,81 @@ Postgres and MySQL statements have a three-second deadline. SQLite reads also
 interrupt statements when the request budget expires. A timed-out read keeps
 its slot until the reader exits so retries cannot build up behind a slow query.
 Their replies are built on their own threads, not the shared pool.
+
+### Side reads
+
+A wide search checks its 1,000 best matches with statements that do not need each other's
+rows: the words that matched, and whether each kept answer about hidden words is still
+current. On PostgreSQL it runs them at the same time (`mira.registry.side_reads`): it hands
+the second half of the words and both halves of the check to other pooled read
+connections, and reads the first half of the words itself. All of them see the search's
+own snapshot, so the results are the same as from one connection. A server opens at
+most four more connections for this, and all its searches share them. A read
+that finds no free thread runs on the search's own connection, and so does one whose
+connection failed, or every read if the database user may not share a snapshot. The search
+waits for a side read no longer than its own time limit, and cancels those that have not
+started when it ends. In the log line `words` and `stamps` are the
+time their statements took, on any connection.
+
+The scope leaves out records of repositories that an administrator disabled. One test
+clears every record of other repositories, however many are disabled.
+
+### Matching in memory
+
+Counting the matches of a topic of 20 words reads most of the word index. On Postgres
+13 or later each server keeps a compact copy of that index, one bit or one number per
+word and decision, and counts there (`mira.registry.search_postings`, migration 049).
+Only the count moves: the database still applies the scope, access and order, so the
+results, their order and the totals are the same.
+
+A copy is one snapshot of the index. Triggers on `registry_search_words` record the
+decisions that each later transaction changes, in `registry_search_changes`. A search
+reads the changes its own snapshot shows, leaves those decisions out of the copy and
+counts them from the index rows. The search uses the database's count instead whenever
+the copy might not be exact, and says why in the log line:
+
+| `matcher=` | `reason=` | Meaning |
+|---|---|---|
+| `memory` | `exact` | Counted in memory. |
+| `memory` | `widening` | The same, then a second read in the database, because the scope or hidden words took too many of the best. |
+| `sql` | `scope` | The scope is narrow, or the server is SQLite or MySQL. |
+| `sql` | `backend` | This process keeps no copy. |
+| `sql` | `loading` | The first copy is not built yet. |
+| `sql` | `disabled` | The switch below is off. |
+| `sql` | `memory_limit` | There is too little memory, or the copy would be over 192 MiB. |
+| `sql` | `snapshot` | The search began before the copy was published. |
+| `sql` | `overflow` | 1,024 decisions or more changed since the copy. |
+| `sql` | `pruned` | A change the copy may need was deleted. No new copy is built while it would be refused for the same reason. |
+| `sql` | `ties` | More than 50,000 decisions match equally well. |
+| `sql` | `tracking` | The index was truncated or a trigger was missing or switched off. |
+| `sql` | `untracked` | No copy was built, because a trigger is missing or switched off (tried again every 5 minutes), or because the database has no change log. |
+| `sql` | `sort_order` | The database's sort order is not supported (see below). Not tried again until the server restarts. |
+| `sql` | `words`, `error` | A query word the index cannot hold, or a read or a build that failed. |
+
+A separate process with low priority and one connection builds the copy into a file that
+the server only maps, so no request waits for a build. It works for 5 ms, then sleeps for
+5 ms, and may use 768 MiB. A server builds no copy, and drops the one it has, when its
+container uses 6 GiB or 75% of its limit, whichever is lower. After an overflow a new copy
+is built once the index has been quiet for 30 seconds, or after 5 minutes of writes that
+do not stop. An import in bulk can so keep searches on the database's count for a while.
+
+The registry jobs delete changes older than a day. The database needs a sort order in
+which a range of words is the words with one prefix: `C`, `POSIX` or English from the
+operating system's library. With any other, the copy is not built.
+
+To count in the database again without a release, run this on the registry's database.
+Setting it to 1 turns the copy on again. Only 0 turns it off: without the row it is on.
+
+```sql
+INSERT INTO registry_split_state (name, value) VALUES ('search_memory_enabled', 0)
+ON CONFLICT (name) DO UPDATE SET value = excluded.value;
+```
+
+A release before migration 049 does not start on a database that has it, as with every
+migration. On Postgres 12 the migration leaves the copy out, also after a later upgrade of
+the server: searches count in the database there. After a dump is restored into a new server, whose transaction numbers start
+again, empty `registry_search_changes` and set `pruned` to `'0'` in
+`registry_search_memory`. Until then searches count in the database.
 
 ### Words a reader may not see
 
@@ -123,9 +219,22 @@ linked texts are unchanged, and only if no private wording that changed since
 shares six words in a row with the record. Every search first brings the private
 wording up to date from the database, whichever server instance wrote it.
 
-A server that starts prepares these answers for every decision in the
-background, newest first, on its own thread and for at most about half of one
-core. Until it finishes, a search prepares the ones it needs and is slower.
+A server that starts prepares these answers in the background, for up to 300,000
+decisions (`KEPT_SHARED`), newest first, on its own thread and for at most about
+half of one core. Where a decision holds a person's words, it also prepares the answer
+for that person's agents, as long as there is room among the 20,000 such answers it
+keeps (`KEPT_OWN`). Until it finishes, a search prepares the ones it needs and is
+slower.
+
+It keeps at most that many shared answers, the most recently used. On PostgreSQL a
+search uses a current shared answer without reading the decision's texts. It reads them
+when that answer is missing or has to be checked again. A reader who typed words in the
+decision also needs an answer of their own, so the search reads the texts when that one
+is missing or has to be checked again, even if the shared answer is current. A search
+keeps the answers it prepares, also for an older decision that the start skipped.
+With more decisions than the limit, answers push each other out and searches read
+texts more often, so raise the limit before that. SQLite and MySQL read the texts for
+every answer, to check that it still holds.
 
 A review's own searches (its decision check and its prompt tool) are the
 exception. They find the same matches, in the order that counts all words, so
@@ -177,6 +286,11 @@ and a task to judge them: see
 corpus and prints the reply bytes, an estimate of the tokens (bytes / 4) and
 the owner decision's rank. `--src` points it at another checkout to measure
 code before a change.
+
+`scripts/bench_decision_search.py` fills a disposable Postgres database with 130,000
+generated decisions and times wide searches on it: each step, then the count and the
+whole search with four at once, on new topics, on the same ones again, and while saves
+run. Equal digests on two versions mean equal results in the same order.
 
 `tests/test_decision_read_budget.py` holds the budgets on a 20,000-decision
 synthetic corpus: a 12-word search under one second, a ticket-filtered read

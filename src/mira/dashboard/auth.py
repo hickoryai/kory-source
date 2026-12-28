@@ -11,7 +11,7 @@ import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from mira.base_path import base_path_from_env
 from mira.dashboard import iap_auth
@@ -57,7 +57,11 @@ _BOX_REVIEW_WORK = re.compile(r"/api/auto-review/work(?:/[^/]+(?:/hand-back)?)?"
 _REGISTRY_TOKEN = "/api/registry/token"
 # CI merge reports. The route verifies its repo-scoped registry JWT itself.
 _REGISTRY_OBSERVE_MERGE = "/api/registry/observe-merge"
+# Release reports, verified the same way as merge reports.
+_REGISTRY_OBSERVE_DEPLOY = "/api/registry/observe-deploy"
 _TICKET_INTAKE = "/api/registry/ticket-dispatch/intake"
+# Each verifies its own registry token, as observe-merge does.
+_ROADMAP_FEED = ("/api/registry/roadmap-proof", "/api/registry/roadmap-values")
 
 
 class LoginRequest(BaseModel):
@@ -327,32 +331,49 @@ def _verified_workstation(token: str) -> str:
     return get_network().workstations.verified_workstation(token)
 
 
-class AuthMiddleware(BaseHTTPMiddleware):
-    def __init__(self, app, db: AppDatabase) -> None:  # type: ignore[no-untyped-def]
-        super().__init__(app)
+class AuthMiddleware:
+    def __init__(self, app: ASGIApp, db: AppDatabase) -> None:
+        self.app = app
         self.db = db
         self.provider = _provider()
         self.iap = IapSettings.load() if self.provider == "iap" else None
         if self.iap is not None:
             iap_auth.start_key_refresh()
 
-    async def dispatch(self, request: Request, call_next):  # type: ignore[no-untyped-def]
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # Pass the downstream send through unchanged so protected responses can
+        # hold their authorization locks until the server accepts the body.
+        if scope["type"] == "http":
+            denied = await self._authorize(Request(scope, receive=receive))
+            if denied is not None:
+                await denied(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+    async def _authorize(self, request: Request) -> Response | None:
         # Skip auth for public paths and OPTIONS (CORS preflight)
         if request.method == "OPTIONS":
-            return await call_next(request)
+            return None
         if request.url.path in _PUBLIC_PATHS:
-            return await call_next(request)
+            return None
         # Allow the badge SVG for GitHub image embedding
         if _PUBLIC_SVG.fullmatch(request.url.path):
-            return await call_next(request)
+            return None
         # Non-API paths (frontend assets) don't need auth
         if not request.url.path.startswith("/api/"):
-            return await call_next(request)
+            return None
         if (
-            request.url.path in (_REGISTRY_TOKEN, _REGISTRY_OBSERVE_MERGE, _TICKET_INTAKE)
+            request.url.path
+            in (
+                _REGISTRY_TOKEN,
+                _REGISTRY_OBSERVE_MERGE,
+                _REGISTRY_OBSERVE_DEPLOY,
+                _TICKET_INTAKE,
+                *_ROADMAP_FEED,
+            )
             and request.method == "POST"
         ):
-            return await call_next(request)
+            return None
 
         # Review-API bearer tokens reach /api/reviews. Seat-worker bearers
         # reach review work and ticket handoff. Neither opens the dashboard.
@@ -368,7 +389,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                         content={"error": "Invalid auto-review worker token"},
                     )
                 request.state.auto_review_worker = True
-                return await call_next(request)
+                return None
             from mira.review_api.tokens import authenticate, transport_allowed
 
             if not _REVIEW_API.fullmatch(request.url.path):
@@ -383,7 +404,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
             if principal is None:
                 return JSONResponse(status_code=401, content={"error": "Invalid review token"})
             request.state.review_principal = principal
-            return await call_next(request)
+            return None
 
         association = request.headers.get(ASSOCIATION_HEADER, "")
         if association and not authorization and _BOX_REVIEW_WORK.fullmatch(request.url.path):
@@ -399,10 +420,10 @@ class AuthMiddleware(BaseHTTPMiddleware):
                     status_code=401, content={"error": "A live workstation association is required"}
                 )
             request.state.review_workstation = workstation
-            return await call_next(request)
+            return None
 
         if self.provider == "iap":
-            return await self._dispatch_iap(request, call_next)
+            return await self._authorize_iap(request)
 
         token = request.cookies.get(SESSION_COOKIE)
         if not token:
@@ -413,14 +434,14 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if self.provider != session_provider:
             return JSONResponse(status_code=401, content={"error": "Sign in again"})
 
-        user = self.db.validate_session(token)
+        user = await asyncio.to_thread(self.db.validate_session, token)
         if not user:
             return JSONResponse(status_code=401, content={"error": "Session expired"})
 
         request.state.user = user
-        return await call_next(request)
+        return None
 
-    async def _dispatch_iap(self, request: Request, call_next):  # type: ignore[no-untyped-def]
+    async def _authorize_iap(self, request: Request) -> Response | None:
         """Authenticate a dashboard request by its IAP assertion alone.
 
         Session cookies and IAP's unsigned identity headers are ignored, so a
@@ -433,6 +454,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if not assertion:
             return JSONResponse(status_code=401, content={"error": "Not authenticated"})
         try:
+            # Reads only the signing keys in memory; a background thread fetches them.
             subject, email, is_admin = self.iap.identity(assertion)
         except jwt.PyJWKClientConnectionError:
             return JSONResponse(status_code=503, content={"error": "Sign-in is unavailable"})
@@ -446,11 +468,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
             and request.headers.get("x-requested-with") != "XMLHttpRequest"
         ):
             return JSONResponse(status_code=403, content={"error": "Cross-site request refused"})
-        user = self.db.iap_user(subject, email, is_admin)
+        user = await asyncio.to_thread(self.db.iap_user, subject, email, is_admin)
         if user is None:
             return JSONResponse(
                 status_code=403,
                 content={"error": "This email belongs to a different Google account"},
             )
         request.state.user = user
-        return await call_next(request)
+        return None
