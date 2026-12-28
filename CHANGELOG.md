@@ -8,21 +8,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **A message to a worker needs a clean decision check.** With the decision checks on, the
-  shared hooks refuse a coordinator's message until a check of its exact text for the
-  worker's ticket found nothing. One check counts for one send. The exact ship and plan
-  approval commands need none. See `docs/decision-checks-on.md`.
+- **A decision check of each message to a worker.** With the decision checks on, the shared
+  hooks refuse a coordinator's message in which a check of its exact text found a conflict. With
+  no check they refuse once and name the steps. Any gap then lets the message go out with a log
+  line. The exact ship and plan approval commands need none. See `docs/decision-checks-on.md`.
 - **One switch for all decision checks, on by default.** The server, the shared hooks and the
-  review printer hold work until a person settles each conflict: a check before a plan or
-  ticket is filed, a true `Plan check:` line, Blockers for contradictions and for behavior
-  nobody asked for, and blocked pushes. With `KORY_SOURCE_DECISION_CHECKS=off` they leave
+  review printer hold work until a person settles each real, large conflict: a plan or ticket in
+  which a check found one, a plan report without its true `Plan check:` line, Blockers for
+  contradictions and for behavior nobody asked for, and blocked pushes. A small conflict is a
+  note, and a check that is down or did not finish lets the work go on. With `KORY_SOURCE_DECISION_CHECKS=off` they leave
   notes, except for rules on production data approval, access control or
   secrets, explicit prohibitions of the exact action, and checks the operator listed in
   `human_decision_checks`. See `docs/decision-checks-on.md`.
-- **The owner can switch the decision checks off.** The switch is on the Decisions page, and
-  the MCP tool `override_decision_checks` sets it from a chat on the owner's own verified
-  message. It works at once, covers only that person's work, and records each use. It never
-  covers production data approval, access control or secrets.
 - **Building and Shipped set from agent work.** Sessions, pull requests and
   tickets now move roadmap items: a session can name its item (`roadmap_item`),
   so can a `Roadmap-Item:` line in a ticket or pull request body, and release
@@ -209,8 +206,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **With the decision checks switched off, they hold up no asked-for work.** Filing a ticket, offering
   `Create EPIC` and reporting a plan need no check. Of the shared hooks only the guard on the
   installed files refuses, as before; the others leave a note in `notes.jsonl`. The `Not checked` question, the `Plan check:` line and
-  the refusals that could follow the owner's pick are off. With the checks on, which is the default, a
-  text whose check compared every decision and found no conflict also files without a question, and the log says that it was not checked. `check_text_decisions` is an
+  the refusals that could follow the owner's pick are off. With the checks on, which is the default, only
+  a conflict that a check found holds a text. The hook asks once for a check that nobody started. After a
+  check that failed or did not finish, the text goes on without a question, and the log says so. `check_text_decisions` is an
   optional report on the 24 closest decisions, and says how many it left out.
   A detail that no recorded decision covers is never a Blocker: the review leaves a note, and
   reviewer, rules and skills tell the agent to record its assumption and go on.
@@ -275,6 +273,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A wide decision search on PostgreSQL makes independent reads at the same time.**
+  It reads the matched words, and checks that kept answers about hidden words are
+  current, on other pooled connections that see its own snapshot (at most four more for a
+  server). A search also no longer tests every record's repository once for
+  each disabled repository. Results, order, access and time limits do not change. See
+  `docs/decision-search.md`.
 - **On PostgreSQL, a search uses unchanged, prepared answers without reading the
   texts, for more decisions.** A server kept at most 100,000 prepared hidden-word
   answers, fewer than there can be decisions. It now keeps up to 300,000, and the

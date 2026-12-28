@@ -279,7 +279,6 @@ OWNER_TOOLS = frozenset(
         "resolve_conflict",
         "link_work",
         "link_anchor",
-        "override_decision_checks",
     }
 )
 MIN_OWNER_WORDS = 3

@@ -2,8 +2,8 @@
 
 Off: a conflict with a past decision, or behavior nobody asked for, is a note. Only a
 protected rule or an explicit prohibition stops work (``screening``).
-On: every one of them holds the work until a person settles it, a text is compared with
-every decision, and a check that did not finish is no pass. The installed hooks and
+On: unrequested behavior and every real, large conflict hold the work until a person settles
+them, and a text is compared with every decision. A check that did not finish holds nothing. The installed hooks and
 ``decisions-summary.mjs`` read the same variable from their own environment.
 """
 

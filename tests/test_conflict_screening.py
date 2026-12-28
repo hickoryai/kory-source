@@ -62,12 +62,6 @@ def test_replay_of_the_card_kinds(steps, context, action):
     assert screening.screen(steps, **context).action == action
 
 
-@pytest.mark.parametrize("steps", [card[1] for card in CARDS])
-def test_the_override_passes_everything_but_a_protected_rule(steps):
-    protected = steps["protected"] != "none"
-    assert (screening.screen(steps, override=True).action == "stop") is protected
-
-
 def test_a_conflict_nobody_screened_stops_nothing():
     assert screening.screen(None).action == "note"
 
@@ -124,7 +118,7 @@ async def test_a_newer_record_settles_the_older_one_and_replaces_nothing(reg):  
 
 @pytest.mark.parametrize(
     ("switch", "steps", "asked"),
-    [("off", LARGE, True), ("off", SMALL, False), ("on", LARGE, True), ("on", SMALL, True)],
+    [("off", LARGE, True), ("off", SMALL, False), ("on", LARGE, True), ("on", SMALL, False)],
 )
 async def test_the_settlement_judge_reads_only_what_would_reach_a_person(
     tree,  # noqa: F811
@@ -187,24 +181,39 @@ def _judged(reg, job, screenings):  # noqa: F811
     return finish_scope(reg, job, answers)
 
 
+def _settled(reg, job, newer=""):  # noqa: F811
+    """Answer the follow-up tasks: ``newer`` settles each clash, or nothing does."""
+    clause = "Backups go after one day."
+    found = [{"decision_id": newer, "clause": clause}] if newer else []
+    while job["state"] != "succeeded":
+        [item, *_] = job["pending_work"]
+        assert item["work_id"].endswith("_t")
+        job = finish_scope(reg, job, [respond(item, {"settled_by": found})])
+    return job["decision_check"]
+
+
 @pytest.mark.parametrize("switch", ["off", "on"])
+@pytest.mark.parametrize("settles", [True, False])
 @pytest.mark.parametrize(
     ("steps", "step"), [(ACCESS_RULE, "access_control"), (PROHIBITION, "prohibition")]
 )
-async def test_the_settlement_judge_never_lifts_a_stop(
+async def test_a_newer_ruling_on_the_same_ticket_settles_a_stop(
     tree,  # noqa: F811
     monkeypatch,
     switch,
+    settles,
     steps,
     step,
 ):
+    """dec_75eadc9883e7: the owner's own newer words, quoted by the judge, settle any clash."""
     monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", switch)
     await record(tree)
-    await record(tree, body="Backups go after one day.", ticket=CHILD)
-    check = _judged(tree, submit_scope(tree, PLAN), [steps])["decision_check"]
-    [found] = check["contradictions"]
-    assert (found["action"], found["step"]) == ("stop", step)
-    assert "settled" not in check
+    newer = await record(tree, body="Backups go after one day.", ticket=CHILD)
+    job = _judged(tree, submit_scope(tree, PLAN), [steps])
+    check = _settled(tree, job, newer if settles else "")
+    stops = [(found["action"], found["step"]) for found in check["contradictions"]]
+    assert stops == ([] if settles else [("stop", step if switch == "off" else stops[0][1])])
+    assert [row["settled_by"] for row in check.get("settled", [])] == [[newer]] * settles
 
 
 @pytest.mark.parametrize("switch", ["off", "on"])
@@ -220,7 +229,7 @@ async def test_the_strictest_answer_about_repeated_words_counts(
     _twice(monkeypatch)
     await record(tree)
     await record(tree, body="Backups go after one day.", ticket=CHILD)
-    check = _judged(tree, submit_scope(tree, PLAN), order)["decision_check"]
+    check = _settled(tree, _judged(tree, submit_scope(tree, PLAN), order))
     [found] = check["contradictions"]
     assert (found["action"], found["step"]) == ("stop", "access_control")
     assert "settled" not in check
@@ -268,13 +277,13 @@ async def test_accepting_a_clash_releases_its_open_settlement_task(
     assert [note["step"] for note in check["notes"]] == ["answered"]
 
 
-async def test_a_clash_nobody_screened_is_not_settled_by_the_judge(tree, monkeypatch):  # noqa: F811
+async def test_a_clash_nobody_screened_holds_until_it_is_settled(tree, monkeypatch):  # noqa: F811
     monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
     # A comparison stored by an earlier release has no screening.
     monkeypatch.setattr(screening, "read", lambda value: None)
     await record(tree)
     await record(tree, body="Backups go after one day.", ticket=CHILD)
-    check = _judged(tree, submit_scope(tree, PLAN), [LARGE])["decision_check"]
+    check = _settled(tree, _judged(tree, submit_scope(tree, PLAN), [LARGE]))
     assert [found["action"] for found in check["contradictions"]] == ["stop"]
     assert "settled" not in check
 

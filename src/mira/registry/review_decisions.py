@@ -47,7 +47,7 @@ from mira import decision_checks
 from mira.exceptions import SendBudgetExceeded
 from mira.llm.kory import SendBudget, send_budget
 from mira.models import DecisionReviewReceipt, ReviewComment, ReviewResult, Severity
-from mira.registry import check_override, compact_results, get_registry, mcp_limits, screening
+from mira.registry import compact_results, get_registry, mcp_limits, screening
 from mira.registry.access import AccessDenied, reviewer_context
 from mira.registry.guidance import PACKAGE_REVISION, review_instructions
 from mira.registry.model import NotFound, RegistryError
@@ -407,7 +407,7 @@ async def _attach(
             await asyncio.to_thread(_apply_owner, payload, registry, meta)
         except Exception:
             # What is prohibited then stays a Blocker.
-            logger.warning("the owner's override could not be read", exc_info=True)
+            logger.warning("the owner's answers could not be read", exc_info=True)
         if reads.context_read:
             run.proved = required_comments(payload, finished=False)
             with contextlib.suppress(Exception):
@@ -456,33 +456,34 @@ async def _attach(
 
 
 def _apply_owner(payload: dict[str, Any], registry: Any, meta: Any) -> None:
-    """Let through each change that would stop the merge and that the owner's override or an earlier answer covers.
+    """Let through each conflict that the pull request's author already accepted in the same words.
 
-    Both are the pull request author's own. Neither covers a protected rule. A use of the
-    override is recorded first: when that fails, the change stays a Blocker.
+    That never covers a protected rule.
     """
     db = registry.db
-    override: bool | None = None
-    person = ""
+    person: str | None = None
     for row in payload["rows"]:
-        conflict = row["verdict"] in _CONFLICT_VERDICTS
-        if not (_stops(row) if conflict else _addition_stops(row)):
+        if row["verdict"] not in _CONFLICT_VERDICTS or not _stops(row):
             continue
-        if override is None:
-            person = check_override.person_of_login(db, str(getattr(meta, "author", "") or ""))
-            override = bool(person) and check_override.active(db, person)
+        if person is None:
+            person = _person_of_login(db, str(getattr(meta, "author", "") or ""))
+        if not person:
+            return
         answer = screening.answered(
             db, _one_line(row.get("decision_id")), _one_line(row.get("pr_clause")), person
         )["answer"]
-        settled = bool(person) and conflict and answer == "supersede"
-        if not (override or settled):
-            continue
-        if conflict and _stops({**row, "passed": True}):
-            continue  # A protected rule. It stays enforced.
-        if override and not settled:
-            place = f"{meta.owner}/{meta.repo}#{meta.number}"
-            check_override.record(db, person, "review", place)
-        row["passed"] = True
+        if answer == "supersede" and not _stops({**row, "passed": True}):
+            row["passed"] = True
+
+
+def _person_of_login(db: Any, login: str) -> str:
+    """The dashboard account of a pull request's author, or ''."""
+    if not login:
+        return ""
+    rows = db.execute(
+        "SELECT person FROM registry_github_logins WHERE LOWER(github_login) = ?", (login.lower(),)
+    )
+    return rows[0][0] if len(rows) == 1 else ""
 
 
 def _check_submission(
@@ -1218,15 +1219,16 @@ def _is_new_behavior(row: dict[str, Any]) -> bool:
 def _addition_stops(row: dict[str, Any]) -> bool:
     """New behavior stops the merge only while the decision checks are on."""
     new = _one_line(row.get("verdict")) in _NEW_BEHAVIOR_VERDICTS and _is_new_behavior(row)
-    return new and decision_checks.on() and row.get("passed") is not True
+    return new and decision_checks.on()
 
 
 def _stops(row: dict[str, Any]) -> bool:
     """Whether the reviewer's steps say that this conflict stops the merge.
 
-    A row without them is a note, unless the decision checks are on. ``passed``: the owner
-    let it through, which never covers a protected rule. With the checks on it does not cover
-    a row without valid steps either: nothing says whether that is a protected rule.
+    A row without them is a note, unless the decision checks are on. With them on, a small
+    conflict is a note too. ``passed``: the owner accepted these words, which never covers a
+    protected rule. With the checks on it does not cover a row without valid steps either:
+    nothing says whether that is a protected rule.
     ``stops`` in decisions-summary.mjs is the same rule.
     """
     if decision_checks.on():
@@ -1242,9 +1244,10 @@ def _stops(row: dict[str, Any]) -> bool:
         "both_hold": given.get("both_hold") is not False,
         "prohibits_exact_action": given.get("prohibits_exact_action") is True,
         "protected": protected if protected in screening.PROTECTED else "none",
-        "stakes": [],
+        "stakes": given.get("stakes") or [],
     }
-    return screening.screen(steps, override=row.get("passed") is True).action == "stop"
+    answer = "supersede" if row.get("passed") is True else ""
+    return screening.screen(steps, answer=answer).action == "stop"
 
 
 def _screened_out(row: dict[str, Any]) -> bool:

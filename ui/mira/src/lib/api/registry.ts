@@ -1,15 +1,6 @@
-import { apiFetch, fetchJson, fetchPage, postJson, putJson } from "./http"
+import { apiFetch, fetchJson, fetchPage, postJson } from "./http"
 
 // Kory Source work and decision registry (fork-owned; see FORK.md).
-
-/** The signed-in person's switch past the decision checks. `on` means the checks are off. */
-export interface CheckOverride {
-  on: boolean
-  set_at: number | null
-  expires_at: number | null
-  still_enforced: string[]
-  uses: { gate: string; subject: string; at: number }[]
-}
 
 export interface RegistryAnchor {
   repo: string
@@ -497,8 +488,6 @@ export const registryApi = {
       : fetchJson<Record<string, DecisionJob[]>>(
           `${base}/decision-jobs?ids=${ids.map(id).join(",")}`,
         ),
-  checkOverride: () => fetchJson<CheckOverride>(`${base}/check-override`),
-  setCheckOverride: (on: boolean) => putJson<CheckOverride>(`${base}/check-override`, { on }),
   decisionCounts: () => fetchJson<DecisionCounts>(`${base}/decision-counts`),
   retire: (objectId: string) => postJson<RegistryObject>(`${base}/objects/${id(objectId)}/retire`, {}),
   confirm: (objectId: string) => postJson<RegistryObject>(`${base}/objects/${id(objectId)}/confirm`, {}),

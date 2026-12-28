@@ -661,7 +661,7 @@ def test_every_client_gets_the_note_and_goes_on(box, client):
         assert "scratch copy" in done.stdout + done.stderr
 
 
-def test_by_default_a_scratch_copy_is_refused(box):
+def test_with_the_checks_on_a_scratch_copy_leaves_a_note_too(box):
     call = {
         "session_id": "s-1",
         "hook_event_name": "PreToolUse",
@@ -670,5 +670,5 @@ def test_by_default_a_scratch_copy_is_refused(box):
         "tool_input": {"command": f"cp -r {box.other}/src /tmp/copy"},
     }
     done = box.fire(call, KORY_SOURCE_DECISION_CHECKS="")
-    assert done.returncode == 2
-    assert "Do not work around this check" in json.loads(done.stdout)["reason"]
+    assert done.returncode == 0 and "decision" not in json.loads(done.stdout)
+    assert "scratch copy" in done.stdout

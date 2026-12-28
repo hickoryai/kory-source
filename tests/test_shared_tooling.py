@@ -239,7 +239,7 @@ class Session:
 
 
 class Checked(Session):
-    """A session with the default, the decision checks on: a turn is held once."""
+    """A session with the default, the decision checks on."""
 
     switch: dict[str, str] = {}
 
@@ -296,6 +296,11 @@ def test_installs_only_the_listed_files_and_a_second_run_changes_nothing(repo, i
     before = _snapshot(repo)
     assert installer.install(repo) == []
     assert _snapshot(repo) == before
+
+
+def test_installed_investigate_skill_fits_the_consumer_limit(installed):
+    skill = installed / ".claude/skills/investigate/SKILL.md"
+    assert len(skill.read_text(encoding="utf-8")) <= 20_000
 
 
 def test_keeps_a_repository_s_own_settings_and_rules(repo, installer):
@@ -2369,9 +2374,8 @@ def test_not_claims(saved_rules, reply):
     assert not saved_rules.claims_saved_rule(reply)
 
 
-@pytest.mark.parametrize("hold", [False, True])
-def test_the_note_is_not_itself_a_claim(saved_rules, hold):
-    text = saved_rules._message(["/m/rule.md"], True, hold)
+def test_the_note_is_not_itself_a_claim(saved_rules):
+    text = saved_rules._message(["/m/rule.md"], True)
     assert not saved_rules.claims_saved_rule(text.replace("Kory Source", "the registry"))
 
 

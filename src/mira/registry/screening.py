@@ -4,7 +4,8 @@ A judge answers each step. ``screen`` then settles the conflict at the first ste
 ends it. Only what is left is worth a person's time, and only four things stop work:
 production data approval, access control, secrets, and an explicit prohibition by the
 owner that names the exact action. Everything else is a note. While the decision checks
-are on (``decision_checks``), every conflict that nobody settled stops work.
+are on (``decision_checks``), a real, large conflict that nobody settled stops work, and so does
+one that nobody screened.
 """
 
 from __future__ import annotations
@@ -24,6 +25,8 @@ Action = Literal["note", "ask", "stop"]
 CONFLICT_PREFIX = "cfl_"
 UNREQUESTED = "unrequested"
 PROTECTED = ("production_data", "access_control", "secrets")
+# The steps at which a conflict turns out to be small or about something else.
+SMALL = ("other_subject", "one_time_pick", "both_hold", "small")
 
 STEPS = """Work through these steps for each conflict and give the answers as "screening":
 - "same_subject": true only when both statements rule on the same thing. Shared words, a shared
@@ -69,12 +72,7 @@ def read(value: Any) -> dict:
 
 
 def screen(
-    steps: dict | None,
-    *,
-    replaced: bool = False,
-    answer: str = "",
-    related: str = "",
-    override: bool = False,
+    steps: dict | None, *, replaced: bool = False, answer: str = "", related: str = ""
 ) -> Outcome:
     """What happens to one conflict, and at which step that was settled.
 
@@ -82,24 +80,25 @@ def screen(
     no protected rule and no prohibition.
     ``answer``: what the person whose work this is already answered to these exact words.
     ``related``: what they answered about the same decision on the same ticket, which never lets a
-    prohibition pass. ``override``: the owner switched the decision checks off, which
-    never covers protected things. A conflict nobody screened is a note.
+    prohibition pass.
 
-    With the decision checks on, only ``override`` or a ``supersede`` to these exact words
-    lets a conflict pass, whatever the steps say.
+    With the decision checks on, a real, large conflict and one that nobody screened stop
+    work, and only a ``supersede`` to these exact words settles them. One that the steps find
+    small or about something else is a note in both positions.
     """
-    outcome = settled(steps, replaced, answer, related, override)
-    if outcome.action == "stop" or override or answer == "supersede" or not decision_checks.on():
-        return outcome
-    return Outcome("stop", "checks_on")
+    if not decision_checks.on():
+        return settled(steps, replaced, answer, related)
+    outcome = settled(steps, answer="supersede" if answer == "supersede" else "")
+    return Outcome("stop", "checks_on") if held(outcome.action, outcome.step) else outcome
+
+
+def held(action: str, step: str) -> bool:
+    """Whether the decision checks, while on, hold what ``settled`` says stops nothing by itself."""
+    return action == "ask" or step == "not_screened"
 
 
 def settled(
-    steps: dict | None,
-    replaced: bool = False,
-    answer: str = "",
-    related: str = "",
-    override: bool = False,
+    steps: dict | None, replaced: bool = False, answer: str = "", related: str = ""
 ) -> Outcome:
     """``screen`` with the decision checks off. This is what is stored, so the switch can change."""
     if steps is None:
@@ -114,17 +113,15 @@ def settled(
         return Outcome("stop", cast(str, steps["protected"]))
     if answer == "supersede":
         return Outcome("note", "answered")
-    if override:
-        return Outcome("note", "override")
     if steps["prohibits_exact_action"]:
         return Outcome("stop", "prohibition")
+    if not steps["stakes"]:
+        return Outcome("note", "small")
     if replaced:
         return Outcome("note", "newer_word")
     if answer or related:
         return Outcome("note", "answered")
-    if steps["stakes"]:
-        return Outcome("ask", "large")
-    return Outcome("note", "small")
+    return Outcome("ask", "large")
 
 
 # --- What was decided about a conflict -------------------------------------------

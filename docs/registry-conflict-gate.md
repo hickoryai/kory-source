@@ -16,9 +16,9 @@ inherit it. A merge never resolves a conflict (HAI-12825).
 
 ## Which conflicts a person sees
 
-By default every conflict that is still open stops work. A push is blocked while
-`session_conflicts` says `unresolved: true`. Conflicts settled as notes stay notes, and the
-owner's switch below still applies. The rest of this section describes
+By default a push is blocked while `session_conflicts` says `unresolved: true`: for every open
+conflict that is real and large, or that nobody screened. One that the steps below find small or
+about something else is a note. The rest of this section describes
 `KORY_SOURCE_DECISION_CHECKS=off`, where only the conflicts marked **stop** do. See
 [decision-checks-on.md](decision-checks-on.md).
 
@@ -33,14 +33,13 @@ the first one that settles it (`registry/screening.py`):
 | The same person has a newer decision that asks for this | note, unless the older one is a protected rule or prohibits exactly this. For two records. A text check asks a [follow-up judge](source-questions.md#check-a-ticket-or-plan) instead. Both records stay; a person marks one as replaced with `supersede_decision` |
 | It breaks a rule on production data approval, access control or secrets | **stop** |
 | A person already answered these exact words with `supersede` | note |
-| The owner switched the decision checks off | note |
 | It does exactly what a person explicitly prohibited | **stop** |
 | A person already answered it, or the same decision on the same ticket | note |
 | It could cost money, access, safety or data, or is hard to undo | ask once, stops nothing |
 | Anything else | note |
 
-Only `stop` holds work. A conflict nobody screened is a note. The upgrade queues open conflicts
-of an earlier release for screening, and until then they stop nothing. A missing
+Only `stop` holds work. The upgrade queues open conflicts of an earlier release for screening.
+While the checks are on, one that nobody screened yet blocks push. With them off it is a note. A missing
 decision, an unfinished check and an unknown ticket never stop anything. Notes are kept in
 the log and in `registry_conflict_screens`.
 
@@ -51,24 +50,7 @@ on a clause of a text replaces only the answering person's own decision; `replac
 reply says whether it did. To replace another author's decision for everyone, use
 `supersede_decision`. A question that was answered does not come back, also when
 the same ticket words it differently. A prohibition passes only on `supersede` of those exact
-words, or on the owner's switch.
-
-## The owner's switch
-
-The owner can switch the decision checks off for their own work, like turning off merge
-protection. It works at once, stays on until they turn it off (or for the `minutes` they
-give), and never covers production data approval, access control or secrets.
-
-- Dashboard: the switch on the Decisions page, or `PUT /api/registry/check-override`
-  with `{"on": true, "minutes": 60}`. `GET` shows the state and the newest 50 uses.
-- Chat: the MCP tool `override_decision_checks`. It needs one verified message in
-  which the owner orders it. A question, a condition, a quoted line or a remark about it is not
-  enough. The message may hold nothing else but a greeting or thanks, because another sentence could
-  limit the order or take it back. A time such as `for 2 hours` is kept. Any other limit, such as `until the release`
-  or `for this ticket`, is refused, because the server cannot keep it. A quote that only an
-  agent passes on is refused.
-
-Each switch and each check it passed is recorded in `registry_check_override_uses`.
+words.
 
 ## Assumption
 
@@ -124,7 +106,7 @@ that it was checked clean. The recheck retries the
 unanswered candidates after five minutes, then every hour.
 
 `unresolved` is the bit the hook blocks on. It is true only while a conflict whose
-`action` is `stop` is not settled. `keep` and `supersede` clear it, `defer` does not. Another session's answer does not, except a `supersede` to the same words of the same person's work, which never clears a protected rule. `override` says whether the owner's switch is on.
+`action` is `stop` is not settled. `keep` and `supersede` clear it, `defer` does not. Another session's answer does not, except a `supersede` to the same words of the same person's work, which never clears a protected rule.
 
 HTTP, same body, dashboard session required by `/api/*` like the other
 registry reads:

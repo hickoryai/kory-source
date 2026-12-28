@@ -180,7 +180,7 @@ async def test_only_the_closest_decisions_are_compared(reg):
     assert set(seen) < {closest, *decisions} and not set(seen) & set(unrelated)
     assert len(seen) == text_checks.MAX_DECISIONS == 24
     result = complete(reg, job, answers)["decision_check"]
-    assert (result["status"], result["complete"]) == ("ran", True)
+    assert (result["status"], result["complete"]) == ("not_run", False)  # No ticket.
     assert result["checked"] == result["total"] == len(seen)
     assert result["left_out"] == 231 - len(seen)
     assert [hit["decision_id"] for hit in result["contradictions"]] == [closest]
@@ -213,7 +213,7 @@ async def test_checks_contradiction_after_twenty_thousand_characters(reg):
     assert partial["decision_check"] is None
     assert len(partial["pending_work"]) == len(answers) - 1
     result = complete(reg, job, answers)["decision_check"]
-    assert (result["reason"], result["checked"]) == ("", 1)
+    assert (result["reason"], result["checked"]) == ("no_ticket", 1)
     assert result["contradictions"][0]["text_clause"] == PLAN
 
 
@@ -272,7 +272,10 @@ async def test_no_clock_runs_while_the_judge_works(reg, clock):
         clock.return_value += text_checks.JOB_SECONDS - 1
         job = complete(reg, job, [compatible(item)])
     check = job["decision_check"]
-    assert (check["reasons"], check["checked"] + check["left_out"]) == ([], len(decisions))
+    assert (check["reasons"], check["checked"] + check["left_out"]) == (
+        ["no_ticket"],
+        len(decisions),
+    )
     assert not reg.db.execute("SELECT id FROM registry_text_checks")
     assert not reg.db.execute("SELECT work_id FROM registry_text_check_answers")
 
@@ -309,7 +312,7 @@ async def test_a_good_answer_replaces_a_failure_and_nothing_replaces_a_good_answ
     ]
     assert complete(reg, job, ignored)["state"] == "running"
     check = complete(reg, job, [compatible(item) for item in rest])["decision_check"]
-    assert (check["reasons"], check["checked"]) == ([], len(ids))
+    assert (check["reasons"], check["checked"]) == (["no_ticket"], len(ids))
 
 
 async def test_a_check_ends_unchecked_when_every_task_left_is_a_reported_failure(reg, clock):
@@ -326,7 +329,7 @@ async def test_a_check_ends_unchecked_when_every_task_left_is_a_reported_failure
     assert (check["status"], check["complete"]) == ("not_run", False)
     assert check["checked"] < len(ids) == check["total"]
     # Every reason is listed. ``reason`` alone would hide the others.
-    assert check["reasons"] == ["judge_error", "judge_timeout"]
+    assert check["reasons"] == ["judge_error", "judge_timeout", "no_ticket"]
     assert check["reason"] == "judge_error"
 
 
@@ -339,7 +342,7 @@ async def test_a_returned_task_keeps_its_valid_verdicts_and_takes_the_correction
     [returned] = complete(reg, job, [respond(item, bad)])["pending_work"]
     assert f"{wrong}: judge returned unknown relation" in returned["fault"]
     check = complete(reg, job, [respond(item, {wrong: reverse()})])["decision_check"]
-    assert (check["reasons"], check["checked"]) == ([], 2)
+    assert (check["reasons"], check["checked"]) == (["no_ticket"], 2)
     assert {hit["decision_id"] for hit in check["contradictions"]} == {wrong, right}
 
 
@@ -355,7 +358,7 @@ async def test_an_answer_in_a_code_fence_comes_back_once_and_then_counts(reg):
     assert returned["work_id"] == item["work_id"]
     assert "the answer is not a JSON object" in returned["fault"]
     check = complete(reg, job, [answer])["decision_check"]
-    assert (check["reasons"], check["checked"]) == ([], 1)
+    assert (check["reasons"], check["checked"]) == (["no_ticket"], 1)
     assert [hit["decision_id"] for hit in check["contradictions"]] == [ruling]
 
 
@@ -623,8 +626,8 @@ async def test_the_request_is_the_ticket_and_every_ticket_above_it(tree):
 async def test_no_ticket_is_not_a_pass(tree, ticket):
     await record(tree, body=REQUEST, ticket=CHILD)
     check = unscoped(tree, ticket=ticket)
-    # The ticket is unknown, so its scope is not a pass. The decisions were still compared.
-    assert (check["status"], check["reason"], check["complete"]) == ("ran", "", True)
+    assert (check["status"], check["reason"], check["checked"]) == ("not_run", "no_ticket", 1)
+    assert (check["total"], check["complete"]) == (1, False)
     assert check["scope"] == not_run("no_ticket")
 
 
@@ -634,7 +637,7 @@ async def test_a_ticket_with_no_owner_record_is_not_a_pass(tree):
     await record(tree, author=OTHER, body=EXTRAS[0], ticket=EPIC)
     check = unscoped(tree)
     assert check["scope"] == not_run("no_owner_request", CHILD, EPIC)
-    assert (check["status"], check["contradictions"]) == ("ran", [])
+    assert (check["status"], check["contradictions"]) == ("not_run", [])
 
 
 async def test_an_unknown_parent_is_not_no_parent(tree):
@@ -642,7 +645,7 @@ async def test_an_unknown_parent_is_not_no_parent(tree):
     await record(tree, body=REQUEST, ticket="ENG-6")
     imported(tree, issue("ENG-6", "ENG-5"))
     check = unscoped(tree, ticket="ENG-6")
-    assert (check["status"], check["scope"]) == ("ran", not_run("parent_unresolved", "ENG-6"))
+    assert (check["status"], check["scope"]) == ("not_run", not_run("parent_unresolved", "ENG-6"))
 
     # The parent arrives, itself waiting on its own parent.
     imported(tree, issue("ENG-5", "ENG-4"))
@@ -706,6 +709,7 @@ async def test_an_unquoted_addition_is_dropped_and_the_check_is_incomplete(tree,
     good = addition(EXTRAS[1], source=asked)
     answer = flag(item, good, {**addition(EXTRAS[0], source=asked), **bad})
     check = insist(tree, job, [*compared, answer], finish_scope)["decision_check"]
+    assert (check["status"], check["reason"]) == ("not_run", "judge_error")
     assert check["scope"] == not_run("judge_error", CHILD, EPIC)
     assert [note["text_clause"] for note in check["notes"]] == [EXTRAS[1]]
 
@@ -719,7 +723,7 @@ async def test_an_unreadable_scope_answer_is_not_a_pass(tree, text):
     compared, [item] = split(job)
     answer = {"work_id": item["work_id"], "text": text}
     check = insist(tree, job, [*compared, answer], finish_scope)["decision_check"]
-    assert (check["status"], check["scope"]["status"]) == ("ran", "not_run")
+    assert (check["status"], check["scope"]["status"]) == ("not_run", "not_run")
 
 
 async def test_a_returned_scope_answer_can_be_corrected(tree):
@@ -791,7 +795,7 @@ async def test_a_failed_scope_answer_keeps_the_decision_findings(tree):
     finish_scope(tree, job, [respond(compare, {decision: reverse()})])
     failed = {"work_id": scope["work_id"], "error": "timeout"}
     check = finish_scope(tree, job, [failed])["decision_check"]
-    assert (check["status"], check["reason"], check["checked"]) == ("ran", "", 1)
+    assert (check["status"], check["reason"], check["checked"]) == ("not_run", "judge_timeout", 1)
     assert check["scope"] == not_run("judge_timeout", CHILD, EPIC)
     assert [hit["relation"] for hit in check["contradictions"]] == ["reverses"]
 
@@ -848,7 +852,7 @@ async def test_the_judge_reads_exact_words_and_only_their_typist_is_quoted_them(
         assert "Quote them only in this answer" in " ".join(item["prompt"].split())
         answers = [respond(item, {asked: reverse()})]
         check = finish_scope(tree, job, answers, actor=actor)["decision_check"]
-        assert (check["status"], check["checked"], check["reasons"]) == ("ran", 1, [])
+        assert (check["checked"], check["reasons"]) == (1, ["no_owner_request"])
         [hit] = check["contradictions"]
         assert (hit["decision_id"], hit["text_clause"]) == (asked, PLAN)
         return hit
@@ -955,7 +959,7 @@ async def test_flags_the_agent_records_the_judge_confirms(reg):
     }
     answers = [compatible(compared), respond(item, verdicts)]
     result = complete(reg, job, answers)["decision_check"]
-    assert (result["reason"], result["checked"], result["contradictions"]) == ("", 1, [])
+    assert (result["reason"], result["checked"], result["contradictions"]) == ("no_ticket", 1, [])
     [flag] = result["agent_requirements"]
     assert (flag["decision_id"], flag["text_clause"]) == (agents, clause)
     assert flag["decision_title"]

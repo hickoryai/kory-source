@@ -24,23 +24,6 @@ CREATE TABLE IF NOT EXISTS registry_conflict_settlements (
 );
 CREATE INDEX IF NOT EXISTS registry_conflict_settlements_existing
     ON registry_conflict_settlements (existing_id);
--- Each person's switch that lets their own work past the decision checks, and every use.
-CREATE TABLE IF NOT EXISTS registry_check_overrides (
-    person TEXT PRIMARY KEY,
-    active BIGINT NOT NULL DEFAULT 0,
-    source TEXT NOT NULL,
-    set_at DOUBLE PRECISION NOT NULL DEFAULT 0,
-    expires_at DOUBLE PRECISION NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS registry_check_override_uses (
-    id TEXT PRIMARY KEY,
-    person TEXT NOT NULL,
-    gate TEXT NOT NULL,
-    subject TEXT NOT NULL,
-    used_at DOUBLE PRECISION NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS registry_check_override_uses_person
-    ON registry_check_override_uses (person, used_at);
 -- Open conflicts from an earlier release were never screened. The background recheck does it.
 UPDATE registry_decisions SET conflict_check = 'partial', conflict_check_reason = 'timeout'
 WHERE status = 'recorded' AND (

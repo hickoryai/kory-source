@@ -1036,8 +1036,9 @@ Fork-owned, with no upstream drift:
 
 ## Decision checks have a switch
 
-With the switch off, a decision check does not hold up work a person asked for. The exceptions
-are below.
+With the switch on, which is the default, a real, large conflict, unrequested behavior or a
+protected rule holds work. A gap never does. With it off, no decision check holds up work a
+person asked for. The exceptions are below.
 
 - `src/mira/decision_checks.py` (new): `KORY_SOURCE_DECISION_CHECKS`, on by default. `off`
   turns the checks that hold work into notes, in the server, the hooks and the review printer.
@@ -1047,25 +1048,21 @@ are below.
   and `screen` turns them into `note`, `ask` or `stop`. Only a rule on production data
   approval, access control or secrets, an explicit prohibition of the exact action, or a
   check the operator listed in `human_decision_checks` stops work. Migration 051 keeps outcomes and answers.
-- `src/mira/registry/check_override.py` (new): the owner's switch past the decision
-  checks, from the dashboard (`/api/registry/check-override`) or the MCP tool
-  `override_decision_checks`. Each use is recorded.
 - `src/mira/registry/text_checks.py`: an optional report on the 24 closest decisions, in
   place of a required check on all of them.
 - `.agents/hooks/kory-source/`: only the guard on the installed files refuses, in both
   positions of the switch. The other hooks write to `notes.jsonl`.
-- `.agents/hooks/kory-source/text_checks.py`: with the switch on, a coordinator's message to a
-  worker needs a clean check of its exact text, for each send. Tests:
+- `.agents/hooks/kory-source/text_checks.py`: with the switch on, a finding in a coordinator's
+  message to a worker holds that text, and a gap is asked about once and logged. Tests:
   `tests/test_shared_worker_messages.py` (new).
 - `src/mira/registry/review_decisions.py` and both copies of `decisions-summary.mjs`:
   only a stopping row is a Blocker. New behavior nobody asked for is a note, and a conflict
   that is not real or not large does not print. One line says when a conflict was not screened. `core/attention.py` makes a finding whose
   point is a missing decision a note too. Prompts, rules and skills tell the agent to record
   its assumption and go on.
-- `ui/mira/src/components/check-override.tsx` (new): the switch on the Decisions page.
 
 Tests: `tests/test_decision_checks_on.py`, `test_shared_text_checks_on.py` (the default),
-`tests/test_check_override.py`, `test_conflict_screening.py`,
+`test_conflict_screening.py`,
 `test_filing_replay.py` (new) and the tests of each file above.
 
 ## Required decisions block the merge
@@ -1361,6 +1358,13 @@ unreviewed.
   the copy, its change log and the process that builds it.
 - `migrations.py` creates the PostgreSQL part. `search_words.py` asks for the matches
   and prunes the log. `registry/__init__.py` starts and stops the copy.
+
+## Side reads in wide decision searches (HAI-16745)
+
+- `src/mira/registry/side_reads.py` (new): reads of a search's own snapshot on other
+  pooled connections. `db.py` shares the snapshot. `search_words.py` and
+  `readable_words.py` hand reads to it.
+- `repository_scope.py`: one test clears records of repositories that are not disabled.
 
 ## Roadmap child tickets (HAI-16592)
 

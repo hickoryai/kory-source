@@ -307,8 +307,6 @@ def _client(reg):
 # Routes that return no decision text: agent network, settings, tokens, hooks.
 NO_DECISION_TEXT = {
     ("POST", "/api/registry/token"),
-    ("GET", "/api/registry/check-override"),
-    ("PUT", "/api/registry/check-override"),
     ("POST", "/api/registry/observe-merge"),
     ("POST", "/api/registry/observe-deploy"),
     ("GET", "/api/registry/agents"),
@@ -693,7 +691,6 @@ def _tool_cases(w) -> dict[str, list[dict]]:
         "explain_pr_decisions": [{"repo": REPO, "pr_number": 7}],
         "resolve_conflict": [{"id": b, "choice": "defer"}],
         "session_conflicts": [{"session": "sess-1"}],
-        "override_decision_checks": [{}, {"on": True}],
         "conflict_prompt_counts": [{}],
         "put_work": [{"ticket": "ABC-2", "title": "Other work", "repo": REPO}],
         "link_work": [{"work_id": "abc-1", "target_id": b, "type": "records"}],

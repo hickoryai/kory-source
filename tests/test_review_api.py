@@ -2193,8 +2193,8 @@ def test_authenticated_text_checks_use_client_work(env, text_registry, kind):
     assert done["state"] == "succeeded"
     assert done["pending_work"] == []
     check = done["decision_check"]
-    assert (check["status"], check["reason"]) == ("ran", "")
-    assert (check["checked"], check["total"], check["complete"]) == (2, 2, True)
+    assert (check["status"], check["reason"]) == ("not_run", "no_ticket")
+    assert (check["checked"], check["total"], check["complete"]) == (2, 2, False)
     assert check["scope"] == {"status": "not_run", "reason": "no_ticket", "tickets": []}
     hits = check["contradictions"]
     titles = {hit["decision_id"]: hit["decision_title"] for hit in hits}
@@ -2352,7 +2352,7 @@ def test_a_reported_judge_failure_ends_the_check_unchecked(env, text_registry):
     assert done["state"] == "succeeded"
     check = done["decision_check"]
     assert (check["status"], check["checked"]) == ("not_run", 0)
-    assert (check["reason"], check["reasons"]) == ("judge_timeout", ["judge_timeout"])
+    assert (check["reason"], check["reasons"]) == ("judge_timeout", ["judge_timeout", "no_ticket"])
 
 
 def test_text_checks_work_without_the_review_executor(env, text_registry, monkeypatch):
@@ -2425,7 +2425,7 @@ def test_text_checks_page_all_work_and_results_within_mcp_limit(env, text_regist
         hits = []
         while True:
             check = page["decision_check"]
-            assert (check["reason"], check["checked"]) == ("", len(decisions))
+            assert (check["reason"], check["checked"]) == ("no_ticket", len(decisions))
             hits.extend(hit["decision_id"] for hit in check["contradictions"])
             assert len(hits) + page["contradictions_remaining"] == len(decisions)
             offset = page["next_result_offset"]

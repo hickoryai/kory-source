@@ -40,7 +40,7 @@ _EFFECTS = {
         "Kory Source posts a Blocker only\n"
         "  when the steps say that the change breaks a protected rule or does what the\n"
         "  decision explicitly prohibits. Anything else is a note.",
-        "Kory Source can post a\n  required-decision Blocker.",
+        "Kory Source posts a\n  required-decision Blocker, unless the steps show that the conflict is small or about\n  something else.",
     ),
     "{{addition_effect}}": (
         "This is a note. It never blocks, and it tells the agent to go on.",

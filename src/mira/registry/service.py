@@ -38,7 +38,6 @@ from mira import decision_checks
 from mira.exceptions import LLMError
 from mira.registry import access as _access
 from mira.registry import blockers, decision_evidence, jev, jev_records, plain_text
-from mira.registry import check_override as _override
 from mira.registry import readable_words as _readable_words
 from mira.registry import recheck_state as _recheck_state
 from mira.registry import screening as _screening
@@ -2872,8 +2871,7 @@ class Registry:
         outcome = _screening.screen(steps, replaced=newest, **said)
         stored = _screening.settled(steps, newest, **said)
         if stored.action != "note" and not self._is_human(old):
-            # A protected rule keeps its name: with the checks on it holds the work, and the
-            # owner's override does not cover it.
+            # A protected rule keeps its name: with the checks on it holds the work.
             step = stored.step if stored.step in _screening.PROTECTED else "agent_record"
             stored = _screening.Outcome("note", step)
             if not decision_checks.on():
@@ -3392,16 +3390,13 @@ class Registry:
             )
         return views
 
-    def session_conflicts(
-        self, session: str, access: AccessContext | None = None, person: str = ""
-    ) -> dict:
+    def session_conflicts(self, session: str, access: AccessContext | None = None) -> dict:
         """The open conflicts of ``session``, and whether one of them blocks push.
 
         ``unresolved`` is true only for a conflict that stops work (``action``
         ``stop``, see ``screening``) and that nobody settled. With the decision checks on
-        (``decision_checks``) that is every open conflict that was screened. Keep and supersede
-        settle it; defer leaves it open. ``person`` is the caller: their override lets an
-        explicit prohibition pass, never a protected one. ``pending_checks``
+        (``decision_checks``) that is every open conflict that screening did not find small. Keep
+        and supersede settle it; defer leaves it open. ``pending_checks``
         names this session's live records whose conflict check the background
         recheck has not finished yet; a conflict it finds appears here later.
         ``unfinished_checks`` names records whose judging stopped without a
@@ -3441,11 +3436,11 @@ class Registry:
                     continue
                 if not self._live_human(target) or not _access.visible(target, access):
                     continue
-                # A link from an earlier release waits for the background recheck, also with
-                # the decision checks on.
+                # A link from an earlier release waits for the background recheck. While the
+                # decision checks are off it stops nothing until then.
                 waits = rel["target_id"] not in screened
                 action, step = screened.get(rel["target_id"], ("ask", "not_screened"))
-                if decision_checks.on() and not waits:
+                if decision_checks.on() and step not in _screening.SMALL:
                     action = "stop"
                 elif action == "note":
                     continue
@@ -3470,23 +3465,9 @@ class Registry:
                     }
                 )
         stopped = [c for c in conflicts if c["action"] == "stop"]
-        # A person's switch covers their own work, not another person's session. A conflict
-        # that waits for screening may break a protected rule, so it is not covered yet.
-        passed = [
-            c
-            for c in stopped
-            if c["step"] not in (*_screening.PROTECTED, "not_screened")
-            and person
-            and self._works_for(c["object_id"], person)
-        ]
-        override = bool(passed) and _override.active(self.db, person)
-        if override:
-            _override.record(self.db, person, "session_conflicts", session)
-            stopped = [c for c in stopped if c not in passed]
         return {
             "session": session,
             "unresolved": bool(stopped),
-            "override": override,
             "conflicts": conflicts,
             "pending_checks": pending,
             "unfinished_checks": unfinished,
@@ -4484,10 +4465,6 @@ class Registry:
                         self._write(old)
                         self._lifecycle(old, "superseded", actor, owner)
             return self.get(object_id)
-
-    def _works_for(self, object_id: str, person: str) -> bool:
-        """Whether ``person`` wrote this record, or their agent did."""
-        return _wording.identity(person) in self._people_of(self.get(object_id))
 
     def _people_of(self, obj: dict) -> list[str]:
         """Whose work this record is: its author, or the person whose agent wrote it."""
@@ -5827,6 +5804,7 @@ class Registry:
             total=total,
             hidden=hidden,
             recount=reader.recount if reader else None,
+            ahead=reader.ahead if reader else None,
             timer=timer,
         )
         timer.mark("candidates")
