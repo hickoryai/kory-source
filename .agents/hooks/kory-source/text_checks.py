@@ -169,6 +169,15 @@ HOW_TO_CHECK_A_MESSAGE = (
     "for one send, because decisions can change. If the check cannot finish, run it again. If it "
     "keeps failing, tell the person."
 )
+HOW_TO_SEND_A_MESSAGE = (
+    "Put the request in the command itself, so that nothing can change it between this check and "
+    "the send. Write the worker's id out, and the message as JSON on one line:\n"
+    'curl -s -X POST "http://127.0.0.1:${KORY_CODE_RELAY_PORT}/api/agent/sessions/<id>/message" '
+    '-H "X-Kory-Agent-Session: ${KORY_CODE_SESSION_ID}" -H "Content-Type: application/json" '
+    "--data-binary @- <<'EOF'\n"
+    '{"message": "<the exact text>"}\n'
+    "EOF\n"
+)
 HOW_TO_SHOW_THE_TICKET = (
     "List your workers in a command of its own, so that the hook can read their tickets: `curl -s "
     '"http://127.0.0.1:${KORY_CODE_RELAY_PORT}/api/agent/sessions" -H "X-Kory-Agent-Session: '
@@ -1514,9 +1523,8 @@ def _refuse_message(payload: Payload, cwd: str) -> str | None:
         sent = _messages(command, payload.command_cwd or cwd)
     except Unreadable as exc:
         return (
-            f"This message to a worker is refused, because it cannot be read: {exc}. Write the "
-            "request to a file first, as JSON with the literal text in `message`. Then send that "
-            "file in a command of its own with `curl -d @<file>`. An exact `/ship-pr <PR URL>` or "
+            f"This message to a worker is refused, because it cannot be read: {exc}. "
+            f"{HOW_TO_SEND_A_MESSAGE} An exact `/ship-pr <PR URL>` or "
             f"`/approve-plan` needs no check. {HOW_TO_CHECK_A_MESSAGE}"
         )
     if not sent:

@@ -88,8 +88,20 @@ The hook refuses any other message without it.
    section says. A check whose `scope` did not run is not enough here.
 3. On a finding, correct the message and check it again, or ask the owner a question that
    names both sides. After the answer is recorded, check the text again.
-4. Write the request to a file and send it with `curl -d @<file>`. Write the worker's id out.
-   One check counts for one send, so use no `--retry` and no loop.
+4. Send the request inside the command, as JSON on one line in a heredoc whose mark has quotes.
+   The hook then checks the same bytes that `curl` sends. Write the worker's id out.
+
+   ```sh
+   curl -s -X POST "<address of the worker list>/<id>/message" \
+     -H "X-Kory-Agent-Session: ${KORY_CODE_SESSION_ID}" -H "Content-Type: application/json" \
+     --data-binary @- <<'EOF'
+   {"message": "<the exact text>"}
+   EOF
+   ```
+
+   In your command, start every line at the margin, `EOF` above all. A file with
+   `curl -d @<file>` still works, but another program can change it after the check. One check
+   counts for one send, so use no `--retry` and no loop.
 
 When the owner gives a new instruction, or you learn of a new decision, while a message still
 waits, read `pendingCorrection` of that worker and check the original text again. If it now

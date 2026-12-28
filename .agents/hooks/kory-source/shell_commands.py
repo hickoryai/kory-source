@@ -92,6 +92,8 @@ class Command:
         self.output: list[str] = []  # The one of them that takes standard output, if any.
         self.onto_file: dict[str, str] = {}  # Its descriptors that write to a file.
         self.stdin = ""
+        self.typed = ""  # The operator that last set its standard input.
+        self.mixed = False  # ``stdin`` can be the text of another redirect than that one.
         # The operators around it, the subshells it is in, and the one before the innermost.
         self.before = self.after = self.outer = ""
         self.group: tuple[int, ...] = ()
@@ -261,6 +263,7 @@ class _Reader:
                     break
                 lines.append(line)
             command.stdin = "\n".join(lines)
+            command.mixed = command.mixed or command.typed not in ("<<", "<<-")
         self.heredocs = []
 
     def expand(self) -> str:
@@ -369,6 +372,10 @@ class _Reader:
             if number in ("", "0"):
                 self.now.source = object()  # Its input is not the pipe before it.
                 self.now.input = file
+        if number == "0" or not number and "<" in op:
+            self.now.typed = op
+        elif op in ("<<", "<<-", "<<<"):
+            self.now.mixed = True  # The text goes to another descriptor.
         if op in ("<<", "<<-"):
             self.heredocs.append((target, self.now))
         elif op == "<<<":
@@ -610,6 +617,7 @@ class Run:
         self.words, self.stdin, self.folder = words, stdin, folder
         self.settled, self.quoted = settled, quoted
         self.repeats = False  # It is in a loop, a function or another block.
+        self.typed, self.mixed = "", False  # As in ``Command``.
 
     def file(self, path: str) -> str:
         """The text of ``path`` as this command will read it."""
@@ -629,8 +637,12 @@ class Run:
             raise Unreadable(f"the file {path} cannot be read ({type(exc).__name__})") from None
 
     def stdin_text(self) -> str:
-        # The shell fills in a heredoc only when its mark has no quotes.
-        filled = UNKNOWN in self.stdin or not self.quoted and re.search(r"[$`]", self.stdin)
+        if self.mixed or self.stdin and self.typed not in ("<<", "<<-", "<<<"):
+            raise Unreadable("another redirect takes the place of its input")
+        # The shell fills in a heredoc only when its mark has no quotes. It takes out a backslash
+        # before another one, or before the end of a line, too.
+        special = r"[$`]" if self.typed == "<<<" else r"[$`]|\\[\\\n]"
+        filled = UNKNOWN in self.stdin or not self.quoted and re.search(special, self.stdin)
         if not self.stdin or filled:
             raise Unreadable("its input comes from another command or is built by the shell")
         return self.stdin
@@ -731,6 +743,7 @@ def runs(text: str, cwd: str, depth: int = 0) -> list[Run]:
         else:
             found.append(Run(words, command.stdin, inside, settled, quoted))
             found[-1].repeats = command.in_block
+            found[-1].typed, found[-1].mixed = command.typed, command.mixed
         writes = name == "curl" and any(re.match(r"-[a-zA-Z]*[oO]|--(?:out|rem)", w) for w in words)
         settled = settled and (name in _READERS or name == "curl" and not writes)
     return found

@@ -262,6 +262,10 @@ the design.
   `KORY_CODE_RELAY_PORT`, alone or piped straight to
   `jq '.sessions'` or `jq '[.sessions[] | {id, ticket}]'`. Without it the message is refused, and the refusal gives
   the command. Write the worker's id out, because a variable hides it.
+- **Send the message inside the command**: `curl --data-binary @-` with a heredoc whose mark has
+  quotes, `<<'EOF'`. The command is the one thing the hook and the shell both get, so the text
+  that was checked is the text that is sent. A second input redirect, or a heredoc on another
+  descriptor, is refused. A request file (`-d @<file>`) still works, with the limit below.
 - The owner's pick on a `Not checked` question does not count here.
 - The state holds worker and ticket ids and hashes, never the message.
 
@@ -283,8 +287,10 @@ worker's pull request when it delivers the message, not the decisions.
 
 It does not catch a script file that sends the message, a message sent through another tool,
 an agent that makes up the relay's answer, or a request file that another program changes
-between the hook's reading and curl's. Only the relay could compare the words it receives with
-the check, and it makes no calls to Kory Source. The kory CLI needs a build that sends its hooks each tool result. On an older one
+between the hook's reading and curl's. The heredoc has no such gap. The hook cannot close it for
+a file: it reads the file, answers, and ends before `curl` opens the file again. It would have to
+rewrite the command to send a copy of its own. `agy` has no such answer, and Codex takes one only
+together with an approval of the command, which would skip the person's own approval. The kory CLI needs a build that sends its hooks each tool result. On an older one
 every message except the exact commands is refused.
 
 | Client | Message, check and worker list |

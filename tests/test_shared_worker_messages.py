@@ -7,7 +7,12 @@ queue. All texts, ids and decisions here are made up.
 from __future__ import annotations
 
 import json
+import os
+import re
+import shlex
 import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
@@ -442,6 +447,117 @@ def test_a_literal_heredoc_is_read(claude):
     assert "no clean check" in claude.denied(claude.shell(command))
     claude.check(TEXT, about={"kind": "plan"})
     assert claude.denied(claude.shell(command)) is None
+
+
+# --- What was checked is what is sent ----------------------------------------------
+
+HARD = 'Keep `x`, $HOME, $(id) and \\\\ or \\n.\n\n\tIt\'s "daily" é 😀\r\nEOF\n\nInvestigated: a -> none'
+
+
+@pytest.fixture
+def relay():
+    """A local server that keeps the bytes of each request, as the relay would get them."""
+    bodies: list[bytes] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            bodies.append(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield str(server.server_port), bodies
+    server.shutdown()
+    server.server_close()
+
+
+def run(command: str | list[str], port: str) -> None:
+    command = ["bash", "-c", command] if isinstance(command, str) else command
+    env = {"PATH": os.environ["PATH"], "HOME": "/nowhere", "KORY_CODE_RELAY_PORT": port}
+    subprocess.run(command, env=env, stdin=subprocess.DEVNULL, check=True, timeout=20)
+
+
+def heredoc(text: str, redirects: str = "<<'EOF'", data: str = "--data-binary @-", **how) -> str:
+    return (
+        f'curl -s -X POST "{ROUTE}" {data} {redirects}\n{json.dumps({"message": text}, **how)}\nEOF'
+    )
+
+
+@pytest.mark.parametrize("how", [{}, {"ensure_ascii": False}, {"indent": 2}])
+def test_the_checked_heredoc_is_what_the_relay_gets(coordinator, relay, how):
+    port, bodies = relay
+    coordinator.workers()
+    command = heredoc(HARD, **how)
+    assert "no clean check" in coordinator.denied(coordinator.shell(command))
+    coordinator.check(HARD, about={"kind": "plan"})
+    assert coordinator.denied(coordinator.shell(command)) is None
+    run(command, port)
+    assert bodies == [json.dumps({"message": HARD}, **how).encode() + b"\n"]
+    assert json.loads(bodies[0])["message"] == HARD
+
+
+def test_a_heredoc_in_a_list_command_is_what_the_relay_gets(installed, tmp_path, relay):  # noqa: F811
+    """Codex can give its shell command as a list of words."""
+    port, bodies = relay
+    codex = Coordinator("codex", installed, tmp_path / "home")
+    codex.workers()
+    codex.check(HARD, about={"kind": "plan"})
+    words = ["bash", "-c", heredoc(HARD)]
+    assert codex.denied(codex._tool("shell", {"command": words})) is None
+    run(words, port)
+    assert json.loads(bodies[0])["message"] == HARD
+    codex.ran(shlex.join(words))
+    assert "used for an earlier send" in codex.denied(codex._tool("shell", {"command": words}))
+
+
+@pytest.mark.parametrize(
+    "redirects",
+    [
+        "<<'EOF' < {file}",
+        "3<<'EOF' < {file}",
+        "< {file} 3<<'EOF'",
+        "3<<'EOF'",
+        "3< {file} <<'EOF' 0<&3",
+        "<<'EOF' <&-",
+        "<<'EOF' <<< '{{}}'",
+        "<<EOF",
+    ],
+)
+def test_a_redirect_that_changes_the_input_is_refused(claude, redirects):
+    claude.workers()
+    claude.check(HARD, about={"kind": "plan"})
+    (claude.home / "other.json").write_text(json.dumps({"message": WRONG}))
+    command = heredoc(HARD, redirects.format(file=claude.home / "other.json"))
+    assert "cannot be read" in claude.denied(claude.shell(command))
+
+
+def test_an_unquoted_heredoc_with_backslashes_is_refused(claude, relay):
+    port, bodies = relay
+    text = r"Keep C:\new."
+    claude.workers()
+    claude.check(text, about={"kind": "plan"})
+    command = heredoc(text, "<<EOF")
+    run(command, port)
+    assert json.loads(bodies[0])["message"] != text  # The shell takes one backslash out.
+    assert "cannot be read" in claude.denied(claude.shell(command))
+    assert claude.denied(claude.shell(heredoc(text))) is None
+
+
+def test_the_heredoc_in_the_refusal_is_one_the_hook_reads(coordinator, relay):
+    port, bodies = relay
+    coordinator.workers()
+    reason = coordinator.denied(coordinator.shell(f'curl {ROUTE} -d "$BODY"'))
+    command = re.search(r"^curl .*?^EOF$", reason, re.M | re.S)[0]
+    command = command.replace("<id>", WORKER).replace("<the exact text>", "Keep it.")
+    coordinator.check("Keep it.", about={"kind": "plan"})
+    assert coordinator.denied(coordinator.shell(command)) is None
+    run(command, port)
+    assert json.loads(bodies[0]) == {"message": "Keep it."}
 
 
 @pytest.mark.parametrize(
