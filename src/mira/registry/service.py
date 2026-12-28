@@ -264,8 +264,11 @@ def _write_key(fields: dict, obj: dict, actor: Actor, evidence: Evidence | None)
     quote = str(fields.get("quote") or "").strip()
     if not quote:
         return ""
+    writer = asdict(actor)
+    # GitHub access decides who may call, not who wrote: a retry keeps its key.
+    del writer["github"]
     value = {
-        "actor": asdict(actor),
+        "actor": writer,
         "evidence": asdict(evidence) if evidence is not None else None,
         "kind": obj["kind"],
         "record": {
