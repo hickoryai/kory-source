@@ -210,8 +210,9 @@ async def security_review_pass(
 ) -> list[ReviewComment]:
     """Dedicated security review on the security tier (``security_model`` → review model).
 
-    Runs in parallel with the main review. Returns ``[]`` on any failure
-    so a transient LLM/API error doesn't kill the main review.
+    Runs in parallel with the main review. Propagates an exhausted turn
+    timeout so automatic reviews can retry from saved answers. Other
+    failures return ``[]`` if the fallback also fails.
 
     `narrowed` is `files` with migrations/lockfiles/specs stripped (caller
     decides what counts); falls back to `files` if `narrowed` is empty.
@@ -287,13 +288,16 @@ async def _security_scan_once(
     (executor bug, uncaught tool error), the one-shot call below is the
     floor; the existing ``except`` path then retries on ``fallback_llm``,
     so the pass still returns ``[]`` on total failure rather than
-    propagating into the main review.
+    propagating into the main review. An exhausted turn timeout propagates
+    directly because the provider has already used its timeout retry.
     """
     messages = build_security_review_prompt(files=files, pr_title=pr_title, incremental=incremental)
     raw = ""
     if executor is not None:
         try:
             raw = await agentic_review_loop(sec_llm, messages, executor)
+        except ReviewTurnTimeout:
+            raise
         except Exception as exc:
             logger.warning(
                 "Security pass agentic loop failed (%s); falling back to one-shot",
@@ -307,6 +311,8 @@ async def _security_scan_once(
                 tools=[SUBMIT_REVIEW_TOOL],
                 temperature=0.0,
             )
+    except ReviewTurnTimeout:
+        raise
     except Exception as exc:
         # Retry on the main LLM rather than drop the security pass entirely.
         if sec_llm is not fallback_llm:
@@ -320,6 +326,8 @@ async def _security_scan_once(
                     tools=[SUBMIT_REVIEW_TOOL],
                     temperature=0.0,
                 )
+            except ReviewTurnTimeout:
+                raise
             except Exception as exc2:
                 logger.warning("Security review pass failed: %s", exc2)
                 return []

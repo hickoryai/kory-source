@@ -360,6 +360,10 @@ class _RouterCompletionError(NonRetriableLLMError):
         self.retry_conversation = retry_conversation
 
 
+class _RouterTurnTimeout(_RouterCompletionError, ReviewTurnTimeout):
+    """The relay confirmed that the timed-out turn has ended."""
+
+
 def _import_tracing() -> tuple[Callable[..., None], Callable[..., Awaitable[Any]]]:
     from importlib import import_module
 
@@ -701,7 +705,8 @@ class KoryProvider:
             session=session,
         )
         code = _STATE_CODE.get(state, "kory_failed")
-        return _RouterCompletionError(
+        error_type = _RouterTurnTimeout if state == "completed_timeout" else _RouterCompletionError
+        return error_type(
             code,
             detail=detail[:500],
             requested=requested,
@@ -1147,9 +1152,6 @@ class KoryProvider:
                 await self._keep(reply)
         except LLMError as exc:
             if isinstance(exc, _RouterCompletionError):
-                cause = exc.__cause__
-                if isinstance(cause, RouterTransportError) and cause.kind == "completed_timeout":
-                    raise ReviewTurnTimeout(exc.safe_message) from exc
                 if not recover or exc.code not in _INVALID_OUTPUT_CODES:
                     raise
                 actual = exc.actual

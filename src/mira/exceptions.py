@@ -68,7 +68,7 @@ class ReviewOutputExhausted(LLMError):
     """No configured recovery route returned a usable review."""
 
 
-class ReviewTurnTimeout(MiraError):
+class ReviewTurnTimeout(NonRetriableLLMError):
     """A review turn timed out after its in-place recovery attempt."""
 
 

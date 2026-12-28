@@ -23,7 +23,8 @@ from mira.auto_review.poster import actual_models_from_work, post_if_current
 from mira.auto_review.reviewer_routing import line_excludes
 from mira.auto_review.runner import execute_request, seat_transport
 from mira.auto_review.store import AutoReviewStore
-from mira.core.passes import agentic_review_loop
+from mira.core.passes import _security_scan_once, agentic_review_loop
+from mira.exceptions import LLMError
 from mira.llm import kory
 from mira.llm.kory import KoryProvider, SendBudget, answer_key, send_budget
 from mira.models import ReviewResult
@@ -508,7 +509,11 @@ async def test_a_confirmed_timeout_retries_only_the_missing_turn(store, monkeypa
         runs += 1
         if kept:
             messages = _ask("review")
-            result = await agentic_review_loop(llm, messages, Executor())
+            try:
+                result = await agentic_review_loop(llm, messages, Executor())
+            except LLMError as exc:
+                assert exc.code == "kory_timeout"
+                raise
             if not result:
                 result = await llm.review(messages)
             return ReviewResult(summary=json.loads(result)["summary"])
@@ -576,6 +581,22 @@ async def test_an_opening_turn_timeout_counts_one_resend(store, monkeypatch):
     assert seat.asked("review") == ["review", "review"]
     [usage] = used
     assert usage.resends == 1
+    assert usage.model_calls == 2
+
+
+async def test_security_turn_timeout_requeues_without_a_fallback_call(store, monkeypatch):
+    job = _running(store)
+
+    async def review(llm: KoryProvider, _pr: Any) -> ReviewResult:
+        await _security_scan_once(llm, llm, [], "Example", executor=SimpleNamespace())
+        return ReviewResult(summary="reviewed")
+
+    async with _seated(store, lambda _: RELAY_TIMEOUT) as seat:
+        await _run(store, job, monkeypatch, review)
+    row = store.get(job.id)
+    assert row.state == "queued"
+    assert row.error_message.startswith("kory_timeout:")
+    assert len(seat.prompts) == 2
 
 
 async def test_a_late_success_before_the_existing_deadline_is_accepted(store, monkeypatch):
