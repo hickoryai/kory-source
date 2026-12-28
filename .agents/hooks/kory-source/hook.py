@@ -2,21 +2,20 @@
 """The one entry point of the shared Kory Source hooks: ``hook.py <event> [client]``.
 
 Every agent CLI runs this file from its own settings, with the event's JSON on stdin.
-``guard`` always refuses a change to the installed files. By default ``scratch_copies``
-refuses, ``saved_rules`` holds a turn once, and ``text_checks`` holds an unchecked plan or
-ticket and a plan report without its true check result. An error in ``text_checks`` then
-refuses the offer or filing it looked at. Any other error lets the agent go on. Codex sends
-the same JSON as Claude Code, so its settings name it where the difference matters.
+``guard`` always refuses a change to the installed files. By default ``text_checks`` refuses an
+offer or a filing in which a check found a conflict, asks once for a check that was never started,
+and refuses a plan report without its true check result. Any error lets the agent go on. Codex
+sends the same JSON as Claude Code, so its settings name it where the difference matters.
 
-One switch changes all but the guard. With ``KORY_SOURCE_DECISION_CHECKS=off`` in the
-environment, nothing else here refuses a tool call, holds a turn or asks anyone anything.
-``scratch_copies`` and ``saved_rules`` then leave notes: a line in the log ``notes.jsonl`` in
-the state folder, and the same text for the agent. ``text_checks`` only saves the prompt of a
-check the agent started.
+``scratch_copies`` and ``saved_rules`` only leave notes: a line in the log ``notes.jsonl`` in
+the state folder, and the same text for the agent. With ``KORY_SOURCE_DECISION_CHECKS=off`` in the
+environment, ``text_checks`` refuses nothing either. It then only saves the prompt of a check the
+agent started.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -28,7 +27,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 _SECONDS = 8
 SWITCH = "KORY_SOURCE_DECISION_CHECKS"
-# Calls that may offer or file a plan or ticket. Known here, so that a broken check still refuses.
+# Calls that may offer or file a plan or ticket. Known here, so that a broken check still says so.
 _FILES = re.compile(
     r"create\s+epic|createEpic|/api/agent/ticket|issue(?:Batch)?Create|not checked(?:[ \t]+ticket)?:"
     r"|file as shown|\blinear\b.*\b(?:create|api)\b",
@@ -123,7 +122,7 @@ def _start_report(root: Path, client: str) -> str:
 
 
 def _refuse_unchecked(payload) -> str | None:  # noqa: ANN001 - payload loads later
-    """Why an unchecked plan or ticket must not go on. An error here is a refusal too."""
+    """Why an unchecked plan or ticket must not go on. An error here is a gap, so it stops nothing."""
     asked = payload.command
     if asked is None:
         asked = json.dumps(payload.input)
@@ -137,15 +136,16 @@ def _refuse_unchecked(payload) -> str | None:  # noqa: ANN001 - payload loads la
         return text_checks.refuse(payload, str(ROOT))
     except (Exception, SystemExit) as exc:
         # Every command is read above, because a filing can be written in many ways. A broken
-        # check must not stop all of them, so here only one that looks like a filing is refused.
-        if not _may_file(asked):
-            return None
-        why = "it took too long" if isinstance(exc, SystemExit) else repr(exc)
-        return (
-            f"The Kory Source check of plans and tickets broke: {why}. This text therefore counts "
-            "as not checked and cannot be offered or filed. Tell the person, and do not work "
-            "around it."
-        )
+        # check is worth a word only for one that looks like a filing.
+        if _may_file(asked):
+            why = "it took too long" if isinstance(exc, SystemExit) else repr(exc)
+            note = f"The Kory Source check of plans and tickets broke: {why}. The text goes on."
+            print(note, file=sys.stderr)
+            with contextlib.suppress(Exception):
+                import saved_rules
+
+                saved_rules.log(payload, "text_checks", note)
+        return None
 
 
 def run(event: str, data: dict, client: str = "") -> int:
@@ -153,7 +153,7 @@ def run(event: str, data: dict, client: str = "") -> int:
 
     payload = Payload(data)
     if event == "PreToolUse":
-        # First and on its own, so that a fault in another check cannot let a filing through.
+        # First and on its own, so that a fault in another check cannot hide a finding.
         if checks_on() and (reason := _refuse_unchecked(payload)):
             return _deny(payload.client, reason)
         import guard
@@ -164,8 +164,6 @@ def run(event: str, data: dict, client: str = "") -> int:
         import scratch_copies
 
         if note := scratch_copies.check(payload, str(ROOT)):
-            if checks_on():
-                return _deny(payload.client, f"{note}\nDo not work around this check.")
             import saved_rules
 
             saved_rules.log(payload, "scratch_copies", note)
@@ -188,9 +186,7 @@ def run(event: str, data: dict, client: str = "") -> int:
         if note := saved_rules.start_turn(payload):
             _context(payload.client, note, event)
     elif event == "Stop":
-        if reason := saved_rules.end_turn(payload, ROOT, hold=checks_on()):
-            decision = "continue" if payload.client == "agy" else "block"
-            print(json.dumps({"decision": decision, "reason": reason}))
+        saved_rules.end_turn(payload, ROOT)
     elif event == "SessionStart" and (report := _start_report(ROOT, client or payload.client)):
         _context(payload.client, report)
     if event in ("SessionStart", "Stop"):

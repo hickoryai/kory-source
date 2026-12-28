@@ -132,7 +132,8 @@ async def test_a_check_someone_asked_for_finishes_for_an_unknown_ticket(reg):  #
     [item] = job["pending_work"]
     same = dict.fromkeys(prompt(item)["decisions"], {"relation": "none", "confidence": 0.9})
     check = complete(reg, job, [respond(item, same)], access=reads)["decision_check"]
-    assert (check["status"], check["complete"]) == ("ran", True)
+    # Not complete, and still a full comparison with no finding, so it holds no ticket.
+    assert (check["status"], check["checked"], check["total"]) == ("not_run", 1, 1)
     assert check["scope"] == {
         "status": "not_run",
         "reason": "ticket_unresolved",

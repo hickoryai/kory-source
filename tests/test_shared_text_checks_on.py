@@ -1,4 +1,4 @@
-"""With the decision checks switched on (KORY_SOURCE_DECISION_CHECKS=on).
+"""With the decision checks on, which is the default.
 
 The plan and ticket check of the shared hooks, for every client's payloads.
 
@@ -180,16 +180,43 @@ def filing_calls(agent: Agent) -> dict[str, dict]:
     }
 
 
+def notes(agent: Agent) -> list[str]:
+    return [json.loads(x)["note"] for f in _state(agent, "*.jsonl") for x in f.splitlines()]
+
+
+def picks(agent: Agent) -> list[str]:
+    """What the owner picked to file, as the hook remembers it."""
+    states = [json.loads(text) for text in _state(agent, "*.json")]
+    return [key for state in states for key in state.get("picked", [])]
+
+
+def _state(agent: Agent, names: str) -> list[str]:
+    return [file.read_text() for file in Path(agent.home, ".local").rglob(names)]
+
+
+def asked_once(agent: Agent, call: dict) -> str:
+    """The hook asks for a check of this text, and lets the same call go on after that."""
+    reason = agent.denied(call) or ""
+    assert "No Kory Source check was started" in reason
+    before = len(notes(agent))
+    assert agent.denied(call) is None
+    [line] = notes(agent)[before:]
+    assert line.endswith("went on not checked: no finished check.")
+    return reason
+
+
 # --- The four actions, in every client ------------------------------------------
 
 
-def test_unchecked_text_is_refused_in_every_client(agent):
-    reason = agent.denied(agent.offer())
+def test_a_check_is_asked_for_once_in_every_client(agent):
+    reason = asked_once(agent, agent.offer())
     assert "not checked" in reason and "check_text_decisions" in reason
+    assert "only once for each text" in reason
     epic = {"createEpic": {"title": "Reports", "description": "Both.", "children": []}}
-    assert "'Reports'" in agent.denied(agent.post(epic, EPIC))
-    for name, call in filing_calls(agent).items():
-        assert f"'{TITLE}'" in (agent.denied(call) or ""), name
+    assert "'Reports'" in asked_once(agent, agent.post(epic, EPIC))
+    for name in filing_calls(agent):
+        fresh = Agent(agent.client, agent.root, agent.home, f"s-{name}")
+        assert f"'{TITLE}'" in asked_once(fresh, filing_calls(fresh)[name]), name
 
 
 def test_a_clean_check_lets_the_exact_text_through_with_no_question(reader):
@@ -205,8 +232,9 @@ def test_a_clean_check_lets_the_exact_text_through_with_no_question(reader):
 def test_a_check_counts_only_for_its_kind(reader):
     """The same words can be a plan and a ticket, and each is compared in another way."""
     for kind in ({"kind": "plan"}, {"kind": None}):  # A check with no kind is of a plan.
-        reader.check(TICKET, about=kind)
-        assert reader.denied(reader.post({"title": TITLE, "body": BODY}))
+        body = f"{BODY} {kind}"
+        reader.check(f"{TITLE}\n\n{body}", about=kind)
+        assert reader.denied(reader.post({"title": TITLE, "body": body}))
     reader.check(TICKET)
     assert reader.denied(reader.post({"title": TITLE, "body": BODY})) is None
     reader.check(PLAN, about={"kind": "ticket"})
@@ -219,7 +247,7 @@ def test_a_check_counts_only_for_the_ticket_it_named(reader):
     child = {"title": TITLE, "body": BODY}
     query = 'mutation { issueCreate(input: {title: "T", description: "B", parentId: "%s"}) { id } }'
 
-    def calls(parent: str) -> list[dict]:
+    def calls(reader: Agent, parent: str) -> list[dict]:
         text = f"linear issue create -t '{TITLE}' -d '{BODY}'"
         return [
             reader.post(child | {"parentId": parent}),
@@ -230,14 +258,16 @@ def test_a_check_counts_only_for_the_ticket_it_named(reader):
             reader.shell(f"linear api '{query % parent}'"),
         ]
 
-    reader.check(TICKET)
-    reader.check("T\n\nB", job="txt_" + "b" * 32)
-    for call in calls("ENG-2"):
-        assert reader.denied(call), call
+    for n in range(6):  # A session each, because the hook asks once for a text.
+        reader = Agent(reader.client, reader.root, reader.home, f"s-{n}")
+        reader.check(TICKET)
+        reader.check("T\n\nB", job="txt_" + "b" * 32)
+        assert reader.denied(calls(reader, "ENG-2")[n]), n
     # The names of the ticket differ in case, or the request has only Linear's own id for it.
     for parent in ("eng-1", "0b1c2d3e-0000-4000-8000-000000000000"):
-        for call in calls(parent):
+        for call in calls(reader, parent):
             assert reader.denied(call) is None, call
+    assert notes(reader) == []
 
 
 def test_a_clean_check_for_another_ticket_does_not_clear_a_finding(reader):
@@ -319,14 +349,14 @@ def test_an_older_job_does_not_clear_the_finding_of_a_newer_one(reader):
     assert reader.denied(reader.offer()) is None
 
 
-def test_a_newer_unfinished_check_suspends_an_older_clean_one(reader):
+def test_a_newer_unfinished_check_takes_the_place_of_an_older_clean_one(reader):
     reader.check(PLAN)
-    assert reader.denied(reader.offer()) is None
+    assert reader.denied(reader.offer()) is None and notes(reader) == []
     new = "txt_" + "c" * 32
     reader.submit(PLAN, job=new)
-    assert "not checked" in reader.denied(reader.offer())
+    assert reader.denied(reader.offer()) is None and len(notes(reader)) == 1
     reader.finish(checked(), job=new)
-    assert reader.denied(reader.offer()) is None
+    assert reader.denied(reader.offer()) is None and len(notes(reader)) == 1
 
 
 def test_a_check_call_with_no_job_leaves_an_earlier_clean_check(reader):
@@ -349,19 +379,11 @@ def test_a_finding_counts_when_incomplete_and_until_a_clean_check(claude):
     assert claude.denied(claude.offer()) is None
 
 
-def notes(agent: Agent) -> list[str]:
-    file = Path(agent.home, ".local/state/kory-source/hooks/notes.jsonl")
-    files = [file] if file.exists() else list(Path(agent.home).rglob("notes.jsonl"))
-    return [json.loads(line)["note"] for f in files for line in f.read_text().splitlines()]
-
-
 @pytest.mark.parametrize(
     ("check", "page"),
     [
         ({k: v for k, v in checked().items() if k != "agent_requirements"}, {}),
         (checked(), {"next_result_offset": 2}),
-        (checked(), {"contradictions_remaining": 1}),
-        (checked(), {"agent_requirements_remaining": 1}),
         (checked(), {"item_fragment": {"text": "{"}}),
         (checked(), {"state": "running"}),
         (checked(), {"id": "txt_" + "b" * 32}),
@@ -384,12 +406,21 @@ def notes(agent: Agent) -> list[str]:
         (checked(status="not_run", reason="judge_timeout", complete=False), {}),
         (checked(complete=False, reasons=["a_reason", "judge_error"]), {}),
         (checked(scope={"status": "not_run", "reason": "judge_timeout"}), {}),
-        (checked(status="not_run", reason="override_ended", complete=False), {}),
     ],
 )
-def test_a_check_that_is_not_over_holds(claude, check, page):
+def test_a_check_that_is_not_over_is_a_gap_that_holds_nothing(claude, check, page):
+    """dec_f5ec0c3762f4: a check that cannot finish never holds a ticket or a plan."""
     claude.check(PLAN, check, **page)
-    assert claude.denied(claude.offer())
+    assert claude.denied(claude.offer()) is None
+    [line] = notes(claude)
+    assert line.endswith("no finished check.")
+
+
+@pytest.mark.parametrize("rows", ["contradictions", "agent_requirements"])
+def test_a_finding_on_a_later_page_holds(claude, rows):
+    claude.check(PLAN, **{f"{rows}_remaining": 1})
+    for _ in range(2):
+        assert "found a problem" in claude.denied(claude.offer())
     assert notes(claude) == []
 
 
@@ -409,19 +440,9 @@ def test_a_check_that_is_over_with_no_finding_holds_nothing_and_is_logged(claude
     assert "went on not checked" in line and "report" not in line
 
 
-def test_a_check_of_a_server_with_its_checks_off_says_why_it_does_not_count(claude):
-    claude.check(PLAN, checked(checks_on=False, left_out=0, notes=[]))
-    refused = claude.denied(claude.offer())
-    assert "decision checks off while these hooks have them on" in refused
-    claude.check(PLAN, checked(left_out=0, notes=[]))
-    assert "did not confirm that its decision checks are on" in claude.denied(claude.offer())
-    claude.check(PLAN, checked(checks_on=True, left_out=0, notes=[]))
-    assert claude.denied(claude.offer()) is None
-
-
 def test_a_text_goes_on_when_its_note_cannot_be_written(claude):
     claude.check(PLAN, checked(complete=False))
-    log = Path(claude.home, ".local/state/kory-source/hooks/notes.jsonl")
+    log = Path(claude.home, ".local/state/kory-source-hooks/notes.jsonl")
     log.mkdir(parents=True)  # A folder in its place: opening it to write fails.
     assert claude.denied(claude.offer()) is None
 
@@ -454,24 +475,28 @@ def test_replay_an_asked_for_ticket_files_with_no_card(reader, shown):
     assert reader.denied(reader.post({"title": TITLE, "body": "Another text."}))
 
 
-@pytest.mark.parametrize("counts", [[], [0, 3]])
-def test_a_record_of_an_earlier_version_files_nothing(claude, counts):
+def test_a_record_of_an_earlier_version_claims_no_comparison(claude):
     claude.submit(TICKET)
-    for file in Path(claude.home).rglob("*.json"):
+    for file in Path(claude.home, ".local").rglob("*.json"):
         state = json.loads(file.read_text())
-        if isinstance(state, dict) and state.get("checks"):
-            for check in state["checks"].values():
-                check.update(over=True, counts=counts)
-            file.write_text(json.dumps(state))
-            break
-    else:
-        pytest.fail("no state file holds the check")
-    ticket = {"title": TITLE, "body": BODY}
-    assert "not checked" in claude.denied(claude.post(ticket))
+        for check in state.get("checks", {}).values():
+            check.update(over=True, counts=[0, 3])
+        file.write_text(json.dumps(state))
+    assert claude.denied(claude.post({"title": TITLE, "body": BODY})) is None
+    [line] = notes(claude)
+    assert line.endswith("no finished check.")
+
+
+def test_a_pick_saved_by_an_earlier_version_still_files(claude):
+    """dec_f425702d4194: a saved pick lasts. It was kept as the text's bare digest."""
     asked = claude.ask(f"File it?\n\n{SHOWN}", "Do not file", "File as shown")
-    assert claude.denied(asked) is None
     claude.answer(asked, "File as shown")
-    assert claude.denied(claude.post(ticket)) is None
+    [key] = picks(claude)
+    for file in Path(claude.home, ".local").rglob("*.json"):
+        file.write_text(file.read_text().replace(key, key.removeprefix("ticket:")))
+    assert ":" not in picks(claude)[0]
+    assert claude.denied(claude.post({"title": TITLE, "body": BODY})) is None
+    assert notes(claude) == []
 
 
 def test_a_delimited_ticket_with_more_words_than_the_checked_one_is_not_told_to_file(claude):
@@ -485,9 +510,15 @@ def test_a_delimited_ticket_with_more_words_than_the_checked_one_is_not_told_to_
 def test_a_card_for_a_ticket_with_a_finding_still_names_the_finding(claude):
     found = finding("reverses", "Send it on Monday.")
     claude.check(TICKET, NOT_MARKED | {"contradictions": [found]})
-    card = f"### Not checked ticket: {TITLE}\n{BODY}\n\n{ASKED_ABOUT_THE_CHECK}"
-    assert claude.denied(claude.post({"title": TITLE, "body": BODY}))
-    assert "nobody has to" not in (claude.denied(claude.ask(card, "No", "File as shown")) or "")
+    card = f"### Not checked ticket: {TITLE}\n{BODY}\n### End of text\n{ASKED_ABOUT_THE_CHECK}"
+    for call in (
+        claude.post({"title": TITLE, "body": BODY}),
+        claude.ask(card, "No", "File as shown"),
+    ):
+        for _ in range(2):  # Asking again changes nothing.
+            refused = claude.denied(call)
+            assert '"Send it on Monday." reverses the decision dec_0123456789ab' in refused
+            assert "nobody has to" not in refused
 
 
 def test_the_hook_never_tells_an_agent_to_ask_about_the_check():
@@ -513,7 +544,7 @@ def test_the_hook_never_tells_an_agent_to_ask_about_the_check():
 
 def test_an_error_or_an_unfinished_job_is_not_a_pass(reader):
     reader.submit(PLAN)
-    assert "not checked" in reader.denied(reader.offer())
+    assert reader.denied(reader.offer()) is None
     tool = reader._server_tool("check_text_decisions", {"text": PLAN, "session": "s"})
     key = {"grok": "toolResult", "agy": "result"}.get(reader.client, "tool_response")
     failed = {
@@ -521,7 +552,8 @@ def test_an_error_or_an_unfinished_job_is_not_a_pass(reader):
         "content": [{"type": "text", "text": json.dumps({"decision_check": checked()})}],
     }
     reader.fire("PostToolUse", **tool, **{key: failed})
-    assert "not checked" in reader.denied(reader.offer())
+    assert reader.denied(reader.offer()) is None
+    assert [line.endswith("no finished check.") for line in notes(reader)] == [True, True]
 
 
 def test_claude_reads_a_result_that_was_saved_to_a_file(claude):
@@ -542,7 +574,8 @@ def test_claude_reads_a_result_that_was_saved_to_a_file(claude):
         )
         claude.finish(checked())
         # A file the agent wrote somewhere else is not the client's result.
-        assert (claude.denied(claude.offer()) is None) == (file == saved)
+        assert claude.denied(claude.offer()) is None
+        assert len(notes(claude)) == 1  # Only for the first file.
 
 
 def test_a_check_through_a_wrapper_tool_counts(claude):
@@ -607,13 +640,14 @@ def shown_question(agent: Agent, *labels: str, **more) -> dict:
 def test_the_owner_s_pick_lets_only_the_shown_texts_through(reader):
     asked = shown_question(reader)
     assert reader.denied(asked) is None
-    ticket = {"title": TITLE, "body": BODY}
-    assert reader.denied(reader.post(ticket))  # asking is not an answer
+    assert picks(reader) == []  # Asking is not an answer.
     reader.answer(asked, "Refine the plan")
-    assert reader.denied(reader.post(ticket))
+    assert picks(reader) == []
     reader.answer(asked, "Create EPIC")
+    ticket = {"title": TITLE, "body": BODY}
     assert reader.denied(reader.post(ticket)) is None
     assert reader.denied(reader.offer()) is None
+    assert notes(reader) == []
     assert reader.denied(reader.post(ticket | {"body": "Send it on Friday."}))
 
 
@@ -692,9 +726,12 @@ def test_a_first_line_that_looks_like_a_title_is_not_one(claude):
     assert claude.denied(claude.post({"title": "Alpha", "body": "Beta\n\nDetails"})) is None
 
 
-def test_a_heading_with_no_text_below_it_cannot_be_picked(claude):
-    asked = claude.ask(f"### Not checked: {TITLE}\n\n", "Do not file", "File as shown")
-    assert claude.denied(asked)
+def test_a_ticket_with_no_body_can_be_picked(claude):
+    asked = claude.ask(f"### Not checked ticket: {TITLE}\n\n", "Do not file", "File as shown")
+    assert claude.denied(asked) is None
+    claude.answer(asked, "File as shown")
+    assert claude.denied(claude.post({"title": TITLE})) is None and notes(claude) == []
+    assert claude.denied(claude.post({"title": TITLE, "body": BODY}))
 
 
 def test_a_pick_of_a_title_in_the_heading_does_not_clear_a_finding(claude):
@@ -758,25 +795,25 @@ def test_a_repeated_title_is_not_joined_twice(claude):
 
 def test_only_the_owner_s_quotes_at_the_end_can_be_left_out(claude):
     """Any other part may be a limit the owner relied on."""
-    for limit in (
-        "Owner said: change no other page.",
-        QUOTES.replace(" -> not about this", ""),
-        f"    {QUOTES.splitlines()[0]}",
-        f"```\n{QUOTES}\n```",
-    ):
+    limits = {
+        limit: [BODY]
+        for limit in (
+            "Owner said: change no other page.",
+            QUOTES.replace(" -> not about this", ""),
+            f"    {QUOTES.splitlines()[0]}",
+            f"```\n{QUOTES}\n```",
+        )
+    }
+    limits[f"{QUOTES}\n\n## Limits\n\nChange no other page."] = [BODY, f"{BODY}\n\n{QUOTES}"]
+    for n, (limit, parts) in enumerate(limits.items()):
+        agent = Agent("claude", claude.root, claude.home, f"s-{n}")
         body = f"{BODY}\n\n{limit}"
         card = f"File it?\n\n### Not checked ticket: {TITLE}\n{body}"
-        asked = claude.ask(card, "Do not file", "File as shown")
-        claude.answer(asked, "File as shown")
-        assert claude.denied(claude.post({"title": TITLE, "body": BODY})), limit
-        assert claude.denied(claude.post({"title": TITLE, "body": body})) is None, limit
-    body = f"{BODY}\n\n{QUOTES}\n\n## Limits\n\nChange no other page."
-    card = f"File it?\n\n### Not checked ticket: {TITLE}\n{body}"
-    asked = claude.ask(card, "Do not file", "File as shown")
-    claude.answer(asked, "File as shown")
-    for part in (BODY, f"{BODY}\n\n{QUOTES}"):
-        assert claude.denied(claude.post({"title": TITLE, "body": part}))
-    assert claude.denied(claude.post({"title": TITLE, "body": body})) is None
+        agent.answer(agent.ask(card, "Do not file", "File as shown"), "File as shown")
+        assert agent.denied(agent.post({"title": TITLE, "body": body})) is None, limit
+        for part in parts:
+            assert agent.denied(agent.post({"title": TITLE, "body": part})), limit
+    assert notes(claude) == []
 
 
 def test_quotes_that_are_part_of_the_ticket_can_be_filed(claude):
@@ -881,29 +918,12 @@ def test_a_plan_named_after_the_end_line_still_needs_its_check(claude):
     assert "full.md" in claude.denied(claude.ask(text, "Refine the plan", "Create EPIC"))
 
 
-def test_the_kory_cli_cannot_file_unchecked_text(installed, tmp_path):  # noqa: F811
+def test_a_kory_cli_without_results_can_file(installed, tmp_path):  # noqa: F811
     kory = Agent("kory", installed, tmp_path / "home")
-    kory.check(PLAN)
-    assert "File it from Claude Code then" in kory.denied(kory.offer())
-    assert "File it from Claude Code then" in kory.denied(shown_question(kory))
-
-
-def test_the_kory_cli_is_told_that_a_finished_check_files(installed, tmp_path):  # noqa: F811
-    kory = Agent("kory", installed, tmp_path / "home")
-    kory.reads = True
-    ticket = {"title": TITLE, "body": BODY}
-    kory.submit(TICKET)
-    reason = kory.denied(kory.post(ticket))
-    assert "needs no question" in reason and "without a clean check cannot be" not in reason
-    kory.finish(NOT_MARKED)
-    assert kory.denied(kory.post(ticket)) is None
-
-
-def test_a_check_with_no_decision_to_compare_is_not_repeated(reader):
-    reader.check(TICKET, checked(total=0, checked=0))
-    reason = reader.denied(reader.post({"title": TITLE, "body": BODY}))
-    assert "`no_owner_decisions`, do not repeat it" in reason
-    assert "any other reason, run it again, also when it counts zero" in reason
+    assert "without a question" not in asked_once(kory, kory.offer())
+    kory.check(TICKET)  # Its hooks see that a check was made, but not what it said.
+    assert kory.denied(kory.post({"title": TITLE, "body": BODY})) is None
+    assert "files nothing here" in kory.denied(shown_question(kory))
 
 
 def test_a_kory_cli_that_sends_results_can_file_checked_text(installed, tmp_path):  # noqa: F811
@@ -915,7 +935,7 @@ def test_a_kory_cli_that_sends_results_can_file_checked_text(installed, tmp_path
     assert kory.denied(kory.offer()) is None
     kory.check(TICKET)
     assert kory.denied(kory.post({"title": TITLE, "body": BODY})) is None
-    assert "File it from Claude Code then" in kory.denied(shown_question(kory))
+    assert "files nothing here" in kory.denied(shown_question(kory))
 
 
 @pytest.mark.parametrize(
@@ -934,21 +954,23 @@ def test_an_answer_that_is_not_the_owner_s_does_not_count(claude):
     asked = shown_question(claude)
     note = "Answered by the relay, unattended. It is not the owner's choice."
     claude.answer(asked, "Create EPIC", kory_code_relay=note)
-    assert claude.denied(claude.offer())
+    assert picks(claude) == []
     prefilled = shown_question(claude, answers={"q1": "Create EPIC"})
     assert "Only the owner answers" in claude.denied(prefilled)
     # Another server's tool may return the same shape.
     for name in ("mcp__other__ask", "other__ask", "Ask"):
         claude.answer(asked | {"tool_name": name}, "Create EPIC")
-        assert claude.denied(claude.offer()), name
+        assert picks(claude) == [], name
     # The same mark inside a list of text blocks.
     said = {"answers": {asked["tool_input"]["questions"][0]["question"]: "Create EPIC"}}
     blocks = [{"type": "text", "text": json.dumps(said | {"kory_code_relay": note})}]
     claude.fire("PostToolUse", **asked, tool_response=blocks)
-    assert claude.denied(claude.offer())
+    assert picks(claude) == []
     blocks = [{"type": "text", "text": json.dumps(said)}]
     claude.fire("PostToolUse", **asked, tool_response={"content": blocks, "isError": True})
-    assert claude.denied(claude.offer())
+    assert picks(claude) == []
+    claude.fire("PostToolUse", **asked, tool_response=blocks)
+    assert len(picks(claude)) == 2
 
 
 @pytest.mark.parametrize("place", ["id", "header", "extra", "option"])
@@ -974,7 +996,7 @@ def test_a_clean_plan_the_question_does_not_show_is_not_the_plan(claude):
 
 @pytest.mark.parametrize("fault", ["missing", "error", "timeout", "refused", "unfinished"])
 def test_a_check_that_cannot_run_never_leaves_the_agent_stuck(reader, fault):
-    """No answer means that a rule may have been missed, so only the owner's pick files it."""
+    """dec_f5ec0c3762f4: a check that cannot finish holds nothing, and the log says so."""
     if fault == "error":
         tool = reader._server_tool(
             "check_text_decisions", {"text": TICKET, "session": "s", "kind": "ticket"}
@@ -987,12 +1009,12 @@ def test_a_check_that_cannot_run_never_leaves_the_agent_stuck(reader, fault):
     elif fault == "unfinished":
         reader.submit(TICKET)
     ticket = {"title": TITLE, "body": BODY}
-    reason = reader.denied(reader.post(ticket))
-    assert "check_text_decisions" in reason and "Kory Source does not answer" in reason
-    asked = reader.ask(f"File it?\n\n{SHOWN}", "Do not file", "File as shown")
-    assert reader.denied(asked) is None
-    reader.answer(asked, "File as shown")
+    if fault == "missing":
+        assert "If the check is missing" in asked_once(reader, reader.post(ticket))
+        return
     assert reader.denied(reader.post(ticket)) is None
+    [line] = notes(reader)
+    assert line.endswith("no finished check.")
 
 
 def test_an_empty_not_checked_text_is_refused(claude):
@@ -1312,14 +1334,20 @@ def test_a_request_to_an_unknown_url_says_that_the_url_is_the_reason(claude, bod
     assert claude.denied(claude.shell(f"curl \"$API/repos/o/r/issues\" -d '{body}'")) is None
 
 
-def test_a_broken_check_also_refuses_a_filing_in_an_unusual_form(claude):
+def test_a_broken_check_also_names_itself_for_a_filing_in_an_unusual_form(claude):
     (claude.root / HOOK).with_name("text_checks.py").write_text("not python\n")
+
+    def said(command: str) -> str:
+        done = claude.fire("PreToolUse", **claude.shell(command))
+        assert (done.returncode, done.stdout) == (0, "")
+        return done.stderr
+
     for url in ('"http://h/api/agent/""tickets"', "http://h/api/agent/%74ickets", '"$URL"'):
-        assert claude.denied(claude.shell(f"curl {url} -d '{INLINE}'")), url
+        assert "broke" in said(f"curl {url} -d '{INLINE}'"), url
     for command in ("curl -K send.cfg", "curl -sK send.cfg", "curl --config send.cfg", EXPANDS):
-        assert claude.denied(claude.shell(command)), command
+        assert "broke" in said(command), command
     for command in ("ls -la", "curl -s http://h/x", "python3 -c 'print(1)'", "git status"):
-        assert claude.denied(claude.shell(command)) is None, command
+        assert said(command) == "", command
 
 
 def test_a_checked_ticket_can_go_to_a_url_the_shell_builds(claude):
@@ -1371,7 +1399,7 @@ def test_other_commands_go_on(claude, command):
 
 def test_a_retry_passes_only_without_text(claude):
     assert claude.denied(claude.post({"retry": "k1", "cardPick": "p1"})) is None
-    for text in ({"title": TITLE}, {"body": BODY}, {"children": [{"title": TITLE}]}):
+    for text in ({"title": TITLE}, {"body": BODY}, {"children": [{"title": "Second"}]}):
         assert claude.denied(claude.post({"retry": "k1", **text})), text
     claude.check(TICKET)
     assert claude.denied(claude.post({"retry": "k1", "title": TITLE, "body": BODY})) is None
@@ -1387,29 +1415,33 @@ def test_other_questions_go_on(agent):
 @pytest.mark.parametrize(
     "fault", ["raise RuntimeError('boom')", "import time; time.sleep(60)", "not python"]
 )
-def test_a_broken_check_refuses_only_the_gated_actions(agent, fault):
+def test_a_broken_check_holds_nothing_and_says_so(agent, fault):
     calls = [agent.offer(), *filing_calls(agent).values()]
     hook = agent.root / HOOK
     hook.write_text(hook.read_text().replace("_SECONDS = 8", "_SECONDS = 1"))
     (hook.parent / "text_checks.py").write_text(fault + "\n")
     for call in calls[:3]:
-        reason = agent.denied(call)
-        assert "broke" in reason and ("too long" in reason) == ("sleep" in fault)
+        done = agent.fire("PreToolUse", **call)
+        assert (done.returncode, done.stdout) == (0, "")
+        assert "broke" in done.stderr and ("too long" in done.stderr) == ("sleep" in fault)
+    assert len(notes(agent)) == 3 and "The text goes on." in notes(agent)[0]
     assert agent.denied(agent.shell("ls")) is None
     assert agent.denied(agent.write("notes.md", "Create EPIC, linear issue create")) is None
     assert agent.denied(agent.ask("Which color?", "Red", "Blue")) is None
 
 
-def test_a_fault_in_another_check_does_not_open_the_gate(claude):
+def test_a_fault_in_another_check_does_not_hide_a_finding(claude):
     call = claude.post({"title": TITLE, "body": BODY})
-    for name in ("guard.py", "saved_rules.py"):
+    claude.check(TICKET, FOUND)
+    for name in ("guard.py", "scratch_copies.py"):
         (claude.root / HOOK).parent.joinpath(name).write_text("not python\n")
         assert claude.denied(call)
 
 
-def test_state_that_cannot_be_kept_refuses(claude):
+def test_state_that_cannot_be_kept_holds_nothing(claude):
     (claude.home / ".local").write_text("not a folder")
-    assert "broke" in claude.denied(claude.offer())
+    done = claude.fire("PreToolUse", **claude.offer())
+    assert (done.returncode, done.stdout) == (0, "") and "broke" in done.stderr
 
 
 def test_the_state_holds_no_text(claude):
@@ -1600,7 +1632,6 @@ def test_an_agent_with_no_helper_finishes_its_own_check(reader):
     """The session that wrote the plan answers the prompt, with no other agent involved."""
     told = hand_out(reader)
     assert "Answer it yourself" in told and "Give it to" not in told
-    assert reader.denied(reader.offer())  # Not finished yet.
     reader.finish(checked())
     assert reader.denied(reader.offer()) is None
     assert send(reader, CLEAN) == ""
@@ -1625,7 +1656,7 @@ def test_an_unfinished_check_is_reported_as_not_checked_with_its_reason(reader):
     line = "Plan check: not checked, none compared: the service stopped answering"
     assert send(reader, line) == ""
     assert "not checked" in refused(reader, CLEAN)
-    assert reader.denied(reader.offer())  # What needs a clean check still does.
+    assert reader.denied(reader.offer()) is None  # A gap holds nothing.
 
 
 @pytest.mark.parametrize(
@@ -1867,10 +1898,11 @@ def test_a_fault_in_the_text_checks_leaves_the_saved_rule_check(claude):
         cwd=claude.root,
         timeout=30,
     )
-    assert json.loads(done.stdout)["decision"] == "block"
+    assert (done.returncode, done.stdout) == (0, "")
+    assert any("put_decision" in line for line in notes(claude))
 
 
-# --- Saved rules hold a turn once ----------------------------------------------------
+# --- A saved rule leaves a note, also with the checks on ---------------------------------
 
 
 @pytest.fixture(params=CLIENTS)
@@ -1878,30 +1910,13 @@ def session(request, installed, tmp_path):  # noqa: F811
     return Checked(request.param, installed, tmp_path / "home")
 
 
-def test_replays_the_reported_turn(session):
+def test_a_saved_rule_with_no_record_holds_no_turn(session):
     """A rule went to a private memory file, and the reply said it was saved."""
     session.prompt()
     memory = session.memory()
-    reason = session.stop(SAVED_REPLY)
-    assert "scoring-pr-scope.md" in reason and "put_decision" in reason
-    assert "no `put_decision` call succeeded" in reason
-    assert memory.exists()
-    # The agent records it and finishes.
-    session.save("Score by scope.\nMemory file: scoring-pr-scope.md")
-    assert session.stop("Your rule is saved in Kory Source.", again=True) is None
-    session.prompt()
-    assert session.stop("Done.") is None
-
-
-def test_an_outage_holds_the_turn_only_once(session):
-    session.prompt()
-    memory = session.memory()
-    assert session.stop(SAVED_REPLY)
-    session.save("Memory file: scoring-pr-scope.md", ok=False)
-    # Even a reply that still claims it ends the turn: there is never a second hold.
-    assert session.stop(SAVED_REPLY, again=True) is None
-    session.prompt()
-    assert session.stop("Done.") is None
+    assert session.stop(SAVED_REPLY) is None
+    [line] = notes(session)
+    assert "scoring-pr-scope.md" in line and "put_decision" in line
     assert memory.exists()
 
 
@@ -1909,6 +1924,8 @@ def test_settled_clashes_allow_checked_ticket_filing_after_the_last_page(reader)
     settled = finding("reverses", BODY) | {"settled_by": ["dec_23456789abcd"]}
     reader.submit(TICKET)
     reader.finish(checked(settled=[settled]), next_result_offset=1, settled_remaining=1)
-    assert reader.denied(reader.post({"title": TITLE, "body": BODY}))
+    assert reader.denied(reader.post({"title": TITLE, "body": BODY})) is None
+    assert len(notes(reader)) == 1  # The check is not over, so the text went on as a gap.
     reader.finish(checked(settled=[settled]), settled_remaining=0)
     assert reader.denied(reader.post({"title": TITLE, "body": BODY})) is None
+    assert len(notes(reader)) == 1

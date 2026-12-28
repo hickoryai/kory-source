@@ -1,8 +1,9 @@
 # The decision checks
 
 `KORY_SOURCE_DECISION_CHECKS` is the one switch for every check that compares work with
-recorded decisions. It is **on by default**, for every person and every repository: a conflict
-holds the work until a person settles it. With `off` the checks leave notes. The guard on the installed
+recorded decisions. It is **on by default**, for every person and every repository: a real, large
+conflict holds the work until a person settles it. A gap never does: a check that is down or did
+not finish lets the work go on, and the log says so. With `off` the checks leave notes. The guard on the installed
 files is not one of them. It refuses in both positions and has no switch: see
 [shared-tooling.md](shared-tooling.md#guard). Three more things stop work in
 both positions: a rule on production data approval, access control or secrets, an explicit
@@ -14,37 +15,32 @@ Three programs read it, each from its own environment:
 | Where | Set it in | What it turns off |
 |---|---|---|
 | Kory Source server | the environment of the container. Restart it | review Blockers, push blocks, the full text check, the reviewer's instructions |
-| Shared hooks | the environment that starts the agent CLI | refusals before a plan or ticket is filed and of a scratch copy, the hold for a saved rule |
+| Shared hooks | the environment that starts the agent CLI | refusals before a plan or ticket is filed, and of a plan report without its true check result |
 | `decisions-summary.mjs` of the `review-pr` skill | the shell that runs it | which rows it prints as Blockers |
 
-Set all three to the same value: the hooks refuse a check that a server made with its checks
-off, because it covers just the closest decisions and lists smaller conflicts as notes.
+Set all three to the same value. A check that a server made with its checks off covers just the
+closest decisions, so the hooks count it as not finished.
 
 ## What changes
 
 | Part | Off | On (default) |
 |---|---|---|
-| Offering `Create EPIC`, filing an epic or a ticket | no check | refused until a check of that exact text is over with no finding |
-| Check that is over with no finding but could not mark the text checked | nothing | the text goes on, one line in `notes.jsonl`, no question |
+| Offering `Create EPIC`, filing an epic or a ticket | no check | refused when a check of that exact text found a conflict. For a text with no check, refused once with the steps to check it |
+| Check that is missing, down, refused or unfinished | nothing | the text goes on, one line in `notes.jsonl`, no question |
 | Worker's plan report | no check | needs its true `Plan check:` line |
 | `check_text_decisions` | the 24 closest decisions | every decision of the owner |
 | Work the owner's request does not ask for | note | finding |
-| Text check: a clash that the follow-up judge finds settled by the owner's newer decisions on the same ticket | listed as `settled`. Never a rule on production data approval, access control or secrets, or a prohibition of the exact action | the same |
-| A ticket Kory Source does not know | note in `scope` | the check is not complete |
-| Conflict of a record with a decision | note, or one question when it is large | blocks push until `keep` or `supersede` |
-| Review: a change that contradicts a decision | note, only when it is real and large | Blocker |
+| Text check: a clash that the follow-up judge finds settled by the owner's newer decisions on the same ticket | listed as `settled` | the same |
+| A ticket Kory Source does not know | the check is `not_run` | the same |
+| Conflict of a record with a decision | note, or one question when it is large | blocks push until `keep` or `supersede`, unless screening finds it small |
+| Review: a change that contradicts a decision | note, only when it is real and large | Blocker when it is real and large or nobody screened it, else a note |
 | Review: behavior nobody asked for, a detail no decision covers | note that tells the agent to record its assumption and go on | Blocker |
-| Conflict from before the screening upgrade | waits for the background recheck, stops nothing | the same |
+| Conflict from before the screening upgrade | waits for the background recheck, stops nothing | blocks push until the recheck finds it small or a person settles it |
 | Review: the model may ask for a person's decision with `decision_required` | no | yes, as a Blocker |
-| Scratch copy of a repository in a Kory Code session | note | refused |
-| A turn that ends with a saved rule but no record | note | held once |
+| Scratch copy of a repository in a Kory Code session | note | note |
+| A turn that ends with a saved rule but no record | note | note |
 
-The owner's [own switch](registry-conflict-gate.md#the-owners-switch) still works on the
-server with the checks on: it lets that person's work pass the conflicts with recorded
-decisions and the findings on behavior nobody asked for. It does not cover production data
-approval, access control, secrets, a check listed in `human_decision_checks`, a decision that
-the reviewer itself asks for, or a conflict whose screening gave no answer. The hooks make no
-network call, so they do not know about it. Set the variable to `off` to pass them.
+Nobody has a personal way past the checks. Only the operator turns them off.
 
 A conflict that was settled as a note while the checks were off stays a note. One that was
 kept open blocks again when they are turned on. Turning them off releases every conflict that
@@ -60,9 +56,9 @@ The rest of this page describes the hooks with the checks on.
 
 ## Plan and ticket check
 
-Four actions are refused until a Kory Source check of every text in them is over with no
-finding, in the same session. For a text with no such check, the owner's pick described below
-also lets those exact words through:
+Four actions are refused when a Kory Source check of a text in them found a conflict in the same
+session. For a text with no such check, the hook refuses once and names the steps. The same action
+then goes on, also when the check could not run:
 
 | Action | Text that is checked |
 |---|---|
@@ -87,21 +83,21 @@ A check counts for the text, the `kind` and the `ticket` it was given:
   is not finished.
 
 A check call that fails cancels no earlier check of that exact text, clean, running or with
-a finding. With no earlier check, the text has no answer (see the table).
+a finding. With no earlier check, it is a gap (see the table).
 
 | Verdict | When | Then |
 |---|---|---|
 | Clean | `status=ran`, `complete=true`, more than zero decisions compared, all of them, the scope comparison ran, and no finding | the action goes on |
 | Failed | any contradiction, any work the owner's request does not ask for, or any agent record cited as a requirement | the agent fixes the text and checks it again, or asks the owner with both sides named |
-| Over, not clean | every decision was compared with no finding, but the check is not clean, for example because the scope comparison did not run | the action goes on, and `notes.jsonl` gets one line that it was not checked |
-| No answer | anything else: no check, a missing tool, a refusal, a timeout, an error, or a check that still runs or lost a judge | refused; the agent runs the check again. A check with the reason `no_owner_decisions` is not repeated: the agent tells the person |
+| Gap | anything else: a refusal, a timeout, an error, a check that still runs, lost a judge or did not compare the scope | the action goes on, and `notes.jsonl` gets one line that it was not checked, with the counts when every decision was compared |
+| No check | none was started for this text, for example because the tool is missing | refused once with the steps. After that it is a gap |
 
 Nobody is asked whether to file a text without a clean check. A question with a `Not checked`
 ticket whose check is over is refused, and the refusal tells the agent to file it.
 
-**Owner's pick.** For text whose check gave no answer, the hook allows one structured
-question, and tells no agent to ask it. It shows every text in full in the question itself,
-each under its own line `### Not checked: plan` or `### Not checked ticket: <title>`. Text in an option's
+**Owner's pick.** No text needs one, and the hook tells no agent to ask. It still allows a
+structured question about a text in which no check found a conflict. Such a question
+must show every text in full in the question itself, each under its own line `### Not checked: plan` or `### Not checked ticket: <title>`. Text in an option's
 `preview` does not count as shown. The title in that line is the
 ticket's title, and all the text below it is the body. `### Not checked: <title>` also shows a
 ticket, but the hook refuses a card with that line when the text below starts with the title,
@@ -122,8 +118,7 @@ that offers `Create EPIC` needs its own plan.
 Claude Code writes its reply to the transcript only after the hook ran, so there
 the plan must be in the question or in a file. A plan that is only in the reply
 counts for one offer, not for two in the same call. A `?preview=` link needs
-`KORY_CODE_ROOT`. Every one of these texts must have a check that is over
-with no finding, or the owner's pick.
+`KORY_CODE_ROOT`. The table above holds for every one of these texts.
 
 **Requests the hook cannot read are refused.** Write the request to a file, then
 send it in a separate command with `curl -d @<file>` or `--description-file`. A
@@ -131,7 +126,7 @@ retry on the tickets route passes only when it carries no title and no body. Aft
 `cd` that may not run, such as one after `||`, name the file's full path.
 
 A `curl` whose URL only the shell knows, such as `"$URL"`, is read by its body. A
-body that looks like a ticket needs such a check. A body that cannot be read is
+body that looks like a ticket is checked the same way. A body that cannot be read is
 refused, so write the URL out. Any other body goes on.
 
 A `curl` config file (`-K`) may hold only options known to be harmless, such as
@@ -139,10 +134,8 @@ headers, sign-in, certificates and time limits. One with any other option is ref
 and so is one the hook cannot read.
 Write that file in an earlier command and name it by its path.
 
-**Errors.** If this hook breaks or takes too long, it refuses the offer or filing it
-was looking at and names the error. Every other shared hook lets the agent go on.
-If only the Kory Source check fails, the text has no answer, and the owner's pick above
-still counts.
+**Errors.** If this hook breaks or takes too long, the offer or filing goes on, and the hook
+says so on stderr and in `notes.jsonl`.
 
 | Client | Reads the check | Reads the owner's pick |
 |---|---|---|
@@ -151,8 +144,8 @@ still counts.
 | Grok 1.0.116, Antigravity (`agy`) 1.5.28 | tested with fixtures only | tested with fixtures only |
 | kory CLI 1.55.0 | only from build `7b3c716` on; older builds send their hooks no tool result | no |
 
-On an older build, the kory CLI's own agent cannot file a plan or ticket. On a newer
-one it can file text whose check is over, but not text that needs the owner's pick.
+On an older build of the kory CLI the hook sees no finding, so it asks once for a check and then
+lets the text go on.
 An agent CLI that it runs has its own hooks and is not affected.
 
 It does not catch

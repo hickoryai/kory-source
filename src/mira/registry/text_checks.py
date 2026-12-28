@@ -10,7 +10,7 @@ the result says how many were left out. Each conflict is then screened
 (``screening``), and only a large one is a finding. The rest are notes.
 
 While the decision checks are on (``decision_checks``), the text is compared with every
-decision, every conflict and every unrequested part is a finding, and a check that
+decision, and every unrequested part is a finding too. In both positions a check that
 missed anything, the comparison with the ticket included, is not complete.
 """
 
@@ -33,7 +33,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from mira import decision_checks
-from mira.registry import agent_requirements, check_override, screening, wording
+from mira.registry import agent_requirements, screening, wording
 from mira.registry.access import AccessContext
 from mira.registry.conflicts import judge_statement, parse_judgment
 from mira.registry.decision_evidence import Evidence
@@ -311,19 +311,10 @@ def _decision_check(
         "agent_requirements": [],
         "notes": [],
         "left_out": 0,
-        "override": False,
         # The hooks read their own switch. With this one off a contradiction can be a note.
         "checks_on": decision_checks.on(),
         "scope": _scope_status(reason),
     }
-
-
-def _not_run(result: dict, reason: str) -> None:
-    """Take back a finished check of which not every page was read."""
-    reasons = sorted({*result.get("reasons", []), reason})
-    result.update(
-        status="not_run", complete=False, reason=reasons[0], reasons=reasons, override=False
-    )
 
 
 def _owner_request(
@@ -413,26 +404,19 @@ def submit(
     _prune_expired_jobs(reg)
     job_id = "txt_" + uuid.uuid4().hex
     owned = reg.text_check_candidates(person, access)
-    override = check_override.active(reg.db, person)
     request: list[dict] = []
     tickets: list[str] = []
-    sentences: list[dict] = []
-    # With the checks on every decision is compared. The owner's override lets the findings pass.
+    # With the checks on every decision is compared.
     every = decision_checks.on()
-    strict = every and not override
     candidates = owned if every else _closest(text, owned)
-    if override:
-        check_override.record(reg.db, person, "text_check", ticket.strip() or evidence.session)
-        scope = "override"  # The judge still finds what the override never covers.
+    sentences = agent_requirements.sentences(reg, text, access)
+    if owned:
+        request, tickets, scope = _owner_request(reg, ticket.strip(), owned, access)
     else:
-        sentences = agent_requirements.sentences(reg, text, access)
-        if owned:
-            request, tickets, scope = _owner_request(reg, ticket.strip(), owned, access)
-        else:
-            scope = "no_owner_decisions"
+        scope = "no_owner_decisions"
     if not (candidates or sentences or request):
-        nothing = _decision_check(reasons=[] if owned else [scope], strict=strict)
-        nothing.update(override=override, left_out=len(owned), scope=_scope_status(scope, tickets))
+        nothing = _decision_check(reasons=[] if owned else [scope], strict=every)
+        nothing.update(left_out=len(owned), scope=_scope_status(scope, tickets))
         return _result_page(job_id, nothing, 0, bytes_left)
     # The judge reads the exact stored words. Only ``_result`` quotes them, to their typist.
     parts = _parts(text, _TEXT_PART_BYTES, _PART_OVERLAP_BYTES)
@@ -448,8 +432,7 @@ def submit(
         "ticket": ticket.strip(),
         "session": evidence.session,
         "person": person,
-        "override": override,
-        "strict": strict,
+        "strict": every,
         "checks_on": every,
         "request": request,
         "settlement_dates": {row["id"]: row["decided_at"] for row in owned if row["decided_at"]},
@@ -754,13 +737,7 @@ def work(
         payload = json.loads(encoded)
         if time.time() >= deadline:
             raise NotFound("no such text check")
-        passed = payload.get("override") or payload.get("result", {}).get("override")
-        if passed and not check_override.active(reg.db, person):
-            # Some comparisons were never asked for, so this check cannot end complete.
-            payload.update(override=False, override_ended=True)
         if "result" in payload:
-            if payload.get("override_ended"):
-                _not_run(payload["result"], "override_ended")
             page = _result_page(
                 job_id,
                 _for_reader(reg, payload["result"], actor),
@@ -1151,20 +1128,6 @@ def _settlement_id(hit: dict, context: dict) -> str:
     return f"wrk_{sha256(key.encode()).hexdigest()}_t"
 
 
-def _only_a_person_settles(hit: dict) -> bool:
-    """A protected rule or a prohibition of the exact action, in any place it was judged.
-
-    The submitting agent runs the follow-up judge, so its reading never lifts one of these.
-    Without screening nobody knows whether it is one.
-    """
-    return any(
-        not (steps := context["screening"])
-        or steps["protected"] != "none"
-        or steps["prohibits_exact_action"]
-        for context in hit["contexts"].values()
-    )
-
-
 def _settlement_items(reg: Registry, payload: dict, answers: dict) -> dict:
     """The follow-up tasks: where each one's words are, and which newer decisions it may cite."""
     if not payload.get("same_ticket") or _base_open_count(payload, answers):
@@ -1178,8 +1141,8 @@ def _settlement_items(reg: Registry, payload: dict, answers: dict) -> dict:
     hits, _, _ = _comparison_findings(payload, answers)
     tasks = {}
     for hit in hits:
-        if _only_a_person_settles(hit) or _screened(reg, payload, hit).action == "note":
-            continue  # The judge may not settle it, or it holds nothing.
+        if _screened(reg, payload, hit).action == "note":
+            continue  # It holds nothing.
         older = dates.get(hit["existing_id"])
         if older is None or not (hit["text_clause"].strip() and hit["existing_clause"].strip()):
             continue
@@ -1262,11 +1225,9 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
     if not unscoped and (absent := payload.get("scope", "no_ticket")):
         unscoped = {absent}
     # A job of an earlier release does not say. It compared everything, so the switch decides.
-    strict = payload.get("strict", decision_checks.on() and not payload.get("override"))
-    if strict:
-        reasons |= unscoped
-    if payload.get("override_ended"):
-        reasons.add("override_ended")
+    strict = payload.get("strict", decision_checks.on())
+    # A check that never compared the text with the request is not complete.
+    reasons |= unscoped
 
     cited = []
     for work_id, _ in _sentence_items(payload):
@@ -1297,7 +1258,7 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
         ]
         if outcome.action == "note":
             notes.append(row)
-        elif settlements and all(evidence) and not _only_a_person_settles(hit):
+        elif settlements and all(evidence):
             supporting_ids = dict.fromkeys(key for ids in evidence for key in ids)
             result.setdefault("settled", []).append(
                 {**_finding_row(hit), "settled_by": list(supporting_ids)}
@@ -1350,14 +1311,12 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
     result["left_out"] = payload.get("left_out", 0)
     # The switch chose what to compare at the start and what a clash means at the end.
     result["checks_on"] = payload.get("checks_on", True) and decision_checks.on()
-    result["override"] = payload.get("override", False)
     logger.info(
-        "text check session=%s ticket=%s checked=%d left_out=%d override=%s findings=%s notes=%s",
+        "text check session=%s ticket=%s checked=%d left_out=%d findings=%s notes=%s",
         session,
         ticket,
         result["checked"],
         result["left_out"],
-        result["override"],
         [(hit["decision_id"], hit["step"]) for hit in result["contradictions"]],
         [(note["decision_id"], note["step"]) for note in result["notes"]],
     )
@@ -1380,4 +1339,4 @@ def _screened(reg: Registry, payload: dict, hit: dict) -> screening.Outcome:
         payload.get("person", ""),
         payload.get("ticket", ""),
     )
-    return _worst(hit, override=payload.get("override", False), **said)
+    return _worst(hit, **said)

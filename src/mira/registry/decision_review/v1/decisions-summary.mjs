@@ -91,20 +91,23 @@ function isNewBehavior(row) {
 }
 
 // New behavior stops the merge only while the checks are on.
-function additionStops(row) {
-  return CHECKS_ON && row.passed !== true;
+function additionStops() {
+  return CHECKS_ON;
 }
 
 // Whether the reviewer's steps say that this conflict stops the merge. A row without them
-// is a note, unless the checks are on. `passed`: the owner let it through, which never
-// covers a protected rule, or with the checks on a row without valid steps.
+// is a note, unless the checks are on. With them on, a real, large conflict stops it too, and
+// a small one is a note. `passed`: the owner accepted these words, which never covers a
+// protected rule, or with the checks on a row without valid steps.
 function stops(row) {
   const steps = field(row.screening);
   if (CHECKS_ON && !validSteps(steps)) return true;
   const real =
     steps.same_subject === true && steps.standing_rule === true && steps.both_hold === false;
-  if (real && PROTECTED.has(steps.protected)) return true;
-  return row.passed !== true && (CHECKS_ON || (real && steps.prohibits_exact_action === true));
+  if (!real) return false;
+  if (PROTECTED.has(steps.protected)) return true;
+  if (row.passed === true) return false;
+  return steps.prohibits_exact_action === true || (CHECKS_ON && steps.stakes.length > 0);
 }
 
 function validSteps(steps) {
@@ -177,7 +180,7 @@ function mergeAddition(notes, row) {
     if (note.key === key) {
       if (near && !note.closest.includes(near)) note.closest.push(near);
       note.chooser = betterChooser(note.chooser, additionChooser(row));
-      if (additionStops(row) && !note.stops) {
+      if (additionStops() && !note.stops) {
         note.stops = true;
         note.place = clean(row.file_anchor);
       }
@@ -186,7 +189,7 @@ function mergeAddition(notes, row) {
   }
   notes.push({
     key, behavior: change, chooser: additionChooser(row), closest: near ? [near] : [],
-    place: clean(row.file_anchor), stops: additionStops(row),
+    place: clean(row.file_anchor), stops: additionStops(),
   });
 }
 

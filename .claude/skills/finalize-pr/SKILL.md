@@ -92,7 +92,9 @@ Each round:
    that starts with `🤖`. Follow the citation rule under "Severities" in the
    [gate reference](../ship-pr/references/kory-source-gate.md). Then request the re-review with
    Kory Source's `request_review` MCP tool or a separate PR comment that says only
-   `@kory-source re-review`. Do not ask for another reviewer.
+   `@kory-source re-review`. Do not ask for another reviewer. When every finding of a round is
+   a kept deviation, there is no batch to push: post the first citation as its own comment on
+   the current head, each further one the same way, then request the re-review.
 6. **Wait with `<ship-pr>/scripts/wait-for-pr-feedback.sh <n>`** in the background. How to
    start it and what each verdict means: [Waiting on a PR](../ship-pr/references/ci-wait.md).
    `waiting-for-kory` means request the review once for that head, start the waiter again

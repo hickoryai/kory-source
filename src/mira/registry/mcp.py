@@ -35,7 +35,6 @@ from mira.db import naming
 from mira.registry import (
     agent_network,
     call_timing,
-    check_override,
     compact_results,
     guidance,
     jev,
@@ -592,16 +591,6 @@ TOOLS = [
         ["session"],
     ),
     _tool(
-        "override_decision_checks",
-        "The owner's switch that lets their own work past every decision check, in force at once "
-        "until they turn it back on. Set on only when the owner asked for exactly that in this "
-        "session: the gateway must forward their typed message. minutes turns the checks back on "
-        "by itself. Without on, returns the switch and its recorded uses. Production data "
-        "approval, access control and secrets stay enforced.",
-        {"on": _BOOL, "minutes": {"type": "integer", "minimum": 1}},
-        [],
-    ),
-    _tool(
         "conflict_prompt_counts",
         "How many conflict-judge prompts have run, per session, and the keep / supersede / "
         "defer split of answers recorded so far.",
@@ -675,8 +664,7 @@ TOOLS = [
 _CHECKS_ON = {
     "check_text_decisions": (
         "Check a ticket or plan against every live decision and recorded statement of the "
-        "verified session's owner that the caller may read, from any session. While the owner's "
-        "own override is active, only protected rules are findings: read override. "
+        "verified session's owner that the caller may read, from any session. "
         "Pass ticket (such "
         "as ENG-123) to also report work that the owner's records on that ticket and the tickets "
         "above it do not ask for, as relation unrequested. For text not filed yet, pass the "
@@ -1295,21 +1283,6 @@ async def _call_tool(
             reg.session_conflicts,
             str(args.get("session") or ""),
             access,
-            check_override.person_of(actor),
-        )
-    if name == "override_decision_checks":
-        if "on" not in args:
-            person = check_override.person_of(actor)
-            return await _on_thread(check_override.state, reg.db, person)
-        return await _on_thread(
-            functools.partial(
-                check_override.set_in_chat,
-                reg.db,
-                args["on"],
-                actor,
-                evidence,
-                minutes=args.get("minutes"),
-            )
         )
     if name == "conflict_prompt_counts":
         return await _on_thread(reg.conflict_prompt_counts)

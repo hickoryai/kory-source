@@ -157,7 +157,7 @@ starting work never need it, and nothing waits for it. `kind` accepts `ticket` a
 session's owner made or said, from any session, that the caller may read. That
 includes statements imported from session transcripts. An agent's record never
 counts. A new session with no messages of its own gets the same check. By default every such
-decision is compared, also while the owner's own switch is on. With
+decision is compared. With
 [`KORY_SOURCE_DECISION_CHECKS=off`](decision-checks-on.md) in the server the 24 closest are
 compared: those that share the most words with the text, then the newest. `left_out` counts the
 others, and `checks_on` says which of the two it was.
@@ -219,7 +219,7 @@ production data approval, access control or secrets, or an explicit prohibition 
 action: only a person settles those.
 
 A completed job has an empty `pending_work` array and a `decision_check` of
-`{status, reason, reasons, total, checked, complete, chain_trusted, contradictions, agent_requirements, settled, notes, scope, left_out, override, checks_on}`.
+`{status, reason, reasons, total, checked, complete, chain_trusted, contradictions, agent_requirements, settled, notes, scope, left_out, checks_on}`.
 `reasons` lists everything that left the check incomplete, and `reason` is the first of them.
 `total` counts the selected decisions. While work is
 pending, `decision_check` is null. Invalid session evidence on submission
@@ -247,13 +247,11 @@ No portion of the text is discarded. `checked` counts decisions
 with a valid verdict for every required comparison. `status` is `ran`, and
 `complete` true, only when `checked` equals a `total` above zero and every
 [agent record](#agent-records-cited-as-requirements) was judged. The
-[scope comparison](#work-the-owner-did-not-ask-for) has its own status, which by default counts too. When the owner has no
+[scope comparison](#work-the-owner-did-not-ask-for) has its own status, which counts too. When the owner has no
 record the caller may read, the check ends as `not_run` with reason
 `no_owner_decisions`, at once unless the text names an agent's record to judge.
 Failed comparisons yield `not_run` and keep any contradictions already found. The
 reason is `judge_timeout` for a reported timeout and `judge_error` for any other failure.
-A check that started under the owner's switch and ends after it was turned off is `not_run`
-with reason `override_ended`: some comparisons were never made, so run it again.
 
 The prompts carry each decision's exact stored words, whoever typed them and
 whether or not that is known. Only the verified caller, person and session that
@@ -268,8 +266,9 @@ Each contradiction contains `decision_id`, `relation` (`narrows`, `widens` or
 `source_url`, `action`, `step`, `conflict_id` and `answer`. Quotes must appear in the corresponding
 prompt statement and follow the registry's wording privacy rules.
 
-By default every conflict that nobody settled is in `contradictions` with `action` `stop`, and
-so is work nobody asked for, with relation `unrequested`. With the checks off, `contradictions`
+By default every real, large conflict that nobody settled is in `contradictions` with `action`
+`stop`, and so is work nobody asked for, with relation `unrequested`. A conflict that is small or
+about something else is in `notes`. With the checks off, `contradictions`
 holds only what is worth a person's time: `action` is `ask` for a large conflict, or `stop` for
 a protected rule or an explicit prohibition. Everything else is in `notes`. A note has
 `decision_id`, `relation`, `text_clause` and the `step` that settled it, and quotes no decision. See
@@ -322,8 +321,7 @@ dropped and `scope.status` is `not_run`.
 
 `scope` is `{status, reason, tickets}`. `tickets` lists the ticket and those above
 it that were read. When `scope.status` is `not_run`, this comparison did not run. That is not
-a pass of the scope. By default the check is then `not_run` too, with the same reason. With the
-checks off it does not change `status` or `complete`. When it cannot start, `scope.reason` is
+a pass of the scope. The check is then `not_run` too, with the same reason. When it cannot start, `scope.reason` is
 one of:
 
 - `no_ticket`: the call named no ticket.

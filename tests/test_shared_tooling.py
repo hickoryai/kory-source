@@ -239,7 +239,7 @@ class Session:
 
 
 class Checked(Session):
-    """A session with the default, the decision checks on: a turn is held once."""
+    """A session with the default, the decision checks on."""
 
     switch: dict[str, str] = {}
 
@@ -2369,9 +2369,8 @@ def test_not_claims(saved_rules, reply):
     assert not saved_rules.claims_saved_rule(reply)
 
 
-@pytest.mark.parametrize("hold", [False, True])
-def test_the_note_is_not_itself_a_claim(saved_rules, hold):
-    text = saved_rules._message(["/m/rule.md"], True, hold)
+def test_the_note_is_not_itself_a_claim(saved_rules):
+    text = saved_rules._message(["/m/rule.md"], True)
     assert not saved_rules.claims_saved_rule(text.replace("Kory Source", "the registry"))
 
 

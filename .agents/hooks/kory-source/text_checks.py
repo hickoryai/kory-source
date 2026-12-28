@@ -1,13 +1,13 @@
-"""Refuse to offer or file a plan or ticket that Kory Source has not checked.
+"""Refuse to offer or file a plan or ticket in which a Kory Source check found a conflict.
 
-Four actions are held until every text in them has a clean check in this
-session: a question that offers ``Create EPIC``, a ``createEpic`` request, a
+Four actions are looked at: a question that offers ``Create EPIC``, a ``createEpic`` request, a
 request to the agent tickets route, and an issue the Linear CLI creates. The
 check is the agent's own ``check_text_decisions`` call, read from its result.
 
-A check that compared every decision and found no conflict holds nothing, also when it could
-not mark the text checked: the log gets one line, and nobody is asked. A text with no such check goes on only
-when the owner saw all of it, marked as not checked, and picked the option that files it.
+Only a finding holds a text. A gap never does: a check that is down, refused, unfinished or
+not possible lets the text go on, and the log gets one line. The hook asks once for a check of a
+text for which none was started. The same action then goes on without one. A question that shows
+a text as not checked still counts when the owner picks the option that files it.
 
 A worker's plan report is held too, when its ``Plan check:`` line is missing, gives no
 reason for ``not checked``, or is not what the check said. A true ``findings`` or ``not
@@ -126,21 +126,13 @@ HOW_TO_CHECK = (
     "change to the text needs a new check."
 )
 HOW_TO_GO_ON = (
-    "If its `checks_on` is false, do not repeat it: tell the person that Kory Source runs with its "
-    "decision checks off while these hooks have them on, and that `KORY_SOURCE_DECISION_CHECKS` "
-    "needs the same value in both. If it lists `notes` and has no `checks_on`, do not repeat it "
-    "either: tell the person that Kory Source did not confirm that its decision checks are on, and "
-    "needs an update. Otherwise, when the check compared every decision and found no conflict, go "
-    "on at once, also if it could not mark the text checked. That needs no question: the hook "
-    "writes down that the text was not checked. If its `reason` is `no_owner_decisions`, do not "
-    "repeat it: tell the person that Kory Source found no recorded decision of theirs. If it "
-    "missed decisions for any other reason, run it again, also when it counts zero. If the tool is "
-    "missing or keeps failing, tell the person that the decision checks are switched on where Kory "
-    "Source does not answer."
+    "The hook asks for this only once for each text. If the check is missing, fails or does not "
+    "finish, do the same again without it and ask nobody: the text goes on, and the hook logs that "
+    "it was not checked. Only a conflict that a check found stops it."
 )
 NO_PICK = (
     "This CLI does not give its hooks the owner's answer, so a pick on a question files nothing "
-    "here. An older build also hides the check's result. File it from Claude Code then."
+    "here. The text needs no pick: file it without a question, also when it could not be checked."
 )
 
 
@@ -310,8 +302,8 @@ def _over(result: dict) -> bool:
     """Whether the check compared every decision and named no finding, clean or not.
 
     A check that was refused, timed out or lost a judge may have missed a rule, so it is not over.
-    Neither is one that left decisions out, whose override ended before it did, or that a server
-    made with its checks off: there a contradiction can be a note.
+    Neither is one that left decisions out, or that a server made with its checks off: there a
+    contradiction can be a note.
     """
     check = result.get("decision_check")
     if not isinstance(check, dict):
@@ -323,7 +315,7 @@ def _over(result: dict) -> bool:
         scope.get("reason") if isinstance(scope, dict) else None,
     ]
     return (
-        not any(str(reason or "").startswith(("judge_", "override_ended")) for reason in why)
+        not any(str(reason or "").startswith("judge_") for reason in why)
         and not check.get("left_out")
         and _made_with_checks_on(check)
         and check.get("contradictions") == []
@@ -362,15 +354,28 @@ def after_tool(payload: Payload, cwd: str, holds: bool = True) -> str | None:
     # Any other tool can return anything, so only the client's question tool counts.
     if payload.tool.lower() in _ASKERS and (texts := _picked(payload)):
         with _open(payload.session) as session:
-            picked = session.setdefault("picked", [])
-            keys = [f"{kind}:{digest(text)}" for kind, text in texts]
-            picked += [key for key in keys if key not in picked]
+            _add(session, "picked", [f"{kind}:{digest(text)}" for kind, text in texts])
     return None
+
+
+def _note_started(payload: Payload, tool: str, given: dict) -> None:
+    """A check that failed to start is a gap, so the hook does not ask for another one."""
+    text = given.get("text")
+    if tool == "check_text_decisions" and isinstance(text, str) and text.strip():
+        kind = str(given.get("kind") or "plan").strip().lower()
+        with _open(payload.session) as session:
+            _add(session, "asked", [f"{kind}:{digest(text)}"])
+
+
+def _add(session: dict, name: str, keys: list[str]) -> None:
+    known = session.setdefault(name, [])
+    known += [key for key in dict.fromkeys(keys) if key not in known]
 
 
 def _note_check(payload: Payload, tool: str, given: dict) -> None:
     result = None if payload.data.get("error") else _result(payload, payload.result)
     if result is None:
+        _note_started(payload, tool, given)
         return
     job = result.get("id")
     job = job if isinstance(job, str) and _JOB.fullmatch(job) else None
@@ -849,7 +854,7 @@ def _blocks(field: str) -> list[tuple[str, str, str]]:
         forms = [text]
         if not shown.ended and (rest := _without_notes(text)) != text:
             forms.append(rest)
-        if text and shown.kind == "ticket":
+        if shown.kind == "ticket":
             forms = [ticket_text(name, form) for form in forms]
         found += [(name, form, shown.kind) for form in forms]
     return found
@@ -1387,51 +1392,76 @@ def _finding(row: list, text: str) -> str:
     return f"  - {ours} {relation} the decision {decision}."
 
 
-def _refusal(action: str, open_texts: list[tuple[str, str, dict]], client: str) -> str:
-    lines = [f"{action} is refused. Kory Source has no clean check of this exact text here:"]
-    failed = False
+def _refusal(action: str, open_texts: list[tuple[str, str, dict]]) -> str:
+    failed = any(check for _, _, check in open_texts)
+    why = "A Kory Source check found a problem" if failed else "No Kory Source check was started"
+    lines = [f"{action} is refused. {why}:"]
     for name, text, check in open_texts:
-        bad = check.get("verdict") == "failed"
-        failed = failed or bad
-        lines.append(f"- {name}: {'the check found a problem' if bad else 'not checked'}")
+        lines.append(f"- {name}: {'the check found a problem' if check else 'not checked'}")
         lines += [_finding(row, text) for row in check.get("found", [])[:_FINDINGS]]
     if failed:
         lines.append(
             "Read each named decision. Fix the text and check it again, or ask the owner one "
             "question that names both sides. That question must not offer `Create EPIC`."
         )
-    if len(open_texts) > sum(c.get("verdict") == "failed" for _, _, c in open_texts):
-        lines += [HOW_TO_CHECK, HOW_TO_GO_ON, *([NO_PICK] if client == "kory" else [])]
+    if not all(check for _, _, check in open_texts):
+        lines += [HOW_TO_CHECK, HOW_TO_GO_ON]
     return "\n".join(lines)
 
 
-def _open_texts(payload: Payload, texts: list, picks: bool, plan: bool = True) -> list:
-    """The texts that may not go on, each with its last check as a plan or as a ticket."""
+def _found(payload: Payload, texts: list, kind: str) -> list:
+    """The texts in which the last check as this ``kind`` found a problem, each with that check."""
     if not payload.session:
-        return [(row[0], row[1], {}) for row in texts]
+        return []
     with _open(payload.session) as session:
-        checks, picked = session.get("checks", {}), session.get("picked", [])
-    found, unmarked = [], []
-    kind = "plan" if plan else "ticket"
+        checks = session.get("checks", {})
+    return [row for row in _with_checks(checks, texts, kind) if row[2].get("verdict") == "failed"]
+
+
+def _with_checks(checks: dict, texts: list, kind: str) -> list[tuple[str, str, dict]]:
+    """Each text with the check that speaks for it: a finding first, then a clean one."""
+    rows = []
     for name, text, *parent in texts:
-        forms = _forms(text) if plan else [text]  # A ticket's title is part of its text.
-        known = _about(checks, forms, kind, *parent)
-        bad = next((check for check in known if check.get("verdict") == "failed"), None)
-        if bad is None and any(check.get("verdict") == "clean" for check in known):
-            continue
-        if bad is None and picks and any(f"{kind}:{digest(form)}" in picked for form in forms):
-            continue
-        if bad is None and known and all(check.get("compared_all") for check in known):
-            unmarked.append((text, known[0]["counts"]))
-            continue
-        found.append((name, text, bad or {}))
-    if picks and not found:
-        for text, (checked, total) in unmarked:
-            of = f"{checked} of {total} decisions compared"
-            note = f"The {kind} {digest(text)[:12]} went on not checked: {of}, no finding."
-            with contextlib.suppress(OSError):  # The text may go on without its note.
-                log(payload, "text_checks", note)
-    return found
+        known = _about(checks, _forms(text) if kind == "plan" else [text], kind, *parent)
+        order = {"failed": 0, "clean": 1}
+        best = min(known, key=lambda check: order.get(check.get("verdict"), 2), default={})
+        rows.append((name, text, best))
+    return rows
+
+
+def _open_texts(payload: Payload, texts: list, kind: str) -> list[tuple[str, str, dict]]:
+    """The texts that may not go on: each with a finding, and one to check that never was.
+
+    The hook asks for a check of a text once. After that, and after any check that did not
+    finish, the text goes on with a line in the log.
+    """
+    if not payload.session:
+        return []  # Nothing can remember a check or that the hook asked for one.
+    gaps, open_texts = [], []
+    with _open(payload.session) as session:
+        picked, asked = session.get("picked", []), session.get("asked", [])
+        for name, text, check in _with_checks(session.get("checks", {}), texts, kind):
+            keys = [f"{kind}:{digest(f)}" for f in (_forms(text) if kind == "plan" else [text])]
+            # A pick saved by an earlier release names no kind.
+            old = [key.partition(":")[2] for key in keys]
+            verdict = check.get("verdict")
+            if verdict == "failed":
+                open_texts.append((name, text, check))
+            elif verdict == "clean" or {*keys, *old} & set(picked):
+                continue
+            elif check or set(keys) & set(asked):
+                gaps.append((text, check))
+            else:
+                open_texts.append((name, text, {}))
+                _add(session, "asked", keys)
+    for text, check in gaps if not open_texts else []:
+        how = "no finished check"
+        if check.get("compared_all"):
+            how = "{} of {} decisions compared, no finding".format(*check["counts"])
+        note = f"The {kind} {digest(text)[:12]} went on not checked: {how}."
+        with contextlib.suppress(OSError):  # The text may go on without its note.
+            log(payload, "text_checks", note)
+    return open_texts
 
 
 def _needs_no_question(payload: Payload, asked: list[Question]) -> bool:
@@ -1491,9 +1521,14 @@ def _check_questions(payload: Payload) -> str | None:
     if showing:
         if payload.client == "kory":
             return f"{action} is refused. {NO_PICK}"
-        shown = [block[:2] for question in showing for block in question.shown]
-        if bad := [row for row in _open_texts(payload, shown, False) if row[2]]:
-            return _refusal(action, bad, payload.client)
+        blocks = [block for question in showing for block in question.shown]
+        bad = [
+            row
+            for of in ("plan", "ticket")
+            for row in _found(payload, [block[:2] for block in blocks if block[2] == of], of)
+        ]
+        if bad:
+            return _refusal(action, bad)
         if not offering and _needs_no_question(payload, showing):
             return (
                 f"{action} is refused, because nobody has to answer it. The check of this text is "
@@ -1536,8 +1571,8 @@ def _check_offer(payload: Payload, question: Question, action: str, only: bool) 
         )
     keys = {digest(text) for _, text, kind in shown if kind == "plan"}
     plans = [row for row in plans if not keys & set(map(digest, _forms(row[1])))]
-    if left := _open_texts(payload, plans, True):
-        return _refusal(action, left, payload.client)
+    if left := _open_texts(payload, plans, "plan"):
+        return _refusal(action, left)
     return None
 
 
@@ -1557,9 +1592,9 @@ def refuse(payload: Payload, cwd: str) -> str | None:
             "`curl -d @<file>` or `linear issue create --title <title> --description-file <file>`. "
             f"{HOW_TO_CHECK}"
         )
-    if left := _open_texts(payload, texts, True, plan=False):
+    if left := _open_texts(payload, texts, "ticket"):
         rows = [(f"ticket {name!r}", text, check) for name, text, check in left]
-        reason = _refusal("This ticket filing", rows, payload.client)
+        reason = _refusal("This ticket filing", rows)
         if "curl" in command and re.search(r"[$`]", command):
             reason += "\nIf the request files no ticket, write the URL out in full."
         return reason

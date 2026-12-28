@@ -6,8 +6,8 @@ and file the ticket at once.
 
 ## Check the plan before the offer
 
-A shared hook refuses a `Create EPIC` offer until a Kory Source check of the exact
-plan text compared every decision and found nothing. Check each ticket text the same way before you file it.
+A shared hook refuses a `Create EPIC` offer when a Kory Source check of the exact
+plan text found a conflict. For a text with no check it refuses once, so that you start one. Check each ticket text the same way before you file it.
 
 1. Write the plan to a Markdown file. Name its full path in the handoff question,
    so the hook reads the same text the check read.
@@ -21,14 +21,10 @@ plan text compared every decision and found nothing. Check each ticket text the 
    never a pass.
 4. On a finding, fix the text and check it again, or ask the person a question
    that names both sides. That question does not offer `Create EPIC`.
-5. If the check compared every decision and found no conflict but is not clean, go
-   on: offer the plan and file the tickets. Never ask the person whether to file
-   without a clean check. The hook logs that the text was not checked. If its
-   `reason` is `no_owner_decisions`, do not repeat it: tell the person that Kory
-   Source found no recorded decision of theirs. If it missed decisions for any other
-   reason, run it again, also when it counts zero. If the tool is missing or keeps
-   failing, tell the person that the checks are switched on where Kory Source does
-   not answer.
+5. A gap never holds the work. If the tool is missing, or the check fails, is refused or
+   does not finish, go on: offer the plan and file the tickets. Say in your reply that
+   the text was not checked and why. Never ask the person whether to file without a clean
+   check. The hook logs it. Only a conflict that a check found stops the text.
 
 ## Check your own plan
 
@@ -72,6 +68,7 @@ report. Correct the report and send it again. It sends a true `findings` or
 
 Call `check_text_decisions` with `kind: "ticket"`, `ticket` set to the ticket it belongs
 to, and the title, a blank line and the body as `text`. The hook refuses
-`linear issue create`, and a create mutation through `linear api`, until a check of that
-exact text compared every decision and found nothing. Put a long body in a file first and pass `--description-file` in a
+`linear issue create`, and a create mutation through `linear api`, when a check of that
+exact text found a conflict, and once when no check was started. A gap holds nothing, as step 5
+of the first section says. Put a long body in a file first and pass `--description-file` in a
 separate command.

@@ -1,6 +1,6 @@
-"""The decision checks with the switch on: every conflict holds the work, as before it.
+"""The decision checks with the switch on: a real, large conflict holds the work.
 
-The rest of the suite tests the default, off. ``test_shared_text_checks_on.py`` has the hooks.
+The rest of the suite runs with it off. ``test_shared_text_checks_on.py`` has the hooks.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from mira.llm.prompts.review import build_review_prompt, build_security_review_p
 from mira.llm.response_parser import convert_to_review_comments, parse_llm_response
 from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, submit_review_tool
 from mira.models import FileChangeType, FileDiff, HunkInfo
-from mira.registry import check_override, screening
+from mira.registry import screening
 from mira.registry.guidance import review_instructions
 from mira.registry.mcp import _tools
 from mira.registry.review_decisions import _apply_owner, format_decisions, required_comments
@@ -34,6 +34,7 @@ from tests.test_registry_text_check import (  # noqa: F401
     CHILD,
     EXTRAS,
     MATCHING,
+    OTHER,
     OWNER,
     REQUEST,
     addition,
@@ -53,7 +54,12 @@ from tests.test_registry_text_check import (  # noqa: F401
 from tests.test_required_decisions import DECISION, PILOT, _review, _row, _unrequested
 
 SWITCH = "KORY_SOURCE_DECISION_CHECKS"
-STEPS = [LARGE, SMALL, PROHIBITION, ACCESS_RULE, {**SMALL, "same_subject": False}]
+NOTES = [
+    SMALL,
+    {**PROHIBITION, "same_subject": False},
+    {**LARGE, "standing_rule": False},
+    {**ACCESS_RULE, "both_hold": True},
+]
 
 
 @pytest.fixture(autouse=True)
@@ -74,20 +80,36 @@ def test_only_off_turns_the_checks_off(monkeypatch, value, expected):
     assert decision_checks.on() is expected
 
 
-@pytest.mark.parametrize("steps", [*STEPS, None])
-def test_every_conflict_stops_until_it_is_settled(steps):
-    protected = bool(steps) and steps is ACCESS_RULE
+@pytest.mark.parametrize("steps", [LARGE, PROHIBITION, ACCESS_RULE, None])
+def test_a_real_or_unscreened_conflict_stops_until_it_is_settled(steps):
+    protected = steps is ACCESS_RULE
     assert screening.screen(steps).action == "stop"
     for answer in ("keep", "defer"):
         assert screening.screen(steps, answer=answer, related=answer).action == "stop"
-    assert screening.screen(steps, replaced=True).action == "stop" or protected
-    # The two ways past it never cover a protected rule.
-    assert (screening.screen(steps, answer="supersede").action == "stop") is protected
-    assert (screening.screen(steps, override=True).action == "stop") is protected
+    assert screening.screen(steps, replaced=True).action == "stop"
+    # Accepting the words never covers a protected rule, or a conflict nobody screened.
+    held = protected or steps is None
+    assert (screening.screen(steps, answer="supersede").action == "stop") is held
 
 
-@pytest.mark.parametrize("steps", STEPS)
-async def test_a_small_conflict_of_a_record_blocks_push(gate, seat, steps):  # noqa: F811
+@pytest.mark.parametrize("steps", NOTES)
+def test_a_small_or_unrelated_conflict_is_a_note(steps):
+    """dec_da1b8c5d79b9: with the checks on too."""
+    assert screening.screen(steps).action == "note"
+
+
+@pytest.mark.parametrize("steps", NOTES)
+async def test_a_small_conflict_of_a_record_blocks_no_push(gate, seat, steps):  # noqa: F811
+    seat.steps = steps
+    await _approve(gate)
+    out = await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
+    assert out.get("conflicts", []) == []
+    held = gate.session_conflicts("sess-a")
+    assert (held["unresolved"], held["conflicts"]) == (False, [])
+
+
+@pytest.mark.parametrize("steps", [LARGE, PROHIBITION, ACCESS_RULE])
+async def test_a_real_conflict_of_a_record_blocks_push(gate, seat, steps):  # noqa: F811
     seat.steps = steps
     await _approve(gate)
     out = await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
@@ -110,7 +132,7 @@ async def test_a_conflict_linked_while_the_checks_were_off_blocks(gate, seat, mo
 
 
 @pytest.mark.parametrize(
-    ("steps", "stopped"), [(SMALL, False), (LARGE, False), (ACCESS_RULE, True)]
+    ("steps", "stopped"), [(LARGE, False), (PROHIBITION, True), (ACCESS_RULE, True)]
 )
 async def test_turning_the_checks_off_releases_what_only_they_held(
     gate,  # noqa: F811
@@ -127,15 +149,15 @@ async def test_turning_the_checks_off_releases_what_only_they_held(
     assert gate.session_conflicts("sess-a")["unresolved"] is stopped
 
 
-async def test_a_conflict_from_before_the_upgrade_waits_for_screening(gate, seat):  # noqa: F811
+async def test_a_conflict_from_before_the_upgrade_blocks_until_it_is_screened(gate, seat):  # noqa: F811
     seat.steps = ACCESS_RULE
     await _approve(gate)
     await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
     assert gate.session_conflicts("sess-a")["unresolved"] is True
     gate.db.execute("DELETE FROM registry_conflict_screens")
     held = gate.session_conflicts("sess-a")
-    assert held["unresolved"] is False
-    assert [(c["action"], c["step"]) for c in held["conflicts"]] == [("ask", "not_screened")]
+    assert held["unresolved"] is True
+    assert [(c["action"], c["step"]) for c in held["conflicts"]] == [("stop", "not_screened")]
 
 
 @pytest.mark.parametrize("switch", ["on", "off"])
@@ -182,16 +204,6 @@ async def test_an_answered_conflict_that_still_holds_says_so(reg):  # noqa: F811
     assert (again["action"], again["answer"]) == ("stop", "defer")
 
 
-async def test_the_override_lets_a_screened_conflict_pass(gate, seat, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(gate, "_works_for", lambda *_: True)
-    check_override.set_switch(gate.db, True, OWNER.sub, "dashboard")
-    seat.steps = LARGE
-    await _approve(gate)
-    await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
-    assert gate.session_conflicts("sess-a")["unresolved"] is True
-    assert gate.session_conflicts("sess-a", person=OWNER.sub)["unresolved"] is False
-
-
 async def test_a_text_is_compared_with_every_decision(reg):  # noqa: F811
     unrelated = [await record(reg, body=f"Paint door {n} green.") for n in range(40)]
     rule = await record(reg, body="Never delete backups after one day.")
@@ -202,10 +214,10 @@ async def test_a_text_is_compared_with_every_decision(reg):  # noqa: F811
     seen = {key for item in items for key in prompt(item)["decisions"]}
     assert seen == {rule, *unrelated}
     clause = "Never delete backups after one day."
-    small = reverse(existing=clause) | {"screening": SMALL}
+    found = reverse(existing=clause) | {"screening": LARGE}
     answers = [
         respond(
-            i, {k: small if k == rule else {"relation": "none"} for k in prompt(i)["decisions"]}
+            i, {k: found if k == rule else {"relation": "none"} for k in prompt(i)["decisions"]}
         )
         for i in items
     ]
@@ -258,22 +270,9 @@ async def test_a_job_from_before_the_upgrade_follows_the_switch(tree, monkeypatc
     assert len(check["contradictions"]) == (switch == "on")
 
 
-async def test_the_owners_override_still_compares_every_decision(reg):  # noqa: F811
-    for n in range(30):
-        await record(reg, body=f"Paint door {n} green.")
-    rule = await record(reg)
-    check_override.set_switch(reg.db, True, OWNER.sub, "dashboard")
-    job = start(reg)
-    [item] = job["pending_work"]
-    shown = prompt(item)["decisions"]
-    assert rule in shown and len(shown) == 31
-    answers = {**dict.fromkeys(shown, {"relation": "none"}), rule: reverse()}
-    check = complete(reg, job, [respond(item, answers)])["decision_check"]
-    assert (check["contradictions"], check["complete"], check["left_out"]) == ([], True, 0)
-
-
 def test_each_unapproved_change_of_a_review_is_a_blocker():
-    rows = [{**_row(PILOT[0], DECISION), "screening": SMALL}, _unrequested(PILOT[1])]
+    small = {**_row("Small.", "dec_small"), "screening": SMALL}
+    rows = [{**_row(PILOT[0], DECISION), "screening": LARGE}, small, _unrequested(PILOT[1])]
     comments = required_comments(_review(*rows))
     assert [c.decision_id for c in comments] == [DECISION, ""]
     assert all(c.decision_required for c in comments)
@@ -284,25 +283,33 @@ def test_each_unapproved_change_of_a_review_is_a_blocker():
     assert required_comments(_review(_unrequested(PILOT[1], requested=True))) == []
 
 
-def test_the_owners_override_covers_their_pull_request(reg):  # noqa: F811
-    reg.db.execute(
-        "INSERT INTO registry_github_logins (person, github_login) VALUES (?, ?)",
-        (OWNER.sub, "pat"),
-    )
-    check_override.set_switch(reg.db, True, OWNER.sub, "dashboard")
+@pytest.mark.parametrize("switch", ["on", "off"])
+def test_an_accepted_conflict_passes_only_that_persons_pull_request(reg, monkeypatch, switch):  # noqa: F811
+    monkeypatch.setenv(SWITCH, switch)
+    for person, login in ((OWNER.sub, "Pat-Example"), (OTHER.sub, "sam")):
+        reg.db.execute(
+            "INSERT INTO registry_github_logins (person, github_login) VALUES (?, ?)",
+            (person, login),
+        )
+    names = {"dec_first": PROHIBITION, "dec_access": ACCESS_RULE, "dec_bare": None}
     rows = [
-        {**_row("Small.", DECISION), "screening": SMALL},
-        {**_row("Access.", "dec_access"), "screening": ACCESS_RULE},
-        # Nothing says whether these two are protected rules.
-        {**_row("Bare.", "dec_bare"), "screening": None},
-        {**_row("Partial.", "dec_partial"), "screening": {**SMALL, "stakes": "money"}},
-        _unrequested(PILOT[1]),
+        {**_row(f"Change {n}.", key), "pr_clause": key, "screening": steps}
+        for n, (key, steps) in enumerate(names.items())
     ]
-    payload = _review(*rows)
-    meta = SimpleNamespace(author="pat", owner="example", repo="widget", number=7)
-    _apply_owner(payload, reg, meta)
-    left = [c.decision_id for c in required_comments(payload)]
-    assert left == ["dec_access", "dec_bare", "dec_partial"]
+    for row in rows:
+        said = (row["decision_id"], row["pr_clause"], "", OWNER.sub, "supersede", OWNER.sub, 1.0)
+        screening.settle(reg.db, *said)
+
+    def left(author):
+        payload = _review(*[dict(row) for row in rows], _unrequested(PILOT[1]))
+        meta = SimpleNamespace(author=author, owner="example", repo="widget", number=7)
+        _apply_owner(payload, reg, meta)
+        return [c.decision_id for c in required_comments(payload)]
+
+    # With the checks on, nothing says that the bare row is no protected rule.
+    more = ["dec_bare", ""] if switch == "on" else []
+    assert left("pat-example") == ["dec_access", *more]
+    assert left("sam") == left("unknown") == left("") == ["dec_first", "dec_access", *more]
 
 
 def test_a_reviewer_may_ask_for_a_persons_decision():

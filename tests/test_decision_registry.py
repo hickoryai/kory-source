@@ -1267,7 +1267,6 @@ def test_mcp_tools_and_put_decision(mcp_client, reg):
         "get_context",
         "resolve_conflict",
         "session_conflicts",
-        "override_decision_checks",
         "conflict_prompt_counts",
         "put_work",
         "link_work",
