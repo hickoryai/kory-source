@@ -307,8 +307,8 @@ write the client does not take within 10 seconds ends the stream.
 
 | Close code | Meaning | Client action |
 |------------|---------|---------------|
-| `4401` | The token expired, or [GitHub write access](decision-provenance.md#github-write-access) is due to be checked again. | Reconnect with a fresh token and the same lease. |
-| `4403` | The token cannot act for this session, or its caller needs GitHub write access and lacks it. The `error` frame says which. | Stop; check the token's `sub`, `owner` and `session`. |
+| `4401` | The token expired. | Reconnect with a fresh token and the same lease. |
+| `4403` | The token cannot act for this session, or its caller needs [GitHub write access](decision-provenance.md#github-write-access) and lacks it. The `error` frame says which. | Stop; check the token's `sub`, `owner` and `session`. |
 | `4409` | A newer registration replaced this lease. | Stop. This connection is obsolete. |
 | `4410` | The session ended (closed or expired). | Register the same address, then reconnect. |
 | `1013` | The database was busy, or GitHub could not be checked, while the stream opened. | Reconnect with the same token and lease. |
@@ -540,7 +540,7 @@ check-in. `headroom` is the optional account report in
 
 | Close code | Meaning | Client action |
 |------------|---------|---------------|
-| `4401` | The token expired, or GitHub write access is due to be checked again. | Reconnect with a fresh token. |
+| `4401` | The token expired. | Reconnect with a fresh token. |
 | `4403` | The token or secret cannot act for this workstation, or its caller needs GitHub write access and lacks it. | Stop; check the id, secret and the token's person. |
 | `4408` | No check-in for 60 seconds. | Reconnect and check in. |
 | `4409` | A newer connection replaced this one. | Stop. This connection is obsolete. |

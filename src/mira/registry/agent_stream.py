@@ -33,8 +33,8 @@ An open stream renews the session, so it stays live while connected.
 
 A caller whose token says it needs GitHub write access (``github_access.py``)
 and does not have it gets one ``error`` frame that says why, then 4403, or 1013
-when GitHub could not be checked. For that caller 4401 also means the access
-is due to be checked again.
+when GitHub could not be checked. The check runs when the stream opens; an open
+stream lasts until its token expires.
 """
 
 from __future__ import annotations
@@ -228,7 +228,7 @@ async def agent_stream(ws: WebSocket) -> None:
     session_id = ws.headers.get(SESSION_HEADER, "").strip()
     lease = ws.headers.get(LEASE_HEADER, "").strip()
     net = await asyncio.to_thread(lambda: get_network().for_streams())
-    token_exp = github_access.stream_deadline(actor, float(claims.get("exp") or 0))
+    token_exp = float(claims.get("exp") or 0)
 
     async def send(frame: dict) -> None:
         """One write, bounded by the write timeout and by the token's expiry."""

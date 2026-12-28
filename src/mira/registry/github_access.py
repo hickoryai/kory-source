@@ -80,8 +80,6 @@ class _Key:
 class _Answer:
     write: bool
     checked_at: float
-    # Set on an old answer reused after a failed lookup: when GitHub is asked again.
-    retry_at: float | None = None
 
 
 class WriteAccess:
@@ -118,12 +116,10 @@ class WriteAccess:
             await asyncio.wait({task}, timeout=None if needed else PATIENCE_SECONDS)
             if not task.done():
                 return None
-            answer, failed = self._answers.get(key), self._failed.get(key)
-            if failed is None:
-                return answer
+            answer = self._answers.get(key)
         if answer is None or self.clock() - answer.checked_at >= STALE_SECONDS:
             return None
-        return replace(answer, retry_at=failed + RETRY_SECONDS)
+        return answer
 
     async def _refresh(self, key: _Key) -> None:
         # Age counts from the question, so a slow reply is never kept too long.
@@ -241,20 +237,7 @@ def _granted(caller: GitHubCaller, repository: str, answer: _Answer, now: float)
     policy = current_policy()
     ends = policy.expires_at if policy is not None else 0.0
     until = min(ends, wall + answer.checked_at + STALE_SECONDS)
-    recheck = answer.retry_at or answer.checked_at + FRESH_SECONDS
-    return replace(
-        caller,
-        write_repository=repository,
-        write_until=until,
-        recheck_at=min(until, wall + recheck),
-    )
-
-
-def stream_deadline(actor: Actor, token_exp: float) -> float:
-    """When a stream must close so the caller reconnects and is checked again."""
-    if actor.github is None or not actor.github.required:
-        return token_exp
-    return min(token_exp, actor.github.recheck_at)
+    return replace(caller, write_repository=repository, write_until=until)
 
 
 async def refuse_stream(ws: WebSocket, exc: GitHubAccessRefused, seconds: float) -> None:

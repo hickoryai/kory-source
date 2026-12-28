@@ -36,7 +36,7 @@ from mira.registry.mcp import TOOLS
 from mira.registry.model import Actor, GitHubCaller
 from mira.registry.service import _write_key
 from tests import registry_policy as rp
-from tests.test_agent_network import source  # noqa: F401 - fixture
+from tests.test_agent_network import frames_until, register, source  # noqa: F401 - fixture
 
 REPO = "example/service"
 WRITER = {"github_id": 42, "github_login": "octo-writer"}
@@ -292,25 +292,6 @@ async def test_remembered_answers_are_bounded(github, monkeypatch):
     assert len(github.access._answers) == 3
 
 
-async def test_a_stream_is_checked_again_when_its_answer_is_due(github):
-    now = time.time()
-    assert github_access.stream_deadline(actor(), now + 9999) == now + 9999
-    marked = actor(required=True)
-    await admit(marked, history=False)
-    github.now += FRESH_SECONDS - 60
-    admitted = await admit(marked, history=False)
-    assert github_access.stream_deadline(admitted, now + 9999) == pytest.approx(now + 60, abs=5)
-    assert github_access.stream_deadline(admitted, now + 5) == now + 5
-    github.down = True
-    github.now += 60
-    admitted = await admit(marked, history=False)
-    retry = pytest.approx(now + RETRY_SECONDS, abs=5)
-    assert github_access.stream_deadline(admitted, now + 9999) == retry
-    github.now = 1000.0 + STALE_SECONDS - 5
-    admitted = await admit(marked, history=False)
-    assert admitted.github.recheck_at == admitted.github.write_until
-
-
 # ── the question GitHub is asked ─────────────────────────────────────
 
 
@@ -541,6 +522,18 @@ async def test_a_refused_stream_closes_when_its_message_cannot_be_sent(exc, code
 
     await github_access.refuse_stream(Stuck(), exc, 0.01)
     assert closed == [code]
+
+
+def test_an_open_stream_lasts_until_its_token_expires(source, github, signed):  # noqa: F811
+    token = signed(owner="person@example.com", **MARKED)
+    box = register(source, token, session_id="session-a")
+    with source.stream(token, box["session_id"], box["lease"]) as ws:
+        assert frames_until(ws, "ready")
+        github.write = False
+        github.now += FRESH_SECONDS
+        assert source.err(token, "find_agent_sessions") == no_write("octo-writer")
+        ws.send_json({"type": "ping"})
+        assert frames_until(ws, "pong")
 
 
 def test_scoped_gateway_tokens_accept_the_claims(signed):

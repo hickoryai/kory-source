@@ -214,8 +214,8 @@ only when GitHub returns the same numeric id.
   fails, the last answer holds until it is one hour old, and GitHub is asked
   again at most every 15 seconds for that account. A caller who can go on
   without the answer waits at most 3 seconds for it.
-- A stream opened by a marked caller closes with `4401` when its answer is due
-  to be checked again: at 10 minutes, or at the next retry while GitHub fails.
+- A stream is checked when it opens. It then stays open until its token expires,
+  also when the caller loses write access. Tool calls are checked each time.
 - After the repository is renamed or moved, update the setting. Until then
   GitHub counts as not checked.
 - Tools with their own rule keep it: the wording backfill tools still need a
