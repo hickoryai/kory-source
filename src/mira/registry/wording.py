@@ -626,7 +626,8 @@ def _spare_collector(state: _HandState) -> None:
     A full collection visits every word run of the index with the interpreter lock
     held, so every request waits: 0.25 s for 2 million runs on an idle machine, over a
     second on a busy one. Making a large answer can start one. The index has no
-    reference cycles and lives as long as the server, so a visit never frees anything. Reference counts still free it, and any run that later leaves it.
+    reference cycles and lives as long as the server, so a visit never frees anything.
+    Reference counts still free it, and any run that later leaves it.
 
     ``gc.freeze`` takes every object that exists now, so garbage goes first.
     """
