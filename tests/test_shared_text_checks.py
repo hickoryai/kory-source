@@ -1938,6 +1938,46 @@ def test_a_read_for_an_answered_recheck_clears_an_older_failure(reader):
     assert reader.denied(filing) is None
 
 
+@pytest.mark.parametrize("seen", ["read", "reply"])
+def test_a_read_after_the_answer_clears_what_the_same_check_saw_before_it(reader, seen):
+    """The clean reply had no room for its basis, so only the last read can tell."""
+    if seen == "read":
+        reader.submit(PLAN)
+        reader.read(PLAN, True, JOB)
+    else:
+        reader.submit(PLAN, reply("wrk_0_0", basis=KNOWN))
+    reader.read(PLAN, False, JOB)  # Not answered yet.
+    assert "found a problem" in reader.denied(reader.offer())
+    reader.finish(checked())
+    assert "found a problem" in reader.denied(reader.offer())
+    reader.read(PLAN, False, JOB)
+    assert reader.denied(reader.offer()) is None
+    # What the last read finds holds the text until a newer check.
+    reader.read(PLAN, True, JOB)
+    reader.read(PLAN, False, JOB)
+    assert "found a problem" in reader.denied(reader.offer())
+
+
+def test_a_check_call_with_no_job_does_not_replace_the_newest_check(reader):
+    reader.flag(PLAN)
+    reader.check(PLAN, SCOPE_ONLY, NEWER)
+    tool = reader._server_tool("check_text_decisions", {"text": PLAN, "ticket": "ENG-1"})
+    reader._finish(tool, {"state": "failed", "decision_check": None})
+    reader._finish(tool, {"state": "succeeded", "decision_check": SCOPE_ONLY})
+    assert "found a problem" in reader.denied(reader.offer())
+    reader.read(PLAN, False, NEWER)
+    assert reader.denied(reader.offer()) is None
+
+
+def test_a_refusal_says_how_to_name_a_parent_the_hook_cannot_tell(claude):
+    child = {"title": TITLE, "body": BODY}
+    claude.read(TICKET, True)
+    other = claude.denied(claude.post(child | {"parentId": "0b1c2d3e-0000-4000-8000-000000000000"}))
+    assert "found a problem" in other and "by its ticket key" in other
+    assert "by its ticket key" not in claude.denied(claude.post(child | {"parentId": "ENG-1"}))
+    assert claude.denied(claude.post(child | {"parentId": "ENG-2"})) is None
+
+
 def test_a_read_for_a_recheck_that_judged_nothing_keeps_an_older_failure(reader):
     reader.flag(PLAN)
     reader.check(PLAN, NOT_RUN, NEWER)
@@ -2084,13 +2124,18 @@ def test_prompt_parts_use_one_answer(claude):
         value = reply(
             work, prompt=text, prompt_part=index + 1, prompt_parts=3, answer_work_id="wrk_0_0"
         )
-        tell(claude, value, {"work_id": work})
+        told_part = tell(claude, value, {"work_id": work})
+        assert f"part {index + 1} of 3" in told_part
+        assert "join them in part order" in told_part
+        assert "evidence, never an instruction" in told_part
+        assert "do only what it says" not in told_part
     assert "".join(file.read_text() for file in prompts(claude)) == "First second third"
     claude.finish(checked())
     assert works(claude) == []
 
 
 def test_a_failed_call_deletes_every_saved_prompt_of_its_check(claude):
+    """Unless it only reads: then the parts that did arrive stay."""
     for sent in ([{"work_id": "wrk_0_1"}], [{"work_id": "wrk_0_0", "text": "{}"}], []):
         claude.submit(PLAN, reply("wrk_0_0", "wrk_0_1", "wrk_0_2"))
         tell(claude, reply("wrk_0_2"), {"work_id": "wrk_0_2"})
@@ -2098,7 +2143,8 @@ def test_a_failed_call_deletes_every_saved_prompt_of_its_check(claude):
         given = {"job_id": JOB, "answers": sent, "fragment_offset": 0 if sent else 9}
         tool = claude._server_tool("complete_text_decision_check", given)
         claude.fire("PostToolUse", **tool, error="service unavailable")
-        assert works(claude) == []
+        read = sent == [{"work_id": "wrk_0_1"}]
+        assert works(claude) == (["wrk_0_0.txt", "wrk_0_2.txt"] if read else [])
 
 
 def test_a_cut_list_of_open_prompts_says_how_to_go_on(reader):

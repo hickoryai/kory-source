@@ -36,7 +36,10 @@ CLI. If a host turned Linear off for this session, do not work around it. Say so
   that check has a finding on that exact text. Then correct the text and check it
   again. A check that is missing, unfinished or failed does not hold the ticket:
   file it, finish the check afterwards, and correct the ticket if it finds
-  something. Put a long body in a file first and pass `--description-file` in a
+  something. Immediately before you file, also after a clean check, call
+  `read_text_filing_findings` with the SHA-256 of that text (trimmed, LF line
+  endings), its `kind` and `ticket`, and the check's `job_id`. A finding stops the
+  filing. If the read is unavailable, go on. Put a long body in a file first and pass `--description-file` in a
   separate command.
 - The CLI reads `LINEAR_API_KEY` from the environment. An agent shell is not
   interactive, so a key exported only in an interactive shell profile is missing.

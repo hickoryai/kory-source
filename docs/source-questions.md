@@ -194,7 +194,13 @@ verified person and session, and registry access scope match.
   otherwise unchecked ruling cannot clear a previously observed finding.
 - A truncated ticket request cannot establish that work is unrequested. A clash
   cannot be settled with an incomplete set of same-ticket decisions.
-- A job started before the upgrade can still continue under its previous protocol.
+- A job started before the upgrade can still continue under its previous protocol. Its work
+  items are separate prompts, and each `work_id` gets its own answer. An item that is too
+  large for one reply comes as `item_fragment`, with a piece of the item's JSON in `text`.
+  Call the tool again with `fragment_offset` set to `next_offset` until that is null. Join
+  the pieces in order, decode the JSON and answer the item's `work_id`.
+- Call `read_text_filing_findings` immediately before you file or offer the text, also
+  after a clean check. A finding stops the filing. If the read is unavailable, go on.
 
 A completed job has an empty `pending_work` array and a `decision_check` of
 `{status, reason, reasons, total, checked, complete, chain_trusted, contradictions, agent_requirements, settled, scope}`.

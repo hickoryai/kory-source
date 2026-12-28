@@ -2140,12 +2140,18 @@ async def test_filing_reads_only_the_presence_of_current_findings_for_the_owner(
     texts = {"texts": [key, key | {"ticket": "ENG-999"}, key | {"kind": "ticket"}]}
     assert text_checks.filing_findings(tree, texts, OTHER_WORKER)["found"] == [False] * 3
     [item] = [i for i in job["pending_work"] if clash in prompt(i).get("decisions", ())]
+    # The old release addressed the text by its words, which a read does not send.
+    raw = text_checks._digest("covered", AGENT.owner, CHILD, "plan", PLAN)
+    [(stored,)] = tree.db.execute("SELECT payload FROM registry_text_checks")
+    assert json.loads(stored)["covered"] == raw
     finish_scope(tree, job, [judge(item, {clash})])
-    assert text_checks.filing_findings(tree, texts, OTHER_WORKER) == {
-        "owner": job["basis"]["owner"],
-        "found": [True, False, False],
-        "scope_known": [False, False, False],
-    }
+    known = {"owner": job["basis"]["owner"], "scope_known": [False] * 3}
+    assert text_checks.filing_findings(tree, texts, OTHER_WORKER) == known | {"found": [False] * 3}
+    # A fresh check connects the two addresses, and the finding counts.
+    upgraded(tree, actor=OTHER_WORKER)
+    known["scope_known"] = [True, False, False]
+    found = {"found": [True, False, False]}
+    assert text_checks.filing_findings(tree, texts, OTHER_WORKER) == known | found
     assert text_checks.filing_findings(tree, texts, OTHER)["found"] == [False] * 3
     clock.return_value += 29 * 86400
     assert text_checks.filing_findings(tree, texts, OTHER_WORKER)["found"] == [False] * 3

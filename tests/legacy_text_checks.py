@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import uuid
-from hashlib import sha256
 
 from mira.registry import agent_requirements, text_checks
 from mira.registry.access import AccessContext
@@ -103,12 +102,8 @@ def seed_legacy_job(
         "instructions": told,
         "owner": text_checks._digest("text check owner", person),
         # Of the person alone, because the owner's pick is. It holds what was compared, no answer.
-        "covered": text_checks._approval_scope(
-            person,
-            ticket,
-            kind,
-            sha256(text.replace("\r\n", "\n").strip().encode()).hexdigest(),
-        ),
+        # The previous release addressed a text by its raw words.
+        "covered": text_checks._digest("covered", person, ticket.strip().upper(), kind, text),
         "revisions": revisions,
         "wholes": wholes,
         "inputs": {

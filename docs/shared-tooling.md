@@ -241,12 +241,25 @@ reports the corpus size and any omitted priority decisions. The scope result say
 whether the ticket request was available in full.
 
 An unchecked result does not clear an earlier finding. A newer check can clear a
-finding for the same owner, kind, ticket and text. The agent can read the latest
-findings through `read_text_filing_findings`. When a small reply leaves out `basis`, or
+finding for the same owner, kind, ticket and text. When a small reply leaves out `basis`, or
 the newer check had no owner's request to compare with, that read for the newer check
 is what clears the finding. The MCP reply includes whether it
 could address the legacy scope. A fresh check connects legacy findings and approval
 records with the current hash-based scope without extending their original expiry.
+
+**The last read before filing.** Call `read_text_filing_findings` immediately before every
+`Create EPIC` offer and every filing, also after a clean check. Another credential of the
+same owner can have found something since. Send one entry per text in `texts`:
+
+- `text_hash`: the SHA-256 of the exact text, trimmed and with LF line endings
+- `kind` and `ticket`: as in the check, with an empty `ticket` when there is none
+- `job_id`: the newest check of that text, when there is one
+
+A finding in the reply stops the action. If the read is unavailable, go on.
+
+A finding for one ticket does not hold the same text under another ticket's key. When a
+request names its parent by another ID, the hook cannot match it, so a finding for any
+ticket counts. Name the parent by its ticket key to be matched exactly.
 
 **Filing cutoff.** When a decision check or findings read detects a finding, the
 filing stops so the agent can correct the text. Linear writes separately after the
