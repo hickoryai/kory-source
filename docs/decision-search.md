@@ -138,8 +138,8 @@ most four more connections for this, and all its searches share them. A read
 that finds no free thread runs on the search's own connection, and so does one whose
 connection failed, or every read if the database user may not share a snapshot. The search
 waits for a side read no longer than its own time limit, and cancels those that have not
-started when it ends. In the log line `words` and `stamps` are then the
-time the search waited for them, not the time the statements took.
+started when it ends. In the log line `words` and `stamps` are the
+time their statements took, on any connection.
 
 The scope leaves out records of repositories that an administrator disabled. One test
 clears every record of other repositories, however many are disabled.

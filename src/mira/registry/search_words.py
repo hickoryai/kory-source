@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import closing, contextmanager
@@ -122,7 +123,9 @@ class Timer:
         self._last = self._start = time.monotonic()
         self.steps: dict[str, float] = {}
         # What the ``candidates`` step spent its time on. Each may run several times.
+        # Side reads add theirs from other threads, so parts can overlap.
         self.parts: dict[str, float] = {}
+        self._lock = threading.Lock()
         self.counts: dict[str, int] = {}
         # Where the matches were counted, and why there.
         self.matcher = ("sql", "scope")
@@ -138,7 +141,9 @@ class Timer:
         try:
             yield
         finally:
-            self.parts[name] = self.parts.get(name, 0.0) + time.monotonic() - started
+            spent = time.monotonic() - started
+            with self._lock:
+                self.parts[name] = self.parts.get(name, 0.0) + spent
 
     def add(self, **counts: int) -> None:
         for name, count in counts.items():
@@ -146,7 +151,8 @@ class Timer:
 
     def log(self, **counts: int) -> None:
         steps = ", ".join(f"{k} {v:.3f}s" for k, v in self.steps.items())
-        parts = ", ".join(f"{k} {v:.3f}s" for k, v in self.parts.items())
+        with self._lock:
+            parts = ", ".join(f"{k} {v:.3f}s" for k, v in self.parts.items())
         facts = ", ".join(f"{k}={v}" for k, v in {**counts, **self.counts}.items())
         logger.info(
             "Decision word search: %.3fs (%s); %s; candidates: %s; matcher=%s reason=%s",
@@ -484,8 +490,7 @@ def candidates(
         ids = [r[0] for r in rows]
         if ahead is not None:
             ahead(ids, side)
-        with timer.part("words"):
-            found = list(_details(side, ids, terms, test).values())
+        found = list(_details(side, ids, terms, test, timer).values())
         if exact:
             return [{**f, "hits": hits[f["id"]]} for f in found]
         return recounted(found, stems, recount)
@@ -580,15 +585,20 @@ def _indexed_decisions(db: Any) -> int:
 
 
 def _details(
-    side: SideReads, ids: Sequence[str], terms: Sequence[str], test: tuple
+    side: SideReads, ids: Sequence[str], terms: Sequence[str], test: tuple, timer: Timer
 ) -> dict[str, dict]:
     """Each decision's tie-break fields and its readable words that match a stem.
 
     Every batch after the first may be read at the same time as the first.
     """
+
+    def read(db: Any, batch: list[str]) -> dict[str, dict]:
+        with timer.part("words"):
+            return _batch(db, batch, terms, test)
+
     batches = [list(ids[at : at + _DETAILS]) for at in range(0, len(ids), _DETAILS)]
-    later = [side.begin(partial(_batch, ids=b, terms=terms, test=test)) for b in batches[1:]]
-    found = _batch(side.db, batches[0], terms, test) if batches else {}
+    later = [side.begin(partial(read, batch=batch)) for batch in batches[1:]]
+    found = read(side.db, batches[0]) if batches else {}
     for result in later:
         found |= result()
     return found

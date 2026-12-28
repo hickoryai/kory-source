@@ -114,14 +114,18 @@ class Reader:
         halves = [ids[:middle], ids[middle:]]
         self._ahead = (
             frozenset(ids),
-            [side.begin(partial(_wording.text_stamps, ids=half)) for half in halves],
+            [side.begin(partial(self._read_stamps, ids=half)) for half in halves],
         )
+
+    def _read_stamps(self, db: Any, ids: list[str]) -> dict[str, tuple]:
+        with self.timer.part("stamps"):
+            return _wording.text_stamps(db, ids)
 
     def _stamps(self, ids: list[str]) -> dict[str, tuple]:
         """``wording.text_stamps`` of ``ids``, from ``ahead`` if it was given them."""
         begun, self._ahead = self._ahead, None
         if begun is None or not begun[0].issuperset(ids):
-            return _wording.text_stamps(self.db, ids)
+            return self._read_stamps(self.db, ids)
         stamps: dict[str, tuple] = {}
         for result in begun[1]:
             stamps |= result()
@@ -148,8 +152,7 @@ class Reader:
         ids = list(dict.fromkeys(ids))
         # Before any text is read: a write in between leaves the answer an old
         # stamp, so the next search reads the record again.
-        with self.timer.part("stamps"):
-            stamps = self._stamps(ids)
+        stamps = self._stamps(ids)
         nobody = _wording.Redactor(self.db, _wording.NOBODY, index=self.runs.for_nobody())
         with _LOCK:
             kept = _KEPT.setdefault(self._key(), _Kept())

@@ -897,7 +897,6 @@ def test_side_reads_see_the_searchs_own_snapshot(wide):
     with wide.db.reader(deadline=time.monotonic() + 30) as db, db.transaction(snapshot=True):
         ids = [row[0] for row in bodies(db)]
         before = bodies(db), wording.text_stamps(db, ids)
-        side = side_reads.SideReads(db)
         used, began, go = [], threading.Event(), threading.Event()
 
         def read(other):
@@ -906,11 +905,16 @@ def test_side_reads_see_the_searchs_own_snapshot(wide):
             assert go.wait(20)
             return bodies(other), wording.text_stamps(other, ids)
 
-        result = side.begin(read)
-        assert began.wait(20)
-        wide.db.execute("UPDATE registry_decisions SET body = 'New.' WHERE title = 'Gauge B'")
-        go.set()
-        assert result() == before
+        with side_reads.SideReads(db) as side:
+            result = side.begin(read)
+            try:
+                assert began.wait(20)
+                wide.db.execute(
+                    "UPDATE registry_decisions SET body = 'New.' WHERE title = 'Gauge B'"
+                )
+            finally:
+                go.set()
+            assert result() == before
         assert used != [db]
     assert wording.text_stamps(wide.db, ids) != before[1]
 
@@ -957,6 +961,30 @@ def test_a_search_waits_for_a_side_read_only_until_its_deadline(wide):
         go.set()
 
 
+def test_the_log_counts_the_time_of_side_reads(wide, monkeypatch):
+    """As before side reads, ``words`` and ``stamps`` are what the statements took."""
+    timers, calls = [], {"words": 0, "stamps": 0}
+    lock, batch, stamps = threading.Lock(), search_words._batch, wording.text_stamps
+
+    def slowly(name, read):
+        def slow(*args, **options):
+            with lock:
+                calls[name] += 1
+            time.sleep(0.1)
+            return read(*args, **options)
+
+        return slow
+
+    monkeypatch.setattr(search_words, "_batch", slowly("words", batch))
+    monkeypatch.setattr(wording, "text_stamps", slowly("stamps", stamps))
+    monkeypatch.setattr(search_words.Timer, "log", lambda self, **_: timers.append(self))
+    ranked(wide, "filler gauge", OTHER, limit=50)
+    [timer] = timers
+    assert calls["words"] > 1 and calls["stamps"] > 1
+    for name, count in calls.items():
+        assert timer.parts[name] >= 0.1 * count
+
+
 def test_a_late_side_read_frees_the_slot_it_took(wide, monkeypatch):
     first, second = threading.Semaphore(1), threading.Semaphore(0)
     began, go = threading.Event(), threading.Event()
@@ -966,11 +994,17 @@ def test_a_late_side_read_frees_the_slot_it_took(wide, monkeypatch):
         return go.wait(20)
 
     monkeypatch.setattr(side_reads, "_free", first)
-    with wide.db.reader(deadline=time.monotonic() + 30) as db, db.transaction(snapshot=True):
-        result = side_reads.SideReads(db).begin(read)
-        assert began.wait(20)
-        monkeypatch.setattr(side_reads, "_free", second)
-        go.set()
+    with (
+        wide.db.reader(deadline=time.monotonic() + 30) as db,
+        db.transaction(snapshot=True),
+        side_reads.SideReads(db) as side,
+    ):
+        result = side.begin(read)
+        try:
+            assert began.wait(20)
+            monkeypatch.setattr(side_reads, "_free", second)
+        finally:
+            go.set()
         assert result()
     assert first.acquire(timeout=20)
     assert not second.acquire(blocking=False)
