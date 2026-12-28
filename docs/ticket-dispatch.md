@@ -61,7 +61,7 @@ access is not checked. The page shows only whether a token is set.
   server's webhook secret. Without `MIRA_WEBHOOK_SECRET`,
   `MIRA_FORGEJO_WEBHOOK_SECRET` or `MIRA_GITLAB_WEBHOOK_SECRET` a token cannot be
   saved.
-- Source reads the saved token each time dispatch starts to use GitHub, so a new one
+- Source reads the saved token before each GitHub request, so a new one
   needs no restart or redeploy, on any instance.
 - `KORY_SOURCE_TICKET_GITHUB_TOKEN` applies only while no token is saved.
 - A missing token never stops the server from starting. Work that needs GitHub is

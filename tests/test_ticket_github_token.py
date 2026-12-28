@@ -81,6 +81,40 @@ def test_an_admin_sets_and_replaces_the_token_without_a_restart(db, github, clie
     assert github.tokens == ["Bearer first-example", "Bearer second-example"]
 
 
+def test_a_token_replaced_between_two_requests_is_not_sent_again(db, monkeypatch):
+    sent = []
+
+    def request(self, method, url, *, headers, params):
+        sent.append(headers["Authorization"])
+        return httpx.Response(404, request=httpx.Request(method, url))
+
+    monkeypatch.setattr(httpx.Client, "request", request)
+    with TicketEvidence() as evidence:
+
+        def pull(match):
+            with pytest.raises(EvidenceUnavailable, match=match):
+                evidence.pull("example/service", 1)
+
+        tgt.save(db, "first-example", None)
+        pull("HTTP 404")
+        tgt.save(db, "second-example", 1)
+        pull("HTTP 404")
+        db.execute("UPDATE registry_ticket_github_token SET revision = 7 WHERE id = 1")
+        pull("could not be decrypted")
+        assert len(evidence._owned) == 1
+    assert sent == ["Bearer first-example", "Bearer second-example"]
+
+
+def test_a_committed_save_succeeds_when_the_next_read_fails(db, github, client, monkeypatch):
+    def fail(db):
+        raise RuntimeError("synthetic read failure")
+
+    monkeypatch.setattr(tgt, "status", fail)
+    response = client.put(PATH, json={"token": "replacement-example"})
+    assert (response.status_code, response.json()) == (200, {"set": True})
+    assert used_token() == "replacement-example"
+
+
 def test_only_an_admin_reads_or_sets_it(db, github, client):
     member = {"test-role": "member"}
     assert client.get(PATH, headers=member).status_code == 403

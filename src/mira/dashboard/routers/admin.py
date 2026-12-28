@@ -256,7 +256,7 @@ async def set_ticket_github_token(request: Request) -> dict:
         if not accepted:
             raise HTTPException(400, "GitHub rejected this token.")
         await asyncio.to_thread(ticket_github_token.save, db, token, revision)
-        return await asyncio.to_thread(ticket_github_token.status, db)
+        return {"set": True}  # Committed: a failed read now must not report a failed save.
     except sealed_setting.ConcurrentUpdate:
         raise HTTPException(409, "Another token update completed. Reload and try again.") from None
     except HTTPException:

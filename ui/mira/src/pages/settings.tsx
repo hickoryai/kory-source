@@ -704,6 +704,16 @@ const TOKEN_ERRORS: Record<string, string> = {
   "503": "Configure a server webhook secret, then enter the GitHub token.",
 }
 
+const TOKEN_LOAD_ERRORS: Record<string, string> = {
+  "403": "Only an administrator can see the GitHub token setting.",
+  "500": "Could not read the GitHub token setting from the registry database.",
+}
+
+function errorStatus(err: unknown): string {
+  const message = err instanceof Error ? err.message : ""
+  return /^API error (\d+):/.exec(message)?.[1] ?? ""
+}
+
 function TicketGithubToken() {
   const [isSet, setIsSet] = useState<boolean | null>(null)
   const [token, setToken] = useState("")
@@ -719,8 +729,11 @@ function TicketGithubToken() {
         setIsSet(set)
         setWarning(warning ?? "")
       })
-      .catch(() =>
-        setError("Could not load the GitHub token setting. Check admin access.")
+      .catch((err) =>
+        setError(
+          TOKEN_LOAD_ERRORS[errorStatus(err)] ??
+            "Could not load the GitHub token setting. Reload to try again."
+        )
       )
   }, [])
 
@@ -735,10 +748,8 @@ function TicketGithubToken() {
       setToken("")
       setNotice("Token verified and saved. The next GitHub check uses it.")
     } catch (err) {
-      const message = err instanceof Error ? err.message : ""
-      const status = /^API error (\d+):/.exec(message)?.[1] ?? ""
       setError(
-        TOKEN_ERRORS[status] ??
+        TOKEN_ERRORS[errorStatus(err)] ??
           "Could not save the GitHub token. Check admin access and retry."
       )
     } finally {

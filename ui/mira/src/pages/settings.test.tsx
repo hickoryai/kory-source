@@ -53,6 +53,18 @@ describe("ticket dispatch GitHub token", () => {
     expect(screen.queryByText("No token yet.")).toBeNull()
   })
 
+  it.each([
+    [500, /from the registry database/],
+    [403, /Only an administrator/],
+    [502, /Reload to try again/],
+  ])("says why the setting did not load on HTTP %i", async (status, text) => {
+    vi.spyOn(api, "getTicketGithubToken").mockRejectedValue(
+      new Error(`API error ${status}: failed`)
+    )
+    show()
+    expect(await screen.findByText(text)).toBeTruthy()
+  })
+
   it("says why a save failed", async () => {
     vi.spyOn(api, "getTicketGithubToken").mockResolvedValue({ set: true })
     vi.spyOn(api, "saveTicketGithubToken").mockRejectedValue(
