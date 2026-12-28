@@ -22,7 +22,7 @@ from anyio import from_thread, to_thread
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from starlette.types import Receive, Scope, Send
+from starlette.types import Message, Receive, Scope, Send
 
 from mira.auto_review.config import ENV_TOKEN, MAX_ASSOCIATION_CHARS, set_paused, switch_view
 from mira.auto_review.reviewer_routing import prompt_models
@@ -304,26 +304,36 @@ class _ImportResponse(JSONResponse):
         respond = super().__call__
         started = False
 
-        async def send_response() -> None:
-            nonlocal started
-            started = True
-            async with asyncio.timeout(IMPORT_SEND_SECONDS):
-                await respond(scope, receive, send)
+        async def send_response(deadline: float) -> None:
+            async def send_before_deadline(message: Message) -> None:
+                nonlocal started
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("import handoff expired")
+                if message["type"] == "http.response.start":
+                    started = True
+                await send(message)
+
+            async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                await respond(scope, receive, send_before_deadline)
 
         def handoff() -> bool:
             # The transaction stays on this thread while the server accepts the
             # response on the event loop. Scope changes take these same locks.
-            with self.imports.sending(self.work_id) as allowed:
-                if allowed:
-                    from_thread.run(send_response)
-                return allowed
+            with self.imports.sending(self.work_id) as expires_at:
+                if expires_at is None:
+                    return False
+                deadline = min(expires_at, time.monotonic() + IMPORT_SEND_SECONDS)
+                from_thread.run(send_response, deadline)
+                return True
 
         try:
             if await to_thread.run_sync(handoff):
                 return
-        except busy.RegistryBusy:
+        except Exception as exc:
             if started:
                 raise
+            if not isinstance(exc, (busy.RegistryBusy, TimeoutError)):
+                logger.warning("could not hand off import %s", self.work_id, exc_info=True)
         await to_thread.run_sync(_put_back, self.imports, self.work_id)
         await Response(status_code=204)(scope, receive, send)
 

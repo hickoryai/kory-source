@@ -1373,22 +1373,40 @@ def test_a_scope_change_waits_while_a_worker_gets_queued_text(world, monkeypatch
                 assert store.claim()["body"]["prompt"] == "Reports"
             assert at_claim == ["repo"]
         else:
+            import httpx
+            from fastapi import FastAPI
+
+            from mira.dashboard.api import register_dashboard
+
             response = routes._ImportResponse(store, store.claim())
-            messages = []
+            app = FastAPI()
+            register_dashboard(app)
+            app.add_api_route("/test-worker-response", lambda: response)
 
             with closing(RegistryDB(url=reg.db._url)) as reader:
 
-                async def send(message):
-                    if message["type"] == "http.response.body":
-                        rows = reader.execute(
-                            "SELECT scope FROM registry_decisions WHERE id = ?", (pair[which],)
-                        )
-                        assert rows[0][0] == "repo"
-                    messages.append(message)
+                async def capture(scope, receive, send):
+                    async def server_send(message):
+                        if message["type"] == "http.response.body":
+                            rows = await asyncio.to_thread(
+                                reader.execute,
+                                "SELECT scope FROM registry_decisions WHERE id = ?",
+                                (pair[which],),
+                            )
+                            assert rows[0][0] == "repo"
+                        await send(message)
 
-                with during(monkeypatch, routes.from_thread, "run", other, hide):
-                    asyncio.run(response({"type": "http"}, None, send))
-            assert json.loads(messages[-1]["body"])["body"]["prompt"] == "Reports"
+                    await app(scope, receive, server_send)
+
+                async def poll():
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=capture), base_url="http://test"
+                    ) as client:
+                        return await client.get("/test-worker-response")
+
+                with during(monkeypatch, reader, "execute", other, hide):
+                    reply = asyncio.run(poll())
+            assert reply.json()["body"]["prompt"] == "Reports"
         assert reg.get(pair[which])["scope"] == "personal"
 
 

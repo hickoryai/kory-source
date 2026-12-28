@@ -4,6 +4,7 @@ import asyncio
 import json
 import threading
 import time
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
 import httpx
@@ -441,7 +442,9 @@ async def busy(queue, tmp_path, monkeypatch):
                 )
                 return response.json()["work_id"] if response.status_code == 200 else None
 
-            yield SimpleNamespace(poll=poll, review=review, reviews=reviews, imports=imports)
+            yield SimpleNamespace(
+                poll=poll, review=review, reviews=reviews, imports=imports, client=client
+            )
 
 
 def _age(store, work_id, seconds):
@@ -601,6 +604,65 @@ async def test_a_claimed_import_is_not_sent_once_its_decision_is_personal(queue,
         assert "what it says" not in row["body_json"]
     finally:
         db.execute("DELETE FROM registry_decisions WHERE id = ?", (oid,))
+
+
+@pytest.mark.parametrize("cause", ["admission", "error", "lease", "deadline"])
+async def test_import_handoff_returns_an_unsent_claim(queue, busy, monkeypatch, cause):
+    store, run = queue
+    work_id = enqueue(queue)
+    sending = store.sending
+
+    @contextmanager
+    def interrupted(wire_id):
+        if cause == "error":
+            raise RuntimeError("connection lost before handoff")
+        if cause == "admission":
+            store.db.execute(
+                "UPDATE registry_import_runs SET status = 'failed' WHERE run_id = ?",
+                (run["run_id"],),
+            )
+        else:
+            column = "lease_until" if cause == "lease" else "deadline_at"
+            store.db.execute(
+                f"UPDATE registry_import_work SET {column} = ? WHERE id = ?",  # noqa: S608
+                (time.time() - 1, work_id),
+            )
+        with sending(wire_id) as deadline:
+            yield deadline
+
+    monkeypatch.setattr(store, "sending", interrupted)
+    reply = await busy.client.post("/api/auto-review/work", json={"import_capacity": 1})
+    assert reply.status_code == 204
+    row = store.get(work_id)
+    assert (row["state"], row["attempt"]) == ("pending", 0)
+
+
+async def test_expired_import_response_cannot_deliver_a_prompt(queue):
+    store, _ = queue
+    work_id = enqueue(queue)
+    response = routes._ImportResponse(store, store.claim())
+    reached_body = asyncio.Event()
+    sent = []
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            reached_body.set()
+            await asyncio.Future()
+        sent.append(message)
+
+    with closing(store.db.sibling()) as db:
+        next_store = ImportWorkStore(Registry(db))
+        store.db.execute(
+            "UPDATE registry_import_work SET lease_until = ? WHERE id = ?",
+            (time.time() + 1, work_id),
+        )
+        task = asyncio.create_task(response({"type": "http"}, None, send))
+        await asyncio.wait_for(reached_body.wait(), timeout=3)
+        with pytest.raises(TimeoutError):
+            await task
+        next_item = await asyncio.to_thread(next_store.claim)
+    assert [message["type"] for message in sent] == ["http.response.start"]
+    assert next_item["work_id"] == f"{work_id}:2"
 
 
 async def test_an_import_whose_worker_was_lost_is_overdue_too(queue, busy):

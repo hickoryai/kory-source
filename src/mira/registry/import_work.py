@@ -75,9 +75,11 @@ class ImportWorkStore:
         self.registry = registry
         self.db = registry.db
 
-    def get(self, work_id: str) -> dict | None:
+    def get(self, work_id: str, *, lock: bool = False) -> dict | None:
+        locking = " FOR UPDATE" if lock and self.db.server else ""
         rows = self.db.execute(
-            f"SELECT {', '.join(_COLUMNS)} FROM registry_import_work WHERE id = ?", (work_id,)
+            f"SELECT {', '.join(_COLUMNS)} FROM registry_import_work WHERE id = ?{locking}",  # noqa: S608
+            (work_id,),
         )
         return dict(zip(_COLUMNS, rows[0], strict=True)) if rows else None
 
@@ -236,11 +238,11 @@ class ImportWorkStore:
             return None
 
     def _claim(self) -> dict | None:
-        now = time.time()
         with self.db.transaction():
             # Serialize claims across service instances as well as SQLite threads.
             if self.db.server:
                 self.db.execute("SELECT pg_advisory_xact_lock(?)", (_CLAIM_LOCK,))
+            now = time.time()
             self.db.execute(
                 "UPDATE registry_import_work SET state = 'failed', error_code = "
                 "CASE WHEN attempt = 0 THEN 'no_worker_before_deadline' ELSE 'import_deadline' END "
@@ -359,24 +361,23 @@ class ImportWorkStore:
         }
 
     @contextmanager
-    def sending(self, wire_id: str) -> Iterator[bool]:
-        """Hold the decisions' scope locks until the response body is handed off."""
+    def sending(self, wire_id: str) -> Iterator[float | None]:
+        """Fence the claim and decisions through handoff. Yield its monotonic deadline."""
         work_id, _, attempt = wire_id.partition(":")
-        row = self.get(work_id)
-        if row is None:
-            yield False
-            return
-        decisions = json.loads(row["body_json"]).get(_DECISIONS, [])
-        with self.registry._object_locks(decisions):
-            current = self.get(work_id)
-            yield (
-                current is not None
-                and current["state"] == "leased"
-                and str(current["attempt"]) == attempt
-                and current["lease_until"] > time.time()
-                and current["body_json"] == row["body_json"]
-                and self._all_shared(decisions)
-            )
+        # Serialize with claim before taking the work row and decision locks.
+        with self.db.transaction_holding("SELECT pg_advisory_xact_lock(?)", (_CLAIM_LOCK,)):
+            row = self.get(work_id, lock=True)
+            if row is None or row["state"] != "leased" or str(row["attempt"]) != attempt:
+                yield None
+                return
+            decisions = json.loads(row["body_json"]).get(_DECISIONS, [])
+            with self.registry._object_locks(decisions):
+                if not self.admitted(row) or not self._all_shared(decisions):
+                    yield None
+                    return
+                expires_at = min(row["lease_until"], row["deadline_at"])
+                remaining = expires_at - time.time()
+                yield time.monotonic() + remaining if remaining > 0 else None
 
     def hand_back(self, wire_id: str) -> None:
         """Undo a claim that was never sent to a worker. It uses no attempt."""
