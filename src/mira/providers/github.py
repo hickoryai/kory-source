@@ -255,7 +255,8 @@ def _normalize_permission(permission: str | None) -> str | None:
 def _is_repository(repository_id: str, data: dict[str, Any]) -> bool:
     """Whether GitHub's repository ``data`` has this id: node id, older node id or number."""
     number, node_id = data["id"], data["node_id"]
-    if type(number) is not int or not isinstance(node_id, str) or not node_id:
+    known = type(number) is int and number > 0 and isinstance(node_id, str) and node_id.strip()
+    if not known:
         raise ValueError("not a repository")  # malformed, so it confirms nothing
     older = base64.b64encode(f"010:Repository{number}".encode()).decode()
     return repository_id in (node_id, older, str(number))

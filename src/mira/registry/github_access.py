@@ -89,6 +89,7 @@ class _Key:
 class _Answer:
     write: bool
     checked_at: float
+    replaced: int = 0  # how often its repository was seen replaced before the question
 
 
 @dataclass(frozen=True)
@@ -111,6 +112,7 @@ class WriteAccess:
         self._answers: dict[_Key, _Answer] = {}
         self._failed: dict[_Key, float] = {}
         self._running: dict[_Key, asyncio.Task[_Answer | None]] = {}
+        self._replaced: dict[tuple[str, str], int] = {}
 
     async def check(self, keys: Iterable[_Key], *, needed: bool) -> _Found:
         """The first of ``keys`` with write access, or whether all of them said no.
@@ -151,7 +153,7 @@ class WriteAccess:
                 return _Found(unchecked=True)
             for task in done:
                 key, answer = pending.pop(task), task.result()
-                if answer is None:
+                if answer is None or answer.replaced != self._times_replaced(key):
                     unchecked = True
                 elif answer.write:
                     return _Found(key, answer)
@@ -178,9 +180,16 @@ class WriteAccess:
         return answer
 
     def _forget(self, repository: tuple[str, str]) -> None:
-        """Drop every account's answer: GitHub says another repository has the name."""
+        """Drop every account's answer: GitHub says another repository has the name.
+
+        The answer of a lookup that is still running will not count either.
+        """
+        self._replaced[repository] = self._replaced.get(repository, 0) + 1
         for key in [key for key in self._answers if key.repository == repository]:
             del self._answers[key]
+
+    def _times_replaced(self, key: _Key) -> int:
+        return self._replaced.get(key.repository, 0)
 
     def _start(self, key: _Key) -> asyncio.Task[_Answer | None]:
         """The lookup for ``key`` that is running, or a new one."""
@@ -192,7 +201,7 @@ class WriteAccess:
 
     async def _refresh(self, key: _Key) -> _Answer | None:
         # Age counts from the question, so a slow reply is never kept too long.
-        started = self.clock()
+        started, replaced = self.clock(), self._times_replaced(key)
         try:
             # Another call may have asked while this one was waiting its turn.
             known, remembered = self._remembered(key)
@@ -200,6 +209,8 @@ class WriteAccess:
                 return remembered
             async with asyncio.timeout(LOOKUP_SECONDS):
                 write = await self._lookup(key)
+            if replaced != self._times_replaced(key):
+                raise RuntimeError("the repository was replaced during the lookup")
         except Exception as exc:
             logger.warning(
                 "GitHub write access lookup failed: %s: %s", type(exc).__name__, str(exc)[:200]
@@ -209,7 +220,7 @@ class WriteAccess:
             _keep(self._failed, key, self.clock())
             return self._old(key)
         else:
-            answer = _Answer(write, started)
+            answer = _Answer(write, started, replaced)
             _keep(self._answers, key, answer)
             self._failed.pop(key, None)
             return answer

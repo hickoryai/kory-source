@@ -232,7 +232,8 @@ no. When none said yes and one could not be checked, GitHub could not be checked
 - After a repository is renamed or moved, update the policy. Until then it counts
   as not checked. So does a repository whose GitHub id is not the policy's `id`,
   which may be its node id or its number. When GitHub shows another id under the
-  name, every remembered answer about that repository is forgotten at once.
+  name, every remembered answer about that repository is forgotten at once, and a
+  lookup that was still running does not count.
 - Tools with their own rule keep it: the wording backfill tools still need a
   listed import operator, and a merge report still needs a `repos` claim.
 

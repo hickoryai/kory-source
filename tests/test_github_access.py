@@ -326,6 +326,41 @@ async def test_a_replaced_repository_ends_every_accounts_yes_about_it(github):
         await admit(actor(required=True, account=43), history=True)
 
 
+async def test_a_lookup_from_before_the_replacement_gives_no_access(github, monkeypatch):
+    first = asyncio.Event()
+
+    async def lookup(key) -> bool:
+        if key.account_id == 43:
+            raise RepositoryMismatch("replaced")
+        await first.wait()  # it read the old repository's id, and now its permission
+        return True
+
+    monkeypatch.setattr(github.access, "_lookup", lookup)
+    waiting = asyncio.create_task(admit(actor(required=True), history=True))
+    await asyncio.sleep(0.01)
+    with pytest.raises(GitHubAccessUnchecked):
+        await admit(actor(required=True, account=43), history=True)
+    first.set()
+    with pytest.raises(GitHubAccessUnchecked):
+        await waiting
+    with pytest.raises(GitHubAccessUnchecked):
+        await admit(actor(required=True), history=True)
+
+
+async def test_a_finished_lookup_does_not_count_after_a_replacement(github, monkeypatch):
+    """The replacement is seen after the lookup ended and before its caller goes on."""
+    refresh = github.access._refresh
+
+    async def then_replaced(key):
+        answer = await refresh(key)
+        github.access._forget(key.repository)
+        return answer
+
+    monkeypatch.setattr(github.access, "_refresh", then_replaced)
+    with pytest.raises(GitHubAccessUnchecked):
+        await admit(actor(required=True), history=True)
+
+
 async def test_a_replaced_repository_ends_a_remembered_yes(github):
     assert await ask(actor(required=True))
     github.only = {REPO: RepositoryMismatch("replaced")}
@@ -606,7 +641,17 @@ async def test_each_form_of_a_repository_id_is_known(api, listed):
     assert asked == (42, "write")
 
 
-@pytest.mark.parametrize("found", [{"id": "8", "node_id": "R_x"}, {"id": 8, "node_id": None}, {}])
+@pytest.mark.parametrize(
+    "found",
+    [
+        {"id": "8", "node_id": "R_x"},
+        {"id": 0, "node_id": "R_x"},
+        {"id": -8, "node_id": "R_x"},
+        {"id": 8, "node_id": None},
+        {"id": 8, "node_id": " "},
+        {},
+    ],
+)
 async def test_a_malformed_repository_reply_confirms_no_replacement(api, found):
     api[f"/repos/{REPO}"] = httpx.Response(200, json=found)
     with pytest.raises(ProviderError) as failed:
