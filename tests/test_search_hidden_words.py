@@ -602,9 +602,13 @@ def test_the_startup_pass_reads_no_more_for_more_people(make, monkeypatch):
             typed = {"wording_source": HAND_TYPED, "typed_by": people[i]}
             add(reg, 20 + i, f"Kept {i}", said[i], **typed)
         monkeypatch.setattr(RegistryDB, "execute", watched)
-        for shared_kept in (False, True):
-            if shared_kept:
+        for state in ("nothing kept", "shared kept", "older wording"):
+            if state == "shared kept":
                 kept(reg).own.clear()
+            if state == "older wording":
+                # Private wording that none of them holds: the kept answers are looked at again.
+                typed = {"wording_source": HAND_TYPED, "typed_by": people[0]}
+                add(reg, 30, "Kept last", "every harbour pilot whistles before dawn", **typed)
             reads.clear()
             readable_words.warm(reg.db)
             counts.append(sorted(reads))
@@ -615,7 +619,37 @@ def test_the_startup_pass_reads_no_more_for_more_people(make, monkeypatch):
         for ((who, agent), object_id), words in prepared.items():
             fresh = readable_words.Reader(reg.db, Viewer(who, is_agent=agent)).words([object_id])
             assert fresh == {object_id: words}
-    assert counts[:2] == counts[2:]
+    assert counts[:3] == counts[3:]
+
+
+def test_preparing_looks_up_only_each_persons_own_decisions(make, monkeypatch):
+    """Copying the batch's texts for each person grows with people times decisions."""
+    reg = make([(f"Gauge {i}", "So {said}.") for i in range(4)])
+    own, asked = readable_words.Reader._own, []
+
+    class LookupOnly:
+        def __init__(self, infos):
+            self.infos = infos
+
+        def __contains__(self, object_id):
+            return object_id in self.infos
+
+        def __getitem__(self, object_id):
+            return self.infos[object_id]
+
+        def get(self, object_id):
+            asked.append(object_id)
+            return self.infos.get(object_id)
+
+    monkeypatch.setattr(
+        readable_words.Reader,
+        "_own",
+        lambda self, known, infos, stamps: own(self, known, LookupOnly(infos), stamps),
+    )
+    readable_words.warm(reg.db)
+    # Not the fifth, which nobody quotes.
+    assert sorted(asked) == [f"dec_{i:012x}" for i in range(1, 5)]
+    assert len(kept(reg).own) == 4
 
 
 def test_searches_push_out_prepared_answers_first(make, monkeypatch):

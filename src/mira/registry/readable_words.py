@@ -206,11 +206,12 @@ class Reader:
     ) -> dict[str, tuple]:
         """Answers for decisions that hold this reader's own words, from those ``known``."""
         redactor = _wording.Redactor(self.db, self.viewer, index=self.runs)
-        out = self._unchanged(known, stamps)
+        out = self._unchanged(known, stamps, infos)
         rest = [i for i in known if i not in out]
-        infos = infos | redactor.load(i for i in rest if i not in infos)
+        # Apart from ``infos``, which may hold a whole batch that many readers share.
+        loaded = redactor.load(i for i in rest if i not in infos)
         for object_id in rest:
-            if (info := infos.get(object_id)) is None:
+            if (info := infos.get(object_id) or loaded.get(object_id)) is None:
                 continue  # deleted since the shared answer was checked
             text, stamp = redactor.fingerprint(info), stamps.get(object_id)
             entry = self._current(known[object_id], info, text, stamp)
@@ -273,11 +274,13 @@ class Reader:
                 out.append((viewer, object_id, seen))
         return out
 
-    def _unchanged(self, known: dict[str, tuple | None], stamps: dict) -> dict[str, tuple]:
+    def _unchanged(
+        self, known: dict[str, tuple | None], stamps: dict, infos: dict[str, Any] | None = None
+    ) -> dict[str, tuple]:
         """The kept answers whose stamp says that none of their texts changed.
 
         Where private wording changed since, only the decision's own texts are
-        read, to look for the changed word runs in them.
+        read, to look for the changed word runs in them. ``infos`` are read already.
         """
         out: dict[str, tuple] = {}
         look: dict[str, tuple] = {}
@@ -289,7 +292,9 @@ class Reader:
                 out[object_id] = entry
             elif self.runs.changed_since(entry[0]) is not None:
                 look[object_id] = entry
-        for object_id, info in _wording.Store(self.db).infos(look).items():
+        had = {i: infos[i] for i in look if i in infos} if infos else {}
+        read = _wording.Store(self.db).infos(i for i in look if i not in had)
+        for object_id, info in (had | read).items():
             entry = self._current(look[object_id], info, look[object_id][1], stamps[object_id])
             if entry is not None:
                 out[object_id] = entry
