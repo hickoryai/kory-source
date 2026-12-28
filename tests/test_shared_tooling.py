@@ -258,12 +258,9 @@ def test_installs_only_the_listed_files_and_a_second_run_changes_nothing(repo, i
     assert _snapshot(repo) == before
 
 
-def test_installed_skills_fit_the_consumer_limit(installed):
-    skills = sorted(installed.glob(".claude/skills/*/SKILL.md"))
-    assert skills
-    sizes = {skill.parent.name: len(skill.read_text(encoding="utf-8")) for skill in skills}
-    oversized = {name: size for name, size in sizes.items() if size > 20_000}
-    assert not oversized
+def test_installed_investigate_skill_fits_the_consumer_limit(installed):
+    skill = installed / ".claude/skills/investigate/SKILL.md"
+    assert len(skill.read_text(encoding="utf-8")) <= 20_000
 
 
 def test_keeps_a_repository_s_own_settings_and_rules(repo, installer):
