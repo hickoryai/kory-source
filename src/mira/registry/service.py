@@ -309,15 +309,18 @@ class _JevScreen:
     remainder: int
     pool: dict[str, dict]
     counted: set[str]
+    carried: list[str] = dataclasses.field(default_factory=list)
+    previous: list[str] = dataclasses.field(default_factory=list)
 
     def merge(self, flagged: list[str]) -> tuple[list[dict], int]:
-        """Flagged records go last: into free slots, then ``JEV_EXTRA_CANDIDATES`` more.
+        """Carried and flagged records go last, using free slots and then extra places.
 
-        No other candidate moves.
+        Call only after a successful ranking. No usual candidate moves.
         """
         room = MAX_CANDIDATES + JEV_EXTRA_CANDIDATES - len(self.ranked)
         taken = {r["id"] for r in self.ranked}
-        added = [self.pool[oid] for oid in flagged if oid in self.pool and oid not in taken]
+        ordered = dict.fromkeys([*self.carried, *flagged])
+        added = [self.pool[oid] for oid in ordered if oid in self.pool and oid not in taken]
         added = [{**r, "found_by": "jev"} for r in added[:room]]
         if not added:
             return self.ranked, self.remainder
@@ -2392,29 +2395,43 @@ class Registry:
     def _merge_screen(
         self, obj: dict, screen: _JevScreen, flagged: list[str], call: jev.Call
     ) -> tuple[list[dict], int]:
-        merged, remainder = screen.merge(flagged)
-        added = [r["id"] for r in merged[len(screen.ranked) :]]
+        if call.outcome == "ok":
+            merged, remainder = screen.merge(flagged)
+        else:
+            merged, remainder = screen.ranked, screen.remainder
+        # The trial measures what this call found. A carried comparison may
+        # be selected without a score from the latest ranking.
+        added = [r["id"] for r in merged[len(screen.ranked) :] if r["id"] in call.scores]
         jev_records.conflict(self, call, obj["id"], added)
         return merged, remainder
 
     async def _conflict_candidates_async(
-        self, obj: dict, access: Any, db_call: Callable[..., Any]
-    ) -> tuple[list[dict], int]:
-        """``conflict_candidates`` with only the database work on ``db_call``.
-
-        The Jev request waits on its own workers, so a write does not hold a
-        decision-db thread across a network call.
-        """
-        ranked, remainder, screen = await db_call(self._lexical_conflict_candidates, obj, access)
+        self, obj: dict, access: AccessContext, kept: dict[str, tuple[str, str]], run: _RecheckPass
+    ) -> tuple[list[dict], int] | None:
+        """Choose background candidates and record a successful screen before judging."""
+        ranked, remainder, screen = await asyncio.to_thread(
+            self._lexical_conflict_candidates, obj, access, True, kept
+        )
         if screen is None:
             return ranked, remainder
         call = jev.Call("conflict")
         token, state, instruction, public, budget = screen.request
         flagged = await jev.rank_async(token, state, instruction, public, budget, call)
-        return self._merge_screen(obj, screen, flagged, call)
+        merged, remainder = self._merge_screen(obj, screen, flagged, call)
+        if call.outcome == "ok":
+            selected = [cand["id"] for cand in merged[len(ranked) :]]
+            if selected != screen.previous and not await _finish_in_thread(
+                self._remember_jev_candidates, run, obj, selected
+            ):
+                return None
+        return merged, remainder
 
     def _lexical_conflict_candidates(
-        self, obj: dict, access: Any = _UNFILTERED, screen_jev: bool = True
+        self,
+        obj: dict,
+        access: Any = _UNFILTERED,
+        screen_jev: bool = True,
+        kept: dict[str, tuple[str, str]] | None = None,
     ) -> tuple[list[dict], int, _JevScreen | None]:
         """Live claims to judge against ``obj``, how many were left out, and a Jev request.
 
@@ -2480,7 +2497,7 @@ class Registry:
         if not screen_jev:
             return ranked, remainder, None
         screen = self._jev_screen(
-            obj, access, ranked, remainder, seen, left_out, _index_words(mine)
+            obj, access, ranked, remainder, seen, left_out, _index_words(mine), kept
         )
         return ranked, remainder, screen
 
@@ -2493,6 +2510,7 @@ class Registry:
         seen: set[str],
         left_out: set[str],
         words: list[str],
+        kept: dict[str, tuple[str, str]] | None,
     ) -> _JevScreen | None:
         """A Jev request for human decisions that ``ranked`` does not hold.
 
@@ -2513,7 +2531,22 @@ class Registry:
         pool = dict(list(pool.items())[: jev.POOL_SIZE])
         if not pool:
             return None
-        # Pool records that ``remainder`` already counts: past the cap by anchor or
+        public = _wording.public_records(self.db, [obj, *pool.values()])
+        if len(public) < 2 or public[0].get("id") != obj["id"]:
+            return None
+        previous = _recheck_state.jev_candidates(self.db, obj["id"]) if kept is not None else []
+        carried = []
+        if previous:
+            marks = ", ".join("?" for _ in previous)
+            eligible = self._select(f"{where} AND id IN ({marks})", [*params, *previous])
+            by_id = {r["id"]: r for r in eligible if r["id"] not in taken}
+            assert kept is not None
+            inputs = self._judge_inputs(obj, list(by_id.values()))
+            carried = [
+                oid for oid in previous if oid in by_id and kept.get(oid, ("",))[0] != inputs[oid]
+            ]
+            pool.update((oid, by_id[oid]) for oid in carried)
+        # Selectable records that ``remainder`` already counts: past the cap by anchor or
         # concept, with a stale word index, or word matches that found no slot.
         counted = left_out & pool.keys()
         if words:
@@ -2524,15 +2557,14 @@ class Registry:
             if len(ranked) >= MAX_CANDIDATES:
                 matches, _ = self._rank_word_matches(words, seen | stale, len(pool), in_pool, ids)
                 counted.update(matches)
-        public = _wording.public_records(self.db, [obj, *pool.values()])
-        if len(public) < 2 or public[0].get("id") != obj["id"]:
-            return None
         return _JevScreen(
             request=(token, jev.excerpt(public[0]), jev.CONFLICT, public[1:], 0.45),
             ranked=ranked,
             remainder=remainder,
             pool=pool,
             counted=counted,
+            carried=carried,
+            previous=previous,
         )
 
     def live_candidate_chunks(self, obj: dict) -> Iterator[list[dict]]:
@@ -3192,9 +3224,10 @@ class Registry:
         if run.stopped == "hourly_limit" and not kept:
             # It would need a call, so do not search its candidates for nothing.
             return "skipped"
-        candidates, remainder = await self._conflict_candidates_async(
-            obj, self._recheck_access(obj), asyncio.to_thread
-        )
+        selection = await self._conflict_candidates_async(obj, self._recheck_access(obj), kept, run)
+        if selection is None:
+            return "skipped"
+        candidates, remainder = selection
         elsewhere = self._judge_is_elsewhere(obj)
         inputs = await asyncio.to_thread(self._judge_inputs, obj, candidates)
         answered = {
@@ -3291,6 +3324,19 @@ class Registry:
             if c is not None and c["status"] in LIVE_STATUSES and _access.visible(c, access)
         ]
         return self._judge_inputs(now, live) == answered
+
+    @retried()
+    def _remember_jev_candidates(self, run: _RecheckPass, obj: dict, selected: list[str]) -> bool:
+        """Keep the selection while this pass owns the lease and the check is unchanged."""
+        oid = obj["id"]
+        with self._object_lock(oid):
+            if not self._holds_lease(run) or not self._hold_rows((oid,)):
+                return False
+            current = self._get_direct(oid)
+            if current is None or not _same_check(obj, current):
+                return False
+            _recheck_state.remember_jev(self.db, oid, selected)
+        return True
 
     @retried()
     def _put_off(self, run: _RecheckPass, object_id: str, same_turn: bool) -> bool:

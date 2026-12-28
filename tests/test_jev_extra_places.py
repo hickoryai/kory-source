@@ -214,13 +214,95 @@ async def test_a_retry_asks_only_the_extra_candidate_without_a_verdict(db, monke
     assert reg.get(oid)["conflict_check"] == "done"
 
 
-async def test_extra_candidates_stay_under_the_hourly_limit(db, monkeypatch):  # noqa: F811
-    reg, _, _ = await _records(db, MAX_CANDIDATES, 2)
-    await _save_queued(reg)
+def _rank_only(monkeypatch, *ids: str) -> None:
+    """Return a successful ranking containing these ids in order."""
+
+    async def rank(_token, _state, _instruction, public, _budget, call):
+        scores = {oid: 0.99 - n * 0.01 for n, oid in enumerate(ids)}
+        assert scores.keys() <= {row["id"] for row in public}
+        return jev._flagged(public, [scores.get(row["id"], 0.0) for row in public], call)
+
+    monkeypatch.setattr(jev, "key", lambda: "example")
+    monkeypatch.setattr(jev, "rank_async", rank)
+
+
+@pytest.mark.parametrize(
+    ("unanswered", "retire", "expected"),
+    [(1, False, [0, 2]), (2, False, [0, 1]), (2, True, [1, 2])],
+    ids=["one-place-left", "both-places-carried", "retired-candidate"],
+)
+async def test_retry_keeps_eligible_unanswered_jev_candidates_first(
+    db,  # noqa: F811
+    monkeypatch,
+    unanswered,
+    retire,
+    expected,
+):
+    monkeypatch.setattr(registry_service, "RECHECK_JUDGE_TIMEOUT_SECONDS", 0.05)
+    reg, _, extras = await _records(db, MAX_CANDIDATES, 4)
+    oid = await _save_queued(reg)
+    _rank_only(monkeypatch, *extras[:2])
+    reg.judge = Scripted(stuck=set(extras[:unanswered]))
+    assert await reg.recheck_conflicts() == _counts(picked=1, unfinished=1, waiting=1)
+
+    if retire:
+        reg.retire(extras[0], PERSON)
+    _rank_only(monkeypatch, *extras[2:])
+    # The next worker only has the shared database and a fresh ranking.
+    retry = Registry(db, judge=Scripted())
+    _later(retry, 3700)
+    assert await retry.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert retry.judge.calls == [extras[n] for n in expected]
+    assert retry.get(oid)["conflict_check"] == "done"
+    assert registry_service._recheck_state.jev_candidates(db, oid) == []
+
+
+@pytest.mark.parametrize("state", ["off", "timeout", "error", "busy"])
+async def test_retry_without_a_fresh_jev_ranking_uses_the_usual_fallback(
+    db,  # noqa: F811
+    monkeypatch,
+    state,
+):
+    monkeypatch.setattr(registry_service, "RECHECK_JUDGE_TIMEOUT_SECONDS", 0.05)
+    reg, _, extras = await _records(db, MAX_CANDIDATES, 1)
+    oid = await _save_queued(reg)
     _turn_on(monkeypatch)
+    reg.judge = Scripted(stuck=set(extras))
+    assert await reg.recheck_conflicts() == _counts(picked=1, unfinished=1, waiting=1)
+
+    def fail(*args):
+        raise httpx.ReadTimeout("slow") if state == "timeout" else httpx.ConnectError("down")
+
+    if state == "off":
+        monkeypatch.setattr(jev, "key", lambda: "")
+    elif state == "busy":
+        monkeypatch.setattr(jev, "_submit", _busy)
+    else:
+        monkeypatch.setattr(jev, "request_scores", fail)
+    reg.judge = judge = Scripted()
+    _later(reg, 3700)
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert judge.calls == []
+    assert reg.get(oid)["conflict_check"] == "done"
+    assert reg.conflict_check_reason(oid) == ""
+
+
+async def test_extra_candidates_stay_under_the_hourly_limit(db, monkeypatch):  # noqa: F811
+    reg, _, extras = await _records(db, MAX_CANDIDATES, 3)
+    await _save_queued(reg)
+    _rank_only(monkeypatch, *extras[:2])
     monkeypatch.setattr(
         registry_service._recheck_state, "RECHECK_CALLS_PER_HOUR", MAX_CANDIDATES + 1
     )
     reg.judge = judge = Scripted()
     assert await reg.recheck_conflicts() == _counts(picked=1, waiting=1, stopped="hourly_limit")
     assert len(judge.calls) == MAX_CANDIDATES + 1
+    assert judge.calls[-1] == extras[0]
+
+    monkeypatch.setattr(
+        registry_service._recheck_state, "RECHECK_CALLS_PER_HOUR", MAX_CANDIDATES + 3
+    )
+    _rank_only(monkeypatch, extras[2])
+    reg.judge = judge = Scripted()
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert judge.calls == extras[1:]
