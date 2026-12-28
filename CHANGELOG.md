@@ -8,11 +8,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **Registry access can follow GitHub write permission.** The corpus policy accepts
-  `github_write_access_repository` (`owner/name`, default off). A gateway token may name
-  the caller's GitHub account (`github_id`, `github_login`). An account that can write to
-  that repository reads imported history. A caller marked `github_access_required` is
-  refused on every tool and stream without it. Answers are kept for 10 minutes, and up to
+- **Registry access can follow GitHub write permission.** A gateway token may
+  name the caller's GitHub account (`github_id`, `github_login`). An account that can
+  write to any repository in the corpus policy reads imported history.
+  `github_write_access_repository` narrows this to one of them. A caller marked
+  `github_access_required` is refused on every tool and stream without write access.
+  Everyone else keeps the access they have. Answers are kept for 10 minutes, and up to
   one hour while GitHub is down. See `docs/decision-provenance.md`.
 - **Building and Shipped set from agent work.** Sessions, pull requests and
   tickets now move roadmap items: a session can name its item (`roadmap_item`),

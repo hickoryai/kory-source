@@ -163,7 +163,7 @@ header grant nothing.
   PR reviewer, and an account's admin flag still grants nothing by itself.
   Anyone the deployment lets sign in to the dashboard then sees every imported
   ticket and decision, so set it only where that audience is approved.
-- `github_write_access_repository` (optional, `owner/name`, default off): see
+- `github_write_access_repository` (optional, one of `repositories`): see
   [GitHub write access](#github-write-access).
 - One call needs no membership: a recovered shared machine's own account may read
   [review status](review-pipeline.md#see-where-a-review-stands) for a repository
@@ -185,9 +185,11 @@ header grant nothing.
 
 ### GitHub write access
 
-`"github_write_access_repository": "example/service"` in the policy lets anyone
-who can write to that repository read the corpus. The GitHub App must be
-installed on it. A policy without the field works as before.
+Anyone who can write to any repository in the policy's `repositories` reads the
+corpus, once the gateway names their GitHub account. The optional
+`"github_write_access_repository": "example/service"` narrows this to that one
+repository. It must be in the list; any other value makes the policy invalid.
+Kory Source can check only a repository where the GitHub App is installed.
 
 The gateway names the caller's GitHub account in its RS256 token:
 
@@ -206,18 +208,24 @@ only when GitHub returns the same numeric id.
 | `github_access_required: true` | Tools and corpus | Refused | Refused, "try again" |
 | Any other | Tools and corpus | Tools; corpus only for a listed reader | Same as no write access |
 
+One yes is enough. A caller has no write access only when every repository said
+no. When none said yes and one could not be checked, GitHub could not be checked.
+
 - A refusal covers every tool, `/mcp/agent-stream`, `/mcp/workstation-stream`
   and the merge, deploy and roadmap reports, before any other work. `initialize`,
-  `ping` and `tools/list` still answer. With the setting off, or the policy
-  expired, a marked caller is always refused.
+  `ping` and `tools/list` still answer. With the policy missing or expired, or
+  without a repository in it, a marked caller is refused.
 - Each server process keeps an answer, yes or no, for 10 minutes. When GitHub
   fails, the last answer holds until it is one hour old, and GitHub is asked
-  again at most every 15 seconds for that account. A caller who can go on
-  without the answer waits at most 3 seconds for it.
+  again at most every 15 seconds for that account. Answers are kept for each
+  repository. Up to eight are asked at the same time.
+- A caller who can go on without the answer waits at most 3 seconds in total. A
+  marked caller waits at most 20 seconds in total.
+- Access ends when the policy no longer covers the repository that gave it.
 - A stream is checked when it opens. It then stays open until its token expires,
   also when the caller loses write access. Tool calls are checked each time.
-- After the repository is renamed or moved, update the setting. Until then
-  GitHub counts as not checked.
+- After a repository is renamed or moved, update the policy. Until then it counts
+  as not checked.
 - Tools with their own rule keep it: the wording backfill tools still need a
   listed import operator, and a merge report still needs a `repos` claim.
 

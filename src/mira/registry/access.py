@@ -30,10 +30,10 @@ It then admits any account with a valid dashboard session, whether or not
 either way. The setting reaches no ``registry-jwt`` reader, import operator or
 the reviewer, and an account's admin flag still grants nothing by itself.
 
-A deployment that lets GitHub write access open the corpus names one repository
-in ``github_write_access_repository`` (default: off). A ``registry-jwt`` caller
-whose signed GitHub account can write to it then reads the corpus, listed or
-not. ``github_access.py`` asks GitHub.
+A ``registry-jwt`` caller whose signed GitHub account can write to any of the
+policy's ``repositories`` also reads the corpus, listed or not.
+``github_write_access_repository`` narrows this to one of them.
+``github_access.py`` asks GitHub.
 
 The SQL reader (``pg_read_all_data``) is a separate approval for the entire
 database; nothing in this module grants or implies it.
@@ -65,7 +65,6 @@ NAMESPACES = ("registry-jwt", "dashboard-account", "operator")
 # mirror Mira's own approved learned rules and keep their prior visibility.
 LEGACY_VISIBLE_SOURCES = ("", "mira_learned_rule")
 _SESSION_SUBJECT = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_OWNER_NAME = re.compile(r"[A-Za-z0-9_-]+/(?!\.{1,2}$)[A-Za-z0-9._-]+")
 _WILDCARDS = ("*", "all", "any", "%")
 
 
@@ -120,8 +119,8 @@ class CorpusPolicy:
     owner_identities: frozenset[str] = frozenset()
     # Every signed-in dashboard account reads the corpus, listed or not.
     readers_all_dashboard_accounts: bool = False
-    # owner/name. Accounts that can write to it get access; empty: off.
-    github_write_access_repository: str = ""
+    # Lower-case owner/name. Accounts that can write to one of these get access.
+    github_access_repositories: tuple[str, ...] = ()
 
     def active(self, now: float) -> bool:
         return self.enabled and now < self.expires_at
@@ -295,11 +294,12 @@ def parse_policy(raw: str | Mapping[str, Any]) -> CorpusPolicy:
     all_dashboard = data.get("readers_all_dashboard_accounts", False)
     if not isinstance(all_dashboard, bool):
         raise PolicyError("readers_all_dashboard_accounts must be true or false")
-    write_repository = data.get("github_write_access_repository", "")
-    if "github_write_access_repository" in data and (
-        not isinstance(write_repository, str) or not _OWNER_NAME.fullmatch(write_repository)
-    ):
-        raise PolicyError("github_write_access_repository must be owner/name")
+    write_repositories = tuple(dict.fromkeys(name.lower() for _, name in repositories))
+    if "github_write_access_repository" in data:
+        only = data["github_write_access_repository"]
+        if not isinstance(only, str) or only.lower() not in write_repositories:
+            raise PolicyError("github_write_access_repository must be one of repositories")
+        write_repositories = (only.lower(),)
     return CorpusPolicy(
         corpus_id=_text(data, "corpus_id", "policy"),
         policy_version=_text(data, "policy_version", "policy"),
@@ -318,7 +318,7 @@ def parse_policy(raw: str | Mapping[str, Any]) -> CorpusPolicy:
         raw=data,
         slack_channels=tuple(channels),
         readers_all_dashboard_accounts=all_dashboard,
-        github_write_access_repository=write_repository,
+        github_access_repositories=write_repositories,
         **_owner_corrections(data.get("owner_corrections")),
     )
 
@@ -435,7 +435,7 @@ def context_for_actor(actor: Any, *, now: float | None = None) -> AccessContext:
     """From a verified registry JWT. ``kind`` and ``model`` play no part.
 
     A listed reader reads the corpus. So does a caller whose GitHub write access
-    ``github_access.admit`` found on the repository the policy names now.
+    ``github_access.admit`` found, while the policy still covers that repository.
     """
     now = time.time() if now is None else now
     sub = getattr(actor, "sub", "")
@@ -447,8 +447,7 @@ def context_for_actor(actor: Any, *, now: float | None = None) -> AccessContext:
         policy is None
         or not sub
         or caller is None
-        or not caller.write_repository
-        or caller.write_repository != policy.github_write_access_repository
+        or caller.write_repository not in policy.github_access_repositories
         or now >= caller.write_until
     ):
         return DENIED

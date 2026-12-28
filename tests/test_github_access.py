@@ -22,7 +22,7 @@ from mira.registry.access import PolicyError, context_for_actor, parse_policy
 from mira.registry.github_access import (
     FRESH_SECONDS,
     NO_ACCOUNT,
-    NOT_SET_UP,
+    NO_POLICY,
     RETRY_SECONDS,
     STALE_SECONDS,
     UNCHECKED,
@@ -39,8 +39,15 @@ from tests import registry_policy as rp
 from tests.test_agent_network import frames_until, register, source  # noqa: F401 - fixture
 
 REPO = "example/service"
+OTHER = "example/other"
 WRITER = {"github_id": 42, "github_login": "octo-writer"}
 MARKED = {**WRITER, "github_access_required": True}
+
+
+def policy(*names: str, **overrides) -> dict:
+    """A corpus policy that lists ``names``."""
+    listed = [{"id": f"R_{i}", "full_name": name} for i, name in enumerate(names or (REPO,))]
+    return rp.manifest(repositories=listed, **overrides)
 
 
 class GitHub:
@@ -50,6 +57,8 @@ class GitHub:
         self.now = 1000.0
         self.write = True
         self.down = False
+        # Per repository: an answer, an error or an event to wait for first.
+        self.only: dict[str, object] = {}
         self.calls: list = []
         self.gate: asyncio.Event | None = None
         self.access = WriteAccess(self.lookup, clock=lambda: self.now)
@@ -58,16 +67,20 @@ class GitHub:
         self.calls.append(key)
         if self.gate is not None:
             await self.gate.wait()
-        if self.down:
+        said = self.only.get(key.repository, self.write)
+        if isinstance(said, asyncio.Event):
+            await said.wait()
+            said = self.write
+        if self.down or isinstance(said, Exception):
             raise ProviderError("GitHub is down")
-        return self.write
+        return said
 
 
 @pytest.fixture
 def github():
     fake = GitHub()
     github_access.set_write_access(fake.access)
-    with rp.policy(rp.manifest(github_write_access_repository=REPO)):
+    with rp.policy(policy()):
         yield fake
     github_access.set_write_access(None)
 
@@ -123,18 +136,18 @@ async def test_a_marked_caller_is_refused_for_each_reason(github):
         await admit(actor(required=True), history=False)
 
 
-@pytest.mark.parametrize("state", ["off", "missing", "disabled", "expired"])
-async def test_a_marked_caller_is_refused_without_an_active_setting(github, state):
+@pytest.mark.parametrize("state", ["empty", "missing", "disabled", "expired"])
+async def test_a_marked_caller_is_refused_without_an_active_policy(github, state):
     assert await ask(actor(required=True))
-    data = rp.manifest(github_write_access_repository=REPO)
-    if state == "off":
-        del data["github_write_access_repository"]
+    data = policy()
+    if state == "empty":
+        data["repositories"] = []
     elif state == "disabled":
         data["enabled"] = False
     elif state == "expired":
         data["approval"]["expires_at"] = "2020-01-01T00:00:00Z"
     rp.install(None if state == "missing" else data)
-    with pytest.raises(GitHubAccessRefused, match=re.escape(NOT_SET_UP)):
+    with pytest.raises(GitHubAccessRefused, match=re.escape(NO_POLICY)):
         await admit(actor(required=True), history=True)
     assert not await ask(actor())
     assert len(github.calls) == 1
@@ -171,7 +184,7 @@ async def test_a_grant_ends_with_the_policy_and_with_its_repository(github):
     assert not context_for_actor(admitted, now=until).has_corpus
     reader = await admit(actor(rp.READER_SUB), history=True)
     assert context_for_actor(reader, now=until).has_corpus
-    rp.install(rp.manifest(github_write_access_repository="example/other"))
+    rp.install(policy(OTHER))
     assert not context_for_actor(admitted).has_corpus
 
 
@@ -180,10 +193,129 @@ async def test_a_policy_change_during_the_lookup_grants_nothing(github):
     waiting = asyncio.create_task(admit(actor(required=True), history=True))
     await asyncio.sleep(0)
     await asyncio.sleep(0)
-    rp.install(rp.manifest())
+    rp.install(policy(OTHER))
     github.gate.set()
     with pytest.raises(GitHubAccessRefused):
         await waiting
+
+
+# ── several repositories ─────────────────────────────────────────────
+
+
+async def test_write_access_to_any_listed_repository_admits(github):
+    rp.install(policy(REPO, OTHER))
+    github.only = {REPO: False}
+    admitted = await admit(actor(required=True), history=True)
+    assert admitted.github.write_repository == OTHER
+    assert context_for_actor(admitted).has_corpus
+    # The grant belongs to that repository, and ends when the policy drops it.
+    rp.install(policy(REPO))
+    assert not context_for_actor(admitted).has_corpus
+
+
+async def test_no_write_access_needs_a_no_from_every_repository(github):
+    rp.install(policy(REPO, OTHER))
+    github.only = {REPO: False, OTHER: ProviderError("no app")}
+    for _ in range(2):  # asked, then remembered
+        with pytest.raises(GitHubAccessUnchecked):
+            await admit(actor(required=True), history=True)
+    github.only = {REPO: False, OTHER: False}
+    github.now += RETRY_SECONDS
+    with pytest.raises(GitHubAccessRefused) as refused:
+        await admit(actor(required=True), history=True)
+    assert str(refused.value) == no_write("octo-writer")
+    assert [key.repository for key in github.calls].count(REPO) == 1
+
+
+async def test_one_repository_that_fails_or_hangs_hides_no_yes(github):
+    rp.install(policy(REPO, OTHER))
+    github.only = {REPO: ProviderError("no app")}
+    assert await ask(actor(required=True))
+    github.only = {REPO: asyncio.Event()}
+    assert await asyncio.wait_for(ask(actor(required=True, account=43)), 1)
+
+
+async def test_a_remembered_yes_asks_nothing_more(github):
+    assert await ask(actor())
+    rp.install(policy(OTHER, REPO))
+    assert await ask(actor())
+    assert len(github.calls) == 1
+
+
+async def test_the_setting_narrows_the_list_to_one_repository(github):
+    rp.install(policy(REPO, OTHER, github_write_access_repository=OTHER.upper()))
+    github.only = {OTHER: False}
+    with pytest.raises(GitHubAccessRefused):
+        await admit(actor(required=True), history=True)
+    assert [key.repository for key in github.calls] == [OTHER]
+
+
+async def test_repositories_are_asked_together_up_to_a_limit(github, monkeypatch):
+    monkeypatch.setattr(github_access, "MAX_LOOKUPS", 3)
+    rp.install(policy(*(f"example/r{n}" for n in range(7))))
+    github.write, github.gate = False, asyncio.Event()
+    waiting = asyncio.create_task(admit(actor(required=True), history=True))
+    await asyncio.sleep(0.01)
+    assert len(github.calls) == 3
+    github.gate.set()
+    with pytest.raises(GitHubAccessRefused):
+        await waiting
+    assert len(github.calls) == 7
+
+
+@pytest.mark.parametrize("wait", ["PATIENCE_SECONDS", "NEEDED_SECONDS"])
+async def test_each_wait_is_a_total_for_all_repositories(github, monkeypatch, wait):
+    monkeypatch.setattr(github_access, "MAX_LOOKUPS", 1)
+    monkeypatch.setattr(github_access, "LOOKUP_SECONDS", 0.1)
+    monkeypatch.setattr(github_access, wait, 0.15)
+    rp.install(policy(*(f"example/r{n}" for n in range(20))))
+    github.gate = asyncio.Event()
+    started = time.monotonic()
+    if wait == "PATIENCE_SECONDS":
+        assert not await ask(actor())
+    else:
+        with pytest.raises(GitHubAccessUnchecked):
+            await admit(actor(required=True), history=True)
+    assert time.monotonic() - started < 1
+
+
+# ── existing access is the fallback ──────────────────────────────────
+
+
+@pytest.mark.parametrize("trouble", ["no", "error", "slow", "one without the app"])
+async def test_trouble_with_github_takes_nothing_from_existing_access(
+    source,  # noqa: F811
+    github,
+    monkeypatch,
+    trouble,
+):
+    from mira.registry.mcp import handle_message
+
+    monkeypatch.setattr(github_access, "PATIENCE_SECONDS", 0.01)
+    rp.install(policy(REPO, OTHER))
+    if trouble == "no":
+        github.write = False
+    elif trouble == "error":
+        github.down = True
+    elif trouble == "slow":
+        github.gate = asyncio.Event()
+    else:
+        github.only = {REPO: ProviderError("no app"), OTHER: False}
+
+    async def reply(who: Actor) -> dict:
+        params = {"name": "search_decisions", "arguments": {"query": "example"}}
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+        return (await handle_message(call, who, {}))["result"]
+
+    # An unmarked caller: the same tools and the same answer as with no account.
+    assert not await ask(actor())
+    assert await reply(actor()) == await reply(Actor("agent", "caller-1", "m"))
+    assert not (await reply(actor()))["isError"]
+    # A listed reader: the corpus, without asking GitHub.
+    asked = len(github.calls)
+    assert await ask(actor(rp.READER_SUB))
+    assert not (await reply(actor(rp.READER_SUB)))["isError"]
+    assert len(github.calls) == asked
 
 
 # ── remembered answers ───────────────────────────────────────────────
@@ -387,17 +519,19 @@ async def test_a_moved_repository_does_not_answer_for_the_configured_one(api):
 # ── the policy and the token ─────────────────────────────────────────
 
 
-def test_a_policy_without_the_setting_is_unchanged():
-    data = rp.manifest()
-    policy = parse_policy(data)
-    assert policy.github_write_access_repository == ""
-    assert policy.manifest_sha256 == access.canonical_sha256(data)
+def test_every_listed_repository_counts_without_any_setting():
+    data = policy("Example/Service", OTHER, REPO)
+    parsed = parse_policy(data)
+    assert parsed.github_access_repositories == (REPO, OTHER)
+    assert parsed.manifest_sha256 == access.canonical_sha256(data)
 
 
-@pytest.mark.parametrize("value", ["", "service", "a/b/c", "example/..", "*", None, True, ["a/b"]])
-def test_a_malformed_setting_is_refused(value):
+@pytest.mark.parametrize(
+    "value", ["", "off", "none", "*", None, False, True, [], [REPO], "example/unlisted"]
+)
+def test_no_value_turns_the_check_off(value):
     with pytest.raises(PolicyError, match="github_write_access_repository"):
-        parse_policy(rp.manifest(github_write_access_repository=value))
+        parse_policy(policy(github_write_access_repository=value))
 
 
 def test_the_gateway_token_names_the_account(signed):

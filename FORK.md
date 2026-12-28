@@ -1452,7 +1452,7 @@ Upstream files: `src/mira/dashboard/auth.py` (the middleware's two reads),
 ## GitHub write access for registry callers (HAI-16767)
 
 `src/mira/registry/github_access.py` (new) checks a caller's signed GitHub
-account against one repository named in the corpus policy. Off by default.
+account against the repositories the corpus policy lists.
 
 `review_api.service.start` gives it the GitHub App credentials.
 
