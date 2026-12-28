@@ -1340,10 +1340,11 @@ unreviewed.
   `readable_words.py` hand reads to it.
 - `repository_scope.py`: one test clears records of repositories that are not disabled.
 
-## Private wording index and garbage collection (HAI-16775)
+## Private wording index: cheaper check and collections (HAI-16775)
 
 - `src/mira/registry/wording.py`: a large new index is taken out of what the garbage
-  collector visits. No schema, setting or interface changes.
+  collector visits, and `_stamp_sql` compares stored sizes in bytes on PostgreSQL. No
+  schema, setting or interface changes.
 
 ## Roadmap child tickets (HAI-16592)
 

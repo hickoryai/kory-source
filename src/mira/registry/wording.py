@@ -561,7 +561,17 @@ _REBUILDING: weakref.WeakSet = weakref.WeakSet()
 def _stamp(db: Any) -> tuple:
     """Any write moves updated_at to the newest; any change of text, typist or
     classification (which does not touch updated_at) changes the lengths."""
-    return tuple(db.execute(_STAMP_SQL)[0])
+    return tuple(db.execute(_stamp_sql(db))[0])
+
+
+def _stamp_sql(db: Any) -> str:
+    """``_STAMP_SQL``, in bytes on PostgreSQL.
+
+    To count characters, PostgreSQL unpacks and reads every text. It keeps the number
+    of bytes beside each one. Each read of decisions runs this, a search three times:
+    with 20 MB of private wording that was 0.5 s of a search, and is 0.1 s in bytes.
+    """
+    return _STAMP_SQL.replace("LENGTH(", "OCTET_LENGTH(") if db.postgres else _STAMP_SQL
 
 
 def _signatures(db: Any) -> dict[str, tuple]:

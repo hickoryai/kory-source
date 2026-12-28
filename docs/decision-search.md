@@ -230,6 +230,10 @@ meanwhile. So after a server has built an index of 50,000 runs or more, it runs 
 collection and then takes everything in memory out of later ones (`gc.freeze`). What is
 no longer used is still freed, except reference cycles that already existed then.
 
+Each read first checks whether that index is current, from the number of private rows,
+their newest write time and the total size of their texts. PostgreSQL takes the size in
+bytes, which it stores, and does not unpack the texts to count characters.
+
 It keeps at most that many shared answers, the most recently used. On PostgreSQL a
 search uses a current shared answer without reading the decision's texts. It reads them
 when that answer is missing or has to be checked again. A reader who typed words in the

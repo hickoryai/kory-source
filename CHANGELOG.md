@@ -262,6 +262,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Decision reads on PostgreSQL check private wording faster.** Each search, read by id
+  and large answer checks whether the index of private wording is current. The check
+  unpacked every private text to count its characters, up to three times for one search.
+  It now adds up the stored sizes in bytes. Answers do not change.
 - **Garbage collection no longer stops the server over the private wording index.** With
   millions of indexed word runs, each full collection stopped every request for 0.25 s or
   more. A server now leaves a large index out of collections. Answers do not change.

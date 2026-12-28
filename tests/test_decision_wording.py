@@ -1208,10 +1208,11 @@ def test_an_older_snapshot_never_takes_newer_private_words_out(world):
 
     class Snapshot:
         wording_cache_key, in_transaction, search_deadline = reg.db, True, None
+        postgres = reg.db.postgres
         stored = {
             sql: reg.db.execute(sql)
             for sql in (
-                wording._STAMP_SQL,
+                wording._stamp_sql(reg.db),
                 f"SELECT id, {wording._SIGNATURE}, {wording._TEXTS} FROM registry_decisions "
                 f"WHERE {wording._HAND_ROWS} AND 1 = 1",
             )
@@ -1868,3 +1869,21 @@ def test_a_small_index_leaves_garbage_collection_alone(world):
     wording.hand_index(world["reg"].db, NOBODY)
     assert gc.get_freeze_count() == before
     assert _collector_sees(wording._INDEX[world["reg"].db].runs)
+
+
+def test_the_stamp_reads_stored_sizes_and_sees_any_change_of_length(world):
+    """HAI-16775: counting characters unpacked every private text, three times a search."""
+    reg, spare = world["reg"], world["spare"]
+    if reg.db.postgres:
+        assert wording._stamp_sql(reg.db).count("OCTET_LENGTH(") == 7
+        assert " LENGTH(" not in wording._stamp_sql(reg.db)
+    seen = {wording._stamp(reg.db)}
+    for sets in (
+        "body = 'Caf\u00e9'",
+        "body = 'Caf\u00e9s \u2603'",
+        "rationale = 'x'",
+        "typed_by = ''",
+    ):
+        reg.db.execute(f"UPDATE registry_decisions SET {sets} WHERE id = ?", (spare,))
+        assert wording._stamp(reg.db) not in seen, sets
+        seen.add(wording._stamp(reg.db))
