@@ -12,9 +12,10 @@ from pathlib import Path
 import pytest
 import yaml
 from scripts import bundled_kory
-from scripts.audit_public_image import BUNDLED_FILES, BUNDLED_KORY, audit_source
+from scripts.audit_public_image import BUNDLED_FILES, BUNDLED_KORY, audit_build_input, audit_source
 
 ROOT = Path(__file__).resolve().parents[1]
+REPO = "example/app"
 runs_here = pytest.mark.skipif(
     (sys.platform, platform.machine()) != ("linux", "x86_64"),
     reason="the bundled kory is a Linux x86-64 program",
@@ -50,7 +51,7 @@ def test_kory_reports_the_recorded_release_and_has_its_router(kory, tmp_path):
     manifest = bundled_kory.read_manifest()
     version = _run(tmp_path, kory, "--version")
     assert version.returncode == 0, version.stderr
-    release, commit = version.stdout.split()[-1].split("+")
+    release, commit = version.stdout.split()[-1].rsplit("+", 1)
     assert release == manifest["version"]
     assert len(commit) >= 7 and manifest["commit"].startswith(commit)
     assert _run(tmp_path, kory, "router", "--help").returncode == 0
@@ -74,6 +75,19 @@ def test_the_router_answers_an_acp_handshake(kory, tmp_path):
     assert "router answered initialize" in done.stdout
 
 
+@pytest.fixture
+def built_there(tmp_path, monkeypatch):
+    """A stand-in GitHub CLI that confirms only archives from REPO."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    gh = tools / "gh"
+    gh.write_text(
+        f'#!/bin/sh\n[ "$1 $2 $4 $5" = "attestation verify --repo {REPO}" ] && [ -f "$3" ]\n'
+    )
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tools), prepend=":")
+
+
 def _release(tmp_path, data=b"#!/bin/sh\necho kory\n", mode=0o755):
     """A synthetic release archive and its release.json."""
     archive, record = tmp_path / "release.tar.bz2", tmp_path / "release.json"
@@ -90,9 +104,9 @@ def _release(tmp_path, data=b"#!/bin/sh\necho kory\n", mode=0o755):
     return archive, record
 
 
-def test_a_changed_bundle_is_refused_and_leaves_nothing(tmp_path):
+def test_a_changed_bundle_is_refused_and_leaves_nothing(tmp_path, built_there):
     bundle, out = tmp_path / "bundle", tmp_path / "out"
-    bundled_kory.pack(*_release(tmp_path), bundle)
+    bundled_kory.pack(*_release(tmp_path), REPO, bundle)
     assert bundled_kory.install(out, bundle)["version"] == "1.2.3"
     good = json.loads((bundle / "manifest.json").read_text())
     packed = (bundle / bundled_kory.ARCHIVE).read_bytes()
@@ -120,35 +134,46 @@ def test_a_changed_bundle_is_refused_and_leaves_nothing(tmp_path):
     (bundle / bundled_kory.ARCHIVE).write_bytes(packed[:-1] + b"\0")
     refused("archive has the wrong checksum")
 
+    # Records that agree with a changed archive do not make it acceptable.
+    for changed, match in ((packed + b"extra", "after its end"), (packed[:-9], "cut short")):
+        (bundle / bundled_kory.ARCHIVE).write_bytes(changed)
+        digest = hashlib.sha256(changed).hexdigest()
+        refused(match, archive_size=len(changed), archive_sha256=digest)
+        with pytest.raises(ValueError, match=match):
+            audit_build_input(bundle / bundled_kory.ARCHIVE, BUNDLED_KORY)
 
-def test_only_a_release_that_matches_its_record_can_be_bundled(tmp_path):
+
+def test_only_a_release_that_matches_its_record_can_be_bundled(tmp_path, built_there):
+    archive, record = _release(tmp_path)
+    with pytest.raises(bundled_kory.BundleError, match="does not confirm"):
+        bundled_kory.pack(archive, record, "example/other", tmp_path / "bundle")
     archive, record = _release(tmp_path, mode=0o644)
     with pytest.raises(bundled_kory.BundleError, match="not an executable"):
-        bundled_kory.pack(archive, record, tmp_path / "bundle")
+        bundled_kory.pack(archive, record, REPO, tmp_path / "bundle")
     archive, record = _release(tmp_path)
     archive.write_bytes(archive.read_bytes() + b"\0")
     with pytest.raises(bundled_kory.BundleError, match="not the one"):
-        bundled_kory.pack(archive, record, tmp_path / "bundle")
+        bundled_kory.pack(archive, record, REPO, tmp_path / "bundle")
     assert not (tmp_path / "bundle").exists()
 
     # A release with an unusable record leaves the present copy as it was.
-    bundled_kory.pack(*_release(tmp_path), tmp_path / "bundle")
+    bundled_kory.pack(*_release(tmp_path), REPO, tmp_path / "bundle")
     before = {path.name: path.read_bytes() for path in (tmp_path / "bundle").iterdir()}
     for field, value in (("commit", "main"), ("version", "newest")):
         archive, record = _release(tmp_path, b"another program")
         record.write_text(json.dumps({**json.loads(record.read_text()), field: value}))
         with pytest.raises(bundled_kory.BundleError, match="unusable value"):
-            bundled_kory.pack(archive, record, tmp_path / "bundle")
+            bundled_kory.pack(archive, record, REPO, tmp_path / "bundle")
         assert {path.name: path.read_bytes() for path in (tmp_path / "bundle").iterdir()} == before
 
 
-def test_the_source_audit_reads_inside_the_compressed_executable(tmp_path):
+def test_the_source_audit_reads_inside_the_compressed_executable(tmp_path, built_there):
     (tmp_path / "ui/mira").mkdir(parents=True)
     bundle = tmp_path / "bundled/kory"
-    bundled_kory.pack(*_release(tmp_path, b"synthetic HAI-999999\n"), bundle)
+    bundled_kory.pack(*_release(tmp_path, b"synthetic HAI-999999\n"), REPO, bundle)
     assert audit_source(tmp_path) == [(BUNDLED_KORY, "internal-ticket")]
     (bundle / bundled_kory.ARCHIVE).write_bytes(b"not xz")
-    with pytest.raises(ValueError, match="unreadable"):
+    with pytest.raises(ValueError, match="wrong size"):
         audit_source(tmp_path)
 
 
@@ -169,5 +194,11 @@ def test_every_pull_request_gets_the_full_image_check_without_credentials():
         for address in ("kory-app", "kory-cli", "AGENT_CLI_REPO", "gh release download"):
             assert address not in content, (name, address)
     ignore = (ROOT / ".dockerignore").read_text().splitlines()
-    assert "!bundled/kory/**" in ignore and "!scripts/bundled_kory.py" in ignore
+    admitted = [line[1:] for line in ignore if line.startswith(("!bundled/kory/", "!scripts/"))]
+    assert admitted == [
+        "bundled/kory/",
+        *sorted(BUNDLED_FILES[:2], reverse=True),
+        "scripts/",
+        BUNDLED_FILES[2],
+    ]
     assert all((ROOT / name).is_file() for name in BUNDLED_FILES)

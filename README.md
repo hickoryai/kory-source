@@ -507,11 +507,11 @@ source audit scans the unpacked bytes. An image with the reviewer programs can
 be built for x86-64 only.
 
 To replace it, download `kory-x86_64-unknown-linux-gnu.tar.bz2` and
-`release.json` from a Kory App release, check the archive's origin with
-`gh attestation verify`, and run:
+`release.json` from a Kory App release and run this with the repository that
+built it. The GitHub CLI must confirm the archive's origin first:
 
 ```sh
-python3 scripts/bundled_kory.py pack kory-x86_64-unknown-linux-gnu.tar.bz2 release.json
+python3 scripts/bundled_kory.py pack kory-x86_64-unknown-linux-gnu.tar.bz2 release.json <owner/repo>
 ```
 
 Then run `python3 scripts/audit_public_image.py --source .` and review what the

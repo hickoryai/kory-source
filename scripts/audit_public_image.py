@@ -9,12 +9,17 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
-import lzma
 import re
 import tarfile
 import zipfile
 from pathlib import Path, PurePosixPath
+
+try:
+    from scripts import bundled_kory
+except ImportError:  # run as a file, which puts this folder first on the path
+    import bundled_kory
 
 PATTERNS = {
     "organization-reference": re.compile(rb"hickory", re.I),
@@ -267,11 +272,11 @@ BUNDLED_FILES = (BUNDLED_KORY, "bundled/kory/manifest.json", "scripts/bundled_ko
 def audit_build_input(path: Path, name: str) -> set[str]:
     if name != BUNDLED_KORY:
         return scan(path.read_bytes())
-    try:
-        with lzma.open(path) as stream:
-            return scan_stream(stream, "usr/local/bin/kory")
-    except (EOFError, lzma.LZMAError) as exc:
-        raise ValueError("unreadable bundled executable") from exc
+    # The image's own reader, so the bytes scanned are the bytes it installs.
+    unpacked = io.BytesIO()
+    bundled_kory.unpack(unpacked, path.parent)
+    unpacked.seek(0)
+    return scan_stream(unpacked, "usr/local/bin/kory")
 
 
 def audit_source(root: Path) -> list[tuple[str, str]]:
