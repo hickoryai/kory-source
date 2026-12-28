@@ -42,8 +42,11 @@ logger = logging.getLogger(__name__)
 
 _WORD = re.compile(r"[a-z0-9]+")
 # Answers kept for each database, the most recently used ones: those that serve
-# many readers, and those of one reader whose own words are in the decision.
-KEPT_SHARED = 100_000
+# many readers, and those of one reader whose own words are in the decision. The
+# first holds one for each decision, so it has to stay well above their number: on
+# PostgreSQL a search reads the texts only of matches that have none or changed.
+# Elsewhere it reads them for every match. It only bounds the memory.
+KEPT_SHARED = 300_000
 KEPT_OWN = 20_000
 _WARM_BATCH = 250
 

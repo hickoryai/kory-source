@@ -262,6 +262,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **On PostgreSQL, a search uses unchanged, prepared answers without reading the
+  texts, for more decisions.** A server kept at most 100,000 prepared hidden-word
+  answers, fewer than there can be decisions. It now keeps up to 300,000, and the
+  check after a start covers as many. SQLite and MySQL still read the texts to check
+  each answer. See `docs/decision-search.md`.
 - **A cited decision is judged when the model provider has no key.** A citation on
   a finding that needs a person's decision went to the configured model provider.
   With no key for it, every citation was answered "could not be judged". A server
