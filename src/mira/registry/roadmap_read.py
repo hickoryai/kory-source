@@ -1845,6 +1845,53 @@ def packet(
     }
 
 
+def decision_context(view: View, ticket: str, access: AccessContext) -> dict:
+    """What a decision asked on ``ticket`` is part of, and what waits on that work.
+
+    ``steps`` runs from the company initiative down to the item that counts the
+    ticket. ``sets_free`` names the unshipped items that need it, the soonest
+    first, and ``more`` counts those behind them. Nothing is guessed: a ticket
+    that no item counts, or that the reader may not see, has no steps.
+    """
+    rm = view.rm
+    none: dict[str, Any] = {"steps": [], "sets_free": [], "more": 0}
+    work = work_key(ticket)
+    if not work or work not in _visible_tickets(view, [work], access):
+        return none
+    held = [k for k in rm.items if work in view.work[k]]
+    if not held:
+        return none
+    # An item linked to the ticket itself, before one that counts it through a parent.
+    key = next((k for k in held if work not in view.inherited[k]), held[0])
+    item = rm.items[key]
+    initiative = rm.initiatives[item.initiative]
+    steps = []
+    if initiative.parent:
+        company = rm.initiatives[initiative.parent]
+        steps.append({"layer": "Company Initiative", "key": company.key, "title": company.name})
+    steps.append({"layer": "Initiative", "key": initiative.key, "title": initiative.name})
+    milestone = next((m for m in rm.milestones if m.key == item.milestone), None)
+    if milestone:
+        steps.append({"layer": "Milestone", "key": milestone.key, "title": milestone.name})
+    steps.append({"layer": item.kind.capitalize(), "key": key, "title": item.title})
+
+    def waiting_on(other: str) -> set[str]:
+        return {n.target for n in rm.needs if n.source == other and not rm.state(n.target).shipped}
+
+    near = waiting_on(key)
+    seen, pending = {key, *near}, list(near)
+    while pending:
+        found = waiting_on(pending.pop()) - seen
+        seen |= found
+        pending += found
+    soonest = sorted(near, key=lambda k: (rm.all_items[k].due_on, rm.all_items[k].order, k))
+    return {
+        "steps": steps,
+        "sets_free": [{"key": k, "title": rm.all_items[k].title} for k in soonest],
+        "more": len(seen - near - {key}),
+    }
+
+
 def calendar(view: View, start: date, end: date) -> dict:
     rm = view.rm
     items = sorted(rm.items.values(), key=lambda o: (o.due_on, o.order))

@@ -285,6 +285,7 @@ sessions are those the Agents page shows.
 | `/{key}/milestones/{milestone}` | Journey, deliverables, critical path. |
 | `/{key}/items/{item}/packet` | The eight work packet parts. |
 | `/{key}/calendar?start=&end=` | Items and milestones in a range. |
+| `/{key}/decisions/{ticket}/context` | The layers above a decision's ticket, and what waits on that work. Empty when no item counts the ticket. |
 | `/{key}/graph?milestone=` | Deliverables, needs, critical path. |
 | `/{key}/team` | People, their initiatives, workstations and sessions. |
 | `/{key}/people/{person}` | One person's section. |

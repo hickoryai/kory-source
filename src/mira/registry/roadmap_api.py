@@ -139,6 +139,12 @@ def packet(key: str, item: str, request: Request) -> dict:
     )
 
 
+@router.get("/{key}/decisions/{ticket}/context")
+def decision_context(key: str, ticket: str, request: Request) -> dict:
+    access = _access(request)
+    return _view(request, key, lambda v: roadmap_read.decision_context(v, ticket, access))
+
+
 @router.get("/{key}/calendar")
 def calendar(
     key: str, request: Request, start: date | None = None, end: date | None = None

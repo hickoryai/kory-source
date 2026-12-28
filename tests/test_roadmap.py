@@ -1342,3 +1342,84 @@ def test_a_reader_is_not_shown_or_counted_a_hidden_child(reg):
         ("LIB-11", ""),
     ]
     assert found["counts"] == {"done": 2, "open": 0}
+
+
+def context(reg, ticket: str, key: str = "library") -> dict:
+    response = client(reg).get(f"/api/registry/roadmaps/{key}/decisions/{ticket}/context")
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+NO_CONTEXT = {"steps": [], "sets_free": [], "more": 0}
+
+
+def test_a_decisions_ticket_names_every_layer_above_it_and_what_waits(reg):
+    work(reg, "LIB-3", "In Progress")
+    load(reg)
+    reg.db.execute(
+        "INSERT INTO roadmap_work_links (item_id, work_id, linked_at) VALUES (?, 'lib-3', 0)",
+        [row_id(reg, "dl-shelf")],
+    )
+    reg.db.execute("DELETE FROM roadmap_work_links WHERE item_id = ?", [row_id(reg, "dl-holds")])
+
+    found = context(reg, "LIB-3")
+
+    assert [(s["layer"], s["title"]) for s in found["steps"]] == [
+        ("Company Initiative", "Easy borrowing"),
+        ("Initiative", "Quick front desk"),
+        ("Milestone", "Borrow at any branch"),
+        ("Deliverable", "Shared shelf list"),
+    ]
+    assert found["sets_free"] == [{"key": "dl-van", "title": "Book van route"}]
+    assert found["more"] == 0
+
+
+def test_a_shipped_item_no_longer_waits(reg):
+    work(reg, "LIB-4", "In Progress")
+    load(reg)
+    reg.db.execute(
+        "INSERT INTO roadmap_work_links (item_id, work_id, linked_at) VALUES (?, 'lib-4', 0)",
+        [row_id(reg, "dl-shelf")],
+    )
+    reg.db.execute(
+        "UPDATE roadmap_items SET shipped_at = ? WHERE id = ?",
+        [at("2031-04-01"), row_id(reg, "dl-van")],
+    )
+    assert context(reg, "LIB-4")["sets_free"] == []
+
+
+def test_an_item_without_a_milestone_has_no_milestone_layer(reg):
+    work(reg, "LIB-1", "Done")
+    load(reg)
+    assert [s["layer"] for s in context(reg, "LIB-1")["steps"]] == [
+        "Company Initiative",
+        "Initiative",
+        "Checkpoint",
+    ]
+
+
+def test_a_ticket_no_item_counts_has_no_layers(reg):
+    work(reg, "LIB-9", "Done")
+    load(reg)
+    for ticket in ("LIB-9", "LIB-404", "not-a-ticket-at-all"):
+        assert context(reg, ticket) == NO_CONTEXT
+
+
+def test_a_hidden_ticket_reads_like_an_unrecorded_one(reg):
+    work(reg, "LIB-1", "Done")
+    load(reg)
+    reg.db.execute("UPDATE registry_work SET corpus_id = 'private' WHERE id = 'lib-1'")
+    assert context(reg, "LIB-1") == NO_CONTEXT
+
+
+def test_a_child_ticket_sits_where_its_parent_does_unless_linked_itself(reg):
+    work(reg, "LIB-1", "Done")
+    load(reg)
+    child_of(reg, "LIB-1", "LIB-7", "In Progress", "2031-04-10")
+    assert context(reg, "LIB-7")["steps"][-1]["key"] == "cp-cards"
+
+    reg.db.execute(
+        "INSERT INTO roadmap_work_links (item_id, work_id, linked_at) VALUES (?, 'lib-7', 0)",
+        [row_id(reg, "dl-shelf")],
+    )
+    assert context(reg, "LIB-7")["steps"][-1]["key"] == "dl-shelf"
