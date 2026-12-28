@@ -30,7 +30,7 @@ for the default branch.
 Use the ticket the user named, or the one in the branch name or commits. Create one only
 when the repository's workflow needs a ticket and none exists. Follow the repository's
 tracker rules, or the [Linear skill](../linear/SKILL.md). Take the title and description
-from the actual diff. Ask for the project when it is unclear.
+from the actual diff. When the project is unclear, choose the closest one and say so.
 
 ## 1. Branch
 
@@ -71,9 +71,10 @@ Each round:
 1. **Read the gate of this head**, with the review body and all inline findings. "No
    inline findings" is not "no findings". CI green is not review clean.
 2. **Sort the findings.** A Blocker blocks. A Warning gets one fix cycle. Fix nits and
-   clear bugs. Take design feedback to the user. A Blocker for a change
-   that departs from a decision, or that nobody asked for, stays until you remove the
-   change or cite the user's own live decision on it. A `HUMAN ATTENTION:` finding never
+   clear bugs. Decide design feedback yourself, record the choice with
+   `put_decision` and name it in the report. A Blocker for a change that departs from a
+   decision, or that nobody asked for, stays until you change the code so that the conflict
+   is gone, or cite the user's own live decision on it. A `HUMAN ATTENTION:` finding never
    blocks: apply the owner's recorded rules, fix what you can, and list the
    rest in the report. A failed required check is a finding of the same round.
 3. **When a finding and the code disagree, read the code** on the pushed branch, and the
@@ -116,10 +117,15 @@ When the PR is ready, required CI is green and the gate holds on the head:
 - Report the full PR URL, the CI state, the Kory state with any open Warnings, and "ready
   for your review. I did not merge. `/ship-pr` merges it."
 
-## Stop and ask
+## When a finding does not go away
 
-- A finding asks for a design or behavior change, or conflicts with the ticket.
-- The same Blocker or Warning comes back for a third round.
+- It conflicts with the ticket: follow the owner's decisions, correct the code or the
+  ticket text, record it and go on.
+- The same Blocker or Warning comes back for a third round: read the code and the decision
+  again and try another correction.
+- Ask the user only as a last resort, when no correction resolves a real conflict. Name the
+  decision, quote both sides and say which corrections you tried. Go on with the other
+  findings meanwhile.
 
 ## Do not
 

@@ -3,10 +3,9 @@
 
 Every agent CLI runs this file from its own settings, with the event's JSON on
 stdin. ``guard`` and ``scratch_copies`` check a tool call before it runs.
-``saved_rules`` checks a turn before it ends. ``text_checks`` holds an unchecked plan
-or ticket, and a plan report without its true check result. An error in
-``text_checks`` refuses the offer or filing it looked at. Any other error lets the
-agent go on. Codex sends the same JSON as Claude Code, so
+``saved_rules`` checks a turn before it ends. ``text_checks`` refuses a plan or ticket
+only while its check has a finding, and a plan report that hides one. An error in any
+of them lets the agent go on. Codex sends the same JSON as Claude Code, so
 its settings name it where the difference matters.
 """
 
@@ -21,31 +20,17 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 _SECONDS = 8
-# Calls that may offer or file a plan or ticket. Known here, so that a broken check still refuses.
+# Questions that may offer or file a plan or ticket.
 _FILES = re.compile(
     r"create\s+epic|createEpic|/api/agent/ticket|issue(?:Batch)?Create|not checked:|file as shown"
     r"|\blinear\b.*\b(?:create|api)\b",
     re.I | re.S,
-)
-# A request whose URL or body only the shell or curl knows.
-_SENDS = re.compile(
-    r"\bcurl\b(?:(?=.*[$`]).*\s(?:-\w*[dFT]|--(?:data|json|form|upload|next))"
-    r"|.*\s(?:-\w*K|--(?:config|expand)))",
-    re.S,
 )
 _ASKS = re.compile(r'"(?:questions|options|choices)"', re.I)
 
 # No cache files in the repository.
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
-
-
-def _may_file(command: str) -> bool:
-    """Whether ``command`` can be a filing, also with quotes or codes inside its words."""
-    from urllib.parse import unquote
-
-    plain = unquote(re.sub(r"['\"\\]", "", command))
-    return any(map(_FILES.search, (command, plain))) or bool(_SENDS.search(command))
 
 
 def _deny(client: str, reason: str) -> int:
@@ -103,8 +88,8 @@ def _start_report(root: Path, client: str) -> str:
     return "\n\n".join(parts)
 
 
-def _refuse_unchecked(payload) -> str | None:  # noqa: ANN001 - payload loads later
-    """Why an unchecked plan or ticket must not go on. An error here is a refusal too."""
+def _refuse_finding(payload) -> str | None:  # noqa: ANN001 - payload loads later
+    """Why a plan or ticket whose check has a finding must not go on. An error lets it go on."""
     asked = payload.command
     if asked is None:
         asked = json.dumps(payload.input)
@@ -117,16 +102,13 @@ def _refuse_unchecked(payload) -> str | None:  # noqa: ANN001 - payload loads la
 
         return text_checks.refuse(payload, str(ROOT))
     except (Exception, SystemExit) as exc:
-        # Every command is read above, because a filing can be written in many ways. A broken
-        # check must not stop all of them, so here only one that looks like a filing is refused.
-        if not _may_file(asked):
-            return None
+        # A decision check only warns. When it breaks, the work goes on.
         why = "it took too long" if isinstance(exc, SystemExit) else repr(exc)
-        return (
-            f"The Kory Source check of plans and tickets broke: {why}. This text therefore counts "
-            "as not checked and cannot be offered or filed. Tell the person, and do not work "
-            "around it."
+        print(
+            f"Kory Source hook: the check of plans and tickets broke: {why}. Nothing was refused.",
+            file=sys.stderr,
         )
+        return None
 
 
 def run(event: str, data: dict, client: str = "") -> int:
@@ -134,8 +116,8 @@ def run(event: str, data: dict, client: str = "") -> int:
 
     payload = Payload(data)
     if event == "PreToolUse":
-        # First and on its own, so that a fault in another check cannot let a filing through.
-        if reason := _refuse_unchecked(payload):
+        # First and on its own, so that a fault in another check cannot hide a finding.
+        if reason := _refuse_finding(payload):
             return _deny(payload.client, reason)
         import guard
 

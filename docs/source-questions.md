@@ -194,7 +194,8 @@ The judge can always rule:
   says exactly what was wrong. Its valid verdicts, additions and citations are
   kept, so a correction may hold only the rest. After three returns the task counts as failed.
 - The check ends when every task has an answer or a failure. A reported failure
-  is an outage: the check ends `not_run`, and the owner reads the full text.
+  is an outage: the check ends `not_run`. The agent goes on and says that the text was
+  not checked.
 - No request or text is too large. One reply is at most 16,000 bytes, so that
   every coding tool shows it whole, and a larger item arrives in fragments.
 - Decisions with identical wording are sent once, and the verdict counts for

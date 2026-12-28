@@ -39,8 +39,10 @@ repository's default branch.
    - A Blocker blocks. A Warning gets one fix cycle. A `HUMAN ATTENTION:` finding
      never blocks and needs no push. List it for the user.
    - A Blocker for a change that departs from a decision, or that nobody asked for,
-     has two ways out: remove the change, or ask the user and cite their live
-     decision on the finding. Your own record never settles it.
+     has two ways out: change the code so that the conflict is gone, or cite the
+     user's live decision on the finding. Correct it first. Ask the user only when no
+     correction resolves it, and say which ones you tried. Your own record never
+     settles it.
    - A failed required check is a finding. Fix it with the review findings.
      Optional checks are informational. Never wait for them, rerun them or start
      a fix cycle for them.
@@ -55,7 +57,8 @@ repository's default branch.
    - Then request the re-review with Kory Source's `request_review` MCP tool or a
      separate PR comment that says only `@kory-source re-review`. Never push to get
      a review.
-   - Fix nits and clear bugs. Take design feedback to the user.
+   - Fix nits and clear bugs. Decide design feedback yourself, record the choice with
+     `put_decision` and name it in the report.
 4. **Merge on green required CI and the review bar**, both on this exact head.
    Read the gate reference again on the final head.
    - Start `scripts/wait-for-pr-feedback.sh --ship <n>` and act on its verdict
@@ -167,8 +170,8 @@ Contract and traps: [Waiting on a PR](references/ci-wait.md).
 
 A helper agent can run the fix loop. Give it the gate rule, the push rules, the
 one-summary rule and these stops: a finding that needs a design choice, a real
-test failure it cannot explain, and a rebase conflict. On those it reports and
-does not act.
+test failure it cannot explain, and a rebase conflict. On those it reports to you
+and does not act. You decide them. They do not go to the user.
 
 ## Several PRs
 

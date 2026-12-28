@@ -20,8 +20,17 @@ the `anchors` and `concepts` it governs.
 Recording is best effort. On a failed write, say so in one line, keep the
 decision text in the chat reply, never in a PR body, and go on without retry
 loops or an approval question. A failed lookup also never blocks planning or
-edits. A real conflict with a recorded human decision is not such a failure:
-stop, quote both texts, and ask the person.
+edits.
+
+Decisions fail open. They warn about a problem and never slow the work:
+
+- A live owner decision that settles a point stands. On a conflict, correct your
+  own ticket, plan or code, record the change and go on.
+- When no decision covers a point, choose, record the choice with `put_decision`,
+  name it in the plan and go on.
+- Ask the owner only as a last resort: you find no way to resolve a real conflict,
+  or an addition that could make the result miss what the owner wants. Quote both
+  sides, say which corrections you tried, and keep working on everything else.
 
 ## Bind the ticket
 
@@ -40,13 +49,15 @@ Then ask one more question with the options `Mock it first` and
 flow, including a new flow on an existing screen. Recommend `Plan as written`
 only when it changes what already exists. On `Mock it first`, show a
 self-contained mock, iterate on it with the human, and fold the answers into the
-plan. The mock is the human's choice, never a gate. These questions are not the
+plan. The mock is the human's choice, never a gate. Without an answer, plan with
+your recommended picks and name them. These questions are not the
 handoff and never use its labels.
 
 ## Check the plan before the offer
 
-A shared hook refuses a `Create EPIC` offer until Kory Source checked the exact
-plan text and found nothing. Check each ticket text the same way before you file it.
+A shared hook refuses a `Create EPIC` offer while the Kory Source check of the exact
+plan text has a finding. Nothing else about the check holds the offer. Check each
+ticket text the same way.
 
 1. Write the plan to a Markdown file. Name its full path in the handoff question,
    so the hook reads the same text the check read.
@@ -58,11 +69,11 @@ plan text and found nothing. Check each ticket text the same way before you file
    compared (`checked` equals a `total` above zero), `chain_trusted=true`, a
    `scope` that ran, no finding and no further page. `not_run` is unchecked,
    never a pass.
-4. On a finding, fix the text and check it again, or ask the person a question
-   that names both sides. That question does not offer `Create EPIC`.
-5. If the check cannot run or finish, show the person the full plan and every
-   ticket body in one structured question, each marked `Not checked`. The hook's
-   refusal gives the exact form. File only what the person picked there.
+4. On a finding, correct the text and check it again. The last resort above is the
+   only reason to ask, and that question does not offer `Create EPIC`.
+5. If the check is missing, cannot run or is not finished, go on. Do not wait and
+   do not ask. Say in one line what was not checked, finish the check when it can
+   run, and correct the plan or ticket if it finds something.
 
 ## Check your own plan
 
@@ -76,7 +87,7 @@ handoff question, such as at a plan checkpoint.
    that holds the prompt: read that whole file and do only what it says. With no
    file named, read the prompt in the reply.
 3. Compare the plan as written, not as you meant it. Report a real clash even
-   when it stops your own plan.
+   when it changes your own plan.
 4. Send the JSON with `complete_text_decision_check` and go on with the next
    prompt. On a `fault`, correct the answer and send it again. Finish in the same
    turn, because the file is deleted when your turn ends.
@@ -97,10 +108,10 @@ handoff question, such as at a plan checkpoint.
 8. Write the request to a file and send it with `curl -d @<file>`, so that the
    hook can read it.
 
-The hook refuses the report when the line is missing, gives no reason for
-`not checked`, or is not what the check said, and when it cannot read a plan
-report. Correct the report and send it again. It sends a true `findings` or
-`not checked` line. Whoever approves the plan settles the findings.
+The hook refuses the report only when it hides a finding of that check. After any
+other report it says what the line lacks. Do not hold a report or the work for an
+unfinished check: report `not checked`, go on, and correct the plan if the check
+finds something.
 
 ## Hand off
 
@@ -132,9 +143,9 @@ grant merge, deployment or publication authority.
 An explicit bounded request already decides the scope of one ticket and one PR
 in this repository. State assumptions and a brief plan. Do not ask the human to
 approve that same plan. The handoff is a structured choice, not a second review
-of the text. Offer it once, and not again after it is accepted. Ask when product
-behavior is unresolved, the scope is broader than one PR, or a protected
-architecture choice is open. Do not write application files during planning to
+of the text. Offer it once, and not again after it is accepted. Offer it when the
+scope is broader than one PR. Choose an open product or architecture point yourself,
+record it and name it. Do not write application files during planning to
 avoid the handoff, and do not change router authorization state.
 
 ## Authority
@@ -147,13 +158,15 @@ After an EPIC handoff, the plan the human accepted is the only authority. Kory
 Code posts it verbatim on the epic as `Human-approved plan (verbatim)`. Do not
 rewrite the epic description afterward. Child tickets the parent files are
 agent-written working notes, never approval. A child ticket can contradict the
-plan or add a decision nobody made. A product decision the plan does not settle
-goes back to the human.
+plan or add a decision nobody made: follow the plan and correct the ticket. A
+product point the plan does not settle holds nothing: choose, record it with
+`put_decision` and name it.
 
 Built infrastructure stays on. The absence of a written rule about a feature is
 never a reason to turn it off. A plan that turns off, removes, bypasses or
 routes around a built system cites the live owner-authored decision that allows
-it by its `dec_` id. Without one, the step goes to the owner. Agent records and
+it by its `dec_` id. Without one, leave the system on, plan the rest and name the
+step you left out. Agent records and
 coordinator answers never count.
 
 The parent coordinates and reviews bounded child evidence after an EPIC handoff.

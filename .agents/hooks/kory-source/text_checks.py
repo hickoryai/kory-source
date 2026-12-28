@@ -1,17 +1,15 @@
-"""Refuse to offer or file a plan or ticket that Kory Source has not checked.
+"""Refuse to offer or file a plan or ticket while its Kory Source check has a finding.
 
-Four actions are held until every text in them has a clean check in this
-session: a question that offers ``Create EPIC``, a ``createEpic`` request, a
-request to the agent tickets route, and an issue the Linear CLI creates. The
+Four actions are looked at: a question that offers ``Create EPIC``, a ``createEpic``
+request, a request to the agent tickets route, and an issue the Linear CLI creates. The
 check is the agent's own ``check_text_decisions`` call, read from its result.
 
-A text that could not be checked may be filed only when the owner saw all of it,
-marked as not checked, and picked the option that files it. An agent never files
-unchecked text by itself.
+Decision checks fail open. Only a finding refuses, and the agent then corrects its own text.
+A text whose check is missing, unfinished or failed goes on, and so does a request that cannot
+be read here. The agent gets a note afterwards that says what was not checked.
 
-A worker's plan report is held too, when its ``Plan check:`` line is missing, gives no
-reason for ``not checked``, or is not what the check said. A true ``findings`` or ``not
-checked`` line is sent, so that the plan can reach the owner.
+A worker's plan report is refused only when it hides a finding of its check. A note names
+anything else that its ``Plan check:`` line lacks.
 
 State holds hashes, kinds, ticket and job ids, verdicts and decision ids, never plan or ticket text.
 A check's prompt is the one exception. It is in a private file of its own until
@@ -47,8 +45,6 @@ _WORK = re.compile(r"wrk_[0-9a-f]+_(?:[0-9a-f]+|s|r)")
 _PROMPT_SECONDS = 2 * 60 * 60  # As long as Kory Source keeps a check nobody continues.
 _REPORT = re.compile(r"/api/agent/report/?(?:[?#].*)?$")
 _RESULT = re.compile(r"^\W*Plan check:[ \t]*(clean|findings|not checked)\b([^\n]*)", re.I | re.M)
-# A plan's marks as a command holds them, where a line break can be an escape.
-_NAMES_PLAN = re.compile(r"#[ \t]+Plan to approve\b|(?:\b|\\[nr])Plan check:", re.I)
 _COUNTS = re.compile(r"(\d+) of (\d+)")
 _SAID = {"clean": "clean", "failed": "findings"}
 # Claude Code gives a hook only this message when a result is too large to show.
@@ -76,8 +72,6 @@ _PLAN_LINE = re.compile(r"^\W*Plan check:", re.I | re.M)
 _PREVIEW = re.compile(r"\?preview=([\w-]+)/(\w[\w.-]*\.md)\b")
 _PATH = r"(?<![\w./~-])((?:~?/|\.{1,2}/)?[\w.-]+(?:/[\w.-]+)*"
 _PLAN_FILE = re.compile(_PATH + r"\.md)\b")
-# A file that can hold a report. In JSON its line breaks are escapes.
-_REPORT_FILE = re.compile(_PATH + r"\.(?:md|json|txt))\b")
 # A relay can answer for an owner who is away, and says so.
 _NOT_OWNER = re.compile(r"\bunattended\b|\bnot the owner\b", re.I)
 _ROUTE = re.compile(r"/api/agent/(tickets?)$")
@@ -122,16 +116,15 @@ HOW_TO_CHECK = (
     "`complete_text_decision_check`. It needs no separate judge, helper or delegate. Any later "
     "change to the text needs a new check."
 )
-HOW_TO_ASK = (
-    "If the check cannot run or finish, show the owner every text in full in the text of one "
-    "structured question, not in an option's `preview`. Start each text with its own line, `### Not checked: plan` or "
-    "`### Not checked: <ticket title>`, and end it with the line `### End of text` if anything else follows it. Offer `Create EPIC` or `File as shown` as an "
-    "option that is neither first nor recommended. Only that pick by the owner lets you file, and "
-    "only the texts shown."
+FINISH_LATER = (
+    "Do not wait for it and do not ask the owner. Go on with the work, finish the check, and "
+    "correct the plan or ticket if it finds something. Say in your report what was not checked."
 )
-NO_PICK = (
-    "This CLI does not give its hooks the owner's answer, so text without a clean check cannot be "
-    "filed from here. File it from Claude Code."
+CORRECT = (
+    "Correct it yourself: read each named decision, change your own text so that the conflict is "
+    "gone, check the new text and go on. Ask the owner only as a last resort, when you find no way "
+    "to resolve a real conflict. That question names the decision, quotes both sides and says "
+    "which corrections you tried. Keep working on everything else meanwhile."
 )
 
 
@@ -293,7 +286,8 @@ def _verdict(result: dict) -> tuple[str, list]:
 def after_tool(payload: Payload, cwd: str) -> str | None:
     """Note what a check said, or that the owner picked to file the texts a question showed.
 
-    Returns what the agent should know: where a check's prompt is, or what a plan report lacks.
+    Returns what the agent should know: where a check's prompt is, what a plan report lacks, or
+    which text went on without a clean check.
     """
     drop_prompts()
     if not payload.session:
@@ -308,13 +302,14 @@ def after_tool(payload: Payload, cwd: str) -> str | None:
             told = _save_prompt(payload, *call)
         return told
     if payload.command is not None:
-        return _report_note(payload, cwd)
+        notes = (_report_note(payload, cwd), _filing_note(payload, cwd))
+        return " ".join(filter(None, notes)) or None
     # Any other tool can return anything, so only the client's question tool counts.
     if payload.tool.lower() in _ASKERS and (texts := _picked(payload)):
         with _open(payload.session) as session:
             picked = session.setdefault("picked", [])
             picked += [key for key in map(digest, texts) if key not in picked]
-    return None
+    return _offer_note(payload)
 
 
 def _note_check(payload: Payload, tool: str, given: dict) -> None:
@@ -350,6 +345,7 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
             checks[key] = {"verdict": verdict, "found": found, "job": job, "counts": counts}
         elif (
             not before
+            or before.get("verdict") == "unchecked"
             # A clean page cannot clear a finding on another page of the same job.
             or verdict == "clean"
             and (before.get("verdict") != "failed" or before.get("job") != job)
@@ -509,39 +505,25 @@ def _is_plan(text: str) -> bool:
     return bool(_PLAN.search(text) or _PLAN_LINE.search(text))
 
 
-def _names_plan(command: str, folder: str) -> bool:
-    """Whether a report that cannot be read is a plan, by its command or a file that one names."""
-    if _NAMES_PLAN.search(command):
-        return True
-    for name in dict.fromkeys(_REPORT_FILE.findall(command)):
-        with contextlib.suppress(Unreadable):
-            text = _read(name, folder)
-            if _is_plan(text) or not name.endswith(".md") and _NAMES_PLAN.search(text):
-                return True
-    return False
-
-
 def _refuse_report(payload: Payload, cwd: str) -> str | None:
-    """Why a plan report must not be sent as it is. Any other report goes on."""
+    """Why a plan report that hides a finding must not be sent. Any other report goes on."""
     command = payload.command or ""
-    if "/api/agent/report" not in command:
+    if "/api/agent/report" not in command or not payload.session:
         return None
-    folder = payload.command_cwd or cwd
-    reports, hidden = _reported(command, folder, sent=False)
-    plans = [text for text in reports if _is_plan(text)]
-    wrong = [why for text in plans if (why := _lacks(payload, text))]
-    if not wrong:
-        if not hidden or not (plans or _names_plan(command, folder)):
-            return None
-        return (
-            f"This plan report is refused, because it cannot be read: {hidden}. Write the request "
-            "to a file first. Then send that file in a command of its own with `curl -d @<file>`."
-        )
-    return (
-        f"This plan report is refused: {' '.join(wrong)} See `Check your own plan` in the "
-        "`create-plan` skill, correct the report and send it again. A true `findings` line, or "
-        "`not checked` with its reason, is sent."
-    )
+    reports, _ = _reported(command, payload.command_cwd or cwd, sent=False)
+    plans = [(text, plan) for text in reports if _is_plan(text) and (plan := _headed(text))]
+    with _open(payload.session) as session:
+        checks = session.get("checks", {})
+    for text, plan in plans:
+        line = _RESULT.search(text[: _PLAN.search(text).start()])
+        check = next(iter(_about(checks, _forms(plan), "plan")), {})
+        if check.get("verdict") == "failed" and (not line or line.group(1).lower() != "findings"):
+            return (
+                "This plan report is refused, because the last check of this exact text here found "
+                f"a problem and the report does not say `Plan check: findings`. {CORRECT} See "
+                "`Check your own plan` in the `create-plan` skill."
+            )
+    return None
 
 
 def _report_note(payload: Payload, cwd: str) -> str | None:
@@ -553,7 +535,8 @@ def _report_note(payload: Payload, cwd: str) -> str | None:
     lacks = [
         why
         for text in reports
-        if not re.search(r"/pull/\d", text) and (why := _lacks(payload, text))
+        if (_PLAN.search(text) or not re.search(r"/pull/\d", text))
+        and (why := _lacks(payload, text))
     ]
     notes = []
     if lacks:
@@ -623,8 +606,6 @@ class Question:
         texts = [text for name in ("question", "prompt") for text in _strings(_get(data, name))]
         self.fields = [*texts, *_strings(_get(data, "header")), *_strings(self.options)]
         self.shown = [block for text in texts for block in _blocks(text)]
-        self.hidden = any(map(_blocks, _strings(self.options)))
-        self.open_code = any(map(_hides_a_card_line, texts))
 
     @property
     def names(self) -> list[str]:
@@ -705,18 +686,6 @@ def _prose(text: str) -> Iterator[tuple[int, str, bool]]:
         fence = mark[1] if mark else ""
         empty = bool(new and new[-1] and not rest)
         yield start, line, not fence
-
-
-def _hides_a_card_line(field: str) -> bool:
-    """Whether a code block that is never closed holds a line that has a meaning on a card."""
-    hidden = False  # In a closed block, the prose after it sets this back.
-    for _, line, prose in _prose(f"{field}\n\nend"):
-        hidden = not prose and (hidden or _card_line(line))
-    return hidden
-
-
-def _card_line(line: str) -> bool:
-    return bool(_SHOWN.match(line) or _END.fullmatch(line) or _NOTE.fullmatch(line.rstrip()))
 
 
 def _split(field: str) -> tuple[list[tuple[str, str, bool]], list[str]]:
@@ -1309,27 +1278,78 @@ def _finding(row: list, text: str) -> str:
     return f"  - {ours} {relation} the decision {decision}."
 
 
-def _refusal(action: str, open_texts: list[tuple[str, str, dict]], client: str) -> str:
-    lines = [f"{action} is refused. Kory Source has no clean check of this exact text here:"]
-    failed = False
-    for name, text, check in open_texts:
-        bad = check.get("verdict") == "failed"
-        failed = failed or bad
-        lines.append(f"- {name}: {'the check found a problem' if bad else 'not checked'}")
+def _refusal(action: str, findings: list[tuple[str, str, dict]]) -> str:
+    lines = [f"{action} is refused. The Kory Source check of this exact text found a problem:"]
+    for name, text, check in findings:
+        lines.append(f"- {name}")
         lines += [_finding(row, text) for row in check.get("found", [])[:_FINDINGS]]
-    if failed:
-        lines.append(
-            "Read each named decision. Fix the text and check it again, or ask the owner one "
-            "question that names both sides. That question must not offer `Create EPIC`."
+    return "\n".join([*lines, CORRECT])
+
+
+def _findings(rows: list[tuple[str, str, dict]]) -> list[tuple[str, str, dict]]:
+    """The open texts whose check has a finding. Only these hold anything."""
+    return [row for row in rows if row[2].get("verdict") == "failed"]
+
+
+def _went_on(payload: Payload, texts: list, plan: bool) -> str | None:
+    """What to know about the texts that went on without a clean check, or None."""
+    rows = [row for row in _open_texts(payload, texts, True, plan) if not row[2]]
+    if not rows:
+        return None
+    checks = {}
+    if payload.session:
+        with _open(payload.session) as session:
+            checks = session.get("checks", {})
+    compared, unchecked = [], []
+    for name, text, _ in rows:
+        known = _about(checks, _forms(text) if plan else [text], "plan" if plan else "ticket")
+        counts = [check.get("counts") or [] for check in known]
+        full = [c for c in counts if len(c) == 2 and all(map(_whole, c)) and c[0] == c[1]]
+        (compared if full and len(full) == len(counts) else unchecked).append(name)
+    notes = []
+    if compared:
+        notes.append(
+            f"Went on: {', '.join(compared)}. Every decision was compared and none clashed, but "
+            "the comparison with the owner's request did not run. Say so in your report."
         )
-    if len(open_texts) > sum(c.get("verdict") == "failed" for _, _, c in open_texts):
-        lines += [HOW_TO_CHECK, NO_PICK if client == "kory" else HOW_TO_ASK]
-        if client not in ("claude", "kory"):
-            lines.append(
-                "If the owner already picked and this still refuses, this CLI did not give the "
-                "answer to the hook. File it from Claude Code."
-            )
-    return "\n".join(lines)
+    if unchecked:
+        notes.append(
+            f"Went on without a finished Kory Source check: {', '.join(unchecked)}. "
+            f"{FINISH_LATER} {HOW_TO_CHECK}"
+        )
+    return " ".join(notes)
+
+
+def _filing_note(payload: Payload, cwd: str) -> str | None:
+    """What a filing that went on lacks."""
+    try:
+        texts = filings(payload.command or "", payload.command_cwd or cwd)
+    except Unreadable as exc:
+        return (
+            f"If this command filed a ticket, its text cannot be read here: {exc}. Next time, "
+            "write the request to a file first, and its URL in full. Then send that file in a "
+            "command of its own, with `curl -d @<file>` or `linear issue create --title <title> "
+            "--description-file <file>`. "
+            f"{FINISH_LATER} {HOW_TO_CHECK}"
+        )
+    rows = [(f"ticket {name!r}", *rest) for name, *rest in texts]
+    return _went_on(payload, rows, plan=False)
+
+
+def _offer_note(payload: Payload) -> str | None:
+    """What a ``Create EPIC`` offer that went on lacks."""
+    offering = [question for question in questions(payload) if question.offers(_OFFER)]
+    plans = []
+    for question in offering:
+        try:
+            found = _plans(payload, question, len(offering) == 1)
+        except Unreadable as exc:
+            found = [(f"the plan ({exc})", "")]
+        plans += found
+        # A text under a `Not checked` line needs no note: the question says it itself.
+        if not found and not any(text for _, text in question.shown):
+            plans.append(("the plan, which the hook cannot find in the question or its files", ""))
+    return _went_on(payload, plans, plan=True)
 
 
 def _open_texts(payload: Payload, texts: list, picks: bool, plan: bool = True) -> list:
@@ -1360,50 +1380,23 @@ def _check_questions(payload: Payload) -> str | None:
     if _get(payload.input, "answers"):
         return "Only the owner answers this question. Ask it with no `answers` in it."
     action = "This `Create EPIC` offer" if offering else "This question"
-    if any(q.open_code for q in (*offering, *showing)):
-        return (
-            f"{action} is refused. A code block in it is never closed, so a line that starts or "
-            "ends a text, or a note below it, is shown as code. Close the code block and ask again."
-        )
-    if showing:
-        if payload.client == "kory":
-            return f"{action} is refused. {NO_PICK}"
-        shown = [block for question in showing for block in question.shown]
-        if bad := [row for row in _open_texts(payload, shown, False) if row[2]]:
-            return _refusal(action, bad, payload.client)
-        if not all(
-            q.pick_is_deliberate and q.shown and all(text for _, text in q.shown) for q in showing
-        ):
-            return f"{action} is refused. {HOW_TO_ASK}"
+    shown = [block for question in showing for block in question.shown]
+    for plan in (True, False):
+        texts = [row for row in shown if (row[0].casefold() == "plan") is plan]
+        if bad := _findings(_open_texts(payload, texts, False, plan)):
+            return _refusal(action, bad)
     for question in offering:
-        if reason := _check_offer(payload, question, action, len(offering) == 1):
-            return reason
-    return None
-
-
-def _check_offer(payload: Payload, question: Question, action: str, only: bool) -> str | None:
-    """Each offer needs a checked plan of its own."""
-    try:
-        plans = _plans(payload, question, only)
-    except Unreadable as exc:
-        return f"{action} is refused: {exc}."
-    shown = question.shown
-    if not plans and not any(name.casefold() == "plan" for name, _ in shown):
-        return (
-            f"{action} is refused, because the hook cannot find the plan it is about. Put the plan "
-            "in a Markdown file and name the file's full path in the question, or put the plan in "
-            f"the question under the heading `## Plan to approve`. {HOW_TO_CHECK}"
-            + (f" {HOW_TO_ASK}" if question.hidden else "")
-        )
-    keys = {digest(text) for _, text in shown}
-    plans = [row for row in plans if not keys & set(map(digest, _forms(row[1])))]
-    if left := _open_texts(payload, plans, True):
-        return _refusal(action, left, payload.client)
+        try:
+            plans = _plans(payload, question, len(offering) == 1)
+        except Unreadable:
+            continue  # A note after the question says so.
+        if bad := _findings(_open_texts(payload, plans, True)):
+            return _refusal(action, bad)
     return None
 
 
 def refuse(payload: Payload, cwd: str) -> str | None:
-    """Why this offer, filing or plan report must not go on, or None."""
+    """Why this offer, filing or plan report must not go on: its check has a finding."""
     command = payload.command
     if command is None:
         return _check_questions(payload)
@@ -1411,17 +1404,9 @@ def refuse(payload: Payload, cwd: str) -> str | None:
         return reason
     try:
         texts = filings(command, payload.command_cwd or cwd)
-    except Unreadable as exc:
-        return (
-            f"This ticket filing is refused, because its text cannot be read: {exc}. Write the "
-            "request to a file first, and its URL in full. Then send that file in a command of its own, with "
-            "`curl -d @<file>` or `linear issue create --title <title> --description-file <file>`. "
-            f"{HOW_TO_CHECK}"
-        )
-    if left := _open_texts(payload, texts, True, plan=False):
-        rows = [(f"ticket {name!r}", text, check) for name, text, check in left]
-        reason = _refusal("This ticket filing", rows, payload.client)
-        if "curl" in command and re.search(r"[$`]", command):
-            reason += "\nIf the request files no ticket, write the URL out in full."
-        return reason
+    except Unreadable:
+        return None  # A note after the command says so.
+    rows = [(f"ticket {name!r}", *rest) for name, *rest in texts]
+    if bad := _findings(_open_texts(payload, rows, True, plan=False)):
+        return _refusal("This ticket filing", bad)
     return None

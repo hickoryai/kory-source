@@ -21,7 +21,7 @@ CLI. If a host turned Linear off for this session, do not work around it. Say so
   linear issue create --assignee "$ASSIGNEE" --team <TEAM> --project "<project>" --title "<title>" --description "<what and why>"
   ```
 
-- Always give a project. Ask the user when it is unclear. Projects belong to
+- Always give a project. When it is unclear, choose the closest one and say so. Projects belong to
   teams, so list only the started projects of the ticket's team. Another team's
   project makes the create fail.
 
@@ -32,9 +32,12 @@ CLI. If a host turned Linear off for this session, do not work around it. Say so
 - Check the ticket before you file it. Call the Kory Source `check_text_decisions`
   tool with `kind: "ticket"`, `ticket` set to the ticket it belongs to, and the
   title, a blank line and the body as `text`. A shared hook refuses
-  `linear issue create`, and a create mutation through `linear api`, until that
-  exact text has a clean check. Put a long body in a file first and pass
-  `--description-file` in a separate command.
+  `linear issue create`, and a create mutation through `linear api`, only while
+  that check has a finding on that exact text. Then correct the text and check it
+  again. A check that is missing, unfinished or failed does not hold the ticket:
+  file it, finish the check afterwards, and correct the ticket if it finds
+  something. Put a long body in a file first and pass `--description-file` in a
+  separate command.
 - The CLI reads `LINEAR_API_KEY` from the environment. An agent shell is not
   interactive, so a key exported only in an interactive shell profile is missing.
 - Never put a key or a customer's data in a ticket.
