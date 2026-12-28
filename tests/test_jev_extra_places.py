@@ -287,6 +287,60 @@ async def test_retry_without_a_fresh_jev_ranking_uses_the_usual_fallback(
     assert reg.conflict_check_reason(oid) == ""
 
 
+async def test_a_retry_keeps_earlier_jev_selections_that_no_longer_fit(db, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(registry_service, "RECHECK_JUDGE_TIMEOUT_SECONDS", 0.05)
+    reg, words, extras = await _records(db, 6, 4)
+    oid = await _save_queued(reg)
+    _rank_only(monkeypatch, *extras)
+    reg.judge = Scripted(stuck=set(extras))
+    assert await reg.recheck_conflicts() == _counts(
+        picked=1, unfinished=1, waiting=1, stopped="repeated_timeout"
+    )
+
+    reg.judge = None
+    new_words = []
+    for n in (6, 7):
+        added = (await reg.put_object(_fields(f"Shelf rule {n}."), PERSON))["object"]["id"]
+        reg._set_conflict_check(added, "done")
+        new_words.append(added)
+    usual = [c["id"] for c in reg.conflict_candidates(reg.get(oid), None)[0]]
+    assert set(usual) == set(words + new_words)
+
+    _rank_only(monkeypatch)
+    _later(reg, 3700)
+    reg.judge = judge = Scripted()
+    assert await reg.recheck_conflicts() == _counts(picked=1, unfinished=1, waiting=1)
+    assert judge.calls == [oid for oid in usual if oid in new_words] + extras[:2]
+    assert reg.get(oid)["conflict_check"] == "partial"
+
+    retry = Registry(db, judge=Scripted(), clock=reg.clock)
+    _later(retry, 3700)
+    assert await retry.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert retry.judge.calls == extras[2:]
+    assert retry.get(oid)["conflict_check"] == "done"
+
+
+async def test_an_omitted_jev_verdict_still_covers_lexical_overflow(db, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(registry_service, "RECHECK_JUDGE_TIMEOUT_SECONDS", 0.05)
+    reg, words, extras = await _records(db, MAX_CANDIDATES + 1, 1)
+    oid = await _save_queued(reg)
+    usual, remainder = reg.conflict_candidates(reg.get(oid), None)
+    assert remainder == 1
+    (overflow,) = set(words) - {row["id"] for row in usual}
+    (unanswered,) = extras
+    _rank_only(monkeypatch, overflow, unanswered)
+    reg.judge = Scripted(stuck={unanswered})
+    assert await reg.recheck_conflicts() == _counts(picked=1, unfinished=1, waiting=1)
+
+    _rank_only(monkeypatch)
+    _later(reg, 3700)
+    reg.judge = judge = Scripted()
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert judge.calls == [unanswered]
+    assert reg.get(oid)["conflict_check"] == "done"
+    assert reg.conflict_check_reason(oid) == ""
+
+
 async def test_extra_candidates_stay_under_the_hourly_limit(db, monkeypatch):  # noqa: F811
     reg, _, extras = await _records(db, MAX_CANDIDATES, 3)
     await _save_queued(reg)

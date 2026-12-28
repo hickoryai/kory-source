@@ -311,6 +311,8 @@ class _JevScreen:
     counted: set[str]
     carried: list[str] = dataclasses.field(default_factory=list)
     previous: list[str] = dataclasses.field(default_factory=list)
+    eligible_previous: list[str] = dataclasses.field(default_factory=list)
+    covered: dict[str, str] = dataclasses.field(default_factory=dict)
 
     def merge(self, flagged: list[str]) -> tuple[list[dict], int]:
         """Carried and flagged records go last, using free slots and then extra places.
@@ -322,11 +324,18 @@ class _JevScreen:
         ordered = dict.fromkeys([*self.carried, *flagged])
         added = [self.pool[oid] for oid in ordered if oid in self.pool and oid not in taken]
         added = [{**r, "found_by": "jev"} for r in added[:room]]
-        if not added:
-            return self.ranked, self.remainder
-        ranked = [*self.ranked, *added]
-        # A judged record that was counted as left out is no longer left out.
-        return ranked, max(0, self.remainder - len(self.counted & {r["id"] for r in added}))
+        accounted = self.covered.keys() | {r["id"] for r in added}
+        return [*self.ranked, *added], max(0, self.remainder - len(self.counted & accounted))
+
+
+@dataclass
+class _RecheckSelection:
+    """Candidates for this pass, including earlier answers that cover lexical overflow."""
+
+    candidates: list[dict]
+    remainder: int
+    covered: dict[str, str] = dataclasses.field(default_factory=dict)
+    deferred: bool = False
 
 
 def _in_use(slots: Any) -> bool:
@@ -2407,24 +2416,30 @@ class Registry:
 
     async def _conflict_candidates_async(
         self, obj: dict, access: AccessContext, kept: dict[str, tuple[str, str]], run: _RecheckPass
-    ) -> tuple[list[dict], int] | None:
+    ) -> _RecheckSelection | None:
         """Choose background candidates and record a successful screen before judging."""
         ranked, remainder, screen = await asyncio.to_thread(
             self._lexical_conflict_candidates, obj, access, True, kept
         )
         if screen is None:
-            return ranked, remainder
+            return _RecheckSelection(ranked, remainder)
         call = jev.Call("conflict")
         token, state, instruction, public, budget = screen.request
         flagged = await jev.rank_async(token, state, instruction, public, budget, call)
         merged, remainder = self._merge_screen(obj, screen, flagged, call)
-        if call.outcome == "ok":
-            selected = [cand["id"] for cand in merged[len(ranked) :]]
-            if selected != screen.previous and not await _finish_in_thread(
-                self._remember_jev_candidates, run, obj, selected
-            ):
-                return None
-        return merged, remainder
+        if call.outcome != "ok":
+            return _RecheckSelection(merged, remainder)
+        selected = [cand["id"] for cand in merged[len(ranked) :]]
+        # Keep eligible earlier selections, including any that did not fit
+        # this pass and any whose verdict can cover lexical overflow later.
+        remembered = list(dict.fromkeys([*screen.eligible_previous, *selected]))
+        if remembered != screen.previous and not await _finish_in_thread(
+            self._remember_jev_candidates, run, obj, remembered
+        ):
+            return None
+        return _RecheckSelection(
+            merged, remainder, screen.covered, deferred=len(screen.carried) > len(selected)
+        )
 
     def _lexical_conflict_candidates(
         self,
@@ -2535,17 +2550,22 @@ class Registry:
         if len(public) < 2 or public[0].get("id") != obj["id"]:
             return None
         previous = _recheck_state.jev_candidates(self.db, obj["id"]) if kept is not None else []
+        eligible_previous = []
         carried = []
+        answered = {}
         if previous:
             marks = ", ".join("?" for _ in previous)
             eligible = self._select(f"{where} AND id IN ({marks})", [*params, *previous])
-            by_id = {r["id"]: r for r in eligible if r["id"] not in taken}
+            by_id = {r["id"]: r for r in eligible if r["id"] != obj["id"]}
+            eligible_previous = [oid for oid in previous if oid in by_id]
+            outside = {oid: row for oid, row in by_id.items() if oid not in taken}
             assert kept is not None
-            inputs = self._judge_inputs(obj, list(by_id.values()))
-            carried = [
-                oid for oid in previous if oid in by_id and kept.get(oid, ("",))[0] != inputs[oid]
-            ]
-            pool.update((oid, by_id[oid]) for oid in carried)
+            inputs = self._judge_inputs(obj, list(outside.values()))
+            answered = {
+                oid: digest for oid, digest in inputs.items() if kept.get(oid, ("",))[0] == digest
+            }
+            carried = [oid for oid in eligible_previous if oid in outside and oid not in answered]
+            pool.update(outside)
         # Selectable records that ``remainder`` already counts: past the cap by anchor or
         # concept, with a stale word index, or word matches that found no slot.
         counted = left_out & pool.keys()
@@ -2565,6 +2585,8 @@ class Registry:
             counted=counted,
             carried=carried,
             previous=previous,
+            eligible_previous=eligible_previous,
+            covered={oid: digest for oid, digest in answered.items() if oid in counted},
         )
 
     def live_candidate_chunks(self, obj: dict) -> Iterator[list[dict]]:
@@ -3227,14 +3249,13 @@ class Registry:
         selection = await self._conflict_candidates_async(obj, self._recheck_access(obj), kept, run)
         if selection is None:
             return "skipped"
-        candidates, remainder = selection
+        candidates = selection.candidates
         elsewhere = self._judge_is_elsewhere(obj)
         inputs = await asyncio.to_thread(self._judge_inputs, obj, candidates)
-        answered = {
-            cand["id"]: inputs[cand["id"]]
-            for cand in candidates
-            if kept.get(cand["id"], ("",))[0] == inputs[cand["id"]]
-        }
+        answered = {oid: digest for oid, digest in selection.covered.items() if oid not in inputs}
+        answered.update(
+            (oid, digest) for oid, digest in inputs.items() if kept.get(oid, ("",))[0] == digest
+        )
         reason = ""
         for cand in candidates:
             if cand["id"] in answered:
@@ -3281,7 +3302,11 @@ class Registry:
                 run.stopped = f"repeated_{failed}"
             if run.stopped:
                 break
-        status, reason = _check_status(reason, bool(answered), remainder)
+        if selection.deferred and (not reason or reason not in RECHECK_REASONS):
+            if not await _finish_in_thread(self._put_off, run, object_id, False):
+                return "unfinished"
+            reason = "capacity_exhausted"
+        status, reason = _check_status(reason, bool(answered), selection.remainder)
         retried = reason in RECHECK_REASONS and status != "done"
         saved = await asyncio.to_thread(
             self._save_conflict_check,
