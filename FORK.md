@@ -1380,6 +1380,8 @@ unreviewed.
   pooled connections. `db.py` shares the snapshot. `search_words.py` and
   `readable_words.py` hand reads to it.
 - `repository_scope.py`: one test clears records of repositories that are not disabled.
+- `readable_words.py`: a started server also prepares the answers of those whose words a
+  decision holds, for their agents (HAI-16766).
 
 ## Roadmap child tickets (HAI-16592)
 
