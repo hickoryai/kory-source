@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -582,3 +583,30 @@ def test_a_settled_conflict_hides_no_new_behavior_that_blocks(monkeypatch, passe
         assert text.count("\u2139") == 1 and text.count("🛑") == 1 and f"\n{place}\n" in text
     [found] = review_decisions.required_comments(payload)
     assert ("New behavior" in found.title) is passed
+
+
+@pytest.mark.parametrize("switch", ["on", "off"])
+@pytest.mark.parametrize("steps", [ACCESS_RULE, PROHIBITION])
+def test_a_small_change_that_breaks_a_protected_rule_or_a_prohibition_blocks(
+    monkeypatch, steps, switch
+) -> None:
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", switch)
+    payload = review([conflict(screening={**steps, "stakes": []})])
+    assert "🛑" in render_stdout(payload)
+    if shutil.which("node"):
+        assert "🛑" in _node_stdout(payload)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "investigate/SKILL.md",
+        "investigate/references/review-verdicts.md",
+        "review-pr/references/decisions.md",
+    ],
+)
+def test_the_skills_keep_a_contradiction_that_an_ask_does_not_resolve(path) -> None:
+    root = Path(__file__).resolve().parents[1] / ".claude" / "skills"
+    text = (root / path).read_text(encoding="utf-8")
+    assert "the live human decision is newer than the ask" in text
+    assert "`extrapolates` or `contradicted-without-approval` for that person's ask" not in text

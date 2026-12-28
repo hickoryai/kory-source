@@ -57,7 +57,7 @@ Follow `references/rubric.md` on the frozen diff. Print one body per pass, using
 
 For gate and self-review, also apply the extra review checks that the repository's instructions name, as `references/rubric.md` says.
 
-The decision notes from `references/decisions.md` stay in the Decisions section. Each is a short plain-language note: a decision note or a new-behavior note. The printer also writes a Blocker for each one. The rubric drops neither. The Blocker stays until the change is removed or a person's live decision covers it. The coding agent asks its user when it wants to keep the change.
+The decision notes from `references/decisions.md` stay in the Decisions section. Each is a short plain-language note: a decision note or a new-behavior note. By default the printer also writes a Blocker for each one. `references/decisions.md` says which ones have a Blocker where Kory Source runs with its decision checks off. The rubric drops neither. The Blocker stays until the change is removed or a person's live decision covers it. The coding agent asks its user when it wants to keep the change.
 
 A `HUMAN ATTENTION:` finding never blocks, whatever its badge. The coding agent applies the owner's recorded rules, fixes what it can, and lists the rest in its report. It never asks a person to reply to the bot.
 
