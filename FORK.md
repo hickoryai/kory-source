@@ -894,6 +894,24 @@ The contract is in `docs/worker-pool.md`. One upstream file is edited.
 - `tests/test_worker_pool.py` (new), `tests/test_ticket_dispatch.py`,
   `tests/test_auto_review.py` and `tests/test_registry_migrations.py`.
 
+## Personal decisions (HAI-16644)
+
+A Personal decision is read only by its owner and by dashboard admins. The
+contract is in `docs/decision-scope.md`. The change stays inside the fork-owned
+`registry` package, one migration, and fork-owned dashboard files. No upstream
+file is edited.
+
+- `src/mira/registry/access.py`: the one rule, in SQL and in Python.
+- `src/mira/registry/migrations/051_personal_scope.sql` (new): one additive
+  column per record table.
+- `src/mira/registry/service.py`: writes set the owner, conflict checks keep
+  Personal and shared decisions apart, and `set_scope` corrects a scope.
+- `src/mira/registry/api.py`: the `scope` filter and the correction route.
+- `ui/mira/src/pages/decisions.tsx` and
+  `ui/mira/src/components/dashboard/decision-detail.tsx`: the label, the filter
+  and the correction control.
+- `tests/test_registry_personal_scope.py` (new): one privacy test per read path.
+
 ## Decision wording privacy (HAI-15390)
 
 A decision's hand-typed wording reaches only the person who typed it. Each
@@ -1339,6 +1357,8 @@ unreviewed.
   pooled connections. `db.py` shares the snapshot. `search_words.py` and
   `readable_words.py` hand reads to it.
 - `repository_scope.py`: one test clears records of repositories that are not disabled.
+- `readable_words.py`: a started server also prepares the answers of those whose words a
+  decision holds, for their agents (HAI-16766).
 
 ## Roadmap child tickets (HAI-16592)
 

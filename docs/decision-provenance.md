@@ -104,6 +104,9 @@ attributions.
   chose records relationship evidence whose `approving_evidence_id` is that
   event. The per-kind record tables stay
   the mutable current projection.
+- A source revision is refused, whole, to a caller who may not read a Personal
+  decision linked to it, also when a shared decision cites it. See
+  `docs/decision-scope.md`.
 - Legacy rows keep their status; `evidence_for` returns a legacy projection
   that marks quote, invoker and approval evidence unknown.
 
@@ -188,7 +191,8 @@ header grant nothing.
 Anyone who can write to any repository in the policy's `repositories` reads the
 corpus, once the gateway names their GitHub account. The optional
 `"github_write_access_repository": "example/service"` narrows this to that one
-repository. It must be in the list; any other value makes the policy invalid.
+repository. It must match exactly one entry; any other value makes the policy
+invalid.
 Kory Source can check only a repository where the GitHub App is installed.
 
 The gateway names the caller's GitHub account in its RS256 token:
@@ -226,7 +230,8 @@ no. When none said yes and one could not be checked, GitHub could not be checked
 - A stream is checked when it opens. It then stays open until its token expires,
   also when the caller loses write access. Tool calls are checked each time.
 - After a repository is renamed or moved, update the policy. Until then it counts
-  as not checked.
+  as not checked. So does a repository whose GitHub id is not the policy's `id`,
+  which may be its node id or its number.
 - Tools with their own rule keep it: the wording backfill tools still need a
   listed import operator, and a merge report still needs a `repos` claim.
 

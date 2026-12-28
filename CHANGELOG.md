@@ -73,6 +73,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   gives a ticket back is offered the next one and waits before it gets that ticket
   again: one minute, and up to 30 after failed launches in a row (migration 045).
   See `docs/ticket-dispatch.md`.
+- **Personal decisions.** A decision is Personal, Repository or Organization.
+  Only its owner, their agents and dashboard admins can read a Personal one, and
+  nobody else can tell that it exists, also not from a count. The Decisions page
+  labels and filters by scope, and the owner or an admin can correct it. The new
+  column `scope_owner` is added by migration 051, which changes no stored scope.
+  See `docs/decision-scope.md`.
 - **Roadmap milestones, work packets and write actions.** The Roadmap page gets
   the Milestones view and a work packet page, with prepared chat messages for
   each action. New agent tools read a roadmap and change owners, dates, work
@@ -82,6 +88,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a month, a quarter or a year. The Graph shows which deliverables need which and
   the path that decides a date. Team and fleets shows each person's initiatives,
   boxes and live agent sessions, and gives each person their own section.
+- **A started server prepares the search answers of people whose words are quoted.**
+  An agent's first search on a topic can reuse the answers the server had room to prepare
+  and still keeps, and works out only the others. Results and the number of kept answers
+  do not change. See `docs/decision-search.md`.
 - **Wide decision searches no longer join every decision to count them.** The new
   column `registry_decisions.search_indexed_at` and two indexes (migration 046) let
   a search count its scope from an index, with the same results in the same order.

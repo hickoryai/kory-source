@@ -21,7 +21,9 @@ reading any text. Elsewhere the texts are read again and compared. Each search b
 to date from the database first (``wording.hand_index``).
 
 A server that starts goes through every decision once in the background
-(``warm``), so the searches after a release find most answers kept.
+(``warm``), so the searches after a release find most answers kept. It also
+prepares the answers of those whose words are in a decision, as their agents
+ask for them.
 """
 
 from __future__ import annotations
@@ -92,7 +94,10 @@ class Reader:
     """
 
     def __init__(
-        self, db: Any, viewer: _wording.Viewer, runs: _wording.HandRuns | None = None
+        self,
+        db: Any,
+        viewer: _wording.Viewer,
+        runs: _wording.HandRuns | None = None,
     ) -> None:
         self.db = db
         self.viewer = viewer
@@ -149,7 +154,24 @@ class Reader:
 
     def words(self, ids: Iterable[str]) -> dict[str, Words | None]:
         """Each decision's readable words, or ``None`` when nothing in it is hidden."""
-        ids = list(dict.fromkeys(ids))
+        kept, shared, infos, stamps = self._shared(list(dict.fromkeys(ids)))
+        mine = [i for i, e in shared.items() if any(self.viewer.typed(who) for who in e[3])]
+        out = {object_id: entry[2] for object_id, entry in shared.items()}
+        own: dict[tuple, tuple] = {}
+        if mine:
+            with _LOCK:
+                known = {i: kept.own.get(self._own_key(i)) for i in mine}
+            answers = self._own(known, infos, stamps)
+            out.update((object_id, entry[2]) for object_id, entry in answers.items())
+            own = {self._own_key(object_id): entry for object_id, entry in answers.items()}
+        with _LOCK:
+            if self.runs.follows(self.mark):
+                _store(kept.shared, shared, KEPT_SHARED)
+                _store(kept.own, own, KEPT_OWN)
+        return out
+
+    def _shared(self, ids: list[str]) -> tuple[_Kept, dict[str, tuple], dict[str, Any], dict]:
+        """The answers that serve every reader, with the texts and stamps read for them."""
         # Before any text is read: a write in between leaves the answer an old
         # stamp, so the next search reads the record again.
         stamps = self._stamps(ids)
@@ -174,38 +196,91 @@ class Reader:
                         typists = nobody.typists(info)
                         entry = (self.mark, text, _answer(nobody, info), typists, stamp)
                 shared[object_id] = entry
-        mine = [i for i, e in shared.items() if any(self.viewer.typed(who) for who in e[3])]
-        out = {object_id: entry[2] for object_id, entry in shared.items()}
-        own = self._own(kept, mine, infos, stamps) if mine else {}
-        out.update((object_id, entry[2]) for (_, object_id), entry in own.items())
-        with _LOCK:
-            if self.runs.follows(self.mark):
-                _store(kept.shared, shared, KEPT_SHARED)
-                _store(kept.own, own, KEPT_OWN)
-        return out
+        return kept, shared, infos, stamps
 
-    def _own(self, kept: _Kept, ids: list[str], infos: dict[str, Any], stamps: dict) -> dict:
-        """Answers for decisions that hold this reader's own words."""
+    def _own_key(self, object_id: str) -> tuple:
+        return (self.viewer.identities, self.viewer.is_agent), object_id
+
+    def _own(
+        self, known: dict[str, tuple | None], infos: dict[str, Any], stamps: dict
+    ) -> dict[str, tuple]:
+        """Answers for decisions that hold this reader's own words, from those ``known``."""
         redactor = _wording.Redactor(self.db, self.viewer, index=self.runs)
-        who = (self.viewer.identities, self.viewer.is_agent)
-        with _LOCK:
-            known = {i: kept.own.get((who, i)) for i in ids}
-        out = self._unchanged(known, stamps)
-        rest = [i for i in ids if i not in out]
-        infos = infos | redactor.load(i for i in rest if i not in infos)
+        out = self._unchanged(known, stamps, infos)
+        rest = [i for i in known if i not in out]
+        # Apart from ``infos``, which may hold a whole batch that many readers share.
+        loaded = redactor.load(i for i in rest if i not in infos)
         for object_id in rest:
-            if (info := infos.get(object_id)) is None:
+            if (info := infos.get(object_id) or loaded.get(object_id)) is None:
                 continue  # deleted since the shared answer was checked
             text, stamp = redactor.fingerprint(info), stamps.get(object_id)
             entry = self._current(known[object_id], info, text, stamp)
             out[object_id] = entry or (self.mark, text, _answer(redactor, info), (), stamp)
-        return {(who, object_id): entry for object_id, entry in out.items()}
+        return out
 
-    def _unchanged(self, known: dict[str, tuple | None], stamps: dict) -> dict[str, tuple]:
+    def prepare(
+        self, ids: list[str], runs_of: Callable[[_wording.Viewer], _wording.HandRuns]
+    ) -> None:
+        """Keep the answers about ``ids`` before a search asks, the most wanted first.
+
+        Those are the shared ones, and as far as there is room those of the agents of
+        everyone whose words are in a decision. The stamps and texts are read once for all.
+        """
+        kept, shared, infos, stamps = self._shared(ids)
+        with _LOCK:
+            if self.runs.follows(self.mark):
+                _store(kept.shared, shared, KEPT_SHARED)
+            wanted = self._typed_in(kept, shared, ids)
+        stale = [
+            i
+            for _, i, seen in wanted
+            if i not in infos and (seen is None or seen[0] != self.mark or seen[4] != stamps.get(i))
+        ]
+        infos |= _wording.Redactor(self.db, _wording.NOBODY, index=self.runs).load(stale)
+        theirs: dict[_wording.Viewer, dict[str, tuple | None]] = {}
+        for viewer, object_id, seen in wanted:
+            theirs.setdefault(viewer, {})[object_id] = seen
+        readers = {viewer: Reader(self.db, viewer, runs_of(viewer)) for viewer in theirs}
+        made = {v: readers[v]._own(known, infos, stamps) for v, known in theirs.items()}
+        with _LOCK:
+            # In the order of ``ids`` and not by reader: a search may have taken room.
+            for viewer, object_id, seen in wanted:
+                reader, entry = readers[viewer], made[viewer].get(object_id)
+                if entry is not None and reader.runs.follows(reader.mark):
+                    _store_spare(kept.own, reader._own_key(object_id), entry, seen, KEPT_OWN)
+
+    @staticmethod
+    def _typed_in(
+        kept: _Kept, shared: dict[str, tuple], ids: list[str]
+    ) -> list[tuple[_wording.Viewer, str, tuple | None]]:
+        """Whose agents need an answer of their own about which of ``ids``, and the kept one.
+
+        It names no more new answers than there is room for now, which saves work. A search
+        may take that room meanwhile, so ``_store_spare`` decides which are kept.
+        """
+        out: list[tuple[_wording.Viewer, str, tuple | None]] = []
+        room = KEPT_OWN - len(kept.own)
+        for object_id in ids:
+            entry = shared.get(object_id)
+            for who in sorted({_wording.identity(name) for name in entry[3]}) if entry else ():
+                if not who:
+                    continue
+                viewer = _wording.Viewer(frozenset({who}), is_agent=True)
+                seen = kept.own.get(((viewer.identities, viewer.is_agent), object_id))
+                if seen is None:
+                    if room <= 0:
+                        continue
+                    room -= 1
+                out.append((viewer, object_id, seen))
+        return out
+
+    def _unchanged(
+        self, known: dict[str, tuple | None], stamps: dict, infos: dict[str, Any] | None = None
+    ) -> dict[str, tuple]:
         """The kept answers whose stamp says that none of their texts changed.
 
         Where private wording changed since, only the decision's own texts are
-        read, to look for the changed word runs in them.
+        read, to look for the changed word runs in them. ``infos`` are read already.
         """
         out: dict[str, tuple] = {}
         look: dict[str, tuple] = {}
@@ -217,7 +292,9 @@ class Reader:
                 out[object_id] = entry
             elif self.runs.changed_since(entry[0]) is not None:
                 look[object_id] = entry
-        for object_id, info in _wording.Store(self.db).infos(look).items():
+        had = {i: infos[i] for i in look if i in infos} if infos else {}
+        read = _wording.Store(self.db).infos(i for i in look if i not in had)
+        for object_id, info in (had | read).items():
             entry = self._current(look[object_id], info, look[object_id][1], stamps[object_id])
             if entry is not None:
                 out[object_id] = entry
@@ -253,9 +330,28 @@ def _store(answers: OrderedDict, used: dict, most: int) -> None:
         answers.popitem(last=False)
 
 
+def _store_spare(
+    answers: OrderedDict, key: tuple, entry: tuple, seen: tuple | None, most: int
+) -> None:
+    """Keep a prepared answer without undoing a search's. Call it with ``_LOCK`` held.
+
+    It pushes none out, and replaces only the answer ``seen`` when the work began: a search
+    may have kept a newer one since. It goes behind all others, so searches that need room
+    later push it out first.
+    """
+    now = answers.get(key)
+    if now is not None:
+        if now is seen:
+            answers[key] = entry
+    elif len(answers) < most:
+        answers[key] = entry
+        answers.move_to_end(key, last=False)
+
+
 def warm(db: Any, stop: threading.Event | None = None) -> None:
     """Check every decision once, newest first, using at most about half of one core.
 
+    Where a decision holds somebody's words, also prepare the answer for their agents.
     Ends early when ``stop`` is set."""
     with db.reader() as reader:
         ids = [
@@ -265,6 +361,14 @@ def warm(db: Any, stop: threading.Event | None = None) -> None:
             )
         ]
     runs = None
+    typists: dict[_wording.Viewer, _wording.HandRuns] = {}
+
+    def runs_of(viewer: _wording.Viewer) -> _wording.HandRuns:
+        known = typists.get(viewer)
+        if known is None or not known.follows(known.mark):
+            known = typists[viewer] = _wording.hand_index(reader, viewer)
+        return known
+
     for start in range(0, len(ids), _WARM_BATCH):
         if stop is not None and stop.is_set():
             return
@@ -274,7 +378,8 @@ def warm(db: Any, stop: threading.Event | None = None) -> None:
             # looks at what changed since, so it need not be read for each batch.
             if runs is None or not runs.follows(runs.mark):
                 runs = _wording.hand_index(reader, _wording.NOBODY)
-            Reader(reader, _wording.NOBODY, runs).words(ids[start : start + _WARM_BATCH])
+            batch = ids[start : start + _WARM_BATCH]
+            Reader(reader, _wording.NOBODY, runs).prepare(batch, runs_of)
         time.sleep(time.monotonic() - began)
 
 

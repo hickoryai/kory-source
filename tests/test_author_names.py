@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import shutil
 import subprocess
@@ -192,6 +193,16 @@ def test_the_owner_still_answers_a_conflict_on_their_own_session_record(setup): 
     # Past the author check: the record has no open conflict to answer.
     with pytest.raises(RegistryError, match="no open conflict"):
         registry.resolve_conflict(row["id"], "keep", owner, rp.operator())
+
+
+def test_a_record_that_still_names_a_session_id_belongs_to_the_sessions_person(setup):  # noqa: F811
+    tmp_path, _, registry, sources, transcript, _ = setup
+    oid = _import(tmp_path, registry, sources, transcript)["id"]
+    _as_before_the_fix(registry, oid, SESSION)
+    assert registry.decision_owners(registry.get(oid)) == {USER}
+    access = dataclasses.replace(rp.operator(), people=frozenset({USER}))
+    made = registry.set_scope(oid, "personal", Actor("human", USER), access)
+    assert (made["scope"], made["scope_owner"]) == ("personal", USER)
 
 
 def test_a_person_who_confirmed_a_session_record_still_cannot_answer_its_conflict(setup):  # noqa: F811
