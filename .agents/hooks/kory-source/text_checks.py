@@ -1497,7 +1497,8 @@ def _checked_for(payload: Payload, asked: list[Question]) -> str | None:
     """Each shown ticket with the parent it was checked for, when no check is open or has a finding.
 
     None when any of them is not checked in full, every word the card shows. An unclear card
-    shows the title again or leaves it out, and either form counts.
+    shows the title again or leaves it out, and either form counts. When more than one form was
+    checked, each parent is named with the form that was checked for it.
     """
     shown = [ticket for question in asked for ticket in question.tickets]
     if not payload.session or not shown or any(it.kind != "ticket" for it in shown):
@@ -1506,24 +1507,34 @@ def _checked_for(payload: Payload, asked: list[Question]) -> str | None:
         checks = session.get("checks", {})
     found = []
     for ticket in shown:
-        texts = [ticket.text]
+        texts = {ticket.text: ""}
         if not ticket.ended:  # Notes on decisions at the end can belong to the card.
-            texts.append(_without_notes(ticket.text))
-        forms = {digest(ticket_text(ticket.name, text)) for text in texts}
-        if ticket.unclear:
-            forms |= set(map(digest, texts))
+            texts.setdefault(
+                _without_notes(ticket.text), "without the notes on decisions at its end"
+            )
+        forms: dict[str, str] = {}
+        for text, less in texts.items():
+            again = "with its title as the first line of the body" if ticket.unclear else ""
+            how = " and ".join(filter(None, [again, less])) or "with the whole body shown"
+            forms.setdefault(digest(ticket_text(ticket.name, text)), how)
+            if ticket.unclear:
+                once = " and ".join(filter(None, ["with its title not in the body", less]))
+                forms.setdefault(digest(text), once)
         # Two forms can be checked under one parent, so every check counts.
         known = [
-            (key.split(":")[1], check)
+            (key.split(":")[1], forms[key.rpartition(":")[2]], check)
             for key, check in checks.items()
             if key.startswith("ticket:") and key.rpartition(":")[2] in forms
         ]
         if not known or not all(
-            check.get("scope_only") is True or check.get("verdict") == "clean" for _, check in known
+            check.get("scope_only") is True or check.get("verdict") == "clean"
+            for *_, check in known
         ):
             return None
+        several = len({how for _, how, _ in known}) > 1
         parents = dict.fromkeys(
-            f"for {parent}" if parent else "for no parent" for parent, _ in known
+            (f"{how} " if several else "") + (f"for {parent}" if parent else "for no parent")
+            for parent, how, _ in known
         )
         found.append(f"{ticket.name!r} {' and '.join(parents)}")
     return ", ".join(found)
@@ -1546,8 +1557,9 @@ def _check_questions(payload: Payload) -> str | None:
     if not offering and (over := _checked_for(payload, showing)):
         return (
             f"{action} is refused, because nobody has to answer it. The check of each exact text is "
-            f"over and found no conflict: {over}. File the ticket now, with that text and one of "
-            "the parents it was checked for. For any other text or parent, run its check first."
+            f"over and found no conflict: {over}. File the ticket now, with that text and a "
+            "parent that this same text was checked for. For any other text or parent, run its "
+            "check first."
         )
     if unclear := [name for q in showing for name in q.unclear]:
         return (

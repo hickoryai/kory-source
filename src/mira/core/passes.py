@@ -675,15 +675,22 @@ async def regenerate_summary(
     if not comments and not key_issues:
         return "No issues found."
 
-    filed_lines = []
-    for c in comments:
-        # The title need not say what to decide, or who decides it.
-        waits = f" (WAITS FOR A PERSON) {c.body[:600]}" if c.decision_required else ""
-        filed_lines.append(
-            f"- {c.path}:{c.line} [{c.severity.name} / {c.category}] {c.title}{waits}"
-        )
+    # The model never sees a finding that waits for a person. Its text can quote the pull
+    # request, and that must not decide whether the agent is told to wait.
+    waiting = [c for c in comments if c.decision_required]
+    places = {(c.path, c.line) for c in waiting}
+    filed_lines = [
+        f"- {c.path}:{c.line} [{c.severity.name} / {c.category}] {c.title}"
+        for c in comments
+        if not c.decision_required
+    ]
     for ki in key_issues:
+        if (ki.path, ki.line) in places:
+            continue
         filed_lines.append(f"- KEY: {ki.path}:{ki.line} — {ki.issue[:200]}")
+
+    if not filed_lines:
+        return _with_waiting("", waiting)
 
     title_line = f"PR title: {pr_title}\n" if pr_title else ""
     desc_line = f"PR description: {pr_description[:400]}\n" if pr_description else ""
@@ -697,8 +704,7 @@ async def regenerate_summary(
         "bullets. Name each file path and the change to make. No greetings "
         "or courtesy. Refer to the reviewer only as Kory Source. If a listed "
         "issue needs a human decision, say HUMAN ATTENTION and tell the "
-        f"agent to {decision_checks.when_undecided()}. For an issue marked WAITS FOR A PERSON, "
-        "say instead what a person must decide and that the agent must ask its human and wait. "
+        f"agent to {decision_checks.when_undecided()}. "
         "Never say HUMAN ATTENTION about how "
         "the reviewer sorts or prints decisions (decision rows, verdict names, "
         "the Decisions section).\n\n"
@@ -719,9 +725,30 @@ async def regenerate_summary(
         )
     except Exception as exc:
         logger.warning("Summary regen LLM call failed: %s", exc)
-        return cap_review_summary(fallback) or "No issues found."
+        text = ""
 
-    return cap_review_summary(text or "") or cap_review_summary(fallback) or "No issues found."
+    text = cap_review_summary(text or "") or cap_review_summary(fallback)
+    return _with_waiting(text, waiting) or "No issues found."
+
+
+def _with_waiting(text: str, waiting: list[ReviewComment]) -> str:
+    """``text`` with each finding that waits for a person.
+
+    What the agent must do comes first, so the length limit cuts only the quotes at the end.
+    The finding itself is posted in full.
+    """
+    from mira.registry.required_decisions import clean_text
+
+    asks, quotes = [], []
+    for c in waiting:
+        place = f"`{c.path}:{c.line}`"
+        title = " ".join(clean_text(c.title).split())
+        title += "" if title.endswith((".", "?", "!")) else "."
+        asks.append(f"A person must decide {place}: {title} Ask your human and wait.")
+        if body := clean_text(c.body):
+            quoted = "\n".join(f"> {line}".rstrip() for line in body.splitlines())
+            quotes.append(f"The finding at {place} says:\n\n{quoted}")
+    return cap_review_summary("\n\n".join(filter(None, [*asks, text, *quotes])))
 
 
 async def generate_pr_summary(

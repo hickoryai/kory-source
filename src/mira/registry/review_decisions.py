@@ -1257,7 +1257,8 @@ def _steps(row: dict[str, Any]) -> dict | None:
 def _known_stop(row: dict[str, Any]) -> dict | None:
     """The steps of a row that is not complete and still shows a protected rule or a prohibition.
 
-    Such a conflict stops the merge whatever it would cost, so ``stakes`` can be missing.
+    Such a conflict stops the merge whatever it would cost, so ``stakes`` can be missing. A
+    prohibition stops it whatever kind of rule it is, so then ``protected`` can be missing too.
     """
     given = _field(row.get("screening"))
     real = (
@@ -1265,11 +1266,14 @@ def _known_stop(row: dict[str, Any]) -> dict | None:
         and given.get("standing_rule") is True
         and given.get("both_hold") is False
     )
-    protected = given.get("protected")
+    known = given.get("protected") in screening.PROTECTED
     prohibits = given.get("prohibits_exact_action") is True
-    if not real or not (protected in screening.PROTECTED or (protected == "none" and prohibits)):
+    if not real or not (known or prohibits):
         return None
-    return screening.read({**given, "prohibits_exact_action": prohibits, "stakes": []})
+    protected = given["protected"] if known else "none"
+    return screening.read(
+        {**given, "protected": protected, "prohibits_exact_action": prohibits, "stakes": []}
+    )
 
 
 def _screened_out(row: dict[str, Any]) -> bool:

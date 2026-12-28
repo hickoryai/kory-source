@@ -2027,6 +2027,37 @@ def test_the_refusal_keeps_each_ticket_with_its_own_parent(claude):
     assert f"{TITLE!r} for no parent, 'Other' for ENG-7." in told
 
 
+def test_the_refusal_pairs_each_form_of_a_card_with_its_own_parent(claude):
+    noted = f'{BODY}\n\nOwner said: "[Do it](https://example.com/d)" -> file it'
+    claude.check(f"{TITLE}\n\n{noted}", about={"ticket": "ENG-7"})
+    claude.check(TICKET, job="txt_" + "b" * 32, about={"ticket": "ENG-8"})
+    card = f"### Not checked ticket: {TITLE}\n{noted}"
+    told = claude.denied(claude.ask(card, "Do not file", "File as shown"))
+    assert (
+        f"{TITLE!r} with the whole body shown for ENG-7 and "
+        "without the notes on decisions at its end for ENG-8." in told
+    )
+
+
+def test_a_pick_saved_by_released_hooks_does_not_count(claude):
+    """They saved a digest without its kind, also of the tickets under ``Create EPIC``."""
+    card = f"### Not checked ticket: {TITLE}\n{BODY}"
+    asked = claude.ask(card, "Do not file", "File as shown")
+    claude.answer(asked, "File as shown")
+    [state] = [
+        file
+        for file in Path(claude.home, ".local").rglob("*.json")
+        if json.loads(file.read_text()).get("picked")
+    ]
+    saved = json.loads(state.read_text())
+    saved["picked"] = [key.removeprefix("ticket:") for key in saved["picked"]]
+    state.write_text(json.dumps(saved))
+    filing = claude.post({"title": TITLE, "body": BODY})
+    assert claude.flagged(filing)
+    claude.answer(asked, "File as shown")
+    assert claude.flagged(filing) is None
+
+
 @pytest.mark.parametrize("first", ["open", "clean"])
 def test_every_check_of_an_unclear_card_counts(claude, first):
     """Two readings of one card can be checked under the same parent."""

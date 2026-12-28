@@ -112,14 +112,11 @@ function stops(row) {
 
 // Whether steps that are not complete still show a protected rule or a prohibition. Such a
 // conflict stops the merge whatever it would cost, so `stakes` can be missing.
+// A prohibition stops it whatever kind of rule it is, so then `protected` can be missing too.
 function knownStop(steps) {
   const real =
     steps.same_subject === true && steps.standing_rule === true && steps.both_hold === false;
-  return (
-    real &&
-    (PROTECTED.has(steps.protected) ||
-      (steps.protected === "none" && steps.prohibits_exact_action === true))
-  );
+  return real && (PROTECTED.has(steps.protected) || steps.prohibits_exact_action === true);
 }
 
 function validSteps(steps) {
