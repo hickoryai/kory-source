@@ -1,4 +1,4 @@
-# Check a plan or ticket while the decision checks are on
+# Check a plan, ticket or message to a worker while the decision checks are on
 
 Read this only when the start of the session says that the Kory Source decision checks
 are switched on, which is the default. Without that line nothing here applies: offer the plan
@@ -76,3 +76,24 @@ to, and the title, a blank line and the body as `text`. The hook refuses
 `linear issue create`, and a create mutation through `linear api`, until a check of that
 exact text compared every decision and found nothing. Put a long body in a file first and pass `--description-file` in a
 separate command.
+
+## Check a message before you send it to a worker
+
+Do this for every message to a worker except an exact `/ship-pr <PR URL>` or `/approve-plan`.
+The hook refuses any other message without it.
+
+1. List your workers with `curl` on `/api/agent/sessions`, so that the hook can read their
+   tickets. Pipe it to nothing but `jq -c '[.sessions[] | {id, ticket}]'`.
+2. Call `check_text_decisions` with the exact message, `kind: "plan"` and `ticket` set to the
+   worker's ticket. Finish it as above. The check must be clean as step 3 of the first
+   section says. A check whose `scope` did not run is not enough here.
+3. On a finding, correct the message and check it again, or ask the owner a question that
+   names both sides. After the answer is recorded, check the text again.
+4. Write the request to a file and send it with `curl -d @<file>`. Write the worker's id out.
+   One check counts for one send.
+
+When the owner gives a new instruction, or you learn of a new decision, while a message still
+waits, read `pendingCorrection` of that worker and check the original text again. If it now
+conflicts, send a checked replacement, or stop the worker if you are already allowed to. A stop
+ends the worker's whole turn. Then read `pendingCorrection` again. If the worker got
+the old message first, tell the owner at once and send it the checked correction.

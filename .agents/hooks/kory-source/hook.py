@@ -4,9 +4,10 @@
 Every agent CLI runs this file from its own settings, with the event's JSON on stdin.
 ``guard`` always refuses a change to the installed files. By default ``scratch_copies``
 refuses, ``saved_rules`` holds a turn once, and ``text_checks`` holds an unchecked plan or
-ticket and a plan report without its true check result. An error in ``text_checks`` then
-refuses the offer or filing it looked at. Any other error lets the agent go on. Codex sends
-the same JSON as Claude Code, so its settings name it where the difference matters.
+ticket, a plan report without its true check result, and an unchecked message to a worker. An
+error in ``text_checks`` then refuses the offer, filing or message it looked at. Any other
+error lets the agent go on. Codex sends the same JSON as Claude Code, so its settings name it
+where the difference matters.
 
 One switch changes all but the guard. With ``KORY_SOURCE_DECISION_CHECKS=off`` in the
 environment, nothing else here refuses a tool call, holds a turn or asks anyone anything.
@@ -28,10 +29,11 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 _SECONDS = 8
 SWITCH = "KORY_SOURCE_DECISION_CHECKS"
-# Calls that may offer or file a plan or ticket. Known here, so that a broken check still refuses.
+# Calls that may offer or file a plan or ticket, or message a worker. Known here, so that a
+# broken check still refuses.
 _FILES = re.compile(
     r"create\s+epic|createEpic|/api/agent/ticket|issue(?:Batch)?Create|not checked:|file as shown"
-    r"|\blinear\b.*\b(?:create|api)\b",
+    r"|\blinear\b.*\b(?:create|api)\b|/api/agent/sessions/.{0,80}?/message\b",
     re.I | re.S,
 )
 # A request whose URL or body only the shell or curl knows.
@@ -116,8 +118,8 @@ def _start_report(root: Path, client: str) -> str:
         parts.append(
             "The Kory Source decision checks are switched on here, so the rule that asked-for work "
             "needs no decision check does not apply. Before you offer `Create EPIC`, "
-            "file a ticket or report a plan, follow references/plan-check.md of the create-plan "
-            "skill."
+            "file a ticket, report a plan or send a worker a correction, follow "
+            "references/plan-check.md of the create-plan skill."
         )
     return "\n\n".join(parts)
 
@@ -142,8 +144,8 @@ def _refuse_unchecked(payload) -> str | None:  # noqa: ANN001 - payload loads la
             return None
         why = "it took too long" if isinstance(exc, SystemExit) else repr(exc)
         return (
-            f"The Kory Source check of plans and tickets broke: {why}. This text therefore counts "
-            "as not checked and cannot be offered or filed. Tell the person, and do not work "
+            f"The Kory Source check of this text broke: {why}. This text therefore counts "
+            "as not checked and cannot be offered, filed or sent. Tell the person, and do not work "
             "around it."
         )
 

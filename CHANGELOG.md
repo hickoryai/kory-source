@@ -8,6 +8,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **A message to a worker needs a clean decision check.** With the decision checks on, the
+  shared hooks refuse a coordinator's message until a check of its exact text for the
+  worker's ticket found nothing. One check counts for one send. The exact ship and plan
+  approval commands need none. See `docs/decision-checks-on.md`.
 - **One switch for all decision checks, on by default.** The server, the shared hooks and the
   review printer hold work until a person settles each conflict: a check before a plan or
   ticket is filed, a true `Plan check:` line, Blockers for contradictions and for behavior

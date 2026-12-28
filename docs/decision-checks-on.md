@@ -14,7 +14,7 @@ Three programs read it, each from its own environment:
 | Where | Set it in | What it turns off |
 |---|---|---|
 | Kory Source server | the environment of the container. Restart it | review Blockers, push blocks, the full text check, the reviewer's instructions |
-| Shared hooks | the environment that starts the agent CLI | refusals before a plan or ticket is filed and of a scratch copy, the hold for a saved rule |
+| Shared hooks | the environment that starts the agent CLI | refusals before a plan or ticket is filed or a worker gets a message, and of a scratch copy, the hold for a saved rule |
 | `decisions-summary.mjs` of the `review-pr` skill | the shell that runs it | which rows it prints as Blockers |
 
 Set all three to the same value: the hooks refuse a check that a server made with its checks
@@ -27,6 +27,7 @@ off, because it covers just the closest decisions and lists smaller conflicts as
 | Offering `Create EPIC`, filing an epic or a ticket | no check | refused until a check of that exact text is over with no finding |
 | Check that is over with no finding but could not mark the text checked | nothing | the text goes on, one line in `notes.jsonl`, no question |
 | Worker's plan report | no check | needs its true `Plan check:` line |
+| Message to a worker, other than an exact ship or plan approval command | no check | refused until a check of that exact text is clean, for each send |
 | `check_text_decisions` | the 24 closest decisions | every decision of the owner |
 | Work the owner's request does not ask for | note | finding |
 | Text check: a clash that the follow-up judge finds settled by the owner's newer decisions on the same ticket | listed as `settled`. Never a rule on production data approval, access control or secrets, or a prohibition of the exact action | the same |
@@ -255,3 +256,56 @@ check refuses that and hands the prompt back with the fault, so it costs one mor
 These runs are a small sample: two plans that the authors of this check wrote, three runs
 each, one batch of decisions and one judge model. The prompts were built from this judge
 text outside a live check. They do not give a rate of missed conflicts or false alarms.
+
+## Message to a worker
+
+A coordinator can send a worker words that contradict a decision while the worker's ticket and
+plan stay the same. So the hook also reads each `curl` to
+`/api/agent/sessions/<id>/message`. The relay uses that one route for a message it delivers now
+and for one it queues. The hook reads `message`, or `prompt` when there is no `message`.
+
+| Evidence for that exact text | Off | On (default) |
+|---|---|---|
+| A clean check for the worker's ticket | goes on | goes on, with no question |
+| A contradiction, or work the owner's request does not ask for | goes on | refused until the text is corrected, or an owner ruling settles it, and it is checked again |
+| No check, or one that is unfinished, partial, untrusted, over zero decisions, for another ticket or already used | goes on | refused until a check is clean |
+| Every decision compared, but not the owner's request | goes on | refused. A filing goes on here. A message does not, because what the worker was asked to do is the point |
+| A whole message that is `/ship-pr <GitHub PR URL>`, or `/approve-plan` with only `Investigated:` lines | goes on | goes on |
+
+Off changes what the hook does, not what a decision means. The coordinator still sends no
+message that it knows contradicts a decision, and a missing check gives it no right to change
+the design.
+
+- The check has the kind `plan` and the worker's ticket.
+- **One check counts for one send.** A decision can be recorded with no sign of it in this
+  session, so the same text needs a new check the next time. The check is used when the command
+  ran, also if the relay then refused the message.
+- **The worker's ticket** comes from the relay's own answer to a request that starts a worker or
+  lists them: a plain `curl` to `/api/agent/sessions` on this machine, alone or piped to
+  `jq '.sessions'` or `jq '[.sessions[] | {id, ticket}]'`. Without it the message is refused, and the refusal gives
+  the command. Write the worker's id out, because a variable hides it.
+- The owner's pick on a `Not checked` question does not count here.
+- The state holds worker and ticket ids and hashes, never the message.
+
+**After the message is queued** the hook has no part in it. A later decision or a new
+instruction from the owner does not stop it. The coordinator then
+
+1. reads `pendingCorrection` of the worker on `GET /api/agent/sessions`;
+2. checks the original text again;
+3. if it now conflicts, sends a checked replacement, or stops the worker's turn with
+   `/cancel` when it may do that. That clears the queue, and it stops all of the worker's turn;
+4. reads `pendingCorrection` again, and tells the owner at once if the worker got the old text.
+
+This can be too late. A worker can come to rest and take the message during the new check. A
+replacement can reach a running worker while the older message still waits. A decision that is
+only recorded starts no turn of the coordinator, so nobody may look. The relay compares the
+worker's pull request when it delivers the message, not the decisions.
+
+It does not catch a script file that sends the message, a message sent through another tool,
+an agent that makes up the relay's answer, or a second send that starts before the first one
+has returned. The kory CLI needs a build that sends its hooks each tool result. On an older one
+every message except the exact commands is refused.
+
+| Client | Message, check and worker list |
+|---|---|
+| Claude Code, Codex, Grok, Antigravity (`agy`), kory CLI | tested with fixtures only |

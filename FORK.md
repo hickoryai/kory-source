@@ -1054,6 +1054,9 @@ are below.
   place of a required check on all of them.
 - `.agents/hooks/kory-source/`: only the guard on the installed files refuses, in both
   positions of the switch. The other hooks write to `notes.jsonl`.
+- `.agents/hooks/kory-source/text_checks.py`: with the switch on, a coordinator's message to a
+  worker needs a clean check of its exact text, for each send. Tests:
+  `tests/test_shared_worker_messages.py` (new).
 - `src/mira/registry/review_decisions.py` and both copies of `decisions-summary.mjs`:
   only a stopping row is a Blocker. New behavior nobody asked for is a note, and a conflict
   that is not real or not large does not print. One line says when a conflict was not screened. `core/attention.py` makes a finding whose
