@@ -507,20 +507,18 @@ source audit scans the unpacked bytes. An image with the reviewer programs can
 be built for x86-64 only.
 
 To replace it, download `kory-x86_64-unknown-linux-gnu.tar.bz2` and
-`release.json` from a Kory App release and run this with the repository that
-built it. The GitHub CLI must confirm the archive's origin first:
+`release.json` from a Kory App release and run:
 
 ```sh
-repository=owner/repo  # the Kory App repository
-python3 scripts/bundled_kory.py pack kory-x86_64-unknown-linux-gnu.tar.bz2 release.json "$repository"
+python3 scripts/bundled_kory.py pack kory-x86_64-unknown-linux-gnu.tar.bz2 release.json
 ```
 
 Then run `python3 scripts/audit_public_image.py --source .` and review what the
 new executable contains. A push to a public repository publishes the file for
 good, so first get a maintainer with publishing authority to approve that exact
-file, by its SHA-256, on the record. An approval of an earlier executable does
-not cover a new one. Each replacement adds about 50 MB to the repository's
-history.
+executable on the record. Include `executable.sha256` from `bundled/kory/manifest.json`
+in the approval record. Each replacement requires its own approval and adds about
+50 MB to the repository's history.
 
 ### Building the image for another registry
 

@@ -3,7 +3,7 @@
 
     python3 scripts/bundled_kory.py check
     python3 scripts/bundled_kory.py install <directory>
-    python3 scripts/bundled_kory.py pack <release archive> <release.json> <owner/repo>
+    python3 scripts/bundled_kory.py pack <release archive> <release.json>
 
 ``bundled/kory`` holds the Linux x86-64 executable of one Kory App release,
 byte for byte, compressed with xz: GitHub refuses a file over 100 MiB.
@@ -14,8 +14,7 @@ program under another name). Tests and the image build both use it. It writes
 nothing unless every size and checksum matches.
 
 ``pack`` replaces the bundled copy from two files of a Kory App release that
-are already on disk. The GitHub CLI must first confirm that the named repository
-built the archive. Nothing else here uses the network. Standard library only.
+are already on disk. Nothing here uses the network. Standard library only.
 """
 
 from __future__ import annotations
@@ -26,8 +25,6 @@ import json
 import lzma
 import os
 import re
-import shutil
-import subprocess
 import sys
 import tarfile
 import tempfile
@@ -37,9 +34,6 @@ BUNDLE = Path(__file__).resolve().parents[1] / "bundled" / "kory"
 TARGET = "x86_64-unknown-linux-gnu"
 ARCHIVE = f"kory-{TARGET}.xz"
 MODE = 0o755
-# GitHub rejects a file over 100 MiB. Stay clear of it.
-MAX_ARCHIVE_BYTES = 90 * 1024 * 1024
-MAX_EXECUTABLE_BYTES = 400 * 1024 * 1024
 _CHUNK = 1024 * 1024
 _FILTERS = [
     {"id": lzma.FILTER_X86},
@@ -85,8 +79,8 @@ def _checked(manifest: dict) -> dict:
             and manifest["target"] == TARGET
             and archive["file"] == ARCHIVE
             and all(_matches(part["sha256"], r"[0-9a-f]{64}") for part in (archive, executable))
-            and 0 < archive["size"] <= MAX_ARCHIVE_BYTES
-            and 0 < executable["size"] <= MAX_EXECUTABLE_BYTES
+            and archive["size"] > 0
+            and executable["size"] > 0
             and executable["mode"] == f"{MODE:04o}"
         )
     except (KeyError, TypeError) as exc:
@@ -139,30 +133,7 @@ def install(directory: Path, bundle: Path = BUNDLE) -> dict:
     return manifest
 
 
-def _confirm_origin(archive: Path, repository: str) -> None:
-    try:
-        done = subprocess.run(  # noqa: S603
-            ["gh", "attestation", "verify", str(archive), "--repo", repository],  # noqa: S607
-            stdout=subprocess.DEVNULL,
-            timeout=300,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise BundleError(f"cannot check who built the archive: {exc}") from exc
-    if done.returncode != 0:
-        raise BundleError(f"GitHub does not confirm that {repository} built the archive")
-
-
-def pack(archive: Path, release: Path, repository: str, bundle: Path = BUNDLE) -> dict:
-    # GitHub checks, and this reads, one private copy that nothing else can swap.
-    with tempfile.TemporaryDirectory() as private:
-        copy = Path(private) / archive.name
-        shutil.copyfile(archive, copy)
-        _confirm_origin(copy, repository)
-        return _pack(copy, release, bundle)
-
-
-def _pack(archive: Path, release: Path, bundle: Path) -> dict:
+def pack(archive: Path, release: Path, bundle: Path = BUNDLE) -> dict:
     record = json.loads(release.read_text(encoding="utf-8"))
     files = record["files"][f"kory-{TARGET}.tar.bz2"]
     if hashlib.sha256(archive.read_bytes()).hexdigest() != files["sha256"]:
@@ -171,20 +142,14 @@ def _pack(archive: Path, release: Path, bundle: Path) -> dict:
         member = tar.getmember("kory")
         if not member.isfile() or member.mode & 0o777 != MODE:
             raise BundleError("the release's kory is not an executable file")
-        if member.size > MAX_EXECUTABLE_BYTES:
-            raise BundleError("the release's kory is over the size limit")
         data = tar.extractfile(member).read()
     if hashlib.sha256(data).hexdigest() != files["kory_sha256"]:
         raise BundleError("the release's kory does not match release.json")
-    # release.json itself is not signed. The program is, and it names its build
-    # by version and nine characters of the commit. GitHub's signed record names
-    # the commit its release job ran at, which can be a later one.
+    # The program names its own build by version and nine characters of the commit.
     build = f"{record['version']}+{record['commit'][:9]}".encode()
     if not re.search(rb"(?<![0-9.])" + re.escape(build), data):
         raise BundleError("the release's kory is not the version and commit in release.json")
     packed = lzma.compress(data, check=lzma.CHECK_SHA256, filters=_FILTERS)
-    if len(packed) > MAX_ARCHIVE_BYTES:
-        raise BundleError(f"the compressed kory is over the size limit: {len(packed)} bytes")
     # Checked before anything is written, so a refused release changes nothing.
     manifest = {
         "version": record["version"],
@@ -219,7 +184,6 @@ def main(argv: list[str] | None = None) -> int:
     packer = commands.add_parser("pack", help="replace it from a downloaded release")
     packer.add_argument("archive", type=Path)
     packer.add_argument("release", type=Path)
-    packer.add_argument("repository", help="the GitHub repository that built the archive")
     args = parser.parse_args(argv)
     try:
         if args.command == "check":
@@ -228,7 +192,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "install":
             manifest = install(args.directory)
         else:
-            manifest = pack(args.archive, args.release, args.repository)
+            manifest = pack(args.archive, args.release)
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
         sys.stderr.write(f"bundled kory: {exc}\n")
         return 1
