@@ -43,14 +43,12 @@ CARDS = [
     ("a person's newer word against an access rule", ACCESS_RULE, {"replaced": True}, "stop"),
     ("a choice that is easy to change back", SMALL, {}, "note"),
     ("a question answered before", LARGE, {"answer": "defer"}, "note"),
-    ("the same question in other words on the ticket", LARGE, {"related": "defer"}, "note"),
     ("a conflict the owner kept", LARGE, {"answer": "keep"}, "note"),
     ("a prohibition the owner then lifted", PROHIBITION, {"answer": "supersede"}, "note"),
     ("a change that costs money", LARGE, {}, "ask"),
     ("an action the owner prohibited", PROHIBITION, {}, "stop"),
     ("the same action after the owner kept it", PROHIBITION, {"answer": "keep"}, "stop"),
     ("the same action after the owner put it off", PROHIBITION, {"answer": "defer"}, "stop"),
-    ("another action after one was allowed", PROHIBITION, {"related": "supersede"}, "stop"),
     ("who may read a record", ACCESS_RULE, {}, "stop"),
     ("a key in a log", {**ACCESS_RULE, "protected": "secrets"}, {}, "stop"),
     ("a write to production", {**ACCESS_RULE, "protected": "production_data"}, {}, "stop"),
@@ -105,6 +103,14 @@ async def test_an_answered_conflict_does_not_come_back(reg):  # noqa: F811
     again = await _check(reg, LARGE)
     assert again["contradictions"] == []
     assert [note["step"] for note in again["notes"]] == ["answered"]
+
+
+async def test_other_words_on_the_same_ticket_are_a_new_question(reg):  # noqa: F811
+    old = await record(reg)
+    said = (old, "Delete the archive.", "ENG-7", OWNER.sub)
+    screening.settle(reg.db, *said, "defer", OWNER.sub, 1.0)
+    [found] = (await _check(reg, LARGE, ticket="ENG-7"))["contradictions"]
+    assert (found["action"], found["answer"]) == ("ask", "")
 
 
 async def test_a_newer_record_settles_the_older_one_and_replaces_nothing(reg):  # noqa: F811
@@ -351,11 +357,9 @@ async def test_an_answer_covers_only_its_own_prohibition(reg):  # noqa: F811
     await record(reg)
     [found] = (await _check(reg, PROHIBITION, ticket="ENG-7"))["contradictions"]
     reg.resolve_conflict(found["conflict_id"], "supersede", OWNER)
-    said = screening.answered(reg.db, found["decision_id"], PLAN, OWNER.sub, "ENG-7")
-    other = screening.answered(
-        reg.db, found["decision_id"], "Drop the archive.", OWNER.sub, "ENG-7"
-    )
-    assert (said["answer"], other["answer"], other["related"]) == ("supersede", "", "supersede")
+    said = screening.answered(reg.db, found["decision_id"], PLAN, OWNER.sub)
+    other = screening.answered(reg.db, found["decision_id"], "Drop the archive.", OWNER.sub)
+    assert (said, other) == ("supersede", "")
 
 
 def test_accepting_added_work_settles_no_contradiction(reg):  # noqa: F811
@@ -365,11 +369,11 @@ def test_accepting_added_work_settles_no_contradiction(reg):  # noqa: F811
     added = screening.open_question(reg.db, *said, 1.0, "unrequested")
     assert contradiction != added
     screening.answer(reg.db, added, "supersede", OWNER.sub, 2.0)
-    found = screening.answered(reg.db, "dec_1", PLAN, OWNER.sub, "ENG-7")
-    assert found == {"answer": "", "related": ""}
-    assert screening.screen(PROHIBITION, **found).action == "stop"
+    found = screening.answered(reg.db, "dec_1", PLAN, OWNER.sub)
+    assert found == ""
+    assert screening.screen(PROHIBITION, answer=found).action == "stop"
     accepted = screening.answered(reg.db, "dec_1", PLAN, OWNER.sub, relation="unrequested")
-    assert accepted["answer"] == "supersede"
+    assert accepted == "supersede"
 
 
 async def test_an_answer_for_unattributed_work_stays_with_its_record(reg):  # noqa: F811
@@ -397,15 +401,14 @@ def test_an_answer_covers_only_that_persons_work(reg):  # noqa: F811
     }
     assert len(set(asked.values())) == 2
     screening.answer(reg.db, asked[OTHER.sub], "supersede", OTHER.sub, 2.0)
-    none = {"answer": "", "related": ""}
-    assert screening.answered(reg.db, "dec_1", PLAN, OWNER.sub, "ENG-7") == none
-    assert screening.answered(reg.db, "dec_1", PLAN, "", "ENG-7") == none
+    assert screening.answered(reg.db, "dec_1", PLAN, OWNER.sub) == ""
+    assert screening.answered(reg.db, "dec_1", PLAN, "") == ""
     nobody = screening.open_question(reg.db, "dec_1", PLAN, "ENG-7", "", 1.0)
     screening.answer(reg.db, nobody, "supersede", OTHER.sub, 2.0)
     for person in (OWNER.sub, ""):
-        assert screening.answered(reg.db, "dec_1", PLAN, person, "ENG-7") == none
-    said = screening.answered(reg.db, "dec_1", PLAN, OTHER.sub.upper(), "ENG-7")
-    assert said == {"answer": "supersede", "related": "supersede"}
+        assert screening.answered(reg.db, "dec_1", PLAN, person) == ""
+    said = screening.answered(reg.db, "dec_1", PLAN, OTHER.sub.upper())
+    assert said == "supersede"
 
 
 @pytest.mark.parametrize("switch", ["off", "on"])
@@ -448,7 +451,7 @@ def test_an_answer_names_a_resource_in_its_exact_case(reg):  # noqa: F811
         reg.db, "dec_a", "Delete bucket Alpha.", "", OWNER.sub, "supersede", OWNER.sub, 1.0
     )
     said = [
-        screening.answered(reg.db, "dec_a", words, OWNER.sub)["answer"]
+        screening.answered(reg.db, "dec_a", words, OWNER.sub)
         for words in ("Delete  bucket Alpha.", "Delete bucket alpha.")
     ]
     assert said == ["supersede", ""]

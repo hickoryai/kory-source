@@ -16,6 +16,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   notes, except for rules on production data approval, access control or
   secrets, explicit prohibitions of the exact action, and checks the operator listed in
   `human_decision_checks`. See `docs/decision-checks-on.md`.
+- **Changes to another author's area are asked about first.** When an agent saves a
+  repository or organization decision in an area that its person did not build,
+  `put_decision` stores nothing. The agent compares the text with the area's
+  decisions, and the person confirms or drops a change to them. A confirmed change
+  replaces only what it reverses, and the earlier author sees a notice on the Decisions
+  page and at their next session start (migration 053). A change to nobody's area, a
+  Personal decision and a save whose lookup is slow go through as before. Nothing here
+  blocks a push. See `docs/decision-challenges.md`.
 - **Registry access can follow GitHub write permission.** A gateway token may
   name the caller's GitHub account (`github_id`, `github_login`). An account that can
   write to any repository in the corpus policy reads imported history.
@@ -239,15 +247,17 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the refusals that could follow the owner's pick are off. With the checks on, which is the default, only
   a conflict that a check found holds a text. `check_text_decisions` is an
   optional report on the 24 closest decisions, and says how many it left out.
-  A detail that no recorded decision covers is never a Blocker: the review leaves a note, and
-  reviewer, rules and skills tell the agent to record its assumption and go on.
+  In a review, a detail that no recorded decision covers and behavior nobody asked for are notes
+  that tell the agent to record its assumption and go on, and the review model cannot mark a
+  finding as needing a person's decision. With the checks on, `check_text_decisions` compares
+  every decision, both are Blockers, and the model can mark such a finding.
   Repositories with an older copy of the hooks keep the old behavior until they are updated.
 - **A decision conflict reaches a person only when it is real and large.** Each one is
   screened first: same subject, lasting rule, both can hold, newer word of the same person,
-  size of the cost. An answer settles it for good, also `defer`. Only a rule on production data
-  approval, access control or secrets, or an explicit prohibition of the exact action, stops
-  work or a merge. Behavior nobody asked for is a note in a review again, and a review model
-  can no longer mark a finding as needing a person's decision. Migration 053.
+  size of the cost. With the checks on, a real, large one holds work and the merge until `keep` or
+  `supersede`; `defer` leaves it in force. With them off, an answer to the same words settles it, also
+  `defer`, and only a rule on production data approval, access control or secrets, or an explicit
+  prohibition of the exact action, stops work or a merge. Migration 054.
 - **A verified workstation and team members can message each other by default.**
   The workstation counts as a team member for the team messaging rule and for
   nothing else, and its owner needs no dashboard account. A member who turned

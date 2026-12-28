@@ -71,23 +71,19 @@ def read(value: Any) -> dict:
         raise ValueError(f'"screening": {field} is missing or not valid') from None
 
 
-def screen(
-    steps: dict | None, *, replaced: bool = False, answer: str = "", related: str = ""
-) -> Outcome:
+def screen(steps: dict | None, *, replaced: bool = False, answer: str = "") -> Outcome:
     """What happens to one conflict, and at which step that was settled.
 
     ``replaced``: the same person has a newer recorded decision that asks for this. It lifts
     no protected rule and no prohibition.
     ``answer``: what the person whose work this is already answered to these exact words.
-    ``related``: what they answered about the same decision on the same ticket, which never lets a
-    prohibition pass.
 
     With the decision checks on, a real, large conflict and one that nobody screened stop
     work, and only a ``supersede`` to these exact words settles them. One that the steps find
     small or about something else is a note in both positions.
     """
     if not decision_checks.on():
-        return settled(steps, replaced, answer, related)
+        return settled(steps, replaced, answer)
     outcome = settled(steps, answer="supersede" if answer == "supersede" else "")
     return Outcome("stop", "checks_on") if held(outcome.action, outcome.step) else outcome
 
@@ -97,9 +93,7 @@ def held(action: str, step: str) -> bool:
     return action == "ask" or step == "not_screened"
 
 
-def settled(
-    steps: dict | None, replaced: bool = False, answer: str = "", related: str = ""
-) -> Outcome:
+def settled(steps: dict | None, replaced: bool = False, answer: str = "") -> Outcome:
     """``screen`` with the decision checks off. This is what is stored, so the switch can change."""
     if steps is None:
         return Outcome("note", "not_screened")
@@ -119,7 +113,7 @@ def settled(
         return Outcome("note", "small")
     if replaced:
         return Outcome("note", "newer_word")
-    if answer or related:
+    if answer:
         return Outcome("note", "answered")
     return Outcome("ask", "large")
 
@@ -158,7 +152,7 @@ def conflict_id(existing_id: str, clause: str, person: str, relation: str = "") 
 
     It is the same in each of their texts. Another person's work gets its own question, and
     so does work nobody asked for: accepting it says nothing about a contradiction. Case
-    counts, since names can differ only by it. No release before migration 053 stored an id.
+    counts, since names can differ only by it. No release before migration 054 stored an id.
     """
     words = " ".join(clause.split())
     named = f"{existing_id}\0{wording.identity(person)}\0{words}"
@@ -219,28 +213,16 @@ def question(db: Any, key: str) -> dict | None:
     return dict(zip(names, rows[0], strict=True)) if rows else None
 
 
-def answered(
-    db: Any, existing_id: str, clause: str, person: str, ticket: str = "", relation: str = ""
-) -> dict[str, Any]:
-    """What was answered about ``person``'s work, as ``answer`` and ``related`` of ``screen``.
+def answered(db: Any, existing_id: str, clause: str, person: str, relation: str = "") -> str:
+    """What was answered to these exact words of ``person``'s work, or "".
 
-    ``answer`` is to the same words, ``related`` the newest one on the same ticket. An
-    answer never covers another person's work. With no person nothing was answered:
-    ``person`` is then the record itself (``Registry._screened``). ``relation``: an answer
-    about unrequested work and one about a contradiction never stand in for each other.
+    An answer never covers another person's work, or other words against the same decision.
+    With no person nothing was answered: ``person`` is then the record itself
+    (``Registry._screened``). ``relation``: an answer about unrequested work and one about a
+    contradiction never stand in for each other.
     """
-    person = wording.identity(person)
-    if not person:
-        return {"answer": "", "related": ""}
     # Without an exact quote nothing says that the words are the same.
-    key = conflict_id(existing_id, clause, person, relation) if clause.strip() else ""
-    rows = db.execute(
-        "SELECT id, choice FROM registry_conflict_settlements WHERE existing_id = ? "
-        "AND person = ? AND choice <> '' AND (id = ? OR (ticket <> '' AND ticket = ?)) "
-        f"AND relation {'=' if relation == UNREQUESTED else '<>'} ? ORDER BY answered_at DESC",
-        (existing_id, person, key, ticket.upper(), UNREQUESTED),
-    )
-    return {
-        "answer": next((choice for found, choice in rows if found == key), ""),
-        "related": rows[0][1] if rows else "",
-    }
+    if not wording.identity(person) or not clause.strip():
+        return ""
+    found = question(db, conflict_id(existing_id, clause, person, relation))
+    return found["choice"] if found else ""

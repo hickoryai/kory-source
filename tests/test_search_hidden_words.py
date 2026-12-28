@@ -428,6 +428,27 @@ def test_a_kept_answer_goes_when_a_run_with_the_same_hash_becomes_private(make, 
     assert ranked(reg, "bucket", OTHER)[0] == []
 
 
+def test_a_kept_answer_goes_when_distinct_run_hashes_have_equal_signed_half_hashes(
+    make, monkeypatch
+):
+    old = "seven quiet harbors open before dawn"
+    new = "an ordinary bucket stands beside fences"
+    run_hashes = {tuple(old.split()): -0xFFFFFFFF, tuple(new.split()): -0x1FFFFFFFF}
+    monkeypatch.setattr(
+        wording, "hash", lambda value: run_hashes.get(value, hash(value)), raising=False
+    )
+    reg = make([("Gauge B", new)])
+    typed = add(reg, 9000, "Typed", old, wording_source=HAND_TYPED, typed_by=TYPIST)
+    assert ranked(reg, "bucket", OTHER)[0] == ["Gauge B"]
+    assert "dec_000000000001" in kept(reg).shared
+
+    reg.db.execute(
+        "UPDATE registry_decisions SET body = ?, updated_at = updated_at + 1 WHERE id = ?",
+        (new, typed),
+    )
+    assert ranked(reg, "bucket", OTHER)[0] == []
+
+
 def test_changes_too_old_to_know_recheck_everything(make, monkeypatch):
     monkeypatch.setattr(wording, "_CHANGES", 3)
     reg = make([("Gauge A", "Plain.")])

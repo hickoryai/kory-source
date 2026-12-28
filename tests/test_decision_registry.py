@@ -1254,6 +1254,7 @@ def test_mcp_tools_and_put_decision(mcp_client, reg):
     assert names == {
         "put_decision",
         "list_missing_plain_summaries",
+        "set_area_owners",
         "set_decision_plain_summary",
         "check_text_decisions",
         "complete_text_decision_check",

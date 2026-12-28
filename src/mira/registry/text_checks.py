@@ -713,6 +713,20 @@ def _show_findings(reg: Registry, findings: list[dict], actor: Actor) -> list[di
     ]
 
 
+def offset_of(args: dict, name: str) -> int:
+    value = args.get(name, 0)
+    if type(value) is not int or value < 0:
+        raise RegistryError(f"{name} must be a non-negative integer")
+    return value
+
+
+def answers_of(args: dict) -> list[Completion | Failure]:
+    try:
+        return _ANSWERS.validate_python(args.get("answers", []), strict=True)
+    except ValidationError:
+        raise RegistryError("answers must each contain work_id and either text or error") from None
+
+
 def work(
     reg: Registry,
     args: dict,
@@ -726,16 +740,9 @@ def work(
     job_id = args["job_id"]
     if not isinstance(job_id, str) or evidence is None or not person:
         raise NotFound("no such text check")
-    result_offset = args.get("result_offset", 0)
-    if type(result_offset) is not int or result_offset < 0:
-        raise RegistryError("result_offset must be a non-negative integer")
-    fragment_offset = args.get("fragment_offset", 0)
-    if type(fragment_offset) is not int or fragment_offset < 0:
-        raise RegistryError("fragment_offset must be a non-negative integer")
-    try:
-        messages = _ANSWERS.validate_python(args.get("answers", []), strict=True)
-    except ValidationError:
-        raise RegistryError("answers must each contain work_id and either text or error") from None
+    result_offset = offset_of(args, "result_offset")
+    fragment_offset = offset_of(args, "fragment_offset")
+    messages = answers_of(args)
     # Serialize completion and observation for this job.
     with reg.db.transaction():
         lock = " FOR UPDATE" if reg.db.server else ""
@@ -1287,7 +1294,7 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
                 person,
                 relation=screening.UNREQUESTED,
             )
-            passed = said["answer"] == "supersede"
+            passed = said == "supersede"
             (notes if passed else findings).append(
                 {**found, "step": "answered" if passed else "not_requested"}
             )
@@ -1307,7 +1314,7 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
             # What the person said to these words before. It still holds the work.
             "answer": screening.answered(
                 reg.db, hit["existing_id"], hit["text_clause"], person, relation=hit["relation"]
-            )["answer"],
+            ),
         }
         for hit in findings
     ]
@@ -1345,11 +1352,6 @@ def _worst(hit: dict, **context) -> screening.Outcome:
 
 
 def _screened(reg: Registry, payload: dict, hit: dict) -> screening.Outcome:
-    said = screening.answered(
-        reg.db,
-        hit["existing_id"],
-        hit["text_clause"],
-        payload.get("person", ""),
-        payload.get("ticket", ""),
-    )
-    return _worst(hit, **said)
+    person = payload.get("person", "")
+    said = screening.answered(reg.db, hit["existing_id"], hit["text_clause"], person)
+    return _worst(hit, answer=said)

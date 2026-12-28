@@ -34,7 +34,7 @@ the first one that settles it (`registry/screening.py`):
 | It breaks a rule on production data approval, access control or secrets | **stop** |
 | A person already answered these exact words with `supersede` | note |
 | It does exactly what a person explicitly prohibited | **stop** |
-| A person already answered it, or the same decision on the same ticket | note |
+| A person already answered these exact words | note |
 | It could cost money, access, safety or data, or is hard to undo | ask once, stops nothing |
 | Anything else | note |
 
@@ -48,9 +48,11 @@ gets its own question. When nobody knows whose work a record is, the answer hold
 record alone. An answer that accepts work nobody asked for settles no contradiction. `supersede`
 on a clause of a text replaces only the answering person's own decision; `replaces` in the
 reply says whether it did. To replace another author's decision for everyone, use
-`supersede_decision`. A question that was answered does not come back, also when
-the same ticket words it differently. A prohibition passes only on `supersede` of those exact
-words.
+`supersede_decision`. A question that was answered does not come back for the same
+words. Other words against the same decision are a new question, also on the same ticket. A
+prohibition passes only on `supersede` of those exact words.
+
+A judge's conflict without valid steps still counts, as one that nobody screened.
 
 ## Assumption
 
@@ -106,6 +108,9 @@ that it was checked clean. The recheck retries the
 unanswered candidates after five minutes, then every hour. Reason `personal` is
 final: a Personal decision is not sent to a judge on another person's computer
 (`docs/decision-scope.md`).
+
+A change to another author's area is asked about before it is saved
+(`docs/decision-challenges.md`). It never appears here and never blocks a push.
 
 `unresolved` is the bit the hook blocks on. It is true only while a conflict whose
 `action` is `stop` is not settled. `keep` and `supersede` clear it, `defer` does not. Another session's answer does not, except a `supersede` to the same words of the same person's work, which never clears a protected rule.

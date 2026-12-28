@@ -50,7 +50,7 @@ SAVE_EVENT = "decision_save"
 LOG_SWITCH = "KORY_SOURCE_DECISION_SAVE_LOG"
 LOG_OFF = ("off", "0", "false", "no")
 STEPS = ("queue", "connection", "db_lock", "writes", "commit", "check", "reply")
-OUTCOMES = ("saved", "existing", "timed_out", "unconfirmed", "refused", "error")
+OUTCOMES = ("saved", "existing", "challenged", "timed_out", "unconfirmed", "refused", "error")
 SAVE_FIELDS = (
     "event",
     "trace_id",

@@ -88,7 +88,7 @@ def test_a_real_or_unscreened_conflict_stops_until_it_is_settled(steps):
     protected = steps is ACCESS_RULE
     assert screening.screen(steps).action == "stop"
     for answer in ("keep", "defer"):
-        assert screening.screen(steps, answer=answer, related=answer).action == "stop"
+        assert screening.screen(steps, answer=answer).action == "stop"
     assert screening.screen(steps, replaced=True).action == "stop"
     # Accepting the words never covers a protected rule, or a conflict nobody screened.
     held = protected or steps is None
@@ -122,6 +122,24 @@ async def test_a_real_conflict_of_a_record_blocks_push(gate, seat, steps):  # no
     assert gate.session_conflicts("sess-a")["unresolved"] is True
     gate.resolve_conflict(out["object"]["id"], "keep", OPERATOR)
     assert gate.session_conflicts("sess-a")["unresolved"] is False
+
+
+@pytest.mark.parametrize("steps", [None, {**LARGE, "stakes": "money"}])
+@pytest.mark.parametrize("switch", ["on", "off"])
+async def test_a_conflict_with_unreadable_steps_still_counts(
+    gate,  # noqa: F811
+    seat,  # noqa: F811
+    monkeypatch,
+    switch,
+    steps,
+):
+    monkeypatch.setenv(SWITCH, switch)
+    seat.steps = steps
+    await _approve(gate)
+    out = await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
+    assert gate.session_conflicts("sess-a")["unresolved"] is (switch == "on")
+    stored = screening.outcomes(gate.db, out["object"]["id"])
+    assert list(stored.values()) == [("note", "not_screened")]
 
 
 async def test_a_conflict_linked_while_the_checks_were_off_blocks(gate, seat, monkeypatch):  # noqa: F811

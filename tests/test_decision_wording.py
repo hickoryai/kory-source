@@ -320,6 +320,7 @@ NO_DECISION_TEXT = {
     ("PUT", "/api/registry/agent-settings/organization"),
     ("GET", "/api/registry/workstations/{workstation_id}/pool"),
     ("PUT", "/api/registry/workstations/{workstation_id}/reserve"),
+    ("POST", "/api/registry/notices/seen"),
     ("GET", "/api/registry/github-logins"),
     ("PUT", "/api/registry/github-logins/{person}"),
     ("POST", "/api/registry/workstations/{workstation_id}/starts"),
@@ -473,6 +474,7 @@ def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
         ("GET", "/api/registry/session-conflicts"): [
             ("/api/registry/session-conflicts?session=sess-1", None)
         ],
+        ("GET", "/api/registry/notices"): [("/api/registry/notices", None)],
         ("GET", "/api/registry/conflict-prompts"): [("/api/registry/conflict-prompts", None)],
         ("GET", "/api/registry/expiry-recovery"): [("/api/registry/expiry-recovery", None)],
         ("GET", "/api/registry/concepts"): [("/api/registry/concepts", None)],
@@ -670,6 +672,9 @@ def _tool_cases(w) -> dict[str, list[dict]]:
         "complete_text_decision_check": [{"job_id": "txt_missing"}],
         "search_decisions": [{"query": CANARY}, {"query": "release cycle"}, {}],
         "list_missing_plain_summaries": [{}],
+        "set_area_owners": [
+            {"source": "page", "repo": REPO, "owners": [{"path": "a.py", "person": OTHER}]}
+        ],
         "set_decision_plain_summary": [
             {
                 "decision_id": h,
@@ -1211,10 +1216,13 @@ def test_two_word_runs_with_one_hash_hide_too_much_and_never_too_little(world, m
     assert _run(LONG) in hand_index(reg.db, nobody)
 
 
-def test_a_run_that_takes_the_place_of_another_always_changes_the_mark():
-    """Python hashes a number to 61 bits, so two numbers of 64 bits can look the same."""
-    old, new = 1, 1 + sys.hash_info.modulus
-    assert hash(old) == hash(new)
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [(1, 1 + sys.hash_info.modulus), (-0xFFFFFFFF, -0x1FFFFFFFF)],
+    ids=["folded-integer", "signed-high-half"],
+)
+def test_a_run_that_takes_the_place_of_another_always_changes_the_mark(old, new):
+    """Change history distinguishes both whole integers and signed halves that hash alike."""
 
     def row(run):
         return ("dec_1", (run,), TYPIST, wording._pack([run]), b"")

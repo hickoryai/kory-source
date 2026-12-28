@@ -26,7 +26,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
-from mira.registry import process_map_decisions
+from mira.registry import decision_notices, process_map_decisions
 from mira.registry.access import (
     DENIED,
     AccessContext,
@@ -186,6 +186,11 @@ class QuestionBody(BaseModel):
     as_of_commit: str | None = None
 
 
+class NoticeBody(BaseModel):
+    new_id: str
+    old_id: str
+
+
 class ImportBody(BaseModel):
     source_system: str
     items: list[dict[str, Any]] = Field(default_factory=list)
@@ -210,6 +215,12 @@ def _access(request: Request) -> AccessContext:
     if user is None:
         return DENIED
     return context_for_dashboard_user(user)
+
+
+def _own_names(request: Request) -> frozenset[str]:
+    """Who the signed-in account is, as a decision's owner is written."""
+    _actor(request)
+    return viewer_for_user(request.state.user).identities
 
 
 def _reg() -> Any:
@@ -470,6 +481,20 @@ def resolve(object_id: str, body: ResolveBody, request: Request) -> dict:
         _actor(request, admin=True),
         _access(request),
     )
+
+
+@router.get("/notices")
+def notices(request: Request) -> dict:
+    """Changes other people confirmed to the reader's own decisions, until dismissed."""
+    ctx = _access(request)
+    with _reg().work_reader() as reader:
+        return {"items": decision_notices.for_page(reader, _own_names(request), ctx)}
+
+
+@router.post("/notices/seen")
+def dismiss_notice(body: NoticeBody, request: Request) -> dict:
+    decision_notices.dismiss(_reg(), _own_names(request), body.new_id, body.old_id)
+    return {"ok": True}
 
 
 @router.get("/session-conflicts")

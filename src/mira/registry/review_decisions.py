@@ -475,7 +475,7 @@ def _apply_owner(payload: dict[str, Any], registry: Any, meta: Any) -> None:
             return
         answer = screening.answered(
             db, _one_line(row.get("decision_id")), _one_line(row.get("pr_clause")), person
-        )["answer"]
+        )
         if answer == "supersede" and not _stops({**row, "passed": True}):
             row["passed"] = True
 

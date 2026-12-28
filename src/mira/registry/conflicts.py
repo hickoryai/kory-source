@@ -143,11 +143,11 @@ def seat_judge(llm: Any) -> Judge:
         ):
             raise UnreadableJudgment("judge quoted a clause absent from its statement")
         if verdict["relation"] != "none":
+            # Without valid steps the conflict still counts, as one that nobody screened.
             try:
-                data = json.loads(raw)
-                verdict["screening"] = screening.read(data.get("screening"))
-            except ValueError as exc:
-                raise UnreadableJudgment(str(exc)) from exc
+                verdict["screening"] = screening.read(json.loads(raw).get("screening"))
+            except ValueError:
+                verdict["screening"] = None
         return verdict
 
     return _judge

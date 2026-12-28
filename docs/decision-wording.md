@@ -102,14 +102,24 @@ PostgreSQL the stored row versions. When the stamp has changed, the reader
 compares each hand row's signature (typist, kind, `updated_at`, and the length
 of each text) and reads again only the rows whose signature changed. What this
 can miss is in [decision-search.md](decision-search.md#words-a-reader-may-not-see).
-The index is built at startup. While it is at least four but not yet five
-minutes old, a read on the registry's shared connection starts a background
-pass. The pass
-reads every hand row again, but works out word runs only for rows whose content
-differs. Building every run again kept the interpreter busy long enough to delay
-each search on the server. A reader waits for the pass only when the index is
-five minutes old, so a change that alters no signature is still caught within
-five minutes, as before.
+The index is built at startup. After that, no timer starts a full pass: only a
+read does. The pass reads every hand row again, but works out word runs only for
+rows whose content differs. Building every run again kept the interpreter busy
+long enough to delay each search on the server.
+
+The age of the index, counted from its last full pass, decides what a read does:
+
+- **Four minutes or more, but under five:** a read on the registry's shared
+  connection starts the pass in the background and does not wait for it.
+- **Five minutes or more:** a read on any connection does the pass itself before
+  it answers, even if a background pass is still running. If another read is
+  already doing one, it waits for that pass or does its own.
+
+So no read answers from an index that was already five minutes old when it
+checked. A change that alters no signature is caught, at the latest, by the
+first read that finds the index five minutes old. While nothing reads, no new
+full pass starts, but a background pass already running can still finish and
+update the index.
 
 The index holds each run as a number, its 64-bit hash, and not as words. Python's
 full garbage collection visits every tuple, set and dict it tracks, and stops the
