@@ -135,8 +135,10 @@ the second half of the words and both halves of the check to other pooled read
 connections, and reads the first half of the words itself. All of them see the search's
 own snapshot, so the results are the same as from one connection. A server opens at
 most four more connections for this, and all its searches share them. A read
-that no thread has started when its result is wanted runs on the search's own connection,
-and so does one whose connection failed. In the log line `words` and `stamps` are then the
+that finds no free thread runs on the search's own connection, and so does one whose
+connection failed, or every read if the database user may not share a snapshot. The search
+waits for a side read no longer than its own time limit, and cancels those that have not
+started when it ends. In the log line `words` and `stamps` are then the
 time the search waited for them, not the time the statements took.
 
 The scope leaves out records of repositories that an administrator disabled. One test

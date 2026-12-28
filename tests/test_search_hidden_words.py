@@ -939,7 +939,25 @@ def test_a_search_answers_when_side_reads_cannot_run(wide, monkeypatch, trouble)
             done.set()
 
 
-def test_a_side_read_past_the_deadline_ends_the_search(wide):
+def test_a_search_waits_for_a_side_read_only_until_its_deadline(wide):
+    began, go = threading.Event(), threading.Event()
+
+    def stuck(db):
+        began.set()
+        go.wait(60)
+
+    try:
+        with wide.db.reader(deadline=time.monotonic() + 2) as db, db.transaction(snapshot=True):
+            result = side_reads.SideReads(db).begin(stuck)
+            assert began.wait(20)
+            with pytest.raises(DecisionSearchTimeout):
+                result()
+            assert not go.is_set()
+    finally:
+        go.set()
+
+
+def test_a_side_reads_own_timeout_ends_the_search(wide):
     def late(db):
         raise DecisionSearchTimeout()
 
@@ -947,3 +965,62 @@ def test_a_side_read_past_the_deadline_ends_the_search(wide):
         result = side_reads.SideReads(db).begin(late)
         with pytest.raises(DecisionSearchTimeout):
             result()
+
+
+def test_a_read_that_finds_no_free_thread_is_not_queued(wide, monkeypatch):
+    expected = answers(wide)
+    monkeypatch.setattr(side_reads, "_free", threading.Semaphore(0))
+    for owner, name in ((RegistryDB, "share_snapshot"), (side_reads._pool, "submit")):
+        monkeypatch.setattr(owner, name, lambda *a, name=name: pytest.fail(name))
+    assert answers(wide) == expected
+
+
+def test_a_failed_search_leaves_no_side_read_behind(wide, monkeypatch):
+    """A read that starts after its search ended could not join the snapshot."""
+    slots = threading.Semaphore(4)
+    monkeypatch.setattr(side_reads, "_free", slots)
+    opened, share = [], RegistryDB.share_snapshot
+
+    def counted(self):
+        beside = share(self)
+
+        def opening():
+            opened.append(self)
+            return beside()
+
+        return opening
+
+    def broken(db, *args, **options):
+        raise RuntimeError("first words")
+
+    monkeypatch.setattr(RegistryDB, "share_snapshot", counted)
+    monkeypatch.setattr(search_words, "_batch", broken)
+    done = threading.Event()
+    with ThreadPoolExecutor(1) as busy:
+        busy.submit(done.wait, 60)
+        monkeypatch.setattr(side_reads, "_pool", busy)
+        try:
+            with pytest.raises(RuntimeError, match="first words"):
+                ranked(wide, "filler gauge", OTHER, limit=50)
+            # The search handed reads over, and gave every slot back.
+            assert busy._work_queue.qsize() > 0
+            assert slots._value == 4
+        finally:
+            done.set()
+    assert opened == []
+
+
+def test_a_user_who_may_not_share_a_snapshot_still_gets_answers(wide, monkeypatch):
+    expected = answers(wide)
+    execute, asked = RegistryDB.execute, []
+
+    def refused(self, sql, params=()):
+        assert "SELECT pg_export_snapshot" not in sql
+        if "has_function_privilege" in sql:
+            asked.append(execute(self, sql, params))
+            return [(False,)]
+        return execute(self, sql, params)
+
+    monkeypatch.setattr(RegistryDB, "execute", refused)
+    assert answers(wide) == expected
+    assert asked and all(rows == [(True,)] for rows in asked)

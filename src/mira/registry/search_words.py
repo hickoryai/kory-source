@@ -514,7 +514,8 @@ def candidates(
         hits.update((r[0], r[1]) for r in rows)
         return rows, more
 
-    best = best_matches(top, read, cap, first)
+    with side:
+        best = best_matches(top, read, cap, first)
     # The index and the current text are disjoint and read in the same snapshot.
     # Apply the candidate cap across both so stale postings cannot crowd out
     # stronger current matches or influence the final rank.

@@ -716,14 +716,20 @@ class RegistryDB:
         finally:
             self._checkin_reader(reader, healthy and pooled)
 
-    def share_snapshot(self) -> Callable[[], AbstractContextManager[RegistryDB]]:
+    def share_snapshot(self) -> Callable[[], AbstractContextManager[RegistryDB]] | None:
         """A way for another thread to read what this snapshot transaction sees.
 
         PostgreSQL only. Call it on the connection's own thread, inside
         ``transaction(snapshot=True)``. What it returns opens a second pooled read
         connection in the same snapshot, with the same deadline. That has to begin
-        while this transaction is open.
+        while this transaction is open. Returns None if this database user may not share
+        one: to try would fail, and end this transaction.
         """
+        [(allowed,)] = self.execute(
+            "SELECT has_function_privilege('pg_export_snapshot()', 'EXECUTE')"
+        )
+        if not allowed:
+            return None
         [(name,)] = self.execute("SELECT pg_export_snapshot()")
         pool, deadline = self.wording_cache_key or self, self.search_deadline
 
