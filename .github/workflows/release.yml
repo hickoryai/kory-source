@@ -88,8 +88,8 @@ jobs:
             exit 1
           fi
 
-      # Two Rust release builds and the agent packages need more room than a
-      # fresh runner has.
+      # The agent packages and the saved image need more room than a fresh
+      # runner has.
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
 
@@ -98,9 +98,9 @@ jobs:
       - name: Expose the Actions cache to buildx
         uses: crazy-max/ghaction-github-runtime@v4
 
-      # Every release bundles the newest agent CLI commit and its router, the
-      # newest agent packages, and the current base image digests. Nothing is
-      # pinned in the repository. A manual run may pin entries with
+      # Every release bundles the agent CLI kept in this repository, which
+      # carries the router, the newest agent packages, and the current base
+      # image digests. A manual run may pin a package or a base image with
       # `overrides`; the release notes mark each pinned entry.
       # Attestations stay off. A provenance or SBOM blob is not a layer of the
       # candidate the next step audits, and the registry history audit scans it.

@@ -258,6 +258,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `supersede`; `defer` leaves it in force. With them off, an answer to the same words settles it, also
   `defer`, and only a rule on production data approval, access control or secrets, or an explicit
   prohibition of the exact action, stops work or a merge. Migration 054.
+- **The bundled agent CLI is kept in this repository.** `kory` and its resource
+  helper are one Linux x86-64 executable from a Kory App release, stored in
+  `bundled/kory` with its version, source commit, sizes and checksums. The image
+  no longer builds them from the archived CLI repository, and tests run the real
+  program. Neither needs a credential or a release download, so pull requests
+  from forks and Dependabot get the full check. The `agent_cli` override and
+  `AGENT_CLI_REPO` are removed. An image with the reviewer programs can no longer
+  be built for ARM.
 - **A verified workstation and team members can message each other by default.**
   The workstation counts as a team member for the team messaging rule and for
   nothing else, and its owner needs no dashboard account. A member who turned

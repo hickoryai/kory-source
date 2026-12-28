@@ -1,22 +1,25 @@
 name: Reviewer image
 
 # Builds the image with the bundled reviewer exactly as a release does:
-# newest agent CLI commit (which carries the router), newest agent packages,
-# current base image digests. Then audits every layer and smoke-tests the
-# reviewer. The image is never pushed. Runs on changes to the image or the
-# reviewer, and on demand to check that the newest upstream versions still
-# build.
+# the agent CLI kept in this repository (which carries the router), newest
+# agent packages, current base image digests. Then audits every layer and
+# smoke-tests the reviewer. The image is never pushed. Runs on changes to the
+# image or the reviewer, and on demand to check that the newest upstream
+# versions still build. It needs no credential, so a pull request from a fork
+# or Dependabot gets the same check.
 on:
   pull_request:
     branches: [main]
     paths:
       - Dockerfile
       - .dockerignore
+      - bundled/kory/**
       - pyproject.toml
       - uv.lock
       - ui/mira/package-lock.json
       - scripts/audit_public_image.py
       - scripts/build_reviewer_image.sh
+      - scripts/bundled_kory.py
       - scripts/resolve_reviewer_deps.py
       - scripts/smoke_reviewer_image.sh
       - src/mira/auto_review/**
@@ -46,8 +49,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Two Rust release builds and the agent packages need more room than a
-      # fresh runner has.
+      # The agent packages and the saved image need more room than a fresh
+      # runner has.
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
