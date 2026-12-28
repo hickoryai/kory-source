@@ -23,6 +23,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from mira.registry import github_access
 from mira.registry import roadmap_read as rr
 from mira.registry.agent_keys import repo_allowed
 from mira.registry.auth import AuthError, ReceiveOnlyToken, verify_header
@@ -377,6 +378,12 @@ async def _post(request: Request, name: str) -> JSONResponse:
         return _error(403, str(exc))
     except AuthError as exc:
         return _error(401, str(exc))
+    try:
+        actor = await github_access.admit(actor, history=False)
+    except github_access.GitHubAccessUnchecked as exc:
+        return _error(503, str(exc))
+    except github_access.GitHubAccessRefused as exc:
+        return _error(403, str(exc))
     try:
         body = await request.json()
     except ValueError:
