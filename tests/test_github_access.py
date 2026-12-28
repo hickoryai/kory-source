@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from starlette.websockets import WebSocketDisconnect
 
-from mira.exceptions import ProviderError
+from mira.exceptions import ProviderError, RepositoryMismatch
 from mira.providers.github import GitHubProvider
 from mira.registry import access, auth, github_access, workstation_stream
 from mira.registry.access import PolicyError, context_for_actor, parse_policy
@@ -73,7 +73,7 @@ class GitHub:
             await said.wait()
             said = self.write
         if self.down or isinstance(said, Exception):
-            raise ProviderError("GitHub is down")
+            raise said if isinstance(said, Exception) else ProviderError("GitHub is down")
         return said
 
 
@@ -300,6 +300,42 @@ async def test_a_no_after_the_deadline_starts_no_other_lookup(github, monkeypatc
     assert [key.repository[1] for key in github.calls] == [REPO]
 
 
+async def test_a_failed_lookup_still_reuses_the_old_answer(github):
+    assert await ask(actor(required=True))
+    github.only = {REPO: ProviderError("Repository lookup answered HTTP 502")}
+    github.now += FRESH_SECONDS
+    assert await ask(actor(required=True))
+    assert len(github.calls) == 2
+    github.now += STALE_SECONDS - FRESH_SECONDS
+    with pytest.raises(GitHubAccessUnchecked):
+        await admit(actor(required=True), history=True)
+
+
+async def test_a_replaced_repository_ends_every_accounts_yes_about_it(github):
+    rp.install(policy(REPO, OTHER))
+    github.only = {OTHER: False}
+    assert await ask(actor(required=True))
+    github.now += FRESH_SECONDS - 1
+    assert await ask(actor(required=True, account=43))
+    github.only = {REPO: RepositoryMismatch("replaced"), OTHER: False}
+    github.now += 1
+    with pytest.raises(GitHubAccessUnchecked):
+        await admit(actor(required=True), history=True)
+    github.down, github.only = True, {}
+    with pytest.raises(GitHubAccessUnchecked):
+        await admit(actor(required=True, account=43), history=True)
+
+
+async def test_a_replaced_repository_ends_a_remembered_yes(github):
+    assert await ask(actor(required=True))
+    github.only = {REPO: RepositoryMismatch("replaced")}
+    github.now += FRESH_SECONDS
+    for _ in range(2):  # asked, then during the pause before the next lookup
+        with pytest.raises(GitHubAccessUnchecked):
+            await admit(actor(required=True), history=True)
+    assert len(github.calls) == 2
+
+
 async def test_a_remembered_yes_asks_nothing_more(github):
     rp.install(policy(OTHER, REPO))
     github.only = {OTHER: False}
@@ -511,7 +547,7 @@ def api(monkeypatch):
     return routes
 
 
-PERMISSION = f"/repos/{REPO}/collaborators/octo-writer/permission"
+PERMISSION = "/repositories/7/collaborators/octo-writer/permission"
 FOUND = httpx.Response(200, json={"id": 7, "node_id": "R_0"})
 ASKED = ("example", "service", "octo-writer", "R_0")
 
@@ -570,6 +606,23 @@ async def test_each_form_of_a_repository_id_is_known(api, listed):
     assert asked == (42, "write")
 
 
+@pytest.mark.parametrize("found", [{"id": "8", "node_id": "R_x"}, {"id": 8, "node_id": None}, {}])
+async def test_a_malformed_repository_reply_confirms_no_replacement(api, found):
+    api[f"/repos/{REPO}"] = httpx.Response(200, json=found)
+    with pytest.raises(ProviderError) as failed:
+        await GitHubProvider("token").get_account_permission(*ASKED)
+    assert not isinstance(failed.value, RepositoryMismatch)
+
+
+async def test_a_repository_replaced_during_the_lookup_does_not_answer(api):
+    """The name passes to another repository after its id was read."""
+    api[f"/repos/{REPO}"] = FOUND
+    api[f"/repos/{REPO}/collaborators/octo-writer/permission"] = answer(42, "write")
+    api[PERMISSION] = answer(42, "read")
+    asked = await GitHubProvider("token").get_account_permission(*ASKED)
+    assert asked == (42, "read")
+
+
 async def test_startup_gives_the_lookup_the_app_credentials(monkeypatch):
     from mira.review_api import service
 
@@ -611,10 +664,10 @@ async def test_an_unusable_reply_is_an_error(api, reply):
 
 
 async def test_a_moved_repository_does_not_answer_for_the_configured_one(api):
-    moved = "/repos/example/moved/collaborators/octo-writer/permission"
-    api[moved] = answer(42, "write")
-    api[f"/repos/{REPO}"] = FOUND
-    api[PERMISSION] = httpx.Response(301, headers={"Location": f"https://api.github.com{moved}"})
+    moved = "https://api.github.com/repositories/7"
+    api["/repositories/7"] = FOUND
+    api[PERMISSION] = answer(42, "write")
+    api[f"/repos/{REPO}"] = httpx.Response(301, headers={"Location": moved})
     with pytest.raises(ProviderError):
         await GitHubProvider("token").get_account_permission(*ASKED)
 
@@ -638,8 +691,14 @@ def test_no_value_turns_the_check_off(value):
 
 
 def test_the_setting_must_name_one_repository_only():
+    data = policy("Example/Service", REPO, github_write_access_repository=REPO)
     with pytest.raises(PolicyError, match="exactly one"):
-        parse_policy(policy("Example/Service", REPO, github_write_access_repository=REPO))
+        parse_policy(data)
+    data["repositories"][1] = data["repositories"][0]  # the same entry twice
+    with pytest.raises(PolicyError, match="exactly one"):
+        parse_policy(data)
+    del data["repositories"][1]
+    assert parse_policy(data).github_access_repositories == (("R_0", REPO),)
 
 
 def test_the_gateway_token_names_the_account(signed):

@@ -14,7 +14,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `github_write_access_repository` narrows this to one of them. A caller marked
   `github_access_required` is refused on every tool and stream without write access.
   Everyone else keeps the access they have. Answers are kept for 10 minutes, and up to
-  one hour while GitHub is down. See `docs/decision-provenance.md`.
+  one hour while GitHub is down. When another repository takes a configured
+  name, its remembered answers are forgotten. See `docs/decision-provenance.md`.
 - **Decision checks fail open.** The shared hook refuses a plan or a ticket
   only while its check has a finding. A plan report still needs a true `Plan check:` line,
   and `not checked` with a reason is one. A missing, unfinished or failed check no longer holds

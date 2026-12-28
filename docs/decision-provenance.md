@@ -192,7 +192,7 @@ Anyone who can write to any repository in the policy's `repositories` reads the
 corpus, once the gateway names their GitHub account. The optional
 `"github_write_access_repository": "example/service"` narrows this to that one
 repository. It must match exactly one entry; any other value makes the policy
-invalid.
+invalid, and so does listing that repository twice.
 Kory Source can check only a repository where the GitHub App is installed.
 
 The gateway names the caller's GitHub account in its RS256 token:
@@ -231,7 +231,8 @@ no. When none said yes and one could not be checked, GitHub could not be checked
   also when the caller loses write access. Tool calls are checked each time.
 - After a repository is renamed or moved, update the policy. Until then it counts
   as not checked. So does a repository whose GitHub id is not the policy's `id`,
-  which may be its node id or its number.
+  which may be its node id or its number. When GitHub shows another id under the
+  name, every remembered answer about that repository is forgotten at once.
 - Tools with their own rule keep it: the wording backfill tools still need a
   listed import operator, and a merge report still needs a `repos` claim.
 

@@ -12,8 +12,9 @@ any other work:
   account can write.
 
 An answer, yes or no, is served from memory for ``FRESH_SECONDS``. When GitHub
-cannot answer, the last answer holds until it is ``STALE_SECONDS`` old. An
-error is never read as write access.
+cannot answer, the last answer holds until it is ``STALE_SECONDS`` old. When
+another repository has the configured name now, the answers about it are
+forgotten. An error is never read as write access.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from typing import Any, TypeVar
 
 from fastapi import WebSocket
 
+from mira.exceptions import RepositoryMismatch
 from mira.registry.access import context_for_actor, current_policy
 from mira.registry.model import Actor, Forbidden, GitHubCaller
 
@@ -175,6 +177,11 @@ class WriteAccess:
             return None
         return answer
 
+    def _forget(self, repository: tuple[str, str]) -> None:
+        """Drop every account's answer: GitHub says another repository has the name."""
+        for key in [key for key in self._answers if key.repository == repository]:
+            del self._answers[key]
+
     def _start(self, key: _Key) -> asyncio.Task[_Answer | None]:
         """The lookup for ``key`` that is running, or a new one."""
         task = self._running.get(key)
@@ -197,6 +204,8 @@ class WriteAccess:
             logger.warning(
                 "GitHub write access lookup failed: %s: %s", type(exc).__name__, str(exc)[:200]
             )
+            if isinstance(exc, RepositoryMismatch):
+                self._forget(key.repository)
             _keep(self._failed, key, self.clock())
             return self._old(key)
         else:
