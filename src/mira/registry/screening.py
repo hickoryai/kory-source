@@ -158,7 +158,7 @@ def conflict_id(existing_id: str, clause: str, person: str, relation: str = "") 
 
     It is the same in each of their texts. Another person's work gets its own question, and
     so does work nobody asked for: accepting it says nothing about a contradiction. Case
-    counts, since names can differ only by it. No release before migration 052 stored an id.
+    counts, since names can differ only by it. No release before migration 053 stored an id.
     """
     words = " ".join(clause.split())
     named = f"{existing_id}\0{wording.identity(person)}\0{words}"

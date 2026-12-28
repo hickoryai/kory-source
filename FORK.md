@@ -277,12 +277,13 @@ before enabling it. Search includes high-confidence decisions
 outside the word matches. They alternate with the word matches, so the best
 word match stays first, and later pages reuse the first page's results.
 Replacing or removing the key invalidates cursors with Jev results.
-Writes reserve their judging window for the usual candidates. When there is
-room for more and a background judge is available, the check stays pending
-until the background recheck screens for additional matches. Otherwise
-the write follows the usual path. Flagged human decisions only fill slots that
-nothing else uses, so no existing candidate is displaced, and the existing
-judge decides them. If scoring fails, the original candidate order applies.
+Writes reserve their judging window for the usual candidates and never call
+Jev. When a background judge is available, the check stays pending until the
+background recheck screens for additional matches. Otherwise the write follows
+the usual path. Flagged human decisions fill the slots of the usual eight that
+nothing else uses, and at most two places after them. They are judged last, so
+no existing candidate is displaced or moved, and the existing judge decides
+them. If scoring fails, the original candidate order applies.
 Each call is recorded as ids, counts, scores and timings; see
 `docs/decision-search.md`.
 
@@ -1065,7 +1066,7 @@ person asked for. The exceptions are below.
 - `src/mira/registry/screening.py` (new): a judge answers fixed steps about each conflict,
   and `screen` turns them into `note`, `ask` or `stop`. Only a rule on production data
   approval, access control or secrets, an explicit prohibition of the exact action, or a
-  check the operator listed in `human_decision_checks` stops work. Migration 052 keeps outcomes and answers.
+  check the operator listed in `human_decision_checks` stops work. Migration 053 keeps outcomes and answers.
 - `src/mira/registry/text_checks.py`: an optional report on the 24 closest decisions, in
   place of a required check on all of them.
 - `.agents/hooks/kory-source/`: only the guard on the installed files refuses, in both

@@ -255,9 +255,10 @@ reach a model. Otherwise a timed-out write saves `partial` or `failed` with
 `timeout`, as before, and a seat that is switched off or not configured fails
 at once with its reason. The whole write-time check, including
 candidate lookup and the save, ends within two seconds. Each check covers up to
-eight candidates, one at a time. The write-time judge admits up to two
-simultaneous calls per process and skips additional calls immediately.
-Standalone seat calls have no retries. Service logs record call count, outcome
+eight candidates, one at a time. With [Jev](../FORK.md#optional-jev-decision-screening)
+on, the background recheck may judge up to two more after them. The write-time
+judge admits up to two simultaneous calls per process and skips additional calls
+immediately. Standalone seat calls have no retries. Service logs record call count, outcome
 and duration.
 Decision writes and their conflict-check database work run on two dedicated
 threads, leaving the HTTP event loop and the shared thread pool available
@@ -345,7 +346,7 @@ Registry conflict recheck picked=20 finished=3 over_cap=15 unfinished=2 waiting=
 |---|---|
 | `picked` | Records this pass started. |
 | `finished` | Every candidate has a verdict; the check is `done`. |
-| `over_cap` | All 8 candidates have a verdict and more records matched. The check stays `partial` with `candidate_limit` and leaves the queue. |
+| `over_cap` | Every candidate (8, and up to 2 more from Jev) has a verdict and more records matched. The check stays `partial` with `candidate_limit` and leaves the queue. |
 | `unfinished` | A candidate got no verdict. |
 | `waiting` | Every record still in the queue after the pass, including those waiting for their retry time. |
 | `stopped` | `no`, or why the pass ended early: `foreground`, `hourly_limit`, `repeated_timeout` (three candidates in a row; `repeated_` with another reason for other failures), `no_model_available`, `disabled`, `lease_lost`, or `other_pass` (another server's pass is running). |

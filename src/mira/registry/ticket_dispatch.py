@@ -22,6 +22,7 @@ from mira.registry.github_reader import GitReadError
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
 from mira.registry.repository_scope import record_visible
 from mira.registry.shared_tooling_jobs import (
+    ARCHIVED,
     RECHECK_SECONDS,
     SharedToolingJobs,
     installed_version,
@@ -537,7 +538,7 @@ class TicketDispatch:
             with self.net._locked():
                 if not self.enabled():
                     return
-                self.jobs.request(repository, version, source, current=installed == version)
+                self.jobs.request(repository, version, source, installed=installed)
         self.create_job_tickets()
 
     def scan_shared_updates(self) -> None:
@@ -1152,9 +1153,10 @@ class TicketDispatch:
             if any(current[field] != row[field] for field in fields):
                 return True
             self.jobs.update(job, checked_at=self.net.clock())
-            if finished == "current":
+            if finished in ("current", ARCHIVED):
                 self.jobs.close(job, finished)
-                self._update(current, status="held", stall_reason="")
+                reason = "The repository is archived" if finished == ARCHIVED else ""
+                self._update(current, status="held", stall_reason=reason)
                 return True
             if row["progress_state"] == "stopped":
                 self._update(current, status="stalled", stall_reason=NOTHING_CHANGED)

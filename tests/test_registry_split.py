@@ -68,6 +68,7 @@ def _undo_016(db: RegistryDB) -> None:
     for column in ("started_at", "released_by", "release_count", "retry_at"):
         db.execute(f"ALTER TABLE registry_ticket_assignments DROP COLUMN {column}")
     db.execute("ALTER TABLE registry_workstation_pools DROP COLUMN ahead_read_at")
+    db.execute("ALTER TABLE registry_conflict_rechecks DROP COLUMN jev_candidates")
     db.execute("ALTER TABLE roadmap_items DROP COLUMN file_proposed")
     db.execute("ALTER TABLE roadmap_work_links DROP COLUMN linked_at")
     for column in ("brands_json",):

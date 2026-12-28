@@ -23,12 +23,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `github_access_required` is refused on every tool and stream without write access.
   Everyone else keeps the access they have. Answers are kept for 10 minutes, and up to
   one hour while GitHub is down. See `docs/decision-provenance.md`.
+- **An archived repository gets no shared files update job.** Source reads whether
+  GitHub has archived the repository. A job that waits there is closed and its ticket
+  canceled. Once the repository is open again, it gets a new job. See
+  `docs/ticket-dispatch.md`.
 - **Decision checks fail open.** The shared hook refuses a plan or a ticket
   only while its check has a finding. A plan report still needs a true `Plan check:` line,
   and `not checked` with a reason is one. A missing, unfinished or failed check no longer holds
   anything: the agent gets a note and goes on. The shared skills tell the agent to correct a
   conflict itself, to choose and record a point no decision covers, and to ask the owner only
   when no correction works. See `docs/decision-checks-on.md`.
+- **Jev gets up to two places of its own in a conflict check.** With Jev on, the
+  background recheck now asks it also when the usual eight candidates are found,
+  and judges at most two flagged decisions after them. The eight keep their places
+  and order, and a write still never calls Jev. With Jev off nothing changes.
 - **Building and Shipped set from agent work.** Sessions, pull requests and
   tickets now move roadmap items: a session can name its item (`roadmap_item`),
   so can a `Roadmap-Item:` line in a ticket or pull request body, and release
@@ -236,7 +244,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   size of the cost. An answer settles it for good, also `defer`. Only a rule on production data
   approval, access control or secrets, or an explicit prohibition of the exact action, stops
   work or a merge. Behavior nobody asked for is a note in a review again, and a review model
-  can no longer mark a finding as needing a person's decision. Migration 052.
+  can no longer mark a finding as needing a person's decision. Migration 053.
 - **A verified workstation and team members can message each other by default.**
   The workstation counts as a team member for the team messaging rule and for
   nothing else, and its owner needs no dashboard account. A member who turned
