@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """The one entry point of the shared Kory Source hooks: ``hook.py <event> [client]``.
 
-Every agent CLI runs this file from its own settings, with the event's JSON on stdin.
-``guard`` always refuses a change to the installed files. By default ``text_checks`` refuses an
-offer or a filing in which a check found a conflict, asks once for a check that was never started,
-and refuses a plan report without its true check result. Any error lets the agent go on. Codex
-sends the same JSON as Claude Code, so its settings name it where the difference matters.
+Every agent CLI runs this file from its own settings, with the event's JSON on
+stdin. ``guard`` always refuses a change to the installed files. By default ``text_checks``
+refuses a plan or ticket only while its check has a finding, and a plan report without its
+true check result. An error in any of them lets the agent go on. Codex sends the same JSON as
+Claude Code, so its settings name it where the difference matters.
 
 ``scratch_copies`` and ``saved_rules`` only leave notes: a line in the log ``notes.jsonl`` in
 the state folder, and the same text for the agent. With ``KORY_SOURCE_DECISION_CHECKS=off`` in the
@@ -27,17 +27,11 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 _SECONDS = 8
 SWITCH = "KORY_SOURCE_DECISION_CHECKS"
-# Calls that may offer or file a plan or ticket. Known here, so that a broken check still says so.
+# Questions that may offer or file a plan or ticket.
 _FILES = re.compile(
     r"create\s+epic|createEpic|/api/agent/ticket|issue(?:Batch)?Create|not checked(?:[ \t]+ticket)?:"
     r"|file as shown|\blinear\b.*\b(?:create|api)\b",
     re.I | re.S,
-)
-# A request whose URL or body only the shell or curl knows.
-_SENDS = re.compile(
-    r"\bcurl\b(?:(?=.*[$`]).*\s(?:-\w*[dFT]|--(?:data|json|form|upload|next))"
-    r"|.*\s(?:-\w*K|--(?:config|expand)))",
-    re.S,
 )
 _ASKS = re.compile(r'"(?:questions|options|choices)"', re.I)
 
@@ -49,14 +43,6 @@ sys.path.insert(0, str(HERE))
 def checks_on() -> bool:
     """Whether the decision checks hold work. Only the value ``off`` turns them off."""
     return os.environ.get(SWITCH, "").strip().lower() != "off"
-
-
-def _may_file(command: str) -> bool:
-    """Whether ``command`` can be a filing, also with quotes or codes inside its words."""
-    from urllib.parse import unquote
-
-    plain = unquote(re.sub(r"['\"\\]", "", command))
-    return any(map(_FILES.search, (command, plain))) or bool(_SENDS.search(command))
 
 
 def _deny(client: str, reason: str) -> int:
@@ -121,8 +107,8 @@ def _start_report(root: Path, client: str) -> str:
     return "\n\n".join(parts)
 
 
-def _refuse_unchecked(payload) -> str | None:  # noqa: ANN001 - payload loads later
-    """Why an unchecked plan or ticket must not go on. An error here is a gap, so it stops nothing."""
+def _refuse_finding(payload) -> str | None:  # noqa: ANN001 - payload loads later
+    """Why a plan or ticket whose check has a finding must not go on. An error lets it go on."""
     asked = payload.command
     if asked is None:
         asked = json.dumps(payload.input)
@@ -135,16 +121,16 @@ def _refuse_unchecked(payload) -> str | None:  # noqa: ANN001 - payload loads la
 
         return text_checks.refuse(payload, str(ROOT))
     except (Exception, SystemExit) as exc:
-        # Every command is read above, because a filing can be written in many ways. A broken
-        # check is worth a word only for one that looks like a filing.
-        if _may_file(asked):
-            why = "it took too long" if isinstance(exc, SystemExit) else repr(exc)
-            note = f"The Kory Source check of plans and tickets broke: {why}. The text goes on."
-            print(note, file=sys.stderr)
-            with contextlib.suppress(Exception):
-                import saved_rules
+        # A decision check only warns. When it breaks, the work goes on.
+        why = "it took too long" if isinstance(exc, SystemExit) else repr(exc)
+        note = (
+            f"Kory Source hook: the check of plans and tickets broke: {why}. Nothing was refused."
+        )
+        print(note, file=sys.stderr)
+        with contextlib.suppress(Exception):
+            import saved_rules
 
-                saved_rules.log(payload, "text_checks", note)
+            saved_rules.log(payload, "text_checks", note)
         return None
 
 
@@ -154,7 +140,7 @@ def run(event: str, data: dict, client: str = "") -> int:
     payload = Payload(data)
     if event == "PreToolUse":
         # First and on its own, so that a fault in another check cannot hide a finding.
-        if checks_on() and (reason := _refuse_unchecked(payload)):
+        if checks_on() and (reason := _refuse_finding(payload)):
             return _deny(payload.client, reason)
         import guard
 

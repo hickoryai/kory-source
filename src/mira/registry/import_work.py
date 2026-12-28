@@ -10,13 +10,24 @@ import asyncio
 import json
 import time
 import uuid
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any
 
-from mira.registry.access import AccessDenied, current_policy, operator_context, require_import
+from mira.registry.access import (
+    SHARED_SQL,
+    AccessDenied,
+    current_policy,
+    operator_context,
+    require_import,
+)
+from mira.registry.busy import RegistryBusy
 from mira.registry.db import is_unique_violation
 
 POLL_SECONDS = 0.5
 _DETAIL_CHARS = 500
+# The field of a stored body that names its decisions. A worker never gets it.
+_DECISIONS = "decision_ids"
 # Runs whose seat calls the worker answers: decision extraction, and the
 # owner-correction pass's contradiction judge over imported records.
 EXTRACTOR = "kory-source.decision-llm"
@@ -64,28 +75,34 @@ class ImportWorkStore:
         self.registry = registry
         self.db = registry.db
 
-    def get(self, work_id: str) -> dict | None:
+    def get(self, work_id: str, *, lock: bool = False) -> dict | None:
+        locking = " FOR UPDATE" if lock and self.db.server else ""
         rows = self.db.execute(
-            f"SELECT {', '.join(_COLUMNS)} FROM registry_import_work WHERE id = ?", (work_id,)
+            f"SELECT {', '.join(_COLUMNS)} FROM registry_import_work WHERE id = ?{locking}",  # noqa: S608
+            (work_id,),
         )
         return dict(zip(_COLUMNS, rows[0], strict=True)) if rows else None
 
     def admitted(self, row: dict) -> bool:
-        policy = current_policy()
-        if (
-            policy is None
-            or policy.corpus_id != row["corpus_id"]
-            or policy.manifest_sha256 != row["policy_sha256"]
-        ):
-            return False
+        return self._admission_expires_at(row) is not None
+
+    def _admission_expires_at(self, row: dict, *, lock_run: bool = False) -> float | None:
+        locking = " FOR SHARE" if lock_run and self.db.server else ""
         runs = self.db.execute(
             "SELECT corpus_id, policy_version, status, stream, operator_principal, extractor, "
             "extractor_model, source_system "
-            "FROM registry_import_runs WHERE run_id = ?",
+            f"FROM registry_import_runs WHERE run_id = ?{locking}",  # noqa: S608
             (row["run_id"],),
         )
-        if not runs:
-            return False
+        now = time.time()
+        policy = current_policy(now)
+        if (
+            not runs
+            or policy is None
+            or policy.corpus_id != row["corpus_id"]
+            or policy.manifest_sha256 != row["policy_sha256"]
+        ):
+            return None
         corpus, version, status, stream, principal, extractor, model, source = runs[0]
         if source == "slack":
             channel_scope = stream.rsplit(":", 2)
@@ -112,21 +129,49 @@ class ImportWorkStore:
             and body.get("model") == "auto"
             and body.get("requested_model") == model
         )
-        return (
+        if not (
             corpus == policy.corpus_id
             and version == policy.policy_version
             and status == "running"
             and in_scope
-            and any(
-                m.key == principal and (not m.expires_at or m.expires_at > time.time())
-                for m in policy.import_operators
-            )
             and extractor == (CORRECTION_EXTRACTOR if source == CORRECTION_SYSTEM else EXTRACTOR)
             and (not allow_model_fallback or source == "session_history")
             and model_matches
+        ):
+            return None
+        expires_at = max(
+            (
+                grant.expires_at or policy.expires_at
+                for grant in policy.import_operators
+                if grant.key == principal
+            ),
+            default=0.0,
         )
+        return min(expires_at, policy.expires_at) if expires_at > now else None
 
-    def enqueue(self, run_id: str, corpus_id: str, body: dict, deadline_at: float) -> str:
+    def _all_shared(self, decisions: Sequence[str]) -> bool:
+        """Whether every one is still shared. A caller that acts on it holds their locks.
+
+        The worker is on another person's computer, so it gets no Personal text.
+        """
+        if not decisions:
+            return True
+        marks = ", ".join("?" for _ in decisions)
+        shared = self.db.execute(
+            f"SELECT id FROM registry_decisions WHERE id IN ({marks}) AND {SHARED_SQL}",  # noqa: S608
+            tuple(decisions),
+        )
+        return len(shared) == len(set(decisions))
+
+    def enqueue(
+        self,
+        run_id: str,
+        corpus_id: str,
+        body: dict,
+        deadline_at: float,
+        decisions: Sequence[str] = (),
+    ) -> str:
+        """Queue one prompt. ``decisions`` are the ids whose text it holds, for ``_claim``."""
         context = operator_context()
         policy = require_import(context)
         owners = self.db.execute(
@@ -142,6 +187,8 @@ class ImportWorkStore:
             envelope["allow_model_fallback"] = True
             if body.get("model") == "auto":
                 envelope["requested_model"] = body.get("requested_model")
+        if decisions:
+            envelope[_DECISIONS] = list(decisions)
         row = {
             "run_id": run_id,
             "corpus_id": corpus_id,
@@ -188,21 +235,24 @@ class ImportWorkStore:
 
         A unique index holds that. A release from before this lock had its own
         key can lease between this one's check and its update; the loser gets
-        nothing now and asks again.
+        nothing now and asks again. So does one that meets a held decision: the
+        same poll may have a review to hand out.
         """
         try:
             return self._claim()
+        except RegistryBusy:
+            return None
         except Exception as exc:
             if not is_unique_violation(exc):
                 raise
             return None
 
     def _claim(self) -> dict | None:
-        now = time.time()
         with self.db.transaction():
             # Serialize claims across service instances as well as SQLite threads.
             if self.db.server:
                 self.db.execute("SELECT pg_advisory_xact_lock(?)", (_CLAIM_LOCK,))
+            now = time.time()
             self.db.execute(
                 "UPDATE registry_import_work SET state = 'failed', error_code = "
                 "CASE WHEN attempt = 0 THEN 'no_worker_before_deadline' ELSE 'import_deadline' END "
@@ -243,7 +293,7 @@ class ImportWorkStore:
             rows = self.db.execute(
                 "SELECT "
                 + ", ".join("w." + col for col in _COLUMNS)
-                + " FROM registry_import_work w JOIN registry_import_runs r ON r.run_id = w.run_id "
+                + ", r.source_system FROM registry_import_work w JOIN registry_import_runs r ON r.run_id = w.run_id "
                 "WHERE w.state = 'pending' AND w.corpus_id = ? AND w.policy_sha256 = ? "
                 "AND r.corpus_id = w.corpus_id AND r.policy_version = ? AND r.status = 'running' "
                 "AND r.extractor IN (?, ?) "
@@ -261,25 +311,86 @@ class ImportWorkStore:
             )
             if not rows:
                 return None
-            row = dict(zip(_COLUMNS, rows[0], strict=True))
-            if not self.admitted(row):
-                return None
+            *stored, source = rows[0]
+            row = dict(zip(_COLUMNS, stored, strict=True))
             body = json.loads(row["body_json"])
-            attempt = row["attempt"] + 1
-            lease = min(row["deadline_at"], now + float(body["timeout_seconds"]) + 30)
-            self.db.execute(
-                "UPDATE registry_import_work SET state = 'leased', attempt = ?, lease_until = ? WHERE id = ?",
-                (attempt, lease, row["id"]),
-            )
-            body["timeout_seconds"] = max(1, min(float(body["timeout_seconds"]), lease - now - 30))
-            return {
-                "work_id": f"{row['id']}:{attempt}",
-                "kind": "corpus_import",
-                "run_id": row["run_id"],
-                "body": body,
-                "timeout_seconds": max(1, lease - now - 30),
-            }
-        return None
+            decisions = body.pop(_DECISIONS, [])
+            # Only work about decisions names any. It was queued while they were shared,
+            # maybe minutes ago or for an earlier lease. Nothing that holds a decision's
+            # lock waits for the claim lock. All that is read before this wait can be old.
+            with self.registry._object_locks(decisions):
+                # An older release queued corrections without the ids: refused too.
+                named = bool(decisions) or source != CORRECTION_SYSTEM
+                if not named or not self._all_shared(decisions):
+                    self._erase(row, body, "became_personal" if named else "decisions_unknown")
+                    return None
+                if not self.admitted(row):
+                    return None
+                return self._lease(row, body)
+
+    def _erase(self, row: dict, body: dict, code: str) -> None:
+        """End work that no worker may get. Only what ``admitted`` reads stays of its body.
+
+        Its waiter may have ended it meanwhile. The text goes then too, and that reason stays.
+        """
+        kept = ("model", "allow_model_fallback", "requested_model")
+        self.db.execute(
+            # MySQL sets the columns in this order, so ``state`` is last.
+            "UPDATE registry_import_work SET body_json = ?, result_json = '{}', "
+            "error_code = CASE WHEN state = 'pending' THEN ? ELSE error_code END, state = 'failed' "
+            "WHERE id = ? AND state IN ('pending', 'failed') AND attempt = ?",
+            (
+                json.dumps({key: body[key] for key in kept if key in body}),
+                code,
+                row["id"],
+                row["attempt"],
+            ),
+        )
+
+    def _lease(self, row: dict, body: dict) -> dict | None:
+        """Lease ``row``, unless its deadline passed or its waiter ended it meanwhile."""
+        now = time.time()
+        if row["deadline_at"] <= now:
+            return None
+        attempt = row["attempt"] + 1
+        lease = min(row["deadline_at"], now + float(body["timeout_seconds"]) + 30)
+        leased = self.db.execute_rowcount(
+            "UPDATE registry_import_work SET state = 'leased', attempt = ?, lease_until = ? "
+            "WHERE id = ? AND state = 'pending' AND attempt = ?",
+            (attempt, lease, row["id"], row["attempt"]),
+        )
+        if not leased:
+            return None
+        body["timeout_seconds"] = max(1, min(float(body["timeout_seconds"]), lease - now - 30))
+        return {
+            "work_id": f"{row['id']}:{attempt}",
+            "kind": "corpus_import",
+            "run_id": row["run_id"],
+            "body": body,
+            "timeout_seconds": max(1, lease - now - 30),
+        }
+
+    @contextmanager
+    def sending(self, wire_id: str) -> Iterator[float | None]:
+        """Fence the claim and decisions through handoff. Yield its monotonic deadline."""
+        work_id, _, attempt = wire_id.partition(":")
+        # The row fences retries. Import pages lock decisions before updating
+        # their run checkpoint, so take the parent lock after the decision locks.
+        with self.db.transaction():
+            row = self.get(work_id, lock=True)
+            if row is None or row["state"] != "leased" or str(row["attempt"]) != attempt:
+                yield None
+                return
+            decisions = json.loads(row["body_json"]).get(_DECISIONS, [])
+            with self.registry._object_locks(decisions):
+                admission_expires = self._admission_expires_at(row, lock_run=True)
+                if admission_expires is None or not self._all_shared(decisions):
+                    yield None
+                    return
+                expires_at = min(row["lease_until"], row["deadline_at"], admission_expires)
+                sampled_at = time.monotonic()
+                remaining = expires_at - time.time()
+                yield sampled_at + remaining if remaining > 0 else None
 
     def hand_back(self, wire_id: str) -> None:
         """Undo a claim that was never sent to a worker. It uses no attempt."""
@@ -318,18 +429,28 @@ class ImportWorkStore:
             )
             return bool(rows)
 
-    def transport(self, run_id: str, corpus_id: str, deadline):
+    def transport(self, run_id: str, corpus_id: str, deadline, decisions: Sequence[str] = ()):
+        """Completes through an import worker, for text of ``decisions`` that are all shared."""
+
         async def complete(request: dict) -> dict:
             from mira.llm.kory import RouterTransportError
 
-            remaining = (
-                deadline() - time.monotonic()
-                if deadline() is not None
-                else float(request["timeout"]) * 2 + 60
-            )
-            work_id = self.enqueue(
-                run_id, corpus_id, request["body"], time.time() + max(0, remaining)
-            )
+            with self.registry._object_locks(decisions):
+                if not self._all_shared(decisions):
+                    raise AccessDenied("a decision of this work became personal")
+                # After the wait for the locks, which the deadline includes.
+                remaining = (
+                    deadline() - time.monotonic()
+                    if deadline() is not None
+                    else float(request["timeout"]) * 2 + 60
+                )
+                work_id = self.enqueue(
+                    run_id,
+                    corpus_id,
+                    request["body"],
+                    time.time() + max(0, remaining),
+                    decisions,
+                )
             try:
                 while True:
                     row = self.get(work_id)

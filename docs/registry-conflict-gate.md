@@ -103,7 +103,9 @@ finished polls until `pending_checks` is empty.
 (`partial`, `failed` or `not_run`, with the stored reason). An empty
 `conflicts` next to an entry here means the record was not fully checked, not
 that it was checked clean. The recheck retries the
-unanswered candidates after five minutes, then every hour.
+unanswered candidates after five minutes, then every hour. Reason `personal` is
+final: a Personal decision is not sent to a judge on another person's computer
+(`docs/decision-scope.md`).
 
 `unresolved` is the bit the hook blocks on. It is true only while a conflict whose
 `action` is `stop` is not settled. `keep` and `supersede` clear it, `defer` does not. Another session's answer does not, except a `supersede` to the same words of the same person's work, which never clears a protected rule.

@@ -1277,3 +1277,27 @@ def test_a_named_model_outranks_the_plain_agent_label():
             given = json.dumps({"mode": "review", "registry": "ok", "rows": rows})
             run = {"input": given, "capture_output": True, "text": True}
             assert shown in subprocess.run(["node", script], **run).stdout, (verdict, choosers)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        *(f".claude/skills/{name}/SKILL.md" for name in ("create-plan", "implement-work")),
+        *(f".claude/skills/{name}/SKILL.md" for name in ("investigate", "review-work")),
+        *(f".claude/skills/{name}/SKILL.md" for name in ("integrate-plan", "finalize-pr")),
+        ".claude/skills/ship-pr/SKILL.md",
+    ],
+)
+def test_a_skill_makes_the_owner_the_last_resort(path):
+    """Decision checks fail open: correct a conflict first, and hold nothing without one."""
+    text = " ".join((ROOT / path).read_text(encoding="utf-8").split())
+    asks = [
+        said
+        for said in re.split(r"(?<=[.:]) ", text)
+        if re.match(r"(?:- )?Ask the (?:owner|user)", said)
+    ]
+    assert asks or "question to the owner is the last resort" in text
+    for said in asks:
+        assert re.search(r"last resort|only when", said), said
+    for old in ("stop, quote both texts", "goes back to the human", "however long that takes"):
+        assert old not in text

@@ -104,6 +104,9 @@ attributions.
   chose records relationship evidence whose `approving_evidence_id` is that
   event. The per-kind record tables stay
   the mutable current projection.
+- A source revision is refused, whole, to a caller who may not read a Personal
+  decision linked to it, also when a shared decision cites it. See
+  `docs/decision-scope.md`.
 - Legacy rows keep their status; `evidence_for` returns a legacy projection
   that marks quote, invoker and approval evidence unknown.
 

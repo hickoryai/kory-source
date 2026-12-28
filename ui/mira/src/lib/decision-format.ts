@@ -10,6 +10,13 @@ export const STATUS_LABELS: Record<string, string> = {
   retired: "Retired",
 }
 
+/** Who a decision is for. Only its owner and admins see a Personal one. */
+export const SCOPE_LABELS: Record<string, string> = {
+  personal: "Personal",
+  repo: "Repository",
+  org: "Organization",
+}
+
 /** When the claim was made: the source's own time for imported history. */
 export function decidedAt(obj: RegistryObject): number {
   return obj.source_created_at && obj.source_created_at > 0 ? obj.source_created_at : obj.created_at

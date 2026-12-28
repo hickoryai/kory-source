@@ -228,7 +228,12 @@ TOOLS = [
                 "maxLength": 320,
                 "description": "What it says, in plain words.",
             },
-            "scope": {"type": "string", "enum": ["repo", "org"]},
+            "scope": {
+                "type": "string",
+                "enum": ["repo", "org", "personal"],
+                "description": "Who it is for. A personal one is read by its owner, "
+                "their own agents, and admins signed in to the page.",
+            },
             "repo": {"type": "string", "description": "owner/name of the branch's repository."},
             "session": _STR,
             "branch": _STR,
@@ -1285,7 +1290,7 @@ async def _call_tool(
             access,
         )
     if name == "conflict_prompt_counts":
-        return await _on_thread(reg.conflict_prompt_counts)
+        return await _on_thread(reg.conflict_prompt_counts, access)
     if name == "put_work":
         if args.get("id"):
             return await _on_thread(reg.update_work, args["id"], args, actor, access)

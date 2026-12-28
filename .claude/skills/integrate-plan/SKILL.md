@@ -26,7 +26,9 @@ Read `get_context` for each integrated ticket. When that lookup succeeds, a
 requirement without recorded verification evidence stays pending. A merged PR
 does not prove verification. A failed or `stale` lookup never blocks
 integration: leave requirements on their ticket state, say so in one line, and
-go on.
+go on. When a result conflicts with a recorded decision, send it back with a
+correction. Ask the owner only when no correction resolves a real conflict, and
+keep integrating everything else.
 
 Reconcile every admitted assignment, same-child correction, pending input,
 blocked or watching result, wake acknowledgement, custody receipt and required

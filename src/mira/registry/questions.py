@@ -782,7 +782,7 @@ class QuestionService:
             and a["actor_kind"] == "human"
         ]
         try:
-            event = self.store.source_revision(approval, access)
+            event = self.store.source_facts(approval, access)
         except NotFound:
             return None
         if not approvers:

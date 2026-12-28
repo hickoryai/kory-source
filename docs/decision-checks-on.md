@@ -3,7 +3,7 @@
 `KORY_SOURCE_DECISION_CHECKS` is the one switch for every check that compares work with
 recorded decisions. It is **on by default**, for every person and every repository: a real, large
 conflict holds the work until a person settles it. A gap never does: a check that is down or did
-not finish lets the work go on, and the log says so. With `off` the checks leave notes. The guard on the installed
+not finish lets the work go on, and the agent gets a note. With `off` the checks leave notes. The guard on the installed
 files is not one of them. It refuses in both positions and has no switch: see
 [shared-tooling.md](shared-tooling.md#guard). Three more things stop work in
 both positions: a rule on production data approval, access control or secrets, an explicit
@@ -25,8 +25,8 @@ closest decisions, so the hooks count it as not finished.
 
 | Part | Off | On (default) |
 |---|---|---|
-| Offering `Create EPIC`, filing an epic or a ticket | no check | refused when a check of that exact text found a conflict. For a text with no check, refused once with the steps to check it |
-| Check that is missing, down, refused or unfinished | nothing | the text goes on, one line in `notes.jsonl`, no question |
+| Offering `Create EPIC`, filing an epic or a ticket | no check | refused only while the check of that exact text has a finding. The agent corrects the text |
+| Check that is missing, down, refused or unfinished | nothing | the text goes on with a note to the agent and one line in `notes.jsonl`, no question |
 | Worker's plan report | no check | needs its true `Plan check:` line |
 | `check_text_decisions` | the 24 closest decisions | every decision of the owner |
 | Work the owner's request does not ask for | note | finding |
@@ -56,9 +56,9 @@ The rest of this page describes the hooks with the checks on.
 
 ## Plan and ticket check
 
-Four actions are refused when a Kory Source check of a text in them found a conflict in the same
-session. For a text with no such check, the hook refuses once and names the steps. The same action
-then goes on, also when the check could not run:
+Decision checks fail open. They warn about a problem and never slow the work. Four
+actions are refused only while the Kory Source check of a text in them, in the same
+session, has a finding:
 
 | Action | Text that is checked |
 |---|---|
@@ -66,6 +66,11 @@ then goes on, also when the check could not run:
 | a `createEpic` request | the epic and every child |
 | a request to the agent tickets route, `/api/agent/tickets` | every ticket |
 | `linear issue create`, or `linear api` with `issueCreate` or `issueBatchCreate` | every ticket |
+
+Text whose check is missing, unfinished or failed goes on. The hook then tells the agent
+which text went on, and to finish the check later and correct the text if it finds
+something, and writes one line in `notes.jsonl`. `KORY_SOURCE_DECISION_CHECKS=off` turns the
+check off.
 
 A ticket's text is its title, a blank line, then its body. The hook reads the
 agent's own `check_text_decisions` and `complete_text_decision_check` calls. Any
@@ -82,35 +87,35 @@ A check counts for the text, the `kind` and the `ticket` it was given:
 - Only the newest check of a text for a kind and ticket speaks for it, also while that check
   is not finished.
 
-A check call that fails cancels no earlier check of that exact text, clean, running or with
-a finding. With no earlier check, it is a gap (see the table).
+A check call that fails or returns no job says nothing about the text. An earlier clean
+check of that exact text still counts, so a short outage cannot cancel it.
 
 | Verdict | When | Then |
 |---|---|---|
 | Clean | `status=ran`, `complete=true`, more than zero decisions compared, all of them, the scope comparison ran, and no finding | the action goes on |
-| Failed | any contradiction, any work the owner's request does not ask for, or any agent record cited as a requirement | the agent fixes the text and checks it again, or asks the owner with both sides named |
-| Gap | anything else: a refusal, a timeout, an error, a check that still runs, lost a judge or did not compare the scope | the action goes on, and `notes.jsonl` gets one line that it was not checked, with the counts when every decision was compared |
-| No check | none was started for this text, for example because the tool is missing | refused once with the steps. After that it is a gap |
+| Failed | any contradiction, any work the owner's request does not ask for, or any agent record cited as a requirement | the action is refused. The agent corrects the text and checks it again. It asks the owner only when no correction resolves the conflict |
+| Not checked | everything else, such as a check that a server made with its checks off, `not_run`, a timeout, an error or a missing tool | the action goes on, with a note to the agent |
 
-Nobody is asked whether to file a text without a clean check. A question with a `Not checked`
-ticket whose check is over is refused, and the refusal tells the agent to file it.
-
-**Owner's pick.** No text needs one, and the hook tells no agent to ask. It still allows a
-structured question about a text in which no check found a conflict. Such a question
-must show every text in full in the question itself, each under its own line `### Not checked: plan` or `### Not checked ticket: <title>`. Text in an option's
+**Owner's pick.** No text needs the owner's pick. An agent that shows the owner text that
+is not checked can put it in the question itself, each text under its own line
+`### Not checked: plan` or `### Not checked ticket: <title>`. Text in an option's
 `preview` does not count as shown. The title in that line is the
 ticket's title, and all the text below it is the body. `### Not checked: <title>` also shows a
-ticket, but the hook refuses a card with that line when the text below starts with the title,
-because that line could be the title again or a part of the body. A ticket titled `Plan` needs the
-line with `ticket`. A pick for a plan files no ticket, and a pick for a ticket offers no plan. The text may be anywhere in the question. If
+ticket. A pick for a plan is none for a ticket with the same text, or the other way round. The
+text may be anywhere in the question. If
 anything else follows it, end it with the line `### End of text`. Only notes on recorded
 decisions, `Owner said: "[<title>](<link>)" -> <reason>`, need no end line: when they are
 the last lines under a text, the pick counts for the text with them and without them.
-Inside a code block, none of these lines has a meaning. The hook refuses a question in
-which a code block that is never closed hides one of them. The owner's pick of
-`Create EPIC` or `File as shown` lets the agent file those exact texts. That
-option must be neither first nor recommended, because some clients answer for an
-absent owner with the first or the recommended option.
+Inside a code block, none of these lines has a meaning. After the owner's pick of
+`Create EPIC` or `File as shown`, those exact texts go on with no note. The pick counts
+only when that option is neither first nor recommended, because some clients answer for
+an absent owner with the first or the recommended option. A pick never clears a finding.
+
+The hook sends two questions back to the agent, before the owner sees them, without a finding:
+
+- One with the line `### Not checked: <title>` whose text starts with that title. The line could
+  be the title again or a part of the body. The agent uses the line with `ticket`.
+- One about filing tickets whose checks are all over with no finding. The agent files them.
 
 **Where the plan is read.** In the question under a `Plan to approve` heading and in
 every Markdown file the question names, or else in this turn's reply. Each question
@@ -118,24 +123,24 @@ that offers `Create EPIC` needs its own plan.
 Claude Code writes its reply to the transcript only after the hook ran, so there
 the plan must be in the question or in a file. A plan that is only in the reply
 counts for one offer, not for two in the same call. A `?preview=` link needs
-`KORY_CODE_ROOT`. The table above holds for every one of these texts.
+`KORY_CODE_ROOT`. A finding in any one of these texts refuses the offer.
 
-**Requests the hook cannot read are refused.** Write the request to a file, then
-send it in a separate command with `curl -d @<file>` or `--description-file`. A
-retry on the tickets route passes only when it carries no title and no body. After a
+**Requests the hook cannot read go on with a note.** Write the request to a file, then
+send it in a separate command with `curl -d @<file>` or `--description-file`, so that the
+hook can read it. A retry on the tickets route with no title and no body gets no note. After a
 `cd` that may not run, such as one after `||`, name the file's full path.
 
 A `curl` whose URL only the shell knows, such as `"$URL"`, is read by its body. A
-body that looks like a ticket is checked the same way. A body that cannot be read is
-refused, so write the URL out. Any other body goes on.
+body that looks like a ticket counts as one. When the body cannot be read, the agent gets
+the note, so write the URL out.
 
 A `curl` config file (`-K`) may hold only options known to be harmless, such as
-headers, sign-in, certificates and time limits. One with any other option is refused,
-and so is one the hook cannot read.
+headers, sign-in, certificates and time limits. A request with any other option, or with a
+file the hook cannot read, counts as one that cannot be read.
 Write that file in an earlier command and name it by its path.
 
-**Errors.** If this hook breaks or takes too long, the offer or filing goes on, and the hook
-says so on stderr and in `notes.jsonl`.
+**Errors.** If this hook breaks or takes too long, the agent goes on, as with every other
+shared hook. The hook writes the error to its error output.
 
 | Client | Reads the check | Reads the owner's pick |
 |---|---|---|
@@ -144,8 +149,7 @@ says so on stderr and in `notes.jsonl`.
 | Grok 1.0.116, Antigravity (`agy`) 1.5.28 | tested with fixtures only | tested with fixtures only |
 | kory CLI 1.55.0 | only from build `7b3c716` on; older builds send their hooks no tool result | no |
 
-On an older build of the kory CLI the hook sees no finding, so it asks once for a check and then
-lets the text go on.
+On an older build of the kory CLI the hook sees no finding, so it refuses nothing there.
 An agent CLI that it runs has its own hooks and is not affected.
 
 It does not catch

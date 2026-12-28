@@ -78,8 +78,10 @@ A note is information. A change that departs from a decision, and behavior nobod
 also has an inline Blocker by default, and that one blocks. Where Kory Source runs with its
 decision checks off, only a change that breaks a rule on production data approval, access
 control or secrets, or that a person explicitly prohibited, has one. It is titled
-`This change departs from an earlier decision` or `New behavior nobody asked for`. Remove the
-change, cite a person's live decision that covers it, or ask your user. When they decide to keep it, cite their
+`This change departs from an earlier decision` or `New behavior nobody asked for`. Change the
+code so that the conflict is gone, or cite a person's live decision that covers it. Ask your
+user only when no correction resolves it, and say which ones you tried. When they decide to keep
+the change, cite their
 live decision in the PR-level summary that starts with `🤖`. Do not reply inline. Copy the
 finding's `rdf_…@<head>` reference and the reviewer's tag from the finding, and add the
 decision id and why it covers the change. Kory Source reads one finding per comment. When

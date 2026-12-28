@@ -14,6 +14,7 @@ import pytest
 
 from mira.registry import Actor
 from mira.registry.db import RegistryDB
+from mira.registry.model import RegistryError
 from mira.registry.service import Registry
 
 HUMAN = Actor("human", "zane")
@@ -168,6 +169,36 @@ async def test_supersession_does_not_overwrite_a_concurrently_retired_target(reg
     assert reg.get(new)["status"] == "recorded"
     assert assert_consistent(reg, old)[-1] == ("retired", "stated")
     assert_consistent(reg, new)
+
+
+@pytest.mark.parametrize("replace", ["supersede", "correct"])
+async def test_a_target_retired_before_the_status_check_is_refused(reg, monkeypatch, replace):
+    """Retired while the caller waits to start its write: refused, and nothing is linked."""
+    # In both orders of the two ids, which is the order their locks are taken in.
+    for old_first in (True, False):
+        while True:
+            old = await _claim(reg, "Old", HUMAN, "b1")
+            new = await _claim(reg, "New", HUMAN, "b2")
+            if (old < new) is old_first:
+                break
+        real = reg.db.transaction
+        fired: list[int] = []
+
+        @contextmanager
+        def begin(*args, real=real, fired=fired, old=old, **kwargs):
+            # The caller has read both records and now waits for its write transaction.
+            if not fired:
+                fired.append(1)
+                reg.retire(old, Actor("human", "pat"))
+            with real(*args, **kwargs):
+                yield
+
+        with monkeypatch.context() as m:
+            m.setattr(reg.db, "transaction", begin)
+            with pytest.raises(RegistryError, match=f"{old} is already retired"):
+                getattr(reg, replace)(new, old, HUMAN)
+        assert fired and reg.get(old)["status"] == "retired"
+        assert not reg.relationships(new, direction="out")
 
 
 async def test_resolve_supersede_does_not_overwrite_a_concurrently_retired_target(reg, monkeypatch):

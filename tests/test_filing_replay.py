@@ -115,7 +115,8 @@ def test_no_installed_instruction_asks_for_a_check_first(path):
     for gone in ("Not checked", "Plan check:", "clean check", "File as shown"):
         assert gone not in text
     if "check_text_decisions" in text:
-        assert "only when a person asks" in text
+        # The default needs the check, and says that nothing waits for it.
+        assert "only when a person asks" in text or "Do not wait for a check" in text
 
 
 def test_the_check_tool_says_that_it_is_optional():

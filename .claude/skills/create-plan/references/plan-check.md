@@ -6,8 +6,9 @@ and file the ticket at once.
 
 ## Check the plan before the offer
 
-A shared hook refuses a `Create EPIC` offer when a Kory Source check of the exact
-plan text found a conflict. For a text with no check it refuses once, so that you start one. Check each ticket text the same way before you file it.
+A shared hook refuses a `Create EPIC` offer while the Kory Source check of the exact
+plan text has a finding. Nothing else about the check holds the offer. Check each
+ticket text the same way.
 
 1. Write the plan to a Markdown file. Name its full path in the handoff question,
    so the hook reads the same text the check read.
@@ -19,12 +20,12 @@ plan text found a conflict. For a text with no check it refuses once, so that yo
    compared (`checked` equals a `total` above zero), `chain_trusted=true`, a
    `scope` that ran, no finding and no further page. `not_run` is unchecked,
    never a pass.
-4. On a finding, fix the text and check it again, or ask the person a question
-   that names both sides. That question does not offer `Create EPIC`.
-5. A gap never holds the work. If the tool is missing, or the check fails, is refused or
-   does not finish, go on: offer the plan and file the tickets. Say in your reply that
-   the text was not checked and why. Never ask the person whether to file without a clean
-   check. The hook logs it. Only a conflict that a check found stops the text.
+4. On a finding, correct the text and check it again. The last resort in the skill,
+   a real conflict that no correction resolves, is the only reason to ask. That
+   question does not offer `Create EPIC`.
+5. If the check is missing, cannot run or is not finished, go on. Do not wait and
+   do not ask. Say in one line what was not checked, finish the check when it can
+   run, and correct the plan or ticket if it finds something.
 
 ## Check your own plan
 
@@ -38,7 +39,7 @@ handoff question, such as at a plan checkpoint.
    that holds the prompt: read that whole file and do only what it says. With no
    file named, read the prompt in the reply.
 3. Compare the plan as written, not as you meant it. Report a real clash even
-   when it stops your own plan.
+   when it changes your own plan.
 4. Send the JSON with `complete_text_decision_check` and go on with the next
    prompt. On a `fault`, correct the answer and send it again. Finish in the same
    turn, because the file is deleted when your turn ends.
@@ -62,13 +63,15 @@ handoff question, such as at a plan checkpoint.
 The hook refuses the report when the line is missing, gives no reason for
 `not checked`, or is not what the check said, and when it cannot read a plan
 report. Correct the report and send it again. It sends a true `findings` or
-`not checked` line. Whoever approves the plan settles the findings.
+`not checked` line, so do not hold a report or the work for an unfinished check.
+Correct the plan if the check finds something later.
 
 ## Check a ticket before you file it
 
 Call `check_text_decisions` with `kind: "ticket"`, `ticket` set to the ticket it belongs
 to, and the title, a blank line and the body as `text`. The hook refuses
-`linear issue create`, and a create mutation through `linear api`, when a check of that
-exact text found a conflict, and once when no check was started. A gap holds nothing, as step 5
-of the first section says. Put a long body in a file first and pass `--description-file` in a
-separate command.
+`linear issue create`, and a create mutation through `linear api`, only while that check
+has a finding on that exact text. Then correct the text and check it again. A check that is
+missing, unfinished or failed does not hold the ticket: file it, finish the check afterwards,
+and correct the ticket if it finds something. Put a long body in a file first and pass
+`--description-file` in a separate command.

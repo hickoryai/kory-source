@@ -99,8 +99,9 @@ the Kory Source repository, not here.
   `stop`: production data approval, access control, secrets, or a person's explicit
   prohibition of this exact action.
 - The decision checks are on by default, and the session start then says so. Follow what it
-  says. While they are on, asked-for work does need its check, and any conflict that nobody
-  settled has the action `stop`.
+  says. While they are on, check the exact text with the Kory Source `check_text_decisions`
+  tool before you offer `Create EPIC` or file a ticket. A hook refuses text only while its
+  check has a finding. Correct the text yourself. Do not wait for a check that cannot finish.
 - Do not edit or delete the installed files. If a session starts with a report
   that they are missing or old, tell the person.
 <!-- kory-source:end -->

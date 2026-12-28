@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import logging
 import threading
@@ -178,6 +179,8 @@ def short_linear(monkeypatch) -> None:
 
 
 def test_the_slowest_linear_edit_that_passes_keeps_its_history(server, short_linear):
+    # The first read in a process loads this library, which can outlast the short limit.
+    importlib.import_module("graphql")
     work, sent, edit = _linear_edit(server.reg, {"read": 0.6, "write": 0.6})
     assert edit()["body"] == "New text"
     assert sent == ["read", "write"]

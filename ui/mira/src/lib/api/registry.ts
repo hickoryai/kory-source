@@ -224,6 +224,8 @@ export interface RegistryDetail extends RegistryObject {
   anchors: RegistryAnchor[]
   concepts: string[]
   relationships: RegistryRelationship[]
+  /** Whether the signed-in account may correct who this decision is for. */
+  can_set_scope?: boolean
 }
 
 export interface AnchorGroup extends RegistryAnchor {
@@ -429,6 +431,7 @@ export interface DecisionQuery {
   q?: string
   status?: string
   who?: "person" | "agent" | "unknown"
+  scope?: "personal" | "repo" | "org"
   repo?: string
   /** A map node id, or "on" or "off" for decisions on any job or on none. */
   job?: string
@@ -475,6 +478,7 @@ export const registryApi = {
     if (query.q) params.set("q", query.q)
     if (query.status) params.set("status", query.status)
     if (query.who) params.set("who", query.who)
+    if (query.scope) params.set("scope", query.scope)
     if (query.repo) params.set("repo", query.repo)
     if (query.job === "on" || query.job === "off") params.set("on_job", String(query.job === "on"))
     else if (query.job) params.set("job", query.job)
@@ -493,6 +497,8 @@ export const registryApi = {
   confirm: (objectId: string) => postJson<RegistryObject>(`${base}/objects/${id(objectId)}/confirm`, {}),
   batchDecision: (ids: string[], action: "confirm" | "retire", reason = "") =>
     postJson<BatchDecisionResult>(`${base}/objects/batch-decision`, { ids, action, reason }),
+  setScope: (objectId: string, scope: string) =>
+    postJson<RegistryObject>(`${base}/objects/${id(objectId)}/scope`, { scope }),
   resolve: (objectId: string, choice: "keep" | "supersede" | "defer") =>
     postJson<RegistryObject>(`${base}/objects/${id(objectId)}/resolve`, { choice }),
   sessionConflicts: (session: string) =>
