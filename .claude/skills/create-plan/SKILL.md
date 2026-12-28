@@ -74,9 +74,12 @@ ticket text the same way.
    do not ask. Say in one line what was not checked, finish the check when it can
    run, and correct the plan or ticket if it finds something.
 6. Immediately before the offer, also after a clean check, call
-   `read_text_filing_findings` with the SHA-256 of the exact text (trimmed, LF line
-   endings), its `kind` and `ticket`, and the check's `job_id`. Do the same before
-   each ticket is filed. A finding means step 4. If the read is unavailable, go on.
+   `read_text_filing_findings` with
+   `{"texts": [{"text_hash": "<sha256>", "kind": "plan", "ticket": "<ticket>"}]}`.
+   The hash is of the exact text, trimmed and with LF line endings. `ticket` is an
+   empty string when there is none. Add `job_id` only when a check of the text gave
+   one. Make this call also when there was no check. Do the same, with `kind`
+   `ticket`, before each ticket is filed. A finding means step 4. If the read is unavailable, go on.
 
 ## Check your own plan
 

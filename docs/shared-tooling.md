@@ -253,7 +253,10 @@ same owner can have found something since. Send one entry per text in `texts`:
 
 - `text_hash`: the SHA-256 of the exact text, trimmed and with LF line endings
 - `kind` and `ticket`: as in the check, with an empty `ticket` when there is none
-- `job_id`: the newest check of that text, when there is one
+- `job_id`: the newest check of that text. Leave it out when there is none
+
+`answered` in the reply says whether the answer of that check was applied. Without it, the
+reply clears nothing that the same check saw before its answer.
 
 A finding in the reply stops the action. If the read is unavailable, go on.
 

@@ -86,7 +86,12 @@ class Agent(Session):
         if says is None:
             self.fire("PostToolUse", **tool, error="service unavailable")
         else:
-            value = {"owner": self.owner, "found": [says], "scope_known": [True]} | more
+            value = {
+                "owner": self.owner,
+                "found": [says],
+                "scope_known": [True],
+                "answered": [bool(job)],
+            } | more
             self._finish(tool, {k: v for k, v in value.items() if v is not None})
 
     def flag(self, text: str, job: str = JOB, **about) -> None:
@@ -1933,6 +1938,7 @@ def test_a_read_for_an_answered_recheck_clears_an_older_failure(reader):
     reader.read(TICKET, False, JOB)
     reader.read(TICKET, False, NEWER, scope_known=[False])
     reader.read(TICKET, False, NEWER, owner=None)
+    reader.read(TICKET, False, NEWER, answered=[False])
     assert "found a problem" in reader.denied(filing)
     reader.read(TICKET, False, NEWER)
     assert reader.denied(filing) is None
@@ -1950,6 +1956,10 @@ def test_a_read_after_the_answer_clears_what_the_same_check_saw_before_it(reader
     assert "found a problem" in reader.denied(reader.offer())
     reader.finish(checked())
     assert "found a problem" in reader.denied(reader.offer())
+    # A late reply to a read from before the answer, and one of an older server.
+    for answered in ([False], None, [], ["yes"]):
+        reader.read(PLAN, False, JOB, answered=answered)
+        assert "found a problem" in reader.denied(reader.offer())
     reader.read(PLAN, False, JOB)
     assert reader.denied(reader.offer()) is None
     # What the last read finds holds the text until a newer check.
@@ -1967,6 +1977,21 @@ def test_a_check_call_with_no_job_does_not_replace_the_newest_check(reader):
     assert "found a problem" in reader.denied(reader.offer())
     reader.read(PLAN, False, NEWER)
     assert reader.denied(reader.offer()) is None
+
+
+@pytest.mark.parametrize("skill", ["linear", "create-plan"])
+def test_the_last_read_that_a_skill_shows_is_one_the_hook_takes(claude, skill):
+    guide = (Path(__file__).parents[1] / f".claude/skills/{skill}/SKILL.md").read_text()
+    [shown] = re.findall(r"`(\{\"texts\": .*?\]\})`", guide, re.S)
+    kind = "ticket" if skill == "linear" else "plan"
+    text = TICKET if kind == "ticket" else PLAN
+    key = hashlib.sha256(text.encode()).hexdigest()
+    given = json.loads(" ".join(shown.split()).replace("<sha256>", key).replace("<ticket>", ""))
+    assert given["texts"][0].keys() == {"text_hash", "kind", "ticket"}  # No check, no job.
+    tool = claude._server_tool("read_text_filing_findings", given)
+    claude._finish(tool, {"owner": claude.owner, "found": [True], "scope_known": [True]})
+    call = claude.post({"title": TITLE, "body": BODY}) if kind == "ticket" else claude.offer()
+    assert "found a problem" in claude.denied(call)
 
 
 def test_a_refusal_says_how_to_name_a_parent_the_hook_cannot_tell(claude):
@@ -2136,15 +2161,15 @@ def test_prompt_parts_use_one_answer(claude):
 
 def test_a_failed_call_deletes_every_saved_prompt_of_its_check(claude):
     """Unless it only reads: then the parts that did arrive stay."""
-    for sent in ([{"work_id": "wrk_0_1"}], [{"work_id": "wrk_0_0", "text": "{}"}], []):
+    read, answer = {"work_id": "wrk_0_1"}, {"work_id": "wrk_0_0", "text": "{}"}
+    for sent in ([read], [answer], [read, answer], []):
         claude.submit(PLAN, reply("wrk_0_0", "wrk_0_1", "wrk_0_2"))
         tell(claude, reply("wrk_0_2"), {"work_id": "wrk_0_2"})
         assert works(claude) == ["wrk_0_0.txt", "wrk_0_2.txt"]
         given = {"job_id": JOB, "answers": sent, "fragment_offset": 0 if sent else 9}
         tool = claude._server_tool("complete_text_decision_check", given)
         claude.fire("PostToolUse", **tool, error="service unavailable")
-        read = sent == [{"work_id": "wrk_0_1"}]
-        assert works(claude) == (["wrk_0_0.txt", "wrk_0_2.txt"] if read else [])
+        assert works(claude) == (["wrk_0_0.txt", "wrk_0_2.txt"] if sent == [read] else [])
 
 
 def test_a_cut_list_of_open_prompts_says_how_to_go_on(reader):

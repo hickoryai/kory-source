@@ -205,11 +205,14 @@ async def test_filing_ignores_a_cleared_finding_but_detects_a_new_one(tree, monk
     monkeypatch.setattr(text_checks.time, "time", lambda: 1001)
     current = start(tree, actor=actor, evidence=evidence)
     request = filing_request(current)
-    assert text_checks.filing_findings(tree, request, actor, evidence, READS)["found"] == [True]
+    before = text_checks.filing_findings(tree, request, actor, evidence, READS)
+    assert (before["found"], before["answered"]) == ([True], [False])
 
     finish(tree, current, actor=actor, evidence=evidence)
-    assert text_checks.filing_findings(tree, request, actor, evidence, READS)["found"] == [False]
-    assert text_checks.filing_findings(tree, request, AGENT, FRESH, READS)["found"] == [True]
+    after = text_checks.filing_findings(tree, request, actor, evidence, READS)
+    assert (after["found"], after["answered"]) == ([False], [True])
+    other = text_checks.filing_findings(tree, request, AGENT, FRESH, READS)
+    assert (other["found"], other["answered"]) == ([True], [False])
     monkeypatch.setattr(text_checks.time, "time", lambda: 1002)
     third = replace(AGENT, sub="third-credential")
     finish(tree, start(tree, actor=third), actor=third, clashes={clash})

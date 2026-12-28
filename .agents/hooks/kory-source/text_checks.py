@@ -416,6 +416,10 @@ def _note_reads(payload: Payload, given: dict) -> None:
     if len(found) != len(asked) or any(type(item) is not bool for item in found):
         return
     known = known if isinstance(known, list) and len(known) == len(asked) else [False] * len(asked)
+    # Whether the reply already counts the answer of the check. A late one may not.
+    applied = result.get("answered")
+    if not isinstance(applied, list) or len(applied) != len(asked):
+        applied = [False] * len(asked)
     with _open(payload.session) as session:
         checks = session.get("checks", {})
         findings = session.setdefault("findings", {})
@@ -439,7 +443,11 @@ def _note_reads(payload: Payload, given: dict) -> None:
                     # The answer of this check can clear only what was seen before it.
                     and (
                         earlier["job"] != job
-                        or (earlier.get("before_answer") and answered.get("answered"))
+                        or (
+                            earlier.get("before_answer")
+                            and answered.get("answered")
+                            and applied[index] is True
+                        )
                     )
                 ):
                     del findings[key]
@@ -448,6 +456,7 @@ def _note_reads(payload: Payload, given: dict) -> None:
                     check.get("verdict") == "failed"
                     and check.get("job") != job
                     and answered.get("scope_only") is True
+                    and applied[index] is True
                 ):
                     checks[key] = answered | {"owner": owner}
 
@@ -611,7 +620,8 @@ def _save_prompt(payload: Payload, tool: str, given: dict) -> str | None:
             drop_prompts(payload.session, old)
     sent = [item for item in _sent_answers(given) if isinstance(item, dict)]
     if result is None:
-        if not _only_reads(given):  # A failed read leaves the parts that did arrive.
+        # A failed read leaves the parts that did arrive.
+        if not sent or any(item.keys() != {"work_id"} for item in sent):
             drop_prompts(payload.session, job)  # An open prompt can be read again.
         return None
     read = next((item.get("work_id") for item in sent if item.keys() == {"work_id"}), None)

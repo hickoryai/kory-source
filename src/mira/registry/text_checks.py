@@ -681,6 +681,8 @@ def filing_findings(
         "owner": _digest("text check owner", person),
         "found": [blocked(job, scope) for job, scope in zip(jobs, scopes, strict=True)],
         "scope_known": [scope in aliases for scope in scopes],
+        # Whether the caller's own finished check was taken into account.
+        "answered": [key in answered for key in zip(jobs, scopes, strict=True)],
     }
 
 

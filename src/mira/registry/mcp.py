@@ -318,8 +318,9 @@ TOOLS = [
         "Read whether a check has found a problem with each exact plan or ticket text. "
         "Send the SHA-256 of the trimmed text with LF line endings, its kind and its ticket "
         "(an empty string when there is none). Include the current job_id if available to "
-        "account for findings that check cleared. The reply reports finding presence and "
-        "whether the legacy scope was addressed, for the authenticated owner.",
+        "account for findings that check cleared, and leave it out when there is none. The "
+        "reply reports finding presence, whether the legacy scope was addressed and whether "
+        "that job's answer was applied, for the authenticated owner.",
         {
             "texts": {
                 "type": "array",

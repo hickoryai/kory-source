@@ -2145,7 +2145,11 @@ async def test_filing_reads_only_the_presence_of_current_findings_for_the_owner(
     [(stored,)] = tree.db.execute("SELECT payload FROM registry_text_checks")
     assert json.loads(stored)["covered"] == raw
     finish_scope(tree, job, [judge(item, {clash})])
-    known = {"owner": job["basis"]["owner"], "scope_known": [False] * 3}
+    known = {
+        "owner": job["basis"]["owner"],
+        "scope_known": [False] * 3,
+        "answered": [False] * 3,
+    }
     assert text_checks.filing_findings(tree, texts, OTHER_WORKER) == known | {"found": [False] * 3}
     # A fresh check connects the two addresses, and the finding counts.
     upgraded(tree, actor=OTHER_WORKER)
