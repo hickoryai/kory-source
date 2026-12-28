@@ -1207,10 +1207,11 @@ def test_an_older_snapshot_never_takes_newer_private_words_out(world):
 
     class Snapshot:
         wording_cache_key, in_transaction, search_deadline = reg.db, True, None
+        postgres = reg.db.postgres
         stored = {
             sql: reg.db.execute(sql)
             for sql in (
-                wording._STAMP_SQL,
+                wording._stamp_sql(reg.db),
                 f"SELECT id, {wording._SIGNATURE}, {wording._TEXTS} FROM registry_decisions "
                 f"WHERE {wording._HAND_ROWS} AND 1 = 1",
             )
@@ -1827,3 +1828,79 @@ def test_decision_tools_answer_the_same_as_when_every_text_was_read(any_world, m
     now = answers()
     monkeypatch.setattr(wording.Store, "revisions", _revisions_reading_every_text)
     assert now == answers()
+
+
+@pytest.mark.parametrize("save", ["statement", "late clock"])
+def test_an_edit_of_equal_bytes_is_hidden_at_once(any_world, save):
+    """HAI-16775: "ab" and "\u00e9" both take two bytes, so a check of byte sizes misses the edit."""
+    reg, spare, bot = any_world["reg"], any_world["spare"], any_world["bot"]
+    if reg.db.mysql:
+        pytest.skip("LENGTH counts bytes on MySQL, so it never saw this")
+    other = Viewer(frozenset({OTHER}))
+    old = "copper ab kettle schedule runs every tuesday night"
+    new = old.replace("ab", "\u00e9")
+    assert len(old.encode()) == len(new.encode()) and len(old) != len(new)
+    _hand_body(reg, spare, old)
+    reg.db.execute("UPDATE registry_decisions SET body = ? WHERE id = ?", (f"Note: {new}.", bot))
+    # Another private row is the newest, so the edited row's own time does not show.
+    reg.db.execute(
+        "UPDATE registry_decisions SET updated_at = updated_at + 1000 WHERE id = ?",
+        (any_world["hand"],),
+    )
+    before = hand_index(reg.db, other)
+    assert _run(old) in before and _run(new) not in before
+    newest_sql = f"SELECT MAX(updated_at) FROM registry_decisions WHERE {wording._HAND_ROWS}"
+    newest = reg.db.execute(newest_sql)
+
+    if save == "statement":  # updated_at stays
+        reg.db.execute("UPDATE registry_decisions SET body = ? WHERE id = ?", (new, spare))
+    else:  # the path of every supported save, on a server whose clock is behind
+        record = reg.get(spare)
+        reg.clock = lambda: record["updated_at"] - 60
+        reg._write({**record, "body": new})
+    assert reg.db.execute(newest_sql) == newest
+
+    [shown] = present(reg.db, [reg.get(bot)], other)
+    assert "kettle" not in shown["body"]
+    after = hand_index(reg.db, other)
+    assert _run(new) in after and _run(old) not in after
+
+
+def test_the_postgres_stamp_moves_with_any_write_and_unpacks_no_text(any_world):
+    reg, spare = any_world["reg"], any_world["spare"]
+    if not reg.db.postgres:
+        pytest.skip("only PostgreSQL has row versions")
+    assert "LENGTH" not in wording._stamp_sql(reg.db)
+    seen = {wording._stamp(reg.db)}
+    for sets in (
+        "body = body",
+        "body = 'ab'",
+        "body = '\u00e9'",
+        "typed_by = ''",
+        "updated_at = 1",
+    ):
+        reg.db.execute(f"UPDATE registry_decisions SET {sets} WHERE id = ?", (spare,))
+        assert wording._stamp(reg.db) not in seen, sets
+        seen.add(wording._stamp(reg.db))
+    assert wording._stamp(reg.db) in seen  # and stays without one
+
+
+def test_the_postgres_index_equals_a_full_read_after_each_kind_of_write(any_world):
+    reg = any_world["reg"]
+    hand_index(reg.db, NOBODY)
+    for oid, sets in (
+        (
+            any_world["spare"],
+            "body = 'one two three four five six seven eight nine', updated_at = 2",
+        ),
+        (any_world["spare"], "wording_source = 'bot_steering'"),
+        (any_world["spare"], "wording_source = 'hand_typed', typed_by = 'x@example.com'"),
+        (any_world["hand"], "confidence = 0.1"),
+    ):
+        reg.db.execute(f"UPDATE registry_decisions SET {sets} WHERE id = ?", (oid,))
+        hand_index(reg.db, NOBODY)
+        kept, full = wording._INDEX[reg.db], wording._full_build(reg.db)
+        assert (kept.runs, kept.rows, kept.mark) == (full.runs, full.rows, full.mark), sets
+    reg.db.execute("DELETE FROM registry_decisions WHERE id = ?", (any_world["spare"],))
+    hand_index(reg.db, NOBODY)
+    assert wording._INDEX[reg.db].runs == wording._full_build(reg.db).runs

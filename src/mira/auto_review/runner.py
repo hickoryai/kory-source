@@ -286,9 +286,20 @@ def seat_transport(
                         work.error_code,
                         work.failure_reason or "unavailable",
                     )
+                    # A relay timeout response arrives after the relay closes
+                    # the turn. A transport or work deadline cannot tell us
+                    # whether the seat is still running.
+                    kind = work.error_code or "router_failed"
+                    if (
+                        request_id
+                        and not close
+                        and kind == "timeout"
+                        and work.failure_reason == "http_504:timeout"
+                    ):
+                        kind = "completed_timeout"
                     raise RouterTransportError(
                         f"seat worker reported {work.error_code}",
-                        kind=work.error_code or "router_failed",
+                        kind=kind,
                         body={"actual_model": work.actual_model},
                     )
                 waiting = work.room_wait_until > time.time()
@@ -719,13 +730,13 @@ async def execute_request(
         elif seat_failure := _provider_outage_code(exc, seat_only=True):
             message = exc.safe_message if isinstance(exc, MiraError) else type(exc).__name__
             await finish(store.retry_seat_failure, req, f"{seat_failure}: {message}")
-        elif _provider_outage(exc):
+        elif provider_failure := _provider_outage_code(exc):
             message = exc.safe_message if isinstance(exc, MiraError) else type(exc).__name__
             await finish(
                 store.mark_skipped,
                 req.id,
                 PROVIDER_ERROR_CODE,
-                message,
+                f"{provider_failure}: {message}",
                 lease_owner=req.lease_owner,
             )
         else:

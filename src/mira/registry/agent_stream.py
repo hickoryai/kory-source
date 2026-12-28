@@ -30,6 +30,11 @@ The server closes with 4401 when the token expires (reconnect with a fresh
 token), 4409 when a newer registration replaced this lease (this connection is
 obsolete), and 4410 when the session ended (register the same address again).
 An open stream renews the session, so it stays live while connected.
+
+A caller whose token says it needs GitHub write access (``github_access.py``)
+and does not have it gets one ``error`` frame that says why, then 4403, or 1013
+when GitHub could not be checked. The check runs when the stream opens; an open
+stream lasts until its token expires.
 """
 
 from __future__ import annotations
@@ -45,6 +50,7 @@ from typing import Any
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from mira import poll_threads
+from mira.registry import github_access
 from mira.registry.agent_network import (
     RENEW_INTERVAL_SECONDS,
     AgentNetwork,
@@ -211,6 +217,11 @@ async def agent_stream(ws: WebSocket) -> None:
     if "repos" in claims:
         # A repository-scoped credential is for its repositories, not the organization.
         await ws.close(code=1008)
+        return
+    try:
+        actor = await github_access.admit(actor, history=False)
+    except github_access.GitHubAccessRefused as exc:
+        await github_access.refuse_stream(ws, exc, SEND_TIMEOUT_SECONDS)
         return
     # A receive-only token acknowledges only what this connection delivered.
     stream_delivered = _Deliveries() if is_receive_only(claims) else None

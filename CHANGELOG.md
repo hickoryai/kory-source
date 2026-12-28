@@ -8,17 +8,24 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **People can retire their own decisions.** The Retire button and its routes now
-  work for the person who made a decision, or whose agent recorded it, as well as
-  for admins. Everyone else is refused by the service. Retiring a decision that
-  replaced an earlier one makes the earlier one apply again, unless it was itself
-  retired. See `docs/decision-history-import.md`.
+- **Registry access can follow GitHub write permission.** A gateway token may
+  name the caller's GitHub account (`github_id`, `github_login`). An account that can
+  write to any repository in the corpus policy reads imported history.
+  `github_write_access_repository` narrows this to one of them. A caller marked
+  `github_access_required` is refused on every tool and stream without write access.
+  Everyone else keeps the access they have. Answers are kept for 10 minutes, and up to
+  one hour while GitHub is down. See `docs/decision-provenance.md`.
 - **Decision checks fail open.** The shared hook refuses a plan or a ticket
   only while its check has a finding. A plan report still needs a true `Plan check:` line,
   and `not checked` with a reason is one. A missing, unfinished or failed check no longer holds
   anything: the agent gets a note and goes on. The shared skills tell the agent to correct a
   conflict itself, to choose and record a point no decision covers, and to ask the owner only
   when no correction works. See `docs/shared-tooling.md`.
+- **People can retire their own decisions.** The Retire button and its routes now
+  work for the person who made a decision, or whose agent recorded it, as well as
+  for admins. Everyone else is refused by the service. Retiring a decision that
+  replaced an earlier one makes the earlier one apply again, unless it was itself
+  retired. See `docs/decision-history-import.md`.
 - **Building and Shipped set from agent work.** Sessions, pull requests and
   tickets now move roadmap items: a session can name its item (`roadmap_item`),
   so can a `Roadmap-Item:` line in a ticket or pull request body, and release
@@ -283,6 +290,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Decision reads on PostgreSQL check private wording faster.** Each search, read by id
+  and large answer checks whether the index of private wording is current. The check
+  unpacked every private text to count its characters, up to three times for one search.
+  It now compares the stored row versions, which every write changes. Answers do not change.
 - **A wide decision search on PostgreSQL makes independent reads at the same time.**
   It reads the matched words, and checks that kept answers about hidden words are
   current, on other pooled connections that see its own snapshot (at most four more for a

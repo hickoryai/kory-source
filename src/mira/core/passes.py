@@ -16,7 +16,7 @@ from collections.abc import Callable
 
 from mira.config import load_config
 from mira.dashboard.models_config import llm_config_for
-from mira.exceptions import ResponseParseError, ReviewOutputExhausted
+from mira.exceptions import ResponseParseError, ReviewOutputExhausted, ReviewTurnTimeout
 from mira.llm import create_llm
 from mira.llm.base import LLMProviderProtocol
 from mira.llm.prompts.review import (
@@ -123,7 +123,7 @@ async def _agentic_steps(
     for step in range(max_steps):
         try:
             msg = await llm.complete_agentic(convo, tools=tools)
-        except ReviewOutputExhausted:
+        except (ReviewOutputExhausted, ReviewTurnTimeout):
             raise
         except Exception as exc:
             logger.warning("Agentic step %d failed: %s", step + 1, exc)
@@ -210,8 +210,9 @@ async def security_review_pass(
 ) -> list[ReviewComment]:
     """Dedicated security review on the security tier (``security_model`` → review model).
 
-    Runs in parallel with the main review. Returns ``[]`` on any failure
-    so a transient LLM/API error doesn't kill the main review.
+    Runs in parallel with the main review. Propagates an exhausted turn
+    timeout so automatic reviews can retry from saved answers. Other
+    failures return ``[]`` if the fallback also fails.
 
     `narrowed` is `files` with migrations/lockfiles/specs stripped (caller
     decides what counts); falls back to `files` if `narrowed` is empty.
@@ -256,20 +257,40 @@ async def security_review_pass(
         budget,
     )
     sem = asyncio.Semaphore(load_config().review.max_concurrent_chunks)
+    timed_out = False
 
     async def _bounded(chunk_files_list: list) -> list[ReviewComment]:
+        nonlocal timed_out
         async with sem:
-            return await _security_scan_once(
-                sec_llm,
-                llm,
-                chunk_files_list,
-                pr_title,
-                executor=agentic_executor_factory() if agentic_executor_factory else None,
-                incremental=incremental,
-            )
+            if timed_out:
+                return []
+            try:
+                return await _security_scan_once(
+                    sec_llm,
+                    llm,
+                    chunk_files_list,
+                    pr_title,
+                    executor=agentic_executor_factory() if agentic_executor_factory else None,
+                    incremental=incremental,
+                )
+            except ReviewTurnTimeout:
+                timed_out = True
+                raise
 
-    results = await asyncio.gather(*[_bounded(c.files) for c in chunks])
-    return [c for chunk_comments in results for c in chunk_comments]
+    tasks = [asyncio.create_task(_bounded(c.files)) for c in chunks]
+    await drain_review_tasks(*tasks)
+    return [comment for task in tasks for comment in task.result()]
+
+
+async def drain_review_tasks(*tasks: asyncio.Task) -> None:
+    """Let started calls save their answers before propagating any error."""
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    for result in results:
+        if isinstance(result, ReviewTurnTimeout):
+            raise result
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
 
 
 async def _security_scan_once(
@@ -287,13 +308,16 @@ async def _security_scan_once(
     (executor bug, uncaught tool error), the one-shot call below is the
     floor; the existing ``except`` path then retries on ``fallback_llm``,
     so the pass still returns ``[]`` on total failure rather than
-    propagating into the main review.
+    propagating into the main review. An exhausted turn timeout propagates
+    directly because the provider has already used its timeout retry.
     """
     messages = build_security_review_prompt(files=files, pr_title=pr_title, incremental=incremental)
     raw = ""
     if executor is not None:
         try:
             raw = await agentic_review_loop(sec_llm, messages, executor)
+        except ReviewTurnTimeout:
+            raise
         except Exception as exc:
             logger.warning(
                 "Security pass agentic loop failed (%s); falling back to one-shot",
@@ -307,6 +331,8 @@ async def _security_scan_once(
                 tools=[SUBMIT_REVIEW_TOOL],
                 temperature=0.0,
             )
+    except ReviewTurnTimeout:
+        raise
     except Exception as exc:
         # Retry on the main LLM rather than drop the security pass entirely.
         if sec_llm is not fallback_llm:
@@ -320,6 +346,8 @@ async def _security_scan_once(
                     tools=[SUBMIT_REVIEW_TOOL],
                     temperature=0.0,
                 )
+            except ReviewTurnTimeout:
+                raise
             except Exception as exc2:
                 logger.warning("Security review pass failed: %s", exc2)
                 return []

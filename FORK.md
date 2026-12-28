@@ -1360,6 +1360,11 @@ unreviewed.
 - `readable_words.py`: a started server also prepares the answers of those whose words a
   decision holds, for their agents (HAI-16766).
 
+## Private wording index: cheaper check (HAI-16775)
+
+- `src/mira/registry/wording.py`: on PostgreSQL `_stamp_sql` compares row versions
+  instead of text lengths. No schema, setting or interface changes.
+
 ## Roadmap child tickets (HAI-16592)
 
 A child of a linked ticket counts on that item.
@@ -1468,3 +1473,14 @@ read no longer stops every other request.
 Upstream files: `src/mira/dashboard/auth.py` (the middleware's two reads),
 `src/mira/dashboard/db.py` (a lock around a SQLite account write) and
 `src/mira/analysis/feedback.py` (the comment read on a server database).
+
+## GitHub write access for registry callers (HAI-16767)
+
+`src/mira/registry/github_access.py` (new) checks a caller's signed GitHub
+account against the repositories the corpus policy lists.
+
+`review_api.service.start` gives it the GitHub App credentials.
+
+Upstream file: `src/mira/providers/github.py`. `get_account_permission` returns
+the account id and its permission from one answer, so a reused username is not
+trusted.
