@@ -141,7 +141,7 @@ _app_auth: Any = None
 
 
 def configure(app_auth: Any) -> None:
-    """Give the lookup this server's GitHub App credentials (server startup)."""
+    """Give the lookup this server's GitHub App credentials (``review_api.service.start``)."""
     global _app_auth
     _app_auth = app_auth
 

@@ -1454,8 +1454,8 @@ Upstream files: `src/mira/dashboard/auth.py` (the middleware's two reads),
 `src/mira/registry/github_access.py` (new) checks a caller's signed GitHub
 account against one repository named in the corpus policy. Off by default.
 
-Upstream files touched, and why:
+`review_api.service.start` gives it the GitHub App credentials.
 
-- `src/mira/providers/github.py`: `get_account_permission` returns the account
-  id and its permission from one answer, so a reused username is not trusted.
-- `src/mira/platforms/server.py`: startup passes the GitHub App credentials.
+Upstream file: `src/mira/providers/github.py`. `get_account_permission` returns
+the account id and its permission from one answer, so a reused username is not
+trusted.

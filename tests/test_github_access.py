@@ -6,6 +6,7 @@ import asyncio
 import re
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import jwt
@@ -329,6 +330,17 @@ async def test_the_lookup_needs_write_and_the_signed_id(
     api[PERMISSION] = answer(account_id, permission)
     key = github_access._Key(REPO, 42, "octo-writer")
     assert await github_access._ask_github(key) is write
+
+
+async def test_startup_gives_the_lookup_the_app_credentials(monkeypatch):
+    from mira.review_api import service
+
+    monkeypatch.setattr(github_access, "_app_auth", None)
+    monkeypatch.setattr(service, "ReviewJobStore", lambda db: None)
+    monkeypatch.setattr(service, "_service", None)
+    app = object()
+    await service.start(app, settings=SimpleNamespace(enabled=False))
+    assert github_access._app_auth is app
 
 
 async def test_a_missing_account_is_none_but_a_hidden_repository_is_an_error(api):
