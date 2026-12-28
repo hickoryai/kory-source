@@ -117,8 +117,9 @@ The age of the index, counted from its last full pass, decides what a read does:
 
 So no read answers from an index that was already five minutes old when it
 checked. A change that alters no signature is caught, at the latest, by the
-first read that finds the index five minutes old. While nothing reads, the index
-stays as it is.
+first read that finds the index five minutes old. While nothing reads, no new
+full pass starts, but a background pass already running can still finish and
+update the index.
 
 Hand-typed text includes:
 
