@@ -30,6 +30,11 @@ It then admits any account with a valid dashboard session, whether or not
 either way. The setting reaches no ``registry-jwt`` reader, import operator or
 the reviewer, and an account's admin flag still grants nothing by itself.
 
+A deployment that lets GitHub write access open the corpus names one repository
+in ``github_write_access_repository`` (default: off). A ``registry-jwt`` caller
+whose signed GitHub account can write to it then reads the corpus, listed or
+not. ``github_access.py`` asks GitHub.
+
 The SQL reader (``pg_read_all_data``) is a separate approval for the entire
 database; nothing in this module grants or implies it.
 """
@@ -60,6 +65,7 @@ NAMESPACES = ("registry-jwt", "dashboard-account", "operator")
 # mirror Mira's own approved learned rules and keep their prior visibility.
 LEGACY_VISIBLE_SOURCES = ("", "mira_learned_rule")
 _SESSION_SUBJECT = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_OWNER_NAME = re.compile(r"[A-Za-z0-9_-]+/(?!\.{1,2}$)[A-Za-z0-9._-]+")
 _WILDCARDS = ("*", "all", "any", "%")
 
 
@@ -114,6 +120,8 @@ class CorpusPolicy:
     owner_identities: frozenset[str] = frozenset()
     # Every signed-in dashboard account reads the corpus, listed or not.
     readers_all_dashboard_accounts: bool = False
+    # owner/name. Accounts that can write to it get access; empty: off.
+    github_write_access_repository: str = ""
 
     def active(self, now: float) -> bool:
         return self.enabled and now < self.expires_at
@@ -287,6 +295,11 @@ def parse_policy(raw: str | Mapping[str, Any]) -> CorpusPolicy:
     all_dashboard = data.get("readers_all_dashboard_accounts", False)
     if not isinstance(all_dashboard, bool):
         raise PolicyError("readers_all_dashboard_accounts must be true or false")
+    write_repository = data.get("github_write_access_repository", "")
+    if "github_write_access_repository" in data and (
+        not isinstance(write_repository, str) or not _OWNER_NAME.fullmatch(write_repository)
+    ):
+        raise PolicyError("github_write_access_repository must be owner/name")
     return CorpusPolicy(
         corpus_id=_text(data, "corpus_id", "policy"),
         policy_version=_text(data, "policy_version", "policy"),
@@ -305,6 +318,7 @@ def parse_policy(raw: str | Mapping[str, Any]) -> CorpusPolicy:
         raw=data,
         slack_channels=tuple(channels),
         readers_all_dashboard_accounts=all_dashboard,
+        github_write_access_repository=write_repository,
         **_owner_corrections(data.get("owner_corrections")),
     )
 
@@ -418,8 +432,26 @@ def reader_context(namespace: str, principal_id: str, *, now: float | None = Non
 
 
 def context_for_actor(actor: Any, *, now: float | None = None) -> AccessContext:
-    """From a verified registry JWT. ``kind`` and ``model`` play no part."""
-    return reader_context("registry-jwt", getattr(actor, "sub", ""), now=now)
+    """From a verified registry JWT. ``kind`` and ``model`` play no part.
+
+    A listed reader reads the corpus. So does a caller whose GitHub write access
+    ``github_access.admit`` found on the repository the policy names now.
+    """
+    now = time.time() if now is None else now
+    sub = getattr(actor, "sub", "")
+    ctx = reader_context("registry-jwt", sub, now=now)
+    if ctx.has_corpus:
+        return ctx
+    policy, caller = current_policy(now), getattr(actor, "github", None)
+    if (
+        policy is None
+        or not sub
+        or caller is None
+        or not caller.write_repository
+        or caller.write_repository != policy.github_write_access_repository
+    ):
+        return DENIED
+    return _context(policy, f"registry-jwt:{sub}", "read")
 
 
 def context_for_dashboard_user(user: Any, *, now: float | None = None) -> AccessContext:

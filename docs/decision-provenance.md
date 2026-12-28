@@ -163,6 +163,8 @@ header grant nothing.
   PR reviewer, and an account's admin flag still grants nothing by itself.
   Anyone the deployment lets sign in to the dashboard then sees every imported
   ticket and decision, so set it only where that audience is approved.
+- `github_write_access_repository` (optional, `owner/name`, default off): see
+  [GitHub write access](#github-write-access).
 - One call needs no membership: a recovered shared machine's own account may read
   [review status](review-pipeline.md#see-where-a-review-stands) for a repository
   in the manifest. It reads nothing in the corpus.
@@ -180,6 +182,42 @@ header grant nothing.
   uncited advisories) reads with no corpus context. Linear ticket mirrors reach
   an uncited advisory only if `legacy_reviewer_sources` lists `linear`.
 - The write-time conflict judge compares claims the caller can read.
+
+### GitHub write access
+
+`"github_write_access_repository": "example/service"` in the policy lets anyone
+who can write to that repository read the corpus. The GitHub App must be
+installed on it. A policy without the field works as before.
+
+The gateway names the caller's GitHub account in its RS256 token:
+
+| Claim | Type | Meaning |
+|-------|------|---------|
+| `github_id` | positive integer | The account's numeric user id. |
+| `github_login` | string | Its username. Sent together with `github_id`. |
+| `github_access_required` | boolean | `true`: this caller has no other grant and needs write access for every call. |
+
+The claims are ignored in an HS256 token. A malformed one makes the token
+invalid. Kory Source asks GitHub for the username's permission and trusts it
+only when GitHub returns the same numeric id.
+
+| Caller | Write access | No write access, or no account | GitHub could not be checked |
+|--------|--------------|--------------------------------|-----------------------------|
+| `github_access_required: true` | Tools and corpus | Refused | Refused, "try again" |
+| Any other | Tools and corpus | Tools; corpus only for a listed reader | Same as no write access |
+
+- A refusal covers every tool, `/mcp/agent-stream`, `/mcp/workstation-stream`
+  and the merge, deploy and roadmap reports, before any other work. `initialize`,
+  `ping` and `tools/list` still answer. With the setting off, or the policy
+  expired, a marked caller is always refused.
+- Each server process keeps an answer, yes or no, for 10 minutes. When GitHub
+  fails, the last answer holds until it is one hour old, and GitHub is asked
+  again at most every 15 seconds for that account. A caller who can go on
+  without the answer waits at most 3 seconds for it.
+- A stream opened by a marked caller closes with `4401` when its answer is due
+  to be checked again.
+- Tools with their own rule keep it: the wording backfill tools still need a
+  listed import operator, and a merge report still needs a `repos` claim.
 
 Outside a review job, `MIRA_REGISTRY_WORKER_CONFLICT_CHECKS=1` sends decision
 conflict checks to the existing automatic review seat workers. The deployment

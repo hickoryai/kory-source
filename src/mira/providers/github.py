@@ -11,6 +11,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 import httpx
 from github import Github, GithubException
@@ -324,6 +325,37 @@ class GitHubProvider(BaseProvider):
         except Exception as exc:
             raise ProviderError(f"Failed to fetch repo permission for {username}: {exc}") from exc
         return _normalize_permission(permission)
+
+    async def get_account_permission(
+        self, owner: str, repo: str, username: str
+    ) -> tuple[int, str | None]:
+        """The id of the account that holds ``username`` now, with its permission.
+
+        Both come from one answer, so they describe the same account. Unlike
+        ``get_repo_permission``, a repository the token cannot see is an error,
+        not "none".
+        """
+        url = f"{_GITHUB_API_URL}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+        headers = {
+            "Authorization": f"token {await self._resolve_token()}",
+            "Accept": "application/vnd.github+json",
+        }
+        try:
+            async with httpx.AsyncClient(headers=headers, follow_redirects=True) as client:
+                resp = await client.get(
+                    f"{url}/collaborators/{quote(username, safe='')}/permission"
+                )
+                if resp.status_code == 404 and (await client.get(url)).status_code == 200:
+                    return 0, "none"  # the repository is there, so the account is not
+            if resp.status_code != 200:
+                raise ProviderError(f"Repo permission lookup answered HTTP {resp.status_code}")
+            data = resp.json()
+            account_id, permission = data["user"]["id"], _normalize_permission(data["permission"])
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise ProviderError(f"Repo permission lookup failed: {type(exc).__name__}") from exc
+        if type(account_id) is not int or permission is None:
+            raise ProviderError("Repo permission lookup gave an unknown answer")
+        return account_id, permission
 
     async def get_pr_diff(self, pr_info: PRInfo) -> str:
         diff_url = f"{_GITHUB_API_URL}/repos/{pr_info.owner}/{pr_info.repo}/pulls/{pr_info.number}"

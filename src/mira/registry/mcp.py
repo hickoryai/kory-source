@@ -35,6 +35,7 @@ from mira.registry import (
     agent_network,
     call_timing,
     compact_results,
+    github_access,
     guidance,
     jev,
     jev_records,
@@ -108,6 +109,15 @@ _BOOL = {"type": "boolean"}
 _TEXT_CHECK_TOOLS = {"check_text_decisions", "complete_text_decision_check"}
 _REVIEW_TOOLS = {"request_review", "get_review_status"}
 _BACKFILL_TOOLS = {"list_missing_plain_summaries", "set_decision_plain_summary"}
+# These never read the corpus, so only a caller marked as needing the GitHub
+# check waits for it here.
+_NO_HISTORY_TOOLS = (
+    agent_network.TOOL_NAMES
+    | workstations.TOOL_NAMES
+    | ticket_tools.TOOL_NAMES
+    | roadmap_feed.TOOL_NAMES
+    | _BACKFILL_TOOLS
+)
 DEFAULT_DECISION_LIMIT = 5
 # A free-text question with no repository still gets this many decision matches.
 QUESTION_MATCHES = 5
@@ -1891,6 +1901,10 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
                 return _error(msg_id, -32602, "arguments must be an object")
         if name not in {t["name"] for t in TOOLS}:
             return _error(msg_id, -32602, f"unknown tool {name}")
+        try:
+            actor = await github_access.admit(actor, history=name not in _NO_HISTORY_TOOLS)
+        except github_access.GitHubAccessRefused as exc:
+            return _tool_error(msg_id, str(exc))
         if name in workstations.TOOL_NAMES and "repos" in (claims or {}):
             text = "a repository-scoped credential cannot register a workstation"
             return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})

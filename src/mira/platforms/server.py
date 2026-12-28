@@ -112,6 +112,10 @@ def create_app(
 
         registry_task = asyncio.create_task(run_registry_jobs())
 
+        from mira.registry import github_access
+
+        github_access.configure(app_auth)
+
         from mira.review_api import service as review_service
 
         await review_service.start(app_auth)

@@ -134,6 +134,20 @@ class TicketDispatchBinding:
 
 
 @dataclass(frozen=True)
+class GitHubCaller:
+    """The caller's GitHub account, as the gateway signed it."""
+
+    account_id: int = 0  # 0: no account is connected
+    login: str = ""
+    # The caller has no other grant: refuse every call without GitHub write access.
+    required: bool = False
+    # Set only by ``github_access.admit``: the repository the account can write
+    # to, and when that answer must be checked again.
+    write_repository: str = ""
+    write_until: float = 0.0
+
+
+@dataclass(frozen=True)
 class Actor:
     """Who is calling. Comes from the JWT or the dashboard session, never the body."""
 
@@ -151,6 +165,8 @@ class Actor:
     ticket_dispatch: TicketDispatchBinding | None = None
     # Set only by the gateway token verifiers for scoped agent messaging.
     verified_workstation: bool = False
+    # Set only from the gateway's RS256 token.
+    github: GitHubCaller | None = None
 
     @property
     def is_human(self) -> bool:

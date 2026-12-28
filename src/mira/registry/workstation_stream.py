@@ -39,6 +39,11 @@ token), 4403 when the token or secret cannot act for this workstation, 4408
 when no check-in arrived for ``inactive_after_seconds``, and 4409 when a newer
 connection for the same workstation replaced this one. When a connection ends,
 every request it had not claimed expires.
+
+A caller whose token says it needs GitHub write access (``github_access.py``)
+and does not have it gets one ``error`` frame that says why, then 4403, or 1013
+when GitHub could not be checked. For that caller 4401 also means the access
+is due to be checked again.
 """
 
 from __future__ import annotations
@@ -55,6 +60,7 @@ from anyio import CancelScope
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from mira import poll_threads
+from mira.registry import github_access
 from mira.registry.agent_network import get_network
 from mira.registry.auth import AuthError, verify_workstation_header
 from mira.registry.busy import RegistryBusy
@@ -109,9 +115,21 @@ async def workstation_stream(ws: WebSocket) -> None:
     except AuthError:
         await ws.close(code=1008)  # refused before accept: the handshake gets 403
         return
+    try:
+        actor = await github_access.admit(actor, history=False)
+    except github_access.GitHubAccessRefused as exc:
+        # Accepted only to say why: a refused handshake carries no text.
+        retry = isinstance(exc, github_access.GitHubAccessUnchecked)
+        code, reason = (CLOSE_BUSY, "busy") if retry else (CLOSE_FORBIDDEN, "forbidden")
+        await ws.accept()
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
+                await ws.send_json({"type": "error", "error": str(exc), "code": reason})
+                await ws.close(code=code, reason=reason)
+        return
     secret = ws.headers.get(SECRET_HEADER, "").strip()
     service = await asyncio.to_thread(lambda: get_network().for_streams().workstations)
-    token_exp = float(claims.get("exp") or 0)
+    token_exp = github_access.stream_deadline(actor, float(claims.get("exp") or 0))
 
     async def send(frame: dict) -> None:
         limit = SEND_TIMEOUT_SECONDS
