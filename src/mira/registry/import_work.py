@@ -388,8 +388,9 @@ class ImportWorkStore:
                     yield None
                     return
                 expires_at = min(row["lease_until"], row["deadline_at"], admission_expires)
+                sampled_at = time.monotonic()
                 remaining = expires_at - time.time()
-                yield time.monotonic() + remaining if remaining > 0 else None
+                yield sampled_at + remaining if remaining > 0 else None
 
     def hand_back(self, wire_id: str) -> None:
         """Undo a claim that was never sent to a worker. It uses no attempt."""

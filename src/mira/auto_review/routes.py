@@ -15,10 +15,12 @@ import logging
 import os
 import re
 import time
+from concurrent.futures import CancelledError as ThreadCancelled
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from anyio import from_thread, to_thread
+from anyio import CancelScope, from_thread, to_thread
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -304,8 +306,15 @@ class _ImportResponse(JSONResponse):
         respond = super().__call__
         started = False
         body_offered = False
+        cancelled = False
+        sender: asyncio.Task[None] | None = None
 
         async def send_response(deadline: float) -> None:
+            nonlocal sender
+            if cancelled:
+                raise asyncio.CancelledError
+            sender = asyncio.current_task()
+
             async def send_before_deadline(message: Message) -> None:
                 nonlocal started, body_offered
                 if time.monotonic() >= deadline:
@@ -322,24 +331,36 @@ class _ImportResponse(JSONResponse):
         def handoff() -> bool:
             # The transaction stays on this thread while the server accepts the
             # response on the event loop. Scope changes take these same locks.
-            with self.imports.sending(self.work_id) as expires_at:
-                if expires_at is None:
-                    return False
-                deadline = min(expires_at, time.monotonic() + IMPORT_SEND_SECONDS)
-                from_thread.run(send_response, deadline)
-                return True
+            try:
+                with self.imports.sending(self.work_id) as expires_at:
+                    if expires_at is None:
+                        return False
+                    deadline = min(expires_at, time.monotonic() + IMPORT_SEND_SECONDS)
+                    from_thread.run(send_response, deadline)
+                    return True
+            except ThreadCancelled:
+                raise asyncio.CancelledError from None
+            finally:
+                if not body_offered:
+                    _put_back(self.imports, self.work_id)
 
+        delivery = asyncio.create_task(to_thread.run_sync(handoff))
         try:
-            if await to_thread.run_sync(handoff):
+            if await asyncio.shield(delivery):
                 return
+        except asyncio.CancelledError:
+            cancelled = True
+            if sender is not None:
+                sender.cancel()
+            # The delivery thread returns the claim after its transaction exits.
+            with CancelScope(shield=True), suppress(Exception, asyncio.CancelledError):
+                await asyncio.shield(delivery)
+            raise
         except Exception as exc:
             if started:
-                if not body_offered:
-                    await to_thread.run_sync(_put_back, self.imports, self.work_id)
                 raise
             if not isinstance(exc, (busy.RegistryBusy, TimeoutError)):
                 logger.warning("could not hand off import %s", self.work_id, exc_info=True)
-        await to_thread.run_sync(_put_back, self.imports, self.work_id)
         await Response(status_code=204)(scope, receive, send)
 
 

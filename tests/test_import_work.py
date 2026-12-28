@@ -666,7 +666,7 @@ async def test_expired_import_response_cannot_deliver_a_prompt(queue):
     assert next_item["work_id"] == f"{work_id}:2"
 
 
-@pytest.mark.parametrize("expiry", ["policy", "operator", "headers"])
+@pytest.mark.parametrize("expiry", ["policy", "operator", "headers", "cancelled"])
 async def test_import_returns_claim_if_headers_fail_before_prompt(queue, monkeypatch, expiry):
     from mira.registry import import_work
 
@@ -674,8 +674,9 @@ async def test_import_returns_claim_if_headers_fail_before_prompt(queue, monkeyp
     work_id = enqueue(queue)
     response = routes._ImportResponse(store, store.claim())
     policy = import_work.current_policy()
-    if expiry != "headers":
-        deadline = time.time() + 0.7
+    wall, monotonic = time.time(), time.monotonic()
+    if expiry in ("policy", "operator"):
+        deadline = wall + 1.0
         if expiry == "policy":
             policy = replace(policy, expires_at=deadline)
         else:
@@ -684,23 +685,82 @@ async def test_import_returns_claim_if_headers_fail_before_prompt(queue, monkeyp
             )
             policy = replace(policy, import_operators=grants)
         monkeypatch.setattr(import_work, "current_policy", lambda _now: policy)
+        clock = SimpleNamespace(time=lambda: wall, monotonic=lambda: monotonic)
+        monkeypatch.setattr(import_work, "time", clock)
+        monkeypatch.setattr(routes, "time", clock)
         with store.sending(response.work_id) as expires_at:
-            assert expires_at is not None and expires_at - time.monotonic() <= 0.7
+            assert expires_at == monotonic + 1.0
 
     offered = []
 
     async def send(message):
+        nonlocal wall, monotonic
         offered.append(message["type"])
         if expiry == "headers":
             raise OSError("client disconnected before headers")
-        await asyncio.Future()
+        if expiry == "cancelled":
+            raise asyncio.CancelledError
+        wall += 1.5
+        monotonic += 1.5
 
-    expected = OSError if expiry == "headers" else TimeoutError
+    expected = {"headers": OSError, "cancelled": asyncio.CancelledError}.get(expiry, TimeoutError)
     with pytest.raises(expected):
         await response({"type": "http"}, None, send)
     assert offered == ["http.response.start"]
     row = store.get(work_id)
     assert (row["state"], row["attempt"]) == ("pending", 0)
+
+
+async def test_cancelling_import_request_at_headers_returns_the_claim(queue):
+    store, _ = queue
+    work_id = enqueue(queue)
+    response = routes._ImportResponse(store, store.claim())
+    reached_headers = asyncio.Event()
+
+    async def send(message):
+        assert message["type"] == "http.response.start"
+        reached_headers.set()
+        await asyncio.Future()
+
+    task = asyncio.create_task(response({"type": "http"}, None, send))
+    try:
+        await asyncio.wait_for(reached_headers.wait(), timeout=3)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    row = store.get(work_id)
+    assert (row["state"], row["attempt"]) == ("pending", 0)
+
+
+async def test_import_deadline_does_not_extend_when_wall_clock_sampling_pauses(queue, monkeypatch):
+    from mira.registry import import_work
+
+    store, _ = queue
+    work_id = enqueue(queue)
+    response = routes._ImportResponse(store, store.claim())
+    wall, monotonic = time.time(), time.monotonic()
+    policy = replace(import_work.current_policy(), expires_at=wall + 1.0)
+
+    def wall_time():
+        nonlocal monotonic
+        monotonic += 1.5
+        return wall
+
+    monkeypatch.setattr(import_work, "current_policy", lambda _now: policy)
+    monkeypatch.setattr(
+        import_work, "time", SimpleNamespace(time=wall_time, monotonic=lambda: monotonic)
+    )
+    monkeypatch.setattr(routes, "time", SimpleNamespace(monotonic=lambda: monotonic))
+    messages = []
+
+    async def send(message):
+        messages.append(message)
+
+    await response({"type": "http"}, None, send)
+    assert messages[0]["status"] == 204
+    assert messages[-1]["body"] == b""
+    assert store.get(work_id)["attempt"] == 0
 
 
 async def test_import_response_locks_its_run_without_holding_the_claim_lock(queue, monkeypatch):
