@@ -414,6 +414,12 @@ def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
         ("GET", "/api/registry/roadmaps/{key}/items/{item}/packet"): [
             ("/api/registry/roadmaps/library/items/dl-shelf/packet", None)
         ],
+        ("GET", "/api/registry/roadmaps/{key}/decisions/{ticket}/context"): [
+            ("/api/registry/roadmaps/library/decisions/LIB-1/context", None)
+        ],
+        ("GET", "/api/registry/roadmaps/{key}/decision-contexts"): [
+            ("/api/registry/roadmaps/library/decision-contexts?ticket=LIB-1", None)
+        ],
         ("GET", "/api/registry/roadmaps/{key}/calendar"): [
             ("/api/registry/roadmaps/library/calendar", None)
         ],

@@ -1353,13 +1353,14 @@ def context(reg, ticket: str, key: str = "library") -> dict:
 NO_CONTEXT = {"steps": [], "sets_free": [], "more": 0}
 
 
+def link(reg, item: str, ticket: str) -> None:
+    add(reg, "work_links", item_id=row_id(reg, item), work_id=ticket, linked_at=0)
+
+
 def test_a_decisions_ticket_names_every_layer_above_it_and_what_waits(reg):
     work(reg, "LIB-3", "In Progress")
     load(reg)
-    reg.db.execute(
-        "INSERT INTO roadmap_work_links (item_id, work_id, linked_at) VALUES (?, 'lib-3', 0)",
-        [row_id(reg, "dl-shelf")],
-    )
+    link(reg, "dl-shelf", "lib-3")
     reg.db.execute("DELETE FROM roadmap_work_links WHERE item_id = ?", [row_id(reg, "dl-holds")])
 
     found = context(reg, "LIB-3")
@@ -1377,10 +1378,7 @@ def test_a_decisions_ticket_names_every_layer_above_it_and_what_waits(reg):
 def test_a_shipped_item_no_longer_waits(reg):
     work(reg, "LIB-4", "In Progress")
     load(reg)
-    reg.db.execute(
-        "INSERT INTO roadmap_work_links (item_id, work_id, linked_at) VALUES (?, 'lib-4', 0)",
-        [row_id(reg, "dl-shelf")],
-    )
+    link(reg, "dl-shelf", "lib-4")
     reg.db.execute(
         "UPDATE roadmap_items SET shipped_at = ? WHERE id = ?",
         [at("2031-04-01"), row_id(reg, "dl-van")],
@@ -1418,10 +1416,7 @@ def test_a_child_ticket_sits_where_its_parent_does_unless_linked_itself(reg):
     child_of(reg, "LIB-1", "LIB-7", "In Progress", "2031-04-10")
     assert context(reg, "LIB-7")["steps"][-1]["key"] == "cp-cards"
 
-    reg.db.execute(
-        "INSERT INTO roadmap_work_links (item_id, work_id, linked_at) VALUES (?, 'lib-7', 0)",
-        [row_id(reg, "dl-shelf")],
-    )
+    link(reg, "dl-shelf", "lib-7")
     assert context(reg, "LIB-7")["steps"][-1]["key"] == "dl-shelf"
 
 
@@ -1447,3 +1442,23 @@ def test_several_tickets_are_answered_in_one_read(reg, monkeypatch):
     assert found["LIB-1"]["steps"][-1]["key"] == "cp-cards"
     assert found["LIB-2"] == found["LIB-404"] == NO_CONTEXT
     assert reads == [["lib-1", "lib-2", "lib-404"]]
+
+
+def test_more_counts_each_item_behind_the_first_ones_once(reg):
+    work(reg, "LIB-5", "Done")
+    load(reg)
+    link(reg, "cp-cards", "lib-5")
+    # cards -> guide -> weekend -> walk, and cards -> weekend as well.
+    for source, target in (
+        ("cp-cards", "cp-guide"),
+        ("cp-guide", "cp-weekend"),
+        ("cp-cards", "cp-weekend"),
+        ("cp-weekend", "cp-walk"),
+    ):
+        reg.db.execute(
+            "INSERT INTO roadmap_needs (id, source_item_id, target_item_id) VALUES (?, ?, ?)",
+            [f"n_{source}_{target}", row_id(reg, source), row_id(reg, target)],
+        )
+    found = context(reg, "LIB-5")
+    assert [i["key"] for i in found["sets_free"]] == ["cp-guide", "cp-weekend"]
+    assert found["more"] == 1

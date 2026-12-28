@@ -1877,13 +1877,15 @@ def _decision_context(view: View, work: str) -> dict:
         steps.append({"layer": "Milestone", "key": milestone.key, "title": milestone.name})
     steps.append({"layer": item.kind.capitalize(), "key": key, "title": item.title})
 
-    def waiting_on(other: str) -> set[str]:
-        return {n.target for n in rm.needs if n.source == other and not rm.state(n.target).shipped}
+    needed_by: dict[str, set[str]] = {}
+    for need in rm.needs:
+        if not rm.state(need.target).shipped:
+            needed_by.setdefault(need.source, set()).add(need.target)
 
-    near = waiting_on(key)
+    near = needed_by.get(key, set())
     seen, pending = {key, *near}, list(near)
     while pending:
-        found = waiting_on(pending.pop()) - seen
+        found = needed_by.get(pending.pop(), set()) - seen
         seen |= found
         pending += found
     soonest = sorted(near, key=lambda k: (rm.all_items[k].due_on, rm.all_items[k].order, k))
