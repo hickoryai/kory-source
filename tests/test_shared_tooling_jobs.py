@@ -16,7 +16,7 @@ import pytest
 from mira.registry import linear as lin
 from mira.registry import set_registry, ticket_api
 from mira.registry import shared_tooling_jobs as stj
-from mira.registry.github_reader import GitReadError, Repository, TreeEntry
+from mira.registry.github_reader import GitHubReader, GitReadError, TreeEntry
 from mira.registry.realization import observe_github
 from mira.registry.service import Registry
 from mira.registry.ticket_dispatch import NOTHING_CHANGED, TicketDispatch
@@ -62,13 +62,13 @@ class Reader:
         self.reads: list[str] = []
 
     def head(self, repo):
-        return self.repository(repo).head
-
-    def repository(self, repo):
         self.reads.append(repo)
         if repo in self.broken:
             raise GitReadError("GitHub returned HTTP 502")
-        return Repository("1" * 40, repo in self.archived)
+        return "1" * 40
+
+    def open_head(self, repo):
+        return None if repo in self.archived else self.head(repo)
 
     def tree(self, repo, commit):
         return {
@@ -568,6 +568,42 @@ def test_a_repository_that_is_no_longer_archived_gets_a_new_job(world):
     assert job["state"] == "ticketed" and job["issue_id"] != old["issue_id"]
     assert world.offers() == [job["assignment_id"]]
     assert world.push() == [ended, job]
+
+
+@pytest.mark.parametrize("state", ["stopped", "session_idle"])
+def test_a_session_that_ends_in_an_archived_repository_ends_its_job(world, state):
+    [old] = world.push()
+    claim = world.begin(old)
+    world.reader.archived = {REPO}
+    world.report(claim, state)
+    world.service.reconcile()
+    assert world.jobs()[0]["state"] == "archived"
+    row = world.assignment(old)
+    assert (row["status"], row["stall_reason"]) == ("held", "The repository is archived")
+    world.service.reconcile()
+    assert world.linear.finished == [(old["issue_id"], False)]
+    # Open again at the same version: the ended job does not hold up a new one.
+    world.reader.archived = set()
+    _, job = world.push()
+    assert world.offers() == [job["assignment_id"]]
+    assert world.claim(job)["launch_allowed"]
+
+
+def test_a_waiting_job_is_closed_when_an_archived_branch_cannot_be_read(world, monkeypatch):
+    [job] = world.push()
+
+    def answer(request):
+        if request.url.path == f"/repos/{REPO}":
+            return httpx.Response(200, json={"default_branch": "main", "archived": True})
+        return httpx.Response(502)
+
+    client = httpx.Client
+    transport = httpx.MockTransport(answer)
+    monkeypatch.setattr(httpx, "Client", lambda **kw: client(transport=transport, **kw))
+    github = GitHubReader(lambda repo: "token", api="https://github.example.com")
+    monkeypatch.setattr(world.reader, "open_head", github.open_head)
+    [closed] = world.push()
+    assert (closed["id"], closed["state"]) == (job["id"], "archived")
 
 
 def test_a_failed_read_creates_nothing(world):

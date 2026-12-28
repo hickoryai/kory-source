@@ -158,10 +158,10 @@ def source_version(reader: Reader, repository: str) -> str:
 def installed_version(reader: Reader, repository: str) -> str:
     """The version installed on the default branch, "" when nothing is, or ``ARCHIVED``."""
     state = install_state()
-    found = reader.repository(repository)
-    if found.archived:
+    head = reader.open_head(repository)
+    if head is None:
         return ARCHIVED
-    entry = reader.tree(repository, found.head).get(state.LOCK)
+    entry = reader.tree(repository, head).get(state.LOCK)
     if entry is None:
         return ""
     return state.recorded_source(reader.blob(repository, entry.sha)) or UNRECORDED

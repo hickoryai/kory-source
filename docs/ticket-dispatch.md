@@ -190,11 +190,11 @@ no job, and a job that waits there is closed.
 - A newer version moves a job that nobody has claimed, with its ticket.
 - A newer version beside a running job gets its own job. It is not offered until
   the running one ends.
-- A claim reads the repository again. If it is current, or no longer installed,
+- A claim reads the repository again. If it is current, archived or no longer installed,
   the job closes and no session starts.
 - A session that reports `stopped`, `pr_missing` or `session_idle` with no pull
-  request is checked. If the repository is current, the job closes and the seat
-  is free. If it is not and the session stopped, the assignment is `stalled`
+  request is checked. If the repository is current or archived, the job closes and
+  the seat is free. If it is neither and the session stopped, the assignment is `stalled`
   with "The install changed nothing, but the repository is not current". An idle
   session gets the normal wake message first. Source checks again every five
   minutes, so installing by hand clears the stall.

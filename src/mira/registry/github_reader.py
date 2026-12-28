@@ -23,20 +23,12 @@ class TreeEntry:
     mode: str = "100644"
 
 
-@dataclass(frozen=True)
-class Repository:
-    """The default branch's head commit, and whether the repository is archived."""
-
-    head: str
-    archived: bool = False
-
-
 class GitReadError(RuntimeError):
     """The default branch could not be read completely."""
 
 
 class Reader(Protocol):
-    def repository(self, repo: str) -> Repository: ...
+    def open_head(self, repo: str) -> str | None: ...
     def head(self, repo: str) -> str: ...
     def tree(self, repo: str, commit: str) -> dict[str, TreeEntry]: ...
     def blob(self, repo: str, sha: str) -> str: ...
@@ -98,10 +90,14 @@ class GitHubReader:
         return data
 
     def head(self, repo: str) -> str:
-        return self.repository(repo).head
+        return self._head(repo, self._json(repo, ""))
 
-    def repository(self, repo: str) -> Repository:
+    def open_head(self, repo: str) -> str | None:
+        """The head commit, or None for an archived repository, whose branch is not read."""
         meta = self._json(repo, "")
+        return None if meta.get("archived") is True else self._head(repo, meta)
+
+    def _head(self, repo: str, meta: dict[str, Any]) -> str:
         branch = str(meta.get("default_branch") or "")
         if not branch:
             raise GitReadError("repository has no default branch")
@@ -110,7 +106,7 @@ class GitHubReader:
         ).text.strip()
         if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
             raise GitReadError("GitHub returned no head commit")
-        return Repository(sha, archived=meta.get("archived") is True)
+        return sha
 
     def tree(self, repo: str, commit: str) -> dict[str, TreeEntry]:
         data = self._json(repo, f"/git/trees/{commit}?recursive=1")
