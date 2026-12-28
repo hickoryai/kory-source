@@ -1446,7 +1446,7 @@ def test_a_cut_title_adds_no_second_scrub_of_a_text(world, monkeypatch):
     calls = []
     spans = wording._hidden_spans
     monkeypatch.setattr(
-        wording, "_hidden_spans", lambda text, **k: calls.append(text) or spans(text, **k)
+        wording, "_hidden_spans", lambda text, *a, **k: calls.append(text) or spans(text, *a, **k)
     )
     present(reg.db, [dict(reg.get(oid))], Viewer(frozenset({OTHER})))
     assert sorted(filter(None, calls)) == sorted([title, NOTE])
@@ -1484,7 +1484,7 @@ def test_each_written_plain_field_is_scrubbed_once(world, monkeypatch):
     calls = []
     spans = wording._hidden_spans
     monkeypatch.setattr(
-        wording, "_hidden_spans", lambda text, **k: calls.append(text) or spans(text, **k)
+        wording, "_hidden_spans", lambda text, *a, **k: calls.append(text) or spans(text, *a, **k)
     )
     [seen] = present(reg.db, [dict(reg.get(oid))], Viewer(frozenset({OTHER})))
     assert [calls.count(text) for text in ("Release rule", TYPED)] == [1, 1]

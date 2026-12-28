@@ -301,17 +301,6 @@ def test_kept_answers_hold_no_hidden_word(make):
     assert not any(word in everything for word in ("zeppelin", "lantern", "kettles"))
 
 
-def test_the_log_names_the_time_for_a_readers_own_answers(make, monkeypatch, caplog):
-    """That time was in no step, so a slow search did not show where it went."""
-    reg = make([("Gauge B", "So {said}.")])
-    own = readable_words.Reader._own
-    monkeypatch.setattr(readable_words.Reader, "_own", lambda *a: time.sleep(0.05) or own(*a))
-    with caplog.at_level("INFO", "mira.registry.search_words"):
-        ranked(reg, "gauge", READERS["typist"])
-    [line] = [r.getMessage() for r in caplog.records if "Decision word search" in r.getMessage()]
-    assert float(line.split("own ")[1].split("s")[0]) >= 0.05
-
-
 def test_kept_answers_are_bounded_and_reused(make, monkeypatch):
     reg = make([(f"Gauge {i}", "So {said}.") for i in range(30)])
     scrubs = []

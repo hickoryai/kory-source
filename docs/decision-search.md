@@ -139,9 +139,7 @@ that finds no free thread runs on the search's own connection, and so does one w
 connection failed, or every read if the database user may not share a snapshot. The search
 waits for a side read no longer than its own time limit, and cancels those that have not
 started when it ends. In the log line `words` and `stamps` are the
-time their statements took, on any connection. `texts` and `check` are the time spent on
-decisions with no current shared answer, and `own` on the answers of a reader who typed
-words in the matches.
+time their statements took, on any connection.
 
 The scope leaves out records of repositories that an administrator disabled. One test
 clears every record of other repositories, however many are disabled.
