@@ -15,7 +15,7 @@ from tests.test_shared_text_checks_on import CLIENTS, NOT_RUN, Agent, checked, f
 from tests.test_shared_tooling import HOOK, installed, installer, repo  # noqa: F401
 
 WORKER, OTHER = "0a1b2c3d-worker", "4e5f6a7b-worker"
-SESSIONS = "http://127.0.0.1:${PORT}/api/agent/sessions"
+SESSIONS = "http://127.0.0.1:${KORY_CODE_RELAY_PORT}/api/agent/sessions"
 ROUTE = f"{SESSIONS}/{WORKER}/message"
 SHIP = "/ship-pr https://github.com/example/widgets/pull/7"
 TEXT = "Keep the weekly report.\n\nInvestigated: weekly report -> dec_0123456789ab"
@@ -46,6 +46,14 @@ class Coordinator(Agent):
             for worker, ticket in (tickets or {WORKER: "ENG-1"}).items()
         ]
         self.ran(command, json.dumps({"sessions": rows}, indent=2))
+
+    def later(self, seconds: int) -> None:
+        """Let time pass for the sends that have not returned."""
+        for file in (self.home / ".local/state/kory-source-hooks").glob("*.json"):
+            state = json.loads(file.read_text())
+            for held in state.get("sending", {}).values():
+                held["at"] -= seconds
+            file.write_text(json.dumps(state))
 
     def command(self, text: str, url: str = ROUTE, key: str = "message", **more) -> str:
         file = self.home / "message.json"
@@ -220,6 +228,14 @@ def test_a_plain_filter_keeps_the_ticket(coordinator, filtered, output):
         f"{LIST}; cat rows.json",
         f'{LIST} | jq \'{{id: "{WORKER}", ticket: "ENG-1"}}\'',
         f"{LIST} | jq '.sessions' rows.json",
+        f"{LIST} | jq '.sessions' < rows.json",
+        f"{LIST} | jq '.sessions' <<< '{{}}'",
+        f"{LIST} && jq '.sessions' < rows.json",
+        f"{LIST}; jq '.sessions'",
+        f"KORY_CODE_RELAY_PORT=9; {LIST}",
+        LIST.replace("${KORY_CODE_RELAY_PORT}", "8123"),
+        LIST.replace("${KORY_CODE_RELAY_PORT}", "$PORT"),
+        LIST.replace(":${KORY_CODE_RELAY_PORT}", ""),
         "curl -s https://example.com/api/agent/sessions",
         f'curl -s "{SESSIONS}/{WORKER}/transcript"',
     ],
@@ -228,6 +244,16 @@ def test_no_other_output_names_a_ticket(claude, command):
     claude.workers(command)
     claude.check(TEXT, about={"kind": "plan"})
     assert "has not shown the hook its ticket" in claude.send(TEXT)
+
+
+def test_only_the_relay_of_this_session_changes_a_ticket(claude):
+    claude.switch = {"KORY_CODE_RELAY_PORT": "8123"}
+    claude.workers(LIST.replace("${KORY_CODE_RELAY_PORT}", "8123"))
+    claude.workers(LIST.replace("${KORY_CODE_RELAY_PORT}", "8124"), **{WORKER: "ENG-2"})
+    claude.check(TEXT, about={"kind": "plan", "ticket": "ENG-2"})
+    assert "ticket ENG-1: no clean check" in claude.send(TEXT)
+    claude.check(TEXT, job=JOBS[0], about={"kind": "plan"})
+    assert claude.send(TEXT) is None
 
 
 def test_a_failed_list_names_no_ticket(claude):
@@ -253,11 +279,81 @@ def test_each_worker_needs_a_check_of_its_own(claude):
     assert claude.send(TEXT) is None
 
 
-def test_a_command_that_never_ran_uses_no_check(claude):
+def test_an_unknown_address_beside_a_known_worker_is_refused(claude):
+    claude.workers()
+    claude.check(TEXT, about={"kind": "plan"})
+    for other in ("$URL", f"{SESSIONS}/$CHILD_ID/message"):
+        both = f'{claude.command(TEXT)} "{other}"'
+        assert "is refused" in claude.denied(claude.shell(both))
+    assert claude.send(TEXT) is None
+
+
+def test_two_sends_cannot_hold_one_check(coordinator):
+    coordinator.workers()
+    coordinator.check(TEXT, about={"kind": "plan"})
+    first = coordinator.shell(coordinator.command(TEXT))
+    assert coordinator.denied(first) is None
+    # Neither the same command nor another one may go out before the first has returned.
+    assert "has not returned" in coordinator.denied(first)
+    other = coordinator.shell(coordinator.command(TEXT) + " --max-time 5")
+    assert "has not returned" in coordinator.denied(other)
+
+
+def test_a_command_that_never_ran_frees_its_check_later(claude):
     claude.workers()
     claude.check(TEXT, about={"kind": "plan"})
     assert claude.denied(claude.shell(claude.command(TEXT))) is None
+    claude.later(9 * 60)
+    assert "has not returned" in claude.send(TEXT)
+    claude.later(2 * 60)
     assert claude.send(TEXT) is None
+
+
+def test_a_client_may_ask_twice_about_one_call(claude):
+    claude.workers()
+    claude.check(TEXT, about={"kind": "plan"})
+    call = claude.shell(claude.command(TEXT))
+    assert claude.denied(call | {"tool_use_id": "toolu_1"}) is None
+    assert claude.denied(call | {"tool_use_id": "toolu_1"}) is None
+    assert "has not returned" in claude.denied(call | {"tool_use_id": "toolu_2"})
+
+
+@pytest.mark.parametrize("name", ["cu'r'l", 'c"url"', "c\\url"])
+def test_a_quoted_name_of_curl_uses_the_check_too(claude, name):
+    claude.workers()
+    claude.check(TEXT, about={"kind": "plan"})
+    command = claude.command(TEXT).replace("curl", name, 1)
+    assert claude.denied(claude.shell(command)) is None
+    claude.ran(command)
+    assert "used for an earlier send" in claude.denied(claude.shell(command))
+
+
+def test_a_send_that_can_repeat_is_refused(claude):
+    claude.workers()
+    claude.check(TEXT, about={"kind": "plan"})
+    send = claude.command(TEXT)
+    config = claude.home / "options.txt"
+    config.write_text("silent\nretry = 3\n")
+    for command in (
+        f"{send} --retry 3",
+        f"{send} --retry=3",
+        f"{send} -K {config}",
+        f"until {send}; do sleep 1; done",
+        f"while true; do {send}; done",
+    ):
+        assert "more than once" in claude.denied(claude.shell(command)), command
+    config.write_text("silent\n")
+    assert claude.denied(claude.shell(f"{send} -K {config}")) is None
+
+
+@pytest.mark.parametrize("other", [f" {TEXT}", f"{TEXT}\n", TEXT.replace("\n", "\r\n")])
+def test_other_blank_space_needs_a_check_of_its_own(claude, other):
+    claude.workers()
+    claude.check(TEXT, about={"kind": "plan"})
+    assert "no clean check of this exact text" in claude.send(other)
+    assert claude.send(TEXT) is None
+    claude.check(other, job=JOBS[0], about={"kind": "plan"})
+    assert claude.send(other) is None
 
 
 def test_a_request_file_deleted_after_the_send_still_uses_the_check(claude):

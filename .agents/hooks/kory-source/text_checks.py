@@ -40,7 +40,7 @@ from urllib.parse import unquote
 
 from payload import Payload
 from saved_rules import KORY, WRAPPERS, _open, _state_folder, log
-from shell_commands import SHELLS, UNKNOWN, Run, Unreadable, runs, scripts
+from shell_commands import SHELLS, UNKNOWN, Run, Unreadable, parse, runs, scripts
 
 _CHECK = r"(check_text_decisions|complete_text_decision_check)"
 _KORY_CHECK = re.compile(rf"(?:mcp__?)?{KORY}__?{_CHECK}", re.I)
@@ -91,9 +91,13 @@ _ROUTE = re.compile(r"/api/agent/(tickets?)$")
 _MESSAGE = re.compile(r"/api/agent/sessions/([^/]+)/message$")
 _NAMES_MESSAGE = re.compile(r"/api/agent/sessions/.{0,80}?/message\b", re.S)
 # The relay's own list of workers, as an agent asks for it.
-_WORKERS = re.compile(
-    r"(?:http://)?(?:127\.0\.0\.1|localhost)(?::[^/?#]*)?/api/agent/sessions/?", re.I
-)
+_WORKERS = re.compile(r"(?:http://)?(?:127\.0\.0\.1|localhost):([0-9]+)/api/agent/sessions/?", re.I)
+# The port of the relay that runs this session. Another local program could name any ticket.
+_PORT = "KORY_CODE_RELAY_PORT"
+_NAMES_PORT = re.compile(rf"\$(?:{_PORT}\b|\{{{_PORT}\}})")
+# A send that has not returned keeps its check for this long, the most a shell call may take.
+_SEND_SECONDS = 10 * 60
+_RETRIES = re.compile(r"\s*(?:--?)?retr", re.I)
 # What a pipe may do to that list. Another filter could write a ticket of its own.
 _WORKER_FILTERS = {".", ".sessions", "[.sessions[]|{id,ticket}]"}
 # Whole messages that are commands of the relay, not words for a worker.
@@ -179,6 +183,11 @@ def _clean(text: str) -> str:
 
 def digest(text: str) -> str:
     return hashlib.sha256(_clean(text).encode("utf-8", "replace")).hexdigest()
+
+
+def _exact(text: str) -> str:
+    """The hash of ``text`` with its blank space and line ends as they are."""
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
 
 
 def ticket_id(value: object) -> str:
@@ -417,6 +426,7 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
                 for old_job in [name for name, of in jobs.items() if of == key and name != job]:
                     del jobs[old_job]
                 jobs[job] = key
+                session.setdefault("exact", {})[key] = [job, _exact(text)]
         elif job and job == given.get("job_id") and job in jobs:
             key = jobs[job]
         else:
@@ -1450,9 +1460,9 @@ def _messages(command: str, cwd: str) -> list[tuple[str, str]]:
         given = _curl_parts(run)
         targets = [_worker(url) for url in given.urls]
         workers = [worker for worker, _ in targets if worker]
+        if any(maybe for _, maybe in targets):
+            _refuse_hidden_message(run, given)
         if not workers:
-            if any(maybe for _, maybe in targets):
-                _refuse_hidden_message(run, given)
             continue
         if not given.data and not given.unread:
             continue
@@ -1461,6 +1471,7 @@ def _messages(command: str, cwd: str) -> list[tuple[str, str]]:
             raise Unreadable("its body is not one JSON value")
         text = _message(_sent(run, *given.data[0]))
         if text and not _is_command(text):
+            _refuse_repeats(run, given)
             sent += [(worker, text) for worker in workers]
     texts = (_JOINED.sub("", unquote(script)) for script in scripts(command))
     if any(_SENDS.search(text) and _NAMES_MESSAGE.search(text) for text in texts):
@@ -1478,6 +1489,22 @@ def _refuse_hidden_message(run: Run, given: CurlParts) -> None:
         raise Unreadable(
             "its URL is built by the shell. If it does not go to a worker, write the URL out"
         )
+
+
+def _refuse_repeats(run: Run, given: CurlParts) -> None:
+    """Raise when this ``curl`` could send its message more than once. A check counts for one send."""
+    if run.repeats:
+        raise Unreadable("it is in a loop or another block, which can send it more than once")
+    lines = [line for path in given.configs for line in run.file(path).split("\n")]
+    options = [word for word in run.words[1:] if word.startswith("--")]
+    if any(map(_RETRIES.match, options + lines)):
+        raise Unreadable("`--retry` can send it more than once")
+
+
+def _call_id(payload: Payload) -> str:
+    """The client's own id of this tool call, or ""."""
+    value = payload.data.get("tool_use_id") or payload.data.get("toolUseId")
+    return value if isinstance(value, str) else ""
 
 
 def _refuse_message(payload: Payload, cwd: str) -> str | None:
@@ -1499,6 +1526,14 @@ def _refuse_message(payload: Payload, cwd: str) -> str | None:
     lines, jobs, failed, unknown = [], [], False, False
     with _open(payload.session) as session:
         tickets, checks = session.get("workers", {}), session.get("checks", {})
+        call, now = _call_id(payload), time.time()
+        # A client may ask twice about one call. Any other call must not use the same check.
+        sending = {
+            key: held
+            for key, held in session.get("sending", {}).items()
+            if now - held["at"] < _SEND_SECONDS and not (call and held["call"] == call)
+        }
+        busy = {job for held in sending.values() for job in held["jobs"]}
         for worker, text in sent:
             ticket = tickets.get(worker, "")
             name = "the worker" if UNKNOWN in worker else f"worker {worker}"
@@ -1507,21 +1542,29 @@ def _refuse_message(payload: Payload, cwd: str) -> str | None:
                 lines.append(f"- {name}: {why or 'this session has not shown the hook its ticket'}")
                 unknown = True
                 continue
-            check = checks.get(f"plan:{ticket}:{digest(text)}", {})
+            key = f"plan:{ticket}:{digest(text)}"
+            check = checks.get(key, {})
             job = check.get("job")
+            same = session.get("exact", {}).get(key) == [job, _exact(text)]
             if check.get("verdict") == "failed":
                 lines.append(f"- {name}, ticket {ticket}: the check found a problem")
                 lines += [_finding(row, text) for row in check.get("found", [])[:_FINDINGS]]
                 failed = True
-            elif check.get("verdict") != "clean" or not job:
+            elif check.get("verdict") != "clean" or not job or not same:
                 lines.append(f"- {name}, ticket {ticket}: no clean check of this exact text")
             elif job in session.get("sent", []) or job in jobs:
                 lines.append(f"- {name}, ticket {ticket}: its check was used for an earlier send")
+            elif job in busy:
+                lines.append(
+                    f"- {name}, ticket {ticket}: another send that has not returned holds its check. "
+                    "If that one never ran, check the text again or wait ten minutes"
+                )
             else:
                 jobs.append(job)
         if not lines:
-            # Another hook can still refuse the command. The check is used once it has run.
-            session.setdefault("sending", {})[digest(command)] = jobs
+            # Held from here, so that no other send can use it. Used up once the command has run.
+            sending[digest(command)] = {"jobs": jobs, "at": now, "call": call}
+            session["sending"] = sending
             return None
     lines.insert(0, "This message to a worker is refused:")
     if failed:
@@ -1539,12 +1582,9 @@ def _refuse_message(payload: Payload, cwd: str) -> str | None:
 
 def _note_message(payload: Payload) -> None:
     """The command ran, so the checks of its messages are used."""
-    command = payload.command or ""
-    if "curl" not in command or not payload.session:
-        return
     with _open(payload.session) as session:
-        if jobs := session.get("sending", {}).pop(digest(command), None):
-            session.setdefault("sent", []).extend(jobs)
+        if held := session.get("sending", {}).pop(digest(payload.command or ""), None):
+            session.setdefault("sent", []).extend(held["jobs"])
 
 
 def _note_workers(payload: Payload, cwd: str) -> None:
@@ -1552,30 +1592,36 @@ def _note_workers(payload: Payload, cwd: str) -> None:
     command = payload.command or ""
     if "/api/agent/sessions" not in command or payload.data.get("error"):
         return
-    try:
-        found = runs(command, payload.command_cwd or cwd)
-        if not found or not _lists_workers(*found):
-            return
-    except Unreadable:
+    if not _lists_workers(command, payload.command_cwd or cwd):
         return
     if rows := dict(_worker_rows(payload.result)):
         with _open(payload.session) as session:
             session.setdefault("workers", {}).update(rows)
 
 
-def _lists_workers(first: Run, *then: Run) -> bool:
-    """Whether a command only asks the relay for workers, or starts one, and shows the answer."""
-    if os.path.basename(first.words[0]) != "curl" or len(then) > 1:
+def _lists_workers(command: str, cwd: str) -> bool:
+    """Whether ``command`` only asks this relay for workers, or starts one, and shows the answer."""
+    port = os.environ.get(_PORT, "")
+    port = port if port.isdecimal() else "0"
+    text = _NAMES_PORT.sub(port, command)
+    found = parse(text, {"HOME": os.path.expanduser("~"), "PWD": cwd})
+    # An assignment or a redirect of the input could put another answer in place of the relay's.
+    odd = any(one.opened or one.stdin or one.group or one.in_block for one in found)
+    if not 1 <= len(found) <= 2 or odd:
         return False
-    given = _curl_parts(first)
-    if given.unread or len(given.urls) != 1 or not _WORKERS.fullmatch(given.urls[0]):
+    first, *then = found
+    if not first.words or first.words[0] != "curl" or first.before:
+        return False
+    given = _curl_parts(Run(first.words, "", cwd, True, True))
+    relay = _WORKERS.fullmatch(given.urls[0]) if len(given.urls) == 1 else None
+    if given.unread or not relay or relay[1] != port:
         return False
     if not then:
         return True
-    name, *args = then[0].words
+    name, *args = then[0].words or [""]
     args = [arg for arg in args if not re.fullmatch(r"-[cMrS]+", arg)]
     kept = len(args) == 1 and re.sub(r"\s", "", args[0]) in _WORKER_FILTERS
-    return os.path.basename(name) == "jq" and kept
+    return name == "jq" and then[0].before == "|" and kept
 
 
 def _worker_rows(value: object, depth: int = 0) -> Iterator[tuple[str, str]]:

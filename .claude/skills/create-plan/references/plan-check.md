@@ -89,10 +89,15 @@ The hook refuses any other message without it.
 3. On a finding, correct the message and check it again, or ask the owner a question that
    names both sides. After the answer is recorded, check the text again.
 4. Write the request to a file and send it with `curl -d @<file>`. Write the worker's id out.
-   One check counts for one send.
+   One check counts for one send, so use no `--retry` and no loop.
 
 When the owner gives a new instruction, or you learn of a new decision, while a message still
 waits, read `pendingCorrection` of that worker and check the original text again. If it now
 conflicts, send a checked replacement, or stop the worker if you are already allowed to. A stop
-ends the worker's whole turn. Then read `pendingCorrection` again. If the worker got
-the old message first, tell the owner at once and send it the checked correction.
+ends the worker's whole turn. Then read `pendingCorrection` again:
+
+- It still shows the old message: the replacement can have reached the worker while the old one
+  stays queued. Clear the queue with a stop if you are already allowed to. If not, tell the
+  owner at once that the conflict is still queued, and ask whether to stop the worker.
+- The worker got the old message first: tell the owner at once and send the worker the checked
+  correction.

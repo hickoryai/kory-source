@@ -252,9 +252,14 @@ the design.
 - The check has the kind `plan` and the worker's ticket.
 - **One check counts for one send.** A decision can be recorded with no sign of it in this
   session, so the same text needs a new check the next time. The check is used when the command
-  ran, also if the relay then refused the message.
+  ran, also if the relay then refused the message. A send holds its check from the moment the
+  hook lets it go on, so a second one is refused while the first has not returned. If the command
+  never ran, the check is free again after ten minutes. A `--retry`, a loop or another block is
+  refused, because it can send twice.
+- The text must be the same to the last character, with its blank space and line ends.
 - **The worker's ticket** comes from the relay's own answer to a request that starts a worker or
-  lists them: a plain `curl` to `/api/agent/sessions` on this machine, alone or piped to
+  lists them: a plain `curl` to `/api/agent/sessions` on this machine, at the port in
+  `KORY_CODE_RELAY_PORT`, alone or piped straight to
   `jq '.sessions'` or `jq '[.sessions[] | {id, ticket}]'`. Without it the message is refused, and the refusal gives
   the command. Write the worker's id out, because a variable hides it.
 - The owner's pick on a `Not checked` question does not count here.
@@ -267,7 +272,9 @@ instruction from the owner does not stop it. The coordinator then
 2. checks the original text again;
 3. if it now conflicts, sends a checked replacement, or stops the worker's turn with
    `/cancel` when it may do that. That clears the queue, and it stops all of the worker's turn;
-4. reads `pendingCorrection` again, and tells the owner at once if the worker got the old text.
+4. reads `pendingCorrection` again. If the old text is still there, it stops the worker when it
+   may, or else tells the owner at once that the conflict is still queued and asks whether to
+   stop the worker. If the worker got the old text, it tells the owner at once.
 
 This can be too late. A worker can come to rest and take the message during the new check. A
 replacement can reach a running worker while the older message still waits. A decision that is
@@ -275,8 +282,9 @@ only recorded starts no turn of the coordinator, so nobody may look. The relay c
 worker's pull request when it delivers the message, not the decisions.
 
 It does not catch a script file that sends the message, a message sent through another tool,
-an agent that makes up the relay's answer, or a second send that starts before the first one
-has returned. The kory CLI needs a build that sends its hooks each tool result. On an older one
+an agent that makes up the relay's answer, or a request file that another program changes
+between the hook's reading and curl's. Only the relay could compare the words it receives with
+the check, and it makes no calls to Kory Source. The kory CLI needs a build that sends its hooks each tool result. On an older one
 every message except the exact commands is refused.
 
 | Client | Message, check and worker list |
