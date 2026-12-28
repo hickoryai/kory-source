@@ -589,6 +589,24 @@ def test_a_session_that_ends_in_an_archived_repository_ends_its_job(world, state
     assert world.claim(job)["launch_allowed"]
 
 
+@pytest.mark.parametrize("archived_between", [False, True])
+def test_a_repository_that_falls_behind_after_its_job_closed_gets_one_new_job(
+    world, archived_between
+):
+    [old] = world.push()
+    world.install()
+    assert world.push()[0]["state"] == "current"
+    world.reader.repos[REPO][LOCK] = "old"  # The install was rolled back.
+    if archived_between:
+        world.reader.archived = {REPO}
+        assert [job["id"] for job in world.push()] == [old["id"]]
+        world.reader.archived = set()
+    ended, job = world.push()
+    assert (ended["id"], ended["state"]) == (old["id"], "current")
+    assert job["state"] == "ticketed" and job["issue_id"] != old["issue_id"]
+    assert world.push() == [ended, job]
+
+
 def test_a_waiting_job_is_closed_when_an_archived_branch_cannot_be_read(world, monkeypatch):
     [job] = world.push()
 

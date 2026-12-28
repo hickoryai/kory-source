@@ -95,7 +95,10 @@ class GitHubReader:
     def open_head(self, repo: str) -> str | None:
         """The head commit, or None for an archived repository, whose branch is not read."""
         meta = self._json(repo, "")
-        return None if meta.get("archived") is True else self._head(repo, meta)
+        archived = meta.get("archived")
+        if not isinstance(archived, bool):
+            raise GitReadError("GitHub did not say whether the repository is archived")
+        return None if archived else self._head(repo, meta)
 
     def _head(self, repo: str, meta: dict[str, Any]) -> str:
         branch = str(meta.get("default_branch") or "")

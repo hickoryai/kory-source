@@ -187,6 +187,8 @@ no job, and a job that waits there is closed.
 **One job per repository and version.**
 
 - The same push again finds the same job.
+- A job that closed without a pull request does not count. If the repository is
+  behind again at the same version, it gets a new job.
 - A newer version moves a job that nobody has claimed, with its ticket.
 - A newer version beside a running job gets its own job. It is not offered until
   the running one ends.

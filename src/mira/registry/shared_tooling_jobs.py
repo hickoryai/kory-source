@@ -261,11 +261,11 @@ class SharedToolingJobs:
             return
         same = next((job for job in jobs if job["version"] == version), None)
         now = self.clock()
-        # A job closed as archived does not count once the repository is open again.
-        reopened = same is not None and same["state"] == ARCHIVED
+        # A closed job does not count: the repository is behind again, or open again.
+        ended = same is not None and same["state"] not in ("needs_ticket", "ticketed")
         if (
             same
-            and not reopened
+            and not ended
             and (same is jobs[0] or same in waiting or self._assignment_status(same) in LIVE)
         ):
             if same is not jobs[0]:
@@ -276,8 +276,8 @@ class SharedToolingJobs:
                     self.close(job, "superseded")
             return
         if same:
-            # The source moved away from this version and came back to it, or the
-            # repository was archived in between.
+            # The source moved away from this version and came back to it, or the job
+            # was closed and the repository is behind again.
             # Its row stays until its ticket is closed, and gives up the version.
             self.update(same, version=f"{version}#{same['id']}")
         if waiting:
