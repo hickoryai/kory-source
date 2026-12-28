@@ -176,7 +176,8 @@ class Reader:
                 shared[object_id] = entry
         mine = [i for i, e in shared.items() if any(self.viewer.typed(who) for who in e[3])]
         out = {object_id: entry[2] for object_id, entry in shared.items()}
-        own = self._own(kept, mine, infos, stamps) if mine else {}
+        with self.timer.part("own"):
+            own = self._own(kept, mine, infos, stamps) if mine else {}
         out.update((object_id, entry[2]) for (_, object_id), entry in own.items())
         with _LOCK:
             if self.runs.follows(self.mark):
