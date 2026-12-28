@@ -144,16 +144,18 @@ class Found(NamedTuple):
     # Those of ``ids`` that were counted in the copy, by their number in it.
     numbers: dict[int, str]
 
+    def spells(self, stems: Sequence[str]) -> bool:
+        """Whether ``words`` is quick for these stems: they may start too many words."""
+        return self.copy._cost(stems) <= MAX_READ
+
     def words(
         self, stems: Sequence[str], ids: Sequence[str], check: Callable[[], None]
     ) -> dict[str, list[str]]:
         """The words of each decision that start with a stem.
 
-        Leaves out the decisions whose words have to be read from the index rows. Those
-        are all of them if the stems start too many words.
+        Leaves out the decisions whose words have to be read from the index rows. Ask
+        ``spells`` first.
         """
-        if self.copy._cost(stems) > MAX_READ:
-            return {}
         wanted = set(ids) - self.changed
         known = {n: i for n, i in self.numbers.items() if i in wanted}
         # A second, wider search in the database finds others.

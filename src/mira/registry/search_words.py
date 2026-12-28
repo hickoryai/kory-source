@@ -507,7 +507,7 @@ def candidates(
                 kept = [term[:MAX_WORD] for term in terms]
                 found, reason = _postings.find(db, kept, inner)
                 timer.matcher = ("sql" if found is None else "memory", reason)
-                memory = found
+                memory = found if found and found.spells(kept) else None
             elif timer.matcher[0] == "memory":
                 timer.matcher = ("memory", "widening")
             rows, more = _top_matches(

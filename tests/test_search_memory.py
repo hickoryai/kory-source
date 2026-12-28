@@ -205,28 +205,30 @@ def test_only_changed_decisions_read_their_words_from_the_index(reg, monkeypatch
     assert sql.count("dec_") == 1
 
 
-def test_stems_of_too_many_words_read_the_index_rows(reg, monkeypatch):
+def test_stems_of_too_many_words_read_the_index_rows(reg, monkeypatch, caplog):
     """HAI-16782: going through thousands of words would hold up the server's other requests."""
-    copy = _copy(reg.db)
-    cost = copy._cost(["re", "a"])
-    assert cost > copy._cost(["re"]) > copy._cost(["absent"]) == 0
+    stems = ["release", "audit", "queue", "gauge"]
+    cost = _copy(reg.db)._cost(stems)
+    assert cost > 0
+    monkeypatch.setattr(search_words, "_DETAILS", 10)
     seen = counting._sql(monkeypatch)
-    for most, reads in ((cost, 0), (cost - 1, 1)):
+    answers = []
+    for most in (cost, cost - 1):
         monkeypatch.setattr(search_postings, "MAX_READ", most)
-        with reg.db.reader() as reader, reader.transaction(snapshot=True):
-            found, _ = search_postings.find(reader, ["re", "a"], 1000)
-            seen.clear()
-            with SideReads(reader) as side:
-                rows = search_words._details(
-                    side,
-                    found.ids,
-                    ["re", "a"],
-                    search_readable(None),
-                    search_words.Timer(),
-                    found,
+        seen.clear()
+        with _matchers(caplog) as matchers:
+            answers.append(
+                counting._search(
+                    reg, counting.VIEWERS["nobody"], counting.ACCESS["one corpus"], None
                 )
-        assert sum(f"original, plain FROM {search_words.WORDS}" in sql for sql in seen) == reads
-        assert all(row["words"] for row in rows.values())
+            )
+        assert matchers == ["memory reason=exact"]
+        reads = [sql for sql in seen if f"original, plain FROM {search_words.WORDS}" in sql]
+        # In the same small batches as without a copy: PostgreSQL plans a large one badly.
+        assert bool(reads) == (most < cost)
+        assert all(sql.count("dec_") <= 10 for sql in reads)
+    assert answers[0] == answers[1]
+    assert answers[0][0]
 
 
 def test_random_words_ties_and_edits(reg):
