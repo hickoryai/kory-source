@@ -353,8 +353,12 @@ class _ImportResponse(JSONResponse):
             if sender is not None:
                 sender.cancel()
             # The delivery thread returns the claim after its transaction exits.
-            with CancelScope(shield=True), suppress(Exception, asyncio.CancelledError):
-                await asyncio.shield(delivery)
+            with CancelScope(shield=True):
+                while not delivery.done():
+                    with suppress(Exception, asyncio.CancelledError):
+                        await asyncio.shield(delivery)
+                with suppress(asyncio.CancelledError):
+                    delivery.exception()
             raise
         except Exception as exc:
             if started:

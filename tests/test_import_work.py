@@ -711,11 +711,22 @@ async def test_import_returns_claim_if_headers_fail_before_prompt(queue, monkeyp
     assert (row["state"], row["attempt"]) == ("pending", 0)
 
 
-async def test_cancelling_import_request_at_headers_returns_the_claim(queue):
+async def test_cancelling_import_request_twice_waits_for_claim_cleanup(queue, monkeypatch):
     store, _ = queue
     work_id = enqueue(queue)
     response = routes._ImportResponse(store, store.claim())
     reached_headers = asyncio.Event()
+    cleaning_up = asyncio.Event()
+    finish_cleanup = threading.Event()
+    loop = asyncio.get_running_loop()
+    hand_back = store.hand_back
+
+    def paused_hand_back(wire_id):
+        loop.call_soon_threadsafe(cleaning_up.set)
+        assert finish_cleanup.wait(timeout=5), "test never released the claim cleanup"
+        hand_back(wire_id)
+
+    monkeypatch.setattr(store, "hand_back", paused_hand_back)
 
     async def send(message):
         assert message["type"] == "http.response.start"
@@ -725,8 +736,13 @@ async def test_cancelling_import_request_at_headers_returns_the_claim(queue):
     task = asyncio.create_task(response({"type": "http"}, None, send))
     try:
         await asyncio.wait_for(reached_headers.wait(), timeout=3)
-    finally:
         task.cancel()
+        await asyncio.wait_for(cleaning_up.wait(), timeout=3)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        finish_cleanup.set()
         with pytest.raises(asyncio.CancelledError):
             await task
     row = store.get(work_id)
