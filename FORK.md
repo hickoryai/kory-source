@@ -1353,6 +1353,8 @@ unreviewed.
   the copy, its change log and the process that builds it.
 - `migrations.py` creates the PostgreSQL part. `search_words.py` asks for the matches
   and prunes the log. `registry/__init__.py` starts and stops the copy.
+- The copy also gives the words of the best matches (HAI-16782). `search_words.py` reads
+  only titles and plain texts for them.
 
 ## Side reads in wide decision searches (HAI-16745)
 

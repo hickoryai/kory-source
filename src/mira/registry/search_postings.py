@@ -37,7 +37,7 @@ import uuid
 import weakref
 from array import array
 from bisect import bisect_left
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, NamedTuple
@@ -71,6 +71,16 @@ BUILD_SECONDS = 1800.0
 KEEP_CHANGES_SECONDS = 24 * 3600.0
 _KEEP_COPIES_SECONDS = 30 * 24 * 3600.0
 _PRUNE_BATCH = 5000
+# Bytes of postings that one search may go through for the words of its matches, in all its
+# reads together. A query word of one letter can start thousands of words, and a search that
+# has to look further reads several times. The index rows then take less of this process's
+# time, which all its requests share. 4 MiB take about 60 ms, and 1,000 matches of a topic of
+# 25 ordinary words are under 1 MiB.
+MAX_READ = 4 * _MIB
+# What finding one word costs besides, and looking for one decision in the bits of a common
+# word, in the same measure.
+_WORD_COST = 200
+_PROBE_COST = 4
 # The builder works this long, then sleeps as long.
 _SLICE = 0.005
 _WORD = re.compile(r"[a-z0-9]+")
@@ -131,6 +141,30 @@ class Found(NamedTuple):
     ids: list[str]
     hits: list[int]
     counted: int
+    # What these were counted in, and the decisions that it has no current words of. Both
+    # hold for the whole snapshot that the search reads.
+    copy: Copy
+    changed: frozenset[str]
+    # Those of ``ids`` that were counted in the copy, by their number in it.
+    numbers: dict[int, str]
+
+    def cost(self, stems: Sequence[str], count: int) -> int:
+        """What ``words`` costs for ``count`` decisions. A search may spend ``MAX_READ``."""
+        return self.copy._cost(stems, count)
+
+    def words(
+        self, stems: Sequence[str], ids: Sequence[str], check: Callable[[], None]
+    ) -> dict[str, list[str]]:
+        """The words of each decision that start with a stem.
+
+        Leaves out the decisions whose words have to be read from the index rows. Look at
+        ``cost`` first.
+        """
+        wanted = set(ids) - self.changed
+        known = {n: i for n, i in self.numbers.items() if i in wanted}
+        # A second, wider search in the database finds others.
+        known |= self.copy._numbers(wanted.difference(known.values()))
+        return self.copy._words_of(stems, known, check)
 
 
 class Copy:
@@ -170,15 +204,28 @@ class Copy:
         start = self._id_text
         return self._map[start + self._id_ends[n] : start + self._id_ends[n + 1]]
 
-    def _holders(self, stem: str, check: Callable[[], None]) -> int:
-        """The decisions with a word that starts with ``stem``, one bit each."""
+    def _range(self, stem: str) -> range:
+        """The numbers of the words that start with ``stem``."""
         first = stem.encode()
         words = range(self.words)
         low = bisect_left(words, first, key=self._word)
         # "{" is the byte after "z".
-        high = bisect_left(words, first + b"{", lo=low, key=self._word)
+        return range(low, bisect_left(words, first + b"{", lo=low, key=self._word))
+
+    def _cost(self, stems: Sequence[str], count: int) -> int:
+        """About how many bytes ``_words_of`` goes through for ``count`` decisions."""
+        cost, bits = 0, max((self.decisions + 7) // 8, 1)
+        for words in map(self._range, stems):
+            size = (self._postings[words.stop] & ~1) - (self._postings[words.start] & ~1)
+            # No more of them than this are common words, which are looked at per decision.
+            common = min(size // bits, len(words))
+            cost += size + len(words) * _WORD_COST + common * count * _PROBE_COST
+        return cost
+
+    def _holders(self, stem: str, check: Callable[[], None]) -> int:
+        """The decisions with a word that starts with ``stem``, one bit each."""
         found, few = 0, bytearray((self.decisions + 7) // 8)
-        for n in range(low, high):
+        for n in self._range(stem):
             check()
             start, end = self._postings[n], self._postings[n + 1] & ~1
             held = self._map[start & ~1 : end]
@@ -189,14 +236,42 @@ class Copy:
                     few[i >> 3] |= 1 << (i & 7)
         return found | int.from_bytes(few, "little")
 
+    def _numbers(self, ids: Iterable[str]) -> dict[int, str]:
+        """Those ``ids`` that the copy has, by their number in it."""
+        found = {}
+        for object_id in ids:
+            wanted = object_id.encode()
+            n = bisect_left(self._id_order, wanted, key=self._id)
+            if n < self.decisions and self._id(self._id_order[n]) == wanted:
+                found[self._id_order[n]] = object_id
+        return found
+
     def _known(self, ids: Sequence[str]) -> int:
         """The bits of those ``ids`` that the copy has."""
         found = 0
-        for wanted in map(str.encode, ids):
-            n = bisect_left(self._id_order, wanted, key=self._id)
-            if n < self.decisions and self._id(self._id_order[n]) == wanted:
-                found |= 1 << self._id_order[n]
+        for n in self._numbers(ids):
+            found |= 1 << n
         return found
+
+    def _words_of(
+        self, stems: Sequence[str], numbers: dict[int, str], check: Callable[[], None]
+    ) -> dict[str, list[str]]:
+        """The words that start with a stem, for each decision in ``numbers``."""
+        out: dict[str, list[str]] = {object_id: [] for object_id in numbers.values()}
+        # One stem can start another, and a word counts once.
+        for n in sorted({n for stem in stems for n in self._range(stem)}):
+            check()
+            start, end = self._postings[n], self._postings[n + 1] & ~1
+            held = self._map[start & ~1 : end]
+            if start & 1:
+                having = [i for i in numbers if held[i >> 3] >> (i & 7) & 1]
+            else:
+                having = list(numbers.keys() & array("I", held))
+            if having:
+                word = self._word(n).decode()
+                for i in having:
+                    out[numbers[i]].append(word)
+        return out
 
     def best(
         self,
@@ -234,6 +309,7 @@ class Copy:
             fresh.setdefault(count, []).append(object_id)
         ids: list[str] = []
         hits: list[int] = []
+        numbers: dict[int, str] = {}
         counted = 0
         for count in sorted((groups.keys() | fresh.keys()) - {0}, reverse=True):
             held = groups.get(count, 0)
@@ -244,9 +320,11 @@ class Copy:
                 return None
             check()
             ids += fresh.get(count, ())
-            ids += (self._id(n).decode() for n in _bits(held))
+            here = {n: self._id(n).decode() for n in _bits(held)}
+            ids += here.values()
+            numbers |= here
             hits += [count] * (len(ids) - len(hits))
-        return Found(ids, hits, counted)
+        return Found(ids, hits, counted, self, frozenset(changed), numbers)
 
     def check(self, db: Any) -> tuple[str, list[str]]:
         """Why this copy cannot answer in ``db``'s snapshot, or "" and what changed since."""
