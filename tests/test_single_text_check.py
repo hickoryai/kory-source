@@ -77,6 +77,7 @@ def finish(
     settlements=None,
     actor=AGENT,
     evidence=FRESH,
+    access=READS,
     prompt=None,
 ):
     [item] = page["pending_work"]
@@ -107,7 +108,7 @@ def finish(
         },
         actor,
         evidence,
-        READS,
+        access,
     )
 
 

@@ -2204,8 +2204,15 @@ def test_authenticated_text_checks_use_client_work(env, text_registry, kind):
         assert client.get(f"/api/reviews/{job}", headers=_auth()).status_code == 404
         answer = _answer_text(item, unworded, clause=_TEXT_RULE)
         done = _work_text(client, tok, evidence, job, [answer])["structuredContent"]
-        # The kept answer ends the same check at once. The owner's own agent is quoted the words.
-        own = _submit_text(client, _text_token(evidence), evidence, kind)
+        # The kept answer ends the same check at once.
+        again = _submit_text(client, tok, evidence, kind)
+        assert (again["state"], again["pending_work"]) == ("succeeded", [])
+        # A token that names the owner may read more, so it judges for itself. It is quoted
+        # the words.
+        own_token = _text_token(evidence)
+        own = _submit_text(client, own_token, evidence, kind)
+        assert own["pending_work"][0]["prompt"] == item["prompt"]
+        own = _work_text(client, own_token, evidence, own["id"], [answer])["structuredContent"]
         assert (own["state"], own["pending_work"]) == ("succeeded", [])
         quoted = own["decision_check"]["contradictions"]
         assert [hit["decision_clause"] for hit in quoted] == [_TEXT_RULE] * 2
