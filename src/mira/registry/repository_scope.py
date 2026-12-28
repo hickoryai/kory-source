@@ -133,7 +133,14 @@ def visible_sql(alias: str = "") -> tuple[str, list[Any]]:
         )
         for candidate in keys:
             params.extend((len(candidate), candidate))
-    return f"({p}scope = 'org' OR (" + " AND ".join(conditions) + "))", params
+    # Most records are in no such repository. One test clears them, however many
+    # there are: LOWER is most of what counting a wide search's scope costs.
+    slugs = sorted({key.slug for key in disabled})
+    elsewhere = f"LOWER({p}repo) NOT IN ({', '.join('?' for _ in slugs)})"
+    return (
+        f"({p}scope = 'org' OR {elsewhere} OR (" + " AND ".join(conditions) + "))",
+        [*slugs, *params],
+    )
 
 
 def bind_record(obj: dict[str, Any]) -> None:

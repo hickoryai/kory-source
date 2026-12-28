@@ -1333,6 +1333,13 @@ unreviewed.
 - `migrations.py` creates the PostgreSQL part. `search_words.py` asks for the matches
   and prunes the log. `registry/__init__.py` starts and stops the copy.
 
+## Side reads in wide decision searches (HAI-16745)
+
+- `src/mira/registry/side_reads.py` (new): reads of a search's own snapshot on other
+  pooled connections. `db.py` shares the snapshot. `search_words.py` and
+  `readable_words.py` hand reads to it.
+- `repository_scope.py`: one test clears records of repositories that are not disabled.
+
 ## Roadmap child tickets (HAI-16592)
 
 A child of a linked ticket counts on that item.

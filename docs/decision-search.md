@@ -126,6 +126,22 @@ interrupt statements when the request budget expires. A timed-out read keeps
 its slot until the reader exits so retries cannot build up behind a slow query.
 Their replies are built on their own threads, not the shared pool.
 
+### Side reads
+
+A wide search checks its 1,000 best matches with statements that do not need each other's
+rows: the words that matched, and whether each kept answer about hidden words is still
+current. On PostgreSQL it runs them at the same time (`mira.registry.side_reads`): it hands
+the second half of the words and both halves of the check to other pooled read
+connections, and reads the first half of the words itself. All of them see the search's
+own snapshot, so the results are the same as from one connection. A server opens at
+most four more connections for this, and all its searches share them. A read
+that no thread has started when its result is wanted runs on the search's own connection,
+and so does one whose connection failed. In the log line `words` and `stamps` are then the
+time the search waited for them, not the time the statements took.
+
+The scope leaves out records of repositories that an administrator disabled. One test
+clears every record of other repositories, however many are disabled.
+
 ### Matching in memory
 
 Counting the matches of a topic of 20 words reads most of the word index. On Postgres

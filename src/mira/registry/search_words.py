@@ -42,6 +42,7 @@ import re
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import closing, contextmanager
+from functools import partial
 from heapq import nsmallest
 from itertools import islice
 from typing import Any
@@ -49,6 +50,7 @@ from typing import Any
 from mira.registry import search_postings as _postings
 from mira.registry import wording as _wording
 from mira.registry.search_rank import Stems
+from mira.registry.side_reads import SideReads
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +101,8 @@ _READ_AHEAD = 5
 _READ_AHEAD_FEW_HIDDEN = 2
 _FEW_HIDDEN = 0.2
 _CHUNK = 50
+# Decisions whose words are read per statement.
+_DETAILS = 500
 # Decisions reindexed per statement batch, and index rows per INSERT.
 _BATCH = 100
 _ROWS_PER_INSERT = 400
@@ -436,6 +440,7 @@ def candidates(
     total: int = 0,
     hidden: int = 0,
     recount: Recount | None = None,
+    ahead: Callable[[list[str], SideReads], None] | None = None,
     timer: Timer | None = None,
 ) -> list[dict]:
     """The best-matching decisions in scope, with the words that matched.
@@ -453,7 +458,8 @@ def candidates(
 
     ``recount`` takes such rows and returns them with only the words the viewer
     may read, for text in which someone else's words are hidden. The cut to
-    ``cap`` counts what it returns.
+    ``cap`` counts what it returns. ``ahead`` is told which decisions ``recount``
+    gets next, before their words are read, so that it can begin.
     """
     if not terms:
         return []
@@ -463,19 +469,23 @@ def candidates(
     exact = readable == EVERYTHING and recount is None
     stems = Stems([term[:MAX_WORD] for term in terms])
     hits: dict[str, int] = {}
+    side = SideReads(db)
     # On the same data MySQL took about twice as long this way and SQLite slightly longer.
     indexed = _indexed_decisions(db) if db.postgres and total > 0 else 0
     wide = indexed > 0 and total * 2 >= indexed
-    ahead = 1 if exact else _READ_AHEAD
+    times = 1 if exact else _READ_AHEAD
     if wide and hidden <= total * _FEW_HIDDEN:
-        ahead = min(ahead, _READ_AHEAD_FEW_HIDDEN)
-    first = ahead * cap
+        times = min(times, _READ_AHEAD_FEW_HIDDEN)
+    first = times * cap
     # The wide read counts every indexed decision, so allow for those the scope drops.
     inner = max(first, -(-first * indexed // total)) if wide else first
 
     def read(rows: Sequence[Sequence[Any]]) -> list[dict]:
+        ids = [r[0] for r in rows]
+        if ahead is not None:
+            ahead(ids, side)
         with timer.part("words"):
-            found = list(_details(db, [r[0] for r in rows], terms, test).values())
+            found = list(_details(side, ids, terms, test).values())
         if exact:
             return [{**f, "hits": hits[f["id"]]} for f in found]
         return recounted(found, stems, recount)
@@ -568,43 +578,55 @@ def _indexed_decisions(db: Any) -> int:
     return int(count)
 
 
-def _details(db: Any, ids: Sequence[str], terms: Sequence[str], test: tuple) -> dict[str, dict]:
-    """Each decision's tie-break fields and its readable words that match a stem."""
+def _details(
+    side: SideReads, ids: Sequence[str], terms: Sequence[str], test: tuple
+) -> dict[str, dict]:
+    """Each decision's tie-break fields and its readable words that match a stem.
+
+    Every batch after the first may be read at the same time as the first.
+    """
+    batches = [list(ids[at : at + _DETAILS]) for at in range(0, len(ids), _DETAILS)]
+    later = [side.begin(partial(_batch, ids=b, terms=terms, test=test)) for b in batches[1:]]
+    found = _batch(side.db, batches[0], terms, test) if batches else {}
+    for result in later:
+        found |= result()
+    return found
+
+
+def _batch(db: Any, ids: list[str], terms: Sequence[str], test: tuple) -> dict[str, dict]:
     readable, readable_params = test
     found: dict[str, dict] = {}
     ranges = " OR ".join("(word >= ? AND word <= ?)" for _ in terms)
     range_params = [v for term in terms for v in word_range(term)]
-    for start in range(0, len(ids), 500):
-        batch = list(ids[start : start + 500])
-        listed, bound = _wording._id_list(batch)
-        for rid, may_read, a_kind, tier, confidence, created_at in db.execute(
-            f"SELECT id, CASE WHEN {readable} THEN 1 ELSE 0 END, author_kind, "  # noqa: S608
-            f"authority_tier, confidence, created_at FROM registry_decisions WHERE id IN ({listed})",
-            [*readable_params, *bound],
-        ):
-            found[rid] = {
-                "id": rid,
-                "readable": bool(may_read),
-                "person": a_kind == "human" and tier == "explicit_human",
-                "confidence": float(confidence or 0),
-                "created_at": float(created_at or 0),
-                "title_words": [],
-                "words": [],
-            }
-        for object_id, word, original, plain in db.execute(
-            f"SELECT object_id, word, original, plain FROM {WORDS} "  # noqa: S608
-            f"WHERE object_id IN ({listed}) AND ({ranges})",
-            [*bound, *range_params],
-        ):
-            row = found.get(object_id)
-            if row is None:
-                continue
-            original = int(original) if row["readable"] else 0
-            plain = int(plain)
-            if original or plain:
-                row["words"].append(word)
-            if original == 2 or plain == 2:
-                row["title_words"].append(word)
+    listed, bound = _wording._id_list(ids)
+    for rid, may_read, a_kind, tier, confidence, created_at in db.execute(
+        f"SELECT id, CASE WHEN {readable} THEN 1 ELSE 0 END, author_kind, "  # noqa: S608
+        f"authority_tier, confidence, created_at FROM registry_decisions WHERE id IN ({listed})",
+        [*readable_params, *bound],
+    ):
+        found[rid] = {
+            "id": rid,
+            "readable": bool(may_read),
+            "person": a_kind == "human" and tier == "explicit_human",
+            "confidence": float(confidence or 0),
+            "created_at": float(created_at or 0),
+            "title_words": [],
+            "words": [],
+        }
+    for object_id, word, original, plain in db.execute(
+        f"SELECT object_id, word, original, plain FROM {WORDS} "  # noqa: S608
+        f"WHERE object_id IN ({listed}) AND ({ranges})",
+        [*bound, *range_params],
+    ):
+        row = found.get(object_id)
+        if row is None:
+            continue
+        original = int(original) if row["readable"] else 0
+        plain = int(plain)
+        if original or plain:
+            row["words"].append(word)
+        if original == 2 or plain == 2:
+            row["title_words"].append(word)
     return found
 
 

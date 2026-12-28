@@ -32,11 +32,13 @@ import threading
 import time
 import weakref
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from functools import partial
 from typing import Any
 
 from mira.registry import wording as _wording
 from mira.registry.search_words import Timer
+from mira.registry.side_reads import SideReads
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +51,9 @@ _WORD = re.compile(r"[a-z0-9]+")
 KEPT_SHARED = 300_000
 KEPT_OWN = 20_000
 _WARM_BATCH = 250
+# A search that checks at least this many decisions reads their stamps beside other rows,
+# in two halves. For fewer that takes longer than it saves.
+_AHEAD_MIN = 200
 
 # A decision's readable words: those in a title, and all of them.
 Words = tuple[str, str]
@@ -94,6 +99,33 @@ class Reader:
         self.runs = runs or _wording.hand_index(db, viewer)
         self.mark = self.runs.mark
         self.timer = Timer()
+        # Decisions whose stamps are being read for the next ``words``, and how to get them.
+        self._ahead: tuple[frozenset[str], list[Callable[[], dict[str, tuple]]]] | None = None
+
+    def ahead(self, ids: list[str], side: SideReads) -> None:
+        """Begin to read the stamps that ``words`` needs for ``ids``, in the open snapshot.
+
+        The caller reads other rows of the same decisions meanwhile.
+        """
+        self._ahead = None
+        if len(ids) < _AHEAD_MIN or not self.db.postgres:
+            return
+        middle = len(ids) // 2
+        halves = [ids[:middle], ids[middle:]]
+        self._ahead = (
+            frozenset(ids),
+            [side.begin(partial(_wording.text_stamps, ids=half)) for half in halves],
+        )
+
+    def _stamps(self, ids: list[str]) -> dict[str, tuple]:
+        """``wording.text_stamps`` of ``ids``, from ``ahead`` if it was given them."""
+        begun, self._ahead = self._ahead, None
+        if begun is None or not begun[0].issuperset(ids):
+            return _wording.text_stamps(self.db, ids)
+        stamps: dict[str, tuple] = {}
+        for result in begun[1]:
+            stamps |= result()
+        return stamps
 
     def recount(self, rows: list[dict]) -> list[dict]:
         """``search_words`` candidates with only the words this reader may read."""
@@ -117,7 +149,7 @@ class Reader:
         # Before any text is read: a write in between leaves the answer an old
         # stamp, so the next search reads the record again.
         with self.timer.part("stamps"):
-            stamps = _wording.text_stamps(self.db, ids)
+            stamps = self._stamps(ids)
         nobody = _wording.Redactor(self.db, _wording.NOBODY, index=self.runs.for_nobody())
         with _LOCK:
             kept = _KEPT.setdefault(self._key(), _Kept())

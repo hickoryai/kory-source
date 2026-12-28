@@ -8,14 +8,16 @@ is a leak. Every person and phrase here is synthetic.
 from __future__ import annotations
 
 import random
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from types import SimpleNamespace
 
 import pytest
 
-from mira.registry import Actor, readable_words, search_rank, search_words, wording
-from mira.registry.db import RegistryDB
+from mira.registry import Actor, readable_words, search_rank, search_words, side_reads, wording
+from mira.registry.db import DecisionSearchTimeout, RegistryDB
 from mira.registry.prompt import search_approved
 from mira.registry.question_judgments import COUNTED
 from mira.registry.review_decisions import _DecisionReads
@@ -835,3 +837,113 @@ def test_a_reviews_judge_keeps_its_rows_and_order(make):
     # The prompt's search needs every word, so it finds none, as before.
     assert judged(reg, "gauge zeppelin") == (["Gauge B", "Gauge C", "Gauge A"], [])
     assert judged(reg, "gauge") == (["Gauge C", "Gauge B", "Gauge A"],) * 2
+
+
+@pytest.fixture
+def wide(make, monkeypatch):
+    """A registry whose searches make side reads, however few decisions match."""
+    reg = make([("Gauge B", "So {said}."), ("Gauge A", "Plain."), *FILLER])
+    if not reg.db.postgres:
+        pytest.skip("only PostgreSQL shares snapshots")
+    monkeypatch.setattr(readable_words, "_AHEAD_MIN", 1)
+    monkeypatch.setattr(search_words, "_DETAILS", 40)
+    return reg
+
+
+def answers(reg: Registry) -> dict:
+    return {
+        (query, name): ranked(reg, query, viewer, limit=50)
+        for query in ("gauge zeppelin", "filler gauge")
+        for name, viewer in READERS.items()
+    }
+
+
+def test_a_wide_search_reads_stamps_and_words_at_the_same_time(wide, monkeypatch):
+    """HAI-16745: one after the other, they took half of a wide search."""
+    monkeypatch.setattr(readable_words, "_AHEAD_MIN", 10_000)
+    monkeypatch.setattr(search_words, "_DETAILS", 10_000)
+    expected = answers(wide)
+    monkeypatch.setattr(readable_words, "_AHEAD_MIN", 100)
+    monkeypatch.setattr(search_words, "_DETAILS", 100)
+    batch, stamps = search_words._batch, wording.text_stamps
+    # Two halves of the stamps and the first words: each waits until all three have begun.
+    together, stamped, own = threading.Barrier(3, timeout=20), [], []
+
+    def text_stamps(db, ids):
+        if len(stamped) < 2:
+            stamped.append(db)
+            together.wait()
+        return stamps(db, ids)
+
+    def words(db, *args, **options):
+        if not own:
+            own.append(db)
+            together.wait()
+        return batch(db, *args, **options)
+
+    monkeypatch.setattr(wording, "text_stamps", text_stamps)
+    monkeypatch.setattr(search_words, "_batch", words)
+    assert ranked(wide, "filler gauge", OTHER, limit=50) == expected["filler gauge", "someone else"]
+    assert len({id(db) for db in (*stamped, *own)}) == 3
+    assert answers(wide) == expected
+
+
+def test_side_reads_see_the_searchs_own_snapshot(wide):
+    """A save between two reads must not give an old answer a new stamp."""
+
+    def bodies(db):
+        return db.execute("SELECT id, body FROM registry_decisions ORDER BY id")
+
+    with wide.db.reader(deadline=time.monotonic() + 30) as db, db.transaction(snapshot=True):
+        ids = [row[0] for row in bodies(db)]
+        before = bodies(db), wording.text_stamps(db, ids)
+        side = side_reads.SideReads(db)
+        used, began, go = [], threading.Event(), threading.Event()
+
+        def read(other):
+            used.append(other)
+            began.set()
+            assert go.wait(20)
+            return bodies(other), wording.text_stamps(other, ids)
+
+        result = side.begin(read)
+        assert began.wait(20)
+        wide.db.execute("UPDATE registry_decisions SET body = 'New.' WHERE title = 'Gauge B'")
+        go.set()
+        assert result() == before
+        assert used != [db]
+    assert wording.text_stamps(wide.db, ids) != before[1]
+
+
+@pytest.mark.parametrize("trouble", ["no connection", "no thread"])
+def test_a_search_answers_when_side_reads_cannot_run(wide, monkeypatch, trouble):
+    expected = answers(wide)
+    if trouble == "no connection":
+
+        def refused(self):
+            def beside():
+                raise OSError("too many connections")
+
+            return beside
+
+        monkeypatch.setattr(RegistryDB, "share_snapshot", refused)
+        assert answers(wide) == expected
+        return
+    with ThreadPoolExecutor(1) as busy:
+        done = threading.Event()
+        busy.submit(done.wait, 60)
+        monkeypatch.setattr(side_reads, "_pool", busy)
+        try:
+            assert answers(wide) == expected
+        finally:
+            done.set()
+
+
+def test_a_side_read_past_the_deadline_ends_the_search(wide):
+    def late(db):
+        raise DecisionSearchTimeout()
+
+    with wide.db.reader(deadline=time.monotonic() + 30) as db, db.transaction(snapshot=True):
+        result = side_reads.SideReads(db).begin(late)
+        with pytest.raises(DecisionSearchTimeout):
+            result()

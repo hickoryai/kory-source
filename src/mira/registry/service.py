@@ -5650,6 +5650,7 @@ class Registry:
             total=total,
             hidden=hidden,
             recount=reader.recount if reader else None,
+            ahead=reader.ahead if reader else None,
             timer=timer,
         )
         timer.mark("candidates")
