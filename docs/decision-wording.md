@@ -96,13 +96,15 @@ Bot text and plain text are scrubbed of three kinds of passage:
 
 The six-word runs live in one in-memory index per database, shared by every
 reader. Before any text is scrubbed, a reader checks a one-row stamp of the
-hand rows: count, newest `updated_at`, and the total text length, or on
+hand rows. It holds the row count and the newest `updated_at`. On SQLite and
+MySQL it also holds the total length of the texts, typists and kinds, and on
 PostgreSQL the stored row versions. When the stamp has changed, the reader
 compares each hand row's signature (typist, kind, `updated_at`, and the length
 of each text) and reads again only the rows whose signature changed. What this
 can miss is in [decision-search.md](decision-search.md#words-a-reader-may-not-see).
-The index is built at startup. Once it is four minutes old, a read on the
-registry's shared connection starts a background pass. The pass
+The index is built at startup. While it is at least four but not yet five
+minutes old, a read on the registry's shared connection starts a background
+pass. The pass
 reads every hand row again, but works out word runs only for rows whose content
 differs. Building every run again kept the interpreter busy long enough to delay
 each search on the server. A reader waits for the pass only when the index is

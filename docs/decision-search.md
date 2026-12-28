@@ -231,8 +231,7 @@ Each read first runs a quick check of whether the index of private wording is cu
 
 - **SQLite and MySQL** compare the number of private rows, their newest write time and the
   total length of their texts, typists and kinds. SQLite counts characters and MySQL counts
-  bytes. An edit that changes none of the three is not noticed until a later write moves
-  the check or a full read runs.
+  bytes. The quick check misses an edit that leaves all three values unchanged.
 - **PostgreSQL** would unpack every text to count its characters, so it compares the number
   of rows, the newest write time and the stored versions of the rows. Every write to a row
   makes a new version, so every edit is noticed.
@@ -246,10 +245,10 @@ for the next full read, which compares the texts themselves.
 
 No timer starts a full read. The first read that finds the index 5 minutes old or older
 (`_INDEX_TTL`) does the full read before it answers, so that read already sees the edit.
-Reads that arrive meanwhile wait for it or do their own. From 4 minutes
-(`_INDEX_REFRESH`), a read on the registry's shared connection starts the full read in the
-background and answers from the index as it is. Searches use other connections and do not
-start it early.
+Reads that arrive meanwhile wait for it or do their own. While
+the index is at least 4 minutes old (`_INDEX_REFRESH`) but not yet 5, a read on the
+registry's shared connection starts the full read in the background and answers without
+waiting for it. Searches use other connections and do not start it early.
 
 A server keeps at most `KEPT_SHARED` shared answers, the most recently used. On PostgreSQL a
 search uses a current shared answer without reading the decision's texts. It reads them
