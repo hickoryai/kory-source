@@ -5,6 +5,15 @@
 !pyproject.toml
 !README.md
 !LICENSE
+!bundled/
+bundled/*
+!bundled/kory/
+bundled/kory/*
+!bundled/kory/manifest.json
+!bundled/kory/kory-x86_64-unknown-linux-gnu.xz
+!scripts/
+scripts/*
+!scripts/bundled_kory.py
 !src/
 src/*
 !src/mira/

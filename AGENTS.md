@@ -57,7 +57,9 @@ Stop and report instead of working around any of these:
 Use `--image-in-ci` only where no container runtime is available; the pull
 request's "Reviewer image" check must then pass before merge.
 
-The bundled reviewer programs and agent packages have no version in this
+The `kory` executable is kept in `bundled/kory` and changes only when someone
+replaces it (README, "The bundled Kory executable"). The other bundled agent
+packages have no version in this
 repository. Every release resolves the newest of each when it builds, and the
 release notes list them. To hold back a broken upstream for one release, run
 the Release workflow from the version tag with `overrides`; do not add a

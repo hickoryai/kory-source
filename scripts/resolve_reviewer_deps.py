@@ -4,10 +4,10 @@
     python3 scripts/resolve_reviewer_deps.py --output manifest.json
     python3 scripts/resolve_reviewer_deps.py --markdown manifest.json
 
-No version of these is written in the repository. Each release resolves:
+The agent CLI, which also carries the ACP session router, is the executable in
+``bundled/kory``; its source commit is read from the manifest there. No version
+of the rest is written in the repository. Each release resolves:
 
-* the newest commit on the main branch of the agent CLI, which also carries
-  the ACP session router (``git ls-remote``);
 * the newest published version of each agent package (the npm registry's
   ``latest`` tag);
 * the current digest of each base image tag (the registry's manifest digest).
@@ -20,10 +20,9 @@ changelog table are printed from it with ``--markdown``.
 
 ``--override name=value`` pins one entry instead of resolving it, for a
 release that must hold back a broken upstream. The manifest lists every
-override, so a pinned build is visible. Names: ``agent_cli``,
-a package name, or ``image.<key>``.
+override, so a pinned build is visible. Names: a package name or
+``image.<key>``.
 
-The repository location comes from ``AGENT_CLI_REPO``.
 Only public, read-only requests are made. Standard library only.
 """
 
@@ -31,16 +30,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
-import subprocess
 import sys
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
-AGENT_CLI_REPO = os.environ.get("AGENT_CLI_REPO", "https://github.com/hickoryai/kory-cli")
-BRANCH = "main"
+BUNDLED_CLI = Path(__file__).resolve().parents[1] / "bundled" / "kory" / "manifest.json"
 # Package, then the Dockerfile build argument that takes its version.
 PACKAGES = {
     "@openai/codex": "CODEX_VERSION",
@@ -53,7 +49,6 @@ IMAGE_ARGS = {
     "node_ui": "NODE_UI_IMAGE",
     "node": "NODE_IMAGE",
     "python": "PYTHON_IMAGE",
-    "rust": "RUST_IMAGE",
 }
 _SHA = re.compile(r"[0-9a-f]{40}")
 _VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?")
@@ -92,20 +87,14 @@ def dockerfile_images(dockerfile: Path) -> dict[str, str]:
     return images
 
 
-def main_revision(repo: str) -> str:
+def bundled_cli_revision() -> str:
+    """The source commit of the Kory executable kept in this repository."""
     try:
-        done = subprocess.run(  # noqa: S603
-            ["git", "ls-remote", "--exit-code", repo, f"refs/heads/{BRANCH}"],  # noqa: S607
-            capture_output=True,
-            text=True,
-            timeout=_TIMEOUT,
-            check=True,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise ResolveError(f"cannot read {BRANCH} of {repo}: {exc}") from exc
-    revision = done.stdout.split()[0] if done.stdout.split() else ""
-    if not _SHA.fullmatch(revision):
-        raise ResolveError(f"{repo} returned no commit for {BRANCH}")
+        revision = json.loads(BUNDLED_CLI.read_text(encoding="utf-8"))["commit"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ResolveError(f"cannot read the bundled agent CLI's manifest: {exc!r}") from exc
+    if not isinstance(revision, str) or not _SHA.fullmatch(revision):
+        raise ResolveError("the bundled agent CLI's manifest has no usable commit")
     return revision
 
 
@@ -150,9 +139,7 @@ def image_digest(reference: str) -> str:
 
 
 def _check_override(name: str, value: str) -> None:
-    if name == "agent_cli":
-        ok = _SHA.fullmatch(value)
-    elif name in PACKAGES:
+    if name in PACKAGES:
         ok = _VERSION.fullmatch(value)
     elif name.startswith("image.") and name[6:] in IMAGE_ARGS:
         ok = "@" in value and _DIGEST.fullmatch(value.rsplit("@", 1)[1])
@@ -167,7 +154,7 @@ def resolve(dockerfile: Path, overrides: dict[str, str]) -> dict:
         _check_override(name, value)
     images = dockerfile_images(dockerfile)
     return {
-        "agent_cli": overrides.get("agent_cli") or main_revision(AGENT_CLI_REPO),
+        "agent_cli": bundled_cli_revision(),
         "packages": {name: overrides.get(name) or newest_package(name) for name in PACKAGES},
         "images": {
             key: overrides.get(f"image.{key}") or image_digest(tag) for key, tag in images.items()
@@ -189,7 +176,8 @@ def build_args(manifest: dict) -> list[str]:
 
 def markdown(manifest: dict) -> str:
     pinned = set(manifest.get("overrides") or ())
-    rows = [("Agent CLI and session router (main)", manifest["agent_cli"], "agent_cli")]
+    label = "Agent CLI and session router (from this repository)"
+    rows = [(label, manifest["agent_cli"], "agent_cli")]
     rows += [(name, manifest["packages"][name], name) for name in PACKAGES]
     rows += [(f"Base image `{key}`", manifest["images"][key], f"image.{key}") for key in IMAGE_ARGS]
     lines = ["| Bundled dependency | Resolved | Pinned by override |", "| --- | --- | --- |"]

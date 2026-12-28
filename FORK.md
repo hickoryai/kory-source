@@ -666,13 +666,15 @@ Fork-owned files:
 - `src/mira/auto_review/worker.py` (the completion seam, the worker id, and
   `start_local_reviewer`) and `src/mira/auto_review/runner.py` (starts and
   stops it with the executor);
-- `Dockerfile`, `scripts/resolve_reviewer_deps.py`,
+- `Dockerfile`, `bundled/kory/` and `scripts/bundled_kory.py` (the agent CLI
+  executable), `scripts/resolve_reviewer_deps.py`,
   `scripts/build_reviewer_image.sh`, `scripts/smoke_reviewer_image.sh`,
   `scripts/update_dependencies.sh`, `scripts/audit_public_image.py` (the
   reviewed-string exception for the two rebuilt programs), and the release
   and reviewer-image workflows;
 - `tests/test_local_reviewer.py`, `tests/smoke/local_reviewer_smoke.py`,
-  `tests/fixtures/local_reviewer/stub_router.py`, and additions to
+  `tests/fixtures/local_reviewer/stub_router.py`, `tests/test_bundled_kory.py`,
+  and additions to
   `tests/test_public_image.py`.
 
 `src/mira/platforms/server.py` and `src/mira/core/engine.py` are unchanged.

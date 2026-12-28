@@ -253,7 +253,7 @@ copyright attribution and the public repository provenance labels. Known AWS
 documentation keys and two reviewed Debian libraries (exact path and SHA-256)
 have narrow exceptions; a changed library requires a fresh upstream review. The
 router, the agent CLI, the Node runtime and the bundled agents' native binaries
-are rebuilt or downloaded at their newest version for every release, so their
+are replaced with newer versions often, so their
 exception is by content instead: at each exact path, only that file's listed
 reviewed strings may match a pattern, and any other match fails. The strings
 are the names of an unrelated DNS library and its crates, the address the
@@ -453,9 +453,10 @@ prints the agent CLI commit (which carries the router), the agent package versio
 images the image was built from, and what each command answers to
 `--version`. The same values are image labels under `io.kory-source.dep.`.
 
-No bundled version is written in this repository. Every release resolves the
-newest main commit of the router and the agent CLI, the newest published
-version of each agent package, and the current digest of each base image
+The router and the agent CLI are one executable, kept in this repository under
+`bundled/kory` (see "The bundled Kory executable"). No other bundled version is
+written here. Every release resolves the newest published
+version of each agent package and the current digest of each base image
 (`scripts/resolve_reviewer_deps.py`), and lists them in the release notes. A
 release fails before it is pushed if any of those commands does not answer
 `--version` or the reviewer smoke test fails. Base image major lines are set
@@ -492,6 +493,33 @@ the model-call traces to distinguish queue delay, GitHub fetching, and model tim
 prompts and completions are not copied into the timing logs. Validate real queue
 and posting latency after rollout before increasing the limits further.
 
+### The bundled Kory executable
+
+`bundled/kory` holds the Linux x86-64 `kory` of one Kory App release, byte for
+byte. Tests and the image use this copy. They download no release and need no
+access to its source. It is compressed with xz, because GitHub refuses a file
+over 100 MiB. `manifest.json` records the release version, the source commit,
+and the size and SHA-256 of both the compressed and the unpacked file.
+
+`python3 scripts/bundled_kory.py check` verifies it. The same script unpacks it
+as an executable file, and only when every size and checksum matches. The
+source audit scans the unpacked bytes. An image with the reviewer programs can
+be built for x86-64 only.
+
+To replace it, download `kory-x86_64-unknown-linux-gnu.tar.bz2` and
+`release.json` from a Kory App release and run:
+
+```sh
+python3 scripts/bundled_kory.py pack kory-x86_64-unknown-linux-gnu.tar.bz2 release.json
+```
+
+Then run `python3 scripts/audit_public_image.py --source .` and review what the
+new executable contains. A push to a public repository publishes the file for
+good, so first get a maintainer with publishing authority to approve that exact
+executable on the record. Include `executable.sha256` from `bundled/kory/manifest.json`
+in the approval record. Each replacement requires its own approval and adds about
+50 MB to the repository's history.
+
 ### Building the image for another registry
 
 The build script takes the image tags as arguments, so the registry is part of
@@ -503,8 +531,8 @@ docker push registry.example.com/kory-source:1.2.3
 ```
 
 Pass several tags to name the same build more than once, for example a version
-and `latest`. `AGENT_CLI_REPO` fetches the agent CLI from another Git URL, such
-as a mirror; `REVIEWER_OVERRIDES` pins a component for one build (see the
+and `latest`. `REVIEWER_OVERRIDES` pins an
+agent package or a base image for one build (see the
 header of `scripts/build_reviewer_image.sh`). Nothing in the image names a
 registry: the database, the router configuration and every credential are
 supplied when the container starts.
