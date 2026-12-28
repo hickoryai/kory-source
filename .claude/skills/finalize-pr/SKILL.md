@@ -84,8 +84,10 @@ Each round:
    ```
 
 4. **Push the batch once**, after step 2 records the commit. Never push to get a review.
-5. **Post one PR-level summary** that starts with `🤖`. Do not reply inline. A kept
-   deviation names the finding, the code and the reason. Then request the re-review with
+5. **Post one PR-level summary** that starts with `🤖`. Do not reply inline. The
+   summary cites the first kept deviation. Each further one gets its own PR-level comment
+   that starts with `🤖`. Follow the citation rule under "Severities" in the
+   [gate reference](../ship-pr/references/kory-source-gate.md). Then request the re-review with
    Kory Source's `request_review` MCP tool or a separate PR comment that says only
    `@kory-source re-review`. Do not ask for another reviewer.
 6. **Wait with `<ship-pr>/scripts/wait-for-pr-feedback.sh <n>`** in the background. How to
