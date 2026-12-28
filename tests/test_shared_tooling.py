@@ -258,6 +258,14 @@ def test_installs_only_the_listed_files_and_a_second_run_changes_nothing(repo, i
     assert _snapshot(repo) == before
 
 
+def test_installed_skills_fit_the_consumer_limit(installed):
+    skills = sorted(installed.glob(".claude/skills/*/SKILL.md"))
+    assert skills
+    sizes = {skill.parent.name: len(skill.read_text(encoding="utf-8")) for skill in skills}
+    oversized = {name: size for name, size in sizes.items() if size > 20_000}
+    assert not oversized
+
+
 def test_keeps_a_repository_s_own_settings_and_rules(repo, installer):
     own_hook = {"type": "command", "command": "./own.sh"}
     ours = {"type": "command", "command": "python3 old/hooks/kory-source/hook.py Stop"}
