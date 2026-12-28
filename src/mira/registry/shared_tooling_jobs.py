@@ -31,8 +31,8 @@ from typing import Any
 
 import httpx
 
+from mira.registry.github_reader import GitReadError, Reader, default_reader
 from mira.registry.linear import DEFAULT_ENDPOINT, LinearError, LinearIssueCreator
-from mira.registry.repo_rules.mirror import Reader, RulesReadError, default_reader
 from mira.registry.ticket_evidence import LINEAR_ENDPOINT_ENV, EvidenceUnavailable
 
 logger = logging.getLogger(__name__)
@@ -119,7 +119,7 @@ def source_version(reader: Reader, repository: str) -> str:
                 return
             if entry.mode == "120000" and not copied:
                 # Reading it would follow the link out of this folder.
-                raise RulesReadError(f"{path} must be a file, not a link")
+                raise GitReadError(f"{path} must be a file, not a link")
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             text = reader.blob(repository, entry.sha)
             if entry.mode == "120000":
@@ -149,7 +149,7 @@ def source_version(reader: Reader, repository: str) -> str:
                 raise ValueError("a listed entry is missing")
             return state.source_digest(root, copy, entries)
         except (OSError, ValueError) as exc:
-            raise RulesReadError(f"the shared files are incomplete ({type(exc).__name__})") from exc
+            raise GitReadError(f"the shared files are incomplete ({type(exc).__name__})") from exc
 
 
 def installed_version(reader: Reader, repository: str) -> str:
@@ -292,7 +292,7 @@ class SharedToolingJobs:
         """``current`` or ``not_installed`` when a session has nothing to do, else ""."""
         try:
             installed = installed_version(self.reader, job["repository"])
-        except RulesReadError:
+        except GitReadError:
             raise EvidenceUnavailable("the repository's shared files could not be read") from None
         if not installed:
             return "not_installed"

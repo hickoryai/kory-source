@@ -16,9 +16,8 @@ import pytest
 from mira.registry import linear as lin
 from mira.registry import set_registry, ticket_api
 from mira.registry import shared_tooling_jobs as stj
+from mira.registry.github_reader import GitReadError, TreeEntry
 from mira.registry.realization import observe_github
-from mira.registry.repo_rules.mirror import RulesReadError
-from mira.registry.repo_rules.resolve import TreeEntry
 from mira.registry.service import Registry
 from mira.registry.ticket_dispatch import NOTHING_CHANGED, TicketDispatch
 from mira.registry.ticket_evidence import EvidenceUnavailable
@@ -64,7 +63,7 @@ class Reader:
     def head(self, repo):
         self.reads.append(repo)
         if repo in self.broken:
-            raise RulesReadError("GitHub returned HTTP 502")
+            raise GitReadError("GitHub returned HTTP 502")
         return "1" * 40
 
     def tree(self, repo, commit):
@@ -300,7 +299,7 @@ def test_incomplete_originals_have_no_version():
     reader = Reader()
     reader.repos[SOURCE] = originals()
     del reader.repos[SOURCE][".agents/hooks/kory-source/guard.py"]
-    with pytest.raises(RulesReadError, match="incomplete"):
+    with pytest.raises(GitReadError, match="incomplete"):
         stj.source_version(reader, SOURCE)
 
 
@@ -310,7 +309,7 @@ def test_a_link_where_a_file_is_read_is_never_followed(tmp_path, path):
     outside.write_text(originals()[path])
     reader = Reader()
     reader.repos[SOURCE] = {**originals(), path: Link(str(outside))}
-    with pytest.raises(RulesReadError, match="not a link"):
+    with pytest.raises(GitReadError, match="not a link"):
         stj.source_version(reader, SOURCE)
 
 
@@ -325,7 +324,7 @@ def test_a_listed_path_below_a_copied_link_is_never_read(tmp_path):
         listing: json.dumps(listed),
         "outside": Link(str(tmp_path)),
     }
-    with pytest.raises(RulesReadError, match="incomplete"):
+    with pytest.raises(GitReadError, match="incomplete"):
         stj.source_version(reader, SOURCE)
 
 
@@ -514,7 +513,7 @@ def test_a_failed_read_creates_nothing(world):
     [job] = world.push()  # The readable repository is still served.
     assert job["repository"] == OTHER_REPO
     world.reader.broken = {SOURCE}
-    with pytest.raises(RulesReadError):
+    with pytest.raises(GitReadError):
         world.service.request_shared_updates(SOURCE)
     assert len(world.jobs()) == 1
 

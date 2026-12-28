@@ -56,11 +56,6 @@ def observe_github(event: str, payload: dict[str, Any], registry: Any = None) ->
     repo = (payload.get("repository") or {}).get("full_name") or ""
     if not record_visible({"repo": repo, "repo_platform": "github"}):
         return []
-    if event == "push":
-        # Repository rules follow the default branch with or without a registry.
-        from mira.registry.repo_rules.mirror import on_push as sync_repository_rules
-
-        sync_repository_rules(payload)
     try:
         if registry is None:
             from mira.registry import get_registry
