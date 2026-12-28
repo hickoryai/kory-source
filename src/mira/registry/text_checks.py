@@ -667,12 +667,12 @@ def filing_findings(
                     for key in json.loads(raw):
                         latest = found.setdefault(scope, {})
                         latest[key] = max(latest.get(key, 0), kept_at - KEEP_SECONDS)
-        cleared = _filing_clearances(reg, jobs, actor, person, evidence, access, now)
+        answered = _answered_filing_checks(reg, jobs, actor, person, evidence, access, now)
 
     def blocked(job, scope):
-        hashes, at = cleared.get((job, scope), (set(), 0))
+        hashes, at = answered.get((job, scope), (None, 0))
         return any(
-            key not in hashes or events.get((key_scope, key), observed) >= at
+            hashes is None or key in hashes or events.get((key_scope, key), observed) >= at
             for key_scope in [scope, *aliases.get(scope, [])]
             for key, observed in found.get(key_scope, {}).items()
         )
@@ -693,7 +693,7 @@ def _filing_rows(reg: Registry, batch: tuple[str, ...], now: float):
     )
 
 
-def _filing_clearances(reg, jobs, actor, person, evidence, access, now) -> dict:
+def _answered_filing_checks(reg, jobs, actor, person, evidence, access, now) -> dict:
     if access is None or _verified_person(actor, evidence) != person or evidence is None:
         return {}
     ids = sorted(
@@ -702,7 +702,7 @@ def _filing_clearances(reg, jobs, actor, person, evidence, access, now) -> dict:
     if not ids:
         return {}
     slots = ", ".join("?" for _ in ids)
-    cleared = {}
+    answered = {}
     for job, raw in reg.db.execute(
         f"SELECT id, payload FROM registry_text_checks WHERE id IN ({slots}) "  # noqa: S608
         "AND principal = ? AND person = ? AND session = ? AND access_key = ? AND deadline_at > ?",
@@ -710,8 +710,8 @@ def _filing_clearances(reg, jobs, actor, person, evidence, access, now) -> dict:
     ):
         coverage = json.loads(raw).get("coverage") or {}
         if coverage.get("answered_at"):
-            cleared[job, coverage["scope"]] = set(coverage["cleared"]), coverage["answered_at"]
-    return cleared
+            answered[job, coverage["scope"]] = _open_hashes(coverage), coverage["answered_at"]
+    return answered
 
 
 _GENERIC_CHECK_TERMS = frozenset(search_rank.query_terms("ticket plan owner decision check"))
@@ -831,6 +831,10 @@ def _coverage(payload: dict, answers: dict) -> dict | None:
     }
 
 
+def _open_hashes(coverage: dict) -> set[str]:
+    return set(coverage["uncleared"]).union(coverage["found"], coverage.get("unselected", ()))
+
+
 def _basis(reg: Registry, coverage: dict | None) -> dict | None:
     """What lets a client keep an owner's pick on text whose check did not finish.
 
@@ -860,8 +864,7 @@ def _basis(reg: Registry, coverage: dict | None) -> dict | None:
             (scope, now - KEEP_SECONDS),
         )
     ]
-    still_open = uncleared.union(coverage.get("unselected", ()))
-    stopped = still_open.intersection(
+    stopped = _open_hashes(coverage).intersection(
         key for item, held in rows if item.startswith(_FOUND) for key in held
     )
     if stopped:
@@ -1683,8 +1686,6 @@ def _finish_single(reg, payload, args, actor, messages, renewed, bytes_left) -> 
     cleared = settled - unresolved
     coverage["found"] = sorted(set(coverage["found"]) - cleared)
     coverage["uncleared"] = sorted(set(coverage["uncleared"]) - cleared)
-    all_hashes = {*payload["revisions"].values(), *payload["inputs"].values()}
-    coverage["cleared"] = sorted(all_hashes - set(coverage["uncleared"]) - set(coverage["found"]))
     coverage["answered_at"] = time.time()
     basis = _basis(reg, coverage)
     reg.db.execute(

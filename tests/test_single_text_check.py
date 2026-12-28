@@ -13,7 +13,9 @@ from tests.test_registry_text_check import (  # noqa: F401
     CHILD,
     EPIC,
     FRESH,
+    OWNER,
     READS,
+    addition,
     record,
     reg,
     tree,
@@ -66,7 +68,17 @@ def shown(page, prompt=None):
     return json.loads("{" + (prompt or item["prompt"]).split("\n\n{", 1)[1])
 
 
-def finish(tree, page, *, clashes=(), settlements=None, actor=AGENT, evidence=FRESH, prompt=None):  # noqa: F811
+def finish(
+    tree,  # noqa: F811
+    page,
+    *,
+    clashes=(),
+    additions=(),
+    settlements=None,
+    actor=AGENT,
+    evidence=FRESH,
+    prompt=None,
+):
     [item] = page["pending_work"]
     prompt = shown(page, prompt)
     verdicts = {
@@ -82,7 +94,11 @@ def finish(tree, page, *, clashes=(), settlements=None, actor=AGENT, evidence=FR
         )
         for key, statement in prompt["decisions"].items()
     }
-    answer = {"comparisons": verdicts, "scope": {"additions": []}, "settlements": settlements or {}}
+    answer = {
+        "comparisons": verdicts,
+        "scope": {"additions": list(additions)},
+        "settlements": settlements or {},
+    }
     return text_checks.work(
         tree,
         {
@@ -187,16 +203,7 @@ async def test_filing_ignores_a_cleared_finding_but_detects_a_new_one(tree, monk
     evidence = Evidence("second-session", FRESH.subject, ())
     monkeypatch.setattr(text_checks.time, "time", lambda: 1001)
     current = start(tree, actor=actor, evidence=evidence)
-    request = {
-        "texts": [
-            {
-                "kind": "ticket",
-                "ticket": CHILD,
-                "text_hash": sha256(TEXT.encode()).hexdigest(),
-                "job_id": current["id"],
-            }
-        ]
-    }
+    request = filing_request(current)
     assert text_checks.filing_findings(tree, request, actor, evidence, READS)["found"] == [True]
 
     finish(tree, current, actor=actor, evidence=evidence)
@@ -206,6 +213,76 @@ async def test_filing_ignores_a_cleared_finding_but_detects_a_new_one(tree, monk
     third = replace(AGENT, sub="third-credential")
     finish(tree, start(tree, actor=third), actor=third, clashes={clash})
     assert text_checks.filing_findings(tree, request, actor, evidence, READS)["found"] == [True]
+
+
+def filing_request(page, text=TEXT):
+    return {
+        "texts": [
+            {
+                "kind": "ticket",
+                "ticket": CHILD,
+                "text_hash": sha256(text.encode()).hexdigest(),
+                "job_id": page["id"],
+            }
+        ]
+    }
+
+
+async def test_filing_ignores_an_old_scope_finding_after_the_owner_updates_the_request(
+    tree,  # noqa: F811
+    monkeypatch,
+):
+    request = "Inspect backup retention."
+    asked = await record(tree, ticket=CHILD, body=request)
+    monkeypatch.setattr(text_checks.time, "time", lambda: 1000)
+    previous = finish(tree, start(tree), additions=[addition(TEXT, request, source=asked)])
+    [finding] = previous["decision_check"]["contradictions"]
+    assert finding["relation"] == "unrequested"
+    assert previous["basis"]["finding"]
+
+    monkeypatch.setattr(text_checks.time, "time", lambda: 1001)
+    accepted = await record(tree, ticket=CHILD, body=TEXT)
+    current = start(tree)
+    assert accepted in shown(current)["request"]
+    done = finish(tree, current)
+    assert done["decision_check"]["complete"]
+    assert not done["decision_check"]["contradictions"]
+    assert not done["basis"].get("finding")
+    read = text_checks.filing_findings(tree, filing_request(current), AGENT, FRESH, READS)
+    assert read["found"] == [False]
+
+
+@pytest.mark.parametrize("change", ["retire", "supersede"])
+async def test_filing_ignores_old_clashes_with_inactive_rulings(tree, monkeypatch, change):  # noqa: F811
+    clash = await record(tree, body=RULE)
+    await record(tree, ticket=CHILD, body="Change backup retention.")
+    monkeypatch.setattr(text_checks.time, "time", lambda: 1000)
+    previous = finish(tree, start(tree), clashes={clash})
+    assert previous["basis"]["finding"]
+    other = replace(AGENT, sub="other-credential")
+    pending = start(tree, actor=other)
+    assert clash in shown(pending)["decisions"]
+
+    monkeypatch.setattr(text_checks.time, "time", lambda: 1001)
+    if change == "retire":
+        tree.retire(clash, OWNER)
+    else:
+        replacement = await record(tree, body="Backups may be removed after the nightly run.")
+        assert tree.supersede(replacement, clash, OWNER)["applied"]
+    reviewer = replace(AGENT, sub="recheck-credential")
+    current = start(tree, actor=reviewer)
+    assert clash not in shown(current)["decisions"]
+    done = finish(tree, current, actor=reviewer)
+    assert done["decision_check"]["complete"]
+    assert not done["decision_check"]["contradictions"]
+    assert not done["basis"].get("finding")
+    request = filing_request(current)
+    assert text_checks.filing_findings(tree, request, reviewer, FRESH, READS)["found"] == [False]
+
+    # An answer to an already open check can still report the now-inactive revision.
+    monkeypatch.setattr(text_checks.time, "time", lambda: 1002)
+    assert finish(tree, pending, actor=other, clashes={clash})["basis"]["finding"]
+    assert text_checks.filing_findings(tree, request, reviewer, FRESH, READS)["found"] == [True]
 
 
 async def test_raw_scope_findings_and_tokens_survive_migration(tree, monkeypatch):  # noqa: F811
@@ -414,7 +491,7 @@ async def test_ranked_check_on_a_large_corpus(tree, ticket_text, rules):  # noqa
     assert {row["decision_id"] for row in check["contradictions"]} == set(planted)
 
 
-async def test_overflow_drops_whole_priority_records_and_keeps_existing_findings(tree):  # noqa: F811
+async def test_overflow_drops_whole_priority_records_and_keeps_existing_findings(tree, monkeypatch):  # noqa: F811
     giant = await record(tree, body="Retain every worksheet. " * 3000, ticket=CHILD)
     small = await record(tree, body="Export the worksheets.", ticket=EPIC)
     text = f"Export the worksheets in {giant}."
@@ -426,7 +503,10 @@ async def test_overflow_drops_whole_priority_records_and_keeps_existing_findings
         giant,
         text_checks._statement(tree.get(giant)),
     )[:16]
-    text_checks._keep_findings(tree, scope, [revision], text_checks.time.time())
+    monkeypatch.setattr(text_checks.time, "time", lambda: 1001)
+    expires = 1000 + text_checks.KEEP_SECONDS
+    text_checks._keep_findings(tree, scope, [revision], expires)
+    text_checks._keep_findings(tree, scope, [revision], expires, text_checks._FOUND_EVENT)
     page = start(tree, text)
     assert list(shown(page)["decisions"]) == [small]
     assert page["priority_omitted"] == page["request_omitted"] == 1
@@ -434,3 +514,5 @@ async def test_overflow_drops_whole_priority_records_and_keeps_existing_findings
     assert done["decision_check"]["complete"]
     assert done["decision_check"]["scope"]["reason"] == "request_truncated"
     assert done["basis"]["finding"]
+    read = text_checks.filing_findings(tree, filing_request(page, text), AGENT, FRESH, READS)
+    assert read["found"] == [True]
