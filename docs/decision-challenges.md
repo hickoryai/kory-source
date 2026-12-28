@@ -47,7 +47,7 @@ A held decision is not a decision: no search, review or push check reads it. It 
 when it is answered, 2 hours after the last new comparison answer, or 7 days after the question. The
 agent clean-up job of each server deletes what is past its time, also when nobody calls.
 
-An earlier decision can change while a save is held. If one was edited since it was
+An earlier decision can change while a save is held. If any of them was edited since it was
 compared, or the caller may no longer read one that is being compared, nothing is saved and
 the agent sends `put_decision` again. The save checks this once more in its own transaction,
 under a lock on each of those decisions. If the person's access no longer covers a decision

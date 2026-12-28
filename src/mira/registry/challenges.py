@@ -217,13 +217,18 @@ def _hold(
             f"VALUES ({', '.join('?' for _ in columns)}) ON CONFLICT (digest) DO NOTHING",
             tuple({**challenge, "payload": json.dumps(payload)}.values()),
         )
+        # A twin that was confirmed during the lookup took the write key as it deleted its
+        # question, and this insert waited for that. The save then finds its record.
+        saved = bool(stored and key) and reg.write_key_taken(key)
+        if saved:
+            _delete(reg, challenge["id"])
     if stored:
-        return reply
+        return None if saved else reply
     # The same save, sent twice at once: both get the one question.
     with reg.work_reader() as reader:
         first = _row(reader, "digest = ?", digest)
-        if first is None:
-            raise _missing()
+        if first is None or _settled(reader, first) or _outdated(reader, first, access):
+            raise _Changed()  # as any unconfirmed question: the save must be sent again
         return _state(reader, first, access, bytes_left)
 
 
@@ -358,6 +363,11 @@ def _ask_reply(
     left = [n for n, c in enumerate(found) if n >= offset and c["decision_id"] in live]
     if offset and not left:
         raise RegistryError("invalid result_offset")
+    if fragment and left and left[0] != offset:
+        raise RegistryError(
+            "the decision that this fragment is about has ended; read on without "
+            f"fragment_offset, with result_offset {left[0]}"
+        )
     titles = wording.public_titles(reg.db, [found[n]["decision_id"] for n in left])
     rows = [
         {
@@ -574,7 +584,9 @@ def _answerable(
                 "this person's access no longer covers a decision that the question names; "
                 "nothing is saved"
             )
-        moved = choice == "supersede" and _moved(row, live)
+        # Also one that it did not change before: its new text was never compared.
+        compared = _live(reg, row["payload"]["decisions"], None)
+        moved = choice == "supersede" and _moved(row, compared)
         if moved:
             _delete(reg, challenge_id)
     if moved:
@@ -620,7 +632,7 @@ async def _save(
             if (
                 now["state"] == _COMPARE
                 or not _standing(reg, now) <= agreed
-                or _moved(now, _live(reg, agreed, None))
+                or _moved(now, _live(reg, now["payload"]["decisions"], None))
                 or _outdated(reg, now, access)
             ):
                 raise _Changed()

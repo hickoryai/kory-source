@@ -358,6 +358,29 @@ def test_an_edit_just_before_a_confirmed_save_stops_it(reg, client, rules, monke
     assert not reg.db.execute("SELECT 1 FROM registry_decision_notices")
 
 
+@pytest.mark.parametrize("when", ["before the answer", "before the save"])
+@pytest.mark.parametrize("answered", [True, False])
+def test_an_edit_of_an_unchanged_decision_also_stops_the_save(
+    reg, client, rules, monkeypatch, when, answered
+):
+    """Its new text was never compared, whether the question was answered or ended itself."""
+    found = {rules["outage"]: verdict("reverses", CLAUSES["outage"])}
+    asked = judge(client, save(client), found)
+    if not answered:
+        reg.retire(rules["outage"], Actor("human", ALEX))
+    if when == "before the save":
+        before_the_save(monkeypatch, reg, lambda: edit(reg, rules["record"]))
+    else:
+        edit(reg, rules["record"])
+    if answered:
+        args = {"id": asked["id"], "choice": "supersede"}
+        refused = call(client, SAM, "resolve_conflict", args, kind="human", ok=False)
+    else:
+        args = {"job_id": asked["id"]}
+        refused = call(client, SAM, "complete_text_decision_check", args, ok=False)
+    assert "changed" in refused and CHANGE not in titles(reg) and held(reg) == 0
+
+
 @pytest.mark.parametrize("when", ["before the last answer", "before the save"])
 def test_an_edit_stops_a_save_that_changed_nothing(reg, client, rules, monkeypatch, when):
     reply = save(client)
@@ -446,6 +469,88 @@ def test_the_same_save_sent_twice_at_once_makes_one_question(reg, client, rules,
 
     first, second = asyncio.run(twice())
     assert first["id"] == second["id"] and held(reg) == 1
+
+
+def test_the_second_of_two_equal_saves_is_not_shown_what_it_may_not_read(
+    reg, client, rules, monkeypatch
+):
+    find, secret = area_authors.find, rules["record"]
+    twin = []
+
+    def won_by_a_twin(*args):
+        """The twin is held meanwhile, then one of its decisions becomes Personal."""
+        area = find(*args)
+        if not twin:
+            twin.append(None)
+            twin[0] = asyncio.run(screened())
+            reg.db.execute(
+                "UPDATE registry_decisions SET scope = 'personal' WHERE id = ?", (secret,)
+            )
+        return area
+
+    def screened():
+        actor, budget = agent_of(SAM), save_budget.SaveBudget()
+        args = {"title": CHANGE, "body": CHANGE, "repo": REPO, "session": "now", "branch": "b"}
+        args["anchors"] = [{"path": AREA}]
+        return challenges.screen(reg, args, actor, None, context_for_actor(actor), budget)
+
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
+    monkeypatch.setattr(area_authors, "find", won_by_a_twin)
+    with pytest.raises(save_budget.SaveTimedOut):
+        asyncio.run(screened())
+    assert secret in json.dumps(twin[0])
+    again = json.dumps(asyncio.run(screened()))
+    assert rules["outage"] in again
+    assert secret not in again and RULES["record"] not in again
+
+
+def test_a_late_twin_of_a_confirmed_save_asks_nothing(reg, client, rules, monkeypatch):
+    """It passed the first look for a stored save before that save was confirmed."""
+    from mira.registry.decision_evidence import Event, Evidence
+
+    find, first = area_authors.find, []
+    actor = agent_of(SAM)
+    said = Evidence("now", SAM, (Event("now", "e1", CHANGE),))
+    args = {"title": CHANGE, "body": CHANGE, "repo": REPO, "session": "now", "branch": "b"}
+    args |= {"anchors": [{"path": AREA}], "quote": CHANGE}
+
+    def screened():
+        budget = save_budget.SaveBudget()
+        return challenges.screen(reg, args, actor, said, context_for_actor(actor), budget)
+
+    def confirmed_meanwhile(*given):
+        area = find(*given)
+        if not first:
+            first.append(None)
+            asked = judge(client, asyncio.run(screened()), {})
+            first[0] = asked["object"]["id"]
+        return area
+
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
+    monkeypatch.setattr(area_authors, "find", confirmed_meanwhile)
+    assert asyncio.run(screened()) is None and held(reg) == 0
+    access = context_for_actor(actor)
+    stored = asyncio.run(reg.put_object(args, actor, evidence=said, access=access))
+    assert stored["existing"] is True and stored["object"]["id"] == first[0]
+
+
+def test_a_fragment_never_goes_on_in_another_decision(reg, client, rules):
+    asked = ask(client, rules)
+    row, access = challenges._row(reg, "id = ?", asked["id"]), context_for_actor(agent_of(SAM))
+    frame = len(json.dumps({**asked, "changes": []})) + len(challenges._MORE_MESSAGE) + 280
+
+    def read(offset: int, fragment: int) -> dict:
+        room = lambda page: frame - len(json.dumps(page))  # noqa: E731
+        return challenges._state(reg, row, access, room, offset, fragment)
+
+    page = read(0, 0)
+    fragment = page["item_fragment"]["next_offset"]
+    assert fragment and page["next_result_offset"] == 0
+    reg.retire(asked["changes"][0]["decision_id"], Actor("human", ALEX))
+    with pytest.raises(challenges.RegistryError, match="result_offset 1"):
+        read(0, fragment)
+    text = read(1, 0)["item_fragment"]["text"]
+    assert asked["changes"][1]["decision_id"] in text
 
 
 def test_a_question_that_does_not_fit_is_read_in_pages(reg, client, rules):

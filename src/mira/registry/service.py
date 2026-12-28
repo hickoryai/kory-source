@@ -1925,10 +1925,13 @@ class Registry:
         obj = self._blank("decision", actor)
         self._fill(obj, fields, actor)
         key = _write_key(fields, obj, actor, evidence)
-        taken = bool(key) and bool(
+        return obj, key, bool(key) and self.write_key_taken(key)
+
+    def write_key_taken(self, key: str) -> bool:
+        """Whether a save with this idempotency key is stored."""
+        return bool(
             self.db.execute("SELECT 1 FROM registry_write_keys WHERE key_sha256 = ?", (key,))
         )
-        return obj, key, taken
 
     def _store_new(
         self,
