@@ -174,6 +174,10 @@ def _snap_to_diff(line: int, ranges: list[tuple[int, int]]) -> int | None:
     return best
 
 
+# A finding of one of these kinds is wrong whatever anybody decides.
+_DEFECTS = {"security", "bug", "race-condition", "resource-leak", "error-handling"}
+
+
 def convert_to_review_comments(
     response: LLMReviewResponse,
     valid_paths: set[str] | None = None,
@@ -190,7 +194,7 @@ def convert_to_review_comments(
     ``decision_required`` counts only with ``decisions_block``, where the operator's own
     configuration set it, or while the decision checks are on. Otherwise a model cannot
     stop a merge for a missing decision: with ``undecided_as_note`` such a finding becomes a
-    note, unless it is about security.
+    note, unless its category says that it is a defect or about security.
     """
     hunk_index: dict[str, str] = (
         {f.path: extract_hunk_lines(f) for f in diff_files} if diff_files else {}
@@ -265,7 +269,8 @@ def convert_to_review_comments(
             agent_prompt=c.agent_prompt,
             existing_code=c.existing_code,
         )
-        if undecided_as_note and c.decision_required and (c.category or "").lower() != "security":
+        category = (c.category or "").strip().lower()
+        if undecided_as_note and c.decision_required and category not in _DEFECTS:
             comment = as_undecided(comment)
         result.append(comment)
 

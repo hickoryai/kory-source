@@ -404,9 +404,7 @@ async def dependency_review_pass(
 
     try:
         parsed = parse_llm_response(raw)
-        comments = convert_to_review_comments(
-            parsed, diff_files=manifest_files, undecided_as_note=False
-        )
+        comments = convert_to_review_comments(parsed, diff_files=manifest_files)
     except ResponseParseError as exc:
         logger.warning("Dependency review pass parse error: %s", exc)
         return []

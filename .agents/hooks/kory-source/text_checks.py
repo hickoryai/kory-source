@@ -122,7 +122,10 @@ HOW_TO_CHECK = (
     "change to the text needs a new check."
 )
 HOW_TO_GO_ON = (
-    "When the check compared every decision and found no conflict, go on at once, also if it could "
+    "If its `checks_on` is false, do not repeat it: tell the person that Kory Source runs with its "
+    "decision checks off while these hooks have them on, and that `KORY_SOURCE_DECISION_CHECKS` "
+    "needs the same value in both. Otherwise, when the check compared every decision and found no "
+    "conflict, go on at once, also if it could "
     "not mark the text checked. That needs no question: the hook writes down that the text was not "
     "checked. If its `reason` is `no_owner_decisions`, do not repeat it: tell the person that Kory "
     "Source found no recorded decision of theirs. If it missed decisions for any other reason, "
@@ -256,6 +259,11 @@ def _whole(value: object) -> bool:
     return type(value) is int and value > 0
 
 
+def _made_with_checks_on(check: dict) -> bool:
+    """Whether the server says so. One from before the switch says nothing, and lists no notes."""
+    return check.get("checks_on") is True or not {"checks_on", "notes"} & check.keys()
+
+
 def _verdict(result: dict) -> tuple[str, list]:
     """``clean``, ``failed`` or ``unchecked``, and each finding without its wording."""
     check = result.get("decision_check")
@@ -282,7 +290,7 @@ def _verdict(result: dict) -> tuple[str, list]:
         and _whole(check.get("total"))
         and check.get("checked") == check.get("total")
         and not check.get("left_out")
-        and check.get("checks_on") is not False
+        and _made_with_checks_on(check)
         and check.get("chain_trusted") is True
         and isinstance(scope, dict)
         and scope.get("status") == "ran"
@@ -297,8 +305,7 @@ def _over(result: dict) -> bool:
 
     A check that was refused, timed out or lost a judge may have missed a rule, so it is not over.
     Neither is one that left decisions out, whose override ended before it did, or that a server
-    made with its checks off: there a contradiction can be a note. A server that does not say
-    ``checks_on`` is from before the switch, when they were always on.
+    made with its checks off: there a contradiction can be a note.
     """
     check = result.get("decision_check")
     if not isinstance(check, dict):
@@ -312,7 +319,7 @@ def _over(result: dict) -> bool:
     return (
         not any(str(reason or "").startswith(("judge_", "override_ended")) for reason in why)
         and not check.get("left_out")
-        and check.get("checks_on") is not False
+        and _made_with_checks_on(check)
         and check.get("contradictions") == []
         and check.get("agent_requirements") == []
         and check.get("chain_trusted") is True

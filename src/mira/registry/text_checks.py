@@ -754,7 +754,8 @@ def work(
         payload = json.loads(encoded)
         if time.time() >= deadline:
             raise NotFound("no such text check")
-        if payload.get("override") and not check_override.active(reg.db, payload.get("person", "")):
+        passed = payload.get("override") or payload.get("result", {}).get("override")
+        if passed and not check_override.active(reg.db, person):
             # Some comparisons were never asked for, so this check cannot end complete.
             payload.update(override=False, override_ended=True)
         if "result" in payload:
@@ -814,13 +815,7 @@ def work(
                 reg.db.execute(
                     "UPDATE registry_text_checks SET payload = ?, deadline_at = ? WHERE id = ?",
                     (
-                        json.dumps(
-                            {
-                                "result": result,
-                                "override": payload.get("override", False),
-                                "person": payload.get("person", ""),
-                            }
-                        ),
+                        json.dumps({"result": result}),
                         time.time() + JOB_SECONDS,
                         job_id,
                     ),

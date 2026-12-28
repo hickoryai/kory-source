@@ -376,6 +376,9 @@ def notes(agent: Agent) -> list[str]:
         # The server ran with its checks off, so a contradiction can be among the notes.
         (checked(checks_on=False, left_out=0, notes=[finding("reverses", "Delete it.")]), {}),
         (checked(checks_on=False, complete=False), {}),
+        # Notes from a server that does not say how it ran.
+        (checked(left_out=0, notes=[finding("reverses", "Delete it.")]), {}),
+        (checked(complete=False, notes=[]), {}),
         (checked(left_out=1, scope={"status": "not_run", "reason": "no_ticket"}), {}),
         # Every decision was compared, but the judge of the requested work was lost.
         (checked(status="not_run", reason="judge_timeout", complete=False), {}),
@@ -404,6 +407,14 @@ def test_a_check_that_is_over_with_no_finding_holds_nothing_and_is_logged(claude
     assert claude.denied(claude.offer()) is None
     [line] = notes(claude)
     assert "went on not checked" in line and "report" not in line
+
+
+def test_a_check_of_a_server_with_its_checks_off_says_why_it_does_not_count(claude):
+    claude.check(PLAN, checked(checks_on=False, left_out=0, notes=[]))
+    refused = claude.denied(claude.offer())
+    assert "decision checks off while these hooks have them on" in refused
+    claude.check(PLAN, checked(checks_on=True, left_out=0, notes=[]))
+    assert claude.denied(claude.offer()) is None
 
 
 def test_a_text_goes_on_when_its_note_cannot_be_written(claude):
