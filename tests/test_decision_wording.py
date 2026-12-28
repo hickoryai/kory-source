@@ -6,7 +6,9 @@ Every person, session, repository and phrase here is synthetic.
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -1167,6 +1169,44 @@ def test_an_old_index_is_read_again_in_the_background_before_it_expires(world, m
     while new not in (index := hand_index(reg.db, viewer)) and time.monotonic() < deadline:
         time.sleep(0.01)
     assert new in index and old not in index
+
+
+def test_the_index_gives_the_garbage_collector_nothing_to_visit_for_each_run(world):
+    """HAI-16787: visiting millions of runs stopped the whole server for half a second."""
+    reg = world["reg"]
+    _hand_body(reg, world["spare"], LONG)
+    hand_index(reg.db, Viewer())
+    # Also after a row changed, which counts its runs again.
+    _hand_body(reg, world["spare"], f"{LONG} And a few more words of the same person.")
+    assert _run(LONG) in hand_index(reg.db, Viewer())
+    for state in (wording._INDEX[reg.db], wording._full_build(reg.db)):
+        assert len(state.runs) > 10
+        assert {type(n) for item in state.runs.items() for n in item} == {int}
+        assert {type(part) for row in state.rows.values() for part in row[2]} == {bytes}
+        if sys.version_info < (3, 14):  # Later versions visit every dict.
+            assert not gc.is_tracked(state.runs)
+
+
+def test_two_word_runs_with_one_hash_hide_too_much_and_never_too_little(world, monkeypatch):
+    reg = world["reg"]
+    nobody = Viewer()
+    other = "Seven quiet harbors open before the northern lights return again."
+    monkeypatch.setattr(
+        wording,
+        "hash",
+        lambda v: 7 if _run(LONG) == v or _run(other) == v else hash(v),
+        raising=False,
+    )
+    _hand_body(reg, world["spare"], LONG)
+    index = hand_index(reg.db, nobody)
+    assert _run(LONG) in index and _run(other) in index
+    row = reg._blank("decision", PERSON)
+    row.update(title="Harbors", body=other, wording_source=HAND_TYPED, typed_by=TYPIST)
+    reg._write(row, insert=True)
+    hand_index(reg.db, nobody)
+    reg.db.execute("DELETE FROM registry_decisions WHERE id = ?", (row["id"],))
+    # The run that is left is still counted, so it stays hidden.
+    assert _run(LONG) in hand_index(reg.db, nobody)
 
 
 def test_an_expired_index_works_out_only_the_rows_that_changed(world, monkeypatch):

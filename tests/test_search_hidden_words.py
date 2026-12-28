@@ -361,7 +361,7 @@ def typed_during_a_read(reg, monkeypatch, *, halfway: bool) -> None:
         if halfway:
             # The new wording is being counted: some of its runs are in already.
             state = wording._INDEX[reg.db]
-            state._count(tuple(ELSE.split()[:6]), "lee@example.com", 1)
+            state._count(hash(tuple(ELSE.split()[:6])), "lee@example.com", 1)
         else:
             wording.hand_index(reg.db, OTHER)
         return answer
