@@ -476,16 +476,16 @@ def test_a_record_of_an_earlier_version_files_nothing(claude, counts):
 
 def test_a_delimited_ticket_with_more_words_than_the_checked_one_is_not_told_to_file(claude):
     claude.check(TICKET, NOT_MARKED)
-    more = f"### Not checked: {TITLE}\n{TICKET}\n\nAlso delete the old ones.\n### End of text\nFile it?"
+    more = f"### Not checked ticket: {TITLE}\n{BODY}\n\nAlso delete the old ones.\n### End of text\nFile it?"
     assert claude.denied(claude.ask(more, "Do not file", "File as shown")) is None
-    same = f"### Not checked: {TITLE}\n{TICKET}\n### End of text\n{ASKED_ABOUT_THE_CHECK}"
+    same = f"### Not checked ticket: {TITLE}\n{BODY}\n### End of text\n{ASKED_ABOUT_THE_CHECK}"
     assert "File the ticket now" in claude.denied(claude.ask(same, "Do not file", "File as shown"))
 
 
 def test_a_card_for_a_ticket_with_a_finding_still_names_the_finding(claude):
     found = finding("reverses", "Send it on Monday.")
     claude.check(TICKET, NOT_MARKED | {"contradictions": [found]})
-    card = f"### Not checked: {TITLE}\n{TICKET}\n\n{ASKED_ABOUT_THE_CHECK}"
+    card = f"### Not checked ticket: {TITLE}\n{BODY}\n\n{ASKED_ABOUT_THE_CHECK}"
     assert claude.denied(claude.post({"title": TITLE, "body": BODY}))
     assert "nobody has to" not in (claude.denied(claude.ask(card, "No", "File as shown")) or "")
 
@@ -600,7 +600,7 @@ def test_a_wrapper_can_name_the_server_in_the_tool(claude):
 
 
 def shown_question(agent: Agent, *labels: str, **more) -> dict:
-    text = f"The check timed out.\n\n### Not checked: plan\n{PLAN}\n\n### Not checked: {TITLE}\n{TICKET}"
+    text = f"The check timed out.\n\n### Not checked: plan\n{PLAN}\n\n### Not checked ticket: {TITLE}\n{BODY}"
     return agent.ask(text, *(labels or ("Refine the plan", "Create EPIC")), **more)
 
 
@@ -619,7 +619,7 @@ def test_the_owner_s_pick_lets_only_the_shown_texts_through(reader):
 
 def test_one_ticket_can_be_filed_as_shown(reader):
     asked = reader.ask(
-        f"File it?\n\n### Not checked: {TITLE}\n{TICKET}", "Do not file", "File as shown"
+        f"File it?\n\n### Not checked ticket: {TITLE}\n{BODY}", "Do not file", "File as shown"
     )
     assert reader.denied(asked) is None
     reader.answer(asked, "File as shown")
@@ -630,7 +630,7 @@ QUOTES = (
     'Owner said: "[Pages get calmer colors](https://source.example.com/decisions/dec_1)" -> not about this\n'
     'Owner said: "[One tap files a ticket](https://source.example.com/decisions/dec_2)" -> not about this'
 )
-SHOWN = f"### Not checked: {TITLE}\n{TICKET}"
+SHOWN = f"### Not checked ticket: {TITLE}\n{BODY}"
 
 
 @pytest.mark.parametrize(
@@ -640,7 +640,7 @@ SHOWN = f"### Not checked: {TITLE}\n{TICKET}"
         f"Two rules conflict. File it?\n\n{SHOWN}\n{QUOTES}\n",
         f"Two rules conflict. File it?\n\n{QUOTES}\n\n{SHOWN}",
         f"File it?\n\n{SHOWN}\n\n### End of text\n\n{QUOTES}\n\nOne worker starts on it.",
-        f"File both?\n\n{SHOWN}\n\n{QUOTES}\n\n### Not checked: Other\nOther\n\nMore.",
+        f"File both?\n\n{SHOWN}\n\n{QUOTES}\n\n### Not checked ticket: Other\nMore.",
     ],
     ids=["quotes after", "no blank line", "quotes before", "end line", "text after"],
 )
@@ -664,9 +664,9 @@ def test_one_pick_files_the_shown_text_wherever_it_is(reader, card):
         f"File it?\n\n### Not checked: {TITLE}\n\n{BODY}\n### End of text",
         f"File it?\n\n### Not checked: {TITLE}\n{BODY}\n\n{QUOTES}",
         f"File both?\n\n### Not checked: {TITLE}\n{BODY}\n\n### Not checked: Other\nMore.",
-        f"File it?\n\n### Not checked: {TITLE}\n{TITLE}\n{BODY}\n### End of text",
+        f"File it?\n\n### Not checked ticket: {TITLE}\n{BODY}\n### End of text",
     ],
-    ids=["no blank line", "blank line", "quotes after", "text after", "repeated, no blank line"],
+    ids=["no blank line", "blank line", "quotes after", "text after", "marked as a ticket"],
 )
 def test_one_pick_files_a_ticket_whose_title_is_only_in_the_heading(reader, card):
     """Captured: two cards had the title only in the heading, so each owner was asked again."""
@@ -714,6 +714,42 @@ def test_the_heading_of_a_plan_is_not_a_title(claude, end):
     assert claude.denied(claude.post({"title": "plan", "body": PLAN}))
 
 
+@pytest.mark.parametrize("option", ["File as shown", "Create EPIC"])
+def test_a_card_that_is_unclear_about_the_title_is_refused(claude, option):
+    """The first line could be the title again or the start of the body, so no pick counts."""
+    asked = claude.ask("### Not checked: Alpha\nAlpha\n\nDetails", "Do not file", option)
+    assert "### Not checked ticket: <title>" in claude.denied(asked)
+    claude.answer(asked, option)
+    for body in ("Details", "Alpha\n\nDetails"):
+        assert claude.denied(claude.post({"title": "Alpha", "body": body})), body
+
+
+def test_a_pick_files_a_body_that_starts_with_the_title_in_full(claude):
+    card = "### Not checked ticket: Alpha\nAlpha\n\nDetails"
+    asked = claude.ask(card, "Do not file", "File as shown")
+    assert claude.denied(asked) is None
+    claude.answer(asked, "File as shown")
+    assert claude.denied(claude.post({"title": "Alpha", "body": "Alpha\n\nDetails"})) is None
+    assert claude.denied(claude.post({"title": "Alpha", "body": "Details"}))
+
+
+def test_a_ticket_titled_plan_can_be_filed_and_is_no_plan(claude):
+    asked = claude.ask(f"### Not checked ticket: Plan\n{BODY}", "Do not file", "File as shown")
+    assert claude.denied(asked) is None
+    claude.answer(asked, "File as shown")
+    assert claude.denied(claude.post({"title": "Plan", "body": BODY})) is None
+    offer = claude.ask(f"## Plan to approve\nPlan\n\n{BODY}", "Create EPIC", "Refine the plan")
+    assert claude.denied(offer)
+    only = claude.ask(f"### Not checked ticket: Plan\n{BODY}", "Refine the plan", "Create EPIC")
+    assert "cannot find the plan" in claude.denied(only)
+
+
+def test_a_pick_of_a_plan_files_no_ticket_with_the_same_text(claude):
+    card = f"### Not checked: plan\n{TICKET}"
+    claude.answer(claude.ask(card, "Refine the plan", "Create EPIC"), "Create EPIC")
+    assert claude.denied(claude.post({"title": TITLE, "body": BODY}))
+
+
 def test_a_repeated_title_is_not_joined_twice(claude):
     asked = claude.ask(f"File it?\n\n{SHOWN}", "Do not file", "File as shown")
     claude.answer(asked, "File as shown")
@@ -729,13 +765,13 @@ def test_only_the_owner_s_quotes_at_the_end_can_be_left_out(claude):
         f"```\n{QUOTES}\n```",
     ):
         body = f"{BODY}\n\n{limit}"
-        card = f"File it?\n\n### Not checked: {TITLE}\n{TITLE}\n\n{body}"
+        card = f"File it?\n\n### Not checked ticket: {TITLE}\n{body}"
         asked = claude.ask(card, "Do not file", "File as shown")
         claude.answer(asked, "File as shown")
         assert claude.denied(claude.post({"title": TITLE, "body": BODY})), limit
         assert claude.denied(claude.post({"title": TITLE, "body": body})) is None, limit
     body = f"{BODY}\n\n{QUOTES}\n\n## Limits\n\nChange no other page."
-    card = f"File it?\n\n### Not checked: {TITLE}\n{TITLE}\n\n{body}"
+    card = f"File it?\n\n### Not checked ticket: {TITLE}\n{body}"
     asked = claude.ask(card, "Do not file", "File as shown")
     claude.answer(asked, "File as shown")
     for part in (BODY, f"{BODY}\n\n{QUOTES}"):
@@ -751,7 +787,7 @@ def test_quotes_that_are_part_of_the_ticket_can_be_filed(claude):
 
 def test_an_end_line_that_is_part_of_the_ticket_does_not_end_it(claude):
     body = f"{BODY}\n\n````md\n```\n### End of text\n````\n\n## End of text\n\nMore."
-    card = f"### Not checked: {TITLE}\n{TITLE}\n\n{body}\n\n### End of text\n\nOne worker starts."
+    card = f"### Not checked ticket: {TITLE}\n{body}\n\n### End of text\n\nOne worker starts."
     asked = claude.ask(card, "Do not file", "File as shown")
     claude.answer(asked, "File as shown")
     assert claude.denied(claude.post({"title": TITLE, "body": BODY}))
@@ -761,7 +797,7 @@ def test_an_end_line_that_is_part_of_the_ticket_does_not_end_it(claude):
 def test_an_example_card_in_a_code_block_is_part_of_the_ticket(claude):
     example = "```md\n### Not checked: Example\nExample\n\n### End of text\n```"
     body = f"{BODY}\n\n{example}\n\n## Limits\n\nChange no other page."
-    card = f"File it?\n\n### Not checked: {TITLE}\n{TITLE}\n\n{body}"
+    card = f"File it?\n\n### Not checked ticket: {TITLE}\n{body}"
     asked = claude.ask(card, "Do not file", "File as shown")
     claude.answer(asked, "File as shown")
     assert claude.denied(claude.post({"title": TITLE, "body": BODY}))
@@ -786,8 +822,8 @@ def test_an_example_card_in_a_code_block_is_part_of_the_ticket(claude):
 def test_a_code_block_does_not_hide_the_next_text(claude, code):
     body = f"{BODY}\n\n{code}"
     card = (
-        f"File both?\n\n### Not checked: {TITLE}\n{TITLE}\n\n{body}\n\n"
-        "### Not checked: Other\nOther\n\nMore.\n\n### End of text\n\nOne worker starts."
+        f"File both?\n\n### Not checked ticket: {TITLE}\n{body}\n\n"
+        "### Not checked ticket: Other\nMore.\n\n### End of text\n\nOne worker starts."
     )
     claude.answer(claude.ask(card, "Do not file", "File as shown"), "File as shown")
     assert claude.denied(claude.post({"title": TITLE, "body": body})) is None
@@ -810,7 +846,7 @@ def test_a_code_block_does_not_hide_the_next_text(claude, code):
 )
 def test_a_card_line_in_an_unclosed_code_block_is_refused_before_the_pick(claude, code):
     """The owner would see the line as code, so what the pick covers is not clear."""
-    other = "### Not checked: Other\nOther\n\nMore."
+    other = "### Not checked ticket: Other\nMore."
     card = f"File both?\n\n{SHOWN}\n\n{code}\n\n{other}"
     asked = claude.ask(card, "Do not file", "File as shown")
     assert "never closed" in claude.denied(asked)
@@ -822,11 +858,14 @@ def test_a_card_line_in_an_unclosed_code_block_is_refused_before_the_pick(claude
     assert claude.denied(alone) is None
 
 
-def test_a_title_that_looks_like_a_note_stays(claude):
-    title = QUOTES.splitlines()[0]
-    asked = claude.ask(f"### Not checked: {title}\n{QUOTES}", "Do not file", "File as shown")
-    claude.answer(asked, "File as shown")
-    assert claude.denied(claude.post({"title": title, "body": ""})) is None
+def test_a_first_line_that_looks_like_a_note_stays(claude):
+    """Only notes below the first line can be left out, so a pick never files an empty body."""
+    first = QUOTES.splitlines()[0]
+    card = f"### Not checked ticket: {TITLE}\n{QUOTES}"
+    claude.answer(claude.ask(card, "Do not file", "File as shown"), "File as shown")
+    assert claude.denied(claude.post({"title": TITLE, "body": QUOTES})) is None
+    assert claude.denied(claude.post({"title": TITLE, "body": first})) is None
+    assert claude.denied(claude.post({"title": TITLE, "body": ""}))
 
 
 def test_a_checked_plan_above_a_shown_ticket_is_read_alone(claude):
@@ -1007,7 +1046,7 @@ def test_a_named_file_is_checked_next_to_an_inline_plan(claude):
 def test_a_named_file_is_checked_next_to_a_shown_text(claude):
     file = claude.home / "full.md"
     file.write_text("# Another plan\n\n1. Do more.")
-    text = f"The full plan is in {file}.\n\n### Not checked: {TITLE}\n{TICKET}"
+    text = f"The full plan is in {file}.\n\n### Not checked ticket: {TITLE}\n{BODY}"
     asked = claude.ask(text, "Refine the plan", "Create EPIC")
     assert "full.md" in claude.denied(asked)
 

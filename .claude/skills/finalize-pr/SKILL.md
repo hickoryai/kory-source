@@ -87,8 +87,10 @@ Each round:
    ```
 
 4. **Push the batch once**, after step 2 records the commit. Never push to get a review.
-5. **Post one PR-level summary** that starts with `🤖`. Do not reply inline. A kept
-   deviation names the finding, the code and the reason. Then request the re-review with
+5. **Post one PR-level summary** that starts with `🤖`. Do not reply inline. The
+   summary cites the first kept deviation. Each further one gets its own PR-level comment
+   that starts with `🤖`. Follow the citation rule under "Severities" in the
+   [gate reference](../ship-pr/references/kory-source-gate.md). Then request the re-review with
    Kory Source's `request_review` MCP tool or a separate PR comment that says only
    `@kory-source re-review`. Do not ask for another reviewer.
 6. **Wait with `<ship-pr>/scripts/wait-for-pr-feedback.sh <n>`** in the background. How to
@@ -101,7 +103,9 @@ Each round:
 1. `gh pr ready <n>` when the draft is clean. It can start another CI run on the same sha.
    Check that the run registered before you trust a green read.
 2. Wait again. On a required CI failure or a finding, fix and push. The PR stays ready.
-3. After every push the new head needs its own gate review. Request it.
+3. After every push the new head needs its own gate review. Follow section 4, step 5 after
+   each push. When the user's live decision keeps a deviation and the round needs no push,
+   follow it on the current head. Post the comments before you request the re-review.
 
 Order and edge cases: [Draft-first loop](references/draft-first-loop.md).
 

@@ -597,6 +597,17 @@ def test_a_small_change_that_breaks_a_protected_rule_or_a_prohibition_blocks(
         assert "🛑" in _node_stdout(payload)
 
 
+def test_missing_screening_hides_only_a_contradiction_when_the_checks_are_off(monkeypatch) -> None:
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "off")
+    assert "screening" not in addition()
+    assert "New behavior nobody asked for" in section([addition()])
+    line = "A possible conflict with a past decision was not screened, so it is not shown."
+    assert section([conflict(screening=None)]) == f"## Decisions\n\n{line}"
+    root = Path(__file__).resolve().parents[1] / ".claude" / "skills"
+    text = (root / "investigate/SKILL.md").read_text(encoding="utf-8")
+    assert "A `contradicted-without-approval` row with missing or incomplete `screening`" in text
+
+
 @pytest.mark.parametrize(
     "path",
     [
@@ -610,4 +621,6 @@ def test_the_skills_keep_a_contradiction_that_an_ask_does_not_resolve(path) -> N
     text = (root / path).read_text(encoding="utf-8")
     assert "only when the evidence shows that the ask came after the decision" in text
     assert "whose order cannot be shown, resolves nothing" in text
+    assert "only when it shows that a person ruled on the earlier decision or its rule" in text
+    assert "A ticket or a record that only repeats the request is still an ask." in text
     assert "`extrapolates` or `contradicted-without-approval` for that person's ask" not in text

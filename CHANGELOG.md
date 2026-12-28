@@ -296,13 +296,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   It now sends only `not checked` with a reason from such a CLI. The shared skills also
   say that an unresolved contradiction prints a Blocker by default, and with the checks off
   only when it breaks a protected rule or an explicit prohibition. A decision that settles a
-  finding goes in the PR summary comment.
+  finding goes in the PR summary comment. When more than one finding is kept,
+  each further one gets its own PR comment, and `ship-pr` and `finalize-pr` now say so.
 - **One tap on a filing card files the ticket.** The shared hook read everything
   under a `Not checked` line as the ticket's text, so a card with notes
   on the owner's decisions below it approved a text nobody would file. Such notes no
   longer matter, and a line `### End of text` lets any other lines follow. A card that
   has the ticket's title only in the `Not checked` line now counts too. A pick still
-  files only text the card showed. See `docs/decision-checks-on.md`.
+  files only text the card showed. The new line `### Not checked ticket: <title>` says that all
+  the text below it is the body. A card that repeats the title under the old line is refused,
+  because its pick could approve a shorter text than the one shown. See `docs/decision-checks-on.md`.
 - **A false "I saved your rule" gets a note after an interrupted turn.** In Claude
   Code, a save from a turn the person interrupted no longer supports a claim in
   the next turn. A client that sends no `prompt_id` works as before. See
