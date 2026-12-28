@@ -111,6 +111,12 @@ each search on the server. A reader waits for the pass only when the index is
 five minutes old, so a change that alters no signature is still caught within
 five minutes, as before.
 
+The index holds each run as a number, its 64-bit hash, and not as words. Python's
+full garbage collection visits every tuple, set and dict it tracks, and stops the
+whole server meanwhile. With millions of runs that took about half a second. It does
+not visit plain numbers. If two runs ever had the same hash, the index would hide a
+little too much, never too little.
+
 Hand-typed text includes:
 
 - a `hand_typed` record's title, summary, body, rationale and alternatives;

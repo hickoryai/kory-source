@@ -50,6 +50,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `/api/rules/repositories`, `MIRA_REPOSITORY_RULE_CHARS` and
   `MIRA_REPOSITORY_RULE_LINK_CHARS`. An existing `repository_rule_sources` table is
   left in place, unused.
+- **Wide decision searches take the matching words from memory.** On Postgres, reading the
+  words of the 1,000 best matches took one index lookup for each decision and query word.
+  The copy of the index that counts the matches now gives them. Answers do not change.
 - **Wide decision searches match words in memory.** On Postgres 13 or later each
   server keeps a compact copy of the word index and counts matches there, with the same
   results in the same order. Triggers record later changes, and a search counts those
@@ -303,6 +306,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and large answer checks whether the index of private wording is current. The check
   unpacked every private text to count its characters, up to three times for one search.
   It now compares the stored row versions, which every write changes. Answers do not change.
+- **Memory cleanup no longer stops the server for half a second.** Python's full garbage
+  collection visited every six-word run of private wording, millions of them. They are now
+  plain numbers, which it skips. The index also takes about a quarter of the memory. Answers
+  do not change.
 - **A wide decision search on PostgreSQL makes independent reads at the same time.**
   It reads the matched words, and checks that kept answers about hidden words are
   current, on other pooled connections that see its own snapshot (at most four more for a
