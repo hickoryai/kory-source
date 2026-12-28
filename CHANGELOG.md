@@ -15,6 +15,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `github_access_required` is refused on every tool and stream without write access.
   Everyone else keeps the access they have. Answers are kept for 10 minutes, and up to
   one hour while GitHub is down. See `docs/decision-provenance.md`.
+- **An archived repository gets no shared files update job.** Source reads whether
+  GitHub has archived the repository. A job that waits there is closed and its ticket
+  canceled. Once the repository is open again, it gets a new job. See
+  `docs/ticket-dispatch.md`.
 - **Decision checks fail open.** The shared hook refuses a plan or a ticket
   only while its check has a finding. A plan report still needs a true `Plan check:` line,
   and `not checked` with a reason is one. A missing, unfinished or failed check no longer holds

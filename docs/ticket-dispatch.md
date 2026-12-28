@@ -181,19 +181,22 @@ behind: the repository gets one job, and that install adds the field.
 **Enabled repositories.** Those in `KORY_SOURCE_TICKET_REPOSITORIES` that are
 visible to the deployment and already have `installed.json` on their default
 branch. A repository that was never installed is skipped. A repository whose
-`installed.json` already has the version gets no job.
+`installed.json` already has the version gets no job. An archived repository gets
+no job, and a job that waits there is closed.
 
 **One job per repository and version.**
 
 - The same push again finds the same job.
+- A job that closed without a pull request does not count. If the repository is
+  behind again at the same version, it gets a new job.
 - A newer version moves a job that nobody has claimed, with its ticket.
 - A newer version beside a running job gets its own job. It is not offered until
   the running one ends.
-- A claim reads the repository again. If it is current, or no longer installed,
+- A claim reads the repository again. If it is current, archived or no longer installed,
   the job closes and no session starts.
 - A session that reports `stopped`, `pr_missing` or `session_idle` with no pull
-  request is checked. If the repository is current, the job closes and the seat
-  is free. If it is not and the session stopped, the assignment is `stalled`
+  request is checked. If the repository is current or archived, the job closes and
+  the seat is free. If it is neither and the session stopped, the assignment is `stalled`
   with "The install changed nothing, but the repository is not current". An idle
   session gets the normal wake message first. Source checks again every five
   minutes, so installing by hand clears the stall.

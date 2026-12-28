@@ -28,6 +28,7 @@ class GitReadError(RuntimeError):
 
 
 class Reader(Protocol):
+    def open_head(self, repo: str) -> str | None: ...
     def head(self, repo: str) -> str: ...
     def tree(self, repo: str, commit: str) -> dict[str, TreeEntry]: ...
     def blob(self, repo: str, sha: str) -> str: ...
@@ -89,7 +90,17 @@ class GitHubReader:
         return data
 
     def head(self, repo: str) -> str:
+        return self._head(repo, self._json(repo, ""))
+
+    def open_head(self, repo: str) -> str | None:
+        """The head commit, or None for an archived repository, whose branch is not read."""
         meta = self._json(repo, "")
+        archived = meta.get("archived")
+        if not isinstance(archived, bool):
+            raise GitReadError("GitHub did not say whether the repository is archived")
+        return None if archived else self._head(repo, meta)
+
+    def _head(self, repo: str, meta: dict[str, Any]) -> str:
         branch = str(meta.get("default_branch") or "")
         if not branch:
             raise GitReadError("repository has no default branch")
