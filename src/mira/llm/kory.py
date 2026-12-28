@@ -155,6 +155,7 @@ _STATE_CODE = {
     "model_mismatch": "kory_model_mismatch",
     "empty_response": "kory_empty_response",
     "timeout": "kory_timeout",
+    "completed_timeout": "kory_timeout",
     "bad_response": "kory_bad_response",
     "lost_context": "kory_lost_context",
     "prompt_too_large": "kory_prompt_too_large",
@@ -184,7 +185,8 @@ _REJECTED_QUOTE_CHARS = 1_500
 _DECISION_SUBMIT = "submit_decisions"
 _tracing_ready = False
 _monotonic = time.monotonic  # tests replace it
-# The session (id, "new" | "kept" | "unkept") the current completion runs on.
+# The session (id, "new" | "kept" | "retry" | "unkept") for the completion.
+# A timeout retry opens a fresh session and sends the complete transcript once.
 # "unkept" is a transcript that also lost its reopened session: its id is not sent.
 _conversation: ContextVar[tuple[str, str] | None] = ContextVar(
     "mira_kory_conversation", default=None
@@ -349,9 +351,12 @@ class RouterTransportError(Exception):
 
 
 class _RouterCompletionError(NonRetriableLLMError):
-    def __init__(self, code: str, *, actual: str, **kwargs: object) -> None:
+    def __init__(
+        self, code: str, *, actual: str, retry_conversation: bool = False, **kwargs: object
+    ) -> None:
         super().__init__(code, actual=actual, **kwargs)
         self.actual = actual
+        self.retry_conversation = retry_conversation
 
 
 def _import_tracing() -> tuple[Callable[..., None], Callable[..., Awaitable[Any]]]:
@@ -684,6 +689,7 @@ class KoryProvider:
         attempts: int,
         wall_s: float | None = None,
         session: str | None = None,
+        retry_conversation: bool = False,
     ) -> NonRetriableLLMError:
         self._record(
             state=state,
@@ -699,6 +705,7 @@ class KoryProvider:
             detail=detail[:500],
             requested=requested,
             actual=actual,
+            retry_conversation=retry_conversation,
             seconds=self.config.kory_timeout_seconds if wall_s is None else round(wall_s),
         )
 
@@ -775,15 +782,23 @@ class KoryProvider:
         conversation = _conversation.get()
         # The relay closes a session whose prompt failed, and the same id would
         # reopen empty: a kept turn is never resent. The caller reopens it whole.
-        kept = conversation is not None and conversation[1] == "kept"
-        extra = 0 if kept else self.config.kory_max_retries
+        single_attempt = conversation is not None and conversation[1] in {"kept", "retry"}
+        extra = 0 if single_attempt else self.config.kory_max_retries
         while True:
             attempts += 1
             try:
                 payload = await self._post_once(prompt, requested)
             except RouterTransportError as exc:
                 actual = str(exc.body.get("actual_model") or "unknown")
-                if exc.kind in RETRYABLE_STATES and attempts <= extra:
+                if exc.kind == "completed_timeout":
+                    # A kept delta needs the full transcript in a fresh
+                    # conversation. One-shot prompts already hold it.
+                    if attempts == 1 and (conversation is None or conversation[1] == "unkept"):
+                        extra = 0
+                        logger.info("timed-out review call ended; trying the same prompt once")
+                        note_resend()
+                        continue
+                elif exc.kind in RETRYABLE_STATES and attempts <= extra:
                     logger.info(
                         "router completion retry state=%s requested=%s attempt=%s",
                         exc.kind,
@@ -800,6 +815,11 @@ class KoryProvider:
                     detail=str(exc),
                     attempts=attempts,
                     wall_s=wall(),
+                    retry_conversation=(
+                        exc.kind == "completed_timeout"
+                        and conversation is not None
+                        and conversation[1] != "unkept"
+                    ),
                 ) from exc
             actual = str(payload.get("actual_model") or "unknown")
             text = str(payload.get("text") or "")
@@ -1271,6 +1291,17 @@ class KoryProvider:
     async def _conversation_turn(
         self, messages: list, specs: dict[str, dict]
     ) -> tuple[str, dict[str, Any] | None, str, str]:
+        try:
+            return await self._conversation_turn_once(messages, specs)
+        except _RouterCompletionError as exc:
+            if not exc.retry_conversation:
+                raise
+            logger.info("timed-out review turn ended; trying again with the transcript")
+            return await self._conversation_turn_once(messages, specs, retry=True)
+
+    async def _conversation_turn_once(
+        self, messages: list, specs: dict[str, dict], *, retry: bool = False
+    ) -> tuple[str, dict[str, Any] | None, str, str]:
         conv = self._kept(messages, specs)
         reopen = reopen_used = False
         if conv is not None and not conv.kept:
@@ -1316,7 +1347,9 @@ class KoryProvider:
         if _prior_tool_calls(messages) and not (saved is not None and saved.resumes(messages)):
             note_resend()
         try:
-            raw, usage, actual = await self._in_conversation(conv, "new", prompt)
+            raw, usage, actual = await self._in_conversation(
+                conv, "retry" if retry else "new", prompt
+            )
         except BaseException:
             await self._close(conv)
             raise
@@ -1343,6 +1376,10 @@ class KoryProvider:
         token = _conversation.set((conv.id, mode))
         try:
             return await self._generate_reply(prompt)
+        except _RouterCompletionError as exc:
+            if exc.retry_conversation:
+                conv.kept = False  # The relay has already closed the conversation.
+            raise
         finally:
             _conversation.reset(token)
 
@@ -1443,7 +1480,7 @@ def _lost_context(payload: dict[str, Any], conversation: tuple[str, str]) -> str
     opened = info.get("opened")
     if mode == "kept" and opened is not False:
         return f"relay opened a fresh session for kept conversation {conversation_id}"
-    if mode == "new" and opened is not True:
+    if mode in {"new", "retry"} and opened is not True:
         return f"relay did not open a fresh session for new conversation {conversation_id}"
     return ""
 

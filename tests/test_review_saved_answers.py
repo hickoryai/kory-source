@@ -9,6 +9,7 @@ import logging
 import re
 import subprocess
 import sys
+import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from types import SimpleNamespace
 from typing import Any
@@ -35,6 +36,7 @@ REPORTED = {"input_tokens": 100, "cached_tokens": 0, "output_tokens": 10}
 CLAUDE = "claude@x/claude-opus-8-2"
 GROK = "grok@x/grok-4.7"
 FAIL = object()  # the seat reports a timeout
+RELAY_TIMEOUT = object()  # the relay returned a timeout response and closed the turn
 HANG = object()  # the seat never answers
 
 
@@ -79,12 +81,13 @@ class _Seat:
                 if text is HANG:
                     held.append(work.id)
                     continue
-            failed = text is FAIL
+            failed = text is FAIL or text is RELAY_TIMEOUT
             self.store.answer_work(
                 work.id,
                 text="" if failed else text,
                 actual_model="" if work.is_close else self.model,
                 error_code="timeout" if failed else "",
+                failure_reason="http_504:timeout" if text is RELAY_TIMEOUT else None,
                 conversation={
                     "id": work.conversation_id,
                     "opened": work.conversation_id not in opened,
@@ -480,6 +483,75 @@ async def test_a_review_with_lookups_continues_from_its_last_finished_step(
     assert total.model_calls == first.model_calls + 1
     assert total.lookup_bytes == first.lookup_bytes == {"read_file": 2 * len("RESULT-a.py")}
     assert total.resends == first.resends
+
+
+@pytest.mark.parametrize("kept", [False, True])
+@pytest.mark.parametrize("recover", [False, True])
+async def test_a_confirmed_timeout_retries_only_the_missing_turn(store, monkeypatch, kept, recover):
+    runs = 0
+    lookups = []
+
+    class Executor:
+        async def execute(self, _name: str, args: dict) -> str:
+            lookups.append(args["path"])
+            return "LOOKUP CONTENT"
+
+    async def review(llm: KoryProvider, _pr: Any) -> ReviewResult:
+        nonlocal runs
+        runs += 1
+        if kept:
+            result = await agentic_review_loop(llm, _ask("review"), Executor())
+            if not result:
+                raise kory.LLMError("kory_timeout", seconds=1)
+            return ReviewResult(summary=json.loads(result)["summary"])
+        return await _three_parts(llm, _pr)
+
+    timeouts = 0
+
+    def reply(prompt: str) -> Any:
+        nonlocal timeouts
+        if kept and "LOOKUP CONTENT" not in prompt:
+            return json.dumps({"calls": [{"tool": "read_file", "arguments": {"path": "a.py"}}]})
+        if kept or "<three>" in prompt:
+            timeouts += 1
+            if timeouts == 1 or not recover:
+                return RELAY_TIMEOUT
+        return json.dumps({"tool": "submit_review", "arguments": REVIEW} if kept else REVIEW)
+
+    job = _running(store)
+    async with _seated(store, reply) as seat:
+        await _run(store, job, monkeypatch, review)
+    assert store.get(job.id).state == ("posted" if recover else "queued")
+    assert runs == 1
+    assert timeouts == 2
+    if kept:
+        first, missing_turn, retry = seat.prompts
+        assert "<review>" in first and "<review>" not in missing_turn
+        assert "<review>" in retry and "LOOKUP CONTENT" in retry
+        assert lookups == ["a.py"]
+    else:
+        assert seat.asked("one", "two", "three") == ["one", "two", "three", "three"]
+
+
+async def test_a_late_success_before_the_existing_deadline_is_accepted(store, monkeypatch):
+    now = time.time()
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr("mira.auto_review.store.time", clock)
+    job = _running(store)
+
+    async def review(llm: KoryProvider, _pr: Any) -> ReviewResult:
+        await llm.review(_ask("slow"))
+        return ReviewResult(summary="reviewed")
+
+    def reply(_prompt: str) -> str:
+        nonlocal now
+        now += trial_mira_config().llm.kory_timeout_seconds - 1
+        return json.dumps(REVIEW)
+
+    async with _seated(store, reply) as seat:
+        await _run(store, job, monkeypatch, review)
+    assert store.get(job.id).state == "posted"
+    assert seat.asked("slow") == ["slow"]
 
 
 def test_a_key_is_the_same_in_every_process() -> None:

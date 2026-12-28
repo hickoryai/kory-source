@@ -245,7 +245,7 @@ def read(net, joined, used=None, *, repo=REPO, free=4):
     return {**joined, "token": ready["association"]["token"]}
 
 
-def queue_review(store, number=1, *, author="author", prompt=LINE):
+def queue_review(store, number=1, *, author="author", prompt=LINE, role="opinion"):
     """A running review with one waiting call. Returns the review and the call id."""
     head = f"{number:040x}"
     review, _ = store.enqueue(
@@ -256,6 +256,7 @@ def queue_review(store, number=1, *, author="author", prompt=LINE):
         head_sha=head,
         base_sha="0" * 40,
         installation_id=1,
+        role=role,
     )
     assert store.claim_next("executor", lease_seconds=9000, deadline_seconds=60).id == review.id
     if author is not None:
@@ -507,6 +508,24 @@ def test_reviews_wait_while_no_box_has_room(fleet):
     fleet.clock.now += 1
     read(fleet.net, dee, 90)
     assert fleet.poll(dee)["work_id"] == work
+
+
+@pytest.mark.parametrize("gap", [1, 121])
+@pytest.mark.parametrize("associated", [False, True])
+def test_gate_calls_go_first_in_a_backlog_without_starving_old_opinions(fleet, gap, associated):
+    dee = join(fleet.net, "dee", used=100)
+    if associated:
+        fleet.dedicate(dee)
+    _, opinion = queue_review(fleet.store, 1)
+    if associated:
+        assert fleet.poll(dee) is None
+    fleet.clock.now += gap
+    _, gate = queue_review(fleet.store, 2, role="gate")
+    worker = read(fleet.net, dee, 90) if associated else "legacy"
+    first, second = (gate, opinion) if gap == 1 else (opinion, gate)
+    assert fleet.poll(worker)["work_id"] == first
+    assert fleet.post(worker, first, ANSWER).status_code == 200
+    assert fleet.poll(worker)["work_id"] == second
 
 
 def test_only_the_dedicated_pool_gets_calls_without_a_review_and_imports(fleet, monkeypatch):
