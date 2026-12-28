@@ -879,7 +879,10 @@ def _picked(payload: Payload) -> list[tuple[str, str]]:
         answer = [a for a in _answers(result, question, only) if not a.startswith("user_note:")]
         approves = len(answer) == 1 and _label(answer[0]) in (_OFFER, _FILE)
         if approves and question.pick_is_deliberate and question.offers(_label(answer[0])):
-            texts += [(kind, text) for _, text, kind in question.shown]
+            files = _label(answer[0]) == _FILE  # This option files tickets and offers no plan.
+            texts += [
+                (kind, text) for _, text, kind in question.shown if kind == "ticket" or not files
+            ]
     return texts
 
 
@@ -1491,44 +1494,38 @@ def _open_texts(payload: Payload, texts: list, picks: bool, plan: bool = True) -
     return found
 
 
-def _needs_no_question(payload: Payload, asked: list[Question]) -> bool:
-    """Whether a check of every shown ticket is over with no finding, so that it just files.
+def _checked_for(payload: Payload, asked: list[Question]) -> str | None:
+    """The parents the shown tickets were checked for, when no check is open or has a finding.
 
-    The card can leave out the ticket's title. With no end line, it can go on with words of
-    its own below the ticket.
+    None when any of them is not checked in full, every word the card shows. An unclear card
+    shows the title again or leaves it out, and either form counts.
     """
-    shown = [
-        ([*([] if it.marked else [it.text]), f"{it.name}\n\n{it.text}"], it.ended)
-        for question in asked
-        for it in question.tickets
-    ]
-    if not payload.session or not shown:
-        return False
+    shown = [ticket for question in asked for ticket in question.tickets]
+    if not payload.session or not shown or any(it.kind != "ticket" for it in shown):
+        return None
     with _open(payload.session) as session:
         checks = session.get("checks", {})
-    over = {
-        key.rpartition(":")[2]
-        for key, check in checks.items()
-        if key.startswith("ticket:")
-        and (check.get("scope_only") or check.get("verdict") == "clean")
-        if check.get("verdict") != "failed"
-    }
-    return all(
-        any(over & ({digest(text)} if ended else _starts(text)) for text in forms)
-        for forms, ended in shown
-    )
-
-
-def _starts(text: str) -> set[str]:
-    """The digest of each run of whole lines from the start of ``text``."""
-    found, read = set(), hashlib.sha256()
-    for line in _clean(text).splitlines(keepends=True):
-        if line.strip():
-            here = read.copy()
-            here.update(line.rstrip().encode("utf-8", "replace"))
-            found.add(here.hexdigest())
-        read.update(line.encode("utf-8", "replace"))
-    return found
+    parents: list[str] = []
+    for ticket in shown:
+        texts = [ticket.text]
+        if not ticket.ended:  # Notes on decisions at the end can belong to the card.
+            texts.append(_without_notes(ticket.text))
+        forms = {digest(ticket_text(ticket.name, text)) for text in texts}
+        if ticket.unclear:
+            forms |= set(map(digest, texts))
+        known = {
+            key.split(":")[1]: check
+            for key, check in checks.items()
+            if key.startswith("ticket:") and key.rpartition(":")[2] in forms
+        }
+        over = [
+            check.get("scope_only") is True or check.get("verdict") == "clean"
+            for check in known.values()
+        ]
+        if not over or not all(over):
+            return None
+        parents += [parent for parent in known if parent not in parents]
+    return " or ".join(filter(None, parents)) or "no parent"
 
 
 def _check_questions(payload: Payload) -> str | None:
@@ -1545,11 +1542,11 @@ def _check_questions(payload: Payload) -> str | None:
         texts = [row[:2] for row in shown if (row[2] == "plan") is plan]
         if bad := _findings(_open_texts(payload, texts, False, plan)):
             return _refusal(action, bad)
-    if not offering and _needs_no_question(payload, showing):
+    if not offering and (parent := _checked_for(payload, showing)):
         return (
-            f"{action} is refused, because nobody has to answer it. The check of this text is "
-            "over and found no conflict. File the ticket now, with that exact text and parent. "
-            "If you changed either, check it again."
+            f"{action} is refused, because nobody has to answer it. The check of this exact text "
+            f"for {parent} is over and found no conflict. File the ticket now, with that text and "
+            "that parent. For any other text or parent, run its check first."
         )
     if unclear := [name for q in showing for name in q.unclear]:
         return (

@@ -529,8 +529,9 @@ def _same_person_later(new: dict, old: dict) -> bool:
     if not (is_person_record(new) and is_person_record(old)):
         return False
     who = [_wording.identity(r["decided_by"] or r["author"]) for r in (new, old)]
-    when = [r["decided_at"] or r["created_at"] for r in (new, old)]
-    return bool(who[0]) and who[0] == who[1] and when[0] > when[1]
+    # Without the date of a ruling, its row says only when it was entered.
+    when = [r["decided_at"] or 0 for r in (new, old)]
+    return bool(who[0]) and who[0] == who[1] and when[0] > when[1] > 0
 
 
 def work_status(obj: dict) -> str:
@@ -4814,6 +4815,7 @@ class Registry:
                 raise Forbidden("only the person whose work this is about can answer it")
             replaces = choice == "supersede" and made
             replaces = replaces and found["relation"] != _screening.UNREQUESTED
+            # One transaction with the answer: the lock opened it, and nested ones join it.
             if replaces:
                 self._replace(existing, actor, owner)
             _screening.answer(self.db, key, choice, actor.owner or actor.sub, self.clock())

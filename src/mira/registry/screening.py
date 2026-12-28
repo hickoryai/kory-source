@@ -159,7 +159,7 @@ def conflict_id(existing_id: str, clause: str, person: str, relation: str = "") 
     It is the same in each of their texts. Another person's work gets its own question, and
     so does work nobody asked for: accepting it says nothing about a contradiction.
     """
-    words = " ".join(clause.lower().split())
+    words = " ".join(clause.split())
     named = f"{existing_id}\0{wording.identity(person)}\0{words}"
     if relation == UNREQUESTED:
         named += f"\0{UNREQUESTED}"

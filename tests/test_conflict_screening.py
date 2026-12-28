@@ -406,3 +406,76 @@ def test_an_answer_covers_only_that_persons_work(reg):  # noqa: F811
         assert screening.answered(reg.db, "dec_1", PLAN, person, "ENG-7") == none
     said = screening.answered(reg.db, "dec_1", PLAN, OTHER.sub.upper(), "ENG-7")
     assert said == {"answer": "supersede", "related": "supersede"}
+
+
+@pytest.mark.parametrize("switch", ["off", "on"])
+@pytest.mark.parametrize("steps", [None, {**LARGE, "stakes": "money"}])
+async def test_a_clash_the_judge_never_screens_is_kept(reg, monkeypatch, switch, steps):  # noqa: F811
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", switch)
+    old = await record(reg)
+    args = {"session": SESSION, "text": PLAN, "ticket": ""}
+    job = submit(reg, args, AGENT, Evidence(SESSION, OWNER.sub, ()), DENIED)
+    faults = 0
+    while job["state"] != "succeeded":
+        [item] = job["pending_work"]
+        faults += '"screening"' in item.get("fault", "")
+        job = complete(reg, job, [respond(item, {old: {**reverse(), "screening": steps}})])
+    assert faults == text_checks.MAX_RETRIES
+    check = job["decision_check"]
+    assert check["complete"] is False
+    kept, other = ("contradictions", "notes") if switch == "on" else ("notes", "contradictions")
+    assert [row["decision_id"] for row in check[kept]] == [old] and check[other] == []
+
+
+async def test_an_answer_that_cannot_be_saved_replaces_nothing(reg, monkeypatch):  # noqa: F811
+    """The lock is one transaction, and the replacement joins it."""
+    old = await record(reg)
+    [found] = (await _check(reg, LARGE))["contradictions"]
+
+    def broken(*_):
+        assert reg.get(old)["status"] == "superseded"
+        raise RuntimeError("the database went away")
+
+    monkeypatch.setattr(screening, "answer", broken)
+    with pytest.raises(RuntimeError, match="went away"):
+        reg.resolve_conflict(found["conflict_id"], "supersede", OWNER)
+    assert reg.get(old)["status"] == "recorded"
+    assert screening.question(reg.db, found["conflict_id"])["choice"] == ""
+
+
+def test_an_answer_names_a_resource_in_its_exact_case(reg):  # noqa: F811
+    screening.settle(
+        reg.db, "dec_a", "Delete bucket Alpha.", "", OWNER.sub, "supersede", OWNER.sub, 1.0
+    )
+    said = [
+        screening.answered(reg.db, "dec_a", words, OWNER.sub)["answer"]
+        for words in ("Delete  bucket Alpha.", "Delete bucket alpha.")
+    ]
+    assert said == ["supersede", ""]
+
+
+@pytest.mark.parametrize("undated", ["old", "new"])
+async def test_a_ruling_without_a_date_settles_nothing(reg, undated):  # noqa: F811
+    old = await record(reg)
+    new = await record(reg, body="Backups go after one day.")
+    key = {"old": old, "new": new}[undated]
+    reg.db.execute("UPDATE registry_decisions SET decided_at = 0 WHERE id = ?", (key,))
+    judged = {**reverse(), "existing_id": old, "screening": LARGE}
+    assert reg._screened(new, judged) == ("ask", "large")
+
+
+def test_a_stored_result_without_notes_keeps_its_shape():
+    """The hook counts a result from before the switch by its missing ``notes``."""
+    lists = {"contradictions": [], "agent_requirements": []}
+    before = text_checks._result_page("txt_1", {"status": "ran", **lists}, 0, None)
+    assert "notes" not in before["decision_check"] and "notes_remaining" not in before
+    now = text_checks._result_page("txt_1", {"notes": [], "checks_on": False, **lists}, 0, None)
+    assert now["decision_check"]["notes"] == [] and now["notes_remaining"] == 0
+
+
+async def test_a_ticket_with_line_breaks_writes_one_log_line(reg, caplog):  # noqa: F811
+    caplog.set_level("INFO", logger=text_checks.logger.name)
+    await record(reg)
+    await _check(reg, LARGE, ticket="ENG-7\ntext check session=forged")
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("text check")]
+    assert lines and all("\n" not in line for line in lines)

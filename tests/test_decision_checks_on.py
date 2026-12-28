@@ -6,6 +6,8 @@ The rest of the suite runs with it off. ``test_shared_text_checks_on.py`` has th
 from __future__ import annotations
 
 import json
+import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -15,7 +17,7 @@ from mira.config import MiraConfig
 from mira.llm.prompts.review import build_review_prompt, build_security_review_prompt
 from mira.llm.response_parser import convert_to_review_comments, parse_llm_response
 from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, submit_review_tool
-from mira.models import FileChangeType, FileDiff, HunkInfo
+from mira.models import FileChangeType, FileDiff, HunkInfo, ReviewComment, Severity
 from mira.registry import screening
 from mira.registry.guidance import review_instructions
 from mira.registry.mcp import _tools
@@ -54,6 +56,7 @@ from tests.test_registry_text_check import (  # noqa: F401
 from tests.test_required_decisions import DECISION, PILOT, _review, _row, _unrequested
 
 SWITCH = "KORY_SOURCE_DECISION_CHECKS"
+PRINTER = Path(__file__).parent.parent / ".claude/skills/review-pr/scripts/decisions-summary.mjs"
 NOTES = [
     SMALL,
     {**PROHIBITION, "same_subject": False},
@@ -353,3 +356,53 @@ def test_the_instructions_say_what_blocks(monkeypatch):
     assert changed == {"check_text_decisions", "session_conflicts"}
     assert "Never needed before work the owner asked for" in tools_off["check_text_decisions"]
     assert all(len(tools_on[name]) <= 2048 for name in changed)
+
+
+@pytest.mark.parametrize("switch", ["on", "off"])
+@pytest.mark.parametrize("missing", ["stakes", "same_subject", "protected"])
+def test_incomplete_steps_count_as_not_screened(monkeypatch, switch, missing):
+    monkeypatch.setenv(SWITCH, switch)
+    steps = {key: value for key, value in ACCESS_RULE.items() if key != missing}
+    payload = _review({**_row("Anyone may export.", DECISION), "screening": steps})
+    section, findings = format_decisions(payload)
+    assert bool(findings) == bool(required_comments(payload)) == (switch == "on")
+    done = subprocess.run(
+        ["node", str(PRINTER)],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert done.stdout.strip().startswith(section.strip()), done.stdout + done.stderr
+
+
+@pytest.mark.parametrize("switch", ["on", "off"])
+async def test_a_new_summary_keeps_the_wait_for_a_person(monkeypatch, switch):
+    from mira.core.passes import regenerate_summary
+
+    monkeypatch.setenv(SWITCH, switch)
+    asked = []
+
+    class Model:
+        async def complete(self, messages, **_):
+            asked.append(messages[0]["content"])
+            return "Fixed."
+
+    def comment(title, waits):
+        return ReviewComment(
+            path="a.py",
+            line=1,
+            end_line=None,
+            severity=Severity.WARNING,
+            category="other",
+            title=title,
+            body="b",
+            confidence=0.9,
+            decision_required=waits,
+        )
+
+    rows = [comment("Who may export?", True), comment("Pick a name", False)]
+    await regenerate_summary(Model(), rows, [], "t", "d", fallback="x", indexing_llm=Model())
+    assert "Who may export? (WAITS FOR A PERSON)" in asked[0]
+    assert "Pick a name (WAITS" not in asked[0]
+    assert "must ask its human and wait" in asked[0]

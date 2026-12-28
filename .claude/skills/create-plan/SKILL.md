@@ -67,9 +67,10 @@ already answered it. Correct the plan for one that is left. If no correction res
 and it could cost money, access, safety or data, or is hard to undo, name both sides in
 one short line of the plan. The handoff goes on. Leave out a smaller one.
 
-Call `check_text_decisions` only when a person asks for that check. Answer each
-`pending_work` prompt yourself, in this session: it needs no separate judge, helper or
-delegate. Report what it returns as notes, and say how many decisions were compared.
+With the decision checks switched off, call `check_text_decisions`
+only when a person asks for that check. In both cases answer each `pending_work` prompt
+yourself, in this session: it needs no separate judge, helper or delegate. With the
+checks off, report what it returns as notes, and say how many decisions were compared.
 
 ## Report a plan
 

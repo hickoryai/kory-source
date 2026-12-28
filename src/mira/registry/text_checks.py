@@ -481,19 +481,24 @@ def _verdicts(raw: str, before: dict, *, part: str, batch: dict[str, str]) -> di
     if not isinstance(answer, dict):
         return {"verdicts": verdicts, **_fault(["the answer is not a JSON object"])}
 
-    wrong = {}
+    wrong, unscreened = {}, []
     for decision_id, statement in batch.items():
         if decision_id not in answer:
             continue
         try:
             verdict = parse_judgment(answer[decision_id])
-            if verdict["relation"] != "none":
-                verdict["screening"] = screening.read(answer[decision_id].get("screening"))
         except ValueError as exc:
             # The judge changed its answer, so the earlier one no longer stands.
             verdicts.pop(decision_id, None)
             wrong[decision_id] = str(exc)[:200]
             continue
+        if verdict["relation"] != "none":
+            try:
+                verdict["screening"] = screening.read(answer[decision_id].get("screening"))
+            except ValueError as exc:
+                # Without its steps a clash is still a clash, and counts as not screened.
+                verdict["screening"] = None
+                unscreened.append(f"{decision_id}: {str(exc)[:200]}")
         if verdict["new_clause"] not in part:
             verdict["new_clause"] = ""
         if verdict["existing_clause"] not in statement:
@@ -504,7 +509,9 @@ def _verdicts(raw: str, before: dict, *, part: str, batch: dict[str, str]) -> di
         for decision_id in batch
         if decision_id not in verdicts
     ]
-    # The finding stays if this is never corrected, but nobody can answer it.
+    # The finding stays if either of these is never corrected.
+    problems += unscreened
+    # Without its exact words nobody can answer it.
     problems += [
         f"{decision_id}: new_clause must be an exact quote of the text"
         for decision_id, verdict in verdicts.items()
@@ -1006,8 +1013,8 @@ def _result_page(
     # One offset walks all lists: contradictions, agent requirements, settled clashes, notes.
     # Results stored by an earlier release may lack some of them.
     names = ["contradictions", "agent_requirements", "settled", "notes"]
-    if "settled" not in result:
-        names.remove("settled")
+    # A hook knows a result from before the switch by its missing ``notes``.
+    names = [name for name in names if name in result or name not in ("settled", "notes")]
     lists = {name: result.get(name, []) for name in names}
     hits = [(name, row) for name, rows in lists.items() for row in rows]
     if offset and offset >= len(hits):
@@ -1312,7 +1319,7 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
     # The switch chose what to compare at the start and what a clash means at the end.
     result["checks_on"] = payload.get("checks_on", True) and decision_checks.on()
     logger.info(
-        "text check session=%s ticket=%s checked=%d left_out=%d findings=%s notes=%s",
+        "text check session=%s ticket=%r checked=%d left_out=%d findings=%s notes=%s",
         session,
         ticket,
         result["checked"],

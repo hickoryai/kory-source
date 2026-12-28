@@ -1143,7 +1143,7 @@ async def test_a_result_stored_by_an_earlier_release_can_still_be_read(reg):
     stored = {"status": "ran", "reason": "", "checked": 1, "contradictions": []}
     reg.db.execute("UPDATE registry_text_checks SET payload = ?", (json.dumps({"result": stored}),))
     page = complete(reg, job, [])
-    assert page["decision_check"] == {**stored, "agent_requirements": [], "notes": []}
+    assert page["decision_check"] == {**stored, "agent_requirements": []}
 
 
 async def test_the_judge_is_told_that_a_ruling_s_reason_reaches_other_cases(reg):

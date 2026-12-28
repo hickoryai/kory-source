@@ -1858,7 +1858,7 @@ def test_a_text_goes_on_when_its_note_cannot_be_written(claude):
 @pytest.mark.parametrize("shown", [TICKET, BODY], ids=["title and body", "body"])
 def test_replay_an_asked_for_ticket_files_with_no_card(reader, shown):
     reader.check(TICKET, NOT_MARKED)
-    card = f"### Not checked: {TITLE}\n{shown}\n\n{ASKED_ABOUT_THE_CHECK}"
+    card = f"### Not checked: {TITLE}\n{shown}\n### End of text\n{ASKED_ABOUT_THE_CHECK}"
     refused = reader.denied(reader.ask(card, "Do not file", "File as shown"))
     assert "nobody has to answer it" in refused and "File the ticket now" in refused
     assert notes(reader) == []
@@ -1979,3 +1979,38 @@ def test_a_pick_of_a_ticket_is_no_pick_of_a_plan_with_the_same_text(claude):
     claude.answer(claude.ask(card, "Do not file", "File as shown"), "File as shown")
     assert claude.flagged(claude.post({"title": TITLE, "body": BODY})) is None
     assert claude.flagged(claude.offer(TICKET))
+
+
+@pytest.mark.parametrize("end", ["", "\n### End of text\nFile it?"], ids=["open", "ended"])
+def test_a_check_of_the_first_lines_does_not_answer_a_longer_card(claude, end):
+    claude.check(TICKET)
+    card = f"### Not checked ticket: {TITLE}\n{BODY}\n\nAlso delete the old ones.{end}"
+    assert claude.denied(claude.ask(card, "Do not file", "File as shown")) is None
+    exact = claude.ask(f"### Not checked ticket: {TITLE}\n{BODY}{end}", "No", "File as shown")
+    assert "File the ticket now" in claude.denied(exact)
+
+
+def test_the_refusal_names_the_parent_that_was_checked(claude):
+    claude.check(TICKET, about={"ticket": "ENG-7"})
+    asked = claude.ask(SHOWN, "Do not file", "File as shown")
+    assert "for ENG-7 is over" in claude.denied(asked)
+    # Under one more parent, nothing says yet that the text has no finding there.
+    claude.submit(TICKET, job="txt_" + "b" * 32, ticket="ENG-8")
+    assert claude.denied(asked) is None
+
+
+def test_file_as_shown_picks_no_plan_on_a_mixed_card(claude):
+    asked = shown_question(claude, "Refine the plan", "File as shown", "Create EPIC")
+    claude.answer(asked, "File as shown")
+    assert claude.flagged(claude.post({"title": TITLE, "body": BODY})) is None
+    assert claude.flagged(claude.offer())
+
+
+def test_the_end_of_a_turn_deletes_its_prompts_when_the_log_cannot_be_written(claude):
+    hand_out(claude)
+    assert prompts(claude)
+    log = Path(claude.home, ".local/state/kory-source-hooks/notes.jsonl")
+    log.unlink(missing_ok=True)
+    log.mkdir(parents=True)
+    assert claude.stop(SAVED_REPLY) is None
+    assert prompts(claude) == []

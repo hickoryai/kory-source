@@ -529,7 +529,8 @@ def end_turn(payload: Payload, root: Path) -> None:
         if found:
             session["note"] = found
     if found:
-        log(payload, "saved_rules", found)
+        with contextlib.suppress(OSError):  # The next turn still reads the note.
+            log(payload, "saved_rules", found)
         _note(root)
 
 

@@ -1264,6 +1264,7 @@ def test_a_named_model_outranks_the_plain_agent_label():
     model = plain | {"model": "Example Model"}
     person = {"kind": "person", "person": "Example Person"}
     steps = {"same_subject": True, "standing_rule": True, "both_hold": False, "stakes": ["money"]}
+    steps |= {"prohibits_exact_action": False, "protected": "none"}
     for verdict in ("contradicted-without-approval", "extrapolates"):
         for choosers, shown in (
             ([plain, model], "(Example Model)"),

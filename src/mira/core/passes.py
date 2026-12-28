@@ -649,7 +649,10 @@ async def regenerate_summary(
 
     filed_lines = []
     for c in comments:
-        filed_lines.append(f"- {c.path}:{c.line} [{c.severity.name} / {c.category}] {c.title}")
+        waits = " (WAITS FOR A PERSON)" if c.decision_required else ""
+        filed_lines.append(
+            f"- {c.path}:{c.line} [{c.severity.name} / {c.category}] {c.title}{waits}"
+        )
     for ki in key_issues:
         filed_lines.append(f"- KEY: {ki.path}:{ki.line} — {ki.issue[:200]}")
 
@@ -665,7 +668,9 @@ async def regenerate_summary(
         "bullets. Name each file path and the change to make. No greetings "
         "or courtesy. Refer to the reviewer only as Kory Source. If a listed "
         "issue needs a human decision, say HUMAN ATTENTION and tell the "
-        f"agent to {decision_checks.when_undecided()}. Never say HUMAN ATTENTION about how "
+        f"agent to {decision_checks.when_undecided()}. For an issue marked WAITS FOR A PERSON, "
+        "say instead what a person must decide and that the agent must ask its human and wait. "
+        "Never say HUMAN ATTENTION about how "
         "the reviewer sorts or prints decisions (decision rows, verdict names, "
         "the Decisions section).\n\n"
         f"{title_line}{desc_line}\n"

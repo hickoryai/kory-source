@@ -686,10 +686,12 @@ _CHECKS_ON = {
         "fragment_offset before answering."
     ),
     "session_conflicts": (
-        "Does this session hold a conflict that still blocks push? True until this session's "
-        "conflicting record is answered keep or supersede. Defer lets the session continue "
-        "editing, but push and gh pr create stay blocked. A second session does not inherit the "
-        "answer. Call before git push or gh pr create."
+        "Does this session hold a conflict that still blocks push? unresolved is true while a "
+        "conflict with action stop is not answered keep or supersede. A conflict that screening "
+        "found small does not count. Defer lets the session continue editing, but push and gh pr "
+        "create stay blocked. A supersede also clears the same exact words of the same person's "
+        "work against the same decision in other sessions, never for a rule on production data "
+        "approval, access control or secrets. Call before git push or gh pr create."
     ),
 }
 

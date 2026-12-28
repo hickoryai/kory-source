@@ -172,14 +172,19 @@ def run(event: str, data: dict, client: str = "") -> int:
         if note := saved_rules.start_turn(payload):
             _context(payload.client, note, event)
     elif event == "Stop":
-        saved_rules.end_turn(payload, ROOT)
+        try:
+            saved_rules.end_turn(payload, ROOT)
+        finally:  # A log that cannot be written must not leave the prompts behind.
+            import text_checks
+
+            # A check whose turn ended is abandoned. Reading it again saves its prompt again.
+            text_checks.drop_prompts(payload.session)
     elif event == "SessionStart" and (report := _start_report(ROOT, client or payload.client)):
         _context(payload.client, report)
-    if event in ("SessionStart", "Stop"):
+    if event == "SessionStart":
         import text_checks
 
-        # A check whose turn ended is abandoned. Reading it again saves its prompt again.
-        text_checks.drop_prompts(payload.session if event == "Stop" else "")
+        text_checks.drop_prompts("")
     return 0
 
 

@@ -101,7 +101,7 @@ function additionStops() {
 // protected rule, or with the checks on a row without valid steps.
 function stops(row) {
   const steps = field(row.screening);
-  if (CHECKS_ON && !validSteps(steps)) return true;
+  if (!validSteps(steps)) return CHECKS_ON;
   const real =
     steps.same_subject === true && steps.standing_rule === true && steps.both_hold === false;
   if (!real) return false;
@@ -124,27 +124,17 @@ function validSteps(steps) {
 // Whether the steps say that this conflict is not real or not large. Only a real, large one
 // reaches a person.
 function screenedOut(row) {
-  if (CHECKS_ON) return false;
   const steps = field(row.screening);
-  if (steps.same_subject === false || steps.standing_rule === false || steps.both_hold === true) {
-    return true;
-  }
+  if (CHECKS_ON || !validSteps(steps)) return false;
   return (
-    steps.protected === "none" && steps.prohibits_exact_action === false &&
-    Array.isArray(steps.stakes) && steps.stakes.length === 0
+    !steps.same_subject || !steps.standing_rule || steps.both_hold ||
+    (steps.protected === "none" && !steps.prohibits_exact_action && steps.stakes.length === 0)
   );
 }
 
-// Whether the steps do not show that this conflict is real and large. One line says so.
+// Whether nothing says if this conflict is real and large. One line says so.
 function unscreened(row) {
-  if (CHECKS_ON || screenedOut(row)) return false;
-  const steps = field(row.screening);
-  const real =
-    steps.same_subject === true && steps.standing_rule === true && steps.both_hold === false;
-  const large =
-    PROTECTED.has(steps.protected) || steps.prohibits_exact_action === true ||
-    (Array.isArray(steps.stakes) && steps.stakes.length > 0);
-  return !(real && large);
+  return !CHECKS_ON && !validSteps(field(row.screening));
 }
 
 function mergeConflict(notes, row) {
