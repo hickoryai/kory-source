@@ -1214,7 +1214,7 @@ def test_the_state_holds_no_text(claude):
     assert "report" not in state and "Monday" not in state
 
 
-# --- The judge's prompt files -------------------------------------------------------------
+# --- The check's prompt files -------------------------------------------------------------
 
 PROMPT = "Compare the text.\n\n" + json.dumps(
     {"decisions": {"dec_1": "Only “blue” buttons.\n$HOME"}}
@@ -1250,7 +1250,7 @@ def hand_out(agent: Agent, work: str = "wrk_0_0", job: str = JOB, text: str = PL
     return note(told[-1])
 
 
-def test_a_judge_prompt_is_saved_exactly_and_privately(reader):
+def test_a_check_prompt_is_saved_exactly_and_privately(reader):
     old = os.umask(0)  # The mode must come from the hook, not from a careful umask.
     try:
         told = hand_out(reader)
@@ -1260,7 +1260,8 @@ def test_a_judge_prompt_is_saved_exactly_and_privately(reader):
     assert file.read_text() == PROMPT
     assert file.stat().st_mode & 0o777 == 0o600
     assert file.parent.stat().st_mode & 0o777 == 0o700
-    assert str(file) in told and "separate" in told
+    assert str(file) in told
+    assert "Answer it yourself" in told and "no separate judge" in told
     assert "blue" not in told
     state = [p for p in (reader.home / ".local").rglob("*") if p.is_file() and p != file]
     assert not any("blue" in p.read_text() for p in state)
@@ -1389,11 +1390,33 @@ def test_a_true_result_is_sent_with_no_note(reader):
     assert send(reader, "Plan check: findings, 3 of 3 decisions compared") == ""
 
 
-def test_a_check_with_no_judge_is_reported_as_not_checked_with_its_reason(reader):
-    """The check started and handed out a prompt, and nobody could judge it."""
+def test_an_agent_with_no_helper_finishes_its_own_check(reader):
+    """The session that wrote the plan answers the prompt, with no other agent involved."""
+    told = hand_out(reader)
+    assert "Answer it yourself" in told and "Give it to" not in told
+    assert reader.denied(reader.offer())  # Not finished yet.
+    reader.finish(checked())
+    assert reader.denied(reader.offer()) is None
+    assert send(reader, CLEAN) == ""
+
+
+def test_a_clash_the_agent_finds_itself_still_blocks(reader):
+    hand_out(reader)
+    reader.finish(FOUND)
+    assert reader.denied(reader.offer())
+    assert "findings" in refused(reader, CLEAN)
+
+
+def test_the_refusal_tells_the_agent_to_answer_the_check_itself(claude):
+    why = claude.denied(claude.offer()) or ""
+    assert "Answer each prompt yourself" in why and "no separate judge" in why
+
+
+def test_an_unfinished_check_is_reported_as_not_checked_with_its_reason(reader):
+    """The check started and handed out a prompt, and it was never finished."""
     hand_out(reader)
     assert "reason" in refused(reader, "Plan check: not checked, none compared")
-    line = "Plan check: not checked, none compared: this session has no separate judge"
+    line = "Plan check: not checked, none compared: the service stopped answering"
     assert send(reader, line) == ""
     assert "not checked" in refused(reader, CLEAN)
     assert reader.denied(reader.offer())  # What needs a clean check still does.
@@ -1405,7 +1428,7 @@ def test_a_check_with_no_judge_is_reported_as_not_checked_with_its_reason(reader
         (None, CLEAN, "not checked"),
         (NOT_RUN, CLEAN, "not checked"),
         (FOUND, CLEAN, "findings"),
-        (FOUND, "Plan check: not checked, none compared: no judge", "findings"),
+        (FOUND, "Plan check: not checked, none compared: no access", "findings"),
         (checked(), "Plan check: clean, 3 of 4 decisions compared", "3 of 3"),
         (checked(), "Plan check: clean", "3 of 3"),
         (checked(), "Plan check: fine", "no `Plan check:` line"),
@@ -1428,7 +1451,7 @@ def test_a_result_with_no_plan_to_compare_is_refused(claude, said):
     claude.check(PLAN)
     line = f"Plan check: {said}, 3 of 3 decisions compared"
     assert "heading" in (claude.denied(report(claude, line)) or "")
-    unchecked = "Plan check: not checked, none compared: no judge"
+    unchecked = "Plan check: not checked, none compared: no access"
     assert claude.denied(report(claude, unchecked)) is None
 
 
