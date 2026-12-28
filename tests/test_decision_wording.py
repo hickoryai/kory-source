@@ -1492,6 +1492,72 @@ def test_each_written_plain_field_is_scrubbed_once(world, monkeypatch):
     assert seen["plain_summary"] == PLACEHOLDER_SUMMARY
 
 
+def _linked(object_id: str, **fields) -> wording._Info:
+    """A bot's record with every text filled in, and people's texts it may repeat."""
+    texts = {
+        "title": "Release note on gauges",
+        "summary": f"So {CANARY} it is.",
+        "body": f"Ship it. {TYPED} Done.",
+        "plain_title": "Gauges stay",
+        "plain_summary": f"We {CANARY} always.",
+    }
+    info = wording._Info(id=object_id, source=BOT_STEERING, **{**texts, **fields})
+    info.hidden = [
+        (text, wording._Words(True, TYPIST))
+        for text in (CANARY, TYPED, *(f"other words number {i} said here" for i in range(40)))
+    ]
+    return info
+
+
+def _redactor(viewer: Viewer = wording.NOBODY) -> wording.Redactor:
+    return wording.Redactor(None, viewer, index=wording.HandRuns(wording._HandState(), viewer))
+
+
+def test_texts_linked_to_a_record_are_split_into_runs_once(monkeypatch):
+    """Each text of a record was searched after splitting every linked text again."""
+    split = []
+    grams = wording.grams_of
+    monkeypatch.setattr(
+        wording, "grams_of", lambda texts, **k: split.extend(texts := list(texts)) or grams(texts)
+    )
+    info = _linked("dec_a")
+    titles, texts = _redactor().searchable(info)
+    assert "harbor" not in " ".join([*titles, *texts]) and HIDDEN in texts[0]
+    assert sorted(split) == sorted(text for text, _ in info.hidden)
+
+
+def test_runs_kept_for_one_record_or_text_never_serve_another():
+    """Same reader, one redactor: other linked texts, or another record, are split afresh."""
+    redactor = _redactor()
+    first, second = _linked("dec_a"), _linked("dec_b")
+    second.hidden = [("Release note on gauges", wording._Words(True, TYPIST))]
+    for info in (first, second, first):
+        assert redactor.searchable(info) == _redactor().searchable(info)
+    before = redactor.searchable(first)
+    first.hidden = second.hidden
+    redactor._spans, redactor._titles = {}, {}
+    assert redactor.searchable(first) == _redactor().searchable(first) != before
+    # The typist still reads their own words in a record someone else's reader does not.
+    typist = _redactor(Viewer(frozenset({TYPIST})))
+    assert CANARY in " ".join(typist.searchable(_linked("dec_a"))[1])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "It's a well-known (rule): \u201cKeep\u201d it \u2014 always!",
+        "Stra\u00dfe \ufb01x \u0130stanbul na\u00efve e\u0301t\u00e9 \u03a3\u03c2 \uff11\uff12",
+        "one\u00a0two\u2028three\x1cfour\x85five\u200bsix",
+        "... -- !? \u2026",
+        "_a_ b_c\n> quoted\ttext",
+        "",
+    ],
+)
+def test_the_quick_word_split_finds_the_words_that_are_placed(text):
+    """Linked texts are split the quick way and matched against words with places."""
+    assert wording._norms(text) == [norm for _, _, norm in wording._tokens(text)]
+
+
 @pytest.mark.parametrize("match", ["all", "any"])
 def test_search_never_matches_a_placeholder(world, match):
     """A placeholder word that a hidden text also holds must not confirm it."""

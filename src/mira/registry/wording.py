@@ -169,7 +169,7 @@ def grams_of(texts: Iterable[str], *, short: bool = True) -> Grams:
     whole text when it is shorter (at least ``MIN_WORDS``) and ``short``."""
     grams: Grams = {}
     for source in texts:
-        words = [t[2] for t in _tokens(source or "")]
+        words = _norms(source or "")
         if len(words) < (MIN_WORDS if short else COPIED_RUN):
             continue
         n = min(COPIED_RUN, len(words))
@@ -205,12 +205,15 @@ def _holds(known: set[tuple[str, ...]] | HandRuns, runs: Iterable[tuple[str, ...
 
 def _hidden_spans(
     text: str,
-    hidden: Iterable[str] = (),
+    hidden: Iterable[str] | Grams = (),
     index: Grams | HandRuns | None = None,
     *,
     include_unattributed_quotes: bool = True,
 ) -> Spans:
-    """The parts of ``text`` that ``scrub`` hides, in order and not overlapping."""
+    """The parts of ``text`` that ``scrub`` hides, in order and not overlapping.
+
+    ``hidden`` may be given as its ``grams_of``, to look for it in several texts.
+    """
     if not text.strip():
         return []
     spans: Spans = []
@@ -225,7 +228,8 @@ def _hidden_spans(
     norms = _norms(text)
     # The record's own hidden texts and the corpus index are looked up side by
     # side: copying the corpus index into a union per call costs its whole size.
-    lookups = [*grams_of(hidden).items(), *(index or {}).items()]
+    own = hidden if isinstance(hidden, dict) else grams_of(hidden)
+    lookups = [*own.items(), *(index or {}).items()]
     if lookups and any(_holds(known, _runs_of(norms, n)) for n, known in lookups):
         tokens = _tokens(text)
         words = [t[2] for t in tokens]
@@ -1194,6 +1198,7 @@ class Redactor:
         self._index = index
         self._spans: dict[tuple[str, str], Spans] = {}
         self._titles: dict[tuple[str, str], str] = {}
+        self._grams: tuple[str, dict[tuple[str, ...], Grams]] = ("", {})
         self._shared: set[tuple[str, int]] = set()
 
     @property
@@ -1378,6 +1383,19 @@ class Redactor:
             quote for quote, words in info.hidden if words.person_only and self._words_hidden(words)
         ]
 
+    def _grams_of(self, info: _Info, hidden: list[str]) -> Grams:
+        """``grams_of(hidden)``, worked out once for all the texts of a record.
+
+        Thousands of words can be linked to one record, and each of its texts is
+        searched for all of them. Only the last record's are kept.
+        """
+        if self._grams[0] != info.id:
+            self._grams = (info.id, {})
+        known, key = self._grams[1], tuple(hidden)
+        if key not in known:
+            known[key] = grams_of(key)
+        return known[key]
+
     def _scrub_signed_quotes(self, info: _Info, text: Any) -> Any:
         """Hide signed-in quotes even in fields the viewer can otherwise read verbatim."""
         hidden = self._hidden_signed_quotes(info)
@@ -1387,16 +1405,18 @@ class Redactor:
             return [self._scrub_signed_quotes(info, item) for item in text]
         if not isinstance(text, str):
             return text
-        return _mask(text, _hidden_spans(text, hidden, include_unattributed_quotes=False))
+        grams = self._grams_of(info, hidden)
+        return _mask(text, _hidden_spans(text, grams, include_unattributed_quotes=False))
 
     def _signed_title_spans(self, info: _Info, title: str, *texts: str) -> Spans:
         hidden = self._hidden_signed_quotes(info)
         if not hidden:
             return []
+        grams = self._grams_of(info, hidden)
         return _title_spans(
             title,
             (info.summary, info.body, *texts, *hidden),
-            lambda item: _hidden_spans(item, hidden, include_unattributed_quotes=False),
+            lambda item: _hidden_spans(item, grams, include_unattributed_quotes=False),
         )
 
     def _signed_title(self, info: _Info, title: Any, *texts: str) -> Any:
@@ -1406,7 +1426,10 @@ class Redactor:
         if not spans:
             return title
         spans += _hidden_spans(
-            title, self._hidden(info), self.index, include_unattributed_quotes=False
+            title,
+            self._grams_of(info, self._hidden(info)),
+            self.index,
+            include_unattributed_quotes=False,
         )
         return _mask(title, _merged(spans))
 
@@ -1421,7 +1444,8 @@ class Redactor:
         # One response shows the same text in several fields: search it once.
         key = (info.id, text)
         if key not in self._spans:
-            self._spans[key] = _hidden_spans(text, self._hidden(info), self.index)
+            grams = self._grams_of(info, self._hidden(info))
+            self._spans[key] = _hidden_spans(text, grams, self.index)
         return self._spans[key]
 
     def _plain(self, info: _Info, text: str, *, title: bool = False) -> str:
@@ -1437,7 +1461,7 @@ class Redactor:
         hidden = self._hidden(info)
         if info.wording_source == HAND_TYPED:
             hidden += info.words
-        spans = _hidden_spans(text, hidden, self.index)
+        spans = _hidden_spans(text, self._grams_of(info, hidden), self.index)
         if title:
             spans += self._signed_title_spans(info, text)
         return _mask(text, _merged(spans))
