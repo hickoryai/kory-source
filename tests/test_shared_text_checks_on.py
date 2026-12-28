@@ -1698,22 +1698,32 @@ def test_other_reports_and_commands_get_no_note(claude, command):
     assert send(claude, CLEAN, command=command) == ""
 
 
-def test_the_kory_cli_without_results_is_only_asked_for_the_line(installed, tmp_path):  # noqa: F811
+@pytest.mark.parametrize("said", ["clean", "findings"])
+def test_a_kory_cli_without_results_cannot_claim_a_verdict(installed, tmp_path, said):  # noqa: F811
     kory = Agent("kory", installed, tmp_path / "home")
     kory.check(PLAN)
-    assert send(kory, CLEAN) == ""
-    kory.reads = True  # A newer build, so there is something to compare with.
+    line = f"Plan check: {said}, 3 of 3 decisions compared"
+    assert "gives its hooks no check result" in refused(kory, line)
+    assert "gives its hooks no check result" in (kory.denied(report(kory, line)) or "")
+
+
+def test_a_kory_cli_without_results_can_send_a_plan_as_not_checked(installed, tmp_path):  # noqa: F811
+    kory = Agent("kory", installed, tmp_path / "home")
+    kory.check(PLAN)
+    assert send(kory, "Plan check: not checked, none compared: the hook sees no result") == ""
+    assert "no reason" in refused(kory, "Plan check: not checked")
+
+
+def test_a_kory_cli_that_sends_results_is_held_to_its_check(installed, tmp_path):  # noqa: F811
+    kory = Agent("kory", installed, tmp_path / "home")
+    kory.fire("PostToolUse", **kory.shell("ls"), tool_output="README.md")
+    assert "last check here says `not checked`" in refused(kory, CLEAN)
+    assert refused(kory, "Plan check: not checked: the tool is missing") == ""
+    kory.reads = True
     kory.check(PLAN, FOUND)
     assert "findings" in refused(kory, CLEAN)
-
-
-def test_a_kory_cli_that_sends_results_is_held_to_a_check_it_never_ran(installed, tmp_path):  # noqa: F811
-    kory = Agent("kory", installed, tmp_path / "home")
-    kory.fire("PostToolUse", **kory.shell("ls"))
-    assert refused(kory, CLEAN) == ""  # An older build sends no result.
-    kory.fire("PostToolUse", **kory.shell("ls"), tool_output="README.md")
-    assert "not checked" in refused(kory, CLEAN)
-    assert refused(kory, "Plan check: not checked: the tool is missing") == ""
+    kory.check(PLAN, job="txt_" + "b" * 32)
+    assert send(kory, CLEAN) == ""
 
 
 def test_a_fault_in_the_text_checks_leaves_the_saved_rule_check(claude):

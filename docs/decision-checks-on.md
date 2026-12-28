@@ -189,7 +189,8 @@ the owner. Any other report, such as "blocked" or "PR ready", is sent too. When 
 cannot tell whether a report is a plan, it adds a note after the send that starts with
 "If". A plan with neither mark is therefore sent, and its reader must treat it as not
 checked. If the hook itself breaks, the report is sent. An older kory CLI gives the hook no
-check results, so there it asks only for the line and a reason.
+check results, so there it sends only `not checked` with a reason, and refuses `clean` and
+`findings`.
 
 **Prompt files.** A judge must be a separate agent and must read each prompt word for
 word. So the hook saves the prompt that a check hands out, which holds decision

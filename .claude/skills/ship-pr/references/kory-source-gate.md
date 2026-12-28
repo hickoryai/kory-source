@@ -79,9 +79,13 @@ also has an inline Blocker by default, and that one blocks. Where Kory Source ru
 decision checks off, only a change that breaks a rule on production data approval, access
 control or secrets, or that a person explicitly prohibited, has one. It is titled
 `This change departs from an earlier decision` or `New behavior nobody asked for`. Remove the
-change, cite a person's live decision that covers it, or ask your user. When they decide to keep it, reply on the
-finding with the id of their live decision and why it covers the change. An agent's record,
-a coordinator's answer and a merge never settle it.
+change, cite a person's live decision that covers it, or ask your user. When they decide to keep it, cite their
+live decision in the PR-level summary that starts with `🤖`. Do not reply inline. Copy the
+finding's `rdf_…@<head>` reference and the reviewer's tag from the finding, and add the
+decision id and why it covers the change. Kory Source reads one finding per comment. When
+more than one is kept, the summary cites only the first. Post a separate PR-level comment
+for each other one, which also starts with `🤖` and has the same four parts. An agent's
+record, a coordinator's answer and a merge never settle it.
 
 ## The 30 minutes
 
