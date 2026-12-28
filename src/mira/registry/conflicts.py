@@ -291,6 +291,11 @@ def judge_for_write(judge: Judge) -> Judge:
     return judge
 
 
+def judges_on_workstation(judge: Judge) -> bool:
+    """Whether a judgment runs on a person's computer: a review worker's or a requester's."""
+    return judge_for_write(judge) in (_WORKER_WRITE_JUDGE, requester_judge())
+
+
 def defers_from_write(judge: Judge) -> bool:
     """Whether a write hands this judge's work to the background recheck.
 

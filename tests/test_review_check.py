@@ -397,6 +397,9 @@ async def test_rate_limit_pauses_every_write(store, github, auth, publisher, hea
         headers = {**headers, "x-ratelimit-reset": str(int(time.time()) + 3600)}
     push(store, number=PR)
     push(store, OLD, number=PR + 1)
+    if "x-ratelimit-reset" in headers:
+        # Read the clock here: a slow run reaches this test over an hour after it was collected.
+        headers = {**headers, "x-ratelimit-reset": str(int(time.time()) + 3600)}
     github.fail = [httpx.Response(403, headers=headers)]
     await publisher.run(auth)
     assert len(github.writes) == 1
