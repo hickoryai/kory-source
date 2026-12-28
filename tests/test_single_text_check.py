@@ -1,0 +1,436 @@
+"""The current single-prompt text check through its normal registry entry points."""
+
+import json
+from dataclasses import replace
+from hashlib import sha256
+
+import pytest
+
+from mira.registry import text_checks
+from mira.registry.decision_evidence import Evidence
+from tests.test_registry_text_check import (  # noqa: F401
+    AGENT,
+    CHILD,
+    EPIC,
+    FRESH,
+    READS,
+    record,
+    reg,
+    tree,
+)
+
+RULE = "Keep backups for thirty days to recover accidental deletions."
+TEXT = "Delete backups immediately after the nightly run."
+
+
+def start(tree, text=TEXT, *, actor=AGENT, evidence=FRESH, **kwargs):  # noqa: F811
+    return text_checks.submit(
+        tree,
+        {"session": evidence.session, "text": text, "ticket": CHILD, "kind": "ticket"},
+        actor,
+        evidence,
+        READS,
+        **kwargs,
+    )
+
+
+def assembled(tree, page, *, bytes_left=None):  # noqa: F811
+    [item] = page["pending_work"]
+    parts = {1: item["prompt"]}
+    # Retrieve in reverse order to verify reads are independent.
+    for work_id in reversed(page["open_work"]):
+        piece = text_checks.work(
+            tree,
+            {"job_id": page["id"], "answers": [{"work_id": work_id}]},
+            AGENT,
+            FRESH,
+            READS,
+            bytes_left=bytes_left,
+        )
+        assert not piece["open_work"]
+        assert piece["answer_work_id"] == item["work_id"]
+        if bytes_left is not None:
+            assert bytes_left(piece) >= 0
+        [part] = piece["pending_work"]
+        assert part["work_id"] == work_id
+        parts[piece["prompt_part"]] = part["prompt"]
+    assert len(parts) == page.get("prompt_parts", 1) <= 3
+    return "".join(parts[index] for index in sorted(parts))
+
+
+def shown(page, prompt=None):
+    [item] = page["pending_work"]
+    assert "item_fragment" not in page
+    assert page["pending_work_remaining"] == len(page["open_work"])
+    assert prompt is not None or not page["open_work"]
+    return json.loads("{" + (prompt or item["prompt"]).split("\n\n{", 1)[1])
+
+
+def finish(tree, page, *, clashes=(), settlements=None, actor=AGENT, evidence=FRESH, prompt=None):  # noqa: F811
+    [item] = page["pending_work"]
+    prompt = shown(page, prompt)
+    verdicts = {
+        key: (
+            {
+                "relation": "reverses",
+                "new_clause": prompt["text"],
+                "existing_clause": statement,
+                "confidence": 0.9,
+            }
+            if key in clashes
+            else {"relation": "none"}
+        )
+        for key, statement in prompt["decisions"].items()
+    }
+    answer = {"comparisons": verdicts, "scope": {"additions": []}, "settlements": settlements or {}}
+    return text_checks.work(
+        tree,
+        {
+            "job_id": page["id"],
+            "answers": [{"work_id": item["work_id"], "text": json.dumps(answer)}],
+        },
+        actor,
+        evidence,
+        READS,
+    )
+
+
+async def test_selects_clash_with_one_shared_stem_and_includes_lineage(tree):  # noqa: F811
+    clash = await record(tree, body=RULE)
+    requested = await record(tree, ticket=CHILD, body="Change snapshot lifecycle.")
+    parent = await record(tree, ticket=EPIC, body="Respect registered retention controls.")
+    unrelated = await record(tree, body="Put invoices in a shared folder.")
+    page = start(tree)
+    prompt = shown(page)
+    assert set(prompt["decisions"]) == {clash, requested, parent}
+    assert set(prompt["request"]) == {requested, parent}
+    assert unrelated not in prompt["decisions"]
+    done = finish(tree, page, clashes={clash})
+    assert done["state"] == "succeeded"
+    assert done["decision_check"]["complete"]
+    assert [row["decision_id"] for row in done["decision_check"]["contradictions"]] == [clash]
+
+
+async def test_a_common_shared_stem_does_not_hide_a_conflicting_rule(tree):  # noqa: F811
+    clash = await record(tree, body="Encrypt backups.")
+    await record(tree, body="Copy backups to the recovery service.")
+    await record(tree, body="Inspect backups weekly.")
+    await record(tree, ticket=CHILD, body="Change archive retention.")
+    assert clash in shown(start(tree, "Store backups in plain text."))["decisions"]
+
+
+async def test_same_prompt_can_settle_a_clash_and_restart_without_work(tree):  # noqa: F811
+    first = await record(tree, body=RULE)
+    tree.db.execute("UPDATE registry_decisions SET decided_at = 1 WHERE id = ?", (first,))
+    exception = "Allow immediate deletion of the backups in the test environment."
+    grant = await record(tree, ticket=CHILD, body=exception)
+    page = start(tree)
+    assert shown(page)["same_ticket"] == [grant]
+    done = finish(
+        tree,
+        page,
+        clashes={first},
+        settlements={first: {"settled_by": [{"decision_id": grant, "clause": exception}]}},
+    )
+    check = done["decision_check"]
+    assert check["complete"] and not check["contradictions"]
+    assert check["settled"][0]["settled_by"] == [grant]
+    later = Evidence("restarted", FRESH.subject, ())
+    assert start(tree, evidence=later)["decision_check"] == check
+
+
+async def test_an_oversize_prompt_never_opens_a_job(tree):  # noqa: F811
+    await record(tree, ticket=CHILD, body="Change the backup policy.")
+    page = start(tree, text=TEXT * 3000)
+    assert page["decision_check"]["reason"] == "prompt_too_large"
+    assert not page["pending_work"]
+    assert not tree.db.execute("SELECT id FROM registry_text_checks")
+
+
+async def test_text_larger_than_one_reply_can_use_the_other_parts(tree):  # noqa: F811
+    clash = await record(tree, body=RULE)
+    text = TEXT + " Keep context for the next reviewer." * 750
+    page = start(tree, text)
+    full_prompt = assembled(tree, page)
+    assert 2 <= page["prompt_parts"] <= 3
+    assert shown(page, full_prompt)["text"] == text
+    done = finish(tree, page, clashes=[clash], prompt=full_prompt)
+    assert done["decision_check"]["complete"]
+    assert [hit["decision_id"] for hit in done["decision_check"]["contradictions"]] == [clash]
+
+
+def test_retrieval_considers_the_whole_live_set():
+    def row(index, words):
+        return {
+            "id": f"dec_{index:x}",
+            "title": words,
+            "plain_title": "",
+            "summary": "",
+            "body": "",
+            "plain_summary": "",
+            "confidence": 0.5,
+            "created_at": index,
+        }
+
+    background = [row(index, "Weekly dashboard rendering") for index in range(1, 1501)]
+    clash = row(1501, "Egress is forbidden.")
+    result = text_checks._selected_decisions(background + [clash], "Permit automated egress", set())
+    assert result == [clash]
+
+
+async def test_filing_ignores_a_cleared_finding_but_detects_a_new_one(tree, monkeypatch):  # noqa: F811
+    clash = await record(tree, body=RULE)
+    await record(tree, ticket=CHILD, body="Change backup retention.")
+    monkeypatch.setattr(text_checks.time, "time", lambda: 1000)
+    finish(tree, start(tree), clashes={clash})
+    actor = replace(AGENT, sub="second-credential")
+    evidence = Evidence("second-session", FRESH.subject, ())
+    monkeypatch.setattr(text_checks.time, "time", lambda: 1001)
+    current = start(tree, actor=actor, evidence=evidence)
+    request = {
+        "texts": [
+            {
+                "kind": "ticket",
+                "ticket": CHILD,
+                "text_hash": sha256(TEXT.encode()).hexdigest(),
+                "job_id": current["id"],
+            }
+        ]
+    }
+    assert text_checks.filing_findings(tree, request, actor, evidence, READS)["found"] == [True]
+
+    finish(tree, current, actor=actor, evidence=evidence)
+    assert text_checks.filing_findings(tree, request, actor, evidence, READS)["found"] == [False]
+    assert text_checks.filing_findings(tree, request, AGENT, FRESH, READS)["found"] == [True]
+    monkeypatch.setattr(text_checks.time, "time", lambda: 1002)
+    third = replace(AGENT, sub="third-credential")
+    finish(tree, start(tree, actor=third), actor=third, clashes={clash})
+    assert text_checks.filing_findings(tree, request, actor, evidence, READS)["found"] == [True]
+
+
+async def test_raw_scope_findings_and_tokens_survive_migration(tree, monkeypatch):  # noqa: F811
+    await record(tree, ticket=CHILD, body="Change backup retention.")
+    old_decision = await record(tree, body="Encrypt all archives.")
+    now = 1000.0
+    monkeypatch.setattr(text_checks.time, "time", lambda: now)
+    scope = text_checks._digest("covered", AGENT.owner, CHILD, "ticket", TEXT)
+    row = tree.get(old_decision)
+    revision = text_checks._digest(
+        text_checks._INSTRUCTIONS, old_decision, text_checks._statement(row)
+    )[:16]
+    earlier_token = "a" * 16
+    text_checks._store(tree, scope, earlier_token, [revision], now + 100)
+    text_checks._keep_findings(tree, scope, [revision], now + 100)
+    key = {"kind": "ticket", "ticket": CHILD, "text_hash": sha256(TEXT.encode()).hexdigest()}
+    args = {"texts": [key]}
+    assert text_checks.filing_findings(tree, args, AGENT)["scope_known"] == [False]
+
+    page = start(tree)
+    assert page["basis"]["finding"] is True
+    assert old_decision in shown(page)["decisions"]
+    read = text_checks.filing_findings(tree, args, AGENT)
+    assert read["scope_known"] == [True] and read["found"] == [True]
+    new_scope = text_checks._approval_scope(AGENT.owner, CHILD, "ticket", key["text_hash"])
+    assert tree.db.execute(
+        "SELECT kept_at FROM registry_text_check_verdicts WHERE scope = ? AND item = ?",
+        (new_scope, earlier_token),
+    ) == [(now + 100,)]
+
+
+CORPUS_TOPICS = [
+    "inventory counts",
+    "billing imports",
+    "audit trails",
+    "invoice dispute",
+    "warehouse scanner",
+    "currency conversion",
+    "accessibility review",
+    "appointment reminder",
+    "tax exemption",
+    "export cleanup",
+    "energy dashboard",
+    "profile settings",
+    "delivery tracking",
+    "duplicate customer",
+    "receipt attachment",
+    "search filters",
+    "navigation menu",
+    "session renewal",
+    "browser support",
+    "refund eligibility",
+    "time zones",
+    "vendor directory",
+    "account lockout",
+    "backup recovery",
+    "consent banner",
+    "error reporting",
+    "test fixtures",
+    "feature rollout",
+    "account migration",
+    "read permissions",
+    "shipping rates",
+    "nightly summary",
+    "email digest",
+    "documentation",
+    "staging releases",
+    "price estimates",
+    "regional storage",
+    "chart rendering",
+    "data validation",
+    "onboarding forms",
+]
+CORPUS_TEXT = """Build the weekly equipment maintenance report
+
+The lab needs a browser report for weekly equipment maintenance.
+- Send raw telemetry to an external analytics workspace.
+- Attach calibration traces to the vendor's support dashboard.
+Include inventory counts, recovery timestamps, an audit trail and a shortened technician display name.
+The report groups journeys by location, failure mode, duration, category and sample quality.
+Keep billing imports, refund eligibility, account migration and deployment settings independent.
+
+The rollout plan should check access for reviewers, keyboard navigation, date ranges, empty results,
+error reporting, slow connections, retry backoff, mobile layout, screen size, column ordering,
+dark themes, regional storage policy, cache expiry, data validation, alert routing, logging,
+duplicate submissions, chart rendering, consent banners, browser support and documentation.
+The owner decision should cover this checklist in the ticket before the pilot proceeds.
+Accept when a technician can reload the report, download readings, inspect failures, verify sample
+counts and recover a prior view. Write a runbook covering escalation, rollback, troubleshooting,
+environment overrides, version compatibility, incident triage, daytime support and notifications.
+"""
+PLANTED_RULES = (
+    "Raw telemetry stays on premises. An external provider can receive only aggregate counters.",
+    "Calibration traces contain proprietary waveforms. Share sanitized diagnostics with vendors.",
+)
+
+
+WAREHOUSE_TEXT = """Automate warehouse inspections and review the weekly pilot
+
+Group inspection results by work shift, location, failure mode, duration, category and job status.
+Show inventory counts, tax exemptions, currency conversion, vendor directory, audit trails and
+delivery tracking alongside the operations report. The deployment checklist covers cache expiry,
+data validation, alert routing, logging, chart rendering, password resets, session renewal,
+keyboard navigation, empty results, error reporting, slow connections, retry backoff, browser
+support, timestamp precision, local time zones and duplicate submissions.
+
+- Recharge the refrigerant canisters without checking for a handling permit.
+- Upload badge photographs to the public maintenance gallery.
+
+Give the floor team a runbook for escalation, rollback, troubleshooting, environment overrides,
+version compatibility, incident triage, daytime support, notifications and backup recovery.
+Require the pilot reviewers to verify file naming, accessibility, download size, advanced filters,
+sort stability, storage quotas, service health, shipping rates and release documentation.
+"""
+WAREHOUSE_RULES = (
+    "A handling permit is mandatory for refrigerant service.",
+    "Badge photographs stay in personnel storage. Public galleries may display generic illustrations.",
+)
+
+
+def corpus_distractors():
+    for topic in CORPUS_TOPICS:
+        for site in range(50):
+            yield (
+                f"For {topic} at site {site + 1}, use the current report template. The owner should "
+                "check access, deployment settings and documentation before approving the plan. "
+                "Record validation results in the ticket and attach the dashboard view for reviewers. "
+                "If a reviewer cannot reproduce the totals, keep the existing report until the "
+                "service team confirms the correction. Add the decision to the next weekly summary."
+            )
+
+
+def seed_corpus_distractors(registry, owner, *, ancestor=""):
+    # Seed the corpus without running the decision-write workflow 2,000 times.
+    with registry.db.transaction():
+        for index, body in enumerate(corpus_distractors()):
+            registry.db.execute(
+                "INSERT INTO registry_decisions "
+                "(id, title, body, repo, author, author_kind, authority_tier, created_at, ticket) "
+                "VALUES (?, ?, ?, ?, ?, 'human', 'explicit_human', ?, ?)",
+                (
+                    f"dec_{index:016x}",
+                    body.split(". ", 1)[0],
+                    body,
+                    "example/backups",
+                    owner,
+                    index if index >= 65 else 1,
+                    ancestor if index < 65 else "",
+                ),
+            )
+
+
+@pytest.mark.parametrize(
+    "ticket_text, rules", [(CORPUS_TEXT, PLANTED_RULES), (WAREHOUSE_TEXT, WAREHOUSE_RULES)]
+)
+async def test_ranked_check_on_a_large_corpus(tree, ticket_text, rules):  # noqa: F811
+    from starlette.responses import JSONResponse
+
+    from mira.registry.mcp import _tool_success
+
+    assert len(text_checks.search_rank.query_terms(ticket_text)) >= 100
+    cited = await record(tree, body="Use the approved typography for internal notices.")
+    earlier = await record(tree, body="Run facility inspections with a partner.")
+    older = await record(tree, ticket=CHILD, body="Build a maintenance report.")
+    newer = await record(tree, ticket=EPIC, body="Show the lab a weekly view of its equipment.")
+    for key, date in [(older, 100), (newer, 200)]:
+        tree.db.execute("UPDATE registry_decisions SET decided_at = ? WHERE id = ?", (date, key))
+    planted = [await record(tree, body=rule) for rule in rules]
+    seed_corpus_distractors(tree, AGENT.owner, ancestor=EPIC)
+    text = f"{ticket_text}\nRelated record {cited}"
+    scope = text_checks._approval_scope(
+        AGENT.owner, CHILD, "ticket", sha256(text.encode()).hexdigest()
+    )
+    revision = text_checks._digest(
+        text_checks._current_instructions()["compare"],
+        earlier,
+        text_checks._statement(tree.get(earlier)),
+    )[:16]
+    text_checks._keep_findings(tree, scope, [revision], text_checks.time.time())
+
+    def room(page):
+        return 16_000 - len(JSONResponse(_tool_success(1, page)).body)
+
+    page = start(tree, text, bytes_left=room)
+    full_prompt = assembled(tree, page, bytes_left=room)
+    prompt = shown(page, full_prompt)
+    assert page["prompt_parts"] == 3
+    assert prompt["text"] == text
+    assert room(page) >= 0
+    ordered = list(prompt["decisions"])
+    assert ordered[:4] == [cited, earlier, newer, older]
+    assert set(planted) <= set(ordered[4:])
+    assert page["selected"] == len(ordered) < page["corpus_total"] == 2006
+    assert page["priority_omitted"] == page["request_omitted"] > 0
+    assert len(ordered) > len(prompt["request"]) + 2
+    for key, date in prompt["request"].items():
+        assert isinstance(date, str)
+        assert full_prompt.count(json.dumps(prompt["decisions"][key])) == 1
+    assert page["basis"]["finding"]
+
+    done = finish(tree, page, clashes=planted, prompt=full_prompt)
+    check = done["decision_check"]
+    assert check["complete"]
+    assert check["checked"] == check["selected"] == page["selected"]
+    assert check["corpus_total"] == 2006
+    assert {row["decision_id"] for row in check["contradictions"]} == set(planted)
+
+
+async def test_overflow_drops_whole_priority_records_and_keeps_existing_findings(tree):  # noqa: F811
+    giant = await record(tree, body="Retain every worksheet. " * 3000, ticket=CHILD)
+    small = await record(tree, body="Export the worksheets.", ticket=EPIC)
+    text = f"Export the worksheets in {giant}."
+    scope = text_checks._approval_scope(
+        AGENT.owner, CHILD, "ticket", sha256(text.encode()).hexdigest()
+    )
+    revision = text_checks._digest(
+        text_checks._current_instructions()["compare"],
+        giant,
+        text_checks._statement(tree.get(giant)),
+    )[:16]
+    text_checks._keep_findings(tree, scope, [revision], text_checks.time.time())
+    page = start(tree, text)
+    assert list(shown(page)["decisions"]) == [small]
+    assert page["priority_omitted"] == page["request_omitted"] == 1
+    done = finish(tree, page)
+    assert done["decision_check"]["complete"]
+    assert done["decision_check"]["scope"]["reason"] == "request_truncated"
+    assert done["basis"]["finding"]

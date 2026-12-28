@@ -59,6 +59,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Wide decision searches take the matching words from memory.** On Postgres, reading the
   words of the 1,000 best matches took one index lookup for each decision and query word.
   The copy of the index that counts the matches now gives them. Answers do not change.
+- **A ticket or plan check uses one prompt and one answer.** It uses investigation
+  word matching across the owner’s live corpus per sentence, with length-aware ranking.
+  It fits cited decisions, earlier findings, ticket lineage and ranked matches into
+  one prompt of up to three parts. Additional parts are read in parallel.
+  It reports the selected count separately from the corpus size. Scope, cited
+  requirements and settled clashes share the same answer when their evidence fits. A missing, failed, unfinished
+  or oversized check reports its status and lets filing proceed.
+  A known finding stops the affected text so the agent can correct it. Accepted answers
+  are kept for 14 days and findings can be read through MCP. See `docs/source-questions.md`.
 - **Wide decision searches match words in memory.** On Postgres 13 or later each
   server keeps a compact copy of the word index and counts matches there, with the same
   results in the same order. Triggers record later changes, and a search counts those
