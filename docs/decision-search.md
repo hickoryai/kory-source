@@ -131,8 +131,9 @@ Their replies are built on their own threads, not the shared pool.
 A wide search checks its 1,000 best matches with statements that do not need each other's
 rows: the words that matched, and whether each kept answer about hidden words is still
 current. On PostgreSQL it runs them at the same time (`mira.registry.side_reads`): it hands
-the second half of the words and both halves of the check to other pooled read
-connections, and reads the first half of the words itself. All of them see the search's
+both halves of the check to other pooled read connections, and reads the words itself. When
+those come from the database and not from [memory](#matching-in-memory), it hands over the
+second half of them as well. All of them see the search's
 own snapshot, so the results are the same as from one connection. A server opens at
 most four more connections for this, and all its searches share them. A read
 that finds no free thread runs on the search's own connection, and so does one whose
@@ -175,6 +176,13 @@ the copy might not be exact, and says why in the log line:
 | `sql` | `untracked` | No copy was built, because a trigger is missing or switched off (tried again every 5 minutes), or because the database has no change log. |
 | `sql` | `sort_order` | The database's sort order is not supported (see below). Not tried again until the server restarts. |
 | `sql` | `words`, `error` | A query word the index cannot hold, or a read or a build that failed. |
+
+The copy also gives the matching words of the 1,000 best matches. In the database that
+takes one index lookup for each decision and query word. The ranking also needs to know
+which words are in a title, which the copy does not hold, so the search reads the titles
+with the rest of the row. Where the reader may read only the plain texts, it reads those and
+keeps only their words. Decisions that changed since the copy, and every search that does
+not count in memory, still read their words from the index rows. The words are the same.
 
 A separate process with low priority and one connection builds the copy into a file that
 the server only maps, so no request waits for a build. It works for 5 ms, then sleeps for

@@ -34,6 +34,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `/api/rules/repositories`, `MIRA_REPOSITORY_RULE_CHARS` and
   `MIRA_REPOSITORY_RULE_LINK_CHARS`. An existing `repository_rule_sources` table is
   left in place, unused.
+- **Wide decision searches take the matching words from memory.** On Postgres, reading the
+  words of the 1,000 best matches took one index lookup for each decision and query word.
+  The copy of the index that counts the matches now gives them. Answers do not change.
 - **Wide decision searches match words in memory.** On Postgres 13 or later each
   server keeps a compact copy of the word index and counts matches there, with the same
   results in the same order. Triggers record later changes, and a search counts those
