@@ -165,7 +165,7 @@ When the fixed no-history sentence is used, write `No decision changes.` after i
 
 ## Asking the owner afterwards
 
-An investigation often comes before a question to the owner. When the answer would set, change or supersede a decision, give the question the header `Decision`. Kory Code never answers that question for the owner. Wait for the owner, however long that takes.
+First correct your own text, plan or code so that a conflict is gone, record it and go on. When no decision covers a point, choose, record it and go on. Ask the owner only when you find no way to resolve a real conflict, and say what you tried. When the answer would set, change or supersede a decision, give the question the header `Decision`. Kory Code never answers that question for the owner. Keep working on everything else until the owner answers.
 
 ## Review mode
 

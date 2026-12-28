@@ -39,8 +39,10 @@ repository's default branch.
    - A Blocker blocks. A Warning gets one fix cycle. A `HUMAN ATTENTION:` finding
      never blocks and needs no push. List it for the user.
    - A Blocker for a change that departs from a decision, or that nobody asked for,
-     has two ways out: remove the change, or ask the user and cite their live
-     decision on the finding. Your own record never settles it.
+     has two ways out: change the code so that the conflict is gone, or cite the
+     user's live decision on the finding. Correct it first. Ask the user only when no
+     correction resolves it, and say which ones you tried. Your own record never
+     settles it.
    - A failed required check is a finding. Fix it with the review findings.
      Optional checks are informational. Never wait for them, rerun them or start
      a fix cycle for them.
@@ -55,7 +57,8 @@ repository's default branch.
    - Then request the re-review with Kory Source's `request_review` MCP tool or a
      separate PR comment that says only `@kory-source re-review`. Never push to get
      a review.
-   - Fix nits and clear bugs. Take design feedback to the user.
+   - Fix nits and clear bugs. Take design feedback to the user and go on with the
+     other findings meanwhile.
 4. **Merge on green required CI and the review bar**, both on this exact head.
    Read the gate reference again on the final head.
    - Start `scripts/wait-for-pr-feedback.sh --ship <n>` and act on its verdict
