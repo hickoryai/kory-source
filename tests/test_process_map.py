@@ -597,6 +597,7 @@ def test_migrations_apply_on_a_database_already_at_026(tmp_path):
         for column in ("started_at", "released_by", "release_count", "retry_at"):
             conn.execute(f"ALTER TABLE registry_ticket_assignments DROP COLUMN {column}")
         conn.execute("ALTER TABLE registry_workstation_pools DROP COLUMN ahead_read_at")
+        conn.execute("ALTER TABLE registry_conflict_rechecks DROP COLUMN jev_candidates")
         conn.execute("ALTER TABLE roadmap_items DROP COLUMN file_proposed")
         conn.execute("ALTER TABLE roadmap_work_links DROP COLUMN linked_at")
         for column in ("brands_json",):
