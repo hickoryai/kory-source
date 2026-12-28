@@ -304,7 +304,7 @@ class _JevScreen:
     """A pending Jev request for a conflict check, and how to apply its answer."""
 
     # Holds the API key. Keep it out of logs and tracebacks.
-    request: tuple[str, str, str, list[dict], float] = dataclasses.field(repr=False)
+    request: tuple[str, str, str, list[dict], float] | None = dataclasses.field(repr=False)
     ranked: list[dict]
     remainder: int
     pool: dict[str, dict]
@@ -2395,7 +2395,7 @@ class Registry:
         ``JEV_EXTRA_CANDIDATES`` places after the last slot.
         """
         ranked, remainder, screen = self._lexical_conflict_candidates(obj, access)
-        if screen is None:
+        if screen is None or screen.request is None:
             return ranked, remainder
         call = jev.Call("conflict")
         flagged = jev.rank(*screen.request, call=call)
@@ -2407,7 +2407,8 @@ class Registry:
         if call.outcome == "ok":
             merged, remainder = screen.merge(flagged)
         else:
-            merged, remainder = screen.ranked, screen.remainder
+            merged = screen.ranked
+            remainder = max(0, screen.remainder - len(screen.covered))
         # The trial measures what this call found. A carried comparison may
         # be selected without a score from the latest ranking.
         added = [r["id"] for r in merged[len(screen.ranked) :] if r["id"] in call.scores]
@@ -2423,12 +2424,16 @@ class Registry:
         )
         if screen is None:
             return _RecheckSelection(ranked, remainder)
+        if screen.request is None:
+            return _RecheckSelection(
+                ranked, max(0, remainder - len(screen.covered)), screen.covered
+            )
         call = jev.Call("conflict")
         token, state, instruction, public, budget = screen.request
         flagged = await jev.rank_async(token, state, instruction, public, budget, call)
         merged, remainder = self._merge_screen(obj, screen, flagged, call)
         if call.outcome != "ok":
-            return _RecheckSelection(merged, remainder)
+            return _RecheckSelection(merged, remainder, screen.covered)
         selected = [cand["id"] for cand in merged[len(ranked) :]]
         # Keep eligible earlier selections, including any that did not fit
         # this pass and any whose verdict can cover lexical overflow later.
@@ -2544,23 +2549,27 @@ class Registry:
         )
         pool = {r["id"]: r for r in extra if r["id"] not in taken}
         pool = dict(list(pool.items())[: jev.POOL_SIZE])
-        if not pool:
-            return None
-        public = _wording.public_records(self.db, [obj, *pool.values()])
-        if len(public) < 2 or public[0].get("id") != obj["id"]:
-            return None
+        public = _wording.public_records(self.db, [obj, *pool.values()]) if pool else []
+        request = None
+        if len(public) >= 2 and public[0].get("id") == obj["id"]:
+            request = (token, jev.excerpt(public[0]), jev.CONFLICT, public[1:], 0.45)
         previous = _recheck_state.jev_candidates(self.db, obj["id"]) if kept is not None else []
+        if request is None and not previous:
+            return None
         eligible_previous = []
         carried = []
         answered = {}
         if previous:
-            marks = ", ".join("?" for _ in previous)
-            eligible = self._select(f"{where} AND id IN ({marks})", [*params, *previous])
-            by_id = {r["id"]: r for r in eligible if r["id"] != obj["id"]}
+            by_id = {}
+            for at in range(0, len(previous), CANDIDATE_CHUNK):
+                chunk = previous[at : at + CANDIDATE_CHUNK]
+                marks = ", ".join("?" for _ in chunk)
+                eligible = self._select(f"{where} AND id IN ({marks})", [*params, *chunk])
+                by_id.update((r["id"], r) for r in eligible if r["id"] != obj["id"])
             eligible_previous = [oid for oid in previous if oid in by_id]
             outside = {oid: row for oid, row in by_id.items() if oid not in taken}
             assert kept is not None
-            inputs = self._judge_inputs(obj, list(outside.values()))
+            inputs = self._judge_inputs(obj, [row for oid, row in outside.items() if oid in kept])
             answered = {
                 oid: digest for oid, digest in inputs.items() if kept.get(oid, ("",))[0] == digest
             }
@@ -2570,15 +2579,20 @@ class Registry:
         # concept, with a stale word index, or word matches that found no slot.
         counted = left_out & pool.keys()
         if words:
-            marks = ", ".join("?" for _ in pool)
-            in_pool, ids = f"{where} AND id IN ({marks})", [*params, *pool]
-            stale = set(self._stale_word_ids(in_pool, ids, seen))
-            counted |= stale
-            if len(ranked) >= MAX_CANDIDATES:
-                matches, _ = self._rank_word_matches(words, seen | stale, len(pool), in_pool, ids)
-                counted.update(matches)
+            pool_ids = list(pool)
+            for at in range(0, len(pool_ids), CANDIDATE_CHUNK):
+                chunk = pool_ids[at : at + CANDIDATE_CHUNK]
+                marks = ", ".join("?" for _ in chunk)
+                in_pool, ids = f"{where} AND id IN ({marks})", [*params, *chunk]
+                stale = set(self._stale_word_ids(in_pool, ids, seen))
+                counted |= stale
+                if len(ranked) >= MAX_CANDIDATES:
+                    matches, _ = self._rank_word_matches(
+                        words, seen | stale, len(chunk), in_pool, ids
+                    )
+                    counted.update(matches)
         return _JevScreen(
-            request=(token, jev.excerpt(public[0]), jev.CONFLICT, public[1:], 0.45),
+            request=request,
             ranked=ranked,
             remainder=remainder,
             pool=pool,
@@ -3187,13 +3201,17 @@ class Registry:
         wanted = sorted(set(ids))
         if not self.db.server or not wanted:
             return True
-        marks = ", ".join("?" for _ in wanted)
-        rows = self.db.execute(
-            f"SELECT id FROM registry_decisions WHERE id IN ({marks}) "  # noqa: S608
-            "ORDER BY id FOR UPDATE SKIP LOCKED",
-            wanted,
-        )
-        return len(rows) == len(wanted)
+        for at in range(0, len(wanted), CANDIDATE_CHUNK):
+            chunk = wanted[at : at + CANDIDATE_CHUNK]
+            marks = ", ".join("?" for _ in chunk)
+            rows = self.db.execute(
+                f"SELECT id FROM registry_decisions WHERE id IN ({marks}) "  # noqa: S608
+                "ORDER BY id FOR UPDATE SKIP LOCKED",
+                chunk,
+            )
+            if len(rows) != len(chunk):
+                return False
+        return True
 
     def _still_reads(self, obj: dict, cand: dict, digest: str) -> bool:
         """Whether the judge would read the same text for this pair now, and until the commit."""
@@ -3302,7 +3320,7 @@ class Registry:
                 run.stopped = f"repeated_{failed}"
             if run.stopped:
                 break
-        if selection.deferred and (not reason or reason not in RECHECK_REASONS):
+        if selection.deferred and not reason:
             if not await _finish_in_thread(self._put_off, run, object_id, False):
                 return "unfinished"
             reason = "capacity_exhausted"
