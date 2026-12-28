@@ -22,7 +22,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `github_write_access_repository` narrows this to one of them. A caller marked
   `github_access_required` is refused on every tool and stream without write access.
   Everyone else keeps the access they have. Answers are kept for 10 minutes, and up to
-  one hour while GitHub is down. See `docs/decision-provenance.md`.
+  one hour while GitHub is down. When another repository takes a configured
+  name, its remembered answers are forgotten. See `docs/decision-provenance.md`.
 - **An archived repository gets no shared files update job.** Source reads whether
   GitHub has archived the repository. A job that waits there is closed and its ticket
   canceled. Once the repository is open again, it gets a new job. See

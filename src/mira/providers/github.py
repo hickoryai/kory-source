@@ -19,7 +19,12 @@ from github.GithubRetry import GithubRetry
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 from urllib3 import Retry
 
-from mira.exceptions import ProviderError, StaleReviewError, UnanchoredReviewError
+from mira.exceptions import (
+    ProviderError,
+    RepositoryMismatch,
+    StaleReviewError,
+    UnanchoredReviewError,
+)
 from mira.models import (
     BotThreadRecord,
     FileHistoryEntry,
@@ -249,9 +254,12 @@ def _normalize_permission(permission: str | None) -> str | None:
 
 def _is_repository(repository_id: str, data: dict[str, Any]) -> bool:
     """Whether GitHub's repository ``data`` has this id: node id, older node id or number."""
-    number = data["id"]
+    number, node_id = data["id"], data["node_id"]
+    known = type(number) is int and number > 0 and isinstance(node_id, str)
+    if not known or node_id.split() != [node_id]:
+        raise ValueError("not a repository")  # malformed, so it confirms nothing
     older = base64.b64encode(f"010:Repository{number}".encode()).decode()
-    return type(number) is int and repository_id in (data["node_id"], older, str(number))
+    return repository_id in (node_id, older, str(number))
 
 
 class GitHubProvider(BaseProvider):
@@ -340,7 +348,8 @@ class GitHubProvider(BaseProvider):
 
         Both come from one answer, so they describe the same account. Unlike
         ``get_repo_permission``, it is an error, not "none", when the token cannot
-        see the repository or another one than ``repository_id`` has the name now.
+        see the repository, and ``RepositoryMismatch`` when another one than
+        ``repository_id`` has the name now.
         """
         url = f"{_GITHUB_API_URL}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
         headers = {
@@ -350,16 +359,23 @@ class GitHubProvider(BaseProvider):
         try:
             # No redirects: a moved repository must not decide for the one asked about.
             async with httpx.AsyncClient(headers=headers, follow_redirects=False) as client:
-                resp, found = await asyncio.gather(
-                    client.get(f"{url}/collaborators/{quote(username, safe='')}/permission"),
-                    client.get(url),
+                found = await client.get(url)
+                if found.status_code != 200:
+                    raise ProviderError(f"Repository lookup answered HTTP {found.status_code}")
+                repository = found.json()
+                if not _is_repository(repository_id, repository):
+                    raise RepositoryMismatch("The repository's id is not the one configured")
+                # By number: the name may pass to another repository between the two.
+                by_id = f"{_GITHUB_API_URL}/repositories/{repository['id']}"
+                resp = await client.get(
+                    f"{by_id}/collaborators/{quote(username, safe='')}/permission"
                 )
-            if found.status_code != 200:
-                raise ProviderError(f"Repository lookup answered HTTP {found.status_code}")
-            if not _is_repository(repository_id, found.json()):
-                raise ProviderError("The repository's id is not the one configured")
-            if resp.status_code == 404:
-                return 0, "none"  # the repository is there, so the account is not
+                if resp.status_code == 404:
+                    # Either the account or the repository is gone.
+                    found = await client.get(by_id)
+                    if found.status_code != 200:
+                        raise ProviderError(f"Repository lookup answered HTTP {found.status_code}")
+                    return 0, "none"
             if resp.status_code != 200:
                 raise ProviderError(f"Repo permission lookup answered HTTP {resp.status_code}")
             data = resp.json()

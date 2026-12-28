@@ -312,7 +312,7 @@ def parse_policy(raw: str | Mapping[str, Any]) -> CorpusPolicy:
         only = data["github_write_access_repository"]
         only = only.lower() if isinstance(only, str) else ""
         write_repositories = tuple(r for r in write_repositories if r[1] == only)
-        if len(write_repositories) != 1:
+        if sum(name.lower() == only for _, name in repositories) != 1:
             raise PolicyError("github_write_access_repository must be exactly one of repositories")
     return CorpusPolicy(
         corpus_id=_text(data, "corpus_id", "policy"),

@@ -1508,4 +1508,5 @@ account against the repositories the corpus policy lists.
 
 Upstream file: `src/mira/providers/github.py`. `get_account_permission` returns
 the account id and its permission from one answer, so a reused username is not
-trusted.
+trusted. It asks by the repository's verified id, so a repository that takes the
+name during the lookup does not answer (HAI-16796).
