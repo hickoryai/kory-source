@@ -1383,6 +1383,11 @@ unreviewed.
 - `readable_words.py`: a started server also prepares the answers of those whose words a
   decision holds, for their agents (HAI-16766).
 
+## Private wording index: cheaper check (HAI-16775)
+
+- `src/mira/registry/wording.py`: on PostgreSQL `_stamp_sql` compares row versions
+  instead of text lengths. No schema, setting or interface changes.
+
 ## Roadmap child tickets (HAI-16592)
 
 A child of a linked ticket counts on that item.

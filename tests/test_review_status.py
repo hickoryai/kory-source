@@ -139,6 +139,27 @@ def test_no_review_on_record(store):
     assert status(store, OLD).state == "none"
 
 
+def test_status_shows_confirmed_account_limits_without_the_provider_detail(store):
+    job = start(store)
+    store.mark_skipped(job.id, PROVIDER_ERROR_CODE, f"kory_seat_exhausted: {SECRET}")
+    found = status(store)
+    assert found.state == "skipped"
+    assert found.reason == "No eligible review account has room."
+
+
+def test_status_shows_a_live_room_wait(store):
+    job = start(store)
+    work = store.create_work(job.id, prompt="check", model="auto", timeout_seconds=60)
+    with store._cursor() as cur:
+        cur.execute(
+            "UPDATE auto_review_work SET room_wait_until = ? WHERE id = ?", (time.time() + 60, work)
+        )
+    assert status(store).state == "waiting"
+    assert status(store).reason == "Waiting for room on a review account."
+    assert store.claim_work("seat").id == work
+    assert status(store).state == "reviewing"
+
+
 def test_queued_then_reviewing(store):
     push(store)
     queued = status(store)
