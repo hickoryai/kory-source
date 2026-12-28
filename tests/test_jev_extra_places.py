@@ -339,7 +339,7 @@ async def test_a_retry_keeps_earlier_jev_selections_that_no_longer_fit(
     assert retry.get(oid)["conflict_check"] == "done"
 
 
-@pytest.mark.parametrize("ranking", ["empty", "timeout", "too_few_public_records"])
+@pytest.mark.parametrize("ranking", ["empty", "timeout", "too_few_public_records", "off"])
 async def test_an_omitted_jev_verdict_still_covers_lexical_overflow(
     db,  # noqa: F811
     monkeypatch,
@@ -354,8 +354,9 @@ async def test_an_omitted_jev_verdict_still_covers_lexical_overflow(
     (unanswered,) = extras
     with monkeypatch.context() as first_pass:
         _rank_only(first_pass, overflow, unanswered)
-        reg.judge = Scripted(stuck={unanswered})
+        reg.judge = first_judge = Scripted(stuck={unanswered})
         assert await reg.recheck_conflicts() == _counts(picked=1, unfinished=1, waiting=1)
+        assert first_judge.calls[-2:] == [overflow, unanswered]
 
     if ranking == "empty":
         _rank_only(monkeypatch)
@@ -366,7 +367,7 @@ async def test_an_omitted_jev_verdict_still_covers_lexical_overflow(
 
         monkeypatch.setattr(jev, "key", lambda: "example")
         monkeypatch.setattr(jev, "request_scores", fail)
-    else:
+    elif ranking == "too_few_public_records":
 
         async def unexpected_rank(*args):
             pytest.fail("Jev needs another public record to rank")
@@ -374,12 +375,35 @@ async def test_an_omitted_jev_verdict_still_covers_lexical_overflow(
         monkeypatch.setattr(jev, "key", lambda: "example")
         monkeypatch.setattr(jev, "rank_async", unexpected_rank)
         monkeypatch.setattr(registry_service._wording, "public_records", lambda db, rows: rows[:1])
+    else:
+
+        async def unexpected_rank(*args):
+            pytest.fail("Jev is off")
+
+        monkeypatch.setattr(jev, "rank_async", unexpected_rank)
     _later(reg, 3700)
     reg.judge = judge = Scripted()
     assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
     assert judge.calls == ([unanswered] if ranking == "empty" else [])
     assert reg.get(oid)["conflict_check"] == "done"
     assert reg.conflict_check_reason(oid) == ""
+
+
+async def test_without_jev_selection_history_lexical_overflow_still_counts(db, monkeypatch):  # noqa: F811
+    reg, _, _ = await _records(db, MAX_CANDIDATES + 1, 0)
+    oid = await _save_queued(reg)
+    usual, remainder = reg.conflict_candidates(reg.get(oid), None)
+    assert remainder == 1
+
+    async def unexpected_rank(*args):
+        pytest.fail("Jev is off")
+
+    monkeypatch.setattr(jev, "rank_async", unexpected_rank)
+    reg.judge = judge = Scripted()
+    assert await reg.recheck_conflicts() == _counts(picked=1, over_cap=1)
+    assert judge.calls == [row["id"] for row in usual]
+    assert reg.get(oid)["conflict_check"] == "partial"
+    assert reg.conflict_check_reason(oid) == "candidate_limit"
 
 
 async def test_large_jev_history_reuses_verdicts_and_keeps_selection_order(

@@ -2540,20 +2540,26 @@ class Registry:
         shared-concept records past the cap.
         """
         token = jev.key()
-        if not token or access is _UNFILTERED:
+        if access is _UNFILTERED:
+            return None
+        # A retry can still credit matching saved verdicts after the key is removed.
+        previous = _recheck_state.jev_candidates(self.db, obj["id"]) if kept is not None else []
+        if not token and not previous:
             return None
         where, params = self._live_human_where(access, obj)
         taken = {obj["id"], *(r["id"] for r in ranked)}
-        extra = self._select(
-            f"{where} ORDER BY created_at DESC, id LIMIT ?", [*params, jev.POOL_SIZE + len(taken)]
-        )
-        pool = {r["id"]: r for r in extra if r["id"] not in taken}
-        pool = dict(list(pool.items())[: jev.POOL_SIZE])
-        public = _wording.public_records(self.db, [obj, *pool.values()]) if pool else []
+        pool = {}
         request = None
-        if len(public) >= 2 and public[0].get("id") == obj["id"]:
-            request = (token, jev.excerpt(public[0]), jev.CONFLICT, public[1:], 0.45)
-        previous = _recheck_state.jev_candidates(self.db, obj["id"]) if kept is not None else []
+        if token:
+            extra = self._select(
+                f"{where} ORDER BY created_at DESC, id LIMIT ?",
+                [*params, jev.POOL_SIZE + len(taken)],
+            )
+            pool = {r["id"]: r for r in extra if r["id"] not in taken}
+            pool = dict(list(pool.items())[: jev.POOL_SIZE])
+            public = _wording.public_records(self.db, [obj, *pool.values()]) if pool else []
+            if len(public) >= 2 and public[0].get("id") == obj["id"]:
+                request = (token, jev.excerpt(public[0]), jev.CONFLICT, public[1:], 0.45)
         if request is None and not previous:
             return None
         eligible_previous = []
@@ -2573,7 +2579,10 @@ class Registry:
             answered = {
                 oid: digest for oid, digest in inputs.items() if kept.get(oid, ("",))[0] == digest
             }
-            carried = [oid for oid in eligible_previous if oid in outside and oid not in answered]
+            if token:
+                carried = [
+                    oid for oid in eligible_previous if oid in outside and oid not in answered
+                ]
             pool.update(outside)
         # Selectable records that ``remainder`` already counts: past the cap by anchor or
         # concept, with a stale word index, or word matches that found no slot.
