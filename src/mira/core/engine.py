@@ -41,7 +41,7 @@ from mira.delta_scope import (
     scrub_walkthrough,
     strip_description_completeness,
 )
-from mira.exceptions import ResponseParseError
+from mira.exceptions import ResponseParseError, ReviewTurnTimeout
 from mira.index.context import ProviderSourceFetcher
 from mira.index.manifests import _is_lockfile_path, is_manifest
 from mira.index.store import IndexStore
@@ -943,13 +943,17 @@ class ReviewEngine:
         valid_paths = {f.path for f in filtered}
         base_existing = list(existing_comments) if existing_comments else []
         semaphore = _asyncio.Semaphore(self.config.review.max_concurrent_chunks)
+        chunk_timed_out = False
         audit: list[dict] = []
 
         async def _review_chunk(
             idx: int,
             chunk: ReviewChunk,
         ) -> tuple[list[ReviewComment], list[KeyIssue], str]:
+            nonlocal chunk_timed_out
             async with semaphore:
+                if chunk_timed_out:
+                    return [], [], ""
                 logger.info(
                     "Reviewing chunk %d/%d (%d files)",
                     idx + 1,
@@ -1065,6 +1069,9 @@ class ReviewEngine:
                             )
 
                     return comments, key_issues, summary_text
+                except ReviewTurnTimeout:
+                    chunk_timed_out = True
+                    raise
                 except ResponseParseError as exc:
                     logger.warning(
                         "Chunk %d/%d failed to parse, skipping: %s",

@@ -147,14 +147,19 @@ class TestReviewEngine:
         from mira.exceptions import ReviewTurnTimeout
 
         timed_out = asyncio.Event()
+        active = asyncio.Event()
         finish_chunk, finish_security = asyncio.Event(), asyncio.Event()
         chunk_finished, security_finished = asyncio.Event(), asyncio.Event()
         timeout = ReviewTurnTimeout("kory_timeout", seconds=1)
 
         async def review(messages):
-            if messages[0]["content"] == "src/a.py":
+            path = messages[0]["content"]
+            if path == "src/a.py":
+                await active.wait()
                 timed_out.set()
                 raise timeout
+            assert path == "src/b.py"
+            active.set()
             await finish_chunk.wait()
             chunk_finished.set()
             return '{"comments":[]}'
@@ -181,7 +186,15 @@ class TestReviewEngine:
         config.review.max_concurrent_chunks = 2
         engine = ReviewEngine(config=config, llm=mock_llm)
 
-        task = asyncio.create_task(engine.review_diff(_TWO_FILE_DIFF))
+        third_diff = """diff --git a/src/c.py b/src/c.py
+index 0000005..0000006 100644
+--- a/src/c.py
++++ b/src/c.py
+@@ -1 +1 @@
+-value = 0
++value = 1
+"""
+        task = asyncio.create_task(engine.review_diff(_TWO_FILE_DIFF + third_diff))
         try:
             await asyncio.wait_for(timed_out.wait(), timeout=2)
             assert not task.done()
@@ -195,6 +208,7 @@ class TestReviewEngine:
             await asyncio.wait_for(task, timeout=2)
         assert error.value is timeout
         assert security_finished.is_set()
+        assert mock_llm.review.await_count == 2
 
     @pytest.mark.asyncio
     async def test_repository_findings_share_delta_and_status_guards(
