@@ -24,6 +24,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   so can a `Roadmap-Item:` line in a ticket or pull request body, and release
   pipelines report production commits to `POST /api/registry/observe-deploy`
   (migration 050). A merge alone never ships. `KORY_SOURCE_ROADMAP_SIGNALS=off` turns it off. See `docs/roadmap.md`.
+- **Review rules live in Kory Source again.** Reviews no longer load whole
+  `AGENTS.md` files and the documents they link to, and no longer print stale or
+  unread rules. The Rules page and a repository's review context can be edited
+  again, and every dashboard rule applies, also in a repository that had switched
+  to Git-only rules. This removes `docs/repository-rules.md`,
+  `/api/rules/repositories`, `MIRA_REPOSITORY_RULE_CHARS` and
+  `MIRA_REPOSITORY_RULE_LINK_CHARS`. An existing `repository_rule_sources` table is
+  left in place, unused.
 - **Wide decision searches match words in memory.** On Postgres 13 or later each
   server keeps a compact copy of the word index and counts matches there, with the same
   results in the same order. Triggers record later changes, and a search counts those
@@ -724,19 +732,6 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   refreshes the gate status. Review API findings carry `decision_required` and
   `disposition`, and jobs list `required_decisions`. Table
   `auto_review_dispositions`. See FORK.md.
-
-- **Reviews use the rules merged in Git, and the Rules page browses them.**
-  Each review applies the root `AGENTS.md`, every `AGENTS.md` in a folder above
-  each changed file (never a sibling folder's), and the documents those files
-  tell readers to follow, all at one default-branch revision the server reads
-  itself. A pull request's own edits to rule files apply only after merge, and
-  a moved file keeps its old folder's rules. Snapshots stay current through an
-  hourly sync, the push webhook and each review (table
-  `repository_rule_sources`). The Rules page is now a read-only browser by
-  repository and scope, with each rule's file, line, revision, freshness and
-  every link or section it left unread. Reviews print stale or unavailable
-  rules and coverage gaps. Budgets: `MIRA_REPOSITORY_RULE_CHARS` and
-  `MIRA_REPOSITORY_RULE_LINK_CHARS`. See `docs/repository-rules.md`.
 
 - **The dashboard can sign in through Google Identity-Aware Proxy.** With
   `AUTH_PROVIDER=iap` and `AUTH_IAP_AUDIENCE`, Kory Source verifies IAP's

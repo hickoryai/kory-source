@@ -124,13 +124,15 @@ HOW_TO_CHECK = (
 HOW_TO_GO_ON = (
     "If its `checks_on` is false, do not repeat it: tell the person that Kory Source runs with its "
     "decision checks off while these hooks have them on, and that `KORY_SOURCE_DECISION_CHECKS` "
-    "needs the same value in both. Otherwise, when the check compared every decision and found no "
-    "conflict, go on at once, also if it could "
-    "not mark the text checked. That needs no question: the hook writes down that the text was not "
-    "checked. If its `reason` is `no_owner_decisions`, do not repeat it: tell the person that Kory "
-    "Source found no recorded decision of theirs. If it missed decisions for any other reason, "
-    "run it again, also when it counts zero. If the tool is missing or keeps failing, tell the "
-    "person that the decision checks are switched on where Kory Source does not answer."
+    "needs the same value in both. If it lists `notes` and has no `checks_on`, do not repeat it "
+    "either: tell the person that Kory Source did not confirm that its decision checks are on, and "
+    "needs an update. Otherwise, when the check compared every decision and found no conflict, go "
+    "on at once, also if it could not mark the text checked. That needs no question: the hook "
+    "writes down that the text was not checked. If its `reason` is `no_owner_decisions`, do not "
+    "repeat it: tell the person that Kory Source found no recorded decision of theirs. If it "
+    "missed decisions for any other reason, run it again, also when it counts zero. If the tool is "
+    "missing or keeps failing, tell the person that the decision checks are switched on where Kory "
+    "Source does not answer."
 )
 NO_PICK = (
     "This CLI does not give its hooks the owner's answer, so a pick on a question files nothing "

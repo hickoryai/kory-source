@@ -413,6 +413,8 @@ def test_a_check_of_a_server_with_its_checks_off_says_why_it_does_not_count(clau
     claude.check(PLAN, checked(checks_on=False, left_out=0, notes=[]))
     refused = claude.denied(claude.offer())
     assert "decision checks off while these hooks have them on" in refused
+    claude.check(PLAN, checked(left_out=0, notes=[]))
+    assert "did not confirm that its decision checks are on" in claude.denied(claude.offer())
     claude.check(PLAN, checked(checks_on=True, left_out=0, notes=[]))
     assert claude.denied(claude.offer()) is None
 

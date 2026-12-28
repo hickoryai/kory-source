@@ -451,9 +451,6 @@ class ReviewResult:
     actual_models: list[str] = field(default_factory=list)
     # Decisions section printed on the review, or the exact unchecked line.
     decisions_section: str = ""
-    # Repository rules note printed on the review: stale or unavailable rules,
-    # rule files this change edits, and coverage gaps. Empty when all is well.
-    rules_section: str = ""
     required_check_incomplete: bool = False
     decision_review: DecisionReviewReceipt | None = None
 
