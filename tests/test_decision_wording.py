@@ -6,11 +6,9 @@ Every person, session, repository and phrase here is synthetic.
 from __future__ import annotations
 
 import asyncio
-import gc
 import json
 import threading
 import time
-import weakref
 from concurrent.futures import ThreadPoolExecutor
 
 import jwt
@@ -1831,59 +1829,71 @@ def test_decision_tools_answer_the_same_as_when_every_text_was_read(any_world, m
     assert now == answers()
 
 
-def _collector_sees(obj) -> bool:
-    return any(o is obj for o in gc.get_objects())
+@pytest.mark.parametrize("save", ["statement", "late clock"])
+def test_an_edit_of_equal_bytes_is_hidden_at_once(any_world, save):
+    """HAI-16775: "ab" and "\u00e9" both take two bytes, so a check of byte sizes misses the edit."""
+    reg, spare, bot = any_world["reg"], any_world["spare"], any_world["bot"]
+    if reg.db.mysql:
+        pytest.skip("LENGTH counts bytes on MySQL, so it never saw this")
+    other = Viewer(frozenset({OTHER}))
+    old = "copper ab kettle schedule runs every tuesday night"
+    new = old.replace("ab", "\u00e9")
+    assert len(old.encode()) == len(new.encode()) and len(old) != len(new)
+    _hand_body(reg, spare, old)
+    reg.db.execute("UPDATE registry_decisions SET body = ? WHERE id = ?", (f"Note: {new}.", bot))
+    before = hand_index(reg.db, other)
+    assert _run(old) in before and _run(new) not in before
+    newest = reg.db.execute("SELECT MAX(updated_at) FROM registry_decisions")
+
+    if save == "statement":  # updated_at stays
+        reg.db.execute("UPDATE registry_decisions SET body = ? WHERE id = ?", (new, spare))
+    else:  # the path of every supported save, on a server whose clock is behind
+        record = reg.get(spare)
+        reg.clock = lambda: record["updated_at"] - 60
+        reg._write({**record, "body": new})
+    assert reg.db.execute("SELECT MAX(updated_at) FROM registry_decisions") == newest
+
+    [shown] = present(reg.db, [reg.get(bot)], other)
+    assert "kettle" not in shown["body"]
+    after = hand_index(reg.db, other)
+    assert _run(new) in after and _run(old) not in after
 
 
-def test_a_large_index_is_left_out_of_garbage_collection(world, monkeypatch):
-    reg = world["reg"]
-    monkeypatch.setattr(wording, "_SPARE_COLLECTOR_MIN", 1, raising=False)
-    wording._INDEX.pop(reg.db, None)
-    try:
-        index = wording.hand_index(reg.db, NOBODY)
-        state = wording._INDEX[reg.db]
-        assert state.runs and not _collector_sees(state.runs)
-        assert not any(_collector_sees(row[2]) for row in state.rows.values())
-
-        # Later writes still reach it, and still take their old words out.
-        first = "seven green lanterns hang above the quiet harbour gate"
-        second = "nine copper kettles boil beside the northern orchard wall"
-        _hand_body(reg, world["hand"], first)
-        assert _run(first) in wording.hand_index(reg.db, NOBODY)
-        _hand_body(reg, world["hand"], second)
-        index = wording.hand_index(reg.db, NOBODY)
-        assert _run(second) in index and _run(first) not in index
-
-        # Without the database it goes, although no collection looks at it.
-        gone = weakref.ref(state)
-        del index, state
-        wording._INDEX.pop(reg.db)
-        assert gone() is None
-    finally:
-        gc.unfreeze()
-
-
-def test_a_small_index_leaves_garbage_collection_alone(world):
-    before = gc.get_freeze_count()
-    wording._INDEX.pop(world["reg"].db, None)
-    wording.hand_index(world["reg"].db, NOBODY)
-    assert gc.get_freeze_count() == before
-    assert _collector_sees(wording._INDEX[world["reg"].db].runs)
-
-
-def test_the_stamp_reads_stored_sizes_and_sees_any_change_of_length(world):
-    """HAI-16775: counting characters unpacked every private text, three times a search."""
-    reg, spare = world["reg"], world["spare"]
-    if reg.db.postgres:
-        assert wording._stamp_sql(reg.db).count("OCTET_LENGTH(") == 7
-        assert " LENGTH(" not in wording._stamp_sql(reg.db)
+def test_the_postgres_stamp_moves_with_any_write_and_unpacks_no_text(any_world):
+    reg, spare = any_world["reg"], any_world["spare"]
+    if not reg.db.postgres:
+        pytest.skip("only PostgreSQL has row versions")
+    assert "LENGTH" not in wording._stamp_sql(reg.db)
     seen = {wording._stamp(reg.db)}
     for sets in (
-        "body = 'Caf\u00e9'",
-        "body = 'Caf\u00e9s \u2603'",
-        "rationale = 'x'",
+        "body = body",
+        "body = 'ab'",
+        "body = '\u00e9'",
         "typed_by = ''",
+        "updated_at = 1",
     ):
         reg.db.execute(f"UPDATE registry_decisions SET {sets} WHERE id = ?", (spare,))
         assert wording._stamp(reg.db) not in seen, sets
         seen.add(wording._stamp(reg.db))
+    assert wording._stamp(reg.db) in seen  # and stays without one
+
+
+def test_the_postgres_index_equals_a_full_read_after_each_kind_of_write(any_world):
+    reg = any_world["reg"]
+    hand_index(reg.db, NOBODY)
+    for oid, sets in (
+        (
+            any_world["spare"],
+            "body = 'one two three four five six seven eight nine', updated_at = 2",
+        ),
+        (any_world["spare"], "wording_source = 'bot_steering'"),
+        (any_world["spare"], "wording_source = 'hand_typed', typed_by = 'x@example.com'"),
+        (any_world["hand"], "confidence = 0.1"),
+    ):
+        reg.db.execute(f"UPDATE registry_decisions SET {sets} WHERE id = ?", (oid,))
+        hand_index(reg.db, NOBODY)
+        kept, full = wording._INDEX[reg.db], wording._full_build(reg.db)
+        assert (kept.runs, kept.rows, kept.mark) == (full.runs, full.rows, full.mark), sets
+    reg.db.execute("DELETE FROM registry_decisions WHERE id = ?", (any_world["spare"],))
+    hand_index(reg.db, NOBODY)
+    assert wording._INDEX[reg.db].runs == wording._full_build(reg.db).runs

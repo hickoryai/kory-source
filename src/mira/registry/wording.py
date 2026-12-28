@@ -30,7 +30,6 @@ which nobody may read.
 
 from __future__ import annotations
 
-import gc
 import hashlib
 import json
 import logging
@@ -552,26 +551,30 @@ class HandRuns:
 
 # Keyed by the database object itself, so a closed database's index goes with it.
 _INDEX: weakref.WeakKeyDictionary[Any, _HandState] = weakref.WeakKeyDictionary()
-# Word runs from which a new index is kept from the garbage collector.
-_SPARE_COLLECTOR_MIN = 50_000
 # Databases with a full rebuild running in the background.
 _REBUILDING: weakref.WeakSet = weakref.WeakSet()
 
 
 def _stamp(db: Any) -> tuple:
     """Any write moves updated_at to the newest; any change of text, typist or
-    classification (which does not touch updated_at) changes the lengths."""
+    classification (which does not touch updated_at) changes the lengths.
+
+    PostgreSQL would unpack every text to count its characters, and each read of
+    decisions runs this, a search three times. There the stored versions of the rows
+    are compared instead. Any write to a row makes a new one, also a write that keeps
+    the lengths or has an older updated_at. ``_catch_up`` then finds what changed.
+    """
     return tuple(db.execute(_stamp_sql(db))[0])
 
 
 def _stamp_sql(db: Any) -> str:
-    """``_STAMP_SQL``, in bytes on PostgreSQL.
-
-    To count characters, PostgreSQL unpacks and reads every text. It keeps the number
-    of bytes beside each one. Each read of decisions runs this, a search three times:
-    with 20 MB of private wording that was 0.5 s of a search, and is 0.1 s in bytes.
-    """
-    return _STAMP_SQL.replace("LENGTH(", "OCTET_LENGTH(") if db.postgres else _STAMP_SQL
+    if not db.postgres:
+        return _STAMP_SQL
+    return (
+        "SELECT COUNT(*), COALESCE(MAX(updated_at), 0), "
+        f"COALESCE(SUM(hashtextextended({_version('registry_decisions')}, 0)), 0) "
+        f"FROM registry_decisions WHERE {_HAND_ROWS}"
+    )
 
 
 def _signatures(db: Any) -> dict[str, tuple]:
@@ -620,32 +623,8 @@ def _full_build(db: Any) -> _HandState:
     return state
 
 
-def _spare_collector(state: _HandState) -> None:
-    """Take a large new index out of what the garbage collector looks through.
-
-    A full collection visits every word run of the index with the interpreter lock
-    held, so every request waits: 0.25 s for 2 million runs on an idle machine, over a
-    second on a busy one. Making a large answer can start one. The index has no
-    reference cycles and lives as long as the server, so a visit never frees anything.
-    Reference counts still free it, and any run that later leaves it.
-
-    ``gc.freeze`` takes every object that exists now, so garbage goes first.
-    """
-    if len(state.runs) < _SPARE_COLLECTOR_MIN:
-        return
-    gc.collect()
-    gc.freeze()
-
-
 def _install(db: Any, state: _HandState) -> _HandState:
     """Keep the newer of ``state`` and the installed index; return the one kept."""
-    kept = _install_newer(db, state)
-    if kept is state:
-        _spare_collector(state)
-    return kept
-
-
-def _install_newer(db: Any, state: _HandState) -> _HandState:
     with _INDEX_LOCK:
         key = getattr(db, "wording_cache_key", None) or db
         current = _INDEX.get(key)
