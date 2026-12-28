@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import lzma
 import os
@@ -79,6 +80,8 @@ def _checked(manifest: dict) -> dict:
             and manifest["target"] == TARGET
             and archive["file"] == ARCHIVE
             and all(_matches(part["sha256"], r"[0-9a-f]{64}") for part in (archive, executable))
+            # JSON as Python reads it allows Infinity, which no size check stops.
+            and all(type(part["size"]) is int for part in (archive, executable))
             and archive["size"] > 0
             and executable["size"] > 0
             and executable["mode"] == f"{MODE:04o}"
@@ -136,9 +139,11 @@ def install(directory: Path, bundle: Path = BUNDLE) -> dict:
 def pack(archive: Path, release: Path, bundle: Path = BUNDLE) -> dict:
     record = json.loads(release.read_text(encoding="utf-8"))
     files = record["files"][f"kory-{TARGET}.tar.bz2"]
-    if hashlib.sha256(archive.read_bytes()).hexdigest() != files["sha256"]:
+    # Read once, so the bytes unpacked are the bytes whose checksum is recorded.
+    contents = archive.read_bytes()
+    if hashlib.sha256(contents).hexdigest() != files["sha256"]:
         raise BundleError("the archive is not the one release.json describes")
-    with tarfile.open(archive) as tar:
+    with tarfile.open(fileobj=io.BytesIO(contents)) as tar:
         member = tar.getmember("kory")
         if not member.isfile() or member.mode & 0o777 != MODE:
             raise BundleError("the release's kory is not an executable file")

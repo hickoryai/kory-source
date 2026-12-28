@@ -119,6 +119,7 @@ def test_a_changed_bundle_is_refused_and_leaves_nothing(tmp_path):
     refused("archive has the wrong size", archive_size=len(packed) + 1)
     refused("unusable value", archive_size=0)
     refused("unusable value", executable_size=0)
+    refused("unusable value", executable_size=float("inf"))
     refused("unusable value", executable_mode="0644")
     (bundle / bundled_kory.ARCHIVE).write_bytes(packed[:-1] + b"\0")
     refused("archive has the wrong checksum")
@@ -159,6 +160,21 @@ def test_only_a_release_that_matches_its_record_can_be_bundled(tmp_path):
         with pytest.raises(bundled_kory.BundleError, match=match):
             bundled_kory.pack(archive, record, tmp_path / "bundle")
         assert {path.name: path.read_bytes() for path in (tmp_path / "bundle").iterdir()} == before
+
+
+def test_an_archive_changed_after_its_checksum_is_not_used(tmp_path, monkeypatch):
+    archive, record = _release(tmp_path)
+    open_tar = tarfile.open
+
+    def swapped(*args, **kwargs):
+        archive.write_bytes(b"swapped")
+        return open_tar(*args, **kwargs)
+
+    monkeypatch.setattr(bundled_kory.tarfile, "open", swapped)
+    bundled_kory.pack(archive, record, tmp_path / "bundle")
+    assert archive.read_bytes() == b"swapped"
+    bundled_kory.install(tmp_path / "out", tmp_path / "bundle")
+    assert (tmp_path / "out/kory").read_bytes() == b"kory " + BUILD
 
 
 def test_the_source_audit_reads_inside_the_compressed_executable(tmp_path):
