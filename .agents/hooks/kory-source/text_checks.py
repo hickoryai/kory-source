@@ -55,7 +55,10 @@ _SAID = {"clean": "clean", "failed": "findings"}
 _SAVED_TO = re.compile(r"[Oo]utput has been saved to (/[^\n]+?\.(?:txt|json))\.?(?:\n|$)")
 _OFFER = "create epic"
 _FILE = "file as shown"
-_SHOWN = re.compile(r"^#{1,6}[ \t]+Not checked:[ \t]*(\S.*?)[ \t]*$", re.I | re.M)
+# With ``ticket``, the line names a ticket and all the text below it is the body.
+_SHOWN = re.compile(
+    r"^#{1,6}[ \t]+Not checked(?P<ticket>[ \t]+ticket)?:[ \t]*(?P<name>\S.*?)[ \t]*$", re.I | re.M
+)
 # What ends a shown text when the question goes on: this line, or notes on the owner's recorded
 # decisions, each a quoted link and why it does not answer the question. Other lines could be
 # a part of the text. Neither counts in a code block.
@@ -360,7 +363,8 @@ def after_tool(payload: Payload, cwd: str, holds: bool = True) -> str | None:
     if payload.tool.lower() in _ASKERS and (texts := _picked(payload)):
         with _open(payload.session) as session:
             picked = session.setdefault("picked", [])
-            picked += [key for key in map(digest, texts) if key not in picked]
+            keys = [f"{kind}:{digest(text)}" for kind, text in texts]
+            picked += [key for key in keys if key not in picked]
     return None
 
 
@@ -678,6 +682,7 @@ class Question:
         self.fields = [*texts, *_strings(_get(data, "header")), *_strings(self.options)]
         self.shown = [block for text in texts for block in _blocks(text)]
         self.tickets = [found for text in texts for found in _split(text)[0]]
+        self.unclear = [found.name for found in self.tickets if found.unclear]
         self.hidden = any(map(_blocks, _strings(self.options)))
         self.open_code = any(map(_hides_a_card_line, texts))
 
@@ -774,23 +779,43 @@ def _card_line(line: str) -> bool:
     return bool(_SHOWN.match(line) or _END.fullmatch(line) or _NOTE.fullmatch(line.rstrip()))
 
 
-def _split(field: str) -> tuple[list[tuple[str, str, bool]], list[str]]:
-    """Each shown text with its name and whether a line ends it, and the parts around them."""
-    shown: list[tuple[str, str, bool]] = []
+class Shown(NamedTuple):
+    """A text a card shows, with the name in its ``Not checked`` line."""
+
+    name: str
+    text: str
+    ended: bool  # Another line of the card ends it.
+    marked: bool  # Its line says that it is a ticket.
+
+    @property
+    def kind(self) -> str:
+        return "ticket" if self.marked or self.name.casefold() != "plan" else "plan"
+
+    @property
+    def unclear(self) -> bool:
+        """Whether its first line can be the ticket's title again, or the start of the body."""
+        first = self.text.partition("\n")[0].strip()
+        return self.kind == "ticket" and not self.marked and first == self.name
+
+
+def _split(field: str) -> tuple[list[Shown], list[str]]:
+    """Each shown text, and the parts around them."""
+    shown: list[Shown] = []
     around = []
-    name, start = "", 0
+    name, marked, start = "", False, 0
     for at, line, prose in _prose(field):
         mark = _SHOWN.match(line) if prose else None
         if not mark and not (name and prose and _END.fullmatch(line)):
             continue
         part = field[start:at]
         if name:
-            shown.append((name, _clean(part), not mark))
+            shown.append(Shown(name, _clean(part), not mark, marked))
         else:
             around.append(part)
-        name, start = mark.group(1).strip() if mark else "", at + len(line)
+        name, start = mark["name"].strip() if mark else "", at + len(line)
+        marked = bool(mark and mark["ticket"])
     if name:
-        shown.append((name, _clean(field[start:]), False))
+        shown.append(Shown(name, _clean(field[start:]), False, marked))
     else:
         around.append(field[start:])
     return shown, around
@@ -808,29 +833,26 @@ def _without_notes(text: str) -> str:
     return _clean(text[:end])
 
 
-def _blocks(field: str) -> list[tuple[str, str]]:
-    """Each text ``field`` shows under its own ``Not checked`` line.
+def _blocks(field: str) -> list[tuple[str, str, str]]:
+    """The name, text and kind of each text ``field`` shows under its own ``Not checked`` line.
 
     Notes on decisions at the end can belong to the text or to the question. The owner saw
     the text both ways, so it counts with and without them. A ticket counts only with the
-    title in that line, which the text may repeat as its first line. It counts in no other form.
+    title in that line and all the text below it as its body. A text that is unclear about
+    its title does not count.
     """
     found = []
-    for name, text, ended in _split(field)[0]:
+    for shown in _split(field)[0]:
+        name, text = shown.name, shown.text
+        if shown.unclear:
+            continue
         forms = [text]
-        if not ended and (rest := _without_notes(text)) != text:
+        if not shown.ended and (rest := _without_notes(text)) != text:
             forms.append(rest)
-        if text and name.casefold() != "plan":
-            forms = [_titled(name, form) for form in forms]
-        found += [(name, form) for form in forms]
+        if text and shown.kind == "ticket":
+            forms = [ticket_text(name, form) for form in forms]
+        found += [(name, form, shown.kind) for form in forms]
     return found
-
-
-def _titled(title: str, text: str) -> str:
-    """``text`` as ``ticket_text`` writes it, with ``title`` once above the body."""
-    first, _, rest = text.partition("\n")
-    body = rest if first.strip() == title else text
-    return _clean(f"{title}\n\n{body.strip()}")
 
 
 def questions(payload: Payload) -> list[Question]:
@@ -875,7 +897,8 @@ def _said_with(value: object, depth: int = 0) -> Iterator[str]:
             yield from _said_with(item, depth + 1)
 
 
-def _picked(payload: Payload) -> list[str]:
+def _picked(payload: Payload) -> list[tuple[str, str]]:
+    """The kind and text of each text the owner picked to file."""
     asked = [question for question in questions(payload) if question.shown]
     if not asked or payload.data.get("error"):
         return []
@@ -889,7 +912,7 @@ def _picked(payload: Payload) -> list[str]:
         answer = [a for a in _answers(result, question, only) if not a.startswith("user_note:")]
         approves = len(answer) == 1 and _label(answer[0]) in (_OFFER, _FILE)
         if approves and question.pick_is_deliberate and question.offers(_label(answer[0])):
-            texts += [text for _, text in question.shown]
+            texts += [(kind, text) for _, text, kind in question.shown]
     return texts
 
 
@@ -1389,13 +1412,14 @@ def _open_texts(payload: Payload, texts: list, picks: bool, plan: bool = True) -
     with _open(payload.session) as session:
         checks, picked = session.get("checks", {}), session.get("picked", [])
     found, unmarked = [], []
+    kind = "plan" if plan else "ticket"
     for name, text, *parent in texts:
         forms = _forms(text) if plan else [text]  # A ticket's title is part of its text.
-        known = _about(checks, forms, "plan" if plan else "ticket", *parent)
+        known = _about(checks, forms, kind, *parent)
         bad = next((check for check in known if check.get("verdict") == "failed"), None)
         if bad is None and any(check.get("verdict") == "clean" for check in known):
             continue
-        if bad is None and picks and any(digest(form) in picked for form in forms):
+        if bad is None and picks and any(f"{kind}:{digest(form)}" in picked for form in forms):
             continue
         if bad is None and known and all(check.get("compared_all") for check in known):
             unmarked.append((text, known[0]["counts"]))
@@ -1404,7 +1428,6 @@ def _open_texts(payload: Payload, texts: list, picks: bool, plan: bool = True) -
     if picks and not found:
         for text, (checked, total) in unmarked:
             of = f"{checked} of {total} decisions compared"
-            kind = "plan" if plan else "ticket"
             note = f"The {kind} {digest(text)[:12]} went on not checked: {of}, no finding."
             with contextlib.suppress(OSError):  # The text may go on without its note.
                 log(payload, "text_checks", note)
@@ -1418,10 +1441,9 @@ def _needs_no_question(payload: Payload, asked: list[Question]) -> bool:
     its own below the ticket.
     """
     shown = [
-        (form, ended)
+        ([*([] if it.marked else [it.text]), f"{it.name}\n\n{it.text}"], it.ended)
         for question in asked
-        for name, text, ended in question.tickets
-        for form in ((text, f"{name}\n\n{text}"),)
+        for it in question.tickets
     ]
     if not payload.session or not shown:
         return False
@@ -1455,7 +1477,7 @@ def _starts(text: str) -> set[str]:
 def _check_questions(payload: Payload) -> str | None:
     asked = questions(payload)
     offering = [question for question in asked if question.offers(_OFFER)]
-    showing = [q for q in asked if q.shown or q.offers(_FILE)]
+    showing = [q for q in asked if q.shown or q.unclear or q.offers(_FILE)]
     if not offering and not showing:
         return None
     if _get(payload.input, "answers"):
@@ -1469,7 +1491,7 @@ def _check_questions(payload: Payload) -> str | None:
     if showing:
         if payload.client == "kory":
             return f"{action} is refused. {NO_PICK}"
-        shown = [block for question in showing for block in question.shown]
+        shown = [block[:2] for question in showing for block in question.shown]
         if bad := [row for row in _open_texts(payload, shown, False) if row[2]]:
             return _refusal(action, bad, payload.client)
         if not offering and _needs_no_question(payload, showing):
@@ -1478,8 +1500,14 @@ def _check_questions(payload: Payload) -> str | None:
                 "over and found no conflict. File the ticket now, with that exact text and parent. "
                 "The hook writes down that it was not checked. If you changed either, check it again."
             )
+        if unclear := [name for q in showing for name in q.unclear]:
+            return (
+                f"{action} is refused. The text of the ticket {unclear[0]!r} starts with its title, so "
+                "the owner cannot tell whether that line is a part of the body. Show the ticket "
+                "under the line `### Not checked ticket: <title>`, with only its exact body below."
+            )
         if not all(
-            q.pick_is_deliberate and q.shown and all(text for _, text in q.shown) for q in showing
+            q.pick_is_deliberate and q.shown and all(row[1] for row in q.shown) for q in showing
         ):
             return (
                 f"{action} is refused, because its answer would let nothing through: it must show "
@@ -1499,14 +1527,14 @@ def _check_offer(payload: Payload, question: Question, action: str, only: bool) 
     except Unreadable as exc:
         return f"{action} is refused: {exc}."
     shown = question.shown
-    if not plans and not any(name.casefold() == "plan" for name, _ in shown):
+    if not plans and not any(kind == "plan" for _, _, kind in shown):
         return (
             f"{action} is refused, because the hook cannot find the plan it is about. Put the plan "
             "in a Markdown file and name the file's full path in the question, or put the plan in "
             f"the question under the heading `## Plan to approve`. {HOW_TO_CHECK}"
             + (" Text in an option's `preview` does not count." if question.hidden else "")
         )
-    keys = {digest(text) for _, text in shown}
+    keys = {digest(text) for _, text, kind in shown if kind == "plan"}
     plans = [row for row in plans if not keys & set(map(digest, _forms(row[1])))]
     if left := _open_texts(payload, plans, True):
         return _refusal(action, left, payload.client)

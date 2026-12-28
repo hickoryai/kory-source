@@ -298,7 +298,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   on the owner's decisions below it approved a text nobody would file. Such notes no
   longer matter, and a line `### End of text` lets any other lines follow. A card that
   has the ticket's title only in the `Not checked` line now counts too. A pick still
-  files only text the card showed. See `docs/decision-checks-on.md`.
+  files only text the card showed. The new line `### Not checked ticket: <title>` says that all
+  the text below it is the body. A card that repeats the title under the old line is refused,
+  because its pick could approve a shorter text than the one shown. See `docs/decision-checks-on.md`.
 - **A false "I saved your rule" gets a note after an interrupted turn.** In Claude
   Code, a save from a turn the person interrupted no longer supports a claim in
   the next turn. A client that sends no `prompt_id` works as before. See

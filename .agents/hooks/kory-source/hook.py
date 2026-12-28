@@ -30,8 +30,8 @@ _SECONDS = 8
 SWITCH = "KORY_SOURCE_DECISION_CHECKS"
 # Calls that may offer or file a plan or ticket. Known here, so that a broken check still refuses.
 _FILES = re.compile(
-    r"create\s+epic|createEpic|/api/agent/ticket|issue(?:Batch)?Create|not checked:|file as shown"
-    r"|\blinear\b.*\b(?:create|api)\b",
+    r"create\s+epic|createEpic|/api/agent/ticket|issue(?:Batch)?Create|not checked(?:[ \t]+ticket)?:"
+    r"|file as shown|\blinear\b.*\b(?:create|api)\b",
     re.I | re.S,
 )
 # A request whose URL or body only the shell or curl knows.
