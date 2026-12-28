@@ -7,7 +7,8 @@ digest of all the originals that the install script records as ``source`` in
 ``installed.json``, computed by the script's own ``install_state.py``. Each
 repository in the ticket dispatch allowlist whose ``installed.json`` records
 another version, or none, gets a job. A repository without that file is skipped:
-the first install is made by a person.
+the first install is made by a person. An archived repository is skipped too: it
+takes no pull request.
 
 A job becomes a Linear ticket and a normal queued ticket assignment.
 ``TicketDispatch`` does the rest, and its switch and pause decide whether
@@ -49,6 +50,8 @@ CREATE_KEY_ENV = "KORY_SOURCE_TICKET_LINEAR_CREATE_KEY"
 RECHECK_SECONDS = 300
 # An install from before the version was recorded. It equals no version, so it gets a job.
 UNRECORDED = "unrecorded"
+# An archived repository is read-only. It gets no job, whatever it has installed.
+ARCHIVED = "archived"
 WAITING = ("queued", "released")
 LIVE = ("claimed", "started", "stalled")
 COLUMNS = (
@@ -153,9 +156,12 @@ def source_version(reader: Reader, repository: str) -> str:
 
 
 def installed_version(reader: Reader, repository: str) -> str:
-    """The version installed on the default branch, or "" when nothing is installed."""
+    """The version installed on the default branch, "" when nothing is, or ``ARCHIVED``."""
     state = install_state()
-    entry = reader.tree(repository, reader.head(repository)).get(state.LOCK)
+    found = reader.repository(repository)
+    if found.archived:
+        return ARCHIVED
+    entry = reader.tree(repository, found.head).get(state.LOCK)
     if entry is None:
         return ""
     return state.recorded_source(reader.blob(repository, entry.sha)) or UNRECORDED
@@ -240,8 +246,8 @@ class SharedToolingJobs:
             (f"Shared files update closed: {state}", self.clock(), job["assignment_id"]),
         )
 
-    def request(self, repository: str, version: str, source: str, *, current: bool) -> None:
-        """Bring one repository's jobs in line with ``version``."""
+    def request(self, repository: str, version: str, source: str, *, installed: str) -> None:
+        """Bring one repository's jobs in line with ``version``, given what it has installed."""
         jobs = self._rows("repository = ? ORDER BY created_at DESC, id", (repository,))
         waiting = [
             job
@@ -249,13 +255,19 @@ class SharedToolingJobs:
             if job["state"] == "needs_ticket"
             or (job["state"] == "ticketed" and self._assignment_status(job) in WAITING)
         ]
-        if current:
+        if installed in (version, ARCHIVED):
             for job in waiting:
-                self.close(job, "current")
+                self.close(job, ARCHIVED if installed == ARCHIVED else "current")
             return
         same = next((job for job in jobs if job["version"] == version), None)
         now = self.clock()
-        if same and (same is jobs[0] or same in waiting or self._assignment_status(same) in LIVE):
+        # A job closed as archived does not count once the repository is open again.
+        reopened = same is not None and same["state"] == ARCHIVED
+        if (
+            same
+            and not reopened
+            and (same is jobs[0] or same in waiting or self._assignment_status(same) in LIVE)
+        ):
             if same is not jobs[0]:
                 # Newest means wanted now: ``finished_state`` accepts later versions.
                 self.update(same, created_at=now)
@@ -264,7 +276,8 @@ class SharedToolingJobs:
                     self.close(job, "superseded")
             return
         if same:
-            # The source moved away from this version and came back to it.
+            # The source moved away from this version and came back to it, or the
+            # repository was archived in between.
             # Its row stays until its ticket is closed, and gives up the version.
             self.update(same, version=f"{version}#{same['id']}")
         if waiting:
@@ -289,13 +302,15 @@ class SharedToolingJobs:
         )
 
     def finished_state(self, job: dict) -> str:
-        """``current`` or ``not_installed`` when a session has nothing to do, else ""."""
+        """``current``, ``not_installed`` or ``archived`` when a session has nothing to do."""
         try:
             installed = installed_version(self.reader, job["repository"])
         except GitReadError:
             raise EvidenceUnavailable("the repository's shared files could not be read") from None
         if not installed:
             return "not_installed"
+        if installed == ARCHIVED:
+            return ARCHIVED
         # The session installs what the source holds then, which may be newer.
         wanted = self._rows(
             "repository = ? AND created_at >= ? AND state <> 'superseded'",
@@ -316,7 +331,7 @@ class SharedToolingJobs:
         if not (self._linear or os.environ.get(CREATE_KEY_ENV)):
             return []
         return self._rows(
-            "state IN ('current', 'not_installed', 'superseded') AND ticket_closed = 0 "
+            "state IN ('current', 'not_installed', 'archived', 'superseded') AND ticket_closed = 0 "
             "AND checked_at <= ? ORDER BY created_at, id",
             (self.clock() - RECHECK_SECONDS,),
         )

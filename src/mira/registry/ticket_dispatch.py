@@ -537,7 +537,7 @@ class TicketDispatch:
             with self.net._locked():
                 if not self.enabled():
                     return
-                self.jobs.request(repository, version, source, current=installed == version)
+                self.jobs.request(repository, version, source, installed=installed)
         self.create_job_tickets()
 
     def scan_shared_updates(self) -> None:

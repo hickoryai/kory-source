@@ -3,7 +3,7 @@
 import httpx
 import pytest
 
-from mira.registry.github_reader import GitHubReader, GitReadError, TreeEntry
+from mira.registry.github_reader import GitHubReader, GitReadError, Repository, TreeEntry
 
 SHA = "a" * 40
 
@@ -26,6 +26,23 @@ def test_head_encodes_the_branch_name(monkeypatch):
 
     assert reader(monkeypatch, answer).head("acme/svc") == SHA
     assert seen[-1] == b"/repos/acme/svc/commits/release%2F1%23x"
+
+
+@pytest.mark.parametrize(
+    "extra, archived", [({}, False), ({"archived": False}, False), ({"archived": True}, True)]
+)
+def test_a_repository_says_whether_it_is_archived(monkeypatch, extra, archived):
+    seen = []
+
+    def answer(request):
+        seen.append(request.url.path)
+        if "/commits/" in request.url.path:
+            return httpx.Response(200, text=SHA)
+        return httpx.Response(200, json={"default_branch": "main", **extra})
+
+    got = reader(monkeypatch, answer).repository("acme/svc")
+    assert got == Repository(SHA, archived)
+    assert len(seen) == 2  # The same two reads as for the head alone.
 
 
 def test_tree_keeps_files_only(monkeypatch):

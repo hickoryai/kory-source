@@ -181,7 +181,8 @@ behind: the repository gets one job, and that install adds the field.
 **Enabled repositories.** Those in `KORY_SOURCE_TICKET_REPOSITORIES` that are
 visible to the deployment and already have `installed.json` on their default
 branch. A repository that was never installed is skipped. A repository whose
-`installed.json` already has the version gets no job.
+`installed.json` already has the version gets no job. An archived repository gets
+no job, and a job that waits there is closed.
 
 **One job per repository and version.**
 

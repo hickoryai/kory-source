@@ -23,11 +23,20 @@ class TreeEntry:
     mode: str = "100644"
 
 
+@dataclass(frozen=True)
+class Repository:
+    """The default branch's head commit, and whether the repository is archived."""
+
+    head: str
+    archived: bool = False
+
+
 class GitReadError(RuntimeError):
     """The default branch could not be read completely."""
 
 
 class Reader(Protocol):
+    def repository(self, repo: str) -> Repository: ...
     def head(self, repo: str) -> str: ...
     def tree(self, repo: str, commit: str) -> dict[str, TreeEntry]: ...
     def blob(self, repo: str, sha: str) -> str: ...
@@ -89,6 +98,9 @@ class GitHubReader:
         return data
 
     def head(self, repo: str) -> str:
+        return self.repository(repo).head
+
+    def repository(self, repo: str) -> Repository:
         meta = self._json(repo, "")
         branch = str(meta.get("default_branch") or "")
         if not branch:
@@ -98,7 +110,7 @@ class GitHubReader:
         ).text.strip()
         if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
             raise GitReadError("GitHub returned no head commit")
-        return sha
+        return Repository(sha, archived=meta.get("archived") is True)
 
     def tree(self, repo: str, commit: str) -> dict[str, TreeEntry]:
         data = self._json(repo, f"/git/trees/{commit}?recursive=1")
