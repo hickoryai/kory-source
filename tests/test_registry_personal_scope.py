@@ -967,7 +967,7 @@ def test_a_personal_check_that_skipped_its_screen_is_not_saved_as_done(
 
 
 def test_a_partly_judged_decision_made_personal_does_not_stay_open(world, monkeypatch):
-    from mira.registry import service
+    from mira.registry import jev_records, service
 
     assert service._check_status(service.PRIVATE, True, 0) == ("not_run", "personal")
     reg = world["reg"]
@@ -977,6 +977,7 @@ def test_a_partly_judged_decision_made_personal_does_not_stay_open(world, monkey
 
     reg.judge = judge
     oid = put(reg, TITLE)["id"]
+    jev_records.flush()
     judged = reg.db.execute(
         "SELECT COUNT(*) FROM registry_conflict_judgments WHERE object_id = ?", (oid,)
     )
