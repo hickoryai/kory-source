@@ -1462,3 +1462,44 @@ def test_more_counts_each_item_behind_the_first_ones_once(reg):
     found = context(reg, "LIB-5")
     assert [i["key"] for i in found["sets_free"]] == ["cp-guide", "cp-weekend"]
     assert found["more"] == 1
+
+
+def test_more_counts_what_waits_past_another_roadmaps_first_items(reg):
+    work(reg, "LIB-6", "Done")
+    load(reg)
+    link(reg, "dl-card", "lib-6")
+    # The library's van needs the shared card; nothing shared loads what needs the van.
+    for source, target in (("dl-van", "cp-rota"), ("cp-rota", "cp-walk")):
+        reg.db.execute(
+            "INSERT INTO roadmap_needs (id, source_item_id, target_item_id) VALUES (?, ?, ?)",
+            [f"n_{source}_{target}", row_id(reg, source), row_id(reg, target)],
+        )
+    found = context(reg, "LIB-6", key="shared")
+    assert [i["key"] for i in found["sets_free"]] == ["library/dl-van"]
+    assert found["more"] == 2
+
+
+def test_tickets_on_one_item_share_one_walk(reg, monkeypatch):
+    work(reg, "LIB-1", "Done")
+    load(reg)
+    child_of(reg, "LIB-1", "LIB-7", "In Progress", "2031-04-10")
+    child_of(reg, "LIB-1", "LIB-8", "In Progress", "2031-04-10")
+    walked = []
+    one = roadmap_read._decision_context
+    monkeypatch.setattr(
+        roadmap_read, "_decision_context", lambda *a: walked.append(a[1]) or one(*a)
+    )
+
+    found = (
+        client(reg)
+        .get(
+            "/api/registry/roadmaps/library/decision-contexts",
+            params={"ticket": ["LIB-1", "LIB-7", "LIB-8"]},
+        )
+        .json()
+    )
+
+    assert list(found) == ["LIB-1", "LIB-7", "LIB-8"]
+    assert found["LIB-1"] == found["LIB-7"] == found["LIB-8"]
+    assert found["LIB-1"]["steps"][-1]["key"] == "cp-cards"
+    assert walked == ["cp-cards"]
