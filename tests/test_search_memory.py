@@ -17,6 +17,8 @@ from mira.registry import search_postings, search_words
 from mira.registry.db import RegistryDB
 from mira.registry.search_postings import Copy, Keeper
 from mira.registry.service import Registry
+from mira.registry.service import _search_words_readable as search_readable
+from mira.registry.side_reads import SideReads
 from tests import registry_policy as rp
 from tests import test_search_count as counting
 from tests.server_db import BACKENDS, fresh_database
@@ -140,6 +142,67 @@ def test_every_reader_gets_what_the_database_finds(reg, change, caplog):
     with _matchers(caplog) as seen:
         assert ours == counting._answers(reg)
     assert not any("memory" in line for line in seen)
+
+
+def _same_words(reg: Registry) -> None:
+    """The words and title words of each match are the ones the index rows give."""
+    with reg.db.reader() as reader, reader.transaction(snapshot=True):
+        # Matches whose index rows are not current are read from their text instead.
+        current = {
+            row[0]
+            for row in reader.execute(
+                f"SELECT id FROM registry_decisions WHERE EXISTS ({search_words._CURRENT_DOC})"  # noqa: S608
+            )
+        }
+        for stems in (STEMS, ["rel", "release", "releases"], ["absent"], ["secret"]):
+            found, why = search_postings.find(reader, stems, 1000)
+            assert why == "exact"
+            ids = [i for i in found.ids if i in current]
+            for viewer in counting.VIEWERS.values():
+                test = search_readable(viewer)
+                with SideReads(reader) as side:
+                    ours, theirs = (
+                        search_words._details(side, ids, stems, test, search_words.Timer(), memory)
+                        for memory in (found, None)
+                    )
+                for row in (*ours.values(), *theirs.values()):
+                    row["words"].sort()
+                    row["title_words"].sort()
+                assert ours == theirs
+                assert ids == [] or any(row["words"] for row in ours.values())
+
+
+@pytest.mark.parametrize("change", CHANGES)
+def test_the_words_of_each_match_are_those_of_the_index(reg, change):
+    """HAI-16782: only their place comes from the row, never a word the reader may not see."""
+    hand = {"wording_source": "hand_typed", "typed_by": "other@example.com"}
+    counting._add(reg, 70, **hand, title="Secret audit", plain_title="", plain_summary="Queue it.")
+    counting._add(reg, 71, **hand, body="Secret gauge", plain_title="Audits", plain_summary="Win")
+    counting._add(reg, 72, title="RELEASE-audit's Queue", plain_summary="Secret label")
+    _copy(reg.db)
+    CHANGES[change](reg)
+    _same_words(reg)
+
+
+def test_only_changed_decisions_read_their_words_from_the_index(reg, monkeypatch, caplog):
+    """HAI-16782: the read took one index lookup for each match and query word."""
+    _copy(reg.db)
+    seen = counting._sql(monkeypatch)
+
+    def read() -> list[str]:
+        seen.clear()
+        with _matchers(caplog) as matchers:
+            assert counting._search(
+                reg, counting.VIEWERS["nobody"], counting.ACCESS["one corpus"], None
+            )[0]
+        assert matchers == ["memory reason=exact"]
+        return [sql for sql in seen if f"original, plain FROM {search_words.WORDS}" in sql]
+
+    assert read() == []
+    counting._change(reg, FIRST, body="Release the gauge.")
+    [sql] = read()
+    assert FIRST in sql
+    assert sql.count("dec_") == 1
 
 
 def test_random_words_ties_and_edits(reg):
