@@ -226,12 +226,31 @@ for that person's agents, as long as there is room among the 20,000 such answers
 keeps (`KEPT_OWN`). Until it finishes, a search prepares the ones it needs and is
 slower.
 
-Each read first checks whether the index of private wording is current, from the number
-of private rows, their newest write time and the total length of their texts. PostgreSQL
-would unpack every text for the last, so there the stored versions of the rows are
-compared. Every write to a row makes a new one. The rows that changed are then read again.
+Each read first runs a quick check of whether the index of private wording is current
+(`mira.registry.wording`):
 
-It keeps at most that many shared answers, the most recently used. On PostgreSQL a
+- **SQLite and MySQL** compare the number of private rows, their newest write time and the
+  total length of their texts, typists and kinds. SQLite counts characters and MySQL counts
+  bytes. The quick check misses an edit that leaves all three values unchanged.
+- **PostgreSQL** would unpack every text to count its characters, so it compares the number
+  of rows, the newest write time and the stored versions of the rows. Every write to a row
+  makes a new version, so every edit is noticed.
+
+When the check notices a change, the read compares each private row with what the index
+holds: who typed it, its kind, its write time and the length of each text (characters on
+SQLite and PostgreSQL, bytes on MySQL). It reads again only the rows that differ. A save
+normally sets a new write time, so the next read finds it. An edit that keeps all of these
+is missed on every database, also on PostgreSQL, where the check noticed the write. It waits
+for the next full read, which compares the texts themselves.
+
+No timer starts a full read. The first read that finds the index 5 minutes old or older
+(`_INDEX_TTL`) does the full read before it answers, so that read already sees the edit.
+Reads that arrive meanwhile wait for it or do their own. While
+the index is at least 4 minutes old (`_INDEX_REFRESH`) but not yet 5, a read on the
+registry's shared connection starts the full read in the background and answers without
+waiting for it. Searches use other connections and do not start it early.
+
+A server keeps at most `KEPT_SHARED` shared answers, the most recently used. On PostgreSQL a
 search uses a current shared answer without reading the decision's texts. It reads them
 when that answer is missing or has to be checked again. A reader who typed words in the
 decision also needs an answer of their own, so the search reads the texts when that one

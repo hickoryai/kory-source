@@ -24,6 +24,9 @@ logger = logging.getLogger(__name__)
 Judge = Callable[[dict, dict], Awaitable[dict]]
 
 MAX_CANDIDATES = 8
+# Jev may add at most this many candidates after place ``MAX_CANDIDATES``. They are
+# judged last, and only in the background recheck: a write never asks Jev.
+JEV_EXTRA_CANDIDATES = 2
 # A decision write never waits on a seat model turn. Production
 # worker judgments took p50 11.3 s, p95 15.0 s, p99 19.3 s and at most 24.8 s
 # (404 answered calls, 2026-12-15 12:00Z to 2026-12-16 01:30Z), and a write must

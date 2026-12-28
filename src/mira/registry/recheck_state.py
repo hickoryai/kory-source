@@ -125,6 +125,29 @@ def keep_verdict(
     )
 
 
+def jev_candidates(db: Any, object_id: str) -> list[str]:
+    """The ordered Jev selections from the last successful screen."""
+    rows = db.execute(
+        "SELECT jev_candidates FROM registry_conflict_rechecks WHERE object_id = ?", (object_id,)
+    )
+    return json.loads(rows[0][0]) if rows and rows[0][0] is not None else []
+
+
+def remember_jev(db: Any, object_id: str, candidates: list[str]) -> None:
+    """Keep the selection without changing the retry time or attempt count."""
+    if candidates:
+        db.execute(
+            "INSERT INTO registry_conflict_rechecks (object_id, jev_candidates) VALUES (?, ?) "
+            "ON CONFLICT (object_id) DO UPDATE SET jev_candidates = excluded.jev_candidates",
+            (object_id, json.dumps(candidates)),
+        )
+    else:
+        db.execute(
+            "UPDATE registry_conflict_rechecks SET jev_candidates = NULL WHERE object_id = ?",
+            (object_id,),
+        )
+
+
 def put_off(db: Any, object_id: str, now: float, *, same_turn: bool = False) -> None:
     """Leave an unfinished record alone: five minutes the first time, then an hour.
 

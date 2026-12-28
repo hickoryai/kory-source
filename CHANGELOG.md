@@ -15,12 +15,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `github_access_required` is refused on every tool and stream without write access.
   Everyone else keeps the access they have. Answers are kept for 10 minutes, and up to
   one hour while GitHub is down. See `docs/decision-provenance.md`.
+- **An archived repository gets no shared files update job.** Source reads whether
+  GitHub has archived the repository. A job that waits there is closed and its ticket
+  canceled. Once the repository is open again, it gets a new job. See
+  `docs/ticket-dispatch.md`.
 - **Decision checks fail open.** The shared hook refuses a plan or a ticket
   only while its check has a finding. A plan report still needs a true `Plan check:` line,
   and `not checked` with a reason is one. A missing, unfinished or failed check no longer holds
   anything: the agent gets a note and goes on. The shared skills tell the agent to correct a
   conflict itself, to choose and record a point no decision covers, and to ask the owner only
   when no correction works. See `docs/shared-tooling.md`.
+- **Jev gets up to two places of its own in a conflict check.** With Jev on, the
+  background recheck now asks it also when the usual eight candidates are found,
+  and judges at most two flagged decisions after them. The eight keep their places
+  and order, and a write still never calls Jev. With Jev off nothing changes.
 - **People can retire their own decisions.** The Retire button and its routes now
   work for the person who made a decision, or whose agent recorded it, as well as
   for admins. Everyone else is refused by the service. Retiring a decision that

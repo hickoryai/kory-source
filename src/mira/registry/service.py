@@ -55,6 +55,7 @@ from mira.registry.authority import (
 )
 from mira.registry.busy import RegistryBusy, Retry, patience, retried
 from mira.registry.conflicts import (
+    JEV_EXTRA_CANDIDATES,
     MAX_CANDIDATES,
     RECHECK_JUDGE_TIMEOUT_SECONDS,
     WRITE_JUDGE_TIMEOUT_SECONDS,
@@ -308,23 +309,38 @@ class _JevScreen:
     """A pending Jev request for a conflict check, and how to apply its answer."""
 
     # Holds the API key. Keep it out of logs and tracebacks.
-    request: tuple[str, str, str, list[dict], float] = dataclasses.field(repr=False)
+    request: tuple[str, str, str, list[dict], float] | None = dataclasses.field(repr=False)
     ranked: list[dict]
     remainder: int
     pool: dict[str, dict]
     counted: set[str]
+    carried: list[str] = dataclasses.field(default_factory=list)
+    previous: list[str] = dataclasses.field(default_factory=list)
+    eligible_previous: list[str] = dataclasses.field(default_factory=list)
+    covered: dict[str, str] = dataclasses.field(default_factory=dict)
 
     def merge(self, flagged: list[str]) -> tuple[list[dict], int]:
-        """Flagged records take only free slots. No other candidate moves."""
-        room = MAX_CANDIDATES - len(self.ranked)
+        """Carried and flagged records go last, using free slots and then extra places.
+
+        Call only after a successful ranking. No usual candidate moves.
+        """
+        room = MAX_CANDIDATES + JEV_EXTRA_CANDIDATES - len(self.ranked)
         taken = {r["id"] for r in self.ranked}
-        added = [self.pool[oid] for oid in flagged if oid in self.pool and oid not in taken]
+        ordered = dict.fromkeys([*self.carried, *flagged])
+        added = [self.pool[oid] for oid in ordered if oid in self.pool and oid not in taken]
         added = [{**r, "found_by": "jev"} for r in added[:room]]
-        if not added:
-            return self.ranked, self.remainder
-        ranked = [*self.ranked, *added]
-        # A judged record that the word ranking counted as left out is no longer left out.
-        return ranked, max(0, self.remainder - len(self.counted & {r["id"] for r in added}))
+        accounted = self.covered.keys() | {r["id"] for r in added}
+        return [*self.ranked, *added], max(0, self.remainder - len(self.counted & accounted))
+
+
+@dataclass
+class _RecheckSelection:
+    """Candidates for this pass, including earlier answers that cover lexical overflow."""
+
+    candidates: list[dict]
+    remainder: int
+    covered: dict[str, str] = dataclasses.field(default_factory=dict)
+    deferred: bool = False
 
 
 def _in_use(slots: Any) -> bool:
@@ -2380,10 +2396,11 @@ class Registry:
         """Live claims to judge against ``obj`` and how many were left out.
 
         See ``_lexical_conflict_candidates``. With Jev enabled, human decisions
-        it flags may also take slots that nothing else needs.
+        it flags may also take slots that nothing else needs, and up to
+        ``JEV_EXTRA_CANDIDATES`` places after the last slot.
         """
         ranked, remainder, screen = self._lexical_conflict_candidates(obj, access)
-        if screen is None:
+        if screen is None or screen.request is None:
             return ranked, remainder
         call = jev.Call("conflict")
         flagged = jev.rank(*screen.request, call=call)
@@ -2392,29 +2409,54 @@ class Registry:
     def _merge_screen(
         self, obj: dict, screen: _JevScreen, flagged: list[str], call: jev.Call
     ) -> tuple[list[dict], int]:
-        merged, remainder = screen.merge(flagged)
-        added = [r["id"] for r in merged[len(screen.ranked) :]]
+        if call.outcome == "ok":
+            merged, remainder = screen.merge(flagged)
+        else:
+            merged = screen.ranked
+            remainder = max(0, screen.remainder - len(screen.covered))
+        # The trial measures what this call found. A carried comparison may
+        # be selected without a score from the latest ranking.
+        added = [r["id"] for r in merged[len(screen.ranked) :] if r["id"] in call.scores]
         jev_records.conflict(self, call, obj["id"], added)
         return merged, remainder
 
     async def _conflict_candidates_async(
-        self, obj: dict, access: Any, db_call: Callable[..., Any]
-    ) -> tuple[list[dict], int]:
-        """``conflict_candidates`` with only the database work on ``db_call``.
-
-        The Jev request waits on its own workers, so a write does not hold a
-        decision-db thread across a network call.
-        """
-        ranked, remainder, screen = await db_call(self._lexical_conflict_candidates, obj, access)
+        self, obj: dict, access: AccessContext, kept: dict[str, tuple[str, str]], run: _RecheckPass
+    ) -> _RecheckSelection | None:
+        """Choose background candidates and record a successful screen before judging."""
+        ranked, remainder, screen = await asyncio.to_thread(
+            self._lexical_conflict_candidates, obj, access, True, kept
+        )
         if screen is None:
-            return ranked, remainder
+            return _RecheckSelection(ranked, remainder)
+        if screen.request is None:
+            return _RecheckSelection(
+                ranked, max(0, remainder - len(screen.covered)), screen.covered
+            )
         call = jev.Call("conflict")
         token, state, instruction, public, budget = screen.request
         flagged = await jev.rank_async(token, state, instruction, public, budget, call)
-        return self._merge_screen(obj, screen, flagged, call)
+        merged, remainder = self._merge_screen(obj, screen, flagged, call)
+        if call.outcome != "ok":
+            return _RecheckSelection(merged, remainder, screen.covered)
+        selected = [cand["id"] for cand in merged[len(ranked) :]]
+        # Keep eligible earlier selections, including any that did not fit
+        # this pass and any whose verdict can cover lexical overflow later.
+        remembered = list(dict.fromkeys([*screen.eligible_previous, *selected]))
+        if remembered != screen.previous and not await _finish_in_thread(
+            self._remember_jev_candidates, run, obj, remembered
+        ):
+            return None
+        return _RecheckSelection(
+            merged, remainder, screen.covered, deferred=len(screen.carried) > len(selected)
+        )
 
     def _lexical_conflict_candidates(
-        self, obj: dict, access: Any = _UNFILTERED, screen_jev: bool = True
+        self,
+        obj: dict,
+        access: Any = _UNFILTERED,
+        screen_jev: bool = True,
+        kept: dict[str, tuple[str, str]] | None = None,
     ) -> tuple[list[dict], int, _JevScreen | None]:
         """Live claims to judge against ``obj``, how many were left out, and a Jev request.
 
@@ -2454,7 +2496,8 @@ class Registry:
                 )
                 batch += [{**c, "found_by": found_by} for c in cand]
             ranked += sorted(batch, key=_candidate_rank)
-        remainder = max(0, len(ranked) - MAX_CANDIDATES)
+        left_out = {c["id"] for c in ranked[MAX_CANDIDATES:]}
+        remainder = len(left_out)
         ranked = ranked[:MAX_CANDIDATES]
         mine = _words(f"{obj['title']} {obj['summary']} {obj['body']}")
         humans, dropped = self._human_word_candidates(
@@ -2478,7 +2521,9 @@ class Registry:
             ranked += [{**c, "found_by": "org_rule"} for c in org[:free]]
         if not screen_jev:
             return ranked, remainder, None
-        screen = self._jev_screen(obj, access, ranked, remainder, seen, bool(_index_words(mine)))
+        screen = self._jev_screen(
+            obj, access, ranked, remainder, seen, left_out, _index_words(mine), kept
+        )
         return ranked, remainder, screen
 
     def _jev_screen(
@@ -2488,41 +2533,88 @@ class Registry:
         ranked: list[dict],
         remainder: int,
         seen: set[str],
-        indexed: bool,
+        left_out: set[str],
+        words: list[str],
+        kept: dict[str, tuple[str, str]] | None,
     ) -> _JevScreen | None:
-        """A Jev request for human decisions that could fill the free slots.
+        """A Jev request for human decisions that ``ranked`` does not hold.
 
-        Flagged records take only slots that no candidate uses, so no anchor,
-        concept, word-matched human or legacy org rule is ever displaced.
+        Flagged records take only slots that no candidate uses and the extra
+        places after them, so no anchor, concept, word-matched human or legacy
+        org rule is ever displaced. ``left_out`` holds the shared-anchor and
+        shared-concept records past the cap.
         """
         token = jev.key()
-        if not token or len(ranked) >= MAX_CANDIDATES or access is _UNFILTERED:
+        if access is _UNFILTERED:
+            return None
+        # A retry can still credit matching saved verdicts after the key is removed.
+        previous = _recheck_state.jev_candidates(self.db, obj["id"]) if kept is not None else []
+        if not token and not previous:
             return None
         where, params = self._live_human_where(access, obj)
         taken = {obj["id"], *(r["id"] for r in ranked)}
-        extra = self._select(
-            f"{where} ORDER BY created_at DESC, id LIMIT ?", [*params, jev.POOL_SIZE + len(taken)]
-        )
-        pool = {r["id"]: r for r in extra if r["id"] not in taken}
-        pool = dict(list(pool.items())[: jev.POOL_SIZE])
-        if not pool:
+        pool = {}
+        request = None
+        if token:
+            extra = self._select(
+                f"{where} ORDER BY created_at DESC, id LIMIT ?",
+                [*params, jev.POOL_SIZE + len(taken)],
+            )
+            pool = {r["id"]: r for r in extra if r["id"] not in taken}
+            pool = dict(list(pool.items())[: jev.POOL_SIZE])
+            public = _wording.public_records(self.db, [obj, *pool.values()]) if pool else []
+            if len(public) >= 2 and public[0].get("id") == obj["id"]:
+                request = (token, jev.excerpt(public[0]), jev.CONFLICT, public[1:], 0.45)
+        if request is None and not previous:
             return None
-        # A record whose word index is stale was already counted as left out.
-        marks = ", ".join("?" for _ in pool)
-        counted = (
-            set(self._stale_word_ids(f"{where} AND id IN ({marks})", [*params, *pool], seen))
-            if indexed
-            else set()
-        )
-        public = _wording.public_records(self.db, [obj, *pool.values()])
-        if len(public) < 2 or public[0].get("id") != obj["id"]:
-            return None
+        eligible_previous = []
+        carried = []
+        answered = {}
+        if previous:
+            by_id = {}
+            for at in range(0, len(previous), CANDIDATE_CHUNK):
+                chunk = previous[at : at + CANDIDATE_CHUNK]
+                marks = ", ".join("?" for _ in chunk)
+                eligible = self._select(f"{where} AND id IN ({marks})", [*params, *chunk])
+                by_id.update((r["id"], r) for r in eligible if r["id"] != obj["id"])
+            eligible_previous = [oid for oid in previous if oid in by_id]
+            outside = {oid: row for oid, row in by_id.items() if oid not in taken}
+            assert kept is not None
+            inputs = self._judge_inputs(obj, [row for oid, row in outside.items() if oid in kept])
+            answered = {
+                oid: digest for oid, digest in inputs.items() if kept.get(oid, ("",))[0] == digest
+            }
+            if token:
+                carried = [
+                    oid for oid in eligible_previous if oid in outside and oid not in answered
+                ]
+            pool.update(outside)
+        # Selectable records that ``remainder`` already counts: past the cap by anchor or
+        # concept, with a stale word index, or word matches that found no slot.
+        counted = left_out & pool.keys()
+        if words:
+            pool_ids = list(pool)
+            for at in range(0, len(pool_ids), CANDIDATE_CHUNK):
+                chunk = pool_ids[at : at + CANDIDATE_CHUNK]
+                marks = ", ".join("?" for _ in chunk)
+                in_pool, ids = f"{where} AND id IN ({marks})", [*params, *chunk]
+                stale = set(self._stale_word_ids(in_pool, ids, seen))
+                counted |= stale
+                if len(ranked) >= MAX_CANDIDATES:
+                    matches, _ = self._rank_word_matches(
+                        words, seen | stale, len(chunk), in_pool, ids
+                    )
+                    counted.update(matches)
         return _JevScreen(
-            request=(token, jev.excerpt(public[0]), jev.CONFLICT, public[1:], 0.45),
+            request=request,
             ranked=ranked,
             remainder=remainder,
             pool=pool,
             counted=counted,
+            carried=carried,
+            previous=previous,
+            eligible_previous=eligible_previous,
+            covered={oid: digest for oid, digest in answered.items() if oid in counted},
         )
 
     def live_candidate_chunks(self, obj: dict) -> Iterator[list[dict]]:
@@ -2727,7 +2819,8 @@ class Registry:
                     reason = await self._judge_write_candidates(obj, candidates, judgments)
                     if reason == "timeout":
                         reason = late
-                if not reason and can_queue and len(candidates) < MAX_CANDIDATES and jev.key():
+                # The recheck asks Jev, also when every usual slot is taken.
+                if not reason and can_queue and jev.key():
                     reason = QUEUED
         except TimeoutError:
             reason = late
@@ -3122,13 +3215,17 @@ class Registry:
         wanted = sorted(set(ids))
         if not self.db.server or not wanted:
             return True
-        marks = ", ".join("?" for _ in wanted)
-        rows = self.db.execute(
-            f"SELECT id FROM registry_decisions WHERE id IN ({marks}) "  # noqa: S608
-            "ORDER BY id FOR UPDATE SKIP LOCKED",
-            wanted,
-        )
-        return len(rows) == len(wanted)
+        for at in range(0, len(wanted), CANDIDATE_CHUNK):
+            chunk = wanted[at : at + CANDIDATE_CHUNK]
+            marks = ", ".join("?" for _ in chunk)
+            rows = self.db.execute(
+                f"SELECT id FROM registry_decisions WHERE id IN ({marks}) "  # noqa: S608
+                "ORDER BY id FOR UPDATE SKIP LOCKED",
+                chunk,
+            )
+            if len(rows) != len(chunk):
+                return False
+        return True
 
     def _still_reads(self, obj: dict, cand: dict, digest: str) -> bool:
         """Whether the judge would read the same text for this pair now, and until the commit."""
@@ -3181,16 +3278,16 @@ class Registry:
         if run.stopped == "hourly_limit" and not kept:
             # It would need a call, so do not search its candidates for nothing.
             return "skipped"
-        candidates, remainder = await self._conflict_candidates_async(
-            obj, self._recheck_access(obj), asyncio.to_thread
-        )
+        selection = await self._conflict_candidates_async(obj, self._recheck_access(obj), kept, run)
+        if selection is None:
+            return "skipped"
+        candidates = selection.candidates
         elsewhere = self._judge_is_elsewhere(obj)
         inputs = await asyncio.to_thread(self._judge_inputs, obj, candidates)
-        answered = {
-            cand["id"]: inputs[cand["id"]]
-            for cand in candidates
-            if kept.get(cand["id"], ("",))[0] == inputs[cand["id"]]
-        }
+        answered = {oid: digest for oid, digest in selection.covered.items() if oid not in inputs}
+        answered.update(
+            (oid, digest) for oid, digest in inputs.items() if kept.get(oid, ("",))[0] == digest
+        )
         reason = ""
         for cand in candidates:
             if cand["id"] in answered:
@@ -3237,7 +3334,11 @@ class Registry:
                 run.stopped = f"repeated_{failed}"
             if run.stopped:
                 break
-        status, reason = _check_status(reason, bool(answered), remainder)
+        if selection.deferred and not reason:
+            if not await _finish_in_thread(self._put_off, run, object_id, False):
+                return "unfinished"
+            reason = "capacity_exhausted"
+        status, reason = _check_status(reason, bool(answered), selection.remainder)
         retried = reason in RECHECK_REASONS and status != "done"
         saved = await asyncio.to_thread(
             self._save_conflict_check,
@@ -3280,6 +3381,19 @@ class Registry:
             if c is not None and c["status"] in LIVE_STATUSES and _access.visible(c, access)
         ]
         return self._judge_inputs(now, live) == answered
+
+    @retried()
+    def _remember_jev_candidates(self, run: _RecheckPass, obj: dict, selected: list[str]) -> bool:
+        """Keep the selection while this pass owns the lease and the check is unchanged."""
+        oid = obj["id"]
+        with self._object_lock(oid):
+            if not self._holds_lease(run) or not self._hold_rows((oid,)):
+                return False
+            current = self._get_direct(oid)
+            if current is None or not _same_check(obj, current):
+                return False
+            _recheck_state.remember_jev(self.db, oid, selected)
+        return True
 
     @retried()
     def _put_off(self, run: _RecheckPass, object_id: str, same_turn: bool) -> bool:

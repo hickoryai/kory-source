@@ -1853,6 +1853,7 @@ def test_the_migration_changes_no_stored_scope(world):
             if not db.mysql
         ),
         *(f"ALTER TABLE {table} DROP COLUMN scope_owner" for table in tables),
+        "ALTER TABLE registry_conflict_rechecks DROP COLUMN jev_candidates",
     )
     if not db.mysql:
         # As migration 046 left it: a count index that does not know the new column.
@@ -1865,7 +1866,7 @@ def test_the_migration_changes_no_stored_scope(world):
         "search_copy",
         "roadmap_signals",
     ]
-    assert migrations.migrate(db) == [51]
+    assert migrations.migrate(db) == [51, 52]
     if not db.mysql:
         catalog = (
             "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?"
