@@ -572,6 +572,37 @@ async def test_an_import_whose_turn_cannot_be_recorded_is_put_back(queue, busy, 
     assert await busy.poll(review) == f"{work_id}:1"
 
 
+async def test_a_claimed_import_is_not_sent_once_its_decision_is_personal(queue, busy, monkeypatch):
+    """The decision becomes Personal after the claim commits and before the reply."""
+    store, run = queue
+    db, oid = store.db, "dec_00000000c1a1"
+    db.execute(
+        "INSERT INTO registry_decisions (id, title, scope) VALUES (?, 'Ours', 'org')", (oid,)
+    )
+    try:
+        body = {"prompt": "what it says", "model": "grok-4.7", "timeout_seconds": 10}
+        work_id = store.enqueue(run["run_id"], rp.CORPUS, body, time.time() + 100, [oid])
+        record = busy.reviews._db.set_setting
+
+        def meanwhile(*args):
+            db.execute(
+                "UPDATE registry_decisions SET scope = 'personal', scope_owner = 'pat' WHERE id = ?",
+                (oid,),
+            )
+            return record(*args)
+
+        monkeypatch.setattr(busy.reviews._db, "set_setting", meanwhile)
+        assert await busy.poll() is None
+        assert (store.get(work_id)["state"], store.get(work_id)["attempt"]) == ("pending", 0)
+        # The next claim ends it and erases the text.
+        assert await busy.poll() is None
+        row = store.get(work_id)
+        assert (row["state"], row["error_code"]) == ("failed", "became_personal")
+        assert "what it says" not in row["body_json"]
+    finally:
+        db.execute("DELETE FROM registry_decisions WHERE id = ?", (oid,))
+
+
 async def test_an_import_whose_worker_was_lost_is_overdue_too(queue, busy):
     work_id = enqueue(queue)
     _age(busy.imports, work_id, 300)

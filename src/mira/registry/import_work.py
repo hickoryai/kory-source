@@ -137,7 +137,7 @@ class ImportWorkStore:
         )
 
     def _all_shared(self, decisions: Sequence[str]) -> bool:
-        """Whether every one is still shared. The caller holds their locks.
+        """Whether every one is still shared. A caller that acts on it holds their locks.
 
         The worker is on another person's computer, so it gets no Personal text.
         """
@@ -356,6 +356,17 @@ class ImportWorkStore:
             "body": body,
             "timeout_seconds": max(1, lease - now - 30),
         }
+
+    def may_send(self, wire_id: str) -> bool:
+        """Whether a claim's decisions are all still shared, read right before it is sent.
+
+        The claim let go of their locks, so one may have become Personal since. A change
+        after this read is one that came after the text was sent.
+        """
+        row = self.get(wire_id.partition(":")[0])
+        return row is not None and self._all_shared(
+            json.loads(row["body_json"]).get(_DECISIONS, [])
+        )
 
     def hand_back(self, wire_id: str) -> None:
         """Undo a claim that was never sent to a worker. It uses no attempt."""

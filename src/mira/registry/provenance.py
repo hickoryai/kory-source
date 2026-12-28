@@ -992,48 +992,48 @@ class ProvenanceStore:
 
     def _private_texts(self, revs: Iterable[dict], access: AccessContext | None) -> set[str]:
         """The ids of those ``revs`` that a Personal decision ``access`` does not read is
-        linked to, or that began in one."""
-        links: list[tuple[str, str]] = []
+        linked to, or that began in one.
+
+        The database reads the links: one transcript can have very many.
+        """
+        began: dict[str, list[str]] = {}
         ids = []
         for rev in revs:
             ids.append(rev["evidence_id"])
             if rev["source_system"] == "registry":
-                links.append((rev["evidence_id"], str(rev["source_id"]).partition(":")[0]))
-        for start in range(0, len(ids), _IN_BATCH):
-            batch = ids[start : start + _IN_BATCH]
-            marks = ", ".join("?" for _ in batch)
-            for table in ("registry_attributions", "registry_decision_evidence"):
-                links += self.db.execute(
-                    f"SELECT DISTINCT evidence_id, object_id FROM {table} "
-                    f"WHERE evidence_id IN ({marks}) AND object_id <> ''",
-                    batch,
+                origin = str(rev["source_id"]).partition(":")[0]
+                began.setdefault(origin, []).append(rev["evidence_id"])
+        own, params = _access.personal_sql(access, "d")
+        # Each record under the id it has, and under each earlier one.
+        named = []
+        for kind in ("decision", "verification_evidence"):
+            table = tables.table(kind)
+            named.append((f"{table} d", "d.id"))
+            named.append((f"{tables.ALIASES} a JOIN {table} d ON d.id = a.new_id", "a.old_id"))
+
+        def hidden(select: str, source: str, where: str, values: list[str]) -> set[str]:
+            """``select`` of the rows that name a hidden Personal record. ``{id}`` is its id."""
+            out: set[str] = set()
+            for start in range(0, len(values), _IN_BATCH):
+                batch = values[start : start + _IN_BATCH]
+                marks = ", ".join("?" for _ in batch)
+                sql = " UNION ".join(
+                    f"SELECT {select.format(id=key)} FROM {record}{source} "
+                    f"WHERE {where.format(id=key)} IN ({marks}) AND NOT ({own})"
+                    for record, key in named
                 )
-        hidden = self._hidden_personal({oid for _, oid in links}, access)
-        return {evidence_id for evidence_id, oid in links if oid in hidden}
+                out |= {r[0] for r in self.db.execute(sql, [*batch, *params] * len(named))}
+            return out
 
-    def _hidden_personal(self, object_ids: set[str], access: AccessContext | None) -> set[str]:
-        """Those of ``object_ids``, earlier ids too, that are Personal and not ``access``'s.
-
-        Reads ids only: one transcript can be linked to very many decisions.
-        """
-        own, params = _access.personal_sql(access)
-        ordered = sorted(object_ids - {""})
-        out: set[str] = set()
-        for start in range(0, len(ordered), _IN_BATCH):
-            batch = ordered[start : start + _IN_BATCH]
-            marks = ", ".join("?" for _ in batch)
-            for kind in ("decision", "verification_evidence"):
-                private = f"SELECT id FROM {tables.table(kind)} WHERE NOT ({own})"
-                out |= {
-                    row[0]
-                    for row in self.db.execute(
-                        f"{private} AND id IN ({marks}) UNION "
-                        f"SELECT old_id FROM {tables.ALIASES} WHERE old_id IN ({marks}) "
-                        f"AND new_id IN ({private})",
-                        [*params, *batch, *batch, *params],
-                    )
-                }
-        return out
+        private = {e for origin in hidden("{id}", "", "{id}", list(began)) for e in began[origin]}
+        for links in ("registry_attributions", "registry_decision_evidence"):
+            private |= hidden(
+                "l.evidence_id",
+                f" CROSS JOIN {links} l",
+                "l.object_id = {id} AND l.evidence_id",
+                ids,
+            )
+        return private
 
     def _only_of_hidden_personal(self, rev: dict, access: AccessContext | None) -> bool:
         """Whether a revision began in somebody else's Personal decision, or is about one

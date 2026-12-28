@@ -474,6 +474,33 @@ def test_a_source_text_behind_a_personal_decision_is_not_opened_by_a_shared_one(
         store.source_revision(evidence_id, context_for_actor(agent_of("boss@example.com")))
 
 
+def test_the_check_of_a_source_text_reads_none_of_its_shared_links(world, monkeypatch):
+    """One transcript can state very many decisions, so the database answers for all of them."""
+    from mira.registry.attribution import Attribution
+
+    reg = world["reg"]
+    store = ProvenanceStore(reg)
+    source = SourceRevision("registry", "owner_message", "sess-1#8", "Yes to all of them.")
+    evidence_id, _ = store.record_revision(source, corpus=("", ""))
+    ids = [put(reg, f"Ours {n}")["id"] for n in range(5)]
+    ids.append(put(reg, "Mine", scope="personal")["id"])
+    store.record_attributions(
+        [Attribution("approver", evidence_id, i, 1) for i in ids], corpus_id=""
+    )
+    rev, read = store.revision(evidence_id), []
+    execute = reg.db.execute
+
+    def spy(sql, params=()):
+        rows = execute(sql, params)
+        read.extend(value for row in rows for value in row)
+        return rows
+
+    monkeypatch.setattr(reg.db, "execute", spy)
+    assert store._private_texts([rev], theirs()) == {evidence_id}
+    assert set(read) == {evidence_id}
+    assert store._private_texts([rev], mine()) == set()
+
+
 def test_an_approval_of_a_shared_and_a_personal_decision_still_proves_the_shared_one(world):
     """Its receipt holds no text, so the shared decision's answer does not change."""
     from mira.registry.attribution import Attribution

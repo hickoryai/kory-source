@@ -301,7 +301,9 @@ def _claim_import(imports: ImportWorkStore, turn: str) -> dict | None:
     try:
         if (_db().get_setting(IMPORT_TURN_SETTING) or "") in ("", turn):
             _db().set_setting(IMPORT_TURN_SETTING, item["work_id"])
-            return item
+            # Last, right before the reply. The next claim ends work that may not go out.
+            if imports.may_send(item["work_id"]):
+                return item
     except Exception:
         _put_back(imports, item["work_id"])
         raise
