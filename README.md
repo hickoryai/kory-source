@@ -516,8 +516,11 @@ python3 scripts/bundled_kory.py pack kory-x86_64-unknown-linux-gnu.tar.bz2 relea
 ```
 
 Then run `python3 scripts/audit_public_image.py --source .` and review what the
-new executable contains before you push. Each replacement adds about 50 MB to
-the repository's history for good.
+new executable contains. A push to a public repository publishes the file for
+good, so first get a maintainer with publishing authority to approve that exact
+file, by its SHA-256, on the record. An approval of an earlier executable does
+not cover a new one. Each replacement adds about 50 MB to the repository's
+history.
 
 ### Building the image for another registry
 

@@ -9,8 +9,6 @@ repos:
       - id: check-merge-conflict
       - id: check-added-large-files
         args: [--maxkb=500]
-        # tests/test_bundled_kory.py checks this file's size, checksum and content.
-        exclude: ^bundled/kory/kory-x86_64-unknown-linux-gnu\.xz$
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
     # Keep this in sync with the `ruff` floor in pyproject.toml `[dev]`.

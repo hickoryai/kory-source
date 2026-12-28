@@ -176,7 +176,9 @@ def _pack(archive: Path, release: Path, bundle: Path) -> dict:
         data = tar.extractfile(member).read()
     if hashlib.sha256(data).hexdigest() != files["kory_sha256"]:
         raise BundleError("the release's kory does not match release.json")
-    # release.json itself is not signed. The program is, and it names its build.
+    # release.json itself is not signed. The program is, and it names its build
+    # by version and nine characters of the commit. GitHub's signed record names
+    # the commit its release job ran at, which can be a later one.
     build = f"{record['version']}+{record['commit'][:9]}".encode()
     if not re.search(rb"(?<![0-9.])" + re.escape(build), data):
         raise BundleError("the release's kory is not the version and commit in release.json")
