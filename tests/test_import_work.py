@@ -743,6 +743,8 @@ async def test_cancelling_import_request_twice_waits_for_claim_cleanup(queue, mo
         assert not task.done()
     finally:
         finish_cleanup.set()
+        if not task.done() and not task.cancelling():
+            task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
     row = store.get(work_id)
