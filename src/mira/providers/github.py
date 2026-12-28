@@ -11,6 +11,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 import httpx
 from github import Github, GithubException
@@ -246,6 +247,13 @@ def _normalize_permission(permission: str | None) -> str | None:
     return None
 
 
+def _is_repository(repository_id: str, data: dict[str, Any]) -> bool:
+    """Whether GitHub's repository ``data`` has this id: node id, older node id or number."""
+    number = data["id"]
+    older = base64.b64encode(f"010:Repository{number}".encode()).decode()
+    return type(number) is int and repository_id in (data["node_id"], older, str(number))
+
+
 class GitHubProvider(BaseProvider):
     """GitHub code hosting provider."""
 
@@ -324,6 +332,43 @@ class GitHubProvider(BaseProvider):
         except Exception as exc:
             raise ProviderError(f"Failed to fetch repo permission for {username}: {exc}") from exc
         return _normalize_permission(permission)
+
+    async def get_account_permission(
+        self, owner: str, repo: str, username: str, repository_id: str
+    ) -> tuple[int, str | None]:
+        """The id of the account that holds ``username`` now, with its permission.
+
+        Both come from one answer, so they describe the same account. Unlike
+        ``get_repo_permission``, it is an error, not "none", when the token cannot
+        see the repository or another one than ``repository_id`` has the name now.
+        """
+        url = f"{_GITHUB_API_URL}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+        headers = {
+            "Authorization": f"token {await self._resolve_token()}",
+            "Accept": "application/vnd.github+json",
+        }
+        try:
+            # No redirects: a moved repository must not decide for the one asked about.
+            async with httpx.AsyncClient(headers=headers, follow_redirects=False) as client:
+                resp, found = await asyncio.gather(
+                    client.get(f"{url}/collaborators/{quote(username, safe='')}/permission"),
+                    client.get(url),
+                )
+            if found.status_code != 200:
+                raise ProviderError(f"Repository lookup answered HTTP {found.status_code}")
+            if not _is_repository(repository_id, found.json()):
+                raise ProviderError("The repository's id is not the one configured")
+            if resp.status_code == 404:
+                return 0, "none"  # the repository is there, so the account is not
+            if resp.status_code != 200:
+                raise ProviderError(f"Repo permission lookup answered HTTP {resp.status_code}")
+            data = resp.json()
+            account_id, permission = data["user"]["id"], _normalize_permission(data["permission"])
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise ProviderError(f"Repo permission lookup failed: {type(exc).__name__}") from exc
+        if type(account_id) is not int or account_id <= 0 or permission is None:
+            raise ProviderError("Repo permission lookup gave an unknown answer")
+        return account_id, permission
 
     async def get_pr_diff(self, pr_info: PRInfo) -> str:
         diff_url = f"{_GITHUB_API_URL}/repos/{pr_info.owner}/{pr_info.repo}/pulls/{pr_info.number}"

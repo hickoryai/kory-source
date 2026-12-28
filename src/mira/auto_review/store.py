@@ -81,6 +81,8 @@ class StatusRow(NamedTuple):
     posted_confidence: int
     required_check_incomplete: int
     check_incomplete_error: int
+    seat_error: str
+    waiting_for_room: int
     archived: int
 
 
@@ -384,6 +386,16 @@ _WORK_COLUMNS = (
     "id, request_id, state, prompt, model, timeout_seconds, conversation_id, close, "
     "priority, created_at, deadline_at, text, actual_model, error_code, conversation_json, "
     "failure_reason, model_resolution_json, claim_id, room_wait_until, usage_json"
+)
+# Give the gate a head start when calls contend. An older opinion still
+# moves ahead of newer gates once the difference reaches this window.
+_GATE_HEAD_START_SECONDS = 120
+_WORK_QUEUE_ORDER = (
+    "ORDER BY auto_review_work.created_at - CASE WHEN auto_review_work.close = 0 AND "
+    "auto_review_work.request_id <> '' AND EXISTS (SELECT 1 FROM auto_review_requests g "
+    "WHERE g.id = auto_review_work.request_id AND g.role = 'gate') "
+    f"THEN {_GATE_HEAD_START_SECONDS} ELSE 0 END, auto_review_work.created_at, "
+    "auto_review_work.id"
 )
 
 
@@ -826,7 +838,9 @@ class AutoReviewStore:
         if not pr_numbers:
             return []
         columns = ", ".join(
-            name for name in StatusRow._fields if name not in ("check_incomplete_error", "archived")
+            name
+            for name in StatusRow._fields
+            if name not in ("check_incomplete_error", "seat_error", "waiting_for_room", "archived")
         )
         where = (
             "WHERE platform = ? AND owner = ? AND repo = ? "
@@ -834,11 +848,23 @@ class AutoReviewStore:
         )
         params = (REQUIRED_CHECK_INCOMPLETE, platform, owner, repo, *pr_numbers)
         incomplete = "CASE WHEN error_message = ? THEN 1 ELSE 0 END"
+        seat_error = (
+            "CASE WHEN SUBSTR(error_message, 1, 20) = 'kory_seat_exhausted:' "
+            "OR SUBSTR(error_message, 1, 15) = 'seat_exhausted:' THEN 'seat_exhausted' "
+            "WHEN SUBSTR(error_message, 1, 13) = 'kory_timeout:' "
+            "OR SUBSTR(error_message, 1, 8) = 'timeout:' THEN 'timeout' ELSE '' END"
+        )
+        waiting = (
+            "CASE WHEN state = 'running' AND EXISTS (SELECT 1 FROM auto_review_work w "
+            "WHERE w.request_id = auto_review_requests.id AND w.state = 'pending' "
+            "AND w.room_wait_until > ?) THEN 1 ELSE 0 END"
+        )
         with self._cursor() as cur:
             cur.execute(
-                f"SELECT {columns}, {incomplete}, 0 FROM auto_review_requests {where} "  # noqa: S608
-                f"UNION ALL SELECT {columns}, {incomplete}, 1 FROM auto_review_history {where}",
-                (*params, *params),
+                f"SELECT {columns}, {incomplete}, {seat_error}, {waiting}, 0 "  # noqa: S608
+                f"FROM auto_review_requests {where} UNION ALL "
+                f"SELECT {columns}, {incomplete}, {seat_error}, 0, 1 FROM auto_review_history {where}",
+                (params[0], time.time(), *params[1:], *params),
             )
             return [StatusRow(*row) for row in cur.fetchall()]
 
@@ -2425,7 +2451,7 @@ class AutoReviewStore:
         only_conversations: tuple[str, ...] | None = None,
         pool: ReviewPool | None = None,
     ) -> AutoReviewWork | None:
-        """Claim the oldest seat call this worker may run, or return None.
+        """Claim the next seat call this worker may run, or return None.
 
         The first worker to claim a call owns it until it answers or its
         lease lapses. A poll renews the caller's leases on the ids in
@@ -2531,7 +2557,7 @@ class AutoReviewStore:
             while claim and len(skipped) < _CLAIM_ATTEMPTS:
                 skip, named = "", tuple(skipped)
                 if candidates is not None:
-                    # One id at a time, oldest first: the queue has no length limit.
+                    # One id at a time in queue order: the queue has no length limit.
                     candidate = next(candidates, None)
                     if candidate is None:
                         return None
@@ -2545,7 +2571,7 @@ class AutoReviewStore:
                     "AND NOT EXISTS (SELECT 1 FROM auto_review_seat_owners o "
                     "JOIN auto_review_workers w ON w.id = o.worker "
                     "WHERE o.request_id = auto_review_work.request_id AND o.worker <> ? "
-                    "AND w.seen_at >= ?) " + exclusions + skip + "ORDER BY created_at, id LIMIT 1",
+                    "AND w.seen_at >= ?) " + exclusions + skip + _WORK_QUEUE_ORDER + " LIMIT 1",
                     (
                         current,
                         worker,
@@ -2695,7 +2721,7 @@ class AutoReviewStore:
                 "OR auto_review_work.claim_expires_at < ?) "
                 "AND (w.id IS NULL OR w.id = ?) "
                 f"AND {_WORK_ACTIVE.replace('(request_id', '(auto_review_work.request_id')}"
-                "ORDER BY auto_review_work.created_at, auto_review_work.id",
+                + _WORK_QUEUE_ORDER,
                 (alive, current, worker, current, worker),
             )
             calls = [row for row in cur.fetchall() if row[0] not in exclude]

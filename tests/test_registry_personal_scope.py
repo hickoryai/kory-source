@@ -1712,6 +1712,7 @@ def test_the_migration_changes_no_stored_scope(world):
             if not db.mysql
         ),
         *(f"ALTER TABLE {table} DROP COLUMN scope_owner" for table in tables),
+        "ALTER TABLE registry_conflict_rechecks DROP COLUMN jev_candidates",
     )
     if not db.mysql:
         # As migration 046 left it: a count index that does not know the new column.

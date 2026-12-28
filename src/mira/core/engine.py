@@ -25,6 +25,7 @@ from mira.core.passes import (
     agentic_review_loop,
     cap_review_summary,
     dependency_review_pass,
+    drain_review_tasks,
     generate_pr_summary,
     regenerate_summary,
     security_review_pass,
@@ -40,7 +41,7 @@ from mira.delta_scope import (
     scrub_walkthrough,
     strip_description_completeness,
 )
-from mira.exceptions import ResponseParseError
+from mira.exceptions import ResponseParseError, ReviewTurnTimeout
 from mira.index.context import ProviderSourceFetcher
 from mira.index.manifests import _is_lockfile_path, is_manifest
 from mira.index.store import IndexStore
@@ -942,13 +943,17 @@ class ReviewEngine:
         valid_paths = {f.path for f in filtered}
         base_existing = list(existing_comments) if existing_comments else []
         semaphore = _asyncio.Semaphore(self.config.review.max_concurrent_chunks)
+        chunk_timed_out = False
         audit: list[dict] = []
 
         async def _review_chunk(
             idx: int,
             chunk: ReviewChunk,
         ) -> tuple[list[ReviewComment], list[KeyIssue], str]:
+            nonlocal chunk_timed_out
             async with semaphore:
+                if chunk_timed_out:
+                    return [], [], ""
                 logger.info(
                     "Reviewing chunk %d/%d (%d files)",
                     idx + 1,
@@ -1064,6 +1069,9 @@ class ReviewEngine:
                             )
 
                     return comments, key_issues, summary_text
+                except ReviewTurnTimeout:
+                    chunk_timed_out = True
+                    raise
                 except ResponseParseError as exc:
                     logger.warning(
                         "Chunk %d/%d failed to parse, skipping: %s",
@@ -1073,7 +1081,7 @@ class ReviewEngine:
                     )
                     return [], [], ""
 
-        review_task = _asyncio.gather(*[_review_chunk(i, c) for i, c in enumerate(chunks)])
+        review_tasks = [_asyncio.create_task(_review_chunk(i, c)) for i, c in enumerate(chunks)]
         # Per-chunk executors (fresh per call) so each chunk gets its own
         # 50KB tool-output budget; one shared executor would let an early
         # chunk exhaust the budget and wedge later chunks.
@@ -1159,19 +1167,7 @@ class ReviewEngine:
         )
 
         repository_outcome = RepositoryReviewOutcome()
-        (
-            chunk_results,
-            security_comments,
-            dependency_comments,
-            osv_comments,
-            secrets_comments,
-            (repository_comments, repository_rules),
-        ) = await _asyncio.gather(
-            review_task,
-            security_task,
-            dependency_task,
-            osv_task,
-            secrets_task,
+        repository_task = _asyncio.create_task(
             repository_review_pass(
                 self.llm,
                 self.provider,
@@ -1183,9 +1179,17 @@ class ReviewEngine:
                 incremental=incremental,
                 audit=audit,
                 outcome=repository_outcome,
-            ),
+            )
         )
-
+        await drain_review_tasks(
+            *review_tasks, security_task, dependency_task, osv_task, secrets_task, repository_task
+        )
+        chunk_results = [task.result() for task in review_tasks]
+        security_comments = security_task.result()
+        dependency_comments = dependency_task.result()
+        osv_comments = osv_task.result()
+        secrets_comments = secrets_task.result()
+        repository_comments, repository_rules = repository_task.result()
         all_comments: list[ReviewComment] = []
         all_key_issues: list[KeyIssue] = []
         summaries: list[str] = []

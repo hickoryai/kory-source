@@ -71,6 +71,10 @@ _RETRY_OR_REQUEST = (
 )
 _PUSH_OR_REQUEST = "This commit is not retried by itself. Push a new commit or request a review."
 _INCOMPLETE_REASON = "A required review check did not finish."
+_SEAT_REASONS = {
+    "seat_exhausted": "No eligible review account has room.",
+    "timeout": "The review account did not answer in time.",
+}
 
 # Plain words for stored codes. A stored message can hold internal error text,
 # so it is never returned.
@@ -287,6 +291,8 @@ def _role_status(
         max_attempts=limit,
     )
     if row.state == "running":
+        if row.waiting_for_room:
+            return replace(status, state="waiting", reason="Waiting for room on a review account.")
         return replace(status, state="reviewing", reason="The review is running.")
     if row.state == "skipped":
         return replace(
@@ -376,12 +382,16 @@ def _attempts(row: StatusRow) -> tuple[int, int]:
 def _skip_reason(row: StatusRow) -> str:
     if row.check_incomplete_error:
         return _INCOMPLETE_REASON
+    if reason := _SEAT_REASONS.get(row.seat_error):
+        return reason
     return _SKIP_REASONS.get(row.error_code, "The review failed.")
 
 
 def _retry_reason(row: StatusRow) -> str:
     if row.check_incomplete_error:
         return _INCOMPLETE_REASON + " The review will try again."
+    if reason := _SEAT_REASONS.get(row.seat_error):
+        return reason + " The review will try again."
     if row.error_code == PROVIDER_ERROR_CODE:
         return "The review model was unavailable. The review will try again."
     if row.error_code == TRANSIENT_POST_CODE:

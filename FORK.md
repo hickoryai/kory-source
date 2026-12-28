@@ -277,12 +277,13 @@ before enabling it. Search includes high-confidence decisions
 outside the word matches. They alternate with the word matches, so the best
 word match stays first, and later pages reuse the first page's results.
 Replacing or removing the key invalidates cursors with Jev results.
-Writes reserve their judging window for the usual candidates. When there is
-room for more and a background judge is available, the check stays pending
-until the background recheck screens for additional matches. Otherwise
-the write follows the usual path. Flagged human decisions only fill slots that
-nothing else uses, so no existing candidate is displaced, and the existing
-judge decides them. If scoring fails, the original candidate order applies.
+Writes reserve their judging window for the usual candidates and never call
+Jev. When a background judge is available, the check stays pending until the
+background recheck screens for additional matches. Otherwise the write follows
+the usual path. Flagged human decisions fill the slots of the usual eight that
+nothing else uses, and at most two places after them. They are judged last, so
+no existing candidate is displaced or moved, and the existing judge decides
+them. If scoring fails, the original candidate order applies.
 Each call is recorded as ids, counts, scores and timings; see
 `docs/decision-search.md`.
 
@@ -1360,6 +1361,11 @@ unreviewed.
 - `readable_words.py`: a started server also prepares the answers of those whose words a
   decision holds, for their agents (HAI-16766).
 
+## Private wording index: cheaper check (HAI-16775)
+
+- `src/mira/registry/wording.py`: on PostgreSQL `_stamp_sql` compares row versions
+  instead of text lengths. No schema, setting or interface changes.
+
 ## Roadmap child tickets (HAI-16592)
 
 A child of a linked ticket counts on that item.
@@ -1475,7 +1481,7 @@ A shared decision in an area that its person did not build is held until that pe
 confirms it. See `docs/decision-challenges.md`.
 
 - `src/mira/registry/challenges.py`, `area_authors.py`, `decision_notices.py` and
-  `migrations/052_area_challenges.sql` (new): the held save, who the authors of an area
+  `migrations/053_area_challenges.sql` (new): the held save, who the authors of an area
   are, and what the earlier author is told.
 - `src/mira/registry/mcp.py`: `put_decision`, `complete_text_decision_check` and
   `resolve_conflict` carry the question. `set_area_owners` is new.
@@ -1486,3 +1492,14 @@ confirms it. See `docs/decision-challenges.md`.
 - `src/mira/registry/api.py`, `ui/mira/src/pages/decision-notices.tsx` (new): the notices.
 
 No upstream file changes.
+
+## GitHub write access for registry callers (HAI-16767)
+
+`src/mira/registry/github_access.py` (new) checks a caller's signed GitHub
+account against the repositories the corpus policy lists.
+
+`review_api.service.start` gives it the GitHub App credentials.
+
+Upstream file: `src/mira/providers/github.py`. `get_account_permission` returns
+the account id and its permission from one answer, so a reused username is not
+trusted.

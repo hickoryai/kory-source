@@ -108,7 +108,9 @@ async def start(
     """
     global _service
     from mira.dashboard.api import _app_db
+    from mira.registry import github_access
 
+    github_access.configure(app_auth)
     warn_untraced_router()
     settings = settings or load_settings()
     store = ReviewJobStore(_app_db)

@@ -30,6 +30,11 @@ It then admits any account with a valid dashboard session, whether or not
 either way. The setting reaches no ``registry-jwt`` reader, import operator or
 the reviewer, and an account's admin flag still grants nothing by itself.
 
+A ``registry-jwt`` caller whose signed GitHub account can write to any of the
+policy's ``repositories`` also reads the corpus, listed or not.
+``github_write_access_repository`` narrows this to one of them.
+``github_access.py`` asks GitHub.
+
 Personal records are private inside whatever corpus holds them. A record whose
 ``scope`` is ``personal`` is readable only by its ``scope_owner`` and by a
 dashboard admin on the page. ``personal_sql`` and ``personal_visible`` are that one
@@ -121,6 +126,9 @@ class CorpusPolicy:
     owner_identities: frozenset[str] = frozenset()
     # Every signed-in dashboard account reads the corpus, listed or not.
     readers_all_dashboard_accounts: bool = False
+    # (stable id, lower-case owner/name). Accounts that can write to one of these
+    # get access. A new repository under an old name is not the same one.
+    github_access_repositories: tuple[tuple[str, str], ...] = ()
 
     def active(self, now: float) -> bool:
         return self.enabled and now < self.expires_at
@@ -299,6 +307,13 @@ def parse_policy(raw: str | Mapping[str, Any]) -> CorpusPolicy:
     all_dashboard = data.get("readers_all_dashboard_accounts", False)
     if not isinstance(all_dashboard, bool):
         raise PolicyError("readers_all_dashboard_accounts must be true or false")
+    write_repositories = tuple(dict.fromkeys((rid, name.lower()) for rid, name in repositories))
+    if "github_write_access_repository" in data:
+        only = data["github_write_access_repository"]
+        only = only.lower() if isinstance(only, str) else ""
+        write_repositories = tuple(r for r in write_repositories if r[1] == only)
+        if len(write_repositories) != 1:
+            raise PolicyError("github_write_access_repository must be exactly one of repositories")
     return CorpusPolicy(
         corpus_id=_text(data, "corpus_id", "policy"),
         policy_version=_text(data, "policy_version", "policy"),
@@ -317,6 +332,7 @@ def parse_policy(raw: str | Mapping[str, Any]) -> CorpusPolicy:
         raw=data,
         slack_channels=tuple(channels),
         readers_all_dashboard_accounts=all_dashboard,
+        github_access_repositories=write_repositories,
         **_owner_corrections(data.get("owner_corrections")),
     )
 
@@ -432,13 +448,32 @@ def reader_context(namespace: str, principal_id: str, *, now: float | None = Non
 def context_for_actor(actor: Any, *, now: float | None = None) -> AccessContext:
     """From a verified registry JWT. ``kind`` and ``model`` play no part in corpus access.
 
-    The token's person (``wording.viewer_for_actor``) reads their own Personal
-    records. No token reads anyone else's, an admin's included.
+    A listed reader reads the corpus. So does a caller whose GitHub write access
+    ``github_access.admit`` found, while the policy still covers that repository.
+    Either way the token's person (``wording.viewer_for_actor``) reads their own
+    Personal records. No token reads anyone else's, an admin's included.
     """
     from mira.registry.wording import viewer_for_actor
 
+    now = time.time() if now is None else now
     ctx = reader_context("registry-jwt", getattr(actor, "sub", ""), now=now)
+    if not ctx.has_corpus:
+        ctx = _github_corpus(actor, now)
     return replace(ctx, people=viewer_for_actor(actor).identities)
+
+
+def _github_corpus(actor: Any, now: float) -> AccessContext:
+    policy, caller = current_policy(now), getattr(actor, "github", None)
+    sub = getattr(actor, "sub", "")
+    if (
+        policy is None
+        or not sub
+        or caller is None
+        or caller.write_repository not in policy.github_access_repositories
+        or now >= caller.write_until
+    ):
+        return DENIED
+    return _context(policy, f"registry-jwt:{sub}", "read")
 
 
 def context_for_dashboard_user(user: Any, *, now: float | None = None) -> AccessContext:

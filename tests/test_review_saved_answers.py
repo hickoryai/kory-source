@@ -9,6 +9,7 @@ import logging
 import re
 import subprocess
 import sys
+import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from types import SimpleNamespace
 from typing import Any
@@ -22,7 +23,8 @@ from mira.auto_review.poster import actual_models_from_work, post_if_current
 from mira.auto_review.reviewer_routing import line_excludes
 from mira.auto_review.runner import execute_request, seat_transport
 from mira.auto_review.store import AutoReviewStore
-from mira.core.passes import agentic_review_loop
+from mira.core.passes import _security_scan_once, agentic_review_loop
+from mira.exceptions import LLMError
 from mira.llm import kory
 from mira.llm.kory import KoryProvider, SendBudget, answer_key, send_budget
 from mira.models import ReviewResult
@@ -35,6 +37,8 @@ REPORTED = {"input_tokens": 100, "cached_tokens": 0, "output_tokens": 10}
 CLAUDE = "claude@x/claude-opus-8-2"
 GROK = "grok@x/grok-4.7"
 FAIL = object()  # the seat reports a timeout
+RELAY_TIMEOUT = object()  # the relay returned a timeout response and closed the turn
+TRANSPORT_OUTAGE = object()
 HANG = object()  # the seat never answers
 
 
@@ -79,12 +83,19 @@ class _Seat:
                 if text is HANG:
                     held.append(work.id)
                     continue
-            failed = text is FAIL
+            error = (
+                "workstation_outage"
+                if text is TRANSPORT_OUTAGE
+                else "timeout"
+                if text is FAIL or text is RELAY_TIMEOUT
+                else ""
+            )
             self.store.answer_work(
                 work.id,
-                text="" if failed else text,
+                text="" if error else text,
                 actual_model="" if work.is_close else self.model,
-                error_code="timeout" if failed else "",
+                error_code=error,
+                failure_reason="http_504:timeout" if text is RELAY_TIMEOUT else None,
                 conversation={
                     "id": work.conversation_id,
                     "opened": work.conversation_id not in opened,
@@ -480,6 +491,133 @@ async def test_a_review_with_lookups_continues_from_its_last_finished_step(
     assert total.model_calls == first.model_calls + 1
     assert total.lookup_bytes == first.lookup_bytes == {"read_file": 2 * len("RESULT-a.py")}
     assert total.resends == first.resends
+
+
+@pytest.mark.parametrize("kept", [False, True])
+@pytest.mark.parametrize("recover", [False, True])
+async def test_a_confirmed_timeout_retries_only_the_missing_turn(store, monkeypatch, kept, recover):
+    runs = 0
+    lookups = []
+
+    class Executor:
+        async def execute(self, _name: str, args: dict) -> str:
+            lookups.append(args["path"])
+            return "LOOKUP CONTENT"
+
+    async def review(llm: KoryProvider, _pr: Any) -> ReviewResult:
+        nonlocal runs
+        runs += 1
+        if kept:
+            messages = _ask("review")
+            try:
+                result = await agentic_review_loop(llm, messages, Executor())
+            except LLMError as exc:
+                assert exc.code == "kory_timeout"
+                raise
+            if not result:
+                result = await llm.review(messages)
+            return ReviewResult(summary=json.loads(result)["summary"])
+        return await _three_parts(llm, _pr)
+
+    timeouts = 0
+
+    def reply(prompt: str) -> Any:
+        nonlocal timeouts
+        if kept and "LOOKUP CONTENT" not in prompt:
+            return json.dumps({"calls": [{"tool": "read_file", "arguments": {"path": "a.py"}}]})
+        if kept or "<three>" in prompt:
+            timeouts += 1
+            if timeouts == 1 or not recover:
+                return RELAY_TIMEOUT
+        return json.dumps({"tool": "submit_review", "arguments": REVIEW} if kept else REVIEW)
+
+    job = _running(store)
+    async with _seated(store, reply) as seat:
+        await _run(store, job, monkeypatch, review)
+    row = store.get(job.id)
+    assert row.state == ("posted" if recover else "queued")
+    if not recover:
+        assert row.error_message.startswith("kory_timeout:")
+    assert runs == 1
+    assert timeouts == 2
+    if kept:
+        first, missing_turn, retry = seat.prompts
+        assert "<review>" in first and "<review>" not in missing_turn
+        assert "<review>" in retry and "LOOKUP CONTENT" in retry
+        assert lookups == ["a.py"]
+    else:
+        assert seat.asked("one", "two", "three") == ["one", "two", "three", "three"]
+
+
+async def test_a_transport_retry_does_not_use_the_timeout_retry(store, monkeypatch):
+    job = _running(store)
+    answers = iter((TRANSPORT_OUTAGE, RELAY_TIMEOUT, json.dumps(REVIEW)))
+
+    async def review(llm: KoryProvider, _pr: Any) -> ReviewResult:
+        await llm.review(_ask("review"))
+        return ReviewResult(summary="reviewed")
+
+    async with _seated(store, lambda _: next(answers)) as seat:
+        await _run(store, job, monkeypatch, review)
+    assert store.get(job.id).state == "posted"
+    assert seat.asked("review") == ["review"] * 3
+
+
+async def test_an_opening_turn_timeout_counts_one_resend(store, monkeypatch):
+    job = _running(store)
+    used: list[ReviewUsage] = []
+    monkeypatch.setattr(
+        "mira.auto_review.queue_metrics.review_usage", lambda usage, **_: used.append(usage)
+    )
+    answers = iter((RELAY_TIMEOUT, json.dumps({"tool": "submit_review", "arguments": REVIEW})))
+
+    async def review(llm: KoryProvider, _pr: Any) -> ReviewResult:
+        result = await agentic_review_loop(llm, _ask("review"), SimpleNamespace())
+        return ReviewResult(summary=json.loads(result)["summary"])
+
+    async with _seated(store, lambda _: next(answers)) as seat:
+        await _run(store, job, monkeypatch, review)
+    assert store.get(job.id).state == "posted"
+    assert seat.asked("review") == ["review", "review"]
+    [usage] = used
+    assert usage.resends == 1
+    assert usage.model_calls == 2
+
+
+async def test_security_turn_timeout_requeues_without_a_fallback_call(store, monkeypatch):
+    job = _running(store)
+
+    async def review(llm: KoryProvider, _pr: Any) -> ReviewResult:
+        await _security_scan_once(llm, llm, [], "Example", executor=SimpleNamespace())
+        return ReviewResult(summary="reviewed")
+
+    async with _seated(store, lambda _: RELAY_TIMEOUT) as seat:
+        await _run(store, job, monkeypatch, review)
+    row = store.get(job.id)
+    assert row.state == "queued"
+    assert row.error_message.startswith("kory_timeout:")
+    assert len(seat.prompts) == 2
+
+
+async def test_a_late_success_before_the_existing_deadline_is_accepted(store, monkeypatch):
+    now = time.time()
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr("mira.auto_review.store.time", clock)
+    job = _running(store)
+
+    async def review(llm: KoryProvider, _pr: Any) -> ReviewResult:
+        await llm.review(_ask("slow"))
+        return ReviewResult(summary="reviewed")
+
+    def reply(_prompt: str) -> str:
+        nonlocal now
+        now += trial_mira_config().llm.kory_timeout_seconds - 1
+        return json.dumps(REVIEW)
+
+    async with _seated(store, reply) as seat:
+        await _run(store, job, monkeypatch, review)
+    assert store.get(job.id).state == "posted"
+    assert seat.asked("slow") == ["slow"]
 
 
 def test_a_key_is_the_same_in_every_process() -> None:
