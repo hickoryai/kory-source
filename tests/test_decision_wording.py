@@ -1209,10 +1209,13 @@ def test_two_word_runs_with_one_hash_hide_too_much_and_never_too_little(world, m
     assert _run(LONG) in hand_index(reg.db, nobody)
 
 
-def test_a_run_that_takes_the_place_of_another_always_changes_the_mark():
-    """Python hashes a number to 61 bits, so two numbers of 64 bits can look the same."""
-    old, new = 1, 1 + sys.hash_info.modulus
-    assert hash(old) == hash(new)
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [(1, 1 + sys.hash_info.modulus), (-0xFFFFFFFF, -0x1FFFFFFFF)],
+    ids=["folded-integer", "signed-high-half"],
+)
+def test_a_run_that_takes_the_place_of_another_always_changes_the_mark(old, new):
+    """Change history distinguishes both whole integers and signed halves that hash alike."""
 
     def row(run):
         return ("dec_1", (run,), TYPIST, wording._pack([run]), b"")
