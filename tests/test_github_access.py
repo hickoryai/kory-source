@@ -165,8 +165,12 @@ async def test_a_listed_reader_needs_no_lookup(github):
 async def test_a_grant_ends_with_the_policy_and_with_its_repository(github):
     admitted = await admit(actor(), history=True)
     assert context_for_actor(admitted).has_corpus
-    expires = access.current_policy().expires_at
-    assert not context_for_actor(admitted, now=expires).has_corpus
+    until = admitted.github.write_until
+    assert until == pytest.approx(time.time() + STALE_SECONDS, abs=5)
+    assert context_for_actor(admitted, now=until - 1).has_corpus
+    assert not context_for_actor(admitted, now=until).has_corpus
+    reader = await admit(actor(rp.READER_SUB), history=True)
+    assert context_for_actor(reader, now=until).has_corpus
     rp.install(rp.manifest(github_write_access_repository="example/other"))
     assert not context_for_actor(admitted).has_corpus
 
@@ -258,11 +262,27 @@ async def test_a_slow_lookup_does_not_hold_up_a_caller_who_can_go_on(github, mon
     github.gate.set()
     assert await needed
     assert len(github.calls) == 1
-    # An old answer that still holds is used without waiting for the whole lookup.
+    # An old answer never stands in for a lookup that still runs.
     github.gate.clear()
+    github.write = False
     github.now += FRESH_SECONDS
-    assert await ask(actor(required=True))
+    assert not await ask(actor())
+    needed = asyncio.create_task(admit(actor(required=True), history=True))
+    await asyncio.sleep(0.05)
+    assert not needed.done()
     github.gate.set()
+    with pytest.raises(GitHubAccessRefused):
+        await needed
+
+
+async def test_a_failed_lookup_evicts_no_answer(github, monkeypatch):
+    monkeypatch.setattr(github_access, "MAX_ANSWERS", 3)
+    for account in (1, 2, 3):
+        assert await ask(actor(account=account))
+    github.down = True
+    github.now += FRESH_SECONDS
+    for account in (1, 2, 3):
+        assert await ask(actor(required=True, account=account))
 
 
 async def test_remembered_answers_are_bounded(github, monkeypatch):
@@ -282,9 +302,13 @@ async def test_a_stream_is_checked_again_when_its_answer_is_due(github):
     assert github_access.stream_deadline(admitted, now + 9999) == pytest.approx(now + 60, abs=5)
     assert github_access.stream_deadline(admitted, now + 5) == now + 5
     github.down = True
-    github.now = 1000.0 + STALE_SECONDS - 30
+    github.now += 60
     admitted = await admit(marked, history=False)
-    assert github_access.stream_deadline(admitted, now + 9999) == pytest.approx(now + 30, abs=5)
+    retry = pytest.approx(now + RETRY_SECONDS, abs=5)
+    assert github_access.stream_deadline(admitted, now + 9999) == retry
+    github.now = 1000.0 + STALE_SECONDS - 5
+    admitted = await admit(marked, history=False)
+    assert admitted.github.recheck_at == admitted.github.write_until
 
 
 # ── the question GitHub is asked ─────────────────────────────────────
@@ -361,10 +385,20 @@ async def test_a_missing_account_is_none_but_a_hidden_repository_is_an_error(api
         httpx.Response(200, json={"permission": "write"}),
         answer(42, "unexpected"),
         answer("42", "write"),
+        answer(0, "write"),
+        answer(-42, "write"),
     ],
 )
 async def test_an_unusable_reply_is_an_error(api, reply):
     api[PERMISSION] = reply
+    with pytest.raises(ProviderError):
+        await GitHubProvider("token").get_account_permission("example", "service", "octo-writer")
+
+
+async def test_a_moved_repository_does_not_answer_for_the_configured_one(api):
+    moved = "/repos/example/moved/collaborators/octo-writer/permission"
+    api[moved] = answer(42, "write")
+    api[PERMISSION] = httpx.Response(301, headers={"Location": f"https://api.github.com{moved}"})
     with pytest.raises(ProviderError):
         await GitHubProvider("token").get_account_permission("example", "service", "octo-writer")
 
@@ -487,6 +521,26 @@ def test_the_streams_say_why_and_close(source, github, signed, stream):  # noqa:
     github.down = True
     github.now += STALE_SECONDS
     assert refused() == ({"type": "error", "error": UNCHECKED, "code": "busy"}, 1013)
+
+
+@pytest.mark.parametrize(
+    ("exc", "code"), [(GitHubAccessRefused("no"), 4403), (GitHubAccessUnchecked("later"), 1013)]
+)
+async def test_a_refused_stream_closes_when_its_message_cannot_be_sent(exc, code):
+    closed = []
+
+    class Stuck:
+        async def accept(self):
+            pass
+
+        async def send_json(self, frame):
+            await asyncio.Event().wait()
+
+        async def close(self, code, reason):
+            closed.append(code)
+
+    await github_access.refuse_stream(Stuck(), exc, 0.01)
+    assert closed == [code]
 
 
 def test_scoped_gateway_tokens_accept_the_claims(signed):

@@ -18,18 +18,23 @@ error is never read as write access.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import Any
+from typing import Any, TypeVar
+
+from fastapi import WebSocket
 
 from mira.registry.access import context_for_actor, current_policy
 from mira.registry.model import Actor, Forbidden, GitHubCaller
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 FRESH_SECONDS = 10 * 60
 STALE_SECONDS = 60 * 60
@@ -40,6 +45,9 @@ LOOKUP_SECONDS = 10
 # lookup continues, so a later call finds its answer.
 PATIENCE_SECONDS = 3
 MAX_ANSWERS = 4096
+# As both streams close a caller they refuse, or one to try again later.
+CLOSE_FORBIDDEN = 4403
+CLOSE_BUSY = 1013
 
 NOT_SET_UP = "GitHub write access checks are not turned on for this server."
 NO_ACCOUNT = "No GitHub account is connected. Connect GitHub, then try again."
@@ -72,6 +80,8 @@ class _Key:
 class _Answer:
     write: bool
     checked_at: float
+    # Set on an old answer reused after a failed lookup: when GitHub is asked again.
+    retry_at: float | None = None
 
 
 class WriteAccess:
@@ -91,6 +101,7 @@ class WriteAccess:
     async def check(self, key: _Key, *, needed: bool) -> _Answer | None:
         """The answer to use now, or None when there is none.
 
+        An old answer is used only after a lookup failed, never while one runs.
         ``needed``: the caller is refused without one, so wait for the whole lookup.
         """
         now = self.clock()
@@ -104,12 +115,15 @@ class WriteAccess:
                 task = asyncio.create_task(self._refresh(key))
                 self._running[key] = task
             # ``wait`` leaves the lookup running for the others when this caller goes away.
-            patient = needed and answer is None
-            await asyncio.wait({task}, timeout=None if patient else PATIENCE_SECONDS)
-            answer = self._answers.get(key)
-        if answer is not None and self.clock() - answer.checked_at < STALE_SECONDS:
-            return answer
-        return None
+            await asyncio.wait({task}, timeout=None if needed else PATIENCE_SECONDS)
+            if not task.done():
+                return None
+            answer, failed = self._answers.get(key), self._failed.get(key)
+            if failed is None:
+                return answer
+        if answer is None or self.clock() - answer.checked_at >= STALE_SECONDS:
+            return None
+        return replace(answer, retry_at=failed + RETRY_SECONDS)
 
     async def _refresh(self, key: _Key) -> None:
         # Age counts from the question, so a slow reply is never kept too long.
@@ -121,20 +135,21 @@ class WriteAccess:
             logger.warning(
                 "GitHub write access lookup failed: %s: %s", type(exc).__name__, str(exc)[:200]
             )
-            self._trim()
-            self._failed[key] = self.clock()
+            _keep(self._failed, key, self.clock())
         else:
-            self._trim()
-            self._answers[key] = _Answer(write, started)
+            _keep(self._answers, key, _Answer(write, started))
             self._failed.pop(key, None)
         finally:
             if self._running.get(key) is asyncio.current_task():
                 del self._running[key]
 
-    def _trim(self) -> None:
-        for kept in (self._answers, self._failed):
-            while len(kept) >= MAX_ANSWERS:
-                del kept[next(iter(kept))]  # type: ignore[attr-defined]
+
+def _keep(kept: dict[_Key, _T], key: _Key, value: _T) -> None:
+    """Store ``value`` as the newest entry, dropping the oldest of a full map."""
+    kept.pop(key, None)
+    while len(kept) >= MAX_ANSWERS:
+        del kept[next(iter(kept))]
+    kept[key] = value
 
 
 _app_auth: Any = None
@@ -222,18 +237,34 @@ async def admit(actor: Actor, *, history: bool) -> Actor:
 
 
 def _granted(caller: GitHubCaller, repository: str, answer: _Answer, now: float) -> GitHubCaller:
-    age = now - answer.checked_at
-    # A stream opened on an old answer, during an outage, asks again too.
-    left = FRESH_SECONDS - age if age < FRESH_SECONDS else min(FRESH_SECONDS, STALE_SECONDS - age)
-    until = time.time() + left
+    wall = time.time() - now  # answers age on another clock than expiries
     policy = current_policy()
-    if policy is not None:
-        until = min(until, policy.expires_at)
-    return replace(caller, write_repository=repository, write_until=until)
+    ends = policy.expires_at if policy is not None else 0.0
+    until = min(ends, wall + answer.checked_at + STALE_SECONDS)
+    recheck = answer.retry_at or answer.checked_at + FRESH_SECONDS
+    return replace(
+        caller,
+        write_repository=repository,
+        write_until=until,
+        recheck_at=min(until, wall + recheck),
+    )
 
 
 def stream_deadline(actor: Actor, token_exp: float) -> float:
     """When a stream must close so the caller reconnects and is checked again."""
     if actor.github is None or not actor.github.required:
         return token_exp
-    return min(token_exp, actor.github.write_until)
+    return min(token_exp, actor.github.recheck_at)
+
+
+async def refuse_stream(ws: WebSocket, exc: GitHubAccessRefused, seconds: float) -> None:
+    """Accept, say why, then close. A refused handshake would carry no text."""
+    retry = isinstance(exc, GitHubAccessUnchecked)
+    code, reason = (CLOSE_BUSY, "busy") if retry else (CLOSE_FORBIDDEN, "forbidden")
+    await ws.accept()
+    with contextlib.suppress(Exception):
+        async with asyncio.timeout(seconds):
+            await ws.send_json({"type": "error", "error": str(exc), "code": reason})
+    with contextlib.suppress(Exception):
+        async with asyncio.timeout(seconds):
+            await ws.close(code=code, reason=reason)

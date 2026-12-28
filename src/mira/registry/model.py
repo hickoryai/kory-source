@@ -142,9 +142,10 @@ class GitHubCaller:
     # The caller has no other grant: refuse every call without GitHub write access.
     required: bool = False
     # Set only by ``github_access.admit``: the repository the account can write
-    # to, and when that answer must be checked again.
+    # to, when that grant ends, and when a stream must ask again.
     write_repository: str = ""
     write_until: float = 0.0
+    recheck_at: float = 0.0
 
 
 @dataclass(frozen=True)

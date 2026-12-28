@@ -341,7 +341,8 @@ class GitHubProvider(BaseProvider):
             "Accept": "application/vnd.github+json",
         }
         try:
-            async with httpx.AsyncClient(headers=headers, follow_redirects=True) as client:
+            # No redirects: a moved repository must not decide for the one asked about.
+            async with httpx.AsyncClient(headers=headers, follow_redirects=False) as client:
                 resp = await client.get(
                     f"{url}/collaborators/{quote(username, safe='')}/permission"
                 )
@@ -353,7 +354,7 @@ class GitHubProvider(BaseProvider):
             account_id, permission = data["user"]["id"], _normalize_permission(data["permission"])
         except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise ProviderError(f"Repo permission lookup failed: {type(exc).__name__}") from exc
-        if type(account_id) is not int or permission is None:
+        if type(account_id) is not int or account_id <= 0 or permission is None:
             raise ProviderError("Repo permission lookup gave an unknown answer")
         return account_id, permission
 

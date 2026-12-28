@@ -449,6 +449,7 @@ def context_for_actor(actor: Any, *, now: float | None = None) -> AccessContext:
         or caller is None
         or not caller.write_repository
         or caller.write_repository != policy.github_write_access_repository
+        or now >= caller.write_until
     ):
         return DENIED
     return _context(policy, f"registry-jwt:{sub}", "read")

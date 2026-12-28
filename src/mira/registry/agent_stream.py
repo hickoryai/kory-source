@@ -221,14 +221,7 @@ async def agent_stream(ws: WebSocket) -> None:
     try:
         actor = await github_access.admit(actor, history=False)
     except github_access.GitHubAccessRefused as exc:
-        # Accepted only to say why: a refused handshake carries no text.
-        retry = isinstance(exc, github_access.GitHubAccessUnchecked)
-        code, reason = (CLOSE_BUSY, "busy") if retry else (CLOSE_FORBIDDEN, "forbidden")
-        await ws.accept()
-        with contextlib.suppress(Exception):
-            async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
-                await ws.send_json({"type": "error", "error": str(exc), "code": reason})
-                await ws.close(code=code, reason=reason)
+        await github_access.refuse_stream(ws, exc, SEND_TIMEOUT_SECONDS)
         return
     # A receive-only token acknowledges only what this connection delivered.
     stream_delivered = _Deliveries() if is_receive_only(claims) else None
