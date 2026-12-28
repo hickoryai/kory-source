@@ -102,7 +102,8 @@ ticket whose check is over is refused, and the refusal tells the agent to file i
 **Owner's pick.** For text whose check gave no answer, the hook allows one structured
 question, and tells no agent to ask it. It shows every text in full in the question itself,
 each under its own line `### Not checked: plan` or `### Not checked: <ticket title>`. Text in an option's
-`preview` does not count as shown. The text may be anywhere in the question. If
+`preview` does not count as shown. The title in that line is the
+ticket's title. The text below may repeat it as its first line. The text may be anywhere in the question. If
 anything else follows it, end it with the line `### End of text`. Only notes on recorded
 decisions, `Owner said: "[<title>](<link>)" -> <reason>`, need no end line: when they are
 the last lines under a text, the pick counts for the text with them and without them.
@@ -166,7 +167,7 @@ It does not catch
 A clean verdict shows that the client reported a clean check of that text. It is
 not a signature. The hook makes no network call. Its state holds hashes, kinds, ticket and
 job ids, verdicts and decision ids, never plan or ticket text. The only text it keeps is a
-judge's prompt, for a short time. See "Worker plan check".
+check's prompt, for a short time. See "Worker plan check".
 
 ## Worker plan check
 
@@ -192,16 +193,23 @@ checked. If the hook itself breaks, the report is sent. An older kory CLI gives 
 check results, so there it sends only `not checked` with a reason, and refuses `clean` and
 `findings`.
 
-**Prompt files.** A judge must be a separate agent and must read each prompt word for
-word. So the hook saves the prompt that a check hands out, which holds decision
-wording, and names the file to the agent.
+**Who answers.** The coding agent that wrote the plan or ticket compares it with the saved
+decisions itself, in its own session. The check needs no separate judge, helper or delegate,
+whatever the model. The tool calls still need verified session evidence: without it the check
+returns `not_run`. Having no helper is never a reason to report `not checked`. A clash that a
+newer owner decision has not settled still blocks the offer and the filing. Kory
+Source cannot prove how carefully a prompt was answered.
+
+**Prompt files.** The agent must read each prompt word for word. So the hook saves the prompt
+that a check hands out, which holds decision wording, and names the file to the agent.
 
 - The file is in `kory-source-hooks/judge-prompts/` under `$XDG_STATE_HOME`, or under
   `~/.local/state` when that is not set. The folder has mode 0700 and the file is created with
   mode 0600.
 - Nothing is saved if that folder is open to others, is a link, or is inside a git
   checkout or `KORY_CODE_ROOT`. The hook cannot tell whether a folder is synced, so do
-  not sync the state folder. The agent then passes the prompt itself.
+  not sync the state folder. The agent then reads the prompt in the
+  tool's reply.
 - The file is deleted when the check hands out its next prompt, ends or fails, when a
   new check of the text starts, and when the turn ends. Any later hook event of any
   session deletes one that is two hours old. If no session runs, it stays until one does.
@@ -211,47 +219,9 @@ wording, and names the file to the agent.
 
 Kory Source hands out one prompt at a time.
 
-| Client | Prompt file and comparison | The note reaches the agent | A separate judge |
-|---|---|---|---|
-| Claude Code 2.1.357 | file seen live, comparison tested with fixtures | seen live | not proved |
-| Codex | tested with fixtures in the captured format | not proved | not proved |
-| Grok, Antigravity (`agy`) | tested with fixtures only | not proved | not proved |
-| kory CLI 1.55.0 | no, it sends its hooks no tool result | not proved | not proved |
-
-**Which kory router sessions get a judge.** `delegate_task` lends only a model that the
-router ranks cheaper than the session's own, from the planning and implementation pools of
-its planner. A model hint does not change that. The reply `started` means queued: a refusal
-comes with the result, so start one judge and wait for its answer before you start more.
-
-| Session model | A separate judge |
-|---|---|
-| Claude Opus 5.6 | no. Refused each time: no cheaper model in the pools |
-| Any model ranked no dearer than Opus 5.6 | no, by the same rule. Not tried |
-| GPT-6.2 Sol, ranked above Opus | the rule allows an Opus judge. Not tried, the account was at its limit |
-| Claude Fable 5.2, ranked above Opus | yes, an Opus 5.6 judge. Proved with six judges |
-
-A worker that builds cannot be moved to Fable to get a judge: Kory Code refuses Fable for
-such a worker. A model whose account is at its limit falls back to another model, and that
-model's row then applies. With no judge, the report says `not checked`.
-
-The result line is the agent's own statement, and Kory Source cannot prove who judged a
-prompt.
-
-**Results with a real judge.** A Fable 5.2 session gave six prompts to six separate Opus 5.6
-judges. Each prompt held one plan and the same 59 decisions.
-
-| Plan | Runs | Result |
+| Client | Prompt file and comparison | The note reaches the agent |
 |---|---|---|
-| Does in another step what one ruling rules out | 3 | that ruling found 3 of 3 times, confidence 0.85 to 0.88 |
-| The same plan, a second ruling | 3 | found 3 of 3 times, confidence 0.60 to 0.62. Not expected |
-| Meant to have no conflict | 3 | no conflict with any decision, 3 of 3 times |
-
-The second finding is fair but weak, not a false alarm. That ruling is about a related case,
-and the plan leaves open what happens in it. A person has to decide.
-
-Every clause was an exact quote. One of the six answers was in a Markdown code fence. A
-check refuses that and hands the prompt back with the fault, so it costs one more answer.
-
-These runs are a small sample: two plans that the authors of this check wrote, three runs
-each, one batch of decisions and one judge model. The prompts were built from this judge
-text outside a live check. They do not give a rate of missed conflicts or false alarms.
+| Claude Code 2.1.357 | file seen live, comparison tested with fixtures | seen live |
+| Codex | tested with fixtures in the captured format | not proved |
+| Grok, Antigravity (`agy`) | tested with fixtures only | not proved |
+| kory CLI 1.55.0 | no, it sends its hooks no tool result | not proved |

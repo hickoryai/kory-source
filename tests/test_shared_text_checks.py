@@ -221,7 +221,7 @@ def test_the_state_holds_no_text(claude):
     assert "report" not in state and "Monday" not in state
 
 
-# --- The judge's prompt files -------------------------------------------------------------
+# --- The check's prompt files -------------------------------------------------------------
 
 PROMPT = "Compare the text.\n\n" + json.dumps(
     {"decisions": {"dec_1": "Only “blue” buttons.\n$HOME"}}
@@ -257,7 +257,7 @@ def hand_out(agent: Agent, work: str = "wrk_0_0", job: str = JOB, text: str = PL
     return note(told[-1])
 
 
-def test_a_judge_prompt_is_saved_exactly_and_privately(reader):
+def test_a_check_prompt_is_saved_exactly_and_privately(reader):
     old = os.umask(0)  # The mode must come from the hook, not from a careful umask.
     try:
         told = hand_out(reader)
@@ -267,7 +267,8 @@ def test_a_judge_prompt_is_saved_exactly_and_privately(reader):
     assert file.read_text() == PROMPT
     assert file.stat().st_mode & 0o777 == 0o600
     assert file.parent.stat().st_mode & 0o777 == 0o700
-    assert str(file) in told and "separate" in told
+    assert str(file) in told
+    assert "Answer it yourself" in told and "no separate judge" in told
     assert "blue" not in told
     state = [p for p in (reader.home / ".local").rglob("*") if p.is_file() and p != file]
     assert not any("blue" in p.read_text() for p in state)
