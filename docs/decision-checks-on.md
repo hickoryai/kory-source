@@ -227,7 +227,6 @@ Kory Source hands out one prompt at a time.
 | Grok, Antigravity (`agy`) | tested with fixtures only | not proved |
 | kory CLI 1.55.0 | no, it sends its hooks no tool result | not proved |
 
-
 ## Message to a worker
 
 A coordinator can send a worker words that contradict a decision while the worker's ticket and
