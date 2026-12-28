@@ -1898,12 +1898,51 @@ def test_a_read_shows_a_finding_of_another_session(reader):
 def test_a_clean_check_clears_a_finding_that_a_read_showed(claude):
     claude.read(PLAN, True)
     assert "found a problem" in claude.denied(claude.offer())
-    claude.check(PLAN)
+    claude.check(PLAN, basis=CLEARED)
     assert claude.denied(claude.offer()) is None
     claude.read(PLAN, True)  # A late reply from before the check.
     assert claude.denied(claude.offer()) is None
     claude.read(PLAN, True, JOB)  # Found since.
     assert "found a problem" in claude.denied(claude.offer())
+
+
+@pytest.mark.parametrize("basis", [None, {}])
+def test_a_clean_reply_without_its_basis_keeps_a_finding(reader, basis):
+    page = {} if basis is None else {"basis": basis}
+    reader.check(PLAN, basis=CLEARED)
+    reader.read(PLAN, True, JOB)
+    reader.finish(checked(), **page)
+    assert "found a problem" in reader.denied(reader.offer())
+    # The same holds for a newer check, until a read for it says that nothing is left.
+    reader.check(PLAN, job=NEWER)
+    assert "found a problem" in reader.denied(reader.offer())
+    reader.read(PLAN, False, NEWER)
+    assert reader.denied(reader.offer()) is None
+
+
+def test_a_read_for_an_answered_recheck_clears_an_older_failure(reader):
+    """The recheck compared every decision, but had no owner's request to compare with."""
+    filing = reader.post({"title": TITLE, "body": BODY, "parentId": "ENG-1"})
+    reader.flag(TICKET)
+    reader.submit(TICKET, job=NEWER)
+    reader.read(TICKET, False, NEWER)  # The recheck is not finished.
+    assert "found a problem" in reader.denied(filing)
+    reader.finish(SCOPE_ONLY, NEWER)
+    assert "found a problem" in reader.denied(filing)
+    reader.read(TICKET, None, NEWER)
+    reader.read(TICKET, False, JOB)
+    reader.read(TICKET, False, NEWER, scope_known=[False])
+    reader.read(TICKET, False, NEWER, owner=None)
+    assert "found a problem" in reader.denied(filing)
+    reader.read(TICKET, False, NEWER)
+    assert reader.denied(filing) is None
+
+
+def test_a_read_for_a_recheck_that_judged_nothing_keeps_an_older_failure(reader):
+    reader.flag(PLAN)
+    reader.check(PLAN, NOT_RUN, NEWER)
+    reader.read(PLAN, False, NEWER)
+    assert "found a problem" in reader.denied(reader.offer())
 
 
 @pytest.mark.parametrize("change", ["text", "kind", "ticket", "job"])

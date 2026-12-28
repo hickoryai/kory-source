@@ -220,7 +220,7 @@ check of that exact text still counts, so a short outage cannot cancel it.
 
 | Verdict | When | Then |
 |---|---|---|
-| Clean | `status=ran`, `complete=true`, all selected decisions compared, the scope comparison ran, and no finding | the action goes on |
+| Clean | `status=ran`, `complete=true`, `total` is above zero, `checked` equals `total`, the scope comparison ran, and no finding | the action goes on |
 | Failed | any contradiction, any work the owner's request does not ask for, or any agent record cited as a requirement | the action is refused. The agent corrects the text and checks it again. It asks the owner only when no correction resolves the conflict |
 | Not checked | everything else, such as `not_run`, a timeout, an error or a missing tool | the action goes on, with a note to the agent |
 
@@ -242,7 +242,9 @@ whether the ticket request was available in full.
 
 An unchecked result does not clear an earlier finding. A newer check can clear a
 finding for the same owner, kind, ticket and text. The agent can read the latest
-findings through `read_text_filing_findings`. The MCP reply includes whether it
+findings through `read_text_filing_findings`. When a small reply leaves out `basis`, or
+the newer check had no owner's request to compare with, that read for the newer check
+is what clears the finding. The MCP reply includes whether it
 could address the legacy scope. A fresh check connects legacy findings and approval
 records with the current hash-based scope without extending their original expiry.
 

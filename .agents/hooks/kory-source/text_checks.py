@@ -397,8 +397,10 @@ def _requested(given: dict) -> dict[str, str]:
     return asked if len(asked) == len(texts) else {}
 
 
-def _job_of(checks: dict, key: str) -> str:
-    return checks.get(key, {}).get("job") or ""
+def _newest_job(session: dict, key: str) -> str:
+    """The last job started for a text. An older failure can still be its stored check."""
+    known = session.get("newest", {}).get(key) or session.get("checks", {}).get(key, {})
+    return known.get("job") or ""
 
 
 def _note_reads(payload: Payload, given: dict) -> None:
@@ -422,17 +424,22 @@ def _note_reads(payload: Payload, given: dict) -> None:
             bound = check.get("owner")
             if bound and bound != owner:
                 continue
-            current = job == _job_of(checks, key)
+            newest = _newest_job(session, key)
+            current = job == newest
             if found[index] and (current or check.get("verdict") != "clean"):
-                findings[key] = {"job": _job_of(checks, key), "owner": owner}
-            elif (
-                current
-                and known[index] is True
-                and (earlier := findings.get(key))
-                and earlier["job"] != job
-                and earlier.get("owner", owner) == owner
-            ):
-                del findings[key]
+                findings[key] = {"job": newest, "owner": owner}
+            elif not found[index] and current and known[index] is True:
+                earlier = findings.get(key)
+                if earlier and earlier["job"] != job and earlier.get("owner") in (None, owner):
+                    del findings[key]
+                # The newer check compared every selected decision, and none clashed.
+                answered = session.get("newest", {}).get(key, {})
+                if (
+                    check.get("verdict") == "failed"
+                    and check.get("job") != job
+                    and answered.get("scope_only") is True
+                ):
+                    checks[key] = answered | {"owner": owner}
 
 
 def _sent_answers(given: dict) -> list:
@@ -471,6 +478,9 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
                 for old_job in [name for name, of in jobs.items() if of == key and name != job]:
                     del jobs[old_job]
                 jobs[job] = key
+                newest = session.setdefault("newest", {})
+                if newest.get(key, {}).get("job") != job:
+                    newest[key] = {"verdict": "unchecked", "job": job}
         elif job and job == given.get("job_id") and job in jobs:
             key = jobs[job]
         else:
@@ -503,6 +513,10 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
             checks[key] = {"verdict": verdict, "job": job, "counts": counts}
             if _only_scope_missing(result):
                 checks[key]["scope_only"] = True
+        elif before.get("job") != job and _only_scope_missing(result):
+            # The older failure stays until a findings read for this job says it is cleared.
+            answered = {"verdict": verdict, "job": job, "counts": counts, "scope_only": True}
+            session.setdefault("newest", {})[key] = answered
         basis = result.get("basis")
         basis = basis if isinstance(basis, dict) else {}
         current = checks.get(key, {})
@@ -515,7 +529,12 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
         findings = session.setdefault("findings", {})
         if basis.get("finding") is True:
             findings[key] = {"job": job or "", "owner": current.get("owner")}
-        elif current.get("verdict") == "clean":
+        elif (
+            current.get("verdict") == "clean"
+            # A small reply can leave the basis out. That says nothing about a kept finding.
+            and isinstance(basis.get("owner"), str)
+            and findings.get(key, {}).get("owner") in (None, basis["owner"])
+        ):
             findings.pop(key, None)
 
 
