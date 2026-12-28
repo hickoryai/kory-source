@@ -282,6 +282,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and large answer checks whether the index of private wording is current. The check
   unpacked every private text to count its characters, up to three times for one search.
   It now compares the stored row versions, which every write changes. Answers do not change.
+- **Memory cleanup no longer stops the server for half a second.** Python's full garbage
+  collection visited every six-word run of private wording, millions of them. They are now
+  plain numbers, which it skips. The index also takes about a quarter of the memory. Answers
+  do not change.
 - **A wide decision search on PostgreSQL makes independent reads at the same time.**
   It reads the matched words, and checks that kept answers about hidden words are
   current, on other pooled connections that see its own snapshot (at most four more for a

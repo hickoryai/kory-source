@@ -952,6 +952,8 @@ privacy rules:
 
 - `wording.py`: the six-word index updates row by row, and `scrub` looks runs
   up without copying the index.
+- `wording.py`: the index holds runs as hashes in one dict of numbers (HAI-16787), so
+  full garbage collections do not visit them.
 - `__init__.py`: the index is built at startup.
 - `ui/mira/src/lib/decision-format.ts` (`previewOf`): the decision panel shows a
   clicked row's plain title and summary while the full record loads. The page
