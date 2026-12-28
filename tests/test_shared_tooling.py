@@ -1540,7 +1540,10 @@ def test_repeatable_loop_uses_the_directory_analysis_limit(saved_rules, tmp_path
         saved_rules.operations(script, str(tmp_path))
 
 
-def test_counted_loop_convergence_keeps_all_reachable_branches(saved_rules, tmp_path, monkeypatch):
+@pytest.mark.parametrize("nested", ["", "for inner in x y; do if probe; then break; fi; done; "])
+def test_counted_loop_convergence_keeps_all_reachable_branches(
+    saved_rules, tmp_path, monkeypatch, nested
+):
     parser = sys.modules["shell_commands"]
     read_step = parser._read_step
     transitions = {"a": ("a", "b"), "b": ("c",), "c": ("d",), "d": ("d",)}
@@ -1583,16 +1586,21 @@ def test_counted_loop_convergence_keeps_all_reachable_branches(saved_rules, tmp_
         return steps
 
     monkeypatch.setattr(parser, "_read_step", read)
-    script = "for item in a b c d; do advance; done; : > notes.txt"
+    script = f"for item in a b c d; do {nested}advance; done; : > notes.txt"
     assert {
         os.path.basename(folder)
         for _, _, folder in saved_rules.operations(script, str(tmp_path / "a"))
     } == set(transitions)
 
 
-def test_stationary_counted_loops_converge(saved_rules, tmp_path):
-    words = " ".join(map(str, range(12)))
-    script = f'for a in {words}; do for b in {words}; do echo "$a$b"; done; done; : > notes.txt'
+@pytest.mark.parametrize(("outer", "inner"), [(12, 12), (70, 2)])
+def test_stationary_counted_loops_converge(saved_rules, tmp_path, outer, inner):
+    outer_words = " ".join(map(str, range(outer)))
+    inner_words = " ".join(map(str, range(inner)))
+    script = (
+        f"for a in {outer_words}; do for b in {inner_words}; "
+        'do echo "$a$b"; done; done; : > notes.txt'
+    )
     assert saved_rules.operations(script, str(tmp_path)) == [("write", "notes.txt", str(tmp_path))]
 
 

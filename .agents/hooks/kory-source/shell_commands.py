@@ -1209,7 +1209,7 @@ def _steps(
     for group in sorted(subshells, key=len):
         last_target[group] = max(last_target.get(group, -1), last_target.get(group[:-1], -1))
     loop_members = set()
-    loop_ends: dict[_Loop, int] = {}
+    counted_boundaries: dict[int, int] = {}
     loop_transfers: dict[int, list[tuple[int, _Loop]]] = {}
     if budget:
         for index, command in enumerate(commands):
@@ -1219,7 +1219,10 @@ def _steps(
                     or (keep_end and not end.group)
                     or last_target.get(end.group, -1) >= end.loop.start
                 ):
-                    loop_ends[end.loop] = index
+                    if end.loop.count is not None and end.loop.count > 1:
+                        counted_boundaries[index] = min(
+                            end.loop.start, counted_boundaries.get(index, end.loop.start)
+                        )
                     last_target[end.group] = max(index, last_target.get(end.group, -1))
                     for member in range(end.loop.start, index + 1):
                         loop_members.add(member)
@@ -1229,14 +1232,6 @@ def _steps(
                             and inner.group == end.group
                         ):
                             loop_transfers.setdefault(member, []).append((index, end.loop))
-    # An inner loop can suspend some states and let others reach an outer
-    # boundary first. Compare complete batches only at innermost boundaries.
-    innermost = set()
-    previous_end = -1
-    for loop, end in loop_ends.items():
-        if previous_end < loop.start:
-            innermost.add(loop)
-        previous_end = end
     # A replay starts inside the already-entered loop. Enclosing short-circuit
     # operands are tested only on entry to the compound command.
     pending: deque[tuple[int, list[_StepState], int]] = deque([(0, [_StepState(cwd, place)], -1)])
@@ -1248,6 +1243,21 @@ def _steps(
             if keep_end:
                 ends.update(dict.fromkeys(state.end() for state in states))
             continue
+        boundary = counted_boundaries.get(index)
+        if boundary is not None and boundary < index:
+            # Inner replays can still deliver more states to this boundary.
+            # Wait until those paths arrive, then close the iteration together.
+            if any(boundary <= at < index for at, _, _ in pending):
+                pending.append((index, states, replay_end))
+                continue
+            arrivals = deque()
+            while pending:
+                at, batch, replay = pending.popleft()
+                if at == index:
+                    states.extend(batch)
+                else:
+                    arrivals.append((at, batch, replay))
+            pending = arrivals
         command = commands[index]
         directory_used = dynamic or (keep_end and not command.group)
         directory_used = directory_used or last_target.get(command.group, -1) > index
@@ -1366,7 +1376,7 @@ def _steps(
                 state.resume_at = 0
                 batches.setdefault(loop, []).append((state, finished))
             for loop, batch in batches.items():
-                if loop.count is not None and loop in innermost:
+                if loop.count is not None:
                     current = frozenset(
                         state.key(convergence=True, ignore_iteration=loop.branch)
                         for state, _ in batch
