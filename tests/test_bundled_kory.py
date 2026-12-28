@@ -88,7 +88,10 @@ def built_there(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tools), prepend=":")
 
 
-def _release(tmp_path, data=b"#!/bin/sh\necho kory\n", mode=0o755):
+BUILD = b"1.2.3+" + b"a" * 9
+
+
+def _release(tmp_path, data=b"kory " + BUILD, mode=0o755):
     """A synthetic release archive and its release.json."""
     archive, record = tmp_path / "release.tar.bz2", tmp_path / "release.json"
     with tarfile.open(archive, "w:bz2") as tar:
@@ -159,18 +162,36 @@ def test_only_a_release_that_matches_its_record_can_be_bundled(tmp_path, built_t
     # A release with an unusable record leaves the present copy as it was.
     bundled_kory.pack(*_release(tmp_path), REPO, tmp_path / "bundle")
     before = {path.name: path.read_bytes() for path in (tmp_path / "bundle").iterdir()}
-    for field, value in (("commit", "main"), ("version", "newest")):
-        archive, record = _release(tmp_path, b"another program")
+    another = b"another " + BUILD + b" 1.2.3+main newest+" + b"a" * 9
+    for field, value, match in (
+        ("commit", "main", "unusable value"),
+        ("version", "newest", "unusable value"),
+        # Well-formed, but not what the program says it is.
+        ("commit", "b" * 40, "not the version and commit"),
+        ("version", "1.2.4", "not the version and commit"),
+        ("version", "2.3", "not the version and commit"),
+    ):
+        archive, record = _release(tmp_path, another)
         record.write_text(json.dumps({**json.loads(record.read_text()), field: value}))
-        with pytest.raises(bundled_kory.BundleError, match="unusable value"):
+        with pytest.raises(bundled_kory.BundleError, match=match):
             bundled_kory.pack(archive, record, REPO, tmp_path / "bundle")
         assert {path.name: path.read_bytes() for path in (tmp_path / "bundle").iterdir()} == before
+
+
+def test_an_archive_swapped_after_the_origin_check_is_not_used(tmp_path, built_there):
+    archive, record = _release(tmp_path)
+    gh = tmp_path / "tools/gh"
+    gh.write_text(f'#!/bin/sh\necho swapped > "{archive}"\n')
+    bundled_kory.pack(archive, record, REPO, tmp_path / "bundle")
+    assert archive.read_text() == "swapped\n"
+    bundled_kory.install(tmp_path / "out", tmp_path / "bundle")
+    assert (tmp_path / "out/kory").read_bytes() == b"kory " + BUILD
 
 
 def test_the_source_audit_reads_inside_the_compressed_executable(tmp_path, built_there):
     (tmp_path / "ui/mira").mkdir(parents=True)
     bundle = tmp_path / "bundled/kory"
-    bundled_kory.pack(*_release(tmp_path, b"synthetic HAI-999999\n"), REPO, bundle)
+    bundled_kory.pack(*_release(tmp_path, BUILD + b" synthetic HAI-999999\n"), REPO, bundle)
     assert audit_source(tmp_path) == [(BUNDLED_KORY, "internal-ticket")]
     (bundle / bundled_kory.ARCHIVE).write_bytes(b"not xz")
     with pytest.raises(ValueError, match="wrong size"):

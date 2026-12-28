@@ -26,6 +26,7 @@ import json
 import lzma
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -153,7 +154,15 @@ def _confirm_origin(archive: Path, repository: str) -> None:
 
 
 def pack(archive: Path, release: Path, repository: str, bundle: Path = BUNDLE) -> dict:
-    _confirm_origin(archive, repository)
+    # GitHub checks, and this reads, one private copy that nothing else can swap.
+    with tempfile.TemporaryDirectory() as private:
+        copy = Path(private) / archive.name
+        shutil.copyfile(archive, copy)
+        _confirm_origin(copy, repository)
+        return _pack(copy, release, bundle)
+
+
+def _pack(archive: Path, release: Path, bundle: Path) -> dict:
     record = json.loads(release.read_text(encoding="utf-8"))
     files = record["files"][f"kory-{TARGET}.tar.bz2"]
     if hashlib.sha256(archive.read_bytes()).hexdigest() != files["sha256"]:
@@ -167,6 +176,10 @@ def pack(archive: Path, release: Path, repository: str, bundle: Path = BUNDLE) -
         data = tar.extractfile(member).read()
     if hashlib.sha256(data).hexdigest() != files["kory_sha256"]:
         raise BundleError("the release's kory does not match release.json")
+    # release.json itself is not signed. The program is, and it names its build.
+    build = f"{record['version']}+{record['commit'][:9]}".encode()
+    if not re.search(rb"(?<![0-9.])" + re.escape(build), data):
+        raise BundleError("the release's kory is not the version and commit in release.json")
     packed = lzma.compress(data, check=lzma.CHECK_SHA256, filters=_FILTERS)
     if len(packed) > MAX_ARCHIVE_BYTES:
         raise BundleError(f"the compressed kory is over the size limit: {len(packed)} bytes")
@@ -214,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
             manifest = install(args.directory)
         else:
             manifest = pack(args.archive, args.release, args.repository)
-    except (BundleError, OSError, ValueError, KeyError, tarfile.TarError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
         sys.stderr.write(f"bundled kory: {exc}\n")
         return 1
     print(f"bundled kory {manifest['version']} ({manifest['commit']}): ok")

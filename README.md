@@ -511,7 +511,8 @@ To replace it, download `kory-x86_64-unknown-linux-gnu.tar.bz2` and
 built it. The GitHub CLI must confirm the archive's origin first:
 
 ```sh
-python3 scripts/bundled_kory.py pack kory-x86_64-unknown-linux-gnu.tar.bz2 release.json <owner/repo>
+repository=owner/repo  # the Kory App repository
+python3 scripts/bundled_kory.py pack kory-x86_64-unknown-linux-gnu.tar.bz2 release.json "$repository"
 ```
 
 Then run `python3 scripts/audit_public_image.py --source .` and review what the

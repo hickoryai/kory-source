@@ -9,10 +9,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import io
 import json
 import re
 import tarfile
+import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
@@ -273,10 +273,10 @@ def audit_build_input(path: Path, name: str) -> set[str]:
     if name != BUNDLED_KORY:
         return scan(path.read_bytes())
     # The image's own reader, so the bytes scanned are the bytes it installs.
-    unpacked = io.BytesIO()
-    bundled_kory.unpack(unpacked, path.parent)
-    unpacked.seek(0)
-    return scan_stream(unpacked, "usr/local/bin/kory")
+    with tempfile.TemporaryFile() as unpacked:
+        bundled_kory.unpack(unpacked, path.parent)
+        unpacked.seek(0)
+        return scan_stream(unpacked, "usr/local/bin/kory")
 
 
 def audit_source(root: Path) -> list[tuple[str, str]]:
