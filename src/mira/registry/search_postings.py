@@ -71,6 +71,12 @@ BUILD_SECONDS = 1800.0
 KEEP_CHANGES_SECONDS = 24 * 3600.0
 _KEEP_COPIES_SECONDS = 30 * 24 * 3600.0
 _PRUNE_BATCH = 5000
+# Bytes of postings that a search may go through for the words of its matches. A query word
+# of one letter can start thousands of words. The index rows then take less of this
+# process's time, which all its requests share. 8 MiB take about 40 ms.
+MAX_READ = 8 * _MIB
+# What finding one word costs besides, in the same measure.
+_WORD_COST = 200
 # The builder works this long, then sleeps as long.
 _SLICE = 0.005
 _WORD = re.compile(r"[a-z0-9]+")
@@ -143,8 +149,11 @@ class Found(NamedTuple):
     ) -> dict[str, list[str]]:
         """The words of each decision that start with a stem.
 
-        Leaves out the decisions whose words have to be read from the index rows.
+        Leaves out the decisions whose words have to be read from the index rows. Those
+        are all of them if the stems start too many words.
         """
+        if self.copy._cost(stems) > MAX_READ:
+            return {}
         wanted = set(ids) - self.changed
         known = {n: i for n, i in self.numbers.items() if i in wanted}
         # A second, wider search in the database finds others.
@@ -196,6 +205,14 @@ class Copy:
         low = bisect_left(words, first, key=self._word)
         # "{" is the byte after "z".
         return range(low, bisect_left(words, first + b"{", lo=low, key=self._word))
+
+    def _cost(self, stems: Sequence[str]) -> int:
+        """About how many bytes ``_words_of`` goes through."""
+        cost = 0
+        for words in map(self._range, stems):
+            size = (self._postings[words.stop] & ~1) - (self._postings[words.start] & ~1)
+            cost += size + len(words) * _WORD_COST
+        return cost
 
     def _holders(self, stem: str, check: Callable[[], None]) -> int:
         """The decisions with a word that starts with ``stem``, one bit each."""
