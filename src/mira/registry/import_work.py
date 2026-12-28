@@ -10,7 +10,8 @@ import asyncio
 import json
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 from mira.registry.access import (
@@ -357,16 +358,25 @@ class ImportWorkStore:
             "timeout_seconds": max(1, lease - now - 30),
         }
 
-    def may_send(self, wire_id: str) -> bool:
-        """Whether a claim's decisions are all still shared, read right before it is sent.
-
-        The claim let go of their locks, so one may have become Personal since. A change
-        after this read is one that came after the text was sent.
-        """
-        row = self.get(wire_id.partition(":")[0])
-        return row is not None and self._all_shared(
-            json.loads(row["body_json"]).get(_DECISIONS, [])
-        )
+    @contextmanager
+    def sending(self, wire_id: str) -> Iterator[bool]:
+        """Hold the decisions' scope locks until the response body is handed off."""
+        work_id, _, attempt = wire_id.partition(":")
+        row = self.get(work_id)
+        if row is None:
+            yield False
+            return
+        decisions = json.loads(row["body_json"]).get(_DECISIONS, [])
+        with self.registry._object_locks(decisions):
+            current = self.get(work_id)
+            yield (
+                current is not None
+                and current["state"] == "leased"
+                and str(current["attempt"]) == attempt
+                and current["lease_until"] > time.time()
+                and current["body_json"] == row["body_json"]
+                and self._all_shared(decisions)
+            )
 
     def hand_back(self, wire_id: str) -> None:
         """Undo a claim that was never sent to a worker. It uses no attempt."""

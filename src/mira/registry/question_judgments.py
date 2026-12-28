@@ -123,7 +123,7 @@ def own_repo_first(rows: list[dict], repo: str) -> list[dict]:
     """``rows`` with ``repo``'s and organization-wide ones first, else in order."""
     if not repo:
         return rows
-    near = (repo.lower(), ORGANIZATION, PERSONAL)
+    near = (repo.lower(), ORGANIZATION)
     return sorted(rows, key=lambda row: record_repo(row).lower() not in near)
 
 

@@ -1830,8 +1830,7 @@ class Registry:
             obj["alternatives"] = [obj["alternatives"]]
         if _access.is_personal(obj):
             obj["scope_owner"] = _wording.identity(
-                actor.owner
-                or (actor.sub if actor.is_human else evidence.subject if evidence else "")
+                actor.owner or (actor.sub if actor.is_human else "")
             )
         self._validate(obj)
         if kind in CLAIM_KINDS and not (obj["session"] and obj["branch"]):

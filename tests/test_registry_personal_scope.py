@@ -976,8 +976,9 @@ def test_a_partly_judged_decision_made_personal_does_not_stay_open(world, monkey
         return {"relation": "none", "new_clause": "", "existing_clause": ""}
 
     reg.judge = judge
+    # This fixture needs the saved judgment, independent of the telemetry queue.
+    monkeypatch.setattr(jev_records, "_later", lambda _reg, write: write())
     oid = put(reg, TITLE)["id"]
-    jev_records.flush()
     judged = reg.db.execute(
         "SELECT COUNT(*) FROM registry_conflict_judgments WHERE object_id = ?", (oid,)
     )
@@ -1068,6 +1069,19 @@ def test_a_personal_decision_belongs_to_the_person_who_wrote_it_or_whose_agent_d
     with pytest.raises(RegistryError, match="only a decision"):
         fields = {"ticket": "ABC-9", "title": "T", "scope": "personal"}
         asyncio.run(reg.put_work(fields, PERSON))
+
+
+def test_session_evidence_does_not_supply_a_personal_owner(reg):
+    from mira.registry.decision_evidence import Evidence
+
+    fields = {
+        "title": "Agent decision",
+        "scope": "personal",
+        "session": "sess-9",
+        "branch": "feat/cycle",
+    }
+    with pytest.raises(RegistryError, match="names nobody"):
+        asyncio.run(reg.put_object(fields, AGENT, evidence=Evidence("sess-9", OWNER, ())))
 
 
 def test_a_personal_decision_adds_no_concept_that_others_would_read(reg):
@@ -1331,8 +1345,9 @@ def test_a_scope_change_waits_for_a_handoff_to_an_import_worker(world, monkeypat
 
 
 @pytest.mark.parametrize("which", [0, 1])
-def test_a_scope_change_waits_while_a_worker_claims_queued_text(world, monkeypatch, which):
-    """After the claim the worker has the text, so the change comes after it, not during."""
+@pytest.mark.parametrize("handoff", ["claim", "response"])
+def test_a_scope_change_waits_while_a_worker_gets_queued_text(world, monkeypatch, which, handoff):
+    from mira.auto_review import routes
     from mira.registry.import_work import ImportWorkStore
     from tests import test_owner_corrections as corrections
 
@@ -1351,11 +1366,29 @@ def test_a_scope_change_waits_while_a_worker_claims_queued_text(world, monkeypat
             at_claim.append(reg.get(pair[which])["scope"])
             return lease(*args)
 
-        store._lease = leased
         hide = lambda: other.set_scope(pair[which], "personal", PERSON, mine())  # noqa: E731
-        with during(monkeypatch, store, "_lease", other, hide):
-            assert store.claim()["body"]["prompt"] == "Reports"
-        assert at_claim == ["repo"]
+        if handoff == "claim":
+            store._lease = leased
+            with during(monkeypatch, store, "_lease", other, hide):
+                assert store.claim()["body"]["prompt"] == "Reports"
+            assert at_claim == ["repo"]
+        else:
+            response = routes._ImportResponse(store, store.claim())
+            messages = []
+
+            with closing(RegistryDB(url=reg.db._url)) as reader:
+
+                async def send(message):
+                    if message["type"] == "http.response.body":
+                        rows = reader.execute(
+                            "SELECT scope FROM registry_decisions WHERE id = ?", (pair[which],)
+                        )
+                        assert rows[0][0] == "repo"
+                    messages.append(message)
+
+                with during(monkeypatch, routes.from_thread, "run", other, hide):
+                    asyncio.run(response({"type": "http"}, None, send))
+            assert json.loads(messages[-1]["body"])["body"]["prompt"] == "Reports"
         assert reg.get(pair[which])["scope"] == "personal"
 
 
