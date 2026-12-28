@@ -170,6 +170,9 @@ def test_the_linear_limits_add_up_to_less_than_the_idle_limit():
 @pytest.fixture
 def short_linear(monkeypatch) -> None:
     """Both limits together stay under the 2 s these sessions may sit idle."""
+    # The first check of a process imports graphql, which can take the 0.2 s between the
+    # slowest answer and its limit.
+    lin.assert_read_only_graphql("query { viewer { id } }")
     monkeypatch.setattr(lin, "EDIT_READ_SECONDS", 0.8)
     monkeypatch.setattr(lin, "EDIT_WRITE_SECONDS", 0.8)
 
