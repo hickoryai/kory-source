@@ -1540,6 +1540,39 @@ def test_repeatable_loop_uses_the_directory_analysis_limit(saved_rules, tmp_path
         saved_rules.operations(script, str(tmp_path))
 
 
+def test_stationary_counted_loops_converge(saved_rules, tmp_path):
+    words = " ".join(map(str, range(12)))
+    script = f'for a in {words}; do for b in {words}; do echo "$a$b"; done; done; : > notes.txt'
+    assert saved_rules.operations(script, str(tmp_path)) == [("write", "notes.txt", str(tmp_path))]
+
+
+def test_returning_loop_folders_converge(saved_rules, tmp_path):
+    (tmp_path / "sub").mkdir()
+    script = "while read -r x; do cd ./sub; printf data; cd ..; done; : > notes.txt"
+    assert {
+        os.path.normpath(folder) for _, _, folder in saved_rules.operations(script, str(tmp_path))
+    } == {str(tmp_path)}
+
+
+def test_loop_keeps_logical_and_physical_folders(saved_rules, tmp_path):
+    (tmp_path / "other" / "sub").mkdir(parents=True)
+    (tmp_path / "sub").symlink_to(tmp_path / "other" / "sub", target_is_directory=True)
+    script = "for item in a b; do cd ./sub; cd ..; done; : > notes.txt"
+    folders = {
+        os.path.realpath(folder) for _, _, folder in saved_rules.operations(script, str(tmp_path))
+    }
+    assert {str(tmp_path), str(tmp_path / "other")} <= folders
+
+
+@pytest.mark.parametrize("transfer", ["break", "continue"])
+def test_loop_transfer_records_redirect_in_each_folder(saved_rules, tmp_path, transfer):
+    (tmp_path / "other").mkdir()
+    script = f"for item in a; do command cd ./other; {transfer} > notes.txt; done"
+    assert {
+        os.path.normpath(folder) for _, _, folder in saved_rules.operations(script, str(tmp_path))
+    } == {str(tmp_path), str(tmp_path / "other")}
+
+
 def test_sibling_subshell_redirect_cleanup_is_linear(saved_rules, tmp_path, monkeypatch):
     parser = sys.modules["shell_commands"]
     initialize = parser._StepState.__init__

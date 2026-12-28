@@ -896,6 +896,14 @@ class _Place(NamedTuple):
     move_succeeded: bool | None = None
 
 
+def _loop_path(path: str) -> str:
+    """Coalesce spellings only when resolving symlinks gives the same answer."""
+    if UNKNOWN in path:
+        return path
+    normalized = os.path.normpath(path)
+    return normalized if normalized == os.path.realpath(path) else path
+
+
 class _StepState:
     """Directory and redirection state for one possible execution of a shell."""
 
@@ -904,7 +912,7 @@ class _StepState:
         self.certain = _Folders(cwd)
         self.pasts: dict[tuple[int, ...], tuple[str, tuple[str, ...]]] = {(): (UNKNOWN, ())}
         self.starts: dict[tuple[int, ...], dict[Command, str]] = {}
-        self.iterations: dict[object, int] = {}
+        self.iterations: dict[object, tuple[int, tuple]] = {}
         self.loop_status: dict[object, bool | None] = {}
         self.loop_places: set[tuple[int, ...]] = set()
         self.break_loop: object | None = None
@@ -937,23 +945,46 @@ class _StepState:
         state.active_subshells = self.active_subshells.copy()
         return state
 
-    def key(self) -> tuple:
+    def key(self, *, convergence: bool = False) -> tuple:
+        if convergence:
+            folders = {group: _loop_path(path) for group, path in self.folders.items()}
+            pasts = {
+                group: (_loop_path(last), tuple(map(_loop_path, stack)))
+                for group, (last, stack) in self.pasts.items()
+            }
+            starts = {
+                group: {command: _loop_path(path) for command, path in entries.items()}
+                for group, entries in self.starts.items()
+            }
+            known = {
+                group: (_loop_path(path), moved, maybe)
+                for group, (path, moved, maybe) in self.certain.known.items()
+            }
+        else:
+            folders, pasts, starts, known = (
+                self.folders,
+                self.pasts,
+                self.starts,
+                self.certain.known,
+            )
         return (
-            tuple(self.folders.items()),
-            tuple(self.pasts.items()),
+            frozenset(folders.items()),
+            frozenset(pasts.items()),
             frozenset(
-                (group, frozenset(entries.items())) for group, entries in self.starts.items()
+                (group, frozenset(entries.items())) for group, entries in starts.items() if entries
             ),
-            frozenset(self.iterations.items()),
+            frozenset((branch, count) for branch, (count, _) in self.iterations.items())
+            if convergence
+            else frozenset(self.iterations.items()),
             frozenset(self.loop_status.items()),
             frozenset(self.loop_places),
             self.break_loop,
-            tuple(self.certain.known.items()),
-            tuple(self.certain.lost.items()),
-            tuple(sorted(self.move_status.items())),
+            frozenset(known.items()),
+            frozenset(self.certain.lost.items()),
+            frozenset(self.move_status.items()),
             frozenset(self.block_status.items()),
             frozenset(self.active_subshells),
-            self.resume_at,
+            0 if convergence else self.resume_at,
         )
 
     def end(self) -> _Place:
@@ -989,7 +1020,8 @@ class _StepState:
             body_skipped = self.block_status.pop(end.branch, None) is False
             loop = end.loop
             if loop:
-                completed = self.iterations.pop(loop.branch, 0) + 1
+                completed, previous_state = self.iterations.pop(loop.branch, (0, ()))
+                completed += 1
                 previous_status = self.loop_status.pop(loop.branch, True)
                 if body_skipped:
                     # EOF can give select a failure status even before its first iteration.
@@ -1000,10 +1032,13 @@ class _StepState:
                     can_repeat = loop.count is None or completed < loop.count
                     if loop.kind == "select" and command.input == "/dev/null":
                         can_repeat = False
-                    if can_repeat:
+                    signature = (
+                        self.key(convergence=True) if can_repeat and loop.count is not None else ()
+                    )
+                    if can_repeat and (loop.count is None or signature != previous_state):
                         next_iteration = self if loop.count is not None else self.fork()
                         if loop.count is not None:
-                            next_iteration.iterations[loop.branch] = completed
+                            next_iteration.iterations[loop.branch] = completed, signature
                         next_iteration.loop_status[loop.branch] = status
                         repeat.append((loop, next_iteration))
                         if next_iteration is self:
@@ -1258,6 +1293,21 @@ def _steps(
                         state.move_status.pop(group[:-1], None)
             if not any(not end.subshell for end in command.compound_ends):
                 state.move_status.pop(command.group, None)
+            found.extend(
+                _read_step(
+                    command,
+                    state,
+                    names,
+                    depth,
+                    budget,
+                    place is not None,
+                    literal_moves,
+                    directory_used,
+                    stable_directories and not (dynamic or concurrent),
+                    successors,
+                    index in loop_members,
+                )
+            )
             if budget and index in loop_transfers and not concurrent:
                 count = command.words[1:2] or ["1"]
                 destinations = loop_transfers[index]
@@ -1283,23 +1333,6 @@ def _steps(
                         jumped.block_status.pop(inner.branch, None)
                     if command.words[0] == "break":
                         jumped.break_loop = loop.branch
-                if known and destinations:
-                    continue
-            found.extend(
-                _read_step(
-                    command,
-                    state,
-                    names,
-                    depth,
-                    budget,
-                    place is not None,
-                    literal_moves,
-                    directory_used,
-                    stable_directories and not (dynamic or concurrent),
-                    successors,
-                    index in loop_members,
-                )
-            )
         repeat: list[tuple[_Loop, _StepState]] = []
         next_states = [
             state
@@ -1327,7 +1360,7 @@ def _steps(
             replay: dict[int, list[_StepState]] = {}
             for loop, state in repeat:
                 state.resume_at = 0
-                key = loop, state.key(), stable_directories
+                key = loop, state.key(convergence=True), stable_directories
                 if key in seen_iterations:
                     continue
                 seen_iterations.add(key)
@@ -1420,7 +1453,7 @@ def _read_step(
         to = to if to.startswith(UNKNOWN) else os.path.join(folder, to)
         destinations = (
             _eval_cd_paths(words, to, stable_directories=stable_directories)
-            if inside_eval and budget and directory_used
+            if (inside_eval or in_loop) and budget and directory_used
             else (to,)
         )
         uncertain_eval_move = (
