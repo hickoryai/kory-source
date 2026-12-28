@@ -30,6 +30,7 @@ which nobody may read.
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import logging
@@ -551,6 +552,8 @@ class HandRuns:
 
 # Keyed by the database object itself, so a closed database's index goes with it.
 _INDEX: weakref.WeakKeyDictionary[Any, _HandState] = weakref.WeakKeyDictionary()
+# Word runs from which a new index is kept from the garbage collector.
+_SPARE_COLLECTOR_MIN = 50_000
 # Databases with a full rebuild running in the background.
 _REBUILDING: weakref.WeakSet = weakref.WeakSet()
 
@@ -607,8 +610,31 @@ def _full_build(db: Any) -> _HandState:
     return state
 
 
+def _spare_collector(state: _HandState) -> None:
+    """Take a large new index out of what the garbage collector looks through.
+
+    A full collection visits every word run of the index with the interpreter lock
+    held, so every request waits: 0.25 s for 2 million runs on an idle machine, over a
+    second on a busy one. Making a large answer can start one. The index has no
+    reference cycles and lives as long as the server, so a visit never frees anything. Reference counts still free it, and any run that later leaves it.
+
+    ``gc.freeze`` takes every object that exists now, so garbage goes first.
+    """
+    if len(state.runs) < _SPARE_COLLECTOR_MIN:
+        return
+    gc.collect()
+    gc.freeze()
+
+
 def _install(db: Any, state: _HandState) -> _HandState:
     """Keep the newer of ``state`` and the installed index; return the one kept."""
+    kept = _install_newer(db, state)
+    if kept is state:
+        _spare_collector(state)
+    return kept
+
+
+def _install_newer(db: Any, state: _HandState) -> _HandState:
     with _INDEX_LOCK:
         key = getattr(db, "wording_cache_key", None) or db
         current = _INDEX.get(key)

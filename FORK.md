@@ -1340,6 +1340,11 @@ unreviewed.
   `readable_words.py` hand reads to it.
 - `repository_scope.py`: one test clears records of repositories that are not disabled.
 
+## Private wording index and garbage collection (HAI-16775)
+
+- `src/mira/registry/wording.py`: a large new index is taken out of what the garbage
+  collector visits. No schema, setting or interface changes.
+
 ## Roadmap child tickets (HAI-16592)
 
 A child of a linked ticket counts on that item.

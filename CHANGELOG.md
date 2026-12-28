@@ -262,6 +262,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Garbage collection no longer stops the server over the private wording index.** With
+  millions of indexed word runs, each full collection stopped every request for 0.25 s or
+  more. A server now leaves a large index out of collections. Answers do not change.
 - **A wide decision search on PostgreSQL makes independent reads at the same time.**
   It reads the matched words, and checks that kept answers about hidden words are
   current, on other pooled connections that see its own snapshot (at most four more for a

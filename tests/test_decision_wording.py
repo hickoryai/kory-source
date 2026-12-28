@@ -6,9 +6,11 @@ Every person, session, repository and phrase here is synthetic.
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 
 import jwt
@@ -1826,3 +1828,43 @@ def test_decision_tools_answer_the_same_as_when_every_text_was_read(any_world, m
     now = answers()
     monkeypatch.setattr(wording.Store, "revisions", _revisions_reading_every_text)
     assert now == answers()
+
+
+def _collector_sees(obj) -> bool:
+    return any(o is obj for o in gc.get_objects())
+
+
+def test_a_large_index_is_left_out_of_garbage_collection(world, monkeypatch):
+    reg = world["reg"]
+    monkeypatch.setattr(wording, "_SPARE_COLLECTOR_MIN", 1, raising=False)
+    wording._INDEX.pop(reg.db, None)
+    try:
+        index = wording.hand_index(reg.db, NOBODY)
+        state = wording._INDEX[reg.db]
+        assert state.runs and not _collector_sees(state.runs)
+        assert not any(_collector_sees(row[2]) for row in state.rows.values())
+
+        # Later writes still reach it, and still take their old words out.
+        first = "seven green lanterns hang above the quiet harbour gate"
+        second = "nine copper kettles boil beside the northern orchard wall"
+        _hand_body(reg, world["hand"], first)
+        assert _run(first) in wording.hand_index(reg.db, NOBODY)
+        _hand_body(reg, world["hand"], second)
+        index = wording.hand_index(reg.db, NOBODY)
+        assert _run(second) in index and _run(first) not in index
+
+        # Without the database it goes, although no collection looks at it.
+        gone = weakref.ref(state)
+        del index, state
+        wording._INDEX.pop(reg.db)
+        assert gone() is None
+    finally:
+        gc.unfreeze()
+
+
+def test_a_small_index_leaves_garbage_collection_alone(world):
+    before = gc.get_freeze_count()
+    wording._INDEX.pop(world["reg"].db, None)
+    wording.hand_index(world["reg"].db, NOBODY)
+    assert gc.get_freeze_count() == before
+    assert _collector_sees(wording._INDEX[world["reg"].db].runs)

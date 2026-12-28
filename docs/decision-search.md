@@ -224,6 +224,12 @@ decisions (`KEPT_SHARED`), newest first, on its own thread and for at most about
 half of one core. Until it finishes, a search prepares the ones it needs and is
 slower.
 
+The index of private wording can hold millions of word runs. Python's garbage collector
+would visit each one in every full collection, and no request on the server runs
+meanwhile. So after a server has built an index of 50,000 runs or more, it runs one
+collection and then takes everything in memory out of later ones (`gc.freeze`). What is
+no longer used is still freed, except reference cycles that already existed then.
+
 It keeps at most that many shared answers, the most recently used. On PostgreSQL a
 search uses a current shared answer without reading the decision's texts. It reads them
 when that answer is missing or has to be checked again. A reader who typed words in the
