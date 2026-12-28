@@ -957,6 +957,25 @@ def test_a_search_waits_for_a_side_read_only_until_its_deadline(wide):
         go.set()
 
 
+def test_a_late_side_read_frees_the_slot_it_took(wide, monkeypatch):
+    first, second = threading.Semaphore(1), threading.Semaphore(0)
+    began, go = threading.Event(), threading.Event()
+
+    def read(db):
+        began.set()
+        return go.wait(20)
+
+    monkeypatch.setattr(side_reads, "_free", first)
+    with wide.db.reader(deadline=time.monotonic() + 30) as db, db.transaction(snapshot=True):
+        result = side_reads.SideReads(db).begin(read)
+        assert began.wait(20)
+        monkeypatch.setattr(side_reads, "_free", second)
+        go.set()
+        assert result()
+    assert first.acquire(timeout=20)
+    assert not second.acquire(blocking=False)
+
+
 def test_a_side_reads_own_timeout_ends_the_search(wide):
     def late(db):
         raise DecisionSearchTimeout()

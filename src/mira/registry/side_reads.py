@@ -60,17 +60,18 @@ class SideReads:
         db = self.db
         if self._refused or not db.postgres or not db._snapshot:
             return lambda: read(db)
-        if not _free.acquire(blocking=False):
+        free = _free
+        if not free.acquire(blocking=False):
             return lambda: read(db)
         try:
             begun = self._hand_over(read)
         except BaseException:
-            _free.release()
+            free.release()
             raise
         if begun is None:
-            _free.release()
+            free.release()
             return lambda: read(db)
-        begun.add_done_callback(lambda _: _free.release())
+        begun.add_done_callback(lambda _: free.release())
         self._begun.append(begun)
 
         def result() -> T:
