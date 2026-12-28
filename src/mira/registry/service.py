@@ -55,6 +55,7 @@ from mira.registry.authority import (
 )
 from mira.registry.busy import RegistryBusy, Retry, patience, retried
 from mira.registry.conflicts import (
+    JEV_EXTRA_CANDIDATES,
     MAX_CANDIDATES,
     RECHECK_JUDGE_TIMEOUT_SECONDS,
     WRITE_JUDGE_TIMEOUT_SECONDS,
@@ -310,15 +311,18 @@ class _JevScreen:
     counted: set[str]
 
     def merge(self, flagged: list[str]) -> tuple[list[dict], int]:
-        """Flagged records take only free slots. No other candidate moves."""
-        room = MAX_CANDIDATES - len(self.ranked)
+        """Flagged records go last: into free slots, then ``JEV_EXTRA_CANDIDATES`` more.
+
+        No other candidate moves.
+        """
+        room = MAX_CANDIDATES + JEV_EXTRA_CANDIDATES - len(self.ranked)
         taken = {r["id"] for r in self.ranked}
         added = [self.pool[oid] for oid in flagged if oid in self.pool and oid not in taken]
         added = [{**r, "found_by": "jev"} for r in added[:room]]
         if not added:
             return self.ranked, self.remainder
         ranked = [*self.ranked, *added]
-        # A judged record that the word ranking counted as left out is no longer left out.
+        # A judged record that was counted as left out is no longer left out.
         return ranked, max(0, self.remainder - len(self.counted & {r["id"] for r in added}))
 
 
@@ -2375,7 +2379,8 @@ class Registry:
         """Live claims to judge against ``obj`` and how many were left out.
 
         See ``_lexical_conflict_candidates``. With Jev enabled, human decisions
-        it flags may also take slots that nothing else needs.
+        it flags may also take slots that nothing else needs, and up to
+        ``JEV_EXTRA_CANDIDATES`` places after the last slot.
         """
         ranked, remainder, screen = self._lexical_conflict_candidates(obj, access)
         if screen is None:
@@ -2449,7 +2454,8 @@ class Registry:
                 )
                 batch += [{**c, "found_by": found_by} for c in cand]
             ranked += sorted(batch, key=_candidate_rank)
-        remainder = max(0, len(ranked) - MAX_CANDIDATES)
+        left_out = {c["id"] for c in ranked[MAX_CANDIDATES:]}
+        remainder = len(left_out)
         ranked = ranked[:MAX_CANDIDATES]
         mine = _words(f"{obj['title']} {obj['summary']} {obj['body']}")
         humans, dropped = self._human_word_candidates(
@@ -2473,7 +2479,9 @@ class Registry:
             ranked += [{**c, "found_by": "org_rule"} for c in org[:free]]
         if not screen_jev:
             return ranked, remainder, None
-        screen = self._jev_screen(obj, access, ranked, remainder, seen, bool(_index_words(mine)))
+        screen = self._jev_screen(
+            obj, access, ranked, remainder, seen, left_out, _index_words(mine)
+        )
         return ranked, remainder, screen
 
     def _jev_screen(
@@ -2483,15 +2491,18 @@ class Registry:
         ranked: list[dict],
         remainder: int,
         seen: set[str],
-        indexed: bool,
+        left_out: set[str],
+        words: list[str],
     ) -> _JevScreen | None:
-        """A Jev request for human decisions that could fill the free slots.
+        """A Jev request for human decisions that ``ranked`` does not hold.
 
-        Flagged records take only slots that no candidate uses, so no anchor,
-        concept, word-matched human or legacy org rule is ever displaced.
+        Flagged records take only slots that no candidate uses and the extra
+        places after them, so no anchor, concept, word-matched human or legacy
+        org rule is ever displaced. ``left_out`` holds the shared-anchor and
+        shared-concept records past the cap.
         """
         token = jev.key()
-        if not token or len(ranked) >= MAX_CANDIDATES or access is _UNFILTERED:
+        if not token or access is _UNFILTERED:
             return None
         where, params = self._live_human_where(access, obj)
         taken = {obj["id"], *(r["id"] for r in ranked)}
@@ -2502,13 +2513,17 @@ class Registry:
         pool = dict(list(pool.items())[: jev.POOL_SIZE])
         if not pool:
             return None
-        # A record whose word index is stale was already counted as left out.
-        marks = ", ".join("?" for _ in pool)
-        counted = (
-            set(self._stale_word_ids(f"{where} AND id IN ({marks})", [*params, *pool], seen))
-            if indexed
-            else set()
-        )
+        # Pool records that ``remainder`` already counts: past the cap by anchor or
+        # concept, with a stale word index, or word matches that found no slot.
+        counted = left_out & pool.keys()
+        if words:
+            marks = ", ".join("?" for _ in pool)
+            in_pool, ids = f"{where} AND id IN ({marks})", [*params, *pool]
+            stale = set(self._stale_word_ids(in_pool, ids, seen))
+            counted |= stale
+            if len(ranked) >= MAX_CANDIDATES:
+                matches, _ = self._rank_word_matches(words, seen | stale, len(pool), in_pool, ids)
+                counted.update(matches)
         public = _wording.public_records(self.db, [obj, *pool.values()])
         if len(public) < 2 or public[0].get("id") != obj["id"]:
             return None
@@ -2722,7 +2737,8 @@ class Registry:
                     reason = await self._judge_write_candidates(obj, candidates, judgments)
                     if reason == "timeout":
                         reason = late
-                if not reason and can_queue and len(candidates) < MAX_CANDIDATES and jev.key():
+                # The recheck asks Jev, also when every usual slot is taken.
+                if not reason and can_queue and jev.key():
                     reason = QUEUED
         except TimeoutError:
             reason = late

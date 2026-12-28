@@ -1,0 +1,226 @@
+"""Jev's places after the usual eight candidates of a conflict check."""
+
+from __future__ import annotations
+
+import httpx
+import pytest
+
+from mira.registry import jev, jev_records
+from mira.registry import service as registry_service
+from mira.registry.conflicts import JEV_EXTRA_CANDIDATES, MAX_CANDIDATES
+from mira.registry.service import Registry
+from tests.test_registry_conflict_recheck import (  # noqa: F401 - fixtures
+    AGENT,
+    FIELDS,
+    PERSON,
+    Scripted,
+    _counts,
+    _later,
+    db,
+    fresh_slots,
+)
+
+
+def _fields(title: str) -> dict:
+    """A record that Jev may read: it sees only the plain title and summary."""
+    topic = title.split()[0]
+    return {**FIELDS, "title": title, "plain_title": topic, "plain_summary": f"About {topic}"}
+
+
+NEW = _fields("No shelf rule.")
+
+
+@pytest.fixture(autouse=True)
+def index_dir(monkeypatch, tmp_path):
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    monkeypatch.setattr(jev, "key", lambda: "")
+
+
+async def _records(db, usual: int, others: int) -> tuple[Registry, list[str], list[str]]:  # noqa: F811
+    """``usual`` decisions that a new shelf rule shares words with, and ``others`` it does not."""
+    reg = Registry(db, judge=None)
+
+    async def add(title: str) -> str:
+        return (await reg.put_object(_fields(title), PERSON))["object"]["id"]
+
+    words = [await add(f"Shelf rule {n}.") for n in range(usual)]
+    rest = [await add(f"Lantern {n} burns overnight.") for n in range(others)]
+    db.execute("UPDATE registry_decisions SET conflict_check = 'done', conflict_check_reason = ''")
+    return reg, words, rest
+
+
+def _turn_on(monkeypatch, flag: str = "Lantern") -> list[int]:
+    """Jev flags each excerpt that holds ``flag``. Returns the pool size of each request."""
+    asked: list[int] = []
+
+    def score(token, state, instruction, texts, timeout):
+        assert (instruction, timeout) == (jev.CONFLICT, 0.45)
+        asked.append(len(texts))
+        return [0.9 if flag in text else 0.1 for text in texts]
+
+    monkeypatch.setattr(jev, "request_scores", score)
+    monkeypatch.setattr(jev, "key", lambda: "example")
+    return asked
+
+
+async def _save_queued(reg: Registry) -> str:
+    oid = (await reg.put_object(NEW, AGENT))["object"]["id"]
+    reg._set_conflict_check(oid, "pending", "queued")
+    return oid
+
+
+@pytest.mark.parametrize("flagged", [0, 1, 2, 5])
+async def test_a_full_check_gains_at_most_two_and_judges_them_last(db, monkeypatch, flagged):  # noqa: F811
+    reg, words, others = await _records(db, MAX_CANDIDATES, flagged)
+    oid = await _save_queued(reg)
+    usual = [c["id"] for c in reg.conflict_candidates(reg.get(oid), None)[0]]
+    assert sorted(usual) == sorted(words)
+    reg.judge = judge = Scripted()
+    _turn_on(monkeypatch)
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert judge.calls[:MAX_CANDIDATES] == usual
+    extra = judge.calls[MAX_CANDIDATES:]
+    assert len(extra) == min(flagged, JEV_EXTRA_CANDIDATES) and set(extra) <= set(others)
+    assert reg.get(oid)["conflict_check"] == "done"
+
+
+async def test_fewer_usual_candidates_fill_up_then_gain_two(db, monkeypatch):  # noqa: F811
+    reg, words, _ = await _records(db, 5, 9)
+    oid = await _save_queued(reg)
+    reg.judge = judge = Scripted()
+    _turn_on(monkeypatch)
+    await reg.recheck_conflicts()
+    assert set(judge.calls[:5]) == set(words)
+    assert len(judge.calls) == MAX_CANDIDATES + JEV_EXTRA_CANDIDATES
+    jev_records.flush()
+    assert db.execute(
+        "SELECT source, COUNT(*) FROM registry_conflict_judgments WHERE object_id = ? "
+        "GROUP BY source ORDER BY source",
+        (oid,),
+    ) == [("jev", 5), ("word", 5)]
+
+
+async def test_the_judge_decides_about_an_extra_candidate(db, monkeypatch):  # noqa: F811
+    reg, _, others = await _records(db, MAX_CANDIDATES, 2)
+    oid = await _save_queued(reg)
+    reg.judge = Scripted(conflicts={others[0]})
+    _turn_on(monkeypatch)
+    await reg.recheck_conflicts()
+    assert [link["target_id"] for link in reg._open_conflicts(oid)] == [others[0]]
+
+
+@pytest.mark.parametrize("state", ["off", "timeout", "error", "busy"])
+async def test_without_an_answer_from_jev_the_usual_eight_are_judged(db, monkeypatch, state):  # noqa: F811
+    reg, words, _ = await _records(db, MAX_CANDIDATES, 3)
+    oid = await _save_queued(reg)
+    usual = reg.conflict_candidates(reg.get(oid), None)
+    reg.judge = judge = Scripted()
+    if state != "off":
+        _turn_on(monkeypatch)
+
+        def fail(*args):
+            raise httpx.ReadTimeout("slow") if state == "timeout" else httpx.ConnectError("down")
+
+        monkeypatch.setattr(jev, "request_scores", fail)
+    if state == "busy":
+        monkeypatch.setattr(jev, "_submit", _busy)
+    assert reg.conflict_candidates(reg.get(oid), None) == usual
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert judge.calls == [c["id"] for c in usual[0]]
+    assert sorted(judge.calls) == sorted(words)
+
+
+def _busy(token, state, instruction, public, budget, call):
+    call.outcome = "busy"
+
+
+@pytest.mark.parametrize("seat", [False, True])
+async def test_a_save_with_eight_usual_candidates_reaches_jev_in_the_background(
+    db,  # noqa: F811
+    monkeypatch,
+    seat,
+):
+    reg, words, others = await _records(db, MAX_CANDIDATES, 2)
+    reg.judge = judge = Scripted()
+    monkeypatch.setattr(registry_service, "defers_from_write", lambda _: seat)
+    asked = _turn_on(monkeypatch)
+    saved = await reg.put_object(NEW, AGENT)
+    oid = saved["object"]["id"]
+    # The save asked neither Jev nor, for a seat judge, the judge.
+    assert not asked
+    assert sorted(judge.calls) == ([] if seat else sorted(words))
+    assert (saved["conflict_check"], saved["conflict_check_reason"]) == ("pending", "queued")
+
+    judge.calls.clear()
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert asked == [2]
+    assert set(judge.calls[MAX_CANDIDATES:]) == set(others)
+    assert reg.get(oid)["conflict_check"] == "done"
+    # Queued once: nothing is left for the next pass.
+    assert await reg.recheck_conflicts() == _counts()
+    assert asked == [2]
+
+
+async def test_a_save_with_eight_usual_candidates_is_unchanged_with_jev_off(db):  # noqa: F811
+    reg, words, _ = await _records(db, MAX_CANDIDATES, 2)
+    reg.judge = judge = Scripted()
+    saved = await reg.put_object(NEW, AGENT)
+    assert saved["conflict_check"] == "done"
+    assert sorted(judge.calls) == sorted(words)
+    assert await reg.recheck_conflicts() == _counts()
+
+
+@pytest.mark.parametrize("found_by", ["word", "anchor", "concept"])
+@pytest.mark.parametrize(("over", "left"), [(2, 0), (3, 1)])
+async def test_a_judged_record_past_the_cap_is_no_longer_left_out(
+    db,  # noqa: F811
+    monkeypatch,
+    found_by,
+    over,
+    left,
+):
+    """Jev can pick a record that the cap dropped. Once judged, it was not left out."""
+    reg = Registry(db, judge=None)
+    link = {
+        "word": {},
+        "anchor": {"anchors": [{"repo": "example/widget", "path": "a.py"}]},
+        "concept": {"concepts": ["shelving"]},
+    }[found_by]
+    for n in range(MAX_CANDIDATES + over):
+        await reg.put_object({**_fields(f"Shelf rule {n}."), **link}, PERSON)
+    db.execute("UPDATE registry_decisions SET conflict_check = 'done', conflict_check_reason = ''")
+    oid = (await reg.put_object({**NEW, **link}, AGENT))["object"]["id"]
+    obj = reg.get(oid)
+    usual, remainder = reg.conflict_candidates(obj, None)
+    assert (len(usual), remainder) == (MAX_CANDIDATES, over)
+    _turn_on(monkeypatch, "Shelf")
+    ranked, remainder = reg.conflict_candidates(obj, None)
+    assert ranked[:MAX_CANDIDATES] == usual
+    assert (len(ranked), remainder) == (MAX_CANDIDATES + JEV_EXTRA_CANDIDATES, left)
+
+
+async def test_a_retry_asks_only_the_extra_candidate_without_a_verdict(db, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(registry_service, "RECHECK_JUDGE_TIMEOUT_SECONDS", 0.05)
+    reg, _, others = await _records(db, MAX_CANDIDATES, 2)
+    oid = await _save_queued(reg)
+    _turn_on(monkeypatch)
+    reg.judge = judge = Scripted(stuck={others[0]})
+    assert await reg.recheck_conflicts() == _counts(picked=1, unfinished=1, waiting=1)
+    assert len(judge.calls) == MAX_CANDIDATES + JEV_EXTRA_CANDIDATES
+    reg.judge = judge = Scripted()
+    _later(reg, 3700)
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert judge.calls == [others[0]]
+    assert reg.get(oid)["conflict_check"] == "done"
+
+
+async def test_extra_candidates_stay_under_the_hourly_limit(db, monkeypatch):  # noqa: F811
+    reg, _, _ = await _records(db, MAX_CANDIDATES, 2)
+    await _save_queued(reg)
+    _turn_on(monkeypatch)
+    monkeypatch.setattr(
+        registry_service._recheck_state, "RECHECK_CALLS_PER_HOUR", MAX_CANDIDATES + 1
+    )
+    reg.judge = judge = Scripted()
+    assert await reg.recheck_conflicts() == _counts(picked=1, waiting=1, stopped="hourly_limit")
+    assert len(judge.calls) == MAX_CANDIDATES + 1

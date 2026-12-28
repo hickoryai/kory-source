@@ -324,7 +324,9 @@ reads. One background thread writes the records, so no answer waits for them.
 If the queue is full or a write fails, the record is dropped and logged.
 
 `python -m mira.registry.jev_report [--days 14] [--follow-up-minutes 30]`
-prints the totals as JSON. `after_first_ms` is the Jev call plus the second
+prints the totals as JSON. `calls` gives the outcomes, the timeout plus busy
+rate and the latency of search and conflict calls apart; `measures` keeps one
+rate for both. `after_first_ms` is the Jev call plus the second
 read, which reuses the first read's word ranking. `at_deadline` counts the
 searches that used the whole search deadline, not counting time spent on Jev. A
 search that times out in its first read never reaches Jev and is not recorded.
