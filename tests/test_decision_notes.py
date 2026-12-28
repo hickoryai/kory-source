@@ -608,5 +608,6 @@ def test_a_small_change_that_breaks_a_protected_rule_or_a_prohibition_blocks(
 def test_the_skills_keep_a_contradiction_that_an_ask_does_not_resolve(path) -> None:
     root = Path(__file__).resolve().parents[1] / ".claude" / "skills"
     text = (root / path).read_text(encoding="utf-8")
-    assert "the live human decision is newer than the ask" in text
+    assert "only when the evidence shows that the ask came after the decision" in text
+    assert "whose order cannot be shown, resolves nothing" in text
     assert "`extrapolates` or `contradicted-without-approval` for that person's ask" not in text

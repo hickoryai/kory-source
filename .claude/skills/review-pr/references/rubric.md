@@ -2,7 +2,7 @@
 
 These steps follow the review prompts of Kory Source.
 
-Do these steps in order on the frozen diff. Print with `posting.md`. A `contradicted-without-approval` row and an `extrapolates` row from `decisions.md` that the printer notes are Blockers. The printer writes both the note and the Blocker, so do not write a second finding for the same change. They survive every drop in this file. Only removing the change or a person's live decision settles one. A `changed-with-approval` row, an `implicitly-superseded` row, a `compatible` row, and an `insufficient-evidence` row are not findings. Do not file one.
+Do these steps in order on the frozen diff. Print with `posting.md`. The printer turns a `contradicted-without-approval` row and an `extrapolates` row into a note, and prints a Blocker for each note that blocks, by the rules in `decisions.md`. Do not write your own finding for the same change, and do not make a Blocker of a note that has none. The printed notes and Blockers survive every drop in this file. Only removing the change or a person's live decision settles a printed Blocker. A `changed-with-approval` row, an `implicitly-superseded` row, a `compatible` row, and an `insufficient-evidence` row are not findings. Do not file one.
 
 ## 1. Choose files
 
