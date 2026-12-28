@@ -67,7 +67,7 @@ class GitHub:
         self.calls.append(key)
         if self.gate is not None:
             await self.gate.wait()
-        said = self.only.get(key.repository, self.write)
+        said = self.only.get(key.repository[1], self.write)
         if isinstance(said, asyncio.Event):
             await said.wait()
             said = self.write
@@ -206,7 +206,7 @@ async def test_write_access_to_any_listed_repository_admits(github):
     rp.install(policy(REPO, OTHER))
     github.only = {REPO: False}
     admitted = await admit(actor(required=True), history=True)
-    assert admitted.github.write_repository == OTHER
+    assert admitted.github.write_repository == ("R_1", OTHER)
     assert context_for_actor(admitted).has_corpus
     # The grant belongs to that repository, and ends when the policy drops it.
     rp.install(policy(REPO))
@@ -224,7 +224,7 @@ async def test_no_write_access_needs_a_no_from_every_repository(github):
     with pytest.raises(GitHubAccessRefused) as refused:
         await admit(actor(required=True), history=True)
     assert str(refused.value) == no_write("octo-writer")
-    assert [key.repository for key in github.calls].count(REPO) == 1
+    assert [key.repository[1] for key in github.calls].count(REPO) == 1
 
 
 async def test_one_repository_that_fails_or_hangs_hides_no_yes(github):
@@ -235,11 +235,55 @@ async def test_one_repository_that_fails_or_hangs_hides_no_yes(github):
     assert await asyncio.wait_for(ask(actor(required=True, account=43)), 1)
 
 
+async def test_a_new_repository_under_the_same_name_is_checked_anew(github):
+    admitted = await admit(actor(required=True), history=True)
+    data = policy()
+    data["repositories"][0]["id"] = "R_replacement"
+    rp.install(data)
+    assert not context_for_actor(admitted).has_corpus
+    github.write = False
+    with pytest.raises(GitHubAccessRefused):
+        await admit(actor(required=True), history=True)
+    assert len(github.calls) == 2
+
+
+async def test_a_repository_added_during_the_lookup_makes_a_no_retryable(github):
+    github.only = {REPO: False}
+    github.gate = asyncio.Event()
+    waiting = asyncio.create_task(admit(actor(required=True), history=True))
+    await asyncio.sleep(0.01)
+    rp.install(policy(REPO, OTHER))
+    github.gate.set()
+    with pytest.raises(GitHubAccessUnchecked):
+        await waiting
+    assert await ask(actor(required=True))
+
+
+async def test_no_lookup_starts_after_the_caller_stops_waiting(github, monkeypatch):
+    monkeypatch.setattr(github_access, "MAX_LOOKUPS", 1)
+    monkeypatch.setattr(github_access, "PATIENCE_SECONDS", 0.01)
+    rp.install(policy(REPO, OTHER))
+    assert await ask(actor())
+    await asyncio.sleep(0.01)
+    assert [key.repository[1] for key in github.calls] == [REPO]
+    # A wait that ends lets the running lookup finish and starts no other.
+    github.gate = asyncio.Event()
+    assert not await ask(actor(account=43))
+    github.gate.set()
+    await asyncio.sleep(0.01)
+    assert [key.repository[1] for key in github.calls] == [REPO, REPO]
+    assert await ask(actor(account=43))
+    assert len(github.calls) == 2
+
+
 async def test_a_remembered_yes_asks_nothing_more(github):
-    assert await ask(actor())
     rp.install(policy(OTHER, REPO))
+    github.only = {OTHER: False}
     assert await ask(actor())
-    assert len(github.calls) == 1
+    github.calls.clear()
+    github.now += 1
+    assert await ask(actor())
+    assert github.calls == []
 
 
 async def test_the_setting_narrows_the_list_to_one_repository(github):
@@ -247,7 +291,7 @@ async def test_the_setting_narrows_the_list_to_one_repository(github):
     github.only = {OTHER: False}
     with pytest.raises(GitHubAccessRefused):
         await admit(actor(required=True), history=True)
-    assert [key.repository for key in github.calls] == [OTHER]
+    assert [key.repository[1] for key in github.calls] == [OTHER]
 
 
 async def test_repositories_are_asked_together_up_to_a_limit(github, monkeypatch):
@@ -465,7 +509,7 @@ async def test_the_lookup_needs_write_and_the_signed_id(
     monkeypatch.setattr(github_access, "_app_auth", App())
     monkeypatch.setattr(github_access, "_installation_id", lambda owner, repo: 5)
     api[PERMISSION] = answer(account_id, permission)
-    key = github_access._Key(REPO, 42, "octo-writer")
+    key = github_access._Key(("R_0", REPO), 42, "octo-writer")
     assert await github_access._ask_github(key) is write
 
 
@@ -522,7 +566,7 @@ async def test_a_moved_repository_does_not_answer_for_the_configured_one(api):
 def test_every_listed_repository_counts_without_any_setting():
     data = policy("Example/Service", OTHER, REPO)
     parsed = parse_policy(data)
-    assert parsed.github_access_repositories == (REPO, OTHER)
+    assert parsed.github_access_repositories == (("R_0", REPO), ("R_1", OTHER), ("R_2", REPO))
     assert parsed.manifest_sha256 == access.canonical_sha256(data)
 
 

@@ -78,7 +78,7 @@ class GitHubAccessUnchecked(GitHubAccessRefused):
 
 @dataclass(frozen=True)
 class _Key:
-    repository: str
+    repository: tuple[str, str]  # the policy's stable id, lower-case owner/name
     account_id: int
     login: str
 
@@ -113,10 +113,11 @@ class WriteAccess:
     async def check(self, keys: Iterable[_Key], *, needed: bool) -> _Found:
         """The first of ``keys`` with write access, or whether all of them said no.
 
-        A remembered yes answers at once. Otherwise every repository without a
-        usable answer is asked, a few at a time, until one says yes. ``needed``:
-        the caller is refused without an answer, so wait longer for it. Either
-        wait is the total for all repositories.
+        A remembered yes answers at once. Otherwise the repositories without a
+        usable answer are asked, a few at a time, until one says yes or the wait
+        ends. The rest are then not asked. ``needed``: the caller is refused
+        without an answer, so wait longer for it. Either wait is the total for all
+        repositories.
         """
         unchecked = False
         ask = []
@@ -128,11 +129,14 @@ class WriteAccess:
                 unchecked = True
             elif answer.write:
                 return _Found(key, answer)
-        limit = asyncio.Semaphore(MAX_LOOKUPS)
-        pending = {self._start(key, limit): key for key in ask}
+        ask.reverse()  # asked from the end
+        pending: dict[asyncio.Task[_Answer | None], _Key] = {}
         loop = asyncio.get_running_loop()
         deadline = loop.time() + (NEEDED_SECONDS if needed else PATIENCE_SECONDS)
-        while pending:
+        while ask or pending:
+            while ask and len(pending) < MAX_LOOKUPS:
+                key = ask.pop()
+                pending[self._start(key)] = key
             # ``wait`` leaves lookups running for others when this caller goes away.
             done, _ = await asyncio.wait(
                 pending,
@@ -169,21 +173,24 @@ class WriteAccess:
             return None
         return answer
 
-    def _start(self, key: _Key, limit: asyncio.Semaphore) -> asyncio.Task[_Answer | None]:
+    def _start(self, key: _Key) -> asyncio.Task[_Answer | None]:
         """The lookup for ``key`` that is running, or a new one."""
         task = self._running.get(key)
         if task is None or task.get_loop() is not asyncio.get_running_loop():
-            task = asyncio.create_task(self._refresh(key, limit))
+            task = asyncio.create_task(self._refresh(key))
             self._running[key] = task
         return task
 
-    async def _refresh(self, key: _Key, limit: asyncio.Semaphore) -> _Answer | None:
+    async def _refresh(self, key: _Key) -> _Answer | None:
+        # Age counts from the question, so a slow reply is never kept too long.
+        started = self.clock()
         try:
-            async with limit:
-                # Age counts from the question, so a slow reply is never kept too long.
-                started = self.clock()
-                async with asyncio.timeout(LOOKUP_SECONDS):
-                    write = await self._lookup(key)
+            # Another call may have asked while this one was waiting its turn.
+            known, remembered = self._remembered(key)
+            if known:
+                return remembered
+            async with asyncio.timeout(LOOKUP_SECONDS):
+                write = await self._lookup(key)
         except Exception as exc:
             logger.warning(
                 "GitHub write access lookup failed: %s: %s", type(exc).__name__, str(exc)[:200]
@@ -235,7 +242,7 @@ async def _ask_github(key: _Key) -> bool:
 
     if _app_auth is None:
         raise RuntimeError("no GitHub App is configured")
-    owner, repo = key.repository.split("/")
+    owner, repo = key.repository[1].split("/")
     # The database read ends before the first request to GitHub.
     installation = await asyncio.to_thread(_installation_id, owner, repo)
     provider = GitHubProvider(partial(_app_auth.get_installation_token, installation))
@@ -253,7 +260,7 @@ def set_write_access(access: WriteAccess | None) -> None:
     _write_access = access or WriteAccess(_ask_github)
 
 
-def _repositories() -> tuple[str, ...]:
+def _repositories() -> tuple[tuple[str, str], ...]:
     policy = current_policy()
     return policy.github_access_repositories if policy is not None else ()
 
@@ -279,21 +286,23 @@ async def admit(actor: Actor, *, history: bool) -> Actor:
     write_access = _write_access
     login = caller.login.lower()
     found = await write_access.check(
-        [_Key(name, caller.account_id, login) for name in repositories], needed=caller.required
+        [_Key(repository, caller.account_id, login) for repository in repositories],
+        needed=caller.required,
     )
     # Read again: the policy may have changed or expired during the lookup.
-    if found.key is not None and found.key.repository in _repositories():
+    current = _repositories()
+    if found.key is not None and found.key.repository in current:
         granted = _granted(caller, found.key.repository, found.answer, write_access.clock())
         return replace(actor, github=granted)
     if not caller.required:
         return actor
-    if found.unchecked or found.key is not None:
+    if found.unchecked or found.key is not None or not set(current) <= set(repositories):
         raise GitHubAccessUnchecked(UNCHECKED)
     raise GitHubAccessRefused(no_write(caller.login))
 
 
 def _granted(
-    caller: GitHubCaller, repository: str, answer: _Answer | None, now: float
+    caller: GitHubCaller, repository: tuple[str, str], answer: _Answer | None, now: float
 ) -> GitHubCaller:
     policy = current_policy()
     if policy is None or answer is None:

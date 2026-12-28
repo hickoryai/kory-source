@@ -143,7 +143,7 @@ class GitHubCaller:
     required: bool = False
     # Set only by ``github_access.admit``: the repository the account can write
     # to, and when that grant ends.
-    write_repository: str = ""
+    write_repository: tuple[str, str] | None = None
     write_until: float = 0.0
 
 

@@ -221,7 +221,8 @@ no. When none said yes and one could not be checked, GitHub could not be checked
   repository. Up to eight are asked at the same time.
 - A caller who can go on without the answer waits at most 3 seconds in total. A
   marked caller waits at most 20 seconds in total.
-- Access ends when the policy no longer covers the repository that gave it.
+- Access ends when the policy no longer covers the repository that gave it. A new
+  `id` under the same name is a different repository.
 - A stream is checked when it opens. It then stays open until its token expires,
   also when the caller loses write access. Tool calls are checked each time.
 - After a repository is renamed or moved, update the policy. Until then it counts

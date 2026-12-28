@@ -119,8 +119,9 @@ class CorpusPolicy:
     owner_identities: frozenset[str] = frozenset()
     # Every signed-in dashboard account reads the corpus, listed or not.
     readers_all_dashboard_accounts: bool = False
-    # Lower-case owner/name. Accounts that can write to one of these get access.
-    github_access_repositories: tuple[str, ...] = ()
+    # (stable id, lower-case owner/name). Accounts that can write to one of these
+    # get access. A new repository under an old name is not the same one.
+    github_access_repositories: tuple[tuple[str, str], ...] = ()
 
     def active(self, now: float) -> bool:
         return self.enabled and now < self.expires_at
@@ -294,12 +295,13 @@ def parse_policy(raw: str | Mapping[str, Any]) -> CorpusPolicy:
     all_dashboard = data.get("readers_all_dashboard_accounts", False)
     if not isinstance(all_dashboard, bool):
         raise PolicyError("readers_all_dashboard_accounts must be true or false")
-    write_repositories = tuple(dict.fromkeys(name.lower() for _, name in repositories))
+    write_repositories = tuple(dict.fromkeys((rid, name.lower()) for rid, name in repositories))
     if "github_write_access_repository" in data:
         only = data["github_write_access_repository"]
-        if not isinstance(only, str) or only.lower() not in write_repositories:
+        only = only.lower() if isinstance(only, str) else ""
+        write_repositories = tuple(r for r in write_repositories if r[1] == only)
+        if not write_repositories:
             raise PolicyError("github_write_access_repository must be one of repositories")
-        write_repositories = (only.lower(),)
     return CorpusPolicy(
         corpus_id=_text(data, "corpus_id", "policy"),
         policy_version=_text(data, "policy_version", "policy"),
