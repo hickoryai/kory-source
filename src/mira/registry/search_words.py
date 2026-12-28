@@ -487,9 +487,16 @@ def candidates(
     inner = max(first, -(-first * indexed // total)) if wide else first
     # The copy of the index that counted the matches, which also knows their words.
     memory: _postings.Found | None = None
+    kept = [term[:MAX_WORD] for term in terms]
+    spent = 0
 
     def read(rows: Sequence[Sequence[Any]]) -> list[dict]:
+        nonlocal memory, spent
         ids = [r[0] for r in rows]
+        if memory is not None:
+            spent += memory.cost(kept, len(ids))
+            if spent > _postings.MAX_READ:
+                memory = None
         if ahead is not None:
             ahead(ids, side)
         found = list(_details(side, ids, terms, test, timer, memory).values())
@@ -504,10 +511,9 @@ def candidates(
         with timer.part("matches"):
             found = None
             if wide and limit == first:
-                kept = [term[:MAX_WORD] for term in terms]
                 found, reason = _postings.find(db, kept, inner)
                 timer.matcher = ("sql" if found is None else "memory", reason)
-                memory = found if found and found.spells(kept) else None
+                memory = found
             elif timer.matcher[0] == "memory":
                 timer.matcher = ("memory", "widening")
             rows, more = _top_matches(
@@ -599,7 +605,7 @@ def _details(
     """Each decision's tie-break fields and its readable words that match a stem.
 
     Every batch after the first may be read at the same time as the first. With
-    ``memory`` there is little to read, so it is one batch.
+    ``memory`` there is usually little to read, so it is one batch.
     """
 
     def read(db: Any, batch: list[str]) -> dict[str, dict]:
@@ -672,21 +678,23 @@ def _batch(
     if rest := [i for i in ids if i not in held]:
         ranges = " OR ".join("(word >= ? AND word <= ?)" for _ in terms)
         range_params = [v for term in terms for v in word_range(term)]
-        listed, bound = _wording._id_list(rest)
-        for object_id, word, original, plain in db.execute(
-            f"SELECT object_id, word, original, plain FROM {WORDS} "  # noqa: S608
-            f"WHERE object_id IN ({listed}) AND ({ranges})",
-            [*bound, *range_params],
-        ):
-            row = found.get(object_id)
-            if row is None:
-                continue
-            original = int(original) if row["readable"] else 0
-            plain = int(plain)
-            if original or plain:
-                row["words"].append(word)
-            if original == 2 or plain == 2:
-                row["title_words"].append(word)
+        # PostgreSQL plans this badly for many decisions at once.
+        for at in range(0, len(rest), _DETAILS):
+            listed, bound = _wording._id_list(rest[at : at + _DETAILS])
+            for object_id, word, original, plain in db.execute(
+                f"SELECT object_id, word, original, plain FROM {WORDS} "  # noqa: S608
+                f"WHERE object_id IN ({listed}) AND ({ranges})",
+                [*bound, *range_params],
+            ):
+                row = found.get(object_id)
+                if row is None:
+                    continue
+                original = int(original) if row["readable"] else 0
+                plain = int(plain)
+                if original or plain:
+                    row["words"].append(word)
+                if original == 2 or plain == 2:
+                    row["title_words"].append(word)
     return found
 
 

@@ -71,13 +71,16 @@ BUILD_SECONDS = 1800.0
 KEEP_CHANGES_SECONDS = 24 * 3600.0
 _KEEP_COPIES_SECONDS = 30 * 24 * 3600.0
 _PRUNE_BATCH = 5000
-# Bytes of postings that a search may go through for the words of its matches. A query word
-# of one letter can start thousands of words. The index rows then take less of this
-# process's time, which all its requests share. 4 MiB take about 60 ms, and a topic of 25
-# ordinary words is under 1 MiB.
+# Bytes of postings that one search may go through for the words of its matches, in all its
+# reads together. A query word of one letter can start thousands of words, and a search that
+# has to look further reads several times. The index rows then take less of this process's
+# time, which all its requests share. 4 MiB take about 60 ms, and 1,000 matches of a topic of
+# 25 ordinary words are under 1 MiB.
 MAX_READ = 4 * _MIB
-# What finding one word costs besides, in the same measure.
+# What finding one word costs besides, and looking for one decision in the bits of a common
+# word, in the same measure.
 _WORD_COST = 200
+_PROBE_COST = 4
 # The builder works this long, then sleeps as long.
 _SLICE = 0.005
 _WORD = re.compile(r"[a-z0-9]+")
@@ -145,17 +148,17 @@ class Found(NamedTuple):
     # Those of ``ids`` that were counted in the copy, by their number in it.
     numbers: dict[int, str]
 
-    def spells(self, stems: Sequence[str]) -> bool:
-        """Whether ``words`` is quick for these stems: they may start too many words."""
-        return self.copy._cost(stems) <= MAX_READ
+    def cost(self, stems: Sequence[str], count: int) -> int:
+        """What ``words`` costs for ``count`` decisions. A search may spend ``MAX_READ``."""
+        return self.copy._cost(stems, count)
 
     def words(
         self, stems: Sequence[str], ids: Sequence[str], check: Callable[[], None]
     ) -> dict[str, list[str]]:
         """The words of each decision that start with a stem.
 
-        Leaves out the decisions whose words have to be read from the index rows. Ask
-        ``spells`` first.
+        Leaves out the decisions whose words have to be read from the index rows. Look at
+        ``cost`` first.
         """
         wanted = set(ids) - self.changed
         known = {n: i for n, i in self.numbers.items() if i in wanted}
@@ -209,12 +212,14 @@ class Copy:
         # "{" is the byte after "z".
         return range(low, bisect_left(words, first + b"{", lo=low, key=self._word))
 
-    def _cost(self, stems: Sequence[str]) -> int:
-        """About how many bytes ``_words_of`` goes through."""
-        cost = 0
+    def _cost(self, stems: Sequence[str], count: int) -> int:
+        """About how many bytes ``_words_of`` goes through for ``count`` decisions."""
+        cost, bits = 0, max((self.decisions + 7) // 8, 1)
         for words in map(self._range, stems):
             size = (self._postings[words.stop] & ~1) - (self._postings[words.start] & ~1)
-            cost += size + len(words) * _WORD_COST
+            # No more of them than this are common words, which are looked at per decision.
+            common = min(size // bits, len(words))
+            cost += size + len(words) * _WORD_COST + common * count * _PROBE_COST
         return cost
 
     def _holders(self, stem: str, check: Callable[[], None]) -> int:
