@@ -70,9 +70,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the path that decides a date. Team and fleets shows each person's initiatives,
   boxes and live agent sessions, and gives each person their own section.
 - **A started server prepares the search answers of people whose words are quoted.**
-  An agent's first search on a topic no longer works out, one by one, what its owner may
-  read of each decision that holds the owner's words. Results and the number of kept
-  answers do not change. See `docs/decision-search.md`.
+  An agent's first search on a topic can reuse the answers the server had room to prepare
+  and still keeps, and works out only the others. Results and the number of kept answers
+  do not change. See `docs/decision-search.md`.
 - **Wide decision searches no longer join every decision to count them.** The new
   column `registry_decisions.search_indexed_at` and two indexes (migration 046) let
   a search count its scope from an index, with the same results in the same order.
