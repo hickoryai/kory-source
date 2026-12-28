@@ -37,6 +37,7 @@ CLAUDE = "claude@x/claude-opus-8-2"
 GROK = "grok@x/grok-4.7"
 FAIL = object()  # the seat reports a timeout
 RELAY_TIMEOUT = object()  # the relay returned a timeout response and closed the turn
+TRANSPORT_OUTAGE = object()
 HANG = object()  # the seat never answers
 
 
@@ -81,12 +82,18 @@ class _Seat:
                 if text is HANG:
                     held.append(work.id)
                     continue
-            failed = text is FAIL or text is RELAY_TIMEOUT
+            error = (
+                "workstation_outage"
+                if text is TRANSPORT_OUTAGE
+                else "timeout"
+                if text is FAIL or text is RELAY_TIMEOUT
+                else ""
+            )
             self.store.answer_work(
                 work.id,
-                text="" if failed else text,
+                text="" if error else text,
                 actual_model="" if work.is_close else self.model,
-                error_code="timeout" if failed else "",
+                error_code=error,
                 failure_reason="http_504:timeout" if text is RELAY_TIMEOUT else None,
                 conversation={
                     "id": work.conversation_id,
@@ -500,9 +507,10 @@ async def test_a_confirmed_timeout_retries_only_the_missing_turn(store, monkeypa
         nonlocal runs
         runs += 1
         if kept:
-            result = await agentic_review_loop(llm, _ask("review"), Executor())
+            messages = _ask("review")
+            result = await agentic_review_loop(llm, messages, Executor())
             if not result:
-                raise kory.LLMError("kory_timeout", seconds=1)
+                result = await llm.review(messages)
             return ReviewResult(summary=json.loads(result)["summary"])
         return await _three_parts(llm, _pr)
 
@@ -521,7 +529,10 @@ async def test_a_confirmed_timeout_retries_only_the_missing_turn(store, monkeypa
     job = _running(store)
     async with _seated(store, reply) as seat:
         await _run(store, job, monkeypatch, review)
-    assert store.get(job.id).state == ("posted" if recover else "queued")
+    row = store.get(job.id)
+    assert row.state == ("posted" if recover else "queued")
+    if not recover:
+        assert row.error_message.startswith("kory_timeout:")
     assert runs == 1
     assert timeouts == 2
     if kept:
@@ -531,6 +542,40 @@ async def test_a_confirmed_timeout_retries_only_the_missing_turn(store, monkeypa
         assert lookups == ["a.py"]
     else:
         assert seat.asked("one", "two", "three") == ["one", "two", "three", "three"]
+
+
+async def test_a_transport_retry_does_not_use_the_timeout_retry(store, monkeypatch):
+    job = _running(store)
+    answers = iter((TRANSPORT_OUTAGE, RELAY_TIMEOUT, json.dumps(REVIEW)))
+
+    async def review(llm: KoryProvider, _pr: Any) -> ReviewResult:
+        await llm.review(_ask("review"))
+        return ReviewResult(summary="reviewed")
+
+    async with _seated(store, lambda _: next(answers)) as seat:
+        await _run(store, job, monkeypatch, review)
+    assert store.get(job.id).state == "posted"
+    assert seat.asked("review") == ["review"] * 3
+
+
+async def test_an_opening_turn_timeout_counts_one_resend(store, monkeypatch):
+    job = _running(store)
+    used: list[ReviewUsage] = []
+    monkeypatch.setattr(
+        "mira.auto_review.queue_metrics.review_usage", lambda usage, **_: used.append(usage)
+    )
+    answers = iter((RELAY_TIMEOUT, json.dumps({"tool": "submit_review", "arguments": REVIEW})))
+
+    async def review(llm: KoryProvider, _pr: Any) -> ReviewResult:
+        result = await agentic_review_loop(llm, _ask("review"), SimpleNamespace())
+        return ReviewResult(summary=json.loads(result)["summary"])
+
+    async with _seated(store, lambda _: next(answers)) as seat:
+        await _run(store, job, monkeypatch, review)
+    assert store.get(job.id).state == "posted"
+    assert seat.asked("review") == ["review", "review"]
+    [usage] = used
+    assert usage.resends == 1
 
 
 async def test_a_late_success_before_the_existing_deadline_is_accepted(store, monkeypatch):

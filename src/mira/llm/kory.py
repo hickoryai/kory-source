@@ -133,6 +133,7 @@ from mira.exceptions import (
     NonRetriableLLMError,
     ResponseParseError,
     ReviewOutputExhausted,
+    ReviewTurnTimeout,
     SendBudgetExceeded,
 )
 from mira.legacy_names import env as kory_env
@@ -779,6 +780,7 @@ class KoryProvider:
             return round(_monotonic() - started, 3)
 
         attempts = 0
+        resent_after_timeout = False
         conversation = _conversation.get()
         # The relay closes a session whose prompt failed, and the same id would
         # reopen empty: a kept turn is never resent. The caller reopens it whole.
@@ -793,7 +795,10 @@ class KoryProvider:
                 if exc.kind == "completed_timeout":
                     # A kept delta needs the full transcript in a fresh
                     # conversation. One-shot prompts already hold it.
-                    if attempts == 1 and (conversation is None or conversation[1] == "unkept"):
+                    if not resent_after_timeout and (
+                        conversation is None or conversation[1] == "unkept"
+                    ):
+                        resent_after_timeout = True
                         extra = 0
                         logger.info("timed-out review call ended; trying the same prompt once")
                         note_resend()
@@ -1142,6 +1147,9 @@ class KoryProvider:
                 await self._keep(reply)
         except LLMError as exc:
             if isinstance(exc, _RouterCompletionError):
+                cause = exc.__cause__
+                if isinstance(cause, RouterTransportError) and cause.kind == "completed_timeout":
+                    raise ReviewTurnTimeout(exc.safe_message) from exc
                 if not recover or exc.code not in _INVALID_OUTPUT_CODES:
                     raise
                 actual = exc.actual
@@ -1344,7 +1352,9 @@ class KoryProvider:
         self._conversations.append(conv)
         prompt = self._agentic_prompt(messages, specs)
         saved = saved_answers.get()
-        if _prior_tool_calls(messages) and not (saved is not None and saved.resumes(messages)):
+        if retry or (
+            _prior_tool_calls(messages) and not (saved is not None and saved.resumes(messages))
+        ):
             note_resend()
         try:
             raw, usage, actual = await self._in_conversation(
