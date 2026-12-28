@@ -308,9 +308,10 @@ check results, so there it asks only for the line and a reason.
 
 **Who answers.** The coding agent that wrote the plan or ticket compares it with the saved
 decisions itself, in its own session. The check needs no separate judge, helper or delegate,
-so it works with every model and client that can call the tools. Having no helper is never a
-reason to report `not checked`. A clash that the agent reports still blocks the offer and the
-filing. Kory Source cannot prove how carefully a prompt was answered.
+whatever the model. The tool calls still need verified session evidence: without it the check
+returns `not_run`. Having no helper is never a reason to report `not checked`. A clash that a
+newer owner decision has not settled still blocks the offer and the filing. Kory
+Source cannot prove how carefully a prompt was answered.
 
 **Prompt files.** The agent must read each prompt word for word. So the hook saves the prompt
 that a check hands out, which holds decision wording, and names the file to the agent.

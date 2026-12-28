@@ -169,7 +169,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the agent compare its plan with the saved decisions, and the report starts with the result. The shared
   hook refuses a plan report whose result is missing or wrong. It keeps each check prompt in
   a private file until the check moves on. The check needs no separate judge, helper or
-  delegate, so it works on every model. It now applies a ruling's reason to
+  delegate. If a repository already has the shared tooling, run
+  `scripts/install_shared_tooling.py` for it again to update its hook and skills.
+  The check now applies a ruling's reason to
   other features too, which also makes `Create EPIC` and ticket checks stricter. See
   `docs/shared-tooling.md`.
 - **Review token use is measured.** Each finished review writes one
