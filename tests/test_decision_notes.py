@@ -604,7 +604,7 @@ def test_missing_screening_hides_only_a_contradiction_when_the_checks_are_off(mo
     line = "A possible conflict with a past decision was not screened, so it is not shown."
     assert section([conflict(screening=None)]) == f"## Decisions\n\n{line}"
     root = Path(__file__).resolve().parents[1] / ".claude" / "skills"
-    text = (root / "investigate/SKILL.md").read_text(encoding="utf-8")
+    text = (root / "review-pr/references/decisions.md").read_text(encoding="utf-8")
     assert "A `contradicted-without-approval` row with missing or incomplete `screening`" in text
 
 
