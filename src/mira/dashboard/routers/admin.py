@@ -31,7 +31,7 @@ from mira.dashboard.api import (
     router,
 )
 from mira.index.store import IndexStore
-from mira.registry import jev, jev_settings
+from mira.registry import jev, jev_settings, sealed_setting, ticket_github_token
 from mira.tracing import datadog
 
 
@@ -216,6 +216,54 @@ async def _validate_jev(token: str) -> None:
     except (TimeoutError, httpx.HTTPError, ValueError, LookupError, TypeError):
         raise HTTPException(
             502, "Could not verify the key with TypeSafe. Try again later."
+        ) from None
+
+
+@router.get("/api/settings/ticket-github-token")
+def get_ticket_github_token(request: Request) -> dict:
+    _require_admin(request)
+    try:
+        return ticket_github_token.status(ticket_github_token.database())
+    except Exception:
+        raise HTTPException(
+            500, "Could not read the GitHub token setting from the registry database."
+        ) from None
+
+
+@router.put("/api/settings/ticket-github-token")
+async def set_ticket_github_token(request: Request) -> dict:
+    _require_admin(request)
+    # Framework validation errors can echo input. Parse only after authorization.
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    value = body.get("token") if isinstance(body, dict) else None
+    token = value.strip() if isinstance(value, str) else ""
+    if not token or not all(33 <= ord(c) <= 126 for c in token):
+        raise HTTPException(400, "Enter a valid GitHub token.")
+    if not sealed_setting.wrapping_available():
+        raise HTTPException(503, ticket_github_token.MISSING_SECRET_MESSAGE)
+    try:
+        db = await asyncio.to_thread(ticket_github_token.database)
+        revision = await asyncio.to_thread(ticket_github_token.revision, db)
+        try:
+            accepted = await asyncio.to_thread(ticket_github_token.accepted, token)
+        except httpx.HTTPError:
+            raise HTTPException(
+                502, "Could not verify the token with GitHub. Try again later."
+            ) from None
+        if not accepted:
+            raise HTTPException(400, "GitHub rejected this token.")
+        await asyncio.to_thread(ticket_github_token.save, db, token, revision)
+        return await asyncio.to_thread(ticket_github_token.status, db)
+    except sealed_setting.ConcurrentUpdate:
+        raise HTTPException(409, "Another token update completed. Reload and try again.") from None
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(
+            500, "Could not save the GitHub token in the registry database."
         ) from None
 
 

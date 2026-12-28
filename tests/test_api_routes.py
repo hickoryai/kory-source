@@ -93,6 +93,8 @@ EXPECTED_ROUTES = {
     ("/api/settings/jev", "PUT"),
     ("/api/settings/models", "GET"),
     ("/api/settings/models", "PUT"),
+    ("/api/settings/ticket-github-token", "GET"),
+    ("/api/settings/ticket-github-token", "PUT"),
     ("/api/setup/complete", "POST"),
     ("/api/setup/status", "GET"),
     ("/api/stats", "GET"),

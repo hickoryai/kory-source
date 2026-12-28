@@ -1912,7 +1912,8 @@ def test_the_migration_changes_no_stored_scope(world):
         "search_copy",
         "roadmap_signals",
     ]
-    assert migrations.migrate(db) == [51, 52, 53]
+    later = [m.version for m in migrations.available() if m.version >= 51]
+    assert migrations.migrate(db) == later
     if not db.mysql:
         catalog = (
             "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?"

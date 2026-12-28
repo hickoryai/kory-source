@@ -330,6 +330,7 @@ export function SettingsPage() {
       </div>
 
       {section === "models" && <JevSettings />}
+      {section === "models" && <TicketGithubToken />}
 
       {section === "models" && (
         <Card>
@@ -680,6 +681,105 @@ function JevSettings() {
                 </Button>
               )}
             </div>
+          </>
+        )}
+        {error && (
+          <p className="text-sm text-destructive" role="alert">
+            {error}
+          </p>
+        )}
+        <p className="text-sm text-muted-foreground" role="status">
+          {notice}
+        </p>
+      </CardContent>
+    </Card>
+  )
+}
+
+const TOKEN_ERRORS: Record<string, string> = {
+  "400": "GitHub did not accept this token. Check it, then retry.",
+  "409": "Another token update completed. Reload and try again.",
+  "500": "Could not save the GitHub token in the registry database.",
+  "502": "Could not verify the token with GitHub. Try again later.",
+  "503": "Configure a server webhook secret, then enter the GitHub token.",
+}
+
+function TicketGithubToken() {
+  const [isSet, setIsSet] = useState<boolean | null>(null)
+  const [token, setToken] = useState("")
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+  const [notice, setNotice] = useState("")
+  const [warning, setWarning] = useState("")
+
+  useEffect(() => {
+    api
+      .getTicketGithubToken()
+      .then(({ set, warning }) => {
+        setIsSet(set)
+        setWarning(warning ?? "")
+      })
+      .catch(() =>
+        setError("Could not load the GitHub token setting. Check admin access.")
+      )
+  }, [])
+
+  async function save() {
+    setBusy(true)
+    setError("")
+    setNotice("")
+    try {
+      const result = await api.saveTicketGithubToken(token.trim())
+      setIsSet(result.set)
+      setWarning(result.warning ?? "")
+      setToken("")
+      setNotice("Token verified and saved. The next GitHub check uses it.")
+    } catch (err) {
+      const message = err instanceof Error ? err.message : ""
+      const status = /^API error (\d+):/.exec(message)?.[1] ?? ""
+      setError(
+        TOKEN_ERRORS[status] ??
+          "Could not save the GitHub token. Check admin access and retry."
+      )
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Ticket dispatch GitHub token</CardTitle>
+        <CardDescription>
+          Ticket dispatch reads pull requests with this token. Use a read-only
+          token with access to the configured repositories. A saved token cannot
+          be shown again.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        {isSet !== null && (
+          <>
+            <p className="text-sm font-medium">{isSet ? "Set" : "Not set"}</p>
+            {warning && (
+              <p className="text-sm text-destructive" role="alert">
+                {warning}
+              </p>
+            )}
+            <label htmlFor="ticket-github-token" className="text-sm">
+              {isSet ? "Replace GitHub token" : "GitHub token"}
+            </label>
+            <Input
+              id="ticket-github-token"
+              type="password"
+              autoComplete="new-password"
+              disabled={busy}
+              value={token}
+              onChange={(e) => setToken(e.target.value)}
+            />
+            <Button disabled={busy || !token.trim()} onClick={save}>
+              {busy && <Loader2 className="animate-spin" />}
+              {isSet ? "Verify and replace token" : "Verify and save token"}
+            </Button>
           </>
         )}
         {error && (

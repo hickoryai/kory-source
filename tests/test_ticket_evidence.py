@@ -5,11 +5,14 @@ from __future__ import annotations
 import gzip
 import json
 import os
+from contextlib import closing
 
 import httpx
 import pytest
 
 from mira.registry import ticket_evidence as te
+from mira.registry import ticket_github_token
+from mira.registry.db import RegistryDB
 from mira.registry.github_history import GitHubReadClient
 from mira.registry.linear import LinearClient
 from mira.registry.ticket_evidence import EvidenceUnavailable, TicketEvidence
@@ -291,6 +294,14 @@ def test_malformed_state_fails_closed(evidence, linear, state):
         evidence.issue(ISSUE, ORG, TEAM)
 
 
+@pytest.fixture
+def no_saved_token(monkeypatch, tmp_path):
+    with closing(RegistryDB(path=str(tmp_path / "registry.db"))) as db:
+        monkeypatch.setattr(ticket_github_token, "database", lambda: db)
+        yield
+
+
+@pytest.mark.usefixtures("no_saved_token")
 def test_missing_credentials_fail_closed():
     evidence = TicketEvidence(environ={})
     with pytest.raises(EvidenceUnavailable, match="LINEAR_SYNC_API_KEY"):
@@ -299,8 +310,11 @@ def test_missing_credentials_fail_closed():
         evidence.pull(REPO, 1)
 
 
+@pytest.mark.usefixtures("no_saved_token")
 def test_close_closes_only_owned_clients():
-    evidence = TicketEvidence(environ={"LINEAR_SYNC_API_KEY": "k", te.GITHUB_TOKEN_ENV: "t"})
+    evidence = TicketEvidence(
+        environ={"LINEAR_SYNC_API_KEY": "k", ticket_github_token.TOKEN_ENV: "t"}
+    )
     evidence._linear_client()
     evidence._github_client()
     owned = list(evidence._owned)

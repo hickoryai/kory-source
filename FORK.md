@@ -307,6 +307,10 @@ file if the database has no Jev setting and the service can encrypt it. It
 removes the file only after confirming a readable committed setting. A saved
 disable prevents a stale file from enabling Jev again.
 
+Migration 054 stores the ticket dispatcher's GitHub token in the same way, in its
+own table and with the `kory-source/ticket-github-token/v1` context. It is read from
+the database at each use, not from a snapshot. See `docs/ticket-dispatch.md`.
+
 ## Upstream sync
 
 Upstream `miracodeai/mira` is merged into this fork with a merge commit.
