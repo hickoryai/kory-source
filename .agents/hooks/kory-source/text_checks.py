@@ -1456,57 +1456,64 @@ def _message(raw: str) -> str:
 
 
 class Message(NamedTuple):
-    worker: str
+    worker: str  # Empty when only the shell knows whether the URL is a worker's.
     text: str
     repeats: bool
 
 
-def _messages(command: str, cwd: str) -> list[Message]:
-    """Every message ``command`` sends, except the exact commands."""
+def _messages(command: str, cwd: str) -> tuple[list[Message], str]:
+    """Every message that can be read in ``command``, and why another one cannot be, or "".
+
+    The exact commands are left out.
+    """
     try:
         found = runs(command, cwd)
-    except Unreadable:
-        if _NAMES_MESSAGE.search(command):
-            raise
-        return []  # ``filings`` gives the reason.
-    sent = []
+    except Unreadable as exc:
+        # Without the route, ``filings`` gives the reason.
+        return [], str(exc) if _NAMES_MESSAGE.search(command) else ""
+    sent, unread = [], ""
     for run in found:
         name = os.path.basename(run.words[0])
         if name in _SEND_CLIENTS and any(_worker(word)[0] for word in run.words[1:]):
-            raise Unreadable(f"`{name}` is not read here: use `curl`")
-        if name != "curl":
-            continue
-        given = _curl_parts(run)
-        targets = [_worker(url) for url in given.urls]
-        workers = [worker for worker, _ in targets if worker]
-        if any(maybe for _, maybe in targets):
-            _refuse_hidden_message(run, given)
-        if not workers:
-            continue
-        if not given.data and not given.unread:
-            continue
-        _refuse_config(run, given)
-        if given.extra or len(given.data) != 1 or given.data[0][0] == "--data-urlencode":
-            raise Unreadable("its body is not one JSON value")
-        text = _message(_sent(run, *given.data[0]))
-        if text and not _is_command(text):
-            sent += [Message(worker, text, _repeats(run, given)) for worker in workers]
+            unread = f"`{name}` is not read here: use `curl`"
+        elif name == "curl":
+            read, why = _curl_messages(run)
+            sent, unread = sent + read, why or unread
     texts = (_JOINED.sub("", unquote(script)) for script in scripts(command))
     if any(_SENDS.search(text) and _NAMES_MESSAGE.search(text) for text in texts):
-        raise Unreadable("a script sends it: use `curl` directly")
-    return sent
+        unread = "a script sends it: use `curl` directly"
+    return sent, unread
 
 
-def _refuse_hidden_message(run: Run, given: CurlParts) -> None:
-    """Raise when only the shell knows the URL and the body could be words for a worker."""
+def _curl_messages(run: Run) -> tuple[list[Message], str]:
+    """The same for one ``curl``."""
+    given = _curl_parts(run)
+    targets = [_worker(url) for url in given.urls]
+    workers = [worker for worker, _ in targets if worker]
+    hidden = any(maybe for _, maybe in targets)
+    if not workers and not hidden or not given.data and not given.unread:
+        return [], ""
+    texts, why, repeats = [], "", True
+    for name, value in given.data:
+        try:
+            texts.append(_message(_sent(run, name, value)))
+        except Unreadable as exc:
+            why = str(exc)
+    texts = [text for text in texts if text and not _is_command(text)]
     try:
-        texts = [_message(_sent(run, name, value)) for name, value in given.data]
-    except Unreadable:
-        return  # ``filings`` reads the same request, and refuses a body that it cannot read.
-    if any(text and not _is_command(text) for text in texts):
-        raise Unreadable(
-            "its URL is built by the shell. If it does not go to a worker, write the URL out"
-        )
+        if workers:
+            _refuse_config(run, given)
+        repeats = _repeats(run, given)
+    except Unreadable as exc:
+        why = str(exc)
+    if given.extra or len(given.data) != 1 or given.data[0][0] == "--data-urlencode":
+        why = why or "its body is not one JSON value"
+    if not workers:
+        why = ""  # ``filings`` reads the same request, and refuses a body that it cannot read.
+    if hidden and texts:
+        why = "its URL is built by the shell. If it does not go to a worker, write the URL out"
+    to = [*workers, *([""] if hidden else [])]
+    return [Message(worker, text, repeats) for text in texts for worker in to], why
 
 
 def _repeats(run: Run, given: CurlParts) -> bool:
@@ -1560,61 +1567,50 @@ def _refuse_message(payload: Payload, cwd: str) -> str | None:
     if not payload.session:
         return None  # Nothing can remember a check or that the hook asked for one.
     command = payload.command or ""
-    try:
-        sent = _messages(command, payload.command_cwd or cwd)
-    except Unreadable as exc:
-        return _refuse_unread(payload, command, str(exc))
-    if not sent:
+    sent, unread = _messages(command, payload.command_cwd or cwd)
+    if not sent and not unread:
         return None
     lines, asks, gaps = [], [], []
     with _open(payload.session) as session:
         tickets, asked = session.get("workers", {}), session.get("asked", [])
         used = list(session.get("sent", []))
         for one in sent:
-            name = "a worker" if UNKNOWN in one.worker else f"worker {one.worker}"
+            name = "a worker" if not one.worker or UNKNOWN in one.worker else f"worker {one.worker}"
             ticket = tickets.get(one.worker, "")
             if check := _message_finding(session, one.text, ticket):
                 lines.append(f"- {name}: the check found a problem")
                 lines += [_finding(row, one.text) for row in check.get("found", [])[:_FINDINGS]]
                 continue
-            why, key = _message_gap(session, one, ticket, used)
-            if why and key and key not in asked:
-                asks.append((name, why, key))
-            elif why:
-                gaps.append((name, why))
-        if not lines and not asks:
-            session["sent"] = used
-        _add(session, "asked", [key for _, _, key in asks])
+            # Without a worker, ``unread`` speaks for it.
+            why, key = _message_gap(session, one, ticket, used) if one.worker else ("", "")
+            if why:
+                (asks if key and key not in asked else gaps).append((name, why, key))
+        ask_to_read = bool(unread) and f"command:{digest(command)}" not in asked
+        if not lines:
+            if not asks and not ask_to_read:
+                session["sent"] = used
+            # One refusal asks for all of it, so that the same command goes on the next time.
+            _add(session, "asked", [key for _, _, key in asks])
+            _add(session, "asked", [f"command:{digest(command)}"] if ask_to_read else [])
     if lines:
         return "\n".join(["This message to a worker is refused:", *lines, HOW_TO_CORRECT])
+    parts = []
+    if ask_to_read:
+        parts.append(
+            f"This message to a worker cannot be read: {unread}. {HOW_TO_SEND_A_MESSAGE}An exact "
+            f"`/ship-pr <PR URL>` or `/approve-plan` needs no check. {HOW_TO_GO_ON}"
+        )
     if asks:
-        rows = [f"- {name}: {why}" for name, why, _ in asks]
-        head = "This message to a worker has no clean check yet:"
-        return "\n".join([head, *rows, HOW_TO_CHECK_A_MESSAGE, HOW_TO_SHOW_THE_TICKET])
-    for name, why in gaps:
+        parts += ["This message to a worker has no clean check yet:"]
+        parts += [f"- {name}: {why}" for name, why, _ in asks]
+        parts += [HOW_TO_CHECK_A_MESSAGE, HOW_TO_SHOW_THE_TICKET]
+    if parts:
+        return "\n".join(parts)
+    for name, why, _ in gaps:
         _log_gap(payload, f"A message to {name} went on without a clean check: {why}.")
+    if unread:
+        _log_gap(payload, "A message to a worker went on: the hook could not read it.")
     return None
-
-
-def _refuse_unread(payload: Payload, command: str, why: str) -> str | None:
-    """The same for a message that the hook cannot read, so it cannot look for its check."""
-    key = f"command:{digest(command)}"
-    with _open(payload.session) as session:
-        checks = session.get("checks", {}).items()
-        known = any(k.startswith("plan:") and c.get("verdict") == "failed" for k, c in checks)
-        if not known and key in session.get("asked", []):
-            _log_gap(payload, "A message to a worker went on: the hook could not read it.")
-            return None
-        _add(session, "asked", [key])
-    after = (
-        "A check in this session found a problem, and the hook cannot see whether this is that text."
-        if known
-        else HOW_TO_GO_ON
-    )
-    return (
-        f"This message to a worker cannot be read: {why}. {HOW_TO_SEND_A_MESSAGE}An exact "
-        f"`/ship-pr <PR URL>` or `/approve-plan` needs no check. {after}"
-    )
 
 
 def _log_gap(payload: Payload, note: str) -> None:

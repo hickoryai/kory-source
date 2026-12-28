@@ -528,16 +528,55 @@ def test_a_message_that_cannot_be_read_goes_out_the_second_time(coordinator):
     assert coordinator.gaps() == ["A message to a worker went on: the hook could not read it."]
 
 
-def test_a_known_finding_cannot_go_out_in_a_message_that_cannot_be_read(coordinator):
+@pytest.mark.parametrize("answer", [QUEUED, DELIVERED])
+def test_an_unrelated_finding_does_not_hold_a_message_that_cannot_be_read(coordinator, answer):
     coordinator.workers()
-    command = coordinator.shell(f'curl -X POST {ROUTE} -d "$BODY"')
-    assert coordinator.denied(command)
-    coordinator.check(WRONG, CONTRADICTS, about={"kind": "plan"})
-    for _ in range(2):
-        assert "cannot see whether this is that text" in coordinator.denied(command)
-    # The corrected message still goes out in a form that the hook reads.
-    coordinator.check(TEXT, job=JOBS[0], about={"kind": "plan"})
-    assert coordinator.send(TEXT) is None
+    coordinator.check("# Another plan\n\nDrop the daily report.", CONTRADICTS)
+    coordinator.check(WRONG, CONTRADICTS, job=JOBS[0], about={"kind": "plan"})
+    text = f'curl -X POST {ROUTE} -d "$BODY"'
+    command = coordinator.shell(text)
+    reason = coordinator.denied(command)
+    assert "cannot be read" in reason and "ask nobody" in reason
+    assert coordinator.denied(command) is None
+    coordinator.ran(text, json.dumps(answer))
+    assert coordinator.gaps() == ["A message to a worker went on: the hook could not read it."]
+    # The text with the finding stays held, however often it is sent.
+    for _ in range(3):
+        assert "reverses the decision" in coordinator.send(WRONG)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        '{send}; curl -X POST {route} -d "$BODY"',
+        'curl -X POST {route} -d "$BODY"; {send}',
+        '{send} "$URL"',
+        "{send} -d x=1",
+        "{send} -K missing.txt",
+        "{hidden}",
+        "{send}; python3 -c 'import requests; requests.post(\"{route}\", json=x)'",
+    ],
+)
+@pytest.mark.parametrize(
+    "check", [CONTRADICTS, CONTRADICTS | {"status": "not_run", "checked": 1, "complete": False}]
+)
+def test_an_unreadable_part_does_not_let_a_known_finding_out(claude, command, check):
+    claude.workers()
+    claude.check(WRONG, check, about={"kind": "plan"})
+    send, hidden = claude.command(WRONG), claude.command(WRONG, url="$URL")
+    call = claude.shell(command.format(send=send, hidden=hidden, route=ROUTE))
+    for _ in range(3):
+        assert "reverses the decision" in claude.denied(call)
+    assert claude.gaps() == []
+
+
+def test_one_refusal_asks_for_everything_a_command_lacks(claude):
+    claude.workers()
+    call = claude.shell(f'{claude.command(TEXT)}; curl -X POST {ROUTE} -d "$BODY"')
+    reason = claude.denied(call)
+    assert "cannot be read" in reason and NO_CHECK in reason
+    assert claude.denied(call) is None
+    assert len(claude.gaps()) == 2
 
 
 def test_a_literal_heredoc_is_read(claude):

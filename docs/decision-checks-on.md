@@ -264,8 +264,9 @@ the design.
   that was checked is the text that is sent. A request file (`-d @<file>`) still works, with the
   limit below.
 - A message that cannot be read, such as one the shell builds or one whose heredoc another
-  redirect replaces, is a gap. But while this session knows a finding in a plan or a message, it
-  stays refused: it could be that text. Send it in the heredoc then.
+  redirect replaces, is a gap like any other. A finding about another text says nothing about it. A
+  text that the hook can read is still compared, also when another part of the same command
+  cannot be read.
 - The owner's pick on a `Not checked` question is not a clean check.
 - The state holds worker and ticket ids and hashes, never the message.
 
