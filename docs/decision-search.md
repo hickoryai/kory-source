@@ -182,9 +182,11 @@ takes one index lookup for each decision and query word. The ranking also needs 
 which words are in a title, which the copy does not hold, so the search reads the titles
 with the rest of the row. Where the reader may read only the plain texts, it reads those and
 keeps only their words. Decisions that changed since the copy, and every search that does
-not count in memory, still read their words from the index rows. So does a search whose query
-words start so many others that going through them would hold up the server's other requests,
-such as several words of one letter. The words are the same.
+not count in memory, still read their words from the index rows, 500 decisions at a time.
+If more than 500 of the best matches changed, the rest are a [side read](#side-reads).
+A search also reads the index rows when its query words start so many others that going
+through them would hold up the server's other requests, such as several words of one
+letter. The words are the same.
 
 A separate process with low priority and one connection builds the copy into a file that
 the server only maps, so no request waits for a build. It works for 5 ms, then sleeps for

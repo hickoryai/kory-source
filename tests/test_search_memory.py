@@ -295,6 +295,70 @@ def test_many_changed_matches_are_read_in_batches(reg, monkeypatch):
     assert sorted(_index_reads(seen)) == [5, 10, 10]
 
 
+def test_later_batches_of_changed_matches_are_side_reads(reg, monkeypatch):
+    """HAI-16804: they ran one after another, each as long as a whole read without a copy."""
+    _copy(reg.db)
+    changed = {f"dec_{i:012x}" for i in range(1, 26)}
+    for object_id in sorted(changed):
+        counting._change(reg, object_id, body="Release the gauge.")
+    monkeypatch.setattr(search_words, "_DETAILS", 10)
+    batches: list[tuple[bool, list[str], bool]] = []
+    real = search_words._batch
+
+    with reg.db.reader() as reader, reader.transaction(snapshot=True):
+
+        def batch(db, ids, terms, test, memory=None):
+            batches.append((db is reader, ids, memory is not None))
+            return real(db, ids, terms, test, memory)
+
+        monkeypatch.setattr(search_words, "_batch", batch)
+        begun = []
+        begin = SideReads.begin
+        monkeypatch.setattr(
+            SideReads, "begin", lambda side, read: begun.append(read) or begin(side, read)
+        )
+        found, _ = search_postings.find(reader, STEMS, 1000)
+        with SideReads(reader) as side:
+            search_words._details(
+                side, found.ids, STEMS, search_readable(None), search_words.Timer(), found
+            )
+    assert found.changed == changed
+    # As many as without a copy hand over for the same number of decisions.
+    assert len(begun) == 2
+    # The search itself reads all that the copy knows, and no decision is read twice.
+    [(own, first, _)] = [b for b in batches if b[2]]
+    assert own
+    assert set(found.ids) - changed <= set(first)
+    assert len(changed & set(first)) == 10
+    assert sorted(i for _, ids, _ in batches for i in ids) == sorted(found.ids)
+
+
+def test_a_read_of_changed_matches_only_skips_the_words_of_the_copy(reg, monkeypatch):
+    """HAI-16804: it went through every word that starts with a stem and found nothing."""
+    copy = _copy(reg.db)
+    counting._change(reg, FIRST, body="Release the gauge.")
+    with reg.db.reader() as reader, reader.transaction(snapshot=True):
+        found, _ = search_postings.find(reader, STEMS, 1000)
+    assert found.changed == {FIRST}
+    kept = next(i for i in found.ids if i != FIRST)
+    # Each match that was counted in the copy has its own number there.
+    assert set(found.numbers) == set(found.ids) - {FIRST}
+    assert all(copy._id(n).decode() == i for i, n in found.numbers.items())
+    whole = found.words(STEMS, [FIRST, kept], lambda: None)
+    assert list(whole) == [kept]
+    assert whole[kept]
+
+    looked: list[str] = []
+    word_range = Copy._range
+    monkeypatch.setattr(
+        Copy, "_range", lambda self, stem: looked.append(stem) or word_range(self, stem)
+    )
+    assert found.words(STEMS, [FIRST], lambda: None) == {}
+    assert looked == []
+    assert found.words(STEMS, [FIRST, kept], lambda: None) == whole
+    assert looked == STEMS
+
+
 def test_random_words_ties_and_edits(reg):
     rng = random.Random(16668)
     vocabulary = [f"{a}{b}" for a in "abcdef" for b in ("", "a", "b1", "cab", "zz", "9")]

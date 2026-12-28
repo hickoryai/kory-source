@@ -609,9 +609,7 @@ def _details(
     which changed since the copy, are usually too few for a second batch.
     """
 
-    def read(
-        db: Any, batch: list[str], memory: _postings.Found | None = None
-    ) -> dict[str, dict]:
+    def read(db: Any, batch: list[str], memory: _postings.Found | None = None) -> dict[str, dict]:
         with timer.part("words"):
             return _batch(db, batch, terms, test, memory)
 
