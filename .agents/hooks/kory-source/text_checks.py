@@ -14,8 +14,8 @@ reason for ``not checked``, or is not what the check said. A true ``findings`` o
 checked`` line is sent, so that the plan can reach the owner.
 
 State holds hashes, kinds, ticket and job ids, verdicts and decision ids, never plan or ticket text.
-A judge's prompt is the one exception. It is in a private file of its own until
-the check is over, so that a separate judge reads the exact words.
+A check's prompt is the one exception. It is in a private file of its own until
+the check is over, so that the agent that wrote the text reads the exact words.
 """
 
 from __future__ import annotations
@@ -118,7 +118,8 @@ _TICKET_WORDS = ("createEpic", "title", "body", "description", "children", "epic
 HOW_TO_CHECK = (
     "Call the Kory Source `check_text_decisions` tool with the exact text, `ticket` set to the "
     "ticket it belongs to, and `kind` set to `plan` or `ticket`. A ticket's text is its title, a "
-    "blank line, then its body. Finish the job with `complete_text_decision_check`. Any later "
+    "blank line, then its body. Answer each prompt yourself and finish the job with "
+    "`complete_text_decision_check`. It needs no separate judge, helper or delegate. Any later "
     "change to the text needs a new check."
 )
 HOW_TO_ASK = (
@@ -292,7 +293,7 @@ def _verdict(result: dict) -> tuple[str, list]:
 def after_tool(payload: Payload, cwd: str) -> str | None:
     """Note what a check said, or that the owner picked to file the texts a question showed.
 
-    Returns what the agent should know: where a judge's prompt is, or what a plan report lacks.
+    Returns what the agent should know: where a check's prompt is, or what a plan report lacks.
     """
     drop_prompts()
     if not payload.session:
@@ -362,7 +363,7 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
             checks[key] = {"verdict": verdict, "job": job, "counts": counts}
 
 
-# --- The judge's prompt --------------------------------------------------------------------
+# --- The check's prompt --------------------------------------------------------------------
 def _prompt_folder() -> Path:
     """The private folder of prompt files. Raises when others could read what is in it."""
     folder = _state_folder() / "judge-prompts"
@@ -420,7 +421,10 @@ def _save_prompt(payload: Payload, tool: str, given: dict) -> str | None:
         return None
     name = f"{_prompt_owner(payload.session)}-{job}-{work}.txt"
     drop_prompts(payload.session, job)
-    judge = "Give it to a separate delegate, never judge your own text, and send back its answer."
+    answer = (
+        "Answer it yourself, in this session. It needs no separate judge, helper or delegate. Send "
+        "your answer with `complete_text_decision_check`."
+    )
     try:
         path = _prompt_folder() / name
         # Private from the first moment. An existing file or link is never written to.
@@ -430,10 +434,10 @@ def _save_prompt(payload: Payload, tool: str, given: dict) -> str | None:
     except OSError as exc:
         drop_prompts(payload.session, job)  # Perhaps only half of it was written.
         why = str(exc) if exc.errno is None else type(exc).__name__
-        return f"The judge prompt {work} was not saved to a file: {why}. {judge}"
+        return f"The check prompt {work} was not saved to a file: {why}. {answer}"
     return (
-        f"The judge prompt {work} is in {path}, word for word. {judge} Tell the delegate to read "
-        "the whole file and do only what it says. The file is deleted when the check moves on or "
+        f"The check prompt {work} is in {path}, word for word. Read the whole file and do only "
+        f"what it says. {answer} The file is deleted when the check moves on or "
         "your turn ends. Do not copy it."
     )
 
@@ -583,8 +587,11 @@ def _lacks(payload: Payload, text: str) -> str | None:
         with _open(payload.session) as session:
             checks = session.get("checks", {})
             results = results or session.get("results", False)
-    if payload.client == "kory" and not results and not checks:
-        return None  # An older kory CLI gives its hooks no result to compare with.
+    if payload.client == "kory" and not results and not checks and said != "not checked":
+        return (  # An older kory CLI. Whoever reads the report would believe the line.
+            f"its line says `{said}`, but this CLI gives its hooks no check result, so nothing "
+            "here shows that. Say `not checked` with this reason."
+        )
     plan = _headed(text)
     if not plan:
         if said == "not checked":
@@ -726,7 +733,7 @@ def _split(field: str) -> tuple[list[tuple[str, str, bool]], list[str]]:
             shown.append((name, _clean(part), not mark))
         else:
             around.append(part)
-        name, start = mark.group(1) if mark else "", at + len(line)
+        name, start = mark.group(1).strip() if mark else "", at + len(line)
     if name:
         shown.append((name, _clean(field[start:]), False))
     else:
@@ -750,14 +757,25 @@ def _blocks(field: str) -> list[tuple[str, str]]:
     """Each text ``field`` shows under its own ``Not checked`` line.
 
     Notes on decisions at the end can belong to the text or to the question. The owner saw
-    the text both ways, so it counts with and without them, and in no other form.
+    the text both ways, so it counts with and without them. A ticket counts only with the
+    title in that line, which the text may repeat as its first line. It counts in no other form.
     """
     found = []
     for name, text, ended in _split(field)[0]:
-        found.append((name, text))
+        forms = [text]
         if not ended and (rest := _without_notes(text)) != text:
-            found.append((name, rest))
+            forms.append(rest)
+        if text and name.casefold() != "plan":
+            forms = [_titled(name, form) for form in forms]
+        found += [(name, form) for form in forms]
     return found
+
+
+def _titled(title: str, text: str) -> str:
+    """``text`` as ``ticket_text`` writes it, with ``title`` once above the body."""
+    first, _, rest = text.partition("\n")
+    body = rest if first.strip() == title else text
+    return _clean(f"{title}\n\n{body.strip()}")
 
 
 def questions(payload: Payload) -> list[Question]:

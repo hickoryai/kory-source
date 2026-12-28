@@ -24,10 +24,12 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from mira.registry import access as _access
 from mira.registry import roadmap_inherit
+from mira.registry import roadmap_signals as signals
 from mira.registry import roadmap_state as rs
-from mira.registry.access import AccessContext
+from mira.registry.access import AccessContext, current_policy
 from mira.registry.db import RegistryDB
 from mira.registry.model import NotFound
+from mira.registry.repository_scope import disabled_repositories, record_visible
 from mira.registry.service import _work_status_sql
 from mira.registry.tables import work_key
 
@@ -132,6 +134,7 @@ class View:
         self.work: dict[str, list[str]] = {}  # item key -> work ids, inherited ones too
         # item key -> inherited work id -> (its parent, when the link above it was made)
         self.inherited: dict[str, dict[str, tuple[str, float]]] = {}
+        self.pulls: dict[str, list[dict]] = {}  # item key -> linked pull requests
         self.initiative_ids: dict[str, str] = {}
         self.levels: dict[str, tuple[int, int]] = {}  # item key -> (brands, uses)
         self.usage: dict[str, list[dict]] = {}  # item key -> weekly records
@@ -463,33 +466,28 @@ class View:
         )
         self._map_links(db, ids)
         work = child("roadmap_work_links", "work_id, linked_at", ("work", "linked_at"))
-        own = {i: {w["work"] for w in work.get(i, [])} for i in ids}
-        inherited = roadmap_inherit.inherited(db, own)
-        status = _work_status_sql("w.")
-        busy = {
-            r["id"]
-            for r in _rows(
-                db,
-                "SELECT w.id FROM registry_work w WHERE w.id IN ({marks}) "
-                f"AND w.status <> 'retired' AND {status} IN ('progress', 'review')",
-                sorted({w for i in ids for w in own[i] | inherited[i].keys()}),
-                ("id",),
-            )
-        }
-        flying = {i for i in ids if busy & (own[i] | inherited[i].keys())}
+        names_of = {r["id"]: f"{r['road_key']}/{r['key']}" for r in rows}
+        marked = roadmap_inherit.marked_work(db)
+        own = signals.own_works(db, names_of, marked)
+        inherited = roadmap_inherit.inherited(db, own, marked)
+        linked = signals.links(
+            db, names_of, self.now, {i: own[i] | inherited[i].keys() for i in ids}
+        )
         out = []
         for r in rows:
             row_id = r["id"]
             key = f"{r['road_key']}/{r['key']}" if outside else r["key"]
             self.item_ids[key] = row_id
+            found = linked[row_id]
             self.item_brands[key] = self.brand_lists.get(r["roadmap_id"], [])
             self.item_zones[key] = self.zones.get(r["roadmap_id"], self.zone)
             linked_at = {w["work"]: w["linked_at"] for w in work.get(row_id, [])}
             self.work[key] = sorted(own[row_id] | inherited[row_id].keys())
             self.inherited[key] = {
-                child_id: (parent, linked_at[root])
+                child_id: (parent, linked_at.get(root, 0))
                 for child_id, (parent, root) in inherited[row_id].items()
             }
+            self.pulls[key] = found.pulls
             brief = rs.Brief()
             if row_id in briefs:
                 b = briefs[row_id][0]
@@ -527,7 +525,7 @@ class View:
                     exit_sentence=r["exit"],
                     milestone=r["milestone"],
                     shipped_on=self._day(r["shipped"]),
-                    in_flight=row_id in flying,
+                    in_flight=rs.in_flight(found.ticket_flying, found.session, found.facts()),
                     brief=brief,
                     conversations=talks,
                     requirements=content.get(2, {}),
@@ -657,13 +655,15 @@ class View:
         return {"key": key, "state": z.state, "word": z.word, "date": self.rm.items[key].due_on}
 
     def session_items(self, session: dict) -> set[str]:
-        """This roadmap's items a live session works on, by its ticket."""
+        """This roadmap's items a live session works on, by its ticket or the item it names."""
         if "items" in session:  # Matched before the ticket was hidden.
             return set(session["items"])
         ticket = str(session.get("ticket") or "").strip().lower()
-        if not ticket:
-            return set()
-        return {k for k, works in self.work.items() if ticket in works and k in self.rm.items}
+        road, _, item = str(session.get("roadmap_item") or "").partition("/")
+        found = {item} if road == self.key and item in self.rm.items else set()
+        if ticket:
+            found |= {k for k, works in self.work.items() if ticket in works and k in self.rm.items}
+        return found
 
     # ── what this reader may see ──────────────────────────────────────
 
@@ -1326,6 +1326,51 @@ def _visible_tickets(view: View, works: list[str], access: AccessContext) -> dic
     return out
 
 
+def _pull_rows(
+    view: View, key: str, tickets: list[dict], access: AccessContext
+) -> tuple[list[dict], list[dict]]:
+    """An item's tickets, each with its pull requests, and the pull requests under none.
+
+    A pull request is left out when its repository is switched off, or when it
+    names work the reader may not see.
+    """
+    pulls = view.pulls[key]
+    named = {w for p in pulls for w in p["works"]}
+    visible = _visible_tickets(view, sorted(named), access)
+    known = {
+        r["id"]
+        for r in _rows(
+            view.db,
+            "SELECT id FROM registry_work WHERE id IN ({marks})",
+            sorted(named),
+            ("id",),
+        )
+    }
+    # A pull request has no corpus of its own: under a corpus policy, only a
+    # reader of the corpus sees any.
+    if current_policy() is not None and not access.has_corpus:
+        pulls = []
+    disabled = disabled_repositories()
+    rows, under = [], {t["ticket"].lower(): [] for t in tickets}
+    for pull in pulls:
+        repo = {"repo": pull["repo"], "repo_platform": "github"}
+        if not record_visible(repo, disabled) or (pull["works"] & known) - set(visible):
+            continue
+        state = pull["state"]
+        row = {
+            "repo": pull["repo"],
+            "number": pull["number"],
+            "url": pull["url"],
+            "state": "deployed" if state == rs.PULL_MERGED and pull["deployed_at"] else state,
+        }
+        held = [under[w] for w in pull["works"] if w in under]
+        for entry in held:
+            entry.append(row)
+        if not held:
+            rows.append(row)
+    return [{**t, "pull_requests": under[t["ticket"].lower()]} for t in tickets], rows
+
+
 def _item_tickets(view: View, key: str, visible: dict[str, dict]) -> list[dict]:
     """One item's tickets the reader may see: the linked, then the inherited, newest first.
 
@@ -1681,6 +1726,17 @@ def milestone_page(view: View, key: str, fleet: dict) -> dict:
     }
 
 
+def _steps(view: View, key: str, tickets: list[dict], access: AccessContext, fleet: dict) -> dict:
+    """Part 6: each ticket with its pull requests, the others, then the live sessions."""
+    held, others = _pull_rows(view, key, tickets, access)
+    return {
+        "tickets": held,
+        "counts": _ticket_counts(tickets),
+        "pull_requests": others,
+        "sessions": _sessions(view, {key}, fleet),
+    }
+
+
 def packet(
     view: View, key: str, access: AccessContext, fleet: dict, *, as_stored: bool = False
 ) -> dict:
@@ -1738,11 +1794,7 @@ def packet(
             "system_approved_on": brief.system_approved_on,
         },
         item.setup,
-        {
-            "tickets": tickets,
-            "counts": _ticket_counts(tickets),
-            "sessions": _sessions(view, {key}, fleet),
-        },
+        _steps(view, key, tickets, access, fleet),
         {
             **item.test_plan,
             "tests": [

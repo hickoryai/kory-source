@@ -18,8 +18,8 @@ from mira.registry.agent_network import (
     resolve_person,
     session_principal,
 )
+from mira.registry.github_reader import GitReadError
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
-from mira.registry.repo_rules.mirror import RulesReadError
 from mira.registry.repository_scope import record_visible
 from mira.registry.shared_tooling_jobs import (
     RECHECK_SECONDS,
@@ -529,7 +529,7 @@ class TicketDispatch:
                 continue
             try:
                 installed = installed_version(self.jobs.reader, repository)
-            except RulesReadError as exc:
+            except GitReadError as exc:
                 logger.warning("Shared files of %s not read: %s", repository, exc)
                 continue
             if not installed:
@@ -545,7 +545,7 @@ class TicketDispatch:
         if source := named_source(self.config.repositories):
             try:
                 self.request_shared_updates(source)
-            except RulesReadError as exc:
+            except GitReadError as exc:
                 logger.warning("Shared files source %s not read: %s", source, exc)
 
     def close_job_tickets(self) -> None:

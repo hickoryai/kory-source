@@ -8,6 +8,19 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Building and Shipped set from agent work.** Sessions, pull requests and
+  tickets now move roadmap items: a session can name its item (`roadmap_item`),
+  so can a `Roadmap-Item:` line in a ticket or pull request body, and release
+  pipelines report production commits to `POST /api/registry/observe-deploy`
+  (migration 050). A merge alone never ships. `KORY_SOURCE_ROADMAP_SIGNALS=off` turns it off. See `docs/roadmap.md`.
+- **Review rules live in Kory Source again.** Reviews no longer load whole
+  `AGENTS.md` files and the documents they link to, and no longer print stale or
+  unread rules. The Rules page and a repository's review context can be edited
+  again, and every dashboard rule applies, also in a repository that had switched
+  to Git-only rules. This removes `docs/repository-rules.md`,
+  `/api/rules/repositories`, `MIRA_REPOSITORY_RULE_CHARS` and
+  `MIRA_REPOSITORY_RULE_LINK_CHARS`. An existing `repository_rule_sources` table is
+  left in place, unused.
 - **Wide decision searches match words in memory.** On Postgres 13 or later each
   server keeps a compact copy of the word index and counts matches there, with the same
   results in the same order. Triggers record later changes, and a search counts those
@@ -161,9 +174,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   found nothing. If the check cannot finish, only the owner's pick on a question
   that shows the full text lets it through. See `docs/shared-tooling.md`.
 - **Workers check their own plan before they report it.** The `create-plan` skill has
-  a separate delegate judge the plan, and the report starts with the result. The shared
-  hook refuses a plan report whose result is missing or wrong. It keeps each judge prompt in
-  a private file until the check moves on. The judge now applies a ruling's reason to
+  the agent compare its plan with the saved decisions, and the report starts with the result. The shared
+  hook refuses a plan report whose result is missing or wrong. It keeps each check prompt in
+  a private file until the check moves on. The check needs no separate judge, helper or
+  delegate. If a repository already has the shared tooling, run
+  `scripts/install_shared_tooling.py` for it again to update its hook and skills.
+  The check now applies a ruling's reason to
   other features too, which also makes `Create EPIC` and ticket checks stricter. See
   `docs/shared-tooling.md`.
 - **Review token use is measured.** Each finished review writes one
@@ -254,6 +270,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **On PostgreSQL, a search uses unchanged, prepared answers without reading the
+  texts, for more decisions.** A server kept at most 100,000 prepared hidden-word
+  answers, fewer than there can be decisions. It now keeps up to 300,000, and the
+  check after a start covers as many. SQLite and MySQL still read the texts to check
+  each answer. See `docs/decision-search.md`.
 - **A cited decision is judged when the model provider has no key.** A citation on
   a finding that needs a person's decision went to the configured model provider.
   With no key for it, every citation was answered "could not be judged". A server
@@ -265,10 +286,17 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   threads. GitHub reads load the TLS certificates once instead of for each
   request. A server stopped in the middle of a claim still requeues that review,
   so it is neither lost nor run twice.
+- **A plan report cannot claim a check that the hook did not see.** An older kory CLI
+  gives its hooks no tool results, and the shared hook then sent any `Plan check:` line.
+  It now sends only `not checked` with a reason from such a CLI. The shared skills also
+  say that a contradiction always prints its Blocker, and that a decision that settles a
+  finding goes in the PR summary comment. When more than one finding is kept,
+  each further one gets its own PR comment, and `ship-pr` and `finalize-pr` now say so.
 - **One tap on a filing card files the ticket.** The shared hook read everything
   under a `Not checked` line as the ticket's text, so a card with notes
   on the owner's decisions below it approved a text nobody would file. Such notes no
-  longer matter, and a line `### End of text` lets any other lines follow. A pick still
+  longer matter, and a line `### End of text` lets any other lines follow. A card that
+  has the ticket's title only in the `Not checked` line now counts too. A pick still
   files only text the card showed. See `docs/shared-tooling.md`.
 - **A false "I saved your rule" is held after an interrupted turn.** In Claude
   Code, a save from a turn the person interrupted no longer supports a claim in
@@ -725,19 +753,6 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   refreshes the gate status. Review API findings carry `decision_required` and
   `disposition`, and jobs list `required_decisions`. Table
   `auto_review_dispositions`. See FORK.md.
-
-- **Reviews use the rules merged in Git, and the Rules page browses them.**
-  Each review applies the root `AGENTS.md`, every `AGENTS.md` in a folder above
-  each changed file (never a sibling folder's), and the documents those files
-  tell readers to follow, all at one default-branch revision the server reads
-  itself. A pull request's own edits to rule files apply only after merge, and
-  a moved file keeps its old folder's rules. Snapshots stay current through an
-  hourly sync, the push webhook and each review (table
-  `repository_rule_sources`). The Rules page is now a read-only browser by
-  repository and scope, with each rule's file, line, revision, freshness and
-  every link or section it left unread. Reviews print stale or unavailable
-  rules and coverage gaps. Budgets: `MIRA_REPOSITORY_RULE_CHARS` and
-  `MIRA_REPOSITORY_RULE_LINK_CHARS`. See `docs/repository-rules.md`.
 
 - **The dashboard can sign in through Google Identity-Aware Proxy.** With
   `AUTH_PROVIDER=iap` and `AUTH_IAP_AUDIENCE`, Kory Source verifies IAP's

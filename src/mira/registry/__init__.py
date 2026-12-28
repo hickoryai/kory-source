@@ -411,24 +411,19 @@ async def _recheck_conflicts_loop(interval: float = RECHECK_INTERVAL_SECONDS) ->
 @naming.as_job("registry-jobs")
 async def run_jobs(interval: float = 3600.0, initial_delay: float = 60.0) -> None:
     """Create the registry at startup; then hourly: recover records the former
-    expiry rejected, mirror learned rules and AGENTS.md rules. Repository rule
-    snapshots (``mira.registry.repo_rules``) sync on their own hourly loop.
+    expiry rejected, mirror learned rules and AGENTS.md rules.
 
     The event-loop stall probe (``mira.loop_lag``) runs for as long as the jobs do.
     """
     from mira import loop_lag
-    from mira.registry.repo_rules.mirror import run_forever as sync_repository_rules
     from mira.registry.ticket_api import run_ticket_reconciliation
 
     lag_task = asyncio.create_task(loop_lag.watch())
-    # Repository rules sync hourly whether or not a registry is configured.
-    rules_task = asyncio.create_task(sync_repository_rules())
     ticket_task = asyncio.create_task(run_ticket_reconciliation())
     try:
         await _run_jobs(interval, initial_delay)
     finally:
         lag_task.cancel()
-        rules_task.cancel()
         ticket_task.cancel()
         await asyncio.gather(lag_task, ticket_task, return_exceptions=True)
 
@@ -584,7 +579,12 @@ async def _run_registry_jobs(registry: Any, interval: float, initial_delay: floa
 def _roadmap_snapshots(registry: Any) -> int:
     """Today's and this week's roadmap state, for "what changed since"."""
     from mira.registry.roadmap_read import write_snapshots
+    from mira.registry.roadmap_signals import settle
 
+    try:
+        settle(registry.db, registry.clock())
+    except Exception as exc:
+        logger.warning("Roadmap shipped facts failed: %s", type(exc).__name__)
     try:
         return write_snapshots(registry.db, registry.clock())
     except Exception as exc:

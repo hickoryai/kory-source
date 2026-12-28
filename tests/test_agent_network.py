@@ -687,9 +687,11 @@ def test_the_stream_refuses_bad_tokens_and_closes_when_the_token_expires(source,
     ahead = [0.0]
     clock = SimpleNamespace(time=lambda: time.time() + ahead[0], monotonic=time.monotonic)
     monkeypatch.setattr(agent_stream, "time", clock)
-    with source.stream(tok, "target", reg["lease"]) as ws:
+    # Not the default lifetime, so a fixed one in the stream would not pass.
+    short = source.token("agent", "agent-r", owner="owner@example.com", ttl=60)
+    with source.stream(short, "target", reg["lease"]) as ws:
         assert ws.receive_json()["type"] == "ready"
-        ahead[0] = 601.0
+        ahead[0] = 61.0
         with pytest.raises(WebSocketDisconnect) as closed:
             for _ in range(200):
                 ws.receive_json()

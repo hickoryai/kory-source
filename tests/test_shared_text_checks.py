@@ -510,6 +510,69 @@ def test_one_pick_files_the_shown_text_wherever_it_is(reader, card):
         assert reader.denied(reader.post(ticket | {"body": other})), other
 
 
+@pytest.mark.parametrize(
+    "card",
+    [
+        f"File it?\n\n### Not checked: {TITLE}\n{BODY}\n### End of text",
+        f"File it?\n\n### Not checked: {TITLE}\n\n{BODY}\n### End of text",
+        f"File it?\n\n### Not checked: {TITLE}\n{BODY}\n\n{QUOTES}",
+        f"File both?\n\n### Not checked: {TITLE}\n{BODY}\n\n### Not checked: Other\nMore.",
+        f"File it?\n\n### Not checked: {TITLE}\n{TITLE}\n{BODY}\n### End of text",
+    ],
+    ids=["no blank line", "blank line", "quotes after", "text after", "repeated, no blank line"],
+)
+def test_one_pick_files_a_ticket_whose_title_is_only_in_the_heading(reader, card):
+    """Captured: two cards had the title only in the heading, so each owner was asked again."""
+    ticket = {"title": TITLE, "body": BODY}
+    asked = reader.ask(card.replace("\n", "\r\n"), "Do not file yet", "File as shown")
+    assert reader.denied(asked) is None
+    reader.answer(asked, "Do not file yet")
+    assert reader.denied(reader.post(ticket))
+    reader.answer(asked, "File as shown")
+    assert reader.denied(reader.post(ticket)) is None
+    for other in (BODY[:-1], f"{BODY}\n\nMore.", ""):
+        assert reader.denied(reader.post(ticket | {"body": other})), other
+    for title in (f"{TITLE} now", "Other", "plan"):
+        assert reader.denied(reader.post(ticket | {"title": title})), title
+
+
+def test_a_first_line_that_looks_like_a_title_is_not_one(claude):
+    """The heading names the ticket, so a pick files no ticket named by the text's first line."""
+    card = "File it?\n\n### Not checked: Alpha\nBeta\n\nDetails"
+    claude.answer(claude.ask(card, "Do not file", "File as shown"), "File as shown")
+    assert claude.denied(claude.post({"title": "Beta", "body": "Details"}))
+    assert claude.denied(claude.post({"title": "Alpha", "body": "Details"}))
+    assert claude.denied(claude.post({"title": "Alpha", "body": "Beta\n\nDetails"})) is None
+
+
+def test_a_heading_with_no_text_below_it_cannot_be_picked(claude):
+    asked = claude.ask(f"### Not checked: {TITLE}\n\n", "Do not file", "File as shown")
+    assert claude.denied(asked)
+
+
+def test_a_pick_of_a_title_in_the_heading_does_not_clear_a_finding(claude):
+    asked = claude.ask(
+        f"File it?\n\n### Not checked: {TITLE}\n{BODY}", "Do not file", "File as shown"
+    )
+    claude.answer(asked, "File as shown")
+    claude.check(TICKET, FOUND, about={"kind": "ticket"})
+    assert "found a problem" in claude.denied(claude.post({"title": TITLE, "body": BODY}))
+
+
+@pytest.mark.parametrize("end", ["\n", "\r\n"])
+def test_the_heading_of_a_plan_is_not_a_title(claude, end):
+    card = f"### Not checked: plan\n{PLAN}".replace("\n", end)
+    claude.answer(claude.ask(card, "Refine the plan", "Create EPIC"), "Create EPIC")
+    assert claude.denied(claude.offer()) is None
+    assert claude.denied(claude.post({"title": "plan", "body": PLAN}))
+
+
+def test_a_repeated_title_is_not_joined_twice(claude):
+    asked = claude.ask(f"File it?\n\n{SHOWN}", "Do not file", "File as shown")
+    claude.answer(asked, "File as shown")
+    assert claude.denied(claude.post({"title": TITLE, "body": TICKET}))
+
+
 def test_only_the_owner_s_quotes_at_the_end_can_be_left_out(claude):
     """Any other part may be a limit the owner relied on."""
     for limit in (
@@ -614,7 +677,7 @@ def test_a_card_line_in_an_unclosed_code_block_is_refused_before_the_pick(claude
 
 def test_a_title_that_looks_like_a_note_stays(claude):
     title = QUOTES.splitlines()[0]
-    asked = claude.ask(f"### Not checked: x\n{title}\n\n{QUOTES}", "Do not file", "File as shown")
+    asked = claude.ask(f"### Not checked: {title}\n{QUOTES}", "Do not file", "File as shown")
     claude.answer(asked, "File as shown")
     assert claude.denied(claude.post({"title": title, "body": ""})) is None
 
@@ -1151,7 +1214,7 @@ def test_the_state_holds_no_text(claude):
     assert "report" not in state and "Monday" not in state
 
 
-# --- The judge's prompt files -------------------------------------------------------------
+# --- The check's prompt files -------------------------------------------------------------
 
 PROMPT = "Compare the text.\n\n" + json.dumps(
     {"decisions": {"dec_1": "Only “blue” buttons.\n$HOME"}}
@@ -1187,7 +1250,7 @@ def hand_out(agent: Agent, work: str = "wrk_0_0", job: str = JOB, text: str = PL
     return note(told[-1])
 
 
-def test_a_judge_prompt_is_saved_exactly_and_privately(reader):
+def test_a_check_prompt_is_saved_exactly_and_privately(reader):
     old = os.umask(0)  # The mode must come from the hook, not from a careful umask.
     try:
         told = hand_out(reader)
@@ -1197,7 +1260,8 @@ def test_a_judge_prompt_is_saved_exactly_and_privately(reader):
     assert file.read_text() == PROMPT
     assert file.stat().st_mode & 0o777 == 0o600
     assert file.parent.stat().st_mode & 0o777 == 0o700
-    assert str(file) in told and "separate" in told
+    assert str(file) in told
+    assert "Answer it yourself" in told and "no separate judge" in told
     assert "blue" not in told
     state = [p for p in (reader.home / ".local").rglob("*") if p.is_file() and p != file]
     assert not any("blue" in p.read_text() for p in state)
@@ -1326,11 +1390,33 @@ def test_a_true_result_is_sent_with_no_note(reader):
     assert send(reader, "Plan check: findings, 3 of 3 decisions compared") == ""
 
 
-def test_a_check_with_no_judge_is_reported_as_not_checked_with_its_reason(reader):
-    """The check started and handed out a prompt, and nobody could judge it."""
+def test_an_agent_with_no_helper_finishes_its_own_check(reader):
+    """The session that wrote the plan answers the prompt, with no other agent involved."""
+    told = hand_out(reader)
+    assert "Answer it yourself" in told and "Give it to" not in told
+    assert reader.denied(reader.offer())  # Not finished yet.
+    reader.finish(checked())
+    assert reader.denied(reader.offer()) is None
+    assert send(reader, CLEAN) == ""
+
+
+def test_a_clash_the_agent_finds_itself_still_blocks(reader):
+    hand_out(reader)
+    reader.finish(FOUND)
+    assert reader.denied(reader.offer())
+    assert "findings" in refused(reader, CLEAN)
+
+
+def test_the_refusal_tells_the_agent_to_answer_the_check_itself(claude):
+    why = claude.denied(claude.offer()) or ""
+    assert "Answer each prompt yourself" in why and "no separate judge" in why
+
+
+def test_an_unfinished_check_is_reported_as_not_checked_with_its_reason(reader):
+    """The check started and handed out a prompt, and it was never finished."""
     hand_out(reader)
     assert "reason" in refused(reader, "Plan check: not checked, none compared")
-    line = "Plan check: not checked, none compared: this session has no separate judge"
+    line = "Plan check: not checked, none compared: the service stopped answering"
     assert send(reader, line) == ""
     assert "not checked" in refused(reader, CLEAN)
     assert reader.denied(reader.offer())  # What needs a clean check still does.
@@ -1342,7 +1428,7 @@ def test_a_check_with_no_judge_is_reported_as_not_checked_with_its_reason(reader
         (None, CLEAN, "not checked"),
         (NOT_RUN, CLEAN, "not checked"),
         (FOUND, CLEAN, "findings"),
-        (FOUND, "Plan check: not checked, none compared: no judge", "findings"),
+        (FOUND, "Plan check: not checked, none compared: no access", "findings"),
         (checked(), "Plan check: clean, 3 of 4 decisions compared", "3 of 3"),
         (checked(), "Plan check: clean", "3 of 3"),
         (checked(), "Plan check: fine", "no `Plan check:` line"),
@@ -1365,7 +1451,7 @@ def test_a_result_with_no_plan_to_compare_is_refused(claude, said):
     claude.check(PLAN)
     line = f"Plan check: {said}, 3 of 3 decisions compared"
     assert "heading" in (claude.denied(report(claude, line)) or "")
-    unchecked = "Plan check: not checked, none compared: no judge"
+    unchecked = "Plan check: not checked, none compared: no access"
     assert claude.denied(report(claude, unchecked)) is None
 
 
@@ -1531,22 +1617,32 @@ def test_other_reports_and_commands_get_no_note(claude, command):
     assert send(claude, CLEAN, command=command) == ""
 
 
-def test_the_kory_cli_without_results_is_only_asked_for_the_line(installed, tmp_path):  # noqa: F811
+@pytest.mark.parametrize("said", ["clean", "findings"])
+def test_a_kory_cli_without_results_cannot_claim_a_verdict(installed, tmp_path, said):  # noqa: F811
     kory = Agent("kory", installed, tmp_path / "home")
     kory.check(PLAN)
-    assert send(kory, CLEAN) == ""
-    kory.reads = True  # A newer build, so there is something to compare with.
+    line = f"Plan check: {said}, 3 of 3 decisions compared"
+    assert "gives its hooks no check result" in refused(kory, line)
+    assert "gives its hooks no check result" in (kory.denied(report(kory, line)) or "")
+
+
+def test_a_kory_cli_without_results_can_send_a_plan_as_not_checked(installed, tmp_path):  # noqa: F811
+    kory = Agent("kory", installed, tmp_path / "home")
+    kory.check(PLAN)
+    assert send(kory, "Plan check: not checked, none compared: the hook sees no result") == ""
+    assert "no reason" in refused(kory, "Plan check: not checked")
+
+
+def test_a_kory_cli_that_sends_results_is_held_to_its_check(installed, tmp_path):  # noqa: F811
+    kory = Agent("kory", installed, tmp_path / "home")
+    kory.fire("PostToolUse", **kory.shell("ls"), tool_output="README.md")
+    assert "last check here says `not checked`" in refused(kory, CLEAN)
+    assert refused(kory, "Plan check: not checked: the tool is missing") == ""
+    kory.reads = True
     kory.check(PLAN, FOUND)
     assert "findings" in refused(kory, CLEAN)
-
-
-def test_a_kory_cli_that_sends_results_is_held_to_a_check_it_never_ran(installed, tmp_path):  # noqa: F811
-    kory = Agent("kory", installed, tmp_path / "home")
-    kory.fire("PostToolUse", **kory.shell("ls"))
-    assert refused(kory, CLEAN) == ""  # An older build sends no result.
-    kory.fire("PostToolUse", **kory.shell("ls"), tool_output="README.md")
-    assert "not checked" in refused(kory, CLEAN)
-    assert refused(kory, "Plan check: not checked: the tool is missing") == ""
+    kory.check(PLAN, job="txt_" + "b" * 32)
+    assert send(kory, CLEAN) == ""
 
 
 def test_a_fault_in_the_text_checks_leaves_the_saved_rule_check(claude):
@@ -1562,3 +1658,12 @@ def test_a_fault_in_the_text_checks_leaves_the_saved_rule_check(claude):
         timeout=30,
     )
     assert json.loads(done.stdout)["decision"] == "block"
+
+
+def test_settled_clashes_allow_checked_ticket_filing_after_the_last_page(reader):
+    settled = finding("reverses", BODY) | {"settled_by": ["dec_23456789abcd"]}
+    reader.submit(TICKET)
+    reader.finish(checked(settled=[settled]), next_result_offset=1, settled_remaining=1)
+    assert reader.denied(reader.post({"title": TITLE, "body": BODY}))
+    reader.finish(checked(settled=[settled]), settled_remaining=0)
+    assert reader.denied(reader.post({"title": TITLE, "body": BODY})) is None

@@ -71,7 +71,6 @@ from mira.models import (
 )
 from mira.providers.base import BaseProvider
 from mira.registry.prompt import SEARCH_DECISIONS_TOOL, apply_registry, finish_registry
-from mira.registry.repo_rules.review import for_engine as pin_repository_rules
 from mira.registry.required_decisions import split_required
 from mira.registry.review_context import build_review_context
 
@@ -916,10 +915,8 @@ class ReviewEngine:
                 logger.debug("File history fetch failed: %s", exc)
                 return {}
 
-        review_rules = await pin_repository_rules(self)  # one default-branch revision
-        team_conventions = review_rules.conventions(team_conventions)
         (code_context_block, learned_rules, custom_rules), file_history = await _asyncio.gather(
-            build_review_context(self, filtered, review_rules),
+            build_review_context(self, filtered),
             _fetch_file_history(),
         )
 
@@ -970,7 +967,7 @@ class ReviewEngine:
                         existing_comments=base_existing or None,
                         code_context=code_context_block,
                         learned_rules=learned_rules or None,
-                        custom_rules=review_rules.with_blocks(custom_rules, chunk.files) or None,
+                        custom_rules=custom_rules or None,
                         file_history=chunk_history or None,
                         review_round=review_round,
                         resolved_threads=resolved_threads,
@@ -1185,7 +1182,6 @@ class ReviewEngine:
                 pr_description,
                 incremental=incremental,
                 audit=audit,
-                revision=review_rules.pin,
                 outcome=repository_outcome,
             ),
         )
@@ -1269,8 +1265,7 @@ class ReviewEngine:
                     self.llm,
                     final_comments,
                     learned_rules=learned_rules or None,
-                    custom_rules=review_rules.with_blocks(custom_rules + repository_rules, filtered)
-                    or None,
+                    custom_rules=(custom_rules + repository_rules) or None,
                     indexing_llm=self.indexing_llm,
                     diff_files=critique_files,
                     audit=audit,
@@ -1345,6 +1340,5 @@ class ReviewEngine:
             skipped_paths=skipped_paths_only,
             total_paths=all_paths,
             audit=audit,
-            rules_section=review_rules.finish(audit, filtered, patch.files),
             required_check_incomplete=repository_outcome.required_check_incomplete,
         )

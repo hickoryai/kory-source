@@ -157,7 +157,8 @@ The gateway must bind the session chain and owner to the call with verified
 `decisionEvidence`. Missing, invalid, or mismatched evidence returns `not_run`
 with reason `unverified_session` and `chain_trusted: false`.
 
-The submitting agent judges the comparisons on its own seat. Both submission
+The submitting agent judges the comparisons itself, in its own session. It needs no separate
+judge, helper or delegate. Both submission
 and completion use the existing registry `POST /mcp` connection and its
 evidence-bound registry credential. Use the current signed
 `decisionEvidence` on each call. A refreshed credential may contain more
@@ -199,28 +200,33 @@ The judge can always rule:
 - Decisions with identical wording are sent once, and the verdict counts for
   each of them.
 
+After the comparisons, a follow-up prompt can determine whether a strictly newer
+decision by the owner on the same ticket settles a specific clash. The
+`settled` list, when present, holds these clashes with their supporting decision
+IDs in `settled_by`. The other clashes stay in `contradictions` and still block filing.
+
 A completed job has an empty `pending_work` array and a `decision_check` of
-`{status, reason, reasons, total, checked, complete, chain_trusted, contradictions, agent_requirements, scope}`.
+`{status, reason, reasons, total, checked, complete, chain_trusted, contradictions, agent_requirements, settled, scope}`.
 `reasons` lists everything that left the check incomplete, and `reason` is the first of them.
 `total` counts the selected decisions. While work is
 pending, `decision_check` is null. Invalid session evidence on submission
 returns the check object directly with `status: not_run` and
 `chain_trusted: false`. Each result page includes the overall check status
-and counts, plus the contradictions, then the agent requirements, that fit in
-that reply. `contradictions_remaining` and `agent_requirements_remaining` count
-the rest. Pass `next_result_offset` as
+and counts. It lists contradictions first, followed by agent requirements and
+settled clashes. `contradictions_remaining`, `agent_requirements_remaining`,
+and `settled_remaining` count the rows left to read. Pass `next_result_offset` as
 `result_offset` to `complete_text_decision_check` until the offset is null.
 The registry deletes submitted text and answers when judging ends, keeps
 the result while it is being read, and closes the job after the final page.
 The next valid submission prunes jobs left idle for two hours.
 
-If a single work item or contradiction cannot fit, the page includes
+If a single work item or result row cannot fit, the page includes
 `item_fragment` with a piece of the item's JSON in `text`. Call the completion
 tool with `fragment_offset` set to the fragment's `next_offset` and keep
-the same `result_offset` for fragments of a contradiction. When
+the same `result_offset` for fragments of a result row. When
 `next_offset` is null, concatenate the pieces and decode the item. Answer the
 decoded work item or follow the final fragment page's `next_result_offset`
-for more contradictions.
+for more result rows.
 
 Decisions are grouped into prompts by size. Long text is split into
 overlapping parts, and each part is compared with every decision batch.

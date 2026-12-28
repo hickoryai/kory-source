@@ -138,6 +138,20 @@ migration 033 and `tests/test_shared_tooling_jobs.py`. `pyproject.toml`, the
 imports into the wheel, and `scripts/audit_public_image.py` accepts those two
 exact paths.
 
+## Parallel CI test parts (HAI-16720)
+
+New fork-owned files: `tests/ci_parts.py`, `tests/ci_part_seconds.json`,
+`tests/test_ci_parts.py` and `scripts/check_test_parts.py`. In `ci.yml` the `python`
+and `python-mysql` suites run as parallel parts, each with its own database server.
+The jobs with the old names join the parts and fail unless every collected test ran
+in exactly one of them. The MySQL test server keeps its data folder in memory. `tests/conftest.py` starts each
+file without a registry left by another file.
+
+To balance the parts again, download the `test-parts-*` artifacts of one version of
+a CI run into a folder. Run `python3 scripts/check_test_parts.py <folder> --seconds`
+and use its output to replace only the matching `postgres` or `mysql` entry in
+`tests/ci_part_seconds.json`. A file without an entry still runs.
+
 ## Review-without-post API (HAI-12286)
 
 `POST /api/reviews` runs the normal engine against one exact PR snapshot and
@@ -1022,53 +1036,6 @@ Fork-owned, with no upstream drift:
   database.
 - `tests/test_work_edit_and_speed.py` (new).
 
-## Repository rules from Git (HAI-15772)
-
-Reviews use the `AGENTS.md` rules merged on each repository's default branch,
-and the Rules page browses them read-only. Dashboard rules are frozen and keep
-applying until a repository's Git rules cover every one at whole-repository
-scope; then that repository is Git-only for good. The contract is in
-`docs/repository-rules.md`.
-
-Fork-owned, inside the `registry` package:
-
-- `src/mira/registry/repo_rules/` (new): `resolve.py` (pure resolver: scope,
-  link classification, caps, gaps, prompt blocks), `mirror.py` (snapshots,
-  freshness, hourly and push sync), `inventory.py` (scoped equivalence and the
-  Git-only latch), `review.py` (one pinned revision per review and the engine's
-  hooks);
-- `src/mira/registry/__init__.py`: `run_jobs` starts the hourly rule sync;
-- `src/mira/registry/realization.py`: a push webhook syncs that repository's
-  rules, with or without a registry;
-- `src/mira/core/repository_checks.py`: the rule pack is read at the pinned
-  revision;
-- `src/mira/review_api/snapshot.py`, `src/mira/review_publish.py`,
-  `src/mira/auto_review/result_codec.py`: pinned pack reads, and the rules note
-  on the posted review.
-
-Dashboard pages and their storage:
-
-- `src/mira/dashboard/db.py`: table `repository_rule_sources` and its methods;
-- `src/mira/dashboard/routers/rules.py`: `GET /api/rules/repositories[/…]`;
-  dashboard rule and review-context writes return 410;
-- `ui/mira/src/pages/rules.tsx` (rewritten, read-only), `rules.test.tsx`
-  (new), `repo-detail.tsx` (review context read-only), `lib/api/rules.ts`,
-  `lib/api/repos.ts`, `lib/api/types.ts`.
-
-Upstream files touched, and why:
-
-- `src/mira/core/engine.py`: 9 call sites into `repo_rules.review` (pin the
-  revision, per-chunk and critic rule blocks, pinned pack read, dashboard rules
-  off once Git-only, the rules note). The registry test's cap moves to 648.
-- `src/mira/models.py`: `ReviewResult.rules_section`.
-- `src/mira/providers/base.py`, `github.py`: `get_default_branch_file` takes
-  an optional pinned `ref`.
-
-Tests: `tests/test_rules_resolve.py`, `test_rules_mirror.py`,
-`test_rules_inventory.py`, `test_rules_review.py`, `test_rules_api.py` (new);
-`test_api_routes.py`, `test_nested_repo_rules.py`,
-`test_app_database_backends.py`, `test_decision_registry.py` (cap).
-
 ## Required decisions block the merge
 
 A finding that cannot proceed without a person's decision is a Blocker. The
@@ -1386,6 +1353,18 @@ Proof of use and measured values sent to the Roadmap.
 - `roadmap_read.py`, `roadmap_write.py`, `roadmap_import.py`, `roadmap_tools.py`,
   `mcp.py` and `__init__.py` call it or read its columns.
 - `dashboard/auth.py`: the two routes verify their own token, as
+
+## Roadmap signals (HAI-16529)
+
+Building and Shipped from sessions, pull requests, tickets and releases.
+
+- `src/mira/registry/roadmap_signals.py` and
+  `migrations/050_roadmap_signals.sql` (new): `roadmap_pull_requests`,
+  `roadmap_pr_refs`, `roadmap_deploys`, `roadmap_pending_links` and
+  `registry_agent_sessions.roadmap_item`.
+- `roadmap_state.py`, `roadmap_read.py`, `realization.py`, `merge_api.py`
+  (`/api/registry/observe-deploy`), `agent_network.py` and `__init__.py` call it.
+- `dashboard/auth.py`: the release route verifies its own token, as
   `observe-merge` does.
 
 ## Roadmap foundation (HAI-16527)

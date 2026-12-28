@@ -10,10 +10,10 @@ from fastapi import HTTPException
 from fastapi.routing import APIRoute
 from starlette.routing import Match
 
+from mira.core.repository_control import RepositoryKey
 from mira.dashboard import api
 from mira.dashboard.db import AppDatabase
 from mira.dashboard.routers import repos, rules
-from mira.index.store import IndexStore
 
 
 @pytest.fixture
@@ -130,22 +130,48 @@ def test_nested_owner_routes_match(method: str, path: str, endpoint_name: str):
         pytest.fail(f"No route matched {method} {path}")
 
 
-def test_repo_rules_with_nested_owner_are_read_only(nested_repo_db: AppDatabase):
+def test_repo_rule_crud_with_nested_owner(nested_repo_db: AppDatabase):
     owner = "clients/mymedhub"
     repo = "mymedhub-api-nestjs"
-    store = IndexStore.open(owner, repo, platform="gitlab")
-    store.close()
 
+    created = rules.create_repo_rule(
+        owner,
+        repo,
+        api.RuleCreate(title="Keep modules focused", content="One responsibility per module."),
+    )
+
+    assert [rule.id for rule in rules.list_repo_rules(owner, repo)] == [created.id]
+
+    updated = rules.update_repo_rule(
+        owner,
+        repo,
+        created.id,
+        api.RuleCreate(title="Keep modules focused", content="Updated guidance."),
+    )
+    assert updated.content == "Updated guidance."
+
+    assert rules.delete_repo_rule(owner, repo, created.id) == {"ok": True}
     assert rules.list_repo_rules(owner, repo) == []
-    body = api.RuleCreate(title="Keep modules focused", content="One responsibility per module.")
+
+
+def test_disabled_repository_refuses_rule_and_context_writes(nested_repo_db: AppDatabase):
+    owner, repo = "clients/mymedhub", "mymedhub-api-nestjs"
+    key = RepositoryKey("gitlab", owner, repo)
+    with nested_repo_db.repository_transaction() as execute:
+        nested_repo_db.write_repository_control(execute, key, False, 1)
+    rule = api.RuleCreate(title="t", content="c")
+    context = api.ReviewContextCreate(title="t", content="c")
     for call in (
-        lambda: rules.create_repo_rule(owner, repo, body),
-        lambda: rules.update_repo_rule(owner, repo, 1, body),
+        lambda: rules.create_repo_rule(owner, repo, rule),
+        lambda: rules.update_repo_rule(owner, repo, 1, rule),
         lambda: rules.delete_repo_rule(owner, repo, 1),
+        lambda: rules.create_context(owner, repo, context),
+        lambda: rules.update_context(owner, repo, 1, context),
+        lambda: rules.delete_context(owner, repo, 1),
     ):
         with pytest.raises(HTTPException) as err:
             call()
-        assert err.value.status_code == 410
+        assert err.value.status_code == 404
 
 
 def test_repo_detail_opens_nested_owner(nested_repo_db: AppDatabase):

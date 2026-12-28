@@ -444,6 +444,27 @@ def test_a_started_server_has_checked_every_record(make, monkeypatch):
     assert not seen
 
 
+def test_a_started_server_prepares_as_many_answers_as_it_keeps(make, monkeypatch):
+    """Any other limit in the startup query leaves decisions for each search to read."""
+    # It was 100,000 when there were 130,000 decisions.
+    assert readable_words.KEPT_SHARED == 300_000
+    reg = make([(f"Gauge {i}", "Plain.") for i in range(6)])
+    rows = reg.db.execute("SELECT id FROM registry_decisions ORDER BY created_at DESC")
+    newest = [row[0] for row in rows]
+    asked: list[str] = []
+    words = readable_words.Reader.words
+
+    def spy(self, ids):
+        asked.extend(ids)
+        return words(self, ids)
+
+    monkeypatch.setattr(readable_words.Reader, "words", spy)
+    monkeypatch.setattr(readable_words, "KEPT_SHARED", 4)
+    readable_words.warm(reg.db)
+    assert len(newest) == 7 and asked == newest[:4]
+    assert set(kept(reg).shared) == set(newest[:4])
+
+
 def test_the_background_check_notices_a_change_between_batches(make, monkeypatch):
     reg = make([("Gauge A", f"So {ELSE}."), ("Gauge B", "Plain."), ("Gauge C", "Plain.")])
     monkeypatch.setattr(readable_words, "_WARM_BATCH", 1)

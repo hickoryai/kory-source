@@ -82,6 +82,10 @@ ROADMAP_TABLES = (
     "roadmap_imports",
     "roadmap_events",
     "roadmap_feed_receipts",
+    "roadmap_pull_requests",
+    "roadmap_pr_refs",
+    "roadmap_deploys",
+    "roadmap_pending_links",
 )
 
 
