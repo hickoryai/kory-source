@@ -403,21 +403,30 @@ _SIGNATURE = (
 _TEXTS = "title, summary, body, rationale, alternatives"
 
 
-# A row's word runs: the hash of each, and the hash of each one's longest word, packed.
+# A row's word runs: the hash of each, packed.
 #
 # There are millions of runs. As tuples in sets and dicts, every full garbage collection
 # visited each of them, and the whole server stood still for about half a second. Bytes
 # and a dict of plain numbers are not visited. Two runs with one hash (64 bits) would
-# count as the same run, which can only hide too much.
-_Runs = tuple[bytes, bytes]
+# count as the same run everywhere, also in the marks and changes that tell whether a
+# kept answer still holds. So that can only hide too much.
+_Runs = bytes
 
 
-def _pack(numbers: Iterable[int]) -> bytes:
+def _pack(numbers: Iterable[int]) -> _Runs:
     return array("q", sorted(numbers)).tobytes()
 
 
-def _unpack(packed: bytes) -> array:
+def _unpack(packed: _Runs) -> array:
     return array("q", packed)
+
+
+def _mark_of(run: int, who: str) -> int:
+    """What ``who`` holding the run with this hash adds to the mark.
+
+    In halves, as Python hashes a number to 61 bits and two runs could look the same.
+    """
+    return hash((run >> 32, run & 0xFFFFFFFF, who))
 
 
 def _hand_runs(typed_by: Any, source: Any, texts: list[Any]) -> tuple[str, _Runs]:
@@ -425,9 +434,7 @@ def _hand_runs(typed_by: Any, source: Any, texts: list[Any]) -> tuple[str, _Runs
     who = identity(typed_by) if source in WORDING_SOURCES else ""
     words = [*texts[:4], *_strings(texts[4])]
     runs = grams_of([w for w in words if w], short=False).get(COPIED_RUN, set())
-    # The longest word is the likeliest to be rare (``ChangedRuns``).
-    longest = {max(run, key=len) for run in runs}
-    return who, (_pack(set(map(hash, runs))), _pack(set(map(hash, longest))))
+    return who, _pack(set(map(hash, runs)))
 
 
 # A hand row as read: ``(id, signature, typist, runs, digest)``.
@@ -483,7 +490,7 @@ class _HandState:
         before = self.mark
         old: list[tuple[str, _Runs]] = []
         for row_id, sig, who, runs, digest in fresh:
-            for run in _unpack(runs[0]):
+            for run in _unpack(runs):
                 self._count(run, who, 1)
             previous = self.rows.get(row_id)
             if previous is not None:
@@ -498,7 +505,7 @@ class _HandState:
                 old.append((previous[1], previous[2]))
         # Only now, with every new count in place, do old counts go.
         for who, runs in old:
-            for run in _unpack(runs[0]):
+            for run in _unpack(runs):
                 self._count(run, who, -1)
         if self.mark != before:
             touched = (*(r[3] for r in fresh), *(runs for _, runs in old))
@@ -520,7 +527,7 @@ class _HandState:
         before = held.get(who, 0)
         left = before + step
         if (before > 0) != (left > 0):
-            self.mark ^= hash((run, who))
+            self.mark ^= _mark_of(run, who)
         if left > 0:
             held[who] = left
         else:
@@ -643,15 +650,24 @@ def _full_build(db: Any) -> _HandState:
     """
     state = _HandState(stamp=_stamp(db), built=time.monotonic())
     held = state.runs
+    # Only the last count of a run that several rows hold is kept in ``holders``.
+    several: dict[int, dict[str, int]] = {}
     for row_id, sig, who, runs, digest in map(_hand_row, _read_hand_rows(db)):
         state.rows[row_id] = (sig, who, runs, digest)
         first = state._key({who: 1})
-        for run in _unpack(runs[0]):
-            if run in held:
-                state._count(run, who, 1)
-            else:
-                state.mark ^= hash((run, who))
+        for run in _unpack(runs):
+            if run not in held:
                 held[run] = first
+                state.mark ^= _mark_of(run, who)
+                continue
+            counts = several.get(run)
+            if counts is None:
+                counts = several[run] = dict(state.held(run))
+            if who not in counts:
+                state.mark ^= _mark_of(run, who)
+            counts[who] = counts.get(who, 0) + 1
+    for run, counts in several.items():
+        held[run] = state._key(counts)
     return state
 
 
@@ -1222,20 +1238,17 @@ class ChangedRuns:
 
     def __init__(self, runs: Iterable[_Runs]) -> None:
         self.runs: set[int] = set()
-        # The longest word of each run. A text with none of them holds none of the runs.
-        self._marks: set[int] = set()
-        for hashes, longest in runs:
+        for hashes in runs:
             self.runs.update(_unpack(hashes))
-            self._marks.update(_unpack(longest))
 
     def touch(self, info: _Info) -> bool:
         """Whether any of the runs is in the texts others are shown."""
         if not self.runs:
             return False
         words = _norms(" ".join(_public_texts(info)))
-        return not self._marks.isdisjoint(map(hash, words)) and not self.runs.isdisjoint(
-            map(hash, _runs_of(words, COPIED_RUN))
-        )
+        # By hash alone, as ``HandRuns`` does: a kept answer must go whenever a new one
+        # would hide more.
+        return not self.runs.isdisjoint(map(hash, _runs_of(words, COPIED_RUN)))
 
 
 class Redactor:

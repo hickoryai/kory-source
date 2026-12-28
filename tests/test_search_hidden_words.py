@@ -411,6 +411,23 @@ def test_new_private_wording_rechecks_only_records_that_share_its_words(make, mo
     assert ranked(reg, "bucket", OTHER)[0] == ["Gauge B"]
 
 
+def test_a_kept_answer_goes_when_a_run_with_the_same_hash_becomes_private(make, monkeypatch):
+    """HAI-16787: runs are kept as hashes, so a kept answer has to follow the hash too."""
+    other = "seven quiet harbors open before dawn"
+    same = {tuple(ELSE.split()[:6]), tuple(other.split())}
+    monkeypatch.setattr(wording, "hash", lambda v: 7 if v in same else hash(v), raising=False)
+    reg = make([("Gauge B", f"Plan: {ELSE}.")])
+    assert ranked(reg, "bucket", OTHER)[0] == ["Gauge B"]
+    typed = add(reg, 9000, "Typed", other, wording_source=HAND_TYPED, typed_by=TYPIST)
+    assert ranked(reg, "bucket", OTHER)[0] == []
+    # The same person's record now holds the other run, so the index looks the same.
+    reg.db.execute(
+        "UPDATE registry_decisions SET body = ?, updated_at = updated_at + 1 WHERE id = ?",
+        (" ".join(ELSE.split()[:6]), typed),
+    )
+    assert ranked(reg, "bucket", OTHER)[0] == []
+
+
 def test_changes_too_old_to_know_recheck_everything(make, monkeypatch):
     monkeypatch.setattr(wording, "_CHANGES", 3)
     reg = make([("Gauge A", "Plain.")])
