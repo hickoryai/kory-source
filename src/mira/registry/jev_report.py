@@ -34,10 +34,6 @@ def _percentile(values: list[float], share: float) -> float | None:
     return round(sorted(values)[math.ceil(share * len(values)) - 1], 1)
 
 
-def _timeout_plus_busy_rate(outcomes: Counter[str]) -> float | None:
-    return _rate(outcomes["timeout"] + outcomes["busy"], sum(outcomes.values()))
-
-
 def _calls(db: Any, since: float) -> dict:
     rows = db.execute(
         "SELECT mode, outcome, latency_ms, search_ms, pool_size, flagged, promoted, jev_only_ids, "
@@ -48,11 +44,9 @@ def _calls(db: Any, since: float) -> dict:
     for mode in ("search", "conflict"):
         mine = [r for r in rows if r[0] == mode]
         latency = [r[2] for r in mine]
-        outcomes = Counter(r[1] for r in mine)
         out[mode] = {
             "calls": len(mine),
-            "outcomes": dict(sorted(outcomes.items())),
-            "timeout_plus_busy_rate": _timeout_plus_busy_rate(outcomes),
+            "outcomes": dict(sorted(Counter(r[1] for r in mine).items())),
             "latency_ms_p50": _percentile(latency, 0.5),
             "latency_ms_p95": _percentile(latency, 0.95),
             "pool": sum(r[4] for r in mine),
@@ -170,7 +164,7 @@ def report(db: Any, *, since: float, follow_up_seconds: float) -> dict:
                 "bar": "under 3",
             },
             "timeout_plus_busy_rate": {
-                "value": _timeout_plus_busy_rate(outcomes),
+                "value": _rate(outcomes["timeout"] + outcomes["busy"], sum(outcomes.values())),
                 "bar": "under 0.05",
             },
         },

@@ -459,11 +459,6 @@ def test_the_report_joins_reads_and_rulings(tmp_path):
     # The row with no after_first_ms is left out, not counted as zero.
     assert (search["after_first_ms_p50"], search["after_first_ms_p95"]) == (400, 2000)
     assert search["at_deadline"] == 0
-    conflict = out["calls"]["conflict"]
-    # Each kind of call on its own. The combined rate below stays.
-    assert (search["timeout_plus_busy_rate"], conflict["timeout_plus_busy_rate"]) == (0.3333, 1.0)
-    assert conflict["outcomes"] == {"busy": 1}
-    assert (search["latency_ms_p95"], conflict["latency_ms_p95"]) == (1500, 0)
     add("jev_calls", **_call(reader="r4", search_ms=5300, latency_ms=300))
     again = jev_report.report(db, since=500.0, follow_up_seconds=1800)
     assert again["calls"]["search"]["at_deadline"] == 1

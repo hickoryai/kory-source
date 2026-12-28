@@ -17,8 +17,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Jev gets up to two places of its own in a conflict check.** With Jev on, the
   background recheck now asks it also when the usual eight candidates are found,
   and judges at most two flagged decisions after them. The eight keep their places
-  and order, and a write still never calls Jev. `jev_report` shows the timeout plus
-  busy rate of search and conflict calls apart. With Jev off nothing changes.
+  and order, and a write still never calls Jev. With Jev off nothing changes.
 - **Building and Shipped set from agent work.** Sessions, pull requests and
   tickets now move roadmap items: a session can name its item (`roadmap_item`),
   so can a `Roadmap-Item:` line in a ticket or pull request body, and release
