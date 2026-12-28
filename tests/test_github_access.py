@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -121,6 +122,12 @@ async def ask(who: Actor, *, history: bool = True) -> bool:
 async def test_write_access_opens_the_corpus_for_marked_and_unmarked_callers(github):
     assert await ask(actor(required=True))
     assert await ask(actor("caller-2"))
+
+
+async def test_a_caller_with_write_access_reads_only_their_own_personal_records(github):
+    who = replace(actor(required=True), owner="writer@example.com")
+    ctx = context_for_actor(await admit(who, history=True))
+    assert ctx.has_corpus and ctx.people == {"writer@example.com"} and not ctx.all_personal
 
 
 async def test_a_marked_caller_is_refused_for_each_reason(github):
@@ -274,6 +281,23 @@ async def test_no_lookup_starts_after_the_caller_stops_waiting(github, monkeypat
     assert [key.repository[1] for key in github.calls] == [REPO, REPO]
     assert await ask(actor(account=43))
     assert len(github.calls) == 2
+
+
+async def test_a_no_after_the_deadline_starts_no_other_lookup(github, monkeypatch):
+    monkeypatch.setattr(github_access, "MAX_LOOKUPS", 1)
+    monkeypatch.setattr(github_access, "NEEDED_SECONDS", 0.05)
+    rp.install(policy(REPO, OTHER))
+
+    async def late(key) -> bool:
+        github.calls.append(key)
+        time.sleep(0.1)  # the loop is busy past the deadline, then the answer is there
+        return False
+
+    monkeypatch.setattr(github.access, "_lookup", late)
+    with pytest.raises(GitHubAccessUnchecked):
+        await admit(actor(required=True), history=True)
+    await asyncio.sleep(0.01)
+    assert [key.repository[1] for key in github.calls] == [REPO]
 
 
 async def test_a_remembered_yes_asks_nothing_more(github):
@@ -488,6 +512,8 @@ def api(monkeypatch):
 
 
 PERMISSION = f"/repos/{REPO}/collaborators/octo-writer/permission"
+FOUND = httpx.Response(200, json={"id": 7, "node_id": "R_0"})
+ASKED = ("example", "service", "octo-writer", "R_0")
 
 
 def answer(account_id, permission) -> httpx.Response:
@@ -509,8 +535,39 @@ async def test_the_lookup_needs_write_and_the_signed_id(
     monkeypatch.setattr(github_access, "_app_auth", App())
     monkeypatch.setattr(github_access, "_installation_id", lambda owner, repo: 5)
     api[PERMISSION] = answer(account_id, permission)
+    api[f"/repos/{REPO}"] = FOUND
     key = github_access._Key(("R_0", REPO), 42, "octo-writer")
     assert await github_access._ask_github(key) is write
+
+
+async def test_another_repository_under_the_configured_name_opens_nothing(api, monkeypatch):
+    """The policy still lists the first repository, and nothing is remembered yet."""
+
+    class App:
+        async def get_installation_token(self, installation):
+            return "token"
+
+    monkeypatch.setattr(github_access, "_app_auth", App())
+    monkeypatch.setattr(github_access, "_installation_id", lambda owner, repo: 5)
+    github_access.set_write_access(None)
+    api[PERMISSION] = answer(42, "write")
+    api[f"/repos/{REPO}"] = httpx.Response(200, json={"id": 8, "node_id": "R_other"})
+    with rp.policy(policy()):
+        with pytest.raises(GitHubAccessUnchecked):
+            await admit(actor(required=True), history=True)
+        assert not await ask(actor("caller-2"))
+        github_access.set_write_access(None)
+        api[f"/repos/{REPO}"] = FOUND
+        assert await ask(actor(required=True))
+    github_access.set_write_access(None)
+
+
+@pytest.mark.parametrize("listed", ["R_0", "7", "MDEwOlJlcG9zaXRvcnk3"])
+async def test_each_form_of_a_repository_id_is_known(api, listed):
+    api[PERMISSION] = answer(42, "write")
+    api[f"/repos/{REPO}"] = FOUND
+    asked = await GitHubProvider("token").get_account_permission(*ASKED[:3], listed)
+    assert asked == (42, "write")
 
 
 async def test_startup_gives_the_lookup_the_app_credentials(monkeypatch):
@@ -527,9 +584,9 @@ async def test_startup_gives_the_lookup_the_app_credentials(monkeypatch):
 async def test_a_missing_account_is_none_but_a_hidden_repository_is_an_error(api):
     provider = GitHubProvider("token")
     with pytest.raises(ProviderError):
-        await provider.get_account_permission("example", "service", "octo-writer")
-    api[f"/repos/{REPO}"] = httpx.Response(200, json={})
-    assert await provider.get_account_permission("example", "service", "octo-writer") == (0, "none")
+        await provider.get_account_permission(*ASKED)
+    api[f"/repos/{REPO}"] = FOUND
+    assert await provider.get_account_permission(*ASKED) == (0, "none")
 
 
 @pytest.mark.parametrize(
@@ -548,16 +605,18 @@ async def test_a_missing_account_is_none_but_a_hidden_repository_is_an_error(api
 )
 async def test_an_unusable_reply_is_an_error(api, reply):
     api[PERMISSION] = reply
+    api[f"/repos/{REPO}"] = FOUND
     with pytest.raises(ProviderError):
-        await GitHubProvider("token").get_account_permission("example", "service", "octo-writer")
+        await GitHubProvider("token").get_account_permission(*ASKED)
 
 
 async def test_a_moved_repository_does_not_answer_for_the_configured_one(api):
     moved = "/repos/example/moved/collaborators/octo-writer/permission"
     api[moved] = answer(42, "write")
+    api[f"/repos/{REPO}"] = FOUND
     api[PERMISSION] = httpx.Response(301, headers={"Location": f"https://api.github.com{moved}"})
     with pytest.raises(ProviderError):
-        await GitHubProvider("token").get_account_permission("example", "service", "octo-writer")
+        await GitHubProvider("token").get_account_permission(*ASKED)
 
 
 # ── the policy and the token ─────────────────────────────────────────
@@ -576,6 +635,11 @@ def test_every_listed_repository_counts_without_any_setting():
 def test_no_value_turns_the_check_off(value):
     with pytest.raises(PolicyError, match="github_write_access_repository"):
         parse_policy(policy(github_write_access_repository=value))
+
+
+def test_the_setting_must_name_one_repository_only():
+    with pytest.raises(PolicyError, match="exactly one"):
+        parse_policy(policy("Example/Service", REPO, github_write_access_repository=REPO))
 
 
 def test_the_gateway_token_names_the_account(signed):

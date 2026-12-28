@@ -134,9 +134,11 @@ class WriteAccess:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + (NEEDED_SECONDS if needed else PATIENCE_SECONDS)
         while ask or pending:
-            while ask and len(pending) < MAX_LOOKUPS:
+            while ask and len(pending) < MAX_LOOKUPS and loop.time() < deadline:
                 key = ask.pop()
                 pending[self._start(key)] = key
+            if not pending:
+                return _Found(unchecked=True)
             # ``wait`` leaves lookups running for others when this caller goes away.
             done, _ = await asyncio.wait(
                 pending,
@@ -242,11 +244,14 @@ async def _ask_github(key: _Key) -> bool:
 
     if _app_auth is None:
         raise RuntimeError("no GitHub App is configured")
-    owner, repo = key.repository[1].split("/")
+    repository_id, name = key.repository
+    owner, repo = name.split("/")
     # The database read ends before the first request to GitHub.
     installation = await asyncio.to_thread(_installation_id, owner, repo)
     provider = GitHubProvider(partial(_app_auth.get_installation_token, installation))
-    account_id, permission = await provider.get_account_permission(owner, repo, key.login)
+    account_id, permission = await provider.get_account_permission(
+        owner, repo, key.login, repository_id
+    )
     # A login can be renamed and then taken by someone else; the id cannot.
     return permission == "write" and account_id == key.account_id
 
