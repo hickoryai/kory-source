@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -20,7 +21,7 @@ OWN = "/tmp/kory-session-abc-123"
 @pytest.fixture
 def fire(tmp_path):
     root = tmp_path / "app"
-    (root / ".git").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
     shutil.copytree(HOOKS, root / ".agents/hooks/kory-source", ignore=lambda *_: ["__pycache__"])
 
     def run(command: str, client: str = "claude", session: str = "abc-123", **env: str):
@@ -50,6 +51,7 @@ def fire(tmp_path):
         assert done.returncode == (2 if refused and client != "agy" else 0)
         return refused
 
+    run.root = root
     return run
 
 
@@ -128,6 +130,10 @@ def test_refuses_a_file_that_other_sessions_can_write(fire, command):
         "gh api repos/acme/app/pulls -F page=2",
         "cat /tmp/body.md; gh pr view 7",
         "echo gh pr create --body-file /tmp/body.md",
+        "env echo gh pr create --body-file /tmp/body.md",
+        "/usr/bin/xargs -n 1 gh pr view",
+        'f=$(mktemp body.XXXXXX); gh pr create --body-file "$f"',
+        f"printf text > {OWN}/body.md; gh pr edit 7 -F {OWN}/body.md",
     ],
 )
 def test_accepts_the_sessions_own_text(fire, command):
@@ -169,6 +175,20 @@ def test_accepts_the_sessions_own_text(fire, command):
         "false && d=$(mktemp -d); gh pr create --body-file $d/tmp/body.md",
         "d=$(mktemp -d); gh pr create --body-file /tmp/$d/body.md",
         "gh pr create --body-file $TMPDIR/tmp/body.md",
+        'd=$(mktemp -d); gh pr create -F "$d/$LEAF"',
+        'd=$(mktemp -d); gh pr create -F "$d/"*.md',
+        'f=$(mktemp); gh pr create -F "$f/body.md"',
+        'f=prefix$(mktemp); gh pr create -F "$f"',
+        'f=$(mktemp body.XXXXXX); cd /tmp; gh pr create -F "$f"',
+        'f=$(printf /tmp/example.md; mktemp >/dev/null); gh pr create -F "$f"',
+        'f=$(mktemp --help); gh pr create -F "$f"',
+        'f=$(mktemp >/dev/null); gh pr create -F "$f"',
+        'f=$(mktemp; printf text); gh pr create -F "$f"',
+        "xargs gh api repos/acme/demo/issues",
+        "/usr/bin/xargs gh pr",
+        "env xargs --arg-file /tmp/args gh issue",
+        f"ln -s /tmp/example.md {OWN}/body.md; gh pr create -F {OWN}/body.md",
+        f"mv /tmp/link {OWN}; gh pr create -F {OWN}/link/body.md",
         "gh pr edit $N --title x",
         'gh pr edit "$N" --title x',
         "gh pr edit 7 --title $T",
@@ -239,6 +259,44 @@ def test_a_kory_code_session_uses_its_kory_code_id(fire):
 
 def test_a_call_without_a_session_id_is_told_to_make_a_new_file(fire):
     assert "mktemp" in fire("gh pr create --body-file /tmp/body.md", session="")
+
+
+def test_escaped_gh_and_wrapped_gh_still_check_the_file(fire):
+    for command in (r"\g\h p\r cre\ate -F /tmp/body.md", "env gh pr create -F /tmp/body.md"):
+        assert "other agent sessions" in fire(command)
+
+
+def test_quotes_preserve_a_temp_path_with_spaces(fire):
+    tmp = "/tmp/agent's files"
+    path = "${TMPDIR:-/tmp}/kory-session-abc-123/body.md"
+    assert fire(f'gh pr create -F "{path}"', TMPDIR=tmp) is None
+    assert "cannot be sure" in fire(f"gh pr create -F {path}", TMPDIR=tmp)
+    assert fire('f=$(mktemp); gh pr create -F "$f"', TMPDIR=tmp) is None
+    assert "cannot be sure" in fire("f=$(mktemp); gh pr create -F $f", TMPDIR=tmp)
+    advice = fire("gh pr create -F /tmp/shared.md", TMPDIR=tmp)
+    mkdir, body = (piece for piece in advice.split("`")[1::2] if piece.startswith(("mkdir", "'")))
+    assert shlex.split(mkdir) == ["mkdir", "-p", f"{tmp}/kory-session-abc-123"]
+    assert shlex.split(body) == [f"{tmp}/kory-session-abc-123/body.md"]
+
+
+def test_checkout_exception_requires_a_worktree(fire, tmp_path):
+    placeholder = tmp_path / "placeholder"
+    placeholder.mkdir()
+    (placeholder / ".git").touch()
+    assert "other agent sessions" in fire(f"gh issue create -F {placeholder}/body.md")
+    linked = tmp_path / "linked"
+    git = [
+        "git",
+        "-C",
+        str(fire.root),
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.test",
+    ]
+    subprocess.run([*git, "commit", "--allow-empty", "-qm", "test"], check=True)
+    subprocess.run([*git, "worktree", "add", "-q", "--detach", str(linked)], check=True)
+    assert fire(f"gh issue create -F {linked}/body.md") is None
 
 
 def test_the_file_is_installed():

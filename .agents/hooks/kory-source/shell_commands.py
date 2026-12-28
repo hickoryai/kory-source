@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 from collections import deque
+from collections.abc import Callable
 from copy import copy
 from typing import NamedTuple
 
@@ -38,6 +39,25 @@ _WRAPPER_VALUES = {
     "nice": {"-n"},
     "timeout": {"-s", "-k"},
     "xargs": {"-I", "-n", "-P", "-L", "-d"},
+}
+# Extra wrapper syntax used when identifying the executable of a publishing call.
+_PUBLISH_WRAPPER_VALUES = {
+    "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
+    "doas": {"-u", "-C"},
+    "time": {"-f", "-o", "--format", "--output"},
+    "setsid": set(),
+    "xargs": {
+        "-a",
+        "-E",
+        "-s",
+        "--arg-file",
+        "--max-chars",
+        "--max-args",
+        "--max-procs",
+        "--max-lines",
+        "--delimiter",
+        "--process-slot-var",
+    },
 }
 # The wrappers that run a command in the shell itself, with the options that keep it so. Any other
 # option, such as the -v of ``command -v cd``, only looks the name up or fails.
@@ -143,26 +163,6 @@ class _CompoundEnd(NamedTuple):
     redirected: bool = False
 
 
-def _only_names(args: list[str]) -> bool:
-    """Whether ``mktemp`` prints a name and makes no file: -u, --dry-run or a short form of it."""
-    left = iter(args)
-    for word in left:
-        if word == "--":
-            break
-        if word.startswith("--"):
-            if len(word) > 3 and "--dry-run".startswith(word):
-                return True
-            if len(word) > 2 and "--suffix".startswith(word):
-                next(left, None)
-        elif word.startswith("-"):
-            letters, folder, value = word.partition("p")
-            if "u" in letters:
-                return True
-            if folder and not value:
-                next(left, None)
-    return False
-
-
 class _ShellPart(NamedTuple):
     end: str
     first: int
@@ -174,8 +174,14 @@ class _ShellPart(NamedTuple):
 
 
 class _Reader:
-    def __init__(self, text: str, names: dict[str, str]):
+    def __init__(
+        self,
+        text: str,
+        names: dict[str, str],
+        temp_output: Callable[[str, list[Command]], str] | None,
+    ):
         self.text, self.names, self.at = text, names, 0
+        self.temp_output = temp_output
         self.done: list[Command] = []
         self.now = Command()
         self.command_start = 0  # Includes substitutions parsed before the command ends.
@@ -428,7 +434,9 @@ class _Reader:
                 inner, self.at = text[start + 2 : stop - 1], stop
             if inner.split("2>")[0].strip() == _ROOT_COMMAND:
                 return self.names.get("ROOT/", UNKNOWN)
-            commands, group = parse(inner, self.names), self.enter()
+            commands = parse(inner, self.names, temp_output=self.temp_output)
+            made = self.temp_output(inner, commands) if self.temp_output else self.made(commands)
+            group = self.enter()
             for command in commands:
                 command.outer = command.outer if command.group else self.now.before
                 command.depth += self.now.depth
@@ -445,7 +453,7 @@ class _Reader:
                 ]
                 command.pipe = command.pipe or object()  # Its output becomes a word.
             self.done += commands
-            return self.made(commands)
+            return made
         found = re.compile(r"\$(?:\{(\w+)[^}]*\}|(\w+))").match(text, start)
         if not found:
             self.at += 1
@@ -454,10 +462,7 @@ class _Reader:
         return self.names.get(found.group(1) or found.group(2), UNKNOWN)
 
     def made(self, commands: list[Command]) -> str:
-        """The path that ``$(mktemp)`` prints, as far as it is known.
-
-        A caller that gives the name ``MADE/`` a mark finds that mark in each path made here.
-        """
+        """The folder that ``$(mktemp -d)`` prints, as far as it is known."""
         words = commands[-1].words if commands else []
         if words[:1] != ["mktemp"] or "TMPDIR" not in self.names:
             return UNKNOWN
@@ -470,8 +475,6 @@ class _Reader:
             elif re.fullmatch(r"-[a-z]*t|--tmpdir(?:=.*)?", word):
                 folder = word.partition("=")[2] or self.names["TMPDIR"]
         name = name or "mktemp"
-        if not _only_names(words[1:]):
-            name += self.names.get("MADE/", "")
         return name if name.startswith(("/", UNKNOWN)) else os.path.join(folder, name)
 
     def word(self) -> str:
@@ -505,9 +508,12 @@ class _Reader:
                         self.at += 1
                 self.at += 1
             elif char in "$`":
-                # Without quotes the shell can split it. A caller can give that its own mark.
                 value = self.expand()
-                out.append(self.names.get("BARE/", value) if value == UNKNOWN else value)
+                if (bare := self.names.get("BARE/")) and (
+                    value == UNKNOWN or re.search(r"[ \t\n*?\[]", value)
+                ):
+                    value += bare
+                out.append(value)
             else:
                 out.append(char)
                 self.at += 1
@@ -583,8 +589,13 @@ class _Reader:
         return self.done
 
 
-def parse(text: str, names: dict[str, str]) -> list[Command]:
-    return _Reader(text, names).read()
+def parse(
+    text: str,
+    names: dict[str, str],
+    *,
+    temp_output: Callable[[str, list[Command]], str] | None = None,
+) -> list[Command]:
+    return _Reader(text, names, temp_output).read()
 
 
 def _split_string(text: str) -> list[str]:
@@ -619,7 +630,9 @@ def _split_string(text: str) -> list[str]:
     return words if word is None else [*words, word]
 
 
-def _unwrap(words: list[str], folder: str = "") -> tuple[list[str], str, bool, bool]:
+def _unwrap(
+    words: list[str], folder: str = "", *, seen: set[str] | None = None
+) -> tuple[list[str], str, bool, bool]:
     """A command without its wrappers, the folder it runs in when the shell is in ``folder``, and
     whether the shell can run it itself, and whether that depends on the shell's wrappers.
 
@@ -627,7 +640,13 @@ def _unwrap(words: list[str], folder: str = "") -> tuple[list[str], str, bool, b
     """
     in_shell = True  # Whether the shell runs the command itself, whatever wrappers follow.
     uncertain = False
-    while words and (name := os.path.basename(words[0])) in _WRAPPERS:
+    while words and (
+        (name := os.path.basename(words[0])) in _WRAPPERS
+        or seen is not None
+        and name in _PUBLISH_WRAPPER_VALUES
+    ):
+        if seen is not None:
+            seen.add(name)
         keeps = _IN_SHELL.get(words[0])  # By the full word: /usr/bin/command is a program.
         in_shell = in_shell and keeps is not None
         uncertain = uncertain or words[0] == "command"
@@ -639,17 +658,22 @@ def _unwrap(words: list[str], folder: str = "") -> tuple[list[str], str, bool, b
                 given = text["short"] or (text["long"] or "")[1:]
                 size = 1 if text["short"] or text["long"] is not None else 2
                 given = given if size == 1 else "".join(words[1:2])
+                if seen is not None:
+                    seen.add("env -S")
                 # The new words can hold options of ``env`` too.
                 words = _split_string(given) + words[size:]
                 continue
-            size = 2 if words[0] in _WRAPPER_VALUES.get(name, ()) else 1
+            takes_value = words[0] in _WRAPPER_VALUES.get(name, ()) or (
+                seen is not None and words[0] in _PUBLISH_WRAPPER_VALUES.get(name, ())
+            )
+            size = 2 if takes_value else 1
             if name == "env" and (into := _ENV_FOLDER.fullmatch(words[0])):
                 to = into["short"] or (into["long"] or "")[1:]
                 if not into["short"] and into["long"] is None:
                     to, size = "".join(words[1:2]), 2
                 # The last one counts. An unknown folder may be anywhere, not only below this one.
                 folder = to if to.startswith(UNKNOWN) else os.path.join(start, to)
-            ends = keeps and words[0] == "--"
+            ends = (keeps or seen is not None) and words[0] == "--"
             words = words[size:]
             if ends:
                 break  # The next word is the command, even when it looks like an option.
