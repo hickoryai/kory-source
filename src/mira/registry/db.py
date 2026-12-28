@@ -15,8 +15,8 @@ import re
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator
-from contextlib import closing, contextmanager, suppress
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, closing, contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -716,6 +716,30 @@ class RegistryDB:
         finally:
             self._checkin_reader(reader, healthy and pooled)
 
+    def share_snapshot(self) -> Callable[[], AbstractContextManager[RegistryDB]] | None:
+        """A way for another thread to read what this snapshot transaction sees.
+
+        PostgreSQL only. Call it on the connection's own thread, inside
+        ``transaction(snapshot=True)``. What it returns opens a second pooled read
+        connection in the same snapshot, with the same deadline. That has to begin
+        while this transaction is open. Returns None if this database user may not share
+        one: to try would fail, and end this transaction.
+        """
+        [(allowed,)] = self.execute(
+            "SELECT has_function_privilege('pg_export_snapshot()', 'EXECUTE')"
+        )
+        if not allowed:
+            return None
+        [(name,)] = self.execute("SELECT pg_export_snapshot()")
+        pool, deadline = self.wording_cache_key or self, self.search_deadline
+
+        @contextmanager
+        def beside() -> Iterator[RegistryDB]:
+            with pool.reader(deadline=deadline) as other, other.transaction(snapshot=str(name)):
+                yield other
+
+        return beside
+
     def _checkout_reader(self, deadline: float | None, *, pooled: bool) -> RegistryDB:
         search_limited = deadline is not None
         while True:
@@ -853,10 +877,11 @@ class RegistryDB:
             return [tuple(r) for r in cur.fetchall()], cur.rowcount
 
     @contextmanager
-    def transaction(self, *, snapshot: bool = False, bounded: bool = True) -> Iterator[None]:
+    def transaction(self, *, snapshot: bool | str = False, bounded: bool = True) -> Iterator[None]:
         """Run the enclosed statements atomically. Nested calls join the outer one.
 
-        A snapshot transaction uses one consistent view for reads.
+        A snapshot transaction uses one consistent view for reads. A name is that of
+        a snapshot another connection shares (``share_snapshot``).
         Holds the connection lock for the whole block, so other threads wait.
         A server socket that is already dead reconnects once before any
         statement runs. A failure after that still raises. On MySQL, locks
@@ -877,7 +902,7 @@ class RegistryDB:
                 return
             if self.server:
                 with self._server_transaction(snapshot=snapshot, bounded=bounded):
-                    self._depth, self._snapshot = 1, snapshot
+                    self._depth, self._snapshot = 1, bool(snapshot)
                     try:
                         yield
                     finally:
@@ -887,7 +912,7 @@ class RegistryDB:
                 self._begin_sqlite_save(self._save)
             else:
                 self._conn.execute("BEGIN" if snapshot else "BEGIN IMMEDIATE")
-            self._depth, self._snapshot = 1, snapshot
+            self._depth, self._snapshot = 1, bool(snapshot)
             try:
                 yield
                 self._claim_commit()
@@ -968,7 +993,7 @@ class RegistryDB:
             save.confirm()
 
     @contextmanager
-    def _server_transaction(self, *, snapshot: bool, bounded: bool) -> Iterator[None]:
+    def _server_transaction(self, *, snapshot: bool | str, bounded: bool) -> Iterator[None]:
         """Enter one Postgres or MySQL transaction.
 
         The server can close an idle socket. The next ``transaction()`` then
@@ -986,7 +1011,7 @@ class RegistryDB:
                 if self._discarded:
                     self._reconnect()
                 txn = (
-                    self._conn.transaction(snapshot=snapshot)
+                    self._conn.transaction(snapshot=bool(snapshot))
                     if self.mysql
                     else self._conn.transaction()
                 )
@@ -995,6 +1020,10 @@ class RegistryDB:
                         self._conn.execute(
                             "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
                         )
+                        if isinstance(snapshot, str):
+                            # The statement takes no parameters.
+                            name = snapshot.replace("'", "''")
+                            self._conn.execute(f"SET TRANSACTION SNAPSHOT '{name}'")
                     if bounded and not snapshot:
                         self._start_hold()
                     elif not snapshot and self.postgres:

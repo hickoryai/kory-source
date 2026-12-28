@@ -233,6 +233,52 @@ def test_the_count_and_the_stale_test_read_only_their_indexes(reg, disabled, mon
             assert f"Index Only Scan using registry_decisions_{index}" in plan, plan
 
 
+@pytest.mark.parametrize("reg", BACKENDS, indirect=True)
+def test_disabled_repositories_hide_the_same_records_with_one_test_for_the_rest(reg, monkeypatch):
+    """HAI-16745: a wide count tested every record's repository once for each disabled one."""
+    from mira.core.repository_control import RepositoryKey
+    from mira.registry import repository_scope
+
+    places = [
+        ("repo", "Example/Repo1", "github", "", ""),
+        ("repo", "example/repo1", "gitlab", "", ""),
+        ("repo", "example/repo1", "", "github", "7"),
+        ("repo", "example/repo1", "", "mira_learned_rule", "gitlab/example/repo1/3"),
+        ("repo", "example/repo1", "", "", ""),
+        ("repo", "example/repo2", "forgejo", "", ""),
+        ("repo", "", "", "", ""),
+        ("org", "example/repo1", "", "", ""),
+    ]
+    for i, (scope, repo, platform, system, source_id) in enumerate(places):
+        _add(reg, 100 + i)
+        reg.db.execute(
+            "UPDATE registry_decisions SET scope = ?, repo = ?, repo_platform = ?, "
+            "source_system = ?, source_id = ? WHERE id = ?",
+            (scope, repo, platform, system, source_id, f"dec_{100 + i:012x}"),
+        )
+    names = ("id", "scope", "repo", "repo_platform", "source_system", "source_id")
+    rows = [
+        dict(zip(names, row, strict=True))
+        for row in reg.db.execute(f"SELECT {', '.join(names)} FROM registry_decisions")
+    ]
+    others = {RepositoryKey("github", "example", f"off{i}") for i in range(30)}
+    for keys in (
+        {RepositoryKey("github", "example", "repo1")},
+        {RepositoryKey("gitlab", "example", "repo1"), RepositoryKey("forgejo", "example", "repo2")},
+        {RepositoryKey("github", "example", "repo1"), *others},
+    ):
+        monkeypatch.setattr(repository_scope, "disabled_repositories", lambda keys=keys: keys)
+        where, params = repository_scope.visible_sql()
+        shown = {
+            r[0] for r in reg.db.execute(f"SELECT id FROM registry_decisions WHERE {where}", params)
+        }
+        assert shown == {row["id"] for row in rows if repository_scope.record_visible(row, keys)}
+        assert 0 < len(shown) < len(rows)
+        # The first test alone clears a record of any other repository.
+        first = where.split(" OR ")[1]
+        assert first.count("LOWER(repo)") == 1 and first.count("?") == len(keys)
+
+
 @pytest.mark.parametrize("reg", [b for b in BACKENDS if b.id != "mysql"], indirect=True)
 def test_a_value_too_long_for_an_index_row_stops_no_save_and_no_upgrade(reg, monkeypatch):
     # Random text, which PostgreSQL cannot compress to fit.
