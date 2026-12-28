@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 from types import SimpleNamespace
@@ -140,6 +141,75 @@ def mock_provider(sample_diff_text: str) -> AsyncMock:
 
 
 class TestReviewEngine:
+    @pytest.mark.asyncio
+    async def test_main_timeout_drains_main_and_security_calls(self, mock_llm, monkeypatch):
+        from mira.core import engine as engine_mod
+        from mira.exceptions import ReviewTurnTimeout
+
+        timed_out = asyncio.Event()
+        active = asyncio.Event()
+        finish_chunk, finish_security = asyncio.Event(), asyncio.Event()
+        chunk_finished, security_finished = asyncio.Event(), asyncio.Event()
+        timeout = ReviewTurnTimeout("kory_timeout", seconds=1)
+
+        async def review(messages):
+            path = messages[0]["content"]
+            if path == "src/a.py":
+                await active.wait()
+                timed_out.set()
+                raise timeout
+            assert path == "src/b.py"
+            active.set()
+            await finish_chunk.wait()
+            chunk_finished.set()
+            return '{"comments":[]}'
+
+        async def security(*args, **kwargs):
+            await finish_security.wait()
+            security_finished.set()
+            return []
+
+        monkeypatch.setattr(
+            engine_mod,
+            "chunk_files",
+            lambda files, *args, **kwargs: [SimpleNamespace(files=[file]) for file in files],
+        )
+        monkeypatch.setattr(
+            engine_mod,
+            "build_review_prompt",
+            lambda *, files, **kwargs: [{"role": "user", "content": files[0].path}],
+        )
+        monkeypatch.setattr(engine_mod, "security_review_pass", security)
+        mock_llm.review.side_effect = review
+        config = MiraConfig()
+        config.review.security_pass = True
+        config.review.max_concurrent_chunks = 2
+        engine = ReviewEngine(config=config, llm=mock_llm)
+
+        third_diff = """diff --git a/src/c.py b/src/c.py
+index 0000005..0000006 100644
+--- a/src/c.py
++++ b/src/c.py
+@@ -1 +1 @@
+-value = 0
++value = 1
+"""
+        task = asyncio.create_task(engine.review_diff(_TWO_FILE_DIFF + third_diff))
+        try:
+            await asyncio.wait_for(timed_out.wait(), timeout=2)
+            assert not task.done()
+            finish_chunk.set()
+            await asyncio.wait_for(chunk_finished.wait(), timeout=2)
+            assert not task.done()
+        finally:
+            finish_chunk.set()
+            finish_security.set()
+        with pytest.raises(ReviewTurnTimeout) as error:
+            await asyncio.wait_for(task, timeout=2)
+        assert error.value is timeout
+        assert security_finished.is_set()
+        assert mock_llm.review.await_count == 2
+
     @pytest.mark.asyncio
     async def test_repository_findings_share_delta_and_status_guards(
         self, mock_llm, mock_provider, sample_diff_text, monkeypatch
@@ -2583,6 +2653,60 @@ class TestAgenticSecurityPass(TestAgenticToolsOnIndexedRepos):
         main_llm.complete_with_tools.assert_called_once()
         assert len(out) == 1
         assert out[0].source_pass == "security"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sibling_error", [False, True])
+    async def test_security_timeout_drains_active_chunks_before_propagating(
+        self, monkeypatch, sibling_error
+    ):
+        from mira.core import passes
+        from mira.exceptions import ReviewTurnTimeout
+
+        active_paths = ["timeout.py", "active.py"]
+        if sibling_error:
+            active_paths.append("error.py")
+        files = [_empty_filediff(path) for path in [*active_paths, "queued.py"]]
+        config = MiraConfig()
+        config.review.max_concurrent_chunks = len(active_paths)
+        monkeypatch.setattr(passes, "load_config", lambda: config)
+        monkeypatch.setattr(
+            "mira.core.chunker.chunk_files",
+            lambda *args, **kwargs: [SimpleNamespace(files=[file]) for file in files],
+        )
+        active = asyncio.Event()
+        timed_out = asyncio.Event()
+        finish_active = asyncio.Event()
+        finished = asyncio.Event()
+        called = []
+
+        async def scan(_sec_llm, _fallback_llm, chunk, _title, **_kwargs):
+            path = chunk[0].path
+            called.append(path)
+            if path == "timeout.py":
+                await active.wait()
+                timed_out.set()
+                raise ReviewTurnTimeout("kory_timeout", seconds=1)
+            if path == "error.py":
+                await timed_out.wait()
+                raise RuntimeError("executor failed")
+            active.set()
+            await finish_active.wait()
+            finished.set()
+            return []
+
+        monkeypatch.setattr(passes, "_security_scan_once", scan)
+        llm = MagicMock(spec=LLMProvider)
+        task = asyncio.create_task(passes.security_review_pass(llm, files, files, security_llm=llm))
+        try:
+            await asyncio.wait_for(timed_out.wait(), timeout=2)
+            assert not task.done()
+        finally:
+            finish_active.set()
+        with pytest.raises(ReviewTurnTimeout) as error:
+            await asyncio.wait_for(task, timeout=2)
+        assert error.value.code == "kory_timeout"
+        assert finished.is_set()
+        assert called == active_paths
 
 
 class TestReviewProgressMerge:
