@@ -145,8 +145,8 @@ class Found(NamedTuple):
     # hold for the whole snapshot that the search reads.
     copy: Copy
     changed: frozenset[str]
-    # Those of ``ids`` that were counted in the copy, by their number in it.
-    numbers: dict[int, str]
+    # Those of ``ids`` that were counted in the copy, with their number in it.
+    numbers: dict[str, int]
 
     def cost(self, stems: Sequence[str], count: int) -> int:
         """What ``words`` costs for ``count`` decisions. A search may spend ``MAX_READ``."""
@@ -161,10 +161,11 @@ class Found(NamedTuple):
         ``cost`` first.
         """
         wanted = set(ids) - self.changed
-        known = {n: i for n, i in self.numbers.items() if i in wanted}
+        known = {self.numbers[i]: i for i in wanted if i in self.numbers}
         # A second, wider search in the database finds others.
         known |= self.copy._numbers(wanted.difference(known.values()))
-        return self.copy._words_of(stems, known, check)
+        # With none to look for, going through the words would find nothing.
+        return self.copy._words_of(stems, known, check) if known else {}
 
 
 class Copy:
@@ -309,7 +310,7 @@ class Copy:
             fresh.setdefault(count, []).append(object_id)
         ids: list[str] = []
         hits: list[int] = []
-        numbers: dict[int, str] = {}
+        numbers: dict[str, int] = {}
         counted = 0
         for count in sorted((groups.keys() | fresh.keys()) - {0}, reverse=True):
             held = groups.get(count, 0)
@@ -320,8 +321,8 @@ class Copy:
                 return None
             check()
             ids += fresh.get(count, ())
-            here = {n: self._id(n).decode() for n in _bits(held)}
-            ids += here.values()
+            here = {self._id(n).decode(): n for n in _bits(held)}
+            ids += here
             numbers |= here
             hits += [count] * (len(ids) - len(hits))
         return Found(ids, hits, counted, self, frozenset(changed), numbers)
