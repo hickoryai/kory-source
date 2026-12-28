@@ -912,7 +912,7 @@ class _StepState:
         self.certain = _Folders(cwd)
         self.pasts: dict[tuple[int, ...], tuple[str, tuple[str, ...]]] = {(): (UNKNOWN, ())}
         self.starts: dict[tuple[int, ...], dict[Command, str]] = {}
-        self.iterations: dict[object, tuple[int, tuple]] = {}
+        self.iterations: dict[object, tuple[int, frozenset[tuple]]] = {}
         self.loop_status: dict[object, bool | None] = {}
         self.loop_places: set[tuple[int, ...]] = set()
         self.break_loop: object | None = None
@@ -945,7 +945,7 @@ class _StepState:
         state.active_subshells = self.active_subshells.copy()
         return state
 
-    def key(self, *, convergence: bool = False) -> tuple:
+    def key(self, *, convergence: bool = False, ignore_iteration: object | None = None) -> tuple:
         if convergence:
             folders = {group: _loop_path(path) for group, path in self.folders.items()}
             pasts = {
@@ -973,7 +973,11 @@ class _StepState:
             frozenset(
                 (group, frozenset(entries.items())) for group, entries in starts.items() if entries
             ),
-            frozenset((branch, count) for branch, (count, _) in self.iterations.items())
+            frozenset(
+                (branch, count)
+                for branch, (count, _) in self.iterations.items()
+                if branch is not ignore_iteration
+            )
             if convergence
             else frozenset(self.iterations.items()),
             frozenset(self.loop_status.items()),
@@ -998,8 +1002,12 @@ class _StepState:
         )
 
     def close(
-        self, command: Command, skipped: bool, repeat: list[tuple[_Loop, _StepState]] | None
+        self,
+        command: Command,
+        skipped: bool,
+        repeat: list[tuple[_Loop, _StepState, _StepState | None]] | None,
     ) -> bool:
+        needs_repeat = False
         for end in command.compound_ends:
             if skipped and not end.subshell:
                 continue
@@ -1020,7 +1028,7 @@ class _StepState:
             body_skipped = self.block_status.pop(end.branch, None) is False
             loop = end.loop
             if loop:
-                completed, previous_state = self.iterations.pop(loop.branch, (0, ()))
+                completed, previous_states = self.iterations.pop(loop.branch, (0, frozenset()))
                 completed += 1
                 previous_status = self.loop_status.pop(loop.branch, True)
                 if body_skipped:
@@ -1032,17 +1040,13 @@ class _StepState:
                     can_repeat = loop.count is None or completed < loop.count
                     if loop.kind == "select" and command.input == "/dev/null":
                         can_repeat = False
-                    signature = (
-                        self.key(convergence=True) if can_repeat and loop.count is not None else ()
-                    )
-                    if can_repeat and (loop.count is None or signature != previous_state):
-                        next_iteration = self if loop.count is not None else self.fork()
+                    if can_repeat:
+                        next_iteration = self.fork()
                         if loop.count is not None:
-                            next_iteration.iterations[loop.branch] = completed, signature
+                            next_iteration.iterations[loop.branch] = completed, previous_states
+                            needs_repeat = True
                         next_iteration.loop_status[loop.branch] = status
-                        repeat.append((loop, next_iteration))
-                        if next_iteration is self:
-                            return False
+                        repeat.append((loop, next_iteration, self if needs_repeat else None))
                     if loop.kind == "select":
                         status = None
             elif body_skipped:
@@ -1053,7 +1057,7 @@ class _StepState:
                 self.move_status.pop(owner, None)
             else:
                 self.move_status[owner] = status != end.negated
-        return True
+        return not needs_repeat
 
 
 def steps(text: str, cwd: str, names: dict[str, str] | None = None, depth: int = 0) -> list[Step]:
@@ -1205,6 +1209,7 @@ def _steps(
     for group in sorted(subshells, key=len):
         last_target[group] = max(last_target.get(group, -1), last_target.get(group[:-1], -1))
     loop_members = set()
+    loop_ends: dict[_Loop, int] = {}
     loop_transfers: dict[int, list[tuple[int, _Loop]]] = {}
     if budget:
         for index, command in enumerate(commands):
@@ -1214,6 +1219,7 @@ def _steps(
                     or (keep_end and not end.group)
                     or last_target.get(end.group, -1) >= end.loop.start
                 ):
+                    loop_ends[end.loop] = index
                     last_target[end.group] = max(index, last_target.get(end.group, -1))
                     for member in range(end.loop.start, index + 1):
                         loop_members.add(member)
@@ -1223,6 +1229,14 @@ def _steps(
                             and inner.group == end.group
                         ):
                             loop_transfers.setdefault(member, []).append((index, end.loop))
+    # An inner loop can suspend some states and let others reach an outer
+    # boundary first. Compare complete batches only at innermost boundaries.
+    innermost = set()
+    previous_end = -1
+    for loop, end in loop_ends.items():
+        if previous_end < loop.start:
+            innermost.add(loop)
+        previous_end = end
     # A replay starts inside the already-entered loop. Enclosing short-circuit
     # operands are tested only on entry to the compound command.
     pending: deque[tuple[int, list[_StepState], int]] = deque([(0, [_StepState(cwd, place)], -1)])
@@ -1333,7 +1347,7 @@ def _steps(
                         jumped.block_status.pop(inner.branch, None)
                     if command.words[0] == "break":
                         jumped.break_loop = loop.branch
-        repeat: list[tuple[_Loop, _StepState]] = []
+        repeat: list[tuple[_Loop, _StepState, _StepState | None]] = []
         next_states = [
             state
             for state in successors
@@ -1346,6 +1360,36 @@ def _steps(
         ]
         if budget and stable_directories:
             stable_directories = _keeps_directories(command, names, depth)
+        if budget:
+            batches: dict[_Loop, list[tuple[_StepState, _StepState | None]]] = {}
+            for loop, state, finished in repeat:
+                state.resume_at = 0
+                batches.setdefault(loop, []).append((state, finished))
+            for loop, batch in batches.items():
+                if loop.count is not None and loop in innermost:
+                    current = frozenset(
+                        state.key(convergence=True, ignore_iteration=loop.branch)
+                        for state, _ in batch
+                    )
+                    previous = {state.iterations[loop.branch][1] for state, _ in batch}
+                    if previous == {current}:
+                        next_states.extend(
+                            finished for _, finished in batch if finished is not None
+                        )
+                        continue
+                    for state, _ in batch:
+                        count, _ = state.iterations[loop.branch]
+                        state.iterations[loop.branch] = count, current
+                replay = []
+                for state, _ in batch:
+                    key = loop, state.key(convergence=True), stable_directories
+                    if key in seen_iterations:
+                        continue
+                    seen_iterations.add(key)
+                    budget.fork()
+                    replay.append(state)
+                if replay:
+                    pending.append((loop.start, replay, index))
         if next_states:
             pending.appendleft(
                 (
@@ -1356,17 +1400,6 @@ def _steps(
                     -1,
                 )
             )
-        if budget:
-            replay: dict[int, list[_StepState]] = {}
-            for loop, state in repeat:
-                state.resume_at = 0
-                key = loop, state.key(convergence=True), stable_directories
-                if key in seen_iterations:
-                    continue
-                seen_iterations.add(key)
-                budget.fork()
-                replay.setdefault(loop.start, []).append(state)
-            pending.extend((start, batch, index) for start, batch in replay.items())
     return found, list(ends)
 
 

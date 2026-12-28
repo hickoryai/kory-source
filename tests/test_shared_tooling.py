@@ -1540,6 +1540,56 @@ def test_repeatable_loop_uses_the_directory_analysis_limit(saved_rules, tmp_path
         saved_rules.operations(script, str(tmp_path))
 
 
+def test_counted_loop_convergence_keeps_all_reachable_branches(saved_rules, tmp_path, monkeypatch):
+    parser = sys.modules["shell_commands"]
+    read_step = parser._read_step
+    transitions = {"a": ("a", "b"), "b": ("c",), "c": ("d",), "d": ("d",)}
+
+    def read(
+        command,
+        state,
+        names,
+        depth,
+        budget,
+        inside_eval,
+        literal_moves,
+        directory_used,
+        stable_directories,
+        successors,
+        in_loop,
+    ):
+        steps = read_step(
+            command,
+            state,
+            names,
+            depth,
+            budget,
+            inside_eval,
+            literal_moves,
+            directory_used,
+            stable_directories,
+            successors,
+            in_loop,
+        )
+        if budget is not None and command.words == ["advance"]:
+            start = os.path.basename(state.folders[()])
+            first, *others = transitions[start]
+            for folder in others:
+                budget.fork()
+                alternate = state.fork()
+                alternate.folders[()] = str(tmp_path / folder)
+                successors.append(alternate)
+            state.folders[()] = str(tmp_path / first)
+        return steps
+
+    monkeypatch.setattr(parser, "_read_step", read)
+    script = "for item in a b c d; do advance; done; : > notes.txt"
+    assert {
+        os.path.basename(folder)
+        for _, _, folder in saved_rules.operations(script, str(tmp_path / "a"))
+    } == set(transitions)
+
+
 def test_stationary_counted_loops_converge(saved_rules, tmp_path):
     words = " ".join(map(str, range(12)))
     script = f'for a in {words}; do for b in {words}; do echo "$a$b"; done; done; : > notes.txt'
