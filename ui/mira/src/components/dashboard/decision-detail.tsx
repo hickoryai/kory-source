@@ -334,6 +334,8 @@ export function DecisionDetail({
 
       {obj.can_set_scope && (
         <ScopeControl
+          // An unsaved choice belongs to this decision and this saved scope only.
+          key={`${obj.id}:${obj.scope}`}
           obj={obj}
           busy={busy}
           onSave={(scope) =>

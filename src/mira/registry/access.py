@@ -557,7 +557,9 @@ def comparable_sql(obj: Mapping[str, Any], alias: str = "") -> tuple[str, list[A
 def comparable(other: Mapping[str, Any], obj: Mapping[str, Any]) -> bool:
     """The Python form of ``comparable_sql``: whether ``other`` may be held against ``obj``."""
     return not is_personal(other) or (
-        is_personal(obj) and other.get("scope_owner") == obj.get("scope_owner")
+        is_personal(obj)
+        and bool(obj.get("scope_owner"))
+        and other.get("scope_owner") == obj.get("scope_owner")
     )
 
 

@@ -52,6 +52,12 @@ an owner, and a token that names nobody is refused.
   written for both a Personal decision and a shared one. When a scope is
   corrected later, evidence for several decisions is Personal while any of them
   is. If those belong to two people, only admins on the dashboard read it.
+- A source text it came from, such as a chat transcript, is private with it: the
+  text and its payload open only for someone who may read every Personal decision
+  linked to that source. So when a shared decision came from the same source, other
+  people lose the source text behind it, and its link in the evidence list. The
+  shared decision keeps its title, summary and quote, and an approval stays proven.
+  There is no shortened version of the text.
 - Its conflict check reads shared decisions and its owner's own. A shared
   decision is never checked against a Personal one, and never shows a conflict
   with one.

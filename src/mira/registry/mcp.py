@@ -230,7 +230,8 @@ TOOLS = [
             "scope": {
                 "type": "string",
                 "enum": ["repo", "org", "personal"],
-                "description": "Who it is for. Only the person and admins read a personal one.",
+                "description": "Who it is for. A personal one is read by its owner, "
+                "their own agents, and admins signed in to the page.",
             },
             "repo": {"type": "string", "description": "owner/name of the branch's repository."},
             "session": _STR,

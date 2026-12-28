@@ -24,7 +24,7 @@ from mira.registry.db import RegistryDB
 from mira.registry.mcp import TOOLS
 from mira.registry.model import Forbidden, NotFound, RegistryError
 from mira.registry.pair_comparisons import get_pair_comparisons, save_pair_comparison
-from mira.registry.provenance import ProvenanceStore
+from mira.registry.provenance import ProvenanceStore, SourceRevision
 from mira.registry.service import Registry
 from tests import registry_policy as rp
 from tests import test_decision_wording as dw
@@ -391,6 +391,128 @@ def test_evidence_that_began_in_a_personal_decision_is_not_opened_by_a_shared_li
     url = f"/api/registry/evidence/{evidence_id}"
     assert rest(client, "GET", url, None).status_code == 404
     assert rest(client, "GET", url, None, OWNER).status_code == 200
+
+
+@pytest.mark.parametrize("linked_by", ["quote", "attribution", "earlier id"])
+def test_a_source_text_behind_a_personal_decision_is_not_opened_by_a_shared_one(world, linked_by):
+    """One transcript states a shared and a Personal decision. Nobody else reads the transcript."""
+    from mira.registry.attribution import Attribution
+
+    reg, client = world["reg"], client_of(world["reg"])
+    store = ProvenanceStore(reg)
+    corpus = rp.CORPUS_TAG
+    said, private = "Close the shop at nine.", f"Open mine with the {MARK}."
+    source = SourceRevision(
+        "github", "github_issue_comment", "c-1", f"{said} {private}", payload={"note": private}
+    )
+    evidence_id, _ = store.record_revision(source, corpus=corpus)
+
+    def quote(object_id: str, text: str) -> None:
+        start = source.original_text.index(text)
+        store.add_decision_evidence(
+            object_id,
+            evidence_id,
+            role="statement",
+            quote=text,
+            start=start,
+            end=start + len(text),
+            corpus_id=corpus[0],
+        )
+
+    shared = put(reg, said, SECOND)["id"]
+    quote(shared, said)
+    url, bundle = (
+        f"/api/registry/evidence/{evidence_id}",
+        f"/api/registry/objects/{shared}/evidence",
+    )
+    before = rest(client, "GET", bundle, None).json()
+    assert private in rest(client, "GET", url, None).json()["original_text"]
+    assert [r["evidence_id"] for r in before["revisions"]] == [evidence_id]
+
+    oid = put(reg, "Mine", scope="personal")["id"]
+    if linked_by == "quote":
+        quote(oid, private)
+    else:
+        named = oid
+        if linked_by == "earlier id":
+            named = "reg_" + oid.removeprefix("dec_")
+            reg.db.execute(
+                "INSERT INTO registry_id_aliases (old_id, new_id, kind) VALUES (?, ?, 'decision')",
+                (named, oid),
+            )
+        store.record_attributions(
+            [Attribution("approver", evidence_id, named, 1)], corpus_id=corpus[0]
+        )
+
+    assert rest(client, "GET", url, None).status_code == 404
+    after = rest(client, "GET", bundle, None).json()
+    # The shared decision keeps its own quote and everything else it had.
+    assert after == {**before, "revisions": []}
+    assert [q["quote"] for q in after["quotes"]] == [said]
+    assert rest(client, "GET", f"/api/registry/objects/{shared}", None).status_code == 200
+    asked = {"question": "Why close the shop at nine?", "decision_id": shared}
+    for name, args in (
+        ("ask_source_question", asked),
+        ("get_decision_chain", {"id": shared}),
+        ("get_live_decisions", {"ids": [shared]}),
+    ):
+        assert MARK not in json.dumps(
+            dw._tool(client, dw._token(OTHER, sub=rp.READER_SUB), name, args)
+        )
+
+    # Its owner, their agent and an admin on the page read it as before.
+    for who, admin in ((OWNER, False), ("boss@example.com", True)):
+        assert private in rest(client, "GET", url, None, who, admin).json()["original_text"]
+        read = rest(client, "GET", bundle, None, who, admin).json()
+        assert [r["evidence_id"] for r in read["revisions"]] == [evidence_id]
+
+    def agent_of(person: str) -> Actor:
+        return Actor("agent", rp.READER_SUB, "model-x", owner=person)
+
+    assert store.source_revision(evidence_id, context_for_actor(agent_of(OWNER)))
+    with pytest.raises(NotFound):
+        store.source_revision(evidence_id, context_for_actor(agent_of("boss@example.com")))
+
+
+def test_an_approval_of_a_shared_and_a_personal_decision_still_proves_the_shared_one(world):
+    """Its receipt holds no text, so the shared decision's answer does not change."""
+    from mira.registry.attribution import Attribution
+
+    reg = world["reg"]
+    store = ProvenanceStore(reg)
+    evidence_id, _ = store.record_revision(
+        SourceRevision("registry", "owner_message", "sess-1#9", f"Yes to both. {MARK}"),
+        corpus=("", ""),
+    )
+    shared, oid = put(reg, "Ours")["id"], put(reg, "Mine", scope="personal")["id"]
+    store.record_attributions(
+        [Attribution("approver", evidence_id, i, 1) for i in (shared, oid)], corpus_id=""
+    )
+    facts = store.source_facts(evidence_id, theirs())
+    assert facts["source_type"] == "owner_message"
+    assert MARK not in json.dumps(facts)
+    with pytest.raises(NotFound):
+        store.source_revision(evidence_id, theirs())
+
+
+def test_two_personal_records_with_no_owner_are_not_one_persons(world):
+    """The Python rule and the SQL rule agree, also for a record that names no owner."""
+    reg = world["reg"]
+    oid = put(reg, "Mine", scope="personal")["id"]
+    for owner, same in ((OWNER, True), ("", False)):
+        reg.db.execute("UPDATE registry_decisions SET scope_owner = ? WHERE id = ?", (owner, oid))
+        obj = {"scope": "personal", "scope_owner": owner}
+        where, params = access.comparable_sql(obj)
+        found = reg.db.execute(
+            f"SELECT 1 FROM registry_decisions WHERE id = ? AND {where}", (oid, *params)
+        )
+        assert bool(found) is access.comparable(reg.get(oid), obj) is same
+
+
+def test_the_decision_tool_says_who_reads_a_personal_decision():
+    [tool] = [t for t in TOOLS if t["name"] == "put_decision"]
+    said = tool["inputSchema"]["properties"]["scope"]["description"]
+    assert "their own agents" in said and "admins signed in to the page" in said
 
 
 def test_a_quote_that_approved_a_personal_change_is_private(world):

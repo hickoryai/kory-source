@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from mira.registry import access as _access
+from mira.registry import tables
 from mira.registry.access import AccessContext, CorpusPolicy
 from mira.registry.attribution import Attribution, normalize_model
 from mira.registry.authority import AUTHORITY_POLICY_VERSION
@@ -701,6 +702,8 @@ class ProvenanceStore:
         cited = {
             i: list(dict.fromkeys(q["evidence_id"] for q in rows)) for i, rows in quotes.items()
         }
+        # A decision keeps its own quote when the text it came from is private.
+        private = self._private_texts(revisions.values(), access)
         attributions = self._attributions_of(cited, access)
         anchors = self._rows_of(
             "registry_anchor_evidence",
@@ -715,7 +718,7 @@ class ProvenanceStore:
                 "legacy": not quotes[obj["id"]],
                 "legacy_projection": None if quotes[obj["id"]] else self.legacy_projection(obj),
                 "quotes": quotes[obj["id"]],
-                "revisions": [revisions[e] for e in cited[obj["id"]]],
+                "revisions": [revisions[e] for e in cited[obj["id"]] if e not in private],
                 "attributions": attributions[obj["id"]],
                 "anchors": anchors[obj["id"]],
             }
@@ -748,7 +751,10 @@ class ProvenanceStore:
     def _source_revisions(
         self, evidence_ids: Iterable[str], access: AccessContext | None
     ) -> dict[str, dict]:
-        """``source_revision`` of many ids; the ones the caller may not read are left out."""
+        """The stored revisions of many ids whose corpus and repository the caller may read.
+
+        They hold the whole text. ``_private_texts`` names those this caller may not read.
+        """
         ids = list(dict.fromkeys(evidence_ids))
         out: dict[str, dict] = {}
         for start in range(0, len(ids), _IN_BATCH):
@@ -958,6 +964,23 @@ class ProvenanceStore:
         return out
 
     def source_revision(self, evidence_id: str, access: AccessContext | None) -> dict:
+        """One source with its whole text, unless a Personal decision hidden from the caller
+        is linked to it. A shared decision on the same source does not open it."""
+        rev = self.revision(evidence_id)
+        if (
+            rev is None
+            or not self._revision_readable(rev, access)
+            or self._private_texts([rev], access)
+        ):
+            raise NotFound(f"no source evidence {evidence_id}")
+        return rev
+
+    def source_facts(self, evidence_id: str, access: AccessContext | None) -> dict:
+        """What kind of source this is, and when: never its text or payload.
+
+        A shared decision's approval is proven with it, so a Personal decision that the
+        same words approved does not change that decision's answer.
+        """
         rev = self.revision(evidence_id)
         if (
             rev is None
@@ -965,7 +988,52 @@ class ProvenanceStore:
             or self._only_of_hidden_personal(rev, access)
         ):
             raise NotFound(f"no source evidence {evidence_id}")
-        return rev
+        return {k: rev[k] for k in ("evidence_id", "source_type", "source_labels", "observed_at")}
+
+    def _private_texts(self, revs: Iterable[dict], access: AccessContext | None) -> set[str]:
+        """The ids of those ``revs`` that a Personal decision ``access`` does not read is
+        linked to, or that began in one."""
+        links: list[tuple[str, str]] = []
+        ids = []
+        for rev in revs:
+            ids.append(rev["evidence_id"])
+            if rev["source_system"] == "registry":
+                links.append((rev["evidence_id"], str(rev["source_id"]).partition(":")[0]))
+        for start in range(0, len(ids), _IN_BATCH):
+            batch = ids[start : start + _IN_BATCH]
+            marks = ", ".join("?" for _ in batch)
+            for table in ("registry_attributions", "registry_decision_evidence"):
+                links += self.db.execute(
+                    f"SELECT DISTINCT evidence_id, object_id FROM {table} "
+                    f"WHERE evidence_id IN ({marks}) AND object_id <> ''",
+                    batch,
+                )
+        hidden = self._hidden_personal({oid for _, oid in links}, access)
+        return {evidence_id for evidence_id, oid in links if oid in hidden}
+
+    def _hidden_personal(self, object_ids: set[str], access: AccessContext | None) -> set[str]:
+        """Those of ``object_ids``, earlier ids too, that are Personal and not ``access``'s.
+
+        Reads ids only: one transcript can be linked to very many decisions.
+        """
+        own, params = _access.personal_sql(access)
+        ordered = sorted(object_ids - {""})
+        out: set[str] = set()
+        for start in range(0, len(ordered), _IN_BATCH):
+            batch = ordered[start : start + _IN_BATCH]
+            marks = ", ".join("?" for _ in batch)
+            for kind in ("decision", "verification_evidence"):
+                private = f"SELECT id FROM {tables.table(kind)} WHERE NOT ({own})"
+                out |= {
+                    row[0]
+                    for row in self.db.execute(
+                        f"{private} AND id IN ({marks}) UNION "
+                        f"SELECT old_id FROM {tables.ALIASES} WHERE old_id IN ({marks}) "
+                        f"AND new_id IN ({private})",
+                        [*params, *batch, *batch, *params],
+                    )
+                }
+        return out
 
     def _only_of_hidden_personal(self, rev: dict, access: AccessContext | None) -> bool:
         """Whether a revision began in somebody else's Personal decision, or is about one

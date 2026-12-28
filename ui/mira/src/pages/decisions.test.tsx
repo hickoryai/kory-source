@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { processMapApi, type MapSummary } from "@/lib/api/process-map"
 import { registryApi, type DecisionJob, type RegistryObject } from "@/lib/api/registry"
 
+import { DecisionDetail } from "@/components/dashboard/decision-detail"
+
 import { DecisionsPage } from "./decisions"
 
 const account = vi.hoisted(() => ({ id: 1 }))
@@ -194,6 +196,36 @@ describe("Decision scope", () => {
     fireEvent.click(save)
     await waitFor(() => expect(setScope).toHaveBeenCalledWith("dec_1", "org"))
     await waitFor(() => expect(decisions.mock.calls.length).toBeGreaterThan(reads))
+  })
+
+  it("forgets an unsaved choice when another decision or a new saved scope is shown", async () => {
+    // The row's own fields keep the control on screen while the next record loads.
+    const may = (row: RegistryObject) => ({ ...row, can_set_scope: true }) as RegistryObject
+    const [mine, ours] = DECISIONS.map(may)
+    const detail = vi.spyOn(registryApi, "detail").mockResolvedValue(mine as never)
+    vi.spyOn(registryApi, "chain").mockResolvedValue([])
+    const panel = (obj: RegistryObject) => (
+      <MemoryRouter>
+        <DecisionDetail objectId={obj.id} preview={{ userId: 1, obj }} isAdmin onChanged={() => {}} />
+      </MemoryRouter>
+    )
+    const { rerender } = render(panel(mine))
+    await screen.findByText("Not anchored to code yet.")
+    await choose("Decision scope", "Organization")
+    expect(screen.getByRole("button", { name: "Change scope" })).toHaveProperty("disabled", false)
+
+    const other = { ...mine, id: "dec_3" }
+    detail.mockResolvedValue(other as never)
+    rerender(panel(other))
+    expect(screen.getByLabelText("Decision scope").textContent).toBe("Personal")
+    expect(screen.getByRole("button", { name: "Change scope" })).toHaveProperty("disabled", true)
+
+    // The record arrives with another saved scope than the row showed.
+    detail.mockResolvedValue({ ...ours, id: "dec_4" } as never)
+    rerender(panel({ ...mine, id: "dec_4" }))
+    await screen.findByText("Not anchored to code yet.")
+    expect(screen.getByLabelText("Decision scope").textContent).toBe("Organization")
+    expect(screen.getByRole("button", { name: "Change scope" })).toHaveProperty("disabled", true)
   })
 
   it("does not offer Repository for a decision with no repository", async () => {
