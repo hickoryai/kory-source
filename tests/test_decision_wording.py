@@ -1446,7 +1446,7 @@ def test_a_cut_title_adds_no_second_scrub_of_a_text(world, monkeypatch):
     calls = []
     spans = wording._hidden_spans
     monkeypatch.setattr(
-        wording, "_hidden_spans", lambda text, *a: calls.append(text) or spans(text, *a)
+        wording, "_hidden_spans", lambda text, **k: calls.append(text) or spans(text, **k)
     )
     present(reg.db, [dict(reg.get(oid))], Viewer(frozenset({OTHER})))
     assert sorted(filter(None, calls)) == sorted([title, NOTE])
@@ -1484,7 +1484,7 @@ def test_each_written_plain_field_is_scrubbed_once(world, monkeypatch):
     calls = []
     spans = wording._hidden_spans
     monkeypatch.setattr(
-        wording, "_hidden_spans", lambda text, *a: calls.append(text) or spans(text, *a)
+        wording, "_hidden_spans", lambda text, **k: calls.append(text) or spans(text, **k)
     )
     [seen] = present(reg.db, [dict(reg.get(oid))], Viewer(frozenset({OTHER})))
     assert [calls.count(text) for text in ("Release rule", TYPED)] == [1, 1]
@@ -1524,6 +1524,10 @@ def test_texts_linked_to_a_record_are_split_into_runs_once(monkeypatch):
     titles, texts = _redactor().searchable(info)
     assert "harbor" not in " ".join([*titles, *texts]) and HIDDEN in texts[0]
     assert sorted(split) == sorted(text for text, _ in info.hidden)
+
+
+def test_hidden_texts_may_be_the_keys_of_a_mapping():
+    assert scrub("alpha beta gamma", {"alpha beta gamma": None}) == HIDDEN
 
 
 def test_runs_kept_for_one_record_or_text_never_serve_another():

@@ -205,14 +205,16 @@ def _holds(known: set[tuple[str, ...]] | HandRuns, runs: Iterable[tuple[str, ...
 
 def _hidden_spans(
     text: str,
-    hidden: Iterable[str] | Grams = (),
+    hidden: Iterable[str] = (),
     index: Grams | HandRuns | None = None,
     *,
+    hidden_grams: Grams | None = None,
     include_unattributed_quotes: bool = True,
 ) -> Spans:
     """The parts of ``text`` that ``scrub`` hides, in order and not overlapping.
 
-    ``hidden`` may be given as its ``grams_of``, to look for it in several texts.
+    ``hidden_grams`` is the ``grams_of`` the hidden texts, for a caller that looks
+    for them in several texts. It takes the place of ``hidden``.
     """
     if not text.strip():
         return []
@@ -228,7 +230,7 @@ def _hidden_spans(
     norms = _norms(text)
     # The record's own hidden texts and the corpus index are looked up side by
     # side: copying the corpus index into a union per call costs its whole size.
-    own = hidden if isinstance(hidden, dict) else grams_of(hidden)
+    own = grams_of(hidden) if hidden_grams is None else hidden_grams
     lookups = [*own.items(), *(index or {}).items()]
     if lookups and any(_holds(known, _runs_of(norms, n)) for n, known in lookups):
         tokens = _tokens(text)
@@ -1406,7 +1408,9 @@ class Redactor:
         if not isinstance(text, str):
             return text
         grams = self._grams_of(info, hidden)
-        return _mask(text, _hidden_spans(text, grams, include_unattributed_quotes=False))
+        return _mask(
+            text, _hidden_spans(text, hidden_grams=grams, include_unattributed_quotes=False)
+        )
 
     def _signed_title_spans(self, info: _Info, title: str, *texts: str) -> Spans:
         hidden = self._hidden_signed_quotes(info)
@@ -1416,7 +1420,7 @@ class Redactor:
         return _title_spans(
             title,
             (info.summary, info.body, *texts, *hidden),
-            lambda item: _hidden_spans(item, grams, include_unattributed_quotes=False),
+            lambda item: _hidden_spans(item, hidden_grams=grams, include_unattributed_quotes=False),
         )
 
     def _signed_title(self, info: _Info, title: Any, *texts: str) -> Any:
@@ -1427,8 +1431,8 @@ class Redactor:
             return title
         spans += _hidden_spans(
             title,
-            self._grams_of(info, self._hidden(info)),
-            self.index,
+            index=self.index,
+            hidden_grams=self._grams_of(info, self._hidden(info)),
             include_unattributed_quotes=False,
         )
         return _mask(title, _merged(spans))
@@ -1445,7 +1449,7 @@ class Redactor:
         key = (info.id, text)
         if key not in self._spans:
             grams = self._grams_of(info, self._hidden(info))
-            self._spans[key] = _hidden_spans(text, grams, self.index)
+            self._spans[key] = _hidden_spans(text, index=self.index, hidden_grams=grams)
         return self._spans[key]
 
     def _plain(self, info: _Info, text: str, *, title: bool = False) -> str:
@@ -1461,7 +1465,8 @@ class Redactor:
         hidden = self._hidden(info)
         if info.wording_source == HAND_TYPED:
             hidden += info.words
-        spans = _hidden_spans(text, self._grams_of(info, hidden), self.index)
+        grams = self._grams_of(info, hidden)
+        spans = _hidden_spans(text, index=self.index, hidden_grams=grams)
         if title:
             spans += self._signed_title_spans(info, text)
         return _mask(text, _merged(spans))
