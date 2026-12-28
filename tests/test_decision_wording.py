@@ -1841,9 +1841,15 @@ def test_an_edit_of_equal_bytes_is_hidden_at_once(any_world, save):
     assert len(old.encode()) == len(new.encode()) and len(old) != len(new)
     _hand_body(reg, spare, old)
     reg.db.execute("UPDATE registry_decisions SET body = ? WHERE id = ?", (f"Note: {new}.", bot))
+    # Another private row is the newest, so the edited row's own time does not show.
+    reg.db.execute(
+        "UPDATE registry_decisions SET updated_at = updated_at + 1000 WHERE id = ?",
+        (any_world["hand"],),
+    )
     before = hand_index(reg.db, other)
     assert _run(old) in before and _run(new) not in before
-    newest = reg.db.execute("SELECT MAX(updated_at) FROM registry_decisions")
+    newest_sql = f"SELECT MAX(updated_at) FROM registry_decisions WHERE {wording._HAND_ROWS}"
+    newest = reg.db.execute(newest_sql)
 
     if save == "statement":  # updated_at stays
         reg.db.execute("UPDATE registry_decisions SET body = ? WHERE id = ?", (new, spare))
@@ -1851,7 +1857,7 @@ def test_an_edit_of_equal_bytes_is_hidden_at_once(any_world, save):
         record = reg.get(spare)
         reg.clock = lambda: record["updated_at"] - 60
         reg._write({**record, "body": new})
-    assert reg.db.execute("SELECT MAX(updated_at) FROM registry_decisions") == newest
+    assert reg.db.execute(newest_sql) == newest
 
     [shown] = present(reg.db, [reg.get(bot)], other)
     assert "kettle" not in shown["body"]
