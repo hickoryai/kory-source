@@ -1855,12 +1855,28 @@ def decision_contexts(view: View, tickets: list[str], access: AccessContext) -> 
     """
     works = {ticket: work_key(ticket) for ticket in tickets}
     visible = _visible_tickets(view, [w for w in works.values() if w], access)
-    return {t: _decision_context(view, w if w in visible else "") for t, w in works.items()}
-
-
-def _decision_context(view: View, work: str) -> dict:
     rm = view.rm
-    held = [k for k in rm.items if work in view.work[k]] if work else []
+    # Each index is built once, however many tickets are asked.
+    holders: dict[str, list[str]] = {}  # work id -> the items that count it, in roadmap order
+    for key in rm.items:
+        for work in view.work[key]:
+            holders.setdefault(work, []).append(key)
+    needed_by: dict[str, set[str]] = {}  # item key -> the unshipped items that need it
+    for need in rm.needs:
+        if not rm.state(need.target).shipped:
+            needed_by.setdefault(need.source, set()).add(need.target)
+    return {
+        ticket: _decision_context(
+            view, work, holders.get(work, []) if work in visible else [], needed_by
+        )
+        for ticket, work in works.items()
+    }
+
+
+def _decision_context(
+    view: View, work: str, held: list[str], needed_by: dict[str, set[str]]
+) -> dict:
+    rm = view.rm
     if not held:
         return {"steps": [], "sets_free": [], "more": 0}
     # An item linked to the ticket itself, before one that counts it through a parent.
@@ -1876,11 +1892,6 @@ def _decision_context(view: View, work: str) -> dict:
     if milestone:
         steps.append({"layer": "Milestone", "key": milestone.key, "title": milestone.name})
     steps.append({"layer": item.kind.capitalize(), "key": key, "title": item.title})
-
-    needed_by: dict[str, set[str]] = {}
-    for need in rm.needs:
-        if not rm.state(need.target).shipped:
-            needed_by.setdefault(need.source, set()).add(need.target)
 
     near = needed_by.get(key, set())
     seen, pending = {key, *near}, list(near)
