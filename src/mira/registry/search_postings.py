@@ -73,8 +73,9 @@ _KEEP_COPIES_SECONDS = 30 * 24 * 3600.0
 _PRUNE_BATCH = 5000
 # Bytes of postings that a search may go through for the words of its matches. A query word
 # of one letter can start thousands of words. The index rows then take less of this
-# process's time, which all its requests share. 8 MiB take about 40 ms.
-MAX_READ = 8 * _MIB
+# process's time, which all its requests share. 4 MiB take about 60 ms, and a topic of 25
+# ordinary words is under 1 MiB.
+MAX_READ = 4 * _MIB
 # What finding one word costs besides, in the same measure.
 _WORD_COST = 200
 # The builder works this long, then sleeps as long.
