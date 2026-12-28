@@ -257,12 +257,12 @@ async def security_review_pass(
         budget,
     )
     sem = asyncio.Semaphore(load_config().review.max_concurrent_chunks)
-    timeout: ReviewTurnTimeout | None = None
+    timed_out = False
 
     async def _bounded(chunk_files_list: list) -> list[ReviewComment]:
-        nonlocal timeout
+        nonlocal timed_out
         async with sem:
-            if timeout is not None:
+            if timed_out:
                 return []
             try:
                 return await _security_scan_once(
@@ -273,15 +273,24 @@ async def security_review_pass(
                     executor=agentic_executor_factory() if agentic_executor_factory else None,
                     incremental=incremental,
                 )
-            except ReviewTurnTimeout as exc:
-                timeout = timeout or exc
-                return []
+            except ReviewTurnTimeout:
+                timed_out = True
+                raise
 
-    # Let active calls finish and save their answers before returning to the queue.
-    results = await asyncio.gather(*[_bounded(c.files) for c in chunks])
-    if timeout is not None:
-        raise timeout
-    return [c for chunk_comments in results for c in chunk_comments]
+    tasks = [asyncio.create_task(_bounded(c.files)) for c in chunks]
+    await drain_review_tasks(*tasks)
+    return [comment for task in tasks for comment in task.result()]
+
+
+async def drain_review_tasks(*tasks: asyncio.Task) -> None:
+    """Let started calls save their answers before propagating any error."""
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    for result in results:
+        if isinstance(result, ReviewTurnTimeout):
+            raise result
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
 
 
 async def _security_scan_once(

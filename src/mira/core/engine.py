@@ -25,6 +25,7 @@ from mira.core.passes import (
     agentic_review_loop,
     cap_review_summary,
     dependency_review_pass,
+    drain_review_tasks,
     generate_pr_summary,
     regenerate_summary,
     security_review_pass,
@@ -40,7 +41,7 @@ from mira.delta_scope import (
     scrub_walkthrough,
     strip_description_completeness,
 )
-from mira.exceptions import ResponseParseError, ReviewTurnTimeout
+from mira.exceptions import ResponseParseError
 from mira.index.context import ProviderSourceFetcher
 from mira.index.manifests import _is_lockfile_path, is_manifest
 from mira.index.store import IndexStore
@@ -1073,7 +1074,7 @@ class ReviewEngine:
                     )
                     return [], [], ""
 
-        review_task = _asyncio.gather(*[_review_chunk(i, c) for i, c in enumerate(chunks)])
+        review_tasks = [_asyncio.create_task(_review_chunk(i, c)) for i, c in enumerate(chunks)]
         # Per-chunk executors (fresh per call) so each chunk gets its own
         # 50KB tool-output budget; one shared executor would let an early
         # chunk exhaust the budget and wedge later chunks.
@@ -1091,24 +1092,19 @@ class ReviewEngine:
                     repo_tree=list(self._agentic_repo_tree),
                 )
 
-        async def _run_security_pass() -> list[ReviewComment] | ReviewTurnTimeout:
-            if not self.config.review.security_pass:
-                return []
-            try:
-                return await security_review_pass(
-                    self.llm,
-                    filtered,
-                    _security_relevant_files(filtered),
-                    pr_title,
-                    security_llm=self.security_llm,
-                    agentic_executor_factory=_security_executor_factory,
-                    incremental=incremental,
-                )
-            except ReviewTurnTimeout as exc:
-                # Finish the parallel passes so their answers are available after requeue.
-                return exc
-
-        security_task = _asyncio.create_task(_run_security_pass())
+        security_task = _asyncio.create_task(
+            security_review_pass(
+                self.llm,
+                filtered,
+                _security_relevant_files(filtered),
+                pr_title,
+                security_llm=self.security_llm,
+                agentic_executor_factory=_security_executor_factory,
+                incremental=incremental,
+            )
+            if self.config.review.security_pass
+            else _asyncio.sleep(0, result=[])
+        )
 
         # Dependency-overlap pass: only when the PR touches a manifest file, so
         # most PRs pay nothing. When it does, fetch the repo's existing package
@@ -1164,19 +1160,7 @@ class ReviewEngine:
         )
 
         repository_outcome = RepositoryReviewOutcome()
-        (
-            chunk_results,
-            security_comments,
-            dependency_comments,
-            osv_comments,
-            secrets_comments,
-            (repository_comments, repository_rules),
-        ) = await _asyncio.gather(
-            review_task,
-            security_task,
-            dependency_task,
-            osv_task,
-            secrets_task,
+        repository_task = _asyncio.create_task(
             repository_review_pass(
                 self.llm,
                 self.provider,
@@ -1188,11 +1172,17 @@ class ReviewEngine:
                 incremental=incremental,
                 audit=audit,
                 outcome=repository_outcome,
-            ),
+            )
         )
-
-        if isinstance(security_comments, ReviewTurnTimeout):
-            raise security_comments
+        await drain_review_tasks(
+            *review_tasks, security_task, dependency_task, osv_task, secrets_task, repository_task
+        )
+        chunk_results = [task.result() for task in review_tasks]
+        security_comments = security_task.result()
+        dependency_comments = dependency_task.result()
+        osv_comments = osv_task.result()
+        secrets_comments = secrets_task.result()
+        repository_comments, repository_rules = repository_task.result()
         all_comments: list[ReviewComment] = []
         all_key_issues: list[KeyIssue] = []
         summaries: list[str] = []
