@@ -729,7 +729,7 @@ def _split(field: str) -> tuple[list[tuple[str, str, bool]], list[str]]:
             shown.append((name, _clean(part), not mark))
         else:
             around.append(part)
-        name, start = mark.group(1) if mark else "", at + len(line)
+        name, start = mark.group(1).strip() if mark else "", at + len(line)
     if name:
         shown.append((name, _clean(field[start:]), False))
     else:
@@ -753,14 +753,25 @@ def _blocks(field: str) -> list[tuple[str, str]]:
     """Each text ``field`` shows under its own ``Not checked`` line.
 
     Notes on decisions at the end can belong to the text or to the question. The owner saw
-    the text both ways, so it counts with and without them, and in no other form.
+    the text both ways, so it counts with and without them. A ticket counts only with the
+    title in that line, which the text may repeat as its first line. It counts in no other form.
     """
     found = []
     for name, text, ended in _split(field)[0]:
-        found.append((name, text))
+        forms = [text]
         if not ended and (rest := _without_notes(text)) != text:
-            found.append((name, rest))
+            forms.append(rest)
+        if text and name.casefold() != "plan":
+            forms = [_titled(name, form) for form in forms]
+        found += [(name, form) for form in forms]
     return found
+
+
+def _titled(title: str, text: str) -> str:
+    """``text`` as ``ticket_text`` writes it, with ``title`` once above the body."""
+    first, _, rest = text.partition("\n")
+    body = rest if first.strip() == title else text
+    return _clean(f"{title}\n\n{body.strip()}")
 
 
 def questions(payload: Payload) -> list[Question]:

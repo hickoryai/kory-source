@@ -510,6 +510,69 @@ def test_one_pick_files_the_shown_text_wherever_it_is(reader, card):
         assert reader.denied(reader.post(ticket | {"body": other})), other
 
 
+@pytest.mark.parametrize(
+    "card",
+    [
+        f"File it?\n\n### Not checked: {TITLE}\n{BODY}\n### End of text",
+        f"File it?\n\n### Not checked: {TITLE}\n\n{BODY}\n### End of text",
+        f"File it?\n\n### Not checked: {TITLE}\n{BODY}\n\n{QUOTES}",
+        f"File both?\n\n### Not checked: {TITLE}\n{BODY}\n\n### Not checked: Other\nMore.",
+        f"File it?\n\n### Not checked: {TITLE}\n{TITLE}\n{BODY}\n### End of text",
+    ],
+    ids=["no blank line", "blank line", "quotes after", "text after", "repeated, no blank line"],
+)
+def test_one_pick_files_a_ticket_whose_title_is_only_in_the_heading(reader, card):
+    """Captured: two cards had the title only in the heading, so each owner was asked again."""
+    ticket = {"title": TITLE, "body": BODY}
+    asked = reader.ask(card.replace("\n", "\r\n"), "Do not file yet", "File as shown")
+    assert reader.denied(asked) is None
+    reader.answer(asked, "Do not file yet")
+    assert reader.denied(reader.post(ticket))
+    reader.answer(asked, "File as shown")
+    assert reader.denied(reader.post(ticket)) is None
+    for other in (BODY[:-1], f"{BODY}\n\nMore.", ""):
+        assert reader.denied(reader.post(ticket | {"body": other})), other
+    for title in (f"{TITLE} now", "Other", "plan"):
+        assert reader.denied(reader.post(ticket | {"title": title})), title
+
+
+def test_a_first_line_that_looks_like_a_title_is_not_one(claude):
+    """The heading names the ticket, so a pick files no ticket named by the text's first line."""
+    card = "File it?\n\n### Not checked: Alpha\nBeta\n\nDetails"
+    claude.answer(claude.ask(card, "Do not file", "File as shown"), "File as shown")
+    assert claude.denied(claude.post({"title": "Beta", "body": "Details"}))
+    assert claude.denied(claude.post({"title": "Alpha", "body": "Details"}))
+    assert claude.denied(claude.post({"title": "Alpha", "body": "Beta\n\nDetails"})) is None
+
+
+def test_a_heading_with_no_text_below_it_cannot_be_picked(claude):
+    asked = claude.ask(f"### Not checked: {TITLE}\n\n", "Do not file", "File as shown")
+    assert claude.denied(asked)
+
+
+def test_a_pick_of_a_title_in_the_heading_does_not_clear_a_finding(claude):
+    asked = claude.ask(
+        f"File it?\n\n### Not checked: {TITLE}\n{BODY}", "Do not file", "File as shown"
+    )
+    claude.answer(asked, "File as shown")
+    claude.check(TICKET, FOUND, about={"kind": "ticket"})
+    assert "found a problem" in claude.denied(claude.post({"title": TITLE, "body": BODY}))
+
+
+@pytest.mark.parametrize("end", ["\n", "\r\n"])
+def test_the_heading_of_a_plan_is_not_a_title(claude, end):
+    card = f"### Not checked: plan\n{PLAN}".replace("\n", end)
+    claude.answer(claude.ask(card, "Refine the plan", "Create EPIC"), "Create EPIC")
+    assert claude.denied(claude.offer()) is None
+    assert claude.denied(claude.post({"title": "plan", "body": PLAN}))
+
+
+def test_a_repeated_title_is_not_joined_twice(claude):
+    asked = claude.ask(f"File it?\n\n{SHOWN}", "Do not file", "File as shown")
+    claude.answer(asked, "File as shown")
+    assert claude.denied(claude.post({"title": TITLE, "body": TICKET}))
+
+
 def test_only_the_owner_s_quotes_at_the_end_can_be_left_out(claude):
     """Any other part may be a limit the owner relied on."""
     for limit in (
@@ -614,7 +677,7 @@ def test_a_card_line_in_an_unclosed_code_block_is_refused_before_the_pick(claude
 
 def test_a_title_that_looks_like_a_note_stays(claude):
     title = QUOTES.splitlines()[0]
-    asked = claude.ask(f"### Not checked: x\n{title}\n\n{QUOTES}", "Do not file", "File as shown")
+    asked = claude.ask(f"### Not checked: {title}\n{QUOTES}", "Do not file", "File as shown")
     claude.answer(asked, "File as shown")
     assert claude.denied(claude.post({"title": title, "body": ""})) is None
 

@@ -218,7 +218,8 @@ check of that exact text still counts, so a short outage cannot cancel it.
 **Owner's pick.** For text that is not checked, the hook allows one structured
 question that shows every text in full in the question itself, each under its own line
 `### Not checked: plan` or `### Not checked: <ticket title>`. Text in an option's
-`preview` does not count as shown. The text may be anywhere in the question. If
+`preview` does not count as shown. The title in that line is the
+ticket's title. The text below may repeat it as its first line. The text may be anywhere in the question. If
 anything else follows it, end it with the line `### End of text`. Only notes on recorded
 decisions, `Owner said: "[<title>](<link>)" -> <reason>`, need no end line: when they are
 the last lines under a text, the pick counts for the text with them and without them.
