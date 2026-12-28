@@ -255,8 +255,8 @@ def _normalize_permission(permission: str | None) -> str | None:
 def _is_repository(repository_id: str, data: dict[str, Any]) -> bool:
     """Whether GitHub's repository ``data`` has this id: node id, older node id or number."""
     number, node_id = data["id"], data["node_id"]
-    known = type(number) is int and number > 0 and isinstance(node_id, str) and node_id.strip()
-    if not known:
+    known = type(number) is int and number > 0 and isinstance(node_id, str)
+    if not known or node_id.split() != [node_id]:
         raise ValueError("not a repository")  # malformed, so it confirms nothing
     older = base64.b64encode(f"010:Repository{number}".encode()).decode()
     return repository_id in (node_id, older, str(number))
@@ -366,12 +366,16 @@ class GitHubProvider(BaseProvider):
                 if not _is_repository(repository_id, repository):
                     raise RepositoryMismatch("The repository's id is not the one configured")
                 # By number: the name may pass to another repository between the two.
+                by_id = f"{_GITHUB_API_URL}/repositories/{repository['id']}"
                 resp = await client.get(
-                    f"{_GITHUB_API_URL}/repositories/{repository['id']}"
-                    f"/collaborators/{quote(username, safe='')}/permission"
+                    f"{by_id}/collaborators/{quote(username, safe='')}/permission"
                 )
-            if resp.status_code == 404:
-                return 0, "none"  # the repository is there, so the account is not
+                if resp.status_code == 404:
+                    # Either the account or the repository is gone.
+                    found = await client.get(by_id)
+                    if found.status_code != 200:
+                        raise ProviderError(f"Repository lookup answered HTTP {found.status_code}")
+                    return 0, "none"
             if resp.status_code != 200:
                 raise ProviderError(f"Repo permission lookup answered HTTP {resp.status_code}")
             data = resp.json()

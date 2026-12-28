@@ -125,6 +125,7 @@ class WriteAccess:
         """
         unchecked = False
         ask = []
+        refused: list[tuple[_Key, _Answer]] = []
         for key in keys:
             known, answer = self._remembered(key)
             if not known:
@@ -133,6 +134,8 @@ class WriteAccess:
                 unchecked = True
             elif answer.write:
                 return _Found(key, answer)
+            else:
+                refused.append((key, answer))
         ask.reverse()  # asked from the end
         pending: dict[asyncio.Task[_Answer | None], _Key] = {}
         loop = asyncio.get_running_loop()
@@ -153,11 +156,14 @@ class WriteAccess:
                 return _Found(unchecked=True)
             for task in done:
                 key, answer = pending.pop(task), task.result()
-                if answer is None or answer.replaced != self._times_replaced(key):
+                if answer is None or self._overtaken(key, answer):
                     unchecked = True
                 elif answer.write:
                     return _Found(key, answer)
-        return _Found(unchecked=unchecked)
+                else:
+                    refused.append((key, answer))
+        # Another call may have seen a repository replaced while this one waited.
+        return _Found(unchecked=unchecked or any(self._overtaken(*no) for no in refused))
 
     def _remembered(self, key: _Key) -> tuple[bool, _Answer | None]:
         """Whether GitHub need not be asked now, and the answer to use then.
@@ -191,6 +197,9 @@ class WriteAccess:
     def _times_replaced(self, key: _Key) -> int:
         return self._replaced.get(key.repository, 0)
 
+    def _overtaken(self, key: _Key, answer: _Answer) -> bool:
+        return answer.replaced != self._times_replaced(key)
+
     def _start(self, key: _Key) -> asyncio.Task[_Answer | None]:
         """The lookup for ``key`` that is running, or a new one."""
         task = self._running.get(key)
@@ -210,7 +219,7 @@ class WriteAccess:
             async with asyncio.timeout(LOOKUP_SECONDS):
                 write = await self._lookup(key)
             if replaced != self._times_replaced(key):
-                raise RuntimeError("the repository was replaced during the lookup")
+                return None  # not a failure, so the next call may ask at once
         except Exception as exc:
             logger.warning(
                 "GitHub write access lookup failed: %s: %s", type(exc).__name__, str(exc)[:200]

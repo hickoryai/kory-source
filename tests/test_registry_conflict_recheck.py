@@ -249,9 +249,9 @@ async def test_recheck_reads_candidates_with_the_records_own_corpus(db):
     seen: list = []
     original = reg._lexical_conflict_candidates
 
-    def spy(obj, access=registry_service._UNFILTERED):
+    def spy(obj, access=registry_service._UNFILTERED, *args):
         seen.append(access)
-        return original(obj, access)
+        return original(obj, access, *args)
 
     reg._lexical_conflict_candidates = spy
     await reg.recheck_conflicts()

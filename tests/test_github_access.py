@@ -327,24 +327,51 @@ async def test_a_replaced_repository_ends_every_accounts_yes_about_it(github):
 
 
 async def test_a_lookup_from_before_the_replacement_gives_no_access(github, monkeypatch):
-    first = asyncio.Event()
+    asked, replaced = asyncio.Event(), asyncio.Event()
+    calls = []
 
     async def lookup(key) -> bool:
+        calls.append(key.account_id)
         if key.account_id == 43:
             raise RepositoryMismatch("replaced")
-        await first.wait()  # it read the old repository's id, and now its permission
+        asked.set()  # it read the old repository's id, and now its permission
+        await replaced.wait()
         return True
 
     monkeypatch.setattr(github.access, "_lookup", lookup)
     waiting = asyncio.create_task(admit(actor(required=True), history=True))
-    await asyncio.sleep(0.01)
+    await asyncio.wait_for(asked.wait(), 1)
     with pytest.raises(GitHubAccessUnchecked):
         await admit(actor(required=True, account=43), history=True)
-    first.set()
+    replaced.set()
     with pytest.raises(GitHubAccessUnchecked):
         await waiting
+    # Nothing was kept and no pause began: GitHub, with the repository back, is asked.
+    assert await ask(actor(required=True))
+    assert calls == [42, 43, 42]
+
+
+@pytest.mark.parametrize("remembered", [True, False])
+async def test_a_no_overtaken_by_a_replacement_is_no_refusal(github, monkeypatch, remembered):
+    rp.install(policy(REPO, OTHER))
+    asked, go_on = asyncio.Event(), asyncio.Event()
+
+    async def lookup(key) -> bool:
+        if key.repository[1] == OTHER:
+            asked.set()
+            await go_on.wait()
+        return False
+
+    monkeypatch.setattr(github.access, "_lookup", lookup)
+    if remembered:
+        first = github_access._Key(("R_0", REPO), 42, "octo-writer")
+        assert not (await github.access.check([first], needed=True)).unchecked
+    waiting = asyncio.create_task(admit(actor(required=True), history=True))
+    await asyncio.wait_for(asked.wait(), 1)
+    github.access._forget(("R_0", REPO))
+    go_on.set()
     with pytest.raises(GitHubAccessUnchecked):
-        await admit(actor(required=True), history=True)
+        await waiting
 
 
 async def test_a_finished_lookup_does_not_count_after_a_replacement(github, monkeypatch):
@@ -649,6 +676,7 @@ async def test_each_form_of_a_repository_id_is_known(api, listed):
         {"id": -8, "node_id": "R_x"},
         {"id": 8, "node_id": None},
         {"id": 8, "node_id": " "},
+        {"id": 7, "node_id": " R_0 "},
         {},
     ],
 )
@@ -684,6 +712,9 @@ async def test_a_missing_account_is_none_but_a_hidden_repository_is_an_error(api
     with pytest.raises(ProviderError):
         await provider.get_account_permission(*ASKED)
     api[f"/repos/{REPO}"] = FOUND
+    with pytest.raises(ProviderError):  # hidden after its id was read
+        await provider.get_account_permission(*ASKED)
+    api["/repositories/7"] = FOUND
     assert await provider.get_account_permission(*ASKED) == (0, "none")
 
 

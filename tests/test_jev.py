@@ -139,17 +139,20 @@ def test_flagged_records_never_displace_any_candidate():
     from mira.registry.service import MAX_CANDIDATES
 
     full = [f"d{i}" for i in range(MAX_CANDIDATES - 1)] + ["org1"]
-    screen = _screen(full, ["new"], remainder=3)
-    assert screen.merge(["new"]) == (screen.ranked, 3)
+    screen = _screen(full, ["a", "b", "c"], remainder=3)
+    merged, remainder = screen.merge(["c", "a", "b"])
+    assert [r["id"] for r in merged] == [*full, "c", "a"]
+    assert remainder == 3
+    assert screen.merge([]) == (screen.ranked, 3)
 
 
-def test_flagged_records_take_only_free_slots():
+def test_flagged_records_take_free_slots_and_two_more():
     from mira.registry.service import MAX_CANDIDATES
 
     ranked = [*(f"d{i}" for i in range(MAX_CANDIDATES - 3)), "org1"]
-    screen = _screen(ranked, ["a", "b", "c"])
-    merged, remainder = screen.merge(["c", "a", "b"])
-    assert [r["id"] for r in merged] == [*ranked, "c", "a"]
+    screen = _screen(ranked, ["a", "b", "c", "d", "e"])
+    merged, remainder = screen.merge(["c", "a", "b", "e", "d"])
+    assert [r["id"] for r in merged] == [*ranked, "c", "a", "b", "e"]
     assert remainder == 0
 
 

@@ -16,12 +16,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Everyone else keeps the access they have. Answers are kept for 10 minutes, and up to
   one hour while GitHub is down. When another repository takes a configured
   name, its remembered answers are forgotten. See `docs/decision-provenance.md`.
+- **An archived repository gets no shared files update job.** Source reads whether
+  GitHub has archived the repository. A job that waits there is closed and its ticket
+  canceled. Once the repository is open again, it gets a new job. See
+  `docs/ticket-dispatch.md`.
 - **Decision checks fail open.** The shared hook refuses a plan or a ticket
   only while its check has a finding. A plan report still needs a true `Plan check:` line,
   and `not checked` with a reason is one. A missing, unfinished or failed check no longer holds
   anything: the agent gets a note and goes on. The shared skills tell the agent to correct a
   conflict itself, to choose and record a point no decision covers, and to ask the owner only
   when no correction works. See `docs/shared-tooling.md`.
+- **Jev gets up to two places of its own in a conflict check.** With Jev on, the
+  background recheck now asks it also when the usual eight candidates are found,
+  and judges at most two flagged decisions after them. The eight keep their places
+  and order, and a write still never calls Jev. With Jev off nothing changes.
 - **Building and Shipped set from agent work.** Sessions, pull requests and
   tickets now move roadmap items: a session can name its item (`roadmap_item`),
   so can a `Roadmap-Item:` line in a ticket or pull request body, and release
@@ -35,6 +43,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `/api/rules/repositories`, `MIRA_REPOSITORY_RULE_CHARS` and
   `MIRA_REPOSITORY_RULE_LINK_CHARS`. An existing `repository_rule_sources` table is
   left in place, unused.
+- **Wide decision searches take the matching words from memory.** On Postgres, reading the
+  words of the 1,000 best matches took one index lookup for each decision and query word.
+  The copy of the index that counts the matches now gives them. Answers do not change.
 - **Wide decision searches match words in memory.** On Postgres 13 or later each
   server keeps a compact copy of the word index and counts matches there, with the same
   results in the same order. Triggers record later changes, and a search counts those
@@ -290,6 +301,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and large answer checks whether the index of private wording is current. The check
   unpacked every private text to count its characters, up to three times for one search.
   It now compares the stored row versions, which every write changes. Answers do not change.
+- **Memory cleanup no longer stops the server for half a second.** Python's full garbage
+  collection visited every six-word run of private wording, millions of them. They are now
+  plain numbers, which it skips. The index also takes about a quarter of the memory. Answers
+  do not change.
 - **A wide decision search on PostgreSQL makes independent reads at the same time.**
   It reads the matched words, and checks that kept answers about hidden words are
   current, on other pooled connections that see its own snapshot (at most four more for a

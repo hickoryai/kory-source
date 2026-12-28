@@ -277,12 +277,13 @@ before enabling it. Search includes high-confidence decisions
 outside the word matches. They alternate with the word matches, so the best
 word match stays first, and later pages reuse the first page's results.
 Replacing or removing the key invalidates cursors with Jev results.
-Writes reserve their judging window for the usual candidates. When there is
-room for more and a background judge is available, the check stays pending
-until the background recheck screens for additional matches. Otherwise
-the write follows the usual path. Flagged human decisions only fill slots that
-nothing else uses, so no existing candidate is displaced, and the existing
-judge decides them. If scoring fails, the original candidate order applies.
+Writes reserve their judging window for the usual candidates and never call
+Jev. When a background judge is available, the check stays pending until the
+background recheck screens for additional matches. Otherwise the write follows
+the usual path. Flagged human decisions fill the slots of the usual eight that
+nothing else uses, and at most two places after them. They are judged last, so
+no existing candidate is displaced or moved, and the existing judge decides
+them. If scoring fails, the original candidate order applies.
 Each call is recorded as ids, counts, scores and timings; see
 `docs/decision-search.md`.
 
@@ -952,6 +953,8 @@ privacy rules:
 
 - `wording.py`: the six-word index updates row by row, and `scrub` looks runs
   up without copying the index.
+- `wording.py`: the index holds runs as hashes in one dict of numbers (HAI-16787), so
+  full garbage collections do not visit them.
 - `__init__.py`: the index is built at startup.
 - `ui/mira/src/lib/decision-format.ts` (`previewOf`): the decision panel shows a
   clicked row's plain title and summary while the full record loads. The page
@@ -1350,6 +1353,8 @@ unreviewed.
   the copy, its change log and the process that builds it.
 - `migrations.py` creates the PostgreSQL part. `search_words.py` asks for the matches
   and prunes the log. `registry/__init__.py` starts and stops the copy.
+- The copy also gives the words of the best matches (HAI-16782). `search_words.py` reads
+  only titles and plain texts for them.
 
 ## Side reads in wide decision searches (HAI-16745)
 
