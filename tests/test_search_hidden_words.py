@@ -495,6 +495,41 @@ def test_preparing_answers_pushes_out_none_that_a_search_made(make, monkeypatch)
     assert set(kept(reg).own) == {*searched, newest}
 
 
+def test_a_search_that_takes_the_last_room_keeps_its_answers(make, monkeypatch):
+    """The search runs after the startup pass counted the room and before it stores."""
+    reg = make([(f"Gauge {i}", "So {said}.") for i in range(6)])
+    monkeypatch.setattr(readable_words, "KEPT_OWN", 3)
+    typist, ids = READERS["typist"], [f"dec_{i:012x}" for i in (1, 2, 3)]
+    own, raced = readable_words.Reader._own, []
+
+    def race(self, *args):
+        prepared = own(self, *args)
+        if self.preparing and not raced:
+            assert len(prepared) == 3 and not kept(reg).own
+            assert readable_words._LOCK.acquire(blocking=False), "held over reads"
+            readable_words._LOCK.release()
+            raced.append(1)
+            readable_words.Reader(reg.db, typist).words(ids)
+        return prepared
+
+    monkeypatch.setattr(readable_words.Reader, "_own", race)
+    readable_words.warm(reg.db)
+    assert raced
+    assert set(kept(reg).own) == {((typist.identities, typist.is_agent), i) for i in ids}
+
+
+def test_searches_push_out_prepared_answers_first(make, monkeypatch):
+    reg = make([(f"Gauge {i}", "So {said}.") for i in range(6)])
+    monkeypatch.setattr(readable_words, "KEPT_OWN", 4)
+    typist = READERS["typist"]
+    readable_words.Reader(reg.db, typist).words(["dec_000000000001", "dec_000000000002"])
+    searched = set(kept(reg).own)
+    readable_words.warm(reg.db)
+    assert len(kept(reg).own) == 4
+    readable_words.Reader(reg.db, typist).words(["dec_000000000003", "dec_000000000004"])
+    assert len(kept(reg).own) == 4 and searched < set(kept(reg).own)
+
+
 def test_a_prepared_answer_is_made_again_after_a_change(make, monkeypatch):
     reg = make([("Gauge A", "So {said}."), ("Gauge B", "So {said}.")])
     readable_words.warm(reg.db)

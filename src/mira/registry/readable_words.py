@@ -94,9 +94,16 @@ class Reader:
     """
 
     def __init__(
-        self, db: Any, viewer: _wording.Viewer, runs: _wording.HandRuns | None = None
+        self,
+        db: Any,
+        viewer: _wording.Viewer,
+        runs: _wording.HandRuns | None = None,
+        *,
+        preparing: bool = False,
     ) -> None:
         self.db = db
+        # Work ahead of any search: its own answers only take room that is free.
+        self.preparing = preparing
         self.viewer = viewer
         self.runs = runs or _wording.hand_index(db, viewer)
         self.mark = self.runs.mark
@@ -183,7 +190,7 @@ class Reader:
         with _LOCK:
             if self.runs.follows(self.mark):
                 _store(kept.shared, shared, KEPT_SHARED)
-                _store(kept.own, own, KEPT_OWN)
+                (_store_spare if self.preparing else _store)(kept.own, own, KEPT_OWN)
         return out
 
     def _own(self, kept: _Kept, ids: list[str], infos: dict[str, Any], stamps: dict) -> dict:
@@ -206,8 +213,9 @@ class Reader:
     def typed_in(self, ids: list[str]) -> dict[_wording.Viewer, list[str]]:
         """Whose agents need an answer of their own about which of ``ids``.
 
-        Read from the kept shared answers. It names only as many new answers as there is
-        still room for, so preparing them pushes out none that a search made.
+        Read from the kept shared answers. It names no more new answers than there is room
+        for now, which saves work. A search may take that room meanwhile, so
+        ``_store_spare`` decides which are kept.
         """
         out: dict[_wording.Viewer, list[str]] = {}
         with _LOCK:
@@ -278,6 +286,19 @@ def _store(answers: OrderedDict, used: dict, most: int) -> None:
         answers.popitem(last=False)
 
 
+def _store_spare(answers: OrderedDict, prepared: dict, most: int) -> None:
+    """Keep ``prepared`` answers without pushing any out. Call it with ``_LOCK`` held.
+
+    They go behind all others, so searches that need room later push them out first.
+    """
+    for key, entry in prepared.items():
+        if key in answers:
+            answers[key] = entry
+        elif len(answers) < most:
+            answers[key] = entry
+            answers.move_to_end(key, last=False)
+
+
 def warm(db: Any, stop: threading.Event | None = None) -> None:
     """Check every decision once, newest first, using at most about half of one core.
 
@@ -308,7 +329,7 @@ def warm(db: Any, stop: threading.Event | None = None) -> None:
                 known = typists.get(viewer)
                 if known is None or not known.follows(known.mark):
                     known = typists[viewer] = _wording.hand_index(reader, viewer)
-                Reader(reader, viewer, known).words(theirs)
+                Reader(reader, viewer, known, preparing=True).words(theirs)
         time.sleep(time.monotonic() - began)
 
 
