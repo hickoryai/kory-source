@@ -1444,7 +1444,7 @@ def test_several_tickets_are_answered_in_one_read(reg, monkeypatch):
     assert reads == [["lib-1", "lib-2", "lib-404"]]
 
 
-def test_more_counts_each_item_behind_the_first_ones_once(reg):
+def test_more_counts_each_item_behind_the_first_ones_once(reg, monkeypatch):
     work(reg, "LIB-5", "Done")
     load(reg)
     link(reg, "cp-cards", "lib-5")
@@ -1459,9 +1459,19 @@ def test_more_counts_each_item_behind_the_first_ones_once(reg):
             "INSERT INTO roadmap_needs (id, source_item_id, target_item_id) VALUES (?, ?, ?)",
             [f"n_{source}_{target}", row_id(reg, source), row_id(reg, target)],
         )
+    read_again = []  # item rows whose waiting items the walk asked the database for
+    rows = roadmap_read._rows
+
+    def spy(db, sql, ids, cols):
+        if "FROM roadmap_needs n " in sql:
+            read_again.extend(ids)
+        return rows(db, sql, ids, cols)
+
+    monkeypatch.setattr(roadmap_read, "_rows", spy)
     found = context(reg, "LIB-5")
     assert [i["key"] for i in found["sets_free"]] == ["cp-guide", "cp-weekend"]
     assert found["more"] == 1
+    assert read_again == []  # one roadmap's chain is all in the view already
 
 
 def test_more_counts_what_waits_past_another_roadmaps_first_items(reg):

@@ -1882,26 +1882,32 @@ def decision_contexts(view: View, tickets: list[str], access: AccessContext) -> 
 def _needed_by(view: View, item_ids: list[str]) -> dict[str, set[str]]:
     """Each item row reached from ``item_ids``, to the unshipped item rows that need it.
 
-    A view loads only the first items of another roadmap that need one of its own,
-    so what waits behind those is read here, one step of the walk at a time.
+    A view holds every need of its own roadmap's items, so those are not read again.
+    It holds only the first items of another roadmap that need one of its own, so
+    what waits on another roadmap's item is read here, one step of the walk at a time.
     """
+    rm = view.rm
+    own = {view.item_ids[key] for key in rm.items}
     out: dict[str, set[str]] = {}
-    seen, pending = set(item_ids), sorted(item_ids)
+    for need in rm.needs:
+        if need.source in rm.items and not rm.state(need.target).shipped:
+            out.setdefault(view.item_ids[need.source], set()).add(view.item_ids[need.target])
+    seen, pending = set(item_ids), set(item_ids)
     while pending:
-        found = set()
+        found = set().union(*(out.get(row_id, ()) for row_id in pending & own))
         for row in _rows(
             view.db,
             "SELECT n.source_item_id, i.id, i.shipped_at FROM roadmap_needs n "
             "JOIN roadmap_items i ON i.id = n.target_item_id "
             "WHERE i.dropped = 0 AND n.source_item_id IN ({marks})",
-            pending,
+            sorted(pending - own),
             ("source", "target", "shipped"),
         ):
             shipped_on = view._day(row["shipped"])
             if shipped_on is None or shipped_on > view.today:
                 out.setdefault(row["source"], set()).add(row["target"])
                 found.add(row["target"])
-        pending = sorted(found - seen)
+        pending = found - seen
         seen |= found
     return out
 
