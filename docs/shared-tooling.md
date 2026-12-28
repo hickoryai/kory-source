@@ -181,8 +181,9 @@ paths, hashes and times, never memory or reply text.
 
 ## Plan and ticket check
 
-Four actions are refused until every text in them has a clean Kory Source check
-in the same session:
+Decision checks fail open. They warn about a problem and never slow the work. Four
+actions are refused only while the Kory Source check of a text in them, in the same
+session, has a finding:
 
 | Action | Text that is checked |
 |---|---|
@@ -190,6 +191,10 @@ in the same session:
 | a `createEpic` request | the epic and every child |
 | a request to the agent tickets route, `/api/agent/tickets` | every ticket |
 | `linear issue create`, or `linear api` with `issueCreate` or `issueBatchCreate` | every ticket |
+
+Text whose check is missing, unfinished or failed goes on. The hook then tells the agent
+which text went on, and to finish the check later and correct the text if it finds
+something. There is no setting that turns the check off.
 
 A ticket's text is its title, a blank line, then its body. The hook reads the
 agent's own `check_text_decisions` and `complete_text_decision_check` calls. Any
@@ -212,22 +217,21 @@ check of that exact text still counts, so a short outage cannot cancel it.
 | Verdict | When | Then |
 |---|---|---|
 | Clean | `status=ran`, `complete=true`, more than zero decisions compared, all of them, the scope comparison ran, and no finding | the action goes on |
-| Failed | any contradiction, any work the owner's request does not ask for, or any agent record cited as a requirement | the agent fixes the text and checks it again, or asks the owner with both sides named |
-| Not checked | everything else, such as `not_run`, a timeout, an error or a missing tool | only the owner can let it through |
+| Failed | any contradiction, any work the owner's request does not ask for, or any agent record cited as a requirement | the action is refused. The agent corrects the text and checks it again. It asks the owner only when no correction resolves the conflict |
+| Not checked | everything else, such as `not_run`, a timeout, an error or a missing tool | the action goes on, with a note to the agent |
 
-**Owner's pick.** For text that is not checked, the hook allows one structured
-question that shows every text in full in the question itself, each under its own line
+**Owner's pick.** No text needs the owner's pick. An agent that shows the owner text that
+is not checked can put it in the question itself, each text under its own line
 `### Not checked: plan` or `### Not checked: <ticket title>`. Text in an option's
 `preview` does not count as shown. The title in that line is the
 ticket's title. The text below may repeat it as its first line. The text may be anywhere in the question. If
 anything else follows it, end it with the line `### End of text`. Only notes on recorded
 decisions, `Owner said: "[<title>](<link>)" -> <reason>`, need no end line: when they are
 the last lines under a text, the pick counts for the text with them and without them.
-Inside a code block, none of these lines has a meaning. The hook refuses a question in
-which a code block that is never closed hides one of them. The owner's pick of
-`Create EPIC` or `File as shown` lets the agent file those exact texts. That
-option must be neither first nor recommended, because some clients answer for an
-absent owner with the first or the recommended option.
+Inside a code block, none of these lines has a meaning. After the owner's pick of
+`Create EPIC` or `File as shown`, those exact texts go on with no note. The pick counts
+only when that option is neither first nor recommended, because some clients answer for
+an absent owner with the first or the recommended option. A pick never clears a finding.
 
 **Where the plan is read.** In the question under a `Plan to approve` heading and in
 every Markdown file the question names, or else in this turn's reply. Each question
@@ -235,26 +239,24 @@ that offers `Create EPIC` needs its own plan.
 Claude Code writes its reply to the transcript only after the hook ran, so there
 the plan must be in the question or in a file. A plan that is only in the reply
 counts for one offer, not for two in the same call. A `?preview=` link needs
-`KORY_CODE_ROOT`. Every one of these texts must have a clean check.
+`KORY_CODE_ROOT`. A finding in any one of these texts refuses the offer.
 
-**Requests the hook cannot read are refused.** Write the request to a file, then
-send it in a separate command with `curl -d @<file>` or `--description-file`. A
-retry on the tickets route passes only when it carries no title and no body. After a
+**Requests the hook cannot read go on with a note.** Write the request to a file, then
+send it in a separate command with `curl -d @<file>` or `--description-file`, so that the
+hook can read it. A retry on the tickets route with no title and no body gets no note. After a
 `cd` that may not run, such as one after `||`, name the file's full path.
 
 A `curl` whose URL only the shell knows, such as `"$URL"`, is read by its body. A
-body that looks like a ticket needs a clean check. A body that cannot be read is
-refused, so write the URL out. Any other body goes on.
+body that looks like a ticket counts as one. When the body cannot be read, the agent gets
+the note, so write the URL out.
 
 A `curl` config file (`-K`) may hold only options known to be harmless, such as
-headers, sign-in, certificates and time limits. One with any other option is refused,
-and so is one the hook cannot read.
+headers, sign-in, certificates and time limits. A request with any other option, or with a
+file the hook cannot read, counts as one that cannot be read.
 Write that file in an earlier command and name it by its path.
 
-**Errors.** If this hook breaks or takes too long, it refuses the offer or filing it
-was looking at and names the error. Every other shared hook lets the agent go on.
-If only the Kory Source check fails, such as an error, a timeout or a missing tool,
-the owner's question above always stays open.
+**Errors.** If this hook breaks or takes too long, the agent goes on, as with every other
+shared hook. The hook writes the error to its error output.
 
 | Client | Reads the check | Reads the owner's pick |
 |---|---|---|
@@ -263,8 +265,7 @@ the owner's question above always stays open.
 | Grok 1.0.116, Antigravity (`agy`) 1.5.28 | tested with fixtures only | tested with fixtures only |
 | kory CLI 1.55.0 | only from build `7b3c716` on; older builds send their hooks no tool result | no |
 
-On an older build, the kory CLI's own agent cannot file a plan or ticket. On a newer
-one it can file text with a clean check, but not text that needs the owner's pick.
+On an older build of the kory CLI the hook sees no finding, so it refuses nothing there.
 An agent CLI that it runs has its own hooks and is not affected.
 
 It does not catch
@@ -312,7 +313,7 @@ check results, so there it sends only `not checked` with a reason, and refuses `
 decisions itself, in its own session. The check needs no separate judge, helper or delegate,
 whatever the model. The tool calls still need verified session evidence: without it the check
 returns `not_run`. Having no helper is never a reason to report `not checked`. A clash that a
-newer owner decision has not settled still blocks the offer and the filing. Kory
+newer owner decision has not settled still refuses the offer and the filing. Kory
 Source cannot prove how carefully a prompt was answered.
 
 **Prompt files.** The agent must read each prompt word for word. So the hook saves the prompt
@@ -354,14 +355,23 @@ redirection, `rm`, `rmdir`, `unlink`, `shred`, `trash`, `mv`, `cp`, `install`,
 Bytes that are not UTF-8 in a settings file or `AGENTS.md` do not switch it off. If they
 are in the Kory Source part, only an edit that restores that part goes through.
 It follows `cd`, simple variables, `sudo` and `env` style wrappers, the folder of
-`env -C`, the command inside `env -S`, and `bash -c`. It follows a `cd`, `pushd` or `popd`
-only when the shell runs it, also through `command` or `builtin`. One behind `env`, `nice`,
+`env -C`, the command inside `env -S`, and `bash -c`. A plain `cd`, `pushd` or `popd`
+also moves the shell through `builtin`. A move wrapped in `command` or `builtin --` may
+leave the shell where it was, depending on the shell. The guard follows each possible
+outcome and refuses the command if a target resolves to an installed file from any folder
+the shell might be in. This includes mixed outcomes across moves, and changes made by
+`eval` that affect later commands in the same shell. Each child shell can handle its
+wrappers differently from its parent. A move behind `env`, `nice`,
 `sudo`, `nohup`, `timeout`, `xargs` or `exec`, or in `command -v cd`, leaves the shell where it
 is. So after `env cd DIR; rm hook.py` the guard checks `hook.py` in the folder before the `cd`,
 not in `DIR`. It also follows a folder change inside `eval` when the shell runs that `eval`
 itself. After a certain move, it checks later relative paths in the destination directory.
-If the move may fail or may be skipped, it also checks the starting directory. It follows
-explicit logical and physical `cd` modes and checks both destinations when a symlink and a
+If the move may fail or may be skipped, it also checks the starting directory. This
+includes conditional branches and loop bodies that may never run. The guard carries each
+possible directory and directory stack into later loop iterations. It uses known
+exit statuses of compound commands to follow `&&` and `||` and keeps both paths when
+the status is unknown. It follows explicit
+logical and physical `cd` modes and checks both destinations when a symlink and a
 parent component make the mode matter and the mode is unknown. It also accounts for Bash
 using a physical destination when a logical move would fail. Changes inside
 a background `eval` or a non-final pipeline stage stay in that stage. The guard skips changes
@@ -437,4 +447,4 @@ Some clients run a repository's hooks only after the person trusts them:
 - **Grok**: run `/hooks-trust`, or start it with `--trust`.
 
 Until then those hooks do not run, and nothing reports it. An error inside a
-hook lets the agent go on, except in the plan and ticket check.
+hook lets the agent go on.

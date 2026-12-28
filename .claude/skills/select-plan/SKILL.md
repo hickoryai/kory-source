@@ -13,7 +13,9 @@ supplied scope through the same admission checks.
 Admit only work the human-accepted plan covers. A ticket the parent agent filed
 is not authority on its own: it must trace to that plan. Work that adds or
 changes product behavior the plan does not settle is a human-gated proposal,
-never an admitted assignment.
+never an admitted assignment. It holds no other work. A point that an admitted
+assignment leaves open is not such a proposal: the child chooses, records it with
+`put_decision` and names it.
 
 Before any question to the human, human-gated item or answer to a child, run
 the [investigate skill](../investigate/SKILL.md) on it in the same turn and add
