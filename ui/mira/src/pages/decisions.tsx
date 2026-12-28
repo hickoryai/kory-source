@@ -35,6 +35,7 @@ import { cn } from "@/lib/utils"
 import { whoOf, type Who } from "@/lib/who"
 
 import { JobPill, MapSection } from "./decision-jobs"
+import { DecisionNotices } from "./decision-notices"
 
 // Kory Source Decisions page (fork-owned; see FORK.md). One searchable list of
 // every decision, with who decided each.
@@ -339,6 +340,8 @@ export function DecisionsPage() {
           Every decision in Kory Source. Who made it, when, and whether it still holds.
         </p>
       </div>
+
+      <DecisionNotices />
 
       <div className={cn("grid grid-cols-2 gap-2.5", hasMap ? "md:grid-cols-3 xl:grid-cols-6" : "md:grid-cols-4")}>
         <Tile failed={Boolean(counts.error)} value={counts.data?.recorded} label="Live" />

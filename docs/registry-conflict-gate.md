@@ -71,6 +71,9 @@ unanswered candidates after five minutes, then every hour. Reason `personal` is
 final: a Personal decision is not sent to a judge on another person's computer
 (`docs/decision-scope.md`).
 
+A change to another author's area is asked about before it is saved
+(`docs/decision-challenges.md`). It never appears here and never blocks a push.
+
 `unresolved` is the bit the hook blocks on. It stays true after `defer`:
 the conflict remains in the list with `answer` set to `defer`. It becomes
 false only after this session's record is answered `keep` or `supersede`.

@@ -317,6 +317,7 @@ NO_DECISION_TEXT = {
     ("PUT", "/api/registry/agent-settings/organization"),
     ("GET", "/api/registry/workstations/{workstation_id}/pool"),
     ("PUT", "/api/registry/workstations/{workstation_id}/reserve"),
+    ("POST", "/api/registry/notices/seen"),
     ("GET", "/api/registry/github-logins"),
     ("PUT", "/api/registry/github-logins/{person}"),
     ("POST", "/api/registry/workstations/{workstation_id}/starts"),
@@ -470,6 +471,7 @@ def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
         ("GET", "/api/registry/session-conflicts"): [
             ("/api/registry/session-conflicts?session=sess-1", None)
         ],
+        ("GET", "/api/registry/notices"): [("/api/registry/notices", None)],
         ("GET", "/api/registry/conflict-prompts"): [("/api/registry/conflict-prompts", None)],
         ("GET", "/api/registry/expiry-recovery"): [("/api/registry/expiry-recovery", None)],
         ("GET", "/api/registry/concepts"): [("/api/registry/concepts", None)],
@@ -667,6 +669,9 @@ def _tool_cases(w) -> dict[str, list[dict]]:
         "complete_text_decision_check": [{"job_id": "txt_missing"}],
         "search_decisions": [{"query": CANARY}, {"query": "release cycle"}, {}],
         "list_missing_plain_summaries": [{}],
+        "set_area_owners": [
+            {"source": "page", "repo": REPO, "owners": [{"path": "a.py", "person": OTHER}]}
+        ],
         "set_decision_plain_summary": [
             {
                 "decision_id": h,

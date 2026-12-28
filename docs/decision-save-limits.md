@@ -60,7 +60,7 @@ The line is on by default. Set `KORY_SOURCE_DECISION_SAVE_LOG` to `off`, `0`,
 |---|---|
 | `event` | Always `decision_save`. Filter on it. |
 | `trace_id` | The Datadog trace, or empty when tracing is off. |
-| `outcome` | `saved`, `existing` (a repeat of a stored save), `timed_out`, `unconfirmed`, `refused` (invalid or not allowed) or `error`. |
+| `outcome` | `saved`, `existing` (a repeat of a stored save), `challenged` (held, see `docs/decision-challenges.md`), `timed_out`, `unconfirmed`, `refused` (invalid or not allowed) or `error`. |
 | `total_seconds` | From the start of the tool call to its reply. |
 | `queue_seconds` | Waiting for a save worker. |
 | `connection_seconds` | Waiting for the write connection that all registry writes in this process share. On Postgres and MySQL most session renewals use their own. |

@@ -33,7 +33,9 @@ from fastapi.responses import JSONResponse
 from mira.db import naming
 from mira.registry import (
     agent_network,
+    area_authors,
     call_timing,
+    challenges,
     compact_results,
     guidance,
     jev,
@@ -107,7 +109,12 @@ _STRS = {"type": "array", "items": {"type": "string"}}
 _BOOL = {"type": "boolean"}
 _TEXT_CHECK_TOOLS = {"check_text_decisions", "complete_text_decision_check"}
 _REVIEW_TOOLS = {"request_review", "get_review_status"}
-_BACKFILL_TOOLS = {"list_missing_plain_summaries", "set_decision_plain_summary"}
+# Import operators only.
+_OPERATOR_TOOLS = {
+    "list_missing_plain_summaries",
+    "set_decision_plain_summary",
+    "set_area_owners",
+}
 DEFAULT_DECISION_LIMIT = 5
 # A free-text question with no repository still gets this many decision matches.
 QUESTION_MATCHES = 5
@@ -212,7 +219,9 @@ TOOLS = [
         "quote and source, it checks only that pair. Returns at once with any conflict "
         "already judged, with the quoted clause on each side. When conflict_check is "
         "pending, a background check records conflicts on the decision within about a "
-        "minute: read the decision again or call session_conflicts.",
+        "minute: read the decision again or call session_conflicts. A repo or org decision in "
+        "an area another person built is not saved at once: the reply has saved false and a "
+        "message that says what to do. Follow it. Nothing is saved until then.",
         {
             "title": _STR,
             "summary": _STR,
@@ -250,6 +259,29 @@ TOOLS = [
             },
         },
         ["title", "session", "branch", "repo"],
+    ),
+    _tool(
+        "set_area_owners",
+        "Import operators only. Replace the list of who owns the pages or the monitors of one "
+        "repository. A path that ends in / covers the files under it. An empty list is refused.",
+        {
+            "source": {"type": "string", "enum": list(area_authors.SOURCES)},
+            "repo": {"type": "string", "description": "owner/name"},
+            "owners": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": area_authors.MAX_OWNERS,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": _STR,
+                        "person": {"type": "string", "description": "Their email address."},
+                    },
+                    "required": ["path", "person"],
+                },
+            },
+        },
+        ["source", "repo", "owners"],
     ),
     _tool(
         "list_missing_plain_summaries",
@@ -301,7 +333,9 @@ TOOLS = [
         "Requires the submitting registry caller and verified session. A task with fault is one "
         "whose last answer was not accepted: read the fault and answer it again. Report error "
         "only when you cannot judge. A later answer replaces it only while state is running, and an "
-        "error on the last open task ends the check. Pass next_result_offset "
+        "error on the last open task ends the check. A job_id that starts with chl_ is a decision "
+        "that put_decision held: the last answer saves it, or names what to ask the person. "
+        "Pass next_result_offset "
         "as result_offset to read the next page of contradictions, agent_requirements, and settled. "
         "If item_fragment has "
         "a next_offset, pass it as fragment_offset with the same result_offset (if any) "
@@ -569,7 +603,9 @@ TOOLS = [
         "(reason conflicts_with_existing). supersede replaces the existing record with "
         "it, with decided_by set to the person. defer leaves both as they are. The "
         "answer binds to that record's session only. Refused for agent tokens and for "
-        "the author.",
+        "the author. For a held decision (an id that starts with chl_), only the person whose "
+        "agent sent it answers: supersede saves it for everyone, keep drops it, and until an "
+        "answer nothing is saved.",
         {
             "id": _STR,
             "choice": {"type": "string", "enum": ["keep", "supersede", "defer"]},
@@ -1115,11 +1151,21 @@ async def _call_tool(
         return await _on_thread(ticket_tools.call_tool, name, args, actor)
     reg = get_registry()
     assert reg is not None
-    if name in _BACKFILL_TOOLS:
+    if name in _OPERATOR_TOOLS:
         from mira.registry import decision_backfill
 
         # The signed token's subject must be named by the live operator policy.
         operator = operator_context(actor.sub)
+        if name == "set_area_owners":
+            return await _on_thread(
+                area_authors.set_owners,
+                reg,
+                operator,
+                str(args["source"]),
+                str(args["repo"]),
+                args["owners"],
+                actor.sub,
+            )
         if name == "list_missing_plain_summaries":
             return await _on_thread(
                 decision_backfill.list_missing,
@@ -1168,7 +1214,24 @@ async def _call_tool(
         return _Presented(answer)
     if name == "put_decision":
         chain = evidence if isinstance(evidence, Evidence) else None
+        save = save or SaveBudget()
+        held = await challenges.screen(reg, args, actor, chain, access, save, bytes_left=bytes_left)
+        if held is not None:
+            save.outcome = "challenged"
+            return _Presented(held)
         return await reg.put_object(args, actor, evidence=chain, access=access, save=save)
+    if name == "complete_text_decision_check" and challenges.is_challenge(args["job_id"]):
+        chain = evidence if isinstance(evidence, Evidence) else None
+        return await _challenge_reply(
+            await challenges.compare(reg, args, actor, chain, access, bytes_left=bytes_left), actor
+        )
+    if name == "resolve_conflict" and challenges.is_challenge(args["id"]):
+        return await _challenge_reply(
+            await challenges.answer(
+                reg, args["id"], str(args.get("choice") or ""), actor, evidence
+            ),
+            actor,
+        )
     if name in _TEXT_CHECK_TOOLS:
         from mira.registry import text_checks
 
@@ -1375,6 +1438,15 @@ async def _present_saved(name: str, payload: dict, actor: Actor, save: SaveBudge
         return _saved_without_text(name, payload)
 
 
+async def _challenge_reply(payload: dict, actor: Actor) -> _Presented:
+    """A challenge's own words are public already. A decision it saved is presented."""
+    if "object" not in payload:
+        return _Presented(payload)
+    answer = {key: payload[key] for key in ("saved", "challenge")}
+    shown = await _present_saved("put_decision", payload, actor, SaveBudget())
+    return _Presented({**answer, **shown})
+
+
 async def _call_tool_reply(
     msg_id: Any, name: str, params: dict, actor: Actor, claims: dict | None, limit: int
 ) -> dict:
@@ -1438,7 +1510,7 @@ async def _tool_reply(
         elif name == "get_context" and (args.get("work_id") or args.get("ticket")):
             value = await _call_tool(name, args, actor, evidence, present_work=True)
         elif name in ("put_decision", "put_work"):
-            value = await _call_tool(name, args, actor, evidence, save=save)
+            value = await _call_tool(name, args, actor, evidence, save=save, bytes_left=bytes_left)
         elif name == "get_review_status":
             # A repository-scoped token is never the gateway's.
             signed = "repos" not in (claims or {}) and ticket_tools.proves_call(
@@ -1905,8 +1977,8 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
         if name in _TEXT_CHECK_TOOLS and "repos" in (claims or {}):
             text = "a repository-scoped credential cannot check session text"
             return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
-        if name in _BACKFILL_TOOLS and "repos" in (claims or {}):
-            text = "a repository-scoped credential cannot backfill decision wording"
+        if name in _OPERATOR_TOOLS and "repos" in (claims or {}):
+            text = "a repository-scoped credential cannot use an import operator's tool"
             return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
         # Decision searches and reads by id have their own slots and deadline:
         # a long question or context read never makes them wait or refuses them.

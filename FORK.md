@@ -1468,3 +1468,19 @@ read no longer stops every other request.
 Upstream files: `src/mira/dashboard/auth.py` (the middleware's two reads),
 `src/mira/dashboard/db.py` (a lock around a SQLite account write) and
 `src/mira/analysis/feedback.py` (the comment read on a server database).
+
+## Changes to another author's area (HAI-16646)
+
+A shared decision in an area that its person did not build is held until that person
+confirms it. See `docs/decision-challenges.md`.
+
+- `src/mira/registry/challenges.py`, `area_authors.py`, `decision_notices.py` and
+  `migrations/052_area_challenges.sql` (new): the held save, who the authors of an area
+  are, and what the earlier author is told.
+- `src/mira/registry/mcp.py`: `put_decision`, `complete_text_decision_check` and
+  `resolve_conflict` carry the question. `set_area_owners` is new.
+- `src/mira/registry/service.py`: `put_object` takes a confirmed save, `draft` builds a
+  decision without storing it, and an answered conflict is never opened again.
+- `src/mira/registry/api.py`, `ui/mira/src/pages/decision-notices.tsx` (new): the notices.
+
+No upstream file changes.

@@ -8,6 +8,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Changes to another author's area are asked about first.** When an agent saves a
+  repository or organization decision in an area that its person did not build,
+  `put_decision` stores nothing. The agent compares the text with the area's
+  decisions, and the person confirms or drops a change to them. A confirmed change
+  replaces only what it reverses, and the earlier author sees a notice on the Decisions
+  page and at their next session start (migration 052). A change to nobody's area, a
+  Personal decision and a save whose lookup is slow go through as before. Nothing here
+  blocks a push. See `docs/decision-challenges.md`.
 - **Decision checks fail open.** The shared hook refuses a plan or a ticket
   only while its check has a finding. A plan report still needs a true `Plan check:` line,
   and `not checked` with a reason is one. A missing, unfinished or failed check no longer holds
