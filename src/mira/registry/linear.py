@@ -826,6 +826,15 @@ def work_fields(node: dict) -> dict:
     }
 
 
+def walked_from(db: Any) -> float:
+    """The time from which the next walk reads changed issues; 0 before the first full one."""
+    row = db.execute(
+        "SELECT watermark FROM registry_sync_state WHERE source_system = ? AND stream = ?",
+        (SOURCE_SYSTEM, "issues"),
+    )
+    return max(float(row[0][0] or 0) - WATERMARK_OVERLAP, 0.0) if row else 0.0
+
+
 def filed_issue(node: object, access: AccessContext | None) -> tuple[dict, tuple[str, str]]:
     """The import item and corpus of an issue its filer passes on from Linear's create.
 

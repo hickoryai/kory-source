@@ -577,8 +577,8 @@ WORK_EDIT_SOURCE_TYPE = "work_edit"
 # The version of a ticket stored from its filer's copy (``put_work`` with ``linear_issue``).
 # Every import has a higher one, also an import that names none, so the next always replaces it.
 FILED_VERSION = -1
-# In an imported ticket's ``source_refs``: when Linear changed the priority and due date that a
-# filer passed on after the import. An import clears it.
+# In a ticket's ``source_refs``: when Linear changed the priority and due date that a filer
+# passed on after the ticket was stored. An import clears it.
 VALUES_TIME = "values_updated_at"
 
 
@@ -1953,12 +1953,12 @@ class Registry:
     ) -> tuple[dict, list[str], bool]:
         """Store a ticket just filed in Linear as the importer would store it.
 
-        Work recorded by hand under the ticket is returned as it is. A filer's copy that no
-        import has replaced gives way to a newer version of its issue. An imported ticket
-        takes only the priority and due date of a newer version (:meth:`_newer_values`).
-        Decisions in the text are left to the sync, which replaces what is stored here.
+        Work recorded by hand under the ticket is returned as it is. A ticket stored before,
+        by a filer or by the import, takes only the priority and due date of a newer version
+        (:meth:`_newer_values`). Decisions in the text are left to the sync, which replaces
+        what is stored here.
         """
-        from mira.registry.linear import IMPORT_ACTOR, SOURCE_SYSTEM, filed_issue
+        from mira.registry.linear import IMPORT_ACTOR, SOURCE_SYSTEM, filed_issue, walked_from
 
         more = sorted(
             k
@@ -1988,23 +1988,18 @@ class Registry:
                 held = self.by_source(SOURCE_SYSTEM, item["source_id"], "work")
                 if held is not None:
                     answer = already(held)
-                    if held["source_version"] != FILED_VERSION:
-                        return already(held) if self._newer_values(held, item) else answer
-                    if item["source_updated_at"] <= held["source_updated_at"]:
-                        return answer
-                    # The whole newer issue, so that the copy's text is as new as it says.
-                    held["source_version"] = FILED_VERSION - 1
-                    self._write(held)
-                    self._upsert_import(
-                        SOURCE_SYSTEM, item, IMPORT_ACTOR, None, "migration", corpus
-                    )
-                    self._import_links(SOURCE_SYSTEM, item, held, IMPORT_ACTOR)
-                    return already(held)
+                    return already(held) if self._newer_values(held, item) else answer
                 held = self._get_direct(key)
                 if held is not None:
                     self.get_visible(key, access)  # Says nothing of work the filer cannot see.
                     if not held["source_system"]:
                         return already(held)
+                if item["source_updated_at"] < walked_from(self.db):
+                    # The sync would not read it, so nothing would confirm or correct it.
+                    raise RegistryError(
+                        "this issue last changed before the Linear sync's last pass; only an "
+                        "issue that the next pass reads can be stored from a copy"
+                    )
                 # Refuses a key that another source item holds.
                 outcome, obj = self._upsert_import(
                     SOURCE_SYSTEM, item, IMPORT_ACTOR, None, "migration", corpus
@@ -2024,18 +2019,15 @@ class Registry:
             return store()  # The sync stored it after the read above. Its row stands.
 
     def _newer_values(self, work: dict, item: dict) -> bool:
-        """Give imported ``work`` the priority and due date of a newer version of its issue.
+        """Give ``work`` the priority and due date of a newer version of its issue.
 
-        Its text stays, so it keeps the time that Linear gave the text. The time of these
-        values is noted apart, and an older call that comes late changes nothing. The next
-        import of the issue replaces them, also at the version already stored: the stored
-        one is therefore set just below it.
+        Its text stays, and so do its version and the time that Linear gave the text. The
+        time of these values is noted apart, and an older call that comes late changes
+        nothing. The next import of the issue replaces them, also at the version stored.
         """
         noted = float((work["source_refs"] or {}).get(VALUES_TIME) or 0)
         if item["source_updated_at"] <= max(work["source_updated_at"], noted):
             return False
-        if not noted:
-            work["source_version"] -= 1
         work.update({name: item[name] for name in ("priority", "priority_label", "due_date")})
         work["source_refs"] = {VALUES_TIME: item["source_updated_at"]}
         self._write(work)
@@ -7566,7 +7558,8 @@ class Registry:
                     else self._move_work(existing, key, system)
                 )
         if existing is not None:
-            if version == existing["source_version"]:
+            passed_on = VALUES_TIME in (existing["source_refs"] or {})
+            if version == existing["source_version"] and not passed_on:
                 refs = item.get("source_refs")
                 if refs is None or (refs or {}) == (existing["source_refs"] or {}):
                     return "unchanged", existing

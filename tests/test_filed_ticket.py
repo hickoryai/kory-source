@@ -32,6 +32,9 @@ READER = Actor("agent", rp.READER_SUB, "example-model")
 OWN = {"source_version", "synced_at", "created_at", "updated_at", "decided_at"}
 
 
+NEW = "2030-01-01T00:00:00Z"
+
+
 def node(fake, key: str, **fields) -> dict:  # noqa: F811
     fields = {"title": "Add the report", "description": "Send it.\n\nOn Monday."} | fields
     return fake._serve(fake.issue(key, t=T0 - 20, **fields))
@@ -105,50 +108,24 @@ async def test_a_repeated_write_changes_nothing(reg, fake):  # noqa: F811
     assert reg.db.execute("SELECT COUNT(*) FROM registry_source_revisions") == revisions
 
 
-async def test_a_newer_version_replaces_a_filed_copy_as_a_whole(
+@pytest.mark.parametrize("stored", ["filed", "imported", "imported without a version"])
+async def test_a_stored_ticket_takes_only_a_newer_priority_and_due_date(
     reg,  # noqa: F811
     fake,  # noqa: F811
     client,  # noqa: F811
     clock,  # noqa: F811
+    stored,
 ):
-    """Its text is never older than it says, and an older call that comes late changes nothing."""
-    await put(node(fake, "HAI-9"))
+    parent = node(fake, "HAI-9")
     issue = node(fake, "HAI-1", priority=2, priorityLabel="High")
-    await put(issue)
-    newer = {"priority": 1, "priorityLabel": "Urgent", "dueDate": "2027-01-15"}
-    newer |= {"description": "New text.", "parent": {"id": "uuid-HAI-9"}}
-    done = await put(issue | newer | {"updatedAt": lin.to_iso(T0 - 10)})
-    assert done["structuredContent"]["existing"] is True
-    assert done["structuredContent"]["priority"] == 1
-    copy = row(reg, "HAI-1")
-    assert (copy["priority"], copy["priority_label"], copy["due_date"], copy["body"]) == (
-        1,
-        "Urgent",
-        "2027-01-15",
-        "New text.",
-    )
-    assert (copy["source_updated_at"], copy["sync_status"]) == (T0 - 10, "synced")
-    assert links(reg) == {("hai-9", "hai-1", "parent_of")} and rows(reg) == 2
-    # The same values again, but newer. Then a version from in between.
-    await put(issue | newer | {"updatedAt": lin.to_iso(T0 - 5)})
-    await put(issue | {"updatedAt": lin.to_iso(T0 - 8)})
-    copy = row(reg, "HAI-1")
-    assert (copy["priority"], copy["source_updated_at"]) == (1, T0 - 5)
-
-    importer(reg, client, clock).run(apply=True)
-    synced = row(reg, "HAI-1")
-    assert (synced["priority"], synced["due_date"]) == (2, "")  # What Linear holds.
-
-
-async def test_an_imported_ticket_takes_only_a_newer_priority_and_due_date(
-    reg,  # noqa: F811
-    fake,  # noqa: F811
-    client,  # noqa: F811
-    clock,  # noqa: F811
-):
-    node(fake, "HAI-9")
-    issue = node(fake, "HAI-1", priority=2, priorityLabel="High")
-    importer(reg, client, clock).run(apply=True)
+    if stored == "filed":
+        await put(parent)
+        await put(issue)
+    elif stored == "imported":
+        importer(reg, client, clock).run(apply=True)
+    else:
+        items = [lin.issue_item(n) | {"source_version": 0} for n in (parent, issue)]
+        reg.import_items("linear", items, lin.IMPORT_ACTOR, corpus=rp.CORPUS_TAG)
     before, linked = row(reg, "HAI-1"), links(reg)
     other = {"title": "Changed", "description": "Changed", "parent": {"id": "uuid-HAI-9"}}
     other |= {"state": {"name": "Done", "type": "completed"}, "archivedAt": lin.to_iso(T0)}
@@ -163,17 +140,20 @@ async def test_an_imported_ticket_takes_only_a_newer_priority_and_due_date(
     new = {"priority": 1, "priority_label": "Urgent", "due_date": "2027-01-15"}
     assert {k: after[k] for k in new} == new and links(reg) == linked
     changed = {k for k in after if after[k] != before[k]}
-    assert changed <= {*new, "source_version", "source_refs", "updated_at"}
-    assert after["source_version"] < before["source_version"]  # Not at the newer version.
+    assert changed <= {*new, "source_refs", "updated_at"}  # Not its version or text's time.
     # A call that is older than those values comes late.
     await put(issue | {"priority": 4, "updatedAt": lin.to_iso(T0 - 8)})
     assert row(reg, "HAI-1") == after
-    # A second change does not move the version further down.
-    await put(issue | urgent | {"dueDate": None, "updatedAt": lin.to_iso(T0 - 4)})
+    # The same values again, but newer. Then one from in between.
+    await put(issue | urgent | {"updatedAt": lin.to_iso(T0 - 3)})
+    await put(issue | {"priority": 4, "updatedAt": lin.to_iso(T0 - 4)})
+    assert row(reg, "HAI-1")["priority"] == 1
+    await put(issue | urgent | {"dueDate": None, "updatedAt": lin.to_iso(T0 - 2)})
     last = row(reg, "HAI-1")
-    assert (last["due_date"], last["source_version"]) == ("", after["source_version"])
+    assert (last["due_date"], last["title"], last["body"]) == ("", before["title"], before["body"])
+    assert links(reg) == linked
     # Another issue may not take its key either.
-    assert "already imported" in error(await put(issue | {"id": "uuid-other"}))
+    assert "already imported" in error(await put(issue | {"id": "uuid-other", "updatedAt": NEW}))
     assert row(reg, "HAI-1") == last
 
 
@@ -222,6 +202,28 @@ async def test_the_sync_corrects_content_that_linear_does_not_hold(
         work = row(reg, key)
         assert (work["title"], work["body"]) == ("Add the report", "Send it.\n\nOn Monday.")
         assert work["source_updated_at"] == T0 - 20
+
+
+async def test_an_issue_that_the_sync_would_not_read_is_refused(
+    reg,  # noqa: F811
+    fake,  # noqa: F811
+    client,  # noqa: F811
+    clock,  # noqa: F811
+):
+    """Nothing would ever confirm or correct such a copy."""
+    node(fake, "HAI-1")
+    importer(reg, client, clock).run(apply=True)
+    old = node(fake, "HAI-2")
+    assert not (await put(node(fake, "HAI-3")))["isError"]  # The next pass still reads it.
+    clock.now += 10 * lin.WATERMARK_OVERLAP
+    importer(reg, client, clock).run(apply=True, incremental_only=True)
+    clock.now += 10 * lin.WATERMARK_OVERLAP
+    importer(reg, client, clock).run(apply=True, incremental_only=True)
+    count = rows(reg)
+    late = old | {"id": "uuid-HAI-4", "identifier": "HAI-4"}
+    assert "last pass" in error(await put(late)) and rows(reg) == count
+    fresh = late | {"createdAt": lin.to_iso(clock.now), "updatedAt": lin.to_iso(clock.now)}
+    assert not (await put(fresh))["isError"]
 
 
 async def test_a_link_to_a_ticket_not_stored_yet_waits_for_the_sync(
