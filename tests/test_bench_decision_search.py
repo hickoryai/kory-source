@@ -8,8 +8,8 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
-import psycopg
 import pytest
 
 from mira.registry import live_indexes
@@ -36,6 +36,13 @@ def url(request) -> Iterator[str]:
         yield found
 
 
+def _connect(url: str) -> Any:
+    # Not at the top: a development install without the server drivers has no psycopg.
+    import psycopg
+
+    return psycopg.connect(url, autocommit=True)
+
+
 on_postgres = pytest.mark.parametrize("url", [SERVERS[0]], indirect=True)
 
 
@@ -44,7 +51,7 @@ def test_a_filled_database_has_usable_live_indexes(bench, url, capsys):
     bench.fill(url, RECORDS, 1)
     assert bench.missing_live_indexes(url) == []
     assert "live indexes: ready" in capsys.readouterr().out
-    with psycopg.connect(url) as conn:
+    with _connect(url) as conn:
         assert conn.execute("SELECT COUNT(*) FROM registry_decisions").fetchone() == (RECORDS,)
         assert conn.execute(
             "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(%s)", (INDEX,)
@@ -53,7 +60,7 @@ def test_a_filled_database_has_usable_live_indexes(bench, url, capsys):
 
 @on_postgres
 def test_a_fill_fails_when_the_build_was_skipped(bench, url):
-    with psycopg.connect(url, autocommit=True) as server:
+    with _connect(url) as server:
         server.execute("SELECT pg_advisory_lock(%s)", (live_indexes.LOCK_KEY,))
         with pytest.raises(SystemExit, match="a server holds their lock"):
             bench.fill(url, RECORDS, 1)
@@ -69,7 +76,7 @@ def test_a_fill_fails_when_the_index_is_not_usable(bench, url, monkeypatch):
 @on_postgres
 def test_the_check_before_timing_reports_and_changes_nothing(bench, url):
     bench.fill(url, RECORDS, 1)
-    with psycopg.connect(url, autocommit=True) as conn:
+    with _connect(url) as conn:
         conn.execute(
             "UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass(%s)", (INDEX,)
         )
@@ -84,7 +91,7 @@ def test_the_check_before_timing_reports_and_changes_nothing(bench, url):
 def test_statistics_count_only_once_analyze_has_filled_them(bench, url):
     bench.fill(url, RECORDS, 1)
     name = live_indexes.STATISTICS
-    with psycopg.connect(url, autocommit=True) as conn:
+    with _connect(url) as conn:
         conn.execute(f"DROP STATISTICS {name}")
         conn.execute(
             f"CREATE STATISTICS {name} ON {live_indexes.STATISTICS_ON} FROM registry_decisions"
@@ -92,6 +99,28 @@ def test_statistics_count_only_once_analyze_has_filled_them(bench, url):
         assert bench.missing_live_indexes(url) == [name]
         conn.execute("ANALYZE registry_decisions")
         assert bench.missing_live_indexes(url) == []
+
+
+@on_postgres
+def test_the_check_follows_the_search_path_of_the_url(bench, url):
+    bench.fill(url, RECORDS, 1)
+    with _connect(url) as conn:
+        conn.execute("CREATE SCHEMA first")
+    # The table is in ``public``, the second schema here.
+    assert bench.missing_live_indexes(f"{url}?options=-csearch_path%3Dfirst,public") == []
+    both = [INDEX, live_indexes.STATISTICS]
+    assert bench.missing_live_indexes(f"{url}?options=-csearch_path%3Dfirst") == both
+
+
+@on_postgres
+def test_an_index_of_that_name_with_other_columns_is_missing(bench, url):
+    bench.fill(url, RECORDS, 1)
+    with _connect(url) as conn:
+        conn.execute(f"DROP INDEX {INDEX}")
+        conn.execute(f"CREATE INDEX {INDEX} ON registry_decisions (created_at)")
+    assert bench.missing_live_indexes(url) == [INDEX]
+    with pytest.raises(SystemExit, match=f"not usable after the build: {INDEX}"):
+        bench.build_live_indexes(url)
 
 
 def test_live_indexes_that_cannot_be_imported_are_an_error(bench, monkeypatch):

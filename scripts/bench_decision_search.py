@@ -305,22 +305,28 @@ def missing_live_indexes(url: str) -> list[str]:
         return []
     import psycopg
 
-    with psycopg.connect(url, options="-c default_transaction_read_only=on") as conn:
+    with psycopg.connect(url) as conn:
+        # Set here and not in ``options``, which would replace those in the URL.
+        conn.read_only = True
+        # Both belong to the table that this connection's search path finds.
         missing = [
             name
-            for name in live_indexes.INDEXES
+            for name, target in live_indexes.INDEXES.items()
             if not conn.execute(
                 "SELECT 1 FROM pg_index WHERE indexrelid = to_regclass(%s) "
-                "AND indisvalid AND indisready",
-                (name,),
+                "AND indrelid = to_regclass('registry_decisions') AND indisvalid AND indisready "
+                "AND split_part(pg_get_indexdef(indexrelid), ' USING btree ', 2) = %s",
+                (name, target[target.index("(") :]),
             ).fetchone()
         ]
         # The view also has a row, without values, before ANALYZE has filled the statistics.
         if not conn.execute(
-            "SELECT 1 FROM pg_stats_ext_exprs WHERE schemaname = current_schema() "
-            "AND tablename = 'registry_decisions' AND statistics_schemaname = current_schema() "
-            "AND statistics_name = %s AND n_distinct IS NOT NULL",
-            (live_indexes.STATISTICS,),
+            "SELECT 1 FROM pg_statistic_ext s JOIN pg_namespace n ON n.oid = s.stxnamespace "
+            "JOIN pg_stats_ext_exprs v "
+            "ON v.statistics_schemaname = n.nspname AND v.statistics_name = s.stxname "
+            "WHERE s.stxrelid = to_regclass('registry_decisions') AND s.stxname = %s "
+            "AND '(' || v.expr || ')' = %s AND v.n_distinct IS NOT NULL",
+            (live_indexes.STATISTICS, live_indexes.STATISTICS_ON),
         ).fetchone():
             missing.append(live_indexes.STATISTICS)
     return missing
