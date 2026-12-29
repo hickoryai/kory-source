@@ -277,4 +277,3 @@ export class Painter {
     g.globalAlpha = 1
   }
 }
-
