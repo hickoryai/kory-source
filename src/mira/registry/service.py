@@ -1958,7 +1958,7 @@ class Registry:
         (:meth:`_newer_values`). Decisions in the text are left to the sync, which replaces
         what is stored here.
         """
-        from mira.registry.linear import IMPORT_ACTOR, SOURCE_SYSTEM, filed_issue, walked_from
+        from mira.registry.linear import IMPORT_ACTOR, SOURCE_SYSTEM, filed_issue
 
         more = sorted(
             k
@@ -1994,12 +1994,7 @@ class Registry:
                     self.get_visible(key, access)  # Says nothing of work the filer cannot see.
                     if not held["source_system"]:
                         return already(held)
-                if item["source_updated_at"] < walked_from(self.db):
-                    # The sync would not read it, so nothing would confirm or correct it.
-                    raise RegistryError(
-                        "this issue last changed before the Linear sync's last pass; only an "
-                        "issue that the next pass reads can be stored from a copy"
-                    )
+                self._must_be_read_next(item)
                 # Refuses a key that another source item holds.
                 outcome, obj = self._upsert_import(
                     SOURCE_SYSTEM, item, IMPORT_ACTOR, None, "migration", corpus
@@ -2018,6 +2013,16 @@ class Registry:
         except _ConcurrentInsert:
             return store()  # The sync stored it after the read above. Its row stands.
 
+    def _must_be_read_next(self, item: dict) -> None:
+        """Refuse an issue that the sync would not read, so that nothing would correct it."""
+        from mira.registry.linear import walked_from
+
+        if item["source_updated_at"] < walked_from(self.db):
+            raise RegistryError(
+                "this issue last changed before the Linear sync's last pass; only an "
+                "issue that the next pass reads can be stored from a copy"
+            )
+
     def _newer_values(self, work: dict, item: dict) -> bool:
         """Give ``work`` the priority and due date of a newer version of its issue.
 
@@ -2028,6 +2033,7 @@ class Registry:
         noted = float((work["source_refs"] or {}).get(VALUES_TIME) or 0)
         if item["source_updated_at"] <= max(work["source_updated_at"], noted):
             return False
+        self._must_be_read_next(item)
         work.update({name: item[name] for name in ("priority", "priority_label", "due_date")})
         work["source_refs"] = {VALUES_TIME: item["source_updated_at"]}
         self._write(work)

@@ -231,7 +231,7 @@ issue object that Linear returned from the create, with the fields the tool list
   priority and due date. The next import of the issue replaces them with what Linear holds.
   An issue that is not newer changes nothing.
 - An issue that the next pass of the Linear import would not read, because it last changed
-  too long ago, is refused.
+  too long ago, is refused. The same holds for new values of a stored ticket.
 - The caller must be a reader in the corpus access policy, and the ticket's team must
   be one of the policy's `linear_teams`.
 - Kory Source does not call Linear for this and needs no Linear key.

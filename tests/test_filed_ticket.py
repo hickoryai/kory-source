@@ -211,7 +211,7 @@ async def test_an_issue_that_the_sync_would_not_read_is_refused(
     clock,  # noqa: F811
 ):
     """Nothing would ever confirm or correct such a copy."""
-    node(fake, "HAI-1")
+    stored = node(fake, "HAI-1")
     importer(reg, client, clock).run(apply=True)
     old = node(fake, "HAI-2")
     assert not (await put(node(fake, "HAI-3")))["isError"]  # The next pass still reads it.
@@ -222,6 +222,11 @@ async def test_an_issue_that_the_sync_would_not_read_is_refused(
     count = rows(reg)
     late = old | {"id": "uuid-HAI-4", "identifier": "HAI-4"}
     assert "last pass" in error(await put(late)) and rows(reg) == count
+    # The same holds for new values of a stored ticket. A call with nothing new is no error.
+    before = row(reg, "HAI-1")
+    newer = stored | {"priority": 1, "updatedAt": lin.to_iso(T0 + 1)}
+    assert "last pass" in error(await put(newer))
+    assert not (await put(stored))["isError"] and row(reg, "HAI-1") == before
     fresh = late | {"createdAt": lin.to_iso(clock.now), "updatedAt": lin.to_iso(clock.now)}
     assert not (await put(fresh))["isError"]
 
