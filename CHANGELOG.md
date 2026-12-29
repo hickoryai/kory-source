@@ -310,6 +310,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `supersede`; `defer` leaves it in force. With them off, an answer to the same words settles it, also
   `defer`, and only a rule on production data approval, access control or secrets, or an explicit
   prohibition of the exact action, stops work or a merge. Migration 055.
+- **A save slows the searches beside it less on PostgreSQL.** Each save ranks people's
+  decisions by shared words, for the area check and for its conflict check. That ranking
+  read most of the word index in three processes and compiled the statement each time. It
+  now counts inside each of those decisions, in one process and without compiling. The
+  same decisions are found, in the same order. More area checks finish inside their
+  unchanged two-second limit. See `docs/decision-search.md`.
 - **The bundled agent CLI is kept in this repository.** `kory` and its resource
   helper are one Linux x86-64 executable from a Kory App release, stored in
   `bundled/kory` with its version, source commit, sizes and checksums. The image

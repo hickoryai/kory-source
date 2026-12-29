@@ -111,6 +111,9 @@ def test_the_ranking_reads_no_words_of_other_decisions(filled, count, monkeypatc
     # Compile any statement, unless the ranking says not to.
     db.execute("SET jit = on")
     db.execute("SET jit_above_cost = 0")
+    # The planner may join all rows of the matching words, as it did in production sizes.
+    # A count inside each decision leaves it no such choice.
+    db.execute("SET enable_nestloop = off")
     # On so small a table reading all of it is the cheapest plan. It never is in production.
     db.execute("SET enable_seqscan = off")
     where, params = filled._live_human_where(rp.reader(), None)
