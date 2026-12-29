@@ -88,6 +88,7 @@ def test_other_writes_go_on_while_a_save_looks_for_conflicts(reg, monkeypatch): 
     monkeypatch.setattr(Registry, "_human_word_candidates", slow)
     put(reg, CHANGE, SAM)
     assert blocked == [False]
+    assert reg.get(old)["ticket"] == "HAI-1"
 
 
 def test_the_check_finds_the_same_candidates_on_its_own_connection(reg, rules):  # noqa: F811

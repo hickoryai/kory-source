@@ -54,9 +54,16 @@ def find(
     if _made_one(reg, rows, people):
         return None
     # Before the word search, which an author of the named files does not need.
-    named = _authors(reg, paths) if paths else frozenset()
+    named = listed(reg.db, paths)
     if named & people:
         return None
+    github_people = _github_people(reg) if paths else {}
+    frequent = None
+    # Only a linked saver can qualify from history before there is an area.
+    if people.intersection(github_people.values()):
+        frequent = _frequent(paths, github_people)
+        if frequent & people:
+            return None
     near: list[dict] = []
     if (free := MAX_CANDIDATES - len(rows)) > 0:
         # The slow part on a large registry, so only once the tied decisions leave room.
@@ -66,9 +73,16 @@ def find(
     if not area or (not rows and _made_one(reg, near, people)):
         return None
     if not paths:
-        named = _authors(reg, _anchor_paths(reg, area[:MAX_CANDIDATES]))
+        paths = _anchor_paths(reg, area[:MAX_CANDIDATES])
+        named = listed(reg.db, paths)
         if named & people:
             return None
+        github_people = _github_people(reg) if paths else {}
+    if frequent is None:
+        frequent = _frequent(paths, github_people)
+        if frequent & people:
+            return None
+    named |= frequent
     compared, owners = [], {}
     for row in [*rows[:MAX_CANDIDATES], *near][:MAX_CANDIDATES]:
         made_by = reg.decision_owners(row)
@@ -78,10 +92,6 @@ def find(
     if not compared or not (named or any(owners.values()) or _anyone(reg, rows)):
         return None
     return Area(compared, owners)
-
-
-def _authors(reg: Registry, paths: list[Path]) -> frozenset[str]:
-    return listed(reg.db, paths) | _frequent(reg, paths)
 
 
 def _anyone(reg: Registry, rows: list[dict]) -> bool:
@@ -158,18 +168,28 @@ def _history() -> Any:
     return repository_scope.app_db()
 
 
-def _frequent(reg: Registry, paths: list[Path]) -> frozenset[str]:
+def _github_people(reg: Registry) -> dict[str, str]:
+    return {
+        str(login).lower(): wording.identity(person)
+        for person, login in reg.db.execute(
+            "SELECT person, github_login FROM registry_github_logins"
+        )
+    }
+
+
+def _frequent(paths: list[Path], people: dict[str, str]) -> frozenset[str]:
     """People with a fifth or more of the past year's merged pull requests to ``paths``.
 
     Only a pull request that was reviewed has its files stored. A GitHub login that
     nobody linked to a person names nobody, but its pull requests still count.
     """
-    db = _history()
+    if not people:
+        return frozenset()
     by_repo: dict[str, list[str]] = {}
     for repo, path in paths[:_MAX_PATHS]:
         if "/" in repo:
             by_repo.setdefault(repo.lower(), []).append(path)
-    if db is None or not by_repo:
+    if not by_repo or (db := _history()) is None:
         return frozenset()
     merged: dict[str, int] = {}
     for full_name, files in by_repo.items():
@@ -188,12 +208,6 @@ def _frequent(reg: Registry, paths: list[Path]) -> frozenset[str]:
             if any(_covers(file, path) for path in json.loads(changed) for file in files):
                 merged[author] = merged.get(author, 0) + 1
     total = sum(merged.values())
-    people = {
-        str(login).lower(): wording.identity(person)
-        for person, login in reg.db.execute(
-            "SELECT person, github_login FROM registry_github_logins"
-        )
-    }
     return frozenset(
         people[author]
         for author, count in merged.items()
