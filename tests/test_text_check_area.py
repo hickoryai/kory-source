@@ -13,7 +13,7 @@ from hashlib import sha256
 
 import pytest
 
-from mira.registry import Actor, area_authors, text_checks
+from mira.registry import Actor, area_authors, text_checks, wording
 from mira.registry.access import context_for_actor
 from mira.registry.decision_evidence import Event, Evidence
 from tests.test_registry_challenge import (  # noqa: F401
@@ -64,6 +64,15 @@ def state(reg, title: str, person: str = ALEX, **fields) -> str:  # noqa: F811
 @pytest.fixture
 def rules(reg) -> dict[str, str]:  # noqa: F811
     return {n: state(reg, text, anchors=[{"path": AREA}]) for n, text in RULES.items()}
+
+
+def works_in(reg, repo: str) -> None:  # noqa: F811
+    """The repository that the session of ``check`` registered."""
+    reg.db.execute(
+        "INSERT INTO registry_agent_sessions "
+        "(id, principal, principal_key, sub, actor_kind, repo) VALUES (?, ?, ?, ?, ?, ?)",
+        ("now", "p", "k", "s", "agent", repo),
+    )
 
 
 def check(reg, text=PLAN, person=SAM, **more):  # noqa: F811
@@ -148,6 +157,7 @@ def test_a_named_decision_is_compared_without_a_shared_word(reg, rules):  # noqa
 
 def test_a_named_file_finds_what_an_agent_recorded(reg):  # noqa: F811
     """Words alone find only what a person stated."""
+    works_in(reg, REPO)
     old = put(reg, "Loaves rest for ten minutes.")
     assert not check(reg, "Shorten the pause.").get("pending_work")
     page = check(reg, f"Shorten the pause in `{AREA}`.")
@@ -196,22 +206,28 @@ def test_the_judge_reads_exact_words_that_no_result_quotes(reg):  # noqa: F811
     assert "zebra" not in json.dumps(finished(reg, check(reg)))
 
 
-def test_a_quote_from_a_confirmed_exception_is_hidden(reg, client, rules):  # noqa: F811
+@pytest.mark.parametrize("source", ["hand_typed", "bot_steering"])
+def test_a_quote_from_an_exception_follows_its_own_wording(reg, client, rules, source):  # noqa: F811
     """It is reported under the earlier decision, which did not say it."""
     question = ask(client, rules, "narrows")
     args = {"id": question["id"], "choice": "supersede"}
     newer = call(client, SAM, "resolve_conflict", args, kind="human")["object"]["id"]
     typed = "bake by candlelight, said the zebra"
     reg.db.execute(
-        "UPDATE registry_decisions SET body = ?, wording_source = 'hand_typed', typed_by = ? "
-        "WHERE id = ?",
-        (typed, SAM, newer),
+        "UPDATE registry_decisions SET body = ?, wording_source = ?, typed_by = ? WHERE id = ?",
+        (typed, source, SAM if source == "hand_typed" else "", newer),
     )
     page = check(reg, person=KIM)
     assert typed in shown(page)["decisions"][rules["outage"]]
     done = answer(reg, page, {rules["outage"]: verdict("reverses", typed)}, person=KIM)
     assert done["decision_check"]["contradictions"]
-    assert "zebra" not in json.dumps(done)
+    assert ("zebra" in json.dumps(done)) is (source == "bot_steering")
+    # The person who typed it reads it.
+    hit = {"decision_id": rules["outage"], "decision_clause": typed}
+    assert text_checks._exception_clause(reg, hit, Actor("human", SAM)) == typed
+    # Nothing says where another quote is from.
+    lost = hit | {"decision_clause": "a zebra of no known source"}
+    assert text_checks._exception_clause(reg, lost, Actor("human", SAM)) == wording.HIDDEN
 
 
 NOTHING = {"status": "not_run", "reason": "area_lookup_failed", "compared": 0}
@@ -482,6 +498,7 @@ def test_a_finding_stays_while_its_decision_is_live_and_not_compared(
 
 
 def test_a_file_of_ones_own_hides_no_other_file(reg):  # noqa: F811
+    works_in(reg, REPO)
     text = "Tidy `ovens/schedule.py` and `labels/print.py`."
     state(reg, "Loaves rest for ten minutes.", SAM, anchors=[{"path": AREA}])
     other = state(reg, "Tags use a serif font.", ALEX, anchors=[{"path": "labels/print.py"}])
@@ -501,7 +518,17 @@ def test_the_same_path_in_another_repository_is_another_file(reg):  # noqa: F811
     # Nothing says which repository it means.
     assert not found(f"Tidy `{path}`.")
     assert found(f"Tidy `{path}`.", REPO) == {here}
+    # Also when only one repository has the file, and it is not the one that the text names.
+    assert not found(f"Tidy `{path}` in acme/kiosk.")
     assert found(f"Tidy `{path}` in Acme/Pottery.") == {far}
+    for link in (
+        "https://github.com/acme/pottery/pull/12",
+        "git@github.com:acme/pottery.git",
+        "https://github.com/acme/pottery.",
+    ):
+        assert found(f"Tidy `{path}`, see {link}", REPO) == {here, far}
+    assert not found(f"Tidy `{path}`, see https://github.com/acme/pottery-tools")
+    assert not found(f"Tidy `{path}` in other/acme/pottery")
     assert found(f"Tidy `{path}` in acme/pottery.", REPO) == {here, far}
     assert not found(f"Tidy `{path}` in acme/pottery-tools.")
     # Also when only the words match, unless the decision covers every repository.
@@ -515,11 +542,7 @@ def test_the_repository_of_the_session_is_the_one_a_plan_is_about(reg):  # noqa:
     path = "labels/print.py"
     here = state(reg, "Tags use a serif font.", ALEX, anchors=[{"path": path}])
     state(reg, "Kilns cool overnight.", ALEX, repo="acme/pottery", anchors=[{"path": path}])
-    reg.db.execute(
-        "INSERT INTO registry_agent_sessions "
-        "(id, principal, principal_key, sub, actor_kind, repo) VALUES (?, ?, ?, ?, ?, ?)",
-        ("now", "p", "k", "s", "agent", REPO),
-    )
+    works_in(reg, REPO)
     assert set(shown(check(reg, f"Tidy `{path}`."))["decisions"]) == {here}
 
 
@@ -595,7 +618,7 @@ def test_decisions_on_a_named_file_take_no_place_from_other_matches(reg):  # noq
         state(reg, title, SAM, anchors=[{"path": AREA}])
     other = state(reg, "The kiln stays warm.", ALEX)
     access = context_for_actor(agent_of(SAM))
-    areas = area_authors.of_text(reg, text, frozenset({SAM}), access)
+    areas = area_authors.of_text(reg, text, frozenset({SAM}), access, home=REPO)
     assert other in {row["id"] for area in areas for row in area.decisions}
 
 

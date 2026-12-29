@@ -58,8 +58,8 @@ that the question names, the confirmation is refused and the question stays.
 `check_text_decisions` looks for the same areas before a text is filed. It uses the
 decisions the text names, and for each paragraph or list item the decisions on the files it
 names and people's decisions that share words with it. A file is looked up in the repository
-that the agent's session registered and in those that the text names. With neither, it counts
-only when a single repository has decisions on it. Among decisions that share words, one for
+that the agent's session registered and in those that the text names. With neither,
+only words are matched. Among decisions that share words, one for
 a single other repository is left out when the session's repository is known. The author rules above hold for each
 area and for each file, so an author of one topic is still told about another. At most 8
 decisions are compared in one text. The comparison reads their exact words, and a result

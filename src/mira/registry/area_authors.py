@@ -295,8 +295,7 @@ def _on_files(
 ) -> dict[Path, list[dict]]:
     """Live shared decisions tied to each of ``files``, in the repositories that ``text`` is about.
 
-    Those are ``home`` and each one that the text names. When neither says one, a file counts
-    only when a single repository has it: the same path elsewhere is another file.
+    Those are ``home`` and each one that the text names. The same path elsewhere is another file.
     """
     paths = list(dict.fromkeys(files))[:_MAX_PATHS]
     if not paths:
@@ -315,19 +314,23 @@ def _on_files(
             place = str(repo or row["repo"] or "").strip().lower(), path
             found.setdefault(place, {})[object_id] = row
     about = {where for where, _ in found if _names_repo(text, where)} | {home}
-    if about != {""}:
-        found = {place: tied_to for place, tied_to in found.items() if place[0] in about}
-    else:
-        having = Counter(path for _, path in found)
-        found = {place: tied_to for place, tied_to in found.items() if having[place[1]] == 1}
+    found = {place: tied_to for place, tied_to in found.items() if place[0] in about}
     return {
         place: sorted(found[place].values(), key=_candidate_rank)
         for place in sorted(found, key=lambda place: (paths.index(place[1]), place[0]))
     }
 
 
+# What can stand before a repository's name: the host of a link, or of a clone address.
+_HOST = r"(?:(?:https?://|ssh://)?(?:[\w.-]+@)?[\w-]+(?:\.[\w-]+)+(?::\d+)?[/:])?"
+
+
 def _names_repo(text: str, repo: str) -> bool:
-    return bool(re.search(rf"(?<![\w./-]){re.escape(repo)}(?![\w-]|\.\w)", text, re.I))
+    """Whether ``text`` has the full name of ``repo``, also in a link to it."""
+    if not repo:
+        return False
+    named = rf"(?<![\w./-]){_HOST}{re.escape(repo)}(?:\.git)?(?![\w-]|\.\w)"
+    return bool(re.search(named, text, re.I))
 
 
 def confirmed(reg: Registry, object_id: str, access: AccessContext) -> list[dict]:

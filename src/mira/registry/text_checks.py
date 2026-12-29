@@ -28,7 +28,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from mira.registry import agent_requirements, area_authors, search_rank, wording
-from mira.registry.access import AccessContext
+from mira.registry.access import AccessContext, context_for_actor
 from mira.registry.conflicts import MAX_CANDIDATES, judge_statement, parse_judgment
 from mira.registry.decision_evidence import Evidence
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
@@ -1438,6 +1438,21 @@ def _for_reader(reg: Registry, result: dict, actor: Actor) -> dict:
     }
 
 
+def _exception_clause(reg: Registry, hit: dict, actor: Actor) -> str:
+    """The quote of ``hit`` as this caller may read it in the confirmed change that says it."""
+    clause = hit["decision_clause"]
+    changes = area_authors.confirmed(reg, hit["decision_id"], context_for_actor(actor))
+    sources = [
+        {"existing_id": newer["id"], "existing_title": "", "existing_clause": clause}
+        for newer in changes
+        if clause and clause in _statement(newer)
+    ]
+    shown = wording.present(reg.db, sources, wording.viewer_for_actor(actor))
+    # Two changes can say the same. Then every one of them must allow it.
+    clauses = {row["existing_clause"] for row in shown}
+    return clauses.pop() if len(clauses) == 1 else wording.HIDDEN
+
+
 def _show_findings(reg: Registry, findings: list[dict], actor: Actor) -> list[dict]:
     hits = [
         {
@@ -1450,7 +1465,7 @@ def _show_findings(reg: Registry, findings: list[dict], actor: Actor) -> list[di
     ]
     shown = wording.present(reg.db, hits, wording.viewer_for_actor(actor))
     # The judge read another author's decision with its confirmed changes. A quote from one of
-    # those is not the decision's own, so nothing above knows whose words it holds.
+    # those is shown as that change may be read, and hidden when nothing says where it is from.
     others = sorted({hit["decision_id"] for hit in findings if hit.get("other_author")})
     marks = ", ".join("?" for _ in others)
     rows = reg._select(f"id IN ({marks})", others) if others else []
@@ -1459,7 +1474,7 @@ def _show_findings(reg: Registry, findings: list[dict], actor: Actor) -> list[di
         if hit.get("other_author") and hit["decision_clause"] not in own.get(
             hit["decision_id"], ""
         ):
-            row["existing_clause"] = wording.HIDDEN
+            row["existing_clause"] = _exception_clause(reg, hit, actor)
     return [
         {
             **hit,
