@@ -6,7 +6,7 @@ from a file that ``mktemp`` makes in the same command, or from a checkout.
 
 This does not follow what a shell would do. It accepts the few plain ways to name such a file, and
 refuses a command where it cannot be sure of the file. A path is judged as it is before the call
-runs, so a call that publishes a file and also holds a program that can replace one is refused.
+runs, so this does not see another program in the call that replaces the file.
 """
 
 from __future__ import annotations
@@ -49,18 +49,15 @@ _ID = re.compile(r"\w[\w.-]*")
 _KNOWN = ("HOME", "TMPDIR", "KORY_CODE_SESSION_ID", "CLAUDE_CODE_SESSION_ID")
 _HEREDOC = re.compile(r"<<-?[ \t]*[\\'\"]?(\w+)['\"]?([^\n]*)\n(?:.*?\n)??[ \t]*\1(?=\s|$)", re.S)
 # These can change the folder that a relative path starts in.
-_MOVES = {"cd", "pushd", "popd", "chdir", "eval", "source"}
+_MOVES = {"cd", "pushd", "popd", "chdir", "eval", "source", "trap"}
 _GROUPS = {"pr", "issue", "api"}
 _PUBLISH = {"create", "new", "edit", "comment", "review", "merge"}
 # These run the command in their arguments, some of them in another folder.
 _WRAPPERS = {"env", "command", "nohup", "nice", "timeout", "exec", "builtin", "time", "stdbuf"}
-_WRAPPERS |= {"setsid"}
+_WRAPPERS |= {"coproc", "setsid"}
 # These also change the user, the root folder or the arguments, so no file after them is certain.
 _CHANGERS = {"sudo", "doas", "find", "xargs", "parallel"}
 _TEXTS = {*SHELLS, "eval"}  # These run a text.
-# These can put another file, or a link to one, at a path.
-_REPLACERS = {"cp", "install", "link", "ln", "mv", "rename", "rsync"}
-_REPLACER = re.compile(rf"(?<![\w.-])(?:{'|'.join(sorted(_REPLACERS))})(?![\w.-])")
 _ENV_TEXT = re.compile(r"-[a-zA-Z0]*S|--s[a-z-]*=?")
 # With arguments that are not certain, only these are known to publish no text.
 _OTHER_GROUPS = {
@@ -266,7 +263,9 @@ def _files(command: Command) -> list[tuple[str, bool]]:
     if _is_gh(words, 0):
         plain = os.path.basename(words[0]) == "gh"
         return [(path, plain) for path in _sent(command, _gh_files(words[1:]))]
-    if os.path.basename(words[0]) not in _WRAPPERS | _CHANGERS | _TEXTS:
+    # An option comes first after a keyword of the shell, as in ``time -p gh``.
+    runs = os.path.basename(words[0]) in _WRAPPERS | _CHANGERS | _TEXTS or words[0][0:1] == "-"
+    if not runs:
         return []
     return [(path, False) for path in _wrapped_files(command)]
 
@@ -310,24 +309,19 @@ def _wrapped_files(command: Command, depth: int = 0) -> list[str]:
 
 
 def _moves(command: Command) -> bool:
-    """Whether a command can change the folder of the shell."""
+    """Whether a command can change the folder of the shell. Any word counts, but not those of
+    ``gh``, such as a title."""
     name = os.path.basename("".join(command.words[:1]))
-    if name in ("builtin", "command"):
-        return not _MOVES.isdisjoint(command.words)
-    return name in _MOVES or name == "." or UNKNOWN in name
-
-
-def _replaces(command: Command) -> bool:
-    """Whether a command names a program that can replace a file. Which file does not matter."""
-    name = os.path.basename("".join(command.words[:1]))
-    if name in _WRAPPERS | _CHANGERS | _TEXTS | {"git"}:  # Any word can be the program, or a text.
-        return bool(_REPLACER.search("\n".join([*command.words, command.stdin])))
-    return name in _REPLACERS
+    if name == "gh":
+        return False
+    sources = name == "." or "." in command.words and (name in _WRAPPERS or name[:1] == "-")
+    return sources or UNKNOWN in name or not _MOVES.isdisjoint(command.words)
 
 
 def _sent(command: Command, files: list[str]) -> list[str]:
     """The files, with the one that standard input reads in place of ``-``."""
-    if "0" in command.opened and not command.input:  # A text in the command.
+    group = command.fed.opened if command.fed else {}  # The input of the braces around it.
+    if "0" in {**command.opened, **group} and not command.input:  # A text in the command.
         return [path for path in files if path not in _STDIN]
     # A pipe can send any file, so its text is not certain.
     return [(command.input or UNCLEAR) if path in _STDIN else path for path in files]
@@ -385,12 +379,6 @@ def check(payload: Payload, root: str) -> str | None:
     ids, commands = _ids(payload), parse(text, names, temp_output=names.temp_output)
     moves = any(map(_moves, commands))
     files = [file for command in commands for file in _files(command)]
-    if files and any(map(_replaces, commands)):
-        return (
-            "This check cannot be sure which file `gh` would publish, because the same command also "
-            "runs a program such as `cp`, `ln` or `mv`, which can replace that file. Run that "
-            f"program in a separate tool call. {_advice(ids)}"
-        )
     for path, plain in files:
         # A relative path needs a folder that nothing in this command changes.
         settled = os.path.isabs(path) or plain and not moves

@@ -506,10 +506,6 @@ program that runs `gh`, so they can also refuse a command that only prints such 
 Text from a pipe, as in `cat <file> | gh pr create --body-file -`, is refused too, because the pipe
 can send any file. A heredoc is accepted.
 
-A command that publishes a text file and also runs `cp`, `install`, `link`, `ln`, `mv`, `rename` or
-`rsync` is refused, in any order and for any target, because that program can replace the file. Run
-it in a separate tool call.
-
 In a command that can publish text (`gh pr` or `gh issue` with `create`, `edit`, `comment`,
 `review` or `merge`, and every `gh api`), an unknown value can also hide an option that names a
 file. So write out the number, and put quotes around other variables:
