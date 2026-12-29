@@ -45,6 +45,7 @@ _JOB = re.compile(r"txt_[0-9a-f]{8,64}")
 _WORK = re.compile(r"wrk_[0-9a-f]+_(?:[0-9a-f]+|s|r|t)")
 _NO_KEY = "?"  # A parent named using something other than its ticket key.
 _KEPT_FILINGS = 20  # Commands whose note is still to come.
+_OVERLAP_SECONDS = 10 * 60  # After this, a command with no note yet is taken as never run.
 _READ_TEXTS = 200  # As many as Kory Source takes in one call.
 _PROMPT_SECONDS = 2 * 60 * 60  # As long as Kory Source keeps a check nobody continues.
 _REPORT = re.compile(r"/api/agent/report/?(?:[?#].*)?$")
@@ -1751,9 +1752,13 @@ def _keep_filing(payload: Payload, texts: list[Filed], hidden: str) -> None:
     with _open(payload.session) as session:
         kept = session.setdefault("filings", {})
         key, new = digest(payload.call), {"texts": rows, "hidden": bool(hidden)}
-        if not payload.call_id and key in kept and kept[key] != new:
-            # Without an id, nothing says which of two such calls has ended.
-            new = {"texts": [], "hidden": True, "mixed": True}
+        new |= {"calls": 1, "at": time.time()}
+        old = kept.pop(key, None)
+        if old and not payload.call_id and time.time() - old["at"] < _OVERLAP_SECONDS:
+            new["calls"] += old["calls"]
+            if old.get("mixed") or old["texts"] != new["texts"]:
+                # Without an id, nothing says which of two such calls has ended.
+                new |= {"texts": [], "hidden": True, "mixed": True}
         kept[key] = new
         for key in list(kept)[:-_KEPT_FILINGS]:
             del kept[key]  # Commands that never ran.
@@ -1765,10 +1770,10 @@ def _filing_note(payload: Payload, cwd: str) -> str | None:
     if payload.session:
         with _open(payload.session) as session:
             pending, key = session.get("filings", {}), digest(payload.call)
-            # A mixed entry stays for the other call. ``_KEPT_FILINGS`` limits how many wait.
-            kept = pending.get(key)
-            if kept and not kept.get("mixed"):
-                del pending[key]
+            if kept := pending.get(key):
+                kept["calls"] -= 1  # The entry stays for another call of the same command.
+                if not kept["calls"]:
+                    del pending[key]
     try:
         texts, hidden = filings(payload.command or "", payload.command_cwd or cwd)
     except Exception:

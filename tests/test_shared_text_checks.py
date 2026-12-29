@@ -362,6 +362,23 @@ def test_two_calls_without_an_id_are_not_mixed_up(claude):
     for _ in range(2):
         told = note(claude.fire("PostToolUse", **call))
         assert "sends no id" in told and "'two'" not in told and "'one'" not in told
+    # Both have ended, so the next one is on its own.
+    assert claude.flagged(call) is None
+
+
+def test_a_call_that_never_ran_does_not_blur_a_much_later_one(claude):
+    assert claude.denied(claude.post({"title": "one", "body": BODY})) is None
+    state = next(
+        file
+        for file in (claude.home / ".local/state/kory-source-hooks").glob("*.json")
+        if "filings" in file.read_text()
+    )
+    data = json.loads(state.read_text())
+    for kept in data["filings"].values():
+        kept["at"] -= 3600
+    state.write_text(json.dumps(data))
+    told = claude.flagged(claude.post({"title": "two", "body": BODY}))
+    assert "'two'" in told and "sends no id" not in told
 
 
 def test_a_refused_call_leaves_no_mark_of_a_fault(claude):
@@ -518,7 +535,7 @@ def test_a_clean_check_for_another_ticket_does_not_clear_a_finding(reader):
     reader.check(TICKET, scope, about={"ticket": "ENG-1"})
     reader.check(TICKET, job="txt_" + "b" * 32, about={"ticket": "ENG-2"})
     child = {"title": TITLE, "body": BODY}
-    assert reader.denied(reader.post(child)) is None
+    assert "without a finished" in reader.flagged(reader.post(child))
     assert "does not ask for" in reader.flagged(reader.post(child | {"parentId": "ENG-1"}))
     assert reader.flagged(reader.post(child | {"parentId": "ENG-2"})) is None
 
