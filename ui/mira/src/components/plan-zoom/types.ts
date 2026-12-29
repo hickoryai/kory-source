@@ -4,7 +4,10 @@ export type ZoomState = "progress" | "review" | "todo" | "done" | "canceled"
 
 /** One box: the actual work at the bottom of the zoom. */
 export interface ZoomItem {
+  /** Names this item among all of them; not for showing. */
   key: string
+  /** What a reader sees for it. Two items can share one. */
+  name: string
   title: string
   state: ZoomState
   /** Days since it was opened; null when unknown. */

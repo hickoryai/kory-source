@@ -104,6 +104,25 @@ describe("grouping", () => {
     expect(old.nodes.get("r")!.leftOut).toBe(DATA.left_out.total + 1)
   })
 
+  it("tells apart two rows that share a key, by their work ids, and shows the key", () => {
+    const shared = processesGraph({
+      ...DATA,
+      tickets: [
+        ticket("BK-7", "Order the flour", { id: "work_a", jobs: ["bakery/j1"] }),
+        ticket("BK-7", "Order the salt", { id: "work_b", jobs: ["bakery/j1"] }),
+        ticket("BK-8", "Weigh the salt", { jobs: ["bakery/j1"], parent: "work_b" }),
+      ],
+      epics: [{ key: "BK-7", id: "work_b", title: "Order the salt", state: "progress", left_out: 0 }],
+      decisions: { work_a: ["dec_flour"], work_b: ["dec_salt"] },
+    })
+    expect(["work_a", "work_b"].map((k) => [shared.items.get(k)!.name, shared.items.get(k)!.decisionIds])).toEqual([
+      ["BK-7", ["dec_flour"]],
+      ["BK-7", ["dec_salt"]],
+    ])
+    expect(shared.nodes.get("g:j:bakery/j1|work_b")!.items).toEqual(["work_b", "BK-8"])
+    expect(shared.nodes.get("r")!.items).toEqual(["work_a", "work_b", "BK-8"])
+  })
+
   it("counts a decision tied to two tickets once", () => {
     const tied = processesGraph({ ...DATA, decisions: { "BK-1": ["dec_example"], "BK-2": ["dec_example"] } })
     const pose = makePose(tied, "j:bakery/j1", 1200, 640, false, (s, size) => s.length * size * 0.55)

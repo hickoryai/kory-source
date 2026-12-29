@@ -6,7 +6,7 @@ import { STATE_MARK } from "@/components/plan-zoom/model"
 import { useZoomTravel } from "@/components/plan-zoom/travel"
 import type { ZoomGraph, ZoomItem } from "@/components/plan-zoom/types"
 import { Skeleton } from "@/components/ui/skeleton"
-import { usePlanGraph, type PlanGraph } from "@/lib/api/plan-graph"
+import { rowId, usePlanGraph, type PlanGraph } from "@/lib/api/plan-graph"
 import { registryApi } from "@/lib/api/registry"
 import { decisionPath, workPath } from "@/lib/decision-links"
 import { useAsync } from "@/lib/hooks"
@@ -63,9 +63,9 @@ function TicketPage({ item, graph, data }: { item: ZoomItem; graph: ZoomGraph; d
   const work = detail.data?.work
   const text = work ? (work[work.description_field ?? "body"] as string | undefined)?.trim() : ""
   const wording = new Map((detail.data?.decisions ?? []).map((d) => [d.id, d.title]))
-  const ticket = data.tickets.find((t) => t.key === item.key)
+  const ticket = data.tickets.find((t) => rowId(t) === item.key)
   const roadmap = new Map(data.roadmaps.flatMap((r) => r.items.map((i) => [i.key, i] as const)))
-  const epic = item.parent ? data.epics.find((e) => e.key === item.parent) : undefined
+  const epic = item.parent ? data.epics.find((e) => rowId(e) === item.parent) : undefined
   const jobs = item.links.filter((l) => l.startsWith("j:"))
   const go = (id: string, label: string) => (
     <button type="button" className="text-left underline underline-offset-2" onClick={() => travel(id)}>{label}</button>
@@ -84,13 +84,13 @@ function TicketPage({ item, graph, data }: { item: ZoomItem; graph: ZoomGraph; d
         ) : (
           <p className="text-muted-foreground">On no roadmap item. A roadmap place is optional.</p>
         )}
-        {epic && graph.items.has(epic.key) && <p>Part of the epic {go(`t:${epic.key}`, epic.title)}</p>}
-        {epic && !graph.items.has(epic.key) && <p>Part of the epic {epic.title}</p>}
+        {epic && graph.items.has(rowId(epic)) && <p>Part of the epic {go(`t:${rowId(epic)}`, epic.title)}</p>}
+        {epic && !graph.items.has(rowId(epic)) && <p>Part of the epic {epic.title}</p>}
       </Band>
       <Band name="What">
         <h2 className="text-[17px] leading-snug font-semibold">{item.title}</h2>
         <p>
-          {state.mark} {item.key} · {state.word}
+          {state.mark} {item.name} · {state.word}
           {item.moved ? ` · moved ${new Date(item.moved * 1000).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}` : ""}
         </p>
         {detail.loading ? (
@@ -116,7 +116,7 @@ function TicketPage({ item, graph, data }: { item: ZoomItem; graph: ZoomGraph; d
       </Band>
       <Band name="How">
         <p>
-          <Link className="underline underline-offset-2" to={workPath({ id: item.key, ticket: item.key })}>Open In Work</Link>
+          <Link className="underline underline-offset-2" to={workPath({ id: item.key, ticket: ticket?.id ? undefined : item.name })}>Open In Work</Link>
         </p>
         {source && (
           <p>

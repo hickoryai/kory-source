@@ -142,7 +142,7 @@ export class Painter {
     g.stroke()
     if (w < 58 || h < 20) return
     const s = STATE_MARK[b.item.state]
-    this.text(this.cut(`${s.mark} ${b.item.key}${w > 130 ? ` · ${s.word}` : ""}`, w - 12, 10.5, 600), x + 7, y + 4, 10.5, this.palette.prose, 600)
+    this.text(this.cut(`${s.mark} ${b.item.name}${w > 130 ? ` · ${s.word}` : ""}`, w - 12, 10.5, 600), x + 7, y + 4, 10.5, this.palette.prose, 600)
     const lines = Math.floor((h - 22) / 14)
     if (lines > 0) this.wrap(b.item.title, w - 13, 11.5, Math.min(3, lines)).forEach((line, i) => this.text(line, x + 7, y + 19 + i * 14, 11.5, this.palette.ink))
   }

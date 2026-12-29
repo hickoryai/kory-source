@@ -81,7 +81,7 @@ export function PlanZoom({ graph, label, renderItem }: PlanZoomProps) {
   }
   const titleOf = (id: string): string => {
     const key = itemKeyOf(id)
-    if (key !== null) return `${key} · ${graph.items.get(key)?.title ?? ""}`
+    if (key !== null) return `${graph.items.get(key)?.name ?? ""} · ${graph.items.get(key)?.title ?? ""}`
     const target = chipTarget(id)
     const chip = () => {
       for (const n of graph.nodes.values()) for (const c of [...(n.why.chips ?? []), ...(n.where.chips ?? [])]) if (c.id === target) return c.label
@@ -315,11 +315,11 @@ function SheetRows({
     const items = itemsFor(graph, sheet.id)
     rows =
       sheet.kind === "linked"
-        ? items.map((t) => ({ key: t.key, body: go(`t:${t.key}`, `${t.key} · ${t.title}`) }))
+        ? items.map((t) => ({ key: t.key, body: go(`t:${t.key}`, `${t.name} · ${t.title}`) }))
         : sheet.kind === "pulls"
           ? items.filter((t) => t.prUrl).map((t) => ({
               key: t.key,
-              body: <a className="underline underline-offset-2" href={t.prUrl} target="_blank" rel="noreferrer noopener">{t.key} · {t.title}</a>,
+              body: <a className="underline underline-offset-2" href={t.prUrl} target="_blank" rel="noreferrer noopener">{t.name} · {t.title}</a>,
             }))
           : [...decisionsOf(items)].map(([id, tied]) => {
               const t = tied[0]!
@@ -328,7 +328,7 @@ function SheetRows({
                 key: id,
                 body: (
                   <Link className="underline underline-offset-2" to={decisionPath(id)}>
-                    Decision {t.decisionIds.indexOf(id) + 1} on {t.key}{others} · {t.title}
+                    Decision {t.decisionIds.indexOf(id) + 1} on {t.name}{others} · {t.title}
                   </Link>
                 ),
               }

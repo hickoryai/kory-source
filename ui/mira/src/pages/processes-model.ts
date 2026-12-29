@@ -1,6 +1,6 @@
 /** The planning graph as the Processes view zooms it: map, process, job, epic, ticket. */
 import type { ZoomGraph, ZoomItem, ZoomNode, ZoomState } from "@/components/plan-zoom/types"
-import type { PlanGraph, PlanTicket } from "@/lib/api/plan-graph"
+import { rowId, type PlanGraph, type PlanTicket } from "@/lib/api/plan-graph"
 
 export const ROOT = "r"
 export const UNPLACED = "u"
@@ -32,7 +32,7 @@ const emptyNote = (leftOut: number) => (leftOut ? "Only older finished tickets" 
 export function processesGraph(data: PlanGraph): ZoomGraph {
   const items = new Map<string, ZoomItem>()
   const nodes = new Map<string, ZoomNode>()
-  const epics = new Map(data.epics.map((e) => [e.key, e]))
+  const epics = new Map(data.epics.map((e) => [rowId(e), e]))
   const roadmapItems = new Map(data.roadmaps.flatMap((r) => r.items.map((i) => [i.key, i] as const)))
   const jobNames = new Map<string, string>()
   for (const m of data.maps) for (const j of m.jobs) jobNames.set(j.id, j.title)
@@ -41,24 +41,26 @@ export function processesGraph(data: PlanGraph): ZoomGraph {
   const unplaced: string[] = []
   for (const t of data.tickets) {
     const jobs = (t.jobs ?? []).filter((j) => jobNames.has(j))
-    items.set(t.key, {
-      key: t.key,
+    const key = rowId(t)
+    items.set(key, {
+      key,
+      name: t.key,
       title: t.title,
       state: STATE[t.state] ?? "todo",
       age: t.age ?? null,
       moved: t.moved ?? null,
       parent: t.parent,
       prUrl: t.pr?.url,
-      decisionIds: data.decisions[t.key] ?? [],
+      decisionIds: data.decisions[key] ?? [],
       links: [...jobs.map(jobNodeId), ...(t.items ?? []).map(itemChip)],
     })
-    if (!jobs.length) unplaced.push(t.key)
-    for (const j of jobs) inJob.set(j, [...(inJob.get(j) ?? []), t.key])
+    if (!jobs.length) unplaced.push(key)
+    for (const j of jobs) inJob.set(j, [...(inJob.get(j) ?? []), key])
   }
 
   // An old finished ticket with children is sent only as an epic. It has no box,
   // so it counts as older finished work wherever it sits.
-  const old = data.epics.filter((e) => !items.has(e.key)).map((e) => (e.jobs ?? []).filter((j) => jobNames.has(j)))
+  const old = data.epics.filter((e) => !items.has(rowId(e))).map((e) => (e.jobs ?? []).filter((j) => jobNames.has(j)))
   const oldByJob = new Map<string, number[]>()
   old.forEach((held, i) => {
     for (const j of new Set(held)) {

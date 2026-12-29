@@ -73,8 +73,8 @@ const natural = new Intl.Collator("en-US", { numeric: true })
 export function orderItems(items: ZoomItem[], loose: boolean): ZoomItem[] {
   return [...items].sort((a, b) =>
     loose
-      ? (a.age ?? Infinity) - (b.age ?? Infinity) || natural.compare(b.key, a.key)
-      : STATE_ORDER.indexOf(a.state) - STATE_ORDER.indexOf(b.state) || natural.compare(b.key, a.key),
+      ? (a.age ?? Infinity) - (b.age ?? Infinity) || natural.compare(b.name, a.name)
+      : STATE_ORDER.indexOf(a.state) - STATE_ORDER.indexOf(b.state) || natural.compare(b.name, a.name),
   )
 }
 

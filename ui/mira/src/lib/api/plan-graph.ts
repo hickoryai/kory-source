@@ -7,6 +7,8 @@ import { fetchJson } from "./http"
 
 export interface PlanTicket {
   key: string
+  /** The stored work id, sent when `key` alone would not name one row. */
+  id?: string
   title: string
   state: "progress" | "review" | "todo" | "backlog" | "done" | "canceled"
   parent?: string
@@ -19,6 +21,7 @@ export interface PlanTicket {
 
 export interface PlanEpic {
   key: string
+  id?: string
   title: string
   state: string
   parent?: string
@@ -63,6 +66,9 @@ export interface PlanGraph {
   decisions: Record<string, string[]>
   left_out: { total: number; no_epic: number; no_job: number; no_item: number }
 }
+
+/** What `parent` and `decisions` call a ticket or epic row. */
+export const rowId = (row: { key: string; id?: string }) => row.id ?? row.key
 
 export const planGraphApi = {
   graph: () => fetchJson<PlanGraph>("/api/registry/plan/graph"),
