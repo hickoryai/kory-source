@@ -14,8 +14,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   change. A search that takes over 2 seconds holds nothing. See
   `docs/decision-challenges.md`.
 - **The shared rules, skills and hook cover a decision's scope and another author's area.**
-  The hook refuses a question that asks for a scope, and an override that the person has
-  not answered. A held decision counts as saved only once it is stored. See
+  The hook refuses a question that asks for a scope, and tells the agent that only the
+  person's own answer confirms a change to another author's decision. A held decision
+  counts as saved only once it is stored. See
   `docs/shared-tooling.md`.
 - **The ticket dispatcher's GitHub token is set in Settings.** An administrator can set
   or replace it there, and it takes effect without a redeploy. It is stored encrypted, like

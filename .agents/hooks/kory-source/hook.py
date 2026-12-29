@@ -5,8 +5,7 @@ Every agent CLI runs this file from its own settings, with the event's JSON on
 stdin. ``guard``, ``scratch_copies`` and ``body_files`` check a tool call before it runs.
 ``saved_rules`` checks a turn before it ends. ``text_checks`` refuses a plan or ticket
 only while its check has a finding, and a plan report without its true check result.
-``area_questions`` refuses a question for a decision's scope, and an override that the
-person has not confirmed.
+``area_questions`` refuses a question for a decision's scope.
 An error in any of them lets the agent go on. Codex sends the same JSON as Claude Code, so
 its settings name it where the difference matters.
 """
@@ -28,7 +27,6 @@ _FILES = re.compile(
     r"|\blinear\b.*\b(?:create|api)\b",
     re.I | re.S,
 )
-_OVERRIDES = re.compile(r"resolve_conflict")
 _ASKS = re.compile(r'"(?:questions|options|choices)"', re.I)
 
 # No cache files in the repository.
@@ -92,14 +90,14 @@ def _start_report(root: Path, client: str) -> str:
 
 
 def _refuse_text(payload) -> str | None:  # noqa: ANN001 - payload loads later
-    """Why a question, filing or override must not go on. An error lets it go on."""
+    """Why a question or filing must not go on. An error lets it go on."""
     asked = payload.command
     files, asks = asked is not None, False
     if asked is None:
         asked = json.dumps(payload.input)
         asks = bool(_ASKS.search(asked))
         files = asks and bool(_FILES.search(asked))
-        if not (asks or _OVERRIDES.search(f"{payload.tool} {asked}")):
+        if not asks:
             return None
     elif "patch" in payload.tool.lower() and asked.startswith("*** Begin Patch"):
         return None  # A patch tool runs no command. A shell runs what follows such a line.
@@ -160,16 +158,7 @@ def run(event: str, data: dict, client: str = "") -> int:
                     _context(payload.client, notes, event)
     elif event == "UserPromptSubmit":
         saved_rules.start_turn(payload)
-        import area_questions  # Last, so that a fault in it cannot stop the line above.
-
-        area_questions.person_wrote(payload)
     elif event == "Stop":
-        try:
-            import area_questions
-
-            area_questions.turn_ended(payload)
-        except Exception as exc:
-            print(f"Kory Source hook: {exc!r} while reading the reply.", file=sys.stderr)
         if reason := saved_rules.end_turn(payload, ROOT):
             decision = "continue" if payload.client == "agy" else "block"
             print(json.dumps({"decision": decision, "reason": reason}))

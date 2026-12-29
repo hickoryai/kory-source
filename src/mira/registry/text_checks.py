@@ -45,8 +45,8 @@ _area_executor = ThreadPoolExecutor(_AREA_WORKERS, thread_name_prefix="text-area
 # A search that would only wait behind this many others is skipped at once.
 _area_slots = threading.BoundedSemaphore(4 * _AREA_WORKERS)
 _CONFIRMED = (
-    "The person whose text is checked already confirmed the change below to this decision. It "
-    "holds for everyone. Text within it is compatible with this decision. Any change that goes "
+    "A person already confirmed the change below to this decision, and it holds for everyone. "
+    "Text within it is compatible with this decision. Any change that goes "
     "beyond it still counts:"
 )
 # An unfinished check is deleted this long after its last call. It never ends one.
@@ -959,12 +959,12 @@ def _area_decisions(
         except Exception as error:
             missed = error
         with reg.work_reader(deadline=started + AREA_SECONDS) as reader:
-            if earlier:
-                standing.append(area_authors.standing(reader, earlier))
-                reader.db.check_search_deadline()
             for row, owners in _best_of(areas):
                 reader.db.check_search_deadline()
                 ready.append(_area_row(reader, row, owners, people, access))
+            if earlier:
+                reader.db.check_search_deadline()
+                standing.append(area_authors.standing(reader, earlier))
         if missed is not None:
             raise missed
         complete.set()
@@ -993,11 +993,11 @@ def _best_of(areas: list[area_authors.Area]) -> list[tuple[dict, frozenset[str]]
 def _area_row(
     reg: Registry, row: dict, owners: frozenset[str], people: frozenset[str], access: AccessContext
 ) -> dict:
-    """``row`` as anyone may read it, with the changes to it that ``people`` confirmed.
+    """``row`` as anyone may read it, with the changes to it that a person confirmed.
 
     The decision stays in force beside such a change, so it is still compared."""
     [public] = wording.public_records(reg.db, [row])
-    exceptions = [dict(newer) for newer in area_authors.confirmed(reg, row["id"], people, access)]
+    exceptions = [dict(newer) for newer in area_authors.confirmed(reg, row["id"], access)]
     if exceptions:
         wording.Redactor(reg.db, wording.Viewer(people)).present(exceptions)
         said = "\n\n".join(map(_statement, exceptions))
@@ -1006,8 +1006,6 @@ def _area_row(
         **public,
         "author": area_authors.shown_author(row, owners),
         "source_url": "",
-        # Only the person's own answer settles it, never a newer statement on the ticket.
-        "decided_at": 0,
     }
 
 

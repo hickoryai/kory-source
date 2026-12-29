@@ -1526,8 +1526,8 @@ Plans, tickets and the shared hook follow the same rule (HAI-16647):
 - `src/mira/registry/text_checks.py`: a text check adds other authors' decisions, from
   `area_authors.of_text`.
 - `src/mira/registry/mcp.py`: `put_decision` without a scope saves a Personal decision.
-- `.agents/hooks/kory-source/area_questions.py` (new): scope questions and unconfirmed
-  overrides.
+- `.agents/hooks/kory-source/area_questions.py` (new): scope questions, and notes on
+  another author's area.
 
 No upstream file changes.
 

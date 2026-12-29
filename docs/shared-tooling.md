@@ -180,30 +180,27 @@ Session state is kept in `~/.local/state/kory-source-hooks/`. It holds file
 paths, hashes and times, never memory or reply text.
 
 A save that Kory Source holds (see [decision-challenges.md](decision-challenges.md)) is not
-a save yet. It counts once the comparison or the person's answer stored it. A memory file
-that it names waits with it, and needs no record when the person drops the decision.
+a save yet. It counts once the comparison or the person's answer stored it.
 
 ## Scope and another author's area
 
 Agents work out who a decision is for, and only a person confirms a change to another
-author's area. The hook covers both:
+author's area. The hook reminds the agent of both:
 
 | Rule | What the hook does |
 |---|---|
 | Never ask for a scope | It refuses a question about a decision, rule or preference whose options are scopes, with Personal as one of them. |
 | A missing scope means Personal | After such a save, a note says so, and says to save product behavior again as `repo` or `org`. |
 | Product behavior is never Personal | After a Personal save that is tied to code, a note says the same. |
-| Only the person's own answer confirms an override | It refuses `resolve_conflict` with `supersede` for a held decision until the person answered a question that names that save, or wrote a message that names it or follows a reply that does. The id of the held save names it. So does a title, or the id of a changed decision, that no other open save has. |
-| No answer saves nothing, and the agent says so | A note tells the agent to say so when the changes are named. It holds no turn. |
+| Only the person's own answer confirms an override | When Kory Source names the changes, a note says so, and says to ask the person. |
+| No answer saves nothing, and the agent says so | The same note says so. |
 
-Nothing here holds a push or a pull request. A check that breaks lets the agent go on.
+The scope question is the only thing it refuses. It never refuses the answer that an agent
+sends for a held decision: Kory Source checks the person's words itself. It holds no turn,
+push or pull request, and a check that breaks lets the agent go on. It keeps no state.
 
-It does not know what an answer says, or whether a message came from the person or from
-another agent. Kory Source checks the person's words itself. It reads
-scope names in English. On a kory CLI that sends its hooks no tool result, it only
+It reads scope names in English. On a kory CLI that sends its hooks no tool result, it only
 refuses the scope question where the client's question tool is known.
-
-State holds ids, hashes of titles and names of memory files, never their text.
 
 ## Plan and ticket check
 

@@ -15,7 +15,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from itertools import islice, zip_longest
+from itertools import islice
 from typing import Any
 
 from mira.registry import access as _access
@@ -215,22 +215,27 @@ class _Rank:
 
     def __init__(self, words: set[str], indexed: dict[str, int]):
         self.words, self.indexed = words, indexed
-        self.left = sorted(indexed, key=lambda i: (-indexed[i], i))
+        self.order = sorted(indexed, key=lambda i: (-indexed[i], i))
+        self.at = 0  # How many of them are counted.
         self.found: list[tuple[int, str]] = []  # (minus the shared words, id), best first
 
     def next(self) -> list[str]:
         """The decisions to count next, or none when no other one can be among the best."""
-        if not self.left:
+        if self.at >= len(self.order):
             return []
-        first = (-self.indexed[self.left[0]], self.left[0])
+        first = (-self.indexed[self.order[self.at]], self.order[self.at])
         if len(self.found) >= MAX_CANDIDATES and self.found[MAX_CANDIDATES - 1] < first:
             return []
-        return self.left[:MAX_CANDIDATES]
+        return self.order[self.at : self.at + MAX_CANDIDATES]
 
     def take(self, shown: Mapping[str, Any]) -> None:
         batch = self.next()
-        self.left = self.left[len(batch) :]
+        if not batch:
+            return
+        self.at += len(batch)
         for i in batch:
+            if i not in shown:
+                continue  # It could not be read, so nobody knows what may be shown of it.
             seen = shown[i]
             count = self.indexed[i] if seen is None else len(self.words & set(seen[1].split()))
             if count:
@@ -249,10 +254,10 @@ def _searched(passages: list[set[str]]) -> list[set[str]]:
     """
     ordered = [sorted(words, key=lambda word: (-len(word), word)) for words in passages]
     kept: dict[str, None] = {}
-    for tier in zip_longest(*ordered):
-        kept |= dict.fromkeys(word for word in tier if word is not None)
-        if len(kept) >= _MAX_WORDS:
-            break
+    left, at = ordered, 0
+    while (left := [each for each in left if at < len(each)]) and len(kept) < _MAX_WORDS:
+        kept |= dict.fromkeys(each[at] for each in left)
+        at += 1
     some = set(islice(kept, _MAX_WORDS))
     return [words & some for words in passages]
 
@@ -315,17 +320,14 @@ def _on_files(reg: Registry, files: list[str], access: AccessContext) -> dict[Pa
     }
 
 
-def confirmed(
-    reg: Registry, object_id: str, people: frozenset[str], access: AccessContext
-) -> list[dict]:
-    """The live decisions of ``people`` that limit or extend ``object_id``, oldest first.
+def confirmed(reg: Registry, object_id: str, access: AccessContext) -> list[dict]:
+    """The live shared decisions that limit or extend ``object_id``, oldest first.
 
-    The person confirmed each of those changes, and both decisions stay in force. Only what
+    A person confirmed each of those changes, and it holds for everyone. Only what
     ``access`` reads counts, so a decision it may not read shows in no result.
     """
     links = reg.relationships(object_id, direction="in", type="conflicts_with")
-    newer = _by_id(reg, (r["source_id"] for r in links if r["status"] == "kept_both"), access)
-    return [row for row in newer if reg.decision_owners(row) & people]
+    return _by_id(reg, (r["source_id"] for r in links if r["status"] == "kept_both"), access)
 
 
 def standing(reg: Registry, ids: Iterable[str]) -> set[str]:

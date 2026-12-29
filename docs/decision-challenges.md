@@ -62,11 +62,12 @@ area and for each file, so an author of one topic is still told about another. A
 decisions are compared in one text. Their hand-typed words stay hidden and are not searched,
 and a Personal decision never takes part.
 
-A finding on one has `other_author: true` and the author's name. A newer statement on the
-ticket does not settle it. It ends when the text changes, when the earlier decision ends, or
-when a new check of the text no longer finds it. A decision that the person already narrowed
-or widened is still compared, together with the change they confirmed. So the confirmed change
-passes, and one that goes further is found.
+A finding on one has `other_author: true` and the author's name. As with any clash, a newer
+decision of the ticket's owner on the same ticket settles it when it covers the same point.
+It also ends when the text changes, when the earlier decision ends, or when a new check of
+the text no longer finds it. A decision that a person already narrowed or widened is still
+compared, together with the change they confirmed. That change holds for everyone, whoever
+confirmed it. So text within it passes, and text that goes further is found.
 
 The search may take 2 seconds. If it takes longer or fails, the check goes on with what was
 found, and `area` in the result has the status `not_run`. A finding from an earlier check of

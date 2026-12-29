@@ -25,7 +25,6 @@ from tests.test_shared_text_checks import (  # noqa: F401
 
 HELD = "chl_" + "a" * 32
 SAVED = {"object": {"id": "dec_0123456789ab", "scope": "repo"}}
-OTHER = "chl_" + "b" * 32
 RULE = "dec_00000000aaaa"
 
 
@@ -46,18 +45,18 @@ def finish(agent, call: dict, value: dict) -> str:
     return note(agent.fire("PostToolUse", **call, **{key: result}))
 
 
-def hold(agent, state: str = "ask_person", held: str = HELD, changes=(RULE,), **given) -> str:
-    put(agent, {"id": held, "saved": False, "challenge": "compare"}, scope="repo", **given)
+def hold(agent, state: str = "ask_person") -> str:
+    put(agent, {"id": HELD, "saved": False, "challenge": "compare"}, scope="repo")
     if state != "ask_person":
         return ""
-    call = agent._server_tool("complete_text_decision_check", {"job_id": held, "answers": []})
-    rows = [{"decision_id": decision, "author": "alex@example.com"} for decision in changes]
-    reply = {"id": held, "saved": False, "challenge": "ask_person", "changes": rows}
+    call = agent._server_tool("complete_text_decision_check", {"job_id": HELD, "answers": []})
+    rows = [{"decision_id": RULE, "author": "alex@example.com"}]
+    reply = {"id": HELD, "saved": False, "challenge": "ask_person", "changes": rows}
     return finish(agent, call, reply)
 
 
-def override(agent, choice: str = "supersede", held: str = HELD) -> dict:
-    return agent._server_tool("resolve_conflict", {"id": held, "choice": choice})
+def override(agent, choice: str = "supersede") -> dict:
+    return agent._server_tool("resolve_conflict", {"id": HELD, "choice": choice})
 
 
 # --- Agents infer the scope ------------------------------------------------------
@@ -107,128 +106,18 @@ def test_a_personal_decision_on_code_is_questioned(reader):  # noqa: F811
     assert put(reader, personal, scope="personal") == ""
 
 
-# --- Only the person's own answer confirms an override ------------------------------
+# --- Another author's area ---------------------------------------------------------
 
 
-def test_an_override_waits_for_the_persons_answer(reader):  # noqa: F811
-    assert HELD in hold(reader)
-    assert "Only the person's own answer" in reader.denied(override(reader))
-    assert reader.denied(override(reader, "keep")) is None
-    assert reader.denied(override(reader, "defer")) is None
-    asked = reader.ask(f"Apply it to everyone? It replaces {RULE} by Alex.", "Yes", "No")
-    reader.answer(asked, "Yes")
-    assert reader.denied(override(reader)) is None
+def test_a_named_change_tells_the_agent_to_ask_the_person(reader):  # noqa: F811
+    assert "Only the person's own answer confirms" in hold(reader)
 
 
-def test_an_earlier_answer_does_not_confirm(claude):  # noqa: F811
-    claude.answer(claude.ask(f"Bake bread despite {RULE}?", "Yes", "No"), "Yes")
-    hold(claude)
-    assert claude.denied(override(claude))
-
-
-@pytest.mark.parametrize(
-    "prompt", ["Yes, apply it.", "<task-notification>done</task-notification>"]
-)
-def test_only_a_message_that_someone_wrote_can_confirm(claude, prompt):  # noqa: F811
-    hold(claude)
-    claude.stop(f"May I change {RULE} by Alex? Nothing is saved yet.")
-    claude.fire("UserPromptSubmit", prompt=prompt)
-    assert (claude.denied(override(claude)) is None) is prompt.startswith("Yes")
-
-
-@pytest.mark.parametrize("by", ["held id", "decision id", "title"])
-def test_an_answer_confirms_only_the_save_it_was_about(reader, by):  # noqa: F811
-    hold(reader, title="Bake daily during an outage")
-    hold(reader, held=OTHER, changes=("dec_00000000bbbb",), title="Print labels on paper")
-    named = {"held id": HELD, "decision id": RULE, "title": "bake daily  during an Outage"}[by]
-    # An answer to a question about neither confirms neither.
-    reader.answer(reader.ask("Which bread do you like?", "Rye", "Wheat"), "Rye")
-    assert reader.denied(override(reader)) and reader.denied(override(reader, held=OTHER))
-    reader.answer(reader.ask(f"Apply this for everyone: {named}?", "Yes", "No"), "Yes")
-    assert reader.denied(override(reader)) is None
-    assert reader.denied(override(reader, held=OTHER))
-
-
-def test_a_decision_that_two_saves_change_does_not_tell_which(claude):  # noqa: F811
-    hold(claude)
-    hold(claude, held=OTHER)
-    claude.answer(claude.ask(f"Change {RULE}?", "Yes", "No"), "Yes")
-    assert claude.denied(override(claude)) and claude.denied(override(claude, held=OTHER))
-    claude.answer(claude.ask(f"Change {RULE} with {OTHER}?", "Yes", "No"), "Yes")
-    assert claude.denied(override(claude))
-    assert claude.denied(override(claude, held=OTHER)) is None
-
-
-def test_a_shared_title_does_not_tell_which(claude):  # noqa: F811
-    title = "Bake daily during an outage"
-    hold(claude, title=title)
-    told = hold(claude, held=OTHER, title=title)
-    assert OTHER in told and RULE not in told
-    claude.answer(claude.ask(f"Apply {title}?", "Yes", "No"), "Yes")
-    assert claude.denied(override(claude)) and claude.denied(override(claude, held=OTHER))
-    claude.answer(claude.ask(f"Apply {title} ({OTHER})?", "Yes", "No"), "Yes")
-    assert claude.denied(override(claude))
-    assert claude.denied(override(claude, held=OTHER)) is None
-
-
-def test_one_question_can_name_two_saves_in_different_ways(claude):  # noqa: F811
-    hold(claude)
-    hold(claude, held=OTHER, changes=("dec_00000000bbbb",))
-    asked = claude.ask(f"Apply {HELD}, and replace dec_00000000bbbb?", "Yes", "No")
-    claude.answer(asked, "Yes")
-    assert claude.denied(override(claude)) is None
-    assert claude.denied(override(claude, held=OTHER)) is None
-
-
-def test_only_the_latest_reply_counts(claude):  # noqa: F811
-    hold(claude)
-    hold(claude, held=OTHER, changes=("dec_00000000bbbb",))
-    claude.stop(f"May I apply {HELD}?")
-    claude.stop(f"May I apply {OTHER}?", again=True)
-    claude.fire("UserPromptSubmit", prompt="Yes.")
-    assert claude.denied(override(claude))
-    assert claude.denied(override(claude, held=OTHER)) is None
-
-
-@pytest.mark.parametrize("answered", ["bread", "save"])
-def test_an_answer_counts_for_its_own_question(claude, answered):  # noqa: F811
-    hold(claude)
-    options = [{"label": "Yes"}, {"label": f"Not {HELD}"}]
-    bread = {"question": "Do you like rye?", "options": options}
-    save = {"question": f"Apply {HELD}?", "options": options}
-    tool = claude._tool("AskUserQuestion", {"questions": [bread, save]})
-    picked = {"bread": bread, "save": save}[answered]["question"]
-    reply = {"questions": [bread, save], "answers": {picked: "Yes"}}
-    claude.fire("PostToolUse", **tool, tool_response=reply)
-    assert (claude.denied(override(claude)) is None) is (answered == "save")
-
-
-def test_an_unrelated_message_confirms_nothing(claude):  # noqa: F811
-    hold(claude)
-    hold(claude, held=OTHER, changes=("dec_00000000bbbb",))
-    claude.fire("UserPromptSubmit", prompt="Please fix the footer too.")
-    assert claude.denied(override(claude)) and claude.denied(override(claude, held=OTHER))
-    # A reply about one of them, and then the person's message.
-    claude.stop(f"Nothing is saved yet. May I change {RULE}?")
-    claude.fire("UserPromptSubmit", prompt="Yes, do.")
-    assert claude.denied(override(claude)) is None
-    assert claude.denied(override(claude, held=OTHER))
-    claude.fire("UserPromptSubmit", prompt=f"Also apply {OTHER}.")
-    assert claude.denied(override(claude, held=OTHER)) is None
-
-
-def test_an_unattended_answer_does_not_confirm(claude):  # noqa: F811
-    hold(claude)
-    asked = claude.ask(f"Apply it to everyone, over {RULE}?", "Yes", "No")
-    claude.answer(asked, "Yes", note="unattended: not the owner")
-    assert claude.denied(override(claude))
-
-
-def test_what_the_hook_did_not_see_refuses_nothing(claude):  # noqa: F811
-    assert claude.denied(override(claude)) is None
-    ordinary = claude._server_tool("resolve_conflict", {"id": "rel_1", "choice": "supersede"})
-    hold(claude)
-    assert claude.denied(ordinary) is None
+@pytest.mark.parametrize("choice", ["supersede", "keep", "defer"])
+def test_the_hook_refuses_no_answer(reader, choice):  # noqa: F811
+    """Kory Source checks the person's words itself."""
+    hold(reader)
+    assert reader.denied(override(reader, choice)) is None
 
 
 # --- No answer saves nothing, and the agent says so -----------------------------------
@@ -236,8 +125,7 @@ def test_what_the_hook_did_not_see_refuses_nothing(claude):  # noqa: F811
 
 @pytest.mark.parametrize("state", ["ask_person", "compare"])
 def test_an_open_question_holds_no_turn(reader, state):  # noqa: F811
-    told = hold(reader, state)
-    assert ("say plainly that nothing is saved" in told) is (state == "ask_person")
+    assert ("nothing is saved" in hold(reader, state)) is (state == "ask_person")
     assert reader.stop("Done.") is None
 
 
@@ -249,28 +137,16 @@ def test_a_held_save_is_no_saved_rule(claude):  # noqa: F811
 @pytest.mark.parametrize("last", ["comparison", "answer"])
 def test_a_held_save_counts_once_it_is_stored(reader, last):  # noqa: F811
     file = reader.memory()
-    hold(
-        reader,
-        "compare" if last == "comparison" else "ask_person",
-        body=f"Bake.\nMemory file: {file.name}",
-    )
+    hold(reader, "compare" if last == "comparison" else "ask_person")
+    stored = SAVED["object"] | {"body": f"Bake.\nMemory file: {file.name}"}
     if last == "comparison":
         call = reader._server_tool("complete_text_decision_check", {"job_id": HELD, "answers": []})
-        finish(reader, call, {"saved": True, "challenge": "no_change", **SAVED})
+        finish(reader, call, {"saved": True, "challenge": "no_change", "object": stored})
     else:
-        finish(reader, override(reader), {"saved": True, "challenge": "confirmed", **SAVED})
+        finish(
+            reader, override(reader), {"saved": True, "challenge": "confirmed", "object": stored}
+        )
     assert reader.stop("I saved your rule for next time.") is None
-
-
-def test_a_memory_waits_with_its_held_save(claude):  # noqa: F811
-    file = claude.memory()
-    hold(claude, body=f"Bake.\nMemory file: {file.name}")
-    assert claude.stop("Done.") is None
-    claude.prompt()
-    call = override(claude, "keep")
-    finish(claude, call, {"id": HELD, "saved": False, "challenge": "dropped"})
-    # The person does not want the rule, so nobody asks for its record.
-    assert claude.stop("Dropped.") is None
 
 
 # --- The plan and ticket check ------------------------------------------------------

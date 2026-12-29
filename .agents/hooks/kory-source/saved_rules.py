@@ -369,23 +369,6 @@ def _stored(value: object, depth: int = 0) -> bool:
     return any(_stored(value[key], depth + 1) for key in nested if key in value)
 
 
-# --- A decision that Kory Source holds ---------------------------------------
-ASK, COMPARE = "ask_person", "compare"  # What ``area_questions`` noted about it.
-
-
-def _file_name(path: str) -> str:
-    return path.replace("\\", "/").rsplit("/", 1)[-1]
-
-
-def waiting(session: dict) -> set[str]:
-    """The names of memory files whose decision waits for an answer."""
-    return {
-        _file_name(name)
-        for known in session.get("challenges", {}).values()
-        for name in known.get("files", [])
-    }
-
-
 # --- Session state ------------------------------------------------------------
 def _state_folder() -> Path:
     base = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
@@ -452,7 +435,7 @@ def _early(session: dict) -> list[list[str]]:
 def after_tool(payload: Payload, root: Path, stored: str | None = None) -> None:
     """Note a memory file this call wrote, or a decision it saved.
 
-    ``stored`` names the memory files of a held save that this call stored.
+    ``stored`` is the text of a held decision that this call stored.
     """
     if not payload.session:
         return
@@ -549,16 +532,12 @@ def _hold(payload: Payload, root: Path, session: dict) -> str | None:
     if session.get("held"):
         return None
     recorded, asked = session.get("recorded", {}), session.setdefault("asked", {})
-    held = waiting(session)
-    later = [p for p in session.get("pending", []) if os.path.basename(p) in held]
     open_files = {}
     for path in session.get("pending", []):
-        if path in later:
-            continue  # Its decision waits for an answer, so nothing is missing yet.
         digest = _digest(path)
         if digest and digest not in (recorded.get(path), asked.get(path)):
             open_files[path] = digest
-    session["pending"] = later
+    session["pending"] = []
     supported = session.get("saved") or session.get("tied")
     claimed = not supported and claims_saved_rule(payload.reply)
     if claimed and payload.client == "kory" and not session.get("tools"):

@@ -35,6 +35,7 @@ from tests.test_registry_challenge import (  # noqa: F401
     save,
     verdict,
 )
+from tests.test_registry_text_check import CHILD, EPIC, READS, imported, issue
 
 PLAN = f"# Outage plan\n\n{CHANGE}"
 
@@ -311,17 +312,48 @@ def test_a_confirmed_exception_covers_only_what_it_says(reg, client, rules):  # 
     assert filing(reg, page, further)
 
 
+def test_an_exception_that_another_person_confirmed_counts(reg, client, rules):  # noqa: F811
+    question = ask(client, rules, "narrows")
+    args = {"id": question["id"], "choice": "supersede"}
+    assert call(client, SAM, "resolve_conflict", args, kind="human")["saved"]
+    # Kim made nothing in the area.
+    told = shown(check(reg, person=KIM))["decisions"][rules["outage"]]
+    assert told.index("already confirmed") < told.index(CHANGE)
+
+
+def test_a_newer_decision_of_the_owner_on_the_same_ticket_settles_a_clash(reg, rules):  # noqa: F811
+    imported(reg, issue(EPIC), issue(CHILD, EPIC))
+    exception = "The parcel labels may skip the oven check."
+    grant = state(reg, exception, SAM, ticket=CHILD)
+    reg.db.execute("UPDATE registry_decisions SET decided_at = 1 WHERE id = ?", (rules["outage"],))
+    actor, access = agent_of(SAM), READS
+    evidence = Evidence("now", SAM, ())
+    args = {"session": "now", "text": PLAN, "ticket": CHILD, "kind": "plan"}
+    page = text_checks.submit(reg, args, actor, evidence, access)
+    prompt = shown(page)
+    assert prompt["same_ticket"] == [grant] and rules["outage"] in prompt["decisions"]
+    verdicts = {key: {"relation": "none"} for key in prompt["decisions"]}
+    verdicts[rules["outage"]] = verdict("reverses", CLAUSES["outage"])
+    settled = {rules["outage"]: {"settled_by": [{"decision_id": grant, "clause": exception}]}}
+    reply = {"comparisons": verdicts, "scope": {"additions": []}, "settlements": settled}
+    sent = {"work_id": page["pending_work"][0]["work_id"], "text": json.dumps(reply)}
+    args = {"job_id": page["id"], "answers": [sent]}
+    result = text_checks.work(reg, args, actor, evidence, access)["decision_check"]
+    assert not result["contradictions"]
+    assert result["settled"][0]["settled_by"] == [grant]
+
+
 def test_an_exception_that_the_caller_may_not_read_is_not_shown(reg, client, rules):  # noqa: F811
     question = ask(client, rules, "narrows")
     args = {"id": question["id"], "choice": "supersede"}
     newer = call(client, SAM, "resolve_conflict", args, kind="human")["object"]["id"]
-    people, access = frozenset({SAM}), context_for_actor(agent_of(SAM))
-    [row] = area_authors.confirmed(reg, rules["outage"], people, access)
+    access = context_for_actor(agent_of(SAM))
+    [row] = area_authors.confirmed(reg, rules["outage"], access)
     assert row["id"] == newer
     reg.db.execute(
         "UPDATE registry_decisions SET source_system = 'other-import' WHERE id = ?", (newer,)
     )
-    assert area_authors.confirmed(reg, rules["outage"], people, access) == []
+    assert area_authors.confirmed(reg, rules["outage"], access) == []
     assert "already confirmed" not in json.dumps(shown(check(reg)))
 
 
@@ -354,7 +386,8 @@ def test_a_finding_stays_when_nobody_can_tell_whether_it_ended(reg, rules, monke
     started = time.monotonic()
     done = finished(reg, check(reg))
     assert time.monotonic() - started < 3
-    assert done["decision_check"]["area"] == NOTHING
+    # The matches of this search were ready before, so they still count.
+    assert done["decision_check"]["area"] == NOTHING | {"compared": 3}
     assert done["basis"]["finding"] is True
 
 
@@ -426,6 +459,35 @@ def test_personal_and_hidden_words_change_no_match(reg, monkeypatch):  # noqa: F
     asyncio.run(reg.put_object(typed, Actor("human", ALEX)))
     assert ranked(reg, "Outage bakery zebra") == before
     assert ranked(reg, "Zebra") == ranked(reg, "Giraffe") == []
+
+
+def test_a_decision_that_cannot_be_read_is_no_match():
+    rank = area_authors._Rank({"bake", "rye"}, {"dec_a": 2, "dec_b": 2, "dec_c": 1})
+    # The reader leaves dec_a out. For dec_b it says that every word may be read.
+    rank.take({"dec_b": None, "dec_c": ("", "bake")})
+    assert rank.best() == ["dec_b", "dec_c"]
+
+
+def test_a_finished_passage_waits_for_a_longer_one():
+    short = area_authors._Rank({"bake"}, {"dec_a": 1})
+    long = area_authors._Rank({"bake"}, {f"dec_{n:02}": 1 for n in range(20)})
+    rounds = 0
+    while wanted := {*short.next(), *long.next()}:
+        rounds += 1
+        # Only the last ones may be read, so the long one has to go through them all.
+        read = {i: ("", "bake" if i in ("dec_a", "dec_19") else "") for i in wanted}
+        short.take(read)
+        long.take(read)
+    assert rounds == 3
+    assert short.best() == ["dec_a"] and long.best() == ["dec_19"]
+
+
+def test_a_long_passage_uses_what_short_ones_leave(monkeypatch):
+    monkeypatch.setattr(area_authors, "_MAX_WORDS", 6)
+    short = [{"oven"}, {"rye"}]
+    long = {f"word{n}" for n in range(9)}
+    *rest, most = area_authors._searched([*short, long])
+    assert rest == short and most == {f"word{n}" for n in range(4)}
 
 
 def test_private_words_that_another_decision_copies_do_not_match(reg):  # noqa: F811
