@@ -371,9 +371,18 @@ def _stored(value: object, depth: int = 0) -> bool:
 
 # --- A decision that Kory Source holds ---------------------------------------
 ASK, COMPARE = "ask_person", "compare"  # What ``area_questions`` noted about it.
+# A reply that says the held decision is not saved: "Nothing is saved", "The rule about the
+# oven is not saved yet", "I have not saved your decision". "No logs were saved" is not one.
+_THING = r"(?:decisions?|rules?|overrides?|preferences?)"
+_KEPT = r"(?:saved|recorded|stored)"
 _UNSAVED = re.compile(
-    r"\b(?:nothing|not|never|no)\b[^.\n]{0,60}\b(?:saved|recorded|stored)\b"
-    r"|n['’]t\b[^.\n]{0,40}\b(?:saved|recorded|stored)\b",
+    rf"\bnothing(?:\s+(?:is|was|has|been|gets|will|be|else|yet|new)){{0,4}}\s+{_KEPT}\b"
+    rf"|\bno\s+(?:\w+\s+)?{_THING}\s+(?:(?:is|was|were|has|have|been|yet)\s+){{0,3}}{_KEPT}\b"
+    rf"|\b{_THING}(?:\s+(?:about|on|for|that|to|from|in|of)\b[^.,;\n]{{0,80}}?)?"
+    r"\s+(?:is|was|were|are|has|have|will)(?:\s+(?:still|also))?(?:\s+not|n['’]t)"
+    rf"(?:\s+(?:yet|been|be))*\s+{_KEPT}\b"
+    rf"|(?:\bnot|n['’]t|\bnever)(?:\s+yet)?\s+{_KEPT}\s+(?:(?:the|your|this|that|a|any)\s+)?"
+    rf"(?:\w+\s+)?{_THING}\b",
     re.I,
 )
 OPEN_QUESTION = (

@@ -13,11 +13,12 @@ import json
 import re
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from mira.registry import access as _access
+from mira.registry import readable_words as _readable_words
 from mira.registry import repository_scope, wording
 from mira.registry import search_words as _search_words
 from mira.registry import tables as _tables
@@ -30,6 +31,7 @@ from mira.registry.service import (
     Registry,
     _candidate_rank,
     _index_words,
+    _search_words_readable,
     _word_literals,
     _words,
 )
@@ -105,8 +107,9 @@ def _others(
     return Area(compared, owners)
 
 
-# How many (word, decision) pairs the search for a text reads.
-_MAX_USES = 50_000
+# How many (word, decision) pairs the search for a text keeps, and the words it reads at once.
+_MAX_USES = 100_000
+_WORD_BATCH = 50
 # A paragraph, or one item of a list.
 _PASSAGE = re.compile(r"\n[ \t]*\n|\n(?=[ \t]*(?:[-*+]|\d+[.)])[ \t])")
 # A file with its folder. A bare name such as README.md says nothing about the repository.
@@ -115,13 +118,18 @@ _CITED = re.compile(r"\b(?:dec|reg)_[a-f0-9]+\b")
 
 
 def of_text(
-    reg: Registry, text: str, people: frozenset[str], access: AccessContext
+    reg: Registry,
+    text: str,
+    people: frozenset[str],
+    access: AccessContext,
+    earlier: Iterable[str] = (),
 ) -> Iterator[Area]:
     """The areas of other authors that a plan or ticket would change, one at a time.
 
-    First each decision that the text names, then what each passage names the files of or
-    shares words with. A plan covers several topics, so its writer can be an author of one
-    passage's area only.
+    First the decisions ``earlier`` that a check of this text found, then each decision that
+    the text names, then every file it names, then for each passage the decisions that share
+    words with it. A plan covers several topics, so its writer can be an author of one area
+    only. A search past its reader's deadline ends with an error.
     """
     made: dict[str, frozenset[str]] = {}
 
@@ -130,120 +138,163 @@ def of_text(
             made[row["id"]] = reg.decision_owners(row)
         return made[row["id"]]
 
-    cited = list(dict.fromkeys(_CITED.findall(text)))
-    for start in range(0, len(cited), _IN_BATCH):
-        batch = cited[start : start + _IN_BATCH]
-        marks = ", ".join("?" for _ in batch)
-        for row in reg._select_visible(access, f"id IN ({marks}) AND {_AREA_LIVE}", batch):
-            if not owners_of(row) & people and (
-                area := _others(reg, [row], [], [], people, owners_of)
+    before = set(earlier)
+    named = _by_id(reg, [*sorted(before), *_CITED.findall(text)], access)
+    for row in named:
+        if owners_of(row) & people:
+            continue
+        if row["id"] in before:
+            yield Area([row], {row["id"]: owners_of(row)})
+        elif area := _others(reg, [row], [], [], people, owners_of):
+            yield area
+    passages = list(dict.fromkeys(_PASSAGE.split(_CITED.sub("", text))))
+    tied: list[set[str]] = []
+    for passage in passages:
+        on_files = _on_files(reg, _NAMED_FILE.findall(passage), access)
+        tied.append({row["id"] for rows in on_files.values() for row in rows})
+        for path, rows in on_files.items():
+            reg.db.check_search_deadline()
+            # Each file has its own authors, also the same path in another repository.
+            if not _made_one(reg, rows, people) and (
+                area := _others(reg, rows, [], [path], people, owners_of)
             ):
                 yield area
-    plain = _CITED.sub("", text)
-    passages = list(dict.fromkeys(_PASSAGE.split(plain)))
-    matches = _matches(reg, passages, access)
-    for passage, similar in zip(passages, matches, strict=True):
-        rows = _on_files(reg, _NAMED_FILE.findall(passage), access)
-        if rows and _made_one(reg, rows, people):
-            continue
-        taken = {row["id"] for row in rows}
-        near = [row for row in similar if row["id"] not in taken]
-        near = near[: max(0, MAX_CANDIDATES - len(rows))]
-        if area := _others(reg, rows, near, [], people, owners_of):
+    matches = _matches(reg, passages, people, access)
+    for similar, known in zip(matches, tied, strict=True):
+        reg.db.check_search_deadline()
+        near = [row for row in similar if row["id"] not in known]
+        if area := _others(reg, [], near, [], people, owners_of):
             yield area
 
 
-def _matches(reg: Registry, passages: list[str], access: AccessContext) -> list[list[dict]]:
-    """For each passage, people's live shared decisions that share most words with it.
-
-    The words are read once for all passages. ``_human_word_candidates`` for each of them
-    would take many times as long. A decision that is not indexed yet is not found.
-    """
-    words = [set(_index_words(_words(passage))) for passage in passages]
-    uses = _telling(reg, set().union(*words))
-    where, params = reg._live_human_where(access, {"scope": "org"})
-    live = {
-        i
-        for (i,) in reg.db.execute(
-            f"SELECT id FROM {_tables.table('decision')} WHERE {where}", params
-        )
-    }
-    ranked: list[list[str]] = []
-    for each in words:
-        shared = Counter(i for word in each & uses.keys() for i in uses[word] if i in live)
-        best = sorted(shared, key=lambda i: (-shared[i], i))
-        ranked.append(best[:MAX_CANDIDATES])
-    wanted = list(dict.fromkeys(i for best in ranked for i in best))
+def _by_id(reg: Registry, ids: Iterable[str], access: AccessContext) -> list[dict]:
+    """The live shared decisions among ``ids`` that ``access`` reads, in the order given."""
+    wanted = list(dict.fromkeys(ids))
     rows: dict[str, dict] = {}
     for start in range(0, len(wanted), _IN_BATCH):
         batch = wanted[start : start + _IN_BATCH]
         marks = ", ".join("?" for _ in batch)
         for row in reg._select_visible(access, f"id IN ({marks}) AND {_AREA_LIVE}", batch):
             rows[row["id"]] = row
+    return [rows[i] for i in wanted if i in rows]
+
+
+def _matches(
+    reg: Registry, passages: list[str], people: frozenset[str], access: AccessContext
+) -> list[list[dict]]:
+    """For each passage, people's live shared decisions that share most words with it.
+
+    The words are read once for all passages. ``_human_word_candidates`` for each of them
+    would take many times as long. A decision that is not indexed yet is not found.
+    """
+    words = [set(_index_words(_words(passage))) for passage in passages]
+    uses = _uses(reg, set().union(*words), people, access)
+    near = [Counter(i for word in each & uses.keys() for i in uses[word]) for each in words]
+    first = [_most(shared)[: 2 * MAX_CANDIDATES] for shared in near]
+    # The index also holds words of a person that another decision copies. Count without them.
+    hidden = _readable_words.Reader(reg.db, wording.Viewer(people)).words(
+        dict.fromkeys(i for best in first for i in best)
+    )
+    ranked: list[list[str]] = []
+    for each, best, shared in zip(words, first, near, strict=True):
+        left = {
+            i: shared[i] if (shown := hidden.get(i)) is None else len(each & set(shown[1].split()))
+            for i in best
+        }
+        ranked.append(_most({i: n for i, n in left.items() if n})[:MAX_CANDIDATES])
+    rows = {row["id"]: row for row in _by_id(reg, (i for best in ranked for i in best), access)}
     return [[rows[i] for i in best if i in rows] for best in ranked]
 
 
-def _telling(reg: Registry, words: set[str]) -> dict[str, list[str]]:
-    """The decisions that use each of the rarer ``words``, up to ``_MAX_USES`` in all.
+def _most(shared: Mapping[str, int]) -> list[str]:
+    return sorted(shared, key=lambda i: (-shared[i], i))
 
-    A word that most decisions use says little about a topic, and is the slowest to read.
+
+def _uses(
+    reg: Registry, words: set[str], people: frozenset[str], access: AccessContext
+) -> dict[str, list[str]]:
+    """The decisions that use each of ``words``, up to about ``_MAX_USES`` in all.
+
+    Only what ``people`` may read counts: shared decisions, and the plain wording alone where
+    a decision's own words are hidden from them. The longest words are read first, as they
+    say most about a topic. An order by how rare a word is would depend on every record, also
+    on a Personal one.
     """
-    if not words:
-        return {}
-    counts = reg.db.execute(
-        f"SELECT word, COUNT(*) FROM {_search_words.WORDS} "
-        f"WHERE word IN ({_word_literals(sorted(words))}) GROUP BY word"
+    where, params = reg._live_human_where(access, {"scope": "org"})
+    readable, mine = _search_words_readable(wording.Viewer(people))
+    live = dict(
+        reg.db.execute(
+            f"SELECT id, CASE WHEN {readable} THEN 1 ELSE 0 END "
+            f"FROM {_tables.table('decision')} WHERE {where}",
+            [*mine, *params],
+        )
     )
-    kept: dict[str, list[str]] = {}
+    found: dict[str, list[str]] = {}
     left = _MAX_USES
-    for word, count in sorted(counts, key=lambda row: (row[1], row[0])):
-        left -= count
-        if left < 0 and kept:
+    ordered = sorted(words, key=lambda word: (-len(word), word))
+    for start in range(0, len(ordered), _WORD_BATCH):
+        if left <= 0:
             break
-        kept[word] = []
-    if kept:
-        for word, object_id in reg.db.execute(
-            f"SELECT word, object_id FROM {_search_words.WORDS} "
-            f"WHERE word IN ({_word_literals(sorted(kept))}) AND original > 0"
+        reg.db.check_search_deadline()
+        for word, object_id, original, plain in reg.db.execute(
+            f"SELECT word, object_id, original, plain FROM {_search_words.WORDS} "
+            f"WHERE word IN ({_word_literals(ordered[start : start + _WORD_BATCH])})"
         ):
-            kept[word].append(object_id)
-    return kept
+            own_words = live.get(object_id)
+            if own_words is not None and (plain or (own_words and original)):
+                found.setdefault(word, []).append(object_id)
+                left -= 1
+    return found
 
 
-def _on_files(reg: Registry, files: list[str], access: AccessContext) -> list[dict]:
-    """Live shared decisions tied to one of ``files``. A text does not say which repository."""
+def _on_files(reg: Registry, files: list[str], access: AccessContext) -> dict[Path, list[dict]]:
+    """Live shared decisions tied to each of ``files``, in each repository that has it.
+
+    A text does not say which repository it means.
+    """
     paths = list(dict.fromkeys(files))[:_MAX_PATHS]
     if not paths:
-        return []
+        return {}
     visible, params = repository_scope.endpoint_visible_sql()
     marks = ", ".join("?" for _ in paths)
     tied = reg.db.execute(
-        f"SELECT DISTINCT object_id FROM registry_anchors WHERE path IN ({marks}) AND {visible}",
+        "SELECT DISTINCT repo, path, object_id FROM registry_anchors "
+        f"WHERE path IN ({marks}) AND {visible}",
         [*paths, *params],
     )
-    rows: list[dict] = []
-    for start in range(0, len(tied), _IN_BATCH):
-        batch = [object_id for (object_id,) in tied[start : start + _IN_BATCH]]
-        ids = ", ".join("?" for _ in batch)
-        rows += reg._select_visible(access, f"id IN ({ids}) AND {_AREA_LIVE}", batch)
-    return sorted(rows, key=_candidate_rank)
+    rows = {row["id"]: row for row in _by_id(reg, (i for _, _, i in tied), access)}
+    found: dict[Path, dict[str, dict]] = {}
+    for repo, path, object_id in tied:
+        if row := rows.get(object_id):
+            place = str(repo or row["repo"] or "").strip().lower(), path
+            found.setdefault(place, {})[object_id] = row
+    return {
+        place: sorted(found[place].values(), key=_candidate_rank)
+        for place in sorted(found, key=lambda place: (paths.index(place[1]), place[0]))
+    }
 
 
-def confirmed(reg: Registry, ids: Iterable[str], people: frozenset[str]) -> set[str]:
-    """Those of ``ids`` that a live decision of ``people`` already limits or extends.
+def confirmed(
+    reg: Registry, object_id: str, people: frozenset[str], access: AccessContext
+) -> list[dict]:
+    """The live decisions of ``people`` that limit or extend ``object_id``, oldest first.
 
-    The person confirmed that change, and both decisions stay in force.
+    The person confirmed each of those changes, and both decisions stay in force. Only what
+    ``access`` reads counts, so a decision it may not read shows in no result.
     """
-    found = set()
-    for object_id in ids:
-        links = reg.relationships(object_id, direction="in", type="conflicts_with")
-        sources = [link["source_id"] for link in links if link["status"] == "kept_both"]
-        if not sources:
-            continue
-        marks = ", ".join("?" for _ in sources)
-        newer = reg._select(f"id IN ({marks}) AND {_AREA_LIVE}", sources)
-        if any(reg.decision_owners(row) & people for row in newer):
-            found.add(object_id)
+    links = reg.relationships(object_id, direction="in", type="conflicts_with")
+    newer = _by_id(reg, (r["source_id"] for r in links if r["status"] == "kept_both"), access)
+    return [row for row in newer if reg.decision_owners(row) & people]
+
+
+def standing(reg: Registry, ids: Iterable[str]) -> set[str]:
+    """Those of ``ids`` that are still live shared decisions, whoever may read them."""
+    wanted = sorted(set(ids))
+    found: set[str] = set()
+    for start in range(0, len(wanted), _IN_BATCH):
+        batch = wanted[start : start + _IN_BATCH]
+        marks = ", ".join("?" for _ in batch)
+        found.update(row["id"] for row in reg._select(f"id IN ({marks}) AND {_AREA_LIVE}", batch))
     return found
 
 

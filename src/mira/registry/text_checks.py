@@ -38,7 +38,17 @@ logger = logging.getLogger(__name__)
 
 # The whole search for other authors' decisions. A check goes on without what it missed.
 AREA_SECONDS = 2.0
-_area_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="text-area")
+# The part of that time for finding them. The rest prepares what was found.
+_AREA_SEARCH_SHARE = 0.75
+_AREA_WORKERS = 2
+_area_executor = ThreadPoolExecutor(_AREA_WORKERS, thread_name_prefix="text-area")
+# A search that would only wait behind this many others is skipped at once.
+_area_slots = threading.BoundedSemaphore(4 * _AREA_WORKERS)
+_CONFIRMED = (
+    "The person whose text is checked already confirmed the change below to this decision. It "
+    "holds for everyone. Text within it is compatible with this decision. Any change that goes "
+    "beyond it still counts:"
+)
 # An unfinished check is deleted this long after its last call. It never ends one.
 JOB_SECONDS = 2 * 60 * 60
 # How long an accepted answer is kept for the same person, ticket and text.
@@ -590,6 +600,7 @@ def _keep(reg: Registry, job_id: str, payload: dict, answers: dict, settlements:
 
 _FOUND = "found:"  # Starts the item of a row that says what a check of the text clashed with.
 _FOUND_EVENT = "finding-at:"
+_FOUND_ON = "found-on:"  # Names the other author's decision that a finding's hash is about.
 _SCOPE_ALIASES = "approval-scope-v1:"
 _SINGLE_WORK = "wrk_0_0"
 _PROMPT_WORK = (_SINGLE_WORK, "wrk_0_1", "wrk_0_2")
@@ -789,6 +800,31 @@ def _keep_findings(
     )
 
 
+def _found_on(reg: Registry, scope: str, findings: set[str]) -> dict[str, str]:
+    """The other author's decision that each of ``findings`` is about, where one was noted."""
+    return {
+        key: json.loads(held)[0]
+        for item, held in reg.db.execute(
+            "SELECT item, answer FROM registry_text_check_verdicts WHERE scope = ? "
+            "AND item LIKE ? AND kept_at > ?",
+            (scope, _FOUND_ON + "%", time.time() - KEEP_SECONDS),
+        )
+        if (key := item.removeprefix(_FOUND_ON)) in findings
+    }
+
+
+def _note_found_on(reg: Registry, scope: str, found_on: dict[str, str]) -> None:
+    """Keep each decision's id as long as the finding on it, which any read can renew once."""
+    kept_at = time.time() + 2 * KEEP_SECONDS
+    _upsert_retention(
+        reg,
+        (
+            (scope, _FOUND_ON + key, json.dumps([decision_id]), kept_at)
+            for key, decision_id in sorted(found_on.items())
+        ),
+    )
+
+
 def _upsert_retention(reg: Registry, rows: Iterable[tuple[str, str, str, float]]) -> None:
     ordered = iter(rows)
     while batch := tuple(islice(ordered, 200)):
@@ -885,58 +921,88 @@ def _basis(reg: Registry, coverage: dict | None) -> dict | None:
     covers = [
         item
         for item, held in rows
-        if not item.startswith((_SCOPE_ALIASES, _FOUND, _FOUND_EVENT)) and uncleared <= held
+        if not item.startswith((_SCOPE_ALIASES, _FOUND, _FOUND_EVENT, _FOUND_ON))
+        and uncleared <= held
     ]
     return {**basis, "covers": covers}
 
 
 def _area_decisions(
-    reg: Registry, text: str, people: frozenset[str], access: AccessContext
+    reg: Registry,
+    text: str,
+    people: frozenset[str],
+    access: AccessContext,
+    earlier: Iterable[str] = (),
 ) -> tuple[list[dict], bool]:
     """Other authors' shared decisions in the areas ``text`` would change, and whether the
-    search finished. It may take ``AREA_SECONDS``. What it found by then still counts."""
-    areas: list[area_authors.Area] = []
-    late = threading.Event()
+    search finished. It may take ``AREA_SECONDS``. What it prepared by then still counts.
+
+    ``earlier`` names the decisions that a check of this text found. They come first."""
+    if not _area_slots.acquire(blocking=False):
+        logger.warning("A text check skipped its area: too many searches wait")
+        return [], False
+    started = time.monotonic()
+    ready: list[dict] = []
+    complete = threading.Event()
 
     def look() -> None:
-        with reg.work_reader() as reader:
-            for area in area_authors.of_text(reader, text, people, access):
-                if late.is_set():
-                    return
-                areas.append(area)
+        areas: list[area_authors.Area] = []
+        try:
+            with reg.work_reader(deadline=started + AREA_SECONDS * _AREA_SEARCH_SHARE) as reader:
+                for area in area_authors.of_text(reader, text, people, access, earlier):
+                    areas.append(area)
+                    reader.db.check_search_deadline()
+            missed = None
+        except Exception as error:
+            missed = error
+        with reg.work_reader(deadline=started + AREA_SECONDS) as reader:
+            for row, owners in _best_of(areas):
+                reader.db.check_search_deadline()
+                ready.append(_area_row(reader, row, owners, people, access))
+        if missed is not None:
+            raise missed
+        complete.set()
 
     work = _area_executor.submit(copy_context().run, look)
+    # Also runs when the work is cancelled before it starts.
+    work.add_done_callback(lambda _: _area_slots.release())
     try:
-        work.result(AREA_SECONDS)
-        finished = True
+        work.result(max(0.0, started + AREA_SECONDS - time.monotonic()))
     except Exception as error:
-        finished = False
         # The type only: an error can quote a decision's text.
         logger.warning("A text check missed part of its area: %s", type(error).__name__)
-    late.set()
     work.cancel()
-    found = list(areas)
-    # The best of each passage first, so that one long passage cannot fill the list.
-    ranked = zip_longest(*(area.decisions for area in found))
+    finished = complete.is_set()
+    return list(ready), finished
+
+
+def _best_of(areas: list[area_authors.Area]) -> list[tuple[dict, frozenset[str]]]:
+    """The best of each area first, so that one long passage cannot fill the list."""
+    ranked = zip_longest(*(area.decisions for area in areas))
     rows = {row["id"]: row for tier in ranked for row in tier if row is not None}
-    owners = {key: who for area in found for key, who in area.owners.items()}
-    chosen: list[dict] = []
-    for key, row in rows.items():
-        if len(chosen) == MAX_CANDIDATES:
-            break
-        if not area_authors.confirmed(reg, [key], people):
-            chosen.append(row)
-    return [
-        {
-            **row,
-            "author": area_authors.shown_author(row, owners[row["id"]]),
-            "source_url": "",
-            # Only the person's own answer settles it, never a newer statement on the ticket.
-            "decided_at": 0,
-        }
-        # As anyone may read them: no hand-typed words of another person.
-        for row in wording.public_records(reg.db, chosen)
-    ], finished
+    owners = {key: who for area in areas for key, who in area.owners.items()}
+    return [(row, owners[key]) for key, row in islice(rows.items(), MAX_CANDIDATES)]
+
+
+def _area_row(
+    reg: Registry, row: dict, owners: frozenset[str], people: frozenset[str], access: AccessContext
+) -> dict:
+    """``row`` as anyone may read it, with the changes to it that ``people`` confirmed.
+
+    The decision stays in force beside such a change, so it is still compared."""
+    [public] = wording.public_records(reg.db, [row])
+    exceptions = [dict(newer) for newer in area_authors.confirmed(reg, row["id"], people, access)]
+    if exceptions:
+        wording.Redactor(reg.db, wording.Viewer(people)).present(exceptions)
+        said = "\n\n".join(map(_statement, exceptions))
+        public["body"] = f"{public['body'] or ''}\n\n{_CONFIRMED}\n{said}".strip()
+    return {
+        **public,
+        "author": area_authors.shown_author(row, owners),
+        "source_url": "",
+        # Only the person's own answer settles it, never a newer statement on the ticket.
+        "decided_at": 0,
+    }
 
 
 def submit(
@@ -968,13 +1034,6 @@ def submit(
     job_id = "txt_" + uuid.uuid4().hex
     candidates = reg.text_check_candidates(person, access)
     people = wording.viewer_for_actor(actor).identities | {person}
-    area, area_finished = _area_decisions(reg, text, people, access)
-    own = {row["id"] for row in candidates}
-    area = [row for row in area if row["id"] not in own]
-    searched = {
-        "status": "ran" if area_finished else "not_run",
-        "reason": "" if area_finished else "area_lookup_failed",
-    }
     sentences = agent_requirements.sentences(reg, text, access)
     covered = _approval_scope(
         person, ticket, kind, sha256(text.replace("\r\n", "\n").strip().encode()).hexdigest()
@@ -988,6 +1047,14 @@ def submit(
             (covered, _FOUND + "%", time.time() - KEEP_SECONDS),
         )
         for key in json.loads(answer)
+    }
+    found_on = _found_on(reg, covered, earlier_findings)
+    area, area_finished = _area_decisions(reg, text, people, access, set(found_on.values()))
+    own = {row["id"] for row in candidates}
+    area = [row for row in area if row["id"] not in own]
+    searched = {
+        "status": "ran" if area_finished else "not_run",
+        "reason": "" if area_finished else "area_lookup_failed",
     }
     request: list[dict] = []
     tickets: list[str] = []
@@ -1027,7 +1094,8 @@ def submit(
     deadline = time.time() + JOB_SECONDS
     revision = _revision(deadline)
     priority = (
-        linked.union(findings, re.findall(r"\bdec_[a-f0-9]+\b", text)) & live_revisions.keys()
+        linked.union(findings, found_on.values(), re.findall(r"\bdec_[a-f0-9]+\b", text))
+        & live_revisions.keys()
     )
 
     def candidates_in_order() -> list[dict]:
@@ -1065,9 +1133,11 @@ def submit(
     revisions = {key: live_revisions[key] for key in payload["decisions"]}
     payload["revisions"] = revisions
     payload["unselected"] = [value for key, value in live_revisions.items() if key not in revisions]
-    if not area_finished:
-        # An earlier finding may be on a decision that this search did not reach.
-        payload["unselected"] += sorted(earlier_findings - set(live_revisions.values()))
+    # What an earlier check found stays until its decision is compared again or has ended.
+    left = area_authors.standing(reg, set(found_on.values()) - revisions.keys())
+    kept_open = {key: on for key, on in found_on.items() if on in left}
+    payload["unselected"] = sorted({*payload["unselected"], *kept_open})
+    _note_found_on(reg, covered, kept_open)
     payload["wholes"] = {
         key: _digest(told["compare"], words)[:16]
         for batch in payload["batches"]
@@ -1773,6 +1843,9 @@ def _finish_single(reg, payload, args, actor, messages, renewed, bytes_left) -> 
     coverage["found"] = sorted(set(coverage["found"]) - cleared)
     coverage["uncleared"] = sorted(set(coverage["uncleared"]) - cleared)
     coverage["answered_at"] = time.time()
+    others = payload.get("area", {}).get("ids", ())
+    on = {payload["revisions"][i]: i for i in others if i in payload["revisions"]}
+    _note_found_on(reg, coverage["scope"], {key: on[key] for key in coverage["found"] if key in on})
     basis = _basis(reg, coverage)
     reg.db.execute(
         "UPDATE registry_text_checks SET payload = ?, deadline_at = ? WHERE id = ?",

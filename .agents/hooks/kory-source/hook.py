@@ -164,6 +164,12 @@ def run(event: str, data: dict, client: str = "") -> int:
 
         area_questions.person_wrote(payload)
     elif event == "Stop":
+        try:
+            import area_questions
+
+            area_questions.turn_ended(payload)
+        except Exception as exc:
+            print(f"Kory Source hook: {exc!r} while reading the reply.", file=sys.stderr)
         if reason := saved_rules.end_turn(payload, ROOT):
             decision = "continue" if payload.client == "agy" else "block"
             print(json.dumps({"decision": decision, "reason": reason}))

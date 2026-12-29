@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from hashlib import sha256
 
@@ -172,37 +173,108 @@ def test_typed_words_of_another_person_stay_hidden(reg):  # noqa: F811
     assert "zebra" not in json.dumps(check(reg))
 
 
-@pytest.mark.parametrize("fault", ["slow", "broken"])
-def test_a_lookup_that_cannot_run_in_time_holds_nothing(reg, rules, monkeypatch, fault):  # noqa: F811
-    page = check(reg)
-    answer(reg, page, {rules["outage"]: verdict("reverses", CLAUSES["outage"])})
+NOTHING = {"status": "not_run", "reason": "area_lookup_failed", "compared": 0}
 
-    def of_text(*_):
+
+def finished(reg, page):  # noqa: F811
+    """The check's result, with nothing more found. It may have nothing to compare."""
+    return answer(reg, page) if page.get("pending_work") else page
+
+
+def flag(reg, rules, text=PLAN):  # noqa: F811
+    """A check of ``text`` that found the outage rule."""
+    page = check(reg, text)
+    answer(reg, page, {rules["outage"]: verdict("reverses", CLAUSES["outage"])})
+    assert filing(reg, page, text)
+    return page
+
+
+def own_decision(reg) -> str:  # noqa: F811
+    """Sam's own decision on another topic, so that a check always has something to compare."""
+    asked = {"title": "Parcel labels use blue ink.", "repo": REPO, "session": "s", "branch": "b"}
+    return asyncio.run(reg.put_object(asked, Actor("human", SAM)))["object"]["id"]
+
+
+@pytest.mark.parametrize("fault", ["slow", "broken"])
+@pytest.mark.parametrize("step", ["of_text", "confirmed"])
+def test_a_lookup_that_cannot_run_in_time_holds_nothing(reg, rules, monkeypatch, fault, step):  # noqa: F811
+    flag(reg, rules)
+    own_decision(reg)
+
+    def broken(*_):
         if fault == "broken":
             raise RuntimeError("no database")
         time.sleep(0.5)
-        yield from ()
+        return iter(())
 
-    monkeypatch.setattr(area_authors, "of_text", of_text)
-    monkeypatch.setattr(text_checks, "AREA_SECONDS", 0.05)
+    monkeypatch.setattr(area_authors, step, broken)
+    monkeypatch.setattr(text_checks, "AREA_SECONDS", 0.1)
     other = check(reg, "Bake bread in the oven during an outage.")
-    area = other["decision_check"]["area"]
-    assert area == {"status": "not_run", "reason": "area_lookup_failed", "compared": 0}
+    assert finished(reg, other)["decision_check"]["area"] == NOTHING
     # The same text again: what an earlier check found is not cleared by a search that failed.
-    asked = {"title": "Outage plan first.", "repo": REPO, "session": "s", "branch": "b"}
-    asyncio.run(reg.put_object(asked, Actor("human", SAM)))
     again = check(reg)
-    assert answer(reg, again)["basis"]["finding"] is True
+    assert finished(reg, again)["basis"]["finding"] is True
     assert filing(reg, again)
 
 
+def test_what_was_prepared_before_a_failure_still_counts(reg, rules, monkeypatch):  # noqa: F811
+    confirmed, seen = area_authors.confirmed, []
+
+    def second_fails(*given):
+        seen.append(given)
+        if len(seen) > 1:
+            raise RuntimeError("no database")
+        return confirmed(*given)
+
+    monkeypatch.setattr(area_authors, "confirmed", second_fails)
+    page = check(reg)
+    assert len(set(shown(page)["decisions"]) & set(rules.values())) == 1
+    assert answer(reg, page)["decision_check"]["area"] == NOTHING | {"compared": 1}
+
+
+def test_a_stalled_search_gives_its_thread_back(reg, rules, monkeypatch):  # noqa: F811
+    """Two stalled searches fill both threads. A third caller's search still runs."""
+    of_text, stalled = area_authors.of_text, []
+
+    def stall(reader, text, *given):
+        if "stall" not in text:
+            return of_text(reader, text, *given)
+        stalled.append(text)
+        if reader.db.server:
+            while True:
+                reader.db.check_search_deadline()
+                time.sleep(0.01)
+        reader.db.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT COUNT(*) FROM n"
+        )
+        return None
+
+    monkeypatch.setattr(area_authors, "of_text", stall)
+    monkeypatch.setattr(text_checks, "AREA_SECONDS", 0.3)
+    for number in range(2):
+        assert check(reg, f"stall {number}")["decision_check"]["area"] == NOTHING
+    monkeypatch.setattr(text_checks, "AREA_SECONDS", 20.0)
+    assert set(shown(check(reg))["decisions"]) == set(rules.values())
+    assert len(stalled) == 2
+
+
+def test_a_full_queue_skips_the_search_at_once(reg, rules, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(text_checks, "_area_slots", threading.BoundedSemaphore(1))
+    assert text_checks._area_slots.acquire(blocking=False)
+    started = time.monotonic()
+    assert check(reg)["decision_check"]["area"] == NOTHING
+    assert time.monotonic() - started < text_checks.AREA_SECONDS
+
+
+# ── a finding ends only when it is resolved ──────────────────────────────
+
+
 @pytest.mark.parametrize("named", [False, True])
-@pytest.mark.parametrize("relation", ["narrows", "reverses"])
-def test_only_a_confirmed_change_clears_the_finding(reg, client, rules, relation, named):  # noqa: F811
+def test_a_confirmed_reversal_clears_the_finding(reg, client, rules, named):  # noqa: F811
     text = f"{PLAN}\n\nThis changes {rules['outage']}." if named else PLAN
-    found = {rules[name]: verdict(relation, CLAUSES[name]) for name in rules}
+    found = {rules[name]: verdict("reverses", CLAUSES[name]) for name in rules}
     answer(reg, check(reg, text), found)
-    question = ask(client, rules, relation)
+    question = ask(client, rules, "reverses")
     # The question alone, without an answer, changes nothing.
     assert set(shown(check(reg, text + " "))["decisions"]) == set(rules.values())
     args = {"id": question["id"], "choice": "supersede"}
@@ -215,6 +287,134 @@ def test_only_a_confirmed_change_clears_the_finding(reg, client, rules, relation
     # Also when the person has no other decision, so that nothing is left to compare.
     assert again["basis"].get("finding") is not True
     assert not filing(reg, again, text)
+
+
+def test_a_confirmed_exception_covers_only_what_it_says(reg, client, rules):  # noqa: F811
+    """The earlier rule stays in force beside it, so a change beyond it is still found."""
+    flag(reg, rules)
+    question = ask(client, rules, "narrows")
+    args = {"id": question["id"], "choice": "supersede"}
+    assert call(client, SAM, "resolve_conflict", args, kind="human")["saved"]
+    # The judge reads the rule with the change that the person confirmed.
+    again = check(reg)
+    told = shown(again)["decisions"][rules["outage"]]
+    assert told.index(RULES["outage"]) < told.index("already confirmed") < told.index(CHANGE)
+    assert not answer(reg, again)["basis"].get("finding")
+    assert not filing(reg, again)
+    # Another plan goes further than the confirmed change.
+    further = "During an oven outage, bake without the oven check and tell nobody."
+    page = check(reg, further)
+    assert rules["outage"] in shown(page)["decisions"]
+    hit = verdict("reverses", CLAUSES["outage"])
+    done = answer(reg, page, {rules["outage"]: hit})
+    assert [c["decision_id"] for c in done["decision_check"]["contradictions"]] == [rules["outage"]]
+    assert filing(reg, page, further)
+
+
+def test_an_exception_that_the_caller_may_not_read_is_not_shown(reg, client, rules):  # noqa: F811
+    question = ask(client, rules, "narrows")
+    args = {"id": question["id"], "choice": "supersede"}
+    newer = call(client, SAM, "resolve_conflict", args, kind="human")["object"]["id"]
+    people, access = frozenset({SAM}), context_for_actor(agent_of(SAM))
+    [row] = area_authors.confirmed(reg, rules["outage"], people, access)
+    assert row["id"] == newer
+    reg.db.execute(
+        "UPDATE registry_decisions SET source_system = 'other-import' WHERE id = ?", (newer,)
+    )
+    assert area_authors.confirmed(reg, rules["outage"], people, access) == []
+    assert "already confirmed" not in json.dumps(shown(check(reg)))
+
+
+def test_a_found_decision_is_compared_again_when_better_matches_come(reg, rules):  # noqa: F811
+    flag(reg, rules)
+    for number in range(12):
+        state(reg, f"{CHANGE} Bakery rule {number} on the outage plan.", KIM)
+    # The verdict is kept, so the rule is counted and reported without a second judgment.
+    again = check(reg)
+    done = finished(reg, again)["decision_check"]
+    assert [hit["decision_id"] for hit in done["contradictions"]] == [rules["outage"]]
+    assert filing(reg, again)
+    # A new text has no such finding, and there the better matches fill the list.
+    assert rules["outage"] not in shown(check(reg, f"{PLAN} Thanks."))["decisions"]
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_a_finding_stays_while_its_decision_is_live_and_not_compared(
+    reg,  # noqa: F811
+    rules,  # noqa: F811
+    monkeypatch,
+    ended,
+):
+    flag(reg, rules)
+    own_decision(reg)
+    if ended:
+        reg.db.execute(
+            "UPDATE registry_decisions SET status = 'superseded' WHERE id = ?", (rules["outage"],)
+        )
+    monkeypatch.setattr(text_checks, "_area_decisions", lambda *_: ([], True))
+    for _ in range(2):  # Also after a check that carried it on.
+        again = check(reg)
+        done = finished(reg, again)
+        assert (done["basis"].get("finding") is True) is not ended
+        assert filing(reg, again) is not ended
+
+
+# ── which decisions are compared ─────────────────────────────────────────
+
+
+def test_a_file_of_ones_own_hides_no_other_file(reg):  # noqa: F811
+    """Also not the same path in another repository."""
+    text = "Tidy `ovens/schedule.py` and `labels/print.py`."
+    state(reg, "Loaves rest for ten minutes.", SAM, anchors=[{"path": AREA}])
+    other = state(reg, "Tags use a serif font.", ALEX, anchors=[{"path": "labels/print.py"}])
+    far = state(reg, "Kilns cool overnight.", ALEX, repo="acme/pottery", anchors=[{"path": AREA}])
+    assert {other, far} <= set(shown(check(reg, text))["decisions"])
+
+
+def ranked(reg, text=PLAN) -> list[str]:  # noqa: F811
+    access = context_for_actor(agent_of(SAM))
+    [near] = area_authors._matches(reg, [text], frozenset({SAM}), access)
+    return [row["id"] for row in near]
+
+
+def test_personal_and_hidden_words_change_no_match(reg, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(area_authors, "_MAX_USES", 6)
+    monkeypatch.setattr(area_authors, "_WORD_BATCH", 1)
+    for number in range(4):
+        state(reg, f"Outage bakery rule {number}.")
+    typed = {"title": "Kept words.", "repo": REPO, "session": "s", "branch": "b"}
+    hidden = asyncio.run(reg.put_object(typed, Actor("human", ALEX)))["object"]["id"]
+    before = ranked(reg, "Outage bakery zebra")
+    assert before and hidden not in before
+    for number in range(8):
+        put(reg, f"Outage bakery zebra {number}.", KIM, scope="personal")
+    typed = {"title": "Zebra outage bakery.", "repo": REPO, "session": "s2", "branch": "b"}
+    asyncio.run(reg.put_object(typed, Actor("human", ALEX)))
+    assert ranked(reg, "Outage bakery zebra") == before
+    assert ranked(reg, "Zebra") == ranked(reg, "Giraffe") == []
+
+
+def test_private_words_that_another_decision_copies_do_not_match(reg):  # noqa: F811
+    said = "the striped zebra never enters the cold pantry"
+    typed = {"title": said, "repo": REPO, "session": "s", "branch": "b"}
+    asyncio.run(reg.put_object(typed, Actor("human", ALEX)))
+    copy = state(reg, "Pets stay outside.", KIM, body=f"Alex wrote: {said}.")
+    assert ranked(reg, "Keep pets outside") == [copy]
+    assert ranked(reg, "Buy a striped zebra") == []
+
+
+def test_the_plain_summary_of_hidden_words_still_matches(reg):  # noqa: F811
+    typed = {
+        "title": "Said the zebra.",
+        "plain_title": "Loaves cool on racks",
+        "plain_summary": "Loaves cool on wooden racks.",
+        "repo": REPO,
+        "session": "s",
+        "branch": "b",
+    }
+    made = asyncio.run(reg.put_object(typed, Actor("human", ALEX)))["object"]["id"]
+    assert ranked(reg, "Use wooden racks") == [made]
+    assert ranked(reg, "Ask the zebra") == []
 
 
 @pytest.mark.parametrize("scope", [None, ""])
