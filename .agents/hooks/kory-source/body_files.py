@@ -319,12 +319,14 @@ def _moves(command: Command) -> bool:
 
 
 def _sent(command: Command, files: list[str]) -> list[str]:
-    """The files, with the one that standard input reads in place of ``-``."""
-    group = command.fed.opened if command.fed else {}  # The input of the braces around it.
-    if "0" in {**command.opened, **group} and not command.input:  # A text in the command.
-        return [path for path in files if path not in _STDIN]
-    # A pipe can send any file, so its text is not certain.
-    return [(command.input or UNCLEAR) if path in _STDIN else path for path in files]
+    """The files, with the one that standard input reads in place of ``-``.
+
+    Only a file or a text that the command itself redirects counts. A pipe, the input of a group
+    around it or a copy of another descriptor can send any file.
+    """
+    copied = command.copied_input or "0" in command.onto_file
+    given = UNCLEAR if copied else command.opened.get("0", UNCLEAR)
+    return [path for name in files if (path := given if name in _STDIN else name)]
 
 
 def _in_checkout(full: str) -> bool:

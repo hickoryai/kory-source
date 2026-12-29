@@ -504,7 +504,8 @@ Any other variable, a wildcard, or a `gh` command with a text file inside `eval`
 program that runs `gh`, so they can also refuse a command that only prints such words.
 
 Text from a pipe, as in `cat <file> | gh pr create --body-file -`, is refused too, because the pipe
-can send any file. A heredoc is accepted.
+can send any file. So is text that a group of commands or another descriptor hands to `gh`. A
+heredoc or `< <file>` on the `gh` command itself is accepted.
 
 In a command that can publish text (`gh pr` or `gh issue` with `create`, `edit`, `comment`,
 `review` or `merge`, and every `gh api`), an unknown value can also hide an option that names a
