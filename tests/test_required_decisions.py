@@ -51,6 +51,9 @@ from mira.registry import required_decisions as rd
 from mira.registry.access import AccessDenied
 from mira.registry.review_decisions import (
     UNCHECKED,
+    _check_verdicts,
+    _load_package,
+    _Unchecked,
     format_decisions,
     required_comments,
     without_decision_pass,
@@ -2310,6 +2313,91 @@ def test_unrequested_behavior_is_a_note(behavior: str, verdict: str) -> None:
 )
 def test_replay_with_a_persons_approval_does_not_block(behavior: str, approved: dict) -> None:
     assert required_comments(_review(_unrequested(behavior, **approved))) == []
+
+
+# --- Only a major change far beyond the request (HAI-16861) ------------------------------
+
+
+@pytest.fixture
+def checks_on(_decision_checks_off, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The decision checks as they are by default."""
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
+
+
+MAJOR = {
+    "service": "A new ranking service answers every search.",
+    "pipeline": "Each production deploy now also changes who can read the reports.",
+    "scheduled_job": "A new nightly job deletes saved drafts older than 30 days.",
+    "data_store": "Every click is saved in a new events database.",
+    "credential": "The build can now use the production database password.",
+    "other": "Saved files are converted to a format older versions cannot open.",
+}
+SMALLER = (
+    "A failed save shows a red notice.",
+    "A send is tried again up to 100 times.",
+    "The folded row shows a count of stopped items.",
+)
+
+
+@pytest.mark.parametrize("kind", MAJOR)
+def test_a_major_change_nobody_asked_for_is_a_blocker(kind: str, checks_on: None) -> None:
+    [comment] = required_comments(_review(_unrequested(MAJOR[kind], major_change=kind)))
+    assert comment.severity == Severity.BLOCKER and comment.decision_required
+    assert comment.title == "New behavior nobody asked for"
+    # The size is for sorting only. The finding, and so its id, reads as before.
+    unsized = required_comments(_review(_unrequested(MAJOR[kind])))
+    assert [comment] == unsized
+    assert rd.finding_key(comment) == rd.finding_key(unsized[0])
+
+
+@pytest.mark.parametrize("behavior", SMALLER)
+def test_a_smaller_addition_is_no_finding(behavior: str) -> None:
+    payload = _review(_unrequested(behavior, major_change="none"))
+    assert required_comments(payload) == []
+    assert format_decisions(payload) == ("## Decisions\n\nNo decision changes.", "")
+
+
+def test_a_smaller_addition_hides_no_other_finding(checks_on: None) -> None:
+    small = _unrequested(SMALLER[0], major_change="none")
+    major = _unrequested(MAJOR["service"], major_change="service")
+    # Both rows can describe one behavior: the major one still counts.
+    same = _unrequested(MAJOR["service"], major_change="none")
+    conflict = _row(PILOT[0], DECISION) | {"major_change": "none"}
+    comments = required_comments(_review(small, same, major, conflict))
+    assert [c.decision_id for c in comments] == [DECISION, ""]
+    assert MAJOR["service"] in comments[1].body
+
+
+@pytest.mark.parametrize("stated", [True, False])
+def test_a_smaller_addition_never_voids_the_check(stated: bool) -> None:
+    small = _unrequested(SMALLER[0], major_change="none")
+    _check_verdicts(_review(small) | {"decision_changes": stated})
+    major = _unrequested(MAJOR["service"], major_change="service")
+    _check_verdicts(_review(small, major) | {"decision_changes": True})
+    with pytest.raises(_Unchecked):
+        _check_verdicts(_review(small, major) | {"decision_changes": False})
+
+
+def test_an_unrequested_change_with_no_size_still_blocks(checks_on: None) -> None:
+    for size in ({}, {"major_change": ""}, {"major_change": None}, {"major_change": "large"}):
+        assert len(required_comments(_review(_unrequested(PILOT[0], **size)))) == 1
+
+
+def test_every_kind_the_reviewer_can_name_is_explained_to_it() -> None:
+    instructions, submit, _script = _load_package()
+    row = submit["function"]["parameters"]["properties"]["rows"]["items"]
+    kinds = row["properties"]["major_change"]["enum"]
+    assert kinds == [*MAJOR, "none"]
+    for kind in MAJOR:
+        assert f"\n- `{kind}`: " in instructions
+    assert "A smaller addition is no finding" in instructions
+    # The shared review mode names the same kinds, by the same tests.
+    shared = Path(".claude/skills/investigate/SKILL.md").read_text(encoding="utf-8")
+    for text in (" ".join(instructions.split()), shared):
+        for kind in MAJOR:
+            assert f"- `{kind}`: " in text
+        assert "a new power for an existing one" in text
+        assert "conversion of stored data that cannot be undone" in text
 
 
 @pytest.mark.parametrize("steps", [LARGE, SMALL, {**ACCESS_RULE, "standing_rule": False}, None])

@@ -1,9 +1,9 @@
 // Format the Decisions section.
 // The investigate review mode classifies. This script prints one short
 // plain-language note per behavior change. Every change that departs from a decision and
-// all new behavior nobody asked for prints once more as a Blocker under the section.
-// Neither names registry ids or verdicts, and a change a person asked for prints
-// nothing. Kory Source's automatic review posts its own inline Blockers, so it keeps
+// each major change nobody asked for prints once more as a Blocker under the section.
+// Neither names registry ids or verdicts, and a change a person asked for, or a
+// smaller addition, prints nothing. Kory Source's automatic review posts its own inline Blockers, so it keeps
 // only the section.
 // With KORY_SOURCE_DECISION_CHECKS=off, only a change that breaks a protected rule or
 // does what a person explicitly prohibited prints as a Blocker.
@@ -86,8 +86,9 @@ function isReview(input) {
   );
 }
 
+// A smaller addition is no finding. A row that names no size still counts.
 function isNewBehavior(row) {
-  return row.requested !== true && row.approval !== "human";
+  return row.requested !== true && row.approval !== "human" && oneLine(row.major_change) !== "none";
 }
 
 // New behavior stops the merge only while the checks are on.

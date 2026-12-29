@@ -11,7 +11,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **One switch for all decision checks, on by default.** The server, the shared hooks and the
   review printer hold work for each real, large conflict that nobody settled: a plan or ticket whose
   check found one, a plan report without its true `Plan check:` line, Blockers for
-  contradictions and for behavior nobody asked for, and blocked pushes. A small conflict is a
+  contradictions and for major changes nobody asked for, and blocked pushes. A small conflict is a
   note, and a check that is down or did not finish lets the work go on. With `KORY_SOURCE_DECISION_CHECKS=off` they leave
   notes, except for rules on production data approval, access control or
   secrets, explicit prohibitions of the exact action, and checks the operator listed in
@@ -297,13 +297,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reviewed version of a pull request, the shared `ship-pr` and `finalize-pr` skills tell the
   agent to fix a real opinion Blocker and to answer every other opinion finding in one line.
   Every head still gets both reviews, and the gate still decides the merge.
+- **Only a major change nobody asked for is a finding in a review.** "New behavior nobody
+  asked for" is now raised only for a major change far beyond the request, such as a new
+  service, pipeline, scheduled job, data store or credential. A smaller addition is no
+  finding and no note. The review names what makes a change major, and a change whose size
+  it does not name still counts. The finding's title, text and id are unchanged.
 - **With the decision checks switched off, they hold up no asked-for work.** Filing a ticket, offering
   `Create EPIC` and reporting a plan need no check. Of the shared hooks only the guard on the
   installed files refuses, as before; the others leave a note in `notes.jsonl`. The `Not checked` question, the `Plan check:` line and
   the refusals that could follow the owner's pick are off. With the checks on, which is the default, only
   a conflict that a check found holds a text. `check_text_decisions` is an
   optional report on at most the 24 closest decisions, and says how many it left out.
-  In a review, a detail that no recorded decision covers and behavior nobody asked for are notes
+  In a review, a detail that no recorded decision covers and a major change nobody asked for are notes
   that tell the agent to record its assumption and go on, and the review model cannot mark a
   finding as needing a person's decision. With the checks on, `check_text_decisions` compares
   every relevant decision that fits its one prompt, both are Blockers, and the model can mark such a finding.

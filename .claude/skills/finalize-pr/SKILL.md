@@ -75,7 +75,7 @@ Each round:
 2. **Sort the findings.** A Blocker blocks. A Warning gets one fix cycle. Fix nits and
    clear bugs. When a finding that does not block names a design detail that no
    decision covers, take the safest reading, write it as an assumption in the PR body and
-   go on. A Blocker for a change that departs from a decision, or for behavior nobody
+   go on. A Blocker for a change that departs from a decision, or for a major change nobody
    asked for, stays until you change the code so that the conflict is gone, or cite a
    person's live decision on it. Any other decision note is information: do not hold the
    PR or ask the user for it. A `HUMAN ATTENTION:` finding never

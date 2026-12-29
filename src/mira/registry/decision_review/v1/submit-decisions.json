@@ -63,6 +63,19 @@
                 "type": "boolean",
                 "description": "True when a person asked for this change: in a ticket, a session, the pull request, or a question pick."
               },
+              "major_change": {
+                "type": "string",
+                "enum": [
+                  "service",
+                  "pipeline",
+                  "scheduled_job",
+                  "data_store",
+                  "credential",
+                  "other",
+                  "none"
+                ],
+                "description": "Required on an extrapolates row: what makes the addition a major change far beyond the request. none means it is a smaller addition, which is no finding."
+              },
               "earlier": {
                 "type": "object",
                 "description": "The earlier decision this change departs from: the person's name, the date, where it was said (for example Linear, GitHub or a coding session), a short quote, and its link.",
