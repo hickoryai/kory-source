@@ -1918,7 +1918,6 @@ async def test_post_review_pins_commit_and_comment_event() -> None:
     frozen.sha = HEAD
     review = MagicMock()
     review.id = 4242
-    review.get_comments.return_value = []
     pull = MagicMock()
     pull.create_review.return_value = review
     repo = MagicMock()

@@ -72,8 +72,8 @@ class TestGitHubProvider:
             GitHubProvider(token="")
 
 
-@pytest.mark.parametrize("problem", ["missing", "duplicate", "repeated", "wrong head"])
-async def test_required_comment_without_a_unique_marker_stays_unmapped(problem):
+@pytest.mark.parametrize("problem", [None, "missing", "duplicate", "repeated", "wrong head", "api"])
+async def test_post_review_maps_comment_ids_by_location_and_reference(problem, caplog):
     head = "a" * 40
     finding = ReviewComment(
         path="a.py",
@@ -92,6 +92,7 @@ async def test_required_comment_without_a_unique_marker_stays_unmapped(problem):
     )
     client = MagicMock()
     pull = client.get_repo.return_value.get_pull.return_value
+    pull.create_review.return_value = SimpleNamespace(id=900)
     posted = [
         SimpleNamespace(
             id=100, body=review.inline[0].body, path="a.py", line=None, original_line=14
@@ -104,12 +105,26 @@ async def test_required_comment_without_a_unique_marker_stays_unmapped(problem):
         posted.append(SimpleNamespace(id=102, body=posted[1].body, path="b.py", line=15))
     elif problem == "repeated":
         posted[1].body += "\n" + posted[1].body
-    else:
+    elif problem == "wrong head":
         posted[1].body = posted[1].body.replace(head, "b" * 40)
-    pull.create_review.return_value.get_comments.return_value = posted
+    pull.get_single_review_comments.return_value = posted
+    if problem == "api":
+        pull.get_single_review_comments.side_effect = GithubException(502, "Unavailable", None)
     provider = GitHubProvider(token="test-token")
     with patch.object(provider, "_make_client", return_value=client):
-        assert await provider.post_review(_make_pr_info(), review) == [100, 0]
+        ids = await provider.post_review(_make_pr_info(), review)
+    pull.get_single_review_comments.assert_called_once_with(900)
+    pull.create_review.assert_called_once()
+    assert provider.last_review_id == 900
+    if problem == "api":
+        assert ids == [0, 0]
+        assert (
+            "mira.providers.github",
+            30,
+            "Could not map comment IDs for review 900 on " + _make_pr_info().url,
+        ) in caplog.record_tuples
+    else:
+        assert ids == [100, 0 if problem else 101]
 
 
 class TestGetRepoPermission:
