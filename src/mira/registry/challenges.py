@@ -479,6 +479,7 @@ def _hold(
             if now is not None and _usable(reg, now, caller, scope):
                 break
             # So is the new one: what it was built from may have changed since the lookup.
+            _lock_sources(reg, challenge)
             if _void(reg, challenge, access) or _reworded(reg, challenge, access):
                 raise _Changed()
             if now is not None:
@@ -758,6 +759,24 @@ def _moved(row: dict, live: dict[str, dict]) -> bool:
     """Whether one of these decisions is no longer the text that was compared."""
     revisions = row["payload"]["revisions"]
     return any(comparison_revision(old) != revisions[i] for i, old in live.items())
+
+
+def _lock_sources(reg: Registry, row: dict) -> None:
+    """Keep source rows stable through validation and insertion in the write transaction."""
+    if not reg.db.server:
+        return  # the SQLite write transaction already excludes other writers
+    change = _change(row)
+    ids = set(row["payload"]["decisions"])
+    if change["type"]:
+        ids.add(change["id"])
+    if change["type"] == _REPLACE:
+        ids.add(change["old"])
+    if ids:
+        marks = ", ".join("?" for _ in ids)
+        reg.db.execute(
+            f"SELECT id FROM registry_decisions WHERE id IN ({marks}) ORDER BY id FOR UPDATE",  # noqa: S608
+            sorted(ids),
+        )
 
 
 def _outdated(reg: Registry, row: dict, access: AccessContext) -> bool:

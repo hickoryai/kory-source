@@ -27,6 +27,7 @@ from mira.registry import (
     set_registry,
 )
 from mira.registry.access import context_for_actor
+from mira.registry.busy import RegistryBusy
 from mira.registry.db import RegistryDB
 from mira.registry.model import GitHubCaller
 from mira.registry.service import Registry
@@ -463,6 +464,35 @@ def test_a_save_whose_area_changed_during_its_lookup_is_sent_again(
     assert "changed meanwhile" in refused and RULES["record"] not in refused
     assert CHANGE not in titles(reg) and held(reg) == 0
     assert save(client)["challenge"] == "compare"
+
+
+def test_a_scope_update_waits_for_challenge_creation(reg, client, rules, monkeypatch):
+    if not reg.db.postgres:
+        pytest.skip("exercises PostgreSQL READ COMMITTED")
+    shared = challenges._shared
+    probes = []
+    secret = rules["record"]
+
+    def update(other):
+        other.execute("UPDATE registry_decisions SET scope = 'personal' WHERE id = ?", (secret,))
+
+    with contextlib.closing(reg.db.sibling()) as other:
+
+        def probe(reader, ids, access, more=""):
+            rows = shared(reader, ids, access, more)
+            if reader is reg and secret in rows and not more and not probes:
+                with pytest.raises(RegistryBusy), other.transaction():
+                    other.execute("SET LOCAL lock_timeout = '50ms'")
+                    update(other)
+                probes.append(secret)
+            return rows
+
+        monkeypatch.setattr(challenges, "_shared", probe)
+        monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
+        reply = save(client)
+        assert reply["challenge"] == "compare" and probes == [secret]
+        assert held(reg) == 1
+        update(other)
 
 
 def test_reading_a_comparison_again_does_not_keep_its_text_longer(reg, client, rules):
