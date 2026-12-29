@@ -786,7 +786,7 @@ def _selected_decisions(
             *matching,
         ]
     )
-    return [by_id[key] for key in islice(ordered, most)]
+    return [by_id[key] for key in islice((key for key in ordered if key in by_id), most)]
 
 
 def _note_coverage(reg: Registry, payload: dict) -> None:
@@ -847,7 +847,7 @@ def _coverage(reg: Registry, payload: dict, answers: dict) -> dict | None:
         given = [answers.get(work_id) or {} for work_id, _ in items]
         rows = [row for answer in given for row in answer.get(hits, [])]
         if name == "scope":
-            held = _strict(payload) and not payload.get("request_omitted")
+            held = decision_checks.on() and not payload.get("request_omitted")
             rows = [row for row in rows if held and not _accepted(reg, payload, row)]
         if rows:
             found.add(inputs[name])
@@ -2294,6 +2294,10 @@ def _result_page(
         end = len(hits) - omitted
         shown = [name for name, _ in hits[end - len(rows) : end]]
         left = Counter(name for name, _ in hits[end:])
+        stopping = sum(
+            name == "contradictions" and row.get("action", "stop") == "stop"
+            for name, row in hits[end:]
+        )
         return {
             "id": job_id,
             "state": "succeeded",
@@ -2307,6 +2311,7 @@ def _result_page(
                 },
             },
             **{f"{name}_remaining": left[name] for name in lists},
+            "stopping_contradictions_remaining": stopping,
             **more,
             "next_result_offset": end if omitted else None,
         }
@@ -2499,7 +2504,6 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
             reasons.add(answer.get("reason", "judge_error"))
         cited += answer.get("cited", [])
 
-    strict = _strict(payload)
     result = _decision_check(
         reasons=reasons,
         total=len(payload["decisions"]),
@@ -2530,7 +2534,8 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
             )
         else:
             findings.append(row)
-    if strict:
+    # The switch chose what to compare at the start. What a clash means follows the switch now.
+    if decision_checks.on():
         for found in additions:
             passed = _accepted(reg, payload, {**found, "request_id": found["existing_id"]})
             (notes if passed else findings).append(
@@ -2566,8 +2571,7 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
         }
         for note in notes
     ]
-    # The switch chose what to compare at the start and what a clash means at the end.
-    result["checks_on"] = strict and decision_checks.on()
+    result["checks_on"] = _strict(payload) and decision_checks.on()
     logger.info(
         "text check session=%s ticket=%r checked=%d left_out=%d findings=%s notes=%s",
         session,
@@ -2595,7 +2599,7 @@ def _screened(reg: Registry, payload: dict, hit: dict) -> screening.Outcome:
 
 
 def _strict(payload: dict) -> bool:
-    """Whether unrequested work is a finding. The switch decides for a job that does not say."""
+    """Whether the checks were on when this job started. A job that does not say follows now."""
     return payload.get("strict", decision_checks.on())
 
 

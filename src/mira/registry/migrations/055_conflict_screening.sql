@@ -1,9 +1,12 @@
 -- How each possible conflict between two records ended, notes included. Ids only, no wording.
+-- `noted` is a digest of both records when screening made it a note. While both keep their words,
+-- turning the checks on keeps it one.
 CREATE TABLE IF NOT EXISTS registry_conflict_screens (
     object_id TEXT NOT NULL,
     existing_id TEXT NOT NULL,
     action TEXT NOT NULL,
     step TEXT NOT NULL,
+    noted TEXT NOT NULL DEFAULT '',
     screened_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     PRIMARY KEY (object_id, existing_id)
 );

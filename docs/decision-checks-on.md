@@ -297,7 +297,8 @@ the design.
   decisions' owner and no finding.
 - **One check counts for one send.** A decision can be recorded with no sign of it in this
   session, so the same text needs a new check the next time. The check is used when the hook lets
-  the send go on. A command that then never ran has used it too. A `--retry`, a loop or
+  the send go on. A command that then never ran has used it too, but not one that another
+  check of these hooks refused, such as the one for `gh` body files. A `--retry`, a loop or
   another block can send twice, so it is a gap.
 - A clean check counts only for the same text to the last character. A finding also counts for
   the text with other blank space around it or other line ends.

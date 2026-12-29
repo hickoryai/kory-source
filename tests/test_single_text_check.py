@@ -203,6 +203,8 @@ def test_retrieval_considers_the_whole_live_set():
     clash = row(1501, "Egress is forbidden.")
     result = text_checks._selected_decisions(background + [clash], "Permit automated egress", set())
     assert result == [clash]
+    linked = {"dec_missing", clash["id"]}
+    assert text_checks._selected_decisions([clash], "Permit egress", linked, most=1) == [clash]
 
 
 async def test_filing_ignores_a_cleared_finding_but_detects_a_new_one(tree, monkeypatch):  # noqa: F811

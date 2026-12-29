@@ -354,8 +354,11 @@ def _verdict(result: dict) -> tuple[str, list]:
             clause = str(row.get("text_clause") or "")
             relation = "cites" if cites else str(row.get("relation") or "contradicts")
             found.append([relation, str(row.get("decision_id") or ""), digest(clause), len(clause)])
-    # With its checks off, a server lists conflicts that stop nothing. A citation always counts.
-    more = _made_with_checks_on(check) and _whole(result.get("contradictions_remaining"))
+    # With its checks off, a server lists conflicts that stop nothing, and counts those on later
+    # pages that do stop work. A citation always counts.
+    more = _whole(result.get("stopping_contradictions_remaining")) or (
+        _made_with_checks_on(check) and _whole(result.get("contradictions_remaining"))
+    )
     if found or more or _whole(result.get("agent_requirements_remaining")):
         return "failed", found
     scope = check.get("scope")
@@ -576,6 +579,14 @@ def _call_id(payload: Payload) -> str:
     return call if isinstance(call, str) else ""
 
 
+def _last_number(session: dict) -> int:
+    """The highest number an earlier version of this hook gave. It kept no count of its own."""
+    starts = session.get("starts", {}).values()
+    numbers = [start[0] if isinstance(start, list) else start for start in starts]
+    numbers += [newest.get("start", 0) for newest in session.get("newest", {}).values()]
+    return max(map(int, numbers), default=0)
+
+
 def before_tool(payload: Payload) -> None:
     """Number each new check when it starts, because replies can arrive in another order."""
     call = _kory_call(payload, _CHECK)
@@ -583,25 +594,27 @@ def before_tool(payload: Payload) -> None:
         return
     if name := _call_id(payload):
         with _open(payload.session) as session:
-            session["started"] = session.get("started", 0) + 1
+            if "check_number" not in session:
+                session["check_number"] = _last_number(session)
+            session["check_number"] += 1
             now = time.time()
             # A call that was stopped has no reply. Its check is gone after this time.
             # An earlier version of this hook kept the number without the time.
             starts = {
-                call: [start, now] if isinstance(start, int) else start
+                call: start if isinstance(start, list) else [start, now]
                 for call, start in session.get("starts", {}).items()
-                if isinstance(start, int) or now - start[1] < _PROMPT_SECONDS
+                if not isinstance(start, list) or now - start[1] < _PROMPT_SECONDS
             }
-            session["starts"] = starts | {name: [session["started"], now]}
+            session["starts"] = starts | {name: [session["check_number"], now]}
 
 
-def _taken_start(payload: Payload) -> int:
+def _taken_start(payload: Payload) -> float:
     """The number of the check that this reply ends, or 0 when nobody numbered it."""
     if not (name := _call_id(payload)):
         return 0
     with _open(payload.session) as session:
         start = session.get("starts", {}).pop(name, 0)
-        return start if isinstance(start, int) else start[0]
+        return start[0] if isinstance(start, list) else start
 
 
 def _note_check(payload: Payload, tool: str, given: dict) -> None:
@@ -1950,11 +1963,28 @@ def _message_finding(session: dict, text: str, ticket: str) -> dict | None:
     return None
 
 
+# What this call holds until every check has let it go on: the checks it uses, and its log lines.
+_claimed: list[str] = []
+_gap_notes: list[str] = []
+
+
+def settle(payload: Payload, refused: bool) -> None:
+    """End a call. If anything refused it, it sent nothing, so its messages used no check."""
+    if refused and _claimed:
+        with _open(payload.session) as session:
+            session["sent"] = [job for job in session.get("sent", []) if job not in _claimed]
+    if not refused:
+        for note in _gap_notes:
+            _log_gap(payload, note)
+    _claimed.clear()
+    _gap_notes.clear()
+
+
 def _refuse_message(payload: Payload, cwd: str) -> str | None:
     """Why a message to a worker must not be sent now, or None.
 
     Only a finding holds it. For a gap the hook asks once, and then the message goes on with a
-    line in the log.
+    line in the log. ``settle`` ends what this begins.
     """
     if not payload.session:
         return None  # Nothing can remember a check or that the hook asked for one.
@@ -1982,6 +2012,8 @@ def _refuse_message(payload: Payload, cwd: str) -> str | None:
         ask_to_read = bool(unread) and f"command:{digest(command)}" not in asked
         if not lines:
             if not asks and not ask_to_read:
+                # Taken here, under the lock, so that two calls at once cannot use one check.
+                _claimed.extend(used[len(session.get("sent", [])) :])
                 session["sent"] = used
             # One refusal asks for all of it, so that the same command goes on the next time.
             _add(session, "asked", [key for _, _, key in asks])
@@ -2001,9 +2033,9 @@ def _refuse_message(payload: Payload, cwd: str) -> str | None:
     if parts:
         return "\n".join(parts)
     for name, why, _ in gaps:
-        _log_gap(payload, f"A message to {name} went on without a clean check: {why}.")
+        _gap_notes.append(f"A message to {name} went on without a clean check: {why}.")
     if unread:
-        _log_gap(payload, "A message to a worker went on: the hook could not read it.")
+        _gap_notes.append("A message to a worker went on: the hook could not read it.")
     return None
 
 
@@ -2303,7 +2335,13 @@ def _check_questions(payload: Payload) -> str | None:
     action = "This `Create EPIC` offer" if offering else "This question"
     # Only filing is held. The owner can still answer another question, as about the parent.
     held = [q for q in showing if q.offers(_FILE) or q.offers(_OFFER)]
-    shown = [block for question in held for block in question.shown]
+    # As in ``_picked``: one option files tickets, the other approves the plan.
+    shown = [
+        block
+        for question in held
+        for block in question.shown
+        if question.offers(_OFFER if block[2] == "plan" else _FILE)
+    ]
     for plan in (True, False):
         texts = [row[:2] for row in shown if (row[2] == "plan") is plan]
         if bad := _known_findings(payload, texts, "plan" if plan else "ticket"):

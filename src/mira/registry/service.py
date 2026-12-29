@@ -3084,7 +3084,17 @@ class Registry:
             stored = _screening.Outcome("note", step)
             if not decision_checks.on():
                 outcome = stored
-        _screening.save(self.db, new["id"], old["id"], stored, self.clock())
+        words = _screening.words(new, old)
+        # One that only the switch holds stays a note when it was one while the switch was off.
+        *_, noted = _screening.outcomes(self.db, new["id"]).get(old["id"], ("", "", ""))
+        kept = noted == words
+        if kept and outcome.step == "checks_on" and stored.action == "note":
+            outcome = stored
+        # A protected rule, and a conflict that nobody could screen, hold work once it is on.
+        held = stored.step in (*_screening.PROTECTED, "not_screened")
+        kept = (kept or not decision_checks.on()) and outcome.action == "note" and not held
+        noted = words if kept else ""
+        _screening.save(self.db, new["id"], old["id"], stored, self.clock(), noted=noted)
         return outcome
 
     @retried()
@@ -3684,18 +3694,20 @@ class Registry:
                 # A link from an earlier release waits for the background recheck. While the
                 # decision checks are off it stops nothing until then.
                 waits = rel["target_id"] not in screened
-                action, step = screened.get(rel["target_id"], ("note", "not_screened"))
+                action, step, noted = screened.get(rel["target_id"], ("note", "not_screened", ""))
+                # One that was a note while the checks were off stays one for the same words.
+                if noted and noted == _screening.words(obj, target):
+                    continue
                 if decision_checks.on() and step not in _screening.SMALL:
                     action = "stop"
                 elif action == "note":
                     continue
                 # The same words may have been accepted later, in another session or in a text.
-                if not waits and step not in _screening.PROTECTED:
-                    said = _screening.answered(
-                        self.db, rel["target_id"], rel["new_clause"], self._whose(obj)
-                    )
-                    if said == "supersede":
-                        continue
+                said = _screening.answered(
+                    self.db, rel["target_id"], rel["new_clause"], self._whose(obj)
+                )
+                if said == "supersede" and not waits and step not in _screening.PROTECTED:
+                    continue
                 conflicts.append(
                     {
                         "object_id": obj["id"],
@@ -3704,7 +3716,7 @@ class Registry:
                         "relation": rel["relation"],
                         "new_clause": rel["new_clause"],
                         "existing_clause": rel["existing_clause"],
-                        "answer": None if answer is None else answer["choice"],
+                        "answer": (said or None) if answer is None else answer["choice"],
                         "action": action,
                         "step": step,
                     }

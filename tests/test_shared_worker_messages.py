@@ -687,6 +687,26 @@ def test_the_checked_heredoc_is_what_the_relay_gets(coordinator, relay, how):
     assert json.loads(bodies[0])["message"] == HARD
 
 
+@pytest.mark.parametrize("how", ["inline", "file"])
+@pytest.mark.parametrize("option", ["-d", "--data-binary"])
+def test_checked_inline_and_file_text_is_what_the_relay_gets(coordinator, relay, how, option):
+    port, bodies = relay
+    coordinator.workers()
+    body = json.dumps({"message": HARD})
+    given = shlex.quote(body)
+    if how == "file":
+        file = coordinator.home / "message.json"
+        file.write_text(body)
+        given = f"@{file}"
+    command = f'curl -s -X POST "{ROUTE}" {option} {given}'
+    assert NO_CHECK in coordinator.denied(coordinator.shell(command))
+    coordinator.check(HARD, about={"kind": "plan"})
+    assert coordinator.denied(coordinator.shell(command)) is None
+    run(command, port)
+    assert bodies == [body.encode()]
+    assert coordinator.gaps() == []
+
+
 def test_a_heredoc_in_a_list_command_is_what_the_relay_gets(installed, tmp_path, relay):  # noqa: F811
     """Codex can give its shell command as a list of words."""
     port, bodies = relay
@@ -732,6 +752,46 @@ def test_an_unquoted_heredoc_with_backslashes_is_refused(claude, relay):
     assert json.loads(bodies[0])["message"] != text  # The shell takes one backslash out.
     assert "cannot be read" in claude.denied(claude.shell(command))
     assert claude.denied(claude.shell(heredoc(text))) is None
+
+
+@pytest.mark.parametrize("how", ["inline", "heredoc", "file"])
+def test_the_guard_of_body_files_and_the_check_of_a_message_both_hold(coordinator, how):
+    """Each reads the same command, and neither hides what the other refuses."""
+
+    def command(text: str) -> str:
+        if how == "file":
+            return coordinator.command(text)
+        if how == "heredoc":
+            return heredoc(text)
+        return f'curl -s -X POST "{ROUTE}" -d {shlex.quote(json.dumps({"message": text}))}'
+
+    def refused(text: str) -> str | None:
+        return coordinator.denied(coordinator.shell(command(text)))
+
+    shared = "gh pr edit 7 --body-file /tmp/body.md"
+    coordinator.workers()
+    coordinator.check(WRONG, CONTRADICTS)
+    assert "reverses the decision" in refused(WRONG)
+    both = coordinator.denied(coordinator.shell(f"{command(WRONG)}\n{shared}"))
+    assert "reverses the decision" in both
+    # Its text may name such a file, because the message publishes none.
+    text = f"Do not run this:\n{shared}"
+    coordinator.check(text, job=JOBS[0])
+    # The refusal of the other guard sends nothing, so it uses no check.
+    both = coordinator.denied(coordinator.shell(f"{command(text)}\n{shared}"))
+    assert "other agent sessions" in both
+    assert refused(text) is None
+    assert coordinator.gaps() == []
+
+
+def test_a_call_that_another_check_refuses_logs_no_message_that_went_on(claude):
+    claude.workers()
+    assert NO_CHECK in claude.send(TEXT)
+    refused = f"{claude.command(TEXT)}\ngh pr edit 7 --body-file /tmp/body.md"
+    assert "other agent sessions" in claude.denied(claude.shell(refused))
+    assert claude.gaps() == []
+    assert claude.send(TEXT) is None
+    assert len(claude.gaps()) == 1
 
 
 def test_the_heredoc_in_the_refusal_is_one_the_hook_reads(coordinator, relay):

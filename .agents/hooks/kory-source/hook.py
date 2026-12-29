@@ -2,7 +2,8 @@
 """The one entry point of the shared Kory Source hooks: ``hook.py <event> [client]``.
 
 Every agent CLI runs this file from its own settings, with the event's JSON on
-stdin. ``guard`` always refuses a change to the installed files. By default ``text_checks``
+stdin. ``guard`` always refuses a change to the installed files, and
+``body_files`` a pull request text of another session. By default ``text_checks``
 refuses a plan, a ticket or a message to a worker only while its check has a finding, asks once
 for the check of a message that has none, and refuses a plan report without its true check
 result. An error in any of them lets the agent go on. Codex sends the same JSON as Claude Code,
@@ -148,23 +149,40 @@ def _names_check(payload) -> bool:  # noqa: ANN001 - payload loads later
     return any(isinstance(n, str) and "check_text_decisions" in n.lower() for n in names)
 
 
+def _refuse_call(payload) -> str | None:  # noqa: ANN001 - payload loads later
+    """Why this tool call must not run, or None."""
+    # First and on its own, so that a fault in another check cannot hide a finding.
+    if checks_on() and (reason := _refuse_finding(payload)):
+        return reason
+    if _names_check(payload):
+        with contextlib.suppress(Exception):
+            import text_checks
+
+            text_checks.before_tool(payload)
+    import guard
+
+    # Not behind the switch: it protects the hooks themselves.
+    if reason := guard.check(payload, str(ROOT)):
+        return reason
+    import body_files
+
+    # Not behind the switch either: it is no decision check.
+    return body_files.check(payload, str(ROOT))
+
+
 def run(event: str, data: dict, client: str = "") -> int:
     from payload import Payload
 
     payload = Payload(data)
     if event == "PreToolUse":
-        # First and on its own, so that a fault in another check cannot hide a finding.
-        if checks_on() and (reason := _refuse_finding(payload)):
-            return _deny(payload.client, reason)
-        if _names_check(payload):
-            with contextlib.suppress(Exception):
-                import text_checks
-
-                text_checks.before_tool(payload)
-        import guard
-
-        # Not behind the switch: it protects the hooks themselves.
-        if reason := guard.check(payload, str(ROOT)):
+        reason = None
+        try:
+            reason = _refuse_call(payload)
+        finally:  # A call also goes on when a check breaks.
+            if used := sys.modules.get("text_checks"):
+                with contextlib.suppress(Exception):
+                    used.settle(payload, refused=bool(reason))
+        if reason:
             return _deny(payload.client, reason)
         import scratch_copies
 

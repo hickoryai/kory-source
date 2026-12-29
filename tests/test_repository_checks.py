@@ -214,3 +214,5 @@ async def test_only_the_operator_or_the_switch_requires_a_persons_decision(
     files = diff("access.py", "@@ -1 +1,2 @@\n-pass\n+one()\n+two()\n")
     findings, _ = await repository_review_pass(llm, provider, info, files, files, "base", "")
     assert [f.decision_required for f in findings] == [on or operator, on]
+    # Without it, the severity a model gave stops nothing either.
+    assert [f.severity.name == "BLOCKER" for f in findings] == [on or operator, on]

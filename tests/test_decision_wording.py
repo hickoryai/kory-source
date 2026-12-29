@@ -719,6 +719,7 @@ def _tool_cases(w) -> dict[str, list[dict]]:
         "get_map_job": [{"map": "acme", "job": "j1"}],
         "search_map": [{"query": "quote"}],
         "get_roadmap": [{}, {"roadmap": "library"}],
+        "get_roadmap_decision_contexts": [{"roadmap": "library", "tickets": ["LIB-1"]}],
         "get_roadmap_milestone": [{"roadmap": "library", "milestone": "M1"}],
         "get_work_packet": [{"roadmap": "library", "item": "cp-cards"}],
         "set_roadmap_owner": [{"roadmap": "library"}],

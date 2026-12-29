@@ -1513,3 +1513,52 @@ def test_tickets_on_one_item_share_one_walk(reg, monkeypatch):
     assert found["LIB-1"] == found["LIB-7"] == found["LIB-8"]
     assert found["LIB-1"]["steps"][-1]["key"] == "cp-cards"
     assert walked == ["cp-cards"]
+
+
+@pytest.mark.parametrize("corpus_reader", [True, False])
+def test_the_tool_and_the_route_answer_a_reader_the_same(reg, monkeypatch, corpus_reader):
+    from mira.registry import mcp, roadmap_api, roadmap_tools
+    from mira.registry.access import DENIED, AccessContext
+
+    work(reg, "LIB-1", "Done")
+    work(reg, "LIB-3", "In Progress")
+    load(reg)
+    link(reg, "dl-shelf", "lib-3")
+    reg.db.execute("UPDATE registry_work SET corpus_id = 'private' WHERE id = 'lib-1'")
+    access = (
+        AccessContext(principal="reader", purpose="read", corpus_ids=frozenset({"private"}))
+        if corpus_reader
+        else DENIED
+    )
+    monkeypatch.setattr(mcp, "context_for_actor", lambda actor: access)
+    monkeypatch.setattr(roadmap_api, "_access", lambda request: access)
+    tickets = ["LIB-1", "LIB-3", "LIB-404"]
+
+    listed = [t["name"] for t in mcp.TOOLS if t["name"] in roadmap_tools.TOOL_NAMES]
+    assert "get_roadmap_decision_contexts" in listed
+    args = {"roadmap": "library", "tickets": tickets}
+    actor = Actor("agent", "agent-1", owner="kim@example.com", session="sess-1")
+    by_tool = asyncio.run(mcp.call_tool("get_roadmap_decision_contexts", args, actor))
+    by_route = client(reg).get(
+        "/api/registry/roadmaps/library/decision-contexts", params={"ticket": tickets}
+    )
+
+    assert by_route.status_code == 200, by_route.text
+    assert by_tool == by_route.json()
+    assert list(by_tool) == tickets
+    assert bool(by_tool["LIB-1"]["steps"]) is corpus_reader
+    assert by_tool["LIB-3"]["steps"]
+    assert by_tool["LIB-404"] == NO_CONTEXT
+
+
+@pytest.mark.parametrize("tickets", [None, "LIB-1", [1]])
+def test_the_context_tool_takes_only_a_list_of_ticket_ids(reg, monkeypatch, tickets):
+    from mira.registry import roadmap_tools
+    from mira.registry.access import DENIED
+
+    opened = []
+    monkeypatch.setattr(reg, "work_reader", lambda: opened.append(True))
+    args = {"roadmap": "no-such-roadmap", "tickets": tickets}
+    with pytest.raises(RegistryError, match="list of ticket ids"):
+        roadmap_tools.call_tool(reg, "get_roadmap_decision_contexts", args, PERSON, DENIED)
+    assert not opened

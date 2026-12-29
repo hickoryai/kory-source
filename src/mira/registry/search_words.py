@@ -511,7 +511,7 @@ def candidates(
         with timer.part("matches"):
             found = None
             if wide and limit == first:
-                found, reason = _postings.find(db, kept, inner)
+                found, reason = _postings.find(db, kept, inner, side)
                 timer.matcher = ("sql" if found is None else "memory", reason)
                 memory = found
             elif timer.matcher[0] == "memory":

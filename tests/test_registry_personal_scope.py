@@ -199,6 +199,7 @@ READ_TOOLS = (
     "get_map_job",
     "search_map",
     "get_roadmap",
+    "get_roadmap_decision_contexts",
     "get_roadmap_milestone",
     "get_work_packet",
 )
