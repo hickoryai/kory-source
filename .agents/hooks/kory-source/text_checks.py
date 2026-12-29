@@ -769,7 +769,7 @@ def _save_prompt(payload: Payload, tool: str, given: dict) -> str | None:
     if not (tool == "check_text_decisions" or listing) or not others:
         return note
     answer_work = result.get("answer_work_id")
-    if result.get("prompt_parts") in (2, 3) and _WORK.fullmatch(str(answer_work)):
+    if _in_parts(result.get("prompt_parts")) and _WORK.fullmatch(str(answer_work)):
         return " ".join(
             [
                 *([note] if note else []),
@@ -827,10 +827,14 @@ def _write_private(file: Path, text: str) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _in_parts(count: object) -> bool:
+    return _whole(count) and count != 1
+
+
 def _part_of(result: dict) -> str:
     """How to use a prompt that comes in parts, or "" for a whole one."""
     part, count = result.get("prompt_part"), result.get("prompt_parts")
-    if count not in (2, 3) or not _whole(part) or part > count:
+    if not _in_parts(count) or not _whole(part) or part > count:
         return ""
     work = result.get("answer_work_id")
     answer = f" for `{work}`" if _WORK.fullmatch(str(work)) else ""

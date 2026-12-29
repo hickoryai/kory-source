@@ -1,7 +1,8 @@
 """Ticket and plan checks whose submitting registry MCP caller runs the judge.
 
 The agent reads the wording of selected decisions in one prompt and submits one
-answer. New checks never page prompts. An unchecked result lets work continue.
+answer. A long prompt comes in parts that are read in parallel. An unchecked
+result lets work continue.
 Exact words are quoted in a result only to the person who typed them.
 
 Each conflict is then screened (``screening``). Only a large one is a finding, and the rest
@@ -330,8 +331,8 @@ def _owner_request(
 ) -> tuple[list[dict], list[str], str]:
     """The owner's request, the tickets it was read from, and why it is unknown, if it is.
 
-    This gathers every readable owner record linked to the ticket lineage.
-    The prompt packer can omit entries when it reaches the reply budget.
+    This gathers every readable owner record linked to the ticket lineage. Those that do
+    not fit beside the compared decisions follow in more parts of the prompt.
     """
     if not ticket:
         return [], [], "no_ticket"
@@ -605,7 +606,8 @@ _FOUND = "found:"  # Starts the item of a row that says what a check of the text
 _FOUND_EVENT = "finding-at:"
 _SCOPE_ALIASES = "approval-scope-v1:"
 _SINGLE_WORK = "wrk_0_0"
-_PROMPT_WORK = (_SINGLE_WORK, "wrk_0_1", "wrk_0_2")
+# Parts for the text and the compared decisions. A longer owner request adds parts.
+_PROMPT_PARTS = 3
 
 
 def _approval_scope(person: str, ticket: str, kind: str, text_hash: str) -> str:
@@ -1410,12 +1412,12 @@ def _pack_single(
     )
 
     def measured(prompt: str) -> tuple[int, ...]:
-        page = _prompt_reply(job_id, payload, prompt, revision, part=0, count=len(_PROMPT_WORK))
+        page = _prompt_reply(job_id, payload, prompt, revision, part=0, count=_PROMPT_PARTS)
         return _prompt_room(payload, page, bytes_left)
 
     empty = measured("")
     base = measured(_single_text(payload))
-    full = tuple(len(_PROMPT_WORK) * size for size in empty)
+    full = tuple(_PROMPT_PARTS * size for size in empty)
     if min(empty) <= 0 or any(
         size - left > cap for size, left, cap in zip(empty, base, full, strict=True)
     ):
@@ -1501,13 +1503,31 @@ def _pack_single(
     payload["settlement_omitted"] = bool(own_ticket - payload["decisions"].keys())
     if citations_pending:
         fit_citations()
+    # The scope question needs the whole request. What did not fit is read in more parts.
+    left = [row["id"] for row in candidates if row["id"] in request_by_id]
+    payload["request"] += [request_by_id[key] for key in left if key not in payload["decisions"]]
+    payload["request_omitted"] = 0
     return _issue_prompt(job_id, payload, bytes_left, revision)
 
 
+def _prompt_work(count: int) -> list[str]:
+    return [f"wrk_0_{part:x}" for part in range(count)]
+
+
+def _request_history(payload: dict) -> dict[str, dict]:
+    """The owner's request records that only the scope question reads, by ID."""
+    return {
+        entry["id"]: {"date": entry["date"], "text": entry["text"]}
+        for entry in payload["request"]
+        if entry["id"] not in payload["decisions"]
+    }
+
+
 def _prompt_reply(job_id, payload, prompt, revision, *, part, count) -> dict:
-    others = list(_PROMPT_WORK[1:count]) if part == 0 else []
+    work_ids = _prompt_work(count)
+    others = work_ids[1:] if part == 0 else []
     page = {
-        **_running(job_id, [{"work_id": _PROMPT_WORK[part], "prompt": prompt}], len(others)),
+        **_running(job_id, [{"work_id": work_ids[part], "prompt": prompt}], len(others)),
         "revision": revision,
         "open_work": others,
     }
@@ -1532,12 +1552,28 @@ def _prompt_room(payload, page, bytes_left) -> tuple[int, ...]:
 
 
 def _issue_prompt(job_id, payload, bytes_left, revision) -> dict | None:
-    """Freeze up to three slices of one prompt. A read only retrieves a slice."""
+    """Freeze the slices of one prompt. A read only retrieves a slice."""
     prompt = _single_text(payload)
-    cuts = []
+    count = _PROMPT_PARTS
+    while (cuts := _prompt_cuts(job_id, payload, prompt, bytes_left, revision, count)) is not None:
+        if len(cuts) <= count:
+            payload["prompt_cuts"] = cuts
+            return _prompt_reply(
+                job_id, payload, prompt[: cuts[0]], revision, part=0, count=len(cuts)
+            )
+        if not _request_history(payload):
+            break
+        # The first part lists the others, so more parts leave it less room.
+        count = len(cuts)
+    return None
+
+
+def _prompt_cuts(job_id, payload, prompt, bytes_left, revision, count) -> list[int] | None:
+    """Where each slice ends when the first one lists ``count`` parts, or None if none fits."""
+    cuts: list[int] = []
     start = 0
-    count = len(_PROMPT_WORK)
-    for part in range(count):
+    while start < len(prompt):
+        part = min(len(cuts), count - 1)
 
         def fits(end: int, start: int = start, part: int = part) -> bool:
             page = _prompt_reply(
@@ -1545,13 +1581,10 @@ def _issue_prompt(job_id, payload, bytes_left, revision) -> dict | None:
             )
             return min(_prompt_room(payload, page, bytes_left)) >= 0
 
-        if fits(len(prompt)):
-            cuts.append(len(prompt))
-            payload["prompt_cuts"] = cuts
-            return _prompt_reply(
-                job_id, payload, prompt[: cuts[0]], revision, part=0, count=len(cuts)
-            )
-        low, high = start + 1, len(prompt) - 1
+        # A character takes at least one byte, so no slice is longer than a reply.
+        low, high = start + 1, min(len(prompt), start + _REPLY_BYTES)
+        if fits(high):
+            low = high + 1
         while low <= high:
             middle = (low + high) // 2
             if fits(middle):
@@ -1559,10 +1592,10 @@ def _issue_prompt(job_id, payload, bytes_left, revision) -> dict | None:
             else:
                 high = middle - 1
         if high == start:
-            break
+            return None
         cuts.append(high)
         start = high
-    return None
+    return cuts
 
 
 def _single_page(job_id, payload, bytes_left, revision, part=0) -> dict:
@@ -1586,7 +1619,9 @@ def _single_text(payload: dict) -> str:
     request = {
         entry["id"]: entry["date"] if compact else {"date": entry["date"], "text": entry["text"]}
         for entry in payload["request"]
+        if entry["id"] in payload["decisions"]
     }
+    history = _request_history(payload) if _open(kept.get("wrk_0_s")) else {}
     if compact:
         # A cached verdict can still supply evidence for scope or settlement.
         evidence = set(request) | {
@@ -1604,6 +1639,11 @@ def _single_text(payload: dict) -> str:
     sections = [
         "Return one JSON object. Put the answers to the sections below under their named keys.",
     ]
+    if history:
+        sections.append(
+            "This prompt comes in several parts. Read every part in open_work, join them in part "
+            f"order, then answer once as {_SINGLE_WORK}."
+        )
     shown = {"kind": payload["kind"], "text": payload["parts"][0], "decisions": decisions}
     if decisions:
         sections.append('"comparisons": ' + told["compare"])
@@ -1623,11 +1663,18 @@ def _single_text(payload: dict) -> str:
         )
         if payload["same"]:
             shown["aliases"] = payload["same"]
-    if request and _open(kept.get("wrk_0_s")):
+    if (request or history) and _open(kept.get("wrk_0_s")):
         sections.append('"scope": ' + told["scope"])
         shown["request"] = request
         if payload.get("request_omitted"):
+            # Only a job that an earlier release stored.
             sections.append("The request excerpt is incomplete. Return an empty additions list.")
+        if history:
+            sections.append(
+                '"request_history" holds the rest of "request": more entries by ID, each with its '
+                "date and exact words. Read both as one request. An addition can name an entry of "
+                'either. "comparisons" does not cover the IDs in "request_history".'
+            )
     if payload["same_ticket"]:
         sections.append(
             '"settlements": For each conflicting decision that a newer same-ticket decision '
@@ -1651,6 +1698,8 @@ def _single_text(payload: dict) -> str:
         sections.append('"citations": ' + told["citations"])
         _, _, sentences = agent_requirements.prompt(payload["sentences"][0], "").partition("\n\n")
         shown.update(json.loads(sentences))
+    if history:
+        shown["request_history"] = history
     return "\n\n".join(sections) + "\n\n" + json.dumps(shown, ensure_ascii=False)
 
 
@@ -1676,7 +1725,7 @@ def _single_answers(
 ) -> tuple[dict, dict]:
     """Expand the one externally submitted answer into the existing validated verdicts."""
     if message.work_id != _SINGLE_WORK:
-        raise NotFound("no such text check work item")
+        raise NotFound(f"this check takes one answer to the whole prompt, as {_SINGLE_WORK}")
     try:
         given = json.loads(message.text) if isinstance(message, Completion) else {}
     except ValueError:
@@ -1731,7 +1780,7 @@ def _finish_single(reg, payload, args, actor, messages, renewed, bytes_left) -> 
             basis = _basis(reg, _coverage(reg, payload, answers))
             return _covered_page(job_id, 1, basis, message.covered_by, bytes_left, revision)
         if isinstance(message, Read):
-            allowed = _PROMPT_WORK[: len(payload.get("prompt_cuts", [0]))]
+            allowed = _prompt_work(len(payload.get("prompt_cuts", [0])))
             if message.work_id not in allowed:
                 raise NotFound("no such text check prompt part")
             return _single_page(
@@ -1740,7 +1789,9 @@ def _finish_single(reg, payload, args, actor, messages, renewed, bytes_left) -> 
         if not isinstance(message, (Completion, Failure)):
             raise RegistryError("this text check has one prompt")
         answers, settlements = _single_answers(reg, payload, message)
-        _keep(reg, job_id, payload, answers, settlements)
+        # A recalled answer is kept already, and it lacks what packing a new one needs.
+        fresh = {key: value for key, value in answers.items() if value != payload["kept"].get(key)}
+        _keep(reg, job_id, payload, fresh, settlements)
     elif _open_count(payload, answers, settlements):
         return _single_page(job_id, payload, bytes_left, revision)
     result = _result(reg, payload, answers, settlements)
@@ -2489,7 +2540,7 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
         unscoped = {absent}
         if "corpus_total" not in payload or reasons or incomplete:
             reasons |= unscoped
-    elif payload.get("request_omitted"):
+    elif payload.get("request_omitted"):  # Only a job that an earlier release stored.
         unscoped = {"request_truncated"}
     if "corpus_total" in payload and not payload["decisions"] and not reasons:
         if payload["has_matches"]:

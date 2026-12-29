@@ -64,7 +64,8 @@ def assembled(tree, page, *, bytes_left=None):  # noqa: F811
         [part] = piece["pending_work"]
         assert part["work_id"] == work_id
         parts[piece["prompt_part"]] = part["prompt"]
-    assert len(parts) == page.get("prompt_parts", 1) <= 3
+    assert len(parts) == page.get("prompt_parts", 1)
+    assert len(parts) <= 3 or "request_history" in item["prompt"]
     return "".join(parts[index] for index in sorted(parts))
 
 
@@ -485,14 +486,17 @@ async def test_ranked_check_on_a_large_corpus(tree, ticket_text, rules):  # noqa
     page = start(tree, text, bytes_left=room)
     full_prompt = assembled(tree, page, bytes_left=room)
     prompt = shown(page, full_prompt)
-    assert page["prompt_parts"] == 3
+    assert page["prompt_parts"] > 3
     assert prompt["text"] == text
     assert room(page) >= 0
     ordered = list(prompt["decisions"])
     assert ordered[:4] == [cited, earlier, newer, older]
     assert set(planted) <= set(ordered[4:])
     assert page["selected"] == len(ordered) < page["corpus_total"] == 2006
-    assert page["priority_omitted"] == page["request_omitted"] > 0
+    assert page["request_omitted"] == 0
+    assert page["priority_omitted"] == len(prompt["request_history"]) > 0
+    assert not prompt["request_history"].keys() & prompt["decisions"].keys()
+    assert len(prompt["request"]) + len(prompt["request_history"]) == 67
     assert len(ordered) > len(prompt["request"]) + 2
     for key, date in prompt["request"].items():
         assert isinstance(date, str)
@@ -504,6 +508,7 @@ async def test_ranked_check_on_a_large_corpus(tree, ticket_text, rules):  # noqa
     assert check["complete"]
     assert check["checked"] == check["selected"] == page["selected"]
     assert check["corpus_total"] == 2006
+    assert check["scope"]["status"] == "ran"
     assert {row["decision_id"] for row in check["contradictions"]} == set(planted)
 
 
@@ -524,11 +529,14 @@ async def test_overflow_drops_whole_priority_records_and_keeps_existing_findings
     text_checks._keep_findings(tree, scope, [revision], expires)
     text_checks._keep_findings(tree, scope, [revision], expires, text_checks._FOUND_EVENT)
     page = start(tree, text)
-    assert list(shown(page)["decisions"]) == [small]
-    assert page["priority_omitted"] == page["request_omitted"] == 1
-    done = finish(tree, page)
+    full_prompt = assembled(tree, page)
+    prompt = shown(page, full_prompt)
+    assert list(prompt["decisions"]) == [small]
+    assert list(prompt["request_history"]) == [giant]
+    assert page["priority_omitted"] == 1
+    done = finish(tree, page, prompt=full_prompt)
     assert done["decision_check"]["complete"]
-    assert done["decision_check"]["scope"]["reason"] == "request_truncated"
+    assert done["decision_check"]["scope"]["status"] == "ran"
     assert done["basis"]["finding"]
     read = text_checks.filing_findings(tree, filing_request(page, text), AGENT, FRESH, READS)
     assert read["found"] == [True]
@@ -625,3 +633,76 @@ async def test_with_the_checks_on_every_decision_that_fits_is_compared(tree):  #
     page = start(tree)
     assert shown(page)["decisions"].keys() == rules
     assert finish(tree, page)["decision_check"]["left_out"] == 0
+
+
+async def long_history(tree, records=120):  # noqa: F811
+    """An epic whose rulings fill several times the room for compared decisions."""
+    body = "Delete backups immediately, as a first step. " + "Explain each deletion. " * 70
+    asked = await record(tree, ticket=EPIC, body=body)
+    tree.db.execute("UPDATE registry_decisions SET decided_at = 1 WHERE id = ?", (asked,))
+    for number in range(records):
+        await record(tree, ticket=EPIC, body=f"Ruling {number}: " + "keep the \u00e9 report. " * 60)
+    return asked
+
+
+async def test_the_scope_question_reads_a_long_request_history_in_one_round(tree):  # noqa: F811
+    from starlette.responses import JSONResponse
+
+    from mira.registry.mcp import _tool_success
+
+    def room(page):
+        return 16_000 - len(JSONResponse(_tool_success(1, page)).body)
+
+    asked = await long_history(tree)
+    page = start(tree, bytes_left=room)
+    assert page["prompt_parts"] > 16  # Part IDs are hexadecimal.
+    assert page["open_work"][-1] == f"wrk_0_{page['prompt_parts'] - 1:x}"
+    full_prompt = assembled(tree, page, bytes_left=room)
+    prompt = shown(page, full_prompt)
+    # The oldest record is the one that did not fit, and it is the one that asks for the work.
+    assert asked in prompt["request_history"]
+    assert len(prompt["request"]) + len(prompt["request_history"]) == 121
+    beyond = addition(TEXT, "as a first step", source=asked)
+    done = finish(tree, page, additions=[beyond], prompt=full_prompt)
+    check = done["decision_check"]
+    assert check["complete"] and check["scope"]["status"] == "ran"
+    [found] = check["contradictions"]
+    assert (found["relation"], found["decision_id"]) == ("unrequested", asked)
+    # The answer is kept, so the same check needs no second reading.
+    again = start(tree, evidence=Evidence("restarted", FRESH.subject, ()), bytes_left=room)
+    assert again["decision_check"] == check
+
+
+async def test_an_answer_to_one_part_names_the_right_work_item(tree):  # noqa: F811
+    await long_history(tree, 60)
+    page = start(tree)
+    with pytest.raises(text_checks.NotFound, match="as wrk_0_0"):
+        text_checks.work(
+            tree,
+            {"job_id": page["id"], "answers": [{"work_id": "wrk_0_1", "text": "{}"}]},
+            AGENT,
+            FRESH,
+            READS,
+        )
+
+
+async def test_a_check_finishes_when_its_citations_were_kept(tree):  # noqa: F811
+    """The kept citations leave no citations section, and only the rest is answered."""
+    await record(tree, ticket=CHILD, body="Change the backup policy.")
+    note = await record(tree, author=AGENT, body="Take weekly snapshots.")
+    text = f"{TEXT} The owner requires weekly snapshots ({note})."
+    page = start(tree, text)
+    [sentence] = shown(page)["sentences"]
+    verdict = {note: {"requirement": False, "clause": ""}}
+    answer = {"citations": {sentence: verdict}}  # The other sections are missing.
+    work = {"work_id": "wrk_0_0", "text": json.dumps(answer)}
+    text_checks.work(tree, {"job_id": page["id"], "answers": [work]}, AGENT, FRESH, READS)
+    kept_at = "SELECT item, kept_at FROM registry_text_check_verdicts WHERE item LIKE '%_r'"
+    before = tree.db.execute(kept_at)
+    assert before
+
+    page = start(tree, text)
+    assert "sentences" not in shown(page)
+    done = finish(tree, page)
+    assert done["state"] == "succeeded" and done["decision_check"]["complete"]
+    assert tree.db.execute(kept_at) == before  # A recalled answer keeps its own time.
