@@ -368,6 +368,19 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The shared command guard keeps both outcomes of a redirect that can fail.** The shell
+  does not run a `break`, a `continue` or a whole `{ }`, `if` or loop block when its
+  redirect fails, and the commands after it do run. The guard now reads them too. It also
+  reads the `else` part again after a `continue` left the `if` in an earlier pass. More
+  than 128 redirected blocks in one command now pass its analysis limit, so it asks for
+  smaller commands.
+- **The note on an unchecked ticket or plan is about what was sent.** It no longer depends
+  on a request file that the command removes or changes, or on a check under another parent.
+  A text the owner picked still goes on, and its note says that it was not checked. When
+  the check itself breaks, the agent reads that in the note, not only on stderr. A finding
+  that was read while the command ran is in the note too.
+- **The `review-work` skill puts a later owner decision above the accepted plan**, as
+  `implement-work` does.
 - **The five-minute pass over GitHub review checks holds up decision searches far less.**
   For each commit of a pull request it read all of that pull request's review rounds and
   findings again, which kept the interpreter busy for seconds on a day with many pushes.

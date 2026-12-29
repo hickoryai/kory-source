@@ -10,6 +10,7 @@ import json
 import pytest
 
 from tests.test_shared_text_checks import (  # noqa: F401
+    HOOK,
     PLAN,
     READS,
     Agent,
@@ -198,3 +199,13 @@ def test_the_shared_rules_state_each_rule():
     for text in (rules.lower(), plan.lower()):
         assert "never ask" in text and "never `personal`" in text
         assert "unsure" in text and "own answer" in text
+
+
+def test_a_fault_in_the_look_at_a_save_loses_no_saved_rule(claude):  # noqa: F811
+    file = claude.memory()
+    (claude.root / HOOK).with_name("area_questions.py").write_text("raise RuntimeError('boom')\n")
+    given = {"title": "Bake daily", "body": f"Bake.\nMemory file: {file.name}", "scope": "repo"}
+    call = claude._server_tool("put_decision", given)
+    done = claude.fire("PostToolUse", **call, tool_response=json.dumps(SAVED))
+    assert done.returncode == 0 and "broke" in done.stderr
+    assert claude.stop("I saved your rule for next time.") is None
