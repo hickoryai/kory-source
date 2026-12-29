@@ -82,7 +82,13 @@ def test_a_question_for_a_decisions_scope_is_refused(reader, labels):  # noqa: F
 
 @pytest.mark.parametrize("on", [True, False])
 @pytest.mark.parametrize(
-    "question", ["Which scope should this decision have?", "What is the rule's scope?"]
+    "question",
+    [
+        "Which scope should this decision have?",
+        "What is the rule's scope?",
+        "Should this decision be scoped to the repository or the organization?",
+        "How are these rules scoped?",
+    ],
 )
 def test_a_question_for_the_scope_by_name_needs_no_personal_choice(claude, question, on):  # noqa: F811
     if not on:
@@ -106,6 +112,7 @@ def test_the_switch_does_not_let_the_scope_question_through(claude):  # noqa: F8
         ("Which decision do you want to keep?", ("Personal bests stay", "Everyone sees ranks")),
         ("Where does the rule for the token go?", ("Repository", "Organization")),
         ("Which scope should the rule's token have?", ("Repository", "Organization")),
+        ("Should the rule's token be scoped to one of these?", ("Repository", "Organization")),
     ],
 )
 def test_other_questions_go_on(claude, question, labels):  # noqa: F811

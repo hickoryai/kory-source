@@ -981,19 +981,21 @@ def _area_decisions(
         return [], False, earlier
     started = time.monotonic()
     ready: list[dict] = []
-    home = ""
+    written_in = ""
     standing: list[set[str]] = []
     complete = threading.Event()
 
     def look() -> None:
-        nonlocal home
+        nonlocal written_in
         areas: list[area_authors.Area] = []
         try:
             with reg.work_reader(deadline=started + AREA_SECONDS * _AREA_SEARCH_SHARE) as reader:
                 known = reader.db.execute(
-                    "SELECT repo FROM registry_agent_sessions WHERE id = ?", (session,)
+                    "SELECT repo, repo_platform FROM registry_agent_sessions WHERE id = ?",
+                    (session,),
                 )
                 home = str(known[0][0] or "").strip().lower() if known else ""
+                written_in = _repository(home, known[0][1]) if home else ""
                 for area in area_authors.of_text(reader, text, people, access, earlier, home):
                     areas.append(area)
                     reader.db.check_search_deadline()
@@ -1003,7 +1005,7 @@ def _area_decisions(
         with reg.work_reader(deadline=started + AREA_SECONDS) as reader:
             for row, owners in _best_of(areas):
                 reader.db.check_search_deadline()
-                ready.append(_area_row(reader, row, owners, access, home))
+                ready.append(_area_row(reader, row, owners, access, written_in, session))
             if earlier:
                 reader.db.check_search_deadline()
                 standing.append(area_authors.standing(reader, earlier))
@@ -1026,14 +1028,21 @@ def _area_decisions(
 
 def _best_of(areas: list[area_authors.Area]) -> list[tuple[dict, frozenset[str]]]:
     """The best of each area first, so that one long passage cannot fill the list."""
-    ranked = zip_longest(*(area.decisions for area in areas))
+    # A short passage can be ready before one that stands above it in the text.
+    ordered = sorted(areas, key=lambda area: area.passage)
+    ranked = zip_longest(*(area.decisions for area in ordered))
     rows = {row["id"]: row for tier in ranked for row in tier if row is not None}
     owners = {key: who for area in areas for key, who in area.owners.items()}
     return [(row, owners[key]) for key, row in islice(rows.items(), MAX_CANDIDATES)]
 
 
 def _area_row(
-    reg: Registry, row: dict, owners: frozenset[str], access: AccessContext, home: str
+    reg: Registry,
+    row: dict,
+    owners: frozenset[str],
+    access: AccessContext,
+    home: str,
+    session: str,
 ) -> dict:
     """``row`` in its exact words, with the changes to it that a person confirmed.
 
@@ -1046,7 +1055,8 @@ def _area_row(
     answers_in = ""
     if exceptions := area_authors.confirmed(reg, row["id"], access):
         if any(_only_there(newer, row) for newer in exceptions):
-            answers_in = home
+            # With no known repository, nothing says that another session works in the same one.
+            answers_in = home or f"session {session}"
         said = "\n\n".join(_exception(newer, row) for newer in exceptions)
         exact["body"] = f"{exact['body'] or ''}\n\n{_CONFIRMED}\n{said}".strip()
     if home:
@@ -1059,9 +1069,17 @@ def _area_row(
     }
 
 
+def _repository(repo: str, platform: str | None) -> str:
+    """The name of a repository. Two platforms can each have one with the same ``repo``."""
+    return f"{repo} on {platform}" if platform else repo
+
+
 def _only_there(newer: dict, row: dict) -> bool:
     """Whether a confirmed change to ``row`` holds in fewer repositories than ``row`` does."""
-    return newer["scope"] == "repo" and (row["scope"], row["repo"]) != ("repo", newer["repo"])
+    if newer["scope"] != "repo":
+        return False
+    platforms = {newer["repo_platform"], row["repo_platform"]} - {"", None}
+    return (row["scope"], row["repo"]) != ("repo", newer["repo"]) or len(platforms) > 1
 
 
 def _exception(newer: dict, row: dict) -> str:
@@ -1069,7 +1087,7 @@ def _exception(newer: dict, row: dict) -> str:
     said = _statement(newer)
     if not _only_there(newer, row):
         return said
-    return f"{_ONLY_IN.format(repo=newer['repo'])}\n{said}"
+    return f"{_ONLY_IN.format(repo=_repository(newer['repo'], newer['repo_platform']))}\n{said}"
 
 
 def submit(
@@ -2849,7 +2867,7 @@ def _worst(hit: dict, **context) -> screening.Outcome:
 
 
 def _answers_in(payload: dict, hit: dict) -> str:
-    """The only repository where an answer to this clash holds, or "" for each of them.
+    """The only repository or session where an answer to this clash holds, or "" for all.
 
     An exception that holds in one repository makes the same words another clash elsewhere.
     """

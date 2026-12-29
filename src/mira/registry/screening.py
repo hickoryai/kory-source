@@ -232,9 +232,9 @@ def conflict_id(
 
     It is the same in each of their texts. Another person's work gets its own question, and
     so does work nobody asked for: accepting it says nothing about a contradiction. Case
-    counts, since names can differ only by it. ``repo``: the clash is one of that repository
-    alone, because the decision has an exception that holds in one repository. No release
-    before migration 055 stored an id.
+    counts, since names can differ only by it. ``repo``: the clash is one of that repository,
+    or of a session whose repository is not known, because the decision has an exception that
+    holds in one repository. No release before migration 055 stored an id.
     """
     words = " ".join(clause.split())
     named = f"{existing_id}\0{wording.identity(person)}\0{words}"

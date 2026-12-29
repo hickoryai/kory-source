@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any
@@ -271,3 +272,33 @@ def test_a_read_with_a_deadline_ends_there(backend, tmp_path: Path, monkeypatch)
         ):
             late._rows(ENDLESS[backend])
         assert db._rows("SELECT 1") == [(1,)]
+
+
+@pytest.mark.parametrize("backend", ["postgres", "mysql"])
+def test_a_later_read_gets_only_the_time_that_is_left(backend, tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    nap = ENDLESS[backend].replace("20", "1.4")
+    with app_database(backend, "", admin_password="admin") as db:
+        started = time.monotonic()
+        with db.worker_connection(deadline=started + 2) as limited:
+            limited._rows(nap)
+            with contextlib.suppress(Exception):
+                limited._rows(ENDLESS[backend])
+        assert time.monotonic() - started < 2.9
+
+
+def test_a_wait_for_a_sqlite_lock_ends_at_the_deadline(tmp_path: Path) -> None:
+    path = tmp_path / "app.db"
+    db = AppDatabase(url=str(path), admin_password="admin")
+    db._rows("PRAGMA journal_mode=DELETE")
+    holder = sqlite3.connect(path, isolation_level=None)
+    holder.execute("BEGIN EXCLUSIVE")
+    started = time.monotonic()
+    with (
+        pytest.raises(sqlite3.OperationalError, match="locked"),
+        db.worker_connection(deadline=started + 0.5) as limited,
+    ):
+        limited._rows("SELECT COUNT(*) FROM users")
+    assert 0.3 < time.monotonic() - started < 2
+    holder.close()
+    db.close()

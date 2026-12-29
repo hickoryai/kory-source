@@ -15,7 +15,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from mira.registry import access as _access
@@ -54,6 +54,8 @@ class Area:
 
     decisions: list[dict]
     owners: dict[str, frozenset[str]]
+    # The place in the text of the passage it matches; -1 for what the text names.
+    passage: int = -1
 
 
 def shown_author(row: dict, owners: frozenset[str]) -> str:
@@ -176,10 +178,10 @@ def _areas(
                 area := _others(reg, rows, [], [path], people, owners_of, history)
             ):
                 yield area
-    for near in _matches(reg, passages, tied, people, access, text, home):
+    for place, near in _matches(reg, passages, tied, people, access, text, home):
         reg.db.check_search_deadline()
         if area := _others(reg, [], near, [], people, owners_of, history):
-            yield area
+            yield replace(area, passage=place)
 
 
 def _by_id(reg: Registry, ids: Iterable[str], access: AccessContext) -> list[dict]:
@@ -202,8 +204,8 @@ def _matches(
     access: AccessContext,
     text: str = "",
     home: str = "",
-) -> Iterator[list[dict]]:
-    """For each passage, people's live shared decisions that share most words with it.
+) -> Iterator[tuple[int, list[dict]]]:
+    """For each passage, its place and people's live shared decisions that share most words.
 
     A passage comes as soon as no other decision can be among its best, so a search that
     runs out of time on a longer one keeps it.
@@ -221,14 +223,17 @@ def _matches(
     # The index also holds words of a person that another decision copies. A decision never
     # shares more words than it has in the index, so reading on in that order is exact.
     reader = _readable_words.Reader(reg.db, wording.Viewer(people))
-    while ranks:
-        best = [rank.best() for rank in ranks if not rank.next()]
-        rows = {row["id"]: row for row in _by_id(reg, (i for ids in best for i in ids), access)}
-        yield from ([rows[i] for i in ids if i in rows] for ids in best)
-        if ranks := [rank for rank in ranks if rank.next()]:
+    left = dict(enumerate(ranks))
+    while left:
+        best = {place: rank.best() for place, rank in left.items() if not rank.next()}
+        ids = (i for found in best.values() for i in found)
+        rows = {row["id"]: row for row in _by_id(reg, ids, access)}
+        yield from ((place, [rows[i] for i in best[place] if i in rows]) for place in best)
+        left = {place: rank for place, rank in left.items() if place not in best}
+        if left:
             reg.db.check_search_deadline()
-            shown = reader.words(dict.fromkeys(i for rank in ranks for i in rank.next()))
-            for rank in ranks:
+            shown = reader.words(dict.fromkeys(i for rank in left.values() for i in rank.next()))
+            for rank in left.values():
                 rank.take(shown)
 
 

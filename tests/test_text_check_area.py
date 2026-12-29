@@ -277,9 +277,9 @@ def test_a_quote_from_an_exception_follows_its_own_wording(reg, client, rules, s
 NOTHING = {"status": "not_run", "reason": "area_lookup_failed", "compared": 0}
 
 
-def finished(reg, page):  # noqa: F811
+def finished(reg, page, person=SAM):  # noqa: F811
     """The check's result, with nothing more found. It may have nothing to compare."""
-    return answer(reg, page) if page.get("pending_work") else page
+    return answer(reg, page, person=person) if page.get("pending_work") else page
 
 
 def flag(reg, rules, text=PLAN):  # noqa: F811
@@ -501,6 +501,61 @@ def test_a_comparison_and_its_answer_stay_in_the_repository_of_an_exception(reg,
     assert not filing(reg, again, person=KIM)
 
 
+def narrowed(reg, client, rules) -> str:  # noqa: F811
+    """An organization rule with an exception that holds in one repository."""
+    question = ask(client, rules, "narrows")
+    args = {"id": question["id"], "choice": "supersede"}
+    assert call(client, SAM, "resolve_conflict", args, kind="human")["saved"]
+    reg.db.execute("UPDATE registry_decisions SET scope = 'org' WHERE id = ?", (rules["outage"],))
+    return rules["outage"]
+
+
+def accept(client, hit) -> None:  # noqa: F811
+    args = {"id": hit["conflict_id"], "choice": "supersede"}
+    assert call(client, KIM, "resolve_conflict", args, kind="human")["replaces"] is False
+
+
+def test_the_same_name_on_another_platform_is_another_repository(reg, client, rules):  # noqa: F811
+    outage = narrowed(reg, client, rules)
+    clash = {outage: verdict("reverses", CLAUSES["outage"])}
+    works_in(reg, "acme/kiosk")
+    platform = "UPDATE registry_agent_sessions SET repo_platform = ? WHERE id = 'now'"
+    reg.db.execute(platform, ("github",))
+    page = check(reg, person=KIM)
+    assert "written in the repository acme/kiosk on github" in shown(page)["decisions"][outage]
+    [here] = answer(reg, page, clash, KIM)["decision_check"]["contradictions"]
+    accept(client, here)
+    reg.db.execute(platform, ("gitlab",))
+    # A new prompt: no verdict was kept for this one.
+    page = check(reg, person=KIM)
+    assert "written in the repository acme/kiosk on gitlab" in shown(page)["decisions"][outage]
+    [there] = answer(reg, page, clash, KIM)["decision_check"]["contradictions"]
+    assert there["conflict_id"] != here["conflict_id"] and there["answer"] == ""
+
+
+def test_an_exception_on_another_platform_is_narrower():
+    row = {"scope": "repo", "repo": "acme/kiosk", "repo_platform": "github"}
+    assert text_checks._only_there(row | {"repo_platform": "gitlab"}, row)
+    assert not text_checks._only_there(row, row)
+    # A record of an earlier release may not say which platform it means.
+    assert not text_checks._only_there(row | {"repo_platform": ""}, row)
+
+
+def test_an_earlier_answer_does_not_reach_a_session_without_a_repository(reg, client, rules):  # noqa: F811
+    outage = rules["outage"]
+    clash = {outage: verdict("reverses", CLAUSES["outage"])}
+    [before] = answer(reg, check(reg, person=KIM), clash, KIM)["decision_check"]["contradictions"]
+    accept(client, before)
+    assert not finished(reg, check(reg, person=KIM), KIM)["decision_check"]["contradictions"]
+    narrowed(reg, client, rules)
+    page = check(reg, person=KIM)
+    [after] = answer(reg, page, clash, KIM)["decision_check"]["contradictions"]
+    assert after["conflict_id"] != before["conflict_id"] and after["answer"] == ""
+    # An answer in this session holds in it.
+    accept(client, after)
+    assert not finished(reg, check(reg, person=KIM), KIM)["decision_check"]["contradictions"]
+
+
 def test_an_answer_to_a_rule_without_such_an_exception_holds_everywhere(reg, client, rules):  # noqa: F811
     reg.db.execute("UPDATE registry_decisions SET scope = 'org' WHERE id = ?", (rules["outage"],))
     works_in(reg, REPO)
@@ -677,7 +732,7 @@ def test_the_repository_of_the_session_is_the_one_a_plan_is_about(reg):  # noqa:
 
 def ranked(reg, text=PLAN) -> list[str]:  # noqa: F811
     access = context_for_actor(agent_of(SAM))
-    [near] = area_authors._matches(reg, [text], [set()], frozenset({SAM}), access)
+    [(_, near)] = area_authors._matches(reg, [text], [set()], frozenset({SAM}), access)
     return [row["id"] for row in near]
 
 
@@ -735,6 +790,15 @@ def test_a_finished_passage_is_kept_when_a_longer_one_runs_out_of_time(reg, monk
     assert set(shown(page)["decisions"]) == {first}
     assert len(rounds) == 2
     assert answer(reg, page)["decision_check"]["area"] == NOTHING | {"compared": 1}
+
+
+def test_a_passage_keeps_its_place_when_a_later_one_is_ready_first():
+    def area(name: str, passage: int = -1) -> area_authors.Area:
+        return area_authors.Area([{"id": name}], {name: frozenset()}, passage)
+
+    later = [area(f"later{n}", n) for n in range(1, 9)]
+    best = text_checks._best_of([*later, area("first", 0), area("named")])
+    assert [row["id"] for row, _ in best] == ["named", "first", *(f"later{n}" for n in range(1, 7))]
 
 
 def test_private_words_that_another_decision_copies_do_not_match(reg):  # noqa: F811

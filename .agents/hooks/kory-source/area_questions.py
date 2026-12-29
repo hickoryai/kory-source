@@ -22,7 +22,8 @@ _ABOUT_A_DECISION = re.compile(r"\b(?:decisions?|rules?|preferences?|Kory Source
 # The question itself is for the scope of a decision, not of a token or a search.
 _FOR_A_SCOPE = re.compile(
     r"\bscope\b[^.?!\n]{0,20}?\b(?:this|that|the|your|my|a|new) (?:decision|rule|preference)\b(?!['’])"
-    r"|\b(?:decision|rule|preference)(?:['’]s)? scope\b",
+    r"|\b(?:decision|rule|preference)(?:['’]s)? scope\b"
+    r"|\b(?:decision|rule|preference)s?(?: (?:be|is|are|get|stay))? scoped\b",
     re.I,
 )
 _SCOPES = {

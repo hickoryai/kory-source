@@ -84,7 +84,8 @@ repository scope covers only text about that repository.
 The comparison is told which repository the session registered, and what is kept of it counts
 only there. An answer to a `conflict_id` counts in each of the person's texts with these
 words. Only when the decision has a confirmed change with a narrower repository scope does an
-answer stay in the repository where it was given.
+answer stay in the repository where it was given. When the session registered none, it stays
+in that session. The same name on another platform is another repository.
 
 The search may take 2 seconds. If it takes longer or fails, the check goes on with what was
 found by then, and `area` in the result has the status `not_run`. A finding from an earlier

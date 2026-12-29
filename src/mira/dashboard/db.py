@@ -634,8 +634,8 @@ class AppDatabase:
     def worker_connection(self, *, deadline: float | None = None) -> Iterator[AppDatabase]:
         """Use an independent connection without rerunning migrations or seeding users.
 
-        With a ``deadline`` (``time.monotonic``) it is for reads. One that still runs then
-        ends with an error, so it does not hold its thread.
+        With a ``deadline`` (``time.monotonic``) it is for reads. One that still runs or
+        waits then ends with an error, so it does not hold its thread.
         """
         from copy import copy
 
@@ -646,8 +646,10 @@ class AppDatabase:
         worker._pg_lock = threading.Lock()
         worker._sqlite_lock = threading.Lock()
         worker._repository_lock = threading.RLock()
+        worker._read_deadline = deadline
         if self._backend == "sqlite":
-            worker._sqlite_conn = sqlite3.connect(self._sqlite_path)
+            wait = 5.0 if deadline is None else worker._read_seconds()
+            worker._sqlite_conn = sqlite3.connect(self._sqlite_path, timeout=wait)
             worker._sqlite_conn.execute("PRAGMA foreign_keys=ON")
             if deadline is not None:
                 worker._sqlite_conn.set_progress_handler(
@@ -655,7 +657,6 @@ class AppDatabase:
                 )
         else:
             worker._pg_conn = None  # _live_pg_conn connects lazily
-            worker._read_deadline = deadline
         try:
             yield worker
         finally:
@@ -862,24 +863,38 @@ class AppDatabase:
 
         if self._read_deadline is not None:
             if self._pg_conn is None or self._pg_conn.closed:
-                self._pg_conn = self._connect_until(self._read_deadline)
+                self._pg_conn = self._connect_to_read()
         elif self._pg_conn is None:
             self._pg_conn = connect(self._url)
         elif self._pg_conn.closed:
             self._pg_conn = reconnect(self._url, self._pg_conn)
         return self._pg_conn
 
-    def _connect_until(self, deadline: float) -> Any:
-        """A server connection that ends each statement within the time left now."""
-        from mira.db.postgres import connect
-
-        left = deadline - time.monotonic()
+    def _read_seconds(self) -> float:
+        """The time left for the reads of this worker. Raises when there is none."""
+        assert self._read_deadline is not None
+        left = self._read_deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError("the time for this read is over")
-        conn = connect(self._url, timeout=max(1, math.ceil(left)))
-        limit = "max_execution_time" if self._backend == "mysql" else "statement_timeout"
+        return left
+
+    def _limit_read(self, conn: Any) -> None:
+        """End the next statement, or its wait for a lock, when this worker's time is over."""
+        left = max(1, int(self._read_seconds() * 1000))
+        if self._backend == "sqlite":
+            conn.execute(f"PRAGMA busy_timeout={left}")
+        elif self._backend == "mysql":
+            conn.execute(f"SET SESSION max_execution_time = {left}")
+        else:
+            conn.execute(f"SET SESSION statement_timeout = {left}")
+
+    def _connect_to_read(self) -> Any:
+        """A server connection for the time left, which the drivers count in whole seconds."""
+        from mira.db.postgres import connect
+
+        conn = connect(self._url, timeout=math.ceil(self._read_seconds()))
         try:
-            conn.execute(f"SET SESSION {limit} = {max(1, int(left * 1000))}")
+            self._limit_read(conn)
         except BaseException:
             conn.close()
             raise
@@ -893,13 +908,15 @@ class AppDatabase:
         def refresh() -> Any:
             with self._pg_lock:
                 if self._read_deadline is not None:
-                    self._pg_conn = self._connect_until(self._read_deadline)
+                    self._pg_conn = self._connect_to_read()
                 else:
                     self._pg_conn = reconnect(self._url, self._pg_conn)
                 return self._pg_conn
 
         with self._pg_lock:
             conn = self._live_pg_conn()
+            if self._read_deadline is not None:
+                self._limit_read(conn)
         with ReconnectingCursor(conn.cursor(), on_reconnect=refresh) as cur:
             yield cur
 
@@ -2202,6 +2219,8 @@ class AppDatabase:
         either backend (``?`` → ``%s`` for Postgres). Read path only."""
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
+            if self._read_deadline is not None:
+                self._limit_read(self._sqlite_conn)
             return self._sqlite_conn.execute(sql, params).fetchall()
         with self._pg_cursor() as cur:
             cur.execute(sql.replace("?", "%s"), params)
