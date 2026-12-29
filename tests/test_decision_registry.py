@@ -1282,6 +1282,7 @@ def test_mcp_tools_and_put_decision(mcp_client, reg):
         "search_map",
         "place_work",
         "get_roadmap",
+        "get_roadmap_decision_contexts",
         "get_roadmap_milestone",
         "get_work_packet",
         "set_roadmap_owner",

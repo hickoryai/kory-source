@@ -12,6 +12,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   or replace it there, and it takes effect without a redeploy. It is stored encrypted, like
   the Jev key (migration 054), and never shown. `KORY_SOURCE_TICKET_GITHUB_TOKEN` is used
   while no token is saved. See `docs/ticket-dispatch.md`.
+- **Agents can read where a ticket sits on a roadmap.** `get_roadmap_decision_contexts`
+  takes a roadmap and ticket ids and returns what the route
+  `GET /api/registry/roadmaps/{key}/decision-contexts` returns, under the same access
+  rule.
 - **Changes to another author's area are asked about first.** When an agent saves a
   repository or organization decision in an area that its person did not build,
   `put_decision` stores nothing. The agent compares the text with the area's
