@@ -28,7 +28,7 @@ from mira.registry import roadmap_signals as signals
 from mira.registry import roadmap_state as rs
 from mira.registry.access import AccessContext, current_policy
 from mira.registry.db import RegistryDB
-from mira.registry.model import NotFound
+from mira.registry.model import NotFound, RegistryError
 from mira.registry.repository_scope import disabled_repositories, record_visible
 from mira.registry.service import _work_status_sql
 from mira.registry.tables import work_key
@@ -1845,14 +1845,23 @@ def packet(
     }
 
 
+# Ticket ids one read may name. The Kory Code question card asks in batches of 50.
+MAX_CONTEXT_TICKETS = 100
+
+
 def decision_contexts(view: View, tickets: list[str], access: AccessContext) -> dict[str, dict]:
     """What a decision asked on each of ``tickets`` is part of, and what waits on that work.
 
     ``steps`` runs from the company initiative down to the item that counts the
     ticket. ``sets_free`` names the unshipped items that need it, the soonest
     first, and ``more`` counts those behind them. Nothing is guessed: a ticket
-    that no item counts, or that the reader may not see, has no steps.
+    that no item counts, or that the reader may not see, has no steps. More than
+    ``MAX_CONTEXT_TICKETS`` ids, repeats counted, are refused.
     """
+    if len(tickets) > MAX_CONTEXT_TICKETS:
+        raise RegistryError(
+            f"ask for at most {MAX_CONTEXT_TICKETS} tickets in one call; you sent {len(tickets)}"
+        )
     works = {ticket: work_key(ticket) for ticket in tickets}
     visible = _visible_tickets(view, [w for w in works.values() if w], access)
     rm = view.rm

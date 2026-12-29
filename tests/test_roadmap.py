@@ -1551,6 +1551,43 @@ def test_the_tool_and_the_route_answer_a_reader_the_same(reg, monkeypatch, corpu
     assert by_tool["LIB-404"] == NO_CONTEXT
 
 
+@pytest.mark.parametrize("count", [0, roadmap_read.MAX_CONTEXT_TICKETS])
+def test_a_ticket_list_up_to_the_cap_is_answered_whole(reg, count):
+    from mira.registry import roadmap_tools
+    from mira.registry.access import DENIED
+
+    load(reg)
+    tickets = [f"LIB-{n}" for n in range(1, count + 1)]
+    args = {"roadmap": "library", "tickets": tickets}
+    by_tool = roadmap_tools.call_tool(reg, "get_roadmap_decision_contexts", args, PERSON, DENIED)
+    by_route = client(reg).get(
+        "/api/registry/roadmaps/library/decision-contexts", params={"ticket": tickets}
+    )
+
+    assert by_route.status_code == 200, by_route.text
+    assert list(by_tool) == list(by_route.json()) == tickets
+
+
+@pytest.mark.parametrize("repeated", [False, True])
+def test_a_ticket_list_over_the_cap_is_refused(reg, repeated):
+    from mira.registry import roadmap_tools
+    from mira.registry.access import DENIED
+
+    load(reg)
+    cap = roadmap_read.MAX_CONTEXT_TICKETS
+    tickets = ["LIB-1" if repeated else f"LIB-{n}" for n in range(1, cap + 2)]
+    refusal = f"ask for at most {cap} tickets in one call; you sent {cap + 1}"
+    args = {"roadmap": "library", "tickets": tickets}
+    with pytest.raises(RegistryError, match=refusal):
+        roadmap_tools.call_tool(reg, "get_roadmap_decision_contexts", args, PERSON, DENIED)
+    by_route = client(reg).get(
+        "/api/registry/roadmaps/library/decision-contexts", params={"ticket": tickets}
+    )
+
+    assert by_route.status_code == 400, by_route.text
+    assert by_route.json() == {"detail": refusal}
+
+
 @pytest.mark.parametrize("tickets", [None, "LIB-1", [1]])
 def test_the_context_tool_takes_only_a_list_of_ticket_ids(reg, monkeypatch, tickets):
     from mira.registry import roadmap_tools

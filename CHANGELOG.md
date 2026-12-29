@@ -49,6 +49,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ticket, from the company initiative down to the item that counts it, and the unshipped
   items that need that item. `/{key}/decision-contexts` answers several tickets in one
   request. No page shows it yet.
+- **One call for roadmap context names at most 100 tickets.** `get_roadmap_decision_contexts`
+  and `GET /api/registry/roadmaps/{key}/decision-contexts` refuse a longer list and name
+  the limit. No ticket is dropped.
 - **Decision checks fail open.** The shared hook refuses a plan or a ticket
   only while its check has a finding. A plan report still needs a true `Plan check:` line,
   and `not checked` with a reason is one. A missing, unfinished or failed check no longer holds

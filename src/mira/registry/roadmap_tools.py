@@ -50,7 +50,8 @@ TOOLS = [
         "What each ticket's decision is part of on a roadmap, by ticket id: steps, from the "
         "company initiative down to the item that counts the ticket; sets_free, the unshipped "
         "items that wait on that item, soonest first; and more, how many wait behind those. "
-        "A ticket that no item counts, or that you may not read, has no steps.",
+        "A ticket that no item counts, or that you may not read, has no steps. "
+        f"At most {rr.MAX_CONTEXT_TICKETS} ticket ids in one call; a longer list is refused.",
         {"roadmap": _STR, "tickets": {"type": "array", "items": _STR}},
         ["roadmap", "tickets"],
     ),
