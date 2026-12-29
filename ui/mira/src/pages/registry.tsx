@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 
 import { WordingSection } from "@/components/dashboard/decision-detail"
 import { Badge } from "@/components/ui/badge"
@@ -231,9 +231,9 @@ export function RegistryPage() {
 const ANCHOR_PAGE = 100
 
 /** One page. If the list got shorter than `offset`, the last page it still has. */
-async function readAnchorPage(offset: number) {
+async function readAnchorPage(offset: number, isOpen: () => boolean) {
   let page = await registryApi.anchors(ANCHOR_PAGE, offset)
-  while (offset > 0 && offset >= page.total) {
+  while (isOpen() && offset > 0 && offset >= page.total) {
     offset = Math.max(0, Math.ceil(page.total / ANCHOR_PAGE) - 1) * ANCHOR_PAGE
     page = await registryApi.anchors(ANCHOR_PAGE, offset)
   }
@@ -244,13 +244,26 @@ async function readAnchorPage(offset: number) {
 function AnchorList({ onOpen }: { onOpen: (id: string) => void }) {
   // A new object for each click, so asking again for a page that failed reads it again.
   const [wanted, setWanted] = useState({ offset: 0 })
-  const page = useAsync(() => readAnchorPage(wanted.offset), [wanted])
+  // Closing the tab stops a read that would go on to an earlier page.
+  const open = useRef(true)
+  useEffect(() => {
+    open.current = true
+    return () => {
+      open.current = false
+    }
+  }, [])
+  const page = useAsync(() => readAnchorPage(wanted.offset, () => open.current), [wanted])
   const total = page.data?.total ?? 0
   // The offset of the rows on screen: a failed read leaves the page before it there.
   const offset = page.data?.offset ?? 0
   return (
     <>
       {page.error && <p className="text-sm text-destructive">{page.error}</p>}
+      {page.error && !page.data && (
+        <Button size="sm" variant="outline" onClick={() => setWanted({ offset: 0 })}>
+          Retry
+        </Button>
+      )}
       {page.data?.total === 0 && <p className="text-sm text-muted-foreground">No anchors yet.</p>}
       {page.data?.items.map((a) => (
         <div key={`${a.repo}:${a.path}:${a.qualified_name}`} className="border-b pb-3 last:border-0">

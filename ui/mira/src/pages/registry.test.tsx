@@ -45,12 +45,39 @@ it("reads anchors only once their tab is open, a page at a time", async () => {
   expect(screen.getByRole("button", { name: "Next" }).hasAttribute("disabled")).toBe(true)
 })
 
-it("shows a failed read as an error, not as an empty list", async () => {
-  vi.spyOn(registryApi, "anchors").mockRejectedValue(new Error("Database unavailable"))
+it("shows a failed first read as an error, and Retry reads it again", async () => {
+  const anchors = vi
+    .spyOn(registryApi, "anchors")
+    .mockResolvedValue({ items: [group(0)], total: 1 })
+    .mockRejectedValueOnce(new Error("Database unavailable"))
   render(<RegistryPage />)
   openTab()
   expect(await screen.findByText("Database unavailable")).toBeTruthy()
   expect(screen.queryByText("No anchors yet.")).toBeNull()
+
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }))
+  expect(await screen.findByText(/Choice 0/)).toBeTruthy()
+  expect(screen.queryByText("Database unavailable")).toBeNull()
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull()
+  expect(anchors.mock.calls).toEqual([[100, 0], [100, 0]])
+})
+
+it("asks for no earlier page once the tab is closed", async () => {
+  let answer: (page: { items: AnchorGroup[]; total: number }) => void = () => {}
+  const anchors = vi
+    .spyOn(registryApi, "anchors")
+    .mockResolvedValueOnce({ items: [group(0)], total: 101 })
+    .mockReturnValueOnce(new Promise((resolve) => (answer = resolve)))
+  render(<RegistryPage />)
+  openTab()
+  await screen.findByText("1–100 of 101 records")
+  fireEvent.click(screen.getByRole("button", { name: "Next" }))
+  fireEvent.mouseDown(screen.getByRole("tab", { name: "Concepts" }), { button: 0 })
+  await vi.waitFor(() => expect(screen.queryByText(/Choice 0/)).toBeNull())
+
+  answer({ items: [], total: 100 })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  expect(anchors).toHaveBeenCalledTimes(2)
 })
 
 it("keeps rows, range and buttons on the page that loaded when the next one fails", async () => {

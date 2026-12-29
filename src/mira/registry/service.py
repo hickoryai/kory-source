@@ -7034,23 +7034,37 @@ class Registry:
 
         A page counts records, not anchors: one file can have thousands. An anchor
         cut by a page goes on in the next one. The database orders and cuts the
-        list, so the server's other requests do not wait for that.
+        list, so the server's other requests do not wait for that. It cuts a list
+        of keys and then reads the titles of that page only.
         """
-        parts = [self._anchor_source(rank, access) for rank in range(len(KINDS))]
+        ranks = range(len(KINDS))
+        parts = [self._anchor_source(rank, access, keys_only=True) for rank in ranks]
         union = " UNION ALL ".join(source for source, _ in parts)
         params = [value for _, bound in parts for value in bound]
         total = self.db.execute(f"SELECT COUNT(*) FROM ({union}) listed", params)[0][0]
         if offset >= total:
             # Also keeps an offset too large for a database integer out of the query.
             return [], total
+        keys = ("repo", "path", "qualified_name", "repo_platform", "kind_rank", "object_id")
+        joins = " ".join(
+            f"LEFT JOIN {_tables.table(KINDS[rank])} o{rank} "
+            f"ON p.kind_rank = {rank} AND o{rank}.id = p.object_id"
+            for rank in ranks
+        )
+        title = ", ".join(f"o{rank}.title" for rank in ranks)
+        status = ", ".join(f"o{rank}.status" for rank in ranks)
         rows = self.db.execute(
-            f"SELECT * FROM ({union}) listed ORDER BY repo, path, qualified_name, "
-            "repo_platform, kind_rank, object_id LIMIT ? OFFSET ?",
+            "SELECT p.repo, p.path, p.qualified_name, p.symbol_kind, p.anchor_id, "
+            f"p.repo_platform, p.object_id, COALESCE({title}), COALESCE({status}), p.kind_rank "
+            f"FROM (SELECT * FROM ({union}) listed ORDER BY {', '.join(keys)} "
+            f"LIMIT ? OFFSET ?) p {joins} ORDER BY {', '.join(f'p.{key}' for key in keys)}",
             [*params, limit, offset],
         )
         return self._anchor_groups(rows), total
 
-    def _anchor_source(self, rank: int, access: AccessContext | None) -> tuple[str, list]:
+    def _anchor_source(
+        self, rank: int, access: AccessContext | None, *, keys_only: bool = False
+    ) -> tuple[str, list]:
         """The visible anchors of the records of one kind, a row for each record."""
         from mira.registry.repository_scope import endpoint_visible_sql
 
@@ -7058,7 +7072,8 @@ class Registry:
         anchor_pred, anchor_params = endpoint_visible_sql("a")
         return (
             "SELECT a.repo, a.path, a.qualified_name, a.symbol_kind, a.anchor_id, "
-            f"a.repo_platform, a.object_id, o.title, o.status, {rank} AS kind_rank "
+            f"a.repo_platform, a.object_id, {'' if keys_only else 'o.title, o.status, '}"
+            f"{rank} AS kind_rank "
             f"FROM registry_anchors a JOIN {_tables.table(KINDS[rank])} o ON o.id = a.object_id "
             f"WHERE {pred} AND {anchor_pred}",
             [*params, *anchor_params],

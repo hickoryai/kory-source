@@ -255,8 +255,11 @@ def anchored(reg):
 
 @pytest.mark.parametrize("size", [1, 7, 200])
 def test_anchor_pages_hold_the_whole_list_once_and_in_order(anchored, size):
-    whole = _records(_client().get("/api/registry/anchors").json())
-    assert len(whole) > 50
+    listed = _records(_client().get("/api/registry/anchors").json())
+    assert 50 < len(listed) <= 200
+    # The database orders the pages, so its letter order can differ from the list's.
+    whole = _records(_client().get("/api/registry/anchors?limit=200").json())
+    assert sorted(whole, key=repr) == sorted(listed, key=repr)
     pages = []
     for offset in range(0, len(whole) + size, size):
         response = _client().get(f"/api/registry/anchors?limit={size}&offset={offset}")
