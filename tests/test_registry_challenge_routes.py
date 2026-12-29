@@ -438,6 +438,18 @@ def test_a_decision_edited_meanwhile_is_not_shared(reg, client, rules, mine):
     assert "changed" in refused["detail"] and reg.get(mine)["scope"] == "personal"
 
 
+def test_an_edited_area_ends_a_switch_that_is_being_compared(reg, client, rules, mine):
+    start(client)
+    shown = page(client, mine, scope="repo")["held"]
+    reg.db.execute(
+        "UPDATE registry_decisions SET body = 'Changed.' WHERE id = ?", (rules["record"],)
+    )
+    args = {"job_id": shown["id"]}
+    assert "changed" in call(client, SAM, "complete_text_decision_check", args, ok=False)
+    assert question(client, mine) is None and reg.get(mine)["scope"] == "personal"
+    assert page(client, mine, scope="repo")["held"]["id"] != shown["id"]
+
+
 def test_a_failed_message_does_not_hold_the_switch(reg, client, rules, mine, monkeypatch):
     from mira.registry.agent_network import AgentNetwork
 

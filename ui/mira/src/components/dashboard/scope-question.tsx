@@ -17,12 +17,13 @@ export function ScopeQuestion({
   objectId: string
   /** What the switch answered just now; without it, one that already waits is looked up. */
   asked: HeldScope | null
-  /** The switch was made, dropped or ended. */
+  /** The switch was made or dropped. */
   onDone: () => void
 }) {
   const [held, setHeld] = useState(asked)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [ended, setEnded] = useState(false)
   const done = useRef(onDone)
   useEffect(() => {
     done.current = onDone
@@ -35,10 +36,13 @@ export function ScopeQuestion({
     const read = async () => {
       try {
         const now = (await registryApi.scopeQuestion(objectId)).held
+        // One that ended is either made, or void because a compared decision changed.
+        const made = now === null && waiting && (await registryApi.detail(objectId)).scope !== "personal"
         if (stopped) return
         setHeld(now)
         if (now === null) {
-          if (waiting) done.current()
+          if (made) done.current()
+          else setEnded(waiting)
           return
         }
         waiting = true
@@ -55,6 +59,13 @@ export function ScopeQuestion({
     }
   }, [objectId, asked])
 
+  if (ended) {
+    return (
+      <p className="mt-2 text-sm">
+        Not shared. A decision that was being compared changed meanwhile. Change the scope again to share it.
+      </p>
+    )
+  }
   if (held === null) return null
 
   const answer = async (choice: "keep" | "supersede") => {

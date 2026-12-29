@@ -55,10 +55,19 @@ it("waits for the agent, then names what sharing changes", async () => {
   expect(onDone).not.toHaveBeenCalled()
 })
 
-it("reports once a switch that waited has ended", async () => {
+it("reports once a switch that waited was made", async () => {
   vi.spyOn(registryApi, "scopeQuestion").mockResolvedValue({ held: null })
+  vi.spyOn(registryApi, "detail").mockResolvedValue({ scope: "org" } as never)
   const { onDone } = show(COMPARE)
   await waitFor(() => expect(onDone).toHaveBeenCalledTimes(1))
+})
+
+it("says so when a switch that waited ended without being made", async () => {
+  vi.spyOn(registryApi, "scopeQuestion").mockResolvedValue({ held: null })
+  vi.spyOn(registryApi, "detail").mockResolvedValue({ scope: "personal" } as never)
+  const { onDone } = show(COMPARE)
+  await screen.findByText(/^Not shared. A decision that was being compared changed/)
+  expect(onDone).not.toHaveBeenCalled()
 })
 
 it("shows nothing and reports nothing when no switch waits", async () => {
