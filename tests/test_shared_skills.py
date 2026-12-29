@@ -847,6 +847,10 @@ def test_warnings_get_one_fix_cycle_for_the_whole_pull_request():
 
 def test_finalize_advances_a_draft_with_only_reportable_warnings():
     page = (SKILLS / "finalize-pr/SKILL.md").read_text()
+    assert (
+        "For section 5, the draft is clean when the Kory gate holds on its exact head and "
+        "no finding needs a fix. Reportable Warnings can stay open." in " ".join(page.split())
+    )
     step = " ".join(
         page.split("2. **Sort the findings.**")[1].split("3. **When a finding")[0].split()
     )
@@ -854,6 +858,9 @@ def test_finalize_advances_a_draft_with_only_reportable_warnings():
     assert "Go to section 5 when the Kory gate holds on this exact head" in step
     assert "If the gate is still pending, do step 6" in step
     assert "Pass the verdict's `ack=` only if the waiter supplied it" in step
+    ship = " ".join((SHIP / "SKILL.md").read_text().split())
+    assert "the Kory gate holds on its exact head and no finding needs a fix" in ship
+    assert "Reportable Warnings can stay open. Then run `gh pr ready <n>`" in ship
 
 
 @pytest.mark.parametrize(
@@ -864,7 +871,14 @@ def test_warning_verdict_guidance_batches_fixes_and_acks_handled_warnings(page, 
     row = next(line for line in page.read_text().splitlines() if line.startswith(f"| {verdict} |"))
     assert "Collect all Warnings before the push" in row
     assert "Fix every Blocker first and batch the fixes with any failed required checks" in row
-    assert "a push that fixes Warnings" in row
+    assert (
+        "While it is unused, batch valid gate Warnings and valid opinion Warnings from "
+        "the first reviewed version in one push that fixes Warnings" in row
+    )
+    assert (
+        "Handle a Warning-only verdict without a push only if the cycle is used or every "
+        "Warning was declined after reading the code or is covered by the " in row
+    )
     assert "later opinion-only rule" in row
     assert "If a Warning-only verdict is handled without a push" in row
     assert "restart with the verdict's `ack=` if supplied, even if the cycle is unused" in row

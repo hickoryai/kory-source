@@ -36,14 +36,15 @@ repository's default branch.
    [this session's own folder](references/repository.md#session-folder),
    `${TMPDIR:-/tmp}/kory-session-<session id>`, never at a shared path such as
    `/tmp/body.md`. Kory Source reviews drafts.
-3. **Loop on the draft until the Kory gate is clean**, or the ship waiter prints
-   `outage-draft`. Then run `gh pr ready <n>` and earn the bar again on the head
-   after ready. Order: [Draft-first loop](../finalize-pr/references/draft-first-loop.md).
+3. **Loop on the draft until the Kory gate holds on its exact head and no finding needs
+   a fix**, or the ship waiter prints `outage-draft`. Reportable Warnings can stay open.
+   Then run `gh pr ready <n>` and earn the bar again on the head after ready.
+   Order: [Draft-first loop](../finalize-pr/references/draft-first-loop.md).
    - A Blocker blocks. Warnings get one fix cycle for the whole PR, not one for each
      round, and marking the PR ready does not start another. See "One Warning cycle" in the
      [gate reference](references/kory-source-gate.md). After it, report a Warning and do not
      push for it. A round with only such Warnings has no push and no re-review request:
-     go on once the gate is clean. A `HUMAN ATTENTION:` finding never blocks and needs no push. List it for
+     go on once the gate holds. A `HUMAN ATTENTION:` finding never blocks and needs no push. List it for
      the user.
    - A Blocker for a change that departs from a decision, or for a major change nobody
      asked for, has two ways out: change the code so that the conflict is gone, or
@@ -55,7 +56,7 @@ repository's default branch.
      line each. See "Opinion-only rounds" in the
      [gate reference](references/kory-source-gate.md). Without a real Blocker, the round
      has no batch to push and no re-review to request: post the lines and go on once the
-     gate is clean.
+     gate holds.
    - A failed required check is a finding. Fix it with the review findings.
      Optional checks are informational. Never wait for them, rerun them or start
      a fix cycle for them.
@@ -177,7 +178,7 @@ something to read.
 
 | Verdict | Do |
 | --- | --- |
-| `kory` | Collect all Warnings before the push. Fix every Blocker first and batch the fixes with any failed required checks. Warnings get one fix cycle for the whole PR. Use it for a push that fixes Warnings, subject to the later opinion-only rule. After a push, request the re-review and restart without an ack. If a Warning-only verdict is handled without a push, report the remaining Warnings and restart with the verdict's `ack=` if supplied, even if the cycle is unused. That leaves the unused cycle available. |
+| `kory` | Collect all Warnings before the push. Fix every Blocker first and batch the fixes with any failed required checks. Warnings get one fix cycle for the whole PR. While it is unused, batch valid gate Warnings and valid opinion Warnings from the first reviewed version in one push that fixes Warnings. After a push, request the re-review and restart without an ack. Handle a Warning-only verdict without a push only if the cycle is used or every Warning was declined after reading the code or is covered by the later opinion-only rule. If a Warning-only verdict is handled without a push, report the remaining Warnings and restart with the verdict's `ack=` if supplied, even if the cycle is unused. |
 | `ci-failure` | Fix the failed required checks. When `also=kory` is present, handle the review findings in the same batch. Collect Warnings before pushing once. |
 | `waiting-for-kory` | Request the review. Post one comment for that head. Start the waiter again. |
 | `outage-draft` | Mark the PR ready. Start the waiter again. |
