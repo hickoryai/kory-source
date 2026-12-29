@@ -1796,6 +1796,19 @@ def _filer_words(words: list[str], folder: str = UNKNOWN) -> list[str] | None:
     return None
 
 
+def _uv_folder(words: list[str], folder: str) -> str:
+    """The folder that ``uv --directory`` runs its command in, or ``folder``."""
+    if os.path.basename(words[0]) != "uv":
+        return folder
+    for at, word in enumerate(words[1:], 2):
+        name, has_value, value = word.partition("=")
+        if _FILER.fullmatch(os.path.basename(word)):
+            break  # What follows is the script's own.
+        if name == "--directory":
+            return os.path.join(folder, value if has_value else "".join(words[at : at + 1]))
+    return folder
+
+
 def _file_ticket(run: Run, words: list[str]) -> list[Filed]:
     """The ticket the filing script files. It takes only whole option names, so this does too."""
     if words in (["-h"], ["--help"]):
@@ -1820,9 +1833,10 @@ def _file_ticket(run: Run, words: list[str]) -> list[Filed]:
 
 def _filed(run: Run, command: str) -> list[Filed]:
     """The tickets one simple command of ``command`` files."""
-    filer = _filer_words(run.words, run.folder)
+    folder = _uv_folder(run.words, run.folder)
+    filer = _filer_words(run.words, folder)
     if filer is not None:
-        return _file_ticket(run, filer)
+        return _file_ticket(Run(run.words, run.stdin, folder, run.settled, run.quoted), filer)
     name, words = os.path.basename(run.words[0]), run.words[1:]
     if name == "curl":
         return _curl(run)

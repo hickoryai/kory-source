@@ -826,6 +826,10 @@ def work_fields(node: dict) -> dict:
     }
 
 
+# What a filer can change of a stored ticket: Linear's name of it, and the work fields it sets.
+VALUE_FIELDS = {"priority": ("priority", "priority_label"), "dueDate": ("due_date",)}
+
+
 def walked_from(db: Any) -> float:
     """The time from which the next walk reads changed issues; 0 before the first full one."""
     row = db.execute(

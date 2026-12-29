@@ -43,7 +43,7 @@ elif "FilingParent" in query:
 elif "FiledIssue" in query or "WholeIssue" in query:
     found = saved["issues"].get(given["id"])
     if found and "FiledIssue" in query:
-        found = {name: found.get(name) for name in ("id", "identifier", "url", "priority", "dueDate")}
+        found = {name: found.get(name) for name in ("id", "identifier", "url", "priority", "dueDate", "creator")}
     if mode == "race" and not any("issueCreate" in asked[0] for asked in saved["linear"][saved["mark"]:]):
         found = None
     data = {"issues": {"nodes": [found] if found else []}}
@@ -59,6 +59,7 @@ elif "issueCreate" in query:
             "id": fields["id"], "identifier": key, "title": fields["title"], "team": {"key": "ENG"},
             "description": fields["description"], "url": "https://linear.app/x/issue/" + key,
             "priority": fields.get("priority", 0), "dueDate": fields.get("dueDate"),
+            "creator": {"id": os.environ.get("CREATOR") or os.environ.get("VIEWER", "u1")},
         }
     data = {"issueCreate": {"success": True, "issue": saved["issues"].get(fields["id"])}}
     if mode == "unsuccessful":
@@ -76,8 +77,8 @@ elif "issueUpdate" in query:
         code = 1
 state.write_text(json.dumps(saved))
 errors = {}
-if mode == "partial" and "creator {" in query:
-    errors = {"errors": [{"message": "creator cannot be read"}]}
+if mode == "partial" and "botActor {" in query:
+    errors = {"errors": [{"message": "botActor cannot be read"}]}
 if not code:
     print(json.dumps(dict({"data": data}, **errors)))
 sys.exit(code)
@@ -165,7 +166,7 @@ def test_it_files_in_linear_and_then_stores_the_same_ticket(box):
     assert "ENG-1 is in Kory Source too." in done.stdout
     [issue] = box.saved["issues"].values()
     assert issue["description"] == box.body.read_text()
-    assert box.saved["kory"] == [{"linear_issue": issue}]
+    assert box.saved["kory"] == [{"linear_issue": issue, "linear_values": ["priority", "dueDate"]}]
     fields = box.saved["linear"][-1][1]["input"]
     assert (fields["parentId"], fields["assigneeId"], fields["projectId"]) == (
         "uuid-ENG-9",
@@ -229,6 +230,32 @@ def test_a_temporary_failure_says_that_the_same_command_can_try_again(box):
     assert len(box.saved["issues"]) == 1
 
 
+def test_a_kory_cli_that_never_answers_is_a_temporary_failure(monkeypatch):
+    script = module(SCRIPT)
+
+    def never(command, **more):
+        raise subprocess.TimeoutExpired(command, more["timeout"])
+
+    monkeypatch.setattr(script.subprocess, "run", never)
+    with pytest.raises(script.Unavailable, match="did not answer in 60 seconds"):
+        script.store_in_kory_source({"id": "x", "identifier": "ENG-1"}, [])
+    with pytest.raises(script.Failed) as failed:
+        script.linear(script.PARENT, id="ENG-1")
+    assert not isinstance(failed.value, script.Unavailable)
+
+
+@pytest.mark.parametrize("mode", ["", "race"])
+def test_a_ticket_of_another_user_under_the_same_id_is_left_alone(box, mode):
+    """Found at once, or only after the create is refused."""
+    box.file("--priority", "2", CREATOR="u9")
+    box.mark()
+    before = box.saved
+    done = box.file("--priority", "1", LINEAR_MODE=mode)
+    assert done.returncode == 1 and "another user filed ENG-1" in done.stderr
+    assert "iled ENG-1 https" not in done.stdout and updates(box) == []
+    assert (box.saved["issues"], box.saved["kory"]) == (before["issues"], before["kory"])
+
+
 def test_a_title_that_is_not_one_line_files_nothing(box):
     for title, why in (("", "is empty"), (" \n", "is empty"), ("One\nTwo", "one line")):
         done = box.file(title=title)
@@ -248,7 +275,7 @@ def test_a_ticket_too_long_for_an_argument_is_stored_whole_in_both(box):
     [issue] = box.saved["issues"].values()
     assert issue["description"] == box.body.read_text(encoding="utf-8")
     assert "ENG-1 is in Kory Source too." in done.stdout
-    assert box.saved["kory"] == [{"linear_issue": issue}]
+    assert box.saved["kory"] == [{"linear_issue": issue, "linear_values": []}]
 
 
 @pytest.mark.parametrize(
@@ -292,10 +319,11 @@ def test_a_field_that_linear_cannot_answer_does_not_hide_the_ticket(box):
     for said in ("Filed ENG-1 ", "Already filed ENG-1 "):
         done = box.file(LINEAR_MODE="partial")
         assert done.returncode == 0 and said in done.stdout, done.stderr
-        assert "creator cannot be read" in done.stdout and "Do not file it again" in done.stdout
+        assert "botActor cannot be read" in done.stdout and "Do not file it again" in done.stdout
     assert len(box.saved["issues"]) == 1 and box.saved["kory"] == []
     assert "ENG-1 is in Kory Source too." in box.file().stdout
-    assert box.saved["kory"] == [{"linear_issue": issue} for issue in box.saved["issues"].values()]
+    [issue] = box.saved["issues"].values()
+    assert box.saved["kory"] == [{"linear_issue": issue, "linear_values": []}]
 
 
 def test_the_line_endings_are_filed_as_they_are(box):
@@ -342,7 +370,10 @@ def test_a_rerun_applies_a_new_priority_or_due_date_to_both(box, words, new, nam
     [issue] = box.saved["issues"].values()
     values = {"priority": 2, "dueDate": "2027-01-15"} | new
     assert {k: issue[k] for k in values} == values
-    assert box.saved["kory"][-1] == {"linear_issue": issue}
+    # Kory Source takes the values given, and no other that Linear holds.
+    fields = {"--priority": "priority", "--due-date": "dueDate"}
+    given = [field for option, field in fields.items() if option in words]
+    assert box.saved["kory"][-1] == {"linear_issue": issue, "linear_values": given}
 
 
 def test_a_rerun_with_the_same_or_no_values_updates_nothing(box):

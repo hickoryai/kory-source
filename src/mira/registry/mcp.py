@@ -719,7 +719,8 @@ TOOLS = [
         "ticket must name the same work. To store a ticket you just filed in Linear, pass "
         "only linear_issue. On a ticket that is "
         "already stored, a newer version of the issue changes only the priority and due "
-        "date, until the next import of the issue.",
+        "date that it holds, until the next import of the issue. linear_values narrows that "
+        "to the ones it lists.",
         {
             "id": _STR,
             "title": _STR,
@@ -744,6 +745,12 @@ TOOLS = [
                 "assignee { displayName email } project { id } parent { id } "
                 "relations(first: 50) { pageInfo { hasNextPage endCursor } "
                 "nodes { type relatedIssue { id } } }.",
+            },
+            "linear_values": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["priority", "dueDate"]},
+                "description": "With linear_issue: which of these a stored ticket takes. "
+                "Leave it out for both.",
             },
         },
         [],

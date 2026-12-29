@@ -157,6 +157,35 @@ async def test_a_stored_ticket_takes_only_a_newer_priority_and_due_date(
     assert row(reg, "HAI-1") == last
 
 
+async def test_a_stored_ticket_keeps_the_values_that_are_not_given(reg, fake):  # noqa: F811
+    held = {"priority": 2, "priorityLabel": "High", "dueDate": "2027-01-15"}
+    issue = node(fake, "HAI-1", **held)
+    await put(issue)
+
+    def values() -> tuple:
+        return tuple(row(reg, "HAI-1")[k] for k in ("priority", "priority_label", "due_date"))
+
+    # Linear holds another date too, but only the priority was asked for.
+    new = {"priority": 1, "priorityLabel": "Urgent", "dueDate": "2027-03-01"}
+    before = row(reg, "HAI-1")
+    await put(issue | new | {"updatedAt": lin.to_iso(T0 - 9)}, linear_values=[])
+    assert row(reg, "HAI-1") == before
+    await put(issue | new | {"updatedAt": lin.to_iso(T0 - 8)}, linear_values=["priority"])
+    assert values() == (1, "Urgent", "2027-01-15")
+    # A field that the issue leaves out is not cleared, also when it is asked for.
+    part = {k: v for k, v in issue.items() if k not in ("dueDate", "priority", "priorityLabel")}
+    await put(part | {"updatedAt": lin.to_iso(T0 - 7)})
+    await put(part | {"updatedAt": lin.to_iso(T0 - 6)}, linear_values=["dueDate"])
+    assert values() == (1, "Urgent", "2027-01-15")
+    await put(issue | {"dueDate": None, "updatedAt": lin.to_iso(T0 - 5)}, linear_values=["dueDate"])
+    assert values() == (1, "Urgent", "")
+    for bad in (["title"], "priority", [["priority"]]):
+        assert "linear_values is a list of" in error(await put(issue, linear_values=bad))
+    # A ticket that is not stored yet is stored whole.
+    await put(node(fake, "HAI-2", **held), linear_values=[])
+    assert row(reg, "HAI-2")["due_date"] == "2027-01-15"
+
+
 @pytest.mark.parametrize("real", [True, False])
 async def test_the_next_import_restores_what_linear_holds(
     reg,  # noqa: F811

@@ -59,7 +59,7 @@ PARENT = "query FilingParent($id: String!) { issue(id: $id) { id } }"
 FILED = """
 query FiledIssue($id: ID!) {
   issues(filter: { id: { eq: $id } }, first: 1, includeArchived: true) {
-    nodes { id identifier url priority dueDate }
+    nodes { id identifier url priority dueDate creator { id } }
   }
 }
 """
@@ -124,7 +124,8 @@ def run(command: list[str], seconds: int, given: str = "") -> dict:
             check=False,
         )
     except subprocess.TimeoutExpired:
-        raise Failed(f"`{name}` did not answer in {seconds} seconds") from None
+        failure = Unavailable if name == "kory" else Failed
+        raise failure(f"`{name}` did not answer in {seconds} seconds") from None
     except OSError as exc:
         raise Failed(f"`{name}` could not run: {exc.strerror}") from None
     said = " ".join((done.stderr.strip() or done.stdout.strip()).split())[:300]
@@ -161,6 +162,14 @@ def filed(issue_id: str, query: str = FILED) -> dict | None:
     return nodes[0] if nodes else None
 
 
+def own(issue: dict, viewer: str) -> dict:
+    """``issue``, unless another user filed it: anyone in Linear can choose an issue's id."""
+    creator = (issue.get("creator") or {}).get("id")
+    if creator and creator != viewer:
+        raise Failed(f"another user filed {issue['identifier']} under this ticket's id")
+    return issue
+
+
 def whole(issue: dict) -> dict:
     """All that Kory Source stores of ``issue``."""
     if "team" in issue:
@@ -194,7 +203,7 @@ def file_in_linear(args: argparse.Namespace, title: str, body: str) -> tuple[dic
     issue_id = str(uuid.UUID(bytes=hashlib.sha256(ticket.encode()).digest()[:16], version=4))
     issue = filed(issue_id)
     if issue:
-        return issue, True
+        return own(issue, viewer), True
     fields = {
         "id": issue_id,
         "teamId": teams[0]["id"],
@@ -223,7 +232,8 @@ def file_in_linear(args: argparse.Namespace, title: str, body: str) -> tuple[dic
             issue = None
     if not issue:
         raise Failed(why)
-    return issue, False
+    # Only the create returns the team. Any other answer was looked up.
+    return issue if "team" in issue else own(issue, viewer), False
 
 
 def named(fields: object) -> str:
@@ -275,12 +285,13 @@ def stored(answer: object, key: str) -> dict | None:
     return None
 
 
-def store_in_kory_source(issue: dict) -> tuple[bool, str]:
+def store_in_kory_source(issue: dict, values: list[str]) -> tuple[bool, str]:
     """Whether Kory Source holds the Linear ticket, and not other work under its key.
 
-    With the values of its copy that are not the ticket's.
+    With the values of its copy that are not the ticket's. A ticket that Kory Source held
+    before takes only ``values``.
     """
-    given = json.dumps({"linear_issue": issue})
+    given = json.dumps({"linear_issue": issue, "linear_values": values})
     # `kory` is also the server's name in the shared `.mcp.json`.
     answer = run(["kory", "mcp-call", "kory", "put_work", "--args", "-"], 60, given)
     work = stored(answer, issue["identifier"])
@@ -354,7 +365,8 @@ def main() -> int:
     if changed:
         print(f"{key} has the new {changed} in Linear.")
     try:
-        same, behind = store_in_kory_source(whole(issue))
+        asked = {"priority": args.priority is not None, "dueDate": bool(args.due_date)}
+        same, behind = store_in_kory_source(whole(issue), [k for k, v in asked.items() if v])
     except Failed as exc:
         again = "Do not file it again."
         if isinstance(exc, Unavailable):

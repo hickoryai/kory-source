@@ -514,6 +514,23 @@ def test_only_the_script_of_the_skill_files_a_ticket(claude):
         assert claude.flagged(claude.shell(run + given)) is None, run
 
 
+@pytest.mark.parametrize(
+    "option", ["run --directory {}", "--directory {} run", "run --directory={}"]
+)
+def test_the_ticket_files_are_read_in_the_folder_that_uv_runs_in(claude, option):
+    script, there = claude.root / FILER, claude.root / "there"
+    there.mkdir()
+    for folder, title in ((claude.root, "Other"), (there, TITLE)):
+        (folder / "title.txt").write_text(title)
+        (folder / "body.md").write_text(BODY)
+    claude.check(TICKET, FOUND)
+    given = "--team ENG --project P --title-file title.txt --description-file body.md"
+    for folder in ("there", there):
+        run = f"uv {option.format(folder)} python3 {script} {given}"
+        assert "found a problem" in claude.denied(claude.shell(run)), run
+    assert claude.denied(claude.shell(f"uv run python3 {script} {given}")) is None
+
+
 @pytest.mark.parametrize("own", ["epic", "top-level"])
 def test_children_that_are_no_list_are_unreadable_and_not_a_ticket(claude, own):
     """A finding on the object alone refuses nothing. One on a readable ticket still does."""

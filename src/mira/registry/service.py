@@ -1972,16 +1972,20 @@ class Registry:
         (:meth:`_newer_values`). Decisions in the text are left to the sync, which replaces
         what is stored here.
         """
-        from mira.registry.linear import IMPORT_ACTOR, SOURCE_SYSTEM, filed_issue
+        from mira.registry.linear import IMPORT_ACTOR, SOURCE_SYSTEM, VALUE_FIELDS, filed_issue
 
-        more = sorted(
-            k
-            for k, v in fields.items()
-            if k not in ("kind", "ticket", "linear_issue") and v not in (None, "")
-        )
+        own = ("kind", "ticket", "linear_issue", "linear_values")
+        more = sorted(k for k, v in fields.items() if k not in own and v not in (None, ""))
         if more:
             raise RegistryError(f"linear_issue holds the whole ticket; leave out {', '.join(more)}")
         item, corpus = filed_issue(fields["linear_issue"], access)
+        asked = fields.get("linear_values")
+        if asked is None:
+            asked = list(VALUE_FIELDS)
+        if not isinstance(asked, list) or any(name not in list(VALUE_FIELDS) for name in asked):
+            raise RegistryError(f"linear_values is a list of {', '.join(VALUE_FIELDS)}")
+        # A field that the issue leaves out is not a cleared one.
+        given = [name for name in VALUE_FIELDS if name in asked and name in fields["linear_issue"]]
         key = _tables.work_key(item["ticket"])
         if fields.get("ticket") and _tables.work_key(str(fields["ticket"])) != key:
             raise RegistryError("ticket and linear_issue name different tickets")
@@ -2002,7 +2006,7 @@ class Registry:
                 held = self.by_source(SOURCE_SYSTEM, item["source_id"], "work")
                 if held is not None:
                     answer = already(held)
-                    return already(held) if self._newer_values(held, item) else answer
+                    return already(held) if self._newer_values(held, item, given) else answer
                 held = self._get_direct(key)
                 if held is not None:
                     self.get_visible(key, access)  # Says nothing of work the filer cannot see.
@@ -2037,18 +2041,22 @@ class Registry:
                 "issue that the next pass reads can be stored from a copy"
             )
 
-    def _newer_values(self, work: dict, item: dict) -> bool:
-        """Give ``work`` the priority and due date of a newer version of its issue.
+    def _newer_values(self, work: dict, item: dict, given: list[str]) -> bool:
+        """Give ``work`` the ``given`` ones of priority and due date of a newer issue version.
 
         Its text stays, and so do its version and the time that Linear gave the text. The
         time of these values is noted apart, and an older call that comes late changes
         nothing. The next import of the issue replaces them, also at the version stored.
         """
+        from mira.registry.linear import VALUE_FIELDS
+
+        if not given:
+            return False
         noted = float((work["source_refs"] or {}).get(VALUES_TIME) or 0)
         if item["source_updated_at"] <= max(work["source_updated_at"], noted):
             return False
         self._must_be_read_next(item)
-        work.update({name: item[name] for name in ("priority", "priority_label", "due_date")})
+        work.update({name: item[name] for field in given for name in VALUE_FIELDS[field]})
         work["source_refs"] = {VALUES_TIME: item["source_updated_at"]}
         self._write(work)
         return True

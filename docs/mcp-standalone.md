@@ -228,10 +228,15 @@ issue object that Linear returned from the create, with the fields the tool list
 - It never changes work recorded by hand under the ticket. The
   answer is that work, with `existing: true`.
 - On a ticket that is already stored, a newer version of the same issue sets only the
-  priority and due date. The next import of the issue replaces them with what Linear holds.
-  An issue that is not newer changes nothing.
-- An issue that the next pass of the Linear import would not read, because it last changed
-  too long ago, is refused. The same holds for new values of a stored ticket.
+  priority and due date, and only those that the issue holds. `linear_values`, a list of
+  `priority` and `dueDate`, narrows that further. A `dueDate` of null clears the date. The
+  next import of the issue replaces both with what Linear holds. An issue that is not newer
+  changes nothing.
+- An issue, or new values of a stored ticket, is refused when the `updatedAt` that the caller
+  gives is before the cutoff: the start of the last finished import walk, less the five
+  minutes that walks overlap. A time equal to the cutoff is accepted. The import filters on
+  Linear's own time. So if the caller gives a later time than Linear has, the next pass can
+  skip the issue, and the copy stays until the issue changes in Linear.
 - The caller must be a reader in the corpus access policy, and the ticket's team must
   be one of the policy's `linear_teams`.
 - Kory Source does not call Linear for this and needs no Linear key.
