@@ -19,6 +19,7 @@ import pytest
 from mira.registry import Actor, NotFound, migrations, set_registry, split
 from mira.registry.db import RegistryDB
 from mira.registry.service import Registry
+from tests import registry_policy as rp
 from tests.server_db import SERVERS, fresh_database
 
 HUMAN = Actor("human", "pat")
@@ -817,7 +818,7 @@ def test_a_record_read_by_id_before_the_copy_is_moved_then(waiting):
 
 
 def test_a_write_before_the_copy_lands_and_the_copy_keeps_it(waiting):
-    waiting.retire(CONSTRAINT, HUMAN, reason="replaced")
+    waiting.retire(CONSTRAINT, HUMAN, reason="replaced", access=rp.page_admin())
     split.run(waiting.db, now=SPLIT_AT)
     got = waiting.get("dec_0000000000c1")
     assert (got["status"], got["status_reason"]) == ("retired", "replaced")

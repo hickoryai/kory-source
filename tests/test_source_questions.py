@@ -277,7 +277,7 @@ async def test_conflict_is_reported_as_conflict_not_override(reg, world):
 
 
 async def test_a_retired_decision_no_longer_holds_but_stays_in_history(reg, world):
-    reg.retire(world["D"], HUMAN, rp.reader())
+    reg.retire(world["D"], HUMAN, rp.page_admin(rp.reader()))
     out = await _explain(reg)
     assert world["D"] not in [f["decision"]["id"] for f in out["findings"]]
     history = QuestionService(reg).decision_history(REPO, ["src/app/auth.py"], [], rp.reader())
@@ -547,7 +547,7 @@ async def test_http_routes_serve_members_and_404_everyone_else(reg, world, monke
         ).status_code
         == 404
     )
-    assert admin.post(f"/api/registry/objects/{world['D']}/retire").status_code == 404
+    assert admin.post(f"/api/registry/objects/{world['D']}/retire", json={}).status_code == 404
 
 
 async def test_mcp_tools_use_the_verified_token_sub(reg, world, monkeypatch):

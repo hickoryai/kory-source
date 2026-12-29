@@ -224,6 +224,8 @@ export interface RegistryDetail extends RegistryObject {
   anchors: RegistryAnchor[]
   concepts: string[]
   relationships: RegistryRelationship[]
+  /** Whether the signed-in account may retire it: its own decision, or an admin. */
+  can_retire?: boolean
   /** Whether the signed-in account may correct who this decision is for. */
   can_set_scope?: boolean
 }
