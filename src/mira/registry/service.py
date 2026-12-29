@@ -182,6 +182,8 @@ _WRITE_CHECK_SAVE_SECONDS = 0.5
 QUEUED = "queued"
 # The judge would run on somebody else's computer, so a Personal decision is not sent.
 PRIVATE = "personal"
+# The ``relation`` of a replacement link that ended because its source was retired.
+_REPLACEMENT_RETIRED = "replacement_retired"
 # A write's own ``pending`` (blank reason) lasts at most ``_WRITE_CHECK_SECONDS``.
 # One older than this was never saved (a failed save or an error), so the
 # recheck takes it like a queued one.
@@ -4415,6 +4417,8 @@ class Registry:
         so each gets its own lifecycle version and attribution. One record's
         failure does not stop the rest; each id reports its own outcome. A
         record the caller cannot see reports the same words as a missing one.
+        ``retire`` checks who may retire each one; whoever calls ``confirm`` has
+        already checked who may confirm.
         Any number of ids is accepted; each is read and written on its own.
         """
         action = _LEGACY_BATCH_ACTIONS.get(action, action)
@@ -4448,11 +4452,21 @@ class Registry:
         *,
         reason: str = "",
     ) -> dict:
-        """A person withdraws a live record. It stays stored, with the reason."""
+        """A person withdraws a live record. It stays stored, with the reason.
+
+        Only the person whose decision it is may, or an admin on the page
+        (``may_retire``). A decision this one replaced applies again. The caller
+        may be unable to read that one, so nothing here tells them about it.
+        """
         self._require_human(actor, "retire")
         object_id = self.get_visible(object_id, access)["id"]
-        with self._object_lock(object_id):
+        locked = {object_id, *self._replacement_ends(object_id)}
+        with self._object_locks(locked):
+            if not locked.issuperset(self._replacement_ends(object_id)):
+                raise RegistryBusy  # one was linked meanwhile: start again with its lock
             obj = self.get_visible(object_id, access)
+            if not self.may_retire(obj, access):
+                raise Forbidden("only the person who made this decision or an admin can retire it")
             if obj["status"] not in LIVE_STATUSES:
                 raise RegistryError(f"{object_id} is {obj['status']}, not recorded")
             obj.update(
@@ -4463,7 +4477,82 @@ class Registry:
             )
             self._write(obj)
             self._lifecycle(obj, "retired", actor)
-            return self.get(object_id)
+            queued = self._restore_replaced(object_id, actor)
+            retired = self.get(object_id)
+        if queued:
+            _wake_recheck()
+        return retired
+
+    def may_retire(self, obj: dict, access: AccessContext | None) -> bool:
+        """The record's own person (``decision_owners``), or an admin on the page."""
+        access = access or _access.DENIED
+        return access.all_personal or not access.people.isdisjoint(self.decision_owners(obj))
+
+    def _restore_replaced(self, object_id: str, actor: Actor) -> bool:
+        """Make the decisions the just-retired ``object_id`` replaced apply again.
+
+        Each active link to one is marked ``withdrawn``, so it stays as history,
+        with ``_REPLACEMENT_RETIRED`` to tell it from one that never took effect.
+        A decision that was itself retired stays retired. One that another
+        record still replaces stays superseded until that one is retired too.
+
+        Nothing recorded while a decision was replaced was compared with it, so
+        a restored one goes back to the background conflict recheck. A Personal
+        one does not when the judge is on another person's computer. The caller
+        holds the lock of each one, and wakes the recheck after the commit if
+        this returns true.
+        """
+        queued = False
+        links = [
+            r
+            for type in ANCESTRY_TYPES
+            for r in self.relationships(object_id, direction="out", type=type)
+            if r["status"] == "active"
+        ]
+        if not links:
+            return False
+        can_queue = background_judging_enabled(self.judge)
+        # Held to the end of the transaction: of two replacements retired at once,
+        # the second sees the first one's retirement.
+        with self._ancestry_guard():
+            for link in links:
+                old_id, type = link["target_id"], link["type"]
+                self._set_rel_status(object_id, old_id, type, "withdrawn", actor.sub)
+                self.db.execute(
+                    "UPDATE registry_relationships SET relation = ? "
+                    "WHERE source_id = ? AND target_id = ? AND type = ?",
+                    (_REPLACEMENT_RETIRED, object_id, old_id, type),
+                )
+                self._rel_receipt(object_id, old_id, type, actor, "replacement retired")
+                old = self.get(old_id)
+                if old["status"] != "superseded" or self._still_replaced(old_id):
+                    continue
+                old.update(status="recorded", status_reason="")
+                self._write(old)
+                self._lifecycle(old, "restored", actor, labels={"via_retired": object_id})
+                if self._judge_is_elsewhere(old):
+                    self._set_conflict_check(old_id, "not_run", PRIVATE)
+                elif can_queue:
+                    self._set_conflict_check(old_id, "pending", QUEUED)
+                    queued = True
+                else:
+                    self._set_conflict_check(old_id, "not_run", "no_model_available")
+        return queued
+
+    def _still_replaced(self, object_id: str) -> bool:
+        """Whether a link in force replaces ``object_id``."""
+        return any(
+            self._in_force(r)
+            for type in ANCESTRY_TYPES
+            for r in self.relationships(object_id, direction="in", type=type)
+        )
+
+    def _in_force(self, rel: dict) -> bool:
+        """Whether an ancestry link still replaces its target.
+
+        A record retired before retiring ended its links left them active.
+        """
+        return rel["status"] == "active" and self.get(rel["source_id"])["status"] != "retired"
 
     def supersede(
         self,
@@ -4702,10 +4791,7 @@ class Registry:
 
     def may_set_scope(self, obj: dict, access: AccessContext | None) -> bool:
         """The decision's own person, or an admin on the page."""
-        access = access or _access.DENIED
-        return obj["kind"] == "decision" and (
-            access.all_personal or not access.people.isdisjoint(self.decision_owners(obj))
-        )
+        return obj["kind"] == "decision" and self.may_retire(obj, access)
 
     @retried()
     def set_scope(
@@ -4741,14 +4827,12 @@ class Registry:
                 if not owner:
                     raise RegistryError(f"{object_id} names no person, so it cannot be personal")
                 for rel in self.relationships(object_id, direction="out"):
-                    if rel["type"] in ("supersedes", "corrects") and rel["status"] == "active":
+                    if self._replaced_by_link(rel):
                         self._require_same_audience(obj, self.get(rel["target_id"]))
             elif before == _access.PERSONAL:
                 for rel in self.relationships(object_id, direction="in"):
-                    if (
-                        rel["type"] in ("supersedes", "corrects")
-                        and rel["status"] == "active"
-                        and _access.is_personal(self.get(rel["source_id"]))
+                    if self._replaced_by_link(rel) and _access.is_personal(
+                        self.get(rel["source_id"])
                     ):
                         raise RegistryError(
                             f"a personal decision replaced {object_id}; share that one first"
@@ -4775,12 +4859,25 @@ class Registry:
             _wake_recheck()
         return saved
 
+    @staticmethod
+    def _replaced_by_link(rel: dict) -> bool:
+        """Whether this link replaces a decision, or did until its source was retired.
+
+        The replaced decision's versions say that it ended and applied again, so
+        a retired replacement must not be hidden from its readers either. Any
+        other withdrawn link never replaced anything (``settle_waiting_links``).
+        """
+        return rel["type"] in ANCESTRY_TYPES and (
+            rel["status"] == "active"
+            or (rel["status"] == "withdrawn" and rel["relation"] == _REPLACEMENT_RETIRED)
+        )
+
     def _replacement_ends(self, object_id: str) -> set[str]:
-        """Both ends of every active ``supersedes`` and ``corrects`` link of a record."""
+        """Both ends of every link by which a record replaced another or was replaced."""
         return {
             end
             for rel in self.relationships(object_id)
-            if rel["type"] in ANCESTRY_TYPES and rel["status"] == "active"
+            if self._replaced_by_link(rel)
             for end in (rel["source_id"], rel["target_id"])
         }
 
@@ -6745,8 +6842,13 @@ class Registry:
         """The supersession chain through ``object_id``, oldest first, retired included.
 
         Legacy view: it follows the first edge each way. ``history_graph`` walks
-        every ancestry and cross-link edge for completeness claims.
+        every ancestry and cross-link edge for completeness claims. A link still
+        in force (``_in_force``) comes before one that is history.
         """
+
+        def ended(rel: dict) -> bool:
+            return not self._in_force(rel)
+
         object_id = self.get_visible(object_id, access)["id"]
         older, newer = [], []
         node = object_id
@@ -6759,7 +6861,7 @@ class Registry:
             ]
             if not rels:
                 break
-            node = rels[0]["target_id"]
+            node = min(rels, key=ended)["target_id"]
             seen.add(node)
             older.append(node)
         node = object_id
@@ -6771,7 +6873,7 @@ class Registry:
             ]
             if not rels:
                 break
-            node = rels[0]["source_id"]
+            node = min(rels, key=ended)["source_id"]
             seen.add(node)
             newer.append(node)
         nodes = [self.get(i) for i in [*reversed(older), object_id, *newer]]

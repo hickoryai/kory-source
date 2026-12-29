@@ -30,7 +30,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `github_write_access_repository` narrows this to one of them. A caller marked
   `github_access_required` is refused on every tool and stream without write access.
   Everyone else keeps the access they have. Answers are kept for 10 minutes, and up to
-  one hour while GitHub is down. See `docs/decision-provenance.md`.
+  one hour while GitHub is down. When another repository takes a configured
+  name, its remembered answers are forgotten. See `docs/decision-provenance.md`.
 - **An archived repository gets no shared files update job.** Source reads whether
   GitHub has archived the repository. A job that waits there is closed and its ticket
   canceled. Once the repository is open again, it gets a new job. See
@@ -45,6 +46,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   background recheck now asks it also when the usual eight candidates are found,
   and judges at most two flagged decisions after them. The eight keep their places
   and order, and a write still never calls Jev. With Jev off nothing changes.
+- **People can retire their own decisions.** The Retire button and its routes now
+  work for the person who made a decision, or whose agent recorded it, as well as
+  for admins. Everyone else is refused by the service. Retiring a decision that
+  replaced an earlier one makes the earlier one apply again, unless it was itself
+  retired. See `docs/decision-history-import.md`.
 - **Building and Shipped set from agent work.** Sessions, pull requests and
   tickets now move roadmap items: a session can name its item (`roadmap_item`),
   so can a `Roadmap-Item:` line in a ticket or pull request body, and release

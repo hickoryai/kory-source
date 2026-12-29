@@ -6,6 +6,7 @@ import copy
 import json
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 from mira.registry import access
@@ -40,6 +41,11 @@ def policy(data: dict | str | None = None) -> Iterator[None]:
 
 def reader(sub: str = READER_SUB) -> access.AccessContext:
     return access.reader_context("registry-jwt", sub)
+
+
+def page_admin(ctx: access.AccessContext = access.DENIED) -> access.AccessContext:
+    """``ctx`` for an admin signed in to the dashboard."""
+    return replace(ctx, all_personal=True)
 
 
 def operator(identity: str = OPERATOR) -> access.AccessContext:

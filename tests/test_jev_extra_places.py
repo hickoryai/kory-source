@@ -9,6 +9,7 @@ from mira.registry import jev, jev_records
 from mira.registry import service as registry_service
 from mira.registry.conflicts import JEV_EXTRA_CANDIDATES, MAX_CANDIDATES
 from mira.registry.service import Registry
+from tests import registry_policy as rp
 from tests.test_registry_conflict_recheck import (  # noqa: F401 - fixtures
     AGENT,
     FIELDS,
@@ -246,7 +247,7 @@ async def test_retry_keeps_eligible_unanswered_jev_candidates_first(
     assert await reg.recheck_conflicts() == _counts(picked=1, unfinished=1, waiting=1)
 
     if retire:
-        reg.retire(extras[0], PERSON)
+        reg.retire(extras[0], PERSON, rp.page_admin())
     _rank_only(monkeypatch, *extras[2:])
     # The next worker only has the shared database and a fresh ranking.
     retry = Registry(db, judge=Scripted())

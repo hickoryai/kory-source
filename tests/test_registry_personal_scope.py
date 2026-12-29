@@ -1562,7 +1562,7 @@ def test_a_target_retired_while_the_new_lock_is_awaited_is_refused(world, monkey
         @contextmanager
         def lock(object_id):
             if object_id == new and not done:
-                done.append(other.retire(old, SECOND, theirs())["status"])
+                done.append(other.retire(old, PERSON, mine())["status"])
             with real(object_id):
                 yield
 
@@ -1572,6 +1572,149 @@ def test_a_target_retired_while_the_new_lock_is_awaited_is_refused(world, monkey
                 getattr(reg, replace)(new, old, PERSON, mine())
         assert done == ["retired"] == [reg.get(old)["status"]]
         assert not reg.relationships(new, direction="out", type=f"{replace}s")
+
+
+def test_only_its_person_and_a_page_admin_retire_a_personal_decision(world):
+    """To anyone else each way to retire it answers as for an id that does not exist."""
+    reg = world["reg"]
+    client = client_of(reg)
+    one, two = (put(reg, f"{TITLE} {n}", OWNERS_AGENT, scope="personal")["id"] for n in "ab")
+
+    def tries(oid: str, **who) -> tuple:
+        batch = {"ids": [oid], "action": "retire"}
+        url = f"/api/registry/objects/{oid}/retire"
+        answers = [
+            answer(rest(client, "POST", url, {}, **who)),
+            answer(rest(client, "POST", "/api/registry/objects/batch-decision", batch, **who)),
+        ]
+        return json.loads(json.dumps(answers).replace(oid, "ID"))
+
+    assert tries(one) == tries("dec_missing")
+    assert tries(one)[0][0] == 404
+    with pytest.raises(NotFound):
+        reg.retire(one, SECOND, theirs())
+    assert reg.get(one)["status"] == "recorded"
+    for oid, who in ((one, {"who": OWNER}), (two, {"who": "boss@example.com", "admin": True})):
+        seen = rest(client, "GET", f"/api/registry/objects/{oid}", None, **who).json()
+        assert seen["can_retire"] is True
+        assert tries(oid, **who)[0][0] == 200
+        assert reg.get(oid)["status"] == "retired"
+
+
+def test_retiring_an_override_restores_a_personal_decision_in_private(world):
+    """Its person made the replaced decision Personal; the override is somebody else's."""
+    reg = world["reg"]
+    client = client_of(reg)
+    admin = context_for_dashboard_user(user("boss@example.com", admin=True))
+    old, new = put(reg, TITLE)["id"], put(reg, "Cycle b", SECOND)["id"]
+    reg.supersede(new, old, Actor("human", "boss@example.com"), admin)
+    reg.set_scope(old, "personal", PERSON, mine())
+    paths = ("", "/chain", "/history", "/evidence")
+
+    def reads() -> list:
+        return [rest(client, "GET", f"/api/registry/objects/{new}{p}", None) for p in paths]
+
+    before = [set(r.json()) for r in reads() if isinstance(r.json(), dict)]
+    counts = reg.conflict_prompt_counts(theirs())
+    done = rest(client, "POST", f"/api/registry/objects/{new}/retire", {})
+    assert done.status_code == 200 and done.json()["status"] == "retired"
+
+    for res in (done, *reads()):
+        assert res.status_code == 200
+        assert old not in res.text and MARK not in res.text and "via_retired" not in res.text
+    assert [set(r.json()) for r in reads() if isinstance(r.json(), dict)] == before
+    assert reg.conflict_prompt_counts(theirs()) == counts
+    assert rest(client, "GET", f"/api/registry/objects/{old}", None).status_code == 404
+    assert old not in {o["id"] for o in reg.search("teal", access=theirs())}
+    restored = reg.get_visible(old, mine())
+    assert (restored["status"], restored["scope_owner"]) == ("recorded", OWNER)
+
+
+def test_a_restored_personal_decision_comes_back_to_its_person_only(world):
+    """Both are the same person's, so nobody else can retire the override or see either."""
+    reg = world["reg"]
+    old, new = (put(reg, f"Cycle {n}", scope="personal")["id"] for n in "ab")
+    reg.supersede(new, old, PERSON, mine())
+    with pytest.raises(NotFound):
+        reg.retire(new, SECOND, theirs())
+    assert reg.get(old)["status"] == "superseded"
+    reg.retire(new, PERSON, mine())
+    assert reg.get(old)["status"] == "recorded"
+    with pytest.raises(NotFound):
+        reg.get_visible(old, theirs())
+
+
+@pytest.mark.parametrize("elsewhere", [True, False])
+def test_a_restored_personal_decision_is_not_queued_for_another_persons_computer(
+    world, monkeypatch, elsewhere
+):
+    reg = world["reg"]
+    old, new = (put(reg, f"Cycle {n}", scope="personal")["id"] for n in "ab")
+    reg.supersede(new, old, PERSON, mine())
+    woken = []
+    monkeypatch.setattr("mira.registry.service._wake_recheck", lambda: woken.append(1))
+    monkeypatch.setattr("mira.registry.service.background_judging_enabled", lambda judge: True)
+    monkeypatch.setattr("mira.registry.service.judges_on_workstation", lambda judge: elsewhere)
+    monkeypatch.setattr(reg, "judge", object())
+    reg.retire(new, PERSON, mine())
+    check = reg.get(old)["conflict_check"], reg.conflict_check_reason(old)
+    assert check == (("not_run", "personal") if elsewhere else ("pending", "queued"))
+    assert woken == ([] if elsewhere else [1])
+
+
+@pytest.mark.parametrize("replace", ["supersede", "correct"])
+def test_a_restored_decision_and_its_retired_override_cannot_be_split(world, replace):
+    """The restored decision's versions would tell its readers of a hidden override."""
+    reg = world["reg"]
+    old, new = (put(reg, f"Cycle {n}", scope="personal")["id"] for n in "ab")
+    getattr(reg, replace)(new, old, PERSON, mine())
+    reg.retire(new, PERSON, mine())
+    with pytest.raises(RegistryError, match="share that one first"):
+        reg.set_scope(old, "org", PERSON, mine())
+    for oid in (new, old):
+        assert reg.set_scope(oid, "org", PERSON, mine())["scope"] == "org"
+    with pytest.raises(RegistryError, match="is personal"):
+        reg.set_scope(new, "personal", PERSON, mine())
+
+
+def test_who_retired_an_override_does_not_change_its_audience_guard(world):
+    """The link says that a retirement ended it, whatever the person is called."""
+    reg = world["reg"]
+    person = Actor("human", "registry-migration", owner=OWNER)
+    old, new = (put(reg, f"Cycle {n}", scope="personal")["id"] for n in "ab")
+    reg.supersede(new, old, PERSON, mine())
+    reg.retire(new, person, context_for_actor(person))
+    with pytest.raises(RegistryError, match="share that one first"):
+        reg.set_scope(old, "org", PERSON, mine())
+
+
+def test_a_link_that_never_took_effect_does_not_limit_a_scope_change(world):
+    reg = world["reg"]
+    old, new = (put(reg, f"Cycle {n}", scope="personal")["id"] for n in "ab")
+    reg._add_rel(new, old, "supersedes", PERSON)
+    reg._set_rel_status(new, old, "supersedes", "withdrawn", "registry-migration")
+    assert reg.set_scope(old, "org", PERSON, mine())["scope"] == "org"
+
+
+def test_a_replacement_linked_while_a_retire_waits_is_restored(world, monkeypatch):
+    """The link is new since the retire read which decisions to lock."""
+    reg = world["reg"]
+    with another_server(reg) as other:
+        old, new = (put(reg, f"Cycle {n}", scope="personal")["id"] for n in "ab")
+        real, done, locked = reg._object_locks, [], []
+
+        @contextmanager
+        def locks(object_ids):
+            if not done:
+                done.append(other.supersede(new, old, PERSON, mine())["applied"])
+            locked.append(set(object_ids))
+            with real(object_ids):
+                yield
+
+        monkeypatch.setattr(reg, "_object_locks", locks)
+        reg.retire(new, PERSON, mine())
+        assert done == [True] and locked == [{new}, {old, new}]
+        assert [reg.get(i)["status"] for i in (old, new)] == ["recorded", "retired"]
 
 
 CHECKED = {"tested_revision": "abc", "method": "unit", "result": "pass"}

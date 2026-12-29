@@ -91,3 +91,7 @@ class StaleReviewError(ProviderError):
 class UnanchoredReviewError(ProviderError):
     """GitHub rejected a current-head review and it could not be posted with
     its findings in the body instead. A later pull request event may retry it."""
+
+
+class RepositoryMismatch(ProviderError):
+    """Another repository than the configured one has the name now."""

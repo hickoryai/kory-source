@@ -65,6 +65,9 @@ an owner, and a token that names nobody is refused.
   worker's or a requester's seat). There the check ends as `not_run` with reason
   `personal`. A judge that runs inside the service still checks it.
 - An import that updates the record keeps it Personal.
+- Retiring a decision that replaced it makes it apply again for its owner. The
+  person who retired that one, if they may not read it, is told nothing about it.
+  Its conflict check then follows the rule above.
 - Its pull request never says which pull request built its ticket, so it moves no
   other decision on that ticket.
 
@@ -80,12 +83,14 @@ A record that names a session id belongs to the person whose session it is.
 An admin who makes a decision Personal does not become its owner. The change is
 refused when no owner is known, or when the decision already replaced a shared
 one. A decision that a Personal one replaced can be shared only after that one.
+Both still hold after the replacement is retired, because the restored decision's
+history says that something replaced it.
 A Personal decision that becomes shared is checked for conflicts again, because
 decisions recorded meanwhile were not compared with it. Each change adds a
 `scope_changed` version to the decision's history.
 
-A scope change holds the locks of the decision and of every decision it replaced
-or that replaced it. Recording a replacement or evidence holds the locks of all
+A scope change, and a retirement, holds the locks of the decision and of every
+decision it replaced or that replaced it. Recording a replacement or evidence holds the locks of all
 the decisions it names. So does the owner-correction pass while it queues two
 decisions for an import worker, and the service again when the worker claims them.
 The worker gets only shared ones: the service reads their scope once more right before

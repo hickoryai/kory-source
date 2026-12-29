@@ -12,8 +12,9 @@ any other work:
   account can write.
 
 An answer, yes or no, is served from memory for ``FRESH_SECONDS``. When GitHub
-cannot answer, the last answer holds until it is ``STALE_SECONDS`` old. An
-error is never read as write access.
+cannot answer, the last answer holds until it is ``STALE_SECONDS`` old. When
+another repository has the configured name now, the answers about it are
+forgotten. An error is never read as write access.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from typing import Any, TypeVar
 
 from fastapi import WebSocket
 
+from mira.exceptions import RepositoryMismatch
 from mira.registry.access import context_for_actor, current_policy
 from mira.registry.model import Actor, Forbidden, GitHubCaller
 
@@ -87,6 +89,7 @@ class _Key:
 class _Answer:
     write: bool
     checked_at: float
+    replaced: int = 0  # how often its repository was seen replaced before the question
 
 
 @dataclass(frozen=True)
@@ -109,6 +112,7 @@ class WriteAccess:
         self._answers: dict[_Key, _Answer] = {}
         self._failed: dict[_Key, float] = {}
         self._running: dict[_Key, asyncio.Task[_Answer | None]] = {}
+        self._replaced: dict[tuple[str, str], int] = {}
 
     async def check(self, keys: Iterable[_Key], *, needed: bool) -> _Found:
         """The first of ``keys`` with write access, or whether all of them said no.
@@ -121,6 +125,7 @@ class WriteAccess:
         """
         unchecked = False
         ask = []
+        refused: list[tuple[_Key, _Answer]] = []
         for key in keys:
             known, answer = self._remembered(key)
             if not known:
@@ -129,6 +134,8 @@ class WriteAccess:
                 unchecked = True
             elif answer.write:
                 return _Found(key, answer)
+            else:
+                refused.append((key, answer))
         ask.reverse()  # asked from the end
         pending: dict[asyncio.Task[_Answer | None], _Key] = {}
         loop = asyncio.get_running_loop()
@@ -149,11 +156,14 @@ class WriteAccess:
                 return _Found(unchecked=True)
             for task in done:
                 key, answer = pending.pop(task), task.result()
-                if answer is None:
+                if answer is None or self._overtaken(key, answer):
                     unchecked = True
                 elif answer.write:
                     return _Found(key, answer)
-        return _Found(unchecked=unchecked)
+                else:
+                    refused.append((key, answer))
+        # Another call may have seen a repository replaced while this one waited.
+        return _Found(unchecked=unchecked or any(self._overtaken(*no) for no in refused))
 
     def _remembered(self, key: _Key) -> tuple[bool, _Answer | None]:
         """Whether GitHub need not be asked now, and the answer to use then.
@@ -175,6 +185,21 @@ class WriteAccess:
             return None
         return answer
 
+    def _forget(self, repository: tuple[str, str]) -> None:
+        """Drop every account's answer: GitHub says another repository has the name.
+
+        The answer of a lookup that is still running will not count either.
+        """
+        self._replaced[repository] = self._replaced.get(repository, 0) + 1
+        for key in [key for key in self._answers if key.repository == repository]:
+            del self._answers[key]
+
+    def _times_replaced(self, key: _Key) -> int:
+        return self._replaced.get(key.repository, 0)
+
+    def _overtaken(self, key: _Key, answer: _Answer) -> bool:
+        return answer.replaced != self._times_replaced(key)
+
     def _start(self, key: _Key) -> asyncio.Task[_Answer | None]:
         """The lookup for ``key`` that is running, or a new one."""
         task = self._running.get(key)
@@ -185,7 +210,7 @@ class WriteAccess:
 
     async def _refresh(self, key: _Key) -> _Answer | None:
         # Age counts from the question, so a slow reply is never kept too long.
-        started = self.clock()
+        started, replaced = self.clock(), self._times_replaced(key)
         try:
             # Another call may have asked while this one was waiting its turn.
             known, remembered = self._remembered(key)
@@ -193,14 +218,18 @@ class WriteAccess:
                 return remembered
             async with asyncio.timeout(LOOKUP_SECONDS):
                 write = await self._lookup(key)
+            if replaced != self._times_replaced(key):
+                return None  # not a failure, so the next call may ask at once
         except Exception as exc:
             logger.warning(
                 "GitHub write access lookup failed: %s: %s", type(exc).__name__, str(exc)[:200]
             )
+            if isinstance(exc, RepositoryMismatch):
+                self._forget(key.repository)
             _keep(self._failed, key, self.clock())
             return self._old(key)
         else:
-            answer = _Answer(write, started)
+            answer = _Answer(write, started, replaced)
             _keep(self._answers, key, answer)
             self._failed.pop(key, None)
             return answer
