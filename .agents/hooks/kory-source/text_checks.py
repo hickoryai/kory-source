@@ -1752,14 +1752,14 @@ def _keep_filing(payload: Payload, texts: list[Filed], hidden: str) -> None:
     with _open(payload.session) as session:
         kept = session.setdefault("filings", {})
         key, new = digest(payload.call), {"texts": rows, "hidden": bool(hidden)}
-        new |= {"calls": 1, "at": time.time()}
-        old = kept.pop(key, None)
-        if old and not payload.call_id and time.time() - old["at"] < _OVERLAP_SECONDS:
-            new["calls"] += old["calls"]
-            if old.get("mixed") or old["texts"] != new["texts"]:
-                # Without an id, nothing says which of two such calls has ended.
-                new |= {"texts": [], "hidden": True, "mixed": True}
-        kept[key] = new
+        old, now = kept.pop(key, None), time.time()
+        # Only a call without an id can share its key with another one that still runs.
+        shares = old and not payload.call_id
+        starts = [at for at in old["starts"] if now - at < _OVERLAP_SECONDS] if shares else []
+        if starts and (old.get("mixed") or old["texts"] != new["texts"]):
+            # Nothing says which of two such calls has ended.
+            new |= {"texts": [], "hidden": True, "mixed": True}
+        kept[key] = new | {"starts": [*starts, now]}
         for key in list(kept)[:-_KEPT_FILINGS]:
             del kept[key]  # Commands that never ran.
 
@@ -1771,8 +1771,10 @@ def _filing_note(payload: Payload, cwd: str) -> str | None:
         with _open(payload.session) as session:
             pending, key = session.get("filings", {}), digest(payload.call)
             if kept := pending.get(key):
-                kept["calls"] -= 1  # The entry stays for another call of the same command.
-                if not kept["calls"]:
+                # The entry stays for another call of the same command. The newest start goes, so
+                # that a call that never ran keeps its own older one and expires.
+                kept["starts"].pop()
+                if not kept["starts"]:
                     del pending[key]
     try:
         texts, hidden = filings(payload.command or "", payload.command_cwd or cwd)

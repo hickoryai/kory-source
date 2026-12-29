@@ -366,19 +366,29 @@ def test_two_calls_without_an_id_are_not_mixed_up(claude):
     assert claude.flagged(call) is None
 
 
+def age_filings(agent: Agent, minutes: int) -> None:
+    for state in (agent.home / ".local/state/kory-source-hooks").glob("*.json"):
+        data = json.loads(state.read_text())
+        for kept in data.get("filings", {}).values():
+            kept["starts"] = [at - minutes * 60 for at in kept["starts"]]
+        state.write_text(json.dumps(data))
+
+
 def test_a_call_that_never_ran_does_not_blur_a_much_later_one(claude):
     assert claude.denied(claude.post({"title": "one", "body": BODY})) is None
-    state = next(
-        file
-        for file in (claude.home / ".local/state/kory-source-hooks").glob("*.json")
-        if "filings" in file.read_text()
-    )
-    data = json.loads(state.read_text())
-    for kept in data["filings"].values():
-        kept["at"] -= 3600
-    state.write_text(json.dumps(data))
+    age_filings(claude, 60)
     told = claude.flagged(claude.post({"title": "two", "body": BODY}))
     assert "'two'" in told and "sends no id" not in told
+
+
+def test_a_call_that_never_ran_expires_while_its_command_repeats(claude):
+    assert claude.denied(claude.post({"title": "one", "body": BODY})) is None
+    assert "sends no id" in claude.flagged(claude.post({"title": "two", "body": BODY}))
+    age_filings(claude, 9)
+    assert "sends no id" in claude.flagged(claude.post({"title": "three", "body": BODY}))
+    age_filings(claude, 2)
+    told = claude.flagged(claude.post({"title": "four", "body": BODY}))
+    assert "'four'" in told and "sends no id" not in told
 
 
 def test_a_refused_call_leaves_no_mark_of_a_fault(claude):

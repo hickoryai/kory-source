@@ -1706,7 +1706,7 @@ def test_nested_loops_are_not_scanned_once_for_each_loop(saved_rules, tmp_path, 
             reads += 1
             return super().__getitem__(at)
 
-    monkeypatch.setattr(parser, "parse", lambda *given: Commands(parse(*given)))
+    monkeypatch.setattr(parser, "parse", lambda *given, **more: Commands(parse(*given, **more)))
     counts = []
     for depth in (20, 40, 80):
         reads = 0
