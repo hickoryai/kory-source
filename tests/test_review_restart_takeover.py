@@ -738,3 +738,57 @@ async def test_existing_tables_gain_the_run_id(store) -> None:
     assert upgraded.get(job.id).run_id == ""
     assert upgraded.requeue_unposted(job.id)
     assert _again(upgraded, job.id).run_id
+
+
+@pytest.mark.parametrize("claimed", [True, False])
+async def test_a_session_whose_close_a_worker_was_given_is_not_continued(
+    store, monkeypatch, claimed
+) -> None:
+    """The next run uses the answer, and its next turn goes through a new session."""
+    job = _running(store)
+    seat = _Worker(store)
+    async with _running_review(store, job, monkeypatch, _with_lookups) as first:
+        work = await seat.take()
+        await first.stop()
+    assert seat.answer(work, _lookup("a.py"))
+    # The stopped run also closed the session, as it does when the answer was
+    # delivered to it and not used yet.
+    with store._cursor() as cur:
+        cur.execute("UPDATE auto_review_requests SET state = 'running' WHERE id = ?", (job.id,))
+    close = store.create_work(
+        job.id,
+        prompt="",
+        model="",
+        timeout_seconds=60,
+        conversation_id=work.conversation_id,
+        close=True,
+        run_id=job.run_id,
+    )
+    if claimed:
+        assert store.claim_work(seat.name).id == close
+    again = _hand_over(store, job.id)
+    assert store.get_work(close).state == "expired"
+    async with _running_review(store, again, monkeypatch, _with_lookups) as second:
+        later = await seat.take()
+        assert (later.conversation_id != work.conversation_id) == claimed
+        assert ("<diff>" in later.prompt) == claimed
+        assert "RESULT-a.py" in later.prompt
+        assert seat.answer(later, json.dumps({"tool": "submit_review", "arguments": REVIEW}))
+        await seat.serve_closes(second.task)
+    assert store.get(job.id).state == "posted"
+    assert [call.id for call in _calls(store, job.id)] == [work.id, later.id]
+
+
+@pytest.mark.parametrize("answered", [True, False])
+async def test_a_run_drops_only_calls_of_its_own_review(store, answered) -> None:
+    mine, other = _running(store, number=7), _running(store, number=8)
+    if answered:
+        work_id = _answered_call(store, other)
+    else:
+        work_id = store.create_work(
+            other.id, prompt="p", model="auto", timeout_seconds=60, open_key="question"
+        )
+    before = store.open_calls(other.id)
+    assert store.drop_calls(mine.id, mine.run_id, [work_id])
+    assert store.open_calls(other.id) == before
+    assert store.get_work(work_id).state == ("answered" if answered else "pending")

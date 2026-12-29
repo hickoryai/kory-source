@@ -117,6 +117,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import math
 import os
 import time
 import uuid
@@ -267,6 +268,7 @@ class OpenCall:
     work_id: str
     conversation_id: str
     later_turn: bool  # its conversation already had an answered turn
+    closed: bool = False  # a worker was given a close of its session
 
 
 class SavedAnswers:
@@ -1496,6 +1498,10 @@ class KoryProvider:
                 logger.info("kept router turn failed (%s); reopening with the transcript", exc.code)
             else:
                 conv.sent, conv.last_reply = _snapshot(messages), _monotonic()
+                if taken is not None and taken.closed:
+                    # The answer is good. The next turn opens a new session, as after
+                    # an idle pause.
+                    conv.last_reply = -math.inf
                 return raw, usage, actual, prompt
         await self.end_agentic(messages)
         # The id carries the used reopen to a later run that takes the session over.

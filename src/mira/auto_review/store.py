@@ -2482,13 +2482,16 @@ class AutoReviewStore:
             )
             return [(str(key), str(text), str(model)) for key, text, model in cur.fetchall()]
 
-    def open_calls(self, request_id: str) -> tuple[list[tuple[str, str, str, bool]], list[str]]:
+    def open_calls(
+        self, request_id: str
+    ) -> tuple[list[tuple[str, str, str, bool, bool]], list[str]]:
         """What an interrupted run of this request asked and never used.
 
         First the calls to take over, oldest first: (key, work id, conversation
-        id, whether that conversation had an earlier turn). A worker still
-        answers each one, or its answer came after the run ended. Then the keys
-        of the calls that nobody answers any more, which ``claim_next`` closed.
+        id, whether that conversation had an earlier turn, whether a worker was
+        given a close of it). A worker still answers each one, or its answer came
+        after the run ended. Then the keys of the calls that nobody answers any
+        more, which ``claim_next`` closed.
         """
         with self._cursor() as cur:
             cur.execute(
@@ -2498,12 +2501,21 @@ class AutoReviewStore:
                 (request_id,),
             )
             rows = [tuple(str(value) for value in row) for row in cur.fetchall()]
-        live: list[tuple[str, str, str, bool]] = []
+            # A worker acts on a close it was given, also after the row has expired.
+            cur.execute(
+                "SELECT DISTINCT conversation_id FROM auto_review_work "
+                "WHERE request_id = ? AND close = 1 AND claim_id <> ''",
+                (request_id,),
+            )
+            closed = {str(row[0]) for row in cur.fetchall()}
+        live: list[tuple[str, str, str, bool, bool]] = []
         lost: list[str] = []
         answered: set[str] = set()  # conversations with an answered turn so far
         for key, work_id, conversation, state in rows:
             if key and state in ("pending", "answered"):
-                live.append((key, work_id, conversation, conversation in answered))
+                live.append(
+                    (key, work_id, conversation, conversation in answered, conversation in closed)
+                )
             elif key and state in ("expired", "failed"):
                 lost.append(key)
             if conversation and state == "answered":
@@ -2532,12 +2544,15 @@ class AutoReviewStore:
         a newer run has it, the calls stay, because that run can need them.
         """
         with self._cursor() as cur:
-            for work_id in sorted(work_ids):
-                self._lock_call(cur, work_id)
+            owned = [
+                work_id
+                for work_id in sorted(work_ids)
+                if self._lock_call(cur, work_id) == request_id
+            ]
             state, newest = self._lock_run(cur, request_id)
             if newest != run_id or state == "queued":
                 return False
-            for work_id in work_ids:
+            for work_id in owned:
                 cur.execute(
                     "UPDATE auto_review_work SET state = 'expired' "
                     "WHERE id = ? AND state = 'pending'",
