@@ -117,7 +117,7 @@ no write routes for them. Proof and measured values are sent in: see
 | Tool | Does |
 |---|---|
 | `get_roadmap` | Lists roadmaps, or one roadmap's needs, initiatives and milestones with their versions. |
-| `get_roadmap_decision_contexts` | For a list of tickets: the roadmap layers above each one's item, and what waits on it. |
+| `get_roadmap_decision_contexts` | For a list of tickets: the roadmap layers above each one's item, and what waits on it. At most 100 tickets in one call. |
 | `get_roadmap_milestone` | One milestone, with its version and history. |
 | `get_work_packet` | One item's eight parts, with versions and history. |
 | `set_roadmap_owner` | Assigns or clears an owner or sponsor. |
@@ -287,7 +287,7 @@ sessions are those the Agents page shows.
 | `/{key}/items/{item}/packet` | The eight work packet parts. |
 | `/{key}/calendar?start=&end=` | Items and milestones in a range. |
 | `/{key}/decisions/{ticket}/context` | The layers above a decision's ticket, and what waits on that work. Empty when no item counts the ticket. |
-| `/{key}/decision-contexts?ticket=&ticket=` | The same for several tickets in one read, keyed by ticket. |
+| `/{key}/decision-contexts?ticket=&ticket=` | The same for up to 100 tickets in one read, keyed by ticket. More are refused with status 400. |
 | `/{key}/graph?milestone=` | Deliverables, needs, critical path. |
 | `/{key}/team` | People, their initiatives, workstations and sessions. |
 | `/{key}/people/{person}` | One person's section. |

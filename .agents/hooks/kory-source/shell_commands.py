@@ -95,6 +95,9 @@ class Command:
         self.output: list[str] = []  # The one of them that takes standard output, if any.
         self.onto_file: dict[str, str] = {}  # Its descriptors that write to a file.
         self.stdin = ""
+        self.typed = ""  # The operator that last set its standard input.
+        self.mixed = False  # ``stdin`` is the text of another redirect than that one.
+        self.assigns = False  # It sets a variable, for itself or for what follows.
         # The operators around it, the subshells it is in, and the one before the innermost.
         self.before = self.after = self.outer = ""
         self.group: tuple[int, ...] = ()
@@ -168,7 +171,7 @@ class _Reader:
         self.done: list[Command] = []
         self.now = Command()
         self.command_start = 0  # Includes substitutions parsed before the command ends.
-        self.heredocs: list[tuple[str, Command]] = []
+        self.heredocs: list[tuple[str, Command, bool]] = []
         self.group: tuple[int, ...] = ()
         self.groups = self.blocks = 0
         self.number = ""  # Written before a redirect, as the 2 of ``2>file``.
@@ -360,6 +363,7 @@ class _Reader:
         while words and (found := _ASSIGN.fullmatch(words[0])):
             if len(words) == 1 or words[1:2] and _ASSIGN.fullmatch(words[1]):
                 self.names[found.group(1)] = found.group(2)
+            last.assigns = True
             words.pop(0)
         if words[:1] == ["export"]:
             for word in words[1:]:
@@ -405,7 +409,7 @@ class _Reader:
 
     def skip_heredocs(self) -> None:
         """Called just after a newline: take the bodies of the heredocs before it."""
-        for mark, command in self.heredocs:
+        for mark, command, feeds in self.heredocs:
             lines = []
             while self.at < len(self.text):
                 stop = self.text.find("\n", self.at)
@@ -415,8 +419,13 @@ class _Reader:
                 if line.strip("\t") == mark:
                     break
                 lines.append(line)
-            command.stdin = "\n".join(lines)
+            self.feed(command, "\n".join(lines), feeds and command.typed != "<<<")
         self.heredocs = []
+
+    def feed(self, command: Command, text: str, feeds: bool) -> None:
+        """Keep the text of a redirect. One for another descriptor hides no standard input."""
+        if feeds or command.typed not in ("<<", "<<-", "<<<"):
+            command.stdin, command.mixed = text, not feeds
 
     def expand(self) -> str:
         """The value of the ``$`` expansion or backquote at the cursor."""
@@ -531,6 +540,8 @@ class _Reader:
         if op.startswith("<") or number and not number.strip("0"):
             named = "}" if self.text[max(self.at - 1, 0)] == "}" else ""  # As in ``{name}<file``.
             self.now.inputs.append(named + number + op)
+        if number.isdecimal():
+            number = str(int(number)) if len(number) < 10 else number  # ``00`` is ``0``.
         self.at += len(op)
         self.blanks()
         target = self.word() if self.at < len(self.text) else ""
@@ -542,10 +553,13 @@ class _Reader:
             if number in ("", "0"):
                 self.now.source = object()  # Its input is not the pipe before it.
                 self.now.input = file
+        feeds = number == "0" or not number and "<" in op
+        if feeds:
+            self.now.typed = op
         if op in ("<<", "<<-"):
-            self.heredocs.append((target, self.now))
+            self.heredocs.append((target, self.now, feeds))
         elif op == "<<<":
-            self.now.stdin = target
+            self.feed(self.now, target, feeds)
         elif op.startswith(("&>", ">")):
             files = self.now.onto_file
             if not target or op == ">&" and re.fullmatch(r"\d*-?", target):
@@ -790,6 +804,8 @@ class Run:
     def __init__(self, words: list[str], stdin: str, folder: str, settled: bool, quoted: bool):
         self.words, self.stdin, self.folder = words, stdin, folder
         self.settled, self.quoted = settled, quoted
+        self.repeats = False  # It is in a loop, a function or another block, or under ``xargs``.
+        self.typed, self.mixed = "", False  # As in ``Command``.
 
     def file(self, path: str) -> str:
         """The text of ``path`` as this command will read it."""
@@ -809,8 +825,12 @@ class Run:
             raise Unreadable(f"the file {path} cannot be read ({type(exc).__name__})") from None
 
     def stdin_text(self) -> str:
-        # The shell fills in a heredoc only when its mark has no quotes.
-        filled = UNKNOWN in self.stdin or not self.quoted and re.search(r"[$`]", self.stdin)
+        if self.mixed or self.stdin and self.typed not in ("<<", "<<-", "<<<"):
+            raise Unreadable("another redirect takes the place of its input")
+        # The shell fills in a heredoc only when its mark has no quotes. It takes out a backslash
+        # before another one, or before the end of a line, too.
+        special = r"[$`]" if self.typed == "<<<" else r"[$`]|\\[\\\n]"
+        filled = UNKNOWN in self.stdin or not self.quoted and re.search(special, self.stdin)
         if not self.stdin or filled:
             raise Unreadable("its input comes from another command or is built by the shell")
         return self.stdin
@@ -898,6 +918,8 @@ def runs(text: str, cwd: str, depth: int = 0) -> list[Run]:
         if not words:
             continue
         name = os.path.basename(words[0])
+        around = command.words[: len(command.words) - len(words)]
+        repeats = command.in_block or any(os.path.basename(word) == "xargs" for word in around)
         if name in _MOVES:
             folders.move(command, words)
         elif name in SHELLS | {"eval"} and depth < 4:
@@ -906,9 +928,12 @@ def runs(text: str, cwd: str, depth: int = 0) -> list[Run]:
             inner = runs(" ".join(words[1:]) if name == "eval" else script, inside, depth + 1)
             for run in inner:
                 run.settled = run.settled and settled
+                run.repeats = run.repeats or repeats
             found += inner
         else:
             found.append(Run(words, command.stdin, inside, settled, quoted))
+            found[-1].repeats = repeats
+            found[-1].typed, found[-1].mixed = command.typed, command.mixed
         writes = name == "curl" and any(re.match(r"-[a-zA-Z]*[oO]|--(?:out|rem)", w) for w in words)
         settled = settled and (name in _READERS or name == "curl" and not writes)
     return found

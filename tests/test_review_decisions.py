@@ -475,6 +475,21 @@ def printer_cases() -> list[tuple[str, list[dict[str, Any]]]]:
             ],
         ),
         (
+            "only a major extrapolation prints",
+            [
+                review(
+                    [
+                        {
+                            "verdict": "extrapolates",
+                            "behavior": f"Adds {size}.",
+                            "major_change": size,
+                        }
+                        for size in ("service", "none", " none ", "other", "")
+                    ]
+                )
+            ],
+        ),
+        (
             "extrapolation blocks when decision_changes is false",
             [
                 review(

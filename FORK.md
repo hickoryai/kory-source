@@ -1077,10 +1077,13 @@ person asked for. The exceptions are below.
   check the operator listed in `human_decision_checks` stops work. Migration 055 keeps outcomes and answers.
 - `src/mira/registry/text_checks.py`: an optional report on at most the 24 closest
   decisions. A conflict that screening makes a note is no retained finding.
-- `.agents/hooks/kory-source/`: only the guard on the installed files refuses, in both
-  positions of the switch. The other hooks write to `notes.jsonl`.
+- `.agents/hooks/kory-source/`: the guard on the installed files and the one on `gh` body files
+  refuse in both positions of the switch. With `off`, the other hooks only write to `notes.jsonl`.
+  With the switch on, `text_checks.py` also refuses a plan, a ticket or a coordinator's message to
+  a worker while its check has a finding. A message with a gap goes on, with a note and a log
+  line. Tests: `tests/test_shared_worker_messages.py` (new).
 - `src/mira/registry/review_decisions.py` and both copies of `decisions-summary.mjs`:
-  only a stopping row is a Blocker. New behavior nobody asked for is a note, and a conflict
+  only a stopping row is a Blocker. A major change nobody asked for is a note, a smaller addition is nothing, and a conflict
   that is not real or not large does not print. One line says when a conflict was not screened. `core/attention.py` makes a finding whose
   point is a missing decision a note too. Prompts, rules and skills tell the agent to record
   its assumption and go on.
@@ -1423,6 +1426,8 @@ A child of a linked ticket counts on that item.
 
 - `src/mira/registry/roadmap_tools.py`: `get_roadmap_decision_contexts`, a read
   that calls `roadmap_read.decision_contexts`, as the route does.
+- `src/mira/registry/roadmap_read.py`: `MAX_CONTEXT_TICKETS`, the most ticket ids
+  one call of the tool or the route may name.
 
 No upstream file changes.
 

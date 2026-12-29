@@ -50,7 +50,8 @@ TOOLS = [
         "What each ticket's decision is part of on a roadmap, by ticket id: steps, from the "
         "company initiative down to the item that counts the ticket; sets_free, the unshipped "
         "items that wait on that item, soonest first; and more, how many wait behind those. "
-        "A ticket that no item counts, or that you may not read, has no steps.",
+        "A ticket that no item counts, or that you may not read, has no steps. "
+        f"At most {rr.MAX_CONTEXT_TICKETS} ticket ids in one call; a longer list is refused.",
         {"roadmap": _STR, "tickets": {"type": "array", "items": _STR}},
         ["roadmap", "tickets"],
     ),
@@ -252,6 +253,7 @@ def call_tool(reg: Any, name: str, args: dict, actor: Actor, access: AccessConte
         tickets = args.get("tickets")
         if not isinstance(tickets, list) or not all(isinstance(t, str) for t in tickets):
             raise RegistryError("tickets must be a list of ticket ids")
+        rr.check_context_tickets(tickets)
     with reg.work_reader() as reader, reader.db.transaction(snapshot=True):
         if name == "get_roadmap" and not args.get("roadmap"):
             return {"roadmaps": rr.list_roadmaps(reader.db, reg.clock(), access)}

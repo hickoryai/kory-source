@@ -8,14 +8,22 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **A decision check of each message to a worker.** With the decision checks on, the shared
+  hooks refuse a coordinator's message in which a check of its exact text found a conflict. A
+  missing or unfinished check never delays a message: it goes out, with a note to the agent and a
+  log line. The exact ship and plan approval commands need none. See `docs/decision-checks-on.md`.
 - **One switch for all decision checks, on by default.** The server, the shared hooks and the
   review printer hold work for each real, large conflict that nobody settled: a plan or ticket whose
   check found one, a plan report without its true `Plan check:` line, Blockers for
-  contradictions and for behavior nobody asked for, and blocked pushes. A small conflict is a
+  contradictions and for major changes nobody asked for, and blocked pushes. A small conflict is a
   note, and a check that is down or did not finish lets the work go on. With `KORY_SOURCE_DECISION_CHECKS=off` they leave
   notes, except for rules on production data approval, access control or
   secrets, explicit prohibitions of the exact action, and checks the operator listed in
   `human_decision_checks`. See `docs/decision-checks-on.md`.
+- **One read for the planning graph.** `GET /api/registry/plan/graph` returns tickets,
+  epics, map jobs, roadmap items and each ticket's decisions in one answer. A window
+  (30, 90, 365 days or all; 90 by default) leaves old finished tickets out, and each
+  group counts them. See `docs/plan-graph.md`.
 - **The ticket dispatcher's GitHub token is set in Settings.** An administrator can set
   or replace it there, and it takes effect without a redeploy. It is stored encrypted, like
   the Jev key (migration 054), and never shown. `KORY_SOURCE_TICKET_GITHUB_TOKEN` is used
@@ -49,6 +57,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ticket, from the company initiative down to the item that counts it, and the unshipped
   items that need that item. `/{key}/decision-contexts` answers several tickets in one
   request. No page shows it yet.
+- **One call for roadmap context names at most 100 tickets.** `get_roadmap_decision_contexts`
+  and `GET /api/registry/roadmaps/{key}/decision-contexts` refuse a longer list and name
+  the limit. No ticket is dropped.
 - **Decision checks fail open.** The shared hook refuses a plan or a ticket
   only while its check has a finding. A plan report still needs a true `Plan check:` line,
   and `not checked` with a reason is one. A missing, unfinished or failed check no longer holds
@@ -301,13 +312,23 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **An opinion-only review round no longer costs a wait or a push.** After the first
+  reviewed version of a pull request, the shared `ship-pr` and `finalize-pr` skills tell the
+  agent to fix a real opinion Blocker and to answer every other opinion finding in one line.
+  Every head still gets both reviews, and the gate still decides the merge.
+- **Only a major change nobody asked for is a finding in a review.** "New behavior nobody
+  asked for" is now raised only for a major change far beyond the request, such as a new
+  service, pipeline, scheduled job, data store or credential. A smaller addition is no
+  finding and no note. The review names what makes a change major, and a change whose size
+  it does not name still counts. A change of any size that goes against a recorded
+  decision is checked as before. The finding's title, text and id are unchanged.
 - **With the decision checks switched off, they hold up no asked-for work.** Filing a ticket, offering
   `Create EPIC` and reporting a plan need no check. Of the shared hooks only the guard on the
   installed files refuses, as before; the others leave a note in `notes.jsonl`. The `Not checked` question, the `Plan check:` line and
   the refusals that could follow the owner's pick are off. With the checks on, which is the default, only
   a conflict that a check found holds a text. `check_text_decisions` is an
   optional report on at most the 24 closest decisions, and says how many it left out.
-  In a review, a detail that no recorded decision covers and behavior nobody asked for are notes
+  In a review, a detail that no recorded decision covers and a major change nobody asked for are notes
   that tell the agent to record its assumption and go on, and the review model cannot mark a
   finding as needing a person's decision. With the checks on, `check_text_decisions` compares
   every relevant decision that fits its one prompt, both are Blockers, and the model can mark such a finding.
@@ -318,6 +339,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `supersede`; `defer` leaves it in force. With them off, an answer to the same words settles it, also
   `defer`, and only a rule on production data approval, access control or secrets, or an explicit
   prohibition of the exact action, stops work or a merge. Migration 055.
+- **A save slows the searches beside it less on PostgreSQL.** Each save ranks people's
+  decisions by shared words, for the area check and for its conflict check. That ranking
+  read most of the word index in three processes and compiled the statement each time. It
+  now counts inside each of those decisions, in one process and without compiling. The
+  same decisions are found, in the same order. More area checks finish inside their
+  unchanged two-second limit. See `docs/decision-search.md`.
 - **The bundled agent CLI is kept in this repository.** `kory` and its resource
   helper are one Linux x86-64 executable from a Kory App release, stored in
   `bundled/kory` with its version, source commit, sizes and checksums. The image
@@ -380,6 +407,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The scope part of a ticket or plan check reads a long request history to the end.** It
+  used to end as `not_run` with `request_truncated` when the owner's records on the ticket
+  and those above it did not fit in three replies. The rest now comes in more parts of the
+  same prompt. They are read in parallel and take one answer. See `docs/source-questions.md`.
+- **A check whose citations were already judged can finish.** `complete_text_decision_check`
+  refused every answer with `invalid or missing argument 'sentences'` when an earlier check
+  of the same text had its citations on record.
 - **The shared command guard keeps both outcomes of a redirect that can fail.** The shell
   does not run a `break`, a `continue` or a whole `{ }`, `if` or loop block when its
   redirect fails, and the commands after it do run. The guard now reads them too. It also

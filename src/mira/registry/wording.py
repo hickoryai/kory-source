@@ -42,7 +42,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from mira.registry import tables as _tables
 from mira.registry.answer_copy import SharedRow
@@ -194,47 +194,188 @@ def scrub(text: str, hidden: Iterable[str] = (), index: Grams | HandRuns | None 
     return _mask(text, _hidden_spans(text, hidden, index))
 
 
-# ``hide_quoted`` finds each passage by its opening mark, then the first mark that
-# closes it. An apostrophe opens nothing after a letter and closes nothing before one
-# ("don't"). After an "s" it closes nothing when the passage goes on to a later closing
-# mark ("the dogs' bowl"). An escaped mark closes only a passage an escaped mark opened.
-_OPENING = re.compile(r"""\\?"|“|‘|(?<![\w\\])\\?'""")
-_PLURAL = r"(?!(?<=s{0})(?:[^{0}]|(?<=\w){0}(?=\w))*[^\s{0}]{0}(?!\w))"
-_CLOSING = {
-    '"': re.compile(r'(?<!\\)"'),
-    '\\"': re.compile(r'"'),
-    "“": re.compile("”"),
-    "‘": re.compile(r"’(?!\w)" + _PLURAL.format("’")),
-    "'": re.compile(r"(?<!\\)'(?!\w)" + _PLURAL.format("'")),
-    "\\'": re.compile(r"'(?!\w)"),
-}
+# ``hide_quoted`` pairs the marks like brackets. The characters around a straight mark
+# say whether it opens or closes. An apostrophe inside a word ("don't") does neither.
+_MARK = re.compile(r"""(?P<slashes>(?<!\\)\\+)?(?P<mark>["'“”‘’])""")
+# Scripts that put no space around a quotation: Thai to Myanmar, Khmer, and Chinese,
+# Japanese and Korean with their later blocks. An apostrophe stands next to other letters.
+_UNSPACED_CHAR = re.compile(
+    r"[\u0e00-\u0eff\u1000-\u11ff\u1780-\u17ff\u3001-\ua4cf\uac00-\ud7ff\uf900-\ufaff"
+    r"\uff66-\uffdc\U0001aff0-\U0001b2ff\U00020000-\U0003ffff]"
+)
+# An apostrophe that may stand for left-out letters: '90s, rock 'n' roll.
+_SHORTENED = re.compile(r"(?:\d\ds?|n|em|til|tis|twas)\b", re.I)
 # A block quote runs to the next blank line: Markdown also quotes the lines after a
 # ``>`` line that have no ``>`` themselves.
 _WHOLE_BLOCKQUOTE = re.compile(r"^[ \t]*>[^\n]*(?:\n[ \t]*\S[^\n]*)*", re.M)
+
+
+class _Mark(NamedTuple):
+    start: int
+    end: int
+    char: str  # the same for both ends of a passage
+    escaped: bool
+    role: str  # "open", "close", or "either"
+    apart: bool  # as a closing mark, may be a possessive, inches or feet instead
+    vague: bool  # as either end, may be something else
+    block: int  # the block quote it is in, or -1
+
+
+def _is_word(char: str) -> bool:
+    return char.isalnum() or char == "_"
+
+
+def _quote_marks(text: str, blocks: Spans) -> list[_Mark]:
+    out = []
+    run = 0  # the end of the punctuation after the mark
+    block = 0
+    for match in _MARK.finditer(text):
+        char, at = match["mark"], match.start("mark")
+        # An even run of backslashes is written text. An odd one escapes the mark.
+        escaped = len(match["slashes"] or "") % 2 == 1
+        before = text[match.start() - 1 : match.start()]
+        after = text[at + 1 : at + 2]
+        run = max(run, at + 1)
+        while run < len(text) and not _is_word(text[run]) and not text[run].isspace():
+            run += 1
+        unspaced = bool(_UNSPACED_CHAR.match(before) or _UNSPACED_CHAR.match(after))
+        role = _role(char, before, after, unspaced, _is_word(text[run : run + 1]))
+        short = char in "'‘’" and bool(_SHORTENED.match(text, at + 1))
+        # It may be an apostrophe ("'bout"), unless the word after it cannot start with one.
+        leading = (
+            char == "’"
+            and _is_word(after)
+            and not _is_word(before)
+            and not _UNSPACED_CHAR.match(after)
+        )
+        if leading and short and (not before or before in "([{<" or before.isspace()):
+            continue
+        if not role:
+            continue
+        while block < len(blocks) and blocks[block][1] <= at:
+            block += 1
+        apart = role != "open" and (
+            leading
+            or (char != '"' and before in ("s", "S"))
+            or (char in "\"'" and before.isdigit())
+        )
+        vague = short if role == "open" else apart or role == "either"
+        inside = block < len(blocks) and blocks[block][0] <= at
+        name = {"”": "“", "’": "‘"}.get(char, char)
+        out.append(
+            _Mark(at - escaped, at + 1, name, escaped, role, apart, vague, block if inside else -1)
+        )
+    return out
+
+
+def _role(char: str, before: str, after: str, unspaced: bool, word_follows: bool) -> str:
+    """What the characters around a mark say it does. Empty for an apostrophe in a word."""
+    if char in "“‘":
+        return "open"
+    if char == "”":
+        return "close"
+    if _is_word(before) and _is_word(after):
+        if char != '"' and not unspaced:
+            return ""
+        if char == "’":
+            return "close"
+        return "either"
+    if char == "’":
+        return "close"
+    space_before, space_after = not before or before.isspace(), not after or after.isspace()
+    if not before or (not space_after and (before in "([{<" or (space_before and word_follows))):
+        return "open"
+    if _is_word(before) and (space_after or not unspaced):
+        return "close"
+    if before in ")]}>" and not _is_word(after):
+        return "close"
+    return "either"
+
+
+class _Pairs(NamedTuple):
+    spans: Spans
+    doubtful: list[_Mark]  # opening marks of passages that may go on after their end
+    left: list[_Mark]  # marks that may close a passage, but close none
+
+
+def _clean_pairs(marks: list[_Mark]) -> _Pairs | None:
+    """The passages ``marks`` delimit, or None when they can be paired in another way."""
+    spans: Spans = []
+    doubtful: list[_Mark] = []
+    left: list[_Mark] = []
+    unclosed: list[_Mark] = []
+    vague = False  # a passage may have gone on after the mark that closed it
+    for mark in marks:
+        if mark.role == "open" or (mark.role == "either" and not unclosed):
+            if vague and (mark.vague or mark.role == "either"):
+                return None
+            unclosed.append(mark)
+        elif unclosed:
+            opening = unclosed.pop()
+            if opening.block != mark.block:
+                return None
+            if mark.vague:
+                vague = True
+                doubtful.append(unclosed[0] if unclosed else opening)
+            if not unclosed:
+                spans.append((opening.start, mark.end))
+        elif vague or not (mark.apart or (not spans and mark.char != '"')):
+            return None
+        else:
+            left.append(mark)
+    if unclosed and (len(unclosed) > 1 or unclosed[0] != marks[-1] or marks[-1].role != "open"):
+        return None
+    return _Pairs(spans, doubtful, left)
+
+
+def _whole_reach(marks: list[_Mark], closing: list[_Mark]) -> Spans:
+    """One span from the first of ``marks`` that may open a passage to the last that may close it."""
+    first = next((m for m in marks if m.role != "close" or not m.apart), None)
+    if first is None:
+        return []
+    # A straight mark before a word may still close, unless it stands for left-out letters.
+    ends = [
+        m.end
+        for m in closing
+        if m.start > first.start and (m.role != "open" or not (m.vague or m.char in "“‘"))
+    ]
+    return [(first.start, max(ends))] if ends else []
 
 
 def hide_quoted(text: str) -> str:
     """``text`` with every quoted passage replaced by ``HIDDEN``, however short.
 
     For public text with no known words to compare it to, where ``scrub`` would
-    leave a quotation of fewer than ``MIN_WORDS`` words.
+    leave a quotation of fewer than ``MIN_WORDS`` words. Marks that pair in one way hide
+    just what they quote. Otherwise all from the first to the last mark of that kind is
+    hidden, as any of it could be part of a quotation.
     """
-    text = _WHOLE_BLOCKQUOTE.sub(HIDDEN, text)
-    spans: Spans = []
-    unclosed: set[str] = set()  # nothing later closes these, so do not look again
-    at = 0
-    while opening := _OPENING.search(text, at):
-        at = opening.end()
-        mark = opening.group()
-        if mark in unclosed:
+    blocks = [match.span() for match in _WHOLE_BLOCKQUOTE.finditer(text)]
+    spans = list(blocks)
+    marks = _quote_marks(text, blocks)
+    for char in {m.char for m in marks}:
+        plain = [m for m in marks if m.char == char and not m.escaped]
+        escaped = [m for m in marks if m.char == char and m.escaped]
+        plain_pairs, escaped_pairs = _clean_pairs(plain), _clean_pairs(escaped)
+        if plain_pairs is None:
+            spans += _whole_reach(plain, plain)
+            loose = [m for m in plain if m.role != "open"]
+        else:
+            spans += plain_pairs.spans
+            loose = plain_pairs.left
+        if escaped_pairs is None:
+            spans += _whole_reach(escaped, escaped + plain)
             continue
-        closing = _CLOSING[mark].search(text, at)
-        if closing is None:
-            unclosed.add(mark)
-            continue
-        at = closing.end()
-        spans.append((opening.start(), at))
-    return _mask(text, spans)
+        spans += escaped_pairs.spans
+        # A plain mark after it may close an escaped passage that has no sure end,
+        doubtful = escaped_pairs.doubtful[:1]
+        if doubtful and loose and loose[-1].start > doubtful[0].start:
+            spans += _whole_reach(doubtful, escaped + plain)
+        # or one that no escaped mark closes.
+        spans += _whole_reach(escaped_pairs.left, plain)
+        if escaped and escaped[-1].role == "open":
+            spans += _whole_reach(escaped[-1:], plain)
+    return _mask(text, _merged(spans))
 
 
 Spans = list[tuple[int, int]]
