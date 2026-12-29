@@ -390,9 +390,6 @@ if not (index and statistics):
 print("ready")
 ```
 
-Both sides of a comparison need the same preparation. Times from databases without it can
-be compared with each other, but not with a time limit.
-
 ## Jev records
 
 With [Jev](../FORK.md#optional-jev-decision-screening) on, a search that Jev
