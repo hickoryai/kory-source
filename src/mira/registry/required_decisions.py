@@ -539,13 +539,16 @@ def record_refusal(record: dict[str, Any] | None) -> str:
 STILL_OPEN = "Still open:"
 
 
-_NOTHING_OPEN = {"", "none", "nothing", "n/a", "empty"}
+_NOTHING_OPEN = {"none", "nothing", "n/a", "empty"}
 
 
 def leaves_nothing_open(row: dict[str, Any]) -> bool:
     """True only when the judgment's own words, before any cleaning, name no open part."""
     part = row.get("open_part")
-    return isinstance(part, str) and part.strip().lower().removesuffix(".") in _NOTHING_OPEN
+    if not isinstance(part, str):
+        return False
+    part = part.strip().lower()
+    return not part or part.removesuffix(".") in _NOTHING_OPEN
 
 
 def open_part_of(row: dict[str, Any]) -> str:

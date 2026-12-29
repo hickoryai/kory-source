@@ -166,13 +166,14 @@ _DECIDES = {
 
 
 def submit_review_tool() -> dict[str, Any]:
-    """The review tool. ``decision_required`` is offered only while the decision checks are on."""
+    """The review tool. Decision flags are offered only while the decision checks are on."""
     if not decision_checks.on():
         return SUBMIT_REVIEW_TOOL
     tool = deepcopy(SUBMIT_REVIEW_TOOL)
     fields = tool["function"]["parameters"]["properties"]["comments"]["items"]["properties"]
     for name, text in _DECIDES.items():
         fields[name]["description"] = text
+    fields["category"]["enum"].append("uncovered-choice")
     fields["decision_required"] = {
         "type": "boolean",
         "description": (
@@ -184,10 +185,10 @@ def submit_review_tool() -> dict[str, Any]:
     fields["decision_missing"] = {
         "type": "boolean",
         "description": (
-            "True when the only reason for this finding is that no recorded decision covers the "
-            "point. Leave decision_required false then. The finding is a Warning. Leave this "
-            "false for a defect, when the change goes against a recorded decision, and for a "
-            "major change nobody asked for."
+            "True only with category uncovered-choice, when the only reason for this finding is "
+            "that no recorded decision covers the point. Leave decision_required false then. "
+            "The finding is a Warning. Leave this false for a defect, when the change goes "
+            "against a recorded decision, and for a major change nobody asked for."
         ),
     }
     return tool

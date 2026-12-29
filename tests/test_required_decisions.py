@@ -1035,6 +1035,11 @@ def test_a_judgment_that_does_not_say_what_is_open_is_refused(extra: dict) -> No
     assert "whether anything stays open" in rd.verdict_refusal(payload, DECISION, STATEMENT)
 
 
+def test_a_judgment_with_only_a_period_in_its_open_part_is_refused() -> None:
+    payload = {"registry": "ok", "rows": [{**_approved(), "open_part": "."}]}
+    assert "did not judge" in rd.verdict_refusal(payload, DECISION, STATEMENT)
+
+
 @pytest.mark.parametrize(
     "part",
     ["Contradicts a human decision", "**Contradicts a human decision**", "@someone", "FYI:"],
@@ -1080,6 +1085,7 @@ def _parsed(*, options: dict[str, bool] | None = None, **fields: Any) -> ReviewC
         "path": "app/export.py",
         "line": 12,
         "severity": "blocker",
+        "category": "uncovered-choice",
         "title": "Choose the export order",
         "body": "Choose the order that serves the stated goal and record it.",
         "confidence": 0.9,
@@ -1121,6 +1127,17 @@ def test_with_the_checks_off_a_missing_decision_is_a_note(
     assert _parsed(decision_missing=True, category="bug").severity == Severity.BLOCKER
     kept = _parsed(decision_missing=True, options={"undecided_as_note": False})
     assert kept.severity == Severity.BLOCKER
+
+
+@pytest.mark.parametrize("checks", ["on", "off"])
+@pytest.mark.parametrize("category", ["configuration", "performance", "other"])
+def test_the_missing_mark_requires_the_uncovered_choice_category(
+    monkeypatch: pytest.MonkeyPatch, checks: str, category: str
+) -> None:
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", checks)
+    comment = _parsed(decision_missing=True, category=category)
+    [[posted], _issues] = attention_as_notes([comment], [])
+    assert posted.severity == Severity.BLOCKER
 
 
 @pytest.mark.usefixtures("_checks_on")
@@ -1972,11 +1989,14 @@ def test_a_missing_ruling_is_a_warning_in_every_reviewer_text(
     monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
     template = _get_template_env().get_template("review.jinja2").render()
     assert "set `decision_missing` to true" in template
+    assert "category `uncovered-choice`" in template
     [blocks] = [line for line in template.splitlines() if "set `decision_required` to true" in line]
     assert "is missing" not in blocks and "a ruling the change departs from" in blocks
     comments = submit_review_tool()["function"]["parameters"]["properties"]["comments"]
     props = comments["items"]["properties"]
     assert "is a Warning" in props["decision_missing"]["description"]
+    assert "uncovered-choice" in props["category"]["enum"]
+    assert "only with category uncovered-choice" in props["decision_missing"]["description"]
     assert "missing" not in props["decision_required"]["description"]
     # A major change nobody asked for is another reason, so the mark is not for it.
     assert "or for a major change nobody asked for" in template
