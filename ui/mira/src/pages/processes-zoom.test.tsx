@@ -149,8 +149,8 @@ const WORK = {
   decisions: [{ id: "dec_example", title: "Buy rye from one mill" }],
 } as unknown as WorkView
 
-async function mount(url = "/map?show=zoom") {
-  vi.spyOn(planGraphApi, "graph").mockResolvedValue(DATA)
+async function mount(url = "/map?show=zoom", data = DATA) {
+  vi.spyOn(planGraphApi, "graph").mockResolvedValue(data)
   vi.spyOn(registryApi, "work").mockResolvedValue(WORK)
   const view = render(<MemoryRouter initialEntries={[url]}><MapPage /></MemoryRouter>)
   await screen.findByRole("application")
@@ -291,6 +291,50 @@ describe("the Processes view", () => {
     await press("Enter")
     await press("Escape")
     expect(screen.getByRole("status").textContent).toContain("BK-1 · Autumn menu")
+  })
+
+  /** Picks the second ticket of the epic, BK-1. */
+  const pickSecond = async () => {
+    await press("ArrowRight")
+    for (let i = 0; i < 3; i++) await press("Enter")
+    await press("ArrowRight")
+    await press("ArrowRight")
+  }
+
+  it("drops the pick when a wheel zooms onto another ticket", async () => {
+    await mount()
+    await pickSecond()
+    // Then motion on, with frames timed on the clock the zoom reads (jsdom's are not).
+    vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
+    vi.stubGlobal("requestAnimationFrame", (frame: FrameRequestCallback) => window.setTimeout(() => frame(performance.now()), 16))
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => window.clearTimeout(id))
+    const settle = () => act(() => new Promise((done) => setTimeout(done, 900)))
+    const canvas = screen.getByRole("application")
+    const pose = makePose(processesGraph(DATA), "g:j:bakery/j1|BK-1", 960, Number.parseInt(canvas.style.height), false, (s, size) => s.length * size * 0.55)
+    const other = pose.boxes.find((b) => b.item.key === "BK-2")!
+    act(() => { fireEvent.wheel(canvas, { deltaY: -160, clientX: other.x + other.w / 2, clientY: other.y + other.h / 2 }) })
+    await settle()
+    expect(trail().at(-1)).toBe("TicketBK-2 · Buy rye flour")
+    await press("Escape")
+    await settle()
+    expect(screen.queryByRole("button", { name: "Clear" })).toBeNull()
+  })
+
+  it("keeps the pick when plus opens the picked ticket", async () => {
+    await mount()
+    await pickSecond()
+    await press("+")
+    expect(trail().at(-1)).toBe("TicketBK-1 · Autumn menu")
+    await press("Escape")
+    expect(screen.getByRole("status").textContent).toContain("BK-1 · Autumn menu")
+  })
+
+  it("lists a decision tied to two tickets as one row", async () => {
+    await mount("/map?show=zoom", { ...DATA, decisions: { "BK-1": ["dec_example"], "BK-2": ["dec_example"] } })
+    fireEvent.click(screen.getByRole("button", { name: "Decisions (1)" }))
+    const list = within(await screen.findByRole("dialog"))
+    expect(list.getAllByRole("listitem")).toHaveLength(1)
+    expect(list.getByRole("link").textContent).toContain("and 1 more")
   })
 
   it("scrolls a pick into view", async () => {

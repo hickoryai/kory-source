@@ -192,8 +192,13 @@ export class ZoomController {
   private push(id: string) {
     this.path.length = this.level + 1
     this.path.push(id)
-    this.selected = null
+    this.keepOnly(id)
     this.go(this.level + 1)
+  }
+
+  /** Zooming onto the picked item's own page keeps the pick; any other move drops it. */
+  private keepOnly(target: string) {
+    if (itemKeyOf(target) === null || this.selected?.id !== target) this.selected = null
   }
 
   jump(path: string[], keep = false) {
@@ -401,7 +406,7 @@ export class ZoomController {
     this.depth = clamp(this.depth + delta, L, L + 1)
     this.hover = null
     // A pick belongs to the level it was made on. An item's page and its group share it.
-    if (itemKeyOf(this.path[L + 1]!) === null) this.selected = null
+    this.keepOnly(this.path[L + 1]!)
     this.emit()
     return true
   }
