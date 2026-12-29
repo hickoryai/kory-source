@@ -49,12 +49,15 @@ repository's default branch.
    - After the first reviewed version, a round where only the opinion review has findings
      causes no wait and no push. Fix a real opinion Blocker. Answer the others in one
      line each. See "Opinion-only rounds" in the
-     [gate reference](references/kory-source-gate.md).
+     [gate reference](references/kory-source-gate.md). Without a real Blocker, the round
+     has no batch to push and no re-review to request: post the lines and go on once the
+     gate is clean.
    - A failed required check is a finding. Fix it with the review findings.
      Optional checks are informational. Never wait for them, rerun them or start
      a fix cycle for them.
-   - **Batch every fix into one push.** Collect the Blockers, the Warnings and
-     every failed required check. Fix, test, record the pass, then push once.
+   - **Batch every fix into one push**, when the round has something to fix. Collect the
+     Blockers, the Warnings and every failed required check. Fix, test, record the pass,
+     then push once.
    - Post one PR-level summary per batch that starts with `🤖`. Do not reply inline.
      The summary cites the first kept deviation. When the round has no fix batch,
      post that citation in its own PR-level comment that starts with `🤖`, without a
@@ -75,8 +78,11 @@ repository's default branch.
    - Use the verdict's full `head=` sha for the final review read and the merge.
      For an outage waiver, add `--outage --report` to that read, so any Blocker on
      the head still blocks. The waiter's `outage waiver` line on stderr names the basis.
-   - Answer the opinion findings. Only a real Blocker stops the merge. See "Opinion
-     findings at merge" in the gate reference.
+   - Answer the opinion findings. With `bar=kory`, a real opinion Blocker stops the
+     merge. So does a Warning on the first reviewed version that had no fix cycle yet.
+     With `bar=outage-waiver`, any Blocker in the `--outage --report` read
+     stops it, also one you dispute. See "Opinion findings at merge" in the gate
+     reference.
    - Run the preflight. It prints the permitted merge method:
 
      ```bash

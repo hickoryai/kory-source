@@ -753,7 +753,8 @@ def test_the_skills_allow_a_push_only_for_a_real_opinion_blocker():
         "Do not wait for the opinion review",
         "**No push**, with one exception: a real opinion Blocker",
         "**One line for each other finding**",
-        "An opinion Warning never starts one",
+        "Fix the findings that have arrived from both in one push",
+        "On a later version, an opinion Warning alone never starts one",
     ):
         assert said in rule, said
     for page in (SHIP / "SKILL.md", SKILLS / "finalize-pr/SKILL.md"):
@@ -762,6 +763,21 @@ def test_the_skills_allow_a_push_only_for_a_real_opinion_blocker():
         assert "causes no wait and no push. Fix a real opinion Blocker" in text, page
     loop = (SKILLS / "finalize-pr/references/draft-first-loop.md").read_text()
     assert "kory-source-gate.md#opinion-only-rounds" in loop
+    # A round without a real Blocker goes past the push and the re-review request.
+    ship_page = " ".join((SHIP / "SKILL.md").read_text().split())
+    assert "no batch to push and no re-review to request" in ship_page
+    finalize = " ".join((SKILLS / "finalize-pr/SKILL.md").read_text().split())
+    assert "post the lines and skip steps 4 and 5" in finalize
+    # Under an outage waiver no gate review vouches for the head, so a disputed Blocker stops too.
+    assert "With `bar=outage-waiver`, any Blocker in the `--outage --report` read" in ship_page
+    merge = " ".join(gate.split("## Opinion findings at merge\n")[1].split())
+    assert "any Blocker of any role stops the merge, also one the code disproves" in merge
+    # Marking ready keeps the head, so a late Warning on the first version keeps its fix cycle.
+    assert "On the first reviewed version, a Warning that has arrived" in merge
+    assert "On a later version nothing else here blocks or needs a push" in merge
+    assert "On the first reviewed version, an opinion Warning that has arrived" in finalize
+    assert "After the first reviewed version, only a real opinion Blocker needs a push" in finalize
+    assert "a Warning on the first reviewed version that had no fix cycle yet" in ship_page
 
 
 def test_only_people_of_the_repository_can_answer_a_finding(ship):

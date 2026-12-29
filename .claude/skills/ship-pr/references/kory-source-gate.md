@@ -105,7 +105,7 @@ review has findings:
   live decision settles ("Severities" above).
 
 When a gate finding or a failed required check needs a push anyway, opinion fixes can join
-that push. An opinion Warning never starts one.
+that push. On a later version, an opinion Warning alone never starts one.
 
 ## The 30 minutes
 
@@ -238,10 +238,13 @@ GitHub and does not need it.
 
 ## Opinion findings at merge
 
-This step records what happened to the findings of an opinion review. Only a real Blocker
-stops the merge: fix it as "Opinion-only rounds" says. Nothing else here blocks or needs a
-push. Do not wait for an opinion review that has not arrived. Do it after `complete` with
-`bar=kory`, before the merge.
+This step records what happened to the findings of an opinion review. A real Blocker stops
+the merge: fix it as "Opinion-only rounds" says. On the first reviewed version, a Warning
+that has arrived and had no fix cycle gets it now, also when the PR is already ready. On a
+later version nothing else here blocks or needs a push. Do not wait for an opinion review
+that has not arrived. Do it after `complete` with `bar=kory`, before the merge. With
+`bar=outage-waiver`, "Confirmed outage waiver" above decides instead: any Blocker of any
+role stops the merge, also one the code disproves.
 
 1. List the Blockers and Warnings of the newest opinion review of this head that have no
    line yet. Also read the PR-level comments:
