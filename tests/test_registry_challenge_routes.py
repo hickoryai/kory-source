@@ -267,15 +267,22 @@ def test_overlapping_calls_leave_a_scoped_token_a_question_it_can_answer(
     assert resolve(client, asked, "supersede")["applied"] is True
 
 
+@pytest.mark.parametrize("edited", [False, True])
 def test_a_comparison_that_ends_during_a_scoped_call_keeps_its_question(
-    reg, client, rules, new, monkeypatch
+    reg, client, rules, new, monkeypatch, edited
 ):
+    """``edited``: it was outdated at the lookup, until the edited decision was retired."""
     waiting = supersede(client, new, rules["outage"])
+    if edited:
+        change = "UPDATE registry_decisions SET body = 'Changed.' WHERE id = ?"
+        reg.db.execute(change, (rules["stalled"],))
     find, asked = area_authors.find, []
     monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 30)
 
     def answered_meanwhile(*args):
         if not asked:
+            if edited:
+                retire(reg, rules["stalled"])
             found = {rules["record"]: verdict("narrows", CLAUSES["record"])}
             asked.append(judge(client, waiting, found))
         return find(*args)
@@ -286,6 +293,32 @@ def test_a_comparison_that_ends_during_a_scoped_call_keeps_its_question(
     assert (reply["id"], reply["changes"]) == (waiting["id"], asked[0]["changes"])
     assert {c["decision_id"] for c in reply["changes"]} == {rules["outage"], rules["record"]}
     assert held(reg) == 1
+
+
+def test_a_scoped_call_shows_nothing_that_became_personal_during_it(
+    reg, client, rules, new, monkeypatch
+):
+    waiting = supersede(client, new, rules["outage"])
+    find, done = area_authors.find, []
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 30)
+
+    def hidden_meanwhile(*args):
+        area = find(*args)
+        if not done:
+            done.append(None)
+            now_personal = "UPDATE registry_decisions SET scope = 'personal' WHERE id = ?"
+            reg.db.execute(now_personal, (rules["outage"],))
+        return area
+
+    monkeypatch.setattr(area_authors, "find", hidden_meanwhile)
+    before = tables(reg)["registry_relationships"]
+    token = dw._token(SAM, sub=f"session-of-{SAM}", repos=[REPO])
+    args = {"new_id": new, "old_id": rules["outage"]}
+    reply = dw._tool(client, token, "supersede_decision", args)
+    assert reply["isError"] and rules["outage"] not in json.dumps(reply)
+    assert ALEX not in json.dumps(reply)
+    assert tables(reg)["registry_relationships"] == before
+    assert challenges._row(reg, "id = ?", waiting["id"])["state"] == "compare"
 
 
 def test_a_scoped_tokens_question_needs_no_text_to_compare(reg, client, rules, new, monkeypatch):

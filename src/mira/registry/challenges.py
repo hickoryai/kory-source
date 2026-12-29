@@ -438,13 +438,9 @@ def _hold(
             return None
         digest, key, scope = canonical_sha256(asked.same), asked.key, asked.obj["scope"]
         waiting = _row(reader, "digest = ?", digest)
-        current = waiting is not None and not (
-            _settled(reader, waiting)
-            or _outdated(reader, waiting, access)
-            or _change(waiting).get("scope", scope) != scope
-        )
-        if waiting and current and (waiting["state"] == _ASK or caller.can_compare):
+        if waiting is not None and _usable(reader, waiting, caller, scope):
             return _state(reader, waiting, access, bytes_left)
+        stale = waiting["id"] if waiting and _stale(reader, waiting, access) else ""
         area = area_authors.find(reader, asked.obj, asked.fields, caller.people, access, asked.old)
         payload = area and _payload(reader, asked, area, caller.can_compare)
     if payload is None:
@@ -473,21 +469,21 @@ def _hold(
         session = _own_session(network, caller.account) if network else None
         if network and session is None:
             return None  # nobody can compare it, so the check does not hold the change
-        # Not a current comparison: it may have become a question since the lookup.
-        ended = waiting["id"] if waiting and not current else ""
-        # A switch to another scope may have been asked about since the lookup.
-        twin = _row(reg, "digest = ?", digest, lock=True) if network else None
-        if twin and _change(twin)["scope"] != scope:
-            ended = twin["id"]
-        # A comparison that this caller may not answer gives way, also one stored since then.
-        gives_way = "" if caller.can_compare else f" OR state <> '{_ASK}'"
         columns = list(challenge)
         stored = 0
-        for _ in range(1 if caller.can_compare else 3):
+        for _ in range(3):
+            # Judged as it is now, under its lock: the one of the lookup may have been
+            # answered since, and another call may have stored one.
+            now = _row(reg, "digest = ?", digest, lock=True)
+            if now is not None:
+                if _usable(reg, now, caller, scope):
+                    break
+                if now["id"] != stale and _stale(reg, now, access):
+                    break  # a text changed since the lookup, so this one may be old as well
+                _delete(reg, now["id"])
             reg.db.execute(
-                "DELETE FROM registry_challenges "  # noqa: S608
-                f"WHERE digest = ? AND (deadline_at <= ? OR id = ?{gives_way})",
-                (digest, _now(), ended),
+                "DELETE FROM registry_challenges WHERE digest = ? AND deadline_at <= ?",
+                (digest, _now()),
             )
             stored = reg.db.execute_rowcount(
                 f"INSERT INTO registry_challenges ({', '.join(columns)}) "  # noqa: S608
@@ -495,7 +491,7 @@ def _hold(
                 tuple({**challenge, "payload": json.dumps(payload)}.values()),
             )
             if stored:
-                break  # else one was stored between the two: again, unless it is a question
+                break  # else another call stored one just now: look at that one
         # A twin that was confirmed during the lookup took the write key as it deleted its
         # question, and this insert waited for that. The save then finds its record.
         saved = bool(stored and key) and reg.write_key_taken(key)
@@ -512,11 +508,22 @@ def _hold(
     # The same save, sent twice at once: both get the one question.
     with reg.work_reader() as reader:
         first = _row(reader, "digest = ?", digest)
-        if first is None or _settled(reader, first) or _outdated(reader, first, access):
+        if first is None or not _usable(reader, first, caller, scope):
             raise _Changed()  # as any unconfirmed question: the save must be sent again
-        if first["state"] != _ASK and not caller.can_compare:
-            raise _Changed()
         return _state(reader, first, access, bytes_left)
+
+
+def _stale(reg: Registry, row: dict, access: AccessContext) -> bool:
+    return _settled(reg, row) or _outdated(reg, row, access)
+
+
+def _usable(reg: Registry, row: dict, caller: _Caller, scope: str) -> bool:
+    """Whether this held change is still the one asked for, and ``caller`` can go on with it."""
+    return not (
+        _stale(reg, row, caller.access)
+        or _change(row).get("scope", scope) != scope
+        or (row["state"] != _ASK and not caller.can_compare)
+    )
 
 
 def _own_session(network: AgentNetwork, account: str | None) -> dict | None:
