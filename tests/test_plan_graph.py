@@ -234,6 +234,21 @@ def test_a_link_counts_only_on_the_job_of_the_work_item_it_comes_from(reg):
     assert (jobs["acme/j2"]["decisions"], jobs["acme/j3"]["decisions"]) == (1, 0)
 
 
+def test_a_left_out_work_item_sends_no_decision_under_a_shared_key(reg):
+    world(reg)
+    ticket(reg, "LIB-6", "Done", OLD)
+    ticket(reg, "LIB-7")
+    reg.db.execute("UPDATE registry_work SET ticket = '' WHERE id = 'lib-6'")
+    reg.db.execute("UPDATE registry_work SET id = 'w-6', ticket = 'LIB-6' WHERE id = 'lib-7'")
+    place(reg, "lib-6")
+    linked = decide(reg, {"title": "Linked only", "scope": "org", "body": "a"})
+    reg.link_work("lib-6", linked["id"], "records", PERSON)
+    out = read(reg)
+    assert "LIB-6" in by_key(out["tickets"]) and "LIB-6" not in out["decisions"]
+    assert by_key(out["maps"][0]["jobs"], "id")["acme/j2"]["decisions"] == 1
+    assert read(reg, "all")["decisions"]["LIB-6"] == [linked["id"]]
+
+
 def test_an_old_finished_epic_keeps_its_place_and_is_not_counted_as_left_out(reg):
     ticket(reg, "LIB-10", "In Progress")
     ticket(reg, "LIB-20", "Done", OLD, parent="LIB-10")

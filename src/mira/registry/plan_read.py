@@ -163,12 +163,11 @@ def _decisions(
 def _by_ticket(
     decisions: dict[str, dict[str, float]], tickets: dict[str, dict], sent: Iterable[str]
 ) -> dict[str, list[str]]:
-    """Ticket key -> the decisions of all its work items, newest first."""
-    keys = {tickets[work]["key"] for work in sent}
+    """Ticket key -> the decisions of its work items that are sent, newest first."""
     merged: dict[str, dict[str, float]] = {}
-    for work, ids in decisions.items():
-        if tickets[work]["key"] in keys:
-            merged.setdefault(tickets[work]["key"], {}).update(ids)
+    for work in sent:
+        if work in decisions:
+            merged.setdefault(tickets[work]["key"], {}).update(decisions[work])
     return {key: sorted(ids, key=lambda i: (-ids[i], i)) for key, ids in sorted(merged.items())}
 
 
