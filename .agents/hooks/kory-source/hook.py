@@ -142,6 +142,11 @@ def run(event: str, data: dict, client: str = "") -> int:
         # First and on its own, so that a fault in another check cannot hide a finding.
         if checks_on() and (reason := _refuse_finding(payload)):
             return _deny(payload.client, reason)
+        if "check_text_decisions" in payload.tool:
+            with contextlib.suppress(Exception):
+                import text_checks
+
+                text_checks.before_tool(payload)
         import guard
 
         # Not behind the switch: it protects the hooks themselves.

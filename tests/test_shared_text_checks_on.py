@@ -1996,6 +1996,9 @@ def test_an_unverified_clean_recheck_keeps_an_older_failure(claude, basis):
     claude.read(TICKET, False, NEWER, answered=[False])
     assert claude.denied(filing)
     claude.read(TICKET, False, NEWER)
+    # A finding in the reply of the recheck itself holds until a newer check, as for a first check.
+    assert bool(claude.denied(filing)) is (basis is KNOWN)
+    claude.check(TICKET, job="txt_" + "d" * 32, about={"ticket": "ENG-1"}, basis=CLEARED)
     assert claude.denied(filing) is None
 
 
@@ -2266,14 +2269,16 @@ def test_prompt_parts_use_one_answer(claude):
 def test_a_failed_call_deletes_every_saved_prompt_of_its_check(claude):
     """Unless it only reads: then the parts that did arrive stay."""
     read, answer = {"work_id": "wrk_0_1"}, {"work_id": "wrk_0_0", "text": "{}"}
-    for sent in ([read], [answer], [read, answer], []):
+    after, covered = {"after": "wrk_0_1"}, {"covered_by": ["0" * 16]}
+    only_reads = ([read], [after], [covered])
+    for sent in (*only_reads, [answer], [read, answer], [covered, answer], []):
         claude.submit(PLAN, reply("wrk_0_0", "wrk_0_1", "wrk_0_2"))
         tell(claude, reply("wrk_0_2"), {"work_id": "wrk_0_2"})
         assert works(claude) == ["wrk_0_0.txt", "wrk_0_2.txt"]
         given = {"job_id": JOB, "answers": sent, "fragment_offset": 0 if sent else 9}
         tool = claude._server_tool("complete_text_decision_check", given)
         claude.fire("PostToolUse", **tool, error="service unavailable")
-        assert works(claude) == (["wrk_0_0.txt", "wrk_0_2.txt"] if sent == [read] else [])
+        assert works(claude) == (["wrk_0_0.txt", "wrk_0_2.txt"] if sent in only_reads else [])
 
 
 def test_a_cut_list_of_open_prompts_says_how_to_go_on(reader):
@@ -2559,6 +2564,48 @@ def test_a_needless_filing_question_is_refused_beside_another_question(claude):
     assert "File the ticket now" in told and "Ask the other questions" in told
     assert "Ask the other questions" not in alone
     assert claude.denied(parent) is None
+
+
+def test_each_filing_question_of_a_call_is_judged_on_its_own(claude):
+    claude.check(TICKET, SCOPE_ONLY)
+    needless = claude.ask(SHOWN, "Do not file", "File as shown")
+    other = claude.ask("### Not checked ticket: Other\nMore.", "Do not file", "File as shown")
+    for valid in (claude.offer(), other):
+        assert claude.denied(valid) is None
+        both = json.loads(json.dumps(valid))
+        both["tool_input"]["questions"] += needless["tool_input"]["questions"]
+        told = claude.denied(both)
+        assert repr(TITLE) in told and "'Other'" not in told
+        assert "This call is refused" in told and "Ask the other questions" in told
+
+
+def test_a_finding_of_a_recheck_outlives_a_late_read_from_before_it(claude):
+    claude.flag(PLAN)
+    claude.submit(PLAN, job=NEWER)
+    claude.finish(checked(), NEWER, basis=KNOWN)
+    claude.read(PLAN, False, NEWER)
+    assert "found a problem" in claude.denied(claude.offer())
+
+
+def test_a_late_reply_of_an_older_check_does_not_replace_a_newer_one(claude):
+    def start(call: str) -> dict:
+        given = {"text": PLAN, "session": "s", "kind": "plan", "ticket": "ENG-1"}
+        tool = claude._server_tool("check_text_decisions", given) | {"tool_use_id": call}
+        assert claude.denied(tool) is None
+        return tool
+
+    def done(job: str, check: dict, basis: dict) -> dict:
+        page = {"next_result_offset": None, "basis": basis}
+        return {"id": job, "state": "succeeded", "decision_check": check} | page
+
+    older, newer = start("toolu_1"), start("toolu_2")
+    claude._finish(newer, done(NEWER, FOUND, KNOWN))
+    claude._finish(older, done(JOB, checked(), CLEARED))
+    claude.finish(checked(), JOB, basis=CLEARED)
+    assert "found a problem" in claude.denied(claude.offer())
+    # A check that starts after both can clear the text.
+    claude._finish(start("toolu_3"), done("txt_" + "d" * 32, checked(), CLEARED))
+    assert claude.denied(claude.offer()) is None
 
 
 def test_the_log_tells_two_tickets_with_one_title_apart(claude):
