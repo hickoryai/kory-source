@@ -441,6 +441,30 @@ def test_a_decision_that_became_personal_is_not_shown_again(reg, client, rules, 
     assert secret not in shown and RULES["record"] not in shown
 
 
+@pytest.mark.parametrize("change", ["scope = 'personal'", "title = 'Record each batch twice.'"])
+def test_a_save_whose_area_changed_during_its_lookup_is_sent_again(
+    reg, client, rules, monkeypatch, change
+):
+    find, done = area_authors.find, []
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 30)
+
+    def changed_meanwhile(*args):
+        area = find(*args)
+        if not done:
+            done.append(None)
+            update = f"UPDATE registry_decisions SET {change} WHERE id = ?"
+            reg.db.execute(update, (rules["record"],))
+        return area
+
+    monkeypatch.setattr(area_authors, "find", changed_meanwhile)
+    args = {"title": CHANGE, "body": CHANGE, "repo": REPO, "session": "now", "branch": "b2"}
+    args["anchors"] = [{"path": AREA}]
+    refused = call(client, SAM, "put_decision", args, ok=False)
+    assert "changed meanwhile" in refused and RULES["record"] not in refused
+    assert CHANGE not in titles(reg) and held(reg) == 0
+    assert save(client)["challenge"] == "compare"
+
+
 def test_reading_a_comparison_again_does_not_keep_its_text_longer(reg, client, rules):
     reply = save(client)
 
@@ -497,7 +521,7 @@ def test_the_second_of_two_equal_saves_is_not_shown_what_it_may_not_read(
 
     monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
     monkeypatch.setattr(area_authors, "find", won_by_a_twin)
-    with pytest.raises(save_budget.SaveTimedOut):
+    with pytest.raises(challenges._Changed):
         asyncio.run(screened())
     assert secret in json.dumps(twin[0])
     again = json.dumps(asyncio.run(screened()))

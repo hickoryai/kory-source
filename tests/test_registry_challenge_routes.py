@@ -295,30 +295,45 @@ def test_a_comparison_that_ends_during_a_scoped_call_keeps_its_question(
     assert held(reg) == 1
 
 
-def test_a_scoped_call_shows_nothing_that_became_personal_during_it(
-    reg, client, rules, new, monkeypatch
+@pytest.mark.parametrize("changed", ["personal", "edited"])
+@pytest.mark.parametrize(
+    ("compares", "earlier"),
+    [(False, "current"), (False, "stale"), (False, "none"), (True, "stale"), (True, "none")],
+)
+def test_a_replacement_whose_decision_changed_during_its_lookup_is_sent_again(
+    reg, client, rules, new, monkeypatch, changed, earlier, compares
 ):
-    waiting = supersede(client, new, rules["outage"])
+    """Whether or not a comparison waits, and whether or not that one is still current."""
+    waiting = None if earlier == "none" else supersede(client, new, rules["outage"])
+    edit = "UPDATE registry_decisions SET title = ? WHERE id = ?"
+    if earlier == "stale":
+        reg.db.execute(edit, ("Record each batch twice.", rules["record"]))
     find, done = area_authors.find, []
     monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 30)
 
-    def hidden_meanwhile(*args):
+    def changed_meanwhile(*args):
         area = find(*args)
         if not done:
             done.append(None)
-            now_personal = "UPDATE registry_decisions SET scope = 'personal' WHERE id = ?"
-            reg.db.execute(now_personal, (rules["outage"],))
+            if changed == "edited":
+                reg.db.execute(edit, ("Stop every oven in an outage.", rules["outage"]))
+            else:
+                now_personal = "UPDATE registry_decisions SET scope = 'personal' WHERE id = ?"
+                reg.db.execute(now_personal, (rules["outage"],))
         return area
 
-    monkeypatch.setattr(area_authors, "find", hidden_meanwhile)
+    monkeypatch.setattr(area_authors, "find", changed_meanwhile)
     before = tables(reg)["registry_relationships"]
-    token = dw._token(SAM, sub=f"session-of-{SAM}", repos=[REPO])
+    only = {} if compares else {"repos": [REPO]}
+    token = dw._token(SAM, sub=f"session-of-{SAM}", **only)
     args = {"new_id": new, "old_id": rules["outage"]}
     reply = dw._tool(client, token, "supersede_decision", args)
-    assert reply["isError"] and rules["outage"] not in json.dumps(reply)
-    assert ALEX not in json.dumps(reply)
+    assert done and reply["isError"] and "changed meanwhile" in json.dumps(reply)
+    assert rules["outage"] not in json.dumps(reply) and ALEX not in json.dumps(reply)
     assert tables(reg)["registry_relationships"] == before
-    assert challenges._row(reg, "id = ?", waiting["id"])["state"] == "compare"
+    assert status(reg, rules["outage"]) == "recorded"
+    left = reg.db.execute("SELECT id FROM registry_challenges")
+    assert [row[0] for row in left] == ([waiting["id"]] if waiting else [])
 
 
 def test_a_scoped_tokens_question_needs_no_text_to_compare(reg, client, rules, new, monkeypatch):

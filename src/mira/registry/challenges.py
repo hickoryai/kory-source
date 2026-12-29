@@ -412,6 +412,8 @@ async def _held_in_time(
     except asyncio.CancelledError:
         limit.abandon()  # nobody would learn of the question
         raise
+    except _Changed:
+        raise  # not a failed lookup: the change must not go on unasked
     except Exception as error:
         if limit.abandon():
             # The type only: an error can quote the decision's text.
@@ -440,7 +442,6 @@ def _hold(
         waiting = _row(reader, "digest = ?", digest)
         if waiting is not None and _usable(reader, waiting, caller, scope):
             return _state(reader, waiting, access, bytes_left)
-        stale = waiting["id"] if waiting and _stale(reader, waiting, access) else ""
         area = area_authors.find(reader, asked.obj, asked.fields, caller.people, access, asked.old)
         payload = area and _payload(reader, asked, area, caller.can_compare)
     if payload is None:
@@ -475,11 +476,12 @@ def _hold(
             # Judged as it is now, under its lock: the one of the lookup may have been
             # answered since, and another call may have stored one.
             now = _row(reg, "digest = ?", digest, lock=True)
+            if now is not None and _usable(reg, now, caller, scope):
+                break
+            # So is the new one: what it was built from may have changed since the lookup.
+            if _void(reg, challenge, access) or _reworded(reg, challenge, access):
+                raise _Changed()
             if now is not None:
-                if _usable(reg, now, caller, scope):
-                    break
-                if now["id"] != stale and _stale(reg, now, access):
-                    break  # a text changed since the lookup, so this one may be old as well
                 _delete(reg, now["id"])
             reg.db.execute(
                 "DELETE FROM registry_challenges WHERE digest = ? AND deadline_at <= ?",
@@ -513,14 +515,11 @@ def _hold(
         return _state(reader, first, access, bytes_left)
 
 
-def _stale(reg: Registry, row: dict, access: AccessContext) -> bool:
-    return _settled(reg, row) or _outdated(reg, row, access)
-
-
 def _usable(reg: Registry, row: dict, caller: _Caller, scope: str) -> bool:
     """Whether this held change is still the one asked for, and ``caller`` can go on with it."""
     return not (
-        _stale(reg, row, caller.access)
+        _settled(reg, row)
+        or _outdated(reg, row, caller.access)
         or _change(row).get("scope", scope) != scope
         or (row["state"] != _ASK and not caller.can_compare)
     )
@@ -767,10 +766,11 @@ def _outdated(reg: Registry, row: dict, access: AccessContext) -> bool:
     One that ended is still what was compared, and no longer counts. A replacement or
     switch is also outdated when it is no longer the one that was asked for.
     """
-    if _void(reg, row, access):
-        return True
-    if row["state"] == _ASK:
-        return False
+    return _void(reg, row, access) or (row["state"] != _ASK and _reworded(reg, row, access))
+
+
+def _reworded(reg: Registry, row: dict, access: AccessContext) -> bool:
+    """Whether a decision to compare with changed its text, or ``access`` may not read it now."""
     ids = list(row["payload"]["decisions"])
     return len(_shared(reg, ids, access)) < len(ids) or _moved(row, _live(reg, ids, access))
 
