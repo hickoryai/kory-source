@@ -57,11 +57,12 @@ def find(
     named = listed(reg.db, paths)
     if named & people:
         return None
-    github_people = _github_people(reg) if paths else {}
+    history_db, by_repo = _history_paths(paths)
+    github_people = _github_people(reg) if history_db is not None else {}
     frequent = None
     # Only a linked saver can qualify from history before there is an area.
     if people.intersection(github_people.values()):
-        frequent = _frequent(paths, github_people)
+        frequent = _frequent(history_db, by_repo, github_people)
         if frequent & people:
             return None
     near: list[dict] = []
@@ -77,9 +78,10 @@ def find(
         named = listed(reg.db, paths)
         if named & people:
             return None
-        github_people = _github_people(reg) if paths else {}
+        history_db, by_repo = _history_paths(paths)
+        github_people = _github_people(reg) if history_db is not None else {}
     if frequent is None:
-        frequent = _frequent(paths, github_people)
+        frequent = _frequent(history_db, by_repo, github_people)
         if frequent & people:
             return None
     named |= frequent
@@ -168,6 +170,15 @@ def _history() -> Any:
     return repository_scope.app_db()
 
 
+def _history_paths(paths: list[Path]) -> tuple[Any, dict[str, list[str]]]:
+    """The dashboard and the repository paths it can match against PR history."""
+    by_repo: dict[str, list[str]] = {}
+    for repo, path in paths[:_MAX_PATHS]:
+        if "/" in repo:
+            by_repo.setdefault(repo.lower(), []).append(path)
+    return (_history() if by_repo else None), by_repo
+
+
 def _github_people(reg: Registry) -> dict[str, str]:
     return {
         str(login).lower(): wording.identity(person)
@@ -177,19 +188,13 @@ def _github_people(reg: Registry) -> dict[str, str]:
     }
 
 
-def _frequent(paths: list[Path], people: dict[str, str]) -> frozenset[str]:
-    """People with a fifth or more of the past year's merged pull requests to ``paths``.
+def _frequent(db: Any, by_repo: dict[str, list[str]], people: dict[str, str]) -> frozenset[str]:
+    """People with a fifth or more of the past year's merged PRs to the grouped paths.
 
     Only a pull request that was reviewed has its files stored. A GitHub login that
     nobody linked to a person names nobody, but its pull requests still count.
     """
-    if not people:
-        return frozenset()
-    by_repo: dict[str, list[str]] = {}
-    for repo, path in paths[:_MAX_PATHS]:
-        if "/" in repo:
-            by_repo.setdefault(repo.lower(), []).append(path)
-    if not by_repo or (db := _history()) is None:
+    if db is None or not people:
         return frozenset()
     merged: dict[str, int] = {}
     for full_name, files in by_repo.items():
