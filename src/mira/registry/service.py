@@ -458,6 +458,8 @@ _UNFILTERED: Any = object()
 # Stale records excluded from conflict ranking by id; past this many the
 # ranking joins the word index's versions instead (slower, same result).
 _STALE_WORD_IDS = 400
+# Up to this many words, looking each one up in a decision is cheaper than reading them all.
+_LOOKED_UP_WORDS = 25
 _INDEX_WORD = re.compile(r"[a-z0-9]+")
 
 AnchorLookup = Callable[[str, str], "dict | None"]
@@ -4108,6 +4110,8 @@ class Registry:
             else ""
         )
         skipped = sorted(skip)
+        if self.db.postgres:
+            return self._rank_per_decision(words, skipped, slots, where, params, docs)
         skip_sql = f" AND w.object_id NOT IN ({', '.join('?' for _ in skipped)})" if skipped else ""
         # One pass: the winners, and (window total) how many records share a word.
         rows = self.db.execute(
@@ -4117,6 +4121,45 @@ class Registry:
             f"WHERE w.word IN ({_word_literals(words)}) AND w.original > 0{skip_sql} "
             "GROUP BY w.object_id, d.confidence "
             "ORDER BY COUNT(*) DESC, COALESCE(d.confidence, 0) DESC, w.object_id "
+            f"LIMIT {max(int(slots), 1)}",
+            (*params, *skipped),
+        )
+        return [r[0] for r in rows], int(rows[0][1]) if rows else 0
+
+    def _rank_per_decision(
+        self,
+        words: list[str],
+        skipped: list[str],
+        slots: int,
+        where: str,
+        params: list,
+        docs: str,
+    ) -> tuple[list[str], int]:
+        """``_rank_word_matches`` on PostgreSQL: count inside each decision ``where`` selects.
+
+        A person made few of the decisions. Joining every row of the matching words
+        read most of the index in three processes and compiled the statement, on each
+        save, and that slowed the searches beside it. Needs the caller's transaction.
+        """
+        # Compiling takes longer than it saves. Ends with the transaction.
+        self.db.execute("SET LOCAL jit = off")
+        table = _tables.table("decision")
+        matches = f"w.word IN ({_word_literals(words)})"
+        # A few words are looked up one by one. For more, reading all of a decision's
+        # words once is cheaper, and a FILTER keeps the index from looking each one up.
+        count = (
+            f"SELECT COUNT(*) AS n FROM {_search_words.WORDS} w "
+            f"WHERE w.object_id = d.id AND {matches} AND w.original > 0"
+            if len(words) <= _LOOKED_UP_WORDS
+            else f"SELECT COUNT(*) FILTER (WHERE {matches}) AS n FROM {_search_words.WORDS} w "
+            "WHERE w.object_id = d.id AND w.original > 0"
+        )
+        skip_sql = f" AND d.id NOT IN ({', '.join('?' for _ in skipped)})" if skipped else ""
+        rows = self.db.execute(
+            f"SELECT d.id, COUNT(*) OVER () "
+            f"FROM (SELECT id, confidence, updated_at FROM {table} WHERE {where}) d {docs}"
+            f"CROSS JOIN LATERAL ({count}) c WHERE c.n > 0{skip_sql} "
+            "ORDER BY c.n DESC, COALESCE(d.confidence, 0) DESC, d.id "
             f"LIMIT {max(int(slots), 1)}",
             (*params, *skipped),
         )
