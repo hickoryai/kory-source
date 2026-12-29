@@ -62,10 +62,10 @@ ticket text the same way.
    so the hook reads the same text the check read.
 2. Call `check_text_decisions` with that text, `kind: "plan"` and `ticket` set to
    the plan's ticket. Without `ticket` the check cannot finish. Answer its work
-   items yourself, then finish with `complete_text_decision_check`. The check
-   needs no separate judge, helper or delegate.
-3. The check is clean only with `status=ran`, `complete=true`, every decision
-   compared (`checked` equals a `total` above zero), `chain_trusted=true`, a
+   prompt yourself, as steps 2 to 4 of the next section say. The check needs no
+   separate judge, helper or delegate.
+3. The check is clean only with `status=ran`, `complete=true`, every selected
+   decision compared (`checked` equals a `total` above zero), `chain_trusted=true`, a
    `scope` that ran, no finding and no further page. `not_run` is unchecked,
    never a pass.
 4. On a finding, correct the text and check it again. The last resort above is the
@@ -73,6 +73,13 @@ ticket text the same way.
 5. If the check is missing, cannot run or is not finished, go on. Do not wait and
    do not ask. Say in one line what was not checked, finish the check when it can
    run, and correct the plan or ticket if it finds something.
+6. Immediately before the offer, also after a clean check, call
+   `read_text_filing_findings` with
+   `{"texts": [{"text_hash": "<sha256>", "kind": "plan", "ticket": "<ticket>"}]}`.
+   The hash is of the exact text, trimmed and with LF line endings. `ticket` is an
+   empty string when there is none. Add `job_id` only when a check of the text gave
+   one. Make this call also when there was no check. Do the same, with `kind`
+   `ticket`, before each ticket is filed. A finding means step 4. If the read is unavailable, go on.
 
 ## Check your own plan
 
@@ -81,15 +88,17 @@ handoff question, such as at a plan checkpoint.
 
 1. Write the exact plan to a Markdown file. Call `check_text_decisions` with that
    text, `kind: "plan"` and `ticket` set to its ticket.
-2. Answer each `pending_work` prompt yourself, in this session. Do not start a
-   separate judge, helper or delegate for it. The shared hook names a private file
-   that holds the prompt: read that whole file and do only what it says. With no
-   file named, read the prompt in the reply.
-3. Compare the plan as written, not as you meant it. Report a real clash even
-   when it changes your own plan.
-4. Send the JSON with `complete_text_decision_check` and go on with the next
-   prompt. On a `fault`, correct the answer and send it again. Finish in the same
-   turn, because the file is deleted when your turn ends.
+2. Read the prompt in `pending_work`, or the private file named by the shared hook.
+   If `open_work` lists more parts, read them in parallel. Make one
+   `complete_text_decision_check` call per ID with `answers: [{"work_id": "<id>"}]`.
+   Join the prompt strings in `prompt_part` order without adding characters.
+   A check that reuses all its answers may return its result immediately.
+3. Answer the entire prompt yourself in this session. Compare the text as written,
+   and report any clash. The same answer covers scope, citations and settlements.
+4. Send the JSON in one `complete_text_decision_check` call, using `answer_work_id`
+   or the first `work_id` when there is one part. If the check ends with
+   `prompt_too_large`, report the size limit without an approval card. Read any
+   further result pages before reporting clean.
 5. Start the report with one of these lines. Give the counts the check returned.
    - `Plan check: clean, 12 of 12 decisions compared`, only for a check that is
      clean as step 3 of the section above says.

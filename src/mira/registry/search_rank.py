@@ -274,11 +274,14 @@ class Candidate:
     created_at: float
 
 
-def rank(candidates: Iterable[Candidate], terms: list[str], total: int) -> list[str]:
+def rank(
+    candidates: Iterable[Candidate], terms: list[str], total: int, *, include_weak: bool = False
+) -> list[str]:
     """Ids of the candidates that qualify, most relevant first.
 
     ``total`` is how many records the search could have matched with no words;
-    it sets how rare each word is.
+    it sets how rare each word is. A filing check keeps weak matches when it
+    considers a sparse clue better than skipping a potentially conflicting rule.
     """
     rows = list(candidates)
     if not terms:
@@ -299,9 +302,68 @@ def rank(candidates: Iterable[Candidate], terms: list[str], total: int) -> list[
         matched = [t for t in terms if held & bits[t]]
         if not matched:
             continue
-        if len(matched) < need and not any(df[t] <= rare_df for t in matched):
+        if not include_weak and len(matched) < need and not any(df[t] <= rare_df for t in matched):
             continue
         score = sum(idf[t] * (TITLE_WEIGHT if in_title & bits[t] else 1.0) for t in matched)
         scored.append((-round(score, 6), 0 if c.person else 1, -c.confidence, -c.created_at, c.id))
     scored.sort()
     return [row[-1] for row in scored]
+
+
+def rank_passages(candidates: Iterable[Candidate], passages: Iterable[Sequence[str]]) -> list[str]:
+    """Fuse length-normalized word searches for individual passages of a filing."""
+    queries = list(dict.fromkeys(tuple(terms) for terms in passages if terms))
+    rows = list(candidates)
+    if not queries or not rows:
+        return []
+    terms = list(dict.fromkeys(term for query in queries for term in query))
+    stems = Stems(terms)
+    lengths = []
+    matches = []
+    for row in rows:
+        title = _WORD.findall(row.title.lower())
+        body = _WORD.findall(row.text.lower())
+        lengths.append(len(title) + len(body))
+        frequencies: dict[int, float] = {}
+        for tokens, weight in ((body, 1.0), (title, TITLE_WEIGHT)):
+            for token in tokens:
+                bits = stems.held((token,))
+                while bits:
+                    bit = bits & -bits
+                    frequencies[bit] = frequencies.get(bit, 0) + weight
+                    bits ^= bit
+        matches.append(frequencies)
+
+    # BM25 with weighted title occurrences. Build postings only for the query's stems.
+    average = sum(lengths) / len(rows) or 1
+    postings: dict[int, list[tuple[int, float]]] = {}
+    for index, (length, frequencies) in enumerate(zip(lengths, matches, strict=True)):
+        length_penalty = 1.2 * (0.25 + 0.75 * length / average)
+        for bit, frequency in frequencies.items():
+            postings.setdefault(bit, []).append((index, frequency / (frequency + length_penalty)))
+
+    by_term = {}
+    for i, term in enumerate(terms):
+        found = postings.get(1 << i, [])
+        rarity = math.log1p((len(rows) - len(found) + 0.5) / (len(found) + 0.5))
+        by_term[term] = [(index, score * rarity) for index, score in found]
+
+    fused: dict[int, float] = {}
+    for query in queries:
+        scores: dict[int, float] = {}
+        for term in query:
+            for index, score in by_term[term]:
+                scores[index] = scores.get(index, 0) + score
+        ordered = sorted(
+            scores, key=lambda i: (-scores[i], -rows[i].confidence, -rows[i].created_at, rows[i].id)
+        )
+        for place, index in enumerate(ordered, 1):
+            # A weak incidental match in several passages should not outweigh a
+            # strong hit on the one sentence that actually proposes the behavior.
+            fused[index] = fused.get(index, 0) + scores[index] / (60 + place)
+    return [
+        rows[i].id
+        for i in sorted(
+            fused, key=lambda i: (-fused[i], -rows[i].confidence, -rows[i].created_at, rows[i].id)
+        )
+    ]

@@ -96,12 +96,6 @@ def put(reg, title: str, person: str = ALEX, **fields) -> str:
     return saved["object"]["id"]
 
 
-def retire(reg, object_id: str) -> None:
-    """Alex ends one of their own decisions."""
-    alex = Actor("human", ALEX)
-    reg.retire(object_id, alex, context_for_actor(alex))
-
-
 @pytest.fixture
 def rules(reg) -> dict[str, str]:
     return {name: put(reg, text) for name, text in RULES.items()}
@@ -310,7 +304,7 @@ def test_a_failed_comparison_does_not_hold_the_save(reg, client, rules):
 
 def test_an_earlier_decision_that_ended_meanwhile_is_not_replaced(reg, client, rules):
     asked = ask(client, rules, "reverses")
-    retire(reg, rules["outage"])
+    reg.retire(rules["outage"], Actor("human", ALEX), access=rp.page_admin())
     args = {"id": asked["id"], "choice": "supersede"}
     call(client, SAM, "resolve_conflict", args, kind="human")
     assert reg.get(rules["outage"])["status"] == "retired"
@@ -320,7 +314,7 @@ def test_an_earlier_decision_that_ended_meanwhile_is_not_replaced(reg, client, r
 def test_a_question_whose_decisions_all_ended_saves_without_an_answer(reg, client, rules):
     asked = ask(client, rules)
     for old in rules.values():
-        retire(reg, old)
+        reg.retire(old, Actor("human", ALEX), access=rp.page_admin())
     done = call(client, SAM, "complete_text_decision_check", {"job_id": asked["id"]})
     assert done["saved"] is True and held(reg) == 0
 
@@ -373,7 +367,7 @@ def test_an_edit_of_an_unchanged_decision_also_stops_the_save(
     found = {rules["outage"]: verdict("reverses", CLAUSES["outage"])}
     asked = judge(client, save(client), found)
     if not answered:
-        retire(reg, rules["outage"])
+        reg.retire(rules["outage"], Actor("human", ALEX), access=rp.page_admin())
     if when == "before the save":
         before_the_save(monkeypatch, reg, lambda: edit(reg, rules["record"]))
     else:
@@ -552,7 +546,7 @@ def test_a_fragment_never_goes_on_in_another_decision(reg, client, rules):
     page = read(0, 0)
     fragment = page["item_fragment"]["next_offset"]
     assert fragment and page["next_result_offset"] == 0
-    retire(reg, asked["changes"][0]["decision_id"])
+    reg.retire(asked["changes"][0]["decision_id"], Actor("human", ALEX), access=rp.page_admin())
     with pytest.raises(challenges.RegistryError, match="result_offset 1"):
         read(0, fragment)
     text = read(1, 0)["item_fragment"]["text"]

@@ -183,7 +183,7 @@ paths, hashes and times, never memory or reply text.
 
 Decision checks fail open. They warn about a problem and never slow the work. Four
 actions are refused only while the Kory Source check of a text in them, in the same
-session, has a finding:
+session or in the registry findings read, has a finding:
 
 | Action | Text that is checked |
 |---|---|
@@ -211,12 +211,16 @@ A check counts for the text, the `kind` and the `ticket` it was given:
 - Only the newest check of a text for a kind and ticket speaks for it, also while that check
   is not finished.
 
+The first response carries the first part of the text-check prompt. If it lists other
+parts, read them in parallel through MCP. The hook can save each part to its own
+private file. Read the parts in order and submit one answer for the whole check.
+
 A check call that fails or returns no job says nothing about the text. An earlier clean
 check of that exact text still counts, so a short outage cannot cancel it.
 
 | Verdict | When | Then |
 |---|---|---|
-| Clean | `status=ran`, `complete=true`, more than zero decisions compared, all of them, the scope comparison ran, and no finding | the action goes on |
+| Clean | `status=ran`, `complete=true`, `total` is above zero, `checked` equals `total`, the scope comparison ran, and no finding | the action goes on |
 | Failed | any contradiction, any work the owner's request does not ask for, or any agent record cited as a requirement | the action is refused. The agent corrects the text and checks it again. It asks the owner only when no correction resolves the conflict |
 | Not checked | everything else, such as `not_run`, a timeout, an error or a missing tool | the action goes on, with a note to the agent |
 
@@ -232,6 +236,38 @@ Inside a code block, none of these lines has a meaning. After the owner's pick o
 `Create EPIC` or `File as shown`, those exact texts go on with no note. The pick counts
 only when that option is neither first nor recommended, because some clients answer for
 an absent owner with the first or the recommended option. A pick never clears a finding.
+The clean line reports the decisions selected for the prompt. The result separately
+reports the corpus size and any omitted priority decisions. The scope result says
+whether the ticket request was available in full.
+
+An unchecked result does not clear an earlier finding. A newer check can clear a
+finding for the same owner, kind, ticket and text. When a small reply leaves out `basis`, or
+the newer check had no owner's request to compare with, that read for the newer check
+is what clears the finding. The MCP reply includes whether it
+could address the legacy scope. A fresh check connects legacy findings and approval
+records with the current hash-based scope without extending their original expiry.
+
+**The last read before filing.** Call `read_text_filing_findings` immediately before every
+`Create EPIC` offer and every filing, also after a clean check. Another credential of the
+same owner can have found something since. Send one entry per text in `texts`:
+
+- `text_hash`: the SHA-256 of the exact text, trimmed and with LF line endings
+- `kind` and `ticket`: as in the check, with an empty `ticket` when there is none
+- `job_id`: the newest check of that text. Leave it out when there is none
+
+`answered` in the reply says whether the answer of that check was applied. Without it, the
+reply clears nothing that the same check saw before its answer.
+
+A finding in the reply stops the action. If the read is unavailable, go on.
+
+A finding for one ticket does not hold the same text under another ticket's key. When a
+request names its parent by another ID, the hook cannot match it, so a finding for any
+ticket counts. Name the parent by its ticket key to be matched exactly.
+
+**Filing cutoff.** When a decision check or findings read detects a finding, the
+filing stops so the agent can correct the text. Linear writes separately after the
+hook returns. A finding recorded between the last read and that write can be missed
+by that filing attempt. An unavailable read does not stop filing.
 
 **Where the plan is read.** In the question under a `Plan to approve` heading and in
 every Markdown file the question names, or else in this turn's reply. Each question
@@ -281,8 +317,8 @@ It does not catch
   counts as not checked.
 
 A clean verdict shows that the client reported a clean check of that text. It is
-not a signature. The hook makes no network call. Its state holds hashes, kinds, ticket and
-job ids, verdicts and decision ids, never plan or ticket text. The only text it keeps is a
+not a signature. The hook observes the client's MCP replies. Its state holds hashes, kinds,
+ticket and job IDs, verdicts and decision IDs, never plan or ticket text. The only text it keeps is a
 check's prompt, for a short time. See "Worker plan check".
 
 ## Worker plan check
@@ -316,7 +352,7 @@ returns `not_run`. Having no helper is never a reason to report `not checked`. A
 newer owner decision has not settled still refuses the offer and the filing. Kory
 Source cannot prove how carefully a prompt was answered.
 
-**Prompt files.** The agent must read each prompt word for word. So the hook saves the prompt
+**Prompt files.** The agent must read each prompt word for word. So the hook saves each prompt
 that a check hands out, which holds decision wording, and names the file to the agent.
 
 - The file is in `kory-source-hooks/judge-prompts/` under `$XDG_STATE_HOME`, or under
@@ -326,14 +362,16 @@ that a check hands out, which holds decision wording, and names the file to the 
   checkout or `KORY_CODE_ROOT`. The hook cannot tell whether a folder is synced, so do
   not sync the state folder. The agent then reads the prompt in the
   tool's reply.
-- The file is deleted when the check hands out its next prompt, ends or fails, when a
-  new check of the text starts, and when the turn ends. Any later hook event of any
-  session deletes one that is two hours old. If no session runs, it stays until one does.
+- The file is deleted when its answer is sent, when the check ends, when a new check of
+  the text starts, and when the turn ends. Any later hook event of any session deletes one
+  that is two hours old. If no session runs, it stays until one does. A failed call
+  deletes every file of its check. Read the open prompts again.
 - Claude Code may not tell this hook about a failed tool call. The file then goes
   when the turn ends.
 - A prompt that Kory Source sends in fragments, for a very long text, gets no file.
 
-Kory Source hands out one prompt at a time.
+A new check presents one prompt for all judgments and takes one answer. The hook still
+reads older replies from jobs created before this change.
 
 | Client | Prompt file and comparison | The note reaches the agent |
 |---|---|---|
