@@ -2415,12 +2415,48 @@ def test_every_kind_the_reviewer_can_name_is_explained_to_it() -> None:
             assert f"- `{kind}`: " in text
         assert "a new power for an existing one" in text
         assert "conversion of stored data that cannot be undone" in text
-        plain = " ".join(text.split())
-        assert "A new file that becomes the main record of something is one." in plain
         # Size settles only this verdict. A small change can still go against a decision.
         assert "never gets an `extrapolates` row" in text
         assert "Check every change against the live decisions, however small it is" in text
         assert "no row" not in text
+
+
+def test_both_reviews_tell_a_store_of_records_from_a_saved_setting() -> None:
+    shared = Path(".claude/skills/investigate/references/review-verdicts.md")
+    for text in (_load_package()[0], shared.read_text(encoding="utf-8")):
+        [rule] = re.findall(r"^- `data_store`: .*?(?=^- `)", text, re.M | re.S)
+        rule = " ".join(rule.split())
+        assert (
+            "A new file that holds the only copy of application records, such as saved drafts, "
+            "is one." in rule
+        )
+        assert (
+            "An ordinary setting, such as a display preference, is not one, even when it is saved "
+            "in a new file." in rule
+        )
+        # The old example made the file of any setting the main record of that setting.
+        assert "main record" not in text
+
+
+@pytest.mark.parametrize("switch", ["on", "off"])
+def test_a_store_of_drafts_is_a_finding_and_a_saved_setting_is_not(
+    switch: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", switch)
+    drafts = _unrequested("Saved drafts are kept only in a new file.", major_change="data_store")
+    setting = _unrequested("The chosen theme is kept in a new file.", major_change="none")
+    section, _blockers = format_decisions(_review(setting, drafts))
+    assert "Saved drafts" in section and "theme" not in section
+    assert len(required_comments(_review(setting, drafts))) == (switch == "on")
+    assert required_comments(_review(setting)) == []
+
+
+def test_the_docs_give_a_small_addition_one_outcome() -> None:
+    page = Path("docs/decision-checks-on.md").read_text(encoding="utf-8")
+    rows = [line for line in page.splitlines() if line.startswith("| Review: ")]
+    [small] = [row for row in rows if "a smaller addition nobody asked for" in row]
+    assert small.endswith("| no finding | no finding |")
+    assert not [row for row in rows if "a design detail that no decision covers" in row]
 
 
 @pytest.mark.parametrize("steps", [LARGE, SMALL, {**ACCESS_RULE, "standing_rule": False}, None])
