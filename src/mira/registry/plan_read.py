@@ -97,24 +97,39 @@ def _decisions(
 
     A decision belongs to a ticket under ``ticket_decisions_sql``: its ``ticket``
     field in any case, or a ``records`` link from the ticket that is in force. A
-    link counts from the ticket's own work id too, when that is not its key. Ids
-    only: a decision's wording is read where its own rules apply to it.
+    link's source is the work item with that id. A key in lower case stands for
+    its ticket only when no stored work item has that id. Ids only: a decision's
+    wording is read where its own rules apply to it.
     """
     pred, params = _access.visible_sql(access, "d")
     works: dict[str, list[str]] = {}  # ticket key -> work ids
     for work, t in tickets.items():
         works.setdefault(t["key"].upper(), []).append(work)
     keys = sorted(works)
+    aliases = sorted(key.lower() for key in keys if key.lower() not in tickets)
+    owned: set[str] = set()  # by a work item the graph does not read under that id
+    for start in range(0, len(aliases), _KEY_BATCH):
+        batch = aliases[start : start + _KEY_BATCH]
+        marks = ", ".join("?" for _ in batch)
+        owned |= {
+            r[0]
+            for r in db.execute(
+                f"SELECT id FROM registry_work WHERE id IN ({marks})",  # noqa: S608
+                batch,
+            )
+        }
+    free = set(aliases) - owned
     found: dict[str, dict[str, float]] = {}  # ticket key -> decision id -> changed
     for start in range(0, len(keys), _KEY_BATCH):
         batch = keys[start : start + _KEY_BATCH]
         belongs = ticket_decisions_sql(batch, operative=True)
         assert belongs  # a batch holds at least one key
         matches, bound = belongs
-        # Link source -> ticket key. The shared rule reads the key in lower case.
-        sources = {key.lower(): key for key in batch}
-        own = {work: key for key in batch for work in works[key] if work not in sources}
-        sources.update(own)
+        # Link source -> ticket key.
+        sources = {key.lower(): key for key in batch if key.lower() in free}
+        sources.update({work: key for key in batch for work in works[key]})
+        # The shared rule already matches links from a key in lower case.
+        own = sorted(sources.keys() - {key.lower() for key in batch})
         if own:
             marks = ", ".join("?" for _ in own)
             matches = (

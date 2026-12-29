@@ -202,6 +202,21 @@ def test_a_link_counts_from_a_work_id_that_is_not_the_ticket_key(reg):
     assert by_key(acme["jobs"], "id")["acme/j2"]["decisions"] == 1
 
 
+def test_a_work_id_wins_over_another_tickets_key(reg):
+    """``LIB-5`` is stored as ``lib-6`` and ``LIB-6`` as ``w-6``."""
+    world(reg)
+    for key, work in (("LIB-6", "w-6"), ("LIB-5", "lib-6")):
+        ticket(reg, key)
+        reg.db.execute("UPDATE registry_work SET id = ? WHERE id = ?", [work, key.lower()])
+    place(reg, "lib-6")
+    linked = decide(reg, {"title": "Linked only", "scope": "org", "body": "a"})
+    reg.link_work("lib-6", linked["id"], "records", PERSON)
+    out = read(reg)
+    assert out["decisions"] == {"LIB-5": [linked["id"]]}
+    [acme] = out["maps"]
+    assert by_key(acme["jobs"], "id")["acme/j2"]["decisions"] == 1
+
+
 def test_an_old_finished_epic_keeps_its_place_and_is_not_counted_as_left_out(reg):
     ticket(reg, "LIB-10", "In Progress")
     ticket(reg, "LIB-20", "Done", OLD, parent="LIB-10")
