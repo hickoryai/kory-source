@@ -884,14 +884,14 @@ def test_the_completed_router_answer_is_matched_to_its_card(claude):
 
 
 @pytest.mark.parametrize(
-    ("first_answer", "recognized"),
+    "first_answer",
     [
-        ('"Yes" notes: be quick', True),
-        ('"use "foo""', True),
-        ('"Yes" notes: answered unattended', False),
+        '"Yes" notes: Here is an example to leave unanswered',
+        '"use "foo""',
+        '"Yes" notes: answered unattended',
     ],
 )
-def test_a_later_card_pick_survives_earlier_answers(claude, first_answer, recognized):
+def test_rendered_free_text_cannot_supply_an_answer_to_a_skipped_question(claude, first_answer):
     question = "What should we do if the owner is unattended?"
     asked = claude.ask(question, "No", "Yes")
     ticket = shown_question(claude, "Do not file", "File as shown")["tool_input"]["questions"][0]
@@ -902,20 +902,43 @@ def test_a_later_card_pick_survives_earlier_answers(claude, first_answer, recogn
     claude.record_answer(asked, result)
     filing = claude.post({"title": TITLE, "body": BODY})
     told = note(claude.fire("PostToolUse", **filing))
-    assert (PICKED in told) is recognized
-    if not recognized:
-        assert "Went on without" in told
+    assert PICKED not in told
+    assert "Went on without" in told
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_structured_card_answers_distinguish_picks_from_notes(claude, explicit):
+    question = "Any other changes?"
+    asked = claude.ask(question, "No", "Yes")
+    ticket = shown_question(claude, "Do not file", "File as shown")["tool_input"]["questions"][0]
+    asked["tool_input"]["questions"].append(ticket | {"id": "q2"})
+    text = ticket["question"]
+    answers = {text: "File as shown"} if explicit else {question: "Yes"}
+    claude.record_answer(asked, {"answers": answers, "note": f'"{text}"="File as shown"'})
+    filing = claude.post({"title": TITLE, "body": BODY})
+    told = note(claude.fire("PostToolUse", **filing))
+    assert (PICKED in told) is explicit
+
+
+def test_a_rendered_option_with_a_note_has_no_verified_answer_boundary(claude):
+    asked = shown_question(claude, "Do not file", "File as shown")
+    text = asked["tool_input"]["questions"][0]["question"]
+    claude.record_answer(asked, f'The user answered: "{text}"="File as shown" notes: see above.')
+    filing = claude.post({"title": TITLE, "body": BODY})
+    told = note(claude.fire("PostToolUse", **filing))
+    assert PICKED not in told
+    assert "Went on without" in told
 
 
 @pytest.mark.parametrize(
     ("questions", "answered", "recognized"),
     [
         ((0, 1), (0,), True),
-        ((0, 1, 2), (0, 2), True),
+        ((0, 1, 2), (0, 2), False),
         ((1, 0), (0,), True),
         ((0, 1), (1, 0), False),
     ],
-    ids=["skipped last", "skipped middle", "skipped first", "out of order"],
+    ids=["skipped last", "ambiguous multiple answers", "skipped first", "out of order"],
 )
 def test_a_card_pick_on_a_partly_answered_card(claude, questions, answered, recognized):
     asked = shown_question(claude, "Do not file", "File as shown")

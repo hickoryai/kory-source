@@ -1248,7 +1248,7 @@ def _said_with(value: object, depth: int = 0) -> Iterator[str]:
 
 
 def _claude_answers(result: str, asked: list[Question]) -> dict:
-    """Read Claude's rendered answers in order, matching each full question before its answer."""
+    """Recover a standalone option from Claude's unescaped display text."""
     prefix, _, tail = result.partition(": ")
     if prefix not in ("The user answered", "Your questions have been answered"):
         return {}
@@ -1258,36 +1258,24 @@ def _claude_answers(result: str, asked: list[Question]) -> dict:
         "or that you not proceed — and follow what they actually say."
     ).removesuffix(".")
 
-    markers: dict[str, tuple[int, str]] = {}
-    for index, question in enumerate(asked):
+    matches = []
+    for question in asked:
         text = _get(question.data, "question")
         if not isinstance(text, str):
             return {}
         marker = f'"{text}"="'
-        if marker in markers:
-            return {}
-        markers[marker] = (index, text)
-    if not markers:
+        if tail.startswith(marker):
+            matches.append((question, text, tail[len(marker) :]))
+    if len(matches) != 1:
         return {}
 
-    pattern = re.compile(r"(?:^|, )(" + "|".join(map(re.escape, markers)) + ")")
-    matches = list(pattern.finditer(tail))
-    if not matches or matches[0].start() != 0:
+    # Notes and custom answers can contain the same delimiters as additional
+    # selections. Only a whole result matching one option has a known boundary.
+    question, text, value = matches[0]
+    answer, quote, rest = value.partition('"')
+    if not quote or rest or answer not in question.labels:
         return {}
-    answers = {}
-    previous = -1
-    for index, match in enumerate(matches):
-        position, text = markers[match[1]]
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(tail)
-        segment = tail[match.end() : end]
-        if position <= previous or _NOT_OWNER.search(segment):
-            return {}
-        previous = position
-        answer, note_marker, _ = segment.partition('" notes: ')
-        if not note_marker and not answer.endswith('"'):
-            return {}
-        answers[text] = answer if note_marker else answer[:-1]
-    return {"answers": answers}
+    return {"answers": {text: answer}}
 
 
 def _picked(given: dict, result: object) -> Iterator[str]:
