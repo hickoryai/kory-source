@@ -96,7 +96,8 @@ def _decisions(
     """Work id -> the readable live decisions of that ticket, newest first.
 
     A decision belongs to a ticket under ``ticket_decisions_sql``: its ``ticket``
-    field in any case, or a ``records`` link from the ticket that is in force. Ids
+    field in any case, or a ``records`` link from the ticket that is in force. A
+    link counts from the ticket's own work id too, when that is not its key. Ids
     only: a decision's wording is read where its own rules apply to it.
     """
     pred, params = _access.visible_sql(access, "d")
@@ -109,25 +110,37 @@ def _decisions(
         batch = keys[start : start + _KEY_BATCH]
         belongs = ticket_decisions_sql(batch, operative=True)
         assert belongs  # a batch holds at least one key
+        matches, bound = belongs
+        # Link source -> ticket key. The shared rule reads the key in lower case.
+        sources = {key.lower(): key for key in batch}
+        own = {work: key for key in batch for work in works[key] if work not in sources}
+        sources.update(own)
+        if own:
+            marks = ", ".join("?" for _ in own)
+            matches = (
+                f"({matches} OR id IN (SELECT r.target_id FROM registry_relationships r "  # noqa: S608
+                f"WHERE r.type = 'records' AND r.source_id IN ({marks}) AND {_OPERATIVE_REL}))"
+            )
+            bound = [*bound, *own]
         readable = {
             r[0]: (r[1].upper(), r[2])
             for r in db.execute(
                 "SELECT d.id, d.ticket, d.updated_at FROM registry_decisions d "  # noqa: S608
-                f"WHERE d.status IN ({_LIVE}) AND {belongs[0]} AND {pred}",
-                [*belongs[1], *params],
+                f"WHERE d.status IN ({_LIVE}) AND {matches} AND {pred}",
+                [*bound, *params],
             )
         }
         for decision, (key, changed) in readable.items():
             if key in works:
                 found.setdefault(key, {})[decision] = changed
-        marks = ", ".join("?" for _ in batch)
+        marks = ", ".join("?" for _ in sources)
         for source, decision in db.execute(
             "SELECT r.source_id, r.target_id FROM registry_relationships r "  # noqa: S608
             f"WHERE r.type = 'records' AND {_OPERATIVE_REL} AND r.source_id IN ({marks})",
-            [key.lower() for key in batch],
+            list(sources),
         ):
             if decision in readable:
-                found.setdefault(source.upper(), {})[decision] = readable[decision][1]
+                found.setdefault(sources[source], {})[decision] = readable[decision][1]
     return {
         work: sorted(ids, key=lambda i: (-ids[i], i))
         for key, ids in found.items()
@@ -138,18 +151,26 @@ def _decisions(
 def _pulls(db: RegistryDB, access: AccessContext, tickets: dict[str, dict]) -> dict[str, dict]:
     """Work id -> one pull request, under the Roadmap's rules for showing one.
 
-    None from a switched-off repository, none that also names work the reader may
+    Only pull requests that name a ticket of the graph are read, with all the work
+    each one names. None from a switched-off repository, none that also names work the reader may
     not see, and under a corpus policy none at all for a reader outside the corpus.
     """
-    if not signals_enabled() or (current_policy() is not None and not access.has_corpus):
+    if not tickets or not signals_enabled():
+        return {}
+    if current_policy() is not None and not access.has_corpus:
         return {}
     named: dict[tuple[str, int], set[str]] = {}
     found: dict[tuple[str, int], tuple[str, str, float]] = {}
+    readable, bound = _access.visible_sql(access, "w")
     for work, repo, number, url, state, deployed_at, updated_at in db.execute(
-        "SELECT f.ref, p.repo, p.pr_number, p.url, p.state, p.deployed_at, p.updated_at "
+        "SELECT f.ref, p.repo, p.pr_number, p.url, p.state, p.deployed_at, p.updated_at "  # noqa: S608
         "FROM roadmap_pr_refs f JOIN roadmap_pull_requests p "
         "ON p.repo = f.repo AND p.pr_number = f.pr_number "
-        "WHERE f.kind = 'work' AND p.confirmed = 1 AND p.state <> 'fork'"
+        "WHERE f.kind = 'work' AND p.confirmed = 1 AND p.state <> 'fork' "
+        "AND (f.repo, f.pr_number) IN (SELECT c.repo, c.pr_number FROM roadmap_pr_refs c "
+        "JOIN registry_work w ON w.id = c.ref "
+        f"WHERE c.kind = 'work' AND w.status <> 'retired' AND {readable})",
+        bound,
     ):
         named.setdefault((repo, number), set()).add(work)
         if state == "merged" and deployed_at:

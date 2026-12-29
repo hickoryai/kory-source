@@ -14,8 +14,6 @@ tickets, a roadmap with linked tickets, pull requests and decisions on tickets.
 from __future__ import annotations
 
 import argparse
-import gzip
-import json
 import random
 import tempfile
 from datetime import date, timedelta
@@ -184,10 +182,13 @@ def _measure(db: RegistryDB, args: argparse.Namespace) -> None:
     for window in plan_read.WINDOWS:
         ms, queries = timed(db, args.runs, lambda w=window: read(w))
         out = read(window)
-        body = json.dumps(out, separators=(",", ":")).encode()
+        body, packed = (
+            plan_api._sent(SimpleNamespace(headers={"accept-encoding": accept}), out).body
+            for accept in ("identity", "gzip")
+        )
         print(
             f"{window:8} {ms:10.0f} {queries:8d} {len(out['tickets']):7d} "
-            f"{out['left_out']['total']:7d} {len(body) // 1024:7d} {len(gzip.compress(body)) // 1024}"
+            f"{out['left_out']['total']:7d} {len(body) // 1024:7d} {len(packed) // 1024}"
         )
 
     ms, _ = timed(db, args.runs, _route(reg))

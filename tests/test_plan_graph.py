@@ -189,6 +189,19 @@ def test_a_decision_belongs_to_a_ticket_by_its_field_in_any_case_or_its_link(reg
     assert by_key(acme["jobs"], "id")["acme/j2"]["decisions"] == 2
 
 
+def test_a_link_counts_from_a_work_id_that_is_not_the_ticket_key(reg):
+    world(reg)
+    ticket(reg, "LIB-5")
+    reg.db.execute("UPDATE registry_work SET id = 'w-5' WHERE id = 'lib-5'")
+    place(reg, "w-5")
+    linked = decide(reg, {"title": "Linked only", "scope": "org", "body": "a"})
+    reg.link_work("w-5", linked["id"], "records", PERSON)
+    out = read(reg)
+    assert out["decisions"]["LIB-5"] == [linked["id"]]
+    [acme] = out["maps"]
+    assert by_key(acme["jobs"], "id")["acme/j2"]["decisions"] == 1
+
+
 def test_an_old_finished_epic_keeps_its_place_and_is_not_counted_as_left_out(reg):
     ticket(reg, "LIB-10", "In Progress")
     ticket(reg, "LIB-20", "Done", OLD, parent="LIB-10")
@@ -299,7 +312,11 @@ def test_the_route_compresses_its_answer_for_a_client_that_accepts_it(reg):
     packed = web.get(url, headers={"accept-encoding": "br, gzip"})
     assert packed.headers["content-encoding"] == "gzip"
     assert packed.headers["vary"] == "Accept-Encoding"
-    for header in ("identity", "gzip;q=0"):
+    assert (
+        web.get(url, headers={"accept-encoding": "identity;q=0, *;q=1"}).headers["content-encoding"]
+        == "gzip"
+    )
+    for header in ("identity", "gzip;q=0", "gzip;q=0., *;q=1", "*;q=0"):
         plain = web.get(url, headers={"accept-encoding": header})
         assert "content-encoding" not in plain.headers
         assert plain.json() == packed.json()

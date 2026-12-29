@@ -16,11 +16,19 @@ router = APIRouter(prefix="/api/registry/plan", tags=["planning"])
 
 
 def _gzip_accepted(header: str) -> bool:
+    """Whether ``Accept-Encoding`` allows gzip: its own entry, else the ``*`` one."""
+    weights: dict[str, float] = {}
     for part in header.lower().split(","):
-        name, _, weight = part.partition(";")
-        if name.strip() == "gzip":
-            return weight.replace(" ", "") not in ("q=0", "q=0.0", "q=0.00", "q=0.000")
-    return False
+        name, _, parameter = part.partition(";")
+        label, _, value = parameter.partition("=")
+        weight = 1.0
+        if label.strip() == "q":
+            try:
+                weight = float(value)
+            except ValueError:
+                weight = 0.0
+        weights[name.strip()] = weight
+    return weights.get("gzip", weights.get("*", 0.0)) > 0
 
 
 def _sent(request: Request, payload: dict) -> Response:
