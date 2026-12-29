@@ -4144,15 +4144,16 @@ class Registry:
         # Compiling takes longer than it saves. Ends with the transaction.
         self.db.execute("SET LOCAL jit = off")
         table = _tables.table("decision")
-        matches = f"w.word IN ({_word_literals(words)})"
+        listed = _word_literals(words)
         # A few words are looked up one by one. For more, reading all of a decision's
         # words once is cheaper, and a FILTER keeps the index from looking each one up.
+        # The subquery is hashed. A plain list is not before PostgreSQL 14.
         count = (
             f"SELECT COUNT(*) AS n FROM {_search_words.WORDS} w "
-            f"WHERE w.object_id = d.id AND {matches} AND w.original > 0"
+            f"WHERE w.object_id = d.id AND w.word IN ({listed}) AND w.original > 0"
             if len(words) <= _LOOKED_UP_WORDS
-            else f"SELECT COUNT(*) FILTER (WHERE {matches}) AS n FROM {_search_words.WORDS} w "
-            "WHERE w.object_id = d.id AND w.original > 0"
+            else f"SELECT COUNT(*) FILTER (WHERE w.word IN (SELECT unnest(ARRAY[{listed}]))) AS n "
+            f"FROM {_search_words.WORDS} w WHERE w.object_id = d.id AND w.original > 0"
         )
         skip_sql = f" AND d.id NOT IN ({', '.join('?' for _ in skipped)})" if skipped else ""
         rows = self.db.execute(
