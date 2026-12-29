@@ -113,6 +113,7 @@ only untraced opt-out. Tests inject ``tracer`` and ``transport``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -142,6 +143,7 @@ from mira.legacy_names import env as kory_env
 from mira.legacy_names import is_kory_provider
 from mira.llm.kory_model import ModelResolution, stable_selector, verified_resolution
 from mira.llm.stable_model import unsupported_default
+from mira.off_loop import finish
 from mira.tracing.review_usage import note_resend
 
 logger = logging.getLogger(__name__)
@@ -194,6 +196,9 @@ _monotonic = time.monotonic  # tests replace it
 _conversation: ContextVar[tuple[str, str] | None] = ContextVar(
     "mira_kory_conversation", default=None
 )
+# Session id prefixes of a transcript that used its one kept reopen.
+_REOPENED = "mira-reopened-"  # ``_Conversation.reopened``
+_REOPEN_USED = "mira-reopen-used-"  # ``_Conversation.reopen_used``
 # A kept turn that failed with one of these reopens once, with the full transcript.
 # A lost context after that continues without a kept session.
 _REOPEN_CODES = frozenset(
@@ -253,7 +258,7 @@ class SavedAnswer:
 
 @dataclass(frozen=True)
 class OpenCall:
-    """One call of an earlier run whose answer no run has read.
+    """One call of an earlier run whose answer no run has used.
 
     Its key also covers the routing line, because its model is not known yet.
     """
@@ -267,7 +272,9 @@ class OpenCall:
 class SavedAnswers:
     """What earlier runs of one review request already asked.
 
-    ``keep`` stores the key of an accepted answer: (work id, key). ``excluded``
+    ``keep`` stores the key of an accepted answer: (work id, key). ``mark`` stores
+    the question a later run can take a call over for: (work id, open key or "").
+    ``excluded``
     says whether the review may not use a model now. ``open_calls`` can be taken
     over. ``lost`` holds the keys of calls that nobody answers any more.
     """
@@ -277,6 +284,7 @@ class SavedAnswers:
         answers: Iterable[SavedAnswer] = (),
         *,
         keep: Callable[[str, str], None],
+        mark: Callable[[str, str], None],
         excluded: Callable[[str], bool],
         open_calls: Iterable[OpenCall] = (),
         lost: Iterable[str] = (),
@@ -289,6 +297,7 @@ class SavedAnswers:
             self._open.setdefault(call.key, []).append(call)
         self._lost = list(lost)
         self._keep: Callable[[str, str], None] | None = keep
+        self._mark = mark
         self._excluded = excluded
         self._resumed: set[int] = set()
         self.reused = 0
@@ -316,18 +325,35 @@ class SavedAnswers:
             self.asked_again += 1
         return None
 
-    def unclaimed(self) -> list[str]:
+    def unclaimed(self) -> list[OpenCall]:
         """The open calls whose question this run did not ask."""
-        return [call.work_id for calls in self._open.values() for call in calls]
+        return [call for calls in self._open.values() for call in calls]
 
     def forget_finished(self) -> None:
         """From here on, use and keep no finished answer. Open calls stay."""
         self._answers = {}
         self._keep = None
 
-    async def keep(self, work_id: str, key: str) -> None:
+    async def close(self, work_id: str, open_key: str = "") -> None:
+        """No later run takes this call over: its answer was used or rejected.
+
+        ``open_key`` opens the call again when the run stops during the write,
+        because the answer then never reached the review.
+        """
+        try:
+            await finish(self._mark, work_id, "")
+        except asyncio.CancelledError:
+            if open_key:
+                with contextlib.suppress(Exception):
+                    await finish(self._mark, work_id, open_key)
+            raise
+        except Exception:
+            logger.warning("call left open for a later run work=%s", work_id, exc_info=True)
+
+    async def keep(self, work_id: str, key: str, open_key: str) -> None:
         """Offer an accepted answer to a later run. A failed write only loses that."""
         if self._keep is None:
+            await self.close(work_id, open_key)
             return
         try:
             await asyncio.to_thread(self._keep, work_id, key)
@@ -362,6 +388,7 @@ class _Answer:
     key: str = ""
     work_id: str = ""
     reused: bool = False
+    open_key: str = ""  # names the question while its call is open
 
 
 # The stored call that answered the current completion. The transport's payload
@@ -375,6 +402,7 @@ class _Question:
 
     key: str
     taken: OpenCall | None  # cleared when the first attempt waits for it
+    unused: str = ""  # the work id of a reply that no completion has accepted yet
 
 
 # The question the current completion asks, during an automatic review.
@@ -707,8 +735,12 @@ class KoryProvider:
                         _validate_gate_review(json.loads(answer), schema or {})
                     if _readable(tool_name, answer, schema):
                         await self._keep(given)
+                    else:
+                        await self._use_once(given)
                     return answer
                 except LLMError as exc:
+                    if raw is not None:
+                        await self._use_once(given, rejected=True)
                     if isinstance(exc, _RouterCompletionError):
                         if route is None or exc.code not in _INVALID_OUTPUT_CODES:
                             raise
@@ -806,6 +838,7 @@ class KoryProvider:
     async def _post_once(self, prompt: str, requested: str) -> dict[str, Any]:
         prompt = self._prompt_with_skill_line(prompt)
         question = _question.get()
+        await self._reject(question)  # a further attempt: the last reply was no use
         taken = question.taken if question is not None else None
         budget = send_budget.get()
         if budget is not None:
@@ -898,6 +931,8 @@ class KoryProvider:
                         and conversation[1] != "unkept"
                     ),
                 ) from exc
+            if (question := _question.get()) is not None:
+                question.unused = str(payload.get("work_id") or "")
             actual = str(payload.get("actual_model") or "unknown")
             text = str(payload.get("text") or "")
             pinned = requested not in UNPINNED_MODELS
@@ -1056,17 +1091,35 @@ class KoryProvider:
         asking = _question.set(question)
         try:
             raw, usage, actual, prompt = await ask()
+        except Exception:
+            await self._reject(question)
+            raise
         finally:
             _question.reset(asking)
             _answered_by.reset(token)
         self._account(prompt, raw, usage)
-        return _Answer(raw, usage, actual, prompt, key, answered_by[-1] if answered_by else "")
+        work_id = answered_by[-1] if answered_by else ""
+        open_key = question.key if question is not None else ""
+        return _Answer(raw, usage, actual, prompt, key, work_id, open_key=open_key)
+
+    async def _reject(self, question: _Question | None) -> None:
+        """No later run may take over the call whose reply failed a check."""
+        saved = saved_answers.get()
+        if saved is not None and question is not None and question.unused:
+            work_id, question.unused = question.unused, ""
+            await saved.close(work_id)
 
     async def _keep(self, answer: _Answer) -> None:
         """Let a later run of this request use an answer that was accepted."""
         saved = saved_answers.get()
         if saved is not None and answer.work_id and not answer.reused:
-            await saved.keep(answer.work_id, answer.key)
+            await saved.keep(answer.work_id, answer.key, answer.open_key)
+
+    async def _use_once(self, answer: _Answer, *, rejected: bool = False) -> None:
+        """A later run asks this question again: only this run has the answer."""
+        saved = saved_answers.get()
+        if saved is not None and answer.work_id and not answer.reused:
+            await saved.close(answer.work_id, "" if rejected else answer.open_key)
 
     def _account(self, prompt: str, result: str, usage: dict[str, Any] | None) -> None:
         prompt_tokens = usage.get("input_tokens") if usage else None
@@ -1162,7 +1215,13 @@ class KoryProvider:
         reply = await self._saved_or_asked(prompt, partial(self._one_shot, prompt))
         if json_mode:
             # Only the caller knows the shape it needs, so a later run asks again.
-            return self._checked_json(reply.raw)
+            try:
+                answer = self._checked_json(reply.raw)
+            except LLMError:
+                await self._use_once(reply, rejected=True)
+                raise
+            await self._use_once(reply)
+            return answer
         await self._keep(reply)
         return reply.raw
 
@@ -1223,7 +1282,11 @@ class KoryProvider:
                 for name, arguments in calls
             ):
                 await self._keep(reply)
+            else:
+                await self._use_once(reply)
         except LLMError as exc:
+            if raw is not None:
+                await self._use_once(reply, rejected=True)
             if isinstance(exc, _RouterCompletionError):
                 if not recover or exc.code not in _INVALID_OUTPUT_CODES:
                     raise
@@ -1386,12 +1449,16 @@ class KoryProvider:
         self, messages: list, specs: dict[str, dict], *, retry: bool = False
     ) -> tuple[str, dict[str, Any] | None, str, str]:
         question = _question.get()
-        if question is not None and question.taken is not None:
-            return await self._taken_over_turn(question.taken, messages, specs)
-        conv = self._kept(messages, specs)
+        taken = question.taken if question is not None else None
+        if taken is None:
+            conv = self._kept(messages, specs)
+        else:
+            # An earlier run sent this turn. Its session goes on after the answer.
+            await self.end_agentic(messages)
+            conv = self._adopted(taken, messages, specs)
         reopen = reopen_used = False
         if conv is not None and not conv.kept:
-            return await self._unkept_turn(conv, messages, specs)
+            return await self._unkept_turn(conv, messages, specs, sent=taken is not None)
         if conv is not None and (
             _monotonic() - conv.last_reply >= self.config.kory_conversation_idle_seconds
         ):
@@ -1399,11 +1466,20 @@ class KoryProvider:
             reopen_used = conv.reopened or conv.reopen_used
             conv = None
         if conv is not None:
-            prompt = self._agentic_delta_prompt(messages, len(conv.sent), specs)
+            first = taken is not None and not taken.later_turn
+            prompt = (
+                self._agentic_delta_prompt(messages, len(conv.sent), specs)
+                if taken is None
+                else self._agentic_prompt(messages, specs)
+            )
             try:
-                raw, usage, actual = await self._in_conversation(conv, "kept", prompt)
+                raw, usage, actual = await self._in_conversation(
+                    conv, "new" if first else "kept", prompt
+                )
             except LLMError as exc:
                 await self._close(conv)
+                if first:
+                    raise
                 if exc.code == _STATE_CODE["lost_context"] and (conv.reopened or conv.reopen_used):
                     logger.info("reopened router session lost; continuing without one")
                     conv.kept = False
@@ -1417,8 +1493,10 @@ class KoryProvider:
                 conv.sent, conv.last_reply = _snapshot(messages), _monotonic()
                 return raw, usage, actual, prompt
         await self.end_agentic(messages)
+        # The id carries the used reopen to a later run that takes the session over.
+        prefix = _REOPENED if reopen else _REOPEN_USED if reopen_used else "mira-"
         conv = _Conversation(
-            id=f"mira-{uuid.uuid4().hex}",
+            id=f"{prefix}{uuid.uuid4().hex}",
             owner=id(messages),
             attribution=attribution_key.get(),
             tools=tuple(specs),
@@ -1444,40 +1522,38 @@ class KoryProvider:
         conv.sent, conv.last_reply = _snapshot(messages), _monotonic()
         return raw, usage, actual, prompt
 
-    async def _taken_over_turn(
-        self, call: OpenCall, messages: list, specs: dict[str, dict]
-    ) -> tuple[str, dict[str, Any] | None, str, str]:
-        """Wait for a turn an earlier run sent, and continue its session after it."""
-        await self.end_agentic(messages)
+    def _adopted(self, call: OpenCall, messages: list, specs: dict[str, dict]) -> _Conversation:
+        """The session of a turn an earlier run sent, with the reopen it already used."""
+        session = call.conversation_id
         conv = _Conversation(
-            id=call.conversation_id or f"mira-{uuid.uuid4().hex}",
+            id=session or f"mira-{uuid.uuid4().hex}",
             owner=id(messages),
             attribution=attribution_key.get(),
             tools=tuple(specs),
             sent=[],
-            last_reply=0.0,
-            kept=bool(call.conversation_id),
+            last_reply=_monotonic(),
+            reopened=session.startswith(_REOPENED),
+            reopen_used=session.startswith(_REOPEN_USED),
+            kept=bool(session),
         )
         self._conversations.append(conv)
-        mode = "unkept" if not conv.kept else "kept" if call.later_turn else "new"
-        prompt = self._agentic_prompt(messages, specs)
-        try:
-            raw, usage, actual = await self._in_conversation(conv, mode, prompt)
-        except BaseException as exc:
-            await self._close(conv)
-            if mode == "kept" and isinstance(exc, LLMError) and exc.code in _REOPEN_CODES:
-                logger.info("taken over turn failed (%s); asking with the transcript", exc.code)
-                return await self._conversation_turn_once(messages, specs)
-            raise
-        conv.sent, conv.last_reply = _snapshot(messages), _monotonic()
-        return raw, usage, actual, prompt
+        return conv
 
     async def _unkept_turn(
-        self, conv: _Conversation, messages: list, specs: dict[str, dict]
+        self,
+        conv: _Conversation,
+        messages: list,
+        specs: dict[str, dict],
+        *,
+        sent: bool = False,
     ) -> tuple[str, dict[str, Any] | None, str, str]:
-        """One step of a transcript whose reopened session was lost: all of it, one-shot."""
+        """One step of a transcript whose reopened session was lost: all of it, one-shot.
+
+        ``sent`` is a step that an earlier run already sent.
+        """
         prompt = self._agentic_prompt(messages, specs)
-        note_resend()
+        if not sent:
+            note_resend()
         try:
             raw, usage, actual = await self._in_conversation(conv, "unkept", prompt)
         except BaseException:
@@ -1559,8 +1635,18 @@ class KoryProvider:
             self._conversations.remove(conv)
         if not conv.kept:
             return  # its session was closed when it was lost
+        await self._close_session(conv.id)
+
+    async def close_sessions(self, session_ids: Iterable[str]) -> None:
+        """Close sessions of an earlier run, except those this provider still uses."""
+        in_use = {conv.id for conv in self._conversations}
+        for session_id in dict.fromkeys(session_ids):
+            if session_id not in in_use:
+                await self._close_session(session_id)
+
+    async def _close_session(self, session_id: str) -> None:
         try:
-            await self._base_transport(self._close_request(conv.id))
+            await self._base_transport(self._close_request(session_id))
         except Exception as exc:  # the relay also closes it on idle
             logger.warning("router conversation close failed: %s", exc)
 

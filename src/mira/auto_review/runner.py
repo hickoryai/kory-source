@@ -15,7 +15,7 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextvars import ContextVar
 from dataclasses import replace
 from typing import Any
@@ -234,6 +234,15 @@ def seat_transport(
     # the worker's turn.
     left_open: set[str] = set()
 
+    async def drop(work_id: str, conversation: str) -> None:
+        """Expire a cancelled call, unless another run has the review now."""
+        if not lease_owner:
+            await asyncio.to_thread(store.expire_work, work_id)
+        elif not await asyncio.to_thread(store.drop_calls, request_id, lease_owner, [work_id]):
+            parent = await asyncio.to_thread(store.get, request_id)
+            if conversation and parent is not None and parent.state in ("queued", "running"):
+                left_open.add(conversation)
+
     async def transport(request: dict[str, Any]) -> dict[str, Any]:
         body = request.get("body") or {}
         close = bool(body.get("close"))
@@ -264,14 +273,24 @@ def seat_transport(
             )
             # A thread can finish inserting after cancellation. Standalone answers
             # remain reusable, but a cancelled review must not leave a new seat open.
+            # A stopping process does leave it: a worker may already have claimed it.
             inserting = asyncio.create_task(create)
             inserting.add_done_callback(_log_insert_failure)
             try:
                 work_id = await asyncio.shield(inserting)
             except asyncio.CancelledError:
                 if request_id:
+                    leave = not close and _stopping.get()()
+                    if leave and conversation:
+                        left_open.add(conversation)
                     work_id = await inserting
-                    await asyncio.to_thread(store.expire_work, work_id)
+                    if leave:
+                        if usage is not None:
+                            usage.sent(str(body.get("prompt") or ""))
+                    elif close:
+                        await asyncio.to_thread(store.expire_work, work_id)
+                    else:
+                        await drop(work_id, conversation)
                 raise
             if usage is not None and not close:
                 usage.sent(str(body.get("prompt") or ""))
@@ -300,8 +319,7 @@ def seat_transport(
                 if work.state == "answered":
                     if not request_id:
                         await asyncio.to_thread(store.delete_standalone_work, work_id)
-                    elif not close:
-                        await asyncio.to_thread(store.note_answer_read, work_id)
+                    # The caller marks a review's answer as read once it has used it.
                     payload = _answered_payload(work)
                     if usage is not None and not close:
                         usage.answered(work.prompt, work.text, payload.get("usage"))
@@ -352,8 +370,10 @@ def seat_transport(
             if request_id and not close and _stopping.get()():
                 if conversation:
                     left_open.add(conversation)
-            elif request_id:
+            elif request_id and close:
                 await asyncio.to_thread(store.expire_work, work_id)
+            elif request_id:
+                await drop(work_id, conversation)
             raise
         finally:
             if budget is not None and holding:
@@ -430,8 +450,13 @@ async def capture(reader: SnapshotReader, req: AutoReviewRequest) -> FrozenSnaps
     return await reader.freeze(meta)
 
 
-async def _close_seats(engine: Any) -> None:
-    close = getattr(getattr(engine, "llm", None), "close_conversations", None)
+async def _close_seats(engine: Any, abandoned: Iterable[str] = ()) -> None:
+    """Close the run's sessions, and the ``abandoned`` ones of an earlier run."""
+    llm = getattr(engine, "llm", None)
+    if llm is not None and abandoned:
+        with contextlib.suppress(Exception):
+            await llm.close_sessions(abandoned)
+    close = getattr(llm, "close_conversations", None)
     if close is None:
         return
     with contextlib.suppress(Exception):
@@ -931,6 +956,7 @@ def _saved_answers(store: AutoReviewStore, request_id: str) -> Any:
         open_calls=live,
         lost=lost,
         keep=store.keep_answer,
+        mark=store.set_open_key,
         # Read at each call: a gate review can move to a route that excludes more.
         excluded=lambda model: line_excludes(review_skill_line.get() or "", model),
     )
@@ -989,6 +1015,7 @@ async def _review(
         review_usage.current.reset(counting)
         # Saved before the review can end, which is when its use is published.
         await finish(store.add_usage, req.id, usage)
+        abandoned: list[str] = []
         if saved is not None:
             logger.info(
                 "auto review answers request=%s reused=%d asked=%d taken_over=%d asked_again=%d",
@@ -1000,10 +1027,13 @@ async def _review(
             )
             if not _stopping.get()():
                 # This run did not ask these questions again.
-                for work_id in saved.unclaimed():
-                    await finish(store.expire_work, work_id)
+                calls = saved.unclaimed()
+                if calls and await finish(
+                    store.drop_calls, req.id, req.lease_owner, [call.work_id for call in calls]
+                ):
+                    abandoned = [call.conversation_id for call in calls if call.conversation_id]
         # Close before checking the head: cleanup can itself take a seat call.
-        await _close_seats(engine)
+        await _close_seats(engine, abandoned)
 
 
 def _write_blocked(

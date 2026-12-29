@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import threading
 import time
 from collections.abc import Callable
 from types import SimpleNamespace
@@ -394,3 +395,204 @@ async def test_a_call_that_the_old_version_wrote_is_asked_again(store) -> None:
     _again(store, job.id)
     assert store.get_work("aw_old").state == "expired"
     assert store.open_calls(job.id) == ([], [])
+
+
+async def test_a_call_claimed_while_a_stop_interrupts_its_insert_is_kept(
+    store, monkeypatch
+) -> None:
+    job = _running(store)
+    seat = _Worker(store)
+    stored, release = threading.Event(), threading.Event()
+    create = store.create_work
+
+    def slow_create(*args: Any, **kwargs: Any) -> str:
+        work_id = create(*args, **kwargs)
+        stored.set()
+        assert release.wait(10)
+        return work_id
+
+    monkeypatch.setattr(store, "create_work", slow_create)
+    async with _running_review(store, job, monkeypatch, _with_lookups) as first:
+        assert await asyncio.to_thread(stored.wait, 10)
+        work = await seat.take()
+        stopping = asyncio.create_task(first.stop())
+        await asyncio.sleep(0.1)
+        release.set()
+        await stopping
+    monkeypatch.setattr(store, "create_work", create)
+    assert store.get(job.id).state == "queued"
+    # The call is open, and no close stops the worker's turn.
+    assert store.get_work(work.id).state == "pending"
+    assert [call.id for call in store.work_for_request(job.id)] == [work.id]
+    assert seat.answer(work, json.dumps({"tool": "submit_review", "arguments": REVIEW}))
+    async with _running_review(store, _again(store, job.id), monkeypatch, _with_lookups) as second:
+        await seat.serve_closes(second.task)
+    assert store.get(job.id).state == "posted"
+    assert [call.id for call in _calls(store, job.id)] == [work.id]
+
+
+@pytest.mark.parametrize("write", ["keep_answer", "set_open_key"])
+async def test_a_stop_while_an_answer_is_marked_does_not_lose_it(store, monkeypatch, write) -> None:
+    """``complete`` in JSON mode keeps no finished answer, so its call opens again."""
+
+    async def review(llm: KoryProvider, _pr: Any) -> ReviewResult:
+        ask = llm.review if write == "keep_answer" else llm.complete
+        return ReviewResult(summary=json.loads(await ask(_ask("one")))["summary"])
+
+    job = _running(store)
+    seat = _Worker(store)
+    marking, release = threading.Event(), threading.Event()
+    mark = getattr(store, write)
+
+    def slow_mark(*args: Any) -> None:
+        mark(*args)
+        marking.set()
+        assert release.wait(10)
+
+    monkeypatch.setattr(store, write, slow_mark)
+    async with _running_review(store, job, monkeypatch, review) as first:
+        work = await seat.take()
+        assert seat.answer(work)
+        assert await asyncio.to_thread(marking.wait, 10)
+        stopping = asyncio.create_task(first.stop())
+        await asyncio.sleep(0.1)
+        release.set()
+        await stopping
+    monkeypatch.setattr(store, write, mark)
+    await _run(store, _again(store, job.id), monkeypatch, review)
+    assert store.get(job.id).state == "posted"
+    assert [call.id for call in _calls(store, job.id)] == [work.id]
+
+
+async def test_a_stop_before_the_review_has_the_answer_does_not_lose_it(store, monkeypatch) -> None:
+    job = _running(store)
+    seat = _Worker(store)
+    delivered = asyncio.Event()
+    transport = runner.seat_transport
+
+    def interrupted(*args: Any) -> Callable[..., Any]:
+        send = transport(*args)
+
+        async def deliver(request: dict[str, Any]) -> dict[str, Any]:
+            await send(request)
+            delivered.set()
+            await asyncio.sleep(60)
+            raise AssertionError("the stop did not cancel the call")
+
+        return deliver
+
+    monkeypatch.setattr(runner, "seat_transport", interrupted)
+    async with _running_review(store, job, monkeypatch, _one_call) as first:
+        work = await seat.take()
+        assert seat.answer(work)
+        async with asyncio.timeout(10):
+            await delivered.wait()
+        await first.stop()
+    monkeypatch.setattr(runner, "seat_transport", transport)
+    await _run(store, _again(store, job.id), monkeypatch, _one_call)
+    assert store.get(job.id).state == "posted"
+    assert [call.id for call in _calls(store, job.id)] == [work.id]
+
+
+async def test_a_rejected_answer_is_not_taken_over(store, monkeypatch) -> None:
+    async def review(llm: KoryProvider, _pr: Any) -> ReviewResult:
+        await llm.complete(_ask("one"))
+        return ReviewResult(summary="reviewed")
+
+    job = _running(store)
+    seat = _Worker(store)
+    async with _running_review(store, job, monkeypatch, review) as run:
+        assert seat.answer(await seat.take(), "not json")
+        async with asyncio.timeout(10):
+            await run.task
+    assert store.open_calls(job.id) == ([], [])
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_a_run_that_lost_its_lease_expires_nothing_the_next_run_uses(
+    store, monkeypatch, cancelled
+) -> None:
+    """The old run holds a list of inherited calls, or still waits for one."""
+    job = _running(store)
+    seat = _Worker(store)
+    async with _running_review(store, job, monkeypatch, _one_call) as first:
+        work = await seat.take()
+        await first.stop()
+    job = _again(store, job.id)
+    loaded, leave = asyncio.Event(), asyncio.Event()
+
+    async def stale(llm: KoryProvider, pr: Any) -> ReviewResult:
+        call = asyncio.create_task(_one_call(llm, pr)) if cancelled else None
+        await asyncio.sleep(0.1)
+        loaded.set()
+        await leave.wait()
+        if call is not None:
+            call.cancel()
+            await asyncio.wait({call})
+        return ReviewResult(summary="stale")
+
+    old = asyncio.create_task(_run(store, job, monkeypatch, stale))
+    async with asyncio.timeout(10):
+        await loaded.wait()
+    if cancelled:
+        # The old run must not see the change before it is cancelled.
+        monkeypatch.setattr(runner, "WORK_POLL_SECONDS", 60)
+        await asyncio.sleep(0.1)
+    with store._cursor() as cur:
+        cur.execute(
+            "UPDATE auto_review_requests SET lease_owner = 'worker-c' WHERE id = ?", (job.id,)
+        )
+    leave.set()
+    async with asyncio.timeout(10):
+        await old
+    monkeypatch.setattr(runner, "WORK_POLL_SECONDS", 0.01)
+    assert store.get_work(work.id).state == "pending"
+    assert seat.answer(work)
+    await _run(store, store.get(job.id), monkeypatch, _one_call)
+    assert store.get(job.id).state == "posted"
+    assert [call.id for call in _calls(store, job.id)] == [work.id]
+
+
+async def test_the_session_of_a_dropped_call_is_closed(store, monkeypatch) -> None:
+    job = _running(store)
+    seat = _Worker(store)
+    async with _running_review(store, job, monkeypatch, _with_lookups) as first:
+        work = await seat.take()
+        await first.stop()
+    monkeypatch.setattr(runner, "commit_companies", lambda _commits: {"claude"})
+    async with _running_review(store, _again(store, job.id), monkeypatch, _with_lookups) as second:
+        again = await seat.take()
+        assert again.conversation_id != work.conversation_id
+        submit = json.dumps({"tool": "submit_review", "arguments": REVIEW})
+        assert seat.answer(again, submit, actual_model=GROK)
+        await seat.serve_closes(second.task)
+    assert store.get(job.id).state == "posted"
+    assert store.get_work(work.id).state == "expired"
+    assert sorted(seat.closed) == sorted([work.conversation_id, again.conversation_id])
+
+
+async def test_a_taken_over_session_uses_the_transcripts_one_reopen(store, monkeypatch) -> None:
+    job = _running(store)
+    seat = _Worker(store)
+    async with _running_review(store, job, monkeypatch, _with_lookups) as first:
+        assert seat.answer(await seat.take(), _lookup("a.py"))
+        work = await seat.take()
+        await first.stop()
+    seat.opened.clear()  # the relay lost the session
+    async with _running_review(store, _again(store, job.id), monkeypatch, _with_lookups) as second:
+        assert seat.answer(work, _lookup("b.py"))
+        reopened = await seat.take()
+        assert reopened.conversation_id not in ("", work.conversation_id)
+        assert seat.answer(reopened, _lookup("b.py"))
+        later = await seat.take()
+        assert later.conversation_id == reopened.conversation_id
+        await second.stop()
+    seat.opened.clear()  # and its replacement, during another restart
+    async with _running_review(store, _again(store, job.id), monkeypatch, _with_lookups) as third:
+        assert seat.answer(later, _lookup("c.py"))
+        whole = await seat.take()
+        # The one reopen is used: the rest runs without a session.
+        assert whole.conversation_id == "" and "<diff>" in whole.prompt
+        assert seat.answer(whole, json.dumps({"tool": "submit_review", "arguments": REVIEW}))
+        await seat.serve_closes(third.task)
+    assert store.get(job.id).state == "posted"

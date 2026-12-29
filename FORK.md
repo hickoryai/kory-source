@@ -1443,12 +1443,15 @@ A stopping server closed the calls its reviews waited for, so the workers' answe
 were refused and the next run asked again.
 
 - `src/mira/auto_review/store.py`: the `open_key` column of `auto_review_work`,
-  `open_calls`, `note_answer_read` and `release_worker`. `claim_next` closes the calls
-  nobody holds. `answer_work` accepts an answer while the review is queued.
+  `open_calls`, `set_open_key`, `drop_calls` and `release_worker`. `claim_next` closes the
+  calls nobody holds. `answer_work` accepts an answer while the review is queued.
+  `keep_answer` saves an answer and ends its open call in one step.
 - `src/mira/auto_review/runner.py`: a stopping process leaves its open calls, and
-  `seat_transport` can wait for a stored call.
+  `seat_transport` can wait for a stored call. Only the run that still has the review
+  expires a call it did not take over, and it closes that call's session.
 - `src/mira/llm/kory.py`: `OpenCall`. The next run asks through the call it took over
-  and continues its session.
+  and continues its session. A call stays open until its answer is used or rejected.
+  The session id says whether the transcript already used its one reopen.
 - `src/mira/auto_review/worker.py`: the local reviewer releases its calls on stop.
 - `tests/test_review_restart_takeover.py`.
 

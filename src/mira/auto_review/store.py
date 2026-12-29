@@ -132,6 +132,13 @@ _WORK_ACTIVE = (
 # The next run of the same request reads that answer.
 _WORK_ANSWERABLE = _WORK_ACTIVE.replace("r.state = 'running'", "r.state IN ('running', 'queued')")
 
+# False while another run of the call's review can still take the call over. Takes the
+# lease owner of the run that asks.
+_WORK_NOT_INHERITED = (
+    "NOT EXISTS (SELECT 1 FROM auto_review_requests r WHERE r.id = auto_review_work.request_id "
+    "AND (r.state = 'queued' OR (r.state = 'running' AND r.lease_owner <> ?)))"
+)
+
 # One lapsed lease is one interruption, and the third skips the head. An orderly
 # shutdown gives its interruption back; see ``forgive_shutdown``.
 MAX_INTERRUPTIONS = 3
@@ -1546,7 +1553,7 @@ class AutoReviewStore:
             ("usage_json", "usage_json TEXT NOT NULL DEFAULT ''"),
             # Names the question of an accepted answer, for the request's next run.
             ("replay_key", "replay_key TEXT NOT NULL DEFAULT ''"),
-            # Names the question of a call until a run has read its answer.
+            # Names the question of a call until a run has used its answer.
             ("open_key", "open_key TEXT NOT NULL DEFAULT ''"),
         )
         if self._db._backend == "sqlite":
@@ -2416,10 +2423,14 @@ class AutoReviewStore:
         return [AutoReviewWork(*row) for row in rows]
 
     def keep_answer(self, work_id: str, key: str) -> None:
-        """Let the next run of this request use an answer the review accepted."""
+        """Let the next run of this request use an answer the review accepted.
+
+        The call stops being open in the same step, so an interruption leaves
+        the next run either the open call or the saved answer.
+        """
         with self._cursor() as cur:
             cur.execute(
-                "UPDATE auto_review_work SET replay_key = ? "
+                "UPDATE auto_review_work SET replay_key = ?, open_key = '' "
                 "WHERE id = ? AND request_id <> '' AND state = 'answered' AND close = 0",
                 (key, work_id),
             )
@@ -2436,7 +2447,7 @@ class AutoReviewStore:
             return [(str(key), str(text), str(model)) for key, text, model in cur.fetchall()]
 
     def open_calls(self, request_id: str) -> tuple[list[tuple[str, str, str, bool]], list[str]]:
-        """What an interrupted run of this request asked and never read.
+        """What an interrupted run of this request asked and never used.
 
         First the calls to take over, oldest first: (key, work id, conversation
         id, whether that conversation had an earlier turn). A worker still
@@ -2445,30 +2456,49 @@ class AutoReviewStore:
         """
         with self._cursor() as cur:
             cur.execute(
-                "SELECT DISTINCT conversation_id FROM auto_review_work WHERE request_id = ? "
-                "AND conversation_id <> '' AND close = 0 AND state = 'answered' "
-                "AND open_key = ''",
-                (request_id,),
-            )
-            continued = {str(row[0]) for row in cur.fetchall()}
-            cur.execute(
                 "SELECT open_key, id, conversation_id, state FROM auto_review_work "
-                "WHERE request_id = ? AND request_id <> '' AND close = 0 AND open_key <> '' "
+                "WHERE request_id = ? AND request_id <> '' AND close = 0 "
                 "ORDER BY created_at, id",
                 (request_id,),
             )
             rows = [tuple(str(value) for value in row) for row in cur.fetchall()]
-        live = [
-            (key, work_id, conversation, conversation in continued)
-            for key, work_id, conversation, state in rows
-            if state in ("pending", "answered")
-        ]
-        return live, [key for key, _, _, state in rows if state in ("expired", "failed")]
+        live: list[tuple[str, str, str, bool]] = []
+        lost: list[str] = []
+        answered: set[str] = set()  # conversations with an answered turn so far
+        for key, work_id, conversation, state in rows:
+            if key and state in ("pending", "answered"):
+                live.append((key, work_id, conversation, conversation in answered))
+            elif key and state in ("expired", "failed"):
+                lost.append(key)
+            if conversation and state == "answered":
+                answered.add(conversation)
+        return live, lost
 
-    def note_answer_read(self, work_id: str) -> None:
-        """A run has this call's answer now, so no later run takes the call over."""
+    def set_open_key(self, work_id: str, open_key: str) -> None:
+        """Name the question a later run can take this call over for. "" is none."""
         with self._cursor() as cur:
-            cur.execute("UPDATE auto_review_work SET open_key = '' WHERE id = ?", (work_id,))
+            cur.execute(
+                "UPDATE auto_review_work SET open_key = ? WHERE id = ?", (open_key, work_id)
+            )
+
+    def drop_calls(self, request_id: str, lease_owner: str, work_ids: list[str]) -> bool:
+        """Expire calls this run did not take over. False when it lost the review.
+
+        The run that has the review now can be waiting for them, so they stay.
+        """
+        with self._cursor() as cur:
+            for work_id in work_ids:
+                cur.execute(
+                    "UPDATE auto_review_work SET state = 'expired' WHERE id = ? "
+                    f"AND state = 'pending' AND {_WORK_NOT_INHERITED}",
+                    (work_id, lease_owner),
+                )
+            cur.execute(
+                "SELECT 1 FROM auto_review_requests WHERE id = ? AND state = 'running' "
+                "AND lease_owner = ?",
+                (request_id, lease_owner),
+            )
+            return cur.fetchone() is not None
 
     def release_worker(self, worker: str) -> None:
         """Give up the calls and reviews of a worker that has stopped for good."""

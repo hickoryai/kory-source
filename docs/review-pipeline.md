@@ -355,7 +355,8 @@ saved and asks only for the rest.
   answer instead of asking again, and continues the call's session. An answer that
   arrives between the two runs is kept for the next one. The model, the routing line
   and the full text must be the same. A call that no worker holds any more is asked
-  again at once. A new commit takes over nothing.
+  again at once. A new commit takes over nothing. A call the next run does not need
+  is closed with its session.
 - **Each answer is used once in a run,** and never when the routing line now
   excludes the company that gave it.
 - **The decision check never reuses a finished answer.** It runs in full each time.
