@@ -161,9 +161,9 @@ describe("Roadmap words", () => {
 })
 
 describe("Roadmap", () => {
-  it("is the first entry of the Plan group, above the Map", () => {
+  it("is the first entry of the Plan group, above Processes", () => {
     const plan = navGroups.find((g) => g.label === "Plan")
-    expect(plan?.items.slice(0, 2).map((i) => i.label)).toEqual(["Roadmap", "Map"])
+    expect(plan?.items.slice(0, 2).map((i) => i.label)).toEqual(["Roadmap", "Processes"])
   })
 
   it("says so when no roadmap is loaded", async () => {

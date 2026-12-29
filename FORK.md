@@ -1597,3 +1597,15 @@ changes.
   `text_checks.py` of the shared hooks, which reads a run of that script as a filing.
 
 No migration, and no upstream file changes.
+
+## The zoomable Processes view (HAI-16815)
+
+No upstream behavior changes. The Map page holds two views.
+
+- `ui/mira/src/components/plan-zoom/` (new): the zoom engine. It takes a prepared node
+  set and a level list and knows nothing about processes, so other planning pages can
+  mount it.
+- `ui/mira/src/lib/api/plan-graph.ts`, `ui/mira/src/pages/processes-model.ts` and
+  `processes-zoom.tsx` (new): the planning graph read, its grouping and the ticket page.
+- `ui/mira/src/pages/map.tsx`: the view switch. The Map view is unchanged and stays the default.
+- `ui/mira/src/components/dashboard/nav.ts` and `layout.tsx`: the label Processes.

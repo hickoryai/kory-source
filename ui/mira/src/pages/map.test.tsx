@@ -58,7 +58,7 @@ const DETAIL: JobDetail = {
   agent_brief: "job: Proof the dough",
 }
 
-function mount(url = "/map") {
+function mount(url = "/map?show=map") {
   vi.spyOn(processMapApi, "list").mockResolvedValue([
     { key: "bakery", name: "Example Bakery", kind: "business", system: "BakeOS", updated_at: 1, jobs: 2, roles: 2, variants: 2, open_work: 4, last_import: null },
   ])
@@ -125,7 +125,7 @@ describe("map model", () => {
 describe("MapPage", () => {
   it("shows the empty state when no map is imported", async () => {
     vi.spyOn(processMapApi, "list").mockResolvedValue([])
-    render(<MemoryRouter><MapPage /></MemoryRouter>)
+    render(<MemoryRouter initialEntries={["/map?show=map"]}><MapPage /></MemoryRouter>)
     expect(await screen.findByText("No map imported yet")).toBeTruthy()
   })
 

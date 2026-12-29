@@ -1,0 +1,273 @@
+/** The zoom canvas and everything around it, for any prepared node set. */
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
+import { Link } from "react-router"
+
+import { Button } from "@/components/ui/button"
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet"
+import { decisionPath } from "@/lib/decision-links"
+
+import { ZoomController, type SheetRequest, type ZoomView } from "./controller"
+import { chipTarget, itemsFor } from "./layout"
+import { TravelContext } from "./travel"
+import { AGE_BANDS, countStates, HEALTH, healthOf, itemKeyOf, itemsOf, many, STATE_MARK, STATE_ORDER } from "./model"
+import { BANDS, type ZoomGraph, type ZoomItem } from "./types"
+import "./plan-zoom.css"
+
+export interface PlanZoomProps {
+  graph: ZoomGraph
+  /** What the canvas maps, for screen readers. */
+  label: string
+  /** The page of one item, drawn over the canvas at the last level. */
+  renderItem: (item: ZoomItem) => ReactNode
+}
+
+const SWATCH: Record<string, string> = { progress: "doing", review: "review", todo: "todo", done: "done", canceled: "todo" }
+
+export function PlanZoom({ graph, label, renderItem }: PlanZoomProps) {
+  const root = useRef<HTMLDivElement>(null)
+  const stage = useRef<HTMLDivElement>(null)
+  const canvas = useRef<HTMLCanvasElement>(null)
+  const controller = useRef<ZoomController | null>(null)
+  const [view, setView] = useState<ZoomView>({ path: [graph.root], settled: true, selected: null, height: 560 })
+  const [sheet, setSheet] = useState<SheetRequest | null>(null)
+
+  useEffect(() => {
+    const c = new ZoomController(canvas.current!, stage.current!, graph, setView, setSheet)
+    controller.current = c
+    c.resize()
+    const resize = () => c.resize()
+    window.addEventListener("resize", resize)
+    const sized = typeof ResizeObserver === "function" ? new ResizeObserver(resize) : null
+    sized?.observe(stage.current!)
+    // The theme is a class on the document; repaint when it changes.
+    const themed = new MutationObserver(() => c.restyle())
+    themed.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] })
+    void document.fonts?.ready.then(() => c.restyle())
+    const el = canvas.current!
+    el.addEventListener("wheel", c.wheel, { passive: false })
+    return () => {
+      window.removeEventListener("resize", resize)
+      el.removeEventListener("wheel", c.wheel)
+      sized?.disconnect()
+      themed.disconnect()
+      c.destroy()
+    }
+    // A new node set goes to the same controller below.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  useEffect(() => controller.current?.setGraph(graph), [graph])
+
+  const level = view.path.length - 1
+  const here = view.path[level]!
+  const itemKey = itemKeyOf(here)
+  const item = itemKey === null ? undefined : graph.items.get(itemKey)
+  const node = graph.nodes.get(here)
+  const items = node ? itemsOf(graph, node) : []
+  const loose = view.path.some((id) => graph.nodes.get(id)?.loose) || here === graph.root
+  const levelLabel = (id: string) => {
+    const key = itemKeyOf(id) === null ? graph.nodes.get(id)?.level : graph.levels[graph.levels.length - 1]!.key
+    return graph.levels.find((l) => l.key === key)?.label ?? ""
+  }
+  const titleOf = (id: string): string => {
+    const key = itemKeyOf(id)
+    if (key !== null) return `${key} · ${graph.items.get(key)?.title ?? ""}`
+    const target = chipTarget(id)
+    const chip = () => {
+      for (const n of graph.nodes.values()) for (const c of [...(n.why.chips ?? []), ...(n.where.chips ?? [])]) if (c.id === target) return c.label
+      return ""
+    }
+    return graph.nodes.get(target)?.title ?? chip()
+  }
+  const travel = useCallback((id: string) => {
+    setSheet(null)
+    controller.current?.travel(id)
+  }, [])
+
+  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    const el = e.target as HTMLElement
+    if (e.metaKey || e.ctrlKey || e.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return
+    if (controller.current?.key(e.key, el === canvas.current)) e.preventDefault()
+  }
+
+  const counts = countStates(items)
+  const health = node ? HEALTH[healthOf(node, items, graph.asOf)] : null
+  const selected = view.selected && itemKey === null ? view.selected : null
+  const spoken = selected
+    ? `${titleOf(selected.id)}. Press Enter to open.`
+    : item
+      ? titleOf(here)
+      : `${node?.title ?? ""}, ${many(items.length, "ticket")}`
+
+  return (
+    <div className="plan-zoom space-y-1.5" ref={root} onKeyDown={onKeyDown}>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <nav aria-label="Zoom path" className="flex min-w-[200px] flex-1 flex-wrap items-center gap-1">
+          {view.path.map((id, i) => (
+            <span key={id} className="contents">
+              {i > 0 && <i className="text-muted-foreground not-italic">›</i>}
+              <Button
+                variant="outline"
+                size="sm"
+                className="max-w-[170px] sm:max-w-[260px]"
+                aria-current={i === level ? "location" : undefined}
+                onClick={() => controller.current?.zoomTo(i)}
+              >
+                <em className="text-[10.5px] text-muted-foreground not-italic">{levelLabel(id)}</em>
+                <span className="truncate">{titleOf(id)}</span>
+              </Button>
+            </span>
+          ))}
+        </nav>
+        <Button variant="outline" size="sm" aria-label="Zoom Out" disabled={level === 0} onClick={() => controller.current?.out()}>−</Button>
+        <Button variant="outline" size="sm" aria-label="Zoom In" disabled={itemKey !== null} onClick={() => controller.current?.into()}>+</Button>
+      </div>
+
+      <div className="flex min-h-[19px] flex-wrap gap-x-2.5 text-xs" data-zoom-status>
+        {health && (
+          <>
+            <span className="font-semibold" style={{ color: `var(--pz-${health.tone})` }}>{health.mark} {health.word}</span>
+            <span className="text-muted-foreground">
+              {many(items.length, "ticket")}
+              {STATE_ORDER.filter((s) => counts[s]).map((s) => ` · ${STATE_MARK[s].mark} ${counts[s].toLocaleString("en-US")} ${STATE_MARK[s].word}`)}
+              {node?.leftOut ? ` · ${many(node.leftOut, "older finished ticket")} not shown` : ""}
+            </span>
+          </>
+        )}
+      </div>
+      <p className="sr-only" role="status">{spoken}</p>
+
+      <div ref={stage} className="relative w-full" style={{ height: view.height }}>
+        <canvas
+          ref={canvas}
+          tabIndex={0}
+          role="application"
+          aria-label={`${label}. Arrow keys pick, Enter opens, Escape goes out, plus and minus zoom.`}
+          onPointerDown={(e) => controller.current?.pointerDown(e.nativeEvent)}
+          onPointerMove={(e) => controller.current?.pointerMove(e.nativeEvent)}
+          onPointerUp={(e) => controller.current?.pointerUp(e.nativeEvent)}
+          onPointerCancel={(e) => controller.current?.pointerUp(e.nativeEvent)}
+          onPointerLeave={(e) => controller.current?.pointerLeave(e.nativeEvent)}
+        />
+        {item && view.settled && (
+          <div key={item.key} className="absolute inset-0 overflow-auto rounded-[6px] border bg-card" data-zoom-item={item.key}>
+            <TravelContext value={travel}>{renderItem(item)}</TravelContext>
+          </div>
+        )}
+      </div>
+
+      <div className="flex min-h-9 flex-wrap items-center gap-2 text-[12.5px]">
+        {selected ? (
+          <>
+            <b>{titleOf(selected.id)}</b>
+            <span className="text-muted-foreground">Solid line: part of. Dashed line: cross link.</span>
+            <Button size="sm" variant="outline" onClick={() => controller.current?.openSelected()}>Open</Button>
+            <Button size="sm" variant="outline" onClick={() => controller.current?.clear()}>Clear</Button>
+          </>
+        ) : (
+          <span className="text-muted-foreground">Point at or tap a box to see what connects. Scroll, pinch or + and − to zoom.</span>
+        )}
+      </div>
+
+      <div className="flex flex-wrap gap-x-3.5 gap-y-1 rounded-[6px] border bg-card px-2.5 py-2 text-[11.5px]" aria-label="Legend">
+        {STATE_ORDER.map((s) => (
+          <span key={s} className="inline-flex items-center gap-1.5">
+            <i
+              className="inline-block size-[11px] rounded-[2px]"
+              style={
+                s === "todo"
+                  ? { border: `1.5px solid var(--pz-${SWATCH[s]})` }
+                  : { background: `var(--pz-${SWATCH[s]})`, opacity: s === "done" ? 0.55 : s === "canceled" ? 0.35 : 1 }
+              }
+            />
+            {STATE_MARK[s].mark} {STATE_MARK[s].word}
+          </span>
+        ))}
+        {loose && (
+          <span className="flex basis-full flex-wrap gap-x-3.5 gap-y-1">
+            <span className="text-muted-foreground">No Place Yet, by age:</span>
+            {AGE_BANDS.map(([, words], i) => (
+              <span key={words} className="inline-flex items-center gap-1.5">
+                <i className="inline-block size-[11px] rounded-[2px]" style={{ background: `var(--pz-age${i})` }} />
+                {words}
+              </span>
+            ))}
+          </span>
+        )}
+      </div>
+
+      <Sheet modal={false} open={sheet !== null} onOpenChange={(o) => !o && setSheet(null)}>
+        <SheetContent side="right" aria-describedby={undefined} className="gap-0 bg-popover p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-[400px]" onKeyDown={(e) => e.stopPropagation()}>
+          {sheet && (
+            <>
+              <SheetHeader className="shrink-0 border-b px-4 py-3.5">
+                <SheetTitle>
+                  {sheet.kind === "pulls" ? "Pull Requests" : sheet.kind === "decisions" ? "Decisions" : sheet.kind === "linked" ? "Linked Tickets" : BANDS.find(([k]) => k === sheet.band)?.[1]}
+                  {" · "}
+                  {sheet.kind === "linked" ? sheet.chips?.[0]?.label : titleOf(sheet.id)}
+                </SheetTitle>
+              </SheetHeader>
+              <ul className="min-h-0 flex-1 space-y-1.5 overflow-y-auto p-4 text-[13px]">
+                <SheetRows graph={graph} sheet={sheet} travel={travel} show={setSheet} />
+              </ul>
+            </>
+          )}
+        </SheetContent>
+      </Sheet>
+    </div>
+  )
+}
+
+/** Long lists are cut here; the groups themselves draw every box. */
+const SHEET_ROWS = 200
+
+function SheetRows({
+  graph,
+  sheet,
+  travel,
+  show,
+}: {
+  graph: ZoomGraph
+  sheet: SheetRequest
+  travel: (id: string) => void
+  show: (s: SheetRequest) => void
+}) {
+  const act = (text: string, onClick: () => void) => (
+    <button type="button" className="text-left underline underline-offset-2" onClick={onClick}>{text}</button>
+  )
+  const go = (id: string, text: string) => act(text, () => travel(id))
+  // A row of a band's full list opens what its chip would.
+  const chipRow = (c: { id: string; label: string }) => {
+    if (graph.nodes.has(c.id)) return go(c.id, c.label)
+    if (c.id.startsWith("#states:")) return c.label
+    const kind = c.id.startsWith("#pulls:") ? "pulls" : c.id.startsWith("#decisions:") ? "decisions" : "linked"
+    return act(c.label, () => show({ kind, id: chipTarget(c.id), chips: [c] }))
+  }
+  let rows: { key: string; body: ReactNode }[]
+  if (sheet.kind === "chips") {
+    rows = sheet.chips!.map((c) => ({ key: c.id, body: chipRow(c) }))
+  } else {
+    const items = itemsFor(graph, sheet.id)
+    rows =
+      sheet.kind === "linked"
+        ? items.map((t) => ({ key: t.key, body: go(`t:${t.key}`, `${t.key} · ${t.title}`) }))
+        : sheet.kind === "pulls"
+          ? items.filter((t) => t.prUrl).map((t) => ({
+              key: t.key,
+              body: <a className="underline underline-offset-2" href={t.prUrl} target="_blank" rel="noreferrer noopener">{t.key} · {t.title}</a>,
+            }))
+          : items.flatMap((t) =>
+              t.decisionIds.map((id, i) => ({
+                key: `${t.key}|${id}`,
+                body: <Link className="underline underline-offset-2" to={decisionPath(id)}>Decision {i + 1} on {t.key} · {t.title}</Link>,
+              })),
+            )
+  }
+  return (
+    <>
+      {rows.slice(0, SHEET_ROWS).map((r) => (
+        <li key={r.key}>{r.body}</li>
+      ))}
+      {rows.length > SHEET_ROWS && <li className="text-muted-foreground">{(rows.length - SHEET_ROWS).toLocaleString("en-US")} more not listed. Zoom in to reach them.</li>}
+    </>
+  )
+}

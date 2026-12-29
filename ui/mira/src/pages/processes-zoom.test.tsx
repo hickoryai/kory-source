@@ -1,0 +1,222 @@
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
+import { MemoryRouter } from "react-router"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+import { makePose } from "@/components/plan-zoom/layout"
+import { healthOf, itemPath, itemsOf } from "@/components/plan-zoom/model"
+import { planGraphApi, type PlanGraph, type PlanTicket } from "@/lib/api/plan-graph"
+import { processMapApi } from "@/lib/api/process-map"
+import { registryApi, type WorkView } from "@/lib/api/registry"
+
+import { MapPage } from "./map"
+import { MOST_EPICS, placedShare, processesGraph } from "./processes-model"
+
+const NOW = 1_900_000_000
+const DAY = 86_400
+
+// A made-up bakery.
+const ticket = (key: string, title: string, over: Partial<PlanTicket> = {}): PlanTicket => ({
+  key, title, state: "progress", moved: NOW - DAY, age: 3, ...over,
+})
+
+const DATA: PlanGraph = {
+  window: "90",
+  as_of: NOW,
+  tickets: [
+    ticket("BK-1", "Autumn menu", { jobs: ["bakery/j1"] }),
+    ticket("BK-2", "Buy rye flour", { jobs: ["bakery/j1"], parent: "BK-1", items: ["plan/rye"], pr: { url: "https://example.com/pr/1", state: "open" } }),
+    ticket("BK-3", "Label the jars", { jobs: ["bakery/j1"], state: "backlog" }),
+    ticket("BK-4", "Fix the oven door", { jobs: ["bakery/j2"], state: "done" }),
+    ticket("BK-5", "Paint the sign", { state: "todo", age: 40 }),
+  ],
+  epics: [{ key: "BK-1", title: "Autumn menu", state: "progress", left_out: 0 }],
+  maps: [{
+    key: "bakery", name: "Example Bakery",
+    processes: [{ id: "p1", title: "Baking", group: "Make", left_out: 2 }],
+    jobs: [
+      { id: "bakery/j1", process: "p1", activity: "Prepare dough", title: "Mix the dough", decisions: 1, left_out: 0 },
+      { id: "bakery/j2", process: "p1", title: "Bake the loaves", decisions: 0, left_out: 2 },
+      { id: "bakery/j3", title: "Sweep up", decisions: 0, left_out: 0 },
+    ],
+  }],
+  roadmaps: [{
+    key: "plan", name: "Plan", initiatives: [],
+    items: [{ key: "plan/rye", initiative: "bread", title: "Rye loaf on sale", kind: "deliverable", state: "open", word: "On track", date: "2031-01-01", left_out: 0 }],
+  }],
+  decisions: { "BK-2": ["dec_example"] },
+  left_out: { total: 2, no_epic: 2, no_job: 0, no_item: 2 },
+}
+
+const titles = (graph: ReturnType<typeof processesGraph>, ids: string[]) => ids.map((id) => graph.nodes.get(id)!.title)
+
+describe("grouping", () => {
+  const graph = processesGraph(DATA)
+
+  it("goes map process, job, epic, and keeps tickets with no job apart", () => {
+    expect(titles(graph, graph.nodes.get("r")!.children)).toEqual(["Baking", "Other Jobs", "No Place Yet"])
+    expect(titles(graph, graph.nodes.get("p:bakery/p1")!.children)).toEqual(["Mix the dough", "Bake the loaves"])
+    expect(titles(graph, graph.nodes.get("j:bakery/j1")!.children)).toEqual(["Autumn menu", "No Epic"])
+    const epic = graph.nodes.get("g:j:bakery/j1|BK-1")!
+    expect([epic.level, epic.items]).toEqual(["epic", ["BK-1", "BK-2"]])
+    expect(graph.nodes.get("u")!.items).toEqual(["BK-5"])
+    expect(graph.nodes.get("u")!.loose).toBe(true)
+    expect(placedShare(graph)).toEqual({ placed: 3, open: 4 })
+  })
+
+  it("fills the Why and Where bands from roadmap items and the map", () => {
+    const job = graph.nodes.get("j:bakery/j1")!
+    expect(job.why.chips).toEqual([{ id: "m:plan/rye", label: "▢ Rye loaf on sale · 1" }])
+    expect(job.where.text).toBe("Example Bakery · Prepare dough")
+    expect(graph.nodes.get("p:bakery/p1")!.where.text).toBe("Example Bakery · Make")
+  })
+
+  it("puts the small epics in one group past the limit", () => {
+    const parents = Array.from({ length: MOST_EPICS + 3 }, (_, i) => `BK-${100 + i}`)
+    const many = processesGraph({
+      ...DATA,
+      tickets: parents.map((k) => ticket(k, k, { jobs: ["bakery/j1"] })),
+      epics: parents.map((k) => ({ key: k, title: k, state: "progress", left_out: 0 })),
+    })
+    const groups = many.nodes.get("j:bakery/j1")!.children
+    expect(groups).toHaveLength(MOST_EPICS)
+    expect(many.nodes.get(groups.at(-1)!)!.title).toBe("Smaller Epics, Together")
+    expect(many.nodes.get(groups.at(-1)!)!.items).toHaveLength(4)
+  })
+
+  it("reads health from the items, and counts only-left-out groups as done", () => {
+    const of = (id: string, asOf = NOW) => healthOf(graph.nodes.get(id)!, itemsOf(graph, graph.nodes.get(id)!), asOf)
+    expect(of("j:bakery/j1")).toBe("moving")
+    expect(of("j:bakery/j1", NOW + 30 * DAY)).toBe("stalled")
+    expect(of("j:bakery/j2")).toBe("done")
+    expect(of("j:bakery/j3")).toBe("empty")
+    expect(of("u")).toBe("wait")
+  })
+
+  it("draws every ticket as a box on every group level", () => {
+    const measure = (s: string, size: number) => s.length * size * 0.55
+    for (const [w, h, phone] of [[1200, 640, false], [374, 620, true]] as const) {
+      const pose = makePose(graph, "r", w, h, phone, measure)
+      expect(pose.panels.map((p) => p.node.title)).toEqual(["Baking", "Other Jobs", "No Place Yet"])
+      expect(pose.boxes.map((b) => b.item.key).sort()).toEqual(["BK-1", "BK-2", "BK-3", "BK-4", "BK-5"])
+      for (const b of pose.boxes) expect(b.x >= 0 && b.x + b.w <= w + 1 && b.y >= 0 && b.y + b.h <= h + 1).toBe(true)
+    }
+    expect(itemPath(graph, "BK-2", ["r"])).toEqual(["r", "p:bakery/p1", "j:bakery/j1", "g:j:bakery/j1|BK-1", "t:BK-2"])
+  })
+})
+
+const WORK = {
+  work: { id: "w2", title: "Buy rye flour", body: "Order two sacks of rye.", description_field: "body" },
+  decisions: [{ id: "dec_example", title: "Buy rye from one mill" }],
+} as unknown as WorkView
+
+async function mount(url = "/map") {
+  vi.spyOn(planGraphApi, "graph").mockResolvedValue(DATA)
+  vi.spyOn(registryApi, "work").mockResolvedValue(WORK)
+  const view = render(<MemoryRouter initialEntries={[url]}><MapPage /></MemoryRouter>)
+  await screen.findByRole("application")
+  return view
+}
+
+const trail = () => within(screen.getByRole("navigation", { name: "Zoom path" })).getAllByRole("button").map((b) => b.textContent)
+const press = (key: string) => act(() => { fireEvent.keyDown(screen.getByRole("application"), { key }) })
+
+describe("the Processes view", () => {
+  beforeEach(() => {
+    // Reduced motion, so every move lands at once; jsdom draws no canvas.
+    vi.stubGlobal("matchMedia", (q: string) => ({ matches: q.includes("reduce"), addEventListener() {}, removeEventListener() {} }))
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null)
+  })
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  it("is the page's first view, with the Map one switch away", async () => {
+    vi.spyOn(processMapApi, "list").mockResolvedValue([])
+    await mount()
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Processes")
+    expect(document.title).toBe("Processes · Kory Source")
+    fireEvent.click(screen.getByRole("button", { name: "Map" }))
+    expect(await screen.findByText("No map imported yet")).toBeTruthy()
+    fireEvent.click(screen.getByRole("button", { name: "Zoom" }))
+    expect(await screen.findByRole("application")).toBeTruthy()
+  })
+
+  it("zooms through every level to a ticket with the keyboard, and back out", async () => {
+    await mount()
+    expect(trail()).toEqual(["ViewProcesses"])
+    await press("ArrowRight")
+    expect(screen.getByRole("status").textContent).toContain("Baking")
+    await press("Enter")
+    expect(trail()).toEqual(["ViewProcesses", "ProcessBaking"])
+    await press("ArrowRight")
+    await press("Enter")
+    expect(trail().at(-1)).toBe("JobMix the dough")
+    await press("ArrowRight")
+    await press("Enter")
+    expect(trail().at(-1)).toBe("EpicAutumn menu")
+    // At the last group the arrows walk the tickets.
+    await press("ArrowRight")
+    await press("ArrowRight")
+    await press("Enter")
+    expect(trail().at(-1)).toBe("TicketBK-1 · Autumn menu")
+    expect(await screen.findByText("Order two sacks of rye.")).toBeTruthy()
+    expect((screen.getByRole("button", { name: "Zoom In" }) as HTMLButtonElement).disabled).toBe(true)
+    await press("Escape")
+    expect(trail().at(-1)).toBe("EpicAutumn menu")
+    await press("-")
+    expect(trail().at(-1)).toBe("JobMix the dough")
+    await press("+")
+    expect(trail()).toHaveLength(4)
+  })
+
+  it("clears a pick on Escape before it goes out", async () => {
+    await mount()
+    await press("+")
+    await press("ArrowDown")
+    expect(screen.getByRole("button", { name: "Clear" })).toBeTruthy()
+    await press("Escape")
+    expect(screen.queryByRole("button", { name: "Clear" })).toBeNull()
+    expect(trail()).toHaveLength(2)
+    await press("Escape")
+    expect(trail()).toHaveLength(1)
+  })
+
+  it("travels from a ticket page inside the canvas", async () => {
+    await mount()
+    await press("ArrowRight")
+    for (let i = 0; i < 3; i++) await press("Enter")
+    await press("ArrowRight")
+    await press("Enter")
+    // Keys are newest first within a state, so the first box of the epic is BK-2.
+    expect(trail().at(-1)).toBe("TicketBK-2 · Buy rye flour")
+    expect(await screen.findByText("Buy rye from one mill")).toBeTruthy()
+    expect(screen.getByRole("link", { name: "Open In Work" }).getAttribute("href")).toBe("/work/bk-2")
+    fireEvent.click(screen.getByRole("button", { name: "Mix the dough" }))
+    expect(trail().at(-1)).toBe("JobMix the dough")
+  })
+
+  it("lists a band's chips and opens a list from there", async () => {
+    // A canvas too narrow for the chips folds them into one "+N" chip.
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(360)
+    await mount()
+    await press("+")
+    await press("+")
+    await press("+")
+    const canvas = screen.getByRole("application")
+    const pose = makePose(processesGraph(DATA), "g:j:bakery/j1|BK-1", 360, Number.parseInt(canvas.style.height), false, (s, size) => s.length * size * 0.55)
+    const more = pose.chips.find((c) => c.all && c.band === "how")!
+    const tap = { pointerId: 1, pointerType: "mouse", clientX: more.x + 2, clientY: more.y + 2 }
+    fireEvent.pointerDown(canvas, tap)
+    fireEvent.pointerUp(canvas, tap)
+    fireEvent.click(await screen.findByRole("button", { name: "1 decision" }))
+    expect(screen.getByRole("link", { name: /Decision 1 on BK-2/ }).getAttribute("href")).toBe("/decisions/dec_example")
+  })
+
+  it("says so when there is no map", async () => {
+    vi.spyOn(planGraphApi, "graph").mockResolvedValue({ ...DATA, maps: [] })
+    render(<MemoryRouter><MapPage /></MemoryRouter>)
+    expect(await screen.findByText("No map imported yet")).toBeTruthy()
+  })
+})

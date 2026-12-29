@@ -1,0 +1,323 @@
+/** Where everything on one level sits. Pure: text is measured by the caller. */
+import { ageBand, countStates, healthOf, itemId, itemKeyOf, itemsOf, many, orderItems, STATE_MARK, STATE_ORDER, type Health } from "./model"
+import type { BandKey, ZoomBand, ZoomGraph, ZoomItem, ZoomNode, ZoomState } from "./types"
+
+export type Measure = (text: string, size: number, weight?: number) => number
+export type Point = [number, number]
+
+export interface Bands {
+  hd: number
+  why: number
+  what: number
+  where: number
+  how: number
+}
+export interface Panel {
+  id: string
+  node: ZoomNode
+  x: number
+  y: number
+  w: number
+  h: number
+  B: Bands
+  items: ZoomItem[]
+  health: Health
+  bands: Record<"why" | "where" | "how", ZoomBand & { y: number; h: number }>
+}
+export interface Box {
+  item: ZoomItem
+  x: number
+  y: number
+  w: number
+  h: number
+  /** Age color step for loose items, else -1. */
+  age: number
+  panel: string
+}
+export interface Chip {
+  id: string
+  label: string
+  x: number
+  y: number
+  w: number
+  h: number
+  size: number
+  panel: string
+  band: BandKey
+  /** The state counts, drawn as a bar when the words do not fit. */
+  bar?: Record<ZoomState, number>
+  /** A "+N" chip: every chip of the band. */
+  all?: { id: string; label: string }[]
+}
+export interface Link {
+  a: Point
+  b: Point
+  dash: boolean
+  weight: number
+  id?: string
+  soft?: boolean
+}
+export interface Pose {
+  focus: string
+  width: number
+  height: number
+  gutter: number
+  panels: Panel[]
+  boxes: Box[]
+  chips: Chip[]
+  rows: (Bands & { y: number })[]
+  anchors: Map<string, Point[]>
+  by: Map<string, Panel>
+}
+
+export const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v))
+
+function fit(n: number, w: number, h: number, cap: number) {
+  if (!n || w <= 1 || h <= 1) return { s: 0, cols: 1 }
+  let cols = Math.max(1, Math.floor(w / Math.min(cap, Math.sqrt((w * h) / n))))
+  while (Math.ceil(n / cols) * (w / cols) > h && cols < 20000) cols++
+  return { s: Math.min(cap, w / cols), cols }
+}
+
+function bandHeights(h: number, phone: boolean): Bands {
+  const hd = clamp(h * 0.15, phone ? 12 : 9, 24)
+  const side = clamp(h * 0.14, 5, h > 300 ? 54 : 30)
+  return { hd, why: side, what: Math.max(4, h - hd - side * 3), where: side, how: side }
+}
+
+function howBand(items: ZoomItem[], id: string): ZoomBand & { bar?: Record<ZoomState, number> } {
+  if (!items.length) return { empty: "No tickets" }
+  const n = countStates(items)
+  const prs = items.filter((t) => t.prUrl).length
+  const decisions = items.reduce((sum, t) => sum + t.decisionIds.length, 0)
+  const chips = [{ id: `#states:${id}`, label: STATE_ORDER.filter((s) => n[s]).map((s) => `${STATE_MARK[s].mark} ${n[s]}`).join("  ") }]
+  if (prs) chips.push({ id: `#pulls:${id}`, label: many(prs, "pull request") })
+  if (decisions) chips.push({ id: `#decisions:${id}`, label: many(decisions, "decision") })
+  return { chips, bar: n }
+}
+
+function anchor(P: Pose, id: string, x: number, y: number) {
+  const at = P.anchors.get(id)
+  if (at) at.push([x, y])
+  else P.anchors.set(id, [[x, y]])
+}
+
+function cells(P: Pose, p: Panel, band: "why" | "where" | "how", y: number, h: number, measure: Measure, bar?: Record<ZoomState, number>) {
+  const v = p.bands[band]
+  v.y = y
+  v.h = h
+  if (!v.chips) return
+  const { x, w } = p
+  const size = clamp(h * 0.5, 9, 12)
+  const ch = size + 6
+  if (h < 12 || w < 56) return
+  const lines = Math.max(1, Math.floor((h - 2) / (ch + 2)))
+  let cx = x + 5
+  let line = 0
+  let shown = 0
+  for (const chip of v.chips) {
+    const full = measure(chip.label, size) + 10
+    const cw = Math.min(full, w - 10)
+    const more = v.chips.length - shown - 1
+    const spare = more && line === lines - 1 ? 34 : 0
+    if (cx + Math.min(cw, 60) > x + w - 5 - spare) {
+      if (line === lines - 1) break
+      line++
+      cx = x + 5
+    }
+    const room = Math.min(cw, x + w - 5 - (line === lines - 1 && more ? 34 : 0) - cx)
+    if (room < 36) break
+    const top = y + (lines === 1 ? (h - ch) / 2 : 1 + line * (ch + 2))
+    const one: Chip = { ...chip, x: cx, y: top, w: room, h: ch, size, panel: p.id, band, bar: chip.id.startsWith("#states:") ? bar : undefined }
+    P.chips.push(one)
+    anchor(P, chip.id, one.x + one.w / 2, one.y + one.h / 2)
+    cx += room + 4
+    shown++
+  }
+  if (shown < v.chips.length) {
+    const one: Chip = { id: `more:${p.id}:${band}`, label: `+${v.chips.length - shown}`, x: x + w - 34, y: y + (h - ch) / 2, w: 30, h: ch, size, panel: p.id, band, all: v.chips }
+    P.chips.push(one)
+    for (const c of v.chips.slice(shown)) anchor(P, c.id, one.x + 15, one.y + ch / 2)
+  }
+}
+
+function boxes(P: Pose, p: Panel, x: number, y: number, w: number, h: number, leaf: boolean, phone: boolean) {
+  const list = orderItems(p.items, Boolean(p.node.loose))
+  const n = list.length
+  if (!n) return
+  const cardCols = Math.max(1, Math.min(Math.floor(w / (phone ? 150 : 190)), Math.ceil(Math.sqrt((n * w) / h / 2.2))))
+  let cc = cardCols
+  while (leaf && Math.ceil(n / cc) * 46 > h && w / (cc + 1) >= 110) cc++
+  let bw: number
+  let bh: number
+  let cols: number
+  if (leaf && Math.ceil(n / cc) * 46 <= h) {
+    cols = cc
+    bw = w / cols
+    bh = Math.min(92, h / Math.ceil(n / cols))
+  } else {
+    const f = fit(n, w, h, leaf ? 40 : 15)
+    cols = f.cols
+    bw = bh = f.s
+  }
+  list.forEach((item, i) => {
+    const b: Box = { item, x: x + (i % cols) * bw, y: y + Math.floor(i / cols) * bh, w: bw, h: bh, age: p.node.loose ? ageBand(Math.max(0, item.age ?? 0)) : -1, panel: p.id }
+    P.boxes.push(b)
+    anchor(P, itemId(item.key), b.x + bw / 2, b.y + bh / 2)
+  })
+}
+
+export function makePose(graph: ZoomGraph, focus: string, W: number, H: number, phone: boolean, measure: Measure): Pose {
+  const node = graph.nodes.get(focus)!
+  const gutter = phone ? 30 : 48
+  const gap = phone ? 4 : 8
+  const P: Pose = { focus, width: W, height: H, gutter, panels: [], boxes: [], chips: [], rows: [], anchors: new Map(), by: new Map() }
+  const list = node.children.length ? node.children : [focus]
+  const leaf = !node.children.length
+  const isLoose = (id: string) => list.length > 1 && focus === graph.root && Boolean(graph.nodes.get(id)!.loose)
+  const loose = list.filter(isLoose)
+  const main = list.filter((id) => !isLoose(id))
+  const looseH = loose.length ? Math.round(H * (phone ? 0.34 : 0.32)) : 0
+  const gh = H - looseH - (looseH ? gap : 0)
+  const gw = W - gutter
+  const n = main.length
+  const auto = clamp(Math.round(Math.sqrt(((n * gw) / gh) * (phone ? 1 : 0.8))), 1, n)
+  const cols = node.columns ? Math.min(node.columns, phone ? 2 : node.columns) : n === 1 ? 1 : phone ? Math.min(3, n) : auto
+  const rows = Math.ceil(n / cols)
+  const rh = (gh - gap * (rows - 1)) / rows
+
+  const panel = (id: string, x: number, y: number, w: number, h: number) => {
+    const child = graph.nodes.get(id)!
+    const B = bandHeights(h, phone)
+    const items = itemsOf(graph, child)
+    const how = howBand(items, id)
+    const p: Panel = {
+      id, node: child, x, y, w, h, B, items,
+      health: healthOf(child, items, graph.asOf),
+      bands: { why: { ...child.why, y: 0, h: 0 }, where: { ...child.where, y: 0, h: 0 }, how: { ...how, y: 0, h: 0 } },
+    }
+    P.panels.push(p)
+    P.by.set(id, p)
+    anchor(P, id, x + w / 2, y + B.hd / 2)
+    let cy = y + B.hd
+    cells(P, p, "why", cy, B.why, measure)
+    cy += B.why
+    boxes(P, p, x + 3, cy + 2, w - 6, B.what - 4, leaf, phone)
+    cy += B.what
+    cells(P, p, "where", cy, B.where, measure)
+    cy += B.where
+    cells(P, p, "how", cy, B.how, measure, how.bar)
+  }
+
+  for (let r = 0; r < rows; r++) {
+    const inRow = main.slice(r * cols, (r + 1) * cols)
+    const cw = (gw - gap * (cols - 1)) / cols
+    inRow.forEach((id, c) => panel(id, gutter + c * (cw + gap), r * (rh + gap), n === 1 ? gw : cw, rh))
+    P.rows.push({ y: r * (rh + gap), ...bandHeights(rh, phone) })
+  }
+  for (const id of loose) {
+    panel(id, gutter, gh + gap, gw, looseH)
+    P.rows.push({ y: gh + gap, ...bandHeights(looseH, phone) })
+  }
+  return P
+}
+
+export const panelTop = (p: Panel): Point => [p.x + p.w / 2, p.y + p.B.hd / 2]
+
+export interface Related {
+  boxes: Set<Box>
+  chips: Set<string>
+  panels: Set<string>
+  links: Link[]
+}
+
+/** The node behind one of the engine's own chips (`#pulls:ID`), else the id itself. */
+export const chipTarget = (id: string) => id.replace(/^#[a-z]+:/, "")
+
+/** The items a picked thing stands for. */
+export function itemsFor(graph: ZoomGraph, id: string): ZoomItem[] {
+  const node = graph.nodes.get(chipTarget(id))
+  if (node) return itemsOf(graph, node)
+  return [...graph.items.values()].filter((t) => t.links.includes(id))
+}
+
+/** What a picked thing is part of (solid) and links across to (dashed). */
+export function related(graph: ZoomGraph, P: Pose, sel: { id: string; at?: Point } | null): Related {
+  const out: Related = { boxes: new Set(), chips: new Set(), panels: new Set(), links: [] }
+  if (!sel) return out
+  const at = (id: string) => P.anchors.get(id) ?? []
+  const dist = (a: Point, b: Point) => Math.hypot(a[0] - b[0], a[1] - b[1])
+  const own = at(sel.id)
+  const origin = sel.at && own.some((p) => dist(p, sel.at!) < 3) ? sel.at : own[0]
+  if (!origin) return out
+  const link = (id: string, dash: boolean, weight = 1) => {
+    let to: Point | undefined
+    for (const p of at(id)) if (!to || dist(origin, p) < dist(origin, to)) to = p
+    if (to && dist(to, origin) > 4) out.links.push({ a: origin, b: to, dash, weight, id })
+  }
+  const up: Link = { a: origin, b: [P.width / 2, 0], dash: false, weight: 1.4 }
+  const key = itemKeyOf(sel.id)
+  if (key !== null) {
+    const item = graph.items.get(key)
+    if (!item) return out
+    for (const b of P.boxes) if (b.item.key === key || b.item.parent === key || item.parent === b.item.key) out.boxes.add(b)
+    const same = P.boxes.filter((b) => b.item.key === key)
+    const mine = same.find((b) => dist([b.x + b.w / 2, b.y + b.h / 2], origin) < 3) ?? same[0]
+    const p = mine && P.by.get(mine.panel)
+    if (p) {
+      out.panels.add(p.id)
+      out.links.push({ a: origin, b: panelTop(p), dash: false, weight: 1.4 })
+      if (P.panels.length === 1) out.links.push({ ...up, a: panelTop(p) })
+    }
+    for (const b of [...out.boxes].slice(0, 40))
+      if (b.item.key !== key) out.links.push({ a: origin, b: [b.x + b.w / 2, b.y + b.h / 2], dash: false, weight: 0.8 })
+    for (const id of item.links) link(id, true)
+    if (item.decisionIds.length && mine) link(`#decisions:${mine.panel}`, true)
+  } else {
+    const set = new Set(itemsFor(graph, sel.id).map((t) => t.key))
+    for (const b of P.boxes) if (set.has(b.item.key)) out.boxes.add(b)
+    const isPanel = P.by.has(sel.id)
+    if (isPanel) out.panels.add(sel.id)
+    const byPanel = new Map<string, number>()
+    for (const b of out.boxes) byPanel.set(b.panel, (byPanel.get(b.panel) ?? 0) + 1)
+    for (const [id, n] of byPanel) {
+      if (id === sel.id) continue
+      out.panels.add(id)
+      out.links.push({ a: origin, b: panelTop(P.by.get(id)!), dash: true, weight: 1 + Math.log10(n) })
+    }
+    if (isPanel) {
+      out.links.push(up)
+      for (const c of P.chips) if (c.panel === sel.id && !c.all && c.band !== "how") link(c.id, true, 0.8)
+    } else {
+      for (const to of at(sel.id)) if (to !== origin && out.links.length < 60) out.links.push({ a: origin, b: to, dash: true, weight: 0.8 })
+    }
+  }
+  out.chips.add(sel.id)
+  for (const l of out.links) if (l.id) out.chips.add(l.id)
+  return out
+}
+
+/** With nothing picked, the root ties groups of different clusters that share items. */
+export function bundles(graph: ZoomGraph, P: Pose, most: number): Link[] {
+  if (P.focus !== graph.root) return []
+  const holding = new Map<string, Panel[]>()
+  for (const p of P.panels) {
+    if (!p.node.cluster) continue
+    for (const t of p.items) holding.set(t.key, [...(holding.get(t.key) ?? []), p])
+  }
+  const pairs = new Map<string, { a: Panel; b: Panel; n: number }>()
+  for (const panels of holding.values())
+    for (const a of panels)
+      for (const b of panels) {
+        if (a.id >= b.id || a.node.cluster === b.node.cluster) continue
+        const k = `${a.id}~${b.id}`
+        const pair = pairs.get(k) ?? { a, b, n: 0 }
+        pair.n++
+        pairs.set(k, pair)
+      }
+  const mid = (p: Panel): Point => [p.x + p.w / 2, p.y + p.h / 2]
+  return [...pairs.values()]
+    .sort((x, y) => y.n - x.n)
+    .slice(0, most)
+    .map(({ a, b, n }) => ({ a: mid(a), b: mid(b), dash: true, weight: 0.8 + Math.log10(n) * 1.1, soft: true }))
+}
