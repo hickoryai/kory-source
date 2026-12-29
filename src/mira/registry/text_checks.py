@@ -937,6 +937,7 @@ def _area_decisions(
     people: frozenset[str],
     access: AccessContext,
     earlier: Iterable[str] = (),
+    session: str = "",
 ) -> tuple[list[dict], bool, set[str]]:
     """Other authors' shared decisions in the areas ``text`` would change, whether the
     search finished, and which of ``earlier`` may still be live.
@@ -956,7 +957,11 @@ def _area_decisions(
         areas: list[area_authors.Area] = []
         try:
             with reg.work_reader(deadline=started + AREA_SECONDS * _AREA_SEARCH_SHARE) as reader:
-                for area in area_authors.of_text(reader, text, people, access, earlier):
+                known = reader.db.execute(
+                    "SELECT repo FROM registry_agent_sessions WHERE id = ?", (session,)
+                )
+                home = known[0][0] if known else ""
+                for area in area_authors.of_text(reader, text, people, access, earlier, home):
                     areas.append(area)
                     reader.db.check_search_deadline()
             missed = None
@@ -965,7 +970,7 @@ def _area_decisions(
         with reg.work_reader(deadline=started + AREA_SECONDS) as reader:
             for row, owners in _best_of(areas):
                 reader.db.check_search_deadline()
-                ready.append(_area_row(reader, row, owners, people, access))
+                ready.append(_area_row(reader, row, owners, access))
             if earlier:
                 reader.db.check_search_deadline()
                 standing.append(area_authors.standing(reader, earlier))
@@ -994,20 +999,17 @@ def _best_of(areas: list[area_authors.Area]) -> list[tuple[dict, frozenset[str]]
     return [(row, owners[key]) for key, row in islice(rows.items(), MAX_CANDIDATES)]
 
 
-def _area_row(
-    reg: Registry, row: dict, owners: frozenset[str], people: frozenset[str], access: AccessContext
-) -> dict:
-    """``row`` as anyone may read it, with the changes to it that a person confirmed.
+def _area_row(reg: Registry, row: dict, owners: frozenset[str], access: AccessContext) -> dict:
+    """``row`` in its exact words, with the changes to it that a person confirmed.
 
-    The decision stays in force beside such a change, so it is still compared."""
-    [public] = wording.public_records(reg.db, [row])
-    exceptions = [dict(newer) for newer in area_authors.confirmed(reg, row["id"], access)]
-    if exceptions:
-        wording.Redactor(reg.db, wording.Viewer(people)).present(exceptions)
+    The judge reads every word, and ``_show_findings`` quotes them only to their author. The
+    decision stays in force beside such a change, so it is still compared."""
+    exact = dict(row)
+    if exceptions := area_authors.confirmed(reg, row["id"], access):
         said = "\n\n".join(_exception(newer, row) for newer in exceptions)
-        public["body"] = f"{public['body'] or ''}\n\n{_CONFIRMED}\n{said}".strip()
+        exact["body"] = f"{exact['body'] or ''}\n\n{_CONFIRMED}\n{said}".strip()
     return {
-        **public,
+        **exact,
         "author": area_authors.shown_author(row, owners),
         "source_url": "",
     }
@@ -1065,7 +1067,9 @@ def submit(
         for key in json.loads(answer)
     }
     found_on = _found_on(reg, covered, earlier_findings)
-    area, area_finished, standing = _area_decisions(reg, text, people, access, found_on.values())
+    area, area_finished, standing = _area_decisions(
+        reg, text, people, access, found_on.values(), evidence.session
+    )
     own = {row["id"] for row in candidates}
     area = [row for row in area if row["id"] not in own]
     searched = {
@@ -1445,6 +1449,17 @@ def _show_findings(reg: Registry, findings: list[dict], actor: Actor) -> list[di
         for hit in findings
     ]
     shown = wording.present(reg.db, hits, wording.viewer_for_actor(actor))
+    # The judge read another author's decision with its confirmed changes. A quote from one of
+    # those is not the decision's own, so nothing above knows whose words it holds.
+    others = sorted({hit["decision_id"] for hit in findings if hit.get("other_author")})
+    marks = ", ".join("?" for _ in others)
+    rows = reg._select(f"id IN ({marks})", others) if others else []
+    own = {row["id"]: _statement(row) for row in rows}
+    for hit, row in zip(findings, shown, strict=True):
+        if hit.get("other_author") and hit["decision_clause"] not in own.get(
+            hit["decision_id"], ""
+        ):
+            row["existing_clause"] = wording.HIDDEN
     return [
         {
             **hit,

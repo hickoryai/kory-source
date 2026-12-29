@@ -122,14 +122,16 @@ def of_text(
     people: frozenset[str],
     access: AccessContext,
     earlier: Iterable[str] = (),
+    home: str = "",
 ) -> Iterator[Area]:
     """The areas of other authors that a plan or ticket would change, one at a time.
 
     First the decisions ``earlier`` that a check of this text found, then each decision that
     the text names, then every file it names, then for each passage the decisions that share
-    words with it. A plan covers several topics, so its writer can be an author of one area
+    words with it. ``home`` is the repository its writer works in. A plan covers several topics, so its writer can be an author of one area
     only. A search past its reader's deadline ends with an error.
     """
+    home = home.strip().lower()
     made: dict[str, frozenset[str]] = {}
 
     def owners_of(row: dict) -> frozenset[str]:
@@ -149,7 +151,7 @@ def of_text(
     passages = list(dict.fromkeys(_PASSAGE.split(_CITED.sub("", text))))
     tied: list[set[str]] = []
     for passage in passages:
-        on_files = _on_files(reg, _NAMED_FILE.findall(passage), access)
+        on_files = _on_files(reg, _NAMED_FILE.findall(passage), access, text, home)
         tied.append({row["id"] for rows in on_files.values() for row in rows})
         for path, rows in on_files.items():
             reg.db.check_search_deadline()
@@ -158,7 +160,7 @@ def of_text(
                 area := _others(reg, rows, [], [path], people, owners_of)
             ):
                 yield area
-    for near in _matches(reg, passages, tied, people, access):
+    for near in _matches(reg, passages, tied, people, access, text, home):
         reg.db.check_search_deadline()
         if area := _others(reg, [], near, [], people, owners_of):
             yield area
@@ -182,6 +184,8 @@ def _matches(
     tied: list[set[str]],
     people: frozenset[str],
     access: AccessContext,
+    text: str = "",
+    home: str = "",
 ) -> list[list[dict]]:
     """For each passage, people's live shared decisions that share most words with it.
 
@@ -190,7 +194,7 @@ def _matches(
     take many times as long. A decision that is not indexed yet is not found.
     """
     words = [set(_index_words(_words(passage))) for passage in passages]
-    uses = _uses(reg, set().union(*words), people, access)
+    uses = _uses(reg, set().union(*words), people, access, text, home)
     ranks = []
     for each, known in zip(words, tied, strict=True):
         shared = Counter(i for word in each & uses.keys() for i in uses[word])
@@ -245,22 +249,33 @@ class _Rank:
 
 
 def _uses(
-    reg: Registry, words: set[str], people: frozenset[str], access: AccessContext
+    reg: Registry,
+    words: set[str],
+    people: frozenset[str],
+    access: AccessContext,
+    text: str,
+    home: str,
 ) -> dict[str, list[str]]:
     """The decisions that use each of ``words``.
 
     Only shared decisions count, and the plain wording alone where a decision's own words are
-    hidden from ``people``.
+    hidden from ``people``. With a ``home``, a decision for one repository counts only there or
+    when ``text`` names that repository.
     """
     where, params = reg._live_human_where(access, {"scope": "org"})
     readable, mine = _search_words_readable(wording.Viewer(people))
-    live = dict(
-        reg.db.execute(
-            f"SELECT id, CASE WHEN {readable} THEN 1 ELSE 0 END "
-            f"FROM {_tables.table('decision')} WHERE {where}",
-            [*mine, *params],
-        )
+    records = reg.db.execute(
+        f"SELECT id, CASE WHEN {readable} THEN 1 ELSE 0 END, "
+        "CASE WHEN scope = 'repo' THEN LOWER(repo) ELSE '' END "
+        f"FROM {_tables.table('decision')} WHERE {where}",
+        [*mine, *params],
     )
+    elsewhere = {
+        repo
+        for repo in {row[2] for row in records} - {"", home}
+        if home and not _names_repo(text, repo)
+    }
+    live = {object_id: own for object_id, own, repo in records if repo not in elsewhere}
     found: dict[str, list[str]] = {}
     ordered = sorted(words)
     for start in range(0, len(ordered), _WORD_BATCH):
@@ -275,10 +290,13 @@ def _uses(
     return found
 
 
-def _on_files(reg: Registry, files: list[str], access: AccessContext) -> dict[Path, list[dict]]:
-    """Live shared decisions tied to each of ``files``, in each repository that has it.
+def _on_files(
+    reg: Registry, files: list[str], access: AccessContext, text: str, home: str
+) -> dict[Path, list[dict]]:
+    """Live shared decisions tied to each of ``files``, in the repositories that ``text`` is about.
 
-    A text does not say which repository it means.
+    Those are ``home`` and each one that the text names. When neither says one, a file counts
+    only when a single repository has it: the same path elsewhere is another file.
     """
     paths = list(dict.fromkeys(files))[:_MAX_PATHS]
     if not paths:
@@ -296,10 +314,20 @@ def _on_files(reg: Registry, files: list[str], access: AccessContext) -> dict[Pa
         if row := rows.get(object_id):
             place = str(repo or row["repo"] or "").strip().lower(), path
             found.setdefault(place, {})[object_id] = row
+    about = {where for where, _ in found if _names_repo(text, where)} | {home}
+    if about != {""}:
+        found = {place: tied_to for place, tied_to in found.items() if place[0] in about}
+    else:
+        having = Counter(path for _, path in found)
+        found = {place: tied_to for place, tied_to in found.items() if having[place[1]] == 1}
     return {
         place: sorted(found[place].values(), key=_candidate_rank)
         for place in sorted(found, key=lambda place: (paths.index(place[1]), place[0]))
     }
+
+
+def _names_repo(text: str, repo: str) -> bool:
+    return bool(re.search(rf"(?<![\w./-]){re.escape(repo)}(?![\w-]|\.\w)", text, re.I))
 
 
 def confirmed(reg: Registry, object_id: str, access: AccessContext) -> list[dict]:

@@ -57,10 +57,14 @@ that the question names, the confirmation is refused and the question stays.
 
 `check_text_decisions` looks for the same areas before a text is filed. It uses the
 decisions the text names, and for each paragraph or list item the decisions on the files it
-names and people's decisions that share words with it. The author rules above hold for each
+names and people's decisions that share words with it. A file is looked up in the repository
+that the agent's session registered and in those that the text names. With neither, it counts
+only when a single repository has decisions on it. Among decisions that share words, one for
+a single other repository is left out when the session's repository is known. The author rules above hold for each
 area and for each file, so an author of one topic is still told about another. At most 8
-decisions are compared in one text. Their hand-typed words stay hidden and are not searched,
-and a Personal decision never takes part.
+decisions are compared in one text. The comparison reads their exact words, and a result
+quotes hand-typed words only to the person who typed them. Those words are not searched, and
+a Personal decision never takes part.
 
 A finding on one has `other_author: true` and the author's name. As with any clash, a newer
 decision of the ticket's owner on the same ticket settles it when it covers the same point.

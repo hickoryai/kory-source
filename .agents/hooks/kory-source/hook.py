@@ -170,7 +170,7 @@ def _note_after(payload) -> str | None:  # noqa: ANN001 - payload loads later
     return " ".join(filter(None, (_BROKE if broke else None, note))) or None
 
 
-def _about_save(payload) -> tuple[str | None, str | None, bool]:  # noqa: ANN001 - payload loads later
+def _about_save(payload) -> tuple[str | None, str | None]:  # noqa: ANN001 - payload loads later
     """What ``area_questions`` says about a call that saves a decision. A fault says nothing."""
     if payload.command is None and _SAVES.search(f"{payload.tool} {json.dumps(payload.input)}"):
         try:
@@ -179,7 +179,7 @@ def _about_save(payload) -> tuple[str | None, str | None, bool]:  # noqa: ANN001
             return area_questions.after_tool(payload)
         except Exception as exc:
             print(f"Kory Source hook: the look at a saved decision broke: {exc!r}", file=sys.stderr)
-    return None, None, False
+    return None, None
 
 
 def run(event: str, data: dict, client: str = "") -> int:
@@ -209,9 +209,9 @@ def run(event: str, data: dict, client: str = "") -> int:
     import saved_rules
 
     if event == "PostToolUse":
-        told, stored, held = _about_save(payload)
+        told, stored = _about_save(payload)
         try:
-            saved_rules.after_tool(payload, ROOT, stored, held)
+            saved_rules.after_tool(payload, ROOT, stored)
         finally:
             if notes := " ".join(filter(None, (told, _note_after(payload)))):
                 _context(payload.client, notes, event)

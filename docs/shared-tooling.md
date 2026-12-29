@@ -180,8 +180,7 @@ Session state is kept in `~/.local/state/kory-source-hooks/`. It holds file
 paths, hashes and times, never memory or reply text.
 
 A save that Kory Source holds (see [decision-challenges.md](decision-challenges.md)) is not
-a save yet. It counts once the comparison or the person's answer stored it. The hook does not
-ask for the record of a memory file that a held save names, because the agent sent it.
+a save yet. It counts once the comparison or the person's answer stored it.
 
 ## Scope and another author's area
 

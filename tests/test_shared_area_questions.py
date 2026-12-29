@@ -46,8 +46,8 @@ def finish(agent, call: dict, value: dict) -> str:
     return note(agent.fire("PostToolUse", **call, **{key: result}))
 
 
-def hold(agent, state: str = "ask_person", **given) -> str:
-    put(agent, {"id": HELD, "saved": False, "challenge": "compare"}, scope="repo", **given)
+def hold(agent, state: str = "ask_person") -> str:
+    put(agent, {"id": HELD, "saved": False, "challenge": "compare"}, scope="repo")
     if state != "ask_person":
         return ""
     call = agent._server_tool("complete_text_decision_check", {"job_id": HELD, "answers": []})
@@ -150,17 +150,6 @@ def test_a_held_save_counts_once_it_is_stored(reader, last):  # noqa: F811
     assert reader.stop("I saved your rule for next time.") is None
 
 
-@pytest.mark.parametrize("dropped", [False, True])
-def test_nobody_asks_for_the_record_of_a_memory_that_a_held_save_names(reader, dropped):  # noqa: F811
-    file = reader.memory()
-    hold(reader, body=f"Bake.\nMemory file: {file.name}")
-    if dropped:
-        finish(
-            reader, override(reader, "keep"), {"id": HELD, "saved": False, "challenge": "dropped"}
-        )
-    assert reader.stop("Nothing is saved yet.") is None
-
-
 # --- The plan and ticket check ------------------------------------------------------
 
 
@@ -211,8 +200,13 @@ def test_a_fault_in_the_look_at_a_save_loses_no_saved_rule(claude):  # noqa: F81
     assert claude.stop("I saved your rule for next time.") is None
 
 
-def test_the_case_of_a_tool_name_does_not_matter(claude):  # noqa: F811
+def test_the_case_of_a_tool_name_does_not_matter(claude, tmp_path):  # noqa: F811
     personal = {"object": {"id": "dec_0123456789ab", "scope": "personal"}}
-    call = claude._server_tool("put_decision", {"title": "Bake daily", "body": "Bake."})
+    given = {"title": "Bake daily", "body": "Bake."}
+    call = claude._server_tool("put_decision", given)
     call["tool_name"] = call["tool_name"].replace("put_decision", "Put_Decision")
     assert "saved this decision as Personal" in finish(claude, call, personal)
+    wrapped = {"tool_name": "Put_Decision", "server": "kory", "arguments": given}
+    grok = Agent("grok", claude.root, tmp_path / "home")
+    call = grok._tool("use_tool", wrapped)
+    assert "saved this decision as Personal" in finish(grok, call, personal)

@@ -160,7 +160,9 @@ Hand-typed text includes:
   service reads the full text, and its stored clauses are hidden on the way out.
 
   One exception: the judge of `check_text_decisions` reads the exact words of
-  every decision the verified person authored, in that person's own session. The
+  every decision the verified person authored, in that person's own session. It
+  also reads the exact words of the other authors' shared decisions that it
+  compares (`docs/decision-challenges.md`). The
   result quotes them only to the person who typed them.
 
 Until plain summaries exist, a judge that runs on a seat compares a

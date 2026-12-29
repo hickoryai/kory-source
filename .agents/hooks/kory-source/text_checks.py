@@ -242,7 +242,7 @@ def _kory_call(payload: Payload, tools: str) -> tuple[str, dict] | None:
     found = full.fullmatch(named)
     if server is not None:
         ours = isinstance(server, str) and re.fullmatch(KORY, server, re.I)
-        found = (found or re.fullmatch(f"({tools})", named)) if ours else None
+        found = (found or re.fullmatch(f"({tools})", named, re.I)) if ours else None
     return (found.group(1).lower(), given) if found else None
 
 

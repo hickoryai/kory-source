@@ -70,29 +70,26 @@ def refuse(payload: Payload) -> str | None:
     return INFER if any(map(_asks_for_scope, questions(payload))) else None
 
 
-def after_tool(payload: Payload) -> tuple[str | None, str | None, bool]:
-    """What the agent should know, the text of a held decision that is now stored, and
-    whether this call's own decision is held.
+def after_tool(payload: Payload) -> tuple[str | None, str | None]:
+    """What the agent should know, and the text of a held decision that is now stored.
 
     The second is None unless this call stored a decision that an earlier call sent.
     """
     if payload.command is not None or payload.data.get("error"):
-        return None, None, False
+        return None, None
     call = _kory_call(payload, _SAVES)
     if not call:
-        return None, None, False
+        return None, None
     tool, given = call
     reply = _result(payload, payload.result, field="challenge")
     if reply is None:
-        note = _scope_note(payload, given) if tool == "put_decision" else None
-        return note, None, False
+        return (_scope_note(payload, given) if tool == "put_decision" else None), None
     if reply.get("saved") is True:
         # A comparison that found nothing, or the person's answer, stored it.
         stored = reply.get("object")
         text = str(_get(stored, "body") or "") if isinstance(stored, dict) else ""
-        return None, text, False
-    note = ONLY_THE_PERSON if reply.get("challenge") == _ASK else None
-    return note, None, tool == "put_decision"
+        return None, text
+    return (ONLY_THE_PERSON if reply.get("challenge") == _ASK else None), None
 
 
 def _scope_note(payload: Payload, given: dict) -> str | None:

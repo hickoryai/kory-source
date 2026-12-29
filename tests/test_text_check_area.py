@@ -174,6 +174,46 @@ def test_typed_words_of_another_person_stay_hidden(reg):  # noqa: F811
     assert "zebra" not in json.dumps(check(reg))
 
 
+def test_the_judge_reads_exact_words_that_no_result_quotes(reg):  # noqa: F811
+    """Exact words are quoted only to the person who typed them."""
+    typed = "During an oven outage nobody bakes, said the zebra."
+    asked = {
+        "title": typed,
+        "plain_title": "No baking without an oven",
+        "plain_summary": "Bakers wait for the oven outage to end.",
+        "repo": REPO,
+        "session": "s",
+        "branch": "b",
+    }
+    made = asyncio.run(reg.put_object(asked, Actor("human", ALEX)))["object"]["id"]
+    page = check(reg)
+    assert typed in shown(page)["decisions"][made]
+    done = answer(reg, page, {made: verdict("reverses", typed)})
+    [hit] = done["decision_check"]["contradictions"]
+    assert hit["decision_id"] == made and hit["other_author"] is True
+    assert "zebra" not in json.dumps(done)
+    # A later read of the same result, and a new check that recalls the verdict.
+    assert "zebra" not in json.dumps(finished(reg, check(reg)))
+
+
+def test_a_quote_from_a_confirmed_exception_is_hidden(reg, client, rules):  # noqa: F811
+    """It is reported under the earlier decision, which did not say it."""
+    question = ask(client, rules, "narrows")
+    args = {"id": question["id"], "choice": "supersede"}
+    newer = call(client, SAM, "resolve_conflict", args, kind="human")["object"]["id"]
+    typed = "bake by candlelight, said the zebra"
+    reg.db.execute(
+        "UPDATE registry_decisions SET body = ?, wording_source = 'hand_typed', typed_by = ? "
+        "WHERE id = ?",
+        (typed, SAM, newer),
+    )
+    page = check(reg, person=KIM)
+    assert typed in shown(page)["decisions"][rules["outage"]]
+    done = answer(reg, page, {rules["outage"]: verdict("reverses", typed)}, person=KIM)
+    assert done["decision_check"]["contradictions"]
+    assert "zebra" not in json.dumps(done)
+
+
 NOTHING = {"status": "not_run", "reason": "area_lookup_failed", "compared": 0}
 
 
@@ -442,12 +482,45 @@ def test_a_finding_stays_while_its_decision_is_live_and_not_compared(
 
 
 def test_a_file_of_ones_own_hides_no_other_file(reg):  # noqa: F811
-    """Also not the same path in another repository."""
     text = "Tidy `ovens/schedule.py` and `labels/print.py`."
     state(reg, "Loaves rest for ten minutes.", SAM, anchors=[{"path": AREA}])
     other = state(reg, "Tags use a serif font.", ALEX, anchors=[{"path": "labels/print.py"}])
-    far = state(reg, "Kilns cool overnight.", ALEX, repo="acme/pottery", anchors=[{"path": AREA}])
-    assert {other, far} <= set(shown(check(reg, text))["decisions"])
+    assert other in shown(check(reg, text))["decisions"]
+
+
+def test_the_same_path_in_another_repository_is_another_file(reg):  # noqa: F811
+    path = "labels/print.py"
+    here = state(reg, "Tags use a serif font.", ALEX, anchors=[{"path": path}])
+    far = state(reg, "Kilns cool overnight.", ALEX, repo="acme/pottery", anchors=[{"path": path}])
+    access = context_for_actor(agent_of(SAM))
+
+    def found(text: str, repo: str = "") -> set[str]:
+        areas = area_authors.of_text(reg, text, frozenset({SAM}), access, (), repo)
+        return {row["id"] for area in areas for row in area.decisions}
+
+    # Nothing says which repository it means.
+    assert not found(f"Tidy `{path}`.")
+    assert found(f"Tidy `{path}`.", REPO) == {here}
+    assert found(f"Tidy `{path}` in Acme/Pottery.") == {far}
+    assert found(f"Tidy `{path}` in acme/pottery.", REPO) == {here, far}
+    assert not found(f"Tidy `{path}` in acme/pottery-tools.")
+    # Also when only the words match, unless the decision covers every repository.
+    assert found("Tags use a serif font.", "acme/pottery") == set()
+    assert found("Tags use a serif font.", REPO) == {here}
+    reg.db.execute("UPDATE registry_decisions SET scope = 'org' WHERE id = ?", (here,))
+    assert found("Tags use a serif font.", "acme/pottery") == {here}
+
+
+def test_the_repository_of_the_session_is_the_one_a_plan_is_about(reg):  # noqa: F811
+    path = "labels/print.py"
+    here = state(reg, "Tags use a serif font.", ALEX, anchors=[{"path": path}])
+    state(reg, "Kilns cool overnight.", ALEX, repo="acme/pottery", anchors=[{"path": path}])
+    reg.db.execute(
+        "INSERT INTO registry_agent_sessions "
+        "(id, principal, principal_key, sub, actor_kind, repo) VALUES (?, ?, ?, ?, ?, ?)",
+        ("now", "p", "k", "s", "agent", REPO),
+    )
+    assert set(shown(check(reg, f"Tidy `{path}`."))["decisions"]) == {here}
 
 
 def ranked(reg, text=PLAN) -> list[str]:  # noqa: F811
