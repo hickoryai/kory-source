@@ -33,6 +33,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
+import importlib.util
 import json
 import os
 import random
@@ -43,6 +45,7 @@ import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from itertools import accumulate
 from pathlib import Path
+from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[1]
 CORPUS = "bench"
@@ -263,11 +266,19 @@ def fill(url: str, records: int, workers: int) -> None:
     build_live_indexes(url)
 
 
+def _live_indexes() -> ModuleType | None:
+    """The module, or None in an older version, whose servers build no such indexes.
+
+    Only a missing module means that. An error while it loads is raised.
+    """
+    name = "mira.registry.live_indexes"
+    return importlib.import_module(name) if importlib.util.find_spec(name) else None
+
+
 def build_live_indexes(url: str) -> None:
     """Build what a server builds in the background after startup, and check it."""
-    try:
-        from mira.registry import live_indexes
-    except ImportError:  # an older version, whose servers build none
+    live_indexes = _live_indexes()
+    if live_indexes is None:
         print("live indexes: this version has none")
         return
     from mira.registry.db import RegistryDB
@@ -289,9 +300,8 @@ def build_live_indexes(url: str) -> None:
 
 def missing_live_indexes(url: str) -> list[str]:
     """The live indexes and statistics that PostgreSQL cannot use here. Only reads."""
-    try:
-        from mira.registry import live_indexes
-    except ImportError:
+    live_indexes = _live_indexes()
+    if live_indexes is None:
         return []
     import psycopg
 
@@ -305,10 +315,11 @@ def missing_live_indexes(url: str) -> list[str]:
                 (name,),
             ).fetchone()
         ]
-        # This view has a row only once ANALYZE has filled the statistics.
+        # The view also has a row, without values, before ANALYZE has filled the statistics.
         if not conn.execute(
-            "SELECT 1 FROM pg_stats_ext_exprs WHERE statistics_schemaname = current_schema() "
-            "AND statistics_name = %s",
+            "SELECT 1 FROM pg_stats_ext_exprs WHERE schemaname = current_schema() "
+            "AND tablename = 'registry_decisions' AND statistics_schemaname = current_schema() "
+            "AND statistics_name = %s AND n_distinct IS NOT NULL",
             (live_indexes.STATISTICS,),
         ).fetchone():
             missing.append(live_indexes.STATISTICS)

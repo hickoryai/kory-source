@@ -81,6 +81,30 @@ def test_the_check_before_timing_reports_and_changes_nothing(bench, url):
 
 
 @on_postgres
+def test_statistics_count_only_once_analyze_has_filled_them(bench, url):
+    bench.fill(url, RECORDS, 1)
+    name = live_indexes.STATISTICS
+    with psycopg.connect(url, autocommit=True) as conn:
+        conn.execute(f"DROP STATISTICS {name}")
+        conn.execute(
+            f"CREATE STATISTICS {name} ON {live_indexes.STATISTICS_ON} FROM registry_decisions"
+        )
+        assert bench.missing_live_indexes(url) == [name]
+        conn.execute("ANALYZE registry_decisions")
+        assert bench.missing_live_indexes(url) == []
+
+
+def test_live_indexes_that_cannot_be_imported_are_an_error(bench, monkeypatch):
+    # The module is there, so this is no older version: one of its own imports fails.
+    monkeypatch.delattr("mira.registry.live_indexes")
+    monkeypatch.delitem(sys.modules, "mira.registry.live_indexes")
+    monkeypatch.setitem(sys.modules, "mira.db.write_log", None)
+    for step in (bench.build_live_indexes, bench.missing_live_indexes):
+        with pytest.raises(ImportError, match="write_log"):
+            step("postgresql://unused")
+
+
+@on_postgres
 def test_an_older_version_without_live_indexes_still_fills(bench, url, monkeypatch, capsys):
     monkeypatch.delattr("mira.registry.live_indexes")
     monkeypatch.setitem(sys.modules, "mira.registry.live_indexes", None)
