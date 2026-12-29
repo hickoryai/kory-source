@@ -301,7 +301,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   asked for" is now raised only for a major change far beyond the request, such as a new
   service, pipeline, scheduled job, data store or credential. A smaller addition is no
   finding and no note. The review names what makes a change major, and a change whose size
-  it does not name still counts. The finding's title, text and id are unchanged.
+  it does not name still counts. A change of any size that goes against a recorded
+  decision is checked as before. The finding's title, text and id are unchanged.
 - **With the decision checks switched off, they hold up no asked-for work.** Filing a ticket, offering
   `Create EPIC` and reporting a plan need no check. Of the shared hooks only the guard on the
   installed files refuses, as before; the others leave a note in `notes.jsonl`. The `Not checked` question, the `Plan check:` line and
