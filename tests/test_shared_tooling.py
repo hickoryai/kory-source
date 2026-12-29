@@ -1636,6 +1636,82 @@ def test_loop_transfer_records_redirect_in_each_folder(saved_rules, tmp_path, tr
     } == {str(tmp_path), str(tmp_path / "other")}
 
 
+@pytest.mark.parametrize(
+    "script",
+    [
+        "for i in 1; do break < ./missing; echo x > notes.txt; done",
+        "for i in 1; do continue < ./missing; echo x > notes.txt; done",
+        "for i in 1; do for j in 1; do break 2 < ./missing; echo x > notes.txt; done; done",
+        "for i in 1; do { break; } < ./missing; echo x > notes.txt; done",
+        "for i in 1 2; do if [ $i = 1 ]; then cd ./other; continue; "
+        "else echo x > notes.txt; fi; done",
+        "for i in 1 2; do for j in 1; do if [ $i = 1 ]; then cd ./other; continue 2; "
+        "else echo x > notes.txt; fi; done; done",
+        "for i in 1 2; do if [ $i = 1 ]; then cd ./other; if true; then continue; fi; "
+        "else echo x > notes.txt; fi; done",
+        "{ cd ./other; } < ./missing; echo x > notes.txt",
+        "{ { cd ./other; } } < ./missing; echo x > notes.txt",
+        "true && { cd ./other; } < ./missing; echo x > notes.txt",
+        "! { cd ./other; } < ./missing || echo x > notes.txt; echo y > last.txt",
+        "if true; then cd ./other; fi < ./missing; echo x > notes.txt",
+        "for i in 1; do cd ./other; done < ./missing; echo x > notes.txt",
+        "while true; do cd ./other; break; done < ./missing; echo x > notes.txt",
+        "for i in; do :; done < ./missing || echo x > notes.txt; echo y > last.txt",
+    ],
+)
+def test_guard_reports_every_file_bash_writes(saved_rules, tmp_path, script):
+    (tmp_path / "other").mkdir()
+    subprocess.run(["bash", "-c", script], cwd=tmp_path, capture_output=True, timeout=10)
+    written = {str(file) for file in tmp_path.rglob("*.txt")}
+    assert written
+    found = saved_rules.operations(script, str(tmp_path))
+    assert written <= {os.path.normpath(os.path.join(folder, path)) for _, path, folder in found}
+
+
+@pytest.mark.parametrize("transfer", ["break", "continue"])
+def test_a_plain_loop_transfer_still_skips_the_rest(saved_rules, tmp_path, transfer):
+    script = f"for i in 1; do {transfer}; echo x > notes.txt; done"
+    assert saved_rules.operations(script, str(tmp_path)) == []
+
+
+def test_a_failed_block_redirect_does_not_run_what_needs_its_success(saved_rules, tmp_path):
+    (tmp_path / "other").mkdir()
+    script = "{ command cd ./other; } < ./missing && echo x > notes.txt; echo y > last.txt"
+    found = saved_rules.operations(script, str(tmp_path))
+    folders = {os.path.normpath(folder) for _, path, folder in found if path == "notes.txt"}
+    assert folders == {str(tmp_path / "other")}
+
+
+def test_a_negated_block_with_a_failed_redirect_can_succeed_or_fail(saved_rules, tmp_path):
+    """Bash does not negate such a failure, and dash does."""
+    (tmp_path / "other").mkdir()
+    for operator in ("&&", "||"):
+        script = f"! {{ cd ./other; }} < ./missing {operator} echo x > notes.txt; echo y > last.txt"
+        found = saved_rules.operations(script, str(tmp_path))
+        assert ("write", "notes.txt", str(tmp_path)) in found
+
+
+def test_nested_loops_are_not_scanned_once_for_each_loop(saved_rules, tmp_path, monkeypatch):
+    parser = sys.modules["shell_commands"]
+    parse = parser.parse
+    reads = 0
+
+    class Commands(list):
+        def __getitem__(self, at):
+            nonlocal reads
+            reads += 1
+            return super().__getitem__(at)
+
+    monkeypatch.setattr(parser, "parse", lambda *given: Commands(parse(*given)))
+    counts = []
+    for depth in (20, 40, 80):
+        reads = 0
+        script = "for i in 1; do " * depth + "echo x > notes.txt" + "; done" * depth
+        assert saved_rules.operations(script, str(tmp_path))
+        counts.append(reads)
+    assert counts[2] - counts[1] <= 2.2 * (counts[1] - counts[0])
+
+
 def test_sibling_subshell_redirect_cleanup_is_linear(saved_rules, tmp_path, monkeypatch):
     parser = sys.modules["shell_commands"]
     initialize = parser._StepState.__init__

@@ -88,12 +88,27 @@ def _start_report(root: Path, client: str) -> str:
     return "\n\n".join(parts)
 
 
+def _asks_or_files(payload) -> bool:  # noqa: ANN001 - payload loads later
+    """Whether this call looks like one that offers or files a plan or ticket."""
+    if payload.command is not None:
+        return bool(_FILES.search(payload.command))
+    asked = json.dumps(payload.input)
+    return bool(_ASKS.search(asked) and _FILES.search(asked))
+
+
+def _broke(exc: BaseException) -> str:
+    """Say on stderr that the check of plans and tickets broke, and return the same words."""
+    why = "it took too long" if isinstance(exc, SystemExit) else repr(exc)
+    told = f"Kory Source hook: the check of plans and tickets broke: {why}. Nothing was refused."
+    print(told, file=sys.stderr)
+    return told
+
+
 def _refuse_finding(payload) -> str | None:  # noqa: ANN001 - payload loads later
     """Why a plan or ticket whose check has a finding must not go on. An error lets it go on."""
     asked = payload.command
     if asked is None:
-        asked = json.dumps(payload.input)
-        if not _ASKS.search(asked) or not _FILES.search(asked):
+        if not _asks_or_files(payload):
             return None
     elif "patch" in payload.tool.lower() and asked.startswith("*** Begin Patch"):
         return None  # A patch tool runs no command. A shell runs what follows such a line.
@@ -103,12 +118,24 @@ def _refuse_finding(payload) -> str | None:  # noqa: ANN001 - payload loads late
         return text_checks.refuse(payload, str(ROOT))
     except (Exception, SystemExit) as exc:
         # A decision check only warns. When it breaks, the work goes on.
-        why = "it took too long" if isinstance(exc, SystemExit) else repr(exc)
-        print(
-            f"Kory Source hook: the check of plans and tickets broke: {why}. Nothing was refused.",
-            file=sys.stderr,
-        )
+        _broke(exc)
         return None
+
+
+def _note_after(payload) -> str | None:  # noqa: ANN001 - payload loads later
+    """What the agent must know after a call. Not every client shows it the hook's stderr."""
+    try:
+        import text_checks
+
+        return text_checks.after_tool(payload, str(ROOT))
+    except (Exception, SystemExit) as exc:
+        told = _broke(exc)
+        if not _asks_or_files(payload):
+            return None
+        return (
+            f"{told} This plan or ticket went on unchecked. Go on with the work, say so in your "
+            "report, and tell the person that the hook is broken."
+        )
 
 
 def run(event: str, data: dict, client: str = "") -> int:
@@ -137,9 +164,7 @@ def run(event: str, data: dict, client: str = "") -> int:
         try:
             saved_rules.after_tool(payload, ROOT)
         finally:
-            import text_checks
-
-            if note := text_checks.after_tool(payload, str(ROOT)):
+            if note := _note_after(payload):
                 _context(payload.client, note, event)
     elif event == "UserPromptSubmit":
         saved_rules.start_turn(payload)
