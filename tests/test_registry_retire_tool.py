@@ -304,7 +304,6 @@ ONE = f"They said {HIDDEN} today"
         ("Not 'new rule' as the jobs' limit is", f"Not {HIDDEN} as the jobs' limit is"),
         ('Use a 6" pipe, not "this" one', f'Use a 6" pipe, not {HIDDEN} one'),
         (r"{\"a\": \"b\", \"c\": 1}", f"{{{HIDDEN}: {HIDDEN}, {HIDDEN}: 1}}"),
-        ('\u4ed6\u8bf4"\u597d"\u548c"\u574f"', f"\u4ed6\u8bf4{HIDDEN}\u548c{HIDDEN}"),
         (
             "They said 'first\n> a 6' pipe\n\nmiddle 8' pipe\n> last'\n\ntoday",
             f"They said {HIDDEN}\n\ntoday",
@@ -313,6 +312,42 @@ ONE = f"They said {HIDDEN} today"
             'They said \\"first\n> a 6\\" pipe\n\nmiddle\n> last\\\\\\"\n\ntoday',
             f"They said {HIDDEN}\n\ntoday",
         ),
+        # Between words with no space, a straight mark may open or close.
+        ('\u4ed6\u8bf4"\u597d"\u548c"\u574f"', f"\u4ed6\u8bf4{HIDDEN}"),
+        (
+            '\u4ed6\u8bf4"\u8fd9\u662f"\u79c1\u5bc6"\u5185\u5bb9"\u7136\u540e',
+            f"\u4ed6\u8bf4{HIDDEN}\u7136\u540e",
+        ),
+        ("\u4ed6\u8bf4'\u5916'\u5185'\u5c3e'\u7136\u540e", f"\u4ed6\u8bf4{HIDDEN}\u7136\u540e"),
+        ('\u4ed6\u8bf4 "\u597d" \u548c "\u574f"', f"\u4ed6\u8bf4 {HIDDEN} \u548c {HIDDEN}"),
+        # A curly mark after punctuation closes, whatever follows. So does one before a
+        # script that has no apostrophes.
+        (
+            "\u5979\u8bf4\u2018\u522b\u8bf4\u3002\u2019\u7136\u540e",
+            f"\u5979\u8bf4{HIDDEN}\u7136\u540e",
+        ),
+        ("\u5979\u8bf4\u2018\u522b\u8bf4 \u2019\u7136\u540e", f"\u5979\u8bf4{HIDDEN}\u7136\u540e"),
+        ("They said \u2018stop.\u2019then left", f"They said {HIDDEN}then left"),
+        ("They said \u2018stop \u2019then left", f"They said {HIDDEN}then left"),
+        ("They said 'stop 'then left", f"They said {HIDDEN}then left"),
+        ("They said \u2018loud\u2014\u2019tis low\u2019 today", ONE),
+        ("They said \u2018get \u2019em now\u2019 today", ONE),
+        (
+            "Not \u2018the jobs\u2019 limit\u2019 in the \u201990s",
+            f"Not {HIDDEN} in the \u201990s",
+        ),
+        (
+            "Not \u2018x\u2019, it\u2019s \u2019bout time",
+            f"Not {HIDDEN}, it\u2019s \u2019bout time",
+        ),
+        # An escaped mark left open at the end does not undo the passages before it.
+        (
+            r'Use \"a\" and "b" then \"c',
+            f"Use {HIDDEN} and {HIDDEN}" + r" then \"c",
+        ),
+        (r'Use \"a\" and "b" then \"c" now', f"Use {HIDDEN} and {HIDDEN} now"),
+        (r'Use \"a\" and then \"c" now', f"Use {HIDDEN} and then {HIDDEN} now"),
+        (r"They said \'a 6\' pipe' today", ONE),
         # An escaped mark does not close a plain one.
         (r'Said "unfinished and a \" mark', r'Said "unfinished and a \" mark'),
         (r'Said "unfinished, then \"stop\" now', f'Said "unfinished, then {HIDDEN} now'),
