@@ -483,7 +483,10 @@ def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
         ("GET", "/api/registry/conflict-prompts"): [("/api/registry/conflict-prompts", None)],
         ("GET", "/api/registry/expiry-recovery"): [("/api/registry/expiry-recovery", None)],
         ("GET", "/api/registry/concepts"): [("/api/registry/concepts", None)],
-        ("GET", "/api/registry/anchors"): [("/api/registry/anchors", None)],
+        ("GET", "/api/registry/anchors"): [
+            ("/api/registry/anchors", None),
+            ("/api/registry/anchors?limit=200", None),
+        ],
         ("GET", "/api/registry/work"): [("/api/registry/work", None)],
         ("GET", "/api/registry/work-counts"): [("/api/registry/work-counts", None)],
         ("POST", "/api/registry/work"): [

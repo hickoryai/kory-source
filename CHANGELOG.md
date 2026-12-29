@@ -387,6 +387,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   For each commit of a pull request it read all of that pull request's review rounds and
   findings again, which kept the interpreter busy for seconds on a day with many pushes.
   It now reads them once per repository in each pass. The checks it posts do not change.
+- **The Registry page's anchor list no longer slows other requests.** The page read every
+  anchor with all its records on each visit, whichever tab was open. On a large registry
+  that one read kept the server busy for most of a minute, decision searches missed their
+  time limit, and the answer could be too large to send. The page now reads anchors
+  only when their tab is open, 100 records at a time. `GET /api/registry/anchors` takes
+  `limit` and `offset` for that and returns the record count in `X-Total-Count`. Without
+  `limit` it still returns the whole list. The page's other reads do not change.
 - **Decision reads on PostgreSQL check private wording faster.** Each search, read by id
   and large answer checks whether the index of private wording is current. The check
   unpacked every private text to count its characters, up to three times for one search.

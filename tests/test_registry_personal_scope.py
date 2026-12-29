@@ -1863,8 +1863,10 @@ def test_the_files_page_lists_decisions_in_a_fixed_order(world, monkeypatch):
         return rows if "ORDER BY" in sql or "FROM registry_anchors a" not in sql else rows[::-1]
 
     before = reg.anchor_index(theirs())
+    page = reg.anchor_page(3, 1, theirs())
     monkeypatch.setattr(RegistryDB, "execute", picks_an_order)
     assert reg.anchor_index(theirs()) == before
+    assert reg.anchor_page(3, 1, theirs()) == page
 
 
 # ── the migration ───────────────────────────────────────────────────────
