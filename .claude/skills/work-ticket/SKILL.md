@@ -1,9 +1,9 @@
 ---
-name: linear
-description: Conventions for creating and managing Linear tickets. Use when creating issues, tickets or tasks in Linear.
+name: work-ticket
+description: Conventions for filing and managing work tickets in Linear and Kory Source. Use when creating issues, tickets or tasks.
 ---
 
-# Linear tickets
+# Work tickets
 
 The repository's own instructions name the team, the project and the ticket
 prefix. They also say which client to use. When they do not, use the `linear`
@@ -13,14 +13,29 @@ CLI. If a host turned Linear off for this session, do not work around it. Say so
   in the session is work on that ticket. Do not file a sibling or branch for one.
   A second ticket is only for deferred work, after the human explicitly approves
   that ticket.
-- Assign the ticket to the signed-in user. Do not pass `--assignee me`: the CLI
-  can match "me" against the start of a display name and pick someone else.
+- File a ticket with this skill's script. Use another way that the repository's own
+  instructions name only if it files in Linear first and then stores the ticket in Kory
+  Source under the same key. A way that only files in Linear is not enough. Put the body
+  in a file first, in a separate command. The script assigns the ticket to the signed-in
+  user, files it in Linear, and stores the same ticket in Kory Source under the same key.
 
   ```bash
-  ASSIGNEE=$(linear api '{ viewer { email } }' | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["viewer"]["email"])')
-  linear issue create --assignee "$ASSIGNEE" --team <TEAM> --project "<project>" --title "<title>" --description "<what and why>"
+  python3 .claude/skills/work-ticket/scripts/file_ticket.py --team <TEAM> --project "<project>" --title "<title>" --description-file <file>
   ```
 
+  It also takes `--parent <KEY>`, `--priority <0-4>` and `--due-date <YYYY-MM-DD>`.
+  It refuses a title that starts with "EPIC", because it cannot file an epic's children.
+  It needs the `linear` CLI, and the `kory` CLI for the second step.
+  - When it says that the ticket is not in Kory Source yet, the ticket is filed. Do not
+    file it again. The Linear sync adds it if Kory Source imports the ticket's team.
+  - When it says that Kory Source already had other work under the key, the ticket is
+    filed too. That work stays as it was until the Linear sync.
+  - When it says `Not confirmed as filed`, run the same command again. It finds a ticket
+    that it already filed and makes no second one. A changed title, body, team, project or
+    parent makes another ticket, and so does another signed-in user.
+  - Run it again with another `--priority` or `--due-date` to change that value of the
+    ticket, in Linear first and then in Kory Source. An option left out changes nothing.
+    When it says that Kory Source still has the old value, the Linear sync brings it level.
 - Always give a project. Ask the user when it is unclear. Projects belong to
   teams, so list only the started projects of the ticket's team. Another team's
   project makes the create fail.
@@ -32,8 +47,8 @@ CLI. If a host turned Linear off for this session, do not work around it. Say so
 - Check the ticket before you file it. Call the Kory Source `check_text_decisions`
   tool with `kind: "ticket"`, `ticket` set to the ticket it belongs to, and the
   title, a blank line and the body as `text`. A shared hook refuses
-  `linear issue create`, and a create mutation through `linear api`, only while
-  that check has a finding on that exact text. Then correct the text and check it
+  the script, `linear issue create`, and a create mutation through `linear api`,
+  only while that check has a finding on that exact text. Then correct the text and check it
   again. A check that is missing, unfinished or failed does not hold the ticket:
   file it, finish the check afterwards, and correct the ticket if it finds
   something. Immediately before you file, also after a clean check, call

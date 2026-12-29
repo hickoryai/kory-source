@@ -217,6 +217,21 @@ cannot be built, the answer comes back without it.
 `put_work` with a `ticket` creates work, and the ticket key becomes its id.
 Repeating it returns the stored work with `existing: true` and changes nothing.
 Update work by `id`. If a write's outcome is unclear, read the record back.
+
+To store a ticket just filed in Linear, call `put_work` with only `linear_issue`: the
+issue object that Linear returned from the create, with the fields the tool lists. Send
+`description` also when it is null.
+
+- The work is the same as an imported one, with the same key, text and links. The next
+  Linear import confirms or corrects it, and reads the decisions in its text. If the
+  copy has a wrong Linear id, the import of that key replaces it all the same.
+- It never changes work that already holds the ticket, imported or recorded by hand. The
+  answer is that work, with `existing: true`. Only a copy stored this way that no import
+  has replaced takes a newer priority and due date from a later call.
+- The caller must be a reader in the corpus access policy, and the ticket's team must
+  be one of the policy's `linear_teams`.
+- Kory Source does not call Linear for this and needs no Linear key.
+
 A ticket key names one work item in the whole registry. If the caller may not
 see that item, the call answers as if it does not exist and writes nothing.
 

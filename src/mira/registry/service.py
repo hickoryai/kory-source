@@ -574,6 +574,9 @@ def work_status_label(obj: dict) -> str:
 
 # History rows of a person's edit of a work's title and description.
 WORK_EDIT_SOURCE_TYPE = "work_edit"
+# The version of a ticket stored from its filer's copy (``put_work`` with ``linear_issue``).
+# Every import has a higher one, also an import that names none, so the next always replaces it.
+FILED_VERSION = -1
 
 
 def work_text_field(obj: dict) -> str:
@@ -1839,6 +1842,8 @@ class Registry:
             if k not in caller_fields | _INPUT_ONLY
             or (k in caller_fields and k not in stored and fields[k] not in (None, ""))
         )
+        if kind == "work" and fields.get("linear_issue") is not None:
+            return self._record_filed_issue(save, fields, actor, evidence, access)
         if kind == "work":
             key = _tables.work_key(str(fields.get("ticket") or ""))
             if not key:
@@ -1934,6 +1939,84 @@ class Registry:
         return bool(
             self.db.execute("SELECT 1 FROM registry_write_keys WHERE key_sha256 = ?", (key,))
         )
+
+    def _record_filed_issue(
+        self,
+        save: SaveBudget,
+        fields: dict,
+        actor: Actor,
+        evidence: Evidence | None,
+        access: AccessContext | None,
+    ) -> tuple[dict, list[str], bool]:
+        """Store a ticket just filed in Linear as the importer would store it.
+
+        Work that already holds the ticket is returned as it is, whether imported or
+        recorded by hand: only the sync, which reads Linear itself, may change it. A filer's
+        copy that no import has replaced takes a newer priority and due date, and nothing
+        else. Decisions in the text are left to the sync too, which then replaces this copy.
+        """
+        from mira.registry.linear import IMPORT_ACTOR, SOURCE_SYSTEM, filed_issue
+
+        more = sorted(
+            k
+            for k, v in fields.items()
+            if k not in ("kind", "ticket", "linear_issue") and v not in (None, "")
+        )
+        if more:
+            raise RegistryError(f"linear_issue holds the whole ticket; leave out {', '.join(more)}")
+        item, corpus = filed_issue(fields["linear_issue"], access)
+        key = _tables.work_key(item["ticket"])
+        if fields.get("ticket") and _tables.work_key(str(fields["ticket"])) != key:
+            raise RegistryError("ticket and linear_issue name different tickets")
+        save.object_id = key
+
+        def already(held: dict) -> tuple[dict, list[str], bool]:
+            work = self.get_visible(held["id"], access)
+            if work["id"] != key:
+                raise RegistryError(
+                    f"this Linear id is already stored as {work['ticket']}, not as {item['ticket']}"
+                )
+            return work, [], True
+
+        def store() -> tuple[dict, list[str], bool]:
+            with self.db.save_limits(save), self.db.transaction():
+                # Locked first, so that another write of this ticket is seen whole or not at all.
+                self._lock_row(key)
+                held = self.by_source(SOURCE_SYSTEM, item["source_id"], "work")
+                if held is not None:
+                    answer = already(held)
+                    new = {k: item[k] for k in ("priority", "priority_label", "due_date")}
+                    if (
+                        held["source_version"] != FILED_VERSION
+                        or item["source_updated_at"] <= held["source_updated_at"]
+                        or all(held[k] == value for k, value in new.items())
+                    ):
+                        return answer
+                    held.update(new, source_updated_at=item["source_updated_at"])
+                    self._write(held)
+                    return already(held)
+                held = self._get_direct(key)
+                if held is not None:
+                    self.get_visible(key, access)  # Says nothing of work the filer cannot see.
+                    if not held["source_system"]:
+                        return already(held)
+                # Refuses a key that another source item holds.
+                outcome, obj = self._upsert_import(
+                    SOURCE_SYSTEM, item, IMPORT_ACTOR, None, "migration", corpus
+                )
+                if outcome != "created":
+                    return already(obj)  # The sync stored it since the read above.
+                self._import_links(SOURCE_SYSTEM, item, obj, IMPORT_ACTOR)
+                _split.fill_comment_parents(self.db)
+                obj = self.get(obj["id"])
+                self._record_writer(obj, actor, evidence)
+                save.record = obj, [], False
+                return save.record
+
+        try:
+            return store()
+        except _ConcurrentInsert:
+            return store()  # The sync stored it after the read above. Its row stands.
 
     def _store_new(
         self,
@@ -7451,9 +7534,14 @@ class Registry:
             self._write(existing)
         if existing is not None and kind == "work" and existing["kind"] == "work":
             key = _tables.work_key(str(item.get("ticket") or ""))
-            if key and key != existing["id"]:
+            filed = (system, existing["source_version"]) == ("linear", FILED_VERSION)
+            if key and key != existing["id"] and version != FILED_VERSION:
                 # The ticket moved (another team): the work takes its new key.
-                existing = self._move_work(existing, key, system)
+                existing = (
+                    self._correct_filed_key(existing, key, system, actor)
+                    if filed
+                    else self._move_work(existing, key, system)
+                )
         if existing is not None:
             if version == existing["source_version"]:
                 refs = item.get("source_refs")
@@ -7564,7 +7652,13 @@ class Registry:
         if (held["source_system"], held["source_id"]) == (system, str(item.get("source_id"))):
             # Another importer wrote this item between our read and now; retry it.
             raise _ConcurrentInsert(key)
-        if held["source_system"]:
+        if not held["source_system"] and item.get("source_version") == FILED_VERSION:
+            # Recorded by hand since the filer's read. Only an import takes such work over.
+            raise _ConcurrentInsert(key)
+        if held["source_system"] and not (
+            int(item.get("source_version") or 0) > FILED_VERSION
+            and self._drop_filed_source(held, system)
+        ):
             raise RegistryError(
                 f"ticket {item.get('ticket')} is already imported from "
                 f"{held['source_system']} {held['source_id']}"
@@ -7572,6 +7666,38 @@ class Registry:
         self._lock_row(key)
         held["_takes_over"] = True
         return held
+
+    def _drop_filed_source(self, held: dict, system: str) -> bool:
+        """Whether ``held`` is only its filer's copy, which gives way to an import of its key.
+
+        Nobody checked with Linear that the copy's source id belongs to its key. The links
+        it owned go with that id. Links that other items own found it by that id, so they
+        wait for the item that really has it.
+        """
+        if (system, held["source_system"], held["source_version"]) != (
+            "linear",
+            "linear",
+            FILED_VERSION,
+        ):
+            return False
+        self.db.execute(
+            "DELETE FROM registry_relationships WHERE origin = ?",
+            (f"import:{system}#{held['source_id']}",),
+        )
+        prefix = f"import:{system}#"
+        found = self.db.execute(
+            "SELECT id, origin FROM registry_relationships "
+            "WHERE (source_id = ? OR target_id = ?) AND origin LIKE ?",
+            (held["id"], held["id"], f"{prefix}%"),
+        )
+        for link_id, origin in found:
+            self.db.execute("DELETE FROM registry_relationships WHERE id = ?", (link_id,))
+            owner = self.by_source(system, origin.removeprefix(prefix))
+            if owner is not None:
+                # An issue walk reads every such item again before it completes.
+                owner["sync_status"] = "pending_links"
+                self._write(owner)
+        return True
 
     def _move_work(self, work: dict, key: str, system: str) -> dict:
         """Give imported ``work`` its new ticket key. The old key keeps resolving to it.
@@ -7582,7 +7708,7 @@ class Registry:
         self._lock_row(work["id"])
         held = self._get_direct(key)
         if held is not None:
-            if held["source_system"]:
+            if held["source_system"] and not self._drop_filed_source(held, system):
                 raise RegistryError(
                     f"ticket key {key} is already imported from {held['source_system']} "
                     f"{held['source_id']}"
@@ -7597,6 +7723,46 @@ class Registry:
             self.db.execute("DELETE FROM registry_work WHERE id = ?", (key,))
         _split.rekey_work(self.db, work["id"], key, now=self.clock())
         return self.get(key)
+
+    def _correct_filed_key(self, work: dict, key: str, system: str, actor: Actor) -> dict:
+        """Give a filer's copy the key that Linear has for its id.
+
+        Nobody confirmed the old key, so it does not lead to this ticket. What people
+        recorded under it, a plan or a link, was about that key: it stays there, as work
+        recorded by hand.
+        """
+        old = work["id"]
+        links = self.db.execute(
+            "SELECT id, source_id, target_id, type FROM registry_relationships "
+            "WHERE (source_id = ? OR target_id = ?) AND origin NOT LIKE ?",
+            (old, old, "import:%"),
+        )
+        fields = ("goal", "work_scope", "plan")
+        own = {name: work[name] for name in fields if work[name]}
+        there = self._get_direct(key) or {}
+        moved = self._move_work(work, key, system)
+        self.db.execute(f"DELETE FROM {_tables.ALIASES} WHERE old_id = ?", (old,))
+        moved.update({name: there.get(name) or "" for name in fields})
+        self._write(moved)
+        if not links and not own:
+            return moved
+        kept = self._blank("work", actor, object_id=old)
+        kept.update(
+            own,
+            title=work["ticket"],
+            ticket=work["ticket"],
+            scope=work["scope"],
+            corpus_id=work["corpus_id"],
+            policy_version=work["policy_version"],
+        )
+        self._write(kept, insert=True)
+        for link_id, source, target, type in links:
+            self.db.execute(
+                "UPDATE registry_relationships SET source_id = ?, target_id = ?, pair_key = ? "
+                "WHERE id = ?",
+                (source, target, pair_key(source, target, type), link_id),
+            )
+        return moved
 
     @staticmethod
     def _apply_source_author(obj: dict, stated: dict | None, actor: Actor) -> None:
@@ -8100,10 +8266,14 @@ class Registry:
         return out
 
     def pending_link_sources(self, source_system: str) -> list[str]:
-        """Source ids of imported work still waiting on a link target."""
+        """Source ids of work that the import must read again.
+
+        Imported work still waiting on a link target, and a filer's copy that no import
+        has replaced: its issue can be older than what the next walk reads.
+        """
         rows = self.db.execute(
             "SELECT source_id FROM registry_work WHERE source_system = ? "
-            "AND sync_status = 'pending_links' ORDER BY source_id",
-            (source_system,),
+            "AND (sync_status = 'pending_links' OR source_version = ?) ORDER BY source_id",
+            (source_system, FILED_VERSION),
         )
         return [r[0] for r in rows]

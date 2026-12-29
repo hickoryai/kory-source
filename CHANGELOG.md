@@ -53,6 +53,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   so can a `Roadmap-Item:` line in a ticket or pull request body, and release
   pipelines report production commits to `POST /api/registry/observe-deploy`
   (migration 050). A merge alone never ships. `KORY_SOURCE_ROADMAP_SIGNALS=off` turns it off. See `docs/roadmap.md`.
+- **A new ticket is in Kory Source as soon as it is filed.** `put_work` accepts
+  `linear_issue`, the issue as Linear returned it from the create, and stores it as the
+  import would. The next import confirms or corrects it. The shared `linear` skill is now
+  `work-ticket`. Its new `file_ticket.py` files a ticket in Linear and then in Kory Source,
+  and a rerun files no second ticket. A rerun with another priority or due date changes
+  it in both. The shared ticket check covers the script. See
+  `docs/mcp-standalone.md` and `docs/shared-tooling.md`.
 - **Review rules live in Kory Source again.** Reviews no longer load whole
   `AGENTS.md` files and the documents they link to, and no longer print stale or
   unread rules. The Rules page and a repository's review context can be edited

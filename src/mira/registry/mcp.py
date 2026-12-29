@@ -684,7 +684,9 @@ TOOLS = [
         "Holds a goal, scope, plan, owner and delivery_state. To create, pass ticket. To "
         "update, pass id. Creating a ticket that already has work changes nothing and "
         "returns that work with existing=true, so a retry is safe. With both, id and "
-        "ticket must name the same work.",
+        "ticket must name the same work. To store a ticket you just filed in Linear, pass "
+        "only linear_issue. It never changes a ticket that is already imported. "
+        "A copy that no import has replaced takes a newer priority and due date.",
         {
             "id": _STR,
             "title": _STR,
@@ -700,6 +702,16 @@ TOOLS = [
             "scope": {"type": "string", "enum": ["repo", "org"]},
             "repo": _STR,
             "ticket": _STR,
+            "linear_issue": {
+                "type": "object",
+                "description": "The issue as Linear returned it from the create: id identifier "
+                "title description url createdAt updatedAt archivedAt trashed team { id key } "
+                "creator { id displayName email app } botActor { id name type subType "
+                "userDisplayName } priority priorityLabel dueDate state { name type } "
+                "assignee { displayName email } project { id } parent { id } "
+                "relations(first: 50) { pageInfo { hasNextPage endCursor } "
+                "nodes { type relatedIssue { id } } }.",
+            },
         },
         [],
     ),
@@ -1373,6 +1385,8 @@ async def _call_tool(
         return await _on_thread(reg.conflict_prompt_counts, access)
     if name == "put_work":
         if args.get("id"):
+            if args.get("linear_issue") is not None:
+                raise RegistryError("linear_issue stores a new ticket; leave out id")
             return await _on_thread(reg.update_work, args["id"], args, actor, access)
         written = await reg.put_object({**args, "kind": "work"}, actor, access=access, save=save)
         work = written["object"]

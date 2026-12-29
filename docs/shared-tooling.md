@@ -62,7 +62,7 @@ script installed into. It holds the hash of everything installed.
 | `implement-work`, `review-work` | build a plan, and check the result |
 | `ship-pr`, `finalize-pr`, `review-pr` | open, review and merge a pull request |
 | `investigate` | answer a question from recorded decisions and the code |
-| `linear` | read and write issues |
+| `work-ticket` | file tickets in Linear and Kory Source, and manage them |
 
 They run on a stock macOS: bash 3.2, BSD tools and Python 3.9. `ship-pr` needs
 `git` and a signed-in `gh`. `review-pr` also needs `node`.
@@ -181,7 +181,7 @@ paths, hashes and times, never memory or reply text.
 
 ## Plan and ticket check
 
-Decision checks fail open. They warn about a problem and never slow the work. Four
+Decision checks fail open. They warn about a problem and never slow the work. Five
 actions are refused only while the Kory Source check of a text in them, in the same
 session or in the registry findings read, has a finding:
 
@@ -190,6 +190,7 @@ session or in the registry findings read, has a finding:
 | a structured question that offers `Create EPIC` | the plan |
 | a `createEpic` request | the epic and every child |
 | a request to the agent tickets route, `/api/agent/tickets` | every ticket |
+| `file_ticket.py` of the `work-ticket` skill | the ticket |
 | `linear issue create`, or `linear api` with `issueCreate` or `issueBatchCreate` | every ticket |
 
 Text whose check is missing, unfinished or failed goes on. The hook then tells the agent
@@ -306,7 +307,8 @@ An agent CLI that it runs has its own hooks and is not affected.
 
 It does not catch
 
-- a script file that files a ticket by itself, such as `python3 file.py`;
+- a script file that files a ticket by itself, such as `python3 file.py`. It knows only
+  `file_ticket.py` of the `work-ticket` skill, in its `scripts` folder;
 - an inline script that hides the route or the call, such as one that builds the
   route from parts. Only common ways to send a request are recognised;
 - a shell variable that is set in a part of the command that does not run;

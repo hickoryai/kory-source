@@ -1518,3 +1518,13 @@ Upstream file: `src/mira/providers/github.py`. `get_account_permission` returns
 the account id and its permission from one answer, so a reused username is not
 trusted. It asks by the repository's verified id, so a repository that takes the
 name during the lookup does not answer (HAI-16796).
+
+## New tickets in both trackers (HAI-16764)
+
+- `src/mira/registry/linear.py`: `filed_issue` checks an issue its filer passes on and maps
+  it with `issue_item`, at a version below any that Linear gives.
+- `src/mira/registry/service.py`, `mcp.py`: `put_work` stores it from `linear_issue`.
+- `.claude/skills/work-ticket/` (was `linear`), with `scripts/file_ticket.py`, and
+  `text_checks.py` of the shared hooks, which reads a run of that script as a filing.
+
+No migration, and no upstream file changes.

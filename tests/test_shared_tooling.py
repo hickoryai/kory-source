@@ -380,7 +380,7 @@ def test_an_unlisted_file_beside_the_originals_is_refused(installer, tmp_path, m
         shutil.copy(ROOT / path, source)
     monkeypatch.setattr(installer, "SOURCE", source)
     installer.originals()
-    for path in (".agents/hooks/kory-source/helper.py", ".claude/skills/linear/helper.py"):
+    for path in (".agents/hooks/kory-source/helper.py", ".claude/skills/work-ticket/helper.py"):
         (source / path).write_text("")
         with pytest.raises(installer.InstallError, match="helper.py"):
             installer.originals()
@@ -390,7 +390,7 @@ def test_an_unlisted_file_beside_the_originals_is_refused(installer, tmp_path, m
 # --- Skills -------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("path", [".claude/skills/linear", ".agents/skills/linear"])
+@pytest.mark.parametrize("path", [".claude/skills/work-ticket", ".agents/skills/work-ticket"])
 def test_a_repository_s_own_skill_of_the_same_name_is_never_replaced(repo, installer, capsys, path):
     (repo / path).mkdir(parents=True)
     (repo / path / "SKILL.md").write_text("our own steps")
@@ -406,8 +406,8 @@ def test_a_repository_s_own_skill_of_the_same_name_is_never_replaced(repo, insta
     installer.install(repo)
     assert (repo / f"{path}-own/SKILL.md").read_text() == "our own steps"
     assert (repo / ".claude/skills/other/SKILL.md").read_text() == "another skill"
-    assert (repo / ".agents/skills/linear/SKILL.md").read_bytes() == (
-        ROOT / ".claude/skills/linear/SKILL.md"
+    assert (repo / ".agents/skills/work-ticket/SKILL.md").read_bytes() == (
+        ROOT / ".claude/skills/work-ticket/SKILL.md"
     ).read_bytes()
     assert installer.install(repo) == []
 
@@ -425,11 +425,11 @@ def test_a_skills_folder_that_is_a_link_is_refused(repo, installer, capsys):
 def test_a_repository_below_a_linked_folder_installs(repo, installer):
     link = repo.parent.parent / "link"
     link.symlink_to(repo.parent)
-    assert ".agents/skills/linear" in installer.install(link / repo.name)
+    assert ".agents/skills/work-ticket" in installer.install(link / repo.name)
 
 
 def test_an_equal_skill_is_adopted_and_an_installed_one_is_updated(repo, installer):
-    skill = ".claude/skills/linear/SKILL.md"
+    skill = ".claude/skills/work-ticket/SKILL.md"
     (repo / skill).parent.mkdir(parents=True)
     shutil.copy(ROOT / skill, repo / skill)
     assert skill not in installer.install(repo)
@@ -447,7 +447,7 @@ def test_guard_refuses_edits_and_deletes_of_installed_skills_in_every_client(ses
         ".claude/skills/ship-pr/SKILL.md",
         ".agents/skills/ship-pr/SKILL.md",
         ".agents/skills/ship-pr/scripts/ship-target.sh",
-        str(session.root / ".claude/skills/linear/SKILL.md"),
+        str(session.root / ".claude/skills/work-ticket/SKILL.md"),
     ):
         assert session.denied(session.write(path)), path
         assert session.denied(session.replace(path, "a", "b")), path
@@ -458,8 +458,8 @@ def test_guard_refuses_edits_and_deletes_of_installed_skills_in_every_client(ses
             assert session.denied(session._tool("apply_patch", {"command": patch})), path
     for command in (
         "rm -rf .claude/skills",
-        "rm -rf .claude/skills/linear",
-        "rm .agents/skills/linear",
+        "rm -rf .claude/skills/work-ticket",
+        "rm .agents/skills/work-ticket",
         "rm .claude/skills/*/SKILL.md",
         "rm .agents/skills/*/SKILL.md",
         "rm .agents/skills/ship-pr/scripts/*.sh",
@@ -470,7 +470,11 @@ def test_guard_refuses_edits_and_deletes_of_installed_skills_in_every_client(ses
     # The repository's own skills and its reads stay open.
     own = ".claude/skills/own/SKILL.md"
     assert session.denied(session.write(own)) is None
-    for command in (f"rm {own}", "rm -rf .agents/skills/own", "cat .claude/skills/linear/SKILL.md"):
+    for command in (
+        f"rm {own}",
+        "rm -rf .agents/skills/own",
+        "cat .claude/skills/work-ticket/SKILL.md",
+    ):
         assert session.denied(session.shell(command)) is None, command
 
 

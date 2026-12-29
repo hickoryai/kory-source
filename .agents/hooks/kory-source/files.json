@@ -18,11 +18,11 @@
     ".agents/skills/implement-work",
     ".agents/skills/integrate-plan",
     ".agents/skills/investigate",
-    ".agents/skills/linear",
     ".agents/skills/review-pr",
     ".agents/skills/review-work",
     ".agents/skills/select-plan",
     ".agents/skills/ship-pr",
+    ".agents/skills/work-ticket",
     ".claude/skills/create-plan/SKILL.md",
     ".claude/skills/finalize-pr/SKILL.md",
     ".claude/skills/finalize-pr/references/draft-first-loop.md",
@@ -32,7 +32,6 @@
     ".claude/skills/investigate/SKILL.md",
     ".claude/skills/investigate/references/attribution.md",
     ".claude/skills/investigate/references/review-verdicts.md",
-    ".claude/skills/linear/SKILL.md",
     ".claude/skills/review-pr/SKILL.md",
     ".claude/skills/review-pr/references/author-pass.md",
     ".claude/skills/review-pr/references/decisions.md",
@@ -54,7 +53,9 @@
     ".claude/skills/ship-pr/scripts/wait-for-pr-feedback.sh",
     ".claude/skills/ship-pr/support/kory_head_review.py",
     ".claude/skills/ship-pr/support/kory_source_review.py",
-    ".claude/skills/ship-pr/support/kory_source_ship_outage.py"
+    ".claude/skills/ship-pr/support/kory_source_ship_outage.py",
+    ".claude/skills/work-ticket/SKILL.md",
+    ".claude/skills/work-ticket/scripts/file_ticket.py"
   ],
   "merge": {
     ".mcp.json": "mcp-json",

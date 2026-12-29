@@ -29,7 +29,7 @@ for the default branch.
 
 Use the ticket the user named, or the one in the branch name or commits. Create one only
 when the repository's workflow needs a ticket and none exists. Follow the repository's
-tracker rules, or the [Linear skill](../linear/SKILL.md). Take the title and description
+tracker rules, or the [work-ticket skill](../work-ticket/SKILL.md). Take the title and description
 from the actual diff. Ask for the project when it is unclear.
 
 ## 1. Branch

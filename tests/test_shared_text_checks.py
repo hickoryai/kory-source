@@ -30,6 +30,7 @@ READS = ("claude", "codex", "grok", "agy")
 CLIENTS = (*READS, "kory")
 TICKETS = "http://127.0.0.1:${PORT}/api/agent/tickets"
 EPIC = "http://127.0.0.1:${PORT}/api/agent/ticket"
+FILER = ".claude/skills/work-ticket/scripts/file_ticket.py"
 
 
 def checked(**changes) -> dict:
@@ -210,6 +211,15 @@ def filing_calls(agent: Agent) -> dict[str, dict]:
     return {
         "single": agent.post(child),
         "cli": agent.shell(f"linear issue create --title '{TITLE}' --description-file {body}"),
+        "script": agent.shell(
+            f"python3 {FILER} --team ENG --project P --title '{TITLE}' --description-file {body}"
+        ),
+        "debugged": agent.shell(
+            f"python3 -m pdb -c continue {FILER} --title '{TITLE}' --description-file {body}"
+        ),
+        "script itself": agent.shell(
+            f"X=1 ./{FILER} --title='{TITLE}' --description-file={body} --team ENG --project P"
+        ),
         "short": agent.shell(f"linear issue create -t '{TITLE}' -d '{BODY}' --team ENG"),
         "nested": agent.shell(
             f"bash -c \"linear issue create -t '{TITLE}' --description-file {body}\""
@@ -303,6 +313,49 @@ def test_an_unreadable_ticket_does_not_hide_a_finding_on_another(claude, way):
     assert "found a problem" in claude.denied(call)
 
 
+def test_the_filing_script_is_held_only_by_a_finding(agent):
+    agent.reads = True
+    for name in ("script", "script itself"):
+        call = filing_calls(agent)[name]
+        assert agent.denied(call) is None
+        assert f"'{TITLE}'" in note(agent.fire("PostToolUse", **call))
+    agent.check(TICKET, FOUND)
+    for name in ("script", "script itself"):
+        assert "found a problem" in agent.denied(filing_calls(agent)[name]), name
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        "python3 -I",
+        "python3 -Wignore -u",
+        "uv run --no-project python3 -W ignore",
+        "python3 --",
+        "python3 -X file_ticket.py",
+    ],
+)
+def test_a_switch_does_not_hide_the_program_that_runs(claude, before):
+    given = filing_calls(claude)["script"]["tool_input"]["command"].partition(" ")[2]
+    claude.check(TICKET, FOUND)
+    assert "found a problem" in claude.denied(claude.shell(f"{before} {given}"))
+    assert claude.denied(claude.shell(f"{before} tests/other.py {given}")) is None
+
+
+def test_only_the_script_of_the_skill_files_a_ticket(claude):
+    given = filing_calls(claude)["script"]["tool_input"]["command"].split(FILER)[1]
+    claude.check(TICKET, FOUND)
+    skill = ".agents/skills/work-ticket"
+    for run in (
+        f"python3 {skill}/scripts/file_ticket.py",
+        f"cd {skill} && python3 scripts/file_ticket.py",
+        f"cd {skill}/scripts && ./file_ticket.py",
+        'python3 "$SKILL/scripts/file_ticket.py"',
+    ):
+        assert "found a problem" in claude.denied(claude.shell(run + given)), run
+    for run in ("python3 tools/file_ticket.py", "tools/file_ticket.py", "python3 file_ticket.py"):
+        assert claude.flagged(claude.shell(run + given)) is None, run
+
+
 @pytest.mark.parametrize("own", ["epic", "top-level"])
 def test_children_that_are_no_list_are_unreadable_and_not_a_ticket(claude, own):
     """A finding on the object alone refuses nothing. One on a readable ticket still does."""
@@ -369,6 +422,9 @@ def test_a_check_counts_only_for_the_ticket_it_named(reader):
     child = {"title": TITLE, "body": BODY}
     query = 'mutation { issueCreate(input: {title: "T", description: "B", parentId: "%s"}) { id } }'
 
+    body = reader.home / "body.md"
+    body.write_text(BODY)
+
     def calls(parent: str) -> list[dict]:
         text = f"linear issue create -t '{TITLE}' -d '{BODY}'"
         return [
@@ -384,6 +440,10 @@ def test_a_check_counts_only_for_the_ticket_it_named(reader):
     reader.check("T\n\nB", job="txt_" + "b" * 32, about={"ticket": "ENG-1"})
     for call in calls("ENG-2"):
         assert reader.flagged(call), call
+    # The script takes only a key, so its parent is always known.
+    script = f"python3 {FILER} --title '{TITLE}' --description-file {body} --parent"
+    assert reader.flagged(reader.shell(f"{script} eng-1")) is None
+    assert reader.flagged(reader.shell(f"{script} ENG-2"))
     # The names of the ticket differ in case, or the request has only Linear's own id for it.
     for parent in ("eng-1", "0b1c2d3e-0000-4000-8000-000000000000"):
         for call in calls(parent):
@@ -1060,6 +1120,23 @@ def test_a_preview_link_is_read(claude, monkeypatch, installed):  # noqa: F811
         'linear issue create --title "$T"',
         "linear issue create",
         "linear issue create --title T --description-file missing.md",
+        f"python3 {FILER} --title T",
+        f"python3 {FILER} --description-file request.json",
+        f'python3 {FILER} --title "$T" --description-file request.json',
+        f"python3 {FILER} --title T --description-file missing.md",
+        f"python3 {FILER} --titl T --description-file request.json",
+        f"python3 make.py; python3 {FILER} --title T --description-file request.json",
+        f"uv run python -I {FILER} --title T",
+        f"uv run --with x python3 -W ignore {FILER} --title T",
+        f"python3 -m pdb {FILER} --title T",
+        f"python3 -m pdb -c continue {FILER} --title T",
+        f"python3 -m pdb -c help {FILER} --title T --description-file request.json",
+        f"python3 -m pdb --command=help {FILER} --title T --description-file request.json",
+        f"python3 {FILER} --title T --description-file request.json --parent 0b1c2d3e-0000-4000-8000-000000000000",
+        f"python3 {FILER} --title T --description-file request.json --parent=",
+        "cd .claude/skills/work-ticket/scripts && python3 -m file_ticket --title T",
+        f"python3 -c \"import subprocess; subprocess.run(['{FILER}', '--title', 'T'])\"",
+        "python3 - <<'E'\nimport file_ticket\nfile_ticket.main()\nE",
         'linear api "$QUERY"',
         "linear api 'mutation { issueCreate(input: $i) { success } }'",
         "linear api 'mutation { issueCreate # new\n(input: $i) { success } }'",
@@ -1309,6 +1386,13 @@ def test_a_request_that_files_no_ticket_goes_on(claude, command):
         'curl http://h/api/agent/report -d "$BODY" # not /api/agent/tickets',
         "linear issue view ENG-1",
         "linear issue create --help",
+        f"python3 {FILER} --help",
+        f"cat {FILER}",
+        f"python3 -m py_compile {FILER}",
+        f"uv run ruff check {FILER}",
+        f"python3 tests/other.py {FILER}",
+        f"git add {FILER}",
+        f"python3 -c \"print(open('{FILER}').read())\"",
         "linear api '{ viewer { email } }'",
         "linear api '{ viewer { email } } # not issueCreate(input: 1)'",
         """linear api '{ issues(filter: {title: {eq: "issueCreate"}}) { nodes { id } } }'""",
@@ -2056,11 +2140,11 @@ def test_a_check_call_with_no_job_does_not_replace_the_newest_check(reader):
     assert reader.denied(reader.offer()) is None
 
 
-@pytest.mark.parametrize("skill", ["linear", "create-plan"])
+@pytest.mark.parametrize("skill", ["work-ticket", "create-plan"])
 def test_the_last_read_that_a_skill_shows_is_one_the_hook_takes(claude, skill):
     guide = (Path(__file__).parents[1] / f".claude/skills/{skill}/SKILL.md").read_text()
     [shown] = re.findall(r"`(\{\"texts\": .*?\]\})`", guide, re.S)
-    kind = "ticket" if skill == "linear" else "plan"
+    kind = "ticket" if skill == "work-ticket" else "plan"
     text = TICKET if kind == "ticket" else PLAN
     key = hashlib.sha256(text.encode()).hexdigest()
     given = json.loads(" ".join(shown.split()).replace("<sha256>", key).replace("<ticket>", ""))
