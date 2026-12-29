@@ -745,6 +745,27 @@ def test_an_opinion_only_round_ends_the_wait_and_lists_its_findings(shell, ship)
     assert ship.wait(shell).startswith("FEEDBACK kory ")
 
 
+def test_later_opinion_only_round_with_a_kept_deviation_skips_extra_review():
+    finalize = (SKILLS / "finalize-pr/SKILL.md").read_text()
+    ready, report = finalize.split("## 5. Mark ready")[1].split("## 6. Report and stop")
+    ready = " ".join(ready.split())
+    assert "After every push the new head needs its own gate review" in ready
+    assert "and no real opinion Blocker, post one line per finding on the current head" in ready
+    assert "live decision keeps a deviation, cite it as section 4, step 5 says" in ready
+    assert "Do not request a re-review, push, or wait for those opinions" in ready
+    assert "The gate and required CI still decide" in ready
+    report = " ".join(report.split("## When a finding")[0].split())
+    assert "required CI is green and the gate holds on the head" in report
+    assert "a cited live decision needs no re-review, push, or wait" in report
+
+    ship = (SHIP / "SKILL.md").read_text().split("   - Then request the re-review", 1)[1]
+    ship = " ".join(ship.split("\n   - ", 1)[0].split())
+    assert "a finding settled by a cited live decision" in ship
+    assert "no real opinion Blocker" in ship
+    assert "skip the re-review request, push, and wait for those opinions" in ship
+    assert "The gate and required CI still decide" in ship
+
+
 def test_the_skills_allow_a_push_only_for_a_real_opinion_blocker():
     gate = (SHIP / "references/kory-source-gate.md").read_text()
     rule = " ".join(gate.split("## Opinion-only rounds\n")[1].split("\n## ")[0].split())
