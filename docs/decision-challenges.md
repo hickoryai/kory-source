@@ -60,7 +60,8 @@ decisions the text names, and for each paragraph or list item the decisions on t
 names and people's decisions that share words with it. A file is looked up in the repository
 that the agent's session registered and in those that the text names. With neither,
 only words are matched. Among decisions that share words, one for
-a single other repository is left out when the session's repository is known. The author rules above hold for each
+a single other repository is left out when the session's repository is known. A decision that
+names no repository holds in each. The author rules above hold for each
 area and for each file, so an author of one topic is still told about another. At most 8
 decisions are compared in one text. The comparison reads their exact words, and a result
 quotes hand-typed words only to the person who typed them. Those words are not searched, and
@@ -80,9 +81,14 @@ compared, together with the change they confirmed. That change holds for everyon
 confirmed it. So text within it passes, and text that goes further is found. A change with
 repository scope covers only text about that repository.
 
+The comparison is told which repository the session registered, and what is kept of it counts
+only there. An answer to a `conflict_id` counts in each of the person's texts with these
+words. Only when the decision has a confirmed change with a narrower repository scope does an
+answer stay in the repository where it was given.
+
 The search may take 2 seconds. If it takes longer or fails, the check goes on with what was
-found, and `area` in the result has the status `not_run`. A finding from an earlier check of
-the same text stays until its decision was compared again, also when better matches fill the
+found by then, and `area` in the result has the status `not_run`. A finding from an earlier
+check of the same text stays until its decision was compared again, also when better matches fill the
 list: that decision comes first.
 
 ## What a confirmed change does

@@ -13,6 +13,7 @@ from hashlib import sha256
 
 import pytest
 
+from mira.dashboard.db import AppDatabase, PRReviewProgress
 from mira.registry import Actor, area_authors, text_checks, wording
 from mira.registry.access import context_for_actor
 from mira.registry.decision_evidence import Event, Evidence
@@ -358,6 +359,38 @@ def test_a_stalled_search_gives_its_thread_back(reg, rules, monkeypatch):  # noq
     assert len(stalled) == 2
 
 
+def test_a_stalled_read_of_past_changes_gives_its_thread_back(reg, rules, monkeypatch, tmp_path):  # noqa: F811
+    """The dashboard has its own database, which the registry's deadline does not reach."""
+    db = AppDatabase(url=f"sqlite:///{tmp_path / 'app.db'}")
+    db._exec("DROP TABLE pull_requests")
+    db._exec(
+        "CREATE VIEW pull_requests AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 "
+        "FROM n) SELECT 'a' AS author, 'example' AS owner, 'bakery' AS repo, -i AS number, "
+        "9e9 AS merged_at FROM n"
+    )
+    # With a review of the file to join, the read looks for its pull request without end.
+    db.upsert_pr_review_progress(PRReviewProgress("example", "bakery", 1, [AREA], [], []))
+    ended, frequent = [], area_authors._frequent
+
+    def noted(*given):
+        try:
+            return frequent(*given)
+        except Exception as error:
+            ended.append(type(error).__name__)
+            raise
+
+    monkeypatch.setattr(area_authors, "_frequent", noted)
+    monkeypatch.setattr(area_authors, "_history", lambda: db)
+    monkeypatch.setattr(text_checks, "AREA_SECONDS", 1.0)
+    for number in range(2):
+        page = check(reg, f"{PLAN}\n\nRound {number}.")
+        assert page["decision_check"]["area"] == NOTHING
+    monkeypatch.setattr(area_authors, "_history", lambda: None)
+    monkeypatch.setattr(text_checks, "AREA_SECONDS", 20.0)
+    assert set(shown(check(reg))["decisions"]) == set(rules.values())
+    assert ended == ["OperationalError"] * 2
+
+
 def test_a_full_queue_skips_the_search_at_once(reg, rules, monkeypatch):  # noqa: F811
     monkeypatch.setattr(text_checks, "_area_slots", threading.BoundedSemaphore(1))
     assert text_checks._area_slots.acquire(blocking=False)
@@ -429,6 +462,54 @@ def test_a_repository_exception_to_a_wider_rule_names_its_repository(reg, client
     reg.db.execute("UPDATE registry_decisions SET scope = 'org' WHERE id = ?", (rules["outage"],))
     told = shown(check(reg))["decisions"][rules["outage"]]
     assert told.index(f"only for work in the repository {REPO}") < told.index(CHANGE)
+
+
+def moves_to(reg, repo: str) -> None:  # noqa: F811
+    reg.db.execute("UPDATE registry_agent_sessions SET repo = ? WHERE id = 'now'", (repo,))
+
+
+def test_a_comparison_and_its_answer_stay_in_the_repository_of_an_exception(reg, client, rules):  # noqa: F811
+    """The same words, person and ticket, checked from two repositories that the text never names."""
+    question = ask(client, rules, "narrows")
+    args = {"id": question["id"], "choice": "supersede"}
+    assert call(client, SAM, "resolve_conflict", args, kind="human")["saved"]
+    outage = rules["outage"]
+    reg.db.execute("UPDATE registry_decisions SET scope = 'org' WHERE id = ?", (outage,))
+    works_in(reg, "acme/pottery")
+    page = check(reg, person=KIM)
+    assert "written in the repository acme/pottery" in shown(page)["decisions"][outage]
+    answer(reg, page, person=KIM)
+    # Clean there says nothing about here.
+    moves_to(reg, REPO)
+    page = check(reg, person=KIM)
+    assert f"written in the repository {REPO}" in shown(page)["decisions"][outage]
+    clash = {outage: verdict("reverses", CLAUSES["outage"])}
+    [here] = answer(reg, page, clash, KIM)["decision_check"]["contradictions"]
+    moves_to(reg, "acme/kiosk")
+    [there] = answer(reg, check(reg, person=KIM), clash, KIM)["decision_check"]["contradictions"]
+    assert here["conflict_id"] != there["conflict_id"]
+    # Nor does the person's answer in one repository.
+    args = {"id": here["conflict_id"], "choice": "supersede"}
+    assert call(client, KIM, "resolve_conflict", args, kind="human")["replaces"] is False
+    again = check(reg, person=KIM)
+    [still] = finished(reg, again)["decision_check"]["contradictions"]
+    assert (still["conflict_id"], still["answer"]) == (there["conflict_id"], "")
+    assert filing(reg, again, person=KIM)
+    moves_to(reg, REPO)
+    again = check(reg, person=KIM)
+    assert not finished(reg, again)["decision_check"]["contradictions"]
+    assert not filing(reg, again, person=KIM)
+
+
+def test_an_answer_to_a_rule_without_such_an_exception_holds_everywhere(reg, client, rules):  # noqa: F811
+    reg.db.execute("UPDATE registry_decisions SET scope = 'org' WHERE id = ?", (rules["outage"],))
+    works_in(reg, REPO)
+    found = {rules["outage"]: verdict("reverses", CLAUSES["outage"])}
+    [hit] = answer(reg, check(reg), found)["decision_check"]["contradictions"]
+    args = {"id": hit["conflict_id"], "choice": "supersede"}
+    assert call(client, SAM, "resolve_conflict", args, kind="human")["replaces"] is False
+    moves_to(reg, "acme/kiosk")
+    assert not answer(reg, check(reg), found)["decision_check"]["contradictions"]
 
 
 def test_a_newer_decision_of_the_owner_on_the_same_ticket_settles_a_clash(reg, rules):  # noqa: F811
@@ -574,6 +655,11 @@ def test_the_same_path_in_another_repository_is_another_file(reg):  # noqa: F811
     assert not found(f"Tidy `{path}` in other/acme/pottery")
     assert found(f"Tidy `{path}` in acme/pottery.", REPO) == {here, far}
     assert not found(f"Tidy `{path}` in acme/pottery-tools.")
+    # A leading ./ is the same file, and a decision without a repository holds in each.
+    assert found(f"Tidy `./{path}`.", REPO) == {here}
+    reg.db.execute("UPDATE registry_anchors SET repo = '' WHERE object_id = ?", (far,))
+    reg.db.execute("UPDATE registry_decisions SET repo = '', scope = 'org' WHERE id = ?", (far,))
+    assert found(f"Tidy `{path}`.", REPO) == {here, far}
     # Also when only the words match, unless the decision covers every repository.
     assert found("Tags use a serif font.", "acme/pottery") == set()
     assert found("Tags use a serif font.", REPO) == {here}
@@ -629,6 +715,26 @@ def test_a_finished_passage_waits_for_a_longer_one():
         long.take(read)
     assert rounds == 3
     assert short.best() == ["dec_a"] and long.best() == ["dec_19"]
+
+
+def test_a_finished_passage_is_kept_when_a_longer_one_runs_out_of_time(reg, monkeypatch):  # noqa: F811
+    first = state(reg, "Tags use a serif font.")
+    for number in range(20):
+        state(reg, f"Kilns cool overnight on rack {number}.")
+    words, rounds = area_authors._readable_words.Reader.words, []
+
+    def late(self, wanted):
+        rounds.append(wanted)
+        if len(rounds) > 1:
+            raise TimeoutError
+        # Nothing of the kilns may be read, so their passage needs another round.
+        return {i: w for i, w in words(self, wanted).items() if i == first}
+
+    monkeypatch.setattr(area_authors._readable_words.Reader, "words", late)
+    page = check(reg, "Tags use a serif font.\n\nKilns cool overnight on a rack.")
+    assert set(shown(page)["decisions"]) == {first}
+    assert len(rounds) == 2
+    assert answer(reg, page)["decision_check"]["area"] == NOTHING | {"compared": 1}
 
 
 def test_private_words_that_another_decision_copies_do_not_match(reg):  # noqa: F811

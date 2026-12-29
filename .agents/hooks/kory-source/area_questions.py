@@ -19,6 +19,12 @@ from text_checks import _ASKERS, Question, _get, _kory_call, _loaded, _result, q
 _SAVES = "put_decision|complete_text_decision_check|resolve_conflict"
 _ASK = "ask_person"
 _ABOUT_A_DECISION = re.compile(r"\b(?:decisions?|rules?|preferences?|Kory Source)\b", re.I)
+# The question itself is for the scope of a decision, not of a token or a search.
+_FOR_A_SCOPE = re.compile(
+    r"\bscope\b[^.?!\n]{0,20}?\b(?:this|that|the|your|my|a|new) (?:decision|rule|preference)\b(?!['’])"
+    r"|\b(?:decision|rule|preference)(?:['’]s)? scope\b",
+    re.I,
+)
 _SCOPES = {
     "personal": r"personal|private|(?:just|only)(?: for)? (?:me|you)",
     "repository": r"repo|repository|(?:this|the|one) (?:repo|repository)",
@@ -52,7 +58,10 @@ ON_CODE = (
 
 
 def _asks_for_scope(question: Question) -> bool:
-    """Whether the options are scopes, Personal among them, and the question is about a decision."""
+    """Whether the options are scopes and the question is about who a decision is for.
+
+    Repository and Organization alone can also be two places for a file, so then the question
+    has to ask for the scope in so many words."""
     offered = {
         name
         for label in question.labels
@@ -60,7 +69,8 @@ def _asks_for_scope(question: Question) -> bool:
         if words.fullmatch(re.sub(r"\s*\([^)]*\)", "", label).strip())
     }
     text = " ".join(question.fields)
-    return "personal" in offered and len(offered) > 1 and bool(_ABOUT_A_DECISION.search(text))
+    about = _ABOUT_A_DECISION if "personal" in offered else _FOR_A_SCOPE
+    return len(offered) > 1 and bool(about.search(text))
 
 
 def refuse(payload: Payload) -> str | None:

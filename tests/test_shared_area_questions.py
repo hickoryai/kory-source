@@ -80,6 +80,17 @@ def test_a_question_for_a_decisions_scope_is_refused(reader, labels):  # noqa: F
     assert "Work it out yourself and do not ask" in reader.denied(asked)
 
 
+@pytest.mark.parametrize("on", [True, False])
+@pytest.mark.parametrize(
+    "question", ["Which scope should this decision have?", "What is the rule's scope?"]
+)
+def test_a_question_for_the_scope_by_name_needs_no_personal_choice(claude, question, on):  # noqa: F811
+    if not on:
+        claude.switch = Session.switch
+    asked = claude.ask(question, "Repository", "Organization")
+    assert "Work it out yourself" in claude.denied(asked)
+
+
 def test_the_switch_does_not_let_the_scope_question_through(claude):  # noqa: F811
     """It compares nothing with a decision, so it is none of the decision checks."""
     claude.switch = Session.switch
@@ -94,6 +105,7 @@ def test_the_switch_does_not_let_the_scope_question_through(claude):  # noqa: F8
         ("Should this rule apply on Sundays?", ("Yes", "No")),
         ("Which decision do you want to keep?", ("Personal bests stay", "Everyone sees ranks")),
         ("Where does the rule for the token go?", ("Repository", "Organization")),
+        ("Which scope should the rule's token have?", ("Repository", "Organization")),
     ],
 )
 def test_other_questions_go_on(claude, question, labels):  # noqa: F811

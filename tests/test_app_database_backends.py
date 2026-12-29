@@ -8,6 +8,7 @@ Wall-clock values (creation times, tokens) are compared by shape only.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import time
 from pathlib import Path
@@ -241,3 +242,32 @@ def test_mysql_keeps_epoch_precision(tmp_path: Path, monkeypatch) -> None:
         (row,) = db.get_open_pr_reviewers()
         assert row["requested_at"] == T0 + 0.25
         assert row["responded_at"] == T0 + 50.5
+
+
+ENDLESS = {
+    "sqlite": "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT COUNT(*) FROM n",
+    "postgres": "SELECT pg_sleep(20)",
+    "mysql": "SELECT SLEEP(20)",
+}
+
+
+@pytest.mark.parametrize("backend", ENDLESS)
+def test_a_read_with_a_deadline_ends_there(backend, tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    url = str(tmp_path / "app.db") if backend == "sqlite" else ""
+    with app_database(backend, url, admin_password="admin") as db:
+        started = time.monotonic()
+        # MySQL ends SLEEP early without an error.
+        with (
+            db.worker_connection(deadline=started + 1) as limited,
+            contextlib.suppress(Exception),
+        ):
+            limited._rows(ENDLESS[backend])
+        assert 0.5 < time.monotonic() - started < 10
+        # Its time is over, and the connection that others use has no limit.
+        with (
+            pytest.raises(Exception),  # noqa: B017 - each driver has its own
+            db.worker_connection(deadline=started) as late,
+        ):
+            late._rows(ENDLESS[backend])
+        assert db._rows("SELECT 1") == [(1,)]

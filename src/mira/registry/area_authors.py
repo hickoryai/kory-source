@@ -14,6 +14,7 @@ import re
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -77,7 +78,7 @@ def find(
         # The slow part on a large registry, so only once the tied decisions leave room.
         words = _words(f"{obj['title']} {obj['summary']} {obj['body']}")
         near, _ = reg._human_word_candidates(words, {row["id"] for row in rows}, free, access, obj)
-    return _others(reg, rows, near, paths, people, reg.decision_owners)
+    return _others(reg, rows, near, paths, people, reg.decision_owners, _history())
 
 
 def _others(
@@ -87,13 +88,14 @@ def _others(
     paths: list[Path],
     people: frozenset[str],
     owners_of: Callable[[dict], frozenset[str]],
+    history: Any,
 ) -> Area | None:
     """The area of the tied decisions ``rows``, else of the matches ``near``; see ``find``."""
     area = rows or near
     if not area or (not rows and any(owners_of(row) & people for row in near)):
         return None
     paths = paths or _anchor_paths(reg, area[:MAX_CANDIDATES])
-    named = listed(reg.db, paths) | _frequent(reg, paths)
+    named = listed(reg.db, paths) | _frequent(reg, paths, history)
     if named & people:
         return None
     compared, owners = [], {}
@@ -128,10 +130,24 @@ def of_text(
 
     First the decisions ``earlier`` that a check of this text found, then each decision that
     the text names, then every file it names, then for each passage the decisions that share
-    words with it. ``home`` is the repository its writer works in. A plan covers several topics, so its writer can be an author of one area
-    only. A search past its reader's deadline ends with an error.
+    words with it. ``home`` is the repository its writer works in. A plan covers several
+    topics, so its writer can be an author of one area only. A search past its reader's
+    deadline ends with an error, after the areas that were complete by then.
     """
-    home = home.strip().lower()
+    with _history_until(reg.db.search_deadline) as history:
+        yield from _areas(reg, text, people, access, earlier, home.strip().lower(), history)
+
+
+def _areas(
+    reg: Registry,
+    text: str,
+    people: frozenset[str],
+    access: AccessContext,
+    earlier: Iterable[str],
+    home: str,
+    history: Any,
+) -> Iterator[Area]:
+    """What ``of_text`` finds, with the past changes read from ``history``."""
     made: dict[str, frozenset[str]] = {}
 
     def owners_of(row: dict) -> frozenset[str]:
@@ -146,7 +162,7 @@ def of_text(
             continue
         if row["id"] in before:
             yield Area([row], {row["id"]: owners_of(row)})
-        elif area := _others(reg, [row], [], [], people, owners_of):
+        elif area := _others(reg, [row], [], [], people, owners_of, history):
             yield area
     passages = list(dict.fromkeys(_PASSAGE.split(_CITED.sub("", text))))
     tied: list[set[str]] = []
@@ -157,12 +173,12 @@ def of_text(
             reg.db.check_search_deadline()
             # Each file has its own authors, also the same path in another repository.
             if not _made_one(reg, rows, people) and (
-                area := _others(reg, rows, [], [path], people, owners_of)
+                area := _others(reg, rows, [], [path], people, owners_of, history)
             ):
                 yield area
     for near in _matches(reg, passages, tied, people, access, text, home):
         reg.db.check_search_deadline()
-        if area := _others(reg, [], near, [], people, owners_of):
+        if area := _others(reg, [], near, [], people, owners_of, history):
             yield area
 
 
@@ -186,8 +202,11 @@ def _matches(
     access: AccessContext,
     text: str = "",
     home: str = "",
-) -> list[list[dict]]:
+) -> Iterator[list[dict]]:
     """For each passage, people's live shared decisions that share most words with it.
+
+    A passage comes as soon as no other decision can be among its best, so a search that
+    runs out of time on a longer one keeps it.
 
     ``tied`` names the decisions on each passage's files, which were looked at already. The
     words are read once for all passages. ``_human_word_candidates`` for each of them would
@@ -202,14 +221,15 @@ def _matches(
     # The index also holds words of a person that another decision copies. A decision never
     # shares more words than it has in the index, so reading on in that order is exact.
     reader = _readable_words.Reader(reg.db, wording.Viewer(people))
-    while wanted := dict.fromkeys(i for rank in ranks for i in rank.next()):
-        reg.db.check_search_deadline()
-        shown = reader.words(wanted)
-        for rank in ranks:
-            rank.take(shown)
-    best = [rank.best() for rank in ranks]
-    rows = {row["id"]: row for row in _by_id(reg, (i for ids in best for i in ids), access)}
-    return [[rows[i] for i in ids if i in rows] for ids in best]
+    while ranks:
+        best = [rank.best() for rank in ranks if not rank.next()]
+        rows = {row["id"]: row for row in _by_id(reg, (i for ids in best for i in ids), access)}
+        yield from ([rows[i] for i in ids if i in rows] for ids in best)
+        if ranks := [rank for rank in ranks if rank.next()]:
+            reg.db.check_search_deadline()
+            shown = reader.words(dict.fromkeys(i for rank in ranks for i in rank.next()))
+            for rank in ranks:
+                rank.take(shown)
 
 
 class _Rank:
@@ -296,8 +316,9 @@ def _on_files(
     """Live shared decisions tied to each of ``files``, in the repositories that ``text`` is about.
 
     Those are ``home`` and each one that the text names. The same path elsewhere is another file.
+    A decision that names no repository holds in each of them.
     """
-    paths = list(dict.fromkeys(files))[:_MAX_PATHS]
+    paths = list(dict.fromkeys(re.sub(r"^(?:\./)+", "", file) for file in files))[:_MAX_PATHS]
     if not paths:
         return {}
     visible, params = repository_scope.endpoint_visible_sql()
@@ -313,7 +334,7 @@ def _on_files(
         if row := rows.get(object_id):
             place = str(repo or row["repo"] or "").strip().lower(), path
             found.setdefault(place, {})[object_id] = row
-    about = {where for where, _ in found if _names_repo(text, where)} | {home}
+    about = {where for where, _ in found if _names_repo(text, where)} | {home, ""}
     found = {place: tied_to for place, tied_to in found.items() if place[0] in about}
     return {
         place: sorted(found[place].values(), key=_candidate_rank)
@@ -428,13 +449,24 @@ def _history() -> Any:
     return repository_scope.app_db()
 
 
-def _frequent(reg: Registry, paths: list[Path]) -> frozenset[str]:
+@contextmanager
+def _history_until(deadline: float | None) -> Iterator[Any]:
+    """``_history`` on a connection of its own, whose reads end with the search they serve."""
+    db = _history()
+    if db is None or deadline is None:
+        yield db
+        return
+    with db.worker_connection(deadline=deadline) as limited:
+        yield limited
+
+
+def _frequent(reg: Registry, paths: list[Path], db: Any) -> frozenset[str]:
     """People with a fifth or more of the past year's merged pull requests to ``paths``.
 
+    ``db`` is the dashboard's database, or None without a dashboard.
     Only a pull request that was reviewed has its files stored. A GitHub login that
     nobody linked to a person names nobody, but its pull requests still count.
     """
-    db = _history()
     by_repo: dict[str, list[str]] = {}
     for repo, path in paths[:_MAX_PATHS]:
         if "/" in repo:

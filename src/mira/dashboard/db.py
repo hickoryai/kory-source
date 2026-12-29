@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import secrets
 import sqlite3
@@ -614,6 +615,7 @@ class AppDatabase:
         self._url = url
         self._admin_password = admin_password
         self._pg_conn = None
+        self._read_deadline: float | None = None
         self._pg_lock = threading.Lock()
         self._sqlite_conn: sqlite3.Connection | None = None
         self._sqlite_lock = threading.Lock()
@@ -629,8 +631,12 @@ class AppDatabase:
         self._ensure_default_admin()
 
     @contextmanager
-    def worker_connection(self) -> Iterator[AppDatabase]:
-        """Use an independent connection without rerunning migrations or seeding users."""
+    def worker_connection(self, *, deadline: float | None = None) -> Iterator[AppDatabase]:
+        """Use an independent connection without rerunning migrations or seeding users.
+
+        With a ``deadline`` (``time.monotonic``) it is for reads. One that still runs then
+        ends with an error, so it does not hold its thread.
+        """
         from copy import copy
 
         if self._backend == "sqlite" and self._sqlite_path == ":memory:":
@@ -643,8 +649,13 @@ class AppDatabase:
         if self._backend == "sqlite":
             worker._sqlite_conn = sqlite3.connect(self._sqlite_path)
             worker._sqlite_conn.execute("PRAGMA foreign_keys=ON")
+            if deadline is not None:
+                worker._sqlite_conn.set_progress_handler(
+                    lambda: int(time.monotonic() >= deadline), 1000
+                )
         else:
             worker._pg_conn = None  # _live_pg_conn connects lazily
+            worker._read_deadline = deadline
         try:
             yield worker
         finally:
@@ -849,11 +860,30 @@ class AppDatabase:
         """
         from mira.db.postgres import connect, reconnect
 
-        if self._pg_conn is None:
+        if self._read_deadline is not None:
+            if self._pg_conn is None or self._pg_conn.closed:
+                self._pg_conn = self._connect_until(self._read_deadline)
+        elif self._pg_conn is None:
             self._pg_conn = connect(self._url)
         elif self._pg_conn.closed:
             self._pg_conn = reconnect(self._url, self._pg_conn)
         return self._pg_conn
+
+    def _connect_until(self, deadline: float) -> Any:
+        """A server connection that ends each statement within the time left now."""
+        from mira.db.postgres import connect
+
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("the time for this read is over")
+        conn = connect(self._url, timeout=max(1, math.ceil(left)))
+        limit = "max_execution_time" if self._backend == "mysql" else "statement_timeout"
+        try:
+            conn.execute(f"SET SESSION {limit} = {max(1, int(left * 1000))}")
+        except BaseException:
+            conn.close()
+            raise
+        return conn
 
     @contextmanager
     def _pg_cursor(self) -> Iterator[Any]:
@@ -862,7 +892,10 @@ class AppDatabase:
 
         def refresh() -> Any:
             with self._pg_lock:
-                self._pg_conn = reconnect(self._url, self._pg_conn)
+                if self._read_deadline is not None:
+                    self._pg_conn = self._connect_until(self._read_deadline)
+                else:
+                    self._pg_conn = reconnect(self._url, self._pg_conn)
                 return self._pg_conn
 
         with self._pg_lock:
