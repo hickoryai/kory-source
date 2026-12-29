@@ -194,7 +194,7 @@ author's area. The hook covers both:
 | A missing scope means Personal | After such a save, a note says so, and says to save product behavior again as `repo` or `org`. |
 | Product behavior is never Personal | After a Personal save that is tied to code, a note says the same. |
 | Only the person's own answer confirms an override | It refuses `resolve_conflict` with `supersede` for a held decision until the person answered a question that names that save, or wrote a message that names it or follows a reply that does. The id of the held save, its title, or the id of a decision that it alone changes names it. |
-| No answer saves nothing, and the agent says so | It holds a turn once that ends with such a question open, unless the reply says that nothing, or the decision, is saved. |
+| No answer saves nothing, and the agent says so | It holds a turn once that ends with such a question open, unless the reply says that nothing is saved or that the decision is not saved. |
 
 Nothing here holds a push or a pull request. A check that breaks lets the agent go on.
 
