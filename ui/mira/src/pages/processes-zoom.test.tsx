@@ -213,6 +213,21 @@ describe("a level with very many groups", () => {
     }
   })
 
+  it("gives up no room for +N when every chip fits", () => {
+    const g = processesGraph({ ...DATA, tickets: [ticket("BK-9", "Sweep", { state: "done" })], decisions: { "BK-9": ["dec_example"] } })
+    const how = (width: number, height: number) => {
+      const pose = makePose(g, "u", width, height, false, () => 10)
+      const chips = pose.chips.filter((c) => c.band === "how")
+      return { chips, panel: pose.panels[0]!, band: pose.panels[0]!.bands.how }
+    }
+    // The shortest stage that draws them has one line, and 60 px of width just holds both.
+    let height = 40
+    while (!how(1200, height).chips.length) height++
+    const { panel, band } = how(1200, height)
+    expect(band.h).toBeLessThan(30)
+    expect(how(1200 - (panel.w - 60), height).chips.map((c) => c.w)).toEqual([20, 20])
+  })
+
   it("never draws bands past a panel that is still too short", () => {
     for (const p of makePose(graph, "r", 358, 500, true, measure).panels)
       expect(p.B.hd + p.B.why + p.B.what + p.B.where + p.B.how).toBeLessThanOrEqual(Math.max(p.h, 0) + 0.01)
@@ -597,6 +612,37 @@ describe("the Processes view", () => {
     expect(trail()).toHaveLength(2)
     act(() => { fireEvent.wheel(canvas, { deltaY: 160, ctrlKey: true }) })
     expect(trail()).toHaveLength(1)
+  })
+
+  it("leaves a zoom under way alone on a key it does not use", async () => {
+    await mount()
+    motionOn()
+    await press("+")
+    const before = trail()
+    expect(fireEvent.keyDown(screen.getByRole("application"), { key: "Tab" })).toBe(true)
+    expect(trail()).toEqual(before)
+    await rest()
+  })
+
+  it("keeps the ticket page mounted when its own crumb is clicked", async () => {
+    const view = await mount()
+    await pickSecond()
+    await press("Enter")
+    motionOn()
+    const page = view.container.querySelector("[data-zoom-item]")
+    const crumbs = within(screen.getByRole("navigation", { name: "Zoom path" })).getAllByRole("button")
+    act(() => { fireEvent.click(crumbs.at(-1)!) })
+    expect(view.container.querySelector("[data-zoom-item]")).toBe(page)
+  })
+
+  it("zooms a grown stage that fits in the window with a plain wheel", async () => {
+    vi.stubGlobal("innerHeight", 8000)
+    const more = Array.from({ length: 150 }, (_, i) => ({ id: `x${i}`, title: `Process ${i}`, group: "Make", left_out: 0 }))
+    await mount("/map?show=zoom", { ...DATA, maps: [{ ...DATA.maps[0]!, processes: [...DATA.maps[0]!.processes, ...more] }] })
+    const canvas = screen.getByRole("application")
+    expect(Number.parseInt(canvas.style.height)).toBeGreaterThan(900)
+    expect(Number.parseInt(canvas.style.height)).toBeLessThan(8000)
+    expect(fireEvent.wheel(canvas, { deltaY: -160, clientX: 100, clientY: 40 })).toBe(false)
   })
 
   it("opens a ticket by two taps on a box too small to aim at", async () => {

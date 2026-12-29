@@ -120,28 +120,36 @@ function cells(P: Pose, p: Panel, band: "why" | "where" | "how", y: number, h: n
   const ch = Math.min(size + 6, h)
   if (h < CHIP_BAND || w < 56) return
   const lines = Math.max(1, Math.floor((h - 2) / (ch + 2)))
-  let cx = x + 5
-  let line = 0
-  let shown = 0
-  for (const chip of v.chips) {
-    const full = measure(chip.label, size) + 10
-    const cw = Math.min(full, w - 10)
-    const more = v.chips.length - shown - 1
-    const spare = more && line === lines - 1 ? 34 : 0
-    if (cx + Math.min(cw, 60) > x + w - 5 - spare) {
-      if (line === lines - 1) break
-      line++
-      cx = x + 5
+  const chips = v.chips
+  // Lays the chips out in order, holding back `spare` px of the last line for the "+N" chip.
+  const place = (spare: number) => {
+    const out: Chip[] = []
+    let cx = x + 5
+    let line = 0
+    for (const chip of chips) {
+      const cw = Math.min(measure(chip.label, size) + 10, w - 10)
+      const held = () => (line === lines - 1 && out.length < chips.length - 1 ? spare : 0)
+      if (cx + Math.min(cw, 60) > x + w - 5 - held()) {
+        if (line === lines - 1) break
+        line++
+        cx = x + 5
+      }
+      const room = Math.min(cw, x + w - 5 - held() - cx)
+      if (room < Math.min(36, cw)) break
+      const top = y + (lines === 1 ? (h - ch) / 2 : 1 + line * (ch + 2))
+      out.push({ ...chip, x: cx, y: top, w: room, h: ch, size, panel: p.id, band, bar: chip.id.startsWith("#states:") ? bar : undefined })
+      cx += room + 4
     }
-    const room = Math.min(cw, x + w - 5 - (line === lines - 1 && more ? 34 : 0) - cx)
-    if (room < Math.min(36, cw)) break
-    const top = y + (lines === 1 ? (h - ch) / 2 : 1 + line * (ch + 2))
-    const one: Chip = { ...chip, x: cx, y: top, w: room, h: ch, size, panel: p.id, band, bar: chip.id.startsWith("#states:") ? bar : undefined }
-    P.chips.push(one)
-    anchor(P, chip.id, one.x + one.w / 2, one.y + one.h / 2)
-    cx += room + 4
-    shown++
+    return out
   }
+  // Only chips that overflow give up room for "+N".
+  let placed = place(0)
+  if (placed.length < chips.length) placed = place(34)
+  for (const one of placed) {
+    P.chips.push(one)
+    anchor(P, one.id, one.x + one.w / 2, one.y + one.h / 2)
+  }
+  const shown = placed.length
   if (shown < v.chips.length) {
     const one: Chip = { id: `more:${p.id}:${band}`, label: `+${v.chips.length - shown}`, x: x + w - 34, y: y + (h - ch) / 2, w: 30, h: ch, size, panel: p.id, band, all: v.chips }
     P.chips.push(one)

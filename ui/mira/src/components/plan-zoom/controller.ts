@@ -204,7 +204,8 @@ export class ZoomController {
 
   private go(to: number, ms = 420) {
     this.hover = null
-    if (reducedMotion()) {
+    // Nowhere to move to, such as the crumb of the page on show: arrive at once.
+    if (reducedMotion() || (!this.anim && to === this.depth)) {
       this.anim = null
       this.depth = to
       this.arrived()
@@ -415,6 +416,9 @@ export class ZoomController {
 
   /** Returns true when the key was used. */
   key(key: string, onCanvas: boolean): boolean {
+    const zoom = key === "Escape" || key === "-" || key === "+" || key === "="
+    // A key left to the page, such as Tab, leaves a move under way alone.
+    if (!zoom && !(onCanvas && (key === "Enter" || STEP_KEYS.includes(key)))) return false
     this.land()
     const open = itemKeyOf(this.path[this.level]!) !== null
     if (key === "Escape") {
@@ -426,8 +430,7 @@ export class ZoomController {
     else if (key === "Enter") {
       if (this.selected) this.openSelected()
       else this.into()
-    } else if (STEP_KEYS.includes(key)) this.step(key)
-    else return false
+    } else this.step(key)
     return true
   }
 
@@ -484,7 +487,7 @@ export class ZoomController {
     // Part way through a zoom is not yet on the page.
     const onPage = this.atItem && this.depth === this.level
     // A stage taller than the window scrolls the same way, to reach what is below.
-    const tall = this.depth === this.level && (this.grown || this.H > window.innerHeight)
+    const tall = this.depth === this.level && this.H > window.innerHeight
     if (!d || ((onPage || tall) && !e.ctrlKey)) return
     const [x, y] = this.spot(e)
     // Keep the page still while the canvas can zoom; otherwise it scrolls.
