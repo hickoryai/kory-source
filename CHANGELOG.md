@@ -335,7 +335,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   In a review, a detail that no recorded decision covers and a major change nobody asked for are notes
   that tell the agent to record its assumption and go on, and the review model cannot mark a
   finding as needing a person's decision. With the checks on, `check_text_decisions` compares
-  every relevant decision that fits its one prompt, both are Blockers, and the model can mark such a finding.
+  every relevant decision that fits its one prompt, the uncovered detail is a Warning, the major change is
+  a Blocker, and the model can mark a finding that needs a person's decision.
   Repositories with an older copy of the hooks keep the old behavior until they are updated.
 - **A decision conflict reaches a person only when it is real and large.** Each one is
   screened first: same subject, lasting rule, both can hold, newer word of the same person,
