@@ -218,7 +218,8 @@ class _Mark(NamedTuple):
     role: str  # "open", "close", "either", or "short" for the apostrophe in ’90s
     apart: bool  # as a closing mark, may be a possessive, inches or feet instead
     vague: bool  # as either end, may be something else
-    leads: bool  # stands before a word. A right curly mark there may open a passage
+    leads: bool  # stands where a passage starts. A right curly mark there may open one
+    stuck: bool  # a right double mark after a word, which may open one if nothing else does
     block: int  # the block quote it is in, or -1
 
 
@@ -243,14 +244,18 @@ def _quote_marks(text: str, blocks: Spans) -> list[_Mark]:
         role = _role(char, before, after, unspaced, _is_word(text[run : run + 1]))
         short = char in "'‘’" and bool(_SHORTENED.match(text, at + 1))
         # It may be an apostrophe ("'bout"), unless the word after it cannot start with one.
-        leads = _is_word(after) and (char != "’" or unspaced or not _is_word(before))
+        outset = not before or before in "([{<" or before.isspace()
+        leads = (outset and char in "”’") or (
+            _is_word(after) and (char != "’" or unspaced or not _is_word(before))
+        )
+        stuck = char == "”" and _is_word(before) and not before.isdigit()
         leading = (
             char == "’"
             and _is_word(after)
             and not _is_word(before)
             and not _UNSPACED_CHAR.match(after)
         )
-        if leading and short and (not before or before in "([{<" or before.isspace()):
+        if leading and short and outset:
             role = "short"
         if not role:
             continue
@@ -274,6 +279,7 @@ def _quote_marks(text: str, blocks: Spans) -> list[_Mark]:
                 apart,
                 vague,
                 leads,
+                stuck,
                 block if inside else -1,
             )
         )
@@ -353,9 +359,12 @@ def _clean_pairs(marks: list[_Mark]) -> _Pairs | None:
 
 
 def _may_close(mark: _Mark) -> bool:
-    """A straight mark before a word may still close, unless it stands for left-out letters."""
+    """A straight mark before a word may still close, unless it stands for left-out letters.
+
+    So may a left curly mark that is not before a word.
+    """
     if mark.role == "open":
-        return not (mark.vague or mark.char in "“‘")
+        return not (mark.leads if mark.char in "“‘" else mark.vague)
     return mark.role != "short"
 
 
@@ -366,12 +375,15 @@ def _may_open(mark: _Mark) -> bool:
 def _right_curly_reach(left: list[_Mark], loose: list[_Mark], marks: list[_Mark]) -> Spans:
     """What the right curly marks in ``left`` may open. People also open a passage with them.
 
-    One that may be an apostrophe needs a mark in ``loose`` to close it. Any of ``marks``
-    may close another one.
+    A mark in ``loose`` closes it. With none after it, any of ``marks`` may, unless the
+    opening mark may be an apostrophe.
     """
-    leading = [m for m in left if m.leads and m.role in ("close", "short")]
-    sure = [m for m in leading if m.char == "“" or not m.apart]
-    return _whole_reach(leading, loose) + _whole_reach(sure, marks)
+    closing = [m for m in left if m.role in ("close", "short")]
+    last = max((m.start for m in loose if _may_close(m)), default=-1)
+    sure = [m for m in closing if m.leads and m.start >= last and (m.char == "“" or not m.apart)]
+    return _whole_reach([m for m in closing if m.leads or m.stuck], loose) + _whole_reach(
+        sure, marks
+    )
 
 
 def _whole_reach(opening: Iterable[_Mark], closing: Iterable[_Mark]) -> Spans:

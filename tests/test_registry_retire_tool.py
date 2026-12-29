@@ -410,6 +410,26 @@ ONE = f"They said {HIDDEN} today"
         ("Use \\\u201ddawn \\\u201cnow\\\u201d today", f"Use {HIDDEN} today"),
         ("Use \\\u201ddawn \u201cnow\u201d today", f"Use {HIDDEN} today"),
         ("\u4ed6\u8bf4 \u2019\u79c1 \u2018\u4e8b\u2019 \u4eca", f"\u4ed6\u8bf4 {HIDDEN} \u4eca"),
+        # Also before punctuation, between spaces, or after a word with no space.
+        ("Use \u201d(private words)\u201d today", f"Use {HIDDEN} today"),
+        ("Use \\\u201d(private words)\\\u201d today", f"Use {HIDDEN} today"),
+        ("Use \u2019(private words)\u2019 today", f"Use {HIDDEN} today"),
+        ("Use \u2019.env\u2019 today", f"Use {HIDDEN} today"),
+        ("Use \u201d dawn \u201d today", f"Use {HIDDEN} today"),
+        ("Use \u2019 dawn \u2019 today", f"Use {HIDDEN} today"),
+        ("They said\u201d dawn \u201d today", f"They said{HIDDEN} today"),
+        ("A 6\u201d pipe and an 8\u201d pipe", "A 6\u201d pipe and an 8\u201d pipe"),
+        # Its own closing mark keeps it apart from the next passage.
+        ("Use \u201ddawn\u201d and \u201cnow\u201d today", f"Use {HIDDEN} and {HIDDEN} today"),
+        (
+            "Use \\\u201ddawn\\\u201d and \\\u201cnow\\\u201d today",
+            f"Use {HIDDEN} and {HIDDEN} today",
+        ),
+        ("Use \u201ddawn\u201d and \u201dx \u201cnow\u201d today", f"Use {HIDDEN} today"),
+        # A left curly mark after the passage closes it.
+        ("Use \u201cdawn\u201c today", f"Use {HIDDEN} today"),
+        ("Use \u2018dawn\u2018 today", f"Use {HIDDEN} today"),
+        ("Use \\\u201cdawn\\\u201c today", f"Use {HIDDEN} today"),
         # A double mark after an s is not a possessive.
         ("Use \u201cunfinished \u201dzebra kiwis\u201d today", f"Use {HIDDEN} today"),
         ("Use \\\u201cunfinished \\\u201dzebra kiwis\\\u201d today", f"Use {HIDDEN} today"),
