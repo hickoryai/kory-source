@@ -78,6 +78,9 @@ SCOPE_ONLY = checked(
 )
 
 
+PICKED = "Went on as the owner picked, without a finished Kory Source check"
+
+
 class Agent(Checked):
     # Older builds of the kory CLI send its hooks no tool result.
     reads = False
@@ -151,14 +154,18 @@ class Agent(Checked):
         self.finish(check or checked(), job, **page)
 
     def flagged(self, tool: dict) -> str | None:
-        """Why this call has no clean check, or None. Only a finding may refuse it.
+        """Why this call has no clean check and no owner's pick, or None. Only a finding may refuse it.
 
         Any other gap lets the call go on, and the agent reads a note after it.
         """
         if reason := self.denied(tool):
             assert "found a problem" in reason or "Only the owner answers" in reason, reason
             return reason
-        return note(self.fire("PostToolUse", **tool)) or None
+        told = note(self.fire("PostToolUse", **tool))
+        # A text the owner picked is still unchecked, and its note says both.
+        others = ("Went on without", "cannot be read", "found a problem", "broke")
+        by_pick = PICKED in told and not any(other in told for other in others)
+        return None if by_pick else told or None
 
     def ask(self, question: str, *labels: str, **more) -> dict:
         name = {
@@ -290,6 +297,146 @@ def test_only_full_evidence_says_that_every_decision_was_compared(claude, change
     assert "Went on without a finished" in claude.flagged(offer)
 
 
+def test_a_check_under_another_parent_does_not_say_that_every_decision_was_compared(claude):
+    claude.check(TICKET, SCOPE_ONLY, about={"ticket": "ENG-1"})
+    ticket = {"title": TITLE, "body": BODY}
+    told = claude.flagged(claude.post(ticket | {"parentId": "ENG-1"}))
+    assert "Every selected decision was compared" in told
+    told = claude.flagged(claude.post(ticket | {"parentId": "ENG-2"}))
+    assert "Went on without a finished" in told and "Every selected" not in told
+
+
+@pytest.mark.parametrize("later", ["removed", "another ticket", "not JSON"])
+@pytest.mark.parametrize("clean", [False, True])
+def test_the_note_is_about_the_request_that_was_sent(reader, later, clean):
+    """The command can remove or change its request file before the note is written."""
+    if clean:
+        reader.check(TICKET)
+    call = reader.post({"title": TITLE, "body": BODY})
+    assert reader.denied(call) is None
+    file = reader.home / "request.json"
+    if later == "removed":
+        file.unlink()
+    else:
+        other = {"title": "Other", "body": "More."}
+        file.write_text(json.dumps(other) if later == "another ticket" else "done")
+    told = note(reader.fire("PostToolUse", **call))
+    if clean:
+        assert not told
+    else:
+        assert "Went on without a finished" in told and "ticket 1 of this command" in told
+        assert "Other" not in told and "cannot be read" not in told
+
+
+def test_a_fault_before_the_call_is_told_after_it(agent):
+    call = agent.post({"title": TITLE, "body": BODY})
+    checks = (agent.root / HOOK).with_name("text_checks.py")
+    good = checks.read_text()
+    checks.write_text(good + "\n\ndef refuse(*_):\n    raise RuntimeError('sentinel')\n")
+    assert agent.denied(call) is None
+    checks.write_text(good)
+    told = note(agent.fire("PostToolUse", **call))
+    assert "check of plans and tickets broke" in told and "sentinel" not in told
+    assert "Went on without a finished" in told  # The usual note comes too.
+    assert "broke" not in agent.flagged(call)
+
+
+def test_the_note_needs_no_second_reading_of_the_request(claude):
+    call = claude.post({"title": TITLE, "body": BODY})
+    assert claude.denied(call) is None
+    checks = (claude.root / HOOK).with_name("text_checks.py")
+    fault = "\n\ndef filings(*_):\n    raise RuntimeError('boom')\n"
+    checks.write_text(checks.read_text() + fault)
+    told = note(claude.fire("PostToolUse", **call))
+    assert "Went on without a finished" in told and "ticket 1 of this command" in told
+
+
+def test_two_calls_of_one_command_keep_their_own_requests(claude):
+    calls = []
+    for name in ("one", "two"):
+        call = claude.post({"title": name, "body": BODY}) | {"tool_use_id": name}
+        assert claude.denied(call) is None
+        calls.append(call)
+    assert calls[0]["tool_input"] == calls[1]["tool_input"]
+    claude.check(f"two\n\n{BODY}", about={"kind": "ticket"})
+    assert not note(claude.fire("PostToolUse", **calls[1]))
+    assert "ticket 1 of this command" in note(claude.fire("PostToolUse", **calls[0]))
+
+
+def test_two_calls_without_an_id_are_not_mixed_up(claude):
+    """Nothing says which one ended, so the note names neither request."""
+    for name in ("one", "two"):
+        call = claude.post({"title": name, "body": BODY})
+        assert claude.denied(call) is None
+    claude.check(f"two\n\n{BODY}", about={"kind": "ticket"})
+    for _ in range(2):
+        told = note(claude.fire("PostToolUse", **call))
+        assert "sends no id" in told and "'two'" not in told and "'one'" not in told
+    # Both have ended, so the next one is on its own.
+    assert claude.flagged(call) is None
+
+
+def age_filings(agent: Agent, minutes: int) -> None:
+    for state in (agent.home / ".local/state/kory-source-hooks").glob("*.json"):
+        data = json.loads(state.read_text())
+        for kept in data.get("filings", {}).values():
+            kept["starts"] = [at - minutes * 60 for at in kept["starts"]]
+        state.write_text(json.dumps(data))
+
+
+def test_a_call_that_never_ran_does_not_blur_a_much_later_one(claude):
+    assert claude.denied(claude.post({"title": "one", "body": BODY})) is None
+    age_filings(claude, 60)
+    told = claude.flagged(claude.post({"title": "two", "body": BODY}))
+    assert "'two'" in told and "sends no id" not in told
+
+
+def test_a_call_that_never_ran_expires_while_its_command_repeats(claude):
+    assert claude.denied(claude.post({"title": "one", "body": BODY})) is None
+    assert "sends no id" in claude.flagged(claude.post({"title": "two", "body": BODY}))
+    age_filings(claude, 9)
+    assert "sends no id" in claude.flagged(claude.post({"title": "three", "body": BODY}))
+    age_filings(claude, 2)
+    told = claude.flagged(claude.post({"title": "four", "body": BODY}))
+    assert "'four'" in told and "sends no id" not in told
+
+
+def test_a_refused_call_leaves_no_mark_of_a_fault(claude):
+    checks = (claude.root / HOOK).with_name("text_checks.py")
+    checks.write_text("raise RuntimeError('boom')\n")
+    state = claude.home / ".local/state/kory-source-hooks"
+    call = claude.post({"title": TITLE, "body": BODY})
+    assert claude.denied(call) is None
+    assert len(list(state.glob("*.broken"))) == 1
+    claude.fire("PostToolUse", **call)
+    assert not list(state.glob("*.broken"))
+    removes = call["tool_input"]["command"] + f"; rm {HOOK}"
+    assert claude.denied(claude.shell(removes))
+    assert not list(state.glob("*.broken"))
+
+
+def test_a_scope_only_check_does_not_count_for_a_parent_that_is_not_known(claude):
+    claude.check(TICKET, SCOPE_ONLY, about={"ticket": "ENG-1"})
+    parent = {"parentId": "0b1c2d3e-0000-4000-8000-000000000000"}
+    told = claude.flagged(claude.post({"title": TITLE, "body": BODY} | parent))
+    assert "Went on without a finished" in told and "Every selected" not in told
+
+
+def test_a_finding_read_while_the_call_ran_is_reported(claude):
+    call = claude.post({"title": TITLE, "body": BODY})
+    assert claude.denied(call) is None
+    claude.read(TICKET, True, ticket="")
+    told = note(claude.fire("PostToolUse", **call))
+    assert "found a problem" in told and "Went on without" not in told
+
+
+def test_a_finding_the_broken_first_check_missed_is_still_reported(claude):
+    claude.check(TICKET, FOUND)
+    call = claude.post({"title": TITLE, "body": BODY})
+    told = note(claude.fire("PostToolUse", **call))
+    assert "found a problem" in told and f"'{TITLE}'" in told
+
+
 @pytest.mark.parametrize("way", ["two commands", "one request", "hidden URL", "linear api"])
 def test_an_unreadable_ticket_does_not_hide_a_finding_on_another(claude, way):
     """One command files a ticket that can be read and one whose body only the shell knows."""
@@ -395,9 +542,12 @@ def test_a_check_counts_only_for_the_ticket_it_named(reader):
     for call in calls("ENG-2"):
         assert reader.flagged(call), call
     # The names of the ticket differ in case, or the request has only Linear's own id for it.
-    for parent in ("eng-1", "0b1c2d3e-0000-4000-8000-000000000000"):
-        for call in calls(parent):
-            assert reader.flagged(call) is None, call
+    for call in calls("eng-1"):
+        assert reader.flagged(call) is None, call
+    for call in calls("0b1c2d3e-0000-4000-8000-000000000000"):
+        told = reader.flagged(call) or ""
+        assert "check of this text is clean" in told and "cannot match" in told, call
+        assert "without a finished" not in told, call
 
 
 def test_a_clean_check_for_another_ticket_does_not_clear_a_finding(reader):
@@ -405,7 +555,7 @@ def test_a_clean_check_for_another_ticket_does_not_clear_a_finding(reader):
     reader.check(TICKET, scope, about={"ticket": "ENG-1"})
     reader.check(TICKET, job="txt_" + "b" * 32, about={"ticket": "ENG-2"})
     child = {"title": TITLE, "body": BODY}
-    assert reader.denied(reader.post(child)) is None
+    assert "without a finished" in reader.flagged(reader.post(child))
     assert "does not ask for" in reader.flagged(reader.post(child | {"parentId": "ENG-1"}))
     assert reader.flagged(reader.post(child | {"parentId": "ENG-2"})) is None
 
@@ -646,6 +796,17 @@ def test_the_owner_s_pick_lets_only_the_shown_texts_through(reader):
     reader.answer(asked, "File as shown")
     assert reader.flagged(reader.post(ticket)) is None
     assert reader.flagged(reader.post(ticket | {"body": "Send it on Friday."}))
+
+
+def test_a_picked_text_goes_on_and_is_still_reported_as_unchecked(reader):
+    for option, call, name in (
+        ("File as shown", reader.post({"title": TITLE, "body": BODY}), f"'{TITLE}'"),
+        ("Create EPIC", reader.offer(), "plan.md"),
+    ):
+        reader.answer(shown_question(reader, "Do not file", option), option)
+        assert reader.denied(call) is None
+        told = note(reader.fire("PostToolUse", **call))
+        assert PICKED in told and name in told and "check_text_decisions" in told
 
 
 def test_one_ticket_can_be_filed_as_shown(reader):
@@ -1371,6 +1532,11 @@ def test_a_broken_check_refuses_nothing(agent, fault):
         assert agent.denied(call) is None
         told = agent.fire("PreToolUse", **call).stderr
         assert "Nothing was refused" in told and ("too long" in told) == ("sleep" in fault)
+    # Not every client shows the agent that stderr, so the note after the call says it too.
+    done = agent.fire("PostToolUse", **calls[1])
+    assert done.returncode == 0
+    assert "nothing was refused" in done.stdout and "boom" not in done.stdout
+    assert not agent.fire("PostToolUse", **agent.shell("ls")).stdout
 
 
 def test_a_fault_in_another_check_does_not_hide_a_finding(claude):

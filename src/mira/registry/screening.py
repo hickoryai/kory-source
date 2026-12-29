@@ -69,6 +69,9 @@ class Outcome(NamedTuple):
     step: str  # The step that ended it.
 
 
+BOTH_HOLD = Outcome("note", "both_hold")
+
+
 def read(value: Any) -> dict:
     """The validated steps. Raises ``ValueError`` when one is missing or not valid."""
     try:
@@ -184,12 +187,18 @@ def outcomes(db: Any, object_id: str) -> dict[str, Screened]:
     return {row[0]: Screened(row[1], row[2], row[3], bool(row[4])) for row in rows}
 
 
-def renew(db: Any, object_id: str, existing_id: str, words: str) -> None:
-    """Let what is kept of a pair stand for what both records say now."""
-    db.execute(
-        "UPDATE registry_conflict_screens SET words = ? WHERE object_id = ? AND existing_id = ?",
-        (words, object_id, existing_id),
-    )
+def compatible(db: Any, object_id: str, existing_id: str, words: str, now: float) -> None:
+    """Keep that the new words of a screened pair do not clash.
+
+    What was asked or noted about the old words is over. A stop and a protected rule stay, and
+    only a person ends them. The same words that clashed before stay as they were screened.
+    """
+    before = outcomes(db, object_id).get(existing_id)
+    if before is None or before.words == words:
+        return
+    stays = before.action == "stop" or before.step in PROTECTED
+    outcome = Outcome(cast(Action, before.action), before.step) if stays else BOTH_HOLD
+    save(db, object_id, existing_id, outcome, now, words=words, noted=False)
 
 
 def changed(db: Any) -> list[str]:

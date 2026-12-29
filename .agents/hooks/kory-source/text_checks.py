@@ -44,6 +44,8 @@ _READ = "read_text_filing_findings"
 _JOB = re.compile(r"txt_[0-9a-f]{8,64}")
 _WORK = re.compile(r"wrk_[0-9a-f]+_(?:[0-9a-f]+|s|r|t)")
 _NO_KEY = "?"  # A parent named using something other than its ticket key.
+_KEPT_FILINGS = 20  # Commands whose note is still to come.
+_OVERLAP_SECONDS = 10 * 60  # After this, a command with no note yet is taken as never run.
 _READ_TEXTS = 200  # As many as Kory Source takes in one call.
 _PROMPT_SECONDS = 2 * 60 * 60  # As long as Kory Source keeps a check nobody continues.
 _REPORT = re.compile(r"/api/agent/report/?(?:[?#].*)?$")
@@ -154,10 +156,9 @@ def ticket_id(value: object) -> str:
 
 
 def _named(
-    checks: dict, texts: list[str], kind: str = "", ticket: str | None = None
+    checks: dict, keys: list[str], kind: str = "", ticket: str | None = None
 ) -> dict[str, dict]:
-    """The checks of one of ``texts``, as this ``kind`` and for ``ticket`` when they are known."""
-    keys = {digest(text) for text in texts}
+    """The checks of a text with one of these digests, as this ``kind`` and for ``ticket`` when they are known."""
     found = {}
     for key, check in checks.items():
         of, _, rest = key.partition(":")
@@ -167,12 +168,12 @@ def _named(
     return found
 
 
-def _about(checks: dict, texts: list[str], kind: str, ticket: str | None = None) -> list[dict]:
-    """The checks of one of ``texts`` as this ``kind``, for ``ticket`` when it is known.
+def _about(checks: dict, keys: list[str], kind: str, ticket: str | None = None) -> list[dict]:
+    """The checks of a text with one of these digests as this ``kind``, for ``ticket`` when it is known.
 
     Without a known ticket, a finding for any ticket comes before a clean check for another.
     """
-    found = _named(checks, texts, kind, ticket).values()
+    found = _named(checks, keys, kind, ticket).values()
     return sorted(found, key=lambda check: check.get("verdict") != "failed")
 
 
@@ -1016,7 +1017,7 @@ def _lacks(payload: Payload, text: str) -> str | None:
         if said == "not checked":
             return None
         return "it has no `## Plan to approve` heading above the plan, so its result cannot be compared."
-    check = next(iter(_about(checks, _forms(plan), "plan")), {})
+    check = next(iter(_about(checks, _keys(plan), "plan")), {})
     was = _SAID.get(check.get("verdict", ""), "not checked")
     if said != was:
         return f"its line says `{said}`, but for this exact text the last check here says `{was}`."
@@ -1282,6 +1283,10 @@ def _forms(text: str) -> list[str]:
     first, _, rest = _clean(text).partition("\n")
     bare = re.fullmatch(r"#{1,6}[ \t]+Plan to approve[ \t]*:?[ \t]*", first, re.I)
     return [text, rest] if bare and rest.strip() else [text]
+
+
+def _keys(plan: str) -> list[str]:
+    return [digest(form) for form in _forms(plan)]
 
 
 def _read(path: str, folder: str) -> str:
@@ -1796,66 +1801,114 @@ def _refusal(action: str, findings: list[tuple[str, str, dict]]) -> str:
     return "\n".join([*lines, CORRECT])
 
 
-def _open_texts(payload: Payload, texts: list, picks: bool, plan: bool = True) -> list:
-    """The texts that may not go on, each with its last check as a plan or as a ticket."""
-    if not payload.session:
-        return [(row[0], row[1], {}) for row in texts]
-    with _open(payload.session) as session:
-        checks, picked = session.get("checks", {}), session.get("picked", [])
-    found = []
-    for name, text, *parent in texts:
-        forms = _forms(text) if plan else [text]  # A ticket's title is part of its text.
-        known = _about(
-            checks,
-            forms,
-            "plan" if plan else "ticket",
-            *(None if key == _NO_KEY else key for key in parent),
-        )
-        bad = next((check for check in known if check.get("verdict") == "failed"), None)
-        if bad is None and any(check.get("verdict") == "clean" for check in known):
-            continue
-        kind = "plan" if plan else "ticket"
-        if bad is None and picks and any(f"{kind}:{digest(form)}" in picked for form in forms):
-            continue
-        found.append((name, text, bad or {}))
-    return found
+def _log_unchecked(payload: Payload, kind: str, key: str, why: str) -> None:
+    with contextlib.suppress(OSError):  # The text may go on without this line.
+        log(payload, "text_checks", f"The {kind} {key[:12]} went on not checked: {why}.")
 
 
 def _went_on(payload: Payload, texts: list, plan: bool) -> str | None:
     """What to know about the texts that went on without a clean check, or None."""
-    rows = [row for row in _open_texts(payload, texts, True, plan) if not row[2]]
-    if not rows:
-        return None
-    checks = {}
-    if payload.session:
+    checks, findings, picked = {}, {}, []
+    if texts and payload.session:
         with _open(payload.session) as session:
-            checks = session.get("checks", {})
-    compared, unchecked = [], []
-    for name, text, _ in rows:
-        known = _about(checks, _forms(text) if plan else [text], "plan" if plan else "ticket")
-        full = known and all(check.get("scope_only") is True for check in known)
-        (compared if full else unchecked).append(name)
-        how = "only the scope is missing" if full else "no finished check"
-        note = f"The {'plan' if plan else 'ticket'} {digest(text)[:12]} went on not checked: {how}."
-        with contextlib.suppress(OSError):  # The text may go on without this line.
-            log(payload, "text_checks", note)
+            checks, picked = session.get("checks", {}), session.get("picked", [])
+            findings = session.get("findings", {})
+    found, by_id, compared, approved, unchecked = [], [], [], [], []
+    for name, keys, *parent in texts:
+        kind = "plan" if plan else "ticket"
+        opaque = parent == [_NO_KEY]
+        known = _about(checks, keys, kind, *([] if opaque else parent))
+        if _finding_of(checks, findings, keys, kind, *parent) is not None:
+            found.append(name)
+        elif any(check.get("verdict") == "clean" for check in known):
+            if opaque:
+                by_id.append(name)
+        elif not opaque and known and all(check.get("scope_only") is True for check in known):
+            compared.append(name)
+            _log_unchecked(payload, kind, keys[0], "only the scope is missing")
+        elif any(f"{kind}:{key}" in picked for key in keys):
+            approved.append(name)
+        else:
+            unchecked.append(name)
+            _log_unchecked(payload, kind, keys[0], "no finished check")
     notes = []
+    if found:  # The check before the call broke, or the finding came while the call ran.
+        notes.append(
+            f"Went on, but the Kory Source check found a problem: {', '.join(found)}. {CORRECT}"
+        )
+    if by_id:
+        notes.append(
+            f"Went on: {', '.join(by_id)}. A check of this text is clean, but the request names its "
+            "parent by an ID that the hook cannot match to a ticket. If that check was for another "
+            "ticket, check the text again for this one."
+        )
     if compared:
         notes.append(
             f"Went on: {', '.join(compared)}. Every selected decision was compared and none clashed, but "
             "the comparison with the owner's request did not run. Say so in your report."
+        )
+    if approved:
+        notes.append(
+            f"Went on as the owner picked, without a finished Kory Source check: "
+            f"{', '.join(approved)}. {FINISH_LATER} {HOW_TO_CHECK}"
         )
     if unchecked:
         notes.append(
             f"Went on without a finished Kory Source check: {', '.join(unchecked)}. "
             f"{FINISH_LATER} {HOW_TO_CHECK}"
         )
-    return " ".join(notes)
+    return " ".join(notes) or None
+
+
+def _keep_filing(payload: Payload, texts: list[Filed], hidden: str) -> None:
+    """Remember which texts a command files. It can change or remove its files when it runs."""
+    if not payload.session or not (texts or hidden):
+        return
+    rows = [[digest(text), parent] for _, text, parent in texts]
+    with _open(payload.session) as session:
+        kept = session.setdefault("filings", {})
+        key, new = digest(payload.call), {"texts": rows, "hidden": bool(hidden)}
+        old, now = kept.pop(key, None), time.time()
+        # Only a call without an id can share its key with another one that still runs.
+        shares = old and not payload.call_id
+        starts = [at for at in old["starts"] if now - at < _OVERLAP_SECONDS] if shares else []
+        if starts and (old.get("mixed") or old["texts"] != new["texts"]):
+            # Nothing says which of two such calls has ended.
+            new |= {"texts": [], "hidden": True, "mixed": True}
+        kept[key] = new | {"starts": [*starts, now]}
+        for key in list(kept)[:-_KEPT_FILINGS]:
+            del kept[key]  # Commands that never ran.
 
 
 def _filing_note(payload: Payload, cwd: str) -> str | None:
     """What a filing that went on lacks."""
-    texts, hidden = filings(payload.command or "", payload.command_cwd or cwd)
+    kept = None
+    if payload.session:
+        with _open(payload.session) as session:
+            pending, key = session.get("filings", {}), digest(payload.call)
+            if kept := pending.get(key):
+                # The entry stays for another call of the same command. The newest start goes, so
+                # that a call that never ran keeps its own older one and expires.
+                kept["starts"].pop()
+                if not kept["starts"]:
+                    del pending[key]
+    try:
+        texts, hidden = filings(payload.command or "", payload.command_cwd or cwd)
+    except Exception:
+        if not kept:
+            raise
+        texts, hidden = [], ""  # Only the names are lost.
+    rows = [(f"ticket {name!r}", [digest(text)], parent) for name, text, parent in texts]
+    if kept:
+        # What was sent counts, not what its file holds now. State keeps no title.
+        names = {keys[0]: name for name, keys, _ in rows}
+        rows = [
+            (names.get(key, f"ticket {at} of this command (its file changed since)"), [key], parent)
+            for at, (key, parent) in enumerate(kept["texts"], 1)
+        ]
+        hidden = kept["hidden"] and (hidden or "its file changed since")
+        if kept.get("mixed"):
+            hidden = "the same command ran before with another request, and this client sends no id"
     notes = []
     if hidden:
         notes.append(
@@ -1865,7 +1918,6 @@ def _filing_note(payload: Payload, cwd: str) -> str | None:
             "--description-file <file>`. "
             f"{FINISH_LATER} {HOW_TO_CHECK}"
         )
-    rows = [(f"ticket {name!r}", *rest) for name, *rest in texts]
     notes.append(_went_on(payload, rows, plan=False))
     return " ".join(filter(None, notes)) or None
 
@@ -1883,7 +1935,23 @@ def _offer_note(payload: Payload) -> str | None:
         # A plan under a `Not checked` line needs no note: the question says it itself.
         if not found and not any(of == "plan" and text for _, text, of in question.shown):
             plans.append(("the plan, which the hook cannot find in the question or its files", ""))
-    return _went_on(payload, plans, plan=True)
+    rows = [(name, _keys(text)) for name, text in plans]
+    return _went_on(payload, rows, plan=True)
+
+
+def _finding_of(
+    checks: dict, findings: dict, keys: list[str], kind: str, parent: str | None = None
+) -> dict | None:
+    """The finding on a text with one of these digests, also one of another session, or None."""
+    more = {"other_id": True} if parent == _NO_KEY else {}
+    ticket = None if parent == _NO_KEY else parent
+    for check in _about(checks, keys, kind, ticket):
+        if check.get("verdict") == "failed":
+            return check | more
+    for key, check in _named(findings, keys, kind, ticket).items():
+        if not check.get("owner") or checks.get(key, {}).get("owner") in (None, check["owner"]):
+            return {"other_session": True} | more
+    return None
 
 
 def _known_findings(payload: Payload, texts: list, kind: str) -> list:
@@ -1894,25 +1962,10 @@ def _known_findings(payload: Payload, texts: list, kind: str) -> list:
         checks, findings = state.get("checks", {}), state.get("findings", {})
     rows = []
     for name, text, *parent in texts:
-        forms = _forms(text) if kind == "plan" else [text]
-        other_id = {"other_id": True} if parent == [_NO_KEY] else {}
-        if other_id:
-            parent = []
-        bad = next(
-            (
-                check
-                for check in _about(checks, forms, kind, *parent)
-                if check.get("verdict") == "failed"
-            ),
-            None,
-        )
+        keys = _keys(text) if kind == "plan" else [digest(text)]
+        bad = _finding_of(checks, findings, keys, kind, *parent)
         if bad is not None:
-            rows.append((name, text, bad | other_id))
-        elif any(
-            not check.get("owner") or checks.get(key, {}).get("owner") in (None, check["owner"])
-            for key, check in _named(findings, forms, kind, *parent).items()
-        ):
-            rows.append((name, text, {"other_session": True} | other_id))
+            rows.append((name, text, bad))
     return rows
 
 
@@ -2023,8 +2076,9 @@ def refuse(payload: Payload, cwd: str) -> str | None:
     if reason := _refuse_report(payload, cwd):
         return reason
     # A note after the command names a ticket that cannot be read.
-    texts, _ = filings(command, payload.command_cwd or cwd)
+    texts, hidden = filings(command, payload.command_cwd or cwd)
     rows = [(f"ticket {name!r}", *rest) for name, *rest in texts]
     if bad := _known_findings(payload, rows, "ticket"):
         return _refusal("This ticket filing", bad)
+    _keep_filing(payload, texts, hidden)
     return None

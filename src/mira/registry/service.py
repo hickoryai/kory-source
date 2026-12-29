@@ -1748,15 +1748,12 @@ class Registry:
                 logger.warning(
                     "%s is saved; its check did not finish: %s", obj["id"], type(exc).__name__
                 )
+        judgments = [{k: v for k, v in j.items() if k != "words"} for j in judgments]
         result = {
             "object": obj,
             "conflict_check": obj["conflict_check"],
             # Only what is left after screening. The rest is a note in ``judgments``.
-            "conflicts": [
-                {key: value for key, value in j.items() if key != "words"}
-                for j in judgments
-                if j.get("action") in ("ask", "stop")
-            ],
+            "conflicts": [j for j in judgments if j.get("action") in ("ask", "stop")],
             "judgments": judgments,
             "ignored_fields": ignored,
         }
@@ -3027,7 +3024,11 @@ class Registry:
             if expect is not None and not expect(self.get(object_id)):
                 return None
             for judgment in judgments:
-                self._link_conflict(object_id, judgment, actor)
+                if self._stands(object_id, judgment):
+                    self._link_conflict(object_id, judgment, actor)
+                else:
+                    # The judge read other words than the records have now: judge them again.
+                    status, reason = overrun
             if time.monotonic() >= deadline:
                 # The write ran out of time: the recheck judges it again.
                 status, reason = overrun
@@ -3039,6 +3040,11 @@ class Registry:
         if saved["ticket"] and object_id in self.follow_tickets_of([object_id], repo=saved["repo"]):
             return self.get(object_id)
         return saved
+
+    def _stands(self, object_id: str, judgment: dict) -> bool:
+        """Whether both records still say what the judge read, now and until the commit."""
+        ids = (object_id, judgment["existing_id"])
+        return self._hold_rows(ids) and judgment["words"] == _screening.digest(*map(self.get, ids))
 
     def _conflict_answered(self, new_id: str, old_id: str) -> bool:
         return any(
@@ -3052,8 +3058,10 @@ class Registry:
         One that a person already answered is never opened again.
         """
         if judgment["relation"] == "none":
-            # An open link stays, and what was kept of it now stands for these words.
-            _screening.renew(self.db, object_id, judgment["existing_id"], judgment["words"])
+            # An open link stays: only a person clears it.
+            _screening.compatible(
+                self.db, object_id, judgment["existing_id"], judgment["words"], self.clock()
+            )
             return
         outcome = self._screened(object_id, judgment)
         judgment["action"], judgment["step"] = outcome

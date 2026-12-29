@@ -7,8 +7,9 @@ import random
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 import psycopg
@@ -386,6 +387,100 @@ def test_later_batches_of_changed_matches_are_side_reads(reg, monkeypatch):
     assert all(got[i]["words"] for _, ids, _ in later for i in ids)
 
 
+@pytest.mark.parametrize("table", [search_words.WORDS, "registry_decisions"])
+@pytest.mark.parametrize("copied", [True, False], ids=["copy", "no copy"])
+def test_later_batches_do_not_wait_behind_a_truncate(reg, monkeypatch, table, copied):
+    """It waits for the search, which waited for its side read until the deadline."""
+    _copy(reg.db)
+    for i in range(1, 26):
+        counting._change(reg, f"dec_{i:012x}", body="Release the gauge.")
+    monkeypatch.setattr(search_words, "_DETAILS", 10)
+    real, execute, readers = search_words._batch, RegistryDB.execute, []
+    # Each lock that a side read asked for: its connection, and why it was refused.
+    asked: list[tuple[RegistryDB, str | None]] = []
+    refused = threading.Event()
+
+    def batch(db, *args):
+        if not readers:
+            # Else the search could take back every side read before one asks for the lock.
+            assert refused.wait(20), "no side read was refused the lock"
+        readers.append(db)
+        return real(db, *args)
+
+    def noted(db, sql, params=()):
+        if sql != search_words._LOCK_BESIDE:
+            return execute(db, sql, params)
+        try:
+            rows = execute(db, sql, params)
+        except psycopg.Error as exc:
+            asked.append((db, exc.sqlstate))
+            refused.set()
+            raise
+        asked.append((db, None))
+        return rows
+
+    with (
+        closing(psycopg.connect(reg.db._url, autocommit=True)) as other,
+        reg.db.reader(deadline=time.monotonic() + 30) as reader,
+        reader.transaction(snapshot=True),
+    ):
+        found, _ = search_postings.find(reader, STEMS, 1000)
+        ids = [
+            row[0]
+            for row in reader.execute(
+                "SELECT id FROM registry_decisions WHERE id = ANY(?)", (found.ids,)
+            )
+        ]
+
+        def details() -> dict[str, dict]:
+            with SideReads(reader) as side:
+                got = search_words._details(
+                    side,
+                    ids,
+                    STEMS,
+                    search_readable(None),
+                    search_words.Timer(),
+                    found if copied else None,
+                )
+            for row in got.values():
+                row["words"].sort()
+                row["title_words"].sort()
+            return got
+
+        expected = details()
+
+        def truncate() -> None:
+            with suppress(psycopg.errors.QueryCanceled):
+                other.execute(f"TRUNCATE {table} CASCADE")
+
+        waiting = threading.Thread(target=truncate, daemon=True)
+        waiting.start()
+        try:
+            queued = f"SELECT 1 FROM pg_locks WHERE pid = {other.info.backend_pid} AND NOT granted"
+            until = time.monotonic() + 30
+            while not reg.db.execute(queued):
+                assert time.monotonic() < until
+                time.sleep(0.01)
+            monkeypatch.setattr(search_words, "_batch", batch)
+            monkeypatch.setattr(RegistryDB, "execute", noted)
+            # Its own threads, so that no other search takes one. They end before the snapshot.
+            with ThreadPoolExecutor(2) as threads:
+                monkeypatch.setattr(side_reads, "_pool", threads)
+                monkeypatch.setattr(side_reads, "_free", threading.Semaphore(2))
+                assert details() == expected
+            # Still queued, so it was when the side reads asked.
+            assert waiting.is_alive()
+        finally:
+            other.cancel()
+            waiting.join(30)
+            assert not waiting.is_alive()
+    assert asked
+    assert all(db is not reader and why == "55P03" for db, why in asked)
+    # Every batch was read once, on the search's own connection and in its snapshot.
+    assert len(readers) == (3 if copied else len(range(0, len(ids), 10)))
+    assert all(db is reader for db in readers)
+
+
 def test_a_read_of_changed_matches_only_skips_the_words_of_the_copy(reg, monkeypatch):
     """HAI-16804: it went through every word that starts with a stem and found nothing."""
     copy = _copy(reg.db)
@@ -590,6 +685,13 @@ def test_many_large_decisions_leave_the_room_to_the_others(reg, monkeypatch):
     assert [sorted(part) for part in counted] == [ids[:-1]]
 
 
+def _plan_nodes(node: dict, above: dict | None = None) -> Iterator[tuple[dict, dict | None]]:
+    """Each node of a query plan, with the node directly above it."""
+    yield node, above
+    for below in node.get("Plans", ()):
+        yield from _plan_nodes(below, node)
+
+
 def test_the_database_looks_up_each_large_decision_and_stem_once(reg, monkeypatch):
     """With an EXISTS, PostgreSQL could read all words of the index and join them."""
     _copy(reg.db)
@@ -613,10 +715,18 @@ def test_the_database_looks_up_each_large_decision_and_stem_once(reg, monkeypatc
         # A planner that avoids this kind of join still has no other way.
         reader.execute("SET LOCAL enable_nestloop = off")
         [(sql, params)] = asked
-        plan = [line for (line,) in reader.execute("EXPLAIN " + sql, params)]
-    assert any("->  Limit" in line for line in plan)
-    [reads] = [line for line in plan if "Index Cond" in line]
-    assert all(part in reads for part in ("object_id = i.i", "word >= s.a", "word <= s.b"))
+        [([explained],)] = reader.execute("EXPLAIN (FORMAT JSON) " + sql, params)
+    nodes = list(_plan_nodes(explained["Plan"]))
+    # A bitmap scan collects every matching word before the limit applies.
+    assert not [node for node, _ in nodes if node["Node Type"].startswith("Bitmap")]
+    # Only one node reads the word index, and the limit stops it at the first match.
+    [(read, above)] = [
+        (node, above) for node, above in nodes if node.get("Relation Name") == search_words.WORDS
+    ]
+    assert read["Node Type"] in ("Index Scan", "Index Only Scan")
+    assert above is not None and above["Node Type"] == "Limit"
+    for condition in ("object_id = i.i", "word >= s.a", "word <= s.b"):
+        assert condition in read["Index Cond"]
 
 
 def test_a_truncate_that_waits_does_not_hold_up_a_side_read(reg, monkeypatch):

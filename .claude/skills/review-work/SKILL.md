@@ -18,9 +18,10 @@ router workflow, bound to that exact revision.
 
 The bar is the plan the human accepted, posted on the epic as
 `Human-approved plan (verbatim)`, not the child's ticket or brief. Those are
-agent-written working notes. Send an artifact that contradicts the plan or a
-live owner decision back with the correction that removes the conflict. Do not
-correct it toward the ticket. A point that nothing settles does not hold an
+agent-written working notes. A later live owner decision outranks that plan on
+the point it settles, so accept an artifact that follows the decision there.
+Send an artifact that contradicts what governs the point back with the
+correction that removes the conflict. Do not correct it toward the ticket. A point that nothing settles does not hold an
 artifact: accept a choice that serves the owner's goal and is recorded with
 `put_decision`, or ask the child to record it. Ask the owner only when no
 correction resolves a real conflict. Review the other artifacts meanwhile.

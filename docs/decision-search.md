@@ -137,7 +137,10 @@ second half of them as well. All of them see the search's
 own snapshot, so the results are the same as from one connection. A server opens at
 most four more connections for this, and all its searches share them. A read
 that finds no free thread runs on the search's own connection, and so does one whose
-connection failed, or every read if the database user may not share a snapshot. The search
+connection failed, or every read if the database user may not share a snapshot. A side
+read of matched words also fails at once if a `TRUNCATE` or schema change is waiting for
+the search to release those tables: to wait behind it would hold up the search until its
+time limit. The search
 waits for a side read no longer than its own time limit, and cancels those that have not
 started when it ends. In the log line `words` and `stamps` are the
 time their statements took, on any connection.
