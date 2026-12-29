@@ -71,8 +71,7 @@
 .rd .bx small { display:block;font-weight:400;font-size:11.5px;line-height:15px;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis }
 .rd button.bx:hover { border-color:var(--mute) }
 .rd button.bx.cp { border-color:var(--ink);box-shadow:0 0 0 1px var(--ink) }
-/* The amber line is too faint on this darker wash, so it takes the text step. */
-.rd button.bx[aria-current="true"] { background:color-mix(in srgb,var(--ink) 14%,var(--solid));--amber-line:var(--t-amb) }
+.rd button.bx[aria-current="true"] { background:color-mix(in srgb,var(--ink) 14%,var(--solid)) }
 .rd .gb.hov .bx:not(.lit) { opacity:.38 }
 .rd .e { fill:none;stroke:var(--seg);stroke-width:1.2 }
 .rd .e.cp { stroke:var(--ink);stroke-width:2 }

@@ -36,6 +36,9 @@
 .rd .c-ok { color:var(--t-ok) }
 .rd .c-amb { color:var(--t-amb) }
 .rd .vi.c-amb { color:var(--amber-line) }
+/* The amber line falls under 3:1 on these darker washes, so it takes the text step. */
+.rd .mc:hover, .rd .mc[aria-current="true"], .rd .dy.we .ev:hover, .rd .dy.we .ev[aria-current="true"],
+.rd .tr .mk:hover, .rd .tr .mk[aria-current="true"], .rd button.bx[aria-current="true"] { --amber-line:var(--t-amb) }
 .rd .c-red { color:var(--t-red) }
 .rd .c-blu { color:var(--t-blu) }
 .rd .c-mut { color:var(--mute) }
