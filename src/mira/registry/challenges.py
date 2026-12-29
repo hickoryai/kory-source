@@ -32,6 +32,7 @@ from typing import Any
 
 from mira.registry import access as _access
 from mira.registry import area_authors, busy, decision_notices, text_checks, wording
+from mira.registry import tables as _tables
 from mira.registry.access import AccessContext, context_for_actor, context_for_dashboard_user
 from mira.registry.agent_network import AgentNetwork, claimed_owner, get_network
 from mira.registry.conflicts import judge_statement
@@ -479,8 +480,7 @@ def _hold(
             if now is not None and _usable(reg, now, caller, scope):
                 break
             # So is the new one: what it was built from may have changed since the lookup.
-            _lock_sources(reg, challenge)
-            if _void(reg, challenge, access) or _reworded(reg, challenge, access):
+            if _sources_changed(reg, challenge, access):
                 raise _Changed()
             if now is not None:
                 _delete(reg, now["id"])
@@ -761,22 +761,43 @@ def _moved(row: dict, live: dict[str, dict]) -> bool:
     return any(comparison_revision(old) != revisions[i] for i, old in live.items())
 
 
-def _lock_sources(reg: Registry, row: dict) -> None:
-    """Keep source rows stable through validation and insertion in the write transaction."""
-    if not reg.db.server:
-        return  # the SQLite write transaction already excludes other writers
+def _sources_changed(reg: Registry, row: dict, access: AccessContext) -> bool:
+    """Validate the current source rows and keep them locked until the challenge is stored."""
     change = _change(row)
-    ids = set(row["payload"]["decisions"])
+    compared = set(row["payload"]["decisions"])
+    ids = compared.copy()
     if change["type"]:
         ids.add(change["id"])
     if change["type"] == _REPLACE:
         ids.add(change["old"])
-    if ids:
-        marks = ", ".join("?" for _ in ids)
-        reg.db.execute(
-            f"SELECT id FROM registry_decisions WHERE id IN ({marks}) ORDER BY id FOR UPDATE",  # noqa: S608
-            sorted(ids),
-        )
+    if not ids:
+        return False
+    marks = ", ".join("?" for _ in ids)
+    lock = " FOR UPDATE" if reg.db.server else ""  # SQLite already excludes other writers
+    # Under MySQL repeatable read an ordinary SELECT could still see a snapshot
+    # from before these locks. Validate the rows from the locking statement itself.
+    sources, live = {}, set()
+    for *values, standing in reg.db.execute(
+        f"SELECT {_tables.select_list('decision')}, ({_TOUCH_LIVE}) "  # noqa: S608
+        f"FROM registry_decisions WHERE id IN ({marks}) ORDER BY id{lock}",
+        sorted(ids),
+    ):
+        source = reg._row("decision", tuple(values))
+        sources[source["id"]] = source
+        if standing and not _access.is_personal(source):
+            live.add(source["id"])
+    if change["type"]:
+        target = sources.get(change["id"])
+        if target is None or not _same_target(row, change, target, access):
+            return True
+        if change["type"] == _REPLACE and change["old"] not in live:
+            return True
+    shared = {
+        i: source
+        for i, source in sources.items()
+        if i in compared and not _access.is_personal(source) and _access.visible(source, access)
+    }
+    return len(shared) < len(compared) or _moved(row, {i: shared[i] for i in live & shared.keys()})
 
 
 def _outdated(reg: Registry, row: dict, access: AccessContext) -> bool:
@@ -801,14 +822,21 @@ def _void(reg: Registry, row: dict, access: AccessContext) -> bool:
     if not change["type"]:
         return False
     try:
-        now = reg.get_visible(change["id"], access)
+        now = reg.get(change["id"])
     except NotFound:
         return True
-    if comparison_revision(now) != change["revision"]:
-        return True
+    return not _same_target(row, change, now, access) or (
+        change["type"] == _REPLACE and not _live(reg, [change["old"]], None)
+    )
+
+
+def _same_target(row: dict, change: dict, now: dict, access: AccessContext) -> bool:
+    """The replacement or scope switch still names the same visible decision."""
+    if not _access.visible(now, access) or comparison_revision(now) != change["revision"]:
+        return False
     if change["type"] == _SHARE:
-        return not (_access.is_personal(now) and now["scope_owner"] == row["person"])
-    return _access.is_personal(now) or not _live(reg, [change["old"]], None)
+        return _access.is_personal(now) and now["scope_owner"] == row["person"]
+    return not _access.is_personal(now)
 
 
 # ── comparing ────────────────────────────────────────────────────────────

@@ -469,7 +469,7 @@ def test_a_save_whose_area_changed_during_its_lookup_is_sent_again(
 def test_a_scope_update_waits_for_challenge_creation(reg, client, rules, monkeypatch):
     if not reg.db.postgres:
         pytest.skip("exercises PostgreSQL READ COMMITTED")
-    shared = challenges._shared
+    sources_changed = challenges._sources_changed
     probes = []
     secret = rules["record"]
 
@@ -478,21 +478,55 @@ def test_a_scope_update_waits_for_challenge_creation(reg, client, rules, monkeyp
 
     with contextlib.closing(reg.db.sibling()) as other:
 
-        def probe(reader, ids, access, more=""):
-            rows = shared(reader, ids, access, more)
-            if reader is reg and secret in rows and not more and not probes:
-                with pytest.raises(RegistryBusy), other.transaction():
-                    other.execute("SET LOCAL lock_timeout = '50ms'")
-                    update(other)
-                probes.append(secret)
-            return rows
+        def probe(*args):
+            changed = sources_changed(*args)
+            with pytest.raises(RegistryBusy), other.transaction():
+                other.execute("SET LOCAL lock_timeout = '50ms'")
+                update(other)
+            probes.append(secret)
+            return changed
 
-        monkeypatch.setattr(challenges, "_shared", probe)
+        monkeypatch.setattr(challenges, "_sources_changed", probe)
         monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
         reply = save(client)
         assert reply["challenge"] == "compare" and probes == [secret]
         assert held(reg) == 1
         update(other)
+
+
+def test_challenge_creation_uses_current_rows_even_with_a_snapshot(reg, client, rules, monkeypatch):
+    if not reg.db.mysql:
+        pytest.skip("exercises MySQL REPEATABLE READ")
+    earlier = save(client)["id"]
+    reg.db.execute(
+        "UPDATE registry_decisions SET title = 'Log every batch' WHERE id = ?", (rules["record"],)
+    )
+    with reg.db._conn.raw.cursor() as cursor:
+        cursor.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+    usable = challenges._usable
+    changed = []
+
+    with contextlib.closing(reg.db.sibling()) as other:
+
+        def make_personal_after_snapshot(reader, *args):
+            result = usable(reader, *args)
+            if reader is reg and not changed:
+                assert not result
+                other.execute(
+                    "UPDATE registry_decisions SET scope = 'personal' WHERE id = ?",
+                    (rules["outage"],),
+                )
+                changed.append(True)
+            return result
+
+        monkeypatch.setattr(challenges, "_usable", make_personal_after_snapshot)
+        monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
+        args = {"title": CHANGE, "body": CHANGE, "repo": REPO, "session": "now", "branch": "b2"}
+        args["anchors"] = [{"path": AREA}]
+        refused = call(client, SAM, "put_decision", args, ok=False)
+        assert changed and "changed meanwhile" in refused
+        assert RULES["outage"] not in refused
+        assert reg.db.execute("SELECT id FROM registry_challenges") == [(earlier,)]
 
 
 def test_reading_a_comparison_again_does_not_keep_its_text_longer(reg, client, rules):
