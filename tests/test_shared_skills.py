@@ -838,6 +838,16 @@ def test_warnings_get_one_fix_cycle_for_the_whole_pull_request():
     finalize = " ".join((SKILLS / "finalize-pr/SKILL.md").read_text().split())
     assert "a gate Warning while the PR's one cycle is unused" in finalize
     assert "A cycle used on the draft does not start again on the ready PR" in finalize
+    # A round with only reportable Warnings goes past the push and the re-review request.
+    assert "such Warnings are the only findings left, skip steps 4 and 5" in finalize
+    ship_page = " ".join((SHIP / "SKILL.md").read_text().split())
+    assert "only such Warnings has no push and no re-review request" in ship_page
+    assert "can join a push that a Blocker or a failed required check needs" in ship_page
+    # A verdict can hold both. The Blocker comes first, and the ack is for Warnings alone.
+    for page in (SHIP / "SKILL.md", SHIP / "references/ci-wait.md"):
+        text = " ".join(page.read_text().split())
+        assert "Fix every Blocker first" in text, page
+        assert "When it is used and the verdict has only Warnings, note them" in text, page
 
 
 def test_only_people_of_the_repository_can_answer_a_finding(ship):

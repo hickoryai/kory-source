@@ -75,8 +75,11 @@ Each round:
 2. **Sort the findings.** A Blocker blocks. Warnings get one fix cycle for the whole PR,
    not one for each round ("One Warning cycle" in the
    [gate reference](../ship-pr/references/kory-source-gate.md)). After it, report a Warning
-   and do not push for it. Fix nits and clear bugs. When a finding that does not block
-   names a design detail that no decision covers, take the safest reading, write it as an assumption in the PR body and
+   and do not push for it. When such Warnings are the only findings left, skip steps
+   4 and 5. Go to section 5 once the gate is clean. Until then, do step 6 with the
+   verdict's `ack=`. Fix nits and clear bugs. When a finding that does not block names a
+   design detail that no decision covers, take the safest reading, write it as an
+   assumption in the PR body and
    go on. A Blocker for a change that departs from a decision, or for a major change nobody
    asked for, stays until you change the code so that the conflict is gone, or cite a
    person's live decision on it. Any other decision note is information: do not hold the
