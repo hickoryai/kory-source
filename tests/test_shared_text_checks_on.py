@@ -17,7 +17,9 @@ import shlex
 import subprocess
 import sys
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 
 import pytest
 
@@ -275,6 +277,117 @@ def test_only_a_finding_refuses(agent, state):
         # A later check that does not finish does not clear it.
         agent.check(text, NOT_RUN, job="txt_" + "c" * 32)
         assert "found a problem" in agent.denied(call)
+
+
+@pytest.fixture
+def filing_relay(claude):
+    calls = []
+
+    class Relay(BaseHTTPRequestHandler):
+        status = 200
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            calls.append((self.path, self.headers["X-Kory-Agent-Session"], request))
+            if self.status is None:
+                return  # Close the connection without answering.
+            self.send_response(self.status)
+            self.end_headers()
+            self.wfile.write(
+                json.dumps(
+                    {
+                        "requested": request["request"] is None
+                        or request["request"].get("citation") == "owner"
+                    }
+                ).encode()
+            )
+
+    with HTTPServer(("127.0.0.1", 0), Relay) as server:
+        claude.switch = {
+            "KORY_CODE_RELAY_PORT": str(server.server_port),
+            "KORY_CODE_SESSION_ID": "relay-session",
+        }
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield calls, Relay
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize(
+    ("citation", "status", "allowed"),
+    [
+        ("owner", 200, True),
+        ("unknown", 200, False),
+        ("owner", 404, False),  # An older relay has no route.
+        ("unknown", None, True),
+        ("unknown", 503, True),
+    ],
+)
+def test_a_ticket_finding_asks_the_relay(claude, filing_relay, citation, status, allowed):
+    calls, relay = filing_relay
+    relay.status = status
+    claude.flag(TICKET)
+    request = {"title": TITLE, "body": BODY, "citation": citation}
+    call = claude.post(request)
+    refusal = claude.denied(call)
+    assert (refusal is None) == allowed
+    [(path, session, sent)] = calls
+    assert path == "/api/agent/filing-request" and session == "relay-session"
+    assert sent["request"] == request and sent["cli"] is False
+    assert "dec_0123456789ab" in sent["findings"][0]
+    if allowed:
+        assert "dec_0123456789ab" in note(claude.fire("PostToolUse", **call))
+    else:
+        assert "dec_0123456789ab" in refusal
+
+
+def test_a_plan_finding_still_refuses_without_asking_the_relay(claude, filing_relay):
+    calls, _ = filing_relay
+    claude.flag(PLAN)
+    assert "found a problem" in claude.denied(claude.offer())
+    assert calls == []
+
+
+def test_a_requested_ticket_reports_each_distinct_ruling(claude, filing_relay):
+    calls, _ = filing_relay
+    findings = [finding("reverses", f"Clause {index}") for index in range(10)]
+    findings.append(finding("reverses", BODY) | {"decision_id": "dec_abcdef012345"})
+    claude.check(TICKET, checked(contradictions=findings))
+    call = claude.post({"title": TITLE, "body": BODY, "citation": "owner"})
+    assert claude.denied(call) is None
+    [(_, _, sent)] = calls
+    [reported] = sent["findings"]
+    assert reported.count("dec_0123456789ab") == 1
+    assert "dec_abcdef012345" in reported
+
+
+@pytest.mark.parametrize("status", [200, None, 503])
+def test_a_cli_ticket_finding_asks_the_relay(claude, filing_relay, status):
+    calls, relay = filing_relay
+    relay.status = status
+    claude.flag(TICKET)
+    call = claude.shell(f"linear issue create -t {shlex.quote(TITLE)} -d {shlex.quote(BODY)}")
+    refusal = claude.denied(call)
+    if status == 200:
+        assert refusal is None
+    else:
+        assert "found a problem" in refusal
+    [(_, _, sent)] = calls
+    assert sent["request"] is None and sent["cli"] is True
+    assert "dec_0123456789ab" in sent["findings"][0]
+
+
+def test_an_epic_filing_finding_sends_the_inner_request(claude, filing_relay):
+    calls, _ = filing_relay
+    claude.flag(TICKET)
+    epic = {"title": "Reports", "citation": "owner", "children": [{"title": TITLE, "body": BODY}]}
+    assert claude.denied(claude.post({"createEpic": epic}, EPIC)) is None
+    [(_, _, sent)] = calls
+    assert sent["request"] == epic
+    assert "dec_0123456789ab" in sent["findings"][0]
 
 
 @pytest.mark.parametrize(

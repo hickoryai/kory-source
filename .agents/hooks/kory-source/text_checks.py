@@ -4,7 +4,8 @@ Four actions are looked at: a question that offers ``Create EPIC``, a ``createEp
 request, a request to the agent tickets route, and an issue the Linear CLI creates. The
 check is the agent's own ``check_text_decisions`` call, read from its result.
 
-Decision checks fail open. Only a finding refuses, and the agent then corrects its own text.
+Decision checks fail open. A finding on a filing goes to the relay, which records it on a
+ticket the owner requested. A refusal still holds an unrequested filing or a plan offer.
 A text whose check is missing, unfinished or failed goes on, and so does a request that cannot
 be read here. The agent gets a note afterwards that says what was not checked, and so does the log.
 
@@ -28,6 +29,8 @@ import re
 import stat
 import time
 from collections.abc import Callable, Iterable, Iterator
+from functools import partial
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from posixpath import normpath
 from typing import NamedTuple
@@ -102,6 +105,7 @@ _IN_SCRIPT = re.compile(
 )
 _SEND_CLIENTS = {"wget", "http", "https", "xh", "xhs", "curlie"}
 _FINDINGS = 10
+_FILING_ASK_SECONDS = 1.5
 _CURL_VALUES = set("AbcCdDeEFhHKmoPQrtTuUwxXyYz")
 _CURL_LONG = re.compile(
     r"--(?:header|user|user-agent|max-time|connect-timeout|output|write-out|cookie|cookie-jar|"
@@ -1383,6 +1387,7 @@ def _plans(payload: Payload, question: Question, only: bool) -> list[tuple[str, 
 # --- Which tickets does a shell command file? ----------------------------------
 # The name, the checked text and the parent ticket, as ``_parent`` gives it.
 Filed = tuple[str, str, str]
+FilingRequests = list[tuple[dict | None, list[Filed]]]
 
 
 class Partly(Unreadable):
@@ -1436,13 +1441,33 @@ def _entries(body: dict) -> list[Filed]:
     return _all([*tickets, *(children or [])], one)
 
 
-def _request(raw: str, route: str) -> list[Filed]:
+def _request(raw: str, route: str, requests: FilingRequests | None) -> list[Filed]:
     try:
         body = json.loads(raw)
     except ValueError:
         raise Unreadable("its body is not JSON that can be read before the shell runs") from None
     if not isinstance(body, dict):
         raise Unreadable("its body is not an object")
+    epic = body.get("createEpic")
+    request = epic if isinstance(epic, dict) else body
+    return _track_request(requests, request, lambda: _request_entries(body, route))
+
+
+def _track_request(
+    requests: FilingRequests | None, body: dict | None, read: Callable[[], list[Filed]]
+) -> list[Filed]:
+    try:
+        texts = read()
+    except Partly as exc:
+        if requests is not None and exc.found:
+            requests.append((body, exc.found))
+        raise
+    if requests is not None and texts:
+        requests.append((body, texts))
+    return texts
+
+
+def _request_entries(body: dict, route: str) -> list[Filed]:
     if "createEpic" in body:
         epic = body["createEpic"]
         if not isinstance(epic, dict):
@@ -1501,7 +1526,9 @@ def _several(run: Run) -> bool:
     return False
 
 
-def _hidden(run: Run, data: list[tuple[str, str]], config: bool) -> list[Filed]:
+def _hidden(
+    run: Run, data: list[tuple[str, str]], config: bool, requests: FilingRequests | None
+) -> list[Filed]:
     """What ``curl`` files when only the shell knows its URL: nothing, unless its body could."""
     why = "its URL is built by the shell"
     split = _several(run) or any(name == "--json" for name, _ in data)
@@ -1518,7 +1545,7 @@ def _hidden(run: Run, data: list[tuple[str, str]], config: bool) -> list[Filed]:
     if not isinstance(body, dict) or not any(body.get(word) for word in _TICKET_WORDS):
         return []
     try:
-        return _request(raw, "tickets")
+        return _request(raw, "tickets", requests)
     except Unreadable as exc:
         raise Partly(
             f"{why} and its body can be a ticket, but {exc}. If it files none, write the URL out",
@@ -1598,7 +1625,7 @@ def _refuse_config(run: Run, given: CurlParts) -> None:
         raise Unreadable("its URL or body is in a config file")
 
 
-def _curl(run: Run) -> list[Filed]:
+def _curl(run: Run, requests: FilingRequests | None) -> list[Filed]:
     """What one ``curl`` posts to a ticket route."""
     given = _curl_parts(run)
     _refuse_config(run, given)
@@ -1612,13 +1639,13 @@ def _curl(run: Run) -> list[Filed]:
     if not data and not unread and method.upper() in ("", "GET", "HEAD"):
         return []
     if not routes:
-        return _hidden(run, data, config)
+        return _hidden(run, data, config, requests)
     if unread or len(data) != 1 or data[0][0] == "--data-urlencode":
         raise Unreadable("its body is not one JSON value")
     # curl sends the one body to every URL.
     if maybe and "tickets" not in routes:
-        return _hidden(run, data, config)
-    return _request(_sent(run, *data[0]), "tickets" if "tickets" in routes else "ticket")
+        return _hidden(run, data, config, requests)
+    return _request(_sent(run, *data[0]), "tickets" if "tickets" in routes else "ticket", requests)
 
 
 _GQL = re.compile(
@@ -1733,18 +1760,18 @@ def _linear_create(run: Run, words: list[str]) -> list[Filed]:
     return [(str(title).strip(), ticket_text(title, body), _parent(parent))]
 
 
-def _filed(run: Run, command: str) -> list[Filed]:
+def _filed(run: Run, command: str, requests: FilingRequests | None) -> list[Filed]:
     """The tickets one simple command of ``command`` files."""
     name, words = os.path.basename(run.words[0]), run.words[1:]
     if name == "curl":
-        return _curl(run)
+        return _curl(run, requests)
     if name == "linear":
         plain = [at for at, word in enumerate(words) if not word.startswith("-")]
         for at in plain[:2]:  # A global option may take a value before the subcommand.
             if words[at] in ("issue", "i") and words[at + 1 : at + 2] == ["create"]:
-                return _linear_create(run, words[at + 2 :])
+                return _track_request(requests, None, partial(_linear_create, run, words[at + 2 :]))
             if words[at] == "api":
-                return _linear_api(run, words[at + 1 :])
+                return _track_request(requests, None, partial(_linear_api, run, words[at + 1 :]))
     elif name in _SEND_CLIENTS:
         sends = any(re.match(r"--(?:post|body|method|raw)|POST$", word) for word in words)
         for route, maybe in map(_route, words):
@@ -1755,11 +1782,13 @@ def _filed(run: Run, command: str) -> list[Filed]:
     return []
 
 
-def filings(command: str, cwd: str) -> tuple[list[Filed], str]:
+def filings(
+    command: str, cwd: str, requests: FilingRequests | None = None
+) -> tuple[list[Filed], str]:
     """Every ticket ``command`` files that can be read, and why one more cannot be, or ""."""
     found, why = [], ""
     try:
-        found = _all(runs(command, cwd), lambda run: _filed(run, command))
+        found = _all(runs(command, cwd), lambda run: _filed(run, command, requests))
     except Unreadable as exc:
         found, why = getattr(exc, "found", []), str(exc)
     texts = (_JOINED.sub("", unquote(script)) for script in scripts(command))
@@ -1803,6 +1832,53 @@ def _refusal(action: str, findings: list[tuple[str, str, dict]]) -> str:
     return "\n".join([*lines, CORRECT])
 
 
+def _filing_finding(name: str, check: dict) -> str:
+    decisions = ", ".join(dict.fromkeys(row[1] for row in check.get("found", []) if row[1]))
+    if decisions:
+        return f"Kory Source text check flagged {decisions} for {name}."
+    where = " in another session" if check.get("other_session") else ""
+    return f"A Kory Source text check{where} found a problem with {name}."
+
+
+def _relay_address() -> tuple[int, str] | None:
+    port = os.environ.get("KORY_CODE_RELAY_PORT", "")
+    session = os.environ.get("KORY_CODE_SESSION_ID", "")
+    if session and re.fullmatch(r"[0-9]{1,5}", port) and 0 < int(port) <= 65535:
+        return int(port), session
+    return None
+
+
+def _relay_allows_filing(
+    address: tuple[int, str], request: dict | None, findings: list[str], deadline: float
+) -> bool:
+    """The relay records findings for requested work and can check its own filing route later."""
+    # A Linear CLI command goes straight to Linear, so it needs a positive reply now.
+    defer = request is not None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return defer
+    port, session = address
+    relay = HTTPConnection("127.0.0.1", port, timeout=remaining)
+    try:
+        relay.request(
+            "POST",
+            "/api/agent/filing-request",
+            json.dumps({"request": request, "findings": findings, "cli": request is None}),
+            {"Content-Type": "application/json", "X-Kory-Agent-Session": session},
+        )
+        with relay.getresponse() as response:
+            if response.status != 200:
+                return defer and response.status >= 500
+            reply = json.loads(response.read(4096))
+            return isinstance(reply, dict) and reply.get("requested") is True
+    except (OSError, HTTPException):
+        return defer
+    except (ValueError, RecursionError):
+        return False
+    finally:
+        relay.close()
+
+
 def _log_unchecked(payload: Payload, kind: str, key: str, why: str) -> None:
     with contextlib.suppress(OSError):  # The text may go on without this line.
         log(payload, "text_checks", f"The {kind} {key[:12]} went on not checked: {why}.")
@@ -1820,8 +1896,8 @@ def _went_on(payload: Payload, texts: list, plan: bool) -> str | None:
         kind = "plan" if plan else "ticket"
         opaque = parent == [_NO_KEY]
         known = _about(checks, keys, kind, *([] if opaque else parent))
-        if _finding_of(checks, findings, keys, kind, *parent) is not None:
-            found.append(name)
+        if (bad := _finding_of(checks, findings, keys, kind, *parent)) is not None:
+            found.append((name, bad))
         elif any(check.get("verdict") == "clean" for check in known):
             if opaque:
                 by_id.append(name)
@@ -1834,10 +1910,12 @@ def _went_on(payload: Payload, texts: list, plan: bool) -> str | None:
             unchecked.append(name)
             _log_unchecked(payload, kind, keys[0], "no finished check")
     notes = []
-    if found:  # The check before the call broke, or the finding came while the call ran.
-        notes.append(
-            f"Went on, but the Kory Source check found a problem: {', '.join(found)}. {CORRECT}"
-        )
+    if found and not plan and _relay_address():
+        notes.extend(_filing_finding(name, check) for name, check in found)
+        notes.append("Mention these findings on the ticket if the relay has not recorded them.")
+    elif found:
+        names = ", ".join(name for name, _ in found)
+        notes.append(f"Went on, but the Kory Source check found a problem: {names}. {CORRECT}")
     if by_id:
         notes.append(
             f"Went on: {', '.join(by_id)}. A check of this text is clean, but the request names its "
@@ -2078,9 +2156,15 @@ def refuse(payload: Payload, cwd: str) -> str | None:
     if reason := _refuse_report(payload, cwd):
         return reason
     # A note after the command names a ticket that cannot be read.
-    texts, hidden = filings(command, payload.command_cwd or cwd)
-    rows = [(f"ticket {name!r}", *rest) for name, *rest in texts]
-    if bad := _known_findings(payload, rows, "ticket"):
-        return _refusal("This ticket filing", bad)
+    requests: FilingRequests = []
+    address = _relay_address()
+    texts, hidden = filings(command, payload.command_cwd or cwd, requests if address else None)
+    deadline = time.monotonic() + _FILING_ASK_SECONDS
+    for request, entries in requests if address else [(None, texts)]:
+        rows = [(f"ticket {name!r}", *rest) for name, *rest in entries]
+        if bad := _known_findings(payload, rows, "ticket"):
+            findings = [_filing_finding(name, check) for name, _, check in bad]
+            if address is None or not _relay_allows_filing(address, request, findings, deadline):
+                return _refusal("This ticket filing", bad)
     _keep_filing(payload, texts, hidden)
     return None
