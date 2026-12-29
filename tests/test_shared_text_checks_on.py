@@ -863,7 +863,9 @@ def test_the_completed_router_answer_is_matched_to_its_card(claude):
     asked = shown_question(claude, "Do not file", "File as shown")
     question = asked["tool_input"]["questions"][0]["question"]
     claude.record_answer(
-        asked, f'The user answered: "{question}"="File as shown". Read the answers.'
+        asked,
+        f'Your questions have been answered: "{question}"="File as shown".'
+        " You can now continue with these answers in mind.",
     )
     filing = claude.post({"title": TITLE, "body": BODY})
     assert claude.flagged(filing) is None
@@ -879,6 +881,30 @@ def test_the_completed_router_answer_is_matched_to_its_card(claude):
     path.write_text("{invalid")
     assert claude.denied(filing) is None
     assert "Went on without" in note(claude.fire("PostToolUse", **filing))
+
+
+@pytest.mark.parametrize(
+    ("first_answer", "recognized"),
+    [
+        ('"Yes" notes: be quick', True),
+        ('"use "foo""', True),
+        ('"Yes" notes: answered unattended', False),
+    ],
+)
+def test_a_later_card_pick_survives_earlier_answers(claude, first_answer, recognized):
+    question = "What should we do if the owner is unattended?"
+    asked = claude.ask(question, "No", "Yes")
+    ticket = shown_question(claude, "Do not file", "File as shown")["tool_input"]["questions"][0]
+    asked["tool_input"]["questions"].append(ticket | {"id": "q2"})
+    result = (
+        f'The user answered: "{question}"={first_answer}, "{ticket["question"]}"="File as shown".'
+    )
+    claude.record_answer(asked, result)
+    filing = claude.post({"title": TITLE, "body": BODY})
+    told = note(claude.fire("PostToolUse", **filing))
+    assert (PICKED in told) is recognized
+    if not recognized:
+        assert "Went on without" in told
 
 
 def test_one_ticket_can_be_filed_as_shown(reader):

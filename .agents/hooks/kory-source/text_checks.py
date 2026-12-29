@@ -1252,19 +1252,37 @@ def _claude_answers(result: str, asked: list[Question]) -> dict:
     prefix, _, tail = result.partition(": ")
     if prefix not in ("The user answered", "Your questions have been answered"):
         return {}
-    answers = {}
+    tail = tail.removesuffix(" You can now continue with these answers in mind.")
+    tail = tail.removesuffix(
+        " Read the answers carefully — they may request clarification, changes, "
+        "or that you not proceed — and follow what they actually say."
+    ).removesuffix(".")
+
+    markers: list[tuple[str, str]] = []
     for question in asked:
         text = _get(question.data, "question")
-        if not isinstance(text, str) or not tail.startswith(f'"{text}"="'):
+        if not isinstance(text, str):
             return {}
-        answer, quote, tail = tail[len(text) + 4 :].partition('"')
-        if not quote or not tail.startswith((", ", ".", " notes: ")):
+        markers.append((text, f'"{text}"="'))
+    if not markers or not tail.startswith(markers[0][1]):
+        return {}
+    tail = tail.removeprefix(markers[0][1])
+
+    answers = {}
+    for index, (text, _) in enumerate(markers):
+        if index + 1 == len(markers):
+            segment = tail
+        else:
+            segment, separator, tail = tail.partition(", " + markers[index + 1][1])
+            if not separator:
+                return {}
+        if _NOT_OWNER.search(segment):
             return {}
-        answers[text] = answer
-        if not tail.startswith(", "):
-            break
-        tail = tail[2:]
-    return {"answers": answers} if not _NOT_OWNER.search(tail) else {}
+        answer, note_marker, _ = segment.partition('" notes: ')
+        if not note_marker and not answer.endswith('"'):
+            return {}
+        answers[text] = answer if note_marker else answer[:-1]
+    return {"answers": answers}
 
 
 def _picked(given: dict, result: object) -> Iterator[str]:
