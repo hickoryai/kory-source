@@ -545,11 +545,24 @@ def _subject(row: dict[str, Any]) -> decision_carry.Subject:
 
 
 def _keep_settled(payload: dict[str, Any], carry: decision_carry.Carry) -> None:
-    """Turn a row that repeats a settled finding into the approved change that it is."""
+    """Turn a row that repeats a settled finding into the approved change that it is.
+
+    The row must name the finding. Two changes that name one finding are not both it, and
+    nothing tells which one is, so neither is approved.
+    """
+    named: dict[str, set[str]] = {}
+    for row in payload["rows"]:
+        if row["verdict"] in _UNAPPROVED_VERDICTS:
+            named.setdefault(_one_line(row.get("repeats")), set()).add(
+                _behavior_key(_behavior(row))
+            )
     for row in payload["rows"]:
         if row["verdict"] not in _UNAPPROVED_VERDICTS or row.get("approval") == "human":
             continue
-        if (settled := carry.settled_as(_subject(row))) is not None:
+        claim = _one_line(row.get("repeats"))
+        if len(named[claim]) > 1:
+            continue
+        if (settled := carry.settled_as(claim, _subject(row))) is not None:
             row.update(
                 verdict="changed-with-approval",
                 approval="human",
@@ -1743,6 +1756,8 @@ def _basis(
     lines = diff.basis(decision_carry.place_of(note["row"].get("file_anchor"))) if diff else {}
     if not lines:
         return {}
+    if claim := _one_line(note["row"].get("repeats")):
+        lines["repeats"] = claim
     if conflict:
         decisions = sorted({decision for decision in note["decisions"] if decision})
         return {**lines, "decisions": decisions} if decisions else {}

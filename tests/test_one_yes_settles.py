@@ -101,6 +101,8 @@ class Pull:
             platform="github", owner="acme", repo="demo", pr_number=number
         )
         self.meta: dict[str, Any] = {}
+        # The id of the finding that ``_settled`` settled.
+        self.first = ""
 
     async def review(
         self,
@@ -352,8 +354,9 @@ async def _settled(pull: Pull, registry: Registry, row: dict[str, Any]) -> str:
     """Review the first version with ``row`` as its finding, and settle that. The decision."""
     first = await pull.review(HEADS[0], _diff(QUEUE), [row])
     [comment] = first.comments
+    pull.first = comment.decision_key
     yes = _record(registry, branch="feature")
-    pull.settle(HEADS[0], comment.decision_key, yes)
+    pull.settle(HEADS[0], pull.first, yes)
     return yes
 
 
@@ -364,7 +367,7 @@ async def test_a_settled_finding_is_not_raised_again_while_its_lines_hold(
     # Other words from the model, other line numbers, and a version in between.
     again = _addition(_place(MOVED, INSERT), behavior="Saved rows go to a new store.")
     for head in HEADS[1:]:
-        result = await pull.review(head, _diff(MOVED), [again])
+        result = await pull.review(head, _diff(MOVED), [{**again, "repeats": pull.first}])
         assert result.comments == []
         assert result.decisions_section == "## Decisions\n\nNo decision changes."
         [told] = pull.input["earlier_findings"]
@@ -376,7 +379,9 @@ async def test_a_settled_finding_is_judged_again_when_its_lines_change(
     pull: Pull, registry: Registry
 ) -> None:
     yes = await _settled(pull, registry, _addition(_place(QUEUE, INSERT)))
-    result = await pull.review(HEADS[1], _diff(CHANGED), [_addition(_place(CHANGED, CHANGED[4]))])
+    result = await pull.review(
+        HEADS[1], _diff(CHANGED), [_addition(_place(CHANGED, CHANGED[4]), repeats=pull.first)]
+    )
     assert [comment.title for comment in result.comments] == [ADDITION]
     assert pull.input["earlier_findings"] == []
     # The person's answer is still read first.
@@ -387,7 +392,8 @@ async def test_a_retired_answer_settles_nothing(pull: Pull, registry: Registry) 
     row = _addition(_place(QUEUE, INSERT))
     yes = await _settled(pull, registry, row)
     registry.db.execute("UPDATE registry_decisions SET status = 'retired' WHERE id = ?", (yes,))
-    result = await pull.review(HEADS[1], _diff(QUEUE), [row])
+    again = {**row, "repeats": pull.first}
+    result = await pull.review(HEADS[1], _diff(QUEUE), [again])
     assert [comment.title for comment in result.comments] == [ADDITION]
 
 
@@ -402,6 +408,8 @@ async def test_another_finding_on_the_settled_lines_is_still_raised(
         _addition(place, major_change="credential", behavior="Saves use a new password."),
         _addition("app/other.py:12", behavior="Reads are kept in a new database too."),
     ]
+    # Also when the review wrongly names the settled one.
+    others = [{**row, "repeats": pull.first} for row in others]
     result = await pull.review(HEADS[1], _diff(QUEUE), others)
     assert sorted(c.title for c in result.comments) == [ADDITION, ADDITION, CONFLICT]
 
@@ -413,6 +421,7 @@ async def test_a_settled_conflict_covers_only_its_own_decision(
     rules = [_record(registry, pr="https://example.test/pull/1") for _ in range(2)]
     await _settled(pull, registry, _conflict(place, rules[0]))
     rows = [_conflict(place, rule, behavior=f"Change {i}.") for i, rule in enumerate(rules)]
+    rows[0]["repeats"] = pull.first
     result = await pull.review(HEADS[1], _diff(QUEUE), rows)
     assert [comment.decision_id for comment in result.comments] == [rules[1]]
 
@@ -422,9 +431,94 @@ async def test_nothing_carries_to_another_pull_request(pull: Pull, registry: Reg
     yes = await _settled(pull, registry, row)
     registry.db.execute("UPDATE registry_decisions SET pr = ? WHERE id = ?", (URL, yes))
     other = Pull(pull.store, registry, number=13)
-    result = await other.review(HEADS[1], _diff(QUEUE), [row])
+    again = {**row, "repeats": pull.first}
+    result = await other.review(HEADS[1], _diff(QUEUE), [again])
     assert [comment.title for comment in result.comments] == [ADDITION]
     assert other.input["earlier_findings"] == other.input["confirmations"] == []
+
+
+# Two separate new services, two lines apart, in lines that never change.
+SERVICES = ["# start", "start(mailer)", "# then", "start(cleaner)", "# end"]
+MAILER = _addition(
+    _place(SERVICES, SERVICES[1]), major_change="service", behavior="A new mail service runs."
+)
+CLEANER = _addition(
+    _place(SERVICES, SERVICES[3]), major_change="service", behavior="A new cleaning service runs."
+)
+SAME_LINE = {**CLEANER, "file_anchor": MAILER["file_anchor"]}
+
+
+@pytest.mark.parametrize("claims", [False, True], ids=["names none", "names the settled one"])
+async def test_an_approval_does_not_cover_a_second_service_next_to_it(
+    pull: Pull, registry: Registry, claims: bool
+) -> None:
+    first = await pull.review(HEADS[0], _diff(SERVICES), [MAILER])
+    key = first.comments[0].decision_key
+    pull.settle(HEADS[0], key, _record(registry, branch="feature"))
+    row = {**CLEANER, "repeats": key if claims else "none"}
+    [comment] = (await pull.review(HEADS[1], _diff(SERVICES), [row])).comments
+    assert "A new cleaning service runs." in comment.body
+    assert comment.decision_key != key
+
+
+@pytest.mark.parametrize("repeats", ["none", "", "both"])
+async def test_an_approval_does_not_cover_a_second_service_on_its_line(
+    pull: Pull, registry: Registry, repeats: str
+) -> None:
+    first = await pull.review(HEADS[0], _diff(SERVICES), [MAILER])
+    key = first.comments[0].decision_key
+    pull.settle(HEADS[0], key, _record(registry, branch="feature"))
+    rows = [{**SAME_LINE, "repeats": repeats}]
+    if repeats == "both":  # Nothing tells which of the two the person approved.
+        rows = [{**MAILER, "repeats": key}, {**SAME_LINE, "repeats": key}]
+    result = await pull.review(HEADS[1], _diff(SERVICES), rows)
+    assert any("A new cleaning service runs." in comment.body for comment in result.comments)
+
+
+@pytest.mark.parametrize("second", [CLEANER, SAME_LINE], ids=["next to it", "same line"])
+@pytest.mark.parametrize("raised", [False, True], ids=["left out", "raised again"])
+async def test_two_open_findings_keep_their_own_ids_and_settle_one_by_one(
+    pull: Pull, registry: Registry, second: dict[str, Any], raised: bool
+) -> None:
+    first = await pull.review(HEADS[0], _diff(SERVICES), [MAILER, second])
+    mail, clean = (comment.decision_key for comment in first.comments)
+    assert mail != clean
+    # Named in the other order, so that position in the list decides nothing.
+    rows = [{**second, "repeats": clean}, {**MAILER, "repeats": mail}] if raised else []
+    result = await pull.review(HEADS[1], _diff(SERVICES), rows)
+    bodies = {comment.decision_key: comment.body for comment in result.comments}
+    assert set(bodies) == {mail, clean}
+    assert "mail service" in bodies[mail] and "cleaning service" in bodies[clean]
+
+    pull.settle(HEADS[1], mail, _record(registry, branch="feature"))
+    result = await pull.review(HEADS[2], _diff(SERVICES), rows)
+    assert [comment.decision_key for comment in result.comments] == [clean]
+
+
+async def test_a_new_service_next_to_an_open_one_does_not_take_its_id(pull: Pull) -> None:
+    first = await pull.review(HEADS[0], _diff(SERVICES), [MAILER])
+    key = first.comments[0].decision_key
+    result = await pull.review(HEADS[1], _diff(SERVICES), [{**CLEANER, "repeats": key}])
+    bodies = {comment.decision_key: comment.body for comment in result.comments}
+    assert len(bodies) == 2 and "mail service" in bodies[key]
+
+
+NEARBY = [line.replace("check(row)", "check(row, strict=True)") for line in QUEUE]
+
+
+async def test_an_edit_next_to_the_lines_keeps_a_settled_and_an_open_finding(
+    pull: Pull, registry: Registry
+) -> None:
+    row = _addition(_place(QUEUE, INSERT))
+    first = await pull.review(HEADS[0], _diff(QUEUE), [row])
+    key = first.comments[0].decision_key
+    result = await pull.review(HEADS[1], _diff(NEARBY), [])
+    assert [comment.decision_key for comment in result.comments] == [key]
+    assert pull.input["earlier_findings"][0]["edited_nearby"] is True
+    pull.settle(HEADS[1], key, _record(registry, branch="feature"))
+    result = await pull.review(HEADS[2], _diff(NEARBY), [{**row, "repeats": key}])
+    assert result.comments == []
+    assert pull.input["earlier_findings"][0]["state"] == "settled"
 
 
 # --- Open findings -----------------------------------------------------------------------
@@ -437,7 +531,8 @@ async def _open(pull: Pull) -> str:
 
 async def test_an_open_finding_keeps_its_id_when_the_review_words_it_anew(pull: Pull) -> None:
     key = await _open(pull)
-    again = _addition(_place(MOVED, INSERT), behavior="Saved rows go to a new store.")
+    text = "Saved rows go to a new store."
+    again = _addition(_place(MOVED, INSERT), behavior=text, repeats=key)
     [comment] = (await pull.review(HEADS[1], _diff(MOVED), [again])).comments
     assert comment.decision_key == key
     assert "Saved rows go to a new store." in comment.body
@@ -521,22 +616,42 @@ async def test_with_the_checks_off_only_what_this_review_finds_blocks(
 # --- The lines of a finding --------------------------------------------------------------
 
 
+def _at(lines: list[str], index: int) -> Place:
+    return Place("app/store.py", 11 + index, 11 + index)
+
+
 def test_lines_that_occur_twice_cannot_carry() -> None:
     block = ["a", "b", "c", "target", "d", "e", "f"]
     once, twice = DiffLines(_diff(block)), DiffLines(_diff([*block, "x", *block]))
-    basis = once.basis(Place("app/store.py", 14, 14))
-    assert once.find(basis) == Place("app/store.py", 14, 14)
+    basis = once.basis(_at(block, 3))
+    assert once.find(basis) == _at(block, 3)
     assert twice.find(basis) is None
-    assert twice.basis(Place("app/store.py", 14, 14)) == {}
+    assert twice.basis(_at(block, 3)) == {}
 
 
-def test_a_change_next_to_the_lines_counts_and_one_further_away_does_not() -> None:
+def test_lines_that_are_unique_carry_through_an_edit_on_each_side() -> None:
     lines = [f"line {i}" for i in range(20)]
-    basis = DiffLines(_diff(lines)).basis(Place("app/store.py", 21, 21))
+    basis = DiffLines(_diff(lines)).basis(_at(lines, 10))
+    edited = ["new", *lines]
+    edited[10] = edited[12] = "edited"
+    assert DiffLines(_diff(edited)).find(basis) == _at(edited, 11)
+    edited[11] = "edited too"
+    assert DiffLines(_diff(edited)).find(basis) is None
+
+
+@pytest.mark.parametrize("own", ["    run(job)", "}"], ids=["repeated", "a lone bracket"])
+def test_lines_that_are_not_unique_need_the_lines_around_them(own: str) -> None:
+    lines = [f"line {i}" for i in range(20)]
+    lines[10] = own
+    if own != "}":
+        lines[2] = own
+    basis = DiffLines(_diff(lines)).basis(_at(lines, 10))
     for distance, found in ((MARGIN, False), (MARGIN + 1, True)):
         edited = list(lines)
         edited[10 + distance] = "edited"
         assert (DiffLines(_diff(edited)).find(basis) is not None) is found
+    # The other copy is never taken for it.
+    assert DiffLines(_diff(["line 1", own, "line 3"])).find(basis) is None
 
 
 @pytest.mark.parametrize(

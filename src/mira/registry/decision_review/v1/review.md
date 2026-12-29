@@ -31,12 +31,18 @@ on the earlier decision or its rule.
 `earlier_findings` holds decision findings of earlier versions whose lines did not
 change.
 - `settled`: a person settled it. Do not raise it again. Another conflict or
-  another major change on the same lines is still a finding.
+  another major change is still a finding, also one of the same kind next to it
+  or on the same line.
 - `open`: answer each one in the output's `earlier_findings`. Use `removed` only
   when this version no longer makes that change, and `approved` only when a live
   decision of a person covers it, with its `decision_id`. Say why. Otherwise use
   `open`, and give its row the same `file_anchor`. A finding with no answer stays
   open.
+
+In each row, put the earlier finding's id in `repeats` when the row is that same
+finding, also in other words. Otherwise use `none`. Never name one for another
+change. `edited_nearby` says that lines next to the finding changed. When that
+edit makes it a different change, it is a new finding: use `none`.
 
 ## Evidence
 

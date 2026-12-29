@@ -25,7 +25,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   chats, picks on question cards and recorded decisions. Typed words stay hidden; the
   review reads their plain summary. A settled finding is not raised again, and an open one
   keeps its id and stays open, while the text of its lines does not change. Another
-  conflict on the same lines, a finding of another pull request and a retired decision do
+  change next to it or on the same line, a finding of another pull request and a retired decision do
   not carry. See `docs/decision-checks-on.md`.
 - **One read for the planning graph.** `GET /api/registry/plan/graph` returns tickets,
   epics, map jobs, roadmap items and each ticket's decisions in one answer. A window

@@ -72,8 +72,9 @@ covers the change. It reads typed chat words only as their plain summary. The ra
 with the person who typed them, so the author's agent records a new yes with `put_decision`
 before it pushes. If the list cannot be read, the check counts as not finished.
 
-A finding keeps the text of its lines and up to three lines on each side. While the diff still
-shows that exact text once in that file, also after a rebase:
+A finding keeps the text of its lines. While the diff still shows that exact text and it can be
+told apart, also after a rebase or an edit next to it, the finding carries. Lines whose own text
+is not unique in the file's diff are told apart by up to three lines on each side:
 
 | Finding on the earlier version | Next version |
 |---|---|
@@ -82,8 +83,10 @@ shows that exact text once in that file, also after a rebase:
 
 An open finding ends when the review says, with a reason, that the change is gone, or names a
 person's live decision that covers it. When the lines changed, the change is judged afresh.
-Another conflict or another kind of major change on the same lines is still raised. Nothing
-carries to another pull request. With the checks off, open findings do not carry.
+A new finding counts as an earlier one only when the review names that one's id, and both have
+the same lines and the same earlier decision or kind of major change. Any other change is
+raised, also one of the same kind next to a settled one or on the same line. Nothing carries to
+another pull request. With the checks off, open findings do not carry.
 
 At the start of a session the hook tells the agent that the checks are on. The steps for the
 agent are in `references/plan-check.md` of the `create-plan` skill.
