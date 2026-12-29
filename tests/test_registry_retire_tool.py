@@ -235,6 +235,23 @@ ONE = f"They said {HIDDEN} today"
         ("They said 'private first\n> private last'", f"They said {HIDDEN}"),
         ('> first "private\n\nlast" today', f"{HIDDEN} today"),
         ('Asked:\n> a 6" pipe\n\nand "stop" today', f"Asked:\n{HIDDEN} today"),
+        ('They said "first\n> a 6" pipe\n\nmiddle\n> last"', f"They said {HIDDEN}"),
+        # A passage inside another one of the same marks is part of it.
+        ('They said "read "sample" aloud" today', ONE),
+        ('They said "use ("private") today" today', ONE),
+        ("They said \u2018outer (\u2018 inner \u2019) tail\u2019 today", ONE),
+        ("They said \u2018it says \u2018the dogs\u2019 bowl\u2019 is gone\u2019 today", ONE),
+        ("They said 'the jobs' limit 'retries' is low' today", ONE),
+        ('Not "stop" and "go" now', f"Not {HIDDEN} and {HIDDEN} now"),
+        # A decade's apostrophe opens nothing. A quoted number does.
+        ("They said 'the jobs' limit in '90s is low' today", ONE),
+        ("They said 'read '42' aloud' today", ONE),
+        # Some scripts put no space around a passage.
+        ("\u5979\u8bf4\u2018\u79c1\u4e8b\u2019\u4ee5\u540e", f"\u5979\u8bf4{HIDDEN}\u4ee5\u540e"),
+        ("\u5979\u8bf4'\u79c1\u4e8b'\u4ee5\u540e", f"\u5979\u8bf4{HIDDEN}\u4ee5\u540e"),
+        # An escaped mark does not close a plain one.
+        (r'Said "unfinished and a \" mark', r'Said "unfinished and a \" mark'),
+        (r'Said "unfinished, then \"stop\" now', f'Said "unfinished, then {HIDDEN} now'),
     ],
 )
 def test_no_part_of_a_quoted_passage_stays_readable(reason, stored):
@@ -246,6 +263,7 @@ def test_many_marks_are_read_in_one_pass():
     started = time.process_time()
     hide_quoted("'as' " * 40_000)
     hide_quoted("'a " * 40_000)
+    hide_quoted("> 'as' '90s \\\\\\\"b\\\" \n\n" * 5_000)
     assert time.process_time() - started < 20
 
 
