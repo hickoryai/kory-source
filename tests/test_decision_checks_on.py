@@ -139,7 +139,7 @@ async def test_a_conflict_with_unreadable_steps_still_counts(
     out = await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
     assert gate.session_conflicts("sess-a")["unresolved"] is (switch == "on")
     stored = screening.outcomes(gate.db, out["object"]["id"])
-    assert list(stored.values()) == [("note", "not_screened", switch == "off")]
+    assert list(stored.values()) == [("note", "not_screened", "")]
 
 
 async def test_a_conflict_linked_while_the_checks_were_off_blocks(gate, seat, monkeypatch):  # noqa: F811
@@ -161,19 +161,49 @@ async def test_an_open_conflict_noted_while_the_checks_were_off_stays_a_note(
     seat.steps = LARGE
     await _approve(gate)
     out = await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
+    new = out["object"]["id"]
     [found] = gate.session_conflicts("sess-a")["conflicts"]
     monkeypatch.setattr("mira.registry.service._same_person_later", lambda new, old: True)
 
-    def screen_again(switch):
+    def screen_again(switch, steps=LARGE):
         monkeypatch.setenv(SWITCH, switch)
-        judged = {**found, "screening": LARGE}
-        gate._link_conflict(out["object"]["id"], judged, _agent("agent-a"))
+        judged = {**found, "screening": steps}
+        gate._link_conflict(new, judged, _agent("agent-a"))
         monkeypatch.setenv(SWITCH, "on")
         held = gate.session_conflicts("sess-a")
         return held["unresolved"], bool(held["conflicts"])
 
+    assert screen_again("on") == (True, True)  # It was never a note.
     assert screen_again("off") == (False, False)
+    assert screen_again("on") == (False, False)
+    for steps in (PROHIBITION, ACCESS_RULE):
+        assert screen_again("on", steps) == (True, True)
+    # Nobody could say whether this one is a protected rule.
+    assert screen_again("off", None) == (True, True)
+    assert screen_again("off") == (False, False)
+    # Other words are another conflict.
+    gate.db.execute("UPDATE registry_decisions SET body = 'Other words.' WHERE id = ?", (new,))
     assert screen_again("on") == (True, True)
+
+
+async def test_a_note_without_a_link_gets_none_when_it_is_screened_again(
+    gate,  # noqa: F811
+    seat,  # noqa: F811
+    monkeypatch,
+):
+    monkeypatch.setenv(SWITCH, "off")
+    monkeypatch.setattr("mira.registry.service._same_person_later", lambda new, old: True)
+    seat.steps = LARGE
+    await _approve(gate)
+    out = await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
+    new = out["object"]["id"]
+    [existing] = screening.outcomes(gate.db, new)
+    monkeypatch.setenv(SWITCH, "on")
+    said = {"relation": "narrows", "new_clause": "a", "existing_clause": "b"}
+    judged = {**said, "existing_id": existing, "screening": LARGE}
+    gate._link_conflict(new, judged, _agent("agent-a"))
+    assert (judged["action"], judged["step"]) == ("note", "newer_word")
+    assert gate.session_conflicts("sess-a")["conflicts"] == []
 
 
 async def test_an_answer_to_the_same_words_elsewhere_is_shown(gate, seat):  # noqa: F811

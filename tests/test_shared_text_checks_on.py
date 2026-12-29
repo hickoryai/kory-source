@@ -2644,7 +2644,8 @@ def test_a_check_of_the_next_turn_is_newer_than_every_check_before_it(claude):
     assert "found a problem" in claude.denied(claude.offer())
 
 
-def test_checks_that_an_earlier_hook_numbered_keep_their_order(claude):
+@pytest.mark.parametrize("base", [0, 1_700_000_000.5])
+def test_checks_that_an_earlier_hook_numbered_keep_their_order(claude, base):
     first, second = (started(claude, f"toolu_{number}") for number in (1, 2))
     [file] = [
         file
@@ -2653,13 +2654,14 @@ def test_checks_that_an_earlier_hook_numbered_keep_their_order(claude):
     ]
     state = json.loads(file.read_text())
     assert [number for number, _ in state["starts"].values()] == [1, 2]
-    state["starts"] = {"toolu_1": 1, "toolu_2": 2}  # Without a time, as that hook kept them.
+    state["starts"] = {"toolu_1": base + 1, "toolu_2": base + 2}
+    del state["check_number"]  # That hook kept no time and no count.
     file.write_text(json.dumps(state))
     claude._finish(second, done(JOB, FOUND, KNOWN))  # Before any new check starts.
     assert "found a problem" in claude.denied(claude.offer())
     newer = started(claude, "toolu_3")
-    [[number, _], _] = json.loads(file.read_text())["starts"].values()
-    assert number == 1
+    [[number, _], [last, _]] = json.loads(file.read_text())["starts"].values()
+    assert number == base + 1 and last > base + 2
     claude._finish(newer, done(NEWER, FOUND, KNOWN))
     claude._finish(first, done("txt_" + "d" * 32, checked(), CLEARED))
     assert "found a problem" in claude.denied(claude.offer())

@@ -534,7 +534,7 @@ def _call_id(payload: Payload) -> str:
 def _last_number(session: dict) -> int:
     """The highest number an earlier version of this hook gave. It kept no count of its own."""
     starts = session.get("starts", {}).values()
-    numbers = [start if isinstance(start, int) else start[0] for start in starts]
+    numbers = [start[0] if isinstance(start, list) else start for start in starts]
     numbers += [newest.get("start", 0) for newest in session.get("newest", {}).values()]
     return max(map(int, numbers), default=0)
 
@@ -546,26 +546,27 @@ def before_tool(payload: Payload) -> None:
         return
     if name := _call_id(payload):
         with _open(payload.session) as session:
-            number = 1 + session.get("check_number", _last_number(session))
-            session["check_number"] = number
+            if "check_number" not in session:
+                session["check_number"] = _last_number(session)
+            session["check_number"] += 1
             now = time.time()
             # A call that was stopped has no reply. Its check is gone after this time.
             # An earlier version of this hook kept the number without the time.
             starts = {
-                call: [start, now] if isinstance(start, int) else start
+                call: start if isinstance(start, list) else [start, now]
                 for call, start in session.get("starts", {}).items()
-                if isinstance(start, int) or now - start[1] < _PROMPT_SECONDS
+                if not isinstance(start, list) or now - start[1] < _PROMPT_SECONDS
             }
-            session["starts"] = starts | {name: [number, now]}
+            session["starts"] = starts | {name: [session["check_number"], now]}
 
 
-def _taken_start(payload: Payload) -> int:
+def _taken_start(payload: Payload) -> float:
     """The number of the check that this reply ends, or 0 when nobody numbered it."""
     if not (name := _call_id(payload)):
         return 0
     with _open(payload.session) as session:
         start = session.get("starts", {}).pop(name, 0)
-        return start if isinstance(start, int) else start[0]
+        return start[0] if isinstance(start, list) else start
 
 
 def _note_check(payload: Payload, tool: str, given: dict) -> None:

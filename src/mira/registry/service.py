@@ -3084,7 +3084,15 @@ class Registry:
             stored = _screening.Outcome("note", step)
             if not decision_checks.on():
                 outcome = stored
-        noted = outcome.action == "note"
+        words = _screening.words(new, old)
+        # One that only the switch holds stays a note when it was one while the switch was off.
+        if outcome.step == "checks_on" and stored.action == "note":
+            *_, noted = _screening.outcomes(self.db, new["id"]).get(old["id"], ("", "", ""))
+            if noted == words:
+                outcome = stored
+        # A protected rule, and a conflict that nobody could screen, hold work once it is on.
+        held = stored.step in (*_screening.PROTECTED, "not_screened")
+        noted = words if outcome.action == "note" and not held else ""
         _screening.save(self.db, new["id"], old["id"], stored, self.clock(), noted=noted)
         return outcome
 
@@ -3685,11 +3693,9 @@ class Registry:
                 # A link from an earlier release waits for the background recheck. While the
                 # decision checks are off it stops nothing until then.
                 waits = rel["target_id"] not in screened
-                action, step, noted = screened.get(
-                    rel["target_id"], ("note", "not_screened", False)
-                )
-                # One that was a note while the checks were off stays one.
-                if noted:
+                action, step, noted = screened.get(rel["target_id"], ("note", "not_screened", ""))
+                # One that was a note while the checks were off stays one for the same words.
+                if noted and noted == _screening.words(obj, target):
                     continue
                 if decision_checks.on() and step not in _screening.SMALL:
                     action = "stop"
