@@ -1394,6 +1394,13 @@ A child of a linked ticket counts on that item.
   `roadmap_work_links.linked_at`.
 - `roadmap_read.py`, `roadmap_import.py` and the work packet page call or show it.
 
+## Roadmap context of tickets, as an agent tool (HAI-16818)
+
+- `src/mira/registry/roadmap_tools.py`: `get_roadmap_decision_contexts`, a read
+  that calls `roadmap_read.decision_contexts`, as the route does.
+
+No upstream file changes.
+
 ## Roadmap proof and values (HAI-16535)
 
 Proof of use and measured values sent to the Roadmap.
