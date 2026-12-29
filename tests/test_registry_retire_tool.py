@@ -6,7 +6,7 @@ Every person, session, and source here is synthetic.
 from __future__ import annotations
 
 import json
-import time
+import sys
 
 import pytest
 
@@ -249,6 +249,26 @@ ONE = f"They said {HIDDEN} today"
         # Some scripts put no space around a passage.
         ("\u5979\u8bf4\u2018\u79c1\u4e8b\u2019\u4ee5\u540e", f"\u5979\u8bf4{HIDDEN}\u4ee5\u540e"),
         ("\u5979\u8bf4'\u79c1\u4e8b'\u4ee5\u540e", f"\u5979\u8bf4{HIDDEN}\u4ee5\u540e"),
+        ("\U00020bb7'\u79c1\u4e8b'\U00020bb7", f"\U00020bb7{HIDDEN}\U00020bb7"),
+        ("\u4eba\u3005'\u79d8\u5bc6'\u3092", f"\u4eba\u3005{HIDDEN}\u3092"),
+        ("abc'\u79c1\u4e8b'abc", f"abc{HIDDEN}abc"),
+        # An inner passage may start with a space, or follow a colon.
+        ('They said "outer (" inner ") tail" today', ONE),
+        ("They said 'outer (' inner ') tail' today", ONE),
+        ('They said "outer " inner " tail" today', ONE),
+        ('They said "use:"private" today" today', ONE),
+        ('Not "stop":"go" now', f"Not {HIDDEN}:{HIDDEN} now"),
+        # An inch or feet mark closes nothing when a mark is left over.
+        ('They said "a 6" pipe" today', ONE),
+        ('Not "retry 3" but "retry 5" now', f"Not {HIDDEN} but {HIDDEN} now"),
+        (
+            "They said 'first\n> a 6' pipe\n\nmiddle 8' pipe\n> last'\n\ntoday",
+            f"They said {HIDDEN}\n\ntoday",
+        ),
+        (
+            'They said \\"first\n> a 6\\" pipe\n\nmiddle\n> last\\\\\\"\n\ntoday',
+            f"They said {HIDDEN}\n\ntoday",
+        ),
         # An escaped mark does not close a plain one.
         (r'Said "unfinished and a \" mark', r'Said "unfinished and a \" mark'),
         (r'Said "unfinished, then \"stop\" now', f'Said "unfinished, then {HIDDEN} now'),
@@ -258,13 +278,31 @@ def test_no_part_of_a_quoted_passage_stays_readable(reason, stored):
     assert hide_quoted(reason) == stored
 
 
-def test_many_marks_are_read_in_one_pass():
-    """Work that grows with the square of the marks would take minutes here."""
-    started = time.process_time()
-    hide_quoted("'as' " * 40_000)
-    hide_quoted("'a " * 40_000)
-    hide_quoted("> 'as' '90s \\\\\\\"b\\\" \n\n" * 5_000)
-    assert time.process_time() - started < 20
+def lines_run(reason: str) -> int:
+    """How many lines of Python ``hide_quoted`` runs. The same on every machine."""
+    count = 0
+
+    def trace(frame, event, arg):
+        nonlocal count
+        count += event == "line"
+        return trace
+
+    before = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        hide_quoted(reason)
+    finally:
+        sys.settrace(before)
+    return count
+
+
+@pytest.mark.parametrize(
+    "part",
+    ["'as' ", "'a ", "a' ", "'a s' ", "\" ' ", "> 'as' '90s 6\" \\\\\\\"b\\\" \n\n"],
+)
+def test_the_work_grows_in_step_with_the_marks(part):
+    """Twice the marks take twice the work, not four times."""
+    assert lines_run(part * 400) < 2.5 * lines_run(part * 200)
 
 
 async def test_a_reason_typed_on_the_page_keeps_its_quotes(reg):
