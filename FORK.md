@@ -1106,7 +1106,7 @@ its finding id and the reviewer's confidence. The reviewer prompt, the
 security and repository-check prompts and the tool schema say that
 HUMAN ATTENTION is information that does not block. A model can set
 `decision_required` only while the decision checks are on. A finding whose only reason is that no
-decision exists is then marked `decision_missing` and is a Warning, never a Blocker.
+decision exists is then marked `decision_missing` and is a Warning, never a Blocker. With the checks off it is a note.
 Only the general and dependency reviews read that mark: a security finding, a defect and a
 repository rule keep their severity, and `decision_required` wins over it. One with no diff line is posted on the nearest changed line of its
 file, else the first changed line of the diff, and names its true place.

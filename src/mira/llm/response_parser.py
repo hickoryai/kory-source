@@ -196,8 +196,9 @@ def convert_to_review_comments(
     configuration set it, or while the decision checks are on. Otherwise a model cannot
     stop a merge for a missing decision: with ``undecided_as_note`` such a finding becomes a
     note, unless its category says that it is a defect or about security. With the same
-    exceptions a finding marked ``decision_missing`` is a Warning. The mark never overrides
-    ``decision_required`` and does nothing in a pass that uses the operator's rules.
+    exceptions a finding marked ``decision_missing`` is a Warning while the checks are on and
+    a note while they are off. The mark never overrides ``decision_required`` and does
+    nothing in a pass that uses the operator's rules.
     """
     hunk_index: dict[str, str] = (
         {f.path: extract_hunk_lines(f) for f in diff_files} if diff_files else {}
@@ -206,7 +207,7 @@ def convert_to_review_comments(
         _build_diff_line_ranges(diff_files) if diff_files else {}
     )
     result: list[ReviewComment] = []
-    missing_as_warning = undecided_as_note and not decisions_block
+    reads_missing = undecided_as_note and not decisions_block
     decisions_block = decisions_block or decision_checks.on()
 
     for c in response.comments:
@@ -275,12 +276,15 @@ def convert_to_review_comments(
         )
         category = (c.category or "").strip().lower()
         if (
-            missing_as_warning
+            reads_missing
             and c.decision_missing
             and not c.decision_required
             and category not in _DEFECTS
         ):
-            comment.severity = Severity.WARNING
+            if decision_checks.on():
+                comment.severity = Severity.WARNING
+            else:
+                comment = as_undecided(comment)
         if undecided_as_note and c.decision_required and category not in _DEFECTS:
             comment = as_undecided(comment)
         result.append(comment)

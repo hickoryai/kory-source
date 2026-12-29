@@ -539,11 +539,22 @@ def record_refusal(record: dict[str, Any] | None) -> str:
 STILL_OPEN = "Still open:"
 
 
+_NOTHING_OPEN = {"", "none", "nothing", "n/a", "empty"}
+
+
+def leaves_nothing_open(row: dict[str, Any]) -> bool:
+    """True only when the judgment's own words, before any cleaning, name no open part."""
+    part = row.get("open_part")
+    return isinstance(part, str) and part.strip().lower().removesuffix(".") in _NOTHING_OPEN
+
+
 def open_part_of(row: dict[str, Any]) -> str:
-    """The part a judgment leaves open, as one plain line, or "" when it names none."""
-    part = clean_text(str(row.get("open_part") or ""))
-    part = " ".join(_MENTION.sub(" ", part).split())
-    return "" if part.lower().strip(" .") in ("none", "nothing", "n/a", "empty") else part
+    """The open part as one plain line for a reply. Never decides a citation: cleaning
+    can remove every word of it."""
+    part = row.get("open_part")
+    if not isinstance(part, str) or leaves_nothing_open(row):
+        return ""
+    return " ".join(_MENTION.sub(" ", clean_text(part)).split())
 
 
 def verdict_refusal(payload: Any, decision_id: str, statement: str) -> str:
@@ -561,12 +572,13 @@ def verdict_refusal(payload: Any, decision_id: str, statement: str) -> str:
         if not isinstance(row, dict) or str(row.get("decision_id") or "") != decision_id:
             continue
         verdict = str(row.get("verdict") or "")
-        part = open_part_of(row)
-        if part or verdict != "changed-with-approval" or row.get("approval") != "human":
-            why = "The decision rules did not judge that this decision settles the finding."
-            return f"{why} {STILL_OPEN} {part}" if part else why
-        if not isinstance(row.get("open_part"), str):
+        approved = verdict == "changed-with-approval" and row.get("approval") == "human"
+        if approved and not isinstance(row.get("open_part"), str):
             return "The judgment did not say whether anything stays open."
+        if not approved or not leaves_nothing_open(row):
+            why = "The decision rules did not judge that this decision settles the finding."
+            part = open_part_of(row)
+            return f"{why} {STILL_OPEN} {part}" if part else why
         clause = str(row.get("human_clause") or "").strip()
         if not clause or not _quotes_statement(clause, statement):
             return "The judgment did not quote the decision's own words."

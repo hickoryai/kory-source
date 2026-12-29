@@ -1035,6 +1035,20 @@ def test_a_judgment_that_does_not_say_what_is_open_is_refused(extra: dict) -> No
     assert "whether anything stays open" in rd.verdict_refusal(payload, DECISION, STATEMENT)
 
 
+@pytest.mark.parametrize(
+    "part",
+    ["Contradicts a human decision", "**Contradicts a human decision**", "@someone", "FYI:"],
+)
+async def test_an_open_part_that_cleaning_removes_still_refuses(db: AppDatabase, part: str) -> None:
+    row, github, _seat = await _cite_neighbour(
+        db, {**_approved(clause="Reports keep the legacy column order"), "open_part": part}
+    )
+    assert row.status == rd.STATUS_NEEDS_OWNER
+    assert github.edits == {}
+    assert rd.STILL_OPEN in github.replies[-1][1]
+    assert "stays a Blocker" in github.replies[-1][1]
+
+
 async def test_a_neighbouring_ruling_still_needs_its_exact_quote(db: AppDatabase) -> None:
     row, github, _seat = await _cite_neighbour(db, _approved(clause="Files keep their order"))
     assert row.status == rd.STATUS_NEEDS_OWNER
@@ -1092,6 +1106,21 @@ def test_a_finding_whose_only_reason_is_a_missing_decision_is_a_warning() -> Non
     assert posted.severity == Severity.WARNING
     assert rd.dispositions(result, HEAD) == []
     assert not _gate_counts_it(format_comment_body(posted, "kory-source"))
+
+
+def test_with_the_checks_off_a_missing_decision_is_a_note(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "off")
+    comment = _parsed(decision_missing=True)
+    assert not comment.decision_required
+    assert comment.body.startswith("HUMAN ATTENTION: No decision covers this.")
+    [[note], _issues] = attention_as_notes([comment], [])
+    assert note.severity == Severity.NITPICK
+    # A reason of its own, or a pass that does not read the mark, keeps the severity.
+    assert _parsed(decision_missing=True, category="bug").severity == Severity.BLOCKER
+    kept = _parsed(decision_missing=True, options={"undecided_as_note": False})
+    assert kept.severity == Severity.BLOCKER
 
 
 @pytest.mark.usefixtures("_checks_on")
