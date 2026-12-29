@@ -1945,7 +1945,7 @@ def test_a_read_for_an_answered_recheck_clears_an_older_failure(reader):
     filing = reader.post({"title": TITLE, "body": BODY, "parentId": "ENG-1"})
     reader.flag(TICKET, ticket="ENG-1")
     reader.submit(TICKET, job=NEWER, ticket="ENG-1")
-    reader.read(TICKET, False, NEWER)  # The recheck is not finished.
+    reader.read(TICKET, False, NEWER, answered=[False])  # The recheck is not finished.
     assert "found a problem" in reader.denied(filing)
     reader.finish(SCOPE_ONLY, NEWER)
     assert "found a problem" in reader.denied(filing)
@@ -1985,8 +1985,40 @@ def test_a_pre_answer_read_cannot_restore_a_cleared_finding(claude):
 def test_a_late_clean_completion_keeps_a_finding_from_an_answered_read(claude):
     claude.submit(PLAN)
     claude.read(PLAN, True, JOB)
+    claude.read(PLAN, True, JOB, answered=[False])
     claude.finish(checked(), basis=CLEARED)
     assert claude.denied(claude.offer())
+
+
+def test_an_answered_read_of_an_older_job_does_not_stop_a_verified_recheck(claude):
+    claude.flag(PLAN)
+    claude.submit(PLAN, job=NEWER)
+    claude.read(PLAN, True, JOB)
+    claude.finish(checked(), NEWER, basis=CLEARED)
+    assert claude.denied(claude.offer()) is None
+
+
+def test_a_positive_pre_answer_read_can_arrive_after_local_completion(claude):
+    claude.submit(PLAN)
+    claude.finish(checked())
+    claude.read(PLAN, True, JOB, answered=[False])
+    assert claude.denied(claude.offer())
+    claude.read(PLAN, False, JOB)
+    assert claude.denied(claude.offer()) is None
+
+
+@pytest.mark.parametrize("verdict", ["clean", "scope_only"])
+@pytest.mark.parametrize("later_finding", [False, True])
+def test_a_verified_clearance_can_arrive_before_the_recheck_verdict(claude, verdict, later_finding):
+    filing = claude.post({"title": TITLE, "body": BODY, "parentId": "ENG-1"})
+    claude.flag(TICKET, ticket="ENG-1")
+    claude.submit(TICKET, job=NEWER, ticket="ENG-1")
+    claude.read(TICKET, False, NEWER)
+    if later_finding:
+        claude.read(TICKET, True, NEWER)
+    assert claude.denied(filing)
+    claude.finish(checked() if verdict == "clean" else SCOPE_ONLY, NEWER)
+    assert bool(claude.denied(filing)) is later_finding
 
 
 @pytest.mark.parametrize("seen", ["read", "reply"])
@@ -1997,7 +2029,7 @@ def test_a_read_after_the_answer_clears_what_the_same_check_saw_before_it(reader
         reader.read(PLAN, True, JOB, answered=[False])
     else:
         reader.submit(PLAN, reply("wrk_0_0", basis=KNOWN))
-    reader.read(PLAN, False, JOB)  # Not answered yet.
+    reader.read(PLAN, False, JOB, answered=[False])  # Not answered yet.
     assert "found a problem" in reader.denied(reader.offer())
     reader.finish(checked())
     assert "found a problem" in reader.denied(reader.offer())

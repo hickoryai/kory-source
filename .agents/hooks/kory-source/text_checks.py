@@ -405,6 +405,38 @@ def _newest_job(session: dict, key: str) -> str:
     return known.get("job") or ""
 
 
+def _keep_finding(
+    findings: dict, key: str, job: str, owner: str | None, before_answer: bool
+) -> None:
+    earlier = findings.get(key, {})
+    # A delayed reply cannot downgrade a finding that already counted this answer.
+    if (
+        before_answer
+        and earlier.get("job") == job
+        and earlier.get("owner") == owner
+        and not earlier.get("before_answer")
+    ):
+        return
+    findings[key] = {"job": job, "owner": owner}
+    if before_answer:
+        findings[key]["before_answer"] = True
+
+
+def _promote_cleared_recheck(checks: dict, key: str, latest: dict) -> None:
+    """Promote only once both the verdict and an owner-bound clearance have arrived."""
+    older = checks.get(key, {})
+    owner = latest.get("cleared_for")
+    if (
+        owner
+        and older.get("verdict") == "failed"
+        and older.get("job") != latest.get("job")
+        and older.get("owner") in (None, owner)
+        and latest.get("owner") in (None, owner)
+        and (latest.get("verdict") == "clean" or latest.get("scope_only") is True)
+    ):
+        checks[key] = latest | {"owner": owner}
+
+
 def _note_reads(payload: Payload, given: dict) -> None:
     """Record an observed finding. A failed or ambiguous read clears nothing."""
     asked = _requested(given)
@@ -432,17 +464,11 @@ def _note_reads(payload: Payload, given: dict) -> None:
                 continue
             newest = _newest_job(session, key)
             current = job == newest
-            answer_applied = bool(job) and applied[index] is True
+            answer_applied = current and bool(job) and applied[index] is True
             if found[index] and (current or check.get("verdict") != "clean"):
-                if current and latest.get("cleared_for") == owner and not answer_applied:
+                if latest.get("cleared_for") == owner and not answer_applied:
                     continue
-                findings[key] = {"job": newest, "owner": owner}
-                if (
-                    not answer_applied
-                    and not latest.get("answered")
-                    and latest.get("cleared_for") != owner
-                ):
-                    findings[key]["before_answer"] = True
+                _keep_finding(findings, key, newest, owner, before_answer=not answer_applied)
             elif not found[index] and current and known[index] is True:
                 if answer_applied and latest.get("job") == job:
                     latest["cleared_for"] = owner
@@ -451,24 +477,11 @@ def _note_reads(payload: Payload, given: dict) -> None:
                     earlier
                     and earlier.get("owner") in (None, owner)
                     # The answer of this check can clear only what was seen before it.
-                    and (
-                        earlier["job"] != job
-                        or (
-                            earlier.get("before_answer")
-                            and latest.get("answered")
-                            and answer_applied
-                        )
-                    )
+                    and (earlier["job"] != job or (earlier.get("before_answer") and answer_applied))
                 ):
                     del findings[key]
-                # The newer check compared every selected decision, and none clashed.
-                if (
-                    check.get("verdict") == "failed"
-                    and check.get("job") != job
-                    and (latest.get("verdict") == "clean" or latest.get("scope_only") is True)
-                    and answer_applied
-                ):
-                    checks[key] = latest | {"owner": owner}
+                if answer_applied:
+                    _promote_cleared_recheck(checks, key, latest)
 
 
 def _sent_answers(given: dict) -> list:
@@ -563,6 +576,7 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
                 }
                 if owner is not None:
                     newest[key]["owner"] = owner
+                _promote_cleared_recheck(checks, key, newest[key])
         current = checks.get(key, {})
         if current.get("job") != job or _only_reads(given):
             return
@@ -573,9 +587,13 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
         findings = session.setdefault("findings", {})
         earlier = findings.get(key, {})
         if basis.get("finding") is True:
-            findings[key] = {"job": job or "", "owner": current.get("owner")}
-            if not newest.get(key, {}).get("answered"):
-                findings[key]["before_answer"] = True
+            _keep_finding(
+                findings,
+                key,
+                job or "",
+                current.get("owner"),
+                before_answer=not newest.get(key, {}).get("answered"),
+            )
         elif (
             current.get("verdict") == "clean"
             # A small reply can leave the basis out. That says nothing about a kept finding.
