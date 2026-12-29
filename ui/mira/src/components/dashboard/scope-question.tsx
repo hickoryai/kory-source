@@ -91,7 +91,13 @@ export function ScopeQuestion({
   const audience = held.scope === "org" ? "Organization" : "Repository"
   const comparing = held.challenge === "compare"
   return (
-    <div role="region" aria-label="Sharing this decision" className="mt-2 rounded-md border p-3 text-sm">
+    // Keyed, so that a press begun on one question never answers another that a poll put here.
+    <div
+      key={held.id}
+      role="region"
+      aria-label="Sharing this decision"
+      className="mt-2 rounded-md border p-3 text-sm"
+    >
       {comparing ? (
         <p>
           Not shared yet. Another person built this area, so one of your agents is comparing the decision with

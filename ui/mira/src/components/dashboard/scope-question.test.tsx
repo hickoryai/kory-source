@@ -107,12 +107,28 @@ it.each([
   ["Keep it Personal", "keep"],
 ])("sends the answer of %s", async (name, choice) => {
   const read = vi.spyOn(registryApi, "scopeQuestion").mockResolvedValue({ held: ASK })
-  const answer = vi.spyOn(registryApi, "answerScopeQuestion").mockResolvedValue({ saved: true })
+  const answer = vi.spyOn(registryApi, "answerScopeQuestion").mockResolvedValue({ saved: choice === "supersede" })
   const { onDone } = show(ASK)
   fireEvent.click(screen.getByRole("button", { name }))
   await waitFor(() => expect(onDone).toHaveBeenCalled())
   expect(answer).toHaveBeenCalledWith("dec_1", "chl_1", choice)
   expect(read).toHaveBeenCalledTimes(1)
+})
+
+it("never answers a question that replaced the one being pressed", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  const read = vi.spyOn(registryApi, "scopeQuestion").mockResolvedValue({ held: { ...ASK, scope: "repo" } })
+  const answer = vi.spyOn(registryApi, "answerScopeQuestion").mockResolvedValue({ saved: true })
+  show({ ...ASK, scope: "repo" })
+  const pressed = screen.getByRole("button", { name: "Share it anyway" })
+  fireEvent.pointerDown(pressed)
+  read.mockResolvedValue({ held: { ...ASK, id: "chl_2" } })
+  await vi.advanceTimersByTimeAsync(3100)
+  await screen.findByText(/from Personal to Organization/)
+  fireEvent.click(pressed)
+  expect(answer).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole("button", { name: "Share it anyway" }))
+  await waitFor(() => expect(answer).toHaveBeenCalledWith("dec_1", "chl_2", "supersede"))
 })
 
 it("keeps the question when the answer fails", async () => {
