@@ -66,7 +66,7 @@ def client():
 def used_token() -> str:
     """The token a new dispatcher's GitHub client sends."""
     with TicketEvidence() as evidence:
-        return evidence._github_client()._headers["Authorization"].removeprefix("Bearer ")
+        return evidence._github_client()._token()
 
 
 def test_an_admin_sets_and_replaces_the_token_without_a_restart(db, github, client, caplog):
@@ -102,6 +102,24 @@ def test_a_token_replaced_between_two_requests_is_not_sent_again(db, monkeypatch
         db.execute("UPDATE registry_ticket_github_token SET revision = 7 WHERE id = 1")
         pull("could not be decrypted")
         assert len(evidence._owned) == 1
+    assert sent == ["Bearer first-example", "Bearer second-example"]
+
+
+def test_a_token_replaced_during_a_retry_wait_is_not_sent_again(db, monkeypatch):
+    sent = []
+
+    def request(self, method, url, *, headers, params):
+        sent.append(headers["Authorization"])
+        return httpx.Response(503 if len(sent) == 1 else 404, request=httpx.Request(method, url))
+
+    monkeypatch.setattr(httpx.Client, "request", request)
+    tgt.save(db, "first-example", None)
+    replace = lambda seconds: tgt.save(db, "second-example", 1)  # noqa: E731
+    with (
+        TicketEvidence(sleep=replace) as evidence,
+        pytest.raises(EvidenceUnavailable, match="HTTP 404"),
+    ):
+        evidence.pull("example/service", 1)
     assert sent == ["Bearer first-example", "Bearer second-example"]
 
 
@@ -180,10 +198,10 @@ def test_a_database_failure_fails_at_use_and_hides_its_details(monkeypatch, clie
 @pytest.mark.parametrize(
     ("status", "body", "expected"),
     [
-        (200, {"token": ""}, 400),
-        (200, {"token": "two words"}, 400),
-        (200, {"token": 5}, 400),
-        (200, [], 400),
+        (200, {"token": ""}, 422),
+        (200, {"token": "two words"}, 422),
+        (200, {"token": 5}, 422),
+        (200, [], 422),
         (401, {"token": "refused-example"}, 400),
         (503, {"token": "unchecked-example"}, 502),
     ],

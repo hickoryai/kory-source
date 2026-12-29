@@ -697,7 +697,8 @@ function JevSettings() {
 }
 
 const TOKEN_ERRORS: Record<string, string> = {
-  "400": "GitHub did not accept this token. Check it, then retry.",
+  "400": "GitHub rejected this token. Check it, then retry.",
+  "422": "This is not a valid token. Enter it without spaces.",
   "409": "Another token update completed. Reload and try again.",
   "500": "Could not save the GitHub token in the registry database.",
   "502": "Could not verify the token with GitHub. Try again later.",

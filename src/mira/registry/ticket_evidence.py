@@ -222,9 +222,6 @@ class TicketEvidence:
     ) -> None:
         self._linear = linear
         self._github = github
-        # Set only for a client this object opened.
-        self._github_http: httpx.Client | None = None
-        self._github_token = ""
         self._environ = os.environ if environ is None else environ
         self._sleep = lambda seconds: sleep(min(max(seconds, 0.0), RETRY_WAIT_CAP_SECONDS))
         self._owned: list[httpx.Client] = []
@@ -240,7 +237,6 @@ class TicketEvidence:
             if owned:
                 self._linear = None
                 self._github = None
-                self._github_http = None
         for http in owned:
             http.close()
 
@@ -268,25 +264,22 @@ class TicketEvidence:
                 )
             return self._linear
 
+    def _github_token(self) -> str:
+        try:
+            return ticket_github_token.resolve(self._environ)
+        except ticket_github_token.TokenUnavailable as exc:
+            raise EvidenceUnavailable(str(exc)) from None
+
     def _github_client(self) -> GitHubReadClient:
         with self._lock:
-            if self._github is not None and self._github_http is None:
-                return self._github  # The caller's own client.
-            # Asked again for each request, so a replaced token is never sent again.
-            try:
-                token = ticket_github_token.resolve(self._environ)
-            except ticket_github_token.TokenUnavailable as exc:
-                raise EvidenceUnavailable(str(exc)) from None
-            if self._github is None or token != self._github_token:
-                if self._github_http is None:
-                    self._github_http = httpx.Client(
-                        timeout=TIMEOUT_SECONDS, follow_redirects=False
-                    )
-                    self._owned.append(self._github_http)
+            if self._github is None:
+                http = httpx.Client(timeout=TIMEOUT_SECONDS, follow_redirects=False)
+                self._owned.append(http)
+                # The client asks for the token before each attempt and keeps none,
+                # so a replaced or unreadable token is never sent.
                 self._github = GitHubReadClient(
-                    token, base=GITHUB_API, http=self._github_http, sleep=self._sleep
+                    self._github_token, base=GITHUB_API, http=http, sleep=self._sleep
                 )
-                self._github_token = token
             return self._github
 
     # Linear

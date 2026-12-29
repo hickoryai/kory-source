@@ -241,7 +241,7 @@ async def set_ticket_github_token(request: Request) -> dict:
     value = body.get("token") if isinstance(body, dict) else None
     token = value.strip() if isinstance(value, str) else ""
     if not token or not all(33 <= ord(c) <= 126 for c in token):
-        raise HTTPException(400, "Enter a valid GitHub token.")
+        raise HTTPException(422, "Enter a valid GitHub token.")
     if not sealed_setting.wrapping_available():
         raise HTTPException(503, ticket_github_token.MISSING_SECRET_MESSAGE)
     try:

@@ -65,19 +65,21 @@ describe("ticket dispatch GitHub token", () => {
     expect(await screen.findByText(text)).toBeTruthy()
   })
 
-  it("says why a save failed", async () => {
+  it.each([
+    [400, /GitHub rejected this token/],
+    [422, /not a valid token/],
+    [502, /Could not verify the token with GitHub/],
+  ])("says why a save failed on HTTP %i", async (status, text) => {
     vi.spyOn(api, "getTicketGithubToken").mockResolvedValue({ set: true })
     vi.spyOn(api, "saveTicketGithubToken").mockRejectedValue(
-      new Error("API error 502: Bad Gateway")
+      new Error(`API error ${status}: failed`)
     )
     show()
     fireEvent.change(await screen.findByLabelText("Replace GitHub token"), {
-      target: { value: "example-token" },
+      target: { value: "example token" },
     })
     fireEvent.click(screen.getByText("Verify and replace token"))
-    expect(
-      await screen.findByText(/Could not verify the token with GitHub/)
-    ).toBeTruthy()
+    expect(await screen.findByText(text)).toBeTruthy()
     expect(screen.getByText("Set")).toBeTruthy()
   })
 })
