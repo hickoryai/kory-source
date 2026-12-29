@@ -331,7 +331,10 @@ code before a change.
 `scripts/bench_decision_search.py` fills a disposable Postgres database with 130,000
 generated decisions and times wide searches on it: each step, then the count and the
 whole search with four at once, on new topics, on the same ones again, and while saves
-run. Equal digests on two versions mean equal results in the same order.
+run. Equal digests on two versions mean equal results in the same order. The fill also
+builds the indexes that a server builds after startup, and fails if they are not usable. A
+database filled another way needs `mira.registry.live_indexes.build` first. Without them a
+full search with Jev on scans every decision for its first rows, and takes too long.
 
 `tests/test_decision_read_budget.py` holds the budgets on a 20,000-decision
 synthetic corpus: a 12-word search under one second, a ticket-filtered read

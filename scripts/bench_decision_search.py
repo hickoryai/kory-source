@@ -10,8 +10,12 @@ Usage::
 with their index rows and everything a search may follow from a decision to
 people's words: evidence quotes, versions, source revisions, attributions and
 relationships. A benchmark without those links cannot see what reading them costs.
+Last it builds the indexes that a server builds after startup (``live_indexes``) and checks
+them. Without them a full search with Jev on also scans every decision for its first rows,
+which a server stops doing once they are built.
 
-``time`` runs the word ranking of a search for topics of several lengths. It prints
+``time`` runs the word ranking of a search for topics of several lengths. It never builds
+those indexes, but says when they are missing. It prints
 the median and the slowest time of each step, the statements and kilobytes read, a
 digest of the ranked ids, and the machine's load. Run it on two versions to compare:
 equal digests mean equal results in the same order. It then runs four searches at
@@ -256,6 +260,59 @@ def fill(url: str, records: int, workers: int) -> None:
             conn.execute("UPDATE registry_decisions SET search_indexed_at = updated_at")
         conn.execute("VACUUM ANALYZE")
     print(f"wrote {done} decisions in {time.monotonic() - started:.0f}s")
+    build_live_indexes(url)
+
+
+def build_live_indexes(url: str) -> None:
+    """Build what a server builds in the background after startup, and check it."""
+    try:
+        from mira.registry import live_indexes
+    except ImportError:  # an older version, whose servers build none
+        print("live indexes: this version has none")
+        return
+    from mira.registry.db import RegistryDB
+
+    db = RegistryDB(url=url)
+    try:
+        built = live_indexes.build(db)
+    finally:
+        db.close()
+    if built is None:
+        raise SystemExit(
+            "live indexes: not built, because a server holds their lock. Stop every server "
+            "that uses this database, then fill an empty one again."
+        )
+    if missing := missing_live_indexes(url):
+        raise SystemExit(f"live indexes: not usable after the build: {', '.join(missing)}")
+    print(f"live indexes: ready ({', '.join(built) or 'already built'})")
+
+
+def missing_live_indexes(url: str) -> list[str]:
+    """The live indexes and statistics that PostgreSQL cannot use here. Only reads."""
+    try:
+        from mira.registry import live_indexes
+    except ImportError:
+        return []
+    import psycopg
+
+    with psycopg.connect(url, options="-c default_transaction_read_only=on") as conn:
+        missing = [
+            name
+            for name in live_indexes.INDEXES
+            if not conn.execute(
+                "SELECT 1 FROM pg_index WHERE indexrelid = to_regclass(%s) "
+                "AND indisvalid AND indisready",
+                (name,),
+            ).fetchone()
+        ]
+        # This view has a row only once ANALYZE has filled the statistics.
+        if not conn.execute(
+            "SELECT 1 FROM pg_stats_ext_exprs WHERE statistics_schemaname = current_schema() "
+            "AND statistics_name = %s",
+            (live_indexes.STATISTICS,),
+        ).fetchone():
+            missing.append(live_indexes.STATISTICS)
+    return missing
 
 
 class _Meter:
@@ -299,6 +356,8 @@ def measure(url: str, runs: int, reader_name: str, max_kb: int) -> int:
     from mira.registry.db import DecisionSearchTimeout, RegistryDB
     from mira.registry.service import Registry
 
+    if missing := missing_live_indexes(url):
+        print(f"live indexes: MISSING {', '.join(missing)}. A server builds them after startup.")
     registry_policy.install(registry_policy.manifest())
     db = RegistryDB(url=url)
     reg = Registry(db)

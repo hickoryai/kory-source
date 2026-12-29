@@ -1,0 +1,89 @@
+"""The search benchmark's database has the indexes that a running server has."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import ModuleType
+
+import psycopg
+import pytest
+
+from mira.registry import live_indexes
+from tests.server_db import SERVERS, fresh_database
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "bench_decision_search.py"
+INDEX = "registry_decisions_newest"
+RECORDS = 60
+
+
+@pytest.fixture
+def bench(monkeypatch) -> ModuleType:
+    spec = importlib.util.spec_from_file_location("bench_decision_search", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    # Another process could not import the script by this name.
+    monkeypatch.setattr(module, "ProcessPoolExecutor", ThreadPoolExecutor)
+    return module
+
+
+@pytest.fixture
+def url(request) -> Iterator[str]:
+    with fresh_database(request.param) as found:
+        yield found
+
+
+on_postgres = pytest.mark.parametrize("url", [SERVERS[0]], indirect=True)
+
+
+@on_postgres
+def test_a_filled_database_has_usable_live_indexes(bench, url, capsys):
+    bench.fill(url, RECORDS, 1)
+    assert bench.missing_live_indexes(url) == []
+    assert "live indexes: ready" in capsys.readouterr().out
+    with psycopg.connect(url) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM registry_decisions").fetchone() == (RECORDS,)
+        assert conn.execute(
+            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(%s)", (INDEX,)
+        ).fetchone() == (True,)
+
+
+@on_postgres
+def test_a_fill_fails_when_the_build_was_skipped(bench, url):
+    with psycopg.connect(url, autocommit=True) as server:
+        server.execute("SELECT pg_advisory_lock(%s)", (live_indexes.LOCK_KEY,))
+        with pytest.raises(SystemExit, match="a server holds their lock"):
+            bench.fill(url, RECORDS, 1)
+
+
+@on_postgres
+def test_a_fill_fails_when_the_index_is_not_usable(bench, url, monkeypatch):
+    monkeypatch.setattr(live_indexes, "build", lambda db: [])
+    with pytest.raises(SystemExit, match=f"not usable after the build: {INDEX}"):
+        bench.fill(url, RECORDS, 1)
+
+
+@on_postgres
+def test_the_check_before_timing_reports_and_changes_nothing(bench, url):
+    bench.fill(url, RECORDS, 1)
+    with psycopg.connect(url, autocommit=True) as conn:
+        conn.execute(
+            "UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass(%s)", (INDEX,)
+        )
+        assert bench.missing_live_indexes(url) == [INDEX]
+        conn.execute(f"DROP INDEX {INDEX}")
+        conn.execute(f"DROP STATISTICS {live_indexes.STATISTICS}")
+    for _ in range(2):
+        assert bench.missing_live_indexes(url) == [INDEX, live_indexes.STATISTICS]
+
+
+@on_postgres
+def test_an_older_version_without_live_indexes_still_fills(bench, url, monkeypatch, capsys):
+    monkeypatch.delattr("mira.registry.live_indexes")
+    monkeypatch.setitem(sys.modules, "mira.registry.live_indexes", None)
+    bench.fill(url, RECORDS, 1)
+    assert "this version has none" in capsys.readouterr().out
+    assert bench.missing_live_indexes(url) == []

@@ -351,6 +351,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The decision search benchmark has the indexes that a running server has.**
+  `scripts/bench_decision_search.py fill` builds the indexes that a server builds after
+  startup and fails if they are not usable. `time` says when they are missing and never
+  builds them. Without them a full search with Jev on, replayed on that database, scanned
+  every decision for its first rows, so it took longer than on a server.
 - **The five-minute pass over GitHub review checks holds up decision searches far less.**
   For each commit of a pull request it read all of that pull request's review rounds and
   findings again, which kept the interpreter busy for seconds on a day with many pushes.
