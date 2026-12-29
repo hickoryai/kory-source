@@ -227,7 +227,7 @@ issue object that Linear returned from the create, with the fields the tool list
   copy has a wrong Linear id, the import of that key replaces it all the same.
 - It never changes work that already holds the ticket, imported or recorded by hand. The
   answer is that work, with `existing: true`. Only a copy stored this way that no import
-  has replaced takes a newer priority and due date from a later call.
+  has replaced gives way to a newer version of the same issue from a later call.
 - The caller must be a reader in the corpus access policy, and the ticket's team must
   be one of the policy's `linear_teams`.
 - Kory Source does not call Linear for this and needs no Linear key.

@@ -1693,9 +1693,10 @@ def _file_ticket(run: Run, words: list[str]) -> list[Filed]:
         if name not in _FILER_OPTIONS:
             raise Unreadable(f"`file_ticket.py` has no option {arg!r}")
         given[name] = value if has_value else next(args, "")
-    title, file = given.get("--title"), given.get("--description-file")
-    if not file:
-        raise Unreadable("it has no `--description-file`")
+    for name in ("--team", "--project", "--description-file"):
+        if not given.get(name):
+            raise Unreadable(f"it has no `{name}`")
+    title, file = given.get("--title"), given["--description-file"]
     parent = ticket_id(given.get("--parent"))
     if "--parent" in given and not parent:
         raise Unreadable("its `--parent` is not a ticket key such as ENG-123")

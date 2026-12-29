@@ -98,38 +98,42 @@ async def test_a_repeated_write_changes_nothing(reg, fake):  # noqa: F811
     await put(issue)
     before = row(reg, "HAI-1")
     revisions = reg.db.execute("SELECT COUNT(*) FROM registry_source_revisions")
-    again = await put(issue | {"title": "Changed", "updatedAt": "2030-01-01T00:00:00Z"})
-    assert again["structuredContent"]["existing"] is True
-    assert row(reg, "HAI-1") == before and rows(reg) == 1
+    for more in ({}, {"title": "Changed"}, {"title": "Old", "updatedAt": lin.to_iso(T0 - 30)}):
+        again = await put(issue | more)
+        assert again["structuredContent"]["existing"] is True
+        assert row(reg, "HAI-1") == before and rows(reg) == 1
     assert reg.db.execute("SELECT COUNT(*) FROM registry_source_revisions") == revisions
 
 
-async def test_a_filed_copy_takes_a_newer_priority_and_due_date_only(
+async def test_a_newer_version_replaces_a_filed_copy_as_a_whole(
     reg,  # noqa: F811
     fake,  # noqa: F811
     client,  # noqa: F811
     clock,  # noqa: F811
 ):
+    """Its text is never older than it says, and an older call that comes late changes nothing."""
+    await put(node(fake, "HAI-9"))
     issue = node(fake, "HAI-1", priority=2, priorityLabel="High")
     await put(issue)
-    before = row(reg, "HAI-1")
     newer = {"priority": 1, "priorityLabel": "Urgent", "dueDate": "2027-01-15"}
-    # Out of order: a version that is not newer than the copy's changes nothing.
-    await put(issue | newer)
-    assert row(reg, "HAI-1") == before
-    late = lin.to_iso(T0 - 10)
-    done = await put(issue | newer | {"updatedAt": late, "title": "Changed", "description": "No"})
+    newer |= {"description": "New text.", "parent": {"id": "uuid-HAI-9"}}
+    done = await put(issue | newer | {"updatedAt": lin.to_iso(T0 - 10)})
     assert done["structuredContent"]["existing"] is True
-    after = row(reg, "HAI-1")
-    assert (after["priority"], after["priority_label"], after["due_date"]) == (
+    assert done["structuredContent"]["priority"] == 1
+    copy = row(reg, "HAI-1")
+    assert (copy["priority"], copy["priority_label"], copy["due_date"], copy["body"]) == (
         1,
         "Urgent",
         "2027-01-15",
+        "New text.",
     )
-    assert after["source_updated_at"] == T0 - 10
-    changed = {k for k in after if after[k] != before[k]}
-    own = {"priority", "priority_label", "due_date", "source_updated_at", "updated_at"}
-    assert changed <= own and rows(reg) == 1
+    assert (copy["source_updated_at"], copy["sync_status"]) == (T0 - 10, "synced")
+    assert links(reg) == {("hai-9", "hai-1", "parent_of")} and rows(reg) == 2
+    # The same values again, but newer. Then a version from in between.
+    await put(issue | newer | {"updatedAt": lin.to_iso(T0 - 5)})
+    await put(issue | {"updatedAt": lin.to_iso(T0 - 8)})
+    copy = row(reg, "HAI-1")
+    assert (copy["priority"], copy["source_updated_at"]) == (1, T0 - 5)
 
     importer(reg, client, clock).run(apply=True)
     synced = row(reg, "HAI-1")
@@ -169,27 +173,6 @@ async def test_the_sync_corrects_content_that_linear_does_not_hold(
         work = row(reg, key)
         assert (work["title"], work["body"]) == ("Add the report", "Send it.\n\nOn Monday.")
         assert work["source_updated_at"] == T0 - 20
-
-
-async def test_a_copy_of_an_issue_older_than_the_watermark_is_corrected_too(
-    reg,  # noqa: F811
-    fake,  # noqa: F811
-    client,  # noqa: F811
-    clock,  # noqa: F811
-):
-    """The walk starts at the watermark and skips that issue. A full run reads it by its id."""
-    node(fake, "HAI-1")
-    importer(reg, client, clock).run(apply=True)
-    clock.now += 10 * lin.WATERMARK_OVERLAP
-    importer(reg, client, clock).run(apply=True, incremental_only=True)
-    old = node(fake, "HAI-2")
-    await put(old | {"title": "Wrong", "description": "Wrong"})
-    assert row(reg, "HAI-2")["sync_status"] == "synced"
-    importer(reg, client, clock).run(apply=True)
-    work = row(reg, "HAI-2")
-    assert (work["title"], work["body"]) == ("Add the report", "Send it.\n\nOn Monday.")
-    assert work["source_version"] == lin.version(old["updatedAt"])
-    assert reg.pending_link_sources("linear") == []
 
 
 async def test_a_link_to_a_ticket_not_stored_yet_waits_for_the_sync(
@@ -246,6 +229,30 @@ async def test_what_people_record_under_a_wrong_key_stays_there(
     assert (real["source_id"], real["title"], real["goal"]) == ("uuid-HAI-1", "Add the report", "")
     assert (local["source_system"], local["goal"]) == ("", "Ship")
     assert links(reg) == {("hai-999", "eng-5", "blocks")} and rows(reg) == 3
+
+
+async def test_the_same_link_under_both_keys_stays_with_its_evidence(
+    reg,  # noqa: F811
+    fake,  # noqa: F811
+    client,  # noqa: F811
+    clock,  # noqa: F811
+):
+    note = {"title": "Note", "scope": "org"}
+    issue = node(fake, "HAI-1")
+    await put(issue | {"identifier": "HAI-999"})
+    for key in ("HAI-1", "ENG-5"):
+        await reg.put_work({**note, "ticket": key}, AGENT)
+    for source, target in (("hai-999", "eng-5"), ("hai-1", "eng-5")):
+        reg.link_work(source, target, "blocks", AGENT, rp.reader())
+    query = (
+        "SELECT id, source_id, target_id, type, pair_key FROM registry_relationships ORDER BY id"
+    )
+    proof = "SELECT * FROM registry_relationship_evidence ORDER BY 1, 2"
+    before, evidence = reg.db.execute(query), reg.db.execute(proof)
+    assert len(before) == 2
+    importer(reg, client, clock).run(apply=True)
+    assert row(reg, "HAI-1")["source_id"] == "uuid-HAI-1"
+    assert reg.db.execute(query) == before and reg.db.execute(proof) == evidence
 
 
 @pytest.mark.parametrize("winner", ["sync", "filer"])

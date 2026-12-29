@@ -1952,8 +1952,8 @@ class Registry:
 
         Work that already holds the ticket is returned as it is, whether imported or
         recorded by hand: only the sync, which reads Linear itself, may change it. A filer's
-        copy that no import has replaced takes a newer priority and due date, and nothing
-        else. Decisions in the text are left to the sync too, which then replaces this copy.
+        copy that no import has replaced gives way to a newer version of its issue. Decisions
+        in the text are left to the sync too, which then replaces this copy.
         """
         from mira.registry.linear import IMPORT_ACTOR, SOURCE_SYSTEM, filed_issue
 
@@ -1985,15 +1985,18 @@ class Registry:
                 held = self.by_source(SOURCE_SYSTEM, item["source_id"], "work")
                 if held is not None:
                     answer = already(held)
-                    new = {k: item[k] for k in ("priority", "priority_label", "due_date")}
                     if (
                         held["source_version"] != FILED_VERSION
                         or item["source_updated_at"] <= held["source_updated_at"]
-                        or all(held[k] == value for k, value in new.items())
                     ):
                         return answer
-                    held.update(new, source_updated_at=item["source_updated_at"])
+                    # The whole newer issue, so that the copy's text is as new as it says.
+                    held["source_version"] = FILED_VERSION - 1
                     self._write(held)
+                    self._upsert_import(
+                        SOURCE_SYSTEM, item, IMPORT_ACTOR, None, "migration", corpus
+                    )
+                    self._import_links(SOURCE_SYSTEM, item, held, IMPORT_ACTOR)
                     return already(held)
                 held = self._get_direct(key)
                 if held is not None:
@@ -7740,6 +7743,12 @@ class Registry:
         fields = ("goal", "work_scope", "plan")
         own = {name: work[name] for name in fields if work[name]}
         there = self._get_direct(key) or {}
+        # Out of the way of the move, which would fold them into the same links of ``key``.
+        for link_id, source, target, _ in links:
+            self.db.execute(
+                "UPDATE registry_relationships SET source_id = ?, target_id = ? WHERE id = ?",
+                (*(f"{old}#kept" if end == old else end for end in (source, target)), link_id),
+            )
         moved = self._move_work(work, key, system)
         self.db.execute(f"DELETE FROM {_tables.ALIASES} WHERE old_id = ?", (old,))
         moved.update({name: there.get(name) or "" for name in fields})
@@ -8266,14 +8275,10 @@ class Registry:
         return out
 
     def pending_link_sources(self, source_system: str) -> list[str]:
-        """Source ids of work that the import must read again.
-
-        Imported work still waiting on a link target, and a filer's copy that no import
-        has replaced: its issue can be older than what the next walk reads.
-        """
+        """Source ids of imported work still waiting on a link target."""
         rows = self.db.execute(
             "SELECT source_id FROM registry_work WHERE source_system = ? "
-            "AND (sync_status = 'pending_links' OR source_version = ?) ORDER BY source_id",
-            (source_system, FILED_VERSION),
+            "AND sync_status = 'pending_links' ORDER BY source_id",
+            (source_system,),
         )
         return [r[0] for r in rows]

@@ -206,12 +206,13 @@ def file_in_linear(args: argparse.Namespace, body: str) -> tuple[dict, bool]:
     if args.due_date:
         fields["dueDate"] = args.due_date
     try:
-        issue = (linear(CREATE, body, **fields).get("issueCreate") or {}).get("issue")
+        answer = linear(CREATE, body, **fields).get("issueCreate") or {}
+        issue = answer.get("issue") if answer.get("success") else None
         why = "Linear did not return the ticket"
     except Failed as exc:
         why = str(exc)
     if not issue:
-        # The answer can be lost after Linear stored the ticket.
+        # The answer can be lost after Linear stored the ticket, or another run filed it first.
         try:
             issue = filed(issue_id)
         except Failed:
@@ -336,7 +337,7 @@ def main() -> int:
         return 1
     print(f"{'Already filed' if before else 'Filed'} {key} {url}")
     changed = ""
-    if before:
+    if "team" not in issue:  # Found, and not just created with the values asked for.
         try:
             issue, changed = apply_values(issue, args)
         except (Failed, AttributeError, KeyError, TypeError) as exc:

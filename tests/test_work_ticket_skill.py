@@ -48,10 +48,15 @@ elif "FiledIssue" in query or "WholeIssue" in query:
     found = saved["issues"].get(given["id"])
     if found and "FiledIssue" in query:
         found = {name: found.get(name) for name in ("id", "identifier", "url", "priority", "dueDate")}
+    if mode == "race" and not any("issueCreate" in asked[0] for asked in saved["linear"][saved["mark"]:]):
+        found = None
     data = {"issues": {"nodes": [found] if found else []}}
 elif "issueCreate" in query:
     fields = dict({"description": ""}, **given)
-    if mode != "refuse":
+    if mode == "race":
+        state.write_text(json.dumps(saved))
+        sys.exit("the id is taken")
+    if mode not in ("refuse", "unsuccessful"):
         assert fields["id"] not in saved["issues"]
         key = "ENG-%d" % (len(saved["issues"]) + 1)
         saved["issues"][fields["id"]] = {
@@ -60,6 +65,9 @@ elif "issueCreate" in query:
             "priority": fields.get("priority", 0), "dueDate": fields.get("dueDate"),
         }
     data = {"issueCreate": {"success": True, "issue": saved["issues"].get(fields["id"])}}
+    if mode == "unsuccessful":
+        issue = dict(fields, identifier="ENG-1", url="https://linear.app/x", team={"key": "ENG"})
+        data = {"issueCreate": {"success": False, "issue": issue}}
     if mode in ("refuse", "lost"):
         print("no answer", file=sys.stderr)
         code = 1
@@ -113,7 +121,7 @@ class Box:
     def __init__(self, tmp: Path) -> None:
         self.bin, self.state, self.body = tmp / "bin", tmp / "state.json", tmp / "body.md"
         self.bin.mkdir()
-        self.state.write_text(json.dumps({"issues": {}, "linear": [], "kory": []}))
+        self.state.write_text(json.dumps({"issues": {}, "linear": [], "kory": [], "mark": 0}))
         self.body.write_text("Send it.\n\n`$HOME` stays.\n")
         for name, code in (("linear", LINEAR), ("kory", KORY)):
             (self.bin / name).write_text(f"#!{sys.executable}\n{code}")
@@ -129,6 +137,10 @@ class Box:
             text=True,
             check=False,
         )
+
+    def mark(self) -> None:
+        """The next run starts here in the list of requests."""
+        self.state.write_text(json.dumps(self.saved | {"mark": len(self.saved["linear"])}))
 
     @property
     def saved(self) -> dict:
@@ -313,6 +325,22 @@ def test_an_update_whose_answer_is_lost_is_found_again(box):
     again = box.file("--priority", "1", LINEAR_MODE="lost")
     assert again.returncode == 0 and "ENG-1 has the new priority in Linear." in again.stdout
     assert box.saved["kory"][-1]["linear_issue"]["priority"] == 1
+
+
+def test_a_ticket_that_another_run_files_first_gets_the_values_too(box):
+    """Both runs look before either files. The second create is refused as a duplicate."""
+    box.file("--priority", "2")
+    box.mark()
+    done = box.file("--priority", "1", LINEAR_MODE="race")
+    assert done.returncode == 0 and "ENG-1 has the new priority in Linear." in done.stdout
+    assert updates(box) == [{"priority": 1}] and len(box.saved["issues"]) == 1
+    assert box.saved["kory"][-1]["linear_issue"]["priority"] == 1
+
+
+def test_a_create_that_linear_does_not_confirm_is_not_stored(box):
+    done = box.file(LINEAR_MODE="unsuccessful")
+    assert done.returncode == 1 and "Not confirmed as filed" in done.stderr
+    assert box.saved["kory"] == [] and box.saved["issues"] == {}
 
 
 def test_a_rerun_says_when_kory_source_is_behind(box):
