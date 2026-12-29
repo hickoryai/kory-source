@@ -10,7 +10,7 @@ required-decision finding: a Blocker that stays until the change is removed or a
 person's decision covers it (``mira.registry.required_decisions``). Every other
 note, new behavior included, is information and blocks nothing. While the decision
 checks are on (``mira.decision_checks``), every change that contradicts an
-earlier decision, and new behavior nobody asked for, becomes such a finding. It writes
+earlier decision, and each major change nobody asked for, becomes such a finding. It writes
 no registry objects.
 
 The pass never holds a review back. It has a time limit, retries included, and
@@ -519,11 +519,14 @@ def _check_submission(
 
 
 def _check_verdicts(payload: dict[str, Any]) -> None:
-    """Refuse an answer whose rows disagree with its own summary or approvals."""
+    """Refuse an answer whose rows disagree with its own summary or approvals.
+
+    A smaller addition is no finding, so ``decision_changes`` may count it or not.
+    """
     rows = payload["rows"]
-    if payload["decision_changes"] != any(
-        row["verdict"] in _CHANGE_VERDICTS for row in rows
-    ) or any(
+    changes = [row for row in rows if row["verdict"] in _CHANGE_VERDICTS]
+    counted = [row for row in changes if not _is_smaller_addition(row)]
+    if payload["decision_changes"] not in (bool(counted), bool(changes)) or any(
         (row["verdict"] in _UNAPPROVED_VERDICTS and row.get("approval") == "human")
         or (row["verdict"] == "changed-with-approval" and row.get("approval") != "human")
         for row in rows
@@ -1119,8 +1122,9 @@ def format_decisions(payload: Any) -> tuple[str, str]:
     """Python port of ``formatDecisions``. Returns ``(section, findings)``.
 
     Each behavior change prints as one plain-language note. A conflict with an
-    earlier decision prints the decision note. A change nobody asked for prints
-    the new-behavior note. A change a person asked for prints nothing. The
+    earlier decision prints the decision note. A major change nobody asked for
+    prints the new-behavior note. A change a person asked for, and a smaller
+    addition, print nothing. The
     findings are the changes that stop the merge, for a review that posts one body.
     Neither names registry ids or verdicts.
     """
@@ -1215,9 +1219,24 @@ _ADDITION_TITLE = "New behavior nobody asked for"
 _ADDITION_REMEDY = "Remove this behavior, or have a person decide to keep it."
 
 
+def _is_smaller_addition(row: dict[str, Any]) -> bool:
+    return (
+        _one_line(row.get("verdict")) in _NEW_BEHAVIOR_VERDICTS
+        and _one_line(row.get("major_change")) == "none"
+    )
+
+
 def _is_new_behavior(row: dict[str, Any]) -> bool:
-    """A person asked for it, or said yes to it: that is not new behavior."""
-    return row.get("requested") is not True and row.get("approval") != "human"
+    """Whether the row is a major change no person asked for or said yes to.
+
+    A smaller addition (``major_change`` is ``none``) is no finding. A row that
+    names no size still counts, so an incomplete answer cannot hide a major one.
+    """
+    return (
+        row.get("requested") is not True
+        and row.get("approval") != "human"
+        and not _is_smaller_addition(row)
+    )
 
 
 def _addition_stops(row: dict[str, Any]) -> bool:
@@ -1595,8 +1614,8 @@ def _required(
 def required_comments(payload: Any, *, finished: bool = True) -> list[ReviewComment]:
     """One required-decision Blocker per change that breaks a protected rule or a prohibition.
 
-    With the decision checks on, also per change that contradicts a decision and per new
-    behavior nobody asked for. A check that did not finish may not have read the decision
+    With the decision checks on, also per change that contradicts a decision and per major
+    change nobody asked for. A check that did not finish may not have read the decision
     that asks for new behavior, so it reports contradictions only.
 
     Any other change is a note in the Decisions section. Printer text (an older base

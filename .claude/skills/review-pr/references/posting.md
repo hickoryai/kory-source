@@ -40,9 +40,9 @@ Earlier decision: Ada Example, November 24, 2026, in Linear: "engineers can edit
 Who chose this PR's version: the coding agent (Grok 4.7), not a person
 
 ℹ️ New behavior nobody asked for (blocks the merge until settled)
-What this PR adds: A failed save is reported once and the push goes ahead.
+What this PR adds: A new nightly job deletes saved drafts older than 30 days.
 Chosen by: the coding agent (Grok 4.7)
-Closest thing a person asked for: Ada Example, December 1, 2026, a coding session: "never stop a push for this" (https://...)
+Closest thing a person asked for: Ada Example, December 1, 2026, a coding session: "show the date on saved drafts" (https://...)
 
 🛑 Blocker — must fix before merge
 app/editor.py
@@ -58,9 +58,9 @@ Follow the earlier decision, or have a person decide to change it.
 app/save.py
 New behavior nobody asked for
 
-What this PR adds: A failed save is reported once and the push goes ahead.
+What this PR adds: A new nightly job deletes saved drafts older than 30 days.
 Chosen by: the coding agent (Grok 4.7)
-Closest thing a person asked for: Ada Example, December 1, 2026, a coding session: "never stop a push for this" (https://...)
+Closest thing a person asked for: Ada Example, December 1, 2026, a coding session: "show the date on saved drafts" (https://...)
 
 Remove this behavior, or have a person decide to keep it.
 ```

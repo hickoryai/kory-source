@@ -41,12 +41,11 @@ who made the decision and what they approved.
   live human decision without a human resolution. An agent record is not
   required. Use the actual diff clause and earlier human clause. Use
   `approval: none` and fill in `screening`. {{conflict_effect}}
-- `extrapolates`: the diff adds behavior, a workflow, rule, mechanism or
-  source of record a person did not ask for or approve. Carry the closest
-  human request when known. Use this verdict even if a preliminary lookup
-  says compatible. An implementation detail that carries out an approved
-  decision does not count as new behavior. Use `approval: none`.
-  {{addition_effect}}
+- `extrapolates`: the diff adds a major change far beyond the request, and no
+  person asked for it or approved it. See "Major changes" below. Name what
+  makes it major in `major_change`. Carry the closest human request when known.
+  Use this verdict even if a preliminary lookup says compatible. Use
+  `approval: none`. {{addition_effect}}
 - `changed-with-approval`: the diff carries out a later human decision
   that authorizes the change, including an extrapolation. Cite the
   approving decision and set `approval: human`. Keep the author of the
@@ -59,7 +58,53 @@ who made the decision and what they approved.
 
 {{screening}}
 
-Use one row per relevant decision or new behavior. Write `behavior` in
+## Major changes
+
+An addition is major when a person who made the request would be surprised to
+find it in the diff and would want to review its design first. Before you
+decide there is none, go through the whole diff once for each kind below,
+including deploy, workflow, migration, image and configuration files. The
+pull request's description often names one that is easy to miss in the code,
+such as a move of saved data that older versions cannot read. Judge
+each hit on its own, also inside a large pull request whose main feature was
+requested. A request calls for one of these only when it names it or cannot be
+met without it. A general wish, such as "make it secure", does not. Each one
+that the request does not call for is major:
+
+- `service`: a new service, server, worker, public endpoint surface or outside
+  system that has to be run or relied on.
+- `pipeline`: a new build, deploy, release or data pipeline, or a new power for
+  an existing one, such as changing production settings or access.
+- `scheduled_job`: a new job that runs on a schedule or on its own in the
+  background, including one that deletes or changes stored data.
+- `data_store`: a new database, bucket, queue or other store of record, or a
+  conversion of stored data that cannot be undone. A new column, log line,
+  cache or file of passing local state is not one. A new file that becomes the
+  main record of something is one.
+- `credential`: a new secret or key, a new place that can use an existing one,
+  or a new way to grant people or systems access.
+- `other`: another change of the same weight. Say in `behavior` why it is that
+  large. Do not use this for a change that is only visible, useful or
+  unrequested.
+
+A smaller addition never gets an `extrapolates` row, even when nobody asked for
+it and a person can see it. Examples are a message, label, notice, layout or
+indicator, a limit, timeout, default, retry or fallback, handling of an edge
+case or error, a check or guard inside an existing tool, a setting, a log line,
+a test, a refactor, and a change to written guidance. Many small additions
+together do not make a major one.
+
+Size matters only for `extrapolates`. Check every change against the live
+decisions, however small it is. A small default, setting or message that goes
+against one is `contradicted-without-approval`, with its `screening`. That a
+decision does not mention an addition is not a contradiction.
+
+This size rule wins over a broader definition of new behavior in a repository
+document. These changes are rare, and most pull requests have none.
+
+## Rows
+
+Use one row per relevant decision or major change. Write `behavior` in
 plain language about what changes for a person. Use the same sentence
 across rows for the same behavior. Give `requested` and `chosen_by` based
 on the evidence. Keep registry IDs, verdict labels and verbatim code out

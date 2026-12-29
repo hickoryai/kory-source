@@ -1080,7 +1080,7 @@ person asked for. The exceptions are below.
 - `.agents/hooks/kory-source/`: only the guard on the installed files refuses, in both
   positions of the switch. The other hooks write to `notes.jsonl`.
 - `src/mira/registry/review_decisions.py` and both copies of `decisions-summary.mjs`:
-  only a stopping row is a Blocker. New behavior nobody asked for is a note, and a conflict
+  only a stopping row is a Blocker. A major change nobody asked for is a note, a smaller addition is nothing, and a conflict
   that is not real or not large does not print. One line says when a conflict was not screened. `core/attention.py` makes a finding whose
   point is a missing decision a note too. Prompts, rules and skills tell the agent to record
   its assumption and go on.
