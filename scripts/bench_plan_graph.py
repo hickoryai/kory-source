@@ -78,7 +78,7 @@ def _roadmap(keys: list[str], rnd: random.Random) -> dict:
                         "kind": "deliverable",
                         "title": f"Item {n}-{i}",
                         "date": (first + timedelta(days=i * 7)).isoformat(),
-                        "work": rnd.sample(keys, 10),
+                        "work": rnd.sample(keys, min(10, len(keys))),
                     }
                     for i in range(ITEMS // 10)
                 ],
@@ -154,16 +154,14 @@ def _route(reg: Registry):
     return lambda: client.get("/api/registry/plan/graph").raise_for_status()
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("url", nargs="?", default="")
-    parser.add_argument("--tickets", type=int, default=13000)
-    parser.add_argument("--runs", type=int, default=5)
-    parser.add_argument("--explain", action="store_true")
-    args = parser.parse_args()
+def _occupied(db: RegistryDB) -> bool:
+    return any(
+        db.execute(f"SELECT 1 FROM {table} LIMIT 1")  # noqa: S608
+        for table in ("registry_work", "registry_decisions", "map_maps", "roadmap_roadmaps")
+    )
 
-    tmp = tempfile.TemporaryDirectory()
-    db = RegistryDB(url=args.url) if args.url else RegistryDB(path=str(Path(tmp.name) / "r.db"))
+
+def _measure(db: RegistryDB, args: argparse.Namespace) -> None:
     reg = Registry(db, judge=None, clock=lambda: NOW)
     set_registry(reg)
     fill(reg, args.tickets)
@@ -216,8 +214,27 @@ def main() -> int:
             for (line,) in db.execute(f"EXPLAIN (ANALYZE, BUFFERS OFF) {sql}", params):
                 if not line.lstrip().startswith(("Filter:", "Output:")):
                     print("  " + line[:160])
-    db.close()
-    tmp.cleanup()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("url", nargs="?", default="")
+    parser.add_argument("--tickets", type=int, default=13000)
+    parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--explain", action="store_true")
+    args = parser.parse_args()
+    if args.tickets < 1 or args.runs < 1:
+        parser.error("--tickets and --runs must be positive")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = RegistryDB(url=args.url) if args.url else RegistryDB(path=str(Path(tmp) / "r.db"))
+        try:
+            # ``fill`` rewrites every ticket's last move, so it takes no database with data.
+            if _occupied(db):
+                parser.error("the database holds data; give an empty, disposable one")
+            _measure(db, args)
+        finally:
+            db.close()
     return 0
 
 

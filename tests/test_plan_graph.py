@@ -7,7 +7,7 @@ import asyncio
 
 import pytest
 
-from mira.registry import plan_read, roadmap_read, set_registry
+from mira.registry import plan_read, roadmap_inherit, roadmap_read, set_registry
 from mira.registry.access import DENIED, AccessContext
 from mira.registry.db import RegistryDB
 from mira.registry.service import Registry
@@ -140,6 +140,35 @@ def test_an_unreadable_ticket_appears_nowhere_and_in_no_count(reg):
 
     ticket(reg, "LIB-9", "Done", OLD, parent="LIB-100", corpus="private")
     assert read(reg, access=PRIVATE)["left_out"]["total"] == 3
+
+
+def test_several_roadmaps_share_one_ticket_body_scan(reg, monkeypatch):
+    world(reg)
+    load_roadmap(
+        reg,
+        [
+            {
+                "format": "kory-roadmap/1",
+                "roadmap": {"key": "archive", "name": "Archive"},
+                "initiatives": [
+                    {
+                        "key": "stacks",
+                        "name": "Stacks",
+                        "owner": "pat@example.com",
+                        "items": [{"key": "dl-index", "title": "Index", "date": "2031-06-13"}],
+                    }
+                ],
+            }
+        ],
+    )
+    reg.db.execute(
+        "UPDATE registry_work SET body = 'Roadmap-Item: archive/dl-index' WHERE id = 'lib-4'"
+    )
+    scans, scan = [], roadmap_inherit.marked_work
+    monkeypatch.setattr(roadmap_inherit, "marked_work", lambda db: scans.append(1) or scan(db))
+    out = read(reg)
+    assert len(out["roadmaps"]) == 3 and len(scans) == 1
+    assert "archive/dl-index" in by_key(out["tickets"])["LIB-4"]["items"]
 
 
 def test_a_retired_ticket_and_a_suggested_job_are_not_in_the_graph(reg):

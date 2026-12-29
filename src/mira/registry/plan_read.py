@@ -13,9 +13,10 @@ ticket with no known last move is sent. Empty fields are left out of rows.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from functools import cache
 
 from mira.registry import access as _access
-from mira.registry import wording
+from mira.registry import roadmap_inherit, wording
 from mira.registry.access import AccessContext, current_policy
 from mira.registry.db import RegistryDB
 from mira.registry.process_map_read import _LIVE
@@ -167,18 +168,23 @@ def _maps(
     counts: _Counts,
     decisions_of,
 ) -> list[dict]:
+    by_map: dict[str, dict[str, dict]] = {}
+    for r in db.execute(
+        "SELECT map_id, id, node_kind, ext_id, parent_id, title, group_name FROM map_nodes "
+        "ORDER BY group_order, sort_order, ext_id"
+    ):
+        by_map.setdefault(r[0], {})[r[1]] = {
+            "kind": r[2],
+            "ext": r[3],
+            "parent": r[4],
+            "title": r[5],
+            "group": r[6],
+        }
     out = []
     for map_id, key, name in db.execute(
         "SELECT id, map_key, name FROM map_maps ORDER BY name, map_key"
     ):
-        nodes = {
-            r[0]: {"kind": r[1], "ext": r[2], "parent": r[3], "title": r[4], "group": r[5]}
-            for r in db.execute(
-                "SELECT id, node_kind, ext_id, parent_id, title, group_name FROM map_nodes "
-                "WHERE map_id = ? ORDER BY group_order, sort_order, ext_id",
-                [map_id],
-            )
-        }
+        nodes = by_map.get(map_id, {})
         jobs: list[dict] = []
         under: dict[str, set[str]] = {}
         for node in nodes.values():
@@ -220,8 +226,9 @@ def _roadmaps(
 ) -> list[dict]:
     """Each roadmap's initiatives and items. ``held`` is filled: work id -> item refs."""
     out = []
+    marked = cache(lambda: roadmap_inherit.marked_work(db))  # one body scan for all
     for (key,) in db.execute("SELECT roadmap_key FROM roadmap_roadmaps ORDER BY name, roadmap_key"):
-        view = View(db, key, now)
+        view = View(db, key, now, marked)
         rm = view.rm
 
         def jobs(row_id: str, view: View = view) -> list[str]:

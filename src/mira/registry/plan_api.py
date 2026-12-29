@@ -5,10 +5,11 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Request
 
 from mira.registry import plan_read
-from mira.registry.api import WorkPresentedRoute, _access, _actor, _call, _reg
+from mira.registry.api import _access, _actor, _call, _reg
 from mira.registry.wording import viewer_for_user
 
-router = APIRouter(prefix="/api/registry/plan", tags=["planning"], route_class=WorkPresentedRoute)
+# No presenting route class: the read words its own titles, inside its snapshot.
+router = APIRouter(prefix="/api/registry/plan", tags=["planning"])
 
 
 @router.get("/graph")
