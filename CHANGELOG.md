@@ -363,11 +363,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   collection visited every six-word run of private wording, millions of them. They are now
   plain numbers, which it skips. The index also takes about a quarter of the memory. Answers
   do not change.
-- **A `TRUNCATE` of the word index no longer makes a wide decision search time out.** While
-  it waited for the search to end, a side read of the matched words waited behind it, and
-  the search waited for that read until the three-second limit. That side read now gives
-  up at once, and the search does it itself, in the same snapshot. Results and limits do
-  not change.
+- **A running decision search no longer times out when a `TRUNCATE` of the word index
+  begins to wait for it while it reads the details of its matches.** A side read of those
+  details waited behind the `TRUNCATE`, and the search waited for that read until the
+  three-second limit. The side read now gives up at once, and the search does it itself, in
+  the same snapshot. A search that starts while the `TRUNCATE` waits still waits behind it.
 - **A wide decision search on PostgreSQL makes independent reads at the same time.**
   It reads the matched words, and checks that kept answers about hidden words are
   current, on other pooled connections that see its own snapshot (at most four more for a

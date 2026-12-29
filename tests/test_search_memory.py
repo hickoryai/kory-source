@@ -389,18 +389,36 @@ def test_later_batches_of_changed_matches_are_side_reads(reg, monkeypatch):
 @pytest.mark.parametrize("table", [search_words.WORDS, "registry_decisions"])
 @pytest.mark.parametrize("copied", [True, False], ids=["copy", "no copy"])
 def test_later_batches_do_not_wait_behind_a_truncate(reg, monkeypatch, table, copied):
-    """HAI-16825: it waits for the search, which waited for its side read until the deadline."""
+    """It waits for the search, which waited for its side read until the deadline."""
     import psycopg
 
     _copy(reg.db)
     for i in range(1, 26):
         counting._change(reg, f"dec_{i:012x}", body="Release the gauge.")
     monkeypatch.setattr(search_words, "_DETAILS", 10)
-    real, readers = search_words._batch, []
+    real, execute, readers = search_words._batch, RegistryDB.execute, []
+    # Each lock that a side read asked for: its connection, and why it was refused.
+    asked: list[tuple[RegistryDB, str | None]] = []
+    refused = threading.Event()
 
     def batch(db, *args):
+        if not readers:
+            # Else the search could take back every side read before one asks for the lock.
+            assert refused.wait(20), "no side read was refused the lock"
         readers.append(db)
         return real(db, *args)
+
+    def noted(db, sql, params=()):
+        if sql != search_words._LOCK_BESIDE:
+            return execute(db, sql, params)
+        try:
+            rows = execute(db, sql, params)
+        except psycopg.Error as exc:
+            asked.append((db, exc.sqlstate))
+            refused.set()
+            raise
+        asked.append((db, None))
+        return rows
 
     with (
         closing(psycopg.connect(reg.db._url, autocommit=True)) as other,
@@ -445,11 +463,20 @@ def test_later_batches_do_not_wait_behind_a_truncate(reg, monkeypatch, table, co
                 assert time.monotonic() < until
                 time.sleep(0.01)
             monkeypatch.setattr(search_words, "_batch", batch)
-            assert details() == expected
+            monkeypatch.setattr(RegistryDB, "execute", noted)
+            # Its own threads, so that no other search takes one. They end before the snapshot.
+            with ThreadPoolExecutor(2) as threads:
+                monkeypatch.setattr(side_reads, "_pool", threads)
+                monkeypatch.setattr(side_reads, "_free", threading.Semaphore(2))
+                assert details() == expected
+            # Still queued, so it was when the side reads asked.
             assert waiting.is_alive()
         finally:
             other.cancel()
             waiting.join(30)
+            assert not waiting.is_alive()
+    assert asked
+    assert all(db is not reader and why == "55P03" for db, why in asked)
     # Every batch was read once, on the search's own connection and in its snapshot.
     assert len(readers) == (3 if copied else len(range(0, len(ids), 10)))
     assert all(db is reader for db in readers)
