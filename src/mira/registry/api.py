@@ -527,9 +527,8 @@ def session_conflicts(session: str, request: Request) -> dict:
     """Does this session still hold a conflict that blocks push?
 
     A configured push hook calls this, or the MCP tool of the same name,
-    before ``git push`` / ``gh pr create``. Defer lets the session continue
-    editing, but push and PR creation stay blocked until someone answers
-    keep or supersede. Another session's answer does not clear it. See
+    before ``git push`` / ``gh pr create``. Only a protected thing or an explicit
+    prohibition blocks, and any answer settles it. See
     ``docs/registry-conflict-gate.md``.
     """
     return _call(_reg().session_conflicts, session, _access(request))

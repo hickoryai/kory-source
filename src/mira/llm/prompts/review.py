@@ -7,6 +7,7 @@ from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader
 
+from mira import decision_checks
 from mira.auto_review.author_self_review import prepare_author_self_review
 from mira.config import MiraConfig
 from mira.core.context import build_file_context_string
@@ -18,11 +19,14 @@ _TEMPLATE_DIR = Path(__file__).parent / "templates"
 
 
 def _get_template_env() -> Environment:
-    return Environment(
+    env = Environment(
         loader=FileSystemLoader(str(_TEMPLATE_DIR)),
         trim_blocks=True,
         lstrip_blocks=True,
     )
+    env.globals["decision_checks_on"] = decision_checks.on
+    env.globals["when_undecided"] = decision_checks.when_undecided
+    return env
 
 
 def build_review_prompt(

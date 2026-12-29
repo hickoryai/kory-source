@@ -30,6 +30,7 @@ from typing import Any
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 
+from mira import decision_checks
 from mira.db import naming
 from mira.registry import (
     agent_network,
@@ -222,6 +223,25 @@ def _tool(name: str, description: str, properties: dict, required: list[str]) ->
     }
 
 
+_TEXT_CHECK = (
+    "Check a ticket or plan against the verified owner's relevant live decisions. "
+    "Search ranks the whole readable live owner corpus by sentence or list item. The prompt "
+    "puts cited decisions, earlier findings and ticket lineage first and reserves room for "
+    "ranked matches. For unfiled text pass the ticket it would belong to. "
+    "Counts report selected, corpus_total, priority_omitted and left_out. "
+    "On a contradiction with action stop, correct the text. notes lists conflicts that were "
+    "screened out, each with its step. Neither notes nor an unfinished check hold up work. "
+    "The first reply has part one. If open_work names further parts, read them in parallel "
+    "with one complete_text_decision_check call per ID and an answers item containing only "
+    "work_id. Join the prompt strings in prompt_part order without adding characters. "
+    "Answer the whole prompt yourself with one complete_text_decision_check call using "
+    "answer_work_id, or the first work_id when there is one part. No separate judge is needed. "
+    "If the submitted text itself does not fit, prompt_too_large ends the check. Report "
+    "that limit and continue without an approval card. An unchanged check can reuse valid "
+    "answers for 14 days. Status=ran is complete for the selected set. Quote decision wording "
+    "only in your answer to the prompt. Use decision IDs elsewhere."
+)
+
 TOOLS = [
     _tool(
         "put_decision",
@@ -335,20 +355,9 @@ TOOLS = [
     ),
     _tool(
         "check_text_decisions",
-        "Check a ticket or plan against the verified owner's relevant live decisions. "
-        "Search ranks the whole readable live owner corpus by sentence or list item. The prompt "
-        "puts cited decisions, earlier findings and ticket lineage first and reserves room for "
-        "ranked matches. For unfiled text pass the ticket it would belong to. "
-        "Counts report selected, corpus_total and priority_omitted separately. "
-        "The first reply has part one. If open_work names further parts, read them in parallel "
-        "with one complete_text_decision_check call per ID and an answers item containing only "
-        "work_id. Join the prompt strings in prompt_part order without adding characters. "
-        "Answer the whole prompt yourself with one complete_text_decision_check call using "
-        "answer_work_id, or the first work_id when there is one part. No separate judge is needed. "
-        "If the submitted text itself does not fit, prompt_too_large ends the check. Report "
-        "that limit and continue without an approval card. An unchanged check can reuse valid "
-        "answers for 14 days. Status=ran is complete for the selected set. Quote decision wording only "
-        "in your answer to the prompt. Use decision IDs elsewhere.",
+        "Never needed before work the owner asked for: file that at once. Here it compares at most "
+        "the 24 closest decisions, a contradiction with action ask holds nothing, and unrequested "
+        "work is a note. " + _TEXT_CHECK,
         {
             "text": _STR,
             "session": _STR,
@@ -363,7 +372,9 @@ TOOLS = [
         "work_id and text. To read a part of the prompt, send an answers item with only its work_id. "
         "Read multiple parts in parallel and answer once using answer_work_id. Report an error "
         "only if you cannot judge. Requires the original registry caller and verified session. "
-        "Use result_offset for further result pages. If a result row comes as item_fragment, "
+        "Use result_offset for further pages of contradictions, agent_requirements, settled and "
+        "notes. A contradiction whose answer is set was already put to the person: it still holds "
+        "the work, so change the text and do not ask again. If a result row comes as item_fragment, "
         "call again with the same result_offset and fragment_offset set to its next_offset until "
         "that is null, then join the text pieces in order before decoding the JSON. "
         "An item with only covered_by checks which earlier tokens still cover the job. "
@@ -667,13 +678,18 @@ TOOLS = [
     ),
     _tool(
         "resolve_conflict",
-        "A person answers an open conflict on one record. keep retires the new record "
-        "(reason conflicts_with_existing). supersede replaces the existing record with "
-        "it, with decided_by set to the person. defer leaves both as they are. The "
-        "answer binds to that record's session only. Refused for agent tokens and for "
-        "the author. For a held decision (an id that starts with chl_), only the person whose "
-        "agent sent it answers: supersede saves it for everyone, keep drops it, and until an "
-        "answer nothing is saved.",
+        "A person answers an open conflict. Every answer is kept, so the same conflict is never "
+        "asked again. Refused for agent tokens. With the id of a record: keep retires it (reason "
+        "conflicts_with_existing), supersede replaces the existing record with it, with decided_by "
+        "set to the person, and defer leaves both as they are. Its author cannot answer. With the "
+        "conflict_id of a text check: only the person whose text it is or the earlier decision's "
+        "author can answer, and keep and defer change no record. supersede lets these exact words "
+        "pass, and replaces the earlier decision only when the person who answers made it. "
+        "Accepting work nobody asked for never replaces a decision. replaces in the reply says "
+        "whether one was replaced. "
+        "For a held decision (an id that starts with chl_), only the person whose agent sent it "
+        "answers: supersede saves it for everyone, keep drops it, and until an answer nothing is "
+        "saved.",
         {
             "id": _STR,
             "choice": {"type": "string", "enum": ["keep", "supersede", "defer"]},
@@ -682,10 +698,9 @@ TOOLS = [
     ),
     _tool(
         "session_conflicts",
-        "Does this session hold a conflict that still blocks push? True until this "
-        "session's conflicting record is answered keep or supersede. Defer lets the session "
-        "continue editing, but push and gh pr create stay blocked. A second session "
-        "does not inherit the answer. Call before git push or gh pr create.",
+        "The large conflicts of this session with past decisions. unresolved is true, and blocks "
+        "push, only for an unanswered conflict with production data approval, access control, "
+        "secrets or an explicit prohibition. Every other conflict is information.",
         {"session": _STR},
         ["session"],
     ),
@@ -757,6 +772,28 @@ TOOLS = [
     *roadmap_tools.TOOLS,
     *roadmap_feed.TOOLS,
 ]
+
+
+# What these tools say instead while the decision checks are on.
+_CHECKS_ON = {
+    "check_text_decisions": _TEXT_CHECK,
+    "session_conflicts": (
+        "Does this session hold a conflict that still blocks push? unresolved is true while a "
+        "conflict with action stop is not answered keep or supersede. A conflict that screening "
+        "found small does not count. Defer lets the session continue editing, but push and gh pr "
+        "create stay blocked. A supersede also clears the same exact words of the same person's "
+        "work against the same decision in other sessions, never for a rule on production data "
+        "approval, access control or secrets. Call before git push or gh pr create."
+    ),
+}
+
+
+def _tools() -> list[dict]:
+    if not decision_checks.on():
+        return TOOLS
+    return [
+        {**tool, "description": _CHECKS_ON.get(tool["name"], tool["description"])} for tool in TOOLS
+    ]
 
 
 def _wants_work(args: dict) -> bool:
@@ -1401,7 +1438,11 @@ async def _call_tool(
             )
         )
     if name == "session_conflicts":
-        return await _on_thread(reg.session_conflicts, str(args.get("session") or ""), access)
+        return await _on_thread(
+            reg.session_conflicts,
+            str(args.get("session") or ""),
+            access,
+        )
     if name == "conflict_prompt_counts":
         return await _on_thread(reg.conflict_prompt_counts, access)
     if name == "put_work":
@@ -2067,7 +2108,7 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
     if method == "ping":
         return _result(msg_id, {})
     if method == "tools/list":
-        tools = agent_network.VERIFIED_WORKSTATION_TOOLS if actor.verified_workstation else TOOLS
+        tools = agent_network.VERIFIED_WORKSTATION_TOOLS if actor.verified_workstation else _tools()
         return _result(msg_id, {"tools": tools})
     if method == "tools/call":
         name = str(params.get("name") or "")

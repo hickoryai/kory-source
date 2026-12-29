@@ -2,7 +2,7 @@
 
 These steps follow the review prompts of Kory Source.
 
-Do these steps in order on the frozen diff. Print with `posting.md`. A `contradicted-without-approval` row and an `extrapolates` row from `decisions.md` that the printer notes are Blockers. The printer writes both the note and the Blocker, so do not write a second finding for the same change. They survive every drop in this file. Only removing the change or a person's live decision settles one. A `changed-with-approval` row, an `implicitly-superseded` row, a `compatible` row, and an `insufficient-evidence` row are not findings. Do not file one.
+Do these steps in order on the frozen diff. Print with `posting.md`. The printer turns a `contradicted-without-approval` row and an `extrapolates` row into a note, and prints a Blocker for each note that blocks, by the rules in `decisions.md`. Do not write your own finding for the same change, and do not make a Blocker of a note that has none. The printed notes and Blockers survive every drop in this file. Only removing the change or a person's live decision settles a printed Blocker. A `changed-with-approval` row, an `implicitly-superseded` row, a `compatible` row, and an `insufficient-evidence` row are not findings. Do not file one.
 
 ## 1. Choose files
 
@@ -165,7 +165,7 @@ The explanation is an instruction to the agent that will apply the fix. Name the
 
 Quote the changed line exactly. A finding you cannot tie to a changed line is dropped.
 
-When the finding needs a human decision, the first line is `HUMAN ATTENTION:` and the rest names the choice in plain words. A `HUMAN ATTENTION:` finding is for information. It never blocks a merge, whatever its badge. The coding agent applies the owner's recorded rules, fixes what it can, and lists the rest in its report to its user. Never tell anyone to reply to the bot or act in Kory Source. Never use `HUMAN ATTENTION:` about how the reviewer itself sorts or prints decisions or decision rows. A disagreement there is an ordinary finding.
+When the finding needs a human decision, the first line is `HUMAN ATTENTION:` and the rest names the choice in plain words. A `HUMAN ATTENTION:` finding is for information. It never blocks a merge, whatever its badge. The coding agent applies the owner's recorded rules and fixes what it can. For a detail that no decision covers it takes the safest reading, writes it as an assumption in the pull request description and goes on. A code finding never blocks only because a decision is missing. The Decisions section reports new behavior nobody asked for. Never tell anyone to reply to the bot or act in Kory Source. Never use `HUMAN ATTENTION:` about how the reviewer itself sorts or prints decisions or decision rows. A disagreement there is an ordinary finding.
 
 Refer to the reviewer only as Kory Source. The self-review role does not use that name. It uses the author shape in `posting.md`. Do not mention a concern you did not file.
 

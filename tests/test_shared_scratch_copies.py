@@ -49,6 +49,7 @@ class Box:
             "HOME": str(self.temp.parent / "home"),
             "TMPDIR": str(self.temp),
             "KORY_CODE_SESSION_ID": "s-1",
+            "KORY_SOURCE_DECISION_CHECKS": "off",
         }
         done = subprocess.run(
             [sys.executable, str(self.root / ".agents/hooks/kory-source/hook.py"), "PreToolUse"],
@@ -73,7 +74,10 @@ class Box:
             },
             **env,
         )
-        return json.loads(done.stdout)["reason"] if done.stdout else None
+        assert done.returncode == 0  # No call is ever stopped.
+        if not done.stdout:
+            return None
+        return json.loads(done.stdout)["hookSpecificOutput"]["additionalContext"]
 
     def shell(self, command: str, **env: str) -> str | None:
         command = command.replace("@LIB", str(self.other)).replace("@TEMP", str(self.temp))
@@ -243,17 +247,17 @@ URL = "https://git.example.com/acme/lib.git"
         "git archive -o build/a.tar HEAD; bash -c 'tar x -C /tmp/copy' < build/a.tar",
     ],
 )
-def test_refuses_each_way_to_make_a_copy(box, command):
+def test_notes_each_way_to_make_a_copy(box, command):
     reason = box.shell(command)
     assert reason and "put a copy of a repository in" in reason
 
 
-def test_the_refusal_names_the_approved_way(box):
+def test_the_note_names_the_ways_that_keep_the_work(box):
     reason = box.shell(REPORTED)
     assert "$KORY_CODE_RELAY_PORT/api/agent/repository" in reason
     assert '{"repo": "<name>"}' in reason and "X-Kory-Agent-Session" in reason
     assert "implementation_started" in reason and "POST /api/agent/sessions" in reason
-    assert "POST /api/agent/report" in reason and "There is no bypass" in reason
+    assert "POST /api/agent/report" in reason and "never" not in reason
 
 
 @pytest.mark.parametrize(
@@ -614,7 +618,7 @@ def test_applies_only_in_a_kory_code_session(box):
 
 
 @pytest.mark.parametrize("client", CLIENTS)
-def test_every_client_is_refused(box, client):
+def test_every_client_gets_the_note_and_goes_on(box, client):
     command = REPORTED.replace("@LIB", str(box.other))
     copy = _clone(box)
     patch = f"*** Begin Patch\n*** Add File: {copy}/n.py\n+x\n*** End Patch"
@@ -653,5 +657,18 @@ def test_every_client_is_refused(box, client):
         else:
             payload |= {"session_id": "s", "hook_event_name": "PreToolUse"}
         done = box.fire(payload)
-        assert json.loads(done.stdout)["decision"] == "deny"
-        assert done.returncode == (0 if client == "agy" else 2)
+        assert done.returncode == 0 and "decision" not in done.stdout
+        assert "scratch copy" in done.stdout + done.stderr
+
+
+def test_with_the_checks_on_a_scratch_copy_leaves_a_note_too(box):
+    call = {
+        "session_id": "s-1",
+        "hook_event_name": "PreToolUse",
+        "cwd": str(box.root),
+        "tool_name": "Bash",
+        "tool_input": {"command": f"cp -r {box.other}/src /tmp/copy"},
+    }
+    done = box.fire(call, KORY_SOURCE_DECISION_CHECKS="")
+    assert done.returncode == 0 and "decision" not in json.loads(done.stdout)
+    assert "scratch copy" in done.stdout

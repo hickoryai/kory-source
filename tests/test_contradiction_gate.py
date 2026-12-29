@@ -24,6 +24,7 @@ from mira.registry.model import Actor
 from mira.registry.realization import observe_github
 from mira.registry.service import Registry
 from mira.registry.wording import HIDDEN
+from tests.screening_steps import ACCESS_RULE, PROHIBITION
 
 REPO = "hickoryai/hickory-ai"
 PATH = "src/apps/perm.py"
@@ -57,6 +58,7 @@ class SeatLLM:
 
     def __init__(self) -> None:
         self.calls: list[list[dict[str, str]]] = []
+        self.steps = ACCESS_RULE
 
     async def complete(self, messages: list[dict[str, str]], json_mode: bool = True) -> str:
         self.calls.append(messages)
@@ -67,6 +69,7 @@ class SeatLLM:
                     "relation": "narrows",
                     "new_clause": NEW_CLAUSE,
                     "existing_clause": OLD_CLAUSE,
+                    "screening": self.steps,
                 }
             )
         return json.dumps({"relation": "none", "new_clause": "", "existing_clause": ""})
@@ -189,6 +192,9 @@ async def test_replay_quotes_clauses_and_answers_do_not_cross_sessions(
             "relation": "narrows",
             "new_clause": NEW_CLAUSE,
             "existing_clause": OLD_CLAUSE,
+            "screening": ACCESS_RULE,
+            "action": "stop",
+            "step": "access_control",
         }
     ]
     held = gate.session_conflicts("sess-a")
@@ -216,7 +222,7 @@ async def test_replay_quotes_clauses_and_answers_do_not_cross_sessions(
     gate.resolve_conflict(deferred["object"]["id"], "defer", OPERATOR)
     assert gate.get(deferred["object"]["id"])["status"] == "recorded"
     deferred_hold = gate.session_conflicts("sess-c")
-    assert deferred_hold["unresolved"] is True
+    assert deferred_hold["unresolved"] is True  # A rule about access stays enforced.
     assert deferred_hold["conflicts"][0]["answer"] == "defer"
     assert gate.session_conflicts("sess-b")["unresolved"] is True
     view = gate.conflict_views(gate.get(deferred["object"]["id"]))[0]
@@ -295,7 +301,9 @@ async def test_review_without_put_decision_quotes_the_pr_clause(gate: Registry, 
     assert len(seat.calls) == calls
 
 
-async def test_defer_keeps_push_blocked_until_keep_or_supersede(gate: Registry):
+@pytest.mark.parametrize("steps", [PROHIBITION, ACCESS_RULE])
+async def test_defer_leaves_a_stop_in_force(gate: Registry, seat: SeatLLM, steps: dict):
+    seat.steps = steps
     await _approve(gate)
     first = await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
     other = await gate.put_object(_claim("sess-b", NARROW, branch="feat/b"), _agent("agent-b"))

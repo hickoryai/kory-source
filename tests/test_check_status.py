@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
-
-from jinja2 import Environment, FileSystemLoader
 
 from mira.auto_review.poster import render_secondary_review
 from mira.cli import _format_json, _format_text
@@ -34,7 +31,7 @@ from mira.models import (
     WalkthroughFileEntry,
     WalkthroughResult,
 )
-from mira.platforms.handlers import run_pr_command
+from mira.platforms.handlers import _THREAD_REPLY_TEMPLATE, run_pr_command
 from mira.providers.forgejo import ForgejoProvider
 from mira.providers.formatting import format_comment_body, format_key_issues
 from mira.providers.github import GitHubProvider, _async_constant
@@ -105,14 +102,7 @@ def test_other_review_prompts_include_the_same_rule() -> None:
     security = build_security_review_prompt(_files())[0]["content"]
     dependency = build_dependency_review_prompt(_files(), existing_packages=[])[0]["content"]
     conversation = build_conversation_prompt("Why?", "+ line")[0]["content"]
-    env = Environment(
-        loader=FileSystemLoader(
-            str(Path(__file__).resolve().parents[1] / "src/mira/llm/prompts/templates")
-        ),
-        trim_blocks=True,
-        lstrip_blocks=True,
-    )
-    thread = env.get_template("thread_reply.jinja2").render(user_reply="ok", original_suggestion="")
+    thread = _THREAD_REPLY_TEMPLATE.render(user_reply="ok", original_suggestion="")
     for system in (security, dependency, conversation, thread):
         assert _RULE in system
         assert "Do not lower confidence because of them." in system

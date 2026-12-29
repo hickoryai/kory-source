@@ -52,75 +52,31 @@ self-contained mock, iterate on it with the human, and fold the answers into the
 plan. The mock is the human's choice, never a gate. These questions are not the
 handoff and never use its labels.
 
-## Check the plan before the offer
+## No check before the offer
 
-A shared hook refuses a `Create EPIC` offer while the Kory Source check of the exact
-plan text has a finding. Nothing else about the check holds the offer. Check each
-ticket text the same way.
+A plan needs no decision check before `Create EPIC`, and a ticket needs none before
+you file it, unless the start of the session says that the decision checks are switched
+on. That is the default. Then follow [references/plan-check.md](references/plan-check.md)
+first. Either way, a check that is missing, failed or not finished never holds the
+handoff: file what the person picked at once, exactly as they picked it.
 
-1. Write the plan to a Markdown file. Name its full path in the handoff question,
-   so the hook reads the same text the check read.
-2. Call `check_text_decisions` with that text, `kind: "plan"` and `ticket` set to
-   the plan's ticket. Without `ticket` the check cannot finish. Answer its work
-   prompt yourself, as steps 2 to 4 of the next section say. The check needs no
-   separate judge, helper or delegate.
-3. The check is clean only with `status=ran`, `complete=true`, every selected
-   decision compared (`checked` equals a `total` above zero), `chain_trusted=true`, a
-   `scope` that ran, no finding and no further page. `not_run` is unchecked,
-   never a pass.
-4. On a finding, correct the text and check it again. The last resort above is the
-   only reason to ask, and that question does not offer `Create EPIC`.
-5. If the check is missing, cannot run or is not finished, go on. Do not wait and
-   do not ask. Say in one line what was not checked, finish the check when it can
-   run, and correct the plan or ticket if it finds something.
-6. Immediately before the offer, also after a clean check, call
-   `read_text_filing_findings` with
-   `{"texts": [{"text_hash": "<sha256>", "kind": "plan", "ticket": "<ticket>"}]}`.
-   The hash is of the exact text, trimmed and with LF line endings. `ticket` is an
-   empty string when there is none. Add `job_id` only when a check of the text gave
-   one. Make this call also when there was no check. Do the same, with `kind`
-   `ticket`, before each ticket is filed. A finding means step 4. If the read is unavailable, go on.
+Read the recorded decisions while you plan, as the steps above say. Screen a conflict
+before you mention it. Drop it when the two are about different things, the earlier one
+was a one-time pick, both can hold, the same person has a newer decision, or a person
+already answered it. Correct the plan for one that is left. If no correction resolves it
+and it could cost money, access, safety or data, or is hard to undo, name both sides in
+one short line of the plan. The handoff goes on. Leave out a smaller one.
 
-## Check your own plan
+With the decision checks switched off, call `check_text_decisions`
+only when a person asks for that check. In both cases answer its prompt
+yourself, in this session: it needs no separate judge, helper or delegate. With the
+checks off, report what it returns as notes, and say how many decisions were compared.
 
-Do this when you report a plan to a coordinator or an owner instead of asking the
-handoff question, such as at a plan checkpoint.
+## Report a plan
 
-1. Write the exact plan to a Markdown file. Call `check_text_decisions` with that
-   text, `kind: "plan"` and `ticket` set to its ticket.
-2. Read the prompt in `pending_work`, or the private file named by the shared hook.
-   If `open_work` lists more parts, read them in parallel. Make one
-   `complete_text_decision_check` call per ID with `answers: [{"work_id": "<id>"}]`.
-   Join the prompt strings in `prompt_part` order without adding characters.
-   A check that reuses all its answers may return its result immediately.
-3. Answer the entire prompt yourself in this session. Compare the text as written,
-   and report any clash. The same answer covers scope, citations and settlements.
-4. Send the JSON in one `complete_text_decision_check` call, using `answer_work_id`
-   or the first `work_id` when there is one part. If the check ends with
-   `prompt_too_large`, report the size limit without an approval card. Read any
-   further result pages before reporting clean.
-5. Start the report with one of these lines. Give the counts the check returned.
-   - `Plan check: clean, 12 of 12 decisions compared`, only for a check that is
-     clean as step 3 of the section above says.
-   - `Plan check: findings, 12 of 12 decisions compared`
-   - `Plan check: not checked, none compared: <reason>`. Use it when the
-     check cannot run or finish. Having no separate judge is never a reason. Name
-     the real reason. Give the counts instead of `none compared` when some were compared.
-6. Fix a finding and check the new text. List each one that is left: the plan's
-   own clause, then the decision as `[<plain_title>](<url>)` with its
-   `plain_summary`, from `get_live_decisions` with its `ids`. Without a `url`, give
-   the title alone. Never quote `decision_clause` or any other stored wording.
-7. Put the plan last, under the heading `## Plan to approve`, exactly as checked.
-   If the report is too long, shorten the plan and check it again. Do not drop a
-   finding.
-8. Write the request to a file and send it with `curl -d @<file>`, so that the
-   hook can read it.
-
-The hook refuses the report when the line is missing, gives no reason for
-`not checked`, or is not what the check said, and when it cannot read a plan
-report. Correct the report and send it again. It sends a true `findings` or
-`not checked` line, so do not hold a report or the work for an unfinished check.
-Correct the plan if the check finds something later.
+When you report a plan to a coordinator or an owner instead of asking the handoff
+question, put it last, under the heading `## Plan to approve`. Write the request to a
+file and send it with `curl -d @<file>`.
 
 ## Hand off
 

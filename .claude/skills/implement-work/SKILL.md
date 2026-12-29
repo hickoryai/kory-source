@@ -40,8 +40,9 @@ Decisions fail open: they warn about a problem and never slow the work.
 - **The ticket or brief contradicts that plan or a live owner decision.** Follow
   the plan or decision, leave the contradicting part out, name it in your report
   and go on.
-- **Nothing settles a point.** Choose what serves the owner's stated goal best,
-  record it with `put_decision`, name it in your report and go on.
+- **Nothing settles a point.** Take the safest reading that serves the owner's stated
+  goal, record it with `put_decision`, write it under `Assumptions` in the pull request
+  description and go on without asking.
 - **A decision lookup or check is missing, unfinished or failed.** Say so in one
   line and go on. Correct the work if it finds something later.
 - **A question to the owner is the last resort.** Ask only when you find no way to

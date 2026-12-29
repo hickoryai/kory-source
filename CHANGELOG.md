@@ -8,6 +8,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **One switch for all decision checks, on by default.** The server, the shared hooks and the
+  review printer hold work for each real, large conflict that nobody settled: a plan or ticket whose
+  check found one, a plan report without its true `Plan check:` line, Blockers for
+  contradictions and for behavior nobody asked for, and blocked pushes. A small conflict is a
+  note, and a check that is down or did not finish lets the work go on. With `KORY_SOURCE_DECISION_CHECKS=off` they leave
+  notes, except for rules on production data approval, access control or
+  secrets, explicit prohibitions of the exact action, and checks the operator listed in
+  `human_decision_checks`. See `docs/decision-checks-on.md`.
 - **The ticket dispatcher's GitHub token is set in Settings.** An administrator can set
   or replace it there, and it takes effect without a redeploy. It is stored encrypted, like
   the Jev key (migration 054), and never shown. `KORY_SOURCE_TICKET_GITHUB_TOKEN` is used
@@ -46,7 +54,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and `not checked` with a reason is one. A missing, unfinished or failed check no longer holds
   anything: the agent gets a note and goes on. The shared skills tell the agent to correct a
   conflict itself, to choose and record a point no decision covers, and to ask the owner only
-  when no correction works. See `docs/shared-tooling.md`.
+  when no correction works. See `docs/decision-checks-on.md`.
 - **Jev gets up to two places of its own in a conflict check.** With Jev on, the
   background recheck now asks it also when the usual eight candidates are found,
   and judges at most two flagged decisions after them. The eight keep their places
@@ -263,19 +271,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   oldest review's age, and the model calls no worker has picked up. Each
   finished review writes one `review_finished` line with its role, outcome and
   times. See `docs/review-queue-metrics.md`.
-- **A shared hook holds unchecked plans and tickets.** An agent cannot offer
-  `Create EPIC` or file a ticket until Kory Source checked that exact text and
-  found nothing. If the check cannot finish, only the owner's pick on a question
-  that shows the full text lets it through. See `docs/shared-tooling.md`.
-- **Workers check their own plan before they report it.** The `create-plan` skill has
-  the agent compare its plan with the saved decisions, and the report starts with the result. The shared
-  hook refuses a plan report whose result is missing or wrong. It keeps each check prompt in
-  a private file until the check moves on. The check needs no separate judge, helper or
-  delegate. If a repository already has the shared tooling, run
-  `scripts/install_shared_tooling.py` for it again to update its hook and skills.
-  The check now applies a ruling's reason to
-  other features too, which also makes `Create EPIC` and ticket checks stricter. See
-  `docs/shared-tooling.md`.
+- **The agent answers its own plan or ticket check.** The check needs no separate judge,
+  helper or delegate: the agent that wrote the text compares it with the saved decisions, and a
+  clash it reports still blocks while the decision checks are on. If a repository already has the
+  shared tooling, run `scripts/install_shared_tooling.py` for it again to update its hook and
+  skills. See `docs/decision-checks-on.md`.
 - **Review token use is measured.** Each finished review writes one
   `review_usage` line with its tokens, model calls, bytes, resends and lookup
   sizes, and sends the same numbers to Datadog when `MIRA_DATADOG_TRACING` is on.
@@ -293,6 +293,23 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **With the decision checks switched off, they hold up no asked-for work.** Filing a ticket, offering
+  `Create EPIC` and reporting a plan need no check. Of the shared hooks only the guard on the
+  installed files refuses, as before; the others leave a note in `notes.jsonl`. The `Not checked` question, the `Plan check:` line and
+  the refusals that could follow the owner's pick are off. With the checks on, which is the default, only
+  a conflict that a check found holds a text. `check_text_decisions` is an
+  optional report on at most the 24 closest decisions, and says how many it left out.
+  In a review, a detail that no recorded decision covers and behavior nobody asked for are notes
+  that tell the agent to record its assumption and go on, and the review model cannot mark a
+  finding as needing a person's decision. With the checks on, `check_text_decisions` compares
+  every relevant decision that fits its one prompt, both are Blockers, and the model can mark such a finding.
+  Repositories with an older copy of the hooks keep the old behavior until they are updated.
+- **A decision conflict reaches a person only when it is real and large.** Each one is
+  screened first: same subject, lasting rule, both can hold, newer word of the same person,
+  size of the cost. With the checks on, a real, large one holds work and the merge until `keep` or
+  `supersede`; `defer` leaves it in force. With them off, an answer to the same words settles it, also
+  `defer`, and only a rule on production data approval, access control or secrets, or an explicit
+  prohibition of the exact action, stops work or a merge. Migration 055.
 - **The bundled agent CLI is kept in this repository.** `kory` and its resource
   helper are one Linux x86-64 executable from a Kory App release, stored in
   `bundled/kory` with its version, source commit, sizes and checksums. The image
@@ -301,15 +318,6 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   from forks and Dependabot get the full check. The `agent_cli` override and
   `AGENT_CLI_REPO` are removed. An image with the reviewer programs can no longer
   be built for ARM.
-- **Review blocks behavior nobody asked for.** New behavior that no person asked for or
-  approved is now a Blocker, as a contradiction already was. It stays until the behavior is
-  removed or a person's live decision covers it. The notes in the Decisions section no
-  longer say that these changes do not block. A decision check that cannot finish still
-  posts only the contradictions it proved.
-- **A plan report needs its true check result.** The shared hook refuses a worker's plan
-  report when its `Plan check:` line is missing, gives no reason for `not checked`, or
-  differs from what the last check of that text said. It also refuses a plan report it
-  cannot read. A true `findings` or `not checked` line is sent. See `docs/shared-tooling.md`.
 - **A verified workstation and team members can message each other by default.**
   The workstation counts as a team member for the team messaging rule and for
   nothing else, and its owner needs no dashboard account. A member who turned
@@ -432,7 +440,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A plan report cannot claim a check that the hook did not see.** An older kory CLI
   gives its hooks no tool results, and the shared hook then sent any `Plan check:` line.
   It now sends only `not checked` with a reason from such a CLI. The shared skills also
-  say that a contradiction always prints its Blocker, and that a decision that settles a
+  say that an unresolved contradiction prints a Blocker by default, and with the checks off
+  only when it breaks a protected rule or an explicit prohibition. A decision that settles a
   finding goes in the PR summary comment. When more than one finding is kept,
   each further one gets its own PR comment, and `ship-pr` and `finalize-pr` now say so.
 - **One tap on a filing card files the ticket.** The shared hook read everything
@@ -440,8 +449,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   on the owner's decisions below it approved a text nobody would file. Such notes no
   longer matter, and a line `### End of text` lets any other lines follow. A card that
   has the ticket's title only in the `Not checked` line now counts too. A pick still
-  files only text the card showed. See `docs/shared-tooling.md`.
-- **A false "I saved your rule" is held after an interrupted turn.** In Claude
+  files only text the card showed. The new line `### Not checked ticket: <title>` says that all
+  the text below it is the body. A card that repeats the title under the old line is refused,
+  because its pick could approve a shorter text than the one shown. See `docs/decision-checks-on.md`.
+- **A false "I saved your rule" gets a note after an interrupted turn.** In Claude
   Code, a save from a turn the person interrupted no longer supports a claim in
   the next turn. A client that sends no `prompt_id` works as before. See
   `docs/shared-tooling.md`.

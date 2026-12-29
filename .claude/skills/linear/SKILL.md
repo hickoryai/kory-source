@@ -29,20 +29,13 @@ CLI. If a host turned Linear off for this session, do not work around it. Say so
   linear api '{ projects(filter: { state: { eq: "started" } }, first: 60) { nodes { name teams { nodes { key } } } } }'
   ```
 
-- Check the ticket before you file it. Call the Kory Source `check_text_decisions`
-  tool with `kind: "ticket"`, `ticket` set to the ticket it belongs to, and the
-  title, a blank line and the body as `text`. A shared hook refuses
-  `linear issue create`, and a create mutation through `linear api`, only while
-  that check has a finding on that exact text. Then correct the text and check it
-  again. A check that is missing, unfinished or failed does not hold the ticket:
-  file it, finish the check afterwards, and correct the ticket if it finds
-  something. Immediately before you file, also after a clean check, call
-  `read_text_filing_findings` with
-  `{"texts": [{"text_hash": "<sha256>", "kind": "ticket", "ticket": "<ticket>"}]}`.
-  The hash is of that text, trimmed and with LF line endings. `ticket` is an empty
-  string when there is none. Add `job_id` only when a check of the text gave one.
-  Make this call also when there was no check. A finding stops the filing. If the read is unavailable, go on. Put a long body in a file first and pass `--description-file` in a
-  separate command.
+- A ticket a person asked for needs no decision check. File it at once. Put a long
+  body in a file and pass `--description-file`.
+- When the start of the session says that the decision checks are switched on, check the
+  ticket first, as `references/plan-check.md` of the `create-plan` skill says. A shared
+  hook refuses the ticket only while that check has a finding on its exact text. Then
+  correct the text and check it again. A check that is missing, unfinished or failed does
+  not hold the ticket.
 - The CLI reads `LINEAR_API_KEY` from the environment. An agent shell is not
   interactive, so a key exported only in an interactive shell profile is missing.
 - Never put a key or a customer's data in a ticket.

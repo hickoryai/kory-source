@@ -25,6 +25,7 @@ from mira.registry.prompt import (
 from mira.registry.realization import observe_github
 from mira.registry.service import Registry
 from tests import registry_policy as rp
+from tests.screening_steps import LARGE
 
 REPO = "hickoryai/hickory-ai"
 AGENT = Actor("agent", "claude-session-1", "claude-opus-5-5")
@@ -55,15 +56,12 @@ class ScriptedJudge:
         if self.fail:
             raise RuntimeError("seat unavailable")
         if "only admins" in new["body"]:
-            return parse_judgment(
-                json.dumps(
-                    {
-                        "relation": "narrows",
-                        "new_clause": "only admins may edit",
-                        "existing_clause": "engineers may edit",
-                    }
-                )
-            )
+            verdict = {
+                "relation": "narrows",
+                "new_clause": "only admins may edit",
+                "existing_clause": "engineers may edit",
+            }
+            return {**parse_judgment(json.dumps(verdict)), "screening": LARGE}
         return parse_judgment('{"relation": "none", "new_clause": "", "existing_clause": ""}')
 
 
@@ -594,6 +592,9 @@ async def test_narrows_returns_both_clauses_and_none_returns_nothing(reg):
             "relation": "narrows",
             "new_clause": "only admins may edit",
             "existing_clause": "engineers may edit",
+            "screening": LARGE,
+            "action": "ask",
+            "step": "large",
         }
     ]
     rel = reg.relationships(narrows["object"]["id"], direction="out", type="conflicts_with")[0]
@@ -609,7 +610,7 @@ async def test_narrows_returns_both_clauses_and_none_returns_nothing(reg):
     assert unrelated["conflict_check"] == "done"
 
 
-async def test_resolve_conflict_keep_and_supersede(reg):
+async def test_resolve_conflict_keep(reg):
     existing = await approved(reg, branch="feat/old")
     a = (await reg.put_object(claim(body="only admins may edit"), AGENT))["object"]
     with pytest.raises(Forbidden):
@@ -617,7 +618,23 @@ async def test_resolve_conflict_keep_and_supersede(reg):
     kept = reg.resolve_conflict(a["id"], "keep", HUMAN)
     assert (kept["status"], kept["status_reason"]) == ("retired", "conflicts_with_existing")
     assert reg.get(existing["id"])["status"] == "recorded"
+    # Nobody knows whose work this is, so the answer stays with that record.
+    again = await reg.put_object(claim(body="only admins may edit", branch="feat/b"), AGENT)
+    assert [c["action"] for c in again["conflicts"]] == ["ask"]
 
+
+async def test_a_kept_answer_covers_the_same_words_of_the_same_person(reg):
+    await approved(reg, branch="feat/old")
+    agent = Actor("agent", "worker", owner="pat@example.com")
+    a = (await reg.put_object(claim(body="only admins may edit"), agent))["object"]
+    reg.resolve_conflict(a["id"], "keep", HUMAN)
+    again = await reg.put_object(claim(body="only admins may edit", branch="feat/b"), agent)
+    assert again["conflicts"] == []
+    assert again["judgments"][0]["action"] == "note"
+
+
+async def test_resolve_conflict_supersede(reg):
+    existing = await approved(reg, branch="feat/old")
     b = (await reg.put_object(claim(body="only admins may edit", branch="feat/b"), HUMAN))["object"]
     with pytest.raises(Forbidden, match="author"):
         reg.resolve_conflict(b["id"], "supersede", HUMAN)

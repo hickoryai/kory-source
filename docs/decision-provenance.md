@@ -268,7 +268,7 @@ to unrelated requests while a write waits for the database.
 
 `put_decision` stores the decision and returns at once with any completed
 judgments. A caller that needs the verdict reads the decision again (its
-`conflicts` and `conflict_check`) or calls `session_conflicts`, whose
+`conflicts`, which holds only the conflicts worth a person's time, and `conflict_check`) or calls `session_conflicts`, whose
 `pending_checks` lists the session's records still being judged.
 Capacity skips return `capacity_exhausted`, and the server-seat switch returns
 `disabled` when it prevents a check. A skip before the first judgment saves

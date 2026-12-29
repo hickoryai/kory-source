@@ -25,6 +25,7 @@ from mira.registry.provenance import ProvenanceStore, SourceRevision
 from mira.registry.review_gate import attach, finish
 from mira.registry.service import Registry, _candidate_rank
 from tests import registry_policy as rp
+from tests.screening_steps import LARGE
 
 
 @pytest.fixture(autouse=True)
@@ -498,6 +499,7 @@ async def test_review_quotes_a_contradiction_the_agent_never_wrote(tmp_path):
         if "two skills" in synthetic["body"].lower() and "one skill" in cand["body"].lower():
             return {
                 "relation": "reverses",
+                "screening": LARGE,
                 "new_clause": "two skills",
                 "existing_clause": "one skill",
             }

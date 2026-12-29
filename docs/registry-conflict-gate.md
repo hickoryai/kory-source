@@ -12,9 +12,47 @@ person's record. An agent's record never replaces a person's decision on its
 own.
 
 An answer is stored on the new record's session. A second session does not
-inherit it. `defer` lets the session continue editing and leaves the record
-as it is. A merge never resolves a conflict (HAI-12825). Push and PR creation
-stay blocked until someone answers `keep` or `supersede`.
+inherit it. A merge never resolves a conflict (HAI-12825).
+
+## Which conflicts a person sees
+
+By default a push is blocked while `session_conflicts` says `unresolved: true`: for every open
+conflict that is real and large, or that nobody screened. One that the steps below find small or
+about something else is a note. The rest of this section describes
+`KORY_SOURCE_DECISION_CHECKS=off`, where only the conflicts marked **stop** do. See
+[decision-checks-on.md](decision-checks-on.md).
+
+A judge that finds a conflict also answers fixed steps about it, and Kory Source stops at
+the first one that settles it (`registry/screening.py`):
+
+| Step | Result |
+|---|---|
+| The two statements rule on different things | note |
+| A person can follow both | note |
+| The earlier one was a one-time pick, not a lasting rule, and does not prohibit exactly this | note |
+| The same person has a newer decision that asks for this | note, unless the older one is a protected rule or prohibits exactly this. For two records. A text check asks a [follow-up judge](source-questions.md#check-a-ticket-or-plan) instead. Both records stay; a person marks one as replaced with `supersede_decision` |
+| It breaks a rule on production data approval, access control or secrets | **stop** |
+| A person already answered these exact words with `supersede` | note |
+| It does exactly what a person explicitly prohibited | **stop** |
+| A person already answered these exact words | note |
+| It could cost money, access, safety or data, or is hard to undo | ask once, stops nothing |
+| Anything else | note |
+
+Only `stop` holds work. The upgrade queues open conflicts of an earlier release for screening.
+While the checks are on, one that nobody screened yet blocks push. With them off it is a note. A missing
+decision, an unfinished check and an unknown ticket never stop anything. Notes are kept in
+the log and in `registry_conflict_screens`.
+
+An answer holds in every session, for the work of the person it was about. Another person's work
+gets its own question. When nobody knows whose work a record is, the answer holds for that
+record alone. An answer that accepts work nobody asked for settles no contradiction. `supersede`
+on a clause of a text replaces only the answering person's own decision; `replaces` in the
+reply says whether it did. To replace another author's decision for everyone, use
+`supersede_decision`. A question that was answered does not come back for the same
+words. Other words against the same decision are a new question, also on the same ticket. A
+prohibition passes only on `supersede` of those exact words.
+
+A judge's conflict without valid steps still counts, as one that nobody screened.
 
 ## Assumption
 
@@ -74,10 +112,8 @@ final: a Personal decision is not sent to a judge on another person's computer
 A change to another author's area is asked about before it is saved
 (`docs/decision-challenges.md`). It never appears here and never blocks a push.
 
-`unresolved` is the bit the hook blocks on. It stays true after `defer`:
-the conflict remains in the list with `answer` set to `defer`. It becomes
-false only after this session's record is answered `keep` or `supersede`.
-Another session's answer does not clear it.
+`unresolved` is the bit the hook blocks on. It is true only while a conflict whose
+`action` is `stop` is not settled. `keep` and `supersede` clear it, `defer` does not. Another session's answer does not, except a `supersede` to the same words of the same person's work, which never clears a protected rule.
 
 HTTP, same body, dashboard session required by `/api/*` like the other
 registry reads:
@@ -105,14 +141,15 @@ POST /api/registry/objects/{id}/resolve
   is added, and the old one becomes `superseded`. `decided_by` is the person
   who answered.
 - `defer`: the new record stays `recorded` and the session can continue
-  editing. Push and PR creation stay blocked until someone answers `keep`
-  or `supersede`. The conflict stays open for merge.
+  editing. The question does not return. A conflict that stops work still blocks a push.
 
 ## Prompt counter
 
 ```
 GET /api/registry/conflict-prompts
 ```
+
+It counts judge calls. It is not the number of cards a person saw.
 
 MCP tool `conflict_prompt_counts` returns the same object:
 

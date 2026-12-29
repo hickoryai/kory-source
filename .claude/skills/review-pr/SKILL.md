@@ -57,7 +57,7 @@ Follow `references/rubric.md` on the frozen diff. Print one body per pass, using
 
 For gate and self-review, also apply the extra review checks that the repository's instructions name, as `references/rubric.md` says.
 
-The decision notes from `references/decisions.md` stay in the Decisions section. Each is a short plain-language note: a decision note or a new-behavior note. The printer also writes a Blocker for each one. The rubric drops neither. The Blocker stays until the change is removed or a person's live decision covers it. The coding agent asks its user when it wants to keep the change.
+The decision notes from `references/decisions.md` stay in the Decisions section. Each is a short plain-language note: a decision note or a new-behavior note. The printer decides which notes also have a Blocker. Keep both as printed. The rubric drops neither. A printed Blocker stays until the change is removed or a person's live decision covers it, and the coding agent asks its user when it wants to keep that change. A note without a Blocker is information: the coding agent goes on and asks nobody about it.
 
 A `HUMAN ATTENTION:` finding never blocks, whatever its badge. The coding agent applies the owner's recorded rules, fixes what it can, and lists the rest in its report. It never asks a person to reply to the bot.
 

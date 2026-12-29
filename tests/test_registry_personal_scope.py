@@ -637,7 +637,8 @@ def test_a_plan_check_holds_a_plan_against_its_own_authors_personal_decisions_on
         assert oid not in {o["id"] for o in reg.text_check_candidates(OWNER, ctx)}
 
 
-def test_a_finding_against_a_personal_decision_is_read_by_its_owner_only(world):
+def test_a_finding_against_a_personal_decision_is_read_by_its_owner_only(world, monkeypatch):
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
     from mira.registry import text_checks
     from mira.registry.decision_evidence import Evidence
     from tests import test_single_text_check as single
@@ -908,8 +909,10 @@ def test_a_shared_decision_never_shows_a_conflict_with_a_personal_one(world):
     assert reg.get(bot["id"])["realization"] == "merged"
 
 
-def test_answering_a_shared_conflict_says_nothing_of_a_personal_one(world):
+def test_answering_a_shared_conflict_says_nothing_of_a_personal_one(world, monkeypatch):
     """The other side of an open conflict can become Personal after it was found."""
+    # An unscreened conflict stops work only with the checks on, which is the default.
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
     reg = world["reg"]
     first = put(reg, "Weekly digest", AGENT, session="sess-7")["id"]
     rival = put(reg, "Daily digest", session="sess-8")["id"]

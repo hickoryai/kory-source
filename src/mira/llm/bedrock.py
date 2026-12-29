@@ -16,7 +16,7 @@ from tenacity import (
 
 from mira.config import LLMConfig
 from mira.exceptions import LLMError
-from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, SUBMIT_WALKTHROUGH_TOOL
+from mira.llm.tool_schemas import SUBMIT_WALKTHROUGH_TOOL, submit_review_tool
 
 logger = logging.getLogger(__name__)
 
@@ -421,7 +421,7 @@ class BedrockProvider:
 
     async def review(self, messages: list[dict[str, str]]) -> str:
         """Submit a review using tool calling."""
-        return await self.complete_with_tools(messages, tools=[SUBMIT_REVIEW_TOOL])
+        return await self.complete_with_tools(messages, tools=[submit_review_tool()])
 
     async def walkthrough(self, messages: list[dict[str, str]]) -> str:
         """Submit a walkthrough using tool calling."""

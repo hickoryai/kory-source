@@ -18,6 +18,7 @@ from mira.registry.db import RegistryDB
 from mira.registry.decision_evidence import Event, Evidence
 from mira.registry.service import Registry
 from tests import registry_policy as rp
+from tests.screening_steps import LARGE
 from tests.test_author_names import USER, _import, setup  # noqa: F401  (setup is a fixture)
 
 REPO = "example/widget"
@@ -273,7 +274,7 @@ async def test_a_restored_decision_is_checked_against_what_came_meanwhile(reg, m
 
     async def judge(mine: dict, existing: dict) -> dict:
         clauses = {"new_clause": mine["title"], "existing_clause": existing["title"]}
-        return {"relation": "narrows", "confidence": 0.9, **clauses}
+        return {"relation": "narrows", "confidence": 0.9, **clauses, "screening": LARGE}
 
     reg.judge = judge
     woken.clear()
