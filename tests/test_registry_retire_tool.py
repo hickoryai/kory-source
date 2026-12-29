@@ -340,6 +340,8 @@ ONE = f"They said {HIDDEN} today"
             "Not \u2018x\u2019, it\u2019s \u2019bout time",
             f"Not {HIDDEN}, it\u2019s \u2019bout time",
         ),
+        ("They said \u2018stop.\u2019bout the jobs\u2019 today", ONE),
+        ("Not \u2018x\u2019 (\u2019tis so)", f"Not {HIDDEN} (\u2019tis so)"),
         # An escaped mark left open at the end does not undo the passages before it.
         (
             r'Use \"a\" and "b" then \"c',

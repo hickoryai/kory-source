@@ -241,12 +241,15 @@ def _quote_marks(text: str, blocks: Spans) -> list[_Mark]:
         unspaced = bool(_UNSPACED_CHAR.match(before) or _UNSPACED_CHAR.match(after))
         role = _role(char, before, after, unspaced, _is_word(text[run : run + 1]))
         short = char in "'‘’" and bool(_SHORTENED.match(text, at + 1))
-        # An apostrophe before a word ("'bout"), unless the word cannot start with one.
+        # It may be an apostrophe ("'bout"), unless the word after it cannot start with one.
         leading = (
-            char == "’" and _is_word(after) and (not before or before in "([{<" or before.isspace())
+            char == "’"
+            and _is_word(after)
+            and not _is_word(before)
+            and not _UNSPACED_CHAR.match(after)
         )
-        if leading and not _UNSPACED_CHAR.match(after):
-            role = "" if short else "close"
+        if leading and short and (not before or before in "([{<" or before.isspace()):
+            continue
         if not role:
             continue
         while block < len(blocks) and blocks[block][1] <= at:
