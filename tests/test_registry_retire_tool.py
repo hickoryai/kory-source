@@ -163,14 +163,32 @@ async def test_a_reason_never_shows_the_persons_words(reg, value, words):
     assert words not in json.dumps([str(row[0]) for row in labels])
 
 
-async def test_a_reason_without_the_persons_words_is_not_stored(reg):
-    """Nothing shows whether it repeats them, quoted or not, and everyone reads it."""
+@pytest.mark.parametrize(
+    ("reason", "stored"),
+    [
+        ("The team doesn't retry any more", "The team doesn't retry any more"),
+        (f'They said "{WORDS}" today', f"They said {HIDDEN} today"),
+        ("They said \u201cstop\u201d today", f"They said {HIDDEN} today"),
+        ("They said 'drop it' today", f"They said {HIDDEN} today"),
+        ("Asked:\n> stop\nDone", f"Asked:\n{HIDDEN}\nDone"),
+        ("", "retired"),
+    ],
+    ids=["no quote", "long quote", "one word", "single marks", "block quote", "no reason"],
+)
+async def test_a_reason_without_the_persons_words_hides_what_it_quotes(reg, reason, stored):
+    """Everyone reads it, and there are no words of the person to check it against."""
     oid = await decision(reg, "Retry three times", "b1", OWNER_ACTOR)
-    out = await call("retire_decision", {"id": oid, "reason": f"They said {WORDS}"})
+    out = await call("retire_decision", {"id": oid, "reason": reason})
     assert out["isError"] is False
-    assert reg.get(oid)["status_reason"] == "retired"
-    seen = await call("get_live_decisions", {"ids": [oid]}, actor=OTHER)
-    assert oid in json.dumps(seen) and WORDS not in json.dumps(seen)
+    assert reg.get(oid)["status_reason"] == stored
+
+
+async def test_a_reason_typed_on_the_page_keeps_its_quotes(reg):
+    oid = await decision(reg, "Retry three times", "b1", OWNER_ACTOR)
+    page = client(Actor("human", OWNER))
+    sent = page.post(f"/api/registry/objects/{oid}/retire", json={"reason": 'Now "two" retries'})
+    assert sent.status_code == 200, sent.text
+    assert reg.get(oid)["status_reason"] == 'Now "two" retries'
 
 
 @pytest.mark.parametrize("path", ["agent", "page"])

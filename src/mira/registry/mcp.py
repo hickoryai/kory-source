@@ -95,7 +95,7 @@ from mira.registry.save_budget import (
 from mira.registry.search_cursor import decode_cursor as _decode_cursor
 from mira.registry.search_cursor import encode_cursor as _encode_cursor
 from mira.registry.service import compact_work
-from mira.registry.wording import present, viewer_for_actor
+from mira.registry.wording import hide_quoted, present, viewer_for_actor
 from mira.tracing import datadog
 
 logger = logging.getLogger(__name__)
@@ -534,8 +534,8 @@ TOOLS = [
             "reason": {
                 "type": "string",
                 "description": "Optional. Why, in your own words. Everyone who reads the "
-                "decision can read it, so never quote the person. Not stored when the call "
-                "carries no words of the person.",
+                "decision can read it, so never repeat the person's words. Quoted text in it "
+                "is hidden when the call carries no words of the person.",
             },
         },
         ["id"],
@@ -1354,9 +1354,11 @@ async def _call_tool(
             )
         )
     if name == "retire_decision":
-        # Everyone reads the reason. Without the person's words there is nothing to
-        # check it against, so it could repeat them: the default one is stored.
-        reason = str(args.get("reason") or "") if evidence is not None else ""
+        reason = str(args.get("reason") or "")
+        if evidence is None:
+            # Everyone reads the reason, and there are no words of the person to check
+            # it against. So whatever it quotes is hidden.
+            reason = hide_quoted(reason)
         return await _on_thread(
             functools.partial(
                 reg.retire,

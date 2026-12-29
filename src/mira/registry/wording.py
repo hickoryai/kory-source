@@ -194,6 +194,15 @@ def scrub(text: str, hidden: Iterable[str] = (), index: Grams | HandRuns | None 
     return _mask(text, _hidden_spans(text, hidden, index))
 
 
+def hide_quoted(text: str) -> str:
+    """``text`` with every quoted passage replaced by ``HIDDEN``, however short.
+
+    For public text with no known words to compare it to, where ``scrub`` would
+    leave a quotation of fewer than ``MIN_WORDS`` words.
+    """
+    return _QUOTED.sub(HIDDEN, _BLOCKQUOTE.sub(HIDDEN, text))
+
+
 Spans = list[tuple[int, int]]
 
 
