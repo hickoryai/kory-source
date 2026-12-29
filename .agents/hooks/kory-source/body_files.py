@@ -321,11 +321,15 @@ def _moves(command: Command) -> bool:
 def _sent(command: Command, files: list[str]) -> list[str]:
     """The files, with the one that standard input reads in place of ``-``.
 
-    Only a file or a text that the command itself redirects counts. A pipe, the input of a group
-    around it or a copy of another descriptor can send any file.
+    Only one plain redirect on the command itself counts, a file or a text. A pipe, the input of a
+    group around it, or anything with a descriptor can send any file.
     """
-    copied = command.copied_input or "0" in command.onto_file
-    given = UNCLEAR if copied else command.opened.get("0", UNCLEAR)
+    given = UNCLEAR
+    if not any(re.fullmatch(r"\{\w+\}", word) for word in command.words):  # ``{name}<file``
+        if command.inputs == ["<"]:
+            given = command.input or UNCLEAR
+        elif len(command.inputs) == 1 and command.inputs[0] in ("<<", "<<-", "<<<"):
+            given = ""
     return [path for name in files if (path := given if name in _STDIN else name)]
 
 

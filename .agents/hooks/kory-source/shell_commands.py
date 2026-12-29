@@ -107,7 +107,7 @@ class Command:
         self.pipe: object | None = None
         self.opened: dict[str, str] = {}  # Its descriptors that read, each with its file.
         self.input = ""  # The file that its standard input reads, if any.
-        self.copied_input = False  # It copies a descriptor that this command does not open.
+        self.inputs: list[str] = []  # Each redirect that can change what it reads, as written.
         self.fed: Command | None = None  # Holds the input redirect of its group.
         self.onto: Command | None = None  # Holds the output redirects of its group.
         self.conditional: list[_Conditional] = []
@@ -510,6 +510,8 @@ class _Reader:
         found = re.compile(r"&>>|&>|<<<|<<-|<<|<>|<&|>>|>\||>&|<|>").match(self.text, self.at)
         op = found.group() if found else ">"
         number, self.number = self.number, ""
+        if op.startswith("<") or number and not number.strip("0"):
+            self.now.inputs.append(number + op)
         self.at += len(op)
         self.blanks()
         target = self.word() if self.at < len(self.text) else ""
@@ -521,8 +523,6 @@ class _Reader:
             if number in ("", "0"):
                 self.now.source = object()  # Its input is not the pipe before it.
                 self.now.input = file
-        elif op == "<&" and number in ("", "0"):
-            self.now.copied_input = True
         if op in ("<<", "<<-"):
             self.heredocs.append((target, self.now))
         elif op == "<<<":

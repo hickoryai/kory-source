@@ -140,6 +140,7 @@ def test_refuses_a_file_that_other_sessions_can_write(fire, command):
         f"cp notes/body.md {OWN}/body.md && gh pr create -F {OWN}/body.md",
         f"gh pr create -F {OWN}/body.md; mv {OWN}/body.md {OWN}/sent.md",
         "timeout 60 gh pr create --body-file - <<'EOF'\nSee /tmp/body.md\nEOF",
+        "gh pr create --body-file - <<-EOF 2>&1 >/dev/null\n\ttext\n\tEOF",
         f"gh pr create --body-file - < {OWN}/body.md",
         f"coproc gh pr create --body-file {OWN}/body.md",
         f"gh pr create -F {OWN}/body.md | cat",
@@ -218,6 +219,20 @@ def test_accepts_the_sessions_own_text(fire, command):
         "{ gh pr create --body-file - <<< text <&3; } 3< /tmp/body.md",
         "{ gh pr create --body-file - <<< text 0>&3; } 3<> /tmp/body.md",
         f"{{ gh pr create --body-file - <&3; }} 3< /tmp/body.md < {OWN}/body.md",
+        *(
+            f"gh pr create --body-file - {redirects}"
+            for redirects in (
+                f"3< {OWN}/body.md <&3",
+                "<<< text 3< /tmp/body.md <&3",
+                "3< /tmp/body.md <&3 <<< text",
+                "3<<< text 3<&4 <&3",
+                "<<< text 00< /tmp/body.md",
+                "<<< text 00<&3",
+                "<<< text 0>&3",
+                "< <(cat /tmp/body.md)",
+                f"{{fd}}< {OWN}/body.md",
+            )
+        ),
         "{ coproc gh pr create --body-file -; } <<'EOF'\ntext\nEOF",
         f"sudo -R /srv gh pr create -F {OWN}/body.md",
         "sudo -p prompt --user agent gh pr create -F /tmp/body.md",
