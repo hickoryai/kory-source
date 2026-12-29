@@ -1099,26 +1099,33 @@ async def _publish_badges(
     in_bodies: dict[int, list[Any]] = {}
     confirmed = True
     for row in rows:
-        if row.comment_id:
-            try:
+        try:
+            comment_id = row.comment_id
+            if not comment_id and row.review_id:
+                comment_id = await lease.call(
+                    provider.find_review_comment_id(
+                        pr_info, row.review_id, row.finding_key, row.head_sha
+                    )
+                )
+            if comment_id:
                 await lease.call(
                     provider.update_review_comment(
-                        pr_info, row.comment_id, resolved_body(row.body, row.decision_id)
+                        pr_info, comment_id, resolved_body(row.body, row.decision_id)
                     )
                 )
                 store.mark_comment_synced(row.id)
-            except LeaseLost:
-                raise
-            except Exception:
-                logger.warning("could not mark finding %s resolved", row.finding_key, exc_info=True)
-                store.unmark_published(row.id)
-                store.defer_publication(row.id, RETRY_BASE_SECONDS, RETRY_MAX_SECONDS)
-                confirmed = False
-        elif row.review_id:
-            in_bodies.setdefault(row.review_id, []).append(row)
-        else:
-            # A review-API finding has nothing posted to change.
-            store.mark_comment_synced(row.id)
+            elif row.review_id:
+                in_bodies.setdefault(row.review_id, []).append(row)
+            else:
+                # A review-API finding has nothing posted to change.
+                store.mark_comment_synced(row.id)
+        except LeaseLost:
+            raise
+        except Exception:
+            logger.warning("could not mark finding %s resolved", row.finding_key, exc_info=True)
+            store.unmark_published(row.id)
+            store.defer_publication(row.id, RETRY_BASE_SECONDS, RETRY_MAX_SECONDS)
+            confirmed = False
     for review_id, body_rows in in_bodies.items():
         if not await _publish_review_body(store, provider, pr_info, review_id, body_rows, lease):
             confirmed = False

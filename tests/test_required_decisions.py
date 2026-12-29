@@ -400,6 +400,9 @@ class _GitHub:
     async def get_review_body(self, pr_info, review_id) -> str:
         return self.reviews[review_id]
 
+    async def find_review_comment_id(self, pr_info, review_id, finding_key, head_sha):
+        return None
+
     async def update_review(self, pr_info, review_id, body) -> None:
         if "update_review" in self.fail:
             raise RuntimeError("GitHub 502")
@@ -1438,7 +1441,8 @@ async def test_github_same_line_findings_route_citations_to_their_own_threads(
             )
             for index, item in enumerate(comments)
         ]
-        return SimpleNamespace(id=900, get_comments=lambda: reversed(posted))
+        pull.get_single_review_comments.return_value = list(reversed(posted))
+        return SimpleNamespace(id=900)
 
     pull.create_review.side_effect = create_review
     result = _result(_finding(), _finding(title="Owner must rule on the added flag"))
@@ -1501,6 +1505,65 @@ def test_identical_findings_get_distinct_ids_that_survive_finishing() -> None:
     assert len(set(keys)) == 2
     finish_review(result, DIFF)
     assert [c.decision_key for c in result.comments] == keys
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+async def test_citation_recovers_an_inline_finding_saved_without_a_comment_id(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch, duplicate: bool
+) -> None:
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
+    store = AutoReviewStore(db)
+    client = MagicMock()
+    pull = client.get_repo.return_value.get_pull.return_value
+    pull.head.sha = HEAD
+    pull.create_review.return_value = SimpleNamespace(id=900)
+    pull.get_single_review_comments.side_effect = RuntimeError("GitHub unavailable")
+    transport = GitHubProvider(token="test-token")
+    monkeypatch.setattr(transport, "_make_single_post_client", lambda token: client)
+    monkeypatch.setattr(transport, "_make_client", lambda token: client)
+    github = _GitHub()
+
+    async def post_review(pr_info, rendered, **kwargs):
+        ids = await transport.post_review(pr_info, rendered, **kwargs)
+        github.last_review_id = transport.last_review_id
+        return ids
+
+    github.post_review = post_review
+    github.find_review_comment_id = transport.find_review_comment_id
+    github.update_review_comment = transport.update_review_comment
+    await _post(store, github, _result(_finding()))
+    [row] = store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD)
+    assert (row.comment_id, row.review_id) == (0, 900)
+    assert github.statuses == [(HEAD, "failure", "1 blocker(s), 0 warning(s)")]
+
+    pull.get_single_review_comments.side_effect = None
+    pull.get_single_review_comments.return_value = [
+        SimpleNamespace(id=101, body=row.body.replace(HEAD, HEAD_NEXT)),
+        SimpleNamespace(id=100, body=row.body),
+    ]
+    if duplicate:
+        pull.get_single_review_comments.return_value.append(SimpleNamespace(id=102, body=row.body))
+
+    assert await rd.handle_pr_comment(
+        store,
+        github,
+        _pr(),
+        _cite(rd.finding_ref(row.finding_key, HEAD)),
+        llm=_Seat([_approved()]),
+        registry=_Registry(_record()),
+    )
+    pull.get_single_review_comments.assert_called_with(900)
+    if duplicate:
+        pull.get_review_comment.assert_not_called()
+        assert github.statuses[-1] == (HEAD, "failure", "1 blocker(s), 0 warning(s)")
+    else:
+        pull.get_review_comment.assert_called_once_with(100)
+        edit = pull.get_review_comment.return_value.edit
+        edit.assert_called_once()
+        (body,) = edit.call_args.args
+        assert f"{rd.RESOLVED_BADGE} `{DECISION}`" in body
+        assert _BLOCKER_BADGE not in body
+        assert github.statuses[-1] == (HEAD, "success", "No blockers")
 
 
 async def test_a_body_only_finding_is_recorded_and_cited_by_a_pr_comment(
