@@ -1252,8 +1252,9 @@ def _steps(
     loop_members = set()
     loops: list[tuple[int, tuple[int, ...], _Loop]] = []
     counted_boundaries: dict[int, int] = {}
-    # For each break or continue: whether its count is known, and the ends it can jump to.
-    loop_transfers: dict[int, tuple[bool, list[tuple[int, _Loop]]]] = {}
+    # For each break or continue: whether its count is known, the ends it can jump to, and
+    # whether it leaves the loop there.
+    loop_transfers: dict[int, tuple[bool, list[tuple[int, _Loop, bool]]]] = {}
     if budget:
         for index, command in enumerate(commands):
             for end in command.compound_ends:
@@ -1285,12 +1286,15 @@ def _steps(
             around = by_group.get(inner.group)
             if around and inner.words[:1] in (["break"], ["continue"]):
                 count = (inner.words[1:2] or ["1"])[0]
-                known = count.isascii() and count.isdecimal() and len(count) < 10
-                if known:
-                    levels = min(int(count), len(around))
-                    loop_transfers[index] = True, [around[-levels]] if levels else []
+                leaves = inner.words[0] == "break"
+                if count.isascii() and count.isdecimal() and len(count) < 10 and int(count):
+                    ends = [(*around[-min(int(count), len(around))], leaves)]
+                    loop_transfers[index] = True, ends
                 else:
-                    loop_transfers[index] = False, around[::-1]
+                    ends = [(*end, leaves) for end in reversed(around)]
+                    # With a count below 1, bash fails and leaves every loop, also for continue.
+                    ends += [] if leaves else [(*around[0], True)]
+                    loop_transfers[index] = False, ends
     # A replay starts inside the already-entered loop. Enclosing short-circuit
     # operands are tested only on entry to the compound command.
     pending: deque[tuple[int, list[_StepState], int]] = deque([(0, [_StepState(cwd, place)], -1)])
@@ -1405,7 +1409,7 @@ def _steps(
             )
             if budget and index in loop_transfers and not concurrent:
                 known, destinations = loop_transfers[index]
-                for target, loop in destinations:
+                for target, loop, leaves in destinations:
                     jumped = state
                     # A redirect that fails keeps the builtin from running, so the body goes on.
                     if not known or command.redirected:
@@ -1413,8 +1417,11 @@ def _steps(
                         jumped = state.fork()
                         successors.append(jumped)
                     jumped.resume_at = target
-                    jumped.move_status[command.group] = True
-                    if command.words[0] == "break":
+                    if known:
+                        jumped.move_status[command.group] = True
+                    else:
+                        jumped.move_status.pop(command.group, None)
+                    if leaves:
                         jumped.break_loop = loop.branch
         repeat: list[tuple[_Loop, _StepState, _StepState | None]] = []
         next_states = [

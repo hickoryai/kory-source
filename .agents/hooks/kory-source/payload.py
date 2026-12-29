@@ -170,14 +170,19 @@ class Payload:
         return value if isinstance(value, str) else None
 
     @property
-    def call(self) -> str:
-        """What names this one call before and after it runs. Its id, when the client sends one."""
+    def call_id(self) -> str:
+        """The client's own id of this call, or "" when it sends none."""
         call = self.data.get("toolCall")
-        given = _first(self.data, ("tool_use_id", "toolUseId"))
-        given = given or (call.get("id") if isinstance(call, dict) else None)
+        given = _first(self.data, ("tool_use_id", "toolUseId", "tool_call_id", "toolCallId"))
+        return str(given or (call.get("id") if isinstance(call, dict) else None) or "")
+
+    @property
+    def call(self) -> str:
+        """What names this one call before and after it runs. See ``call_id``."""
+        given = self.call_id
         # A client can add the answers to the input of a question that has run.
         said = self.command if self.command is not None or given else json.dumps(self.input)
-        return json.dumps([str(given or ""), self.command_cwd, said])
+        return json.dumps([given, self.command_cwd, said])
 
     @property
     def command_cwd(self) -> str | None:

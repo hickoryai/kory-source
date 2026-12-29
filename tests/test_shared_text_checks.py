@@ -353,6 +353,31 @@ def test_two_calls_of_one_command_keep_their_own_requests(claude):
     assert "ticket 1 of this command" in note(claude.fire("PostToolUse", **calls[0]))
 
 
+def test_two_calls_without_an_id_are_not_mixed_up(claude):
+    """Nothing says which one ended, so the note names neither request."""
+    for name in ("one", "two"):
+        call = claude.post({"title": name, "body": BODY})
+        assert claude.denied(call) is None
+    claude.check(f"two\n\n{BODY}", about={"kind": "ticket"})
+    for _ in range(2):
+        told = note(claude.fire("PostToolUse", **call))
+        assert "sends no id" in told and "'two'" not in told and "'one'" not in told
+
+
+def test_a_refused_call_leaves_no_mark_of_a_fault(claude):
+    checks = (claude.root / HOOK).with_name("text_checks.py")
+    checks.write_text("raise RuntimeError('boom')\n")
+    state = claude.home / ".local/state/kory-source-hooks"
+    call = claude.post({"title": TITLE, "body": BODY})
+    assert claude.denied(call) is None
+    assert len(list(state.glob("*.broken"))) == 1
+    claude.fire("PostToolUse", **call)
+    assert not list(state.glob("*.broken"))
+    removes = call["tool_input"]["command"] + f"; rm {HOOK}"
+    assert claude.denied(claude.shell(removes))
+    assert not list(state.glob("*.broken"))
+
+
 def test_a_scope_only_check_does_not_count_for_a_parent_that_is_not_known(claude):
     claude.check(TICKET, SCOPE_ONLY, about={"ticket": "ENG-1"})
     parent = {"parentId": "0b1c2d3e-0000-4000-8000-000000000000"}

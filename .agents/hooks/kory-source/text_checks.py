@@ -1750,7 +1750,11 @@ def _keep_filing(payload: Payload, texts: list[Filed], hidden: str) -> None:
     rows = [[digest(text), parent] for _, text, parent in texts]
     with _open(payload.session) as session:
         kept = session.setdefault("filings", {})
-        kept[digest(payload.call)] = {"texts": rows, "hidden": bool(hidden)}
+        key, new = digest(payload.call), {"texts": rows, "hidden": bool(hidden)}
+        if not payload.call_id and key in kept and kept[key] != new:
+            # Without an id, nothing says which of two such calls has ended.
+            new = {"texts": [], "hidden": True, "mixed": True}
+        kept[key] = new
         for key in list(kept)[:-_KEPT_FILINGS]:
             del kept[key]  # Commands that never ran.
 
@@ -1760,7 +1764,11 @@ def _filing_note(payload: Payload, cwd: str) -> str | None:
     kept = None
     if payload.session:
         with _open(payload.session) as session:
-            kept = session.get("filings", {}).pop(digest(payload.call), None)
+            pending, key = session.get("filings", {}), digest(payload.call)
+            # A mixed entry stays for the other call. ``_KEPT_FILINGS`` limits how many wait.
+            kept = pending.get(key)
+            if kept and not kept.get("mixed"):
+                del pending[key]
     try:
         texts, hidden = filings(payload.command or "", payload.command_cwd or cwd)
     except Exception:
@@ -1776,6 +1784,8 @@ def _filing_note(payload: Payload, cwd: str) -> str | None:
             for at, (key, parent) in enumerate(kept["texts"], 1)
         ]
         hidden = kept["hidden"] and (hidden or "its file changed since")
+        if kept.get("mixed"):
+            hidden = "the same command ran before with another request, and this client sends no id"
     notes = []
     if hidden:
         notes.append(

@@ -182,7 +182,11 @@ def run(event: str, data: dict, client: str = "") -> int:
             import body_files
 
             reason = body_files.check(payload, str(ROOT))
-        return _deny(payload.client, reason) if reason else 0
+        if not reason:
+            return 0
+        with contextlib.suppress(Exception):
+            _broken_mark(payload).unlink()  # No note follows a call that does not run.
+        return _deny(payload.client, reason)
     import saved_rules
 
     if event == "PostToolUse":

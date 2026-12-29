@@ -1649,6 +1649,10 @@ def test_loop_transfer_records_redirect_in_each_folder(saved_rules, tmp_path, tr
         "else echo x > notes.txt; fi; done; done",
         "for i in 1 2; do if [ $i = 1 ]; then cd ./other; if true; then continue; fi; "
         "else echo x > notes.txt; fi; done",
+        "for i in 1; do for j in 1; do break 0; done; cd ./other; done; echo x > notes.txt",
+        "for i in 1; do for j in 1; do continue 0; done; cd ./other; done; echo x > notes.txt",
+        "for i in 1; do break 0; done || echo x > notes.txt; echo y > last.txt",
+        "for i in 1 2; do continue -1; cd ./other; done || echo x > notes.txt; echo y > last.txt",
         "{ cd ./other; } < ./missing; echo x > notes.txt",
         "{ { cd ./other; } } < ./missing; echo x > notes.txt",
         "true && { cd ./other; } < ./missing; echo x > notes.txt",
@@ -1714,7 +1718,7 @@ def test_nested_loops_are_not_scanned_once_for_each_loop(saved_rules, tmp_path, 
 
 @pytest.mark.parametrize(
     ("count", "folders"),
-    [("0", {"other"}), ("2", {"."}), ("9", {"."}), ("$n", {".", "other"})],
+    [("0", {".", "other"}), ("2", {"."}), ("9", {"."}), ("$n", {".", "other"})],
 )
 def test_a_transfer_goes_to_the_loop_its_count_names(saved_rules, tmp_path, count, folders):
     (tmp_path / "other").mkdir()
