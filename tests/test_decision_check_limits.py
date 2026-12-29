@@ -404,6 +404,21 @@ async def test_a_conflict_already_proved_still_blocks_when_the_check_cannot_fini
     assert conflict.decision_required and conflict.severity == Severity.BLOCKER
 
 
+async def test_a_proved_conflict_still_blocks_when_the_owner_s_answers_come_too_late(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = MagicMock()
+    registry.context_groups.return_value = {"linked": [], "concepts": [], "company": []}
+    registry.get_visible.return_value = None
+    _use(monkeypatch, registry)
+    monkeypatch.setenv(review_decisions.SECONDS_ENV, "2")
+    monkeypatch.setattr(review_decisions, "_apply_owner", lambda *_: time.sleep(3))
+    result = await _check(_Model(rows=[contradiction()]), required=False)
+    assert result.decision_review.outcome == "unchecked"
+    [_code, conflict] = result.comments
+    assert conflict.decision_required and conflict.severity == Severity.BLOCKER
+
+
 def test_the_budget_counts_every_send() -> None:
     budget = SendBudget(10)
     budget.charge("a" * 100)

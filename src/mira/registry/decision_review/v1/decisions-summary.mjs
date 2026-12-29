@@ -102,9 +102,8 @@ function additionStops() {
 function stops(row) {
   const steps = field(row.screening);
   if (!validSteps(steps) && (CHECKS_ON || !knownStop(steps))) return CHECKS_ON;
-  const real =
-    steps.same_subject === true && steps.standing_rule === true && steps.both_hold === false;
-  if (!real) return false;
+  const real = steps.same_subject === true && steps.both_hold === false;
+  if (!real || !(steps.standing_rule || steps.prohibits_exact_action)) return false;
   if (PROTECTED.has(steps.protected)) return true;
   if (row.passed === true) return false;
   return steps.prohibits_exact_action === true || (CHECKS_ON && steps.stakes.length > 0);
@@ -112,11 +111,14 @@ function stops(row) {
 
 // Whether steps that are not complete still show a protected rule or a prohibition. Such a
 // conflict stops the merge whatever it would cost, so `stakes` can be missing.
-// A prohibition stops it whatever kind of rule it is, so then `protected` can be missing too.
+// A prohibition stops it whatever kind of rule it is, so then `protected` and
+// `standing_rule` can be missing too.
 function knownStop(steps) {
-  const real =
-    steps.same_subject === true && steps.standing_rule === true && steps.both_hold === false;
-  return real && (PROTECTED.has(steps.protected) || steps.prohibits_exact_action === true);
+  const known = steps.standing_rule === true && PROTECTED.has(steps.protected);
+  return (
+    steps.same_subject === true && steps.both_hold === false &&
+    (known || steps.prohibits_exact_action === true)
+  );
 }
 
 function validSteps(steps) {
@@ -136,7 +138,8 @@ function screenedOut(row) {
   const steps = field(row.screening);
   if (CHECKS_ON || !validSteps(steps)) return false;
   return (
-    !steps.same_subject || !steps.standing_rule || steps.both_hold ||
+    !steps.same_subject || steps.both_hold ||
+    !(steps.standing_rule || steps.prohibits_exact_action) ||
     (steps.protected === "none" && !steps.prohibits_exact_action && steps.stakes.length === 0)
   );
 }

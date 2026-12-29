@@ -157,6 +157,13 @@ async def test_preserves_long_links_authors_and_quotes_and_blanks_inventions(reg
     [item] = job["pending_work"]
     [returned] = finish(reg, job, [answer | {"work_id": item["work_id"]}])["pending_work"]
     assert "exact quote of the text" in returned["fault"]
+    # A quote of the decision too, or no newer decision could settle the clash.
+    item = item | {"work_id": returned["work_id"]}
+    [returned] = finish(reg, job, [respond(item, {decision: reverse(PLAN, "Invented.")})])[
+        "pending_work"
+    ]
+    assert "existing_clause must be an exact quote of the decision" in returned["fault"]
+    item = item | {"work_id": returned["work_id"]}
     fixed = finish(reg, job, [respond(item, {decision: reverse(PLAN, clause)})])
     [hit] = fixed["decision_check"]["contradictions"]
     assert hit["text_clause"] == PLAN and hit["conflict_id"]

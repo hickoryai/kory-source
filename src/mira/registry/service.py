@@ -3684,7 +3684,7 @@ class Registry:
                 # A link from an earlier release waits for the background recheck. While the
                 # decision checks are off it stops nothing until then.
                 waits = rel["target_id"] not in screened
-                action, step = screened.get(rel["target_id"], ("ask", "not_screened"))
+                action, step = screened.get(rel["target_id"], ("note", "not_screened"))
                 if decision_checks.on() and step not in _screening.SMALL:
                     action = "stop"
                 elif action == "note":

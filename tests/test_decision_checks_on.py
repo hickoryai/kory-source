@@ -170,7 +170,11 @@ async def test_turning_the_checks_off_releases_what_only_they_held(
     assert gate.session_conflicts("sess-a")["unresolved"] is stopped
 
 
-async def test_a_conflict_from_before_the_upgrade_blocks_until_it_is_screened(gate, seat):  # noqa: F811
+async def test_a_conflict_from_before_the_upgrade_blocks_until_it_is_screened(
+    gate,  # noqa: F811
+    seat,  # noqa: F811
+    monkeypatch,
+):
     seat.steps = ACCESS_RULE
     await _approve(gate)
     await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
@@ -179,6 +183,9 @@ async def test_a_conflict_from_before_the_upgrade_blocks_until_it_is_screened(ga
     held = gate.session_conflicts("sess-a")
     assert held["unresolved"] is True
     assert [(c["action"], c["step"]) for c in held["conflicts"]] == [("stop", "not_screened")]
+    monkeypatch.setenv(SWITCH, "off")
+    held = gate.session_conflicts("sess-a")
+    assert (held["unresolved"], held["conflicts"]) == (False, [])
 
 
 @pytest.mark.parametrize("switch", ["on", "off"])
@@ -386,6 +393,10 @@ def test_the_instructions_say_what_blocks(monkeypatch):
         (ACCESS_RULE, "same_subject", False),
         (ACCESS_RULE, "protected", False),
         (PROHIBITION, "protected", True),
+        (PROHIBITION, "standing_rule", True),
+        (ACCESS_RULE, "standing_rule", False),
+        ({**PROHIBITION, "standing_rule": False}, "", True),
+        ({**PROHIBITION, "standing_rule": False}, "stakes", True),
         (LARGE, "stakes", False),
     ],
 )

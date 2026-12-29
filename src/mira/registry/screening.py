@@ -36,7 +36,8 @@ STEPS = """Work through these steps for each conflict and give the answers as "s
 - "both_hold": true when a person could follow both statements at once, so the new one refines
   the existing one or adds to it.
 - "prohibits_exact_action": true only when the existing statement explicitly forbids an action by
-  name and the new statement does that same action.
+  name and the new statement does that same action. A one-time ban counts for what it named.
+  Approving or picking something forbids nothing else.
 - "protected": "production_data" when the existing statement requires approval before production
   data is changed, "access_control" when it limits who may do or see something, "secrets" when it
   protects credentials or keys, and the new statement breaks it. Otherwise "none".
@@ -99,10 +100,11 @@ def settled(steps: dict | None, replaced: bool = False, answer: str = "") -> Out
         return Outcome("note", "not_screened")
     if not steps["same_subject"]:
         return Outcome("note", "other_subject")
-    if not steps["standing_rule"]:
-        return Outcome("note", "one_time_pick")
     if steps["both_hold"]:
         return Outcome("note", "both_hold")
+    # A person can prohibit this exact action once, for one ticket or one change.
+    if not steps["standing_rule"] and not steps["prohibits_exact_action"]:
+        return Outcome("note", "one_time_pick")
     if steps["protected"] != "none":
         return Outcome("stop", cast(str, steps["protected"]))
     if answer == "supersede":

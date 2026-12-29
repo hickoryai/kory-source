@@ -517,11 +517,12 @@ def _verdicts(raw: str, before: dict, *, part: str, batch: dict[str, str]) -> di
         for decision_id, verdict in verdicts.items()
         if verdict["relation"] != "none" and verdict.get("screening") is None
     ]
-    # Without its exact words nobody can answer it.
+    # Without its exact words nobody can answer it, and no newer decision can settle it.
     problems += [
-        f"{decision_id}: new_clause must be an exact quote of the text"
+        f"{decision_id}: {field} must be an exact quote of the {source}"
         for decision_id, verdict in verdicts.items()
-        if verdict["relation"] != "none" and not verdict["new_clause"].strip()
+        for field, source in (("new_clause", "text"), ("existing_clause", "decision"))
+        if verdict["relation"] != "none" and not verdict[field].strip()
     ]
     return {"verdicts": verdicts, **_fault(problems)}
 

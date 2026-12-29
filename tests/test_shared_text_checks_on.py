@@ -8,6 +8,7 @@ programs. The Grok, agy and kory CLI ones follow the shapes in test_shared_tooli
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -628,16 +629,17 @@ QUOTES = (
     'Owner said: "[One tap files a ticket](https://source.example.com/decisions/dec_2)" -> not about this'
 )
 SHOWN = f"### Not checked ticket: {TITLE}\n{BODY}"
+OLD_LINE = f"### Not checked: {TITLE}\n{BODY}"
 
 
 @pytest.mark.parametrize(
     "card",
     [
-        f"Two rules conflict. File it?\n\n{SHOWN}\n\n{QUOTES}",
-        f"Two rules conflict. File it?\n\n{SHOWN}\n{QUOTES}\n",
+        f"Two rules conflict. File it?\n\n{OLD_LINE}\n\n{QUOTES}",
+        f"Two rules conflict. File it?\n\n{OLD_LINE}\n{QUOTES}\n",
         f"Two rules conflict. File it?\n\n{QUOTES}\n\n{SHOWN}",
         f"File it?\n\n{SHOWN}\n\n### End of text\n\n{QUOTES}\n\nOne worker starts on it.",
-        f"File both?\n\n{SHOWN}\n\n{QUOTES}\n\n### Not checked ticket: Other\nMore.",
+        f"File both?\n\n{OLD_LINE}\n\n{QUOTES}\n\n### Not checked ticket: Other\nMore.",
     ],
     ids=["quotes after", "no blank line", "quotes before", "end line", "text after"],
 )
@@ -743,9 +745,17 @@ def test_only_the_owner_s_quotes_at_the_end_can_be_left_out(claude):
 
 
 def test_quotes_that_are_part_of_the_ticket_can_be_filed(claude):
+    whole = {"title": TITLE, "body": f"{BODY}\n\n{QUOTES}"}
     asked = claude.ask(f"File it?\n\n{SHOWN}\n\n{QUOTES}", "Do not file", "File as shown")
+    # A check of the shorter text says nothing about the ticket on this card.
+    claude.check(TICKET)
+    assert claude.denied(asked) is None
     claude.answer(asked, "File as shown")
-    assert claude.flagged(claude.post({"title": TITLE, "body": f"{BODY}\n\n{QUOTES}"})) is None
+    assert claude.flagged(claude.post(whole)) is None
+    # The line says ``ticket``, so all the text below it is the body.
+    [picked] = picks(claude)
+    text = f"{TITLE}\n\n{BODY}\n\n{QUOTES}"
+    assert picked == "ticket:" + hashlib.sha256(text.encode()).hexdigest()
 
 
 def test_an_end_line_that_is_part_of_the_ticket_does_not_end_it(claude):
@@ -1941,7 +1951,7 @@ def test_a_pick_of_a_plan_files_no_ticket_with_the_same_text(claude):
 def test_a_first_line_that_looks_like_a_note_stays(claude):
     """Only notes below the first line can be left out, so a pick never files an empty body."""
     first = QUOTES.splitlines()[0]
-    card = f"### Not checked ticket: {TITLE}\n{QUOTES}"
+    card = f"### Not checked: {TITLE}\n{QUOTES}"
     claude.answer(claude.ask(card, "Do not file", "File as shown"), "File as shown")
     assert claude.flagged(claude.post({"title": TITLE, "body": QUOTES})) is None
     assert claude.flagged(claude.post({"title": TITLE, "body": first})) is None
@@ -1975,6 +1985,16 @@ def test_a_ticket_filed_without_a_session_leaves_a_line_in_the_log(claude):
     assert f"'{TITLE}'" in note(claude.fire("PostToolUse", **call))
     [line] = notes(claude)
     assert "went on not checked: no finished check" in line and TITLE not in line
+
+
+def test_the_log_tells_two_tickets_with_one_title_apart(claude):
+    claude.check(TICKET, SCOPE_ONLY, about={"ticket": "ENG-7"})
+    children = [{"title": TITLE, "body": BODY}, {"title": TITLE, "body": "Else."}]
+    call = claude.post({"parentId": "ENG-7", "children": children})
+    claude.fire("PostToolUse", **call)
+    lines = notes(claude)
+    assert len(lines) == 2 and lines[0].split()[2] != lines[1].split()[2]
+    assert ["only the scope" in line for line in lines] == [True, False]
 
 
 def test_a_pick_of_a_ticket_is_no_pick_of_a_plan_with_the_same_text(claude):
@@ -2031,7 +2051,7 @@ def test_the_refusal_pairs_each_form_of_a_card_with_its_own_parent(claude):
     noted = f'{BODY}\n\nOwner said: "[Do it](https://example.com/d)" -> file it'
     claude.check(f"{TITLE}\n\n{noted}", about={"ticket": "ENG-7"})
     claude.check(TICKET, job="txt_" + "b" * 32, about={"ticket": "ENG-8"})
-    card = f"### Not checked ticket: {TITLE}\n{noted}"
+    card = f"### Not checked: {TITLE}\n{noted}"
     told = claude.denied(claude.ask(card, "Do not file", "File as shown"))
     assert (
         f"{TITLE!r} with the whole body shown for ENG-7 and "

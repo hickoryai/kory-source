@@ -28,8 +28,8 @@ the first one that settles it (`registry/screening.py`):
 | Step | Result |
 |---|---|
 | The two statements rule on different things | note |
-| The earlier one was a one-time pick, not a lasting rule | note |
 | A person can follow both | note |
+| The earlier one was a one-time pick, not a lasting rule, and does not prohibit exactly this | note |
 | The same person has a newer decision that asks for this | note, unless the older one is a protected rule or prohibits exactly this. For two records. A text check asks a [follow-up judge](source-questions.md#check-a-ticket-or-plan) instead. Both records stay; a person marks one as replaced with `supersede_decision` |
 | It breaks a rule on production data approval, access control or secrets | **stop** |
 | A person already answered these exact words with `supersede` | note |

@@ -36,7 +36,8 @@ ONE_TIME = {**LARGE, "standing_rule": False}
 CARDS = [
     ("two features that share a word", {**LARGE, "same_subject": False}, {}, "note"),
     ("an earlier tap that filed one ticket", ONE_TIME, {}, "note"),
-    ("one approved merge read as a rule", {**PROHIBITION, "standing_rule": False}, {}, "note"),
+    ("one approved merge read as a rule", ONE_TIME, {}, "note"),
+    ("a one-time ban on this exact action", {**PROHIBITION, "standing_rule": False}, {}, "stop"),
     ("a detail added to an earlier answer", {**LARGE, "both_hold": True}, {}, "note"),
     ("a person's own newer word", LARGE, {"replaced": True}, "note"),
     ("a person's newer word against a prohibition", PROHIBITION, {"replaced": True}, "stop"),

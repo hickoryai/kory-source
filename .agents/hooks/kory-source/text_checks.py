@@ -759,6 +759,11 @@ class Shown(NamedTuple):
         return "ticket" if self.marked or self.name.casefold() != "plan" else "plan"
 
     @property
+    def exact(self) -> bool:
+        """Whether it is clear where it ends, so that notes on decisions at its end belong to it."""
+        return self.ended or self.marked
+
+    @property
     def unclear(self) -> bool:
         """Whether its first line can be the ticket's title again, or the start of the body."""
         first = self.text.partition("\n")[0].strip()
@@ -804,7 +809,8 @@ def _blocks(field: str) -> list[tuple[str, str, str]]:
     """The name, text and kind of each text ``field`` shows under its own ``Not checked`` line.
 
     Notes on decisions at the end can belong to the text or to the question. The owner saw
-    the text both ways, so it counts with and without them. A ticket counts only with the
+    the text both ways, so it counts with and without them. Under a line that says ``ticket``
+    they are a part of the body. A ticket counts only with the
     title in that line and all the text below it as its body. A text that is unclear about
     its title does not count, and nor does an empty one that its line does not call a ticket.
     """
@@ -814,7 +820,7 @@ def _blocks(field: str) -> list[tuple[str, str, str]]:
         if shown.unclear or not (text or shown.marked):
             continue
         forms = [text]
-        if not shown.ended and (rest := _without_notes(text)) != text:
+        if not shown.exact and (rest := _without_notes(text)) != text:
             forms.append(rest)
         if shown.kind == "ticket":
             forms = [ticket_text(name, form) for form in forms]
@@ -1421,8 +1427,7 @@ def _went_on(payload: Payload, texts: list, plan: bool) -> str | None:
         known = _about(checks, _forms(text) if plan else [text], "plan" if plan else "ticket")
         full = known and all(check.get("scope_only") is True for check in known)
         (compared if full else unchecked).append(name)
-    for name, text, _ in rows:
-        how = "only the scope is missing" if name in compared else "no finished check"
+        how = "only the scope is missing" if full else "no finished check"
         note = f"The {'plan' if plan else 'ticket'} {digest(text)[:12]} went on not checked: {how}."
         with contextlib.suppress(OSError):  # The text may go on without this line.
             log(payload, "text_checks", note)
@@ -1508,7 +1513,7 @@ def _checked_for(payload: Payload, asked: list[Question]) -> str | None:
     found = []
     for ticket in shown:
         texts = {ticket.text: ""}
-        if not ticket.ended:  # Notes on decisions at the end can belong to the card.
+        if not ticket.exact:  # Notes on decisions at the end can belong to the card.
             texts.setdefault(
                 _without_notes(ticket.text), "without the notes on decisions at its end"
             )

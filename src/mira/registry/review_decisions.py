@@ -404,9 +404,8 @@ async def _attach(
         for row in payload["rows"]:
             row.pop("passed", None)  # Only ``_apply_owner`` sets it.
         if reads.context_read:
-            # The pass can end during the lookup, so first keep what no answer can clear.
-            sure = [{**row, "passed": True} for row in payload["rows"]]
-            run.proved = required_comments({**payload, "rows": sure}, finished=False)
+            # The pass can end during the lookup. An answer nobody could read settles nothing.
+            run.proved = required_comments(payload, finished=False)
         try:
             await asyncio.to_thread(_apply_owner, payload, registry, meta)
         except Exception:
@@ -1258,21 +1257,25 @@ def _known_stop(row: dict[str, Any]) -> dict | None:
     """The steps of a row that is not complete and still shows a protected rule or a prohibition.
 
     Such a conflict stops the merge whatever it would cost, so ``stakes`` can be missing. A
-    prohibition stops it whatever kind of rule it is, so then ``protected`` can be missing too.
+    prohibition stops it whatever kind of rule it is, so then ``protected`` and ``standing_rule`` can be missing too.
     """
     given = _field(row.get("screening"))
-    real = (
-        given.get("same_subject") is True
-        and given.get("standing_rule") is True
-        and given.get("both_hold") is False
-    )
+    if given.get("same_subject") is not True or given.get("both_hold") is not False:
+        return None
+    standing = given.get("standing_rule") is True
     known = given.get("protected") in screening.PROTECTED
     prohibits = given.get("prohibits_exact_action") is True
-    if not real or not (known or prohibits):
+    if not (known and standing or prohibits):
         return None
     protected = given["protected"] if known else "none"
     return screening.read(
-        {**given, "protected": protected, "prohibits_exact_action": prohibits, "stakes": []}
+        {
+            **given,
+            "standing_rule": standing,
+            "protected": protected,
+            "prohibits_exact_action": prohibits,
+            "stakes": [],
+        }
     )
 
 

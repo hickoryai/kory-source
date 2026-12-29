@@ -24,7 +24,8 @@ Work through these steps for each conflict and give the answers as "screening":
 - "both_hold": true when a person could follow both statements at once, so the new one refines
   the existing one or adds to it.
 - "prohibits_exact_action": true only when the existing statement explicitly forbids an action by
-  name and the new statement does that same action.
+  name and the new statement does that same action. A one-time ban counts for what it named.
+  Approving or picking something forbids nothing else.
 - "protected": "production_data" when the existing statement requires approval before production
   data is changed, "access_control" when it limits who may do or see something, "secrets" when it
   protects credentials or keys, and the new statement breaks it. Otherwise "none".

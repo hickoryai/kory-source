@@ -103,8 +103,9 @@ is not checked can put it in the question itself, each text under its own line
 ticket's title, and all the text below it is the body. `### Not checked: <title>` also shows a
 ticket. A pick for a plan is none for a ticket with the same text, or the other way round. The
 text may be anywhere in the question. If
-anything else follows it, end it with the line `### End of text`. Only notes on recorded
-decisions, `Owner said: "[<title>](<link>)" -> <reason>`, need no end line: when they are
+anything else follows it, end it with the line `### End of text`, also when only notes on recorded
+decisions follow, `Owner said: "[<title>](<link>)" -> <reason>`. Under `### Not checked ticket: <title>`
+every line up to there is the body. Under the two other lines notes need no end line: when they are
 the last lines under a text, the pick counts for the text with them and without them.
 Inside a code block, none of these lines has a meaning. After the owner's pick of
 `Create EPIC` that exact plan goes on with no note, and after `File as shown` those exact
