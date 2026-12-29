@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { MemoryRouter, useLocation } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import { makePose } from "@/components/plan-zoom/layout"
+import { makePose, SHORTEST_PANEL, stageHeight } from "@/components/plan-zoom/layout"
 import { healthOf, itemPath, itemsOf } from "@/components/plan-zoom/model"
 import { planGraphApi, type PlanGraph, type PlanTicket } from "@/lib/api/plan-graph"
 import { processMapApi } from "@/lib/api/process-map"
@@ -104,8 +104,29 @@ describe("grouping", () => {
   })
 })
 
+describe("a level with very many groups", () => {
+  const processes = Array.from({ length: 150 }, (_, i) => ({ id: `p${i}`, title: `Process ${i}`, left_out: 0 }))
+  const graph = processesGraph({ ...DATA, maps: [{ ...DATA.maps[0]!, processes: [...DATA.maps[0]!.processes, ...processes.slice(2)] }] })
+  const measure = (s: string, size: number) => s.length * size * 0.55
+
+  it.each([[358, true], [1100, false]] as const)("grows the stage at %i px so no panel is crushed", (width, phone) => {
+    const height = stageHeight(graph, "r", width, 700, phone)
+    expect(height).toBeGreaterThan(700)
+    const pose = makePose(graph, "r", width, height, phone, measure)
+    for (const p of pose.panels) expect(p.h).toBeGreaterThanOrEqual(SHORTEST_PANEL)
+  })
+
+  it("never draws bands past a panel that is still too short", () => {
+    for (const p of makePose(graph, "r", 358, 500, true, measure).panels)
+      expect(p.B.hd + p.B.why + p.B.what + p.B.where + p.B.how).toBeLessThanOrEqual(Math.max(p.h, 0) + 0.01)
+  })
+})
+
 const WORK = {
-  work: { id: "w2", title: "Buy rye flour", body: "Order two sacks of rye.", description_field: "body" },
+  work: {
+    id: "w2", title: "Buy rye flour", body: "Order two sacks of rye.", description_field: "body",
+    source_system: "linear", source_url: "https://linear.app/example/issue/BK-2",
+  },
   decisions: [{ id: "dec_example", title: "Buy rye from one mill" }],
 } as unknown as WorkView
 
@@ -228,6 +249,64 @@ describe("the Processes view", () => {
     fireEvent.pointerUp(canvas, tap)
     fireEvent.click(await screen.findByRole("button", { name: "1 decision" }))
     expect(screen.getByRole("link", { name: /Decision 1 on BK-2/ }).getAttribute("href")).toBe("/decisions/dec_example")
+  })
+
+  it("drops the pick when a wheel zooms to another level", async () => {
+    await mount()
+    await press("ArrowRight")
+    const canvas = screen.getByRole("application")
+    act(() => { fireEvent.wheel(canvas, { deltaY: -160, clientX: 100, clientY: 40 }) })
+    expect(trail()).toEqual(["ViewProcesses", "ProcessBaking"])
+    expect(screen.queryByRole("button", { name: "Clear" })).toBeNull()
+    await press("Enter")
+    expect(trail()).toHaveLength(3)
+  })
+
+  it("moves by row, page and to either end", async () => {
+    await mount()
+    const spoken = () => screen.getByRole("status").textContent
+    await press("End")
+    expect(spoken()).toContain("No Place Yet")
+    await press("Home")
+    expect(spoken()).toContain("Baking")
+    await press("PageDown")
+    expect(spoken()).toContain("No Place Yet")
+    await press("PageUp")
+    expect(spoken()).toContain("Baking")
+  })
+
+  it("gives the picked group's lists real buttons, and returns focus to them", async () => {
+    await mount()
+    await press("ArrowRight")
+    const lists = screen.getByRole("group", { name: "Lists for Baking" })
+    expect(within(lists).getAllByRole("button").map((b) => b.textContent)).toEqual(["Why (1)", "Pull Requests (1)", "Decisions (1)"])
+    const why = within(lists).getByRole("button", { name: "Why (1)" })
+    why.focus()
+    fireEvent.click(why)
+    fireEvent.click(await screen.findByRole("button", { name: "▢ Rye loaf on sale · 1" }))
+    expect(screen.getByRole("button", { name: "BK-2 · Buy rye flour" })).toBeTruthy()
+  })
+
+  it("links the ticket to its source and keeps focus on the canvas as it travels", async () => {
+    await mount()
+    await press("ArrowRight")
+    for (let i = 0; i < 3; i++) await press("Enter")
+    await press("ArrowRight")
+    await press("Enter")
+    const linear = await screen.findByRole("link", { name: /Open In Linear/ })
+    expect(linear.getAttribute("href")).toBe("https://linear.app/example/issue/BK-2")
+    const canvas = screen.getByRole("application")
+    linear.focus()
+    act(() => { fireEvent.wheel(linear, { deltaY: 160 }) })
+    expect(trail().at(-1)).toContain("Ticket")
+    act(() => { fireEvent.wheel(linear, { deltaY: 160, ctrlKey: true }) })
+    expect(trail().at(-1)).toBe("EpicAutumn menu")
+    await press("ArrowRight")
+    await press("Enter")
+    const job = await screen.findByRole("button", { name: "Mix the dough" })
+    job.focus()
+    fireEvent.click(job)
+    expect(document.activeElement).toBe(canvas)
   })
 
   it("says so when there is no map", async () => {

@@ -30,6 +30,11 @@
   outline-offset: 2px;
 }
 
+/* A pinch over an item's page zooms the canvas, not the browser. */
+.plan-zoom [data-zoom-item] {
+  touch-action: pan-y;
+}
+
 .plan-zoom canvas.pz-leap {
   animation: pz-leap 0.4s ease-out;
 }

@@ -1,6 +1,6 @@
 /** Zoom state, motion and input. Holds no React; the component listens for changes. */
 import { Painter, readPalette } from "./draw"
-import { bundles, chipTarget, clamp, makePose, panelTop, related, type Box, type Chip, type Panel, type Point, type Pose } from "./layout"
+import { bundles, chipTarget, clamp, makePose, panelTop, stageHeight, related, type Box, type Chip, type Panel, type Point, type Pose } from "./layout"
 import { itemId, itemKeyOf, itemPath, pathTo } from "./model"
 import type { ZoomGraph } from "./types"
 
@@ -35,6 +35,8 @@ const lerp = (a: number, b: number, u: number) => a + (b - a) * u
 const reducedMotion = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches
 /** Without a measured width (a hidden tab, a test) the canvas lays out at this. */
 const FALLBACK_WIDTH = 960
+const STEP_KEYS = ["ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp", "PageDown", "PageUp", "Home", "End"]
+const PAGE_ROWS = 10
 
 export class ZoomController {
   private graph: ZoomGraph
@@ -54,6 +56,8 @@ export class ZoomController {
   private pinch: { d: number; dir: number } | null = null
   private wheelTimer: ReturnType<typeof setTimeout> | undefined
   private stepped = 0
+  /** The stage is taller than the window asks, to fit a level with many groups. */
+  private grown = false
 
   private canvas: HTMLCanvasElement
   private stage: HTMLElement
@@ -102,10 +106,12 @@ export class ZoomController {
     const focus = this.graph.nodes.get(this.path[this.canvasLevel]!)!
     const cards = focus.children.length || 1
     const top = this.stage.getBoundingClientRect().top
-    const H = this.phone
+    const base = this.phone
       ? Math.round(clamp(Math.ceil(cards / 3) * 92 + 170, 460, 1100))
       : Math.round(clamp(window.innerHeight - top - 130, 520, 900))
     const W = Math.floor(this.stage.clientWidth) || FALLBACK_WIDTH
+    const H = stageHeight(this.graph, focus.id, W, base, this.phone)
+    this.grown = H > base
     if (W !== this.W || H !== this.H) {
       this.W = W
       this.H = H
@@ -178,7 +184,8 @@ export class ZoomController {
 
   private arrived() {
     if (this.depth === this.level) this.path.length = this.level + 1
-    if (this.phone) this.resize()
+    const focus = this.path[this.canvasLevel]!
+    if (this.phone || this.grown || stageHeight(this.graph, focus, this.W, this.H, this.phone) > this.H) this.resize()
     else this.emit()
   }
 
@@ -210,7 +217,13 @@ export class ZoomController {
   }
 
   out() {
-    if (this.level > 0) this.go(this.level - 1)
+    if (this.level === 0) return
+    this.selected = null
+    this.go(this.level - 1)
+  }
+
+  private get atItem() {
+    return itemKeyOf(this.path[this.level]!) !== null
   }
 
   private hitBox(P: Pose, x: number, y: number, slack = 0): Box | null {
@@ -304,8 +317,8 @@ export class ZoomController {
     this.emit()
   }
 
-  /** Arrow keys walk the groups, or the items at the last level. */
-  private step(by: number) {
+  /** The keys walk the groups, or the items at the last level. */
+  private step(key: string) {
     const P = this.pose(this.canvasLevel)
     const leaf = !this.graph.nodes.get(P.focus)!.children.length
     const hits: Hit[] = leaf
@@ -313,7 +326,21 @@ export class ZoomController {
       : P.panels.map((p) => ({ id: p.id, at: panelTop(p), panel: p }))
     if (!hits.length) return
     const i = hits.findIndex((h) => h.id === this.selected?.id)
-    const hit = hits[i < 0 ? 0 : clamp(i + by, 0, hits.length - 1)]!
+    // Items in the first row, or panels in it: how far Up and Down move.
+    const row = hits.filter((h) => Math.abs(h.at[1] - hits[0]!.at[1]) < 1).length
+    const page = row * PAGE_ROWS
+    const to: Record<string, number> = {
+      ArrowRight: i + 1,
+      ArrowLeft: i - 1,
+      ArrowDown: i + row,
+      ArrowUp: i - row,
+      PageDown: i + page,
+      PageUp: i - page,
+      Home: 0,
+      End: hits.length - 1,
+    }
+    const next = i < 0 && key !== "End" ? 0 : clamp(to[key]!, 0, hits.length - 1)
+    const hit = hits[next]!
     this.selected = { id: hit.id, at: hit.at, hit }
     this.emit()
   }
@@ -330,8 +357,7 @@ export class ZoomController {
     else if (key === "Enter") {
       if (this.selected) this.openSelected()
       else this.into()
-    } else if (key === "ArrowRight" || key === "ArrowDown") this.step(1)
-    else if (key === "ArrowLeft" || key === "ArrowUp") this.step(-1)
+    } else if (STEP_KEYS.includes(key)) this.step(key)
     else return false
     return true
   }
@@ -362,7 +388,8 @@ export class ZoomController {
       L = Math.floor(this.depth + 1e-6)
     }
     this.depth = clamp(this.depth + delta, L, L + 1)
-    this.hover = null
+    // A pick belongs to the level it was made on.
+    this.hover = this.selected = null
     this.emit()
     return true
   }
@@ -383,7 +410,8 @@ export class ZoomController {
 
   wheel = (e: WheelEvent) => {
     const d = -clamp(e.deltaY, -160, 160) * (e.ctrlKey ? 0.012 : 0.0032)
-    if (!d) return
+    // On an item's page a plain wheel scrolls; only a pinch (ctrl) zooms.
+    if (!d || (this.atItem && !e.ctrlKey)) return
     const [x, y] = this.spot(e)
     // Keep the page still while the canvas can zoom; otherwise it scrolls.
     if (!this.scrub(d, x, y)) return
@@ -441,7 +469,8 @@ export class ZoomController {
     const d = this.down
     if (!d || e.pointerId !== d.id) return
     this.down = null
-    if (d.moved || e.type !== "pointerup" || this.anim) return
+    // An item's page handles its own taps.
+    if (d.moved || e.type !== "pointerup" || this.anim || this.atItem) return
     const touch = e.pointerType !== "mouse"
     const h = this.hit(...d.p, touch)
     if (!h) return this.clear()

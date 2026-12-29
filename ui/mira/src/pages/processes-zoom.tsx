@@ -71,6 +71,7 @@ function TicketPage({ item, graph, data }: { item: ZoomItem; graph: ZoomGraph; d
     <button type="button" className="text-left underline underline-offset-2" onClick={() => travel(id)}>{label}</button>
   )
   const state = STATE_MARK[item.state]
+  const source = /^https?:\/\//.test(work?.source_url ?? "") ? work!.source_url : ""
   return (
     <>
       <Band name="Why">
@@ -117,6 +118,13 @@ function TicketPage({ item, graph, data }: { item: ZoomItem; graph: ZoomGraph; d
         <p>
           <Link className="underline underline-offset-2" to={workPath({ id: item.key, ticket: item.key })}>Open In Work</Link>
         </p>
+        {source && (
+          <p>
+            <a className="underline underline-offset-2" href={source} target="_blank" rel="noreferrer noopener">
+              {work!.source_system === "linear" ? "Open In Linear" : "Open Source"} ↗
+            </a>
+          </p>
+        )}
         {item.prUrl ? (
           <p>
             <a className="underline underline-offset-2" href={item.prUrl} target="_blank" rel="noreferrer noopener">Pull request ↗</a>{" "}

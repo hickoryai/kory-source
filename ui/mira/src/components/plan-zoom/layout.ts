@@ -82,7 +82,9 @@ function fit(n: number, w: number, h: number, cap: number) {
 function bandHeights(h: number, phone: boolean): Bands {
   const hd = clamp(h * 0.15, phone ? 12 : 9, 24)
   const side = clamp(h * 0.14, 5, h > 300 ? 54 : 30)
-  return { hd, why: side, what: Math.max(4, h - hd - side * 3), where: side, how: side }
+  // Too short for every band: keep the title and the boxes, never draw past the panel.
+  if (hd + side * 3 + 4 > h) return { hd: Math.min(hd, h), why: 0, what: Math.max(0, h - hd), where: 0, how: 0 }
+  return { hd, why: side, what: h - hd - side * 3, where: side, how: side }
 }
 
 function howBand(items: ZoomItem[], id: string): ZoomBand & { bar?: Record<ZoomState, number> } {
@@ -167,17 +169,19 @@ function boxes(P: Pose, p: Panel, x: number, y: number, w: number, h: number, le
   })
 }
 
-export function makePose(graph: ZoomGraph, focus: string, W: number, H: number, phone: boolean, measure: Measure): Pose {
+const TALLEST_LOOSE = 380
+
+/** Which panels one level shows and how they are arranged. */
+function grid(graph: ZoomGraph, focus: string, W: number, H: number, phone: boolean) {
   const node = graph.nodes.get(focus)!
   const gutter = phone ? 30 : 48
   const gap = phone ? 4 : 8
-  const P: Pose = { focus, width: W, height: H, gutter, panels: [], boxes: [], chips: [], rows: [], anchors: new Map(), by: new Map() }
   const list = node.children.length ? node.children : [focus]
-  const leaf = !node.children.length
   const isLoose = (id: string) => list.length > 1 && focus === graph.root && Boolean(graph.nodes.get(id)!.loose)
   const loose = list.filter(isLoose)
   const main = list.filter((id) => !isLoose(id))
-  const looseH = loose.length ? Math.round(H * (phone ? 0.34 : 0.32)) : 0
+  // Its share of the stage, but no more on a stage grown to fit many groups.
+  const looseH = loose.length ? Math.min(Math.round(H * (phone ? 0.34 : 0.32)), TALLEST_LOOSE) : 0
   const gh = H - looseH - (looseH ? gap : 0)
   const gw = W - gutter
   const n = main.length
@@ -185,6 +189,24 @@ export function makePose(graph: ZoomGraph, focus: string, W: number, H: number, 
   const cols = node.columns ? Math.min(node.columns, phone ? 2 : node.columns) : n === 1 ? 1 : phone ? Math.min(3, n) : auto
   const rows = Math.ceil(n / cols)
   const rh = (gh - gap * (rows - 1)) / rows
+  return { node, gutter, gap, loose, main, looseH, gh, gw, n, cols, rows, rh }
+}
+
+/** A panel this tall still shows its title, its bands and a row of boxes. */
+export const SHORTEST_PANEL = 56
+const TALLEST_STAGE = 6000
+
+/** `base`, or taller when a level has so many groups that their panels would be crushed. */
+export function stageHeight(graph: ZoomGraph, focus: string, W: number, base: number, phone: boolean): number {
+  let H = base
+  while (H < TALLEST_STAGE && grid(graph, focus, W, H, phone).rh < SHORTEST_PANEL) H += 40
+  return H
+}
+
+export function makePose(graph: ZoomGraph, focus: string, W: number, H: number, phone: boolean, measure: Measure): Pose {
+  const { node, gutter, gap, loose, main, looseH, gh, gw, n, cols, rows, rh } = grid(graph, focus, W, H, phone)
+  const P: Pose = { focus, width: W, height: H, gutter, panels: [], boxes: [], chips: [], rows: [], anchors: new Map(), by: new Map() }
+  const leaf = !node.children.length
 
   const panel = (id: string, x: number, y: number, w: number, h: number) => {
     const child = graph.nodes.get(id)!

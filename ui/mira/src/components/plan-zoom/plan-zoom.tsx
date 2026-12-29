@@ -10,7 +10,7 @@ import { ZoomController, type SheetRequest, type ZoomView } from "./controller"
 import { chipTarget, itemsFor } from "./layout"
 import { TravelContext } from "./travel"
 import { AGE_BANDS, countStates, HEALTH, healthOf, itemKeyOf, itemsOf, many, STATE_MARK, STATE_ORDER } from "./model"
-import { BANDS, type ZoomGraph, type ZoomItem } from "./types"
+import { BANDS, type ZoomGraph, type ZoomItem, type ZoomNode } from "./types"
 import "./plan-zoom.css"
 
 export interface PlanZoomProps {
@@ -30,9 +30,16 @@ export function PlanZoom({ graph, label, renderItem }: PlanZoomProps) {
   const controller = useRef<ZoomController | null>(null)
   const [view, setView] = useState<ZoomView>({ path: [graph.root], settled: true, selected: null, height: 560 })
   const [sheet, setSheet] = useState<SheetRequest | null>(null)
+  // Where focus goes back to when the side list closes.
+  const opener = useRef<HTMLElement | null>(null)
+  const openSheet = useCallback((request: SheetRequest) => {
+    const from = document.activeElement
+    if (from instanceof HTMLElement && !from.closest('[role="dialog"]')) opener.current = from
+    setSheet(request)
+  }, [])
 
   useEffect(() => {
-    const c = new ZoomController(canvas.current!, stage.current!, graph, setView, setSheet)
+    const c = new ZoomController(canvas.current!, stage.current!, graph, setView, openSheet)
     controller.current = c
     c.resize()
     const resize = () => c.resize()
@@ -43,7 +50,8 @@ export function PlanZoom({ graph, label, renderItem }: PlanZoomProps) {
     const themed = new MutationObserver(() => c.restyle())
     themed.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] })
     void document.fonts?.ready.then(() => c.restyle())
-    const el = canvas.current!
+    // The stage, so a pinch still works with an item's page over the canvas.
+    const el = stage.current!
     el.addEventListener("wheel", c.wheel, { passive: false })
     return () => {
       window.removeEventListener("resize", resize)
@@ -81,17 +89,26 @@ export function PlanZoom({ graph, label, renderItem }: PlanZoomProps) {
   const travel = useCallback((id: string) => {
     setSheet(null)
     controller.current?.travel(id)
+    // The control that was pressed is gone after the move.
+    opener.current = canvas.current
+    canvas.current?.focus({ preventScroll: true })
   }, [])
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     const el = e.target as HTMLElement
     if (e.metaKey || e.ctrlKey || e.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return
-    if (controller.current?.key(e.key, el === canvas.current)) e.preventDefault()
+    if (!controller.current?.key(e.key, el === canvas.current)) return
+    e.preventDefault()
+    // A key that leaves an item's page takes focus back to the canvas.
+    if (el.closest("[data-zoom-item]")) canvas.current?.focus({ preventScroll: true })
   }
 
   const counts = countStates(items)
   const health = node ? HEALTH[healthOf(node, items, graph.asOf)] : null
   const selected = view.selected && itemKey === null ? view.selected : null
+  // The group whose lists have buttons: the picked one, else the open one.
+  const picked = selected ? graph.nodes.get(selected.id) : undefined
+  const listed = itemKey === null ? (picked ?? node) : undefined
   const spoken = selected
     ? `${titleOf(selected.id)}. Press Enter to open.`
     : item
@@ -136,17 +153,21 @@ export function PlanZoom({ graph, label, renderItem }: PlanZoomProps) {
       </div>
       <p className="sr-only" role="status">{spoken}</p>
 
-      <div ref={stage} className="relative w-full" style={{ height: view.height }}>
+      <div
+        ref={stage}
+        className="relative w-full"
+        style={{ height: view.height }}
+        onPointerDown={(e) => controller.current?.pointerDown(e.nativeEvent)}
+        onPointerMove={(e) => controller.current?.pointerMove(e.nativeEvent)}
+        onPointerUp={(e) => controller.current?.pointerUp(e.nativeEvent)}
+        onPointerCancel={(e) => controller.current?.pointerUp(e.nativeEvent)}
+        onPointerLeave={(e) => controller.current?.pointerLeave(e.nativeEvent)}
+      >
         <canvas
           ref={canvas}
           tabIndex={0}
           role="application"
           aria-label={`${label}. Arrow keys pick, Enter opens, Escape goes out, plus and minus zoom.`}
-          onPointerDown={(e) => controller.current?.pointerDown(e.nativeEvent)}
-          onPointerMove={(e) => controller.current?.pointerMove(e.nativeEvent)}
-          onPointerUp={(e) => controller.current?.pointerUp(e.nativeEvent)}
-          onPointerCancel={(e) => controller.current?.pointerUp(e.nativeEvent)}
-          onPointerLeave={(e) => controller.current?.pointerLeave(e.nativeEvent)}
         />
         {item && view.settled && (
           <div key={item.key} className="absolute inset-0 overflow-auto rounded-[6px] border bg-card" data-zoom-item={item.key}>
@@ -167,6 +188,8 @@ export function PlanZoom({ graph, label, renderItem }: PlanZoomProps) {
           <span className="text-muted-foreground">Point at or tap a box to see what connects. Scroll, pinch or + and − to zoom.</span>
         )}
       </div>
+
+      {listed && <GroupLists node={listed} items={itemsOf(graph, listed)} open={openSheet} />}
 
       <div className="flex flex-wrap gap-x-3.5 gap-y-1 rounded-[6px] border bg-card px-2.5 py-2 text-[11.5px]" aria-label="Legend">
         {STATE_ORDER.map((s) => (
@@ -196,7 +219,12 @@ export function PlanZoom({ graph, label, renderItem }: PlanZoomProps) {
       </div>
 
       <Sheet modal={false} open={sheet !== null} onOpenChange={(o) => !o && setSheet(null)}>
-        <SheetContent side="right" aria-describedby={undefined} className="gap-0 bg-popover p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-[400px]" onKeyDown={(e) => e.stopPropagation()}>
+        <SheetContent
+          onCloseAutoFocus={(e) => {
+            e.preventDefault()
+            opener.current?.focus({ preventScroll: true })
+          }}
+          side="right" aria-describedby={undefined} className="gap-0 bg-popover p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-[400px]" onKeyDown={(e) => e.stopPropagation()}>
           {sheet && (
             <>
               <SheetHeader className="shrink-0 border-b px-4 py-3.5">
@@ -213,6 +241,29 @@ export function PlanZoom({ graph, label, renderItem }: PlanZoomProps) {
           )}
         </SheetContent>
       </Sheet>
+    </div>
+  )
+}
+
+/** A group's lists as real buttons: on the canvas they are only drawings. */
+function GroupLists({ node, items, open }: { node: ZoomNode; items: ZoomItem[]; open: (s: SheetRequest) => void }) {
+  const id = node.id
+  const lists: [string, number, SheetRequest][] = [
+    ["Why", node.why.chips?.length ?? 0, { kind: "chips", id, chips: node.why.chips, band: "why" }],
+    ["Where", node.where.chips?.length ?? 0, { kind: "chips", id, chips: node.where.chips, band: "where" }],
+    ["Pull Requests", items.filter((t) => t.prUrl).length, { kind: "pulls", id }],
+    ["Decisions", items.reduce((sum, t) => sum + t.decisionIds.length, 0), { kind: "decisions", id }],
+  ]
+  const shown = lists.filter(([, n]) => n > 0)
+  if (!shown.length) return null
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 text-[12.5px]" role="group" aria-label={`Lists for ${node.title}`}>
+      <span className="text-muted-foreground">{node.title}:</span>
+      {shown.map(([name, n, request]) => (
+        <Button key={name} size="sm" variant="outline" onClick={() => open(request)}>
+          {name} ({n.toLocaleString("en-US")})
+        </Button>
+      ))}
     </div>
   )
 }
