@@ -1105,7 +1105,10 @@ dedupe or the critic. Its posted text never opens a line with
 its finding id and the reviewer's confidence. The reviewer prompt, the
 security and repository-check prompts and the tool schema say that
 HUMAN ATTENTION is information that does not block. A model can set
-`decision_required` only while the decision checks are on. One with no diff line is posted on the nearest changed line of its
+`decision_required` only while the decision checks are on. A finding whose only reason is that no
+decision exists is then marked `decision_missing` and is a Warning, never a Blocker.
+Only the general and dependency reviews read that mark: a security finding, a defect and a
+repository rule keep their severity, and `decision_required` wins over it. One with no diff line is posted on the nearest changed line of its
 file, else the first changed line of the diff, and names its true place.
 Informational notes and ordinary findings are unchanged. A check that did
 not finish posts only the contradictions it proved. The packaged printer also
@@ -1122,9 +1125,11 @@ review-API job's. A citation is a reply on the inline comment, or a pull
 request comment naming the finding id, that tags the reviewer with a decision
 id and a reason. It is judged under the existing standard: a live record a
 person made (`authority/1` `explicit_human`; an agent's record never
-approves), judged by the review-mode rules read from the base as
-`changed-with-approval` with human approval (never guessed), with a literal
-quote of the record. If it is accepted, the finding is resolved on that head,
+approves), judged as `changed-with-approval` with human approval (never
+guessed), with a literal quote of the record. The record need not name the exact
+case: the same choice for a neighbouring case, or its stated reason, settles the
+finding too. A record on another choice does not. A refusal names the part that
+stays open. If it is accepted, the finding is resolved on that head,
 in every role's record of it. Then it is published in order: the finding's
 badge (its comment, or its text in the review body), then the gate commit
 status. Every write for one head runs under one publication lock (table

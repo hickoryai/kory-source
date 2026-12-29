@@ -320,6 +320,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   drafts, is a data store even if it has a backup. The review names what makes a change major,
   and a change whose size it does not name still counts. A change of any size that goes against a recorded
   decision is checked as before. The finding's title, text and id are unchanged.
+- **The review gate accepts an earlier ruling for a neighbouring case.** A cited live
+  decision by a person clears a finding when the same choice, or its stated reason,
+  settles the case, even when it does not name that case. The exact quote stays required,
+  and a ruling on another choice is still refused. A refusal now names the part that stays
+  open. A finding whose only reason is that no decision exists is a Warning, not a
+  Blocker. A change that goes against a ruling still blocks.
 - **With the decision checks switched off, they hold up no asked-for work.** Filing a ticket, offering
   `Create EPIC` and reporting a plan need no check. Of the shared hooks only the guard on the
   installed files refuses, as before; the others leave a note in `notes.jsonl`. The `Not checked` question, the `Plan check:` line and
