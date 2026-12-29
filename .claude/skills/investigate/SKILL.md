@@ -101,18 +101,7 @@ When an agent record, a record by an unknown author, or the frozen diff narrows,
 
 The frozen diff can narrow, widen, or reverse a human decision. That is the same unresolved contradiction when no human decision resolves it. An agent record is not required. The diff clause is the later clause.
 
-An extrapolation is a major change far beyond the request that the frozen diff or an agent record introduces and no human decision asked for or approved. It is major when the person who made the request would be surprised to find it and would want to review its design first. Each of these is major when the request does not name it and can be met without it. A general wish, such as "make it secure", does not call for one:
-
-- `service`: a new service, server, worker, public endpoint surface, or outside system that has to be run or relied on.
-- `pipeline`: a new build, deploy, release, or data pipeline, or a new power for an existing one, such as changing production settings or access.
-- `scheduled_job`: a new job that runs on a schedule or on its own in the background, including one that deletes or changes stored data.
-- `data_store`: a new database, bucket, queue, or other store of record, or a conversion of stored data that cannot be undone. A new column, log line, cache, or local state file is not one.
-- `credential`: a new secret or key, a new place that can use an existing one, or a new way to grant people or systems access.
-- `other`: another change of the same weight.
-
-Read the whole diff and the pull request's description for each kind, also when the main feature was requested.
-
-A smaller addition is not an extrapolation and gets no row, even when nobody asked for it and a person can see it. Examples are a message, a layout, a limit, a default, a retry, an edge case, a check inside an existing tool, a setting, a log line, a test, and a change to written guidance. Many small additions together are not a major one. A smaller addition is not a contradiction because a decision does not mention it.
+An extrapolation is a [major change](references/review-verdicts.md#major-changes) the frozen diff or an agent record introduces that no human decision asked for or approved. Read that first. A smaller addition gets no row.
 
 An implementation detail that carries out an approved human decision is not an extrapolation.
 
@@ -123,7 +112,7 @@ Relations, and no others:
 - `narrows`: the later text restricts the earlier text to fewer cases or users.
 - `widens`: the later text extends the earlier text to more cases or users.
 - `reverses`: the later text requires the opposite of the earlier text.
-- `extrapolates`: the frozen diff or an agent record introduces a major change far beyond the request that no human decision asked for or approved.
+- `extrapolates`: the frozen diff or an agent record introduces an extrapolation.
 - `none`: the texts are compatible or about different things.
 
 Quote the exact clause from each side. Do not paraphrase.
@@ -206,7 +195,7 @@ Read:
 4. Collect every id from those calls. Call `get_live_decisions` once with `ids`. Use its groups, history, and links. For omitted ids, keep the evidence already returned by `get_context` or search. Treat their missing links as an evidence gap.
 5. Run the logical analysis. Compare the frozen diff with each decision still in effect. The new text is the diff. The decision text is its `title`, `summary`, and `body`.
 
-One row per decision this diff touches. Put older ids in `chain`. An override this diff does not contain is not a row. Include an unresolved contradiction, including one whose later clause is the diff. Include a compatible decision the diff touches. Include the earlier record only when this diff is the override that resolved it. Include an extrapolation even when `decision_id` is empty. Include no row for a smaller addition that nobody asked for. Do not cap the rows.
+One row per decision this diff touches. Put older ids in `chain`. An override this diff does not contain is not a row. Include an unresolved contradiction, including one whose later clause is the diff. Include a compatible decision the diff touches. Include the earlier record only when this diff is the override that resolved it. Include an extrapolation even when `decision_id` is empty. Do not cap the rows.
 
 Fields:
 
@@ -225,7 +214,7 @@ Fields:
 - `source_url`
 - `behavior` — one or two plain sentences on what a person sees change. Describe behavior. Never paste rule, skill, or code text. Rows about the same behavior change use the same sentence, so the printer merges them into one note.
 - `requested` — `true` when a ticket, a session, a pull request, or a question pick shows that a person asked for this behavior. Otherwise `false`.
-- `major_change` — required on an `extrapolates` row, what makes it major: `service`, `pipeline`, `scheduled_job`, `data_store`, `credential`, or `other`. `none` means a smaller addition, which prints nothing.
+- `major_change` — required on an `extrapolates` row: its kind, such as `service`. `none` prints nothing.
 - `earlier` — the earlier decision on a `contradicted-without-approval` row: `person` (a name, or `the coding agent, not a person` for an agent record), `date` (`YYYY-MM-DD`), `source` (`Kory Code`, `Linear`, or `GitHub`), `quote` (a short verbatim quote), and `url` (a link to that source, not to a registry object).
 - `screening` — on a `contradicted-without-approval` row, the answers to the [screening steps](references/review-verdicts.md#screening-steps). Without them the row blocks only while the decision checks are on, which is the default.
 - `chosen_by` — who chose this pull request's version: `kind` (`person` or `agent`), `person` and `date` and `url` for a person, `model` for the coding agent.
@@ -248,4 +237,4 @@ When the registry cannot be read, return `registry` `unreachable`, `rows` empty,
 }
 ```
 
-This JSON is the contract for the review-pr Decisions summary. `## Notes` in its `references/decisions.md` says which rows print a note or a Blocker, with the checks on and off. By default a `contradicted-without-approval` row has a Blocker unless its complete `screening` shows a small conflict or another subject, and so has an `extrapolates` row that no person asked for or approved, unless its `major_change` is `none`. The Blocker stays until the change is removed or a person's live decision covers it. `changed-with-approval` is a recorded change, `implicitly-superseded` is history, and `compatible` is no change.
+This JSON is the contract for the review-pr Decisions summary. `## Notes` in its `references/decisions.md` says which rows print a note or a Blocker, with the checks on and off. By default a `contradicted-without-approval` row has a Blocker unless its complete `screening` shows a small conflict or another subject, and so has an `extrapolates` row that no person asked for or approved. The Blocker stays until the change is removed or a person's live decision covers it. `changed-with-approval` is a recorded change, `implicitly-superseded` is history, and `compatible` is no change.

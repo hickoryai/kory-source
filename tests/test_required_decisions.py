@@ -2392,7 +2392,10 @@ def test_every_kind_the_reviewer_can_name_is_explained_to_it() -> None:
         assert f"\n- `{kind}`: " in instructions
     assert "A smaller addition is no finding" in instructions
     # The shared review mode names the same kinds, by the same tests.
-    shared = Path(".claude/skills/investigate/SKILL.md").read_text(encoding="utf-8")
+    skill = Path(".claude/skills/investigate")
+    shared = (skill / "references/review-verdicts.md").read_text(encoding="utf-8")
+    assert "\n## Major changes\n" in shared
+    assert "review-verdicts.md#major-changes" in (skill / "SKILL.md").read_text(encoding="utf-8")
     for text in (" ".join(instructions.split()), shared):
         for kind in MAJOR:
             assert f"- `{kind}`: " in text
