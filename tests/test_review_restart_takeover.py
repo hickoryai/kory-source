@@ -20,7 +20,7 @@ from mira.auto_review.runner import AutoReviewExecutor
 from mira.auto_review.store import AutoReviewStore, AutoReviewWork
 from mira.core.passes import agentic_review_loop
 from mira.exceptions import LLMError
-from mira.llm.kory import KoryProvider, SendBudget, send_budget
+from mira.llm.kory import KoryProvider, RouterTransportError, SendBudget, send_budget
 from mira.models import ReviewResult
 from mira.tracing.review_usage import ReviewUsage
 from tests.test_auto_review import HEAD_NEXT, _running
@@ -113,6 +113,12 @@ async def _one_call(llm: KoryProvider, _pr: Any) -> ReviewResult:
 
 def _calls(store: AutoReviewStore, request_id: str) -> list[AutoReviewWork]:
     return [work for work in store.work_for_request(request_id) if not work.is_close]
+
+
+def _hand_over(store: AutoReviewStore, request_id: str) -> Any:
+    """The review waits again and a new run claims it, while the old run goes on."""
+    assert store.requeue_unposted(request_id)
+    return _again(store, request_id, "worker-c")
 
 
 def _lapse(store: AutoReviewStore, work_id: str) -> None:
@@ -348,10 +354,7 @@ async def test_a_run_that_lost_its_lease_leaves_the_call_to_the_next_run(
     old = asyncio.create_task(_run(store, job, monkeypatch, _with_lookups))
     work = await seat.take()
     assert work.conversation_id
-    with store._cursor() as cur:
-        cur.execute(
-            "UPDATE auto_review_requests SET lease_owner = 'worker-b' WHERE id = ?", (job.id,)
-        )
+    _hand_over(store, job.id)
     async with asyncio.timeout(10):
         await old
     assert store.get(job.id).state == "running"
@@ -538,10 +541,7 @@ async def test_a_run_that_lost_its_lease_expires_nothing_the_next_run_uses(
         # The old run must not see the change before it is cancelled.
         monkeypatch.setattr(runner, "WORK_POLL_SECONDS", 60)
         await asyncio.sleep(0.1)
-    with store._cursor() as cur:
-        cur.execute(
-            "UPDATE auto_review_requests SET lease_owner = 'worker-c' WHERE id = ?", (job.id,)
-        )
+    _hand_over(store, job.id)
     leave.set()
     async with asyncio.timeout(10):
         await old
@@ -603,14 +603,6 @@ async def test_a_taken_over_session_uses_the_transcripts_one_reopen(
     assert "reused=1 asked=2 taken_over=1 asked_again=0" in caplog.text
 
 
-def _hand_over(store: AutoReviewStore, request_id: str, lease_owner: str = "worker-c") -> None:
-    with store._cursor() as cur:
-        cur.execute(
-            "UPDATE auto_review_requests SET lease_owner = ? WHERE id = ?",
-            (lease_owner, request_id),
-        )
-
-
 @pytest.mark.parametrize("write", ["keep_answer", "set_open_key"])
 async def test_a_run_that_lost_its_lease_leaves_the_answer_to_the_next_run(
     store, monkeypatch, write
@@ -644,22 +636,43 @@ async def test_a_run_that_lost_its_lease_leaves_the_answer_to_the_next_run(
     assert [call.id for call in _calls(store, job.id)] == [work.id]
 
 
-async def test_an_interrupted_old_run_does_not_reopen_a_saved_answer(store) -> None:
-    job = _running(store)
+def _answered_call(store: AutoReviewStore, job: Any) -> str:
     work_id = store.create_work(
         job.id, prompt="p", model="auto", timeout_seconds=60, open_key="question"
     )
     assert store.claim_work("seat").id == work_id
     assert store.answer_work(work_id, text=ANSWER, actual_model=CLAUDE, worker="seat")
-    _hand_over(store, job.id)
-    store.keep_answer(work_id, "saved", "worker-c")
-    store.set_open_key(work_id, "question", job.lease_owner)
-    assert store.open_calls(job.id) == ([], [])
-    # Nor when the next run waits in the queue again.
+    return work_id
+
+
+@pytest.mark.parametrize("ending", ["dropped", "saved"])
+async def test_an_old_run_changes_no_call_after_the_next_run_requeued(store, ending) -> None:
+    old = _running(store)
+    work_id = _answered_call(store, old)
+    new = _hand_over(store, old.id)
+    assert new.run_id != old.run_id
+    if ending == "dropped":
+        assert store.drop_calls(new.id, new.run_id, [work_id])
+    else:
+        store.keep_answer(work_id, "saved", new.run_id)
+    kept = store.kept_answers(new.id)
+    assert store.requeue_unposted(new.id)
+    store.set_open_key(work_id, "question", old.run_id)
+    store.keep_answer(work_id, "late", old.run_id)
+    assert store.open_calls(new.id) == ([], [])
+    assert store.kept_answers(new.id) == kept
+    assert len(kept) == (ending == "saved")
+
+
+async def test_a_run_can_still_save_its_answer_while_the_review_waits(store) -> None:
+    job = _running(store)
+    work_id = _answered_call(store, job)
     assert store.requeue_unposted(job.id)
-    store.set_open_key(work_id, "question", job.lease_owner)
+    store.set_open_key(work_id, "", job.run_id)  # not the end of the call: no run has it now
+    assert [call[1] for call in store.open_calls(job.id)[0]] == [work_id]
+    store.keep_answer(work_id, "saved", job.run_id)
     assert store.open_calls(job.id) == ([], [])
-    assert len(store.kept_answers(job.id)) == 1
+    assert [key for key, *_ in store.kept_answers(job.id)] == ["saved"]
 
 
 async def test_a_dropped_call_with_an_answer_is_not_taken_over_later(store, monkeypatch) -> None:
@@ -682,11 +695,46 @@ async def test_a_dropped_call_with_an_answer_is_not_taken_over_later(store, monk
     assert store.open_calls(job.id) == ([], [])
 
 
-async def test_a_run_that_lost_its_lease_closes_no_session(store) -> None:
+@pytest.mark.parametrize("stored", [False, True])
+async def test_a_worker_gets_no_close_from_an_old_run(store, monkeypatch, stored) -> None:
     """The next run may use the session of an answer the old run had not marked."""
     job = _running(store)
-    send = runner.seat_transport(store, job.id, job.lease_owner)
-    _hand_over(store, job.id)
+    seat = _Worker(store)
+    create = store.create_work
+
+    def create_late(*args: Any, **kwargs: Any) -> str:
+        if stored:
+            work_id = create(*args, **kwargs)
+            _hand_over(store, job.id)
+            return work_id
+        _hand_over(store, job.id)
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(store, "create_work", create_late)
+    send = runner.seat_transport(store, job.id, job.run_id)
     body = {"conversation_id": "mira-1", "close": True}
-    assert (await send({"body": body, "timeout": 5}))["state"] == "closed"
+    with contextlib.suppress(RouterTransportError):
+        await send({"body": body, "timeout": 5})
+    assert store.claim_work(seat.name) is None
+    assert [work.state for work in store.work_for_request(job.id)] == ["expired"] * stored
+
+
+async def test_an_old_run_asks_nothing_more(store) -> None:
+    job = _running(store)
+    _hand_over(store, job.id)
+    with pytest.raises(RouterTransportError):
+        await runner.seat_transport(store, job.id, job.run_id)({"body": {"prompt": "p"}})
     assert store.work_for_request(job.id) == []
+
+
+async def test_existing_tables_gain_the_run_id(store) -> None:
+    job = _running(store)
+    if store._db._backend != "sqlite":
+        pytest.skip("the app's server layers drop no column")
+    with store._cursor() as cur:
+        for table in ("auto_review_requests", "auto_review_history"):
+            cur.execute(f"ALTER TABLE {table} DROP COLUMN run_id")
+    upgraded = AutoReviewStore(store._db)
+    assert upgraded.get(job.id).run_id == ""
+    assert upgraded.requeue_unposted(job.id)
+    assert _again(upgraded, job.id).run_id

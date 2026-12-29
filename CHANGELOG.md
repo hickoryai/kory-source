@@ -153,8 +153,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   release or a restart stops a review, workers keep answering its open calls. The
   review's next run takes those calls over, and uses an answer that arrived in between.
   Only a call that no worker holds any more is asked again. The run's log line counts
-  the answers reused, taken over and asked again. Adds the column
-  `auto_review_work.open_key`. The release that brings this change still restarts the
+  the answers reused, taken over and asked again. Adds the columns
+  `auto_review_work.open_key` and `run_id` of `auto_review_requests` and
+  `auto_review_history`. The release that brings this change still restarts the
   running reviews once more, because the old version stops them. See
   `docs/review-pipeline.md`.
 - **A review that runs again keeps the answers it already has.** After a model

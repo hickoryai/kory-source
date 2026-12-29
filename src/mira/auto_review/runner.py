@@ -222,12 +222,12 @@ async def replay_legacy_gate(request_id: str, head_sha: str) -> str | None:
 
 
 def seat_transport(
-    store: AutoReviewStore, request_id: str = "", lease_owner: str = ""
+    store: AutoReviewStore, request_id: str = "", run_id: str = ""
 ) -> Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]:
     """Park one relay body, including conversation id and close, until answered.
 
     A request with ``take_over`` waits for that stored call instead of a new one.
-    ``lease_owner`` is the run's executor, which tells it from the next run.
+    ``run_id`` tells this run from the next one of the same review.
     """
     from mira.llm.kory import RouterTransportError
 
@@ -237,27 +237,18 @@ def seat_transport(
 
     async def drop(work_id: str, conversation: str) -> None:
         """Expire a cancelled call, unless another run has the review now."""
-        if not lease_owner:
+        if not run_id:
             await asyncio.to_thread(store.expire_work, work_id)
-        elif not await asyncio.to_thread(store.drop_calls, request_id, lease_owner, [work_id]):
+        elif not await asyncio.to_thread(store.drop_calls, request_id, run_id, [work_id]):
             parent = await asyncio.to_thread(store.get, request_id)
             if conversation and parent is not None and parent.state in ("queued", "running"):
                 left_open.add(conversation)
-
-    async def lost_review() -> bool:
-        """Whether another run has the review, and can use this run's sessions."""
-        if not lease_owner:
-            return False
-        parent = await poll_threads.seat_poll(store.get, request_id)
-        return (
-            parent is not None and parent.state == "running" and parent.lease_owner != lease_owner
-        )
 
     async def transport(request: dict[str, Any]) -> dict[str, Any]:
         body = request.get("body") or {}
         close = bool(body.get("close"))
         conversation = str(body.get("conversation_id") or "")
-        if close and (conversation in left_open or await lost_review()):
+        if close and conversation in left_open:
             return {"state": "closed", "conversation_id": conversation}
         timeout = int(body.get("timeout_seconds") or request.get("timeout") or CALL_TIMEOUT_SECONDS)
         if not request_id and not close:
@@ -280,6 +271,7 @@ def seat_transport(
                 close=close,
                 priority=str(body.get("priority") or "review"),
                 open_key=str(request.get("open_key") or ""),
+                run_id=run_id,
             )
             # A thread can finish inserting after cancellation. Standalone answers
             # remain reusable, but a cancelled review must not leave a new seat open.
@@ -295,13 +287,18 @@ def seat_transport(
                         left_open.add(conversation)
                     work_id = await inserting
                     if leave:
-                        if usage is not None:
+                        if usage is not None and work_id:
                             usage.sent(str(body.get("prompt") or ""))
                     elif close:
                         await asyncio.to_thread(store.expire_work, work_id)
                     else:
                         await drop(work_id, conversation)
                 raise
+            if not work_id:
+                # Another run has the review, or it ended. The session may be that run's.
+                if close:
+                    return {"state": "closed", "conversation_id": conversation}
+                raise RouterTransportError("auto review is no longer running", kind="router_failed")
             if usage is not None and not close:
                 usage.sent(str(body.get("prompt") or ""))
         started = time.monotonic()
@@ -313,7 +310,7 @@ def seat_transport(
                     if (
                         parent is None
                         or parent.state != "running"
-                        or (lease_owner and parent.lease_owner != lease_owner)
+                        or (run_id and parent.run_id != run_id)
                     ):
                         # Waiting or running again, the review still needs the answer.
                         if close or parent is None or parent.state not in ("queued", "running"):
@@ -948,7 +945,7 @@ def _provider_outage_code(exc: BaseException, *, seat_only: bool = False) -> str
     return None
 
 
-def _saved_answers(store: AutoReviewStore, request_id: str, lease_owner: str) -> Any:
+def _saved_answers(store: AutoReviewStore, request_id: str, run_id: str) -> Any:
     """What earlier runs of this request asked. Unreadable rows only cost new calls."""
     from mira.llm.kory import OpenCall, SavedAnswer, SavedAnswers, review_skill_line
 
@@ -965,8 +962,8 @@ def _saved_answers(store: AutoReviewStore, request_id: str, lease_owner: str) ->
         kept,
         open_calls=live,
         lost=lost,
-        keep=partial(store.keep_answer, lease_owner=lease_owner),
-        mark=partial(store.set_open_key, lease_owner=lease_owner),
+        keep=partial(store.keep_answer, run_id=run_id),
+        mark=partial(store.set_open_key, run_id=run_id),
         # Read at each call: a gate review can move to a route that excludes more.
         excluded=lambda model: line_excludes(review_skill_line.get() or "", model),
     )
@@ -986,7 +983,7 @@ async def _review(
     """Run the engine on the frozen head. None when the review tried to write."""
     from mira.llm.kory import saved_answers
 
-    engine = engine_factory(provider, seat_transport(store, req.id, req.lease_owner))
+    engine = engine_factory(provider, seat_transport(store, req.id, req.run_id))
     usage = review_usage.ReviewUsage()
     saved = None
     counting = review_usage.current.set(usage)
@@ -1006,7 +1003,7 @@ async def _review(
         if section and section_for_head(pr_info.description, pr_info.head_sha) is None:
             body = (pr_info.description or "").rstrip()
             pr_info = replace(pr_info, description=f"{body}\n\n{section}" if body else section)
-        saved = await asyncio.to_thread(_saved_answers, store, req.id, req.lease_owner)
+        saved = await asyncio.to_thread(_saved_answers, store, req.id, req.run_id)
         reusing = saved_answers.set(saved)
         try:
             result = await engine.review_snapshot(pr_info, diff_text, **kwargs)
@@ -1039,7 +1036,7 @@ async def _review(
                 # This run did not ask these questions again.
                 calls = saved.unclaimed()
                 if calls and await finish(
-                    store.drop_calls, req.id, req.lease_owner, [call.work_id for call in calls]
+                    store.drop_calls, req.id, req.run_id, [call.work_id for call in calls]
                 ):
                     abandoned = [call.conversation_id for call in calls if call.conversation_id]
         # Close before checking the head: cleanup can itself take a seat call.
