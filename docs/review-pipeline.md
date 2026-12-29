@@ -349,19 +349,28 @@ saved and asks only for the rest.
   requested model and the full text. For a review with lookups, that text is the
   whole transcript. A release that changes a prompt makes that call run again.
 - **Usable answers only.** A failed answer, one from the wrong model or a lost
-  session, or one that the review could not read is asked for again. So is a call
-  that was in flight at the shutdown, and the check for overlapping pull requests.
+  session, or one that the review could not read is asked for again. So is the
+  check for overlapping pull requests.
+- **A call that a worker still answers is taken over.** The next run waits for that
+  answer instead of asking again, and continues the call's session. An answer that
+  arrives between the two runs is kept for the next one. The model, the routing line
+  and the full text must be the same. A call that no worker holds any more is asked
+  again at once. A new commit takes over nothing.
 - **Each answer is used once in a run,** and never when the routing line now
   excludes the company that gave it.
-- **The decision check never reuses an answer.** It runs in full each time.
+- **The decision check never reuses a finished answer.** It runs in full each time.
+  It can take over its own call that a worker was still answering.
 
 Reused answers go through the same checks as new ones, and the footer names their
 models. They add no tokens, model calls or lookup bytes to `review_usage`. Each
 run logs its counts:
 
 ```text
-auto review answers request=ar_0123 reused=6 asked=2
+auto review answers request=ar_0123 reused=6 asked=2 taken_over=3 asked_again=1
 ```
+
+`asked` counts the new calls. `asked_again` counts those of them that an earlier run
+had asked without an answer.
 
 Shutdown writes one text log line for each review that must run again:
 

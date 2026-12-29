@@ -1432,10 +1432,25 @@ A review that went back to the queue asked its models for everything again.
 - `src/mira/auto_review/store.py`: the `replay_key` column of `auto_review_work`,
   `keep_answer` and `kept_answers`.
 - `src/mira/auto_review/runner.py`: `_review` supplies the saved answers and logs
-  the counts. The decision check runs without them.
+  the counts. The decision check uses no finished answer.
 - `src/mira/auto_review/reviewer_routing.py`: `line_excludes`.
 - `src/mira/core/passes.py`: a lookup that an earlier run counted is not counted
   again.
+
+## Keep the open calls of a restarted review (HAI-16806)
+
+A stopping server closed the calls its reviews waited for, so the workers' answers
+were refused and the next run asked again.
+
+- `src/mira/auto_review/store.py`: the `open_key` column of `auto_review_work`,
+  `open_calls`, `note_answer_read` and `release_worker`. `claim_next` closes the calls
+  nobody holds. `answer_work` accepts an answer while the review is queued.
+- `src/mira/auto_review/runner.py`: a stopping process leaves its open calls, and
+  `seat_transport` can wait for a stored call.
+- `src/mira/llm/kory.py`: `OpenCall`. The next run asks through the call it took over
+  and continues its session.
+- `src/mira/auto_review/worker.py`: the local reviewer releases its calls on stop.
+- `tests/test_review_restart_takeover.py`.
 
 ## Roadmap changes (HAI-16532)
 

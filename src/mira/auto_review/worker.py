@@ -558,6 +558,7 @@ async def _answer(
 
 
 _local_task: asyncio.Task[int] | None = None
+_local_worker = ""
 _local_seat: Any = None
 
 
@@ -594,7 +595,7 @@ async def start_local_reviewer() -> bool:
     an outside worker does. It takes history-import batches too, one at a
     time, with the same first-claim fencing as review calls.
     """
-    global _local_task, _local_seat
+    global _local_task, _local_seat, _local_worker
     from mira.auto_review import local_seat
 
     if not flag_on() or _local_task is not None or not local_seat.reviewer_available():
@@ -622,7 +623,7 @@ async def start_local_reviewer() -> bool:
             await seat.close_all()
             await client.aclose()
 
-    _local_seat = seat
+    _local_seat, _local_worker = seat, worker
     _local_task = asyncio.create_task(run())
     logger.info(
         "local reviewer %s started with %d router account(s)",
@@ -639,7 +640,18 @@ async def stop_local_reviewer() -> None:
     if task is None:
         return
     task.cancel()
+    # Its calls end with this process, so another worker need not wait for the lease.
+    try:
+        await asyncio.to_thread(_release_worker, _local_worker)
+    except Exception:
+        logger.warning("local reviewer kept its calls until their lease ends", exc_info=True)
     await asyncio.gather(task, return_exceptions=True)
+
+
+def _release_worker(worker: str) -> None:
+    from mira.auto_review.routes import _store
+
+    _store().release_worker(worker)
 
 
 def main() -> None:

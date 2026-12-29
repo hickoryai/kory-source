@@ -128,6 +128,9 @@ _WORK_ACTIVE = (
     "(request_id = '' OR EXISTS (SELECT 1 FROM auto_review_requests r "
     "WHERE r.id = auto_review_work.request_id AND r.state = 'running')) "
 )
+# A restart puts a review back in the queue while a worker still answers its call.
+# The next run of the same request reads that answer.
+_WORK_ANSWERABLE = _WORK_ACTIVE.replace("r.state = 'running'", "r.state IN ('running', 'queued')")
 
 # One lapsed lease is one interruption, and the third skips the head. An orderly
 # shutdown gives its interruption back; see ``forgive_shutdown``.
@@ -1414,6 +1417,7 @@ class AutoReviewStore:
                 break
             if not self._skip_if_final(candidate):
                 break
+        self._close_lost_calls(candidate.id)
         now = time.time()
         with self._cursor() as cur:
             cur.execute(
@@ -1426,6 +1430,24 @@ class AutoReviewStore:
         if not claimed:
             return None
         return self.get(candidate.id)
+
+    def _close_lost_calls(self, request_id: str) -> None:
+        """Close a queued review's calls that nobody holds or no run can take over.
+
+        The next run asks them again. This happens before the review runs,
+        because a worker may take its calls from then on. It is a transaction of
+        its own, so it locks calls before reviews, as ``answer_work`` does.
+        """
+        now = time.time()
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_work SET state = 'expired' WHERE request_id = ? "
+                "AND state = 'pending' AND close = 0 AND (open_key = '' "
+                "OR claim_owner = '' OR claim_expires_at < ? OR deadline_at < ?) "
+                "AND EXISTS (SELECT 1 FROM auto_review_requests r "
+                "WHERE r.id = auto_review_work.request_id AND r.state = 'queued')",
+                (request_id, now, now),
+            )
 
     def heartbeat(self, request_id: str, worker: str, lease_seconds: float) -> bool:
         now = time.time()
@@ -1524,6 +1546,8 @@ class AutoReviewStore:
             ("usage_json", "usage_json TEXT NOT NULL DEFAULT ''"),
             # Names the question of an accepted answer, for the request's next run.
             ("replay_key", "replay_key TEXT NOT NULL DEFAULT ''"),
+            # Names the question of a call until a run has read its answer.
+            ("open_key", "open_key TEXT NOT NULL DEFAULT ''"),
         )
         if self._db._backend == "sqlite":
             cur.execute("PRAGMA table_info(auto_review_work)")
@@ -2307,8 +2331,12 @@ class AutoReviewStore:
         conversation_id: str = "",
         close: bool = False,
         priority: str = "review",
+        open_key: str = "",
     ) -> str:
-        """Queue one seat call. A body the relay would refuse is stored as failed."""
+        """Queue one seat call. A body the relay would refuse is stored as failed.
+
+        ``open_key`` names its question, so the request's next run can take it over.
+        """
         work_id = "aw_" + uuid.uuid4().hex
         now = time.time()
         work = AutoReviewWork(
@@ -2340,9 +2368,9 @@ class AutoReviewStore:
                     (now - WORK_LEASE_SECONDS, now - LATE_ANSWER_KEEP_SECONDS),
                 )
             cur.execute(
-                f"INSERT INTO auto_review_work ({_WORK_COLUMNS}) VALUES "
-                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                astuple(work),
+                f"INSERT INTO auto_review_work ({_WORK_COLUMNS}, open_key) VALUES "
+                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (*astuple(work), open_key),
             )
         return work_id
 
@@ -2406,6 +2434,51 @@ class AutoReviewStore:
                 (request_id,),
             )
             return [(str(key), str(text), str(model)) for key, text, model in cur.fetchall()]
+
+    def open_calls(self, request_id: str) -> tuple[list[tuple[str, str, str, bool]], list[str]]:
+        """What an interrupted run of this request asked and never read.
+
+        First the calls to take over, oldest first: (key, work id, conversation
+        id, whether that conversation had an earlier turn). A worker still
+        answers each one, or its answer came after the run ended. Then the keys
+        of the calls that nobody answers any more, which ``claim_next`` closed.
+        """
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT DISTINCT conversation_id FROM auto_review_work WHERE request_id = ? "
+                "AND conversation_id <> '' AND close = 0 AND state = 'answered' "
+                "AND open_key = ''",
+                (request_id,),
+            )
+            continued = {str(row[0]) for row in cur.fetchall()}
+            cur.execute(
+                "SELECT open_key, id, conversation_id, state FROM auto_review_work "
+                "WHERE request_id = ? AND request_id <> '' AND close = 0 AND open_key <> '' "
+                "ORDER BY created_at, id",
+                (request_id,),
+            )
+            rows = [tuple(str(value) for value in row) for row in cur.fetchall()]
+        live = [
+            (key, work_id, conversation, conversation in continued)
+            for key, work_id, conversation, state in rows
+            if state in ("pending", "answered")
+        ]
+        return live, [key for key, _, _, state in rows if state in ("expired", "failed")]
+
+    def note_answer_read(self, work_id: str) -> None:
+        """A run has this call's answer now, so no later run takes the call over."""
+        with self._cursor() as cur:
+            cur.execute("UPDATE auto_review_work SET open_key = '' WHERE id = ?", (work_id,))
+
+    def release_worker(self, worker: str) -> None:
+        """Give up the calls and reviews of a worker that has stopped for good."""
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_work SET claim_owner = '', claim_expires_at = 0, "
+                "claim_id = ? WHERE state = 'pending' AND claim_owner = ?",
+                (_released_claim(), worker),
+            )
+            cur.execute("DELETE FROM auto_review_workers WHERE id = ?", (worker,))
 
     def get_work(self, work_id: str) -> AutoReviewWork | None:
         with self._cursor() as cur:
@@ -2867,7 +2940,7 @@ class AutoReviewStore:
                 "claim_owner = '', claim_expires_at = 0, claim_id = ? "
                 "WHERE id = ? AND state = 'pending' AND claim_owner = ? AND claim_id = ? "
                 "AND claim_expires_at >= ? AND deadline_at >= ? "
-                f"AND request_id <> '' AND close = 0 AND {_WORK_ACTIVE}",
+                f"AND request_id <> '' AND close = 0 AND {_WORK_ANSWERABLE}",
                 (
                     MAX_FULL_HAND_BACKS,
                     current,
@@ -2926,6 +2999,9 @@ class AutoReviewStore:
     ) -> bool:
         """Record one answer if the item is still pending and in time.
 
+        A review that a restart put back in the queue still takes the answer,
+        for its next run. A superseded or finished review does not.
+
         "In time" is the deadline the claim set: for a standalone call, the
         claim time plus ``timeout_seconds``. A claimed call takes an answer only
         from the worker that holds the claim. A worker whose lease lapsed and
@@ -2950,7 +3026,7 @@ class AutoReviewStore:
                 "usage_json = ? WHERE id = ? AND state = 'pending' "
                 "AND deadline_at >= ? AND ((claim_owner = '' AND ? = 0) OR claim_owner = ?) "
                 "AND (? = 0 OR (claim_id = ? AND claim_id <> '')) "
-                f"AND {_WORK_ACTIVE}",
+                f"AND {_WORK_ANSWERABLE}",
                 (
                     new_state,
                     text,

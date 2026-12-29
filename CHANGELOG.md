@@ -149,6 +149,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Roadmap Overview and Initiatives.** The Roadmap page shows Today, four
   answers, a timeline, the company initiative table, fleets, a filtered
   initiative list, a side panel and a page per initiative.
+- **A release no longer throws away calls that a review is waiting for.** When a
+  release or a restart stops a review, workers keep answering its open calls. The
+  review's next run takes those calls over, and uses an answer that arrived in between.
+  Only a call that no worker holds any more is asked again. The run's log line counts
+  the answers reused, taken over and asked again. Adds the column
+  `auto_review_work.open_key`. The release that brings this change still restarts the
+  running reviews once more, because the old version stops them. See
+  `docs/review-pipeline.md`.
 - **A review that runs again keeps the answers it already has.** After a model
   failure or a release, the next run of the same request reuses its saved model
   answers and asks only for the rest. A new commit, a new request, an unusable

@@ -87,7 +87,9 @@ Public interface for later callers (indexing relink, reviews, the benchmark):
   transcript, whatever part of it a kept session would be sent. The call is
   logged as ``ok`` with ``attempts: 0`` and ``session: "saved_answer"``, and adds
   no usage. An answer is offered for a later run only after it passed every check
-  and could be parsed.
+  and could be parsed. A call that a worker was still answering when the earlier
+  run stopped is taken over: the first attempt names it (``take_over``) and the
+  transport waits for that call. Its answer goes through every check of a new one.
 * A final structured answer (``complete_with_tools``, ``review``,
   ``walkthrough``, and an agentic ``submit_*`` call) is the JSON object that
   ends the reply, bare or in a closing json fence, and it must carry the
@@ -249,11 +251,25 @@ class SavedAnswer:
     actual_model: str
 
 
+@dataclass(frozen=True)
+class OpenCall:
+    """One call of an earlier run whose answer no run has read.
+
+    Its key also covers the routing line, because its model is not known yet.
+    """
+
+    key: str
+    work_id: str
+    conversation_id: str
+    later_turn: bool  # its conversation already had an answered turn
+
+
 class SavedAnswers:
-    """What earlier runs of one review request already answered.
+    """What earlier runs of one review request already asked.
 
     ``keep`` stores the key of an accepted answer: (work id, key). ``excluded``
-    says whether the review may not use a model now.
+    says whether the review may not use a model now. ``open_calls`` can be taken
+    over. ``lost`` holds the keys of calls that nobody answers any more.
     """
 
     def __init__(
@@ -262,15 +278,23 @@ class SavedAnswers:
         *,
         keep: Callable[[str, str], None],
         excluded: Callable[[str], bool],
+        open_calls: Iterable[OpenCall] = (),
+        lost: Iterable[str] = (),
     ) -> None:
         self._answers: dict[str, list[SavedAnswer]] = {}
         for answer in answers:
             self._answers.setdefault(answer.key, []).append(answer)
-        self._keep = keep
+        self._open: dict[str, list[OpenCall]] = {}
+        for call in open_calls:
+            self._open.setdefault(call.key, []).append(call)
+        self._lost = list(lost)
+        self._keep: Callable[[str, str], None] | None = keep
         self._excluded = excluded
         self._resumed: set[int] = set()
         self.reused = 0
         self.asked = 0
+        self.taken_over = 0
+        self.asked_again = 0
 
     def take(self, key: str) -> SavedAnswer | None:
         """The oldest usable answer to this question. Each is given once."""
@@ -279,11 +303,32 @@ class SavedAnswers:
             if not self._excluded(answer.actual_model):
                 self.reused += 1
                 return waiting.pop(index)
-        self.asked += 1
         return None
+
+    def take_over(self, key: str) -> OpenCall | None:
+        """The oldest open call with this question. None means that it is asked now."""
+        if waiting := self._open.get(key):
+            self.taken_over += 1
+            return waiting.pop(0)
+        self.asked += 1
+        if key in self._lost:
+            self._lost.remove(key)
+            self.asked_again += 1
+        return None
+
+    def unclaimed(self) -> list[str]:
+        """The open calls whose question this run did not ask."""
+        return [call.work_id for calls in self._open.values() for call in calls]
+
+    def forget_finished(self) -> None:
+        """From here on, use and keep no finished answer. Open calls stay."""
+        self._answers = {}
+        self._keep = None
 
     async def keep(self, work_id: str, key: str) -> None:
         """Offer an accepted answer to a later run. A failed write only loses that."""
+        if self._keep is None:
+            return
         try:
             await asyncio.to_thread(self._keep, work_id, key)
         except Exception:
@@ -322,6 +367,18 @@ class _Answer:
 # The stored call that answered the current completion. The transport's payload
 # names it; a list, so that a tracer running the call in its own task fills it.
 _answered_by: ContextVar[list[str] | None] = ContextVar("mira_kory_answered_by", default=None)
+
+
+@dataclass
+class _Question:
+    """What the transport needs to store a call for the next run, or take one over."""
+
+    key: str
+    taken: OpenCall | None  # cleared when the first attempt waits for it
+
+
+# The question the current completion asks, during an automatic review.
+_question: ContextVar[_Question | None] = ContextVar("mira_kory_question", default=None)
 
 
 @dataclass
@@ -748,9 +805,14 @@ class KoryProvider:
 
     async def _post_once(self, prompt: str, requested: str) -> dict[str, Any]:
         prompt = self._prompt_with_skill_line(prompt)
+        question = _question.get()
+        taken = question.taken if question is not None else None
         budget = send_budget.get()
         if budget is not None:
-            budget.charge(prompt)
+            if taken is None:
+                budget.charge(prompt)
+            else:
+                budget.start(prompt)  # an earlier run sent it
         body = {
             "prompt": prompt,
             "model": requested,
@@ -771,6 +833,11 @@ class KoryProvider:
             "body": body,
             "timeout": self.config.kory_timeout_seconds,
         }
+        if question is not None:
+            request["open_key"] = question.key
+            if taken is not None:
+                request["take_over"] = taken.work_id
+                question.taken = None  # a further attempt sends a new call
         if self._relay:
             request["url"] = f"{self._relay_url()}/api/agent/llm-complete"
             request["headers"] = self._headers()
@@ -980,11 +1047,17 @@ class KoryProvider:
                 session="saved_answer",
             )
             return _Answer(found.text, None, found.actual_model, text, key, reused=True)
+        question = None
+        if saved is not None:
+            open_key = answer_key(requested, self._prompt_with_skill_line(text))
+            question = _Question(open_key, saved.take_over(open_key))
         answered_by: list[str] = []
         token = _answered_by.set(answered_by)
+        asking = _question.set(question)
         try:
             raw, usage, actual, prompt = await ask()
         finally:
+            _question.reset(asking)
             _answered_by.reset(token)
         self._account(prompt, raw, usage)
         return _Answer(raw, usage, actual, prompt, key, answered_by[-1] if answered_by else "")
@@ -1312,6 +1385,9 @@ class KoryProvider:
     async def _conversation_turn_once(
         self, messages: list, specs: dict[str, dict], *, retry: bool = False
     ) -> tuple[str, dict[str, Any] | None, str, str]:
+        question = _question.get()
+        if question is not None and question.taken is not None:
+            return await self._taken_over_turn(question.taken, messages, specs)
         conv = self._kept(messages, specs)
         reopen = reopen_used = False
         if conv is not None and not conv.kept:
@@ -1364,6 +1440,34 @@ class KoryProvider:
             )
         except BaseException:
             await self._close(conv)
+            raise
+        conv.sent, conv.last_reply = _snapshot(messages), _monotonic()
+        return raw, usage, actual, prompt
+
+    async def _taken_over_turn(
+        self, call: OpenCall, messages: list, specs: dict[str, dict]
+    ) -> tuple[str, dict[str, Any] | None, str, str]:
+        """Wait for a turn an earlier run sent, and continue its session after it."""
+        await self.end_agentic(messages)
+        conv = _Conversation(
+            id=call.conversation_id or f"mira-{uuid.uuid4().hex}",
+            owner=id(messages),
+            attribution=attribution_key.get(),
+            tools=tuple(specs),
+            sent=[],
+            last_reply=0.0,
+            kept=bool(call.conversation_id),
+        )
+        self._conversations.append(conv)
+        mode = "unkept" if not conv.kept else "kept" if call.later_turn else "new"
+        prompt = self._agentic_prompt(messages, specs)
+        try:
+            raw, usage, actual = await self._in_conversation(conv, mode, prompt)
+        except BaseException as exc:
+            await self._close(conv)
+            if mode == "kept" and isinstance(exc, LLMError) and exc.code in _REOPEN_CODES:
+                logger.info("taken over turn failed (%s); asking with the transcript", exc.code)
+                return await self._conversation_turn_once(messages, specs)
             raise
         conv.sent, conv.last_reply = _snapshot(messages), _monotonic()
         return raw, usage, actual, prompt
