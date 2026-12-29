@@ -51,6 +51,12 @@ interface Match {
   sure: boolean
   /** The answer holds a record with a name of its own, so no new row before the match is overlooked. */
   tied: boolean
+  /** A complete copy follows, but an earlier sequence continues across this new row. */
+  beforeGap?: boolean
+}
+
+function containsPage(seen: Name[], rows: Name[], start: number): boolean {
+  return start >= 0 && seen.every((name, index) => name.key === rows[start + index]?.key)
 }
 
 /**
@@ -86,10 +92,14 @@ function locate(seen: Name[], rows: Name[], expected: number): Match | null {
   if (!first || first.sure) return first
 
   // The whole displayed page can disambiguate an isolated lookalike. A partial run can still hide a new row.
+  const continuation = new Set(seen.slice(first.index + 1).map((name) => name.key))
+  let continuesAcrossGap = false
   for (let at = to + 1; at + seen.length <= rows.length; at++) {
-    if (seen.every((name, index) => name.key === rows[at + index].key)) {
+    if (containsPage(seen, rows, at)) {
+      if (continuesAcrossGap) return { ...first, beforeGap: true }
       return { index: seen.length - 1, at: at + seen.length - 1, sure: true, tied: false }
     }
+    if (continuation.has(rows[at].key)) continuesAcrossGap = true
   }
   return first
 }
@@ -173,6 +183,8 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
     ? { limit: ANCHOR_PAGE + 1, from: forward ? start : Math.max(0, start - ANCHOR_PAGE) }
     : around(start, shown.total)
   const tried = new Set<string>()
+  let sideProbe = false
+  let gap: { edge: number; key: string; nextKey: string } | undefined
   // The nearest record that an answer held, and its place then. If that answer ended before the edge can come, also where that is.
   let nearest: { rank: number; edge: number; ahead?: number } | null = null
   let settling = false
@@ -180,6 +192,8 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
 
   for (let left = MOST_READS; left > 0; left--) {
     const { limit, from } = next
+    const fromSide = sideProbe
+    sideProbe = false
     tried.add(`${limit}:${from}`)
     const page = await registryApi.anchors(limit, from)
     if (!isOpen() || page.total === 0) return { ...page, offset: 0 }
@@ -198,7 +212,33 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
     /** Where the edge is in `rows` if it is at this place in the list. */
     const rowOf = (place: number) => (forward ? place - from : end - 1 - place)
     // If all changes were among the records on screen or behind them, only Next's edge moved.
-    const found = locate(seen, rows, rowOf(forward ? start + total - shown.total : start))
+    const expectedEdge = rowOf(forward ? start + total - shown.total : start)
+    let found = locate(seen, rows, expectedEdge)
+    if (found?.beforeGap && !gap) {
+      gap = { edge: placeOf(found.at), key: rows[found.at].key, nextKey: rows[found.at + 1].key }
+    }
+    if (gap) {
+      // A narrower read can omit the earlier sequence. Recheck the boundary before using that answer.
+      const at = rowOf(gap.edge)
+      if (rows[at]?.key === gap.key && rows[at + 1]?.key === gap.nextKey) {
+        const result = beside(gap.edge)
+        if (result) return result
+      }
+      next = around(gap.edge, total)
+      continue
+    }
+
+    if (fromSide && nearest && found && !found.tied &&
+        (found.index !== last || (found.at !== expectedEdge && !containsPage(seen, rows, found.at - last)))) {
+      // A partial match may point to the displayed page. Read the whole sequence before replacing the fallback.
+      const verify = around(placeOf(found.at + last - found.index), total)
+      if (left > 2 && !tried.has(`${verify.limit}:${verify.from}`)) {
+        next = verify
+        sideProbe = true
+        continue
+      }
+      found = null
+    }
     // One record alone that can be a lookalike ranks last, and an answer with a record that cannot be one first.
     const rank = found?.sure ? found.index + 1 + (found.tied ? seen.length : 0) : 0
     /** This answer holds the nearest record, or a nearer one. One that can be a lookalike must be at the same place. */
@@ -236,10 +276,13 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
     // If no answer surely held a record on screen, they moved farther: look a page to each side.
     const places = [start + total - shown.total, start]
     if (nearest?.ahead !== undefined) places.push(nearest.ahead)
-    if (!nearest?.rank) places.push(start + ANCHOR_PAGE, start - ANCHOR_PAGE)
-    const probe = places.map((edge) => around(edge, total)).find((r) => !tried.has(`${r.limit}:${r.from}`))
-    if (probe && left > 2) {
-      next = probe
+    const untried = (edges: number[]) => edges.map((edge) => around(edge, total)).find((r) => !tried.has(`${r.limit}:${r.from}`))
+    const probe = untried(places)
+    const adjacent = !probe && !nearest?.rank ? untried([start + ANCHOR_PAGE, start - ANCHOR_PAGE]) : undefined
+    const candidate = probe ?? adjacent
+    if (candidate && left > 2) {
+      next = candidate
+      sideProbe = !!adjacent
     } else if (nearest) {
       const result = found && holdsNearest() ? beside(placeOf(found.at)) : null
       if (result) return result

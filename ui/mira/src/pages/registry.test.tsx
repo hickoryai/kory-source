@@ -603,6 +603,26 @@ it("Next keeps a new row before a partial run that includes a twin of the first 
   expect(shown()[0]).toBe(1000)
 })
 
+it("Next keeps a new row inside the displayed sequence before a complete duplicate page", async () => {
+  const list = [...range(0, 100), ...range(0, 100), ...range(200, 400)].map(indexed)
+  serve(list)
+  await openAt(0, 400)
+  list.splice(99, 1)
+  list.splice(1, 0, indexed(1000))
+  await turn("Next")
+  expect(shown()[0]).toBe(1000)
+})
+
+it("Next keeps the earlier boundary when an adjacent probe only finds two lookalikes", async () => {
+  const list = range(0, 400).map(indexed)
+  list.splice(200, 2, indexed(98), indexed(99))
+  serve(list)
+  await openAt(0, 400)
+  list.splice(1, 99, ...range(1000, 1099).map(indexed))
+  await turn("Next")
+  expect(shown()[0]).toBe(1000)
+})
+
 it.each([
   { name: "Next", at: 0, change: (l: AnchorGroup[]) => l.unshift(...groups(1000, 1200)), page: range(100, 200) },
   { name: "Next", at: 0, change: (l: AnchorGroup[]) => l.unshift(...groups(1000, 1130)), page: range(100, 200) },
