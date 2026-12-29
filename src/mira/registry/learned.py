@@ -96,9 +96,10 @@ def import_learned_rules(
                             json.dumps(rule.source_event_ids),
                         ),
                     )
-                    if obj["status"] == "retired" and obj["status_reason"] in (
-                        "source_removed",
-                        "source_suppressed",
+                    if (
+                        obj["status"] == "retired"
+                        and obj["status_reason"] in ("source_removed", "source_suppressed")
+                        and not registry.retired_by_person(obj["id"])
                     ):
                         obj.update(status="recorded", status_reason="", sync_status="synced")
                     registry._write(obj)
@@ -115,6 +116,8 @@ def import_learned_rules(
                         fresh["status"] != "recorded"
                         and fresh["status_reason"] != "source_suppressed"
                     ):
+                        continue
+                    if fresh["status"] == "retired" and registry.retired_by_person(fresh["id"]):
                         continue
                     source = suppressed.get(fresh["source_id"])
                     reason = "source_suppressed" if source else "source_removed"

@@ -188,7 +188,6 @@ async def test_github_review_body_ends_with_the_model_footer(with_routing: bool)
     frozen.sha = HEAD
     review = MagicMock()
     review.id = 3
-    review.get_comments.return_value = []
     pull = MagicMock()
     pull.create_review.return_value = review
     pull.head.sha = HEAD

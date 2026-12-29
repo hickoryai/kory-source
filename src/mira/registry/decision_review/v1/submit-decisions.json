@@ -178,6 +178,54 @@
                   "none"
                 ]
               },
+              "screening": {
+                "type": "object",
+                "description": "Required for contradicted-without-approval: the answer to each screening step.",
+                "properties": {
+                  "same_subject": {
+                    "type": "boolean"
+                  },
+                  "standing_rule": {
+                    "type": "boolean"
+                  },
+                  "both_hold": {
+                    "type": "boolean"
+                  },
+                  "prohibits_exact_action": {
+                    "type": "boolean"
+                  },
+                  "protected": {
+                    "type": "string",
+                    "enum": [
+                      "none",
+                      "production_data",
+                      "access_control",
+                      "secrets"
+                    ]
+                  },
+                  "stakes": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "money",
+                        "access",
+                        "safety",
+                        "data",
+                        "hard_to_undo"
+                      ]
+                    }
+                  }
+                },
+                "required": [
+                  "same_subject",
+                  "standing_rule",
+                  "both_hold",
+                  "prohibits_exact_action",
+                  "protected",
+                  "stakes"
+                ]
+              },
               "pr_clause": {
                 "type": "string",
                 "description": "A short verbatim clause from the frozen diff."

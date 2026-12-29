@@ -408,10 +408,11 @@ def test_hook_delete_retires_the_rule_and_lists_the_bullet_as_exception(reg, rea
     assert any("Templates" in e["text"] for e in report(reg)["exceptions"])
 
 
-def test_a_persons_retirement_stands_through_removal_and_reappearance(reg, reader):
+@pytest.mark.parametrize("reason", ["not a hard rule", "source_removed"])
+def test_a_persons_retirement_stands_through_removal_and_reappearance(reg, reader, reason):
     sync(reg, reader)
     obj = by_text(reg, "Templates")
-    reg.retire(obj["id"], HUMAN, rp.page_admin(rp.reader()), reason="not a hard rule")
+    reg.retire(obj["id"], HUMAN, rp.page_admin(rp.reader()), reason=reason)
     original = reader.files["web/AGENTS.md"]
     reader.set("web/AGENTS.md", "- Write tests first.\n")
     sync(reg, reader)

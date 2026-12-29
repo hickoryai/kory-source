@@ -31,18 +31,21 @@ repository's default branch.
    and push as separate commands. Reasons and recipes:
    [Rebase only when needed](references/rebase-only-when-needed.md).
 2. **Open the PR as a draft.** If none exists, run
-   `gh pr create --draft --body-file <body.md>`. The body holds the author
-   section and what the repository's PR template asks. Kory Source reviews drafts.
+   `gh pr create --draft --body-file <session-folder>/body.md`. The body holds the
+   author section and what the repository's PR template asks. Write the file in
+   [this session's own folder](references/repository.md#session-folder),
+   `${TMPDIR:-/tmp}/kory-session-<session id>`, never at a shared path such as
+   `/tmp/body.md`. Kory Source reviews drafts.
 3. **Loop on the draft until the Kory gate is clean**, or the ship waiter prints
    `outage-draft`. Then run `gh pr ready <n>` and earn the bar again on the head
    after ready. Order: [Draft-first loop](../finalize-pr/references/draft-first-loop.md).
    - A Blocker blocks. A Warning gets one fix cycle. A `HUMAN ATTENTION:` finding
      never blocks and needs no push. List it for the user.
-   - A Blocker for a change that departs from a decision, or that nobody asked for,
-     has two ways out: change the code so that the conflict is gone, or cite the
-     user's live decision on the finding. Correct it first. Ask the user only when no
-     correction resolves it, and say which ones you tried. Your own record never
-     settles it.
+   - A Blocker for a change that departs from a decision, or for behavior nobody
+     asked for, has two ways out: change the code so that the conflict is gone, or
+     cite a person's live decision on the finding. Correct it first. Ask the user only
+     when no correction resolves it, and say which ones you tried. Your own record
+     never settles it.
    - A failed required check is a finding. Fix it with the review findings.
      Optional checks are informational. Never wait for them, rerun them or start
      a fix cycle for them.
@@ -57,8 +60,9 @@ repository's default branch.
    - Then request the re-review with Kory Source's `request_review` MCP tool or a
      separate PR comment that says only `@kory-source re-review`. Never push to get
      a review.
-   - Fix nits and clear bugs. Take design feedback to the user and go on with the
-     other findings meanwhile.
+   - Fix nits and clear bugs. A finding that does not block and names a design detail
+     no decision covers never waits for the user: take the safest reading and write it as
+     an assumption in the PR body.
 4. **Merge on green required CI and the review bar**, both on this exact head.
    Read the gate reference again on the final head.
    - Start `scripts/wait-for-pr-feedback.sh --ship <n>` and act on its verdict

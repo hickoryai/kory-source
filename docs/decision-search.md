@@ -137,7 +137,10 @@ second half of them as well. All of them see the search's
 own snapshot, so the results are the same as from one connection. A server opens at
 most four more connections for this, and all its searches share them. A read
 that finds no free thread runs on the search's own connection, and so does one whose
-connection failed, or every read if the database user may not share a snapshot. The search
+connection failed, or every read if the database user may not share a snapshot. A side
+read of matched words also fails at once if a `TRUNCATE` or schema change is waiting for
+the search to release those tables: to wait behind it would hold up the search until its
+time limit. The search
 waits for a side read no longer than its own time limit, and cancels those that have not
 started when it ends. In the log line `words` and `stamps` are the
 time their statements took, on any connection.
@@ -156,7 +159,12 @@ results, their order and the totals are the same.
 A copy is one snapshot of the index. Triggers on `registry_search_words` record the
 decisions that each later transaction changes, in `registry_search_changes`. A search
 reads the changes its own snapshot shows, leaves those decisions out of the copy and
-counts them from the index rows. The search uses the database's count instead whenever
+counts them from the index rows. For that it reads all their words, 64 decisions at a time,
+and looks for the query words itself. From 128 changed decisions on, half of them are a
+[side read](#side-reads). A search gets at most 16 million characters of these words, or 8
+million in each half. For the decisions after that, and for one with more than 5,000
+different words, the database looks for each query word instead. In each half the database
+can collect the words of one more batch, under 15 MiB, that it does not send. The search uses the database's count instead whenever
 the copy might not be exact, and says why in the log line:
 
 | `matcher=` | `reason=` | Meaning |
@@ -182,9 +190,11 @@ takes one index lookup for each decision and query word. The ranking also needs 
 which words are in a title, which the copy does not hold, so the search reads the titles
 with the rest of the row. Where the reader may read only the plain texts, it reads those and
 keeps only their words. Decisions that changed since the copy, and every search that does
-not count in memory, still read their words from the index rows. So does a search whose query
-words start so many others that going through them would hold up the server's other requests,
-such as several words of one letter. The words are the same.
+not count in memory, still read their words from the index rows, 500 decisions at a time.
+If more than 500 of the best matches changed, the rest are a [side read](#side-reads).
+A search also reads the index rows when its query words start so many others that going
+through them would hold up the server's other requests, such as several words of one
+letter. The words are the same.
 
 A separate process with low priority and one connection builds the copy into a file that
 the server only maps, so no request waits for a build. It works for 5 ms, then sleeps for
@@ -335,6 +345,53 @@ A topic of 15, 20 and 25 words is timed through the whole search with Jev on: th
 first read, a simulated Jev delay of 234 ms, and the second read, while another
 thread writes. On Postgres each must answer inside the two seconds that a caller
 waits for a lookup beside a save.
+
+### Prepare a disposable database for a full search
+
+A server builds one index and one set of statistics in the background after it starts
+(`mira.registry.live_indexes`). A database that no server has started on does not have
+them, also after `fill`. There a full search with Jev on scans every decision for its first
+rows, so a replay through a server that skips this step measures times that are too long.
+Run this once after the fill, before the first measurement. Use it on a disposable database
+only: it writes to the one that you name.
+
+<!-- tests/test_disposable_search_setup.py runs this block as it is. -->
+```python
+"""python prepare.py postgresql://user@host:port/db"""
+import sys
+
+import psycopg
+
+from mira.registry import live_indexes
+from mira.registry.db import RegistryDB
+
+url = sys.argv[1]
+db = RegistryDB(url=url)
+try:
+    built = live_indexes.build(db)
+finally:
+    db.close()
+if built is None:
+    raise SystemExit("Not built: a server holds the lock. Stop it and run this again.")
+
+with psycopg.connect(url) as conn:
+    conn.read_only = True
+    index = conn.execute(
+        "SELECT 1 FROM pg_index WHERE indrelid = to_regclass('registry_decisions') "
+        "AND indisvalid AND indisready AND pg_get_indexdef(indexrelid) LIKE "
+        "'%INDEX registry_decisions_newest ON % USING btree (confidence, created_at)'"
+    ).fetchone()
+    # The row is there before ANALYZE has filled it, so look at a value.
+    statistics = conn.execute(
+        "SELECT 1 FROM pg_stats_ext_exprs s JOIN pg_class t ON t.relname = s.tablename "
+        "AND t.relnamespace = to_regnamespace(quote_ident(s.schemaname)) "
+        "WHERE t.oid = to_regclass('registry_decisions') AND s.expr = 'lower(repo)' "
+        "AND s.statistics_name = 'registry_decisions_repo_lower' AND s.n_distinct IS NOT NULL"
+    ).fetchone()
+if not (index and statistics):
+    raise SystemExit(f"Not ready: index {bool(index)}, statistics {bool(statistics)}")
+print("ready")
+```
 
 ## Jev records
 

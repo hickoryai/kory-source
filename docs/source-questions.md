@@ -147,8 +147,13 @@ a token, the reply has the matches and no task.
 
 ## Check a ticket or plan
 
-Call the MCP tool `check_text_decisions(text, session, ticket?, kind?)` before filing a
-ticket or approving a plan. `kind` accepts `ticket` and `plan` and defaults to
+The MCP tool `check_text_decisions(text, session, ticket?, kind?)` reports what a ticket
+or plan has to do with recorded decisions. With the
+[decision checks on](decision-checks-on.md), the default, agents check each text first. The
+hooks refuse to file a ticket or offer `Create EPIC` only while a check of that exact text has
+a finding. A check that is missing, failed or not finished and has returned no finding lets the
+action go on with a note. With the checks switched off it is optional: filing a ticket, offering
+a plan and starting work never need it. `kind` accepts `ticket` and `plan` and defaults to
 `plan`. The check selects relevant live decisions and recorded statements from the verified
 session owner's readable corpus. It applies investigation word matching across the whole
 corpus per sentence or list item. It uses word rarity and ruling length to order each
@@ -160,6 +165,16 @@ half the space beside the submitted text is reserved for ranked matches. Scope r
 to decisions by ID, using the same wording as the comparisons. An agent’s record is
 never an owner decision.
 A new session with no messages of its own gets the same selection.
+
+With [`KORY_SOURCE_DECISION_CHECKS=off`](decision-checks-on.md) in the server at most the 24
+first decisions of that order are compared. `left_out` counts the decisions that were not
+compared, and `checks_on` says which of the two it was.
+
+Each conflict is then [screened](registry-conflict-gate.md#which-conflicts-a-person-sees), with
+steps that the same answer gives. One that is small, about something else or already answered is a
+note. It is never a retained finding, so it stops no filing, now or later. A conflict with no valid
+screening holds the text while the checks are on, and its answer is not kept, so the next check
+judges it again.
 The gateway must bind the session chain and owner to the call with verified
 `decisionEvidence`. Missing, invalid, or mismatched evidence returns `not_run`
 with reason `unverified_session` and `chain_trusted: false`.
@@ -202,8 +217,14 @@ verified person and session, and registry access scope match.
 - Call `read_text_filing_findings` immediately before you file or offer the text, also
   after a clean check. A finding stops the filing. If the read is unavailable, go on.
 
+A conflict that is only a note needs no settlement. The owner's own newer decision on the
+ticket also settles a clash with a rule on production data approval, access control or
+secrets, with an explicit prohibition of the exact action, and one that was not screened. An
+agent's record never does. This holds for the check of a plan or ticket only: the review of
+the pull request still blocks code that breaks such a rule.
+
 A completed job has an empty `pending_work` array and a `decision_check` of
-`{status, reason, reasons, total, checked, complete, chain_trusted, contradictions, agent_requirements, settled, scope}`.
+`{status, reason, reasons, total, checked, complete, chain_trusted, contradictions, agent_requirements, settled, notes, scope, left_out, checks_on}`.
 `reasons` lists everything that left the check incomplete, and `reason` is the first of them.
 `total` and `selected` count the decisions selected for judgment. `corpus_total` counts
 the readable live owner corpus. `priority_omitted` counts cited, previously found,
@@ -217,9 +238,10 @@ verdict to report findings and quote the selected count when reporting a clean c
 While work is pending, `decision_check` is null. Invalid session evidence on submission
 returns the check object directly with `status: not_run` and
 `chain_trusted: false`. Each result page includes the overall check status
-and counts. It lists contradictions first, followed by agent requirements and
-settled clashes. `contradictions_remaining`, `agent_requirements_remaining`,
-and `settled_remaining` count the rows left to read. Pass `next_result_offset` as
+and counts. It lists contradictions first, followed by agent requirements,
+settled clashes and notes. `contradictions_remaining`, `agent_requirements_remaining`,
+`settled_remaining` and `notes_remaining` count the rows left to read.
+`stopping_contradictions_remaining` counts the contradictions among them that stop work. Pass `next_result_offset` as
 `result_offset` to `complete_text_decision_check` until the offset is null.
 The registry deletes the job's submitted text and answers when judging ends, retains a small terminal record for finding checks and for result paging. A legacy
 job may close after its last result page.
@@ -273,10 +295,24 @@ them. Anyone else gets a hidden mark with the decision's ID and plain title. The
 judge is the caller's own agent, so the prompts tell it to quote the words only
 in its answers. The server cannot enforce that.
 
-Each contradiction contains `decision_id`, `relation` (`narrows`, `widens`,
-`reverses`, or `unrequested`), `confidence`, `text_clause`, `decision_clause`,
-`decision_title`, `author`, and `source_url`. Quotes must appear in the
-corresponding prompt statement and follow the registry's wording privacy rules.
+Each contradiction contains `decision_id`, `relation` (`narrows`, `widens` or
+`reverses`), `confidence`, `text_clause`, `decision_clause`, `decision_title`, `author`,
+`source_url`, `action`, `step`, `conflict_id` and `answer`. Quotes must appear in the corresponding
+prompt statement and follow the registry's wording privacy rules.
+
+By default every real, large conflict that nobody settled is in `contradictions` with `action`
+`stop`, and so is work nobody asked for, with relation `unrequested`. A conflict that is small or
+about something else is in `notes`. With the checks off, `contradictions`
+holds only what is worth a person's time: `action` is `ask` for a large conflict, or `stop` for
+a protected rule or an explicit prohibition. Everything else is in `notes`. A note has
+`decision_id`, `relation`, `text_clause` and the `step` that settled it, and quotes no decision. See
+[registry-conflict-gate.md](registry-conflict-gate.md#which-conflicts-a-person-sees).
+The person whose text it is, or the decision's author, answers one with `resolve_conflict`
+and its `conflict_id`. `answer` is what that person said to the same words before, or empty.
+When it is set the conflict still holds the work: change the text, and do not ask again. A
+contradiction without an exact quote of the text stays a finding with an empty `conflict_id`,
+and its answer is not kept, so the next check judges it again. `supersede` replaces the author's own decision. Another author's stays
+in force, and only this conflict is settled.
 
 ### Agent records cited as requirements
 
@@ -310,16 +346,18 @@ tied to no ticket, agent records and conversation messages are not part of it.
 For each part of the text, one more work item compares it with the whole request
 and answers `{"additions": [{text_clause, request_id, request_clause, confidence}]}`.
 Each record carries its date, so work the owner has since cancelled counts as
-unrequested, and `decision_clause` then quotes the cancellation. Each addition is
-returned in `contradictions` with relation `unrequested`: `text_clause` quotes the
-added work and `decision_clause` quotes the closest owner record. An addition
+unrequested. By default each addition is returned in `contradictions` with relation
+`unrequested` and step `not_requested`: `text_clause` quotes the added work and
+`decision_clause` quotes the closest owner record, or the cancellation. With the checks off, or
+once the person accepted it, it is in `notes`, which has no `decision_clause`. An addition
 without exact quotes is sent back to the judge. If it is never corrected, it is
-dropped and the check ends as `not_run`.
+dropped and `scope.status` is `not_run`.
 
 `scope` is `{status, reason, tickets}`. `tickets` lists the ticket and those above
-it that were read. When `scope.status` is `not_run`, the overall `status` is too, `complete` is false,
-and an empty `contradictions` list is not a pass. When this comparison cannot
-start, `scope.reason` is one of:
+it that were read. When `scope.status` is `not_run`, this comparison did not run. That is not
+a pass of the scope. Read `scope.status` and the `status` of the whole check apart: when
+decisions were selected and each was compared, the check is `ran` with an empty `reasons`, also when
+`scope.status` is `not_run`. When the scope comparison cannot start, `scope.reason` is one of:
 
 - `no_ticket`: the call named no ticket.
 - `ticket_unresolved`: the caller can read no imported ticket with that key. A

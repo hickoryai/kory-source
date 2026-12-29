@@ -15,9 +15,10 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextvars import ContextVar
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 from mira import __version__, poll_threads
@@ -143,6 +144,12 @@ class ReviewBudget:
 
 _review_budget: ContextVar[ReviewBudget | None] = ContextVar("mira_review_budget", default=None)
 
+# True once the process running this review is stopping. The review's next run then
+# takes over the calls that are still open.
+_stopping: ContextVar[Callable[[], bool]] = ContextVar(
+    "mira_review_stopping", default=lambda: False
+)
+
 ReaderFactory = Callable[[str, str, int], Awaitable[SnapshotReader]]
 _executor: AutoReviewExecutor | None = None
 
@@ -215,14 +222,34 @@ async def replay_legacy_gate(request_id: str, head_sha: str) -> str | None:
 
 
 def seat_transport(
-    store: AutoReviewStore, request_id: str = ""
+    store: AutoReviewStore, request_id: str = "", run_id: str = ""
 ) -> Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]:
-    """Park one relay body, including conversation id and close, until answered."""
+    """Park one relay body, including conversation id and close, until answered.
+
+    A request with ``take_over`` waits for that stored call instead of a new one.
+    ``run_id`` tells this run from the next one of the same review.
+    """
     from mira.llm.kory import RouterTransportError
+
+    # Conversations whose open turn is left for the next run. A close would stop
+    # the worker's turn.
+    left_open: set[str] = set()
+
+    async def drop(work_id: str, conversation: str) -> None:
+        """Expire a cancelled call, unless another run has the review now."""
+        if not run_id:
+            await asyncio.to_thread(store.expire_work, work_id)
+        elif not await asyncio.to_thread(store.drop_calls, request_id, run_id, [work_id]):
+            parent = await asyncio.to_thread(store.get, request_id)
+            if conversation and parent is not None and parent.state in ("queued", "running"):
+                left_open.add(conversation)
 
     async def transport(request: dict[str, Any]) -> dict[str, Any]:
         body = request.get("body") or {}
         close = bool(body.get("close"))
+        conversation = str(body.get("conversation_id") or "")
+        if close and conversation in left_open:
+            return {"state": "closed", "conversation_id": conversation}
         timeout = int(body.get("timeout_seconds") or request.get("timeout") or CALL_TIMEOUT_SECONDS)
         if not request_id and not close:
             late = await asyncio.to_thread(
@@ -231,38 +258,65 @@ def seat_transport(
             if late is not None:
                 logger.info("auto review seat call work=%s reused a late answer", late.id)
                 return _answered_payload(late)
-        create = asyncio.to_thread(
-            store.create_work,
-            request_id,
-            prompt="" if close else str(body.get("prompt") or ""),
-            model="" if close else str(body.get("model") or ""),
-            timeout_seconds=timeout,
-            conversation_id=str(body.get("conversation_id") or ""),
-            close=close,
-            priority=str(body.get("priority") or "review"),
-        )
-        # A thread can finish inserting after cancellation. Standalone answers
-        # remain reusable, but a cancelled review must not leave a new seat open.
-        inserting = asyncio.create_task(create)
-        inserting.add_done_callback(_log_insert_failure)
-        try:
-            work_id = await asyncio.shield(inserting)
-        except asyncio.CancelledError:
-            if request_id:
-                work_id = await inserting
-                await asyncio.to_thread(store.expire_work, work_id)
-            raise
         usage = review_usage.current.get()
-        if usage is not None and not close:
-            usage.sent(str(body.get("prompt") or ""))
+        work_id = str(request.get("take_over") or "")
+        if not work_id:
+            create = asyncio.to_thread(
+                store.create_work,
+                request_id,
+                prompt="" if close else str(body.get("prompt") or ""),
+                model="" if close else str(body.get("model") or ""),
+                timeout_seconds=timeout,
+                conversation_id=conversation,
+                close=close,
+                priority=str(body.get("priority") or "review"),
+                open_key=str(request.get("open_key") or ""),
+                run_id=run_id,
+            )
+            # A thread can finish inserting after cancellation. Standalone answers
+            # remain reusable, but a cancelled review must not leave a new seat open.
+            # A stopping process does leave it: a worker may already have claimed it.
+            inserting = asyncio.create_task(create)
+            inserting.add_done_callback(_log_insert_failure)
+            try:
+                work_id = await asyncio.shield(inserting)
+            except asyncio.CancelledError:
+                if request_id:
+                    leave = not close and _stopping.get()()
+                    if leave and conversation:
+                        left_open.add(conversation)
+                    work_id = await inserting
+                    if leave:
+                        if usage is not None and work_id:
+                            usage.sent(str(body.get("prompt") or ""))
+                    elif close:
+                        await asyncio.to_thread(store.expire_work, work_id)
+                    else:
+                        await drop(work_id, conversation)
+                raise
+            if not work_id:
+                # Another run has the review, or it ended. The session may be that run's.
+                if close:
+                    return {"state": "closed", "conversation_id": conversation}
+                raise RouterTransportError("auto review is no longer running", kind="router_failed")
+            if usage is not None and not close:
+                usage.sent(str(body.get("prompt") or ""))
         started = time.monotonic()
         budget, holding = _review_budget.get(), False
         try:
             while True:
                 if request_id:
                     parent = await poll_threads.seat_poll(store.get, request_id)
-                    if parent is None or parent.state != "running":
-                        await asyncio.to_thread(store.expire_work, work_id)
+                    if (
+                        parent is None
+                        or parent.state != "running"
+                        or (run_id and parent.run_id != run_id)
+                    ):
+                        # Waiting or running again, the review still needs the answer.
+                        if close or parent is None or parent.state not in ("queued", "running"):
+                            await asyncio.to_thread(store.expire_work, work_id)
+                        elif conversation:
+                            left_open.add(conversation)
                         raise RouterTransportError(
                             "auto review is no longer running", kind="router_failed"
                         )
@@ -272,11 +326,10 @@ def seat_transport(
                 if work.state == "answered":
                     if not request_id:
                         await asyncio.to_thread(store.delete_standalone_work, work_id)
+                    # The caller marks a review's answer as read once it has used it.
                     payload = _answered_payload(work)
                     if usage is not None and not close:
-                        usage.answered(
-                            str(body.get("prompt") or ""), work.text, payload.get("usage")
-                        )
+                        usage.answered(work.prompt, work.text, payload.get("usage"))
                     return payload
                 if work.state == "failed":
                     logger.info(
@@ -319,9 +372,15 @@ def seat_transport(
         except asyncio.CancelledError:
             # A standalone caller (a decision write's judge) gave up first. Its
             # call stays open until its own deadline so a slow worker's answer
-            # is kept for ``take_late_answer`` instead of refused with 409.
-            if request_id:
+            # is kept for ``take_late_answer`` instead of refused with 409. A
+            # stopping process leaves a review's call open for the next run.
+            if request_id and not close and _stopping.get()():
+                if conversation:
+                    left_open.add(conversation)
+            elif request_id and close:
                 await asyncio.to_thread(store.expire_work, work_id)
+            elif request_id:
+                await drop(work_id, conversation)
             raise
         finally:
             if budget is not None and holding:
@@ -398,8 +457,13 @@ async def capture(reader: SnapshotReader, req: AutoReviewRequest) -> FrozenSnaps
     return await reader.freeze(meta)
 
 
-async def _close_seats(engine: Any) -> None:
-    close = getattr(getattr(engine, "llm", None), "close_conversations", None)
+async def _close_seats(engine: Any, abandoned: Iterable[str] = ()) -> None:
+    """Close the run's sessions, and the ``abandoned`` ones of an earlier run."""
+    llm = getattr(engine, "llm", None)
+    if llm is not None and abandoned:
+        with contextlib.suppress(Exception):
+            await llm.close_sessions(abandoned)
+    close = getattr(llm, "close_conversations", None)
     if close is None:
         return
     with contextlib.suppress(Exception):
@@ -881,18 +945,25 @@ def _provider_outage_code(exc: BaseException, *, seat_only: bool = False) -> str
     return None
 
 
-def _saved_answers(store: AutoReviewStore, request_id: str) -> Any:
-    """What earlier runs of this request answered. Unreadable rows only cost new calls."""
-    from mira.llm.kory import SavedAnswer, SavedAnswers, review_skill_line
+def _saved_answers(store: AutoReviewStore, request_id: str, run_id: str) -> Any:
+    """What earlier runs of this request asked. Unreadable rows only cost new calls."""
+    from mira.llm.kory import OpenCall, SavedAnswer, SavedAnswers, review_skill_line
 
+    kept: list[SavedAnswer] = []
+    live: list[OpenCall] = []
+    lost: list[str] = []
     try:
         kept = [SavedAnswer(*row) for row in store.kept_answers(request_id)]
+        calls, lost = store.open_calls(request_id)
+        live = [OpenCall(*call) for call in calls]
     except Exception:
         logger.warning("auto review saved answers unreadable request=%s", request_id, exc_info=True)
-        kept = []
     return SavedAnswers(
         kept,
-        keep=store.keep_answer,
+        open_calls=live,
+        lost=lost,
+        keep=partial(store.keep_answer, run_id=run_id),
+        mark=partial(store.set_open_key, run_id=run_id),
         # Read at each call: a gate review can move to a route that excludes more.
         excluded=lambda model: line_excludes(review_skill_line.get() or "", model),
     )
@@ -912,8 +983,9 @@ async def _review(
     """Run the engine on the frozen head. None when the review tried to write."""
     from mira.llm.kory import saved_answers
 
-    engine = engine_factory(provider, seat_transport(store, req.id))
+    engine = engine_factory(provider, seat_transport(store, req.id, req.run_id))
     usage = review_usage.ReviewUsage()
+    saved = None
     counting = review_usage.current.set(usage)
     try:
         kwargs: dict[str, Any] = (
@@ -931,22 +1003,18 @@ async def _review(
         if section and section_for_head(pr_info.description, pr_info.head_sha) is None:
             body = (pr_info.description or "").rstrip()
             pr_info = replace(pr_info, description=f"{body}\n\n{section}" if body else section)
-        saved = await asyncio.to_thread(_saved_answers, store, req.id)
+        saved = await asyncio.to_thread(_saved_answers, store, req.id, req.run_id)
         reusing = saved_answers.set(saved)
         try:
             result = await engine.review_snapshot(pr_info, diff_text, **kwargs)
-        finally:
-            # The decision check below asks afresh every time.
-            saved_answers.reset(reusing)
-            logger.info(
-                "auto review answers request=%s reused=%d asked=%d",
-                req.id,
-                saved.reused,
-                saved.asked,
+            # The decision check uses no finished answer. It only takes over its
+            # own call that a worker was still answering, with the same text.
+            saved.forget_finished()
+            await attach_review_decisions(
+                engine, reader, snapshot, snapshot.diff_text, result, required=req.role == "gate"
             )
-        await attach_review_decisions(
-            engine, reader, snapshot, snapshot.diff_text, result, required=req.role == "gate"
-        )
+        finally:
+            saved_answers.reset(reusing)
         if result.decision_review is not None:
             usage.decisions = result.decision_review.outcome
         return None if await finish(_write_blocked, store, req, provider) else result
@@ -954,8 +1022,25 @@ async def _review(
         review_usage.current.reset(counting)
         # Saved before the review can end, which is when its use is published.
         await finish(store.add_usage, req.id, usage)
+        abandoned: list[str] = []
+        if saved is not None:
+            logger.info(
+                "auto review answers request=%s reused=%d asked=%d taken_over=%d asked_again=%d",
+                req.id,
+                saved.reused,
+                saved.asked,
+                saved.taken_over,
+                saved.asked_again,
+            )
+            if not _stopping.get()():
+                # This run did not ask these questions again.
+                calls = saved.unclaimed()
+                if calls and await finish(
+                    store.drop_calls, req.id, req.run_id, [call.work_id for call in calls]
+                ):
+                    abandoned = [call.conversation_id for call in calls if call.conversation_id]
         # Close before checking the head: cleanup can itself take a seat call.
-        await _close_seats(engine)
+        await _close_seats(engine, abandoned)
 
 
 def _write_blocked(
@@ -974,8 +1059,6 @@ def _write_blocked(
 
 def _installation_provider(installation_id: int) -> Any:
     """GitHub writer for one installation."""
-    from functools import partial
-
     from mira.providers.github import GitHubProvider
 
     if _app_auth is None:
@@ -985,8 +1068,6 @@ def _installation_provider(installation_id: int) -> Any:
 
 def _posting_provider(req: AutoReviewRequest) -> Any:
     """GitHub writer for the installation that delivered the webhook."""
-    from functools import partial
-
     from mira.providers.github import GitHubProvider
 
     if _app_auth is None:
@@ -1237,6 +1318,7 @@ class AutoReviewExecutor:
                 ):
                     return
 
+        _stopping.set(lambda: self._stopping)
         pulse = asyncio.create_task(heartbeat())
         try:
             # Its own trace, linked to the request that queued it when this
@@ -1286,8 +1368,6 @@ class AutoReviewExecutor:
 
 
 def _reader_factory(app_auth: Any) -> ReaderFactory:
-    from functools import partial
-
     from mira.dashboard.api import _app_db
 
     async def factory(owner: str, repo: str, installation_id: int) -> SnapshotReader:

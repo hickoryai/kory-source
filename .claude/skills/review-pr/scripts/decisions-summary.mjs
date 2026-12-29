@@ -1,9 +1,12 @@
 // Format the Decisions section.
 // The investigate review mode classifies. This script prints one short
-// plain-language note per behavior change, and the same change once more as a
-// Blocker under the section. Neither names registry ids or verdicts, and a
-// change a person asked for prints nothing. Kory Source's automatic review
-// posts its own inline Blockers, so it keeps only the section.
+// plain-language note per behavior change. Every change that departs from a decision and
+// all new behavior nobody asked for prints once more as a Blocker under the section.
+// Neither names registry ids or verdicts, and a change a person asked for prints
+// nothing. Kory Source's automatic review posts its own inline Blockers, so it keeps
+// only the section.
+// With KORY_SOURCE_DECISION_CHECKS=off, only a change that breaks a protected rule or
+// does what a person explicitly prohibited prints as a Blocker.
 
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -11,6 +14,16 @@ import { pathToFileURL } from "node:url";
 const UNCHECKED = "Decisions were not checked.";
 const CONFLICT_VERDICTS = new Set(["contradicted-without-approval"]);
 const NEW_BEHAVIOR_VERDICTS = new Set(["extrapolates", "extrapolated-without-approval"]);
+const CHECKS_ON = (process.env.KORY_SOURCE_DECISION_CHECKS ?? "").trim().toLowerCase() !== "off";
+const BLOCKS = "blocks the merge until settled";
+const NO_EFFECT = "for information, does not block";
+const ONLY_SMALL = "No large decision changes. Smaller ones were screened out.";
+const SOME_SMALL = "Smaller decision changes were screened out.";
+const NOT_SCREENED =
+  "A possible conflict with a past decision was not screened, so it is not shown.";
+const GO_ON = "Next: write it as an assumption in the pull request description and go on.";
+const PROTECTED = new Set(["production_data", "access_control", "secrets"]);
+const STAKES = new Set(["money", "access", "safety", "data", "hard_to_undo"]);
 const VERDICT_WORDS =
   /\b(?:contradicted-without-approval|extrapolated-without-approval|changed-with-approval|implicitly-superseded)\b/g;
 const REGISTRY_ID = /\b(?:reg|dec|cpt|evd|doc)_[A-Za-z0-9_]+/g;
@@ -30,24 +43,36 @@ const NO_PLACE = "the pull request as a whole";
 
 export function formatDecisions(input) {
   if (!isReview(input)) return { section: UNCHECKED, findings: "" };
-  const conflicts = [];
+  let conflicts = [];
   let additions = [];
+  let hidden = false;
+  let waiting = false;
   for (const item of input.rows) {
     const row = item && typeof item === "object" && !Array.isArray(item) ? item : {};
     const verdict = oneLine(row.verdict);
     if (CONFLICT_VERDICTS.has(verdict)) {
-      mergeConflict(conflicts, row);
+      if (screenedOut(row)) hidden = true;
+      else if (unscreened(row)) waiting = true;
+      else mergeConflict(conflicts, row);
     } else if (NEW_BEHAVIOR_VERDICTS.has(verdict) && isNewBehavior(row)) {
       mergeAddition(additions, row);
     }
   }
+  // One note per change. A conflict that no longer blocks never hides new behavior that does.
+  const blocking = new Set(additions.filter((note) => note.stops).map((note) => note.key));
+  conflicts = conflicts.filter((note) => note.stops || !blocking.has(note.key));
   const taken = new Set(conflicts.map((note) => note.key));
   additions = additions.filter((note) => !taken.has(note.key));
   const notes = [...conflicts.map(conflictNote), ...additions.map(additionNote)];
-  const findings = [...conflicts.map(conflictBlocker), ...additions.map(additionBlocker)];
+  const findings = [
+    ...conflicts.filter((note) => note.stops).map(conflictBlocker),
+    ...additions.filter((note) => note.stops).map(additionBlocker),
+  ];
   const lines = ["## Decisions", ""];
-  if (notes.length === 0) lines.push("No decision changes.");
-  else lines.push(notes.join("\n\n"));
+  if (notes.length > 0) lines.push(notes.join("\n\n"));
+  else if (hidden) lines.push(waiting ? SOME_SMALL : ONLY_SMALL);
+  else if (!waiting) lines.push("No decision changes.");
+  if (waiting) lines.push(lines[lines.length - 1] === "" ? NOT_SCREENED : "\n" + NOT_SCREENED);
   return { section: lines.join("\n"), findings: findings.join("\n\n") };
 }
 
@@ -65,6 +90,66 @@ function isNewBehavior(row) {
   return row.requested !== true && row.approval !== "human";
 }
 
+// New behavior stops the merge only while the checks are on.
+function additionStops() {
+  return CHECKS_ON;
+}
+
+// Whether the reviewer's steps say that this conflict stops the merge. A row without them
+// is a note, unless the checks are on. With them on, a real, large conflict stops it too, and
+// a small one is a note. `passed`: the owner accepted these words, which never covers a
+// protected rule, or with the checks on a row without valid steps.
+function stops(row) {
+  const steps = field(row.screening);
+  if (!validSteps(steps) && (CHECKS_ON || !knownStop(steps))) return CHECKS_ON;
+  const real = steps.same_subject === true && steps.both_hold === false;
+  if (!real || !(steps.standing_rule || steps.prohibits_exact_action)) return false;
+  if (PROTECTED.has(steps.protected)) return true;
+  if (row.passed === true) return false;
+  return steps.prohibits_exact_action === true || (CHECKS_ON && steps.stakes.length > 0);
+}
+
+// Whether steps that are not complete still show a protected rule or a prohibition. Such a
+// conflict stops the merge whatever it would cost, so `stakes` can be missing.
+// A prohibition stops it whatever kind of rule it is, so then `protected` and
+// `standing_rule` can be missing too.
+function knownStop(steps) {
+  const known = steps.standing_rule === true && PROTECTED.has(steps.protected);
+  return (
+    steps.same_subject === true && steps.both_hold === false &&
+    (known || steps.prohibits_exact_action === true)
+  );
+}
+
+function validSteps(steps) {
+  const answers = [
+    steps.same_subject, steps.standing_rule, steps.both_hold, steps.prohibits_exact_action,
+  ];
+  return (
+    answers.every((answer) => typeof answer === "boolean") &&
+    (steps.protected === "none" || PROTECTED.has(steps.protected)) &&
+    Array.isArray(steps.stakes) && steps.stakes.every((stake) => STAKES.has(stake))
+  );
+}
+
+// Whether the steps say that this conflict is not real or not large. Only a real, large one
+// reaches a person.
+function screenedOut(row) {
+  const steps = field(row.screening);
+  if (CHECKS_ON || !validSteps(steps)) return false;
+  return (
+    !steps.same_subject || steps.both_hold ||
+    !(steps.standing_rule || steps.prohibits_exact_action) ||
+    (steps.protected === "none" && !steps.prohibits_exact_action && steps.stakes.length === 0)
+  );
+}
+
+// Whether nothing says if this conflict is real and large. One line says so.
+function unscreened(row) {
+  const steps = field(row.screening);
+  return !CHECKS_ON && !validSteps(steps) && !knownStop(steps);
+}
+
 function mergeConflict(notes, row) {
   const change = behavior(row);
   const source = earlierOf(row);
@@ -77,11 +162,17 @@ function mergeConflict(notes, row) {
         note.earlier.push(earlier);
       }
       note.chooser = betterChooser(note.chooser, conflictChooser(row));
+      if (stops(row) && !note.stops) {
+        note.stops = true;
+        note.place = clean(row.file_anchor);
+      }
       return;
     }
   }
-  const place = clean(row.file_anchor);
-  notes.push({ key, behavior: change, earlier: [earlier], chooser: conflictChooser(row), place });
+  notes.push({
+    key, behavior: change, earlier: [earlier], chooser: conflictChooser(row),
+    place: clean(row.file_anchor), stops: stops(row),
+  });
 }
 
 function mergeAddition(notes, row) {
@@ -92,17 +183,21 @@ function mergeAddition(notes, row) {
     if (note.key === key) {
       if (near && !note.closest.includes(near)) note.closest.push(near);
       note.chooser = betterChooser(note.chooser, additionChooser(row));
+      if (additionStops() && !note.stops) {
+        note.stops = true;
+        note.place = clean(row.file_anchor);
+      }
       return;
     }
   }
-  const place = clean(row.file_anchor);
   notes.push({
-    key, behavior: change, chooser: additionChooser(row), closest: near ? [near] : [], place,
+    key, behavior: change, chooser: additionChooser(row), closest: near ? [near] : [],
+    place: clean(row.file_anchor), stops: additionStops(),
   });
 }
 
 function conflictNote(note) {
-  const title = "ℹ️ Decision note (blocks the merge until settled)";
+  const title = `ℹ️ Decision note (${note.stops ? BLOCKS : NO_EFFECT})`;
   return [title, ...conflictFacts(note)].join(HARD_BREAK);
 }
 
@@ -124,8 +219,8 @@ function conflictBlocker(note) {
 }
 
 function additionNote(note) {
-  const title = "ℹ️ New behavior nobody asked for (blocks the merge until settled)";
-  return [title, ...additionFacts(note)].join(HARD_BREAK);
+  const title = `ℹ️ New behavior nobody asked for (${note.stops ? BLOCKS : NO_EFFECT})`;
+  return [title, ...additionFacts(note), ...(note.stops ? [] : [GO_ON])].join(HARD_BREAK);
 }
 
 function additionFacts(note) {

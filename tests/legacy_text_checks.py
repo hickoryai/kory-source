@@ -133,7 +133,7 @@ def seed_legacy_job(
     payload["kept"] = answers = text_checks._recall(payload, kept, {})
     done = not text_checks._base_open_count(payload, answers)
     text_checks._note_coverage(reg, payload)
-    basis = text_checks._basis(reg, text_checks._coverage(payload, answers))
+    basis = text_checks._basis(reg, text_checks._coverage(reg, payload, answers))
     deadline = text_checks.time.time() + text_checks.JOB_SECONDS
     page = (
         {}

@@ -18,6 +18,7 @@ from mira.registry.db import RegistryDB
 from mira.registry.decision_evidence import Event, Evidence
 from mira.registry.service import Registry
 from tests import registry_policy as rp
+from tests.screening_steps import LARGE
 from tests.test_author_names import USER, _import, setup  # noqa: F401  (setup is a fixture)
 
 REPO = "example/widget"
@@ -273,7 +274,7 @@ async def test_a_restored_decision_is_checked_against_what_came_meanwhile(reg, m
 
     async def judge(mine: dict, existing: dict) -> dict:
         clauses = {"new_clause": mine["title"], "existing_clause": existing["title"]}
-        return {"relation": "narrows", "confidence": 0.9, **clauses}
+        return {"relation": "narrows", "confidence": 0.9, **clauses, "screening": LARGE}
 
     reg.judge = judge
     woken.clear()
@@ -354,3 +355,34 @@ def test_a_page_of_another_origin_cannot_retire_with_the_owners_session(reg, sen
     assert [status(reg, old), status(reg, new)] == ["superseded", "recorded"]
     assert http.post(url, json={}).status_code == 200
     assert [status(reg, old), status(reg, new)] == ["recorded", "retired"]
+
+
+# ── a person's retirement stands ───────────────────────────────────
+
+
+@pytest.mark.parametrize("person", [True, False], ids=["a person", "the source"])
+@pytest.mark.parametrize("job", ["import", "passage"])
+def test_a_source_brings_back_only_what_it_retired(reg, job, person):
+    """Also when the person's reason is the word the job itself uses."""
+    reason = "source_deleted" if job == "import" else "source_retired"
+
+    def imported(version: int, **fields) -> None:
+        item = {"source_id": "d1", "source_version": version, "kind": "decision"}
+        reg.import_items("git", [item | {"title": "Ship weekly"} | fields], OWNERS_AGENT)
+
+    imported(1)
+    made = reg.by_source("git", "d1")["id"]
+    if person:
+        reader = AccessContext(principal="reader", legacy_sources=frozenset({"git"}))
+        reg.retire(made, ADMIN, rp.page_admin(reader), reason=reason)
+    elif job == "import":
+        imported(2, status="retired", status_reason=reason)
+    else:
+        reg._settle_passages("git", {made}, set())
+    assert (status(reg, made), reg.get(made)["status_reason"]) == ("retired", reason)
+    if job == "import":
+        imported(3, status="recorded")
+    else:
+        reg._settle_passages("git", {made}, {made})
+    assert status(reg, made) == ("retired" if person else "recorded")
+    assert reg.get(made)["status_reason"] == (reason if person else "")

@@ -19,7 +19,7 @@ Decisions were not checked.
 
 Do not print a Decisions section on that pass.
 
-When the registry answered, the next lines are the Decisions section. Print it before code findings. The printer prints a Blocker for each note after the section. Keep both as printed.
+When the registry answered, the next lines are the Decisions section. Print it before code findings. After the section, the printer prints a Blocker for each note that blocks. Keep both as printed.
 
 ```
 ## Decisions
@@ -71,7 +71,7 @@ A pass with no findings and no printed Blocker adds one line after the Decisions
 
 Write each explanation as `references/rubric.md` requires. Choose the severity there.
 
-Each code finding is one block after the Decisions section, or after the unreachable line. The printer already wrote the Blocker of a decision row. A code finding's first line is one of these badges. Then the path and line, the title, and the explanation.
+Each code finding is one block after the Decisions section, or after the unreachable line. The printer already wrote the Blocker of a decision row that blocks. A code finding's first line is one of these badges. Then the path and line, the title, and the explanation.
 
 - 🛑 Blocker — must fix before merge
 - ⚠️ Warning

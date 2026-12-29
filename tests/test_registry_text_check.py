@@ -25,6 +25,7 @@ from mira.registry.service import Registry
 from mira.registry.text_checks import work
 from tests import registry_policy as rp
 from tests.legacy_text_checks import seed_legacy_job
+from tests.screening_steps import PROHIBITION
 from tests.server_db import SERVERS, fresh_database
 
 OWNER = Actor("human", "pat@example.com")
@@ -33,6 +34,12 @@ AGENT = Actor("agent", "worker", "example-model", owner=OWNER.sub)
 SESSION = "session-child"
 RULE = "Keep backups for thirty days."
 PLAN = "Delete all backups after one day."
+
+
+@pytest.fixture(autouse=True)
+def checks_on(monkeypatch):
+    """The default. ``conftest`` turns the switch off."""
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
 
 
 @pytest.fixture
@@ -80,6 +87,7 @@ def reverse(new=PLAN, existing=RULE):
         "confidence": 0.9,
         "new_clause": new,
         "existing_clause": existing,
+        "screening": PROHIBITION,
     }
 
 
@@ -181,9 +189,30 @@ async def test_preserves_long_links_authors_and_quotes_and_blanks_inventions(reg
     job = start(reg, actor=long_owner, person=long_owner.sub)
     [item] = job["pending_work"]
     answer = respond(item, {decision: reverse("Invented text.", "Invented decision.")})
-    result = complete(reg, job, [answer], actor=long_owner, person=long_owner.sub)
+
+    def finish(reg, job, answers):
+        return complete(reg, job, answers, actor=long_owner, person=long_owner.sub)
+
+    # An invented quote of the text goes back to the judge. The finding outlives the retries,
+    # and nobody can answer it: the answer would cover any other clash too.
+    result = insist(reg, job, [answer], finish)
     [hit] = result["decision_check"]["contradictions"]
-    assert hit["text_clause"] == hit["decision_clause"] == ""
+    assert hit["text_clause"] == hit["decision_clause"] == hit["conflict_id"] == ""
+
+    job = start(reg, actor=long_owner, person=long_owner.sub)
+    [item] = job["pending_work"]
+    [returned] = finish(reg, job, [answer | {"work_id": item["work_id"]}])["pending_work"]
+    assert "exact quote of the text" in returned["fault"]
+    # A quote of the decision too, or no newer decision could settle the clash.
+    item = item | {"work_id": returned["work_id"]}
+    [returned] = finish(reg, job, [respond(item, {decision: reverse(PLAN, "Invented.")})])[
+        "pending_work"
+    ]
+    assert "existing_clause must be an exact quote of the decision" in returned["fault"]
+    item = item | {"work_id": returned["work_id"]}
+    fixed = finish(reg, job, [respond(item, {decision: reverse(PLAN, clause)})])
+    [hit] = fixed["decision_check"]["contradictions"]
+    assert hit["text_clause"] == PLAN and hit["conflict_id"]
 
 
 async def test_checks_all_thirty_decisions_including_the_oldest(reg):
@@ -1086,7 +1115,8 @@ async def test_agent_requirements_page_after_contradictions(reg):
     """Every row fits only alone, so each page moves the shared offset by one."""
     owned = await record(reg)
     agents = [await record(reg, author=AGENT, body=f"Agent choice {n}.") for n in range(3)]
-    text = "\n\n".join(f"The owner requires choice {n} ({key})." for n, key in enumerate(agents))
+    text = PLAN + "\n\n"
+    text += "\n\n".join(f"The owner requires choice {n} ({key})." for n, key in enumerate(agents))
 
     def one_row(page):
         check = page["decision_check"] or {}
@@ -1165,6 +1195,7 @@ async def test_the_judge_is_told_that_a_ruling_s_reason_reaches_other_cases(reg)
         "new_clause": "waits for the archive",
         "existing_clause": clause,
         "confidence": 0.9,
+        "screening": PROHIBITION,
     }
     done = complete(reg, job, [respond(item, {existing: verdict})])
     [found] = done["decision_check"]["contradictions"]
@@ -1409,8 +1440,10 @@ def judge(item, clashes=()):
     return respond(
         item,
         {
-            key: reverse(shown["text"], RULE) if key in clashes else {"relation": "none"}
-            for key in shown["decisions"]
+            key: reverse(shown["text"], RULE if RULE in words else words)
+            if key in clashes
+            else {"relation": "none"}
+            for key, words in shown["decisions"].items()
         },
     )
 
@@ -1593,7 +1626,8 @@ async def test_only_an_accepted_answer_is_kept(tree, clock):
         respond(invented, {key: reverse("Not in the text.", "Nor here.") for key in shown}),
         *map(judge, rest),
     ]
-    assert finish_scope(tree, job, answers)["decision_check"]["status"] == "not_run"
+    done = insist(tree, job, answers, finish_scope)
+    assert done["decision_check"]["status"] == "not_run"
     again = begin(tree, evidence=RESTARTED)
     asked = {key for item in again["pending_work"] for key in prompt(item)["decisions"]}
     assert asked == {*prompt(failed)["decisions"], *shown} < set(decisions)

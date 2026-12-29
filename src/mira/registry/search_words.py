@@ -104,6 +104,10 @@ _FEW_HIDDEN = 0.2
 _CHUNK = 50
 # Decisions whose words are read per statement.
 _DETAILS = 500
+# What ``_batch`` reads. The search has these locks already, from finding its matches. A
+# TRUNCATE that waits for them would make a side read wait as well, and the search would
+# wait for that read. With this a side read fails at once, and the search repeats it.
+_LOCK_BESIDE = f"LOCK TABLE registry_decisions, {WORDS} IN ACCESS SHARE MODE NOWAIT"
 # Decisions reindexed per statement batch, and index rows per INSERT.
 _BATCH = 100
 _ROWS_PER_INSERT = 400
@@ -511,7 +515,7 @@ def candidates(
         with timer.part("matches"):
             found = None
             if wide and limit == first:
-                found, reason = _postings.find(db, kept, inner)
+                found, reason = _postings.find(db, kept, inner, side)
                 timer.matcher = ("sql" if found is None else "memory", reason)
                 memory = found
             elif timer.matcher[0] == "memory":
@@ -605,17 +609,23 @@ def _details(
     """Each decision's tie-break fields and its readable words that match a stem.
 
     Every batch after the first may be read at the same time as the first. With
-    ``memory`` there is usually little to read, so it is one batch.
+    ``memory`` the first also has every decision that it knows the words of. The rest,
+    which changed since the copy, are usually too few for a second batch.
     """
 
-    def read(db: Any, batch: list[str]) -> dict[str, dict]:
+    def read(db: Any, batch: list[str], memory: _postings.Found | None = None) -> dict[str, dict]:
         with timer.part("words"):
+            if db is not side.db:
+                db.execute(_LOCK_BESIDE)
             return _batch(db, batch, terms, test, memory)
 
-    size = _DETAILS if memory is None else max(len(ids), 1)
-    batches = [list(ids[at : at + size]) for at in range(0, len(ids), size)]
+    changed = [i for i in ids if memory is None or i in memory.changed]
+    batches = [changed[at : at + _DETAILS] for at in range(0, len(changed), _DETAILS)]
+    first = batches[0] if batches else []
+    if memory is not None:
+        first = [*first, *(i for i in ids if i not in memory.changed)]
     later = [side.begin(partial(read, batch=batch)) for batch in batches[1:]]
-    found = read(side.db, batches[0]) if batches else {}
+    found = read(side.db, first, memory) if first else {}
     for result in later:
         found |= result()
     return found

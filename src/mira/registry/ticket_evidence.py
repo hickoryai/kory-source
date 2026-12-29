@@ -8,8 +8,8 @@ either:
   the configured organization and team, open (not archived, trashed, completed,
   canceled or a duplicate), whether it carries the exact ``agent`` label, and
   which GitHub pull requests are attached to it.
-- GitHub (``KORY_SOURCE_TICKET_GITHUB_TOKEN``, through ``GitHubReadClient``,
-  which sends only GET requests): whether a repository already has an open pull
+- GitHub (the token saved in Settings, else ``KORY_SOURCE_TICKET_GITHUB_TOKEN``,
+  through ``GitHubReadClient``, which sends only GET requests): whether a repository already has an open pull
   request for the issue, and the state of one pull request for merge and stall
   checks.
 
@@ -34,6 +34,7 @@ from typing import Any
 
 import httpx
 
+from mira.registry import ticket_github_token
 from mira.registry.github_history import API as GITHUB_API
 from mira.registry.github_history import GitHubError, GitHubReadClient
 from mira.registry.imports import ReadOnlyViolation
@@ -49,7 +50,6 @@ from mira.registry.linear import (
 
 logger = logging.getLogger(__name__)
 
-GITHUB_TOKEN_ENV = "KORY_SOURCE_TICKET_GITHUB_TOKEN"
 LINEAR_KEY_ENV = "LINEAR_SYNC_API_KEY"
 LINEAR_ENDPOINT_ENV = "LINEAR_SYNC_ENDPOINT"
 # The one label that makes an issue eligible for dispatch: exact, case-sensitive.
@@ -207,8 +207,8 @@ def _references(identifier: str) -> re.Pattern[str]:
 class TicketEvidence:
     """Live, read-only evidence about one Linear issue and its GitHub pull requests.
 
-    Clients are built on first use from the environment unless given, so a
-    deployment without a GitHub token can still read Linear. ``close`` closes the
+    Clients are built on first use unless given, from the environment and the
+    GitHub token saved in Settings, so a deployment without a GitHub token can still read Linear. ``close`` closes the
     HTTP clients this object opened, never ones passed in.
     """
 
@@ -264,16 +264,21 @@ class TicketEvidence:
                 )
             return self._linear
 
+    def _github_token(self) -> str:
+        try:
+            return ticket_github_token.resolve(self._environ)
+        except ticket_github_token.TokenUnavailable as exc:
+            raise EvidenceUnavailable(str(exc)) from None
+
     def _github_client(self) -> GitHubReadClient:
         with self._lock:
             if self._github is None:
-                token = self._environ.get(GITHUB_TOKEN_ENV, "")
-                if not token:
-                    raise EvidenceUnavailable(f"{GITHUB_TOKEN_ENV} is not set")
                 http = httpx.Client(timeout=TIMEOUT_SECONDS, follow_redirects=False)
                 self._owned.append(http)
+                # The client asks for the token before each attempt and keeps none,
+                # so a replaced or unreadable token is never sent.
                 self._github = GitHubReadClient(
-                    token, base=GITHUB_API, http=http, sleep=self._sleep
+                    self._github_token, base=GITHUB_API, http=http, sleep=self._sleep
                 )
             return self._github
 

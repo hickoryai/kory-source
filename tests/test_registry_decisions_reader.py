@@ -217,3 +217,148 @@ def test_reader_routes_use_unlimited_readers_and_leave_the_writer_alone(reg, wor
     assert reg.db._readers
     assert all(r.read_only and not r._search_limited for r, _ in reg.db._readers)
     assert all(r.search_deadline is None for r, _ in reg.db._readers)
+
+
+def _records(groups):
+    """Every record of an anchor list with its anchor, in list order."""
+    return [
+        (g["repo_platform"], g["repo"], g["path"], g["qualified_name"], tuple(o.items()))
+        for g in groups
+        for o in g["objects"]
+    ]
+
+
+@pytest.fixture
+def anchored(reg):
+    """Anchors of uneven size: one file holds more records than a page."""
+    for n in range(23):
+        paths = ["src/busy.py", f"src/{n % 5}.py"] + (["src/Busy.py"] if n % 4 == 0 else [])
+        asyncio.run(
+            reg.put_object(
+                {
+                    "kind": "decision",
+                    "title": f"Choice {n}",
+                    "plain_title": f"Choice {n}",
+                    "plain_summary": f"Summary {n}",
+                    "repo": REPO,
+                    "branch": "main",
+                    "session": f"session-{n}",
+                    "anchors": [
+                        {"path": p, "qualified_name": "run" if n % 2 else ""} for p in paths
+                    ],
+                },
+                AGENT,
+            )
+        )
+    return reg
+
+
+@pytest.mark.parametrize("size", [1, 7, 200])
+def test_anchor_pages_hold_the_whole_list_once_and_in_order(anchored, size):
+    listed = _records(_client().get("/api/registry/anchors").json())
+    assert 50 < len(listed) <= 200
+    # The database orders the pages, so its letter order can differ from the list's.
+    whole = _records(_client().get("/api/registry/anchors?limit=200").json())
+    assert sorted(whole, key=repr) == sorted(listed, key=repr)
+    # Every database puts these names in this order, whatever it does with "Busy" and "busy".
+    paths = list(dict.fromkeys(path for _, _, path, *_ in whole if path[4].isdigit()))
+    assert paths == [f"src/{n}.py" for n in range(5)]
+    pages = []
+    for offset in range(0, len(whole) + size, size):
+        response = _client().get(f"/api/registry/anchors?limit={size}&offset={offset}")
+        assert response.headers["X-Total-Count"] == str(len(whole))
+        page = _records(response.json())
+        assert len(page) <= size
+        pages += page
+    assert pages == whole
+
+
+@pytest.mark.parametrize("offset", [10_000, 2**63])
+def test_an_anchor_page_past_the_end_is_empty(anchored, offset):
+    total = len(_records(anchored.anchor_index()))
+    response = _client().get(f"/api/registry/anchors?limit=5&offset={offset}")
+    assert (response.status_code, response.json()) == (200, [])
+    assert response.headers["X-Total-Count"] == str(total)
+
+
+def test_anchor_pages_keep_their_order_when_two_paths_became_one(reg):
+    for path in ("src/a.py", "src/m.py", "src/z.py"):
+        fields = {
+            "kind": "decision",
+            "title": f"Choice for {path}",
+            "plain_title": f"Choice for {path}",
+            "plain_summary": "A summary",
+            "repo": REPO,
+            "branch": "main",
+            "session": f"session-{path}",
+            "anchors": [{"path": path, "qualified_name": "run", "anchor_id": f"id-{path}"}],
+        }
+        asyncio.run(reg.put_object(fields, AGENT))
+    moved = {"path": "src/new.py", "qualified_name": "run", "resolution_status": "renamed"}
+    reg.anchor_lookup = lambda repo, anchor_id: None if "m.py" in anchor_id else moved
+
+    def read(size):
+        url = f"/api/registry/anchors?limit={size}&offset="
+        return [g for n in range(0, 3, size) for g in _client().get(f"{url}{n}").json()]
+
+    assert [g["path"] for g in read(200)] == ["src/new.py", "src/m.py", "src/new.py"]
+    assert _records(read(1)) == _records(read(200))
+
+
+def test_an_anchor_page_reads_only_the_records_it_shows(anchored, monkeypatch):
+    """The whole list once held the server for 43 s. A page's work must not grow with it."""
+    from mira.registry import wording
+
+    read = set()
+    infos = wording.Store.infos
+
+    def noted(self, ids):
+        ids = list(ids)
+        read.update(ids)
+        return infos(self, ids)
+
+    monkeypatch.setattr(wording.Store, "infos", noted)
+    page = _client().get("/api/registry/anchors?limit=3&offset=4").json()
+    assert len(_records(page)) == 3
+    assert read == {o["id"] for g in page for o in g["objects"]}
+
+
+def test_an_anchor_page_and_its_count_come_from_one_view(anchored, monkeypatch):
+    """A removal between the two reads once left a last page with a count and no rows."""
+    total = len(_records(anchored.anchor_index()))
+    execute = RegistryDB.execute
+    removed = []
+
+    def remove_after_count(self, sql, params=()):
+        rows = execute(self, sql, params)
+        if not removed and sql.startswith("SELECT COUNT(*) FROM (SELECT a.repo"):
+            assert self is not anchored.db
+            removed.append(True)
+            execute(anchored.db, "DELETE FROM registry_anchors WHERE path = ?", ("src/0.py",))
+        return rows
+
+    monkeypatch.setattr(RegistryDB, "execute", remove_after_count)
+    url = f"/api/registry/anchors?limit=5&offset={total - 1}"
+    response = _client().get(url)
+    assert removed
+    assert response.headers["X-Total-Count"] == str(total)
+    assert len(_records(response.json())) == 1
+    # The next request sees the removal.
+    after = _client().get(url)
+    assert (after.json(), int(after.headers["X-Total-Count"]) < total) == ([], True)
+
+
+def test_an_anchor_page_counts_and_shows_only_what_the_reader_may_see(anchored, monkeypatch):
+    from mira.core.repository_control import RepositoryKey
+    from mira.registry import repository_scope
+
+    assert anchored.anchor_page(5, 0, DENIED)[1] == len(_records(anchored.anchor_index(DENIED)))
+    off = frozenset({RepositoryKey("github", *REPO.split("/"))})
+    monkeypatch.setattr(repository_scope, "disabled_repositories", lambda: off)
+    assert anchored.anchor_index(DENIED) == []
+    assert anchored.anchor_page(5, 0, DENIED) == ([], 0)
+
+
+@pytest.mark.parametrize("query", ["limit=0", "limit=201", "limit=5&offset=-1"])
+def test_an_anchor_page_refuses_a_bad_range(reg, query):
+    assert _client().get(f"/api/registry/anchors?{query}").status_code == 422

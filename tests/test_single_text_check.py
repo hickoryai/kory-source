@@ -6,9 +6,10 @@ from hashlib import sha256
 
 import pytest
 
-from mira.registry import text_checks
+from mira.registry import screening, text_checks
 from mira.registry.decision_evidence import Evidence
 from tests import registry_policy as rp
+from tests.screening_steps import LARGE, PROHIBITION, SMALL
 from tests.test_registry_text_check import (  # noqa: F401
     AGENT,
     CHILD,
@@ -24,6 +25,12 @@ from tests.test_registry_text_check import (  # noqa: F401
 
 RULE = "Keep backups for thirty days to recover accidental deletions."
 TEXT = "Delete backups immediately after the nightly run."
+
+
+@pytest.fixture(autouse=True)
+def checks_on(monkeypatch):
+    """The default. ``conftest`` turns the switch off."""
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
 
 
 def start(tree, text=TEXT, *, actor=AGENT, evidence=FRESH, **kwargs):  # noqa: F811
@@ -80,6 +87,7 @@ def finish(
     evidence=FRESH,
     access=READS,
     prompt=None,
+    steps=PROHIBITION,
 ):
     [item] = page["pending_work"]
     prompt = shown(page, prompt)
@@ -90,6 +98,7 @@ def finish(
                 "new_clause": prompt["text"],
                 "existing_clause": statement,
                 "confidence": 0.9,
+                "screening": steps,
             }
             if key in clashes
             else {"relation": "none"}
@@ -194,6 +203,8 @@ def test_retrieval_considers_the_whole_live_set():
     clash = row(1501, "Egress is forbidden.")
     result = text_checks._selected_decisions(background + [clash], "Permit automated egress", set())
     assert result == [clash]
+    linked = {"dec_missing", clash["id"]}
+    assert text_checks._selected_decisions([clash], "Permit egress", linked, most=1) == [clash]
 
 
 async def test_filing_ignores_a_cleared_finding_but_detects_a_new_one(tree, monkeypatch):  # noqa: F811
@@ -521,3 +532,96 @@ async def test_overflow_drops_whole_priority_records_and_keeps_existing_findings
     assert done["basis"]["finding"]
     read = text_checks.filing_findings(tree, filing_request(page, text), AGENT, FRESH, READS)
     assert read["found"] == [True]
+
+
+# --- Only a large conflict holds work ----------------------------------------------------
+
+
+def filing(tree, job=None, *, text=TEXT):  # noqa: F811
+    """Whether a finding holds this ticket at the last read before it is filed."""
+    item = {"text_hash": sha256(text.encode()).hexdigest(), "ticket": CHILD, "kind": "ticket"}
+    item |= {"job_id": job} if job else {}
+    [found] = text_checks.filing_findings(tree, {"texts": [item]}, AGENT, FRESH, READS)["found"]
+    return found
+
+
+async def test_a_small_conflict_is_a_note_and_never_holds_the_filing(tree):  # noqa: F811
+    rule = await record(tree, body=RULE)
+    page = start(tree)
+    done = finish(tree, page, clashes={rule}, steps=SMALL)
+    check = done["decision_check"]
+    assert check["complete"] and check["contradictions"] == []
+    assert [(note["decision_id"], note["step"]) for note in check["notes"]] == [(rule, "small")]
+    assert not done["basis"].get("finding")
+    assert not filing(tree) and not filing(tree, page["id"])
+    # The kept answer keeps its screening, so the next check of the text ends the same way.
+    again = start(tree)
+    assert (again["state"], again["decision_check"]["notes"]) == ("succeeded", check["notes"])
+    assert not again["basis"].get("finding") and not filing(tree)
+
+
+async def test_a_clash_without_its_screening_holds_and_is_judged_again(tree):  # noqa: F811
+    rule = await record(tree, body=RULE)
+    page = start(tree)
+    done = finish(tree, page, clashes={rule}, steps=None)
+    assert [hit["decision_id"] for hit in done["decision_check"]["contradictions"]] == [rule]
+    assert filing(tree, page["id"])
+    assert start(tree)["state"] == "running"
+
+
+async def test_an_answer_of_the_person_ends_a_finding_at_the_next_check(tree):  # noqa: F811
+    rule = await record(tree, body=RULE)
+    page = start(tree)
+    [hit] = finish(tree, page, clashes={rule}, steps=LARGE)["decision_check"]["contradictions"]
+    assert (hit["action"], hit["answer"]) == ("stop", "") and filing(tree, page["id"])
+    screening.answer(tree.db, hit["conflict_id"], "supersede", OWNER.sub, 1.0)
+    again = start(tree)
+    assert again["decision_check"]["contradictions"] == []
+    assert [note["step"] for note in again["decision_check"]["notes"]] == ["answered"]
+    assert not filing(tree, again["id"])
+
+
+async def test_a_clash_beside_unrequested_work_can_still_be_cleared(tree):  # noqa: F811
+    """Work that goes beyond a decision is no clash with it, so only the scope stays found."""
+    rule = await record(tree, ticket=CHILD, body=RULE)
+    page = start(tree)
+    extra = addition(TEXT, RULE, source=rule)
+    done = finish(tree, page, clashes={rule}, steps=SMALL, additions=[extra])
+    [hit] = done["decision_check"]["contradictions"]
+    assert hit["relation"] == screening.UNREQUESTED and filing(tree, page["id"])
+    screening.answer(tree.db, hit["conflict_id"], "supersede", OWNER.sub, 1.0)
+    again = start(tree)
+    assert again["decision_check"]["contradictions"] == [] and not filing(tree, again["id"])
+
+
+async def test_with_the_checks_off_the_24_closest_are_compared(tree, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "off")
+    rules = {await record(tree, body=f"{RULE} {n}") for n in range(30)}
+    closest = await record(tree, body="Delete no backups immediately after the nightly run.")
+    page = start(tree)
+    compared = shown(page)["decisions"]
+    assert len(compared) == text_checks.MAX_DECISIONS == 24
+    assert closest in compared and compared.keys() <= {closest, *rules}
+    check = finish(tree, page, clashes={closest}, steps=LARGE)["decision_check"]
+    assert (check["checked"], check["left_out"], check["checks_on"]) == (24, 7, False)
+    # A large conflict is a question there. It holds nothing.
+    assert [hit["action"] for hit in check["contradictions"]] == ["ask"]
+    assert not filing(tree, page["id"]) and not filing(tree)
+
+
+async def test_with_the_checks_off_unrequested_work_is_a_note(tree, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "off")
+    asked = await record(tree, ticket=CHILD, body=RULE)
+    page = start(tree)
+    done = finish(tree, page, additions=[addition(TEXT, RULE, source=asked)])
+    check = done["decision_check"]
+    assert check["contradictions"] == []
+    assert [note["relation"] for note in check["notes"]] == [screening.UNREQUESTED]
+    assert not done["basis"].get("finding") and not filing(tree, page["id"])
+
+
+async def test_with_the_checks_on_every_decision_that_fits_is_compared(tree):  # noqa: F811
+    rules = {await record(tree, body=f"{RULE} {n}") for n in range(30)}
+    page = start(tree)
+    assert shown(page)["decisions"].keys() == rules
+    assert finish(tree, page)["decision_check"]["left_out"] == 0

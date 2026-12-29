@@ -1,5 +1,6 @@
 {
   "copy": [
+    ".agents/hooks/kory-source/body_files.py",
     ".agents/hooks/kory-source/files.json",
     ".agents/hooks/kory-source/guard.py",
     ".agents/hooks/kory-source/hook.py",
@@ -24,6 +25,7 @@
     ".agents/skills/ship-pr",
     ".agents/skills/work-ticket",
     ".claude/skills/create-plan/SKILL.md",
+    ".claude/skills/create-plan/references/plan-check.md",
     ".claude/skills/finalize-pr/SKILL.md",
     ".claude/skills/finalize-pr/references/draft-first-loop.md",
     ".claude/skills/finalize-pr/references/review-loop-traps.md",

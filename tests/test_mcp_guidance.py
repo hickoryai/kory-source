@@ -109,9 +109,9 @@ def mirror(reg, ticket, corpus=rp.CORPUS_TAG, **fields):
 
 def test_the_reviewer_prompt_is_unchanged_by_sharing_the_approval_rule():
     prompt = _load_package()[0]
-    # Changes only when the v1 prompt does. Last: new behavior nobody asked for blocks.
+    # Changes only when the v1 prompt does. Last: a one-time ban counts for what it named.
     assert hashlib.sha256(prompt.encode()).hexdigest() == (
-        "d84d48507ba2d08274498bc94326ef9c6483683b7831395fc304270cc8a9f1a9"
+        "39323fd2935d0b292349e763725b4755678cfb0c58d7851d6a4901ebc34f4599"
     )
 
 

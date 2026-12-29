@@ -14,6 +14,7 @@ import logging
 from collections import Counter
 from collections.abc import Callable
 
+from mira import decision_checks
 from mira.config import load_config
 from mira.dashboard.models_config import llm_config_for
 from mira.exceptions import ResponseParseError, ReviewOutputExhausted, ReviewTurnTimeout
@@ -28,7 +29,7 @@ from mira.llm.response_parser import (
     loads_lenient,
     parse_llm_response,
 )
-from mira.llm.tool_schemas import SUBMIT_CRITIQUE_TOOL, SUBMIT_REVIEW_TOOL
+from mira.llm.tool_schemas import SUBMIT_CRITIQUE_TOOL, submit_review_tool
 from mira.models import KeyIssue, ReviewComment, Severity, WalkthroughResult
 from mira.review_text import independent_of_checks_rule, is_ci_config_path, strip_check_status
 from mira.tracing import review_usage
@@ -81,7 +82,7 @@ async def agentic_review_loop(
     """
     from mira.llm.agentic_tools import AGENTIC_TOOLS
 
-    tools = [*AGENTIC_TOOLS, submit_tool or SUBMIT_REVIEW_TOOL]
+    tools = [*AGENTIC_TOOLS, submit_tool or submit_review_tool()]
     convo: list[dict] = [dict(m) for m in messages]
     if convo and convo[0].get("role") == "system":
         convo[0]["content"] = (
@@ -328,7 +329,7 @@ async def _security_scan_once(
         if not raw:
             raw = await sec_llm.complete_with_tools(
                 messages=messages,
-                tools=[SUBMIT_REVIEW_TOOL],
+                tools=[submit_review_tool()],
                 temperature=0.0,
             )
     except ReviewTurnTimeout:
@@ -343,7 +344,7 @@ async def _security_scan_once(
             try:
                 raw = await fallback_llm.complete_with_tools(
                     messages=messages,
-                    tools=[SUBMIT_REVIEW_TOOL],
+                    tools=[submit_review_tool()],
                     temperature=0.0,
                 )
             except ReviewTurnTimeout:
@@ -357,7 +358,7 @@ async def _security_scan_once(
 
     try:
         parsed = parse_llm_response(raw)
-        comments = convert_to_review_comments(parsed, diff_files=files)
+        comments = convert_to_review_comments(parsed, diff_files=files, undecided_as_note=False)
     except ResponseParseError as exc:
         logger.warning("Security review pass parse error: %s", exc)
         return []
@@ -406,7 +407,7 @@ async def dependency_review_pass(
     try:
         raw = await dep_llm.complete_with_tools(
             messages=messages,
-            tools=[SUBMIT_REVIEW_TOOL],
+            tools=[submit_review_tool()],
             temperature=0.0,
         )
     except Exception as exc:
@@ -419,7 +420,7 @@ async def dependency_review_pass(
             try:
                 raw = await llm.complete_with_tools(
                     messages=messages,
-                    tools=[SUBMIT_REVIEW_TOOL],
+                    tools=[submit_review_tool()],
                     temperature=0.0,
                 )
             except Exception as exc2:
@@ -674,11 +675,22 @@ async def regenerate_summary(
     if not comments and not key_issues:
         return "No issues found."
 
-    filed_lines = []
-    for c in comments:
-        filed_lines.append(f"- {c.path}:{c.line} [{c.severity.name} / {c.category}] {c.title}")
+    # The model never sees a finding that waits for a person. Its text can quote the pull
+    # request, and that must not decide whether the agent is told to wait.
+    waiting = [c for c in comments if c.decision_required]
+    places = {(c.path, c.line) for c in waiting}
+    filed_lines = [
+        f"- {c.path}:{c.line} [{c.severity.name} / {c.category}] {c.title}"
+        for c in comments
+        if not c.decision_required
+    ]
     for ki in key_issues:
+        if (ki.path, ki.line) in places:
+            continue
         filed_lines.append(f"- KEY: {ki.path}:{ki.line} — {ki.issue[:200]}")
+
+    if not filed_lines:
+        return _with_waiting("", waiting)
 
     title_line = f"PR title: {pr_title}\n" if pr_title else ""
     desc_line = f"PR description: {pr_description[:400]}\n" if pr_description else ""
@@ -692,7 +704,8 @@ async def regenerate_summary(
         "bullets. Name each file path and the change to make. No greetings "
         "or courtesy. Refer to the reviewer only as Kory Source. If a listed "
         "issue needs a human decision, say HUMAN ATTENTION and tell the "
-        "agent to ask instead of editing. Never say HUMAN ATTENTION about how "
+        f"agent to {decision_checks.when_undecided()}. "
+        "Never say HUMAN ATTENTION about how "
         "the reviewer sorts or prints decisions (decision rows, verdict names, "
         "the Decisions section).\n\n"
         f"{title_line}{desc_line}\n"
@@ -712,9 +725,30 @@ async def regenerate_summary(
         )
     except Exception as exc:
         logger.warning("Summary regen LLM call failed: %s", exc)
-        return cap_review_summary(fallback) or "No issues found."
+        text = ""
 
-    return cap_review_summary(text or "") or cap_review_summary(fallback) or "No issues found."
+    text = cap_review_summary(text or "") or cap_review_summary(fallback)
+    return _with_waiting(text, waiting) or "No issues found."
+
+
+def _with_waiting(text: str, waiting: list[ReviewComment]) -> str:
+    """``text`` with each finding that waits for a person.
+
+    What the agent must do comes first, so the length limit cuts only the quotes at the end.
+    The finding itself is posted in full.
+    """
+    from mira.registry.required_decisions import clean_text
+
+    asks, quotes = [], []
+    for c in waiting:
+        place = f"`{c.path}:{c.line}`"
+        title = " ".join(clean_text(c.title).split())
+        title += "" if title.endswith((".", "?", "!")) else "."
+        asks.append(f"A person must decide {place}: {title} Ask your human and wait.")
+        if body := clean_text(c.body):
+            quoted = "\n".join(f"> {line}".rstrip() for line in body.splitlines())
+            quotes.append(f"The finding at {place} says:\n\n{quoted}")
+    return cap_review_summary("\n\n".join(filter(None, [*asks, text, *quotes])))
 
 
 async def generate_pr_summary(

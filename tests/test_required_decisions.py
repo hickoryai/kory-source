@@ -49,10 +49,16 @@ from mira.providers.formatting import format_comment_body
 from mira.providers.github import GitHubProvider
 from mira.registry import required_decisions as rd
 from mira.registry.access import AccessDenied
-from mira.registry.review_decisions import UNCHECKED, required_comments, without_decision_pass
+from mira.registry.review_decisions import (
+    UNCHECKED,
+    format_decisions,
+    required_comments,
+    without_decision_pass,
+)
 from mira.review_api import gate_client
 from mira.review_api.snapshot import FrozenSnapshot, PullMeta
 from mira.review_publish import PublishOptions, render_review
+from tests.screening_steps import ACCESS_RULE, LARGE, SMALL
 from tests.server_db import BACKENDS, app_database
 from tests.test_repository_checks import PACK
 
@@ -220,6 +226,7 @@ def test_t2_contradicted_row_takes_the_same_path() -> None:
                 "file_anchor": "app/export.py:12",
                 "approval": "none",
                 "chosen_by": {"kind": "agent"},
+                "screening": ACCESS_RULE,
             },
             {
                 "verdict": "contradicted-without-approval",
@@ -284,7 +291,11 @@ def test_t3_the_parser_keeps_a_required_finding_outside_the_diff() -> None:
             LLMComment(path="docs/policy.md", line=3, title="ordinary", body="x"),
         ]
     )
-    [comment] = convert_to_review_comments(response, valid_paths={"app/export.py"})
+    # Without the operator's own rule pack, a model cannot stop a merge for a decision.
+    assert convert_to_review_comments(response, valid_paths={"app/export.py"}) == []
+    [comment] = convert_to_review_comments(
+        response, valid_paths={"app/export.py"}, decisions_block=True
+    )
     assert comment.decision_required
     assert comment.severity == Severity.BLOCKER
     assert (comment.path, comment.line) == ("docs/policy.md", 1)
@@ -399,6 +410,9 @@ class _GitHub:
 
     async def get_review_body(self, pr_info, review_id) -> str:
         return self.reviews[review_id]
+
+    async def find_review_comment_id(self, pr_info, review_id, finding_key, head_sha):
+        return None
 
     async def update_review(self, pr_info, review_id, body) -> None:
         if "update_review" in self.fail:
@@ -1275,6 +1289,7 @@ def required_comments_from_row() -> ReviewComment:
                     "verdict": "contradicted-without-approval",
                     "decision_id": DECISION,
                     "behavior": "Changes the order.",
+                    "screening": ACCESS_RULE,
                 }
             ],
         }
@@ -1385,6 +1400,7 @@ def _row(behavior: str, decision_id: str) -> dict[str, Any]:
         "decision_id": decision_id,
         "behavior": behavior,
         "confidence": 0.8,
+        "screening": ACCESS_RULE,
     }
 
 
@@ -1438,7 +1454,8 @@ async def test_github_same_line_findings_route_citations_to_their_own_threads(
             )
             for index, item in enumerate(comments)
         ]
-        return SimpleNamespace(id=900, get_comments=lambda: reversed(posted))
+        pull.get_single_review_comments.return_value = list(reversed(posted))
+        return SimpleNamespace(id=900)
 
     pull.create_review.side_effect = create_review
     result = _result(_finding(), _finding(title="Owner must rule on the added flag"))
@@ -1501,6 +1518,65 @@ def test_identical_findings_get_distinct_ids_that_survive_finishing() -> None:
     assert len(set(keys)) == 2
     finish_review(result, DIFF)
     assert [c.decision_key for c in result.comments] == keys
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+async def test_citation_recovers_an_inline_finding_saved_without_a_comment_id(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch, duplicate: bool
+) -> None:
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
+    store = AutoReviewStore(db)
+    client = MagicMock()
+    pull = client.get_repo.return_value.get_pull.return_value
+    pull.head.sha = HEAD
+    pull.create_review.return_value = SimpleNamespace(id=900)
+    pull.get_single_review_comments.side_effect = RuntimeError("GitHub unavailable")
+    transport = GitHubProvider(token="test-token")
+    monkeypatch.setattr(transport, "_make_single_post_client", lambda token: client)
+    monkeypatch.setattr(transport, "_make_client", lambda token: client)
+    github = _GitHub()
+
+    async def post_review(pr_info, rendered, **kwargs):
+        ids = await transport.post_review(pr_info, rendered, **kwargs)
+        github.last_review_id = transport.last_review_id
+        return ids
+
+    github.post_review = post_review
+    github.find_review_comment_id = transport.find_review_comment_id
+    github.update_review_comment = transport.update_review_comment
+    await _post(store, github, _result(_finding()))
+    [row] = store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD)
+    assert (row.comment_id, row.review_id) == (0, 900)
+    assert github.statuses == [(HEAD, "failure", "1 blocker(s), 0 warning(s)")]
+
+    pull.get_single_review_comments.side_effect = None
+    pull.get_single_review_comments.return_value = [
+        SimpleNamespace(id=101, body=row.body.replace(HEAD, HEAD_NEXT)),
+        SimpleNamespace(id=100, body=row.body),
+    ]
+    if duplicate:
+        pull.get_single_review_comments.return_value.append(SimpleNamespace(id=102, body=row.body))
+
+    assert await rd.handle_pr_comment(
+        store,
+        github,
+        _pr(),
+        _cite(rd.finding_ref(row.finding_key, HEAD)),
+        llm=_Seat([_approved()]),
+        registry=_Registry(_record()),
+    )
+    pull.get_single_review_comments.assert_called_with(900)
+    if duplicate:
+        pull.get_review_comment.assert_not_called()
+        assert github.statuses[-1] == (HEAD, "failure", "1 blocker(s), 0 warning(s)")
+    else:
+        pull.get_review_comment.assert_called_once_with(100)
+        edit = pull.get_review_comment.return_value.edit
+        edit.assert_called_once()
+        (body,) = edit.call_args.args
+        assert f"{rd.RESOLVED_BADGE} `{DECISION}`" in body
+        assert _BLOCKER_BADGE not in body
+        assert github.statuses[-1] == (HEAD, "success", "No blockers")
 
 
 async def test_a_body_only_finding_is_recorded_and_cited_by_a_pr_comment(
@@ -1669,19 +1745,21 @@ def test_decision_row_confidence_is_the_reviewers_own() -> None:
 
 
 def test_the_reviewer_prompt_has_one_rule_for_decisions() -> None:
+    from mira.llm.prompts.review import _get_template_env
     from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL
 
-    template = Path("src/mira/llm/prompts/templates/review.jinja2").read_text()
+    env = _get_template_env()
+    template = env.get_template("review.jinja2").render()
     assert "needs a human decision, start" not in template
     assert "Start it with `HUMAN ATTENTION:`" not in template
     assert "say `HUMAN ATTENTION`" not in template
-    assert "set `decision_required` to true" in template
-    assert "only for information a person should know that does not block" in template
+    assert "decision_required" not in template
+    assert "a missing decision stops no work and is never a Blocker" in template
     props = SUBMIT_REVIEW_TOOL["function"]["parameters"]["properties"]["comments"]["items"][
         "properties"
     ]
     assert "when a human must decide" not in props["agent_prompt"]["description"]
-    assert "set decision_required" in props["body"]["description"]
+    assert "decision_required" not in props
 
 
 # ── A citation is bound to the exact reviewed head ──
@@ -2217,21 +2295,12 @@ def _review(*rows: dict) -> dict:
 
 @pytest.mark.parametrize("verdict", ["extrapolates", "extrapolated-without-approval"])
 @pytest.mark.parametrize("behavior", PILOT)
-def test_replay_unrequested_behavior_is_a_blocker_a_person_settles(
-    behavior: str, verdict: str
-) -> None:
-    [comment] = required_comments(_review(_unrequested(behavior, verdict=verdict)))
-    assert comment.decision_required and comment.severity == Severity.BLOCKER
-    assert (comment.path, comment.line) == ("app/export.py", 12)
-    assert behavior in comment.body and "Ada Example" in comment.body
-    assert "Example Model" in comment.body and "dec_nearest" not in comment.body
-    result = _result(comment)
-    finished = finish_review(result, DIFF)
-    assert finished.confidence <= 2
-    [row] = rd.dispositions(result, HEAD)
-    # The nearest decision does not cover it, so nothing recorded is departed from.
-    assert row["status"] == rd.STATUS_NEEDS_OWNER
-    assert _gate_counts_it(format_comment_body(finished.inline_comments[0], "kory-source"))
+def test_unrequested_behavior_is_a_note(behavior: str, verdict: str) -> None:
+    payload = _review(_unrequested(behavior, verdict=verdict, screening=ACCESS_RULE))
+    assert required_comments(payload) == []
+    section, findings = format_decisions(payload)
+    assert "New behavior nobody asked for (for information, does not block)" in section
+    assert behavior in section and "Ada Example" in section and findings == ""
 
 
 @pytest.mark.parametrize("behavior", PILOT)
@@ -2243,15 +2312,18 @@ def test_replay_with_a_persons_approval_does_not_block(behavior: str, approved: 
     assert required_comments(_review(_unrequested(behavior, **approved))) == []
 
 
-def test_unrequested_behavior_is_posted_once() -> None:
+@pytest.mark.parametrize("steps", [LARGE, SMALL, {**ACCESS_RULE, "standing_rule": False}, None])
+def test_a_departure_that_is_not_protected_or_prohibited_is_a_note(steps: dict | None) -> None:
+    payload = _review({**_row("Changes the order.", DECISION), "screening": steps})
+    assert required_comments(payload) == []
+    section, blockers = format_decisions(payload)
+    # Only a real, large one prints.
+    printed = "Decision note (for information, does not block)" in section
+    assert blockers == "" and printed is (steps is LARGE)
+
+
+def test_a_departure_blocks_once_and_new_behavior_does_not() -> None:
     first, second = PILOT
-    rows = [_unrequested(first), _row(first, DECISION), _unrequested(second), _unrequested(second)]
-    comments = required_comments(_review(*rows))
-    assert [c.decision_id for c in comments] == [DECISION, ""]
-    assert first in comments[0].body and second in comments[1].body
-
-
-def test_a_check_that_did_not_finish_posts_only_contradictions() -> None:
-    rows = [_row(PILOT[0], DECISION), _unrequested(PILOT[1])]
-    [comment] = required_comments(_review(*rows), finished=False)
-    assert comment.decision_id == DECISION
+    rows = [_unrequested(first), _row(first, DECISION), _unrequested(second)]
+    [comment] = required_comments(_review(*rows))
+    assert comment.decision_id == DECISION and first in comment.body

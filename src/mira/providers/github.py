@@ -375,6 +375,9 @@ class GitHubProvider(BaseProvider):
                     found = await client.get(by_id)
                     if found.status_code != 200:
                         raise ProviderError(f"Repository lookup answered HTTP {found.status_code}")
+                    seen = found.json()
+                    if not _is_repository(repository_id, seen) or seen["id"] != repository["id"]:
+                        raise ProviderError("Repository lookup answered with another repository")
                     return 0, "none"
             if resp.status_code != 200:
                 raise ProviderError(f"Repo permission lookup answered HTTP {resp.status_code}")
@@ -709,11 +712,11 @@ class GitHubProvider(BaseProvider):
                 try:
                     by_loc: dict[tuple[str, int], int] = {}
                     by_finding: dict[tuple[str, str], list[int]] = defaultdict(list)
-                    for posted_c in review.get_comments():
+                    for posted_c in pr.get_single_review_comments(review.id):
                         refs = posted_finding_refs(posted_c.body or "") if required_refs else []
                         if refs:
-                            for ref in refs:
-                                by_finding[ref].append(posted_c.id if len(refs) == 1 else 0)
+                            for posted_ref in refs:
+                                by_finding[posted_ref].append(posted_c.id if len(refs) == 1 else 0)
                             continue
                         ln = posted_c.line
                         if ln is None:
@@ -728,7 +731,12 @@ class GitHubProvider(BaseProvider):
                         elif required_counts[ref] == 1 and len(by_finding[ref]) == 1:
                             ids[item.index] = by_finding[ref][0]
                 except Exception:
-                    logger.debug("Could not map review comment IDs", exc_info=True)
+                    logger.warning(
+                        "Could not map comment IDs for review %s on %s",
+                        self.last_review_id,
+                        pr_info.url,
+                        exc_info=True,
+                    )
                 return ids
             except GithubException as exc:
                 if exc.status != 422:
@@ -908,6 +916,31 @@ class GitHubProvider(BaseProvider):
             raise
         except Exception as e:
             raise ProviderError(f"Failed to update review {review_id}: {e}") from e
+
+    async def find_review_comment_id(
+        self, pr_info: PRInfo, review_id: int, finding_key: str, head_sha: str
+    ) -> int | None:
+        """Find a unique inline finding in the review that posted it."""
+        from mira.registry.required_decisions import posted_finding_refs
+
+        gh = self._make_client(await self._resolve_token())
+        ref = (finding_key, head_sha)
+
+        @_retry_transient
+        def _find() -> int | None:
+            pr = gh.get_repo(f"{pr_info.owner}/{pr_info.repo}").get_pull(pr_info.number)
+            found = None
+            for comment in pr.get_single_review_comments(review_id):
+                refs = posted_finding_refs(comment.body or "")
+                if ref in refs:
+                    if found is not None or refs != [ref]:
+                        raise ProviderError(
+                            f"Ambiguous finding {finding_key} in review {review_id}"
+                        )
+                    found = comment.id
+            return found
+
+        return await asyncio.to_thread(_find)
 
     async def update_review_comment(self, pr_info: PRInfo, comment_id: int, body: str) -> None:
         """Replace the text of one review (line) comment."""

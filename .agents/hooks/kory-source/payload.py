@@ -12,6 +12,8 @@ import shlex
 from pathlib import Path
 from typing import NamedTuple
 
+# Only these client tools pass a call on to the server and tool that their input names.
+WRAPPERS = {"call_mcp_tool", "use_tool"}
 _PATHS = ("resolvedPath", "file_path", "filePath", "path", "target_file", "Path", "TargetFile")
 _CONTENTS = ("content", "contents", "file_text", "Content", "CodeContent")
 _OLD = ("old_string", "oldString", "old_str", "before", "Target", "TargetContent")
@@ -168,6 +170,21 @@ class Payload:
         if isinstance(value, list):
             return shlex.join(str(part) for part in value)
         return value if isinstance(value, str) else None
+
+    @property
+    def call_id(self) -> str:
+        """The client's own id of this call, or "" when it sends none."""
+        call = self.data.get("toolCall")
+        given = _first(self.data, ("tool_use_id", "toolUseId", "tool_call_id", "toolCallId"))
+        return str(given or (call.get("id") if isinstance(call, dict) else None) or "")
+
+    @property
+    def call(self) -> str:
+        """What names this one call before and after it runs. See ``call_id``."""
+        given = self.call_id
+        # A client can add the answers to the input of a question that has run.
+        said = self.command if self.command is not None or given else json.dumps(self.input)
+        return json.dumps([given, self.command_cwd, said])
 
     @property
     def command_cwd(self) -> str | None:

@@ -14,7 +14,7 @@ from mira.config import DEFAULT_LLM_MODEL, LLMConfig
 from mira.exceptions import LLMError, NonRetriableLLMError
 from mira.llm import provider_profiles as profiles
 from mira.llm.stable_model import resolve_model
-from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, SUBMIT_WALKTHROUGH_TOOL
+from mira.llm.tool_schemas import SUBMIT_WALKTHROUGH_TOOL, submit_review_tool
 
 logger = logging.getLogger(__name__)
 
@@ -391,7 +391,7 @@ class OpenAICompatibleProvider:
     async def review(self, messages: list[dict[str, str]], temperature: float | None = None) -> str:
         """Submit a review using tool calling."""
         return await self.complete_with_tools(
-            messages, tools=[SUBMIT_REVIEW_TOOL], temperature=temperature
+            messages, tools=[submit_review_tool()], temperature=temperature
         )
 
     async def walkthrough(self, messages: list[dict[str, str]]) -> str:

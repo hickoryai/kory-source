@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 from collections import deque
+from collections.abc import Callable
 from copy import copy
 from typing import NamedTuple
 
@@ -106,6 +107,7 @@ class Command:
         self.pipe: object | None = None
         self.opened: dict[str, str] = {}  # Its descriptors that read, each with its file.
         self.input = ""  # The file that its standard input reads, if any.
+        self.inputs: list[str] = []  # Each redirect that can change what it reads, as written.
         self.fed: Command | None = None  # Holds the input redirect of its group.
         self.onto: Command | None = None  # Holds the output redirects of its group.
         self.conditional: list[_Conditional] = []
@@ -119,6 +121,7 @@ class _Conditional(NamedTuple):
     owner: tuple[int, ...]
     length: int
     branch: object | None = None
+    negated: bool = False
 
 
 class _Operand(NamedTuple):
@@ -154,8 +157,14 @@ class _ShellPart(NamedTuple):
 
 
 class _Reader:
-    def __init__(self, text: str, names: dict[str, str]):
+    def __init__(
+        self,
+        text: str,
+        names: dict[str, str],
+        temp_output: Callable[[str, list[Command]], str] | None,
+    ):
         self.text, self.names, self.at = text, names, 0
+        self.temp_output = temp_output
         self.done: list[Command] = []
         self.now = Command()
         self.command_start = 0  # Includes substitutions parsed before the command ends.
@@ -194,7 +203,12 @@ class _Reader:
         self.closed = False
 
     def close(
-        self, end: str, command: Command, branch: object | None = None, loop: _Loop | None = None
+        self,
+        end: str,
+        command: Command,
+        branch: object | None = None,
+        loop: _Loop | None = None,
+        redirected: bool = False,
     ) -> None:
         if self.parts and self.parts[-1].end == end:
             part = self.parts.pop()
@@ -205,6 +219,17 @@ class _Reader:
                 command.compound_ends.append(
                     _CompoundEnd(self.group, False, part.negated, branch, loop)
                 )
+                start = part.concurrent_first
+                if redirected and start < len(self.done):
+                    # The shell opens the redirects first. If one fails, the whole block is skipped.
+                    self.done[start].conditional.append(
+                        _Conditional(
+                            "redirect",
+                            self.group,
+                            len(self.done) + 1 - start,
+                            negated=part.negated,
+                        )
+                    )
             self.first, self.source = part.first, part.source
             self.concurrent_first = part.concurrent_first
             self.in_pipeline, self.list_start = part.in_pipeline, part.list_start
@@ -325,7 +350,8 @@ class _Reader:
             if words[0] in _BLOCKS:
                 self.open(_BLOCKS[words[0]], self.command_start, last.negated)
                 last.negated = False
-            self.close(words[0], last, branch, loop)
+            # In ``} } < file`` the redirect is for the last block only.
+            self.close(words[0], last, branch, loop, last.redirected and len(words) == 1)
             if words[0] not in _KEYWORDS:
                 break
             words.pop(0)
@@ -408,7 +434,9 @@ class _Reader:
                 inner, self.at = text[start + 2 : stop - 1], stop
             if inner.split("2>")[0].strip() == _ROOT_COMMAND:
                 return self.names.get("ROOT/", UNKNOWN)
-            commands, group = parse(inner, self.names), self.enter()
+            commands = parse(inner, self.names, temp_output=self.temp_output)
+            made = self.temp_output(inner, commands) if self.temp_output else self.made(commands)
+            group = self.enter()
             for command in commands:
                 command.outer = command.outer if command.group else self.now.before
                 command.depth += self.now.depth
@@ -425,7 +453,7 @@ class _Reader:
                 ]
                 command.pipe = command.pipe or object()  # Its output becomes a word.
             self.done += commands
-            return self.made(commands)
+            return made
         found = re.compile(r"\$(?:\{(\w+)[^}]*\}|(\w+))").match(text, start)
         if not found:
             self.at += 1
@@ -480,7 +508,12 @@ class _Reader:
                         self.at += 1
                 self.at += 1
             elif char in "$`":
-                out.append(self.expand())
+                value = self.expand()
+                if (bare := self.names.get("BARE/")) and (
+                    value == UNKNOWN or re.search(r"[ \t\n*?\[]", value)
+                ):
+                    value += bare
+                out.append(value)
             else:
                 out.append(char)
                 self.at += 1
@@ -495,6 +528,9 @@ class _Reader:
         found = re.compile(r"&>>|&>|<<<|<<-|<<|<>|<&|>>|>\||>&|<|>").match(self.text, self.at)
         op = found.group() if found else ">"
         number, self.number = self.number, ""
+        if op.startswith("<") or number and not number.strip("0"):
+            named = "}" if self.text[max(self.at - 1, 0)] == "}" else ""  # As in ``{name}<file``.
+            self.now.inputs.append(named + number + op)
         self.at += len(op)
         self.blanks()
         target = self.word() if self.at < len(self.text) else ""
@@ -556,8 +592,13 @@ class _Reader:
         return self.done
 
 
-def parse(text: str, names: dict[str, str]) -> list[Command]:
-    return _Reader(text, names).read()
+def parse(
+    text: str,
+    names: dict[str, str],
+    *,
+    temp_output: Callable[[str, list[Command]], str] | None = None,
+) -> list[Command]:
+    return _Reader(text, names, temp_output).read()
 
 
 def _split_string(text: str) -> list[str]:
@@ -1209,8 +1250,11 @@ def _steps(
     for group in sorted(subshells, key=len):
         last_target[group] = max(last_target.get(group, -1), last_target.get(group[:-1], -1))
     loop_members = set()
+    loops: list[tuple[int, tuple[int, ...], _Loop]] = []
     counted_boundaries: dict[int, int] = {}
-    loop_transfers: dict[int, list[tuple[int, _Loop]]] = {}
+    # For each break or continue: whether its count is known, the ends it can jump to, and
+    # whether it leaves the loop there.
+    loop_transfers: dict[int, tuple[bool, list[tuple[int, _Loop, bool]]]] = {}
     if budget:
         for index, command in enumerate(commands):
             for end in command.compound_ends:
@@ -1224,14 +1268,33 @@ def _steps(
                             end.loop.start, counted_boundaries.get(index, end.loop.start)
                         )
                     last_target[end.group] = max(index, last_target.get(end.group, -1))
-                    for member in range(end.loop.start, index + 1):
-                        loop_members.add(member)
-                        inner = commands[member]
-                        if (
-                            inner.words[:1] in (["break"], ["continue"])
-                            and inner.group == end.group
-                        ):
-                            loop_transfers.setdefault(member, []).append((index, end.loop))
+                    loops.append((index, end.group, end.loop))
+        # Backwards, so that the innermost loop around a command is the last active one.
+        active: list[tuple[int, tuple[int, ...], _Loop]] = []
+        by_group: dict[tuple[int, ...], list[tuple[int, _Loop]]] = {}
+        for index in range(len(commands) - 1, -1, -1):
+            while active and active[-1][2].start > index:
+                by_group[active.pop()[1]].pop()
+            while loops and loops[-1][0] == index:
+                active.append(loops.pop())
+                end_index, group, loop = active[-1]
+                by_group.setdefault(group, []).append((end_index, loop))
+            if not active:
+                continue
+            loop_members.add(index)
+            inner = commands[index]
+            around = by_group.get(inner.group)
+            if around and inner.words[:1] in (["break"], ["continue"]):
+                count = (inner.words[1:2] or ["1"])[0]
+                leaves = inner.words[0] == "break"
+                if count.isascii() and count.isdecimal() and len(count) < 10 and int(count):
+                    ends = [(*around[-min(int(count), len(around))], leaves)]
+                    loop_transfers[index] = True, ends
+                else:
+                    ends = [(*end, leaves) for end in reversed(around)]
+                    # With a count below 1, bash fails and leaves every loop, also for continue.
+                    ends += [] if leaves else [(*around[0], True)]
+                    loop_transfers[index] = False, ends
     # A replay starts inside the already-entered loop. Enclosing short-circuit
     # operands are tested only on entry to the compound command.
     pending: deque[tuple[int, list[_StepState], int]] = deque([(0, [_StepState(cwd, place)], -1)])
@@ -1268,10 +1331,18 @@ def _steps(
             successors.append(state)
             if index < state.resume_at:
                 skipped.add(state)
+                # A jump can leave blocks it was in. The next iteration enters them again.
+                for end in command.compound_ends:
+                    state.block_status.pop(end.branch, None)
+                    state.iterations.pop(end.branch, None)
+                    state.loop_status.pop(end.branch, None)
                 continue
             state.resume_at = 0
             if budget is not None:
-                for control in sorted(command.conditional, key=lambda control: -control.length):
+                for control in sorted(
+                    command.conditional,
+                    key=lambda control: (-control.length, control.operator == "redirect"),
+                ):
                     if replay_end >= 0 and index + control.length > replay_end:
                         continue
                     if control.branch in state.loop_status and control.operator in (
@@ -1284,7 +1355,7 @@ def _steps(
                         status = state.block_status.get(control.branch, False)
                     if control.operator == "empty":
                         status = False
-                    if control.operator in ("maybe-empty", "select"):
+                    if control.operator in ("maybe-empty", "select", "redirect"):
                         status = None
                     relevant = dynamic or (keep_end and not control.owner)
                     relevant = relevant or last_target.get(control.owner, -1) > index
@@ -1301,6 +1372,10 @@ def _steps(
                         skipped.add(bypassed)
                         if control.operator in ("&&", "||"):
                             bypassed.move_status[control.owner] = skip_on_success
+                        if control.operator == "redirect":
+                            bypassed.move_status[control.owner] = False
+                            if control.negated:  # Bash fails here too, and dash succeeds.
+                                bypassed.move_status.pop(control.owner)
                         if control.operator == "then":
                             bypassed.block_status.setdefault(control.branch, False)
                         if control.operator in ("while", "until", "empty", "maybe-empty", "select"):
@@ -1333,29 +1408,20 @@ def _steps(
                 )
             )
             if budget and index in loop_transfers and not concurrent:
-                count = command.words[1:2] or ["1"]
-                destinations = loop_transfers[index]
-                known = count[0].isascii() and count[0].isdecimal() and len(count[0]) < 10
-                if known:
-                    levels = int(count[0])
-                    destinations = (
-                        destinations[min(levels, len(destinations)) - 1 :][:1] if levels else []
-                    )
-                for target, loop in destinations:
+                known, destinations = loop_transfers[index]
+                for target, loop, leaves in destinations:
                     jumped = state
-                    if not known:
+                    # A redirect that fails keeps the builtin from running, so the body goes on.
+                    if not known or command.redirected:
                         budget.fork()
                         jumped = state.fork()
                         successors.append(jumped)
                     jumped.resume_at = target
-                    jumped.move_status[command.group] = True
-                    for inner_end, inner in loop_transfers[index]:
-                        if inner_end >= target:
-                            break
-                        jumped.iterations.pop(inner.branch, None)
-                        jumped.loop_status.pop(inner.branch, None)
-                        jumped.block_status.pop(inner.branch, None)
-                    if command.words[0] == "break":
+                    if known:
+                        jumped.move_status[command.group] = True
+                    else:
+                        jumped.move_status.pop(command.group, None)
+                    if leaves:
                         jumped.break_loop = loop.branch
         repeat: list[tuple[_Loop, _StepState, _StepState | None]] = []
         next_states = [

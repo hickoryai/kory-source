@@ -307,6 +307,10 @@ file if the database has no Jev setting and the service can encrypt it. It
 removes the file only after confirming a readable committed setting. A saved
 disable prevents a stale file from enabling Jev again.
 
+Migration 054 stores the ticket dispatcher's GitHub token in the same way, in its
+own table and with the `kory-source/ticket-github-token/v1` context. It is read from
+the database at each use, not from a snapshot. See `docs/ticket-dispatch.md`.
+
 ## Upstream sync
 
 Upstream `miracodeai/mira` is merged into this fork with a merge commit.
@@ -1057,30 +1061,53 @@ Fork-owned, with no upstream drift:
   database.
 - `tests/test_work_edit_and_speed.py` (new).
 
+## Decision checks have a switch
+
+With the switch on, which is the default, a real, large conflict, unrequested behavior or a
+protected rule holds work. A gap never does. With it off, no decision check holds up work a
+person asked for. The exceptions are below.
+
+- `src/mira/decision_checks.py` (new): `KORY_SOURCE_DECISION_CHECKS`, on by default. `off`
+  turns the checks that hold work into notes, in the server, the hooks and the review printer.
+  See `docs/decision-checks-on.md`. The points below describe `off`.
+
+- `src/mira/registry/screening.py` (new): a judge answers fixed steps about each conflict,
+  and `screen` turns them into `note`, `ask` or `stop`. Only a rule on production data
+  approval, access control or secrets, an explicit prohibition of the exact action, or a
+  check the operator listed in `human_decision_checks` stops work. Migration 055 keeps outcomes and answers.
+- `src/mira/registry/text_checks.py`: an optional report on at most the 24 closest
+  decisions. A conflict that screening makes a note is no retained finding.
+- `.agents/hooks/kory-source/`: only the guard on the installed files refuses, in both
+  positions of the switch. The other hooks write to `notes.jsonl`.
+- `src/mira/registry/review_decisions.py` and both copies of `decisions-summary.mjs`:
+  only a stopping row is a Blocker. New behavior nobody asked for is a note, and a conflict
+  that is not real or not large does not print. One line says when a conflict was not screened. `core/attention.py` makes a finding whose
+  point is a missing decision a note too. Prompts, rules and skills tell the agent to record
+  its assumption and go on.
+
+Tests: `tests/test_decision_checks_on.py`, `test_shared_text_checks_on.py` (the default),
+`test_conflict_screening.py`,
+`test_filing_replay.py` (new) and the tests of each file above.
+
 ## Required decisions block the merge
 
 A finding that cannot proceed without a person's decision is a Blocker. The
-reviewer marks it with `decision_required` on `submit_review`; a decision row
-judged `contradicted-without-approval`, or `extrapolates` for behavior no person
-asked for or approved, becomes one too, at the confidence the reviewer gave that
-row (none given is shown as "not given", never made up). A repository-check rule that calls for a
-person's decision is marked the same way. All take one path: a Blocker never
+`decision_required` mark is set only for a check that the operator listed in
+`human_decision_checks`, and for a decision row judged `contradicted-without-approval`
+whose screening stops work, at the confidence the reviewer gave that
+row (none given is shown as "not given", never made up). All take one path: a Blocker never
 turned into a HUMAN ATTENTION note and never dropped by the noise filter, the
 dedupe or the critic. Its posted text never opens a line with
 `HUMAN ATTENTION:`, a legacy decision-row title or the FYI line, and it shows
 its finding id and the reviewer's confidence. The reviewer prompt, the
-security and repository-check prompts and the tool schema say the same
-thing: HUMAN ATTENTION is information that does not block;
-`decision_required` is the only way to say a person must decide before
-merge. One with no diff line is posted on the nearest changed line of its
+security and repository-check prompts and the tool schema say that
+HUMAN ATTENTION is information that does not block. A model can set
+`decision_required` only while the decision checks are on. One with no diff line is posted on the nearest changed line of its
 file, else the first changed line of the diff, and names its true place.
-Informational notes and ordinary findings are unchanged. A new-behavior finding
-names no earlier decision, so its disposition is `needs_owner`. A check that did
+Informational notes and ordinary findings are unchanged. A check that did
 not finish posts only the contradictions it proved. The packaged printer also
-writes both kinds as Blockers, for a review that posts one body; the automatic
-review drops that text and posts each once, inline.
-This reverses the earlier rules that decision rows, and then new-behavior rows,
-never block.
+writes a stopping row as a Blocker, for a review that posts one body; the automatic
+review drops that text and posts it once, inline.
 
 Each required finding has a finding id fixed before anchoring (two findings
 on one line stay distinct; an exact duplicate gets a derived id), printed as
@@ -1222,7 +1249,7 @@ bounded stack sample without local values when a stall crosses the threshold.
 
 ## GitHub check for each review (HAI-16341)
 
-- `src/mira/auto_review/review_check.py` (new): maps `review_statuses` to one
+- `src/mira/auto_review/review_check.py` (new): maps `commit_statuses` to one
   check run per commit and publishes differences from the executor loop.
 - `src/mira/auto_review/store.py`: one additive table, `auto_review_checks`.
 - `src/mira/platforms/github/auth.py`: `app_headers` for requests as the App, and
@@ -1355,14 +1382,17 @@ unreviewed.
   the copy, its change log and the process that builds it.
 - `migrations.py` creates the PostgreSQL part. `search_words.py` asks for the matches
   and prunes the log. `registry/__init__.py` starts and stops the copy.
+- A search reads the words of changed decisions once, half of them aside (HAI-16807).
 - The copy also gives the words of the best matches (HAI-16782). `search_words.py` reads
-  only titles and plain texts for them.
+  only titles and plain texts for them. The words of changed matches after the first 500
+  are a side read (HAI-16804).
 
 ## Side reads in wide decision searches (HAI-16745)
 
 - `src/mira/registry/side_reads.py` (new): reads of a search's own snapshot on other
   pooled connections. `db.py` shares the snapshot. `search_words.py` and
-  `readable_words.py` hand reads to it.
+  `readable_words.py` hand reads to it. A side read of match details fails at
+  once if another connection waits for an exclusive lock on the tables it reads.
 - `repository_scope.py`: one test clears records of repositories that are not disabled.
 - `readable_words.py`: a started server also prepares the answers of those whose words a
   decision holds, for their agents (HAI-16766).
@@ -1388,6 +1418,13 @@ A child of a linked ticket counts on that item.
   `migrations/047_roadmap_link_time.sql` (new):
   `roadmap_work_links.linked_at`.
 - `roadmap_read.py`, `roadmap_import.py` and the work packet page call or show it.
+
+## Roadmap context of tickets, as an agent tool (HAI-16818)
+
+- `src/mira/registry/roadmap_tools.py`: `get_roadmap_decision_contexts`, a read
+  that calls `roadmap_read.decision_contexts`, as the route does.
+
+No upstream file changes.
 
 ## Roadmap proof and values (HAI-16535)
 
@@ -1440,10 +1477,30 @@ A review that went back to the queue asked its models for everything again.
 - `src/mira/auto_review/store.py`: the `replay_key` column of `auto_review_work`,
   `keep_answer` and `kept_answers`.
 - `src/mira/auto_review/runner.py`: `_review` supplies the saved answers and logs
-  the counts. The decision check runs without them.
+  the counts. The decision check uses no finished answer.
 - `src/mira/auto_review/reviewer_routing.py`: `line_excludes`.
 - `src/mira/core/passes.py`: a lookup that an earlier run counted is not counted
   again.
+
+## Keep the open calls of a restarted review (HAI-16806)
+
+A stopping server closed the calls its reviews waited for, so the workers' answers
+were refused and the next run asked again.
+
+- `src/mira/auto_review/store.py`: the `open_key` column of `auto_review_work`,
+  `open_calls`, `set_open_key`, `drop_calls` and `release_worker`. `claim_next` closes the
+  calls nobody holds. `answer_work` accepts an answer while the review is queued.
+  `keep_answer` saves an answer and ends its open call in one step. Every claim
+  writes a new `run_id` to the review and a requeue keeps it. Only the newest run may
+  change its calls or store new ones, session closes included.
+- `src/mira/auto_review/runner.py`: a stopping process leaves its open calls, and
+  `seat_transport` can wait for a stored call. Only the run that still has the review
+  expires a call it did not take over, and it closes that call's session.
+- `src/mira/llm/kory.py`: `OpenCall`. The next run asks through the call it took over
+  and continues its session. A call stays open until its answer is used or rejected.
+  The session id says whether the transcript already used its one reopen.
+- `src/mira/auto_review/worker.py`: the local reviewer releases its calls on stop.
+- `tests/test_review_restart_takeover.py`.
 
 ## Roadmap changes (HAI-16532)
 
@@ -1518,6 +1575,13 @@ Upstream file: `src/mira/providers/github.py`. `get_account_permission` returns
 the account id and its permission from one answer, so a reused username is not
 trusted. It asks by the repository's verified id, so a repository that takes the
 name during the lookup does not answer (HAI-16796).
+
+## Registry anchors a page at a time (HAI-16799)
+
+`Registry.anchor_page` lets the database order and cut the anchor list.
+`GET /api/registry/anchors` uses it when a caller sends `limit`, and
+`ui/mira/src/pages/registry.tsx` does so once the Anchors tab is open. No upstream file
+changes.
 
 ## New tickets in both trackers (HAI-16764)
 

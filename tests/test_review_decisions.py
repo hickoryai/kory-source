@@ -48,6 +48,7 @@ from mira.registry.review_decisions import (
 )
 from mira.registry.service import Registry
 from mira.review_api.snapshot import FrozenSnapshot, PullMeta
+from tests.screening_steps import ACCESS_RULE
 
 SCRIPT_PATH = ".claude/skills/review-pr/scripts/decisions-summary.mjs"
 HUMAN = "editors can update all shared folders"
@@ -87,6 +88,7 @@ index 3333333..4444444 100644
 _WRITE_TOOLS = {
     "put_decision",
     "supersede_decision",
+    "retire_decision",
     "link_anchor",
     "resolve_conflict",
     "put_work",
@@ -130,6 +132,7 @@ def contradiction(**extra: Any) -> dict[str, Any]:
         "approval": "none",
         "approver": "",
         "source_url": "https://example.test/decision/reg_human",
+        "screening": ACCESS_RULE,
     }
     row.update(extra)
     return row
@@ -964,14 +967,12 @@ async def test_valid_json_prints_blockers_on_hunk_lines(monkeypatch: pytest.Monk
     # The extrapolation has no plain behavior sentence. It still prints, with the
     # placeholder, and its pasted clause is not shown.
     assert "adds a second approval store" not in section
-    assert "New behavior nobody asked for (blocks the merge until settled)" in section
+    assert "New behavior nobody asked for (for information, does not block)" in section
     assert "What this PR adds: The review did not describe this change in plain words." in section
-    # Each unapproved row is one required-decision Blocker.
+    # Only the row that breaks a protected rule is a required-decision Blocker.
     assert result.comments[0] == existing
     required = result.comments[1:]
-    assert len(required) == 2
-    assert required[1].decision_required and required[1].severity == Severity.BLOCKER
-    assert (required[1].path, required[1].line) == ("app/store.py", 10)
+    assert len(required) == 1
     assert required[0].decision_required
     assert required[0].severity == Severity.BLOCKER
     assert (required[0].path, required[0].line) == ("app/policy.py", 40)

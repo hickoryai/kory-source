@@ -748,6 +748,7 @@ def _apply_match(
             m.how == "reappear"
             and obj["status"] == "retired"
             and (obj["status_reason"] == "source_removed")
+            and not registry.retired_by_person(object_id)
         ):
             obj.update(
                 status=normalize_status(ident.prior_status or "recorded"),

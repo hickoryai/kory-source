@@ -199,6 +199,7 @@ READ_TOOLS = (
     "get_map_job",
     "search_map",
     "get_roadmap",
+    "get_roadmap_decision_contexts",
     "get_roadmap_milestone",
     "get_work_packet",
 )
@@ -286,6 +287,7 @@ def test_a_personal_decision_asked_for_by_id_reads_as_missing(world, route):
         ("get_decision_chain", {"id": "ID"}),
         ("supersede_decision", {"new_id": "BOT", "old_id": "ID"}),
         ("supersede_decision", {"new_id": "ID", "old_id": "BOT"}),
+        ("retire_decision", {"id": "ID"}),
         ("link_anchor", {"id": "ID", "path": "src/other.py"}),
         ("link_work", {"work_id": "abc-1", "target_id": "ID", "type": "records"}),
         ("resolve_conflict", {"id": "ID", "choice": "keep"}),
@@ -322,6 +324,7 @@ def test_every_route_and_tool_is_accounted_for():
         "set_area_owners",
         "save_pair_comparison",
         "supersede_decision",
+        "retire_decision",
         "link_anchor",
         "resolve_conflict",
         "put_work",
@@ -634,7 +637,8 @@ def test_a_plan_check_holds_a_plan_against_its_own_authors_personal_decisions_on
         assert oid not in {o["id"] for o in reg.text_check_candidates(OWNER, ctx)}
 
 
-def test_a_finding_against_a_personal_decision_is_read_by_its_owner_only(world):
+def test_a_finding_against_a_personal_decision_is_read_by_its_owner_only(world, monkeypatch):
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
     from mira.registry import text_checks
     from mira.registry.decision_evidence import Evidence
     from tests import test_single_text_check as single
@@ -905,8 +909,10 @@ def test_a_shared_decision_never_shows_a_conflict_with_a_personal_one(world):
     assert reg.get(bot["id"])["realization"] == "merged"
 
 
-def test_answering_a_shared_conflict_says_nothing_of_a_personal_one(world):
+def test_answering_a_shared_conflict_says_nothing_of_a_personal_one(world, monkeypatch):
     """The other side of an open conflict can become Personal after it was found."""
+    # An unscreened conflict stops work only with the checks on, which is the default.
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
     reg = world["reg"]
     first = put(reg, "Weekly digest", AGENT, session="sess-7")["id"]
     rival = put(reg, "Daily digest", session="sess-8")["id"]
@@ -1860,8 +1866,10 @@ def test_the_files_page_lists_decisions_in_a_fixed_order(world, monkeypatch):
         return rows if "ORDER BY" in sql or "FROM registry_anchors a" not in sql else rows[::-1]
 
     before = reg.anchor_index(theirs())
+    page = reg.anchor_page(3, 1, theirs())
     monkeypatch.setattr(RegistryDB, "execute", picks_an_order)
     assert reg.anchor_index(theirs()) == before
+    assert reg.anchor_page(3, 1, theirs()) == page
 
 
 # ── the migration ───────────────────────────────────────────────────────
@@ -1912,7 +1920,8 @@ def test_the_migration_changes_no_stored_scope(world):
         "search_copy",
         "roadmap_signals",
     ]
-    assert migrations.migrate(db) == [51, 52, 53]
+    later = [m.version for m in migrations.available() if m.version >= 51]
+    assert migrations.migrate(db) == later
     if not db.mysql:
         catalog = (
             "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?"

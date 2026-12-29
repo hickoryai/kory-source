@@ -8,6 +8,8 @@ import re
 
 from pydantic import BaseModel, Field, ValidationError
 
+from mira import decision_checks
+from mira.core.attention import as_undecided
 from mira.core.context import extract_hunk_lines
 from mira.exceptions import ResponseParseError
 from mira.llm.utils import strip_code_fences, strip_think_blocks
@@ -172,16 +174,27 @@ def _snap_to_diff(line: int, ranges: list[tuple[int, int]]) -> int | None:
     return best
 
 
+# A finding of one of these kinds is wrong whatever anybody decides.
+_DEFECTS = {"security", "bug", "race-condition", "resource-leak", "error-handling"}
+
+
 def convert_to_review_comments(
     response: LLMReviewResponse,
     valid_paths: set[str] | None = None,
     diff_files: list[FileDiff] | None = None,
+    *,
+    decisions_block: bool = False,
+    undecided_as_note: bool = True,
 ) -> list[ReviewComment]:
     """Convert LLM response comments to ReviewComment models.
 
     Filters out comments with hallucinated file paths if valid_paths is provided.
     When diff_files is given, validates existing_code against actual hunk content,
     checks for no-op suggestions, and ensures line numbers are within diff ranges.
+    ``decision_required`` counts only with ``decisions_block``, where the operator's own
+    configuration set it, or while the decision checks are on. Otherwise a model cannot
+    stop a merge for a missing decision: with ``undecided_as_note`` such a finding becomes a
+    note, unless its category says that it is a defect or about security.
     """
     hunk_index: dict[str, str] = (
         {f.path: extract_hunk_lines(f) for f in diff_files} if diff_files else {}
@@ -190,9 +203,10 @@ def convert_to_review_comments(
         _build_diff_line_ranges(diff_files) if diff_files else {}
     )
     result: list[ReviewComment] = []
+    decisions_block = decisions_block or decision_checks.on()
 
     for c in response.comments:
-        if c.decision_required:
+        if c.decision_required and decisions_block:
             # A finding a person must decide is never dropped for its place;
             # finish_review anchors it on a diff line.
             result.append(
@@ -242,21 +256,23 @@ def convert_to_review_comments(
         if suggestion and c.existing_code and suggestion.strip() == c.existing_code.strip():
             suggestion = None
 
-        result.append(
-            ReviewComment(
-                path=c.path,
-                line=c.line,
-                end_line=c.end_line if c.end_line and c.end_line > c.line else None,
-                severity=Severity.from_str(c.severity),
-                category=c.category,
-                title=c.title[:80] if c.title else "",
-                body=c.body,
-                confidence=c.confidence,
-                suggestion=suggestion,
-                agent_prompt=c.agent_prompt,
-                existing_code=c.existing_code,
-            )
+        comment = ReviewComment(
+            path=c.path,
+            line=c.line,
+            end_line=c.end_line if c.end_line and c.end_line > c.line else None,
+            severity=Severity.from_str(c.severity),
+            category=c.category,
+            title=c.title[:80] if c.title else "",
+            body=c.body,
+            confidence=c.confidence,
+            suggestion=suggestion,
+            agent_prompt=c.agent_prompt,
+            existing_code=c.existing_code,
         )
+        category = (c.category or "").strip().lower()
+        if undecided_as_note and c.decision_required and category not in _DEFECTS:
+            comment = as_undecided(comment)
+        result.append(comment)
 
     return result
 
