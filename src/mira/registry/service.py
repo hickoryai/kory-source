@@ -462,8 +462,6 @@ AnchorLookup = Callable[[str, str], "dict | None"]
 
 # Reasons an import may retire a live object, and so may later undo.
 _SOURCE_RETIRE_REASONS = ("source_retired", "source_deleted")
-# Reasons only the registry's own jobs give. A job makes such a record live again.
-_REVIVED_REASONS = ("expired", "source_removed", "source_suppressed", *_SOURCE_RETIRE_REASONS)
 # Work fields the Linear importer writes. While Linear is authoritative an edit
 # to them through the registry would be overwritten or drift.
 _MIRRORED_WORK_FIELDS = ("title", "owner", "delivery_state", *SOURCE_WORK_FIELDS)
@@ -4423,16 +4421,13 @@ class Registry:
     def _retire_reason(reason: str, owner: OwnerApproval | None) -> str:
         """The stored reason, which every reader of the record sees.
 
-        Words of the ``owner`` that it repeats are hidden: only they read those. A
-        reason that the registry's own jobs use to bring a record back is marked, so
-        that the retirement stands.
+        Words of the ``owner`` that it repeats are hidden: only they read those.
         """
         if isinstance(owner, SignedInSessionQuote):
             reason = _wording.scrub(reason, [owner.quote])
         elif owner is not None:
             reason = _wording.scrub(reason, [event.text for event in owner.events])
-        reason = reason.strip() or "retired"
-        return f"retired: {reason}" if reason in _REVIVED_REASONS else reason
+        return reason or "retired"
 
     def may_retire(self, obj: dict, access: AccessContext | None) -> bool:
         """The record's own person (``decision_owners``), or an admin on the page."""

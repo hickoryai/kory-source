@@ -162,9 +162,11 @@ async def test_a_reason_never_shows_the_persons_words(reg, value, words):
     assert words not in json.dumps([str(row[0]) for row in labels])
 
 
-async def test_a_reason_of_the_registrys_own_does_not_bring_the_decision_back(reg):
+async def test_a_reason_without_the_persons_words_is_not_stored(reg):
+    """Nothing shows whether it repeats them, quoted or not, and everyone reads it."""
     oid = await decision(reg, "Retry three times", "b1", OWNER_ACTOR)
-    out = await owner_call("retire_decision", {"id": oid, "reason": "expired"})
-    assert out["status_reason"] == "retired: expired"
-    reg.recover_expired()
-    assert reg.get(oid)["status"] == "retired"
+    out = await call("retire_decision", {"id": oid, "reason": f"They said {WORDS}"})
+    assert out["isError"] is False
+    assert reg.get(oid)["status_reason"] == "retired"
+    seen = await call("get_live_decisions", {"ids": [oid]}, actor=OTHER)
+    assert oid in json.dumps(seen) and WORDS not in json.dumps(seen)

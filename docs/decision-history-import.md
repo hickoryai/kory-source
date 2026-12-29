@@ -151,7 +151,8 @@ stays live for want of a person's click:
   `retire_decision` (`id`, optional `reason`) does the same for a person's token and
   refuses an agent's. By that tool an admin retires only their own. Words forwarded
   from the person's session are checked and stored with the retirement
-  (`docs/decision-wording.md`).
+  (`docs/decision-wording.md`). A call without them retires the decision too, but
+  its `reason` is not stored, because everyone reads that text.
 - **Retiring a decision restores the one it replaced.** The link becomes
   `withdrawn` and the earlier decision is `recorded` again, with a `restored`
   lifecycle event. Its conflict check runs again, because nothing recorded in

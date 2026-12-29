@@ -493,7 +493,8 @@ TOOLS = [
             "reason": {
                 "type": "string",
                 "description": "Optional. Why, in your own words. Everyone who reads the "
-                "decision can read it, so never quote the person.",
+                "decision can read it, so never quote the person. Not stored when the call "
+                "carries no words of the person.",
             },
         },
         ["id"],
@@ -1305,13 +1306,16 @@ async def _call_tool(
             )
         )
     if name == "retire_decision":
+        # Everyone reads the reason. Without the person's words there is nothing to
+        # check it against, so it could repeat them: the default one is stored.
+        reason = str(args.get("reason") or "") if evidence is not None else ""
         return await _on_thread(
             functools.partial(
                 reg.retire,
                 args["id"],
                 actor,
                 access,
-                reason=str(args.get("reason") or ""),
+                reason=reason,
                 owner=evidence,
             )
         )
