@@ -1552,11 +1552,13 @@ def test_the_tool_and_the_route_answer_a_reader_the_same(reg, monkeypatch, corpu
 
 
 @pytest.mark.parametrize("tickets", [None, "LIB-1", [1]])
-def test_the_context_tool_takes_only_a_list_of_ticket_ids(reg, tickets):
+def test_the_context_tool_takes_only_a_list_of_ticket_ids(reg, monkeypatch, tickets):
     from mira.registry import roadmap_tools
     from mira.registry.access import DENIED
 
-    load(reg)
-    args = {"roadmap": "library", "tickets": tickets}
+    opened = []
+    monkeypatch.setattr(reg, "work_reader", lambda: opened.append(True))
+    args = {"roadmap": "no-such-roadmap", "tickets": tickets}
     with pytest.raises(RegistryError, match="list of ticket ids"):
         roadmap_tools.call_tool(reg, "get_roadmap_decision_contexts", args, PERSON, DENIED)
+    assert not opened

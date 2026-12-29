@@ -223,10 +223,8 @@ def _read(view: rr.View, name: str, args: dict, access: AccessContext) -> dict:
     if name == "get_roadmap":
         return _overview(view, access)
     if name == "get_roadmap_decision_contexts":
-        tickets = args.get("tickets")
-        if not isinstance(tickets, list) or not all(isinstance(t, str) for t in tickets):
-            raise RegistryError("tickets must be a list of ticket ids")
-        return view.readable_text(rr.decision_contexts(view, tickets, access), access)
+        found = rr.decision_contexts(view, args["tickets"], access)
+        return view.readable_text(found, access)
     if name == "get_roadmap_milestone":
         key = str(args.get("milestone") or "")
         page = rr.milestone_page(view, key, _NO_FLEET)
@@ -250,6 +248,10 @@ def call_tool(reg: Any, name: str, args: dict, actor: Actor, access: AccessConte
         return rw.write(reg, _ACTIONS[name], args, actor, access)
     if name not in TOOL_NAMES:
         raise RegistryError(f"unknown tool {name}")
+    if name == "get_roadmap_decision_contexts":
+        tickets = args.get("tickets")
+        if not isinstance(tickets, list) or not all(isinstance(t, str) for t in tickets):
+            raise RegistryError("tickets must be a list of ticket ids")
     with reg.work_reader() as reader, reader.db.transaction(snapshot=True):
         if name == "get_roadmap" and not args.get("roadmap"):
             return {"roadmaps": rr.list_roadmaps(reader.db, reg.clock(), access)}
