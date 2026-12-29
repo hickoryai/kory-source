@@ -12,11 +12,13 @@ from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, create_autospec
 
 import pytest
 import yaml
 from github import GithubException
+from github.PullRequest import PullRequest
+from github.PullRequestReview import PullRequestReview
 
 from mira.auto_review.poster import (
     ReviewPostDeferred,
@@ -1491,6 +1493,56 @@ async def test_github_same_line_findings_route_citations_to_their_own_threads(
     assert set(github.edits) == {100, 101}
     assert github.statuses[-1] == (HEAD, "success", "No blockers")
     assert store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD_NEXT) == []
+
+
+async def test_an_inline_findings_comment_id_is_read_through_the_real_github_objects(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MIRA_GITHUB_COMMIT_STATUS", "1")
+    store = AutoReviewStore(db)
+    client = MagicMock()
+    # Autospecs of PyGithub's classes: a method the library lacks does not exist.
+    pull = create_autospec(PullRequest, instance=True)
+    pull.head = SimpleNamespace(sha=HEAD)
+    review = create_autospec(PullRequestReview, instance=True)
+    review.id = 900
+    client.get_repo.return_value.get_pull.return_value = pull
+    transport = GitHubProvider(token="test-token")
+    monkeypatch.setattr(transport, "_make_single_post_client", lambda token: client)
+    github = _GitHub()
+    github.post_review = transport.post_review
+
+    def create_review(**kwargs):
+        posted = [
+            SimpleNamespace(
+                id=100 + index,
+                line=item["line"],
+                original_line=item["line"],
+                path=item["path"],
+                body=item["body"],
+                pull_request_review_id=900,
+            )
+            for index, item in enumerate(kwargs["comments"])
+        ]
+        pull.get_single_review_comments.return_value = posted
+        pull.get_review_comments.return_value = posted
+        github.last_review_id = 900
+        github.reviews[900] = kwargs["body"]
+        return review
+
+    pull.create_review.side_effect = create_review
+    await _post(store, github, _result(_finding()))
+    [record] = store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD)
+    assert await rd.handle_pr_comment(
+        store,
+        github,
+        _pr(),
+        f"{record.finding_key}@{HEAD} {DECISION} the owner ruled on this order.",
+        llm=_Seat([_approved()]),
+        registry=_Registry(_record()),
+    )
+    assert f"{rd.RESOLVED_BADGE} `{DECISION}`" in github.edits.get(100, "")
+    assert github.statuses[-1] == (HEAD, "success", "No blockers")
 
 
 def test_identical_findings_get_distinct_ids_that_survive_finishing() -> None:
