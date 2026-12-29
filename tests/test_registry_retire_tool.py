@@ -359,6 +359,23 @@ ONE = f"They said {HIDDEN} today"
             f'Use a 6" pipe, then {HIDDEN} and {HIDDEN} today',
         ),
         (r'Not \"a\" but \"size 6\" pipe" today', f"Not {HIDDEN} but {HIDDEN} today"),
+        # A plain mark before a word may close an escaped passage too.
+        (
+            r'Not \"size 6\" pipe "diameter then "next today',
+            f"Not {HIDDEN}next today",
+        ),
+        (r'Not \"size 6\" pipe "diameter today', f"Not {HIDDEN}diameter today"),
+        (r"Not \'size 6\' pipe 'diameter then 'next today", f"Not {HIDDEN}next today"),
+        (r"Not \'size 6\' in the '90s", f"Not {HIDDEN} in the '90s"),
+        (r'Not \"size 6\" pipe "diameter" today', f"Not {HIDDEN} pipe {HIDDEN} today"),
+        (r'Not \"size 6\" pipe " stop 2" now', f"Not {HIDDEN} now"),
+        # After an apostrophe, the mark that seems to close may open a passage.
+        (r"Use \'bout dawn\' secret ' today", f"Use {HIDDEN} today"),
+        (r"Use \'bout dawn\' secret' today", f"Use {HIDDEN} today"),
+        ("Use \\\u2018bout dawn\\\u2019 secret \u2019 today", f"Use {HIDDEN} today"),
+        (r"Use \'bout dawn\' as the jobs' limit is", f"Use {HIDDEN} limit is"),
+        (r"Use \'x\' and 'y' today", f"Use {HIDDEN} and {HIDDEN} today"),
+        (r'Use \"about dawn\" then \"c" today', f"Use {HIDDEN} then {HIDDEN} today"),
         # An escaped mark does not close a plain one.
         (r'Said "unfinished and a \" mark', r'Said "unfinished and a \" mark'),
         (r'Said "unfinished, then \"stop\" now', f'Said "unfinished, then {HIDDEN} now'),
