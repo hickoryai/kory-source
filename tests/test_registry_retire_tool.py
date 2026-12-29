@@ -6,6 +6,7 @@ Every person, session, and source here is synthetic.
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
@@ -15,7 +16,7 @@ from mira.registry.db import RegistryDB
 from mira.registry.decision_evidence import canonical_sha256
 from mira.registry.provenance import ProvenanceStore
 from mira.registry.service import Registry
-from mira.registry.wording import HIDDEN, present, viewer_for_actor
+from mira.registry.wording import HIDDEN, hide_quoted, present, viewer_for_actor
 from tests import registry_policy as rp
 from tests.test_owner_words_approval import (
     OWNER,
@@ -202,6 +203,50 @@ async def test_a_reason_without_the_persons_words_hides_what_it_quotes(reg, reas
     out = await call("retire_decision", {"id": oid, "reason": reason})
     assert out["isError"] is False
     assert reg.get(oid)["status_reason"] == stored
+
+
+ONE = f"They said {HIDDEN} today"
+
+
+@pytest.mark.parametrize(
+    ("reason", "stored"),
+    [
+        # A possessive, or a space before the closing mark, does not end the passage.
+        ("They said 'the JOBS' limit is low' today", ONE),
+        ("They said \u2018the JOBS\u2019 limit is low\u2019 today", ONE),
+        ("They said 'the jobs' limit is low ' today", ONE),
+        ("They said \u2018the jobs\u2019 limit is low \u2019 today", ONE),
+        ("They said 'the jobs' limit, not 'low', is it' today", ONE),
+        ("They said ' stop ' today", ONE),
+        # The opening mark of the next passage does not close this one.
+        ("Not 'access' then ('#private') today", f"Not {HIDDEN} then ({HIDDEN}) today"),
+        ("Not 'access' then '.env' today", f"Not {HIDDEN} then {HIDDEN} today"),
+        ("Not 'retries', \"the jobs' limit\" now", f"Not {HIDDEN} now"),
+        # Two backslashes are a written backslash. One backslash escapes the mark.
+        (r'They said "C:\private\\" today', ONE),
+        (r"They said 'C:\private\\' today", ONE),
+        (r'Not "C:\a\\" but "stop" now', f"Not {HIDDEN} but {HIDDEN} now"),
+        (r'They said \"never "retry" it\" today', ONE),
+        (r"They said \'never 'retry' it\' today", ONE),
+        (r"They said \"never \\\"retry\\\" it\" today", ONE),
+        (r'They said \"stop" today', ONE),
+        # A block quote may hold either end of a passage, or a mark of its own.
+        ('They said "private first\n> private last"', f"They said {HIDDEN}"),
+        ("They said 'private first\n> private last'", f"They said {HIDDEN}"),
+        ('> first "private\n\nlast" today', f"{HIDDEN} today"),
+        ('Asked:\n> a 6" pipe\n\nand "stop" today', f"Asked:\n{HIDDEN} today"),
+    ],
+)
+def test_no_part_of_a_quoted_passage_stays_readable(reason, stored):
+    assert hide_quoted(reason) == stored
+
+
+def test_many_marks_are_read_in_one_pass():
+    """Work that grows with the square of the marks would take minutes here."""
+    started = time.process_time()
+    hide_quoted("'as' " * 40_000)
+    hide_quoted("'a " * 40_000)
+    assert time.process_time() - started < 20
 
 
 async def test_a_reason_typed_on_the_page_keeps_its_quotes(reg):

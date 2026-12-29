@@ -38,11 +38,12 @@ import threading
 import time
 import weakref
 from array import array
+from bisect import bisect_right
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from mira.registry import tables as _tables
 from mira.registry.answer_copy import SharedRow
@@ -72,6 +73,7 @@ _QUOTED = re.compile(r'"([^"]+?)"|“([^”]+?)”|(?<!\w)\x27([^\x27]+?)\x27(?!
 _QUOTE_MARKS = "\"'“‘"
 _BLOCKQUOTE = re.compile(r"^[ \t]*>[^\n]*(?:\n[ \t]*>[^\n]*)*", re.M)
 _WORD = re.compile(r"\S+")
+_WORD_CHAR = re.compile(r"\w")
 _PUNCT = re.compile(r"[^\w]+")
 _INNER_PUNCT = re.compile(r"[^\w\s]+")
 _ASCII_PUNCT = bytes(i for i in range(128) if _INNER_PUNCT.match(chr(i)))
@@ -194,47 +196,125 @@ def scrub(text: str, hidden: Iterable[str] = (), index: Grams | HandRuns | None 
     return _mask(text, _hidden_spans(text, hidden, index))
 
 
-# ``hide_quoted`` finds each passage by its opening mark, then the first mark that
-# closes it. An apostrophe opens nothing after a letter and closes nothing before one
-# ("don't"). After an "s" it closes nothing when the passage goes on to a later closing
-# mark ("the dogs' bowl"). An escaped mark closes only a passage an escaped mark opened.
-_OPENING = re.compile(r"""\\?"|“|‘|(?<![\w\\])\\?'""")
-_PLURAL = r"(?!(?<=s{0})(?:[^{0}]|(?<=\w){0}(?=\w))*[^\s{0}]{0}(?!\w))"
-_CLOSING = {
-    '"': re.compile(r'(?<!\\)"'),
-    '\\"': re.compile(r'"'),
-    "“": re.compile("”"),
-    "‘": re.compile(r"’(?!\w)" + _PLURAL.format("’")),
-    "'": re.compile(r"(?<!\\)'(?!\w)" + _PLURAL.format("'")),
-    "\\'": re.compile(r"'(?!\w)"),
-}
+# ``hide_quoted`` pairs each opening mark with the mark that closes it. An apostrophe
+# opens nothing after a letter and closes nothing before one ("don't"). After an "s" it
+# closes nothing when a later mark is left to close the passage ("the dogs' bowl").
+_MARK = re.compile(r"""(?P<slashes>(?<!\\)\\+)?(?P<mark>["'“”‘’])""")
+# Where a single mark opens a passage inside another one: before a word, and after a
+# space, a bracket or a dash. Elsewhere it closes one ("the dogs' bowl ' is").
+_INNER_OPENING = re.compile(r"""(?<![^\s([{<=/\\–—-])['‘](?=[^\w\s'"‘’“”]*\w)""")
 # A block quote runs to the next blank line: Markdown also quotes the lines after a
 # ``>`` line that have no ``>`` themselves.
 _WHOLE_BLOCKQUOTE = re.compile(r"^[ \t]*>[^\n]*(?:\n[ \t]*\S[^\n]*)*", re.M)
+
+
+class _Mark(NamedTuple):
+    start: int
+    end: int
+    char: str  # the same for both ends of a passage
+    slashes: int  # the backslashes that escape it: 0 when they are all written ones
+    opens: bool  # may open a passage
+    opens_inside: bool  # opens one even where it could close the passage it is in
+    closes: bool  # may close a passage
+    plural: bool  # may be the apostrophe of a possessive instead
+
+    @property
+    def kind(self) -> tuple[str, int]:
+        return self.char, self.slashes
+
+
+def _quote_marks(text: str) -> list[_Mark]:
+    out = []
+    for match in _MARK.finditer(text):
+        char, at = match["mark"], match.start("mark")
+        run = len(match["slashes"] or "")
+        slashes = run if run % 2 else 0
+        before = text[match.start() - 1 : match.start()]
+        in_word = bool(_WORD_CHAR.match(text, at + 1))
+        single = char in "'‘’"
+        out.append(
+            _Mark(
+                start=at - (slashes > 0),
+                end=at + 1,
+                char={"”": "“", "’": "‘"}.get(char, char),
+                slashes=slashes,
+                opens=char in '"“‘' or (char == "'" and not _WORD_CHAR.match(before)),
+                opens_inside=char == "“" or bool(single and _INNER_OPENING.match(text, at)),
+                closes=char in '"”' or (char in "'’" and not in_word),
+                plural=single and before in ("s", "S"),
+            )
+        )
+    return out
+
+
+def _passages(marks: list[_Mark]) -> Spans:
+    """The passages ``marks`` delimit, read left to right. One inside another is part of it."""
+    # Read from the end: for each mark, the closing mark that a passage open there is
+    # left with (``first``), and the one it is left with if that mark is a possessive.
+    first: list[int | None] = [None] * len(marks)
+    later: list[int | None] = [None] * len(marks)
+    fallback: list[int | None] = [None] * len(marks)
+    left: dict[tuple[str, int], int | None] = {}
+    last: dict[tuple[str, int], int] = {}
+    following: dict[str, int] = {}
+    for i in range(len(marks) - 1, -1, -1):
+        mark = marks[i]
+        first[i] = left.get(mark.kind)
+        # With no mark left to close it, a passage runs to the last one that could, or
+        # to the next one with other backslashes.
+        fallback[i] = last.get(mark.kind, following.get(mark.char))
+        if mark.opens_inside:
+            inner = first[i]
+            left[mark.kind] = None if inner is None else later[inner]
+        elif mark.closes:
+            later[i] = first[i]
+            left[mark.kind] = i
+        if mark.closes:
+            last.setdefault(mark.kind, i)
+            following[mark.char] = i
+    spans: Spans = []
+    i = 0
+    while i < len(marks):
+        end = first[i] if marks[i].opens else None
+        while end is not None and marks[end].plural and later[end] is not None:
+            end = later[end]
+        if end is None and marks[i].opens:
+            end = fallback[i]
+        if end is None:
+            i += 1
+            continue
+        spans.append((marks[i].start, marks[end].end))
+        i = end + 1
+    return spans
 
 
 def hide_quoted(text: str) -> str:
     """``text`` with every quoted passage replaced by ``HIDDEN``, however short.
 
     For public text with no known words to compare it to, where ``scrub`` would
-    leave a quotation of fewer than ``MIN_WORDS`` words.
+    leave a quotation of fewer than ``MIN_WORDS`` words. Where the marks can be paired
+    in more than one way, every reading is hidden: a word too many may go, but no part
+    of a quotation stays.
     """
-    text = _WHOLE_BLOCKQUOTE.sub(HIDDEN, text)
-    spans: Spans = []
-    unclosed: set[str] = set()  # nothing later closes these, so do not look again
-    at = 0
-    while opening := _OPENING.search(text, at):
-        at = opening.end()
-        mark = opening.group()
-        if mark in unclosed:
-            continue
-        closing = _CLOSING[mark].search(text, at)
-        if closing is None:
-            unclosed.add(mark)
-            continue
-        at = closing.end()
-        spans.append((opening.start(), at))
-    return _mask(text, spans)
+    blocks = [match.span() for match in _WHOLE_BLOCKQUOTE.finditer(text)]
+    marks = _quote_marks(text)
+    # A mark in a block quote may close a passage from before it, or be its own.
+    starts = [start for start, _ in blocks]
+    outside = [
+        m for m in marks if not (n := bisect_right(starts, m.start)) or blocks[n - 1][1] <= m.start
+    ]
+    spans = list(blocks)
+    for some in (marks, outside):
+        # Three backslashes escape a mark once more, or follow a written backslash.
+        for reading in (some, [m._replace(slashes=min(m.slashes, 1)) for m in some]):
+            spans += _passages(reading)
+            # A passage may also cross one with other marks: read each kind alone.
+            kinds: dict[tuple[str, int], list[_Mark]] = {}
+            for mark in reading:
+                kinds.setdefault(mark.kind, []).append(mark)
+            for alone in kinds.values():
+                spans += _passages(alone)
+    return _mask(text, _merged(spans))
 
 
 Spans = list[tuple[int, int]]
