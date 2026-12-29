@@ -179,6 +179,32 @@ the command runs directly, such as `./save.sh`, is not seen.
 Session state is kept in `~/.local/state/kory-source-hooks/`. It holds file
 paths, hashes and times, never memory or reply text.
 
+A save that Kory Source holds (see [decision-challenges.md](decision-challenges.md)) is not
+a save yet. It counts once the comparison or the person's answer stored it. A memory file
+that it names waits with it, and needs no record when the person drops the decision.
+
+## Scope and another author's area
+
+Agents work out who a decision is for, and only a person confirms a change to another
+author's area. The hook covers both:
+
+| Rule | What the hook does |
+|---|---|
+| Never ask for a scope | It refuses a question about a decision, rule or preference whose options are scopes, with Personal as one of them. |
+| A missing scope means Personal | After such a save, a note says so, and says to save product behavior again as `repo` or `org`. |
+| Product behavior is never Personal | After a Personal save that is tied to code, a note says the same. |
+| Only the person's own answer confirms an override | It refuses `resolve_conflict` with `supersede` for a held decision until the person answered a question or wrote a message after the changes were named. |
+| No answer saves nothing, and the agent says so | It holds a turn once that ends with such a question open, unless the reply says that nothing is saved. |
+
+Nothing here holds a push or a pull request. A check that breaks lets the agent go on.
+
+It does not know which question an answer was for, or whether a message came from the
+person or from another agent. Kory Source checks the person's words itself. It reads
+scope names in English. On a kory CLI that sends its hooks no tool result, it only
+refuses the scope question where the client's question tool is known.
+
+State holds the ids of held decisions and names of memory files, never their text.
+
 ## Plan and ticket check
 
 Decision checks fail open. They warn about a problem and never slow the work. Four
@@ -223,6 +249,13 @@ check of that exact text still counts, so a short outage cannot cancel it.
 | Clean | `status=ran`, `complete=true`, `total` is above zero, `checked` equals `total`, the scope comparison ran, and no finding | the action goes on |
 | Failed | any contradiction, any work the owner's request does not ask for, or any agent record cited as a requirement | the action is refused. The agent corrects the text and checks it again. It asks the owner only when no correction resolves the conflict |
 | Not checked | everything else, such as `not_run`, a timeout, an error or a missing tool | the action goes on, with a note to the agent |
+
+**Another author's decision.** Kory Source also compares the text with up to 8 shared
+decisions of other authors, in areas that this person did not build. A finding on one
+refuses the action like any other. The refusal adds that the person can confirm the
+change. Once they did, through `put_decision` and its question, a new check of the text no
+longer finds it. `area` in the result says how many were compared, and whether the search
+finished. A search that did not finish does not make a check "not checked".
 
 **Owner's pick.** No text needs the owner's pick. An agent that shows the owner text that
 is not checked can put it in the question itself, each text under its own line

@@ -5,6 +5,8 @@ Every agent CLI runs this file from its own settings, with the event's JSON on
 stdin. ``guard`` and ``scratch_copies`` check a tool call before it runs.
 ``saved_rules`` checks a turn before it ends. ``text_checks`` refuses a plan or ticket
 only while its check has a finding, and a plan report without its true check result.
+``area_questions`` refuses a question for a decision's scope, and an override that the
+person has not confirmed.
 An error in any of them lets the agent go on. Codex sends the same JSON as Claude Code, so
 its settings name it where the difference matters.
 """
@@ -26,6 +28,7 @@ _FILES = re.compile(
     r"|\blinear\b.*\b(?:create|api)\b",
     re.I | re.S,
 )
+_OVERRIDES = re.compile(r"resolve_conflict")
 _ASKS = re.compile(r'"(?:questions|options|choices)"', re.I)
 
 # No cache files in the repository.
@@ -88,19 +91,26 @@ def _start_report(root: Path, client: str) -> str:
     return "\n\n".join(parts)
 
 
-def _refuse_finding(payload) -> str | None:  # noqa: ANN001 - payload loads later
-    """Why a plan or ticket whose check has a finding must not go on. An error lets it go on."""
+def _refuse_text(payload) -> str | None:  # noqa: ANN001 - payload loads later
+    """Why a question, filing or override must not go on. An error lets it go on."""
     asked = payload.command
+    files, asks = asked is not None, False
     if asked is None:
         asked = json.dumps(payload.input)
-        if not _ASKS.search(asked) or not _FILES.search(asked):
+        asks = bool(_ASKS.search(asked))
+        files = asks and bool(_FILES.search(asked))
+        if not (asks or _OVERRIDES.search(f"{payload.tool} {asked}")):
             return None
     elif "patch" in payload.tool.lower() and asked.startswith("*** Begin Patch"):
         return None  # A patch tool runs no command. A shell runs what follows such a line.
     try:
         import text_checks
 
-        return text_checks.refuse(payload, str(ROOT))
+        if files and (reason := text_checks.refuse(payload, str(ROOT))):
+            return reason
+        import area_questions
+
+        return area_questions.refuse(payload)
     except (Exception, SystemExit) as exc:
         # A decision check only warns. When it breaks, the work goes on.
         why = "it took too long" if isinstance(exc, SystemExit) else repr(exc)
@@ -117,7 +127,7 @@ def run(event: str, data: dict, client: str = "") -> int:
     payload = Payload(data)
     if event == "PreToolUse":
         # First and on its own, so that a fault in another check cannot hide a finding.
-        if reason := _refuse_finding(payload):
+        if reason := _refuse_text(payload):
             return _deny(payload.client, reason)
         import guard
 
@@ -130,15 +140,25 @@ def run(event: str, data: dict, client: str = "") -> int:
     import saved_rules
 
     if event == "PostToolUse":
+        told, stored = None, None
         try:
-            saved_rules.after_tool(payload, ROOT)
-        finally:
-            import text_checks
+            import area_questions
 
-            if note := text_checks.after_tool(payload, str(ROOT)):
-                _context(payload.client, note, event)
+            told, stored = area_questions.after_tool(payload)
+        finally:
+            try:
+                saved_rules.after_tool(payload, ROOT, stored)
+            finally:
+                import text_checks
+
+                note = text_checks.after_tool(payload, str(ROOT))
+                if notes := " ".join(filter(None, (told, note))):
+                    _context(payload.client, notes, event)
     elif event == "UserPromptSubmit":
         saved_rules.start_turn(payload)
+        import area_questions  # Last, so that a fault in it cannot stop the line above.
+
+        area_questions.person_wrote(payload)
     elif event == "Stop":
         if reason := saved_rules.end_turn(payload, ROOT):
             decision = "continue" if payload.client == "agy" else "block"

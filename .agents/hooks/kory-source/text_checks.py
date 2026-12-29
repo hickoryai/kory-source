@@ -43,6 +43,7 @@ _ASKERS = {"askuserquestion", "request_user_input", "ask_user_question", "ask_qu
 _READ = "read_text_filing_findings"
 _JOB = re.compile(r"txt_[0-9a-f]{8,64}")
 _WORK = re.compile(r"wrk_[0-9a-f]+_(?:[0-9a-f]+|s|r|t)")
+_OTHER = "other"  # Marks a finding on another author's decision.
 _NO_KEY = "?"  # A parent named using something other than its ticket key.
 _READ_TEXTS = 200  # As many as Kory Source takes in one call.
 _PROMPT_SECONDS = 2 * 60 * 60  # As long as Kory Source keeps a check nobody continues.
@@ -132,6 +133,14 @@ CORRECT = (
     "gone, check the new text and go on. Ask the owner only as a last resort, when you find no way "
     "to resolve a real conflict. That question names the decision, quotes both sides and says "
     "which corrections you tried. Keep working on everything else meanwhile."
+)
+
+OTHER_AUTHOR = (
+    "A decision marked as another author's covers an area that this person did not build. When "
+    "your text needs that change, ask the person: name the decision, its author and what changes. "
+    "Only their own answer confirms it. Then save the change with `put_decision` and `scope` "
+    "`repo` or `org`, follow its reply, and check this text again. Without an answer, leave the "
+    "change out."
 )
 
 
@@ -297,7 +306,8 @@ def _verdict(result: dict) -> tuple[str, list]:
             row = row if isinstance(row, dict) else {}
             clause = str(row.get("text_clause") or "")
             relation = "cites" if cites else str(row.get("relation") or "contradicts")
-            found.append([relation, str(row.get("decision_id") or ""), digest(clause), len(clause)])
+            entry = [relation, str(row.get("decision_id") or ""), digest(clause), len(clause)]
+            found.append([*entry, _OTHER] if row.get("other_author") is True else entry)
     more = [result.get(f"{name}_remaining") for name in ("contradictions", "agent_requirements")]
     if found or any(map(_whole, more)):
         return "failed", found
@@ -333,6 +343,27 @@ def _only_scope_missing(result: dict) -> bool:
         and "item_fragment" not in result
         and _whole(check.get("total"))
         and check.get("checked") == check.get("total")
+        and check.get("chain_trusted") is True
+        and check.get("contradictions") == []
+        and check.get("agent_requirements") == []
+    )
+
+
+def _nothing_left(result: dict) -> bool:
+    """Whether a finished check had no decision to compare, of this person or another author.
+
+    It is no clean check. But a person who confirmed a change can have nothing else that the
+    text touches, and an earlier finding then ends once the findings read agrees.
+    """
+    check = result.get("decision_check")
+    area = check.get("area") if isinstance(check, dict) else None
+    return (
+        isinstance(area, dict)
+        and area.get("status") == "ran"
+        and result.get("state") == "succeeded"
+        and result.get("next_result_offset") is None
+        and "item_fragment" not in result
+        and check.get("total") == 0
         and check.get("chain_trusted") is True
         and check.get("contradictions") == []
         and check.get("agent_requirements") == []
@@ -432,7 +463,11 @@ def _promote_cleared_recheck(checks: dict, key: str, latest: dict) -> None:
         and older.get("job") != latest.get("job")
         and older.get("owner") in (None, owner)
         and latest.get("owner") in (None, owner)
-        and (latest.get("verdict") == "clean" or latest.get("scope_only") is True)
+        and (
+            latest.get("verdict") == "clean"
+            or latest.get("scope_only") is True
+            or latest.get("nothing_left") is True
+        )
     ):
         checks[key] = latest | {"owner": owner}
 
@@ -568,11 +603,13 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
                 checks[key]["scope_only"] = True
         elif job and before.get("job") != job:
             # The older failure stays until a findings read for this job says it is cleared.
-            if verdict == "clean" or _only_scope_missing(result):
+            nothing_left = _nothing_left(result)
+            if verdict == "clean" or nothing_left or _only_scope_missing(result):
                 newest[key] |= {
                     "verdict": verdict,
                     "counts": counts,
-                    "scope_only": verdict != "clean",
+                    "scope_only": verdict != "clean" and not nothing_left,
+                    "nothing_left": nothing_left,
                 }
                 if owner is not None:
                     newest[key]["owner"] = owner
@@ -1661,14 +1698,15 @@ def _clause(text: str, key: str, size: int) -> str:
 
 
 def _finding(row: list, text: str) -> str:
-    relation, decision, key, size = row
+    relation, decision, key, size, *other = row
     clause = _clause(text, key, size)
     ours = f'"{clause}"' if clause else "the text"
     if relation == "cites":
         return f"  - {ours} cites the agent record {decision} as a requirement. An agent wrote it."
     if relation == "unrequested":
         return f"  - {ours} is work that the owner's request {decision} does not ask for."
-    return f"  - {ours} {relation} the decision {decision}."
+    whose = "another author's decision" if other else "the decision"
+    return f"  - {ours} {relation} {whose} {decision}."
 
 
 def _refusal(action: str, findings: list[tuple[str, str, dict]]) -> str:
@@ -1684,7 +1722,8 @@ def _refusal(action: str, findings: list[tuple[str, str, dict]]) -> str:
                 "a finding for any ticket counts. If the finding is for another ticket, name the "
                 "parent by its ticket key."
             )
-    return "\n".join([*lines, CORRECT])
+    others = any(_OTHER in row[4:] for _, _, check in findings for row in check.get("found", []))
+    return "\n".join([*lines, CORRECT, *([OTHER_AUTHOR] if others else [])])
 
 
 def _open_texts(payload: Payload, texts: list, picks: bool, plan: bool = True) -> list:

@@ -11,25 +11,34 @@ and text. Jobs opened by an earlier release can still finish.
 from __future__ import annotations
 
 import json
+import logging
 import re
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import UTC, datetime
 from functools import partial
 from hashlib import sha256
-from itertools import islice, product
+from itertools import islice, product, zip_longest
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from mira.registry import agent_requirements, search_rank, wording
+from mira.registry import agent_requirements, area_authors, search_rank, wording
 from mira.registry.access import AccessContext
-from mira.registry.conflicts import judge_statement, parse_judgment
+from mira.registry.conflicts import MAX_CANDIDATES, judge_statement, parse_judgment
 from mira.registry.decision_evidence import Evidence
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
 from mira.registry.service import Registry
 
+logger = logging.getLogger(__name__)
+
+# The whole search for other authors' decisions. A check goes on without what it missed.
+AREA_SECONDS = 2.0
+_area_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="text-area")
 # An unfinished check is deleted this long after its last call. It never ends one.
 JOB_SECONDS = 2 * 60 * 60
 # How long an accepted answer is kept for the same person, ticket and text.
@@ -881,6 +890,55 @@ def _basis(reg: Registry, coverage: dict | None) -> dict | None:
     return {**basis, "covers": covers}
 
 
+def _area_decisions(
+    reg: Registry, text: str, people: frozenset[str], access: AccessContext
+) -> tuple[list[dict], bool]:
+    """Other authors' shared decisions in the areas ``text`` would change, and whether the
+    search finished. It may take ``AREA_SECONDS``. What it found by then still counts."""
+    areas: list[area_authors.Area] = []
+    late = threading.Event()
+
+    def look() -> None:
+        with reg.work_reader() as reader:
+            for area in area_authors.of_text(reader, text, people, access):
+                if late.is_set():
+                    return
+                areas.append(area)
+
+    work = _area_executor.submit(copy_context().run, look)
+    try:
+        work.result(AREA_SECONDS)
+        finished = True
+    except Exception as error:
+        finished = False
+        # The type only: an error can quote a decision's text.
+        logger.warning("A text check missed part of its area: %s", type(error).__name__)
+    late.set()
+    work.cancel()
+    found = list(areas)
+    # The best of each passage first, so that one long passage cannot fill the list.
+    ranked = zip_longest(*(area.decisions for area in found))
+    rows = {row["id"]: row for tier in ranked for row in tier if row is not None}
+    owners = {key: who for area in found for key, who in area.owners.items()}
+    chosen: list[dict] = []
+    for key, row in rows.items():
+        if len(chosen) == MAX_CANDIDATES:
+            break
+        if not area_authors.confirmed(reg, [key], people):
+            chosen.append(row)
+    return [
+        {
+            **row,
+            "author": area_authors.shown_author(row, owners[row["id"]]),
+            "source_url": "",
+            # Only the person's own answer settles it, never a newer statement on the ticket.
+            "decided_at": 0,
+        }
+        # As anyone may read them: no hand-typed words of another person.
+        for row in wording.public_records(reg.db, chosen)
+    ], finished
+
+
 def submit(
     reg: Registry,
     args: dict,
@@ -909,26 +967,15 @@ def submit(
     _prune_expired_jobs(reg)
     job_id = "txt_" + uuid.uuid4().hex
     candidates = reg.text_check_candidates(person, access)
-    sentences = agent_requirements.sentences(reg, text, access)
-    request: list[dict] = []
-    tickets: list[str] = []
-    if candidates:
-        request, tickets, scope = _owner_request(reg, ticket.strip(), candidates, access)
-    else:
-        scope = "no_owner_decisions"
-        if not sentences:
-            return _result_page(
-                job_id,
-                {**_decision_check(reasons=[scope]), "selected": 0, "corpus_total": 0},
-                0,
-                bytes_left,
-            )
-    linked = reg.decisions_of_tickets(tickets) if scope else {entry["id"] for entry in request}
-    live = candidates
-    told = _current_instructions()
-    live_revisions = {
-        row["id"]: _digest(told["compare"], row["id"], _statement(row))[:16] for row in live
+    people = wording.viewer_for_actor(actor).identities | {person}
+    area, area_finished = _area_decisions(reg, text, people, access)
+    own = {row["id"] for row in candidates}
+    area = [row for row in area if row["id"] not in own]
+    searched = {
+        "status": "ran" if area_finished else "not_run",
+        "reason": "" if area_finished else "area_lookup_failed",
     }
+    sentences = agent_requirements.sentences(reg, text, access)
     covered = _approval_scope(
         person, ticket, kind, sha256(text.replace("\r\n", "\n").strip().encode()).hexdigest()
     )
@@ -942,8 +989,33 @@ def submit(
         )
         for key in json.loads(answer)
     }
+    request: list[dict] = []
+    tickets: list[str] = []
+    if candidates:
+        request, tickets, scope = _owner_request(reg, ticket.strip(), candidates, access)
+    else:
+        scope = "no_owner_decisions"
+        # A check that found something needs a new job to say what became of it.
+        if not (sentences or area or earlier_findings):
+            return _result_page(
+                job_id,
+                {
+                    **_decision_check(reasons=[scope]),
+                    "selected": 0,
+                    "corpus_total": 0,
+                    "area": {**searched, "compared": 0},
+                },
+                0,
+                bytes_left,
+            )
+    linked = reg.decisions_of_tickets(tickets) if scope else {entry["id"] for entry in request}
+    live = candidates
+    told = _current_instructions()
+    live_revisions = {
+        row["id"]: _digest(told["compare"], row["id"], _statement(row))[:16]
+        for row in [*live, *area]
+    }
     findings = {key for key, revision in live_revisions.items() if revision in earlier_findings}
-    candidates = partial(_selected_decisions, live, text, linked, findings)
     parts = [text]
     # With the caller's own credential and access: what one submits never clears a check of another.
     caller = [person, actor.kind, actor.sub, access.cache_key]
@@ -957,6 +1029,14 @@ def submit(
     priority = (
         linked.union(findings, re.findall(r"\bdec_[a-f0-9]+\b", text)) & live_revisions.keys()
     )
+
+    def candidates_in_order() -> list[dict]:
+        """What comes first in the own decisions, then the area's, then the other matches."""
+        ranked = _selected_decisions(live, text, linked, findings)
+        first = [row for row in ranked if row["id"] in priority]
+        others = sorted(area, key=lambda row: row["id"] not in priority)
+        return [*first, *others, *(row for row in ranked if row["id"] not in priority)]
+
     payload = {
         "single": True,
         "multipart": True,
@@ -967,13 +1047,14 @@ def submit(
         "owner": _digest("text check owner", person),
         "covered": covered,
         "corpus_total": len(live),
+        "area": {**searched, "ids": [row["id"] for row in area]},
         "scope": scope,
         "tickets": tickets,
     }
     page = _pack_single(
         job_id,
         payload,
-        candidates,
+        candidates_in_order,
         priority,
         request_by_id,
         own_ticket,
@@ -984,6 +1065,9 @@ def submit(
     revisions = {key: live_revisions[key] for key in payload["decisions"]}
     payload["revisions"] = revisions
     payload["unselected"] = [value for key, value in live_revisions.items() if key not in revisions]
+    if not area_finished:
+        # An earlier finding may be on a decision that this search did not reach.
+        payload["unselected"] += sorted(earlier_findings - set(live_revisions.values()))
     payload["wholes"] = {
         key: _digest(told["compare"], words)[:16]
         for batch in payload["batches"]
@@ -2425,10 +2509,20 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
     )
     if "corpus_total" in payload:
         result.update(_selection_counts(payload))
+    area = payload.get("area", {})  # A job of an earlier release has none.
+    others = set(area.get("ids", ()))
+    if area:
+        result["area"] = {
+            "status": area["status"],
+            "reason": area["reason"],
+            "compared": len(others & payload["decisions"].keys() - incomplete),
+        }
     result["agent_requirements"] = agent_requirements.rows(reg.db, cited)
     result["scope"] = _scope_status(min(unscoped, default=""), payload.get("tickets", ()))
     for hit in hits:
         row = _finding_row(hit)
+        if hit["existing_id"] in others:
+            row["other_author"] = True
         evidence = (
             [
                 answers.get(_settlement_id(hit, context), {}).get("settled_by", [])

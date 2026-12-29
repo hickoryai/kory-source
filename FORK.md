@@ -1520,6 +1520,16 @@ confirms it. See `docs/decision-challenges.md`.
 
 No upstream file changes.
 
+Plans, tickets and the shared hook follow the same rule (HAI-16647):
+
+- `src/mira/registry/text_checks.py`: a text check adds other authors' decisions, from
+  `area_authors.of_text`.
+- `src/mira/registry/mcp.py`: `put_decision` without a scope saves a Personal decision.
+- `.agents/hooks/kory-source/area_questions.py` (new): scope questions and unconfirmed
+  overrides.
+
+No upstream file changes.
+
 ## GitHub write access for registry callers (HAI-16767)
 
 `src/mira/registry/github_access.py` (new) checks a caller's signed GitHub

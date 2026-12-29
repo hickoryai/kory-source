@@ -53,6 +53,24 @@ the agent sends `put_decision` again. The save checks this once more in its own 
 under a lock on each of those decisions. If the person's access no longer covers a decision
 that the question names, the confirmation is refused and the question stays.
 
+## Plans and tickets
+
+`check_text_decisions` looks for the same areas before a text is filed. It uses the
+decisions the text names, and for each paragraph or list item the decisions on the files it
+names and people's decisions that share words with it. The author rules above hold for each
+area, so an author of one topic is still told about another. At most 8 decisions are
+compared in one text. Their hand-typed words stay hidden, and a Personal decision never
+takes part.
+
+A finding on one has `other_author: true` and the author's name. A newer statement on the
+ticket does not settle it. It ends when the text changes, when the earlier decision ends, or
+when the person confirmed the change: a decision that a live decision of theirs already
+narrows or widens is not compared again.
+
+The search may take 2 seconds. If it takes longer or fails, the check goes on with what was
+found, and `area` in the result has the status `not_run`. A finding from an earlier check of
+the same text then stays.
+
 ## What a confirmed change does
 
 | Relation | Earlier decision |

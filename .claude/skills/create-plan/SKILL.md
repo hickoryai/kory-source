@@ -17,6 +17,10 @@ decision that changes behavior with `put_decision`, naming the current session
 and branch. Give it a clear `plain_title` and `plain_summary`, its `repo`, and
 the `anchors` and `concepts` it governs.
 
+Pass its `scope` too. Work it out yourself and never ask for it. How a product
+works is `repo` or `org`, never `personal`. A person's own preference is
+`personal`. When you are unsure, use `personal`.
+
 Recording is best effort. On a failed write, say so in one line, keep the
 decision text in the chat reply, never in a PR body, and go on without retry
 loops or an approval question. A failed lookup also never blocks planning or
@@ -28,6 +32,12 @@ Decisions fail open. They warn about a problem and never slow the work:
   own ticket, plan or code, record the change and go on.
 - When no decision covers a point, choose, record the choice with `put_decision`,
   name it in the plan and go on.
+- A shared decision by another author, in an area this person did not build, is the
+  one conflict that asks a question. Change your text, or ask the person: name the
+  decision, its author and what changes. Only the person's own answer confirms it.
+  Then record the change with `put_decision`, follow its reply and check the text
+  again. With no answer, leave the change out and say that nothing was saved. This
+  never holds a push or a pull request.
 - Ask the owner only as a last resort: you find no way to resolve a real conflict,
   or an addition that could make the result miss what the owner wants. Quote both
   sides, say which corrections you tried, and keep working on everything else.
@@ -68,8 +78,10 @@ ticket text the same way.
    decision compared (`checked` equals a `total` above zero), `chain_trusted=true`, a
    `scope` that ran, no finding and no further page. `not_run` is unchecked,
    never a pass.
-4. On a finding, correct the text and check it again. The last resort above is the
-   only reason to ask, and that question does not offer `Create EPIC`.
+4. On a finding, correct the text and check it again. Ask only for the last resort
+   above or for a finding with `other_author` set. That question does not offer
+   `Create EPIC`. If `area.status` in the result is `not_run`, other authors'
+   decisions were not all compared. Say so in one line and go on.
 5. If the check is missing, cannot run or is not finished, go on. Do not wait and
    do not ask. Say in one line what was not checked, finish the check when it can
    run, and correct the plan or ticket if it finds something.

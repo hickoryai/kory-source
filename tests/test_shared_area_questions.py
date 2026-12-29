@@ -1,0 +1,236 @@
+"""The shared hook on a decision's scope and on a change to another author's area.
+
+Every person, id and statement here is synthetic.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from tests.test_shared_text_checks import (  # noqa: F401
+    PLAN,
+    READS,
+    Agent,
+    checked,
+    claude,
+    finding,
+    installed,
+    installer,
+    note,
+    reader,
+    repo,
+)
+
+HELD = "chl_" + "a" * 32
+SAVED = {"object": {"id": "dec_0123456789ab", "scope": "repo"}}
+WAITS = "I saved no record yet: nothing is saved until you answer."
+
+
+def put(agent, reply: dict, **given) -> str:
+    call = agent._server_tool("put_decision", {"title": "Bake daily", "body": "Bake.", **given})
+    return finish(agent, call, reply)
+
+
+def finish(agent, call: dict, value: dict) -> str:
+    """Send the call's result to the hook. Returns the note that the agent reads."""
+    text = json.dumps(value)
+    content = {"content": [{"type": "text", "text": text}]}
+    key, result = {
+        "codex": ("tool_response", content),
+        "grok": ("toolResult", content),
+        "agy": ("result", json.dumps(content)),
+    }.get(agent.client, ("tool_response", text))
+    return note(agent.fire("PostToolUse", **call, **{key: result}))
+
+
+def hold(agent, state: str = "ask_person", **given) -> None:
+    put(agent, {"id": HELD, "saved": False, "challenge": "compare"}, scope="repo", **given)
+    if state == "ask_person":
+        call = agent._server_tool("complete_text_decision_check", {"job_id": HELD, "answers": []})
+        finish(agent, call, {"id": HELD, "saved": False, "challenge": "ask_person", "changes": []})
+
+
+def override(agent, choice: str = "supersede") -> dict:
+    return agent._server_tool("resolve_conflict", {"id": HELD, "choice": choice})
+
+
+# --- Agents infer the scope ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        ("Personal", "Repository", "Organization"),
+        ("Personal (Recommended)", "Whole organization"),
+        ("Just me", "Everyone"),
+        ("Only for me", "This repository"),
+        ("Personal scope", "Repo scope"),
+    ],
+)
+def test_a_question_for_a_decisions_scope_is_refused(reader, labels):  # noqa: F811
+    asked = reader.ask("Who should this decision apply to?", *labels)
+    assert "Work it out yourself and do not ask" in reader.denied(asked)
+
+
+@pytest.mark.parametrize(
+    ("question", "labels"),
+    [
+        ("Which account should the report use?", ("Personal", "Organization")),
+        ("Should this rule apply on Sundays?", ("Yes", "No")),
+        ("Which decision do you want to keep?", ("Personal bests stay", "Everyone sees ranks")),
+        ("Where does the rule for the token go?", ("Repository", "Organization")),
+    ],
+)
+def test_other_questions_go_on(claude, question, labels):  # noqa: F811
+    assert claude.denied(claude.ask(question, *labels)) is None
+
+
+def test_a_save_without_a_scope_tells_the_agent_that_it_is_personal(reader):  # noqa: F811
+    personal = {"object": {"id": "dec_0123456789ab", "scope": "personal"}}
+    told = put(reader, personal)
+    assert "saved this decision as Personal" in told and "Do not ask the person" in told
+    # Stored for everyone by a token that names nobody: there is nothing to say.
+    assert put(reader, SAVED) == ""
+    assert put(reader, SAVED, scope="repo") == ""
+
+
+def test_a_personal_decision_on_code_is_questioned(reader):  # noqa: F811
+    personal = {"object": {"id": "dec_0123456789ab", "scope": "personal"}}
+    told = put(reader, personal, scope="personal", anchors=[{"path": "ovens/schedule.py"}])
+    assert "never Personal" in told
+    assert put(reader, personal, scope="personal") == ""
+
+
+# --- Only the person's own answer confirms an override ------------------------------
+
+
+def test_an_override_waits_for_the_persons_answer(reader):  # noqa: F811
+    hold(reader)
+    assert "Only the person's own answer" in reader.denied(override(reader))
+    assert reader.denied(override(reader, "keep")) is None
+    assert reader.denied(override(reader, "defer")) is None
+    asked = reader.ask("Apply it to everyone? It replaces a rule by Alex.", "Yes", "No")
+    reader.answer(asked, "Yes")
+    assert reader.denied(override(reader)) is None
+
+
+def test_an_earlier_answer_does_not_confirm(claude):  # noqa: F811
+    claude.answer(claude.ask("Bake bread?", "Yes", "No"), "Yes")
+    hold(claude)
+    assert claude.denied(override(claude))
+
+
+@pytest.mark.parametrize(
+    "prompt", ["Yes, apply it.", "<task-notification>done</task-notification>"]
+)
+def test_only_a_message_that_someone_wrote_can_confirm(claude, prompt):  # noqa: F811
+    hold(claude)
+    claude.fire("UserPromptSubmit", prompt=prompt)
+    assert (claude.denied(override(claude)) is None) is prompt.startswith("Yes")
+
+
+def test_an_unattended_answer_does_not_confirm(claude):  # noqa: F811
+    hold(claude)
+    asked = claude.ask("Apply it to everyone?", "Yes", "No")
+    claude.answer(asked, "Yes", note="unattended: not the owner")
+    assert claude.denied(override(claude))
+
+
+def test_what_the_hook_did_not_see_refuses_nothing(claude):  # noqa: F811
+    assert claude.denied(override(claude)) is None
+    ordinary = claude._server_tool("resolve_conflict", {"id": "rel_1", "choice": "supersede"})
+    hold(claude)
+    assert claude.denied(ordinary) is None
+
+
+# --- No answer saves nothing, and the agent says so -----------------------------------
+
+
+@pytest.mark.parametrize("state", ["ask_person", "compare"])
+def test_an_open_question_holds_the_turn_once(reader, state):  # noqa: F811
+    hold(reader, state)
+    reason = reader.stop("Done.")
+    assert "nothing is saved yet" in reason
+    assert ("ask the person" in reason) is (state == "ask_person")
+    assert reader.stop("Done.", again=True) is None
+    reader.prompt()
+    assert reader.stop("Done.") is None
+
+
+def test_a_reply_that_says_nothing_is_saved_may_end(reader):  # noqa: F811
+    hold(reader)
+    assert reader.stop(WAITS) is None
+
+
+def test_a_held_save_is_no_saved_rule(claude):  # noqa: F811
+    hold(claude)
+    assert "nothing is saved" in claude.stop("I saved your rule for next time.")
+
+
+@pytest.mark.parametrize("last", ["comparison", "answer"])
+def test_a_held_save_counts_once_it_is_stored(reader, last):  # noqa: F811
+    file = reader.memory()
+    hold(
+        reader,
+        "compare" if last == "comparison" else "ask_person",
+        body=f"Bake.\nMemory file: {file.name}",
+    )
+    if last == "comparison":
+        call = reader._server_tool("complete_text_decision_check", {"job_id": HELD, "answers": []})
+        finish(reader, call, {"saved": True, "challenge": "no_change", **SAVED})
+    else:
+        finish(reader, override(reader), {"saved": True, "challenge": "confirmed", **SAVED})
+    assert reader.stop("I saved your rule for next time.") is None
+
+
+def test_a_memory_waits_with_its_held_save(claude):  # noqa: F811
+    file = claude.memory()
+    hold(claude, body=f"Bake.\nMemory file: {file.name}")
+    assert claude.stop(WAITS) is None
+    claude.prompt()
+    call = override(claude, "keep")
+    finish(claude, call, {"id": HELD, "saved": False, "challenge": "dropped"})
+    # The person does not want the rule, so nobody asks for its record.
+    assert claude.stop("Dropped.") is None
+
+
+# --- The plan and ticket check ------------------------------------------------------
+
+
+def test_a_finding_on_another_authors_decision_says_whom_to_ask(reader):  # noqa: F811
+    hit = finding("reverses", "Add the monthly report.")
+    reader.check(PLAN, checked(contradictions=[hit | {"other_author": True}]))
+    reason = reader.denied(reader.offer())
+    assert "reverses another author's decision dec_0123456789ab" in reason
+    assert "Only their own answer confirms it" in reason
+    reader.check(PLAN, checked(contradictions=[hit]), job="txt_" + "b" * 32)
+    assert "another author" not in reader.denied(reader.offer()).split("\n")[2]
+
+
+@pytest.mark.parametrize("cleared", [True, False])
+def test_a_confirmed_change_clears_a_finding_with_nothing_left_to_compare(reader, cleared):  # noqa: F811
+    hit = finding("narrows", "Add the monthly report.") | {"other_author": True}
+    reader.check(PLAN, checked(contradictions=[hit]))
+    left = checked(
+        status="not_run", reason="no_owner_decisions", total=0, checked=0, complete=False
+    ) | {"area": {"status": "ran" if cleared else "not_run", "reason": "", "compared": 0}}
+    job = "txt_" + "b" * 32
+    basis = {"owner": reader.owner, "token": "t" * 16, "covers": []}
+    reader.check(PLAN, left, job=job, basis=basis)
+    reader.read(PLAN, False, job)
+    assert (reader.denied(reader.offer()) is None) is cleared
+
+
+# --- The shared text ----------------------------------------------------------------
+
+
+def test_the_shared_rules_state_each_rule():
+    from tests.test_shared_tooling import ROOT
+
+    rules = " ".join((ROOT / "AGENTS.md").read_text().split("# Kory Source rules")[1].split())
+    plan = " ".join((ROOT / ".claude/skills/create-plan/SKILL.md").read_text().split())
+    for text in (rules.lower(), plan.lower()):
+        assert "never ask" in text and "never `personal`" in text
+        assert "unsure" in text and "own answer" in text

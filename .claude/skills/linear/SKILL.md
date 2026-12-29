@@ -34,7 +34,8 @@ CLI. If a host turned Linear off for this session, do not work around it. Say so
   title, a blank line and the body as `text`. A shared hook refuses
   `linear issue create`, and a create mutation through `linear api`, only while
   that check has a finding on that exact text. Then correct the text and check it
-  again. A check that is missing, unfinished or failed does not hold the ticket:
+  again. When the finding has `other_author` set and the ticket needs that change,
+  ask the person first. Only their own answer confirms it. A check that is missing, unfinished or failed does not hold the ticket:
   file it, finish the check afterwards, and correct the ticket if it finds
   something. Immediately before you file, also after a clean check, call
   `read_text_filing_findings` with

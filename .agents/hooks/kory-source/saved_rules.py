@@ -369,6 +369,48 @@ def _stored(value: object, depth: int = 0) -> bool:
     return any(_stored(value[key], depth + 1) for key in nested if key in value)
 
 
+# --- A decision that Kory Source holds ---------------------------------------
+ASK, COMPARE = "ask_person", "compare"  # What ``area_questions`` noted about it.
+_UNSAVED = re.compile(
+    r"\b(?:nothing|not|never|no)\b[^.\n]{0,60}\b(?:saved|recorded|stored)\b"
+    r"|n['’]t\b[^.\n]{0,40}\b(?:saved|recorded|stored)\b",
+    re.I,
+)
+OPEN_QUESTION = (
+    "Kory Source holds a decision that changes another author's area, and nothing is saved yet. "
+    "Before you finish, ask the person whether it should apply, with each decision it changes, "
+    "its author and what changes, or say plainly that nothing is saved."
+)
+OPEN_COMPARISON = (
+    "Kory Source holds a decision until you compare it with its area, and nothing is saved yet. "
+    "Before you finish, answer its `pending_work` with `complete_text_decision_check`, or say "
+    "plainly that the decision is not saved."
+)
+
+
+def _file_name(path: str) -> str:
+    return path.replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def waiting(session: dict) -> set[str]:
+    """The names of memory files whose decision waits for an answer."""
+    return {
+        _file_name(name)
+        for known in session.get("challenges", {}).values()
+        for name in known.get("files", [])
+    }
+
+
+def open_question(session: dict, reply: str) -> str | None:
+    """What the agent must still do or say about a held save. Each one is named once."""
+    new = [known for known in session.get("challenges", {}).values() if not known.get("told")]
+    if not new or _UNSAVED.search(reply):
+        return None
+    for known in new:
+        known["told"] = True
+    return OPEN_QUESTION if any(k["state"] == ASK for k in new) else OPEN_COMPARISON
+
+
 # --- Session state ------------------------------------------------------------
 def _state_folder() -> Path:
     base = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
@@ -432,13 +474,18 @@ def _early(session: dict) -> list[list[str]]:
     return [session.get("early", []), session.get("tied", {}).get("early", [])]
 
 
-def after_tool(payload: Payload, root: Path) -> None:
-    """Note a memory file this call wrote, or a decision it saved."""
+def after_tool(payload: Payload, root: Path, stored: str | None = None) -> None:
+    """Note a memory file this call wrote, or a decision it saved.
+
+    ``stored`` names the memory files of a held save that this call stored.
+    """
     if not payload.session:
         return
     cwd = payload.cwd or str(root)
     text = save_arguments(payload)
     saved = text is not None and succeeded(payload)
+    if stored is not None:
+        text, saved = stored, True
     written = _written(payload, cwd)  # One shell call can write a memory and save a decision.
     if not (saved or written or payload.client == "kory"):
         return
@@ -472,8 +519,10 @@ def after_tool(payload: Payload, root: Path) -> None:
         _note(root)
 
 
-def _message(paths: list[str], claimed: bool) -> str:
-    lines = []
+def _message(paths: list[str], claimed: bool, question: str | None = None) -> str:
+    if question and not paths:
+        return f"{question} This check holds a turn only once."
+    lines = [question] if question else []
     if paths:
         lines.append("These agent memories were saved with no Kory Source record:")
         lines += [f"- {path}" for path in paths]
@@ -489,7 +538,8 @@ def _message(paths: list[str], claimed: bool) -> str:
             "1. Call the Kory Source `put_decision` tool once for each rule. State the rule in one "
             "plain sentence. For a memory file, put `Memory file: <file name>` on its own line of "
             "the body. Pass the person's exact words as `quote` only if they said them in this "
-            "chat. Otherwise leave `quote` out.",
+            "chat. Otherwise leave `quote` out. Work out the `scope` yourself: `repo` or `org` for "
+            "how a product works, `personal` for one person's preference or when unclear.",
             "2. If the call works, tell the person the rule is in Kory Source.",
             "3. If the call fails or the tool is missing, keep the memory file, say in one plain "
             "line that the Kory Source save failed, and finish. Do not retry, and do not ask the "
@@ -526,12 +576,17 @@ def _hold(payload: Payload, root: Path, session: dict) -> str | None:
     if session.get("held"):
         return None
     recorded, asked = session.get("recorded", {}), session.setdefault("asked", {})
+    question = open_question(session, payload.reply)
+    held = waiting(session)
+    later = [p for p in session.get("pending", []) if os.path.basename(p) in held]
     open_files = {}
     for path in session.get("pending", []):
+        if path in later:
+            continue  # Its decision waits for an answer, so nothing is missing yet.
         digest = _digest(path)
         if digest and digest not in (recorded.get(path), asked.get(path)):
             open_files[path] = digest
-    session["pending"] = []
+    session["pending"] = later
     supported = session.get("saved") or session.get("tied")
     claimed = not supported and claims_saved_rule(payload.reply)
     if claimed and payload.client == "kory" and not session.get("tools"):
@@ -539,8 +594,8 @@ def _hold(payload: Payload, root: Path, session: dict) -> str | None:
         # the reply. Its answer repeats here, together with the text from before a hold.
         with _open(f"activity:{root}") as activity:
             claimed = activity.get("at", 0) < session.get("started", time.time() - 3600)
-    if not open_files and not claimed:
+    if not open_files and not claimed and not question:
         return None
     asked.update(open_files)
     session["held"] = True
-    return _message(sorted(open_files), claimed)
+    return _message(sorted(open_files), claimed, question)

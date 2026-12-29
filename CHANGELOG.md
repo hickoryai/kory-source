@@ -8,6 +8,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Plans and tickets are compared with other authors' decisions too.**
+  `check_text_decisions` adds up to 8 shared decisions in areas that the person did not
+  build. The finding names the author, and only the person's own answer confirms the
+  change. A search that takes over 2 seconds holds nothing. See
+  `docs/decision-challenges.md`.
+- **The shared rules, skills and hook cover a decision's scope and another author's area.**
+  The hook refuses a question that asks for a scope, and an override that the person has
+  not answered. A held decision counts as saved only once it is stored. See
+  `docs/shared-tooling.md`.
 - **The ticket dispatcher's GitHub token is set in Settings.** An administrator can set
   or replace it there, and it takes effect without a redeploy. It is stored encrypted, like
   the Jev key (migration 054), and never shown. `KORY_SOURCE_TICKET_GITHUB_TOKEN` is used
@@ -280,6 +289,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **A decision saved without a scope is Personal.** `put_decision` stored it for the whole
+  repository before. Agents work out the scope and pass `repo` or `org` for how a product
+  works. A token that names no person saves as before. See `docs/decision-scope.md`.
 - **The bundled agent CLI is kept in this repository.** `kory` and its resource
   helper are one Linux x86-64 executable from a Kory App release, stored in
   `bundled/kory` with its version, source commit, sizes and checksums. The image

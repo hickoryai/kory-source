@@ -117,6 +117,7 @@ def save(client, person: str = SAM, title: str = CHANGE, **fields):
         "repo": REPO,
         "session": "now",
         "branch": "b2",
+        "scope": "repo",
         "anchors": [{"path": AREA}],
         **fields,
     }
@@ -860,7 +861,7 @@ def test_an_unconfirmed_question_never_lets_the_save_through(reg, client, rules,
     monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 1.0)
     monkeypatch.setattr(save_budget, "COMMIT_SECONDS", 0.1)
     args = {"title": CHANGE, "body": CHANGE, "repo": REPO, "session": "now", "branch": "b2"}
-    args["anchors"] = [{"path": AREA}]
+    args |= {"scope": "repo", "anchors": [{"path": AREA}]}
     refused = call(client, SAM, "put_decision", args, ok=False)
     assert "Nothing was saved" in refused and CHANGE not in titles(reg)
     monkeypatch.undo()
@@ -899,7 +900,7 @@ def test_the_lookup_is_part_of_the_saves_own_limit(client, rules, monkeypatch):
     monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 0.6)
     monkeypatch.setattr(area_authors, "find", lambda *_: time.sleep(1))
     token = dw._token(SAM, sub=f"session-of-{SAM}")
-    args = {"title": CHANGE, "repo": REPO, "session": "now", "branch": "b"}
+    args = {"title": CHANGE, "repo": REPO, "session": "now", "branch": "b", "scope": "repo"}
     started = time.monotonic()
     result = dw._tool(client, token, "put_decision", args)
     assert result["isError"] and "Nothing was saved" in result["content"][0]["text"]

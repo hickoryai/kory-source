@@ -52,7 +52,7 @@ from mira.registry import (
     tool_memory,
     workstations,
 )
-from mira.registry.access import AccessDenied, context_for_actor, operator_context
+from mira.registry.access import PERSONAL, AccessDenied, context_for_actor, operator_context
 from mira.registry.answer_copy import SharedRow, json_copy, json_sizes
 from mira.registry.auth import (
     TICKET_DISPATCH_AUDIENCE,
@@ -235,7 +235,8 @@ TOOLS = [
         "pending, a background check records conflicts on the decision within about a "
         "minute: read the decision again or call session_conflicts. A repo or org decision in "
         "an area another person built is not saved at once: the reply has saved false and a "
-        "message that says what to do. Follow it. Nothing is saved until then.",
+        "message that says what to do. Follow it. Nothing is saved until then. Only the "
+        "person's own answer confirms a change to another author's decision.",
         {
             "title": _STR,
             "summary": _STR,
@@ -253,8 +254,10 @@ TOOLS = [
             "scope": {
                 "type": "string",
                 "enum": ["repo", "org", "personal"],
-                "description": "Who it is for. A personal one is read by its owner, "
-                "their own agents, and admins signed in to the page.",
+                "description": "Who it is for. Work it out yourself and never ask the person. "
+                "repo or org for how a product works, never personal. personal for one person's "
+                "own preference, and when you are unsure. Left out means personal. A personal "
+                "one is read by its owner, their own agents, and admins signed in to the page.",
             },
             "repo": {"type": "string", "description": "owner/name of the branch's repository."},
             "session": _STR,
@@ -335,7 +338,9 @@ TOOLS = [
     ),
     _tool(
         "check_text_decisions",
-        "Check a ticket or plan against the verified owner's relevant live decisions. "
+        "Check a ticket or plan against the verified owner's relevant live decisions, and "
+        "against up to 8 shared decisions of other authors in an area that person did not build. "
+        "A finding on one of those has other_author set: correct the text, or ask the person. "
         "Search ranks the whole readable live owner corpus by sentence or list item. The prompt "
         "puts cited decisions, earlier findings and ticket lineage first and reserves room for "
         "ranked matches. For unfiled text pass the ticket it would belong to. "
@@ -1284,6 +1289,10 @@ async def _call_tool(
     if name == "put_decision":
         chain = evidence if isinstance(evidence, Evidence) else None
         save = save or SaveBudget()
+        if not args.get("scope") and (actor.owner or actor.is_human):
+            # Nobody said who it is for, so it leaves everybody else alone. A token that
+            # names no person has nobody to keep it for, and stores it as before.
+            args = {**args, "scope": PERSONAL}
         held = await challenges.screen(
             reg,
             args,

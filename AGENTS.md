@@ -87,14 +87,24 @@ the Kory Source repository, not here.
   is not a record: it stays on one machine.
 - Pass the person's exact words as `quote` only if they said them in this chat.
   Otherwise leave `quote` out, so the record stays the agent's own.
+- Work out who a decision is for and pass it as `scope`. Never ask the person. How a
+  product works is `repo`, or `org` when it covers more than one repository, and
+  never `personal`. One person's own preference is `personal`. When you are unsure,
+  pick `personal`: it changes nothing for anyone else. A missing scope means the same.
+- `put_decision` can answer that nothing is saved yet, because the decision may change
+  an area that another author built. Follow its reply. If it names changes, ask the
+  person: name each decision, its author and what changes. Only the person's own
+  answer confirms the change, never yours, another agent's or a coordinator's. With
+  no answer nothing is saved, so say that. Go on with the rest of the work.
 - If you also save a memory file, put `Memory file: <file name>` on its own line
   of the decision's body.
-- Say that a rule is saved only after `put_decision` succeeds. If it fails or is
-  not available, keep the memory file and say in one plain line that the Kory
+- Say that a rule is saved only once Kory Source stored it. If `put_decision` fails or
+  is not available, keep the memory file and say in one plain line that the Kory
   Source save failed.
 - Before you offer `Create EPIC` or file a ticket, check the exact text with the
   Kory Source `check_text_decisions` tool. A hook refuses text only while its check has
-  a finding. Correct the text yourself. Do not wait for a check that cannot finish.
+  a finding. Correct the text yourself. The check also covers other authors' decisions
+  in the area. To keep a change to one of those, ask the person first. Do not wait for a check that cannot finish.
 - Do not edit or delete the installed files. If a session starts with a report
   that they are missing or old, tell the person.
 <!-- kory-source:end -->
