@@ -462,6 +462,8 @@ AnchorLookup = Callable[[str, str], "dict | None"]
 
 # Reasons an import may retire a live object, and so may later undo.
 _SOURCE_RETIRE_REASONS = ("source_retired", "source_deleted")
+# Reasons only the registry's own jobs give. A job makes such a record live again.
+_REVIVED_REASONS = ("expired", "source_removed", "source_suppressed", *_SOURCE_RETIRE_REASONS)
 # Work fields the Linear importer writes. While Linear is authoritative an edit
 # to them through the registry would be overwritten or drift.
 _MIRRORED_WORK_FIELDS = ("title", "owner", "delivery_state", *SOURCE_WORK_FIELDS)
@@ -4380,12 +4382,14 @@ class Registry:
         access: AccessContext | None = None,
         *,
         reason: str = "",
+        owner: OwnerApproval | None = None,
     ) -> dict:
         """A person withdraws a live record. It stays stored, with the reason.
 
         Only the person whose decision it is may, or an admin on the page
         (``may_retire``). A decision this one replaced applies again. The caller
         may be unable to read that one, so nothing here tells them about it.
+        ``owner`` is stored as the approval of the retirement.
         """
         self._require_human(actor, "retire")
         object_id = self.get_visible(object_id, access)["id"]
@@ -4400,17 +4404,32 @@ class Registry:
                 raise RegistryError(f"{object_id} is {obj['status']}, not recorded")
             obj.update(
                 status="retired",
-                status_reason=reason or "retired",
+                status_reason=self._retire_reason(reason, owner),
                 decided_by=actor.sub,
                 decided_at=self.clock(),
             )
             self._write(obj)
-            self._lifecycle(obj, "retired", actor)
+            self._lifecycle(obj, "retired", actor, owner)
             queued = self._restore_replaced(object_id, actor)
             retired = self.get(object_id)
         if queued:
             _wake_recheck()
         return retired
+
+    @staticmethod
+    def _retire_reason(reason: str, owner: OwnerApproval | None) -> str:
+        """The stored reason, which every reader of the record sees.
+
+        Words of the ``owner`` that it repeats are hidden: only they read those. A
+        reason that the registry's own jobs use to bring a record back is marked, so
+        that the retirement stands.
+        """
+        if isinstance(owner, SignedInSessionQuote):
+            reason = _wording.scrub(reason, [owner.quote])
+        elif owner is not None:
+            reason = _wording.scrub(reason, [event.text for event in owner.events])
+        reason = reason.strip() or "retired"
+        return f"retired: {reason}" if reason in _REVIVED_REASONS else reason
 
     def may_retire(self, obj: dict, access: AccessContext | None) -> bool:
         """The record's own person (``decision_owners``), or an admin on the page."""

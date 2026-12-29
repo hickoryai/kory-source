@@ -1,8 +1,8 @@
 """A Kory Code session changes records on the owner's own words (HAI-15314).
 
 The gateway matches a quote of at least three words in the owner's message and
-calls supersede_decision, resolve_conflict, link_work or link_anchor with a
-person token for the owner that binds that message by hash. Kory Source checks
+calls supersede_decision, retire_decision, resolve_conflict, link_work or
+link_anchor with a person token for the owner that binds that message by hash. Kory Source checks
 the binding, stores the message word for word as the approval, and names the
 owner as approver. Without a verified message the change is refused. A token
 without the evidence claim (a Kory chat confirmation) is unchanged.
@@ -342,6 +342,7 @@ async def test_unverified_owner_words_refuse_every_tool(reg, case):
     work = await reg.put_work({"title": "Retry work", "repo": REPO, "ticket": "ABC-1"}, AUTHOR)
     calls = {
         "supersede_decision": {"new_id": proposal, "old_id": approved},
+        "retire_decision": {"id": proposal},
         "resolve_conflict": {"id": proposal, "choice": "supersede"},
         "link_work": {"work_id": work["id"], "target_id": proposal, "type": "records"},
         "link_anchor": {"id": proposal, "repo": REPO, "path": "src/retry.py"},

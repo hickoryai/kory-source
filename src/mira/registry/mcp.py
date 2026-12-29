@@ -483,6 +483,22 @@ TOOLS = [
         ["new_id", "old_id"],
     ),
     _tool(
+        "retire_decision",
+        "Withdraw a live decision, only when the person asks. A person retires only their own "
+        "decisions, or ones their agent recorded for them; an admin retires other people's on "
+        "the page. Refused for agent tokens. It stays stored with the reason. A decision it "
+        "replaced applies again. Returns the retired decision.",
+        {
+            "id": _STR,
+            "reason": {
+                "type": "string",
+                "description": "Optional. Why, in your own words. Everyone who reads the "
+                "decision can read it, so never quote the person.",
+            },
+        },
+        ["id"],
+    ),
+    _tool(
         "get_decision_chain",
         "The supersession chain through an object, oldest first, retired ones included.",
         {"id": _STR},
@@ -1286,6 +1302,17 @@ async def _call_tool(
         return await _on_thread(
             functools.partial(
                 reg.supersede, args["new_id"], args["old_id"], actor, access, owner=evidence
+            )
+        )
+    if name == "retire_decision":
+        return await _on_thread(
+            functools.partial(
+                reg.retire,
+                args["id"],
+                actor,
+                access,
+                reason=str(args.get("reason") or ""),
+                owner=evidence,
             )
         )
     if name == "get_decision_chain":
