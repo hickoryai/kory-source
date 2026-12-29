@@ -7,6 +7,7 @@ import random
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, suppress
 from pathlib import Path
@@ -390,8 +391,6 @@ def test_later_batches_of_changed_matches_are_side_reads(reg, monkeypatch):
 @pytest.mark.parametrize("copied", [True, False], ids=["copy", "no copy"])
 def test_later_batches_do_not_wait_behind_a_truncate(reg, monkeypatch, table, copied):
     """It waits for the search, which waited for its side read until the deadline."""
-    import psycopg
-
     _copy(reg.db)
     for i in range(1, 26):
         counting._change(reg, f"dec_{i:012x}", body="Release the gauge.")
@@ -686,6 +685,13 @@ def test_many_large_decisions_leave_the_room_to_the_others(reg, monkeypatch):
     assert [sorted(part) for part in counted] == [ids[:-1]]
 
 
+def _plan_nodes(node: dict, above: dict | None = None) -> Iterator[tuple[dict, dict | None]]:
+    """Each node of a query plan, with the node directly above it."""
+    yield node, above
+    for below in node.get("Plans", ()):
+        yield from _plan_nodes(below, node)
+
+
 def test_the_database_looks_up_each_large_decision_and_stem_once(reg, monkeypatch):
     """With an EXISTS, PostgreSQL could read all words of the index and join them."""
     _copy(reg.db)
@@ -709,10 +715,18 @@ def test_the_database_looks_up_each_large_decision_and_stem_once(reg, monkeypatc
         # A planner that avoids this kind of join still has no other way.
         reader.execute("SET LOCAL enable_nestloop = off")
         [(sql, params)] = asked
-        plan = [line for (line,) in reader.execute("EXPLAIN " + sql, params)]
-    assert any("->  Limit" in line for line in plan)
-    [reads] = [line for line in plan if "Index Cond" in line]
-    assert all(part in reads for part in ("object_id = i.i", "word >= s.a", "word <= s.b"))
+        [([explained],)] = reader.execute("EXPLAIN (FORMAT JSON) " + sql, params)
+    nodes = list(_plan_nodes(explained["Plan"]))
+    # A bitmap scan collects every matching word before the limit applies.
+    assert not [node for node, _ in nodes if node["Node Type"].startswith("Bitmap")]
+    # Only one node reads the word index, and the limit stops it at the first match.
+    [(read, above)] = [
+        (node, above) for node, above in nodes if node.get("Relation Name") == search_words.WORDS
+    ]
+    assert read["Node Type"] in ("Index Scan", "Index Only Scan")
+    assert above is not None and above["Node Type"] == "Limit"
+    for condition in ("object_id = i.i", "word >= s.a", "word <= s.b"):
+        assert condition in read["Index Cond"]
 
 
 def test_a_truncate_that_waits_does_not_hold_up_a_side_read(reg, monkeypatch):
