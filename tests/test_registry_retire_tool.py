@@ -1,0 +1,227 @@
+"""The ``retire_decision`` MCP tool: a person retires their own decision by agent (HAI-16811).
+
+Every person, session, and source here is synthetic.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from mira.registry import Actor, set_registry
+from mira.registry.access import context_for_actor
+from mira.registry.db import RegistryDB
+from mira.registry.decision_evidence import canonical_sha256
+from mira.registry.provenance import ProvenanceStore
+from mira.registry.service import Registry
+from mira.registry.wording import HIDDEN, present, viewer_for_actor
+from tests import registry_policy as rp
+from tests.test_owner_words_approval import (
+    OWNER,
+    OWNER_ACTOR,
+    QUOTE,
+    WORDS,
+    assert_owner_words,
+    assert_signed_quote,
+    call,
+    chain,
+    current_version,
+    decision,
+    owner_call,
+    owner_messages,
+    signed_quote,
+)
+from tests.test_registry_retire_own import client
+
+OWNERS_AGENT = Actor("agent", "agent-session-1", "model-x", owner=OWNER)
+OTHER = Actor("human", "user-0002", owner="other@example.test")
+OTHERS_AGENT = Actor("agent", "agent-session-2", "model-x", owner="other@example.test")
+
+
+@pytest.fixture
+def reg(tmp_path):
+    registry = Registry(RegistryDB(path=str(tmp_path / "r.db")), judge=None, clock=lambda: 1e9)
+    set_registry(registry)
+    with rp.policy():
+        yield registry
+    set_registry(None)
+
+
+def text(result: dict) -> str:
+    assert result["isError"] is True, result
+    return result["content"][0]["text"]
+
+
+@pytest.mark.parametrize("writer", [OWNER_ACTOR, OWNERS_AGENT], ids=["owner", "owners agent"])
+async def test_the_owner_retires_their_decision_and_their_words_are_stored(reg, writer):
+    oid = await decision(reg, "Retry three times", "b1", writer)
+    out = await owner_call("retire_decision", {"id": oid, "reason": "no longer needed"})
+    assert (out["id"], out["status"], out["status_reason"]) == (oid, "retired", "no longer needed")
+    status, evidence = current_version(reg, oid)
+    assert status == "retired" and len(evidence) == 2
+    assert_owner_words(reg, evidence[0], oid)
+
+
+async def test_a_signed_in_agents_quote_is_marked_and_read_only_by_the_person(reg):
+    oid = await decision(reg, "Retry three times", "b1", OWNERS_AGENT)
+    out = await owner_call("retire_decision", {"id": oid}, signed_quote())
+    assert (out["status"], out["status_reason"]) == ("retired", "retired")
+    status, evidence = current_version(reg, oid)
+    assert status == "retired"
+    assert_signed_quote(reg, evidence[0])
+    rev = ProvenanceStore(reg).revision(evidence[0])
+    shown = {
+        who.sub: json.dumps(present(reg.db, dict(rev), viewer_for_actor(who)))
+        for who in (OWNER_ACTOR, OTHER, OWNERS_AGENT)
+    }
+    assert QUOTE.strip() in shown[OWNER_ACTOR.sub]
+    assert QUOTE.strip() not in shown[OTHER.sub] + shown[OWNERS_AGENT.sub]
+
+
+async def test_a_retired_replacement_restores_the_earlier_decision_without_the_words(reg):
+    old = await decision(reg, "Retry three times", "b1", OWNER_ACTOR)
+    new = await decision(reg, "Retry five times", "b2", OWNER_ACTOR)
+    await owner_call("supersede_decision", {"new_id": new, "old_id": old})
+    await owner_call("retire_decision", {"id": new})
+    status, evidence = current_version(reg, old)
+    assert (status, evidence) == ("recorded", [])
+
+
+@pytest.mark.parametrize("writer", [OTHER, OTHERS_AGENT], ids=["person", "their agent"])
+@pytest.mark.parametrize("words", [True, False])
+async def test_another_persons_decision_is_refused(reg, writer, words):
+    oid = await decision(reg, "Retry three times", "b1", writer)
+    value = chain() if words else None
+    result = await call("retire_decision", {"id": oid}, **bound(value))
+    assert "only the person who made this decision, or an admin on the Decisions page" in text(
+        result
+    )
+    assert reg.get(oid)["status"] == "recorded"
+    assert owner_messages(reg) == 0
+
+
+def bound(value: dict | None) -> dict:
+    return {} if value is None else {"value": value, "claim": canonical_sha256(value)}
+
+
+async def test_an_admins_token_retires_only_their_own(reg):
+    """Admin rights come from a page sign-in; a token for the same person has none."""
+    assert context_for_actor(OWNER_ACTOR).all_personal is False
+    theirs = await decision(reg, "Retry three times", "b1", OTHER)
+    own = await decision(reg, "Cache the list", "b2", OWNER_ACTOR)
+    refused = await call("retire_decision", {"id": theirs}, **bound(chain()))
+    assert "only the person who made this decision, or an admin on the Decisions page" in text(
+        refused
+    )
+    assert reg.get(theirs)["status"] == "recorded"
+    assert (await owner_call("retire_decision", {"id": own}))["status"] == "retired"
+
+
+async def test_without_the_owners_words(reg):
+    """An agent is refused. So is a token that promises words and sends none.
+
+    A person's token that promises none (a chat confirmation) passes, as for
+    ``supersede_decision``, and no words are stored.
+    """
+    oid = await decision(reg, "Retry three times", "b1", OWNERS_AGENT)
+    agent = await call("retire_decision", {"id": oid}, actor=OWNERS_AGENT)
+    assert "only a person" in text(agent)
+    missing = await call("retire_decision", {"id": oid}, claim=bound(chain())["claim"])
+    assert text(missing) == ("retire_decision refused: the owner's quoted message did not verify")
+    assert reg.get(oid)["status"] == "recorded"
+    clicked = await call("retire_decision", {"id": oid})
+    assert clicked["isError"] is False
+    assert clicked["structuredContent"]["status"] == "retired"
+    assert owner_messages(reg) == 0
+
+
+async def test_a_missing_or_already_retired_decision_is_refused(reg):
+    assert text(await call("retire_decision", {})) == "invalid or missing argument 'id'"
+    missing = await call("retire_decision", {"id": "dec_absent"})
+    assert text(missing) == "no registry object dec_absent"
+    oid = await decision(reg, "Retry three times", "b1", OWNER_ACTOR)
+    await owner_call("retire_decision", {"id": oid})
+    again = await call("retire_decision", {"id": oid}, **bound(chain()))
+    assert text(again) == "this decision is already retired"
+
+
+@pytest.mark.parametrize(
+    ("value", "words"),
+    [(signed_quote(), QUOTE.strip()), (chain(), WORDS)],
+    ids=["signed-in quote", "owner message"],
+)
+async def test_a_reason_never_shows_the_persons_words(reg, value, words):
+    oid = await decision(reg, "Retry three times", "b1", OWNER_ACTOR)
+    await owner_call("retire_decision", {"id": oid, "reason": f"Asked: {words}"}, value)
+    stored = reg.get(oid)["status_reason"]
+    assert stored.startswith("Asked: ") and HIDDEN in stored
+    labels = reg.db.execute(
+        "SELECT source_labels FROM registry_source_revisions "
+        "WHERE source_type = 'registry_lifecycle_event'"
+    )
+    assert words not in json.dumps([str(row[0]) for row in labels])
+
+
+@pytest.mark.parametrize(
+    ("reason", "stored"),
+    [
+        ("The team doesn't retry any more", "The team doesn't retry any more"),
+        (f'They said "{WORDS}" today', f"They said {HIDDEN} today"),
+        ("They said \u201cstop\u201d today", f"They said {HIDDEN} today"),
+        ("They said 'drop it' today", f"They said {HIDDEN} today"),
+        ("They said 'don't retry' today", f"They said {HIDDEN} today"),
+        ("They said \u2018don\u2019t retry\u2019 today", f"They said {HIDDEN} today"),
+        ("They said 'the jobs' limit is low' today", f"They said {HIDDEN} today"),
+        ("Not 'retries' but 'delays' now", f"Not {HIDDEN} but {HIDDEN} now"),
+        (r'They said "never \"retry\" it" today', f"They said {HIDDEN} today"),
+        (r"They said \"stop\" today", f"They said {HIDDEN} today"),
+        ("It's the jobs' own limit", "It's the jobs' own limit"),
+        ("Asked:\n> stop\nretrying\n\nDone", f"Asked:\n{HIDDEN}\n\nDone"),
+        ("", "retired"),
+    ],
+    ids=[
+        "no quote",
+        "long quote",
+        "one word",
+        "single marks",
+        "apostrophe",
+        "curly apostrophe",
+        "plural",
+        "two quotes",
+        "escaped inside",
+        "escaped marks",
+        "apostrophes only",
+        "block quote",
+        "no reason",
+    ],
+)
+async def test_a_reason_without_the_persons_words_hides_what_it_quotes(reg, reason, stored):
+    """Everyone reads it, and there are no words of the person to check it against."""
+    oid = await decision(reg, "Retry three times", "b1", OWNER_ACTOR)
+    out = await call("retire_decision", {"id": oid, "reason": reason})
+    assert out["isError"] is False
+    assert reg.get(oid)["status_reason"] == stored
+
+
+async def test_a_reason_typed_on_the_page_keeps_its_quotes(reg):
+    oid = await decision(reg, "Retry three times", "b1", OWNER_ACTOR)
+    page = client(Actor("human", OWNER))
+    sent = page.post(f"/api/registry/objects/{oid}/retire", json={"reason": 'Now "two" retries'})
+    assert sent.status_code == 200, sent.text
+    assert reg.get(oid)["status_reason"] == 'Now "two" retries'
+
+
+@pytest.mark.parametrize("path", ["agent", "page"])
+async def test_the_expiry_recovery_leaves_a_persons_retirement(reg, path):
+    """The reason may be the word the former expiry used. It is stored as given."""
+    oid = await decision(reg, "Retry three times", "b1", OWNER_ACTOR)
+    if path == "agent":
+        await owner_call("retire_decision", {"id": oid, "reason": "expired"})
+    else:
+        page = client(Actor("human", OWNER))
+        sent = page.post(f"/api/registry/objects/{oid}/retire", json={"reason": "expired"})
+        assert sent.status_code == 200, sent.text
+    reg.recover_expired()
+    stored = reg.get(oid)
+    assert (stored["status"], stored["status_reason"]) == ("retired", "expired")

@@ -4380,12 +4380,14 @@ class Registry:
         access: AccessContext | None = None,
         *,
         reason: str = "",
+        owner: OwnerApproval | None = None,
     ) -> dict:
         """A person withdraws a live record. It stays stored, with the reason.
 
         Only the person whose decision it is may, or an admin on the page
         (``may_retire``). A decision this one replaced applies again. The caller
         may be unable to read that one, so nothing here tells them about it.
+        ``owner`` is stored as the approval of the retirement.
         """
         self._require_human(actor, "retire")
         object_id = self.get_visible(object_id, access)["id"]
@@ -4395,27 +4397,56 @@ class Registry:
                 raise RegistryBusy  # one was linked meanwhile: start again with its lock
             obj = self.get_visible(object_id, access)
             if not self.may_retire(obj, access):
-                raise Forbidden("only the person who made this decision or an admin can retire it")
+                raise Forbidden(
+                    "only the person who made this decision, or an admin on the Decisions page, "
+                    "can retire it"
+                )
             if obj["status"] not in LIVE_STATUSES:
-                raise RegistryError(f"{object_id} is {obj['status']}, not recorded")
+                raise RegistryError(f"this decision is already {obj['status']}")
             obj.update(
                 status="retired",
-                status_reason=reason or "retired",
+                status_reason=self._retire_reason(reason, owner),
                 decided_by=actor.sub,
                 decided_at=self.clock(),
             )
             self._write(obj)
-            self._lifecycle(obj, "retired", actor)
+            self._lifecycle(obj, "retired", actor, owner)
             queued = self._restore_replaced(object_id, actor)
             retired = self.get(object_id)
         if queued:
             _wake_recheck()
         return retired
 
+    @staticmethod
+    def _retire_reason(reason: str, owner: OwnerApproval | None) -> str:
+        """The stored reason, which every reader of the record sees.
+
+        Words of the ``owner`` that it repeats are hidden: only they read those.
+        """
+        if isinstance(owner, SignedInSessionQuote):
+            reason = _wording.scrub(reason, [owner.quote])
+        elif owner is not None:
+            reason = _wording.scrub(reason, [event.text for event in owner.events])
+        return reason or "retired"
+
     def may_retire(self, obj: dict, access: AccessContext | None) -> bool:
         """The record's own person (``decision_owners``), or an admin on the page."""
         access = access or _access.DENIED
         return access.all_personal or not access.people.isdisjoint(self.decision_owners(obj))
+
+    def retired_by_person(self, object_id: str) -> bool:
+        """Whether a person retired this decision (``retire``), whatever reason they gave.
+
+        A job that brings back what a source or the registry itself retired asks
+        this first. The reason alone does not say who retired the decision.
+        """
+        return bool(
+            self.db.execute(
+                "SELECT 1 FROM registry_decision_versions "
+                "WHERE object_id = ? AND authority_reasons LIKE ? LIMIT 1",
+                (object_id, "%lifecycle event retired by human:%"),
+            )
+        )
 
     def _restore_replaced(self, object_id: str, actor: Actor) -> bool:
         """Make the decisions the just-retired ``object_id`` replaced apply again.
@@ -4935,7 +4966,9 @@ class Registry:
                         self._lifecycle(old, "superseded", actor, owner)
             return self.get(object_id)
 
-    _EXPIRED = "status IN ('rejected', 'retired') AND status_reason = 'expired'"
+    # The expiry wrote ``rejected``. A ``retired`` row was retired by a person, who may
+    # give any reason.
+    _EXPIRED = "status = 'rejected' AND status_reason = 'expired'"
     _RECOVERED_EVENT = "recovered_from_expiry"
 
     @retried()
@@ -4960,9 +4993,7 @@ class Registry:
             for row in listed:
                 with self._object_lock(row["id"]):
                     obj = self.get(row["id"])  # re-read: a person may have acted since
-                    if obj["status"] not in ("rejected", "retired") or (
-                        obj["status_reason"] != "expired"
-                    ):
+                    if (obj["status"], obj["status_reason"]) != ("rejected", "expired"):
                         continue
                     if self._replaced(obj):
                         obj.update(status="superseded", status_reason="superseded")
@@ -4996,7 +5027,7 @@ class Registry:
             f"SELECT 1 FROM {_tables.table(obj['kind'])} WHERE source_system = ? "
             "AND source_id LIKE ? ESCAPE '!' AND source_id <> ? AND id <> ? AND created_at > ? "
             # A later row the expiry also caught counts: recovery brings it back too.
-            f"AND ({_LIVE} OR (status IN ('rejected', 'retired') AND status_reason = 'expired')) "
+            f"AND ({_LIVE} OR ({self._EXPIRED})) "
             "LIMIT 1",
             (system, f"{identity}:%", source_id, obj["id"], obj["created_at"]),
         )
@@ -7521,6 +7552,7 @@ class Registry:
             stated_status == "recorded"
             and obj["status"] == "retired"
             and obj["status_reason"] in _SOURCE_RETIRE_REASONS
+            and not self.retired_by_person(obj["id"])
         ):
             # The source restored what it had withdrawn (an untrashed ticket).
             obj.update(status="recorded", status_reason="")
@@ -7907,7 +7939,9 @@ class Registry:
                     obj = self.get(listed["id"])
                     live = obj["status"] in LIVE_STATUSES
                     source_retired = (
-                        obj["status"] == "retired" and obj["status_reason"] == "source_retired"
+                        obj["status"] == "retired"
+                        and obj["status_reason"] == "source_retired"
+                        and not self.retired_by_person(obj["id"])
                     )
                     if object_id not in stated and live:
                         obj.update(status="retired", status_reason="source_retired")
