@@ -1472,3 +1472,43 @@ async def test_a_changed_conflict_is_not_taken_up_for_a_retired_record(db):
     reg._write({**reg.get(old_id), "title": "Other words.", "status": "retired"})
     assert await reg.recheck_conflicts() == _counts()
     assert judge.calls == []
+
+
+@pytest.mark.parametrize("found", ["narrows", "none"])
+async def test_a_verdict_stands_only_for_the_words_the_judge_read(db, monkeypatch, found):
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
+    reg, _, old_id = await _registry(db)
+    new_id = await _skipped_write(reg)
+    await reg.recheck_conflicts()
+    said = {"relation": "narrows", "new_clause": NEW_CLAUSE, "existing_clause": OLD_CLAUSE}
+    pair = (reg.get(new_id), reg.get(old_id))
+    reg._link_conflict(new_id, {**said, "existing_id": old_id, "screening": SMALL}, AGENT)
+    assert reg.session_conflicts(FIELDS["session"])["unresolved"] is False
+
+    async def edited_meanwhile(new, existing):
+        reg._write({**reg.get(old_id), "title": "Only an admin may move a shelf."})
+        return {**said, "relation": found, "confidence": 0.9, "screening": SMALL}
+
+    judgment, reason = await reg._judge_candidate(*pair, edited_meanwhile, 5, asyncio.to_thread)
+    assert reason == ""
+    reg._save_conflict_check(new_id, AGENT, [judgment], "done", float("inf"))
+    [held] = reg.session_conflicts(FIELDS["session"])["conflicts"]
+    assert (held["action"], held["step"]) == ("stop", "not_screened")
+
+
+async def test_changed_conflicts_are_queued_with_one_scan(db, monkeypatch):
+    reg, _, old_id = await _registry(db)
+    new = [await _skipped_write(reg, f"{NEW_CLAUSE} holds {n} widgets.") for n in range(3)]
+    await reg.recheck_conflicts()
+    reg._write({**reg.get(old_id), "title": "Each rack carries a dozen boxes."})
+    scan, scans = registry_service._screening.changed, []
+
+    def once(db):
+        scans.append(scan(db))
+        reg._set_conflict_check(new[0], "partial", "disabled")  # Settled since the scan.
+        return scans[-1]
+
+    monkeypatch.setattr(registry_service._screening, "changed", once)
+    reg._queue_changed_conflicts()
+    assert [sorted(ids) for ids in scans] == [sorted(new)]
+    assert [reg.get(key)["conflict_check"] for key in new] == ["partial", "pending", "pending"]

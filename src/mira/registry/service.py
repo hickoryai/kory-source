@@ -1752,7 +1752,11 @@ class Registry:
             "object": obj,
             "conflict_check": obj["conflict_check"],
             # Only what is left after screening. The rest is a note in ``judgments``.
-            "conflicts": [j for j in judgments if j.get("action") in ("ask", "stop")],
+            "conflicts": [
+                {key: value for key, value in j.items() if key != "words"}
+                for j in judgments
+                if j.get("action") in ("ask", "stop")
+            ],
             "judgments": judgments,
             "ignored_fields": ignored,
         }
@@ -2977,6 +2981,8 @@ class Registry:
             }
             if verdict["relation"] != "none":
                 judgment["screening"] = verdict.get("screening")
+            # What it read. Either record can change before the verdict is saved.
+            judgment["words"] = _screening.digest(obj, cand)
             jev_records.judged(self, object_id, cand, verdict["relation"])
             outcome = "ok"
         except ServerJudgeDisabled:
@@ -3047,10 +3053,7 @@ class Registry:
         """
         if judgment["relation"] == "none":
             # An open link stays, and what was kept of it now stands for these words.
-            if judgment["existing_id"] in _screening.outcomes(self.db, object_id):
-                pair = (self.get(object_id), self.get(judgment["existing_id"]))
-                words = _screening.digest(*pair)
-                _screening.renew(self.db, object_id, judgment["existing_id"], words)
+            _screening.renew(self.db, object_id, judgment["existing_id"], judgment["words"])
             return
         outcome = self._screened(object_id, judgment)
         judgment["action"], judgment["step"] = outcome
@@ -3089,7 +3092,7 @@ class Registry:
             stored = _screening.Outcome("note", step)
             if not decision_checks.on():
                 outcome = stored
-        words = _screening.digest(new, old)
+        words = judgment.get("words") or _screening.digest(new, old)
         # One that only the switch holds stays a note when it was one while the switch was off.
         before = _screening.outcomes(self.db, new["id"]).get(old["id"])
         kept = before is not None and before.noted and before.words == words
@@ -3323,8 +3326,10 @@ class Registry:
     def _queue_changed(self, object_id: str) -> None:
         with self._object_lock(object_id):
             obj = self.get(object_id)
+            check = (obj["conflict_check"], self.conflict_check_reason(object_id))
             if (
-                object_id in _screening.changed(self.db)
+                (check[0] == "done" or check == ("partial", "candidate_limit"))
+                and obj["status"] in LIVE_STATUSES
                 and not self._judge_is_elsewhere(obj)
                 and self._changed_conflicts(obj)
             ):
