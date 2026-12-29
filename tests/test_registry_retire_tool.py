@@ -234,7 +234,7 @@ ONE = f"They said {HIDDEN} today"
         ('They said "private first\n> private last"', f"They said {HIDDEN}"),
         ("They said 'private first\n> private last'", f"They said {HIDDEN}"),
         ('> first "private\n\nlast" today', f"{HIDDEN} today"),
-        ('Asked:\n> a 6" pipe\n\nand "stop" today', f"Asked:\n{HIDDEN} today"),
+        ('Asked:\n> a 6" pipe\n\nand "stop" today', f"Asked:\n{HIDDEN}\n\nand {HIDDEN} today"),
         ('They said "first\n> a 6" pipe\n\nmiddle\n> last"', f"They said {HIDDEN}"),
         # A passage inside another one of the same marks is part of it.
         ('They said "read "sample" aloud" today', ONE),
@@ -261,6 +261,32 @@ ONE = f"They said {HIDDEN} today"
         # An inch or feet mark closes nothing when a mark is left over.
         ('They said "a 6" pipe" today', ONE),
         ('Not "retry 3" but "retry 5" now', f"Not {HIDDEN} but {HIDDEN} now"),
+        ('They said "a 6" by 8" pipe" today', ONE),
+        ("They said 'a 6' by 8' pipe' today", ONE),
+        ("They said 'a 6' pipes' today", ONE),
+        ('They said "a 6" by "my" pipe" today', ONE),
+        ('They said "first\n> own"\n\nmiddle and "x" tail" today', ONE),
+        # One mark with a space on both sides may open an inner passage.
+        ('They said "outer " inner" tail" today', ONE),
+        ("They said 'outer ' inner' tail' today", ONE),
+        ('Not "stop " now', f"Not {HIDDEN} now"),
+        ('Not "stop " and "go " now', f"Not {HIDDEN} and {HIDDEN} now"),
+        ('They said "" inner " tail" today', ONE),
+        ('Set to "" and "go" now', f"Set to {HIDDEN} and {HIDDEN} now"),
+        ("They said '\"stop\" is it' today", ONE),
+        # A wide space is a space.
+        ('They said "outer\u3000"inner" tail" today', ONE),
+        (
+            '\u5979\u8bf4 "\u5916\u3000"\u5185" \u5c3e" \u4eca\u5929',
+            f"\u5979\u8bf4 {HIDDEN} \u4eca\u5929",
+        ),
+        # Marks that pair in one way keep every word between them.
+        ('Not "a" and "b", or "c".', f"Not {HIDDEN} and {HIDDEN}, or {HIDDEN}."),
+        ("The users' choice of 'x' and 'y'", f"The users' choice of {HIDDEN} and {HIDDEN}"),
+        ("Not 'new rule' as the jobs' limit is", f"Not {HIDDEN} as the jobs' limit is"),
+        ('Use a 6" pipe, not "this" one', f'Use a 6" pipe, not {HIDDEN} one'),
+        (r"{\"a\": \"b\", \"c\": 1}", f"{{{HIDDEN}: {HIDDEN}, {HIDDEN}: 1}}"),
+        ('\u4ed6\u8bf4"\u597d"\u548c"\u574f"', f"\u4ed6\u8bf4{HIDDEN}\u548c{HIDDEN}"),
         (
             "They said 'first\n> a 6' pipe\n\nmiddle 8' pipe\n> last'\n\ntoday",
             f"They said {HIDDEN}\n\ntoday",
