@@ -33,12 +33,7 @@ from typing import Any
 from mira.registry import access as _access
 from mira.registry import area_authors, busy, decision_notices, text_checks, wording
 from mira.registry.access import AccessContext, context_for_actor, context_for_dashboard_user
-from mira.registry.agent_network import (
-    AgentNetwork,
-    claimed_owner,
-    get_network,
-    resolve_person,
-)
+from mira.registry.agent_network import AgentNetwork, claimed_owner, get_network
 from mira.registry.conflicts import judge_statement
 from mira.registry.decision_evidence import (
     Event,
@@ -443,12 +438,12 @@ def _hold(
             return None
         digest, key, scope = canonical_sha256(asked.same), asked.key, asked.obj["scope"]
         waiting = _row(reader, "digest = ?", digest)
-        if waiting is not None and not (
+        current = waiting is not None and not (
             _settled(reader, waiting)
             or _outdated(reader, waiting, access)
             or _change(waiting).get("scope", scope) != scope
-            or (waiting["state"] != _ASK and not caller.can_compare)
-        ):
+        )
+        if waiting and current and (waiting["state"] == _ASK or caller.can_compare):
             return _state(reader, waiting, access, bytes_left)
         area = area_authors.find(reader, asked.obj, asked.fields, caller.people, access, asked.old)
         payload = area and _payload(reader, asked, area, caller.can_compare)
@@ -478,7 +473,8 @@ def _hold(
         session = _own_session(network, caller.account) if network else None
         if network and session is None:
             return None  # nobody can compare it, so the check does not hold the change
-        ended = waiting["id"] if waiting else ""
+        # Not a current comparison: it may have become a question since the lookup.
+        ended = waiting["id"] if waiting and not current else ""
         # A switch to another scope may have been asked about since the lookup.
         twin = _row(reg, "digest = ?", digest, lock=True) if network else None
         if twin and _change(twin)["scope"] != scope:
@@ -526,14 +522,15 @@ def _hold(
 def _own_session(network: AgentNetwork, account: str | None) -> dict | None:
     """The newest live session of this dashboard account that can receive a message.
 
-    Accounts that differ only by case are different people (``resolve_person``).
+    ``claimed_owner`` tells accounts apart that differ only by case, so its answer is
+    compared as it is.
     """
     if not account:
         return None
     members = network.members()
     for row in network.live_sessions():
         owner = claimed_owner(row, members)
-        if resolve_person(owner, members) == account and not int(row["listed_only"]):
+        if owner == account and not int(row["listed_only"]):
             return {**row, "owner": owner}
     return None
 
@@ -565,7 +562,7 @@ def _reads(row: dict, caller: Actor) -> AccessContext:
         return context_for_actor(_writer(row, caller))
     # The account as it is now: one that was removed reads nothing, so it shares nothing.
     accounts = app_db()
-    now = accounts and next((u for u in accounts.list_users() if u.id == user["id"]), None)
+    now = accounts and accounts.get_user(user["id"])
     if now is None:
         return _access.DENIED
     return _as_owner(_account(now))

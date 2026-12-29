@@ -1371,6 +1371,19 @@ class AppDatabase:
                 for r in cur.fetchall()
             ]
 
+    def get_user(self, user_id: int) -> User | None:
+        """The account with this id as it is now, or None once it was removed."""
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            row = self._sqlite_conn.execute(
+                "SELECT id, username, is_admin FROM users WHERE id = ?", (user_id,)
+            ).fetchone()
+        else:
+            with self._pg_cursor() as cur:
+                cur.execute("SELECT id, username, is_admin FROM users WHERE id = %s", (user_id,))
+                row = cur.fetchone()
+        return User(id=row[0], username=row[1], is_admin=bool(row[2])) if row else None
+
     def delete_user(self, user_id: int) -> None:
         """Delete a user and release the emails its Google account claimed, or do neither."""
         emails = (

@@ -17,7 +17,7 @@ import pytest
 
 from mira.dashboard import api as dashboard
 from mira.dashboard.db import AppDatabase
-from mira.registry import Actor, area_authors, challenges
+from mira.registry import Actor, agent_network, area_authors, challenges
 from mira.registry import access as access_rules
 from tests import registry_policy as rp
 from tests import test_decision_wording as dw
@@ -265,6 +265,27 @@ def test_overlapping_calls_leave_a_scoped_token_a_question_it_can_answer(
     # And a question that is there already is the one that both get.
     assert supersede(client, new, rules["outage"])["id"] == asked["id"]
     assert resolve(client, asked, "supersede")["applied"] is True
+
+
+def test_a_comparison_that_ends_during_a_scoped_call_keeps_its_question(
+    reg, client, rules, new, monkeypatch
+):
+    waiting = supersede(client, new, rules["outage"])
+    find, asked = area_authors.find, []
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 30)
+
+    def answered_meanwhile(*args):
+        if not asked:
+            found = {rules["record"]: verdict("narrows", CLAUSES["record"])}
+            asked.append(judge(client, waiting, found))
+        return find(*args)
+
+    monkeypatch.setattr(area_authors, "find", answered_meanwhile)
+    reply = scoped(client, new, rules["outage"])
+    assert asked[0]["challenge"] == reply["challenge"] == "ask_person"
+    assert (reply["id"], reply["changes"]) == (waiting["id"], asked[0]["changes"])
+    assert {c["decision_id"] for c in reply["changes"]} == {rules["outage"], rules["record"]}
+    assert held(reg) == 1
 
 
 def test_a_scoped_tokens_question_needs_no_text_to_compare(reg, client, rules, new, monkeypatch):
@@ -536,7 +557,7 @@ def test_a_failed_look_at_the_accounts_leaves_the_switch_for_the_next_pass(
     start(client)
     page(client, mine, scope="org")
     with monkeypatch.context() as patch:
-        patch.setattr(accounts, "list_users", lambda: 1 / 0)
+        patch.setattr(accounts, "get_user", lambda _: 1 / 0)
         expire(reg, patch, challenges.PAGE_COMPARE_SECONDS)
         assert reg.get(mine)["scope"] == "personal" and held(reg) == 1
     expire(reg, monkeypatch, challenges.PAGE_COMPARE_SECONDS)
@@ -553,6 +574,32 @@ def test_a_switch_is_handed_to_no_account_that_differs_only_by_case(
     assert inbox(client, others, other) == []
     [message] = inbox(client, own)
     assert shown["id"] in message
+
+
+def test_a_workstation_of_a_canonical_owner_in_another_case_gets_no_message(
+    reg, client, rules, mine
+):
+    """Its owner is used as signed, though only Sam's account differs from it by case."""
+    session = start(client, SAM.capitalize())
+    principal = json.dumps(
+        [agent_network._WORKSTATION_PRINCIPAL, "machine", SAM.capitalize()], separators=(",", ":")
+    )
+    changed = "UPDATE registry_agent_sessions SET principal = ? WHERE id = ?"
+    assert reg.db.execute_rowcount(changed, (principal, session["session_id"])) == 1
+    assert page(client, mine, scope="repo")["scope"] == "repo"  # no session can compare it
+    assert not reg.db.execute("SELECT 1 FROM registry_agent_messages")
+
+
+def test_the_account_of_a_held_switch_is_read_by_its_id(
+    reg, client, rules, mine, accounts, monkeypatch
+):
+    accounts.create_user(KIM, "synthetic-password")
+    start(client)
+    page(client, mine, scope="org")
+    monkeypatch.setattr(accounts, "list_users", lambda: 1 / 0)
+    expire(reg, monkeypatch, challenges.PAGE_COMPARE_SECONDS)
+    assert reg.get(mine)["scope"] == "org"
+    assert accounts.get_user(1).username == SAM and accounts.get_user(99) is None
 
 
 def test_a_session_signed_in_another_case_is_still_the_accounts_own(reg, client, rules, mine):

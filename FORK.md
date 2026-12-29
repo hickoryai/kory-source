@@ -1584,7 +1584,7 @@ of their own Personal decision to shared. The page's part is
 `ui/mira/src/components/dashboard/scope-question.tsx` (new) and the `scope-question` routes
 in `api.py`.
 
-No upstream file changes.
+Upstream file: `src/mira/dashboard/db.py`. `get_user` reads one account by its id.
 
 Plans, tickets and the shared hook follow the same rule (HAI-16647):
 
