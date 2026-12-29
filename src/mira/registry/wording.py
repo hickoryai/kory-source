@@ -215,10 +215,10 @@ class _Mark(NamedTuple):
     end: int
     char: str  # the same for both ends of a passage
     escaped: bool
-    role: str  # "open", "close", or "either"
+    role: str  # "open", "close", "either", or "short" for the apostrophe in ’90s
     apart: bool  # as a closing mark, may be a possessive, inches or feet instead
     vague: bool  # as either end, may be something else
-    elided: bool  # as an opening mark, may be the apostrophe of a shortened word instead
+    leads: bool  # stands before a word. A right curly mark there may open a passage
     block: int  # the block quote it is in, or -1
 
 
@@ -243,10 +243,10 @@ def _quote_marks(text: str, blocks: Spans) -> list[_Mark]:
         role = _role(char, before, after, unspaced, _is_word(text[run : run + 1]))
         short = char in "'‘’" and bool(_SHORTENED.match(text, at + 1))
         # It may be an apostrophe ("'bout"), unless the word after it cannot start with one.
-        elided = char != '"' and _is_word(after) and not _UNSPACED_CHAR.match(after)
-        leading = char == "’" and elided and not _is_word(before)
+        leads = _is_word(after) and not (char in "”’" and _is_word(before))
+        leading = char == "’" and leads and not _UNSPACED_CHAR.match(after)
         if leading and short and (not before or before in "([{<" or before.isspace()):
-            continue
+            role = "short"
         if not role:
             continue
         while block < len(blocks) and blocks[block][1] <= at:
@@ -268,7 +268,7 @@ def _quote_marks(text: str, blocks: Spans) -> list[_Mark]:
                 role,
                 apart,
                 vague,
-                elided,
+                leads,
                 block if inside else -1,
             )
         )
@@ -301,18 +301,25 @@ def _role(char: str, before: str, after: str, unspaced: bool, word_follows: bool
 
 class _Pairs(NamedTuple):
     spans: Spans
-    doubtful: list[_Mark]  # opening marks of passages that may go on after their end
+    # The opening mark of each passage that may go on, and the mark after which it may.
+    doubtful: list[tuple[_Mark, _Mark]]
     left: list[_Mark]  # marks that are neither end of a passage
 
 
 def _clean_pairs(marks: list[_Mark]) -> _Pairs | None:
     """The passages ``marks`` delimit, or None when they can be paired in another way."""
     spans: Spans = []
-    doubtful: list[_Mark] = []
+    doubtful: list[tuple[_Mark, _Mark]] = []
     left: list[_Mark] = []
     unclosed: list[_Mark] = []
     vague = False  # a passage may have gone on after the mark that closed it
+    last = None
     for mark in marks:
+        if mark.role == "short":
+            if not unclosed:
+                left.append(mark)
+            continue
+        last = mark
         if mark.role == "open" or (mark.role == "either" and not unclosed):
             if vague and (mark.vague or mark.role == "either"):
                 return None
@@ -321,29 +328,43 @@ def _clean_pairs(marks: list[_Mark]) -> _Pairs | None:
             opening = unclosed.pop()
             if opening.block != mark.block:
                 return None
-            vague = vague or mark.vague
-            # When the opening mark is an apostrophe, the closing mark may open a passage.
-            if mark.vague or opening.elided:
-                doubtful.append(unclosed[0] if unclosed else opening)
+            outer = unclosed[0] if unclosed else opening
+            if mark.vague:
+                vague = True
+                doubtful.append((outer, outer))
+            elif opening.leads and opening.char in "'‘":
+                # When the opening mark is an apostrophe, this one may open a passage.
+                doubtful.append((outer, mark))
             if not unclosed:
                 spans.append((opening.start, mark.end))
         elif vague or not (mark.apart or (not spans and mark.char != '"')):
             return None
         else:
             left.append(mark)
-    if unclosed and (len(unclosed) > 1 or unclosed[0] != marks[-1] or marks[-1].role != "open"):
+    if unclosed and (len(unclosed) > 1 or unclosed[0] != last or last.role != "open"):
         return None
     return _Pairs(spans, doubtful, left + unclosed)
 
 
 def _may_close(mark: _Mark) -> bool:
     """A straight mark before a word may still close, unless it stands for left-out letters."""
-    return mark.role != "open" or not (mark.vague or mark.char in "“‘")
+    if mark.role == "open":
+        return not (mark.vague or mark.char in "“‘")
+    return mark.role != "short"
 
 
-def _whole_reach(marks: list[_Mark], closing: list[_Mark]) -> Spans:
-    """One span from the first of ``marks`` that may open a passage to the last that may close it."""
-    first = next((m for m in marks if m.role != "close" or not m.apart), None)
+def _may_open(mark: _Mark) -> bool:
+    return mark.role != "close" or not mark.apart or mark.leads
+
+
+def _right_curly(marks: list[_Mark]) -> list[_Mark]:
+    """The right curly marks before a word. People also open a passage with them."""
+    return [m for m in marks if m.leads and m.role in ("close", "short")]
+
+
+def _whole_reach(opening: Iterable[_Mark], closing: Iterable[_Mark]) -> Spans:
+    """One span from the first of ``opening`` to the last of ``closing`` that may close it."""
+    first = next(iter(opening), None)
     if first is None:
         return []
     ends = [m.end for m in closing if m.start > first.start and _may_close(m)]
@@ -366,22 +387,30 @@ def hide_quoted(text: str) -> str:
         escaped = [m for m in marks if m.char == char and m.escaped]
         plain_pairs, escaped_pairs = _clean_pairs(plain), _clean_pairs(escaped)
         if plain_pairs is None:
-            spans += _whole_reach(plain, plain)
+            spans += _whole_reach(filter(_may_open, plain), plain)
             loose = plain
         else:
             spans += plain_pairs.spans
+            spans += _whole_reach(_right_curly(plain_pairs.left), plain_pairs.left)
             # An "either" mark may close an escaped passage, not open the plain one it is in.
             loose = plain_pairs.left + [m for m in plain if m.role == "either"]
         if escaped_pairs is None:
-            spans += _whole_reach(escaped, escaped + plain)
+            spans += _whole_reach(filter(_may_open, escaped), escaped + plain)
             continue
         spans += escaped_pairs.spans
         # A plain mark after it may close an escaped passage that has no sure end,
-        doubtful = escaped_pairs.doubtful[:1]
-        if doubtful and any(m.start > doubtful[0].start and _may_close(m) for m in loose):
-            spans += _whole_reach(doubtful, escaped + plain)
+        last = max((m.start for m in loose if _may_close(m)), default=-1)
+        doubtful = [(m, after) for m, after in escaped_pairs.doubtful if after.start < last]
+        spans += _whole_reach([m for m, _ in doubtful], escaped + loose)
+        # and so may one that a clear plain passage seems to use, if its own end is unclear,
+        spans += _whole_reach([m for m, after in doubtful if after is m], escaped + plain)
         # or one that no escaped mark closes.
-        spans += _whole_reach(escaped_pairs.left, plain)
+        left = escaped_pairs.left
+        spans += _whole_reach([m for m in left if not m.apart], plain)
+        spans += _whole_reach(_right_curly(left), left + loose)
+        if all(m.apart for m in left):
+            # What looks like a possessive may open one, if the plain mark is not one too.
+            spans += _whole_reach(left, [m for m in loose if not m.apart])
     return _mask(text, _merged(spans))
 
 

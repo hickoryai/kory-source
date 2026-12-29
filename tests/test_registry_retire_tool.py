@@ -376,6 +376,57 @@ ONE = f"They said {HIDDEN} today"
         (r"Use \'bout dawn\' as the jobs' limit is", f"Use {HIDDEN} limit is"),
         (r"Use \'x\' and 'y' today", f"Use {HIDDEN} and {HIDDEN} today"),
         (r'Use \"about dawn\" then \"c" today', f"Use {HIDDEN} then {HIDDEN} today"),
+        # That plain mark comes after the one that may open, and a later pair stays apart.
+        (
+            r"Use \'alpha ' beta' gamma\' and \'delta\' today",
+            f"Use {HIDDEN} and {HIDDEN} today",
+        ),
+        (
+            r"Use \'x\' by the jobs' and later 'y' today",
+            f"Use {HIDDEN} and later {HIDDEN} today",
+        ),
+        (r"Use \'x \' by the job' and later 'y' today", f"Use {HIDDEN} today"),
+        # A right curly mark before a word may open a passage.
+        ("Use \\\u2019dawn\\\u2019 today", f"Use {HIDDEN} today"),
+        ("Use \\\u2019about dawn\\\u2019 today", f"Use {HIDDEN} today"),
+        ("Use \u2019dawn\u2019 today", f"Use {HIDDEN} today"),
+        ("Use \u2019days\u2019 today", f"Use {HIDDEN} today"),
+        ("Use (\u2019dawn\u2019) today", f"Use ({HIDDEN}) today"),
+        ("Use \u2019about dawn\u2019 secret \u2019 today", f"Use {HIDDEN} today"),
+        ("Use \u2019about \u2018x\u2019 dawn\u2019 today", f"Use {HIDDEN} today"),
+        ("Use \u2019til dawn\u2019 today", f"Use {HIDDEN} today"),
+        ("Use \\\u2019dawn\u2019 today", f"Use {HIDDEN} today"),
+        ("Use \u201ddawn\u201d today", f"Use {HIDDEN} today"),
+        ("Use \\\u201ddawn\\\u201d today", f"Use {HIDDEN} today"),
+        (
+            "\u4ed6\u8bf4 \u2019\u79c1\u4e8b\u2019 \u4eca\u5929",
+            f"\u4ed6\u8bf4 {HIDDEN} \u4eca\u5929",
+        ),
+        # One that no later mark can close is an apostrophe.
+        ("It\u2019s \u2019bout time", "It\u2019s \u2019bout time"),
+        ("The jobs\u2019 limit in the \u201990s", "The jobs\u2019 limit in the \u201990s"),
+        (
+            "It\u2019s \u2019bout time for \u2018x\u2019 now",
+            f"It\u2019s \u2019bout time for {HIDDEN} now",
+        ),
+        (
+            "In the \u201990s, \u2018x\u2019 and \u2018y\u2019",
+            f"In the \u201990s, {HIDDEN} and {HIDDEN}",
+        ),
+        (
+            "Use \u2018get \u2019em now\u2019 as the jobs\u2019 limit",
+            f"Use {HIDDEN} as the jobs\u2019 limit",
+        ),
+        (
+            "It\\\u2019s \\\u2019bout time for \u2018x\u2019",
+            f"It\\\u2019s \\\u2019bout time for {HIDDEN}",
+        ),
+        # What looks like a possessive may open a passage that a plain mark closes.
+        ("Use \\\u2019bout days\\\u2019 secret \u2019 today", f"Use {HIDDEN} today"),
+        ("Use \\\u2019bout days\\\u2019 secrets\u2019 today", f"Use {HIDDEN} today"),
+        ("Use \\\u2019til days\\\u2019 secret \u2019 today", f"Use {HIDDEN} today"),
+        (r"The jobs\' secret ' today", f"The jobs{HIDDEN} today"),
+        (r"The jobs\' limit is the dogs' own", r"The jobs\' limit is the dogs' own"),
         # An escaped mark does not close a plain one.
         (r'Said "unfinished and a \" mark', r'Said "unfinished and a \" mark'),
         (r'Said "unfinished, then \"stop\" now', f'Said "unfinished, then {HIDDEN} now'),
@@ -414,6 +465,7 @@ def lines_run(reason: str) -> int:
         "a' ",
         "'a s' ",
         "\" ' ",
+        "\\\u2019a\\\u2019 \u2019as\u2019 \u201990s ",
         "> 'as' '90s 6\" \\\\\\\"b\\\" \n\n",
     ],
 )
