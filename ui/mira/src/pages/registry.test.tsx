@@ -593,6 +593,16 @@ it.each([2, 3, 30])("Previous stops at a new record between one record left and 
   expect(shown().at(-1)).toBe(1000)
 })
 
+it("Next keeps a new row before a partial run that includes a twin of the first match", async () => {
+  const list = range(0, 400).map(indexed)
+  serve(list)
+  await openAt(0, 400)
+  list.splice(0, 100, indexed(1), indexed(1000), indexed(1), indexed(98), indexed(99))
+  list.pop()
+  await turn("Next")
+  expect(shown()[0]).toBe(1000)
+})
+
 it.each([
   { name: "Next", at: 0, change: (l: AnchorGroup[]) => l.unshift(...groups(1000, 1200)), page: range(100, 200) },
   { name: "Next", at: 0, change: (l: AnchorGroup[]) => l.unshift(...groups(1000, 1130)), page: range(100, 200) },
@@ -608,5 +618,56 @@ it.each([
   anchors.mockClear()
   await turn(name)
   expect(shown()).toEqual(page)
+  expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
+})
+
+it("Next goes past a lone lookalike in front of the page on screen", async () => {
+  const list = range(0, 400).map(indexed)
+  list[97] = indexed(150)
+  serve(list)
+  await openAt(100, 400)
+  list.unshift(...range(1000, 1005).map(indexed))
+  list.splice(400)
+  await turn("Next")
+  expect(shown()).toEqual(range(200, 300))
+})
+
+it.each([2, 200])("Next recovers the first page after %i prepended rows with a lookalike", async (count) => {
+  const list = range(0, 600).map(indexed)
+  const anchors = serve(list)
+  await openAt(0, 600)
+  const inserted = range(1000, 1000 + count).map(indexed)
+  inserted[Math.min(50, count - 2)] = indexed(50)
+  list.unshift(...inserted)
+  list.splice(600)
+  anchors.mockClear()
+  await turn("Next")
+  expect(shown()).toEqual(range(100, 200))
+  expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
+})
+
+it("Previous goes past a lone lookalike behind the page on screen", async () => {
+  const list = range(0, 400).map(indexed)
+  list[302] = indexed(250)
+  serve(list)
+  await openAt(200, 400)
+  list.splice(0, 5)
+  list.push(...range(1000, 1005).map(indexed))
+  await turn("Previous")
+  expect(shown()).toEqual(range(100, 200))
+})
+
+it.each([
+  { name: "Next", twin: 460, of: 350, change: (l: AnchorGroup[]) => l.push(...l.splice(0, 150).map((_, n) => indexed(1000 + n))), page: range(400, 500) },
+  { name: "Previous", twin: 240, of: 350, change: (l: AnchorGroup[]) => l.unshift(...l.splice(450).map((_, n) => indexed(1000 + n))), page: range(200, 300) },
+] as const)("$name looks a page to each side when only a lookalike is near", async ({ name, twin, of, change, page }) => {
+  const list = range(0, 600).map(indexed)
+  list[twin] = indexed(of)
+  const anchors = serve(list)
+  await openAt(300, 600)
+  change(list)
+  anchors.mockClear()
+  await turn(name)
+  expect(shown()).toEqual(page.map((n) => (n === twin ? of : n)))
   expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
 })

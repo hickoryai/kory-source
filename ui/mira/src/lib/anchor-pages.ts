@@ -72,11 +72,26 @@ function locate(seen: Name[], rows: Name[], expected: number): Match | null {
   if (across?.sure && across.index === seen.length - 1 && across.at === expected) return across
 
   const names = new Set(seen.map((name) => name.key))
-  let from = start
-  if (pivot < 0) while (from < rows.length && !names.has(rows[from].key)) from++
-  let to = from
-  while (to < rows.length && names.has(rows[to].key)) to++
-  return match(seen, rows, pivot, from, to) ?? (pivot < 0 ? null : { index: pivot, at: start - 1, sure: true, tied: true })
+  const runEnd = (from: number) => {
+    let to = from
+    while (to < rows.length && names.has(rows[to].key)) to++
+    return to
+  }
+  if (pivot >= 0) return match(seen, rows, pivot, start, runEnd(start)) ?? { index: pivot, at: start - 1, sure: true, tied: true }
+
+  let from = 0
+  while (from < rows.length && !names.has(rows[from].key)) from++
+  const to = runEnd(from)
+  const first = match(seen, rows, pivot, from, to)
+  if (!first || first.sure) return first
+
+  // The whole displayed page can disambiguate an isolated lookalike. A partial run can still hide a new row.
+  for (let at = to + 1; at + seen.length <= rows.length; at++) {
+    if (seen.every((name, index) => name.key === rows[at + index].key)) {
+      return { index: seen.length - 1, at: at + seen.length - 1, sure: true, tied: false }
+    }
+  }
+  return first
 }
 
 /**
@@ -186,6 +201,9 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
     const found = locate(seen, rows, rowOf(forward ? start + total - shown.total : start))
     // One record alone that can be a lookalike ranks last, and an answer with a record that cannot be one first.
     const rank = found?.sure ? found.index + 1 + (found.tied ? seen.length : 0) : 0
+    /** This answer holds the nearest record, or a nearer one. One that can be a lookalike must be at the same place. */
+    const holdsNearest = () =>
+      !!found && !!nearest && (nearest.rank ? rank >= nearest.rank : rank > 0 || placeOf(found.at) === nearest.edge)
     if (found) {
       everFound = true
       if (found.index === last && found.sure) {
@@ -194,7 +212,7 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
         while (found.at < Math.min(...expected) && rows[found.at + 1]?.key === seen[last].key) found.at++
       }
       const edge = placeOf(found.at)
-      if ((found.index === last && found.sure) || (settling && nearest && rank >= nearest.rank)) {
+      if ((found.index === last && found.sure) || (settling && holdsNearest())) {
         const result = beside(edge)
         if (result) return result
         nearest = { rank, edge }
@@ -202,7 +220,7 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
         settling = true
         continue
       }
-      if (!nearest || rank >= nearest.rank) {
+      if (!nearest || (rank && rank >= nearest.rank)) {
         const ahead = found.at + last - found.index
         nearest = { rank, edge, ahead: ahead >= rows.length ? placeOf(ahead) : undefined }
       }
@@ -215,15 +233,15 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
     }
 
     // The edge is not here. Look where the new count and its old place put it, then settle for the nearest one found.
-    // If no answer held any record on screen, they moved farther: look a page to each side.
+    // If no answer surely held a record on screen, they moved farther: look a page to each side.
     const places = [start + total - shown.total, start]
-    if (!nearest) places.push(start + ANCHOR_PAGE, start - ANCHOR_PAGE)
-    else if (nearest.ahead !== undefined) places.push(nearest.ahead)
+    if (nearest?.ahead !== undefined) places.push(nearest.ahead)
+    if (!nearest?.rank) places.push(start + ANCHOR_PAGE, start - ANCHOR_PAGE)
     const probe = places.map((edge) => around(edge, total)).find((r) => !tried.has(`${r.limit}:${r.from}`))
     if (probe && left > 2) {
       next = probe
     } else if (nearest) {
-      const result = found && rank >= nearest.rank ? beside(placeOf(found.at)) : null
+      const result = found && holdsNearest() ? beside(placeOf(found.at)) : null
       if (result) return result
       next = around(nearest.edge, total)
       settling = true
