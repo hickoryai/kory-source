@@ -640,3 +640,24 @@ async def test_github_trouble_never_holds_a_review(
         assert store.get(first.id).state == "posted"
     finally:
         await asyncio.wait_for(executor.stop(), 5)
+
+
+def test_a_full_pass_reads_each_pull_request_once_however_many_pushes_it_has(
+    store, publisher, monkeypatch
+) -> None:
+    """Reading them again for every push held up decision searches on the same server."""
+    shas = [f"{n:040x}" for n in range(1, 13)]
+    for n, sha in enumerate(shas):
+        post(store, 4, sha=sha, review_id=900 + n)
+    reads: list[str] = []
+    for name in ("status_rows", "status_findings"):
+        read = getattr(store, name)
+        monkeypatch.setattr(
+            store, name, lambda *args, _name=name, _read=read: reads.append(_name) or _read(*args)
+        )
+
+    due = publisher._due(0.0, True)
+
+    assert sorted(commit.head_sha for commit, *_ in due) == shas
+    assert {state for *_, state in due} == {"passed"}
+    assert sorted(reads) == ["status_findings", "status_rows"]

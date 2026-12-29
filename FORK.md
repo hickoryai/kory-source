@@ -1222,7 +1222,7 @@ bounded stack sample without local values when a stall crosses the threshold.
 
 ## GitHub check for each review (HAI-16341)
 
-- `src/mira/auto_review/review_check.py` (new): maps `review_statuses` to one
+- `src/mira/auto_review/review_check.py` (new): maps `commit_statuses` to one
   check run per commit and publishes differences from the executor loop.
 - `src/mira/auto_review/store.py`: one additive table, `auto_review_checks`.
 - `src/mira/platforms/github/auth.py`: `app_headers` for requests as the App, and

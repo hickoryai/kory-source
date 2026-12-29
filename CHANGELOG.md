@@ -332,6 +332,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The five-minute pass over GitHub review checks holds up decision searches far less.**
+  For each commit of a pull request it read all of that pull request's review rounds and
+  findings again, which kept the interpreter busy for seconds on a day with many pushes.
+  It now reads them once per repository in each pass. The checks it posts do not change.
 - **Decision reads on PostgreSQL check private wording faster.** Each search, read by id
   and large answer checks whether the index of private wording is current. The check
   unpacked every private text to count its characters, up to three times for one search.
