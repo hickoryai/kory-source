@@ -139,7 +139,9 @@ async def test_a_conflict_with_unreadable_steps_still_counts(
     out = await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
     assert gate.session_conflicts("sess-a")["unresolved"] is (switch == "on")
     stored = screening.outcomes(gate.db, out["object"]["id"])
-    assert list(stored.values()) == [("note", "not_screened", "")]
+    assert [(s.action, s.step, s.noted) for s in stored.values()] == [
+        ("note", "not_screened", False)
+    ]
 
 
 async def test_a_conflict_linked_while_the_checks_were_off_blocks(gate, seat, monkeypatch):  # noqa: F811
@@ -171,6 +173,7 @@ async def test_an_open_conflict_noted_while_the_checks_were_off_stays_a_note(
         gate._link_conflict(new, judged, _agent("agent-a"))
         monkeypatch.setenv(SWITCH, "on")
         held = gate.session_conflicts("sess-a")
+        assert switch == "off" or (judged["action"] == "stop") is held["unresolved"]
         return held["unresolved"], bool(held["conflicts"])
 
     assert screen_again("on") == (True, True)  # It was never a note.
@@ -187,9 +190,49 @@ async def test_an_open_conflict_noted_while_the_checks_were_off_stays_a_note(
     # Nobody could say whether this one is a protected rule.
     assert screen_again("off", None) == (True, True)
     assert screen_again("off") == (False, False)
+    assert screen_again("on", None) == (True, True)
+    assert screen_again("off") == (False, False)
     # Other words are another conflict.
     gate.db.execute("UPDATE registry_decisions SET body = 'Other words.' WHERE id = ?", (new,))
     assert screen_again("on") == (True, True)
+
+
+@pytest.mark.parametrize("edited", ["new", "old"])
+@pytest.mark.parametrize("steps", NOTES)
+async def test_an_open_conflict_waits_again_when_a_record_changes(
+    gate,  # noqa: F811
+    seat,  # noqa: F811
+    monkeypatch,
+    steps,
+    edited,
+):
+    seat.steps = LARGE
+    await _approve(gate)
+    out = await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
+    [found] = gate.session_conflicts("sess-a")["conflicts"]
+    ids = {"new": out["object"]["id"], "old": found["existing_id"]}
+
+    def screen(answer):
+        judged = {**found, "screening": answer}
+        gate._link_conflict(ids["new"], judged, _agent("agent-a"))
+        return gate.session_conflicts("sess-a")["unresolved"]
+
+    def edit(body):
+        said = (body, ids[edited])
+        gate.db.execute("UPDATE registry_decisions SET body = ? WHERE id = ?", said)
+        return gate.session_conflicts("sess-a")
+
+    assert screen(steps) is False
+    held = edit("Other words.")
+    assert [(c["action"], c["step"]) for c in held["conflicts"]] == [("stop", "not_screened")]
+    monkeypatch.setenv(SWITCH, "off")
+    assert gate.session_conflicts("sess-a")["conflicts"] == []
+    monkeypatch.setenv(SWITCH, "on")
+    assert screen(steps) is False
+    # A rule that stops by itself still does until the new words are screened.
+    assert screen(ACCESS_RULE) is True
+    monkeypatch.setenv(SWITCH, "off")
+    assert edit("More words.")["unresolved"] is True
 
 
 async def test_a_note_without_a_link_gets_none_when_it_is_screened_again(

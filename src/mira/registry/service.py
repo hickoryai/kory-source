@@ -3084,17 +3084,18 @@ class Registry:
             stored = _screening.Outcome("note", step)
             if not decision_checks.on():
                 outcome = stored
-        words = _screening.words(new, old)
+        words = _screening.digest(new, old)
         # One that only the switch holds stays a note when it was one while the switch was off.
-        *_, noted = _screening.outcomes(self.db, new["id"]).get(old["id"], ("", "", ""))
-        kept = noted == words
-        if kept and outcome.step == "checks_on" and stored.action == "note":
-            outcome = stored
+        before = _screening.outcomes(self.db, new["id"]).get(old["id"])
+        kept = before is not None and before.noted and before.words == words
         # A protected rule, and a conflict that nobody could screen, hold work once it is on.
         held = stored.step in (*_screening.PROTECTED, "not_screened")
-        kept = (kept or not decision_checks.on()) and outcome.action == "note" and not held
-        noted = words if kept else ""
-        _screening.save(self.db, new["id"], old["id"], stored, self.clock(), noted=noted)
+        if kept and not held and outcome.step == "checks_on" and stored.action == "note":
+            outcome = stored
+        noted = (kept or not decision_checks.on()) and outcome.action == "note" and not held
+        _screening.save(
+            self.db, new["id"], old["id"], stored, self.clock(), words=words, noted=noted
+        )
         return outcome
 
     @retried()
@@ -3693,11 +3694,17 @@ class Registry:
                     continue
                 # A link from an earlier release waits for the background recheck. While the
                 # decision checks are off it stops nothing until then.
-                waits = rel["target_id"] not in screened
-                action, step, noted = screened.get(rel["target_id"], ("note", "not_screened", ""))
-                # One that was a note while the checks were off stays one for the same words.
-                if noted and noted == _screening.words(obj, target):
+                found = screened.get(rel["target_id"])
+                # So does a note about other words than the records have now. A stop stays one.
+                waits = found is None or (
+                    found.action == "note" and found.words != _screening.digest(obj, target)
+                )
+                # One that was a note while the checks were off stays one.
+                if found and found.noted and not waits:
                     continue
+                action, step = "note", "not_screened"
+                if found and not waits:
+                    action, step = found.action, found.step
                 if decision_checks.on() and step not in _screening.SMALL:
                     action = "stop"
                 elif action == "note":

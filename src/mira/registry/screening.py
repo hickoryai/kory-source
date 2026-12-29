@@ -124,18 +124,34 @@ def settled(steps: dict | None, replaced: bool = False, answer: str = "") -> Out
 # --- What was decided about a conflict -------------------------------------------
 
 
-def words(*records: dict) -> str:
+class Screened(NamedTuple):
+    """What is kept of one screening."""
+
+    action: str
+    step: str
+    words: str
+    noted: bool
+
+
+def digest(*records: dict) -> str:
     """One name for what these records say now."""
     said = [[record["title"], record["summary"], record["body"]] for record in records]
     return hashlib.sha256(json.dumps(said).encode()).hexdigest()
 
 
 def save(
-    db: Any, object_id: str, existing_id: str, outcome: Outcome, now: float, *, noted: str
+    db: Any,
+    object_id: str,
+    existing_id: str,
+    outcome: Outcome,
+    now: float,
+    *,
+    words: str,
+    noted: bool,
 ) -> None:
     """Keep the outcome of a pair of records. The notes stay here, also when nothing is shown.
 
-    ``noted``: the ``words`` of the pair when it is a note that turning the checks on keeps.
+    ``words``: the ``digest`` of both records. ``noted``: turning the checks on keeps the note.
     """
     logger.info(
         "decision conflict %s with %s: %s (%s)",
@@ -145,21 +161,22 @@ def save(
         outcome.step,
     )
     db.execute(
-        "INSERT INTO registry_conflict_screens (object_id, existing_id, action, step, noted, screened_at) "
-        "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (object_id, existing_id) DO UPDATE SET "
-        "action = excluded.action, step = excluded.step, noted = excluded.noted, "
+        "INSERT INTO registry_conflict_screens (object_id, existing_id, action, step, words, noted, screened_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (object_id, existing_id) DO UPDATE SET "
+        "action = excluded.action, step = excluded.step, words = excluded.words, "
+        "noted = excluded.noted, "
         "screened_at = excluded.screened_at",
-        (object_id, existing_id, outcome.action, outcome.step, noted, now),
+        (object_id, existing_id, outcome.action, outcome.step, words, int(noted), now),
     )
 
 
-def outcomes(db: Any, object_id: str) -> dict[str, tuple[str, str, str]]:
-    """The action, the step and ``noted`` of each screened conflict of ``object_id``."""
+def outcomes(db: Any, object_id: str) -> dict[str, Screened]:
+    """What is kept of each screened conflict of ``object_id``."""
     rows = db.execute(
-        "SELECT existing_id, action, step, noted FROM registry_conflict_screens WHERE object_id = ?",
+        "SELECT existing_id, action, step, words, noted FROM registry_conflict_screens WHERE object_id = ?",
         (object_id,),
     )
-    return {row[0]: (row[1], row[2], row[3]) for row in rows}
+    return {row[0]: Screened(row[1], row[2], row[3], bool(row[4])) for row in rows}
 
 
 def conflict_id(existing_id: str, clause: str, person: str, relation: str = "") -> str:
