@@ -304,9 +304,11 @@ def test_later_batches_of_changed_matches_are_side_reads(reg, monkeypatch):
         counting._change(reg, object_id, body="Release the gauge.")
     monkeypatch.setattr(search_words, "_DETAILS", 10)
     batches: list[tuple[bool, list[str], bool]] = []
-    # Opens only while all three batches are being read, so not one after another.
+    # Opens only when a statement of all three batches is due, so not one after another.
     together = threading.Barrier(3, timeout=20)
-    real = search_words._batch
+    due = threading.local()
+    failed: list[BaseException] = []
+    real, execute = search_words._batch, RegistryDB.execute
 
     with reg.db.reader() as reader, reader.transaction(snapshot=True):
         found, _ = search_postings.find(reader, STEMS, 1000)
@@ -324,17 +326,40 @@ def test_later_batches_of_changed_matches_are_side_reads(reg, monkeypatch):
 
         def batch(db, ids, terms, test, memory=None):
             batches.append((db is reader, ids, memory is not None))
-            # A side read that failed is repeated here, where nothing would wait with it.
-            assert db is not reader or memory is not None, "a later batch is not a side read"
-            try:
-                together.wait()
-            except threading.BrokenBarrierError:
-                raise AssertionError("the batches are not read at the same time") from None
+            if db is reader and memory is None:
+                # A side read that failed is repeated here, where nothing would wait with it.
+                raise AssertionError("a later batch is not a side read") from next(
+                    iter(failed), None
+                )
+            due.first = True
             return real(db, ids, terms, test, memory)
 
+        def first_together(db, sql, params=()):
+            if getattr(due, "first", False):
+                due.first = False
+                try:
+                    together.wait()
+                except threading.BrokenBarrierError:
+                    raise AssertionError("the batches are not read at the same time") from next(
+                        iter(failed), None
+                    )
+            return execute(db, sql, params)
+
+        def ended(side_read):
+            if not side_read.cancelled() and side_read.exception():
+                failed.append(side_read.exception())
+                together.abort()
+
+        def submit(read):
+            side_read = ThreadPoolExecutor.submit(threads, read)
+            side_read.add_done_callback(ended)
+            return side_read
+
         monkeypatch.setattr(search_words, "_batch", batch)
+        monkeypatch.setattr(RegistryDB, "execute", first_together)
         # Its own threads, so that no other search takes one. They end before the snapshot.
         with ThreadPoolExecutor(2) as threads:
+            monkeypatch.setattr(threads, "submit", submit)
             monkeypatch.setattr(side_reads, "_pool", threads)
             monkeypatch.setattr(side_reads, "_free", threading.Semaphore(2))
             try:
