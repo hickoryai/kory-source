@@ -59,11 +59,7 @@ def shown_author(row: dict, owners: frozenset[str]) -> str:
 
 
 def find(
-    reg: Registry,
-    obj: dict,
-    fields: dict,
-    people: frozenset[str],
-    access: AccessContext,
+    reg: Registry, obj: dict, fields: dict, people: frozenset[str], access: AccessContext
 ) -> Area | None:
     """The area ``obj`` would change, or None when ``people`` are not to be asked about it.
 
