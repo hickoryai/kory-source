@@ -4141,7 +4141,8 @@ class Registry:
         read most of the index in three processes and compiled the statement, on each
         save, and that slowed the searches beside it. Needs the caller's transaction.
         """
-        # Compiling takes longer than it saves. Ends with the transaction.
+        # Compiling takes longer than it saves.
+        previous = self.db.execute("SELECT current_setting('jit')")[0][0]
         self.db.execute("SET LOCAL jit = off")
         table = _tables.table("decision")
         listed = _word_literals(words)
@@ -4164,6 +4165,8 @@ class Registry:
             f"LIMIT {max(int(slots), 1)}",
             (*params, *skipped),
         )
+        # An error aborts the transaction, so only success gets here.
+        self.db.execute("SELECT set_config('jit', ?, true)", (previous,))
         return [r[0] for r in rows], int(rows[0][1]) if rows else 0
 
     def _stale_word_sql(self, where: str, seen: set[str]) -> tuple[str, list[str]]:

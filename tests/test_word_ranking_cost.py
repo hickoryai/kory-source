@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 from collections import Counter
 from contextlib import ExitStack
 
@@ -25,6 +26,8 @@ from tests.test_conflict_human_candidates import _human
 
 WORDS = [f"topic{i:03d}" for i in range(80)]
 PEOPLE, AGENTS = 30, 120
+# An index condition that takes the decision from the row being counted.
+_BOUND = re.compile(r"\bobject_id = \w+\.id\b")
 
 
 @pytest.fixture
@@ -95,6 +98,51 @@ def test_a_decision_indexed_at_an_older_version_is_not_ranked_by_version(filled)
     assert got == ([second], total - 1)
 
 
+def _nodes(node):
+    yield node
+    for child in node.get("Plans", []):
+        yield from _nodes(child)
+
+
+def _unbound_word_reads(plan: dict) -> list[dict]:
+    """The scans in ``plan`` that read word rows without naming the decision they belong to."""
+    unbound = []
+    for node in _nodes(plan):
+        if node.get("Relation Name") != search_words.WORDS:
+            continue
+        # A bitmap scan names its index conditions on the index scans below it.
+        scans = [n for n in _nodes(node) if "Index Name" in n]
+        if not scans or not all(_BOUND.search(n.get("Index Cond", "")) for n in scans):
+            unbound.append(node)
+    return unbound
+
+
+@pytest.mark.parametrize("filled", SERVERS[:1], indirect=True)
+def test_the_guard_refuses_a_read_by_word_alone(filled):
+    db = filled.db
+    db.execute("ANALYZE")
+    db.execute("SET enable_seqscan = off")
+    for bitmap in ("on", "off"):
+        db.execute(f"SET enable_bitmapscan = {bitmap}")
+        # One word: far fewer rows than people's decisions have.
+        [(plan,)] = db.execute(
+            f"EXPLAIN (FORMAT JSON) SELECT object_id FROM {search_words.WORDS} WHERE word = ?",
+            (WORDS[0],),
+        )
+        [plan] = json.loads(plan) if isinstance(plan, str) else plan
+        assert _unbound_word_reads(plan["Plan"])
+
+
+@pytest.mark.parametrize("filled", SERVERS[:1], indirect=True)
+@pytest.mark.parametrize("jit", ["on", "off"])
+def test_the_ranking_gives_the_transaction_its_jit_setting_back(filled, jit):
+    where, params = filled._live_human_where(rp.reader(), None)
+    with filled.db.transaction(snapshot=True):
+        filled.db.execute(f"SET LOCAL jit = {jit}")
+        filled._rank_word_matches(WORDS[:10], set(), 5, where, params)
+        assert filled.db.execute("SHOW jit") == [(jit,)]
+
+
 @pytest.mark.parametrize("filled", SERVERS[:1], indirect=True)
 @pytest.mark.parametrize("count", [10, 70])
 def test_the_ranking_reads_no_words_of_other_decisions(filled, count, monkeypatch):
@@ -122,16 +170,12 @@ def test_the_ranking_reads_no_words_of_other_decisions(filled, count, monkeypatc
     # Off for the ranking alone: the shared connection keeps its setting.
     assert db.execute("SHOW jit") == [("on",)]
 
-    def nodes(node):
-        yield node
-        for child in node.get("Plans", []):
-            yield from nodes(child)
-
     [[plan]] = plans
     assert "JIT" not in plan
+    assert not _unbound_word_reads(plan["Plan"])
     read = sum(
         (n["Actual Rows"] + n.get("Rows Removed by Filter", 0)) * n["Actual Loops"]
-        for n in nodes(plan["Plan"])
+        for n in _nodes(plan["Plan"])
         if n.get("Relation Name") == search_words.WORDS
     )
     [(theirs,)] = db.execute(
