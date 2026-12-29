@@ -8,6 +8,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **The ticket dispatcher's GitHub token is set in Settings.** An administrator can set
+  or replace it there, and it takes effect without a redeploy. It is stored encrypted, like
+  the Jev key (migration 054), and never shown. `KORY_SOURCE_TICKET_GITHUB_TOKEN` is used
+  while no token is saved. See `docs/ticket-dispatch.md`.
 - **Changes to another author's area are asked about first.** When an agent saves a
   repository or organization decision in an area that its person did not build,
   `put_decision` stores nothing. The agent compares the text with the area's

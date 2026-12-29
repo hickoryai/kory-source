@@ -18,6 +18,8 @@ PROTECTED = [
     ("/api/forgejo/repos", "POST", {"body": None}),
     ("/api/settings/jev", "GET", {}),
     ("/api/settings/jev", "PUT", {}),
+    ("/api/settings/ticket-github-token", "GET", {}),
+    ("/api/settings/ticket-github-token", "PUT", {}),
     ("/api/settings/models", "PUT", {"body": None}),
     ("/api/uninstalls/{installation_id}/keep", "POST", {"installation_id": 1}),
     ("/api/uninstalls/{installation_id}/delete", "POST", {"installation_id": 1}),

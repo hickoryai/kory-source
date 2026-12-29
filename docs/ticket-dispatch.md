@@ -23,7 +23,7 @@ Supply these settings at runtime.
 | `KORY_SOURCE_TICKET_SEATS` | Maximum active ticket assignments per workstation while no dedicated pool is set. Defaults to one. |
 | `KORY_SOURCE_TICKET_REVIEW_RESERVE` | Number of advertised free slots held back from tickets for review work. It does not apply to a dedicated workstation. Defaults to one. |
 | `KORY_SOURCE_TICKET_INTAKE_TOKEN` | Dedicated bearer secret for the trusted intake runner. |
-| `KORY_SOURCE_TICKET_GITHUB_TOKEN` | Read-only GitHub token with access to pull requests in the configured repositories. |
+| `KORY_SOURCE_TICKET_GITHUB_TOKEN` | Read-only GitHub token with access to pull requests in the configured repositories. Used only while no token is saved in [Settings](#the-github-token). |
 | `LINEAR_SYNC_API_KEY` | Read-only Linear credential. |
 | `KORY_SOURCE_SHARED_TOOLING_SOURCE` | Optional. The one GitHub `owner/name` that holds the shared files. Unset, it is the repository named `kory-source` of the owner of the enabled repositories. `off` stops the updates. See "Shared files update jobs". |
 | `KORY_SOURCE_TICKET_LINEAR_CREATE_KEY` | Linear credential that may read, create and update issues in the mapped teams. Only shared files update jobs use it. |
@@ -49,6 +49,26 @@ workstation too.
 A workstation can also report how much of its coding accounts' plans is used, and
 its owner can set a personal reserve. See
 [Worker pool headroom](worker-pool-headroom.md).
+
+### The GitHub token
+
+An administrator sets or replaces the token on the Settings page, under **Ticket
+dispatch GitHub token**. Use a read-only token with access to pull requests in the
+configured repositories. GitHub must accept it before it is saved; its repository
+access is not checked. The page shows only whether a token is set.
+
+- The registry database holds the token encrypted, with a key derived from the
+  server's webhook secret. Without `MIRA_WEBHOOK_SECRET`,
+  `MIRA_FORGEJO_WEBHOOK_SECRET` or `MIRA_GITLAB_WEBHOOK_SECRET` a token cannot be
+  saved.
+- Source reads the saved token before each GitHub request, retries included, so a
+  new one needs no restart or redeploy, on any instance.
+- `KORY_SOURCE_TICKET_GITHUB_TOKEN` applies only while no token is saved.
+- A missing token never stops the server from starting. Work that needs GitHub is
+  refused with HTTP 503, or tried again by the background pass, and the log says why.
+- If the webhook secret changes, the saved token cannot be decrypted. Dispatch then
+  fails in the same way, without using the environment variable, and the page asks
+  for the token again.
 
 ## Which workstation gets a ticket
 
