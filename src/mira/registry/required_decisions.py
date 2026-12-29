@@ -551,42 +551,53 @@ def leaves_nothing_open(row: dict[str, Any]) -> bool:
     return not part or part.removesuffix(".") in _NOTHING_OPEN
 
 
+def _reply_line(text: str | None) -> str:
+    return " ".join(_MENTION.sub(" ", clean_text(text)).split())
+
+
 def open_part_of(row: dict[str, Any]) -> str:
     """The open part as one plain line for a reply. Never decides a citation: cleaning
     can remove every word of it."""
     part = row.get("open_part")
     if not isinstance(part, str) or leaves_nothing_open(row):
         return ""
-    return " ".join(_MENTION.sub(" ", clean_text(part)).split())
+    return _reply_line(part)
 
 
 def verdict_refusal(payload: Any, decision_id: str, statement: str) -> str:
     """Why the review-mode judgment does not accept the citation, or "" when it does.
 
-    Accepted only when a row for ``decision_id`` says that the decision settles
-    the whole finding, and its clause is a literal quote of the decision.
+    Accepted only when every judgment for ``decision_id`` says the decision
+    settles the whole finding and quotes the decision's own words.
     """
     from mira.registry.conflicts import _quotes_statement
 
     rows = payload.get("rows") if isinstance(payload, dict) else None
     if not isinstance(rows, list) or payload.get("registry") != "ok":
         return "The decision rules could not judge the citation."
-    for row in rows:
-        if not isinstance(row, dict) or str(row.get("decision_id") or "") != decision_id:
-            continue
+    matching = [
+        row
+        for row in rows
+        if isinstance(row, dict) and str(row.get("decision_id") or "") == decision_id
+    ]
+    if not matching:
+        return "The decision rules did not connect that decision to this finding."
+    why = "The decision rules did not judge that this decision settles the finding."
+    for row in matching:
+        part = open_part_of(row)
+        if part:
+            return f"{why} {STILL_OPEN} {part}"
+    for row in matching:
         verdict = str(row.get("verdict") or "")
         approved = verdict == "changed-with-approval" and row.get("approval") == "human"
         if approved and not isinstance(row.get("open_part"), str):
             return "The judgment did not say whether anything stays open."
         if not approved or not leaves_nothing_open(row):
-            why = "The decision rules did not judge that this decision settles the finding."
-            part = open_part_of(row)
-            return f"{why} {STILL_OPEN} {part}" if part else why
+            return why
         clause = str(row.get("human_clause") or "").strip()
         if not clause or not _quotes_statement(clause, statement):
             return "The judgment did not quote the decision's own words."
-        return ""
-    return "The decision rules did not connect that decision to this finding."
+    return ""
 
 
 _CITATION_INSTRUCTIONS = (
@@ -887,8 +898,8 @@ async def handle_citation(
         )
     if refusal:
         if STILL_OPEN not in refusal:
-            title = json.loads(row.finding_json or "{}").get("title") or "the whole finding"
-            refusal = f"{refusal} {STILL_OPEN} {title}"
+            title = _reply_line(json.loads(row.finding_json or "{}").get("title"))
+            refusal = f"{refusal} {STILL_OPEN} {title or 'the whole finding'}"
         if not refusal.endswith((".", "?", "!")):
             refusal += "."
         await reply(f"Not accepted: {refusal} This finding stays a Blocker.")

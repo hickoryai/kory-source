@@ -941,6 +941,32 @@ async def test_t7_clearing_one_leaves_the_others_in_force(
             None,
             "Still open: Whether imports keep the order too. This finding",
         ),
+        (
+            _record(),
+            [
+                _approved(),
+                {
+                    "decision_id": DECISION,
+                    "verdict": "insufficient-evidence",
+                    "open_part": "Whether imports keep the order too.",
+                },
+            ],
+            None,
+            "Still open: Whether imports keep the order too. This finding",
+        ),
+        (
+            _record(),
+            [
+                {
+                    "decision_id": DECISION,
+                    "verdict": "insufficient-evidence",
+                    "open_part": "Whether imports keep the order too.",
+                },
+                _approved(),
+            ],
+            None,
+            "Still open: Whether imports keep the order too. This finding",
+        ),
         (_record(), [_approved()], f"{DECISION}", "reason"),
         (_record(), [_approved()], "the owner said so", "Cite the decision id"),
     ],
@@ -1059,6 +1085,26 @@ async def test_a_neighbouring_ruling_still_needs_its_exact_quote(db: AppDatabase
     assert row.status == rd.STATUS_NEEDS_OWNER
     assert "own words" in github.replies[-1][1]
     assert "Still open: Owner must rule on the export column order." in github.replies[-1][1]
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("Choose the export order @someone\nfor reports.", "Choose the export order for reports."),
+        ("@someone", "the whole finding."),
+    ],
+)
+async def test_citation_refusal_cleans_the_fallback_title(
+    db: AppDatabase, title: str, expected: str
+) -> None:
+    row, github, _seat = await _cite_neighbour(
+        db, _approved(clause="Files keep their order"), _finding(title=title)
+    )
+    assert row.status == rd.STATUS_NEEDS_OWNER
+    reply = github.replies[-1][1]
+    assert f"Still open: {expected} This finding stays a Blocker." in reply
+    assert "@someone" not in reply
+    assert "\n" not in reply
 
 
 async def test_a_ruling_on_an_unrelated_choice_is_refused_naming_the_open_part(
