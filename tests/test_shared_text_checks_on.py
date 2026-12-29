@@ -1987,6 +1987,26 @@ def test_a_ticket_filed_without_a_session_leaves_a_line_in_the_log(claude):
     assert "went on not checked: no finished check" in line and TITLE not in line
 
 
+@pytest.mark.parametrize(("action", "held"), [("ask", False), ("stop", True)])
+def test_a_question_of_a_server_with_its_checks_off_holds_nothing(claude, action, held):
+    row = finding("reverses", "Add the monthly report.") | {"action": action}
+    claude.check(TICKET, checked(contradictions=[row], notes=[], checks_on=False))
+    filing = claude.post({"title": TITLE, "body": BODY})
+    assert bool(claude.denied(filing)) is held
+    if not held:
+        assert "Went on" in note(claude.fire("PostToolUse", **filing))
+
+
+def test_a_question_about_the_parent_reaches_the_owner(claude):
+    claude.check(TICKET, SCOPE_ONLY)
+    assert (
+        claude.denied(claude.ask(f"{SHOWN}\n### End of text\nWhich one?", "ENG-7", "ENG-8")) is None
+    )
+    assert "nobody has to answer" in claude.denied(
+        claude.ask(SHOWN, "Do not file", "File as shown")
+    )
+
+
 def test_the_log_tells_two_tickets_with_one_title_apart(claude):
     claude.check(TICKET, SCOPE_ONLY, about={"ticket": "ENG-7"})
     children = [{"title": TITLE, "body": BODY}, {"title": TITLE, "body": "Else."}]

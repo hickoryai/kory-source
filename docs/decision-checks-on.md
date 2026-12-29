@@ -93,7 +93,7 @@ check of that exact text still counts, so a short outage cannot cancel it.
 | Verdict | When | Then |
 |---|---|---|
 | Clean | `status=ran`, `complete=true`, more than zero decisions compared, all of them, the scope comparison ran, and no finding | the action goes on |
-| Failed | any contradiction, any work the owner's request does not ask for, or any agent record cited as a requirement | the action is refused. The agent corrects the text and checks it again. It asks the owner only when no correction resolves the conflict |
+| Failed | any contradiction except one with `action` `ask`, which only a server with its checks off gives, any work the owner's request does not ask for, or any agent record cited as a requirement | the action is refused. The agent corrects the text and checks it again. It asks the owner only when no correction resolves the conflict |
 | Not checked | everything else, such as a check that a server made with its checks off, `not_run`, a timeout, an error or a missing tool | the action goes on, with a note to the agent |
 
 **Owner's pick.** No text needs the owner's pick. An agent that shows the owner text that

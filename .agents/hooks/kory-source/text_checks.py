@@ -272,11 +272,13 @@ def _verdict(result: dict) -> tuple[str, list]:
     for rows, cites in ((contradictions, False), (cited, True)):
         for row in rows if isinstance(rows, list) else []:
             row = row if isinstance(row, dict) else {}
+            if row.get("action") == "ask":
+                continue  # Only a server with its checks off says so. It stops nothing there.
             clause = str(row.get("text_clause") or "")
             relation = "cites" if cites else str(row.get("relation") or "contradicts")
             found.append([relation, str(row.get("decision_id") or ""), digest(clause), len(clause)])
     more = [result.get(f"{name}_remaining") for name in ("contradictions", "agent_requirements")]
-    if found or any(map(_whole, more)):
+    if found or _made_with_checks_on(check) and any(map(_whole, more)):
         return "failed", found
     scope = check.get("scope")
     clean = (
@@ -1559,7 +1561,9 @@ def _check_questions(payload: Payload) -> str | None:
         texts = [row[:2] for row in shown if (row[2] == "plan") is plan]
         if bad := _findings(_open_texts(payload, texts, False, plan)):
             return _refusal(action, bad)
-    if not offering and (over := _checked_for(payload, showing)):
+    # Only a question about filing is needless. Another one, as about the parent, is not.
+    filing = not offering and all(question.offers(_FILE) for question in showing)
+    if filing and (over := _checked_for(payload, showing)):
         return (
             f"{action} is refused, because nobody has to answer it. The check of each exact text is "
             f"over and found no conflict: {over}. File the ticket now, with that text and a "

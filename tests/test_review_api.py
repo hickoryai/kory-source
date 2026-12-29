@@ -2131,7 +2131,7 @@ def _work_text(client, tok, evidence, job, answers=None):
     return _text_rpc(client, tok, evidence, "complete_text_decision_check", args)
 
 
-def _answer_text(item, decision_id, *, clause=_TEXT_SUMMARY):
+def _answer_text(item, decision_id, *, clause=_TEXT_RULE):
     prompt = json.loads(item["prompt"].split("\n\n", 1)[1])
     verdicts = {key: {"relation": "none"} for key in prompt["decisions"]}
     verdicts[decision_id] = {
