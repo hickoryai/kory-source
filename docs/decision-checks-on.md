@@ -36,9 +36,8 @@ closest decisions, so the hooks count it as not finished.
 | Review: a change that contradicts a decision | note, only when it is real and large | Blocker when it is real and large or nobody screened it, else a note |
 | Review: a major change nobody asked for | note that tells the agent to record its assumption and go on | Blocker |
 | Review: a smaller addition nobody asked for, such as a label, that goes against no decision | no finding | no finding |
-| Review: a design detail that no decision covers | note that tells the agent to record its assumption and go on | Blocker |
 | Conflict from before the screening upgrade | waits for the background recheck, stops nothing | blocks push until the recheck finds it small or a person settles it |
-| Review: the model may ask for a person's decision with `decision_required` | no | yes, as a Blocker |
+| Review: the model may ask for a person's decision with `decision_required`, for a design choice that is more than a smaller addition | no. A finding that says only that no decision covers it is a note that tells the agent to record its assumption and go on | yes, as a Blocker |
 | Scratch copy of a repository in a Kory Code session | note | note |
 | A turn that ends with a saved rule but no record | note | note |
 
