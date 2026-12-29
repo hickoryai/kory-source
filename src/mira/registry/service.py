@@ -589,7 +589,7 @@ WORK_EDIT_SOURCE_TYPE = "work_edit"
 # The version of a ticket stored from its filer's copy (``put_work`` with ``linear_issue``).
 # Every import has a higher one, also an import that names none, so the next always replaces it.
 FILED_VERSION = -1
-# In a ticket's ``source_refs``: when Linear changed the priority and due date that a filer
+# In a ticket's ``source_refs``: the Linear timestamp for each planning field a filer
 # passed on after the ticket was stored. An import clears it.
 VALUES_TIME = "values_updated_at"
 
@@ -2050,14 +2050,23 @@ class Registry:
         """
         from mira.registry.linear import VALUE_FIELDS
 
-        if not given:
-            return False
-        noted = float((work["source_refs"] or {}).get(VALUES_TIME) or 0)
-        if item["source_updated_at"] <= max(work["source_updated_at"], noted):
+        refs = dict(work["source_refs"] or {})
+        noted = refs.get(VALUES_TIME)
+        if not isinstance(noted, dict):
+            # Older copies recorded both fields together.
+            noted = dict.fromkeys(VALUE_FIELDS, float(noted or 0))
+        updated_at = item["source_updated_at"]
+        newer = [
+            field
+            for field in given
+            if updated_at > max(work["source_updated_at"], noted.get(field, 0))
+        ]
+        if not newer:
             return False
         self._must_be_read_next(item)
-        work.update({name: item[name] for field in given for name in VALUE_FIELDS[field]})
-        work["source_refs"] = {VALUES_TIME: item["source_updated_at"]}
+        work.update({name: item[name] for field in newer for name in VALUE_FIELDS[field]})
+        refs[VALUES_TIME] = noted | dict.fromkeys(newer, updated_at)
+        work["source_refs"] = refs
         self._write(work)
         return True
 

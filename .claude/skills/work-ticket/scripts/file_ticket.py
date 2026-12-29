@@ -163,9 +163,11 @@ def filed(issue_id: str, query: str = FILED) -> dict | None:
 
 
 def own(issue: dict, viewer: str) -> dict:
-    """``issue``, unless another user filed it: anyone in Linear can choose an issue's id."""
+    """Require the signed-in user to be the issue's creator before reusing its id."""
     creator = (issue.get("creator") or {}).get("id")
-    if creator and creator != viewer:
+    if not creator:
+        raise Failed(f"cannot confirm who filed {issue['identifier']} under this ticket's id")
+    if creator != viewer:
         raise Failed(f"another user filed {issue['identifier']} under this ticket's id")
     return issue
 
@@ -221,19 +223,19 @@ def file_in_linear(args: argparse.Namespace, title: str, body: str) -> tuple[dic
     try:
         answer = linear(CREATE, fields).get("issueCreate") or {}
         issue = answer.get("issue") if answer.get("success") else None
+        if issue:
+            return issue, False
         why = "Linear did not return the ticket"
     except Failed as exc:
         why = str(exc)
-    if not issue:
-        # The answer can be lost after Linear stored the ticket, or another run filed it first.
-        try:
-            issue = filed(issue_id)
-        except Failed:
-            issue = None
+    # The answer can be lost after Linear stored the ticket, or another run filed it first.
+    try:
+        issue = filed(issue_id)
+    except Failed:
+        issue = None
     if not issue:
         raise Failed(why)
-    # Only the create returns the team. Any other answer was looked up.
-    return issue if "team" in issue else own(issue, viewer), False
+    return own(issue, viewer), False
 
 
 def named(fields: object) -> str:

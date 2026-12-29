@@ -172,11 +172,14 @@ async def test_a_stored_ticket_keeps_the_values_that_are_not_given(reg, fake):  
     assert row(reg, "HAI-1") == before
     await put(issue | new | {"updatedAt": lin.to_iso(T0 - 8)}, linear_values=["priority"])
     assert values() == (1, "Urgent", "2027-01-15")
+    await put(issue | new | {"updatedAt": lin.to_iso(T0 - 8)}, linear_values=["dueDate"])
+    await put(issue | {"updatedAt": lin.to_iso(T0 - 9)}, linear_values=["priority"])
+    assert values() == (1, "Urgent", "2027-03-01")
     # A field that the issue leaves out is not cleared, also when it is asked for.
     part = {k: v for k, v in issue.items() if k not in ("dueDate", "priority", "priorityLabel")}
     await put(part | {"updatedAt": lin.to_iso(T0 - 7)})
     await put(part | {"updatedAt": lin.to_iso(T0 - 6)}, linear_values=["dueDate"])
-    assert values() == (1, "Urgent", "2027-01-15")
+    assert values() == (1, "Urgent", "2027-03-01")
     await put(issue | {"dueDate": None, "updatedAt": lin.to_iso(T0 - 5)}, linear_values=["dueDate"])
     assert values() == (1, "Urgent", "")
     for bad in (["title"], "priority", [["priority"]]):

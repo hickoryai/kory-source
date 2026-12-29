@@ -59,7 +59,10 @@ elif "issueCreate" in query:
             "id": fields["id"], "identifier": key, "title": fields["title"], "team": {"key": "ENG"},
             "description": fields["description"], "url": "https://linear.app/x/issue/" + key,
             "priority": fields.get("priority", 0), "dueDate": fields.get("dueDate"),
-            "creator": {"id": os.environ.get("CREATOR") or os.environ.get("VIEWER", "u1")},
+            "creator": (
+                {"id": os.environ.get("CREATOR", os.environ.get("VIEWER", "u1"))}
+                if os.environ.get("CREATOR") != "" else None
+            ),
         }
     data = {"issueCreate": {"success": True, "issue": saved["issues"].get(fields["id"])}}
     if mode == "unsuccessful":
@@ -245,13 +248,16 @@ def test_a_kory_cli_that_never_answers_is_a_temporary_failure(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["", "race"])
-def test_a_ticket_of_another_user_under_the_same_id_is_left_alone(box, mode):
+@pytest.mark.parametrize(
+    "creator, error", [("u9", "another user filed"), ("", "cannot confirm who filed")]
+)
+def test_a_ticket_without_a_matching_creator_is_left_alone(box, mode, creator, error):
     """Found at once, or only after the create is refused."""
-    box.file("--priority", "2", CREATOR="u9")
+    box.file("--priority", "2", CREATOR=creator)
     box.mark()
     before = box.saved
     done = box.file("--priority", "1", LINEAR_MODE=mode)
-    assert done.returncode == 1 and "another user filed ENG-1" in done.stderr
+    assert done.returncode == 1 and f"{error} ENG-1" in done.stderr
     assert "iled ENG-1 https" not in done.stdout and updates(box) == []
     assert (box.saved["issues"], box.saved["kory"]) == (before["issues"], before["kory"])
 
