@@ -196,6 +196,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Roadmap Overview and Initiatives.** The Roadmap page shows Today, four
   answers, a timeline, the company initiative table, fleets, a filtered
   initiative list, a side panel and a page per initiative.
+- **A release no longer throws away calls that a review is waiting for.** When a
+  release or a restart stops a review, workers keep answering its open calls. The
+  review's next run takes those calls over, and uses an answer that arrived in between.
+  Only a call that no worker holds any more is asked again. The run's log line counts
+  the answers reused, taken over and asked again. Adds the columns
+  `auto_review_work.open_key` and `run_id` of `auto_review_requests` and
+  `auto_review_history`. The release that brings this change still restarts the
+  running reviews once more, because the old version stops them. See
+  `docs/review-pipeline.md`.
 - **A review that runs again keeps the answers it already has.** After a model
   failure or a release, the next run of the same request reuses its saved model
   answers and asks only for the rest. A new commit, a new request, an unusable
@@ -381,6 +390,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that was read while the command ran is in the note too.
 - **The `review-work` skill puts a later owner decision above the accepted plan**, as
   `implement-work` does.
+- **A late or malformed GitHub reply no longer changes who can use the registry.** When
+  GitHub finds no permission for an account, the repository reply that confirms it must
+  name that repository. Otherwise it counts as a failed lookup, so the last answer holds. A
+  lookup that fails after its repository was seen replaced no longer clears newer answers
+  or delays the next lookup. When it reports a replacement itself, GitHub is asked
+  again, and only a current answer counts.
 - **The five-minute pass over GitHub review checks holds up decision searches far less.**
   For each commit of a pull request it read all of that pull request's review rounds and
   findings again, which kept the interpreter busy for seconds on a day with many pushes.
