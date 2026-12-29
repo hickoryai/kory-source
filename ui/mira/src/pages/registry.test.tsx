@@ -267,7 +267,110 @@ it("knows the last record shown again after its file was renamed", async () => {
   expect(shown()).toEqual(range(100, 200))
 })
 
-it("stops looking and pages by position when no record it showed is left", async () => {
+it("Next goes on from the last record shown when 101 were added just before it", async () => {
+  const list = groups(0, 400)
+  const anchors = serve(list)
+  render(<RegistryPage />)
+  openTab()
+  await screen.findByText("1–100 of 400 records")
+  list.splice(99, 0, ...groups(1000, 1101))
+  anchors.mockClear()
+  await turn("Next")
+  expect(shown()).toEqual(range(100, 200))
+  expect(anchors.mock.calls.length).toBeLessThanOrEqual(3)
+})
+
+it("Previous goes on from the first record shown when 101 were added right after it", async () => {
+  const list = groups(0, 400)
+  serve(list)
+  render(<RegistryPage />)
+  openTab()
+  await screen.findByText("1–100 of 400 records")
+  await turn("Next")
+  await turn("Next")
+  list.splice(201, 0, ...groups(1000, 1101))
+  await turn("Previous")
+  expect(shown()).toEqual(range(100, 200))
+})
+
+// Two stored paths of one record that resolve to one symbol look the same in an answer.
+const twin = (): AnchorGroup => ({ ...group(5000), anchor_id: "sym-twin", path: "src/new.py" })
+
+it.each([
+  { gap: 1, removed: 2 },
+  { gap: 5, removed: 1 },
+  { gap: 5, removed: 6 },
+])("Next takes no lookalike $gap records on for the last one shown, after $removed left", async ({ gap, removed }) => {
+  const list = groups(0, 400)
+  list[99] = twin()
+  list[100 + gap] = twin()
+  const after = list.slice(100, 200).map((g) => Number(g.objects[0].id.slice(4)))
+  serve(list)
+  render(<RegistryPage />)
+  openTab()
+  await screen.findByText("1–100 of 400 records")
+  list.splice(3, removed)
+  await turn("Next")
+  expect(shown()).toEqual(after)
+})
+
+it.each([
+  { gap: 1, added: 2 },
+  { gap: 5, added: 6 },
+])("Previous takes no lookalike $gap records back for the first one shown, after $added came", async ({ gap, added }) => {
+  const list = groups(0, 400)
+  list[200] = twin()
+  list[199 - gap] = twin()
+  const before = list.slice(100, 200).map((g) => Number(g.objects[0].id.slice(4)))
+  serve(list)
+  render(<RegistryPage />)
+  openTab()
+  await screen.findByText("1–100 of 400 records")
+  await turn("Next")
+  await turn("Next")
+  list.unshift(...groups(1000, 1000 + added))
+  await turn("Previous")
+  expect(shown()).toEqual(before)
+})
+
+it.each<{ name: string; move: (list: AnchorGroup[], call: number) => void }>([
+  { name: "grows", move: (l, call) => l.unshift(group(-call)) },
+  { name: "shrinks", move: (l) => l.splice(0, 60) },
+  { name: "is replaced and shrinks", move: (l, call) => l.splice(0, l.length, ...groups(call * 1000, call * 1000 + 300 - call * 40)) },
+])("reads at most six times for one click when the list $name before each answer", async ({ move }) => {
+  const list = groups(0, 400)
+  const anchors = serve(list)
+  render(<RegistryPage />)
+  openTab()
+  await screen.findByText("1–100 of 400 records")
+  let calls = 0
+  anchors.mockImplementation(async (limit, offset) => {
+    calls += 1
+    move(list, calls)
+    return { items: list.slice(offset, offset + limit), total: list.length }
+  })
+  await turn("Next")
+  expect(calls).toBeLessThanOrEqual(6)
+  expect(shown().length).toBeGreaterThan(0)
+  expect(screen.queryByText(/Try again/)).toBeNull()
+})
+
+it("asks to try again when the list keeps shrinking away from the page", async () => {
+  const list = groups(0, 400)
+  const anchors = serve(list)
+  render(<RegistryPage />)
+  openTab()
+  await screen.findByText("1–100 of 400 records")
+  // Each answer ends just before the place that was asked for.
+  anchors.mockClear()
+  anchors.mockImplementation(async (_limit, offset) => ({ items: [], total: Math.max(1, offset) }))
+  await turn("Next")
+  expect(await screen.findByText(/Try again/)).toBeTruthy()
+  expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
+  expect(shown()).toEqual(range(0, 100))
+})
+
+it("pages by position when no record it showed is left, and reads no range twice", async () => {
   const list = groups(0, 400)
   const anchors = serve(list)
   render(<RegistryPage />)
@@ -277,6 +380,5 @@ it("stops looking and pages by position when no record it showed is left", async
   anchors.mockClear()
   await turn("Next")
   expect(shown()).toEqual(range(1100, 1200))
-  expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
-  expect(anchors.mock.calls.every(([limit]) => limit <= 200)).toBe(true)
+  expect(anchors.mock.calls).toEqual([[101, 99], [200, 50]])
 })

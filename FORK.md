@@ -1588,9 +1588,9 @@ name during the lookup does not answer (HAI-16796).
 `ui/mira/src/pages/registry.tsx` does so once the Anchors tab is open. No upstream file
 changes.
 
-`ui/mira/src/lib/anchor-pages.ts` asks for one record more than a page, the one on screen
-next to the page edge. If a save or removal moved it, the page finds it again with a few
-more reads of at most 200 records (HAI-16822).
+`ui/mira/src/lib/anchor-pages.ts` also reads the record on screen next to the page edge.
+If a save or removal moved it, the page finds it again. One click takes at most six reads
+of at most 200 records (HAI-16822).
 
 ## New tickets in both trackers (HAI-16764)
 
