@@ -32,6 +32,7 @@ from tests.test_registry_challenge import (
     notices,
     put,
     reg,
+    retire,
     rules,
     verdict,
 )
@@ -178,7 +179,7 @@ def test_a_check_that_cannot_run_does_not_hold_a_replacement(
 def test_a_replacement_whose_decisions_changed_is_not_made(reg, client, rules, new, what):
     asked = judge(client, supersede(client, new, rules["outage"]), {})
     if what == "old ended":
-        reg.retire(rules["outage"], Actor("human", ALEX))
+        retire(reg, rules["outage"])
     elif what == "new edited":
         reg.db.execute("UPDATE registry_decisions SET body = 'Changed.' WHERE id = ?", (new,))
     else:
@@ -198,7 +199,7 @@ def test_a_refused_replacement_is_refused_in_its_own_words(reg, client, rules, n
     assert supersede(client, new, hidden, ok=False).replace(hidden, "") == unknown.replace(
         "dec_000000000000", ""
     )
-    reg.retire(rules["outage"], Actor("human", ALEX))
+    retire(reg, rules["outage"])
     assert "already retired" in supersede(client, new, rules["outage"], ok=False)
     assert held(reg) == 0
 

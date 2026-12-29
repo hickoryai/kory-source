@@ -5184,6 +5184,19 @@ class Registry:
                     f"a personal decision replaced {object_id}; share that one first"
                 )
 
+    @staticmethod
+    def _replaced_by_link(rel: dict) -> bool:
+        """Whether this link replaces a decision, or did until its source was retired.
+
+        The replaced decision's versions say that it ended and applied again, so
+        a retired replacement must not be hidden from its readers either. Any
+        other withdrawn link never replaced anything (``settle_waiting_links``).
+        """
+        return rel["type"] in ANCESTRY_TYPES and (
+            rel["status"] == "active"
+            or (rel["status"] == "withdrawn" and rel["relation"] == _REPLACEMENT_RETIRED)
+        )
+
     def _replacement_ends(self, object_id: str) -> set[str]:
         """Both ends of every link by which a record replaced another or was replaced."""
         return {
