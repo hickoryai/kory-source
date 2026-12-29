@@ -419,7 +419,9 @@ async def test_a_proved_conflict_still_blocks_when_the_owner_s_answers_come_too_
     assert conflict.decision_required and conflict.severity == Severity.BLOCKER
 
 
-async def test_a_refused_answer_leaves_no_conflict(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_conflict_named_in_a_refused_answer_still_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Its rows name a contradiction, and its own summary says that nothing changes."""
     registry = MagicMock()
     registry.context_groups.return_value = {"linked": [], "concepts": [], "company": []}
@@ -431,7 +433,8 @@ async def test_a_refused_answer_leaves_no_conflict(monkeypatch: pytest.MonkeyPat
     )
     result = await _check(_Model(rows=[contradiction()]), required=False)
     assert result.decision_review.reason == "invalid_submission"
-    assert [c.source_pass for c in result.comments if c.source_pass == "decisions"] == []
+    [conflict] = [c for c in result.comments if c.source_pass == "decisions"]
+    assert conflict.decision_required and conflict.severity == Severity.BLOCKER
 
 
 def test_the_budget_counts_every_send() -> None:

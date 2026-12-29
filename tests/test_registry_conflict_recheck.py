@@ -16,7 +16,7 @@ from mira.registry import service as registry_service
 from mira.registry.db import RegistryDB
 from mira.registry.model import Actor
 from mira.registry.service import Registry
-from tests.screening_steps import ACCESS_RULE
+from tests.screening_steps import ACCESS_RULE, LARGE, SMALL
 from tests.server_db import BACKENDS, fresh_database
 
 PERSON = Actor("human", "person@example.com")
@@ -1420,3 +1420,129 @@ async def test_foreground_work_that_starts_during_admission_stops_the_call(db, m
     assert await reg.recheck_conflicts() == _counts(picked=1, waiting=1, stopped="foreground")
     assert judge.calls == []
     assert _rows(db, "registry_conflict_prompts") == before
+
+
+@pytest.mark.parametrize("edited", ["old", "new"])
+@pytest.mark.parametrize("found", ["small", "none"])
+async def test_an_edit_of_either_record_screens_their_open_conflict_again(
+    db, monkeypatch, edited, found
+):
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
+    reg, judge, old_id = await _registry(db)
+    new_id = await _skipped_write(reg)
+    await reg.recheck_conflicts()
+    session = FIELDS["session"]
+    assert reg.session_conflicts(session)["unresolved"] is True
+    calls = []
+
+    async def small(new, existing):
+        calls.append((new["id"], existing["id"]))
+        said = {"relation": "none", "new_clause": "", "existing_clause": "", "confidence": 0.9}
+        if found == "none" and len(calls) > 1 or existing["id"] != old_id:
+            return said
+        clauses = {"new_clause": new["title"], "existing_clause": existing["title"]}
+        return {**said, **clauses, "relation": "narrows", "screening": SMALL}
+
+    reg.judge = small
+
+    def edit(title):
+        obj = reg.get({"old": old_id, "new": new_id}[edited])
+        reg._write({**obj, "title": title})
+
+    edit("Each rack carries a dozen boxes.")
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert calls == [(new_id, old_id)]
+    assert reg.session_conflicts(session)["unresolved"] is False
+    # No word in common, so the usual lookup would not find the older record.
+    edit("Zebra quartz.")
+    assert reg.session_conflicts(session)["unresolved"] is True
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert calls == [(new_id, old_id)] * 2
+    assert reg.session_conflicts(session)["unresolved"] is False
+    # Nothing changed since, so nothing is asked again.
+    assert await reg.recheck_conflicts() == _counts()
+    assert len(calls) == 2
+
+
+async def test_a_changed_conflict_is_not_taken_up_for_a_retired_record(db):
+    reg, judge, old_id = await _registry(db)
+    await _skipped_write(reg)
+    await reg.recheck_conflicts()
+    judge.calls.clear()
+    reg._write({**reg.get(old_id), "title": "Other words.", "status": "retired"})
+    assert await reg.recheck_conflicts() == _counts()
+    assert judge.calls == []
+
+
+@pytest.mark.parametrize("found", ["narrows", "none"])
+@pytest.mark.parametrize("saved", ["note", "stop"])
+async def test_a_verdict_stands_only_for_the_words_the_judge_read(db, monkeypatch, found, saved):
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
+    reg, _, old_id = await _registry(db)
+    new_id = await _skipped_write(reg)
+    await reg.recheck_conflicts()  # Saves a stop.
+    said = {"relation": "narrows", "new_clause": NEW_CLAUSE, "existing_clause": OLD_CLAUSE}
+    pair = (reg.get(new_id), reg.get(old_id))
+    if saved == "note":
+        reg._link_conflict(new_id, {**said, "existing_id": old_id, "screening": SMALL}, AGENT)
+        assert reg.session_conflicts(FIELDS["session"])["unresolved"] is False
+
+    async def edited_meanwhile(new, existing):
+        reg._write({**reg.get(old_id), "title": "Only an admin may move a shelf."})
+        return {**said, "relation": found, "confidence": 0.9, "screening": SMALL}
+
+    judgment, reason = await reg._judge_candidate(*pair, edited_meanwhile, 5, asyncio.to_thread)
+    assert reason == ""
+    reg._save_conflict_check(new_id, AGENT, [judgment], "done", float("inf"))
+    assert reg.get(new_id)["conflict_check"] == "pending"  # The new words are judged later.
+    [held] = reg.session_conflicts(FIELDS["session"])["conflicts"]
+    step = "not_screened" if saved == "note" else "access_control"
+    assert (held["action"], held["step"]) == ("stop", step)
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "off")
+    assert reg.session_conflicts(FIELDS["session"])["unresolved"] is (saved == "stop")
+
+
+@pytest.mark.parametrize("steps", [LARGE, ACCESS_RULE])
+async def test_new_words_that_do_not_clash_end_an_old_question_but_no_stop(db, monkeypatch, steps):
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
+    reg, judge, old_id = await _registry(db)
+    new_id = await _skipped_write(reg)
+
+    async def clash(new, existing):
+        return {**await judge(new, existing), "screening": steps}
+
+    reg.judge = clash
+    await reg.recheck_conflicts()
+    assert reg.session_conflicts(FIELDS["session"])["unresolved"] is True
+    # The judge finds no clash with any other title.
+    reg._write({**reg.get(old_id), "title": "Each rack carries a dozen boxes."})
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert reg.session_conflicts(FIELDS["session"])["unresolved"] is (steps is ACCESS_RULE)
+    assert [r["status"] for r in reg._open_conflicts(new_id)] == ["active"]
+    assert await reg.recheck_conflicts() == _counts()
+
+
+async def test_a_write_shows_no_digest_of_the_words(db, monkeypatch):
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
+    reg, _, _ = await _registry(db)
+    result = await reg.put_object({**FIELDS, "title": NEW}, AGENT)
+    assert result["conflicts"] and result["judgments"]
+    assert all("words" not in j for j in [*result["conflicts"], *result["judgments"]])
+
+
+async def test_changed_conflicts_are_queued_with_one_scan(db, monkeypatch):
+    reg, _, old_id = await _registry(db)
+    new = [await _skipped_write(reg, f"{NEW_CLAUSE} holds {n} widgets.") for n in range(3)]
+    await reg.recheck_conflicts()
+    reg._write({**reg.get(old_id), "title": "Each rack carries a dozen boxes."})
+    scan, scans = registry_service._screening.changed, []
+
+    def once(db):
+        scans.append(scan(db))
+        reg._set_conflict_check(new[0], "partial", "disabled")  # Settled since the scan.
+        return scans[-1]
+
+    monkeypatch.setattr(registry_service._screening, "changed", once)
+    reg._queue_changed_conflicts()
+    assert [sorted(ids) for ids in scans] == [sorted(new)]
+    assert [reg.get(key)["conflict_check"] for key in new] == ["partial", "pending", "pending"]

@@ -18,6 +18,7 @@ agent started.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -35,6 +36,8 @@ _FILES = re.compile(
     r"|file as shown|\blinear\b.*\b(?:create|api)\b",
     re.I | re.S,
 )
+# A command that may send a message to a worker. No note follows one, so its gap goes in the log.
+_MESSAGE = re.compile(r"[^\s/]/message(?![\w.-])")
 _ASKS = re.compile(r'"(?:questions|options|choices)"', re.I)
 
 # No cache files in the repository.
@@ -109,12 +112,49 @@ def _start_report(root: Path, client: str) -> str:
     return "\n\n".join(parts)
 
 
+def _asks_or_files(payload) -> bool:  # noqa: ANN001 - payload loads later
+    """Whether this call looks like one that offers or files a plan or ticket."""
+    if payload.command is not None:
+        return bool(_FILES.search(payload.command))
+    asked = json.dumps(payload.input)
+    return bool(_ASKS.search(asked) and _FILES.search(asked))
+
+
+# Fixed words: an error can quote private text, and some clients show a note as a system message.
+_BROKE = (
+    "Kory Source hook: the check of plans and tickets broke, so nothing was refused. This plan or "
+    "ticket went on without it. Go on with the work, say so in your report, and tell the person "
+    "that the hook is broken."
+)
+
+
+def _why_broken(exc: BaseException) -> str:
+    """What broke. Only the kind of error is named: its words can hold a part of the text."""
+    why = "it took too long" if isinstance(exc, SystemExit) else type(exc).__name__
+    return (
+        f"Kory Source hook: the check of plans, tickets and messages broke: {why}. "
+        "Nothing was refused."
+    )
+
+
+def _broke(exc: BaseException) -> None:
+    """Say on stderr why the check of plans, tickets and messages broke."""
+    print(_why_broken(exc), file=sys.stderr)
+
+
+def _broken_mark(payload) -> Path:  # noqa: ANN001 - payload loads later
+    """A file that says that the check before this call broke. It needs no lock, which may hang."""
+    import saved_rules
+
+    key = hashlib.sha256(f"{payload.session}\n{payload.call}".encode("utf-8", "replace"))
+    return saved_rules._state_folder() / f"{key.hexdigest()[:32]}.broken"
+
+
 def _refuse_finding(payload) -> str | None:  # noqa: ANN001 - payload loads later
     """Why a plan or ticket whose check has a finding must not go on. An error lets it go on."""
     asked = payload.command
     if asked is None:
-        asked = json.dumps(payload.input)
-        if not _ASKS.search(asked) or not _FILES.search(asked):
+        if not _asks_or_files(payload):
             return None
     elif "patch" in payload.tool.lower() and asked.startswith("*** Begin Patch"):
         return None  # A patch tool runs no command. A shell runs what follows such a line.
@@ -123,19 +163,37 @@ def _refuse_finding(payload) -> str | None:  # noqa: ANN001 - payload loads late
 
         return text_checks.refuse(payload, str(ROOT))
     except (Exception, SystemExit) as exc:
-        # A decision check only warns. When it breaks, the work goes on. Only the kind of error
-        # is named: its words can hold a part of the text.
-        why = "it took too long" if isinstance(exc, SystemExit) else type(exc).__name__
-        note = (
-            f"Kory Source hook: the check of plans, tickets and messages broke: {why}. "
-            "Nothing was refused."
-        )
-        print(note, file=sys.stderr)
+        # A decision check only warns. When it breaks, the work goes on.
+        _broke(exc)
         with contextlib.suppress(Exception):
-            import saved_rules
+            if _MESSAGE.search(payload.command or ""):
+                import saved_rules
 
-            saved_rules.log(payload, "text_checks", note)
+                saved_rules.log(payload, "text_checks", _why_broken(exc))
+        with contextlib.suppress(Exception):
+            if _asks_or_files(payload):
+                mark = _broken_mark(payload)
+                mark.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                mark.touch()
         return None
+
+
+def _note_after(payload) -> str | None:  # noqa: ANN001 - payload loads later
+    """What the agent must know after a call. Not every client shows it the hook's stderr."""
+    # With the switch off nothing checks a plan or a ticket, so nothing can be missing.
+    looks, broke, note = checks_on() and _asks_or_files(payload), False, None
+    if looks:
+        with contextlib.suppress(Exception):
+            _broken_mark(payload).unlink()
+            broke = True
+    try:
+        import text_checks
+
+        note = text_checks.after_tool(payload, str(ROOT), holds=checks_on())
+    except (Exception, SystemExit) as exc:
+        _broke(exc)
+        broke = looks
+    return " ".join(filter(None, (_BROKE if broke else None, note))) or None
 
 
 def _names_check(payload) -> bool:  # noqa: ANN001 - payload loads later
@@ -183,6 +241,8 @@ def run(event: str, data: dict, client: str = "") -> int:
                 with contextlib.suppress(Exception):
                     used.settle(payload, refused=bool(reason))
         if reason:
+            with contextlib.suppress(Exception):
+                _broken_mark(payload).unlink()  # No note follows a call that does not run.
             return _deny(payload.client, reason)
         import scratch_copies
 
@@ -201,9 +261,7 @@ def run(event: str, data: dict, client: str = "") -> int:
         try:
             saved_rules.after_tool(payload, ROOT)
         finally:
-            import text_checks
-
-            if note := text_checks.after_tool(payload, str(ROOT), holds=checks_on()):
+            if note := _note_after(payload):
                 _context(payload.client, note, event)
     elif event == "UserPromptSubmit":
         if note := saved_rules.start_turn(payload):

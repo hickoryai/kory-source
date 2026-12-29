@@ -1280,6 +1280,14 @@ def test_a_named_model_outranks_the_plain_agent_label():
             assert shown in subprocess.run(["node", script], **run).stdout, (verdict, choosers)
 
 
+@pytest.mark.parametrize("name", ["implement-work", "review-work"])
+def test_a_later_owner_decision_outranks_the_accepted_plan(name):
+    text = (ROOT / f".claude/skills/{name}/SKILL.md").read_text(encoding="utf-8")
+    assert re.search(
+        r"later (?:live owner )?decision (?:by the owner )?outranks", " ".join(text.split())
+    )
+
+
 @pytest.mark.parametrize(
     "path",
     [

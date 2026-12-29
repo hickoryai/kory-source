@@ -104,6 +104,10 @@ _FEW_HIDDEN = 0.2
 _CHUNK = 50
 # Decisions whose words are read per statement.
 _DETAILS = 500
+# What ``_batch`` reads. The search has these locks already, from finding its matches. A
+# TRUNCATE that waits for them would make a side read wait as well, and the search would
+# wait for that read. With this a side read fails at once, and the search repeats it.
+_LOCK_BESIDE = f"LOCK TABLE registry_decisions, {WORDS} IN ACCESS SHARE MODE NOWAIT"
 # Decisions reindexed per statement batch, and index rows per INSERT.
 _BATCH = 100
 _ROWS_PER_INSERT = 400
@@ -611,6 +615,8 @@ def _details(
 
     def read(db: Any, batch: list[str], memory: _postings.Found | None = None) -> dict[str, dict]:
         with timer.part("words"):
+            if db is not side.db:
+                db.execute(_LOCK_BESIDE)
             return _batch(db, batch, terms, test, memory)
 
     changed = [i for i in ids if memory is None or i in memory.changed]

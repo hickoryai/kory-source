@@ -26,6 +26,11 @@ Action = Literal["note", "ask", "stop"]
 CONFLICT_PREFIX = "cfl_"
 UNREQUESTED = "unrequested"
 PROTECTED = ("production_data", "access_control", "secrets")
+# The checks that the background recheck does not take up again by itself.
+FINISHED = (
+    "(n.conflict_check = 'done' "
+    "OR (n.conflict_check = 'partial' AND n.conflict_check_reason = 'candidate_limit'))"
+)
 # The steps at which a conflict turns out to be small or about something else.
 SMALL = ("other_subject", "one_time_pick", "both_hold", "small")
 
@@ -62,6 +67,9 @@ class Screening(BaseModel):
 class Outcome(NamedTuple):
     action: Action
     step: str  # The step that ended it.
+
+
+BOTH_HOLD = Outcome("note", "both_hold")
 
 
 def read(value: Any) -> dict:
@@ -124,18 +132,34 @@ def settled(steps: dict | None, replaced: bool = False, answer: str = "") -> Out
 # --- What was decided about a conflict -------------------------------------------
 
 
-def words(*records: dict) -> str:
+class Screened(NamedTuple):
+    """What is kept of one screening."""
+
+    action: str
+    step: str
+    words: str
+    noted: bool
+
+
+def digest(*records: dict) -> str:
     """One name for what these records say now."""
     said = [[record["title"], record["summary"], record["body"]] for record in records]
     return hashlib.sha256(json.dumps(said).encode()).hexdigest()
 
 
 def save(
-    db: Any, object_id: str, existing_id: str, outcome: Outcome, now: float, *, noted: str
+    db: Any,
+    object_id: str,
+    existing_id: str,
+    outcome: Outcome,
+    now: float,
+    *,
+    words: str,
+    noted: bool,
 ) -> None:
     """Keep the outcome of a pair of records. The notes stay here, also when nothing is shown.
 
-    ``noted``: the ``words`` of the pair when it is a note that turning the checks on keeps.
+    ``words``: the ``digest`` of both records. ``noted``: turning the checks on keeps the note.
     """
     logger.info(
         "decision conflict %s with %s: %s (%s)",
@@ -145,21 +169,60 @@ def save(
         outcome.step,
     )
     db.execute(
-        "INSERT INTO registry_conflict_screens (object_id, existing_id, action, step, noted, screened_at) "
-        "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (object_id, existing_id) DO UPDATE SET "
-        "action = excluded.action, step = excluded.step, noted = excluded.noted, "
+        "INSERT INTO registry_conflict_screens (object_id, existing_id, action, step, words, noted, screened_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (object_id, existing_id) DO UPDATE SET "
+        "action = excluded.action, step = excluded.step, words = excluded.words, "
+        "noted = excluded.noted, "
         "screened_at = excluded.screened_at",
-        (object_id, existing_id, outcome.action, outcome.step, noted, now),
+        (object_id, existing_id, outcome.action, outcome.step, words, int(noted), now),
     )
 
 
-def outcomes(db: Any, object_id: str) -> dict[str, tuple[str, str, str]]:
-    """The action, the step and ``noted`` of each screened conflict of ``object_id``."""
+def outcomes(db: Any, object_id: str) -> dict[str, Screened]:
+    """What is kept of each screened conflict of ``object_id``."""
     rows = db.execute(
-        "SELECT existing_id, action, step, noted FROM registry_conflict_screens WHERE object_id = ?",
+        "SELECT existing_id, action, step, words, noted FROM registry_conflict_screens WHERE object_id = ?",
         (object_id,),
     )
-    return {row[0]: (row[1], row[2], row[3]) for row in rows}
+    return {row[0]: Screened(row[1], row[2], row[3], bool(row[4])) for row in rows}
+
+
+def compatible(db: Any, object_id: str, existing_id: str, words: str, now: float) -> None:
+    """Keep that the new words of a screened pair do not clash.
+
+    What was asked or noted about the old words is over. A stop and a protected rule stay, and
+    only a person ends them. The same words that clashed before stay as they were screened.
+    """
+    before = outcomes(db, object_id).get(existing_id)
+    if before is None or before.words == words:
+        return
+    stays = before.action == "stop" or before.step in PROTECTED
+    outcome = Outcome(cast(Action, before.action), before.step) if stays else BOTH_HOLD
+    save(db, object_id, existing_id, outcome, now, words=words, noted=False)
+
+
+def changed(db: Any) -> list[str]:
+    """Records with a finished check and an open conflict whose words changed since its screening."""
+    rows = db.execute(
+        "SELECT s.object_id, s.words, n.title, n.summary, n.body, o.title, o.summary, o.body "
+        "FROM registry_conflict_screens s "
+        "JOIN registry_relationships r ON r.source_id = s.object_id "
+        "AND r.target_id = s.existing_id AND r.type = 'conflicts_with' AND r.status = 'active' "
+        "JOIN registry_decisions n ON n.id = s.object_id AND n.status = 'recorded' "
+        "JOIN registry_decisions o ON o.id = s.existing_id AND o.status = 'recorded' "
+        f"WHERE {FINISHED} ORDER BY s.object_id"  # noqa: S608
+    )
+    names = ("title", "summary", "body")
+    return list(
+        dict.fromkeys(
+            row[0]
+            for row in rows
+            if row[1]
+            != digest(
+                dict(zip(names, row[2:5], strict=True)), dict(zip(names, row[5:8], strict=True))
+            )
+        )
+    )
 
 
 def conflict_id(existing_id: str, clause: str, person: str, relation: str = "") -> str:
