@@ -39,6 +39,7 @@ from array import array
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, NamedTuple
 
@@ -387,13 +388,29 @@ def _count_now(
 ) -> dict[str, int]:
     """How many stems each of ``ids`` matches in the index rows of this snapshot."""
     if side is None or len(ids) < _SPLIT:
-        return _count_part(db, stems, ids, MAX_WORDS_READ)
-    half, room = len(ids) // 2, MAX_WORDS_READ // 2
-    later = side.begin(lambda other: _count_part(other, stems, ids[half:], room))
-    return _count_part(db, stems, ids[:half], room) | later()
+        return _count_part(db, stems, ids, _Room(MAX_WORDS_READ))
+    half = len(ids) // 2
+    # A side read that fails is repeated on ``db``, with the room that it left.
+    room = _Room(MAX_WORDS_READ // 2)
+
+    def aside(other: Any) -> dict[str, int]:
+        # ``db`` has this lock since ``Copy.check``. A TRUNCATE that waits for it would make
+        # another connection wait as well, and ``db`` would wait for that one.
+        other.execute(f"{_LOCK} NOWAIT")
+        return _count_part(other, stems, ids[half:], room)
+
+    later = side.begin(aside)
+    return _count_part(db, stems, ids[:half], _Room(MAX_WORDS_READ // 2)) | later()
 
 
-def _count_part(db: Any, stems: Sequence[str], ids: Sequence[str], room: int) -> dict[str, int]:
+@dataclass
+class _Room:
+    """How many more characters of words may be read."""
+
+    left: int
+
+
+def _count_part(db: Any, stems: Sequence[str], ids: Sequence[str], room: _Room) -> dict[str, int]:
     """``_count_now``, reading at most ``room`` characters of words.
 
     The database only collects each decision's words, and the stems are looked for here.
@@ -404,28 +421,29 @@ def _count_part(db: Any, stems: Sequence[str], ids: Sequence[str], room: int) ->
     large: list[str] = []
     for at in range(0, len(ids), _READ_AT_ONCE):
         batch = list(ids[at : at + _READ_AT_ONCE])
-        if room <= 0:
+        if room.left <= 0:
             large += batch
             continue
         db.check_search_deadline()
-        full = False
         # The first decision that does not fit, and all after it, come without their words.
-        for object_id, count, words in db.execute(
+        # The words of one that has too many are not even collected.
+        rows = db.execute(
             "SELECT i, count, CASE WHEN SUM(length(words)) OVER (ORDER BY n) <= ? THEN words END "
             "FROM (SELECT i, n, w.count, w.words FROM "
             "unnest(?::text[]) WITH ORDINALITY u(i, n), LATERAL (SELECT COUNT(*), "
-            "CASE WHEN COUNT(*) <= ? THEN ' ' || string_agg(word, ' ') END AS words FROM "
-            f"(SELECT word FROM {WORDS} WHERE object_id = i LIMIT ?) r) w) b",  # noqa: S608
-            (room, batch, _MOST_WORDS, _MOST_WORDS + 1),
-        ):
+            "' ' || string_agg(word, ' ') FILTER (WHERE many <= ?) AS words FROM "
+            "(SELECT word, COUNT(*) OVER () AS many FROM "
+            f"(SELECT word FROM {WORDS} WHERE object_id = i LIMIT ?) r) c) w) b",  # noqa: S608
+            (room.left, batch, _MOST_WORDS, _MOST_WORDS + 1),
+        )
+        room.left -= sum(len(words or "") for _, _, words in rows)
+        for object_id, count, words in rows:
             if words is not None:
                 counts[object_id] = sum(start in words for start in starts)
-                room -= len(words)
             elif count:
                 large.append(object_id)
-                full = full or count <= _MOST_WORDS
-        if full:
-            room = 0
+                if count <= _MOST_WORDS:
+                    room.left = 0
     return counts | _count_large(db, stems, large)
 
 

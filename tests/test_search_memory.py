@@ -10,6 +10,7 @@ import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+import psycopg
 import pytest
 
 import mira.registry as registry_pkg
@@ -416,6 +417,38 @@ def _word_reads(monkeypatch) -> list[tuple[RegistryDB, list[str]]]:
     return reads
 
 
+def _wait_for_side_reads(monkeypatch) -> None:
+    """A read that no thread has begun runs on the search's own connection. Wait for it."""
+    real = SideReads.begin
+
+    def begin(self, read):
+        begun = threading.Event()
+
+        def noted(db):
+            begun.set()
+            return read(db)
+
+        result = real(self, noted)
+
+        def wait():
+            assert begun.wait(30)
+            return result()
+
+        return wait
+
+    monkeypatch.setattr(SideReads, "begin", begin)
+
+
+def _find(reader: RegistryDB, stems: list[str]) -> None:
+    """A search with a side read finds what the SQL does."""
+    with SideReads(reader) as side:
+        found, why = search_postings.find(reader, stems, 1000, side)
+    assert why == "exact"
+    assert (dict(zip(found.ids, found.hits, strict=True)), found.counted) == _by_sql(
+        reader, stems, 1000
+    )
+
+
 def test_half_of_many_changed_decisions_are_a_side_read(reg, monkeypatch):
     """HAI-16807: a bulk edit made each search compare all their words with every stem."""
     _copy(reg.db)
@@ -424,20 +457,13 @@ def test_half_of_many_changed_decisions_are_a_side_read(reg, monkeypatch):
         counting._change(reg, object_id, body="Release the gauge.")
     _write(reg.db, f"DELETE FROM {search_words.WORDS} WHERE object_id = ?", (ids[4],))  # noqa: S608
     monkeypatch.setattr(search_postings, "_READ_AT_ONCE", 5)
+    _wait_for_side_reads(monkeypatch)
     reads = _word_reads(monkeypatch)
     for split, aside in ((26, 0), (25, 13)):
         monkeypatch.setattr(search_postings, "_SPLIT", split)
         reads.clear()
-        with (
-            reg.db.reader() as reader,
-            reader.transaction(snapshot=True),
-            SideReads(reader) as side,
-        ):
-            found, why = search_postings.find(reader, STEMS, 1000, side)
-            assert why == "exact"
-            assert (dict(zip(found.ids, found.hits, strict=True)), found.counted) == _by_sql(
-                reader, STEMS, 1000
-            )
+        with reg.db.reader() as reader, reader.transaction(snapshot=True):
+            _find(reader, STEMS)
             assert sum(len(read) for db, read in reads if db is not reader) == aside
         # Each is read once.
         assert sorted(i for _, read in reads for i in read) == ids
@@ -481,6 +507,7 @@ def test_a_search_never_gets_more_words_than_its_limit(reg, monkeypatch, split):
         counting._change(reg, object_id, body="gauge " + " ".join(f"w{i}" for i in range(n, 40)))
     monkeypatch.setattr(search_postings, "_SPLIT", split)
     monkeypatch.setattr(search_postings, "_READ_AT_ONCE", 4)
+    _wait_for_side_reads(monkeypatch)
     counted = _large_counts(monkeypatch)
     got: list[tuple[RegistryDB, list[int]]] = []
     real = RegistryDB.execute
@@ -497,16 +524,8 @@ def test_a_search_never_gets_more_words_than_its_limit(reg, monkeypatch, split):
         monkeypatch.setattr(search_postings, "MAX_WORDS_READ", limit)
         got.clear()
         counted.clear()
-        with (
-            reg.db.reader() as reader,
-            reader.transaction(snapshot=True),
-            SideReads(reader) as side,
-        ):
-            found, why = search_postings.find(reader, [*STEMS, "w1", "w"], 1000, side)
-            assert why == "exact"
-            assert (dict(zip(found.ids, found.hits, strict=True)), found.counted) == _by_sql(
-                reader, [*STEMS, "w1", "w"], 1000
-            )
+        with reg.db.reader() as reader, reader.transaction(snapshot=True):
+            _find(reader, [*STEMS, "w1", "w"])
         parts: dict[RegistryDB, list[list[int]]] = {}
         for db, sizes in got:
             parts.setdefault(db, []).append(sizes)
@@ -519,6 +538,96 @@ def test_a_search_never_gets_more_words_than_its_limit(reg, monkeypatch, split):
             # Nothing was read after that one.
             assert all(len(sizes) == 4 for reads in parts.values() for sizes in reads[:-1])
         assert bool(counted) == (limit < 100_000)
+
+
+def test_many_large_decisions_leave_the_room_to_the_others(reg, monkeypatch):
+    _copy(reg.db)
+    ids = [f"dec_{i:012x}" for i in range(1, 8)]
+    for object_id in ids[:-1]:
+        counting._change(reg, object_id, body="gauge " + " ".join(f"w{i}" for i in range(60)))
+    counting._change(reg, ids[-1], body="Release the gauge.")
+    monkeypatch.setattr(search_postings, "_MOST_WORDS", 50)
+    monkeypatch.setattr(search_postings, "_READ_AT_ONCE", 2)
+    monkeypatch.setattr(search_postings, "MAX_WORDS_READ", 200)
+    counted = _large_counts(monkeypatch)
+    _same(reg.db, [*STEMS, "w1", "w"], 1000)
+    assert [sorted(part) for part in counted] == [ids[:-1]]
+
+
+def test_a_truncate_that_waits_does_not_hold_up_a_side_read(reg, monkeypatch):
+    """The search has the lock that the TRUNCATE waits for, and must not wait behind it."""
+    _copy(reg.db)
+    for i in range(1, 5):
+        counting._change(reg, f"dec_{i:012x}", body="Release the gauge.")
+    monkeypatch.setattr(search_postings, "_SPLIT", 2)
+    _wait_for_side_reads(monkeypatch)
+    reads = _word_reads(monkeypatch)
+    real = search_postings._count_now
+
+    with closing(psycopg.connect(reg.db._url, autocommit=True)) as other:
+        truncate = threading.Thread(
+            target=other.execute, args=(f"TRUNCATE {search_words.WORDS}",), daemon=True
+        )
+
+        def count(db, stems, ids, side):
+            # After the search took its lock, and before the side read.
+            truncate.start()
+            waiting = f"SELECT 1 FROM pg_locks WHERE pid = {other.info.backend_pid} AND NOT granted"
+            until = time.monotonic() + 30
+            while not reg.db.execute(waiting):
+                assert time.monotonic() < until
+                time.sleep(0.01)
+            return real(db, stems, ids, side)
+
+        monkeypatch.setattr(search_postings, "_count_now", count)
+        with (
+            reg.db.reader(deadline=time.monotonic() + 20) as reader,
+            reader.transaction(snapshot=True),
+        ):
+            _find(reader, STEMS)
+            assert truncate.is_alive()
+            # Both halves were read on the search's own connection.
+            assert [db is reader for db, _ in reads] == [True, True]
+        truncate.join(30)
+        assert not truncate.is_alive()
+
+
+def test_a_repeated_side_read_has_only_the_room_that_is_left(reg, monkeypatch):
+    _copy(reg.db)
+    for i in range(1, 21):
+        body = "gauge " + " ".join(f"w{n}" for n in range(40))
+        counting._change(reg, f"dec_{i:012x}", body=body)
+    monkeypatch.setattr(search_postings, "_SPLIT", 2)
+    monkeypatch.setattr(search_postings, "_READ_AT_ONCE", 4)
+    # Enough for all, but not for reading one batch twice.
+    whole = 0
+    real = RegistryDB.execute
+    got: list[tuple[RegistryDB, int]] = []
+    fail = False
+
+    def execute(self, sql, params=()):
+        if "string_agg(word" in sql:
+            if fail and self is not reader and any(db is self for db, _ in got):
+                raise RuntimeError("the connection is gone")
+            rows = real(self, sql, params)
+            got.append((self, sum(len(words or "") for _, _, words in rows)))
+            return rows
+        return real(self, sql, params)
+
+    monkeypatch.setattr(RegistryDB, "execute", execute)
+    _wait_for_side_reads(monkeypatch)
+    for fail in (False, True):
+        with reg.db.reader() as reader, reader.transaction(snapshot=True):
+            _find(reader, [*STEMS, "w1", "w"])
+            total = sum(size for _, size in got)
+            if not fail:
+                whole = total
+                monkeypatch.setattr(search_postings, "MAX_WORDS_READ", whole + 2)
+                got.clear()
+                continue
+            # The side read got one batch before it failed.
+            assert len([1 for db, _ in got if db is not reader]) == 1
+            assert total <= whole + 2
 
 
 def test_a_stem_matches_only_the_start_of_a_changed_word(reg, monkeypatch):
@@ -674,8 +783,6 @@ def test_a_truncate_that_an_older_search_cannot_see_refuses_the_copy(reg):
 
 
 def test_a_truncate_waits_for_a_search_that_uses_the_copy(reg):
-    import psycopg
-
     _copy(reg.db)
     with (
         closing(psycopg.connect(reg.db._url, autocommit=True)) as other,
