@@ -224,6 +224,8 @@ class WriteAccess:
             logger.warning(
                 "GitHub write access lookup failed: %s: %s", type(exc).__name__, str(exc)[:200]
             )
+            if replaced != self._times_replaced(key):
+                return None  # too old to end newer answers or to begin a pause
             if isinstance(exc, RepositoryMismatch):
                 self._forget(key.repository)
             _keep(self._failed, key, self.clock())

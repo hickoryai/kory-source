@@ -351,8 +351,46 @@ async def test_a_lookup_from_before_the_replacement_gives_no_access(github, monk
     assert calls == [42, 43, 42]
 
 
+@pytest.mark.parametrize("late", [ProviderError("HTTP 502"), RepositoryMismatch("replaced")])
+async def test_a_late_failure_from_before_the_replacement_changes_nothing(
+    github, monkeypatch, late
+):
+    asked, go_on = asyncio.Event(), asyncio.Event()
+    replies = {42: [late, True], 43: [RepositoryMismatch("replaced"), True]}
+    calls = []
+
+    async def lookup(key) -> bool:
+        calls.append(key.account_id)
+        said = replies[key.account_id].pop(0)
+        if said is late:
+            asked.set()
+            await go_on.wait()
+        if isinstance(said, Exception):
+            raise said
+        return said
+
+    monkeypatch.setattr(github.access, "_lookup", lookup)
+    waiting = asyncio.create_task(admit(actor(required=True), history=True))
+    await asyncio.wait_for(asked.wait(), 1)
+    with pytest.raises(GitHubAccessUnchecked):
+        await admit(actor(required=True, account=43), history=True)
+    # The repository is back, and an account has a newer answer about it.
+    github.now += RETRY_SECONDS
+    assert await ask(actor(required=True, account=43))
+    go_on.set()
+    with pytest.raises(GitHubAccessUnchecked):
+        await waiting
+    # The newer answer is still remembered, and no pause began for the late account.
+    assert await ask(actor(required=True, account=43))
+    assert calls == [42, 43, 43]
+    assert await ask(actor(required=True))
+    assert calls == [42, 43, 43, 42]
+
+
 @pytest.mark.parametrize("remembered", [True, False])
 async def test_a_no_overtaken_by_a_replacement_is_no_refusal(github, monkeypatch, remembered):
+    # One at a time: OTHER is asked only after the no about REPO was taken in.
+    monkeypatch.setattr(github_access, "MAX_LOOKUPS", 1)
     rp.install(policy(REPO, OTHER))
     asked, go_on = asyncio.Event(), asyncio.Event()
 
@@ -716,6 +754,25 @@ async def test_a_missing_account_is_none_but_a_hidden_repository_is_an_error(api
         await provider.get_account_permission(*ASKED)
     api["/repositories/7"] = FOUND
     assert await provider.get_account_permission(*ASKED) == (0, "none")
+
+
+@pytest.mark.parametrize(
+    "found",
+    [
+        httpx.Response(200),
+        httpx.Response(200, text="not json"),
+        httpx.Response(200, json=[]),
+        httpx.Response(200, json={}),
+        httpx.Response(200, json={"id": 8, "node_id": "R_other"}),
+    ],
+)
+async def test_a_missing_account_needs_a_reply_that_names_the_repository(api, found):
+    """An unknown answer, like a failed call. It confirms no replacement either."""
+    api[f"/repos/{REPO}"] = FOUND
+    api["/repositories/7"] = found
+    with pytest.raises(ProviderError) as failed:
+        await GitHubProvider("token").get_account_permission(*ASKED)
+    assert not isinstance(failed.value, RepositoryMismatch)
 
 
 @pytest.mark.parametrize(

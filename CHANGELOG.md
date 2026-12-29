@@ -368,6 +368,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that was read while the command ran is in the note too.
 - **The `review-work` skill puts a later owner decision above the accepted plan**, as
   `implement-work` does.
+- **A late or malformed GitHub reply no longer changes who can use the registry.** When
+  GitHub finds no permission for an account, the repository reply that confirms it must
+  name that repository. Otherwise it counts as a failed lookup, so the last answer holds. A
+  lookup that fails after its repository was seen replaced no longer clears newer answers
+  or delays the next lookup.
 - **The five-minute pass over GitHub review checks holds up decision searches far less.**
   For each commit of a pull request it read all of that pull request's review rounds and
   findings again, which kept the interpreter busy for seconds on a day with many pushes.
