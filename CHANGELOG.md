@@ -372,8 +372,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   GitHub finds no permission for an account, the repository reply that confirms it must
   name that repository. Otherwise it counts as a failed lookup, so the last answer holds. A
   lookup that fails after its repository was seen replaced no longer clears newer answers
-  or delays the next lookup. When it reports a replacement itself, GitHub is asked once
-  more, and only that answer counts.
+  or delays the next lookup. When it reports a replacement itself, GitHub is asked
+  again, and only a current answer counts.
 - **The five-minute pass over GitHub review checks holds up decision searches far less.**
   For each commit of a pull request it read all of that pull request's review rounds and
   findings again, which kept the interpreter busy for seconds on a day with many pushes.

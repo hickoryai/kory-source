@@ -208,7 +208,7 @@ class WriteAccess:
             self._running[key] = task
         return task
 
-    async def _refresh(self, key: _Key, *, again: bool = True) -> _Answer | None:
+    async def _refresh(self, key: _Key) -> _Answer | None:
         # Age counts from the question, so a slow reply is never kept too long.
         started, replaced = self.clock(), self._times_replaced(key)
         try:
@@ -217,7 +217,16 @@ class WriteAccess:
             if known:
                 return remembered
             async with asyncio.timeout(LOOKUP_SECONDS):
-                write = await self._lookup(key)
+                while True:
+                    try:
+                        write = await self._lookup(key)
+                        break
+                    except RepositoryMismatch:
+                        if replaced == self._times_replaced(key):
+                            raise
+                        # Too old to end newer answers, but it may be the first sign
+                        # of yet another replacement: only a current answer can tell.
+                        started, replaced = self.clock(), self._times_replaced(key)
             if replaced != self._times_replaced(key):
                 return None  # not a failure, so the next call may ask at once
         except Exception as exc:
@@ -225,11 +234,7 @@ class WriteAccess:
                 "GitHub write access lookup failed: %s: %s", type(exc).__name__, str(exc)[:200]
             )
             if replaced != self._times_replaced(key):
-                # Too old to end newer answers or to begin a pause. A mismatch may
-                # still be the first sign of another replacement: ask anew, once.
-                if again and isinstance(exc, RepositoryMismatch):
-                    return await self._refresh(key, again=False)
-                return None
+                return None  # too old to begin a pause
             if isinstance(exc, RepositoryMismatch):
                 self._forget(key.repository)
             _keep(self._failed, key, self.clock())
