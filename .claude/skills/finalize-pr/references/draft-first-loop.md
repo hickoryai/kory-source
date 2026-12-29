@@ -8,6 +8,8 @@ before people are asked to look and before CI runs again for each fix.
    [Kory gate](../../ship-pr/references/kory-source-gate.md) on this head. One push, one
    summary and one [re-review request](../../ship-pr/references/kory-source-gate.md#re-review)
    per batch of fixes. Never push to get a review. A failed required check is a finding too.
+   Warnings get [one fix cycle for the whole PR](../../ship-pr/references/kory-source-gate.md#one-warning-cycle),
+   draft and ready together.
    After the first reviewed version, opinion findings alone cause
    [no wait and no push](../../ship-pr/references/kory-source-gate.md#opinion-only-rounds),
    unless one is a real Blocker.

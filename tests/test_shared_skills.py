@@ -780,6 +780,66 @@ def test_the_skills_allow_a_push_only_for_a_real_opinion_blocker():
     assert "a Warning on the first reviewed version that had no fix cycle yet" in ship_page
 
 
+def test_a_warning_after_the_cycle_does_not_hold_the_ship(shell, ship):
+    """The acked restart completes a later head, as a draft and as a ready pull request."""
+    earlier = ship.finding("⚠️ Warning")
+    earlier["body"] = earlier["body"].replace(ship.head, "b" * 40)
+    ship.state["reviews"] = [ship.review(sha="b" * 40), ship.review()]
+    for draft in ("true", "false"):
+        ship.state["heads"] = [f"OPEN {ship.head} {draft}"]
+        ship.state["comments"] = [earlier, ship.finding("⚠️ Warning")]
+        line = ship.wait(shell)
+        assert line.startswith("FEEDBACK kory ") and "kory_warnings=1" in line
+        ack = line.split("ack=")[1].split()[0]
+        line = ship.wait(shell, "7", ack)
+        assert line.startswith("FEEDBACK complete ") and line.endswith("bar=kory")
+        assert "kory_warnings=1" in line, "it stays visible for the report"
+        # The ack and the used cycle never hide a Blocker or a failed required check.
+        ship.state["comments"].append(ship.finding("🛑 Blocker — must fix before merge"))
+        assert ship.wait(shell, "7", ack).startswith("FEEDBACK kory ")
+        ship.state["comments"].pop()
+        ship.state["checks"] = [{"bucket": "fail"}]
+        assert ship.wait(shell, "7", ack).startswith("FEEDBACK ci-failure ")
+        ship.state["checks"] = [{"bucket": "pass"}]
+
+
+def test_warnings_get_one_fix_cycle_for_the_whole_pull_request():
+    gate = (SHIP / "references/kory-source-gate.md").read_text()
+    rule = " ".join(gate.split("## One Warning cycle\n")[1].split("\n## ")[0].split())
+    for said in (
+        "A PR gets one fix cycle for Warnings",
+        "from the gate or the opinion review",
+        "the change from draft to ready",
+        "another session or the step from `finalize-pr` to `ship-pr`",
+        "**After it, no Warning starts a push**",
+        "**A Blocker or a failed required check still needs its fix**",
+        "Warning fix cycle: used at <full 40-character sha of the push>",
+        "Without the line, read the earlier summaries and commits",
+        "On a later version, an opinion Warning alone does not start the cycle",
+    ):
+        assert said in rule, said
+    pages = [
+        SHIP / "SKILL.md",
+        SHIP / "references/ci-wait.md",
+        SHIP / "references/kory-source-gate.md",
+        SKILLS / "finalize-pr/SKILL.md",
+        SKILLS / "finalize-pr/references/draft-first-loop.md",
+    ]
+    for page in pages:
+        text = " ".join(page.read_text().split())
+        assert "ne fix cycle for the whole PR" in text, page
+        # The old wording had no scope, so each round could start a cycle.
+        assert "A Warning gets one fix cycle" not in text, page
+        assert "Warning that comes back for a third round" not in text, page
+    for page in (SHIP / "SKILL.md", SKILLS / "finalize-pr/SKILL.md"):
+        text = " ".join(page.read_text().split())
+        assert "it has the `Warning fix cycle: used at <sha>` line" in text, page
+        assert "report a Warning and do not push for it" in text, page
+    finalize = " ".join((SKILLS / "finalize-pr/SKILL.md").read_text().split())
+    assert "a gate Warning while the PR's one cycle is unused" in finalize
+    assert "A cycle used on the draft does not start again on the ready PR" in finalize
+
+
 def test_only_people_of_the_repository_can_answer_a_finding(ship):
     ship.state["reviews"] = [ship.review(role="opinion")]
     found = ship.finding("⚠️ Warning", "opinion") | {"pull_request_review_id": 1}
