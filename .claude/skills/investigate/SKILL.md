@@ -101,7 +101,7 @@ When an agent record, a record by an unknown author, or the frozen diff narrows,
 
 The frozen diff can narrow, widen, or reverse a human decision. That is the same unresolved contradiction when no human decision resolves it. An agent record is not required. The diff clause is the later clause.
 
-An extrapolation is something the frozen diff or an agent record introduces that no human decision asked for or approved. It is a new concept, mechanism, file or store of record, workflow, rule, or user-visible behavior.
+An extrapolation is a [major change](references/review-verdicts.md#major-changes) the frozen diff or an agent record introduces that no human decision asked for or approved. Read that first. A smaller addition gets no `extrapolates` row.
 
 An implementation detail that carries out an approved human decision is not an extrapolation.
 
@@ -112,7 +112,7 @@ Relations, and no others:
 - `narrows`: the later text restricts the earlier text to fewer cases or users.
 - `widens`: the later text extends the earlier text to more cases or users.
 - `reverses`: the later text requires the opposite of the earlier text.
-- `extrapolates`: the frozen diff or an agent record introduces a new concept, mechanism, file or store of record, workflow, rule, or user-visible behavior that no human decision asked for or approved.
+- `extrapolates`: the frozen diff or an agent record introduces an extrapolation.
 - `none`: the texts are compatible or about different things.
 
 Quote the exact clause from each side. Do not paraphrase.
@@ -214,6 +214,7 @@ Fields:
 - `source_url`
 - `behavior` — one or two plain sentences on what a person sees change. Describe behavior. Never paste rule, skill, or code text. Rows about the same behavior change use the same sentence, so the printer merges them into one note.
 - `requested` — `true` when a ticket, a session, a pull request, or a question pick shows that a person asked for this behavior. Otherwise `false`.
+- `major_change` — required on an `extrapolates` row: its kind, such as `service`. `none` prints nothing.
 - `earlier` — the earlier decision on a `contradicted-without-approval` row: `person` (a name, or `the coding agent, not a person` for an agent record), `date` (`YYYY-MM-DD`), `source` (`Kory Code`, `Linear`, or `GitHub`), `quote` (a short verbatim quote), and `url` (a link to that source, not to a registry object).
 - `screening` — on a `contradicted-without-approval` row, the answers to the [screening steps](references/review-verdicts.md#screening-steps). Without them the row blocks only while the decision checks are on, which is the default.
 - `chosen_by` — who chose this pull request's version: `kind` (`person` or `agent`), `person` and `date` and `url` for a person, `model` for the coding agent.

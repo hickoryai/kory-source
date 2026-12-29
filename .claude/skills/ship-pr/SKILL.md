@@ -41,7 +41,7 @@ repository's default branch.
    after ready. Order: [Draft-first loop](../finalize-pr/references/draft-first-loop.md).
    - A Blocker blocks. A Warning gets one fix cycle. A `HUMAN ATTENTION:` finding
      never blocks and needs no push. List it for the user.
-   - A Blocker for a change that departs from a decision, or for behavior nobody
+   - A Blocker for a change that departs from a decision, or for a major change nobody
      asked for, has two ways out: change the code so that the conflict is gone, or
      cite a person's live decision on the finding. Correct it first. Ask the user only
      when no correction resolves it, and say which ones you tried. Your own record

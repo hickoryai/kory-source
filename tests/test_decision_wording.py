@@ -456,6 +456,7 @@ def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
             ("/api/registry/maps/acme/jobs/j1", None)
         ],
         ("GET", "/api/registry/maps/{key}/gaps"): [("/api/registry/maps/acme/gaps", None)],
+        ("GET", "/api/registry/plan/graph"): [("/api/registry/plan/graph?window=all", None)],
         ("POST", "/api/registry/questions"): [
             (
                 "/api/registry/questions",

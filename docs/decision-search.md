@@ -221,6 +221,18 @@ the server: searches count in the database there. After a dump is restored into 
 again, empty `registry_search_changes` and set `pruned` to `'0'` in
 `registry_search_memory`. Until then searches count in the database.
 
+### What a save reads beside a search
+
+A save ranks the live decisions that people made by the words they share with it: once
+for its [area check](decision-challenges.md) and once for its conflict check. The
+background recheck does it again. On PostgreSQL the ranking counts the shared words inside
+each of those decisions, in one process. Up to 25 different words are looked up one by one
+(`_LOOKED_UP_WORDS`). For a longer text all words of each decision are read once. JIT
+compilation is off for this ranking alone. Its cost grows with the number of decisions that
+people made, not with the size of the word index, so it leaves the processor to the search
+that runs with the save. SQLite and MySQL join the rows of the matching words instead. All
+of them find the same decisions, in the same order.
+
 ### Words a reader may not see
 
 A bot's text can quote or copy a person's words, and other readers see

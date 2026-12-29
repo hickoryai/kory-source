@@ -74,7 +74,7 @@ Apply the owner's recorded rules and fix what you can. When such a row names a d
 covers, take the safest reading, write it as an assumption in the PR body and go on. Do
 not push only to clear such a row, and never ask a person to reply to the bot.
 
-A note is information. A change that departs from a decision, and behavior nobody asked for,
+A note is information. A change that departs from a decision, and a major change nobody asked for,
 also has an inline Blocker by default, and that one blocks. Where Kory Source runs with its
 decision checks off, only a change that breaks a rule on production data approval, access
 control or secrets, or that a person explicitly prohibited, has one. It is titled

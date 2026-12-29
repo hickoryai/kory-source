@@ -152,6 +152,8 @@ def decision_contexts(
     key: str, request: Request, ticket: Annotated[list[str] | None, Query()] = None
 ) -> dict:
     access = _access(request)
+    _actor(request)
+    _call(roadmap_read.check_context_tickets, ticket or [])
     return _view(request, key, lambda v: roadmap_read.decision_contexts(v, ticket or [], access))
 
 

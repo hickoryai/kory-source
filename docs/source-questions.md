@@ -189,9 +189,14 @@ verified person and session, and registry access scope match.
 
 - `check_text_decisions({text, session, ticket?, kind?})` returns a terminal verdict
   if the answers are already kept. Otherwise it returns the first part of one prompt
-  in `pending_work`. The prompt can occupy up to three replies of about 16 KB each.
+  in `pending_work`. The submitted text and the compared decisions occupy up to three
+  replies of about 16 KB each. A ticket request too long to fit there adds as many parts
+  as it needs, so the scope question always reads all of it. More parts are more parallel
+  reads, never more answers.
 - When `open_work` lists the other parts, read them in parallel. Send
   `complete_text_decision_check({job_id, answers: [{work_id}]})` once per listed ID.
+  A very long list is cut: `open_work_after` then names its last ID, and
+  `answers: [{"after": "<that id>"}]` lists the IDs that follow. Repeat while there is one.
   Join the prompt strings in ascending `prompt_part` order with no added characters.
 - Answer once using `complete_text_decision_check({job_id, answers: [{work_id, text}]})`.
   Use `answer_work_id` as the answer's `work_id` when there are multiple parts.
@@ -207,8 +212,10 @@ verified person and session, and registry access scope match.
   Report the limit and continue without splitting the check or opening an approval card.
   Other missing, failed and unfinished checks also let work continue. An omitted or
   otherwise unchecked ruling cannot clear a previously observed finding.
-- A truncated ticket request cannot establish that work is unrequested. A clash
-  cannot be settled with an incomplete set of same-ticket decisions.
+- A request record that reaches the prompt only in the added parts, under
+  `request_history`, is read for the scope question and is not compared as a ruling. It
+  still counts in `priority_omitted`.
+- A clash cannot be settled with an incomplete set of same-ticket decisions.
 - A job started before the upgrade can still continue under its previous protocol. Its work
   items are separate prompts, and each `work_id` gets its own answer. An item that is too
   large for one reply comes as `item_fragment`, with a piece of the item's JSON in `text`.
@@ -229,8 +236,9 @@ A completed job has an empty `pending_work` array and a `decision_check` of
 `total` and `selected` count the decisions selected for judgment. `corpus_total` counts
 the readable live owner corpus. `priority_omitted` counts cited, previously found,
 or ticket-lineage decisions that did not fit, counting each once. `request_omitted`
-counts omitted request decisions and `citation_omitted` counts omitted sentences
-citing agent records. These counts also accompany the prompt. A complete verdict
+is zero, because the scope question reads every request decision. It is above zero only for
+a job from an earlier release, whose scope then ends as `not_run` with `request_truncated`.
+`citation_omitted` counts omitted sentences citing agent records. These counts also accompany the prompt. A complete verdict
 covers the selected set. The separate `scope` field says whether the owner's ticket
 request was available and judged. A ruling may be missed if it shares few or no
 meaningful word stems, ranks below the cutoff, or is too large to fit. Use the
@@ -284,7 +292,7 @@ remaining pieces with `fragment_offset`. Prompt parts use the work IDs above.
 
 `checked` counts selected decisions with a valid verdict. A complete verdict covers the
 selected decisions and any other judgment tasks issued with the prompt. The scope
-field reports missing or truncated request evidence separately.
+field reports missing request evidence separately.
 When the owner has no readable record, the reply can end immediately with `no_owner_decisions`.
 
 The prompts carry each decision's exact stored words, whoever typed them and

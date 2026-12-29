@@ -15,7 +15,7 @@ Three programs read it, each from its own environment:
 | Where | Set it in | What it turns off |
 |---|---|---|
 | Kory Source server | the environment of the container. Restart it | review Blockers, push blocks, the full text check, the reviewer's instructions |
-| Shared hooks | the environment that starts the agent CLI | refusals before a plan or ticket is filed, and of a plan report without its true check result |
+| Shared hooks | the environment that starts the agent CLI | refusals before a plan or ticket is filed or a worker gets a message, and of a plan report without its true check result |
 | `decisions-summary.mjs` of the `review-pr` skill | the shell that runs it | which rows it prints as Blockers |
 
 Set all three to the same value. A check that a server made with its checks off covers just the
@@ -28,13 +28,16 @@ closest decisions, so the hooks count it as not finished.
 | Offering `Create EPIC`, filing an epic or a ticket | no check | refused only while the check of that exact text has a finding. The agent corrects the text |
 | Check that is missing, down, refused or unfinished | nothing | the text goes on with a note to the agent and one line in `notes.jsonl`, no question |
 | Worker's plan report | no check | needs its true `Plan check:` line |
+| Message to a worker, other than an exact ship or plan approval command | no check | refused when a check of that exact text found a conflict. With a gap it goes on, with a note to the agent and one line in `notes.jsonl` |
 | `check_text_decisions` | at most the 24 closest decisions, other authors' included | every relevant decision that fits one prompt, and up to 8 of other authors. `left_out` counts the owner's others |
 | Work the owner's request does not ask for | note | finding |
 | Text check: a clash that the follow-up judge finds settled by the owner's newer decisions on the same ticket | listed as `settled` | the same |
 | A ticket Kory Source does not know | the check is `not_run` | the same |
 | Conflict of a record with a decision | note, or one question when it is large | blocks push until `keep` or `supersede`, unless screening finds it small |
 | Review: a change that contradicts a decision | note, only when it is real and large | Blocker when it is real and large or nobody screened it, else a note |
-| Review: behavior nobody asked for, a detail no decision covers | note that tells the agent to record its assumption and go on | Blocker |
+| Review: a major change nobody asked for | note that tells the agent to record its assumption and go on | Blocker |
+| Review: a smaller addition nobody asked for, such as a label, that goes against no decision | no finding | no finding |
+| Review: a design detail that no decision covers | note that tells the agent to record its assumption and go on | Blocker |
 | Conflict from before the screening upgrade | waits for the background recheck, stops nothing | blocks push until the recheck finds it small or a person settles it |
 | Review: the model may ask for a person's decision with `decision_required` | no | yes, as a Blocker |
 | Scratch copy of a repository in a Kory Code session | note | note |
@@ -273,3 +276,85 @@ reads older replies from jobs created before this change.
 | Codex | tested with fixtures in the captured format | not proved |
 | Grok, Antigravity (`agy`) | tested with fixtures only | not proved |
 | kory CLI 1.55.0 | no, it sends its hooks no tool result | not proved |
+
+## Message to a worker
+
+A coordinator can send a worker words that contradict a decision while the worker's ticket and
+plan stay the same. So the hook also reads each `curl` to
+`/api/agent/sessions/<id>/message`. The relay uses that one route for a message it delivers now
+and for one it queues. The hook reads `message`, or `prompt` when there is no `message`.
+
+| Evidence for that exact text | Off | On (default) |
+|---|---|---|
+| A clean check for the worker's ticket | goes on | goes on |
+| A contradiction, or work the owner's request does not ask for, also from a check that did not finish | goes on | refused until the text is corrected, or a new check is clean because an owner ruling settled it |
+| A check that failed, is down, did not finish, compared nothing or only a part, or is not trusted | goes on | goes on, with a note after the command and one log line |
+| No check, a check for another ticket or already used, a ticket the hook has not seen, a text the hook cannot read | goes on | the same |
+| A whole message that is `/ship-pr <GitHub PR URL>`, or `/approve-plan` with only `Investigated:` lines | goes on | goes on |
+
+A gap is never written down as clean. Its log line names the worker and the kind of gap, never the
+message or a hash of it. The note says what was missing and how to check the text now, so that
+the coordinator can still correct it. As for a plan or ticket, nothing is asked first: a missing
+check never delays work.
+
+Off changes what the hook does, not what a decision means. The coordinator still sends no
+message that it knows contradicts a decision, and a missing check gives it no right to change
+the design.
+
+- The check has the kind `plan` and the worker's ticket. A finding for the same text under another
+  ticket counts too, until a check for the worker's own ticket is clean.
+- A finding of another session that `read_text_filing_findings` returned for the text holds it
+  too. As for a plan, a clean recheck clears an older finding only when its reply names the
+  decisions' owner and no finding.
+- **One check counts for one send.** A decision can be recorded with no sign of it in this
+  session, so the same text needs a new check the next time. The check is used when the hook lets
+  the send go on. A command that then never ran has used it too, but not one that another
+  check of these hooks refused, such as the one for `gh` body files. A `--retry`, a loop or
+  another block can send twice, so it is a gap.
+- A clean check counts only for the same text to the last character. A finding also counts for
+  the text with other blank space around it or other line ends, and only a clean check of the
+  exact text outweighs one for another ticket.
+- **The worker's ticket** comes from the relay's own answer to a request that starts a worker or
+  lists them: a plain `curl` to `/api/agent/sessions` on this machine, at the port in
+  `KORY_CODE_RELAY_PORT`, alone or piped straight to
+  `jq '.sessions'` or `jq '[.sessions[] | {id, ticket}]'`. An option or variable that can change
+  whom `curl` asks or what it prints makes the answer not count. The note gives the command. Write the
+  worker's id out, because a variable hides it.
+- **Send the message inside the command**: `curl --data-binary @-` with a heredoc whose mark has
+  quotes, `<<'EOF'`. The command is the one thing the hook and the shell both get, so the text
+  that was checked is the text that is sent. A request file (`-d @<file>`) still works, with the
+  limit below.
+- A message that cannot be read, such as one the shell builds or one whose heredoc another
+  redirect replaces, is a gap like any other. A finding about another text says nothing about it. A
+  text that the hook can read is still compared, also when another part of the same command
+  cannot be read.
+- The owner's pick on a `Not checked` question is not a clean check.
+- The state holds worker and ticket ids and hashes, never the message.
+
+**After the message is queued** the hook has no part in it. A later decision or a new
+instruction from the owner does not stop it. The coordinator then
+
+1. reads `pendingCorrection` of the worker on `GET /api/agent/sessions`;
+2. checks the original text again;
+3. if it now conflicts, sends a checked replacement, or stops the worker's turn with
+   `/cancel` when it may do that. That clears the queue, and it stops all of the worker's turn;
+4. reads `pendingCorrection` again. If the old text is still there, it stops the worker when it
+   may, or else tells the owner at once that the conflict is still queued and asks whether to
+   stop the worker. If the worker got the old text, it tells the owner at once.
+
+This can be too late. A worker can come to rest and take the message during the new check. A
+replacement can reach a running worker while the older message still waits. A decision that is
+only recorded starts no turn of the coordinator, so nobody may look. The relay compares the
+worker's pull request when it delivers the message, not the decisions.
+
+It does not catch a script file that sends the message, a message sent through another tool,
+an agent that makes up the relay's answer, or a request file that another program changes
+between the hook's reading and curl's. The heredoc has no such gap. The hook cannot close it for
+a file: it reads the file, answers, and ends before `curl` opens the file again. It would have to
+rewrite the command to send a copy of its own. `agy` has no such answer, and Codex takes one only
+together with an approval of the command, which would skip the person's own approval. The kory CLI needs a build that sends its hooks each tool result. On an older one
+no check can be seen, so each message gets the note, and a finding is not caught.
+
+| Client | Message, check and worker list |
+|---|---|
+| Claude Code, Codex, Grok, Antigravity (`agy`), kory CLI | tested with fixtures only |

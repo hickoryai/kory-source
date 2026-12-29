@@ -6,6 +6,7 @@ Every person, session, and source here is synthetic.
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 
@@ -15,7 +16,7 @@ from mira.registry.db import RegistryDB
 from mira.registry.decision_evidence import canonical_sha256
 from mira.registry.provenance import ProvenanceStore
 from mira.registry.service import Registry
-from mira.registry.wording import HIDDEN, present, viewer_for_actor
+from mira.registry.wording import HIDDEN, hide_quoted, present, viewer_for_actor
 from tests import registry_policy as rp
 from tests.test_owner_words_approval import (
     OWNER,
@@ -202,6 +203,206 @@ async def test_a_reason_without_the_persons_words_hides_what_it_quotes(reg, reas
     out = await call("retire_decision", {"id": oid, "reason": reason})
     assert out["isError"] is False
     assert reg.get(oid)["status_reason"] == stored
+
+
+ONE = f"They said {HIDDEN} today"
+
+
+@pytest.mark.parametrize(
+    ("reason", "stored"),
+    [
+        # A possessive, or a space before the closing mark, does not end the passage.
+        ("They said 'the JOBS' limit is low' today", ONE),
+        ("They said \u2018the JOBS\u2019 limit is low\u2019 today", ONE),
+        ("They said 'the jobs' limit is low ' today", ONE),
+        ("They said \u2018the jobs\u2019 limit is low \u2019 today", ONE),
+        ("They said 'the jobs' limit, not 'low', is it' today", ONE),
+        ("They said ' stop ' today", ONE),
+        # The opening mark of the next passage does not close this one.
+        ("Not 'access' then ('#private') today", f"Not {HIDDEN} then ({HIDDEN}) today"),
+        ("Not 'access' then '.env' today", f"Not {HIDDEN} then {HIDDEN} today"),
+        ("Not 'retries', \"the jobs' limit\" now", f"Not {HIDDEN} now"),
+        # Two backslashes are a written backslash. One backslash escapes the mark.
+        (r'They said "C:\private\\" today', ONE),
+        (r"They said 'C:\private\\' today", ONE),
+        (r'Not "C:\a\\" but "stop" now', f"Not {HIDDEN} but {HIDDEN} now"),
+        (r'They said \"never "retry" it\" today', ONE),
+        (r"They said \'never 'retry' it\' today", ONE),
+        (r"They said \"never \\\"retry\\\" it\" today", ONE),
+        (r'They said \"stop" today', ONE),
+        # A block quote may hold either end of a passage, or a mark of its own.
+        ('They said "private first\n> private last"', f"They said {HIDDEN}"),
+        ("They said 'private first\n> private last'", f"They said {HIDDEN}"),
+        ('> first "private\n\nlast" today', f"{HIDDEN} today"),
+        ('Asked:\n> a 6" pipe\n\nand "stop" today', f"Asked:\n{HIDDEN}\n\nand {HIDDEN} today"),
+        ('They said "first\n> a 6" pipe\n\nmiddle\n> last"', f"They said {HIDDEN}"),
+        # A passage inside another one of the same marks is part of it.
+        ('They said "read "sample" aloud" today', ONE),
+        ('They said "use ("private") today" today', ONE),
+        ("They said \u2018outer (\u2018 inner \u2019) tail\u2019 today", ONE),
+        ("They said \u2018it says \u2018the dogs\u2019 bowl\u2019 is gone\u2019 today", ONE),
+        ("They said 'the jobs' limit 'retries' is low' today", ONE),
+        ('Not "stop" and "go" now', f"Not {HIDDEN} and {HIDDEN} now"),
+        # A decade's apostrophe opens nothing. A quoted number does.
+        ("They said 'the jobs' limit in '90s is low' today", ONE),
+        ("They said 'read '42' aloud' today", ONE),
+        # Some scripts put no space around a passage.
+        ("\u5979\u8bf4\u2018\u79c1\u4e8b\u2019\u4ee5\u540e", f"\u5979\u8bf4{HIDDEN}\u4ee5\u540e"),
+        ("\u5979\u8bf4'\u79c1\u4e8b'\u4ee5\u540e", f"\u5979\u8bf4{HIDDEN}\u4ee5\u540e"),
+        ("\U00020bb7'\u79c1\u4e8b'\U00020bb7", f"\U00020bb7{HIDDEN}\U00020bb7"),
+        ("\u4eba\u3005'\u79d8\u5bc6'\u3092", f"\u4eba\u3005{HIDDEN}\u3092"),
+        ("abc'\u79c1\u4e8b'abc", f"abc{HIDDEN}abc"),
+        # An inner passage may start with a space, or follow a colon.
+        ('They said "outer (" inner ") tail" today', ONE),
+        ("They said 'outer (' inner ') tail' today", ONE),
+        ('They said "outer " inner " tail" today', ONE),
+        ('They said "use:"private" today" today', ONE),
+        ('Not "stop":"go" now', f"Not {HIDDEN}:{HIDDEN} now"),
+        # An inch or feet mark closes nothing when a mark is left over.
+        ('They said "a 6" pipe" today', ONE),
+        ('Not "retry 3" but "retry 5" now', f"Not {HIDDEN} but {HIDDEN} now"),
+        ('They said "a 6" by 8" pipe" today', ONE),
+        ("They said 'a 6' by 8' pipe' today", ONE),
+        ("They said 'a 6' pipes' today", ONE),
+        ('They said "a 6" by "my" pipe" today', ONE),
+        ('They said "first\n> own"\n\nmiddle and "x" tail" today', ONE),
+        # One mark with a space on both sides may open an inner passage.
+        ('They said "outer " inner" tail" today', ONE),
+        ("They said 'outer ' inner' tail' today", ONE),
+        ('Not "stop " now', f"Not {HIDDEN} now"),
+        ('Not "stop " and "go " now', f"Not {HIDDEN} and {HIDDEN} now"),
+        ('They said "" inner " tail" today', ONE),
+        ('Set to "" and "go" now', f"Set to {HIDDEN} and {HIDDEN} now"),
+        ("They said '\"stop\" is it' today", ONE),
+        # When the marks can be paired in more than one way, all they could quote goes.
+        ('They said "outer *"inner"* and "x" tail" today', ONE),
+        ('They said "outer,"inner" and "x" tail" today', ONE),
+        ("They said 'outer *'inner'* and 'x' tail' today", ONE),
+        ('They said" stop " and "go" today', f"They said{HIDDEN} today"),
+        ('Not "x" but said" private " today', f"Not {HIDDEN} today"),
+        ("They said,'private text' today", f"They said,{HIDDEN} today"),
+        ("They said:' private value' today", f"They said:{HIDDEN} today"),
+        (r'They said \"a 6\" pipe" today', ONE),
+        (r'They said \"a 6" pipe" today', ONE),
+        ("They said 'the jobs' limit is low '. Done", f"They said {HIDDEN}. Done"),
+        (
+            'They said "first\n> own"\n\nprivate middle\n> "last"\n\ntoday',
+            f"They said {HIDDEN}\n\ntoday",
+        ),
+        ('Use "metric" with a 6" pipe', f'Use {HIDDEN} with a 6" pipe'),
+        ('They said "use:"\u79c1"" today', ONE),
+        ("They said ''\u79c1'' today", ONE),
+        # A wide space is a space.
+        ('They said "outer\u3000"inner" tail" today', ONE),
+        (
+            '\u5979\u8bf4 "\u5916\u3000"\u5185" \u5c3e" \u4eca\u5929',
+            f"\u5979\u8bf4 {HIDDEN} \u4eca\u5929",
+        ),
+        # Marks that pair in one way keep every word between them.
+        ('Not "a" and "b", or "c".', f"Not {HIDDEN} and {HIDDEN}, or {HIDDEN}."),
+        ("The users' choice of 'x' and 'y'", f"The users' choice of {HIDDEN} and {HIDDEN}"),
+        ("Not 'new rule' as the jobs' limit is", f"Not {HIDDEN} as the jobs' limit is"),
+        ('Use a 6" pipe, not "this" one', f'Use a 6" pipe, not {HIDDEN} one'),
+        (r"{\"a\": \"b\", \"c\": 1}", f"{{{HIDDEN}: {HIDDEN}, {HIDDEN}: 1}}"),
+        (
+            "They said 'first\n> a 6' pipe\n\nmiddle 8' pipe\n> last'\n\ntoday",
+            f"They said {HIDDEN}\n\ntoday",
+        ),
+        (
+            'They said \\"first\n> a 6\\" pipe\n\nmiddle\n> last\\\\\\"\n\ntoday',
+            f"They said {HIDDEN}\n\ntoday",
+        ),
+        # Between words with no space, a straight mark may open or close.
+        ('\u4ed6\u8bf4"\u597d"\u548c"\u574f"', f"\u4ed6\u8bf4{HIDDEN}"),
+        (
+            '\u4ed6\u8bf4"\u8fd9\u662f"\u79c1\u5bc6"\u5185\u5bb9"\u7136\u540e',
+            f"\u4ed6\u8bf4{HIDDEN}\u7136\u540e",
+        ),
+        ("\u4ed6\u8bf4'\u5916'\u5185'\u5c3e'\u7136\u540e", f"\u4ed6\u8bf4{HIDDEN}\u7136\u540e"),
+        ('\u4ed6\u8bf4 "\u597d" \u548c "\u574f"', f"\u4ed6\u8bf4 {HIDDEN} \u548c {HIDDEN}"),
+        # A curly mark after punctuation closes, whatever follows. So does one before a
+        # script that has no apostrophes.
+        (
+            "\u5979\u8bf4\u2018\u522b\u8bf4\u3002\u2019\u7136\u540e",
+            f"\u5979\u8bf4{HIDDEN}\u7136\u540e",
+        ),
+        ("\u5979\u8bf4\u2018\u522b\u8bf4 \u2019\u7136\u540e", f"\u5979\u8bf4{HIDDEN}\u7136\u540e"),
+        ("They said \u2018stop.\u2019then left", f"They said {HIDDEN}then left"),
+        ("They said \u2018stop \u2019then left", f"They said {HIDDEN}then left"),
+        ("They said 'stop 'then left", f"They said {HIDDEN}then left"),
+        ("They said \u2018loud\u2014\u2019tis low\u2019 today", ONE),
+        ("They said \u2018get \u2019em now\u2019 today", ONE),
+        (
+            "Not \u2018the jobs\u2019 limit\u2019 in the \u201990s",
+            f"Not {HIDDEN} in the \u201990s",
+        ),
+        (
+            "Not \u2018x\u2019, it\u2019s \u2019bout time",
+            f"Not {HIDDEN}, it\u2019s \u2019bout time",
+        ),
+        ("They said \u2018stop.\u2019bout the jobs\u2019 today", ONE),
+        ("Not \u2018x\u2019 (\u2019tis so)", f"Not {HIDDEN} (\u2019tis so)"),
+        # An escaped mark left open at the end does not undo the passages before it.
+        (
+            r'Use \"a\" and "b" then \"c',
+            f"Use {HIDDEN} and {HIDDEN}" + r" then \"c",
+        ),
+        (r'Use \"a\" and "b" then \"c" now', f"Use {HIDDEN} and {HIDDEN} now"),
+        (r'Use \"a\" and then \"c" now', f"Use {HIDDEN} and then {HIDDEN} now"),
+        (r"They said \'a 6\' pipe' today", ONE),
+        (r"They said\' stop ' today", f"They said{HIDDEN} today"),
+        (r"They said\' stop 'then go' today", f"They said{HIDDEN} today"),
+        (r"The jobs\' limit and 'x' today", rf"The jobs\' limit and {HIDDEN} today"),
+        # A measure before the escaped passages closes none of them. One after may.
+        (
+            r'Use a 6" pipe, then \"size 6\" and \"width 8\" today',
+            f'Use a 6" pipe, then {HIDDEN} and {HIDDEN} today',
+        ),
+        (r'Not \"a\" but \"size 6\" pipe" today', f"Not {HIDDEN} but {HIDDEN} today"),
+        # An escaped mark does not close a plain one.
+        (r'Said "unfinished and a \" mark', r'Said "unfinished and a \" mark'),
+        (r'Said "unfinished, then \"stop\" now', f'Said "unfinished, then {HIDDEN} now'),
+    ],
+)
+def test_no_part_of_a_quoted_passage_stays_readable(reason, stored):
+    assert hide_quoted(reason) == stored
+
+
+def lines_run(reason: str) -> int:
+    """How many lines of Python ``hide_quoted`` runs. The same on every machine."""
+    count = 0
+
+    def trace(frame, event, arg):
+        nonlocal count
+        count += event == "line"
+        return trace
+
+    before = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        hide_quoted(reason)
+    finally:
+        sys.settrace(before)
+    return count
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        "'",
+        '"',
+        '".',
+        "'as' ",
+        "'a ",
+        "a' ",
+        "'a s' ",
+        "\" ' ",
+        "> 'as' '90s 6\" \\\\\\\"b\\\" \n\n",
+    ],
+)
+def test_the_work_grows_in_step_with_the_marks(part):
+    """Twice the marks take twice the work, not four times."""
+    assert lines_run(part * 400) < 2.5 * lines_run(part * 200)
 
 
 async def test_a_reason_typed_on_the_page_keeps_its_quotes(reg):
