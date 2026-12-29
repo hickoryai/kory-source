@@ -2633,6 +2633,17 @@ def test_a_late_reply_of_an_older_check_does_not_replace_a_newer_one(claude, wra
     assert claude.denied(claude.offer()) is None
 
 
+def test_a_check_of_the_next_turn_is_newer_than_every_check_before_it(claude):
+    claude.prompt()
+    for number in range(3):
+        call = started(claude, f"toolu_{number}")
+        claude._finish(call, done("txt_" + str(number) * 32, checked(), CLEARED))
+    assert claude.denied(claude.offer()) is None
+    claude.prompt()  # Less than three seconds later.
+    claude._finish(started(claude, "toolu_next"), done(NEWER, FOUND, KNOWN))
+    assert "found a problem" in claude.denied(claude.offer())
+
+
 def test_checks_that_an_earlier_hook_numbered_keep_their_order(claude):
     first, second = (started(claude, f"toolu_{number}") for number in (1, 2))
     [file] = [
@@ -2802,6 +2813,27 @@ def test_a_question_on_a_later_page_of_such_a_server_holds_nothing(claude):
     off = checked(notes=[], checks_on=False)
     claude.check(TICKET, off, contradictions_remaining=1)
     assert claude.denied(claude.post({"title": TITLE, "body": BODY})) is None
+
+
+def test_a_stop_on_a_later_page_of_such_a_server_holds(claude):
+    off = checked(notes=[], checks_on=False)
+    left = {"contradictions_remaining": 2, "stopping_contradictions_remaining": 1}
+    claude.check(TICKET, off, **left)
+    assert "found a problem" in claude.denied(claude.post({"title": TITLE, "body": BODY}))
+
+
+@pytest.mark.parametrize("bad", ["plan", "ticket"])
+def test_a_finding_refuses_only_the_option_that_approves_its_text(claude, bad):
+    if bad == "plan":
+        claude.flag(PLAN)
+    else:
+        row = finding("reverses", "Send it on Monday.")
+        claude.check(TICKET, checked(contradictions=[row]))
+    card = f"## Plan to approve\n{PLAN}\n\n{SHOWN}\n\n### End of text\n\nGo on?"
+    plan = claude.denied(claude.ask(card, "Refine the plan", "Create EPIC"))
+    ticket = claude.denied(claude.ask(card, "Do not file", "File as shown"))
+    assert (plan is None, ticket is None) == (bad == "ticket", bad == "plan")
+    assert "found a problem" in (plan or ticket)
 
 
 def test_the_owner_can_pick_the_parent_of_a_ticket_with_a_finding(claude):

@@ -18,7 +18,7 @@ from mira.llm.prompts.review import build_review_prompt, build_security_review_p
 from mira.llm.response_parser import convert_to_review_comments, parse_llm_response
 from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, submit_review_tool
 from mira.models import FileChangeType, FileDiff, HunkInfo, KeyIssue, ReviewComment, Severity
-from mira.registry import screening
+from mira.registry import screening, text_checks
 from mira.registry.guidance import review_instructions
 from mira.registry.mcp import _tools
 from mira.registry.review_decisions import _apply_owner, format_decisions, required_comments
@@ -139,7 +139,7 @@ async def test_a_conflict_with_unreadable_steps_still_counts(
     out = await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
     assert gate.session_conflicts("sess-a")["unresolved"] is (switch == "on")
     stored = screening.outcomes(gate.db, out["object"]["id"])
-    assert list(stored.values()) == [("note", "not_screened")]
+    assert list(stored.values()) == [("note", "not_screened", switch == "off")]
 
 
 async def test_a_conflict_linked_while_the_checks_were_off_blocks(gate, seat, monkeypatch):  # noqa: F811
@@ -150,6 +150,43 @@ async def test_a_conflict_linked_while_the_checks_were_off_blocks(gate, seat, mo
     assert gate.session_conflicts("sess-a")["unresolved"] is False
     monkeypatch.setenv(SWITCH, "on")
     assert gate.session_conflicts("sess-a")["unresolved"] is True
+
+
+async def test_an_open_conflict_noted_while_the_checks_were_off_stays_a_note(
+    gate,  # noqa: F811
+    seat,  # noqa: F811
+    monkeypatch,
+):
+    """dec_3d61b6bbfe4d, choice 5. The person's newer decision settled it with the checks off."""
+    seat.steps = LARGE
+    await _approve(gate)
+    out = await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
+    [found] = gate.session_conflicts("sess-a")["conflicts"]
+    monkeypatch.setattr("mira.registry.service._same_person_later", lambda new, old: True)
+
+    def screen_again(switch):
+        monkeypatch.setenv(SWITCH, switch)
+        judged = {**found, "screening": LARGE}
+        gate._link_conflict(out["object"]["id"], judged, _agent("agent-a"))
+        monkeypatch.setenv(SWITCH, "on")
+        held = gate.session_conflicts("sess-a")
+        return held["unresolved"], bool(held["conflicts"])
+
+    assert screen_again("off") == (False, False)
+    assert screen_again("on") == (True, True)
+
+
+async def test_an_answer_to_the_same_words_elsewhere_is_shown(gate, seat):  # noqa: F811
+    seat.steps = LARGE
+    await _approve(gate)
+    out = await gate.put_object(_claim("sess-a", NARROW), _agent("agent-a"))
+    [open_] = gate.session_conflicts("sess-a")["conflicts"]
+    assert open_["answer"] is None
+    who = gate._whose(gate.get(out["object"]["id"]))
+    said = (open_["existing_id"], open_["new_clause"], "", who, "defer", who, 1.0)
+    screening.settle(gate.db, *said)
+    held = gate.session_conflicts("sess-a")
+    assert (held["unresolved"], held["conflicts"][0]["answer"]) == (True, "defer")
 
 
 @pytest.mark.parametrize(
@@ -297,6 +334,40 @@ async def test_a_job_from_before_the_upgrade_follows_the_switch(tree, monkeypatc
     check = finish_scope(tree, job, [*compared, flagged])["decision_check"]
     assert check["checks_on"] is (switch == "on")
     assert len(check["contradictions"]) == (switch == "on")
+
+
+@pytest.mark.parametrize(("first", "then"), [("on", "off"), ("off", "on")])
+async def test_unrequested_work_follows_the_switch_at_the_end(tree, monkeypatch, first, then):  # noqa: F811
+    monkeypatch.setenv(SWITCH, first)
+    asked = await record(tree, ticket=CHILD, body=REQUEST)
+    job = submit_scope(tree, "\n".join([MATCHING, EXTRAS[0]]))
+    [(encoded,)] = tree.db.execute("SELECT payload FROM registry_text_checks")
+    kept = json.dumps(json.loads(encoded) | {"strict": first == "on"})
+    tree.db.execute("UPDATE registry_text_checks SET payload = ?", (kept,))
+    monkeypatch.setenv(SWITCH, then)
+    compared, [item] = split(job)
+    done = finish_scope(tree, job, [*compared, flag(item, addition(EXTRAS[0], source=asked))])
+    check = done["decision_check"]
+    assert check["checks_on"] is False
+    assert (len(check["contradictions"]), len(check["notes"])) == (
+        (1, 0) if then == "on" else (0, 1)
+    )
+    assert done["basis"].get("finding", False) is (then == "on")
+
+
+def test_a_result_page_counts_the_stops_that_are_left():
+    rows = [{"decision_id": "dec_a", "action": action} for action in ("ask", "ask", "stop")]
+    result = {"contradictions": rows, "agent_requirements": [], "settled": [], "notes": []}
+
+    def one_row(page):
+        return 10_000 * (1 - len(page["decision_check"]["contradictions"])) + 5_000
+
+    pages = [text_checks._result_page("txt_a", result, at, one_row) for at in range(3)]
+    left = [
+        (page["contradictions_remaining"], page["stopping_contradictions_remaining"])
+        for page in pages
+    ]
+    assert left == [(2, 1), (1, 1), (0, 0)]
 
 
 def test_each_unapproved_change_of_a_review_is_a_blocker():

@@ -3084,7 +3084,8 @@ class Registry:
             stored = _screening.Outcome("note", step)
             if not decision_checks.on():
                 outcome = stored
-        _screening.save(self.db, new["id"], old["id"], stored, self.clock())
+        noted = outcome.action == "note"
+        _screening.save(self.db, new["id"], old["id"], stored, self.clock(), noted=noted)
         return outcome
 
     @retried()
@@ -3684,18 +3685,22 @@ class Registry:
                 # A link from an earlier release waits for the background recheck. While the
                 # decision checks are off it stops nothing until then.
                 waits = rel["target_id"] not in screened
-                action, step = screened.get(rel["target_id"], ("note", "not_screened"))
+                action, step, noted = screened.get(
+                    rel["target_id"], ("note", "not_screened", False)
+                )
+                # One that was a note while the checks were off stays one.
+                if noted:
+                    continue
                 if decision_checks.on() and step not in _screening.SMALL:
                     action = "stop"
                 elif action == "note":
                     continue
                 # The same words may have been accepted later, in another session or in a text.
-                if not waits and step not in _screening.PROTECTED:
-                    said = _screening.answered(
-                        self.db, rel["target_id"], rel["new_clause"], self._whose(obj)
-                    )
-                    if said == "supersede":
-                        continue
+                said = _screening.answered(
+                    self.db, rel["target_id"], rel["new_clause"], self._whose(obj)
+                )
+                if said == "supersede" and not waits and step not in _screening.PROTECTED:
+                    continue
                 conflicts.append(
                     {
                         "object_id": obj["id"],
@@ -3704,7 +3709,7 @@ class Registry:
                         "relation": rel["relation"],
                         "new_clause": rel["new_clause"],
                         "existing_clause": rel["existing_clause"],
-                        "answer": None if answer is None else answer["choice"],
+                        "answer": (said or None) if answer is None else answer["choice"],
                         "action": action,
                         "step": step,
                     }

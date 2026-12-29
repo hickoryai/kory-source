@@ -240,7 +240,8 @@ returns the check object directly with `status: not_run` and
 `chain_trusted: false`. Each result page includes the overall check status
 and counts. It lists contradictions first, followed by agent requirements,
 settled clashes and notes. `contradictions_remaining`, `agent_requirements_remaining`,
-`settled_remaining` and `notes_remaining` count the rows left to read. Pass `next_result_offset` as
+`settled_remaining` and `notes_remaining` count the rows left to read.
+`stopping_contradictions_remaining` counts the contradictions among them that stop work. Pass `next_result_offset` as
 `result_offset` to `complete_text_decision_check` until the offset is null.
 The registry deletes the job's submitted text and answers when judging ends, retains a small terminal record for finding checks and for result paging. A legacy
 job may close after its last result page.
@@ -354,8 +355,9 @@ dropped and `scope.status` is `not_run`.
 
 `scope` is `{status, reason, tickets}`. `tickets` lists the ticket and those above
 it that were read. When `scope.status` is `not_run`, this comparison did not run. That is not
-a pass of the scope. The check is then `not_run` too, with the same reason. When it cannot start, `scope.reason` is
-one of:
+a pass of the scope. Read `scope.status` and the `status` of the whole check apart: when
+decisions were selected and each was compared, the check is `ran` with an empty `reasons`, also when
+`scope.status` is `not_run`. When the scope comparison cannot start, `scope.reason` is one of:
 
 - `no_ticket`: the call named no ticket.
 - `ticket_unresolved`: the caller can read no imported ticket with that key. A
