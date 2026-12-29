@@ -351,6 +351,14 @@ ONE = f"They said {HIDDEN} today"
         (r'Use \"a\" and then \"c" now', f"Use {HIDDEN} and then {HIDDEN} now"),
         (r"They said \'a 6\' pipe' today", ONE),
         (r"They said\' stop ' today", f"They said{HIDDEN} today"),
+        (r"They said\' stop 'then go' today", f"They said{HIDDEN} today"),
+        (r"The jobs\' limit and 'x' today", rf"The jobs\' limit and {HIDDEN} today"),
+        # A measure before the escaped passages closes none of them. One after may.
+        (
+            r'Use a 6" pipe, then \"size 6\" and \"width 8\" today',
+            f'Use a 6" pipe, then {HIDDEN} and {HIDDEN} today',
+        ),
+        (r'Not \"a\" but \"size 6\" pipe" today', f"Not {HIDDEN} but {HIDDEN} today"),
         # An escaped mark does not close a plain one.
         (r'Said "unfinished and a \" mark', r'Said "unfinished and a \" mark'),
         (r'Said "unfinished, then \"stop\" now', f'Said "unfinished, then {HIDDEN} now'),
