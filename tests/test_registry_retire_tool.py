@@ -274,6 +274,24 @@ ONE = f"They said {HIDDEN} today"
         ('They said "" inner " tail" today', ONE),
         ('Set to "" and "go" now', f"Set to {HIDDEN} and {HIDDEN} now"),
         ("They said '\"stop\" is it' today", ONE),
+        # When the marks can be paired in more than one way, all they could quote goes.
+        ('They said "outer *"inner"* and "x" tail" today', ONE),
+        ('They said "outer,"inner" and "x" tail" today', ONE),
+        ("They said 'outer *'inner'* and 'x' tail' today", ONE),
+        ('They said" stop " and "go" today', f"They said{HIDDEN} today"),
+        ('Not "x" but said" private " today', f"Not {HIDDEN} today"),
+        ("They said,'private text' today", f"They said,{HIDDEN} today"),
+        ("They said:' private value' today", f"They said:{HIDDEN} today"),
+        (r'They said \"a 6\" pipe" today', ONE),
+        (r'They said \"a 6" pipe" today', ONE),
+        ("They said 'the jobs' limit is low '. Done", f"They said {HIDDEN}. Done"),
+        (
+            'They said "first\n> own"\n\nprivate middle\n> "last"\n\ntoday',
+            f"They said {HIDDEN}\n\ntoday",
+        ),
+        ('Use "metric" with a 6" pipe', f'Use {HIDDEN} with a 6" pipe'),
+        ('They said "use:"\u79c1"" today', ONE),
+        ("They said ''\u79c1'' today", ONE),
         # A wide space is a space.
         ('They said "outer\u3000"inner" tail" today', ONE),
         (
@@ -324,7 +342,17 @@ def lines_run(reason: str) -> int:
 
 @pytest.mark.parametrize(
     "part",
-    ["'as' ", "'a ", "a' ", "'a s' ", "\" ' ", "> 'as' '90s 6\" \\\\\\\"b\\\" \n\n"],
+    [
+        "'",
+        '"',
+        '".',
+        "'as' ",
+        "'a ",
+        "a' ",
+        "'a s' ",
+        "\" ' ",
+        "> 'as' '90s 6\" \\\\\\\"b\\\" \n\n",
+    ],
 )
 def test_the_work_grows_in_step_with_the_marks(part):
     """Twice the marks take twice the work, not four times."""
