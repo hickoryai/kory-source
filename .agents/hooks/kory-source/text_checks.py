@@ -105,8 +105,8 @@ _IN_SCRIPT = re.compile(
 _FILER = re.compile(r"file_ticket(?:\.py)?")
 _FILER_PLACE = "/work-ticket/scripts"
 _FILER_OPTIONS = {
-    *("--team", "--project", "--title", "--description-file", "--parent", "--priority"),
-    "--due-date",
+    *("--team", "--project", "--title-file", "--description-file", "--parent"),
+    *("--priority", "--due-date"),
 }
 # Modules that run the script they are given. Any other, such as py_compile, only reads it.
 _RUNNERS = {"pdb", "cProfile", "profile", "trace", "runpy", "coverage"}
@@ -1807,15 +1807,15 @@ def _file_ticket(run: Run, words: list[str]) -> list[Filed]:
         if name not in _FILER_OPTIONS:
             raise Unreadable(f"`file_ticket.py` has no option {arg!r}")
         given[name] = value if has_value else next(args, "")
-    for name in ("--team", "--project", "--description-file"):
+    for name in ("--team", "--project", "--title-file", "--description-file"):
         if not given.get(name):
             raise Unreadable(f"it has no `{name}`")
-    title, file = given.get("--title"), given["--description-file"]
+    title = run.file(given["--title-file"])
     parent = ticket_id(given.get("--parent"))
     if "--parent" in given and not parent:
         raise Unreadable("its `--parent` is not a ticket key such as ENG-123")
-    text = ticket_text(title, run.file(file))
-    return [(str(title).strip(), text, parent)]
+    text = ticket_text(title, run.file(given["--description-file"]))
+    return [(title.strip(), text, parent)]
 
 
 def _filed(run: Run, command: str) -> list[Filed]:

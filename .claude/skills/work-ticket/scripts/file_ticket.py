@@ -2,7 +2,7 @@
 """File one ticket in Linear, then store the same ticket in Kory Source.
 
     python3 .claude/skills/work-ticket/scripts/file_ticket.py --team <TEAM> \\
-        --project "<project>" --title "<title>" --description-file <file>
+        --project "<project>" --title-file <file> --description-file <file>
 
 Linear goes first, because it assigns the key. It gets an id made from the signed-in
 user and the ticket's team, project, parent, title and text, so the same command never files a
@@ -11,9 +11,9 @@ gives, the ticket gets the new one, in Linear first too.
 If only Kory Source fails, the ticket is filed and the exit code is 0.
 
 It calls Linear through the `linear` CLI and Kory Source through `kory mcp-call`, so it holds
-no key. `kory mcp-call` takes its input only as an argument, which has two limits. Other users
-of the machine can read the ticket's title, text and people in the process list while it runs.
-A ticket too long for one argument waits for the sync.
+no key. Other users of the machine can read the arguments of every command. So the title and
+the text come from files, and both CLIs read the ticket on standard input. A `kory` CLI whose
+`mcp-call` cannot do that refuses the call, and the ticket waits for the sync.
 
 Works on Python 3.9. The shared ticket check reads these options from the command: a new one
 must be added to `text_checks.py` too.
@@ -76,14 +76,8 @@ query WholeIssue($id: ID!) {
 )
 CREATE = (
     """
-mutation FileIssue(
-  $id: String, $teamId: String!, $projectId: String, $assigneeId: String, $title: String,
-  $description: String, $parentId: String, $priority: Int, $dueDate: TimelessDate
-) {
-  issueCreate(input: {
-    id: $id, teamId: $teamId, projectId: $projectId, assigneeId: $assigneeId, title: $title,
-    description: $description, parentId: $parentId, priority: $priority, dueDate: $dueDate
-  }) {
+mutation FileIssue($input: IssueCreateInput!) {
+  issueCreate(input: $input) {
     success
     issue {"""
     + ISSUE
@@ -112,6 +106,10 @@ class Failed(Exception):
     """One of the two trackers did not do what was asked."""
 
 
+class Unavailable(Failed):
+    """Kory Source could not be reached, or ran out of time. A later try can work."""
+
+
 def run(command: list[str], seconds: int, given: str = "") -> dict:
     """The JSON object that ``command`` prints when it reads ``given``."""
     name = command[0]
@@ -131,7 +129,9 @@ def run(command: list[str], seconds: int, given: str = "") -> dict:
         raise Failed(f"`{name}` could not run: {exc.strerror}") from None
     said = " ".join((done.stderr.strip() or done.stdout.strip()).split())[:300]
     if done.returncode:
-        raise Failed(f"`{name}` failed: {said or done.returncode}")
+        # What `kory mcp-call` exits with when the same call can work later.
+        failure = Unavailable if name == "kory" and done.returncode == 3 else Failed
+        raise failure(f"`{name}` failed: {said or done.returncode}")
     try:
         answer = json.loads(done.stdout)
     except ValueError:
@@ -141,15 +141,15 @@ def run(command: list[str], seconds: int, given: str = "") -> dict:
     return answer
 
 
-def linear(query: str, body: str | None = None, **variables: object) -> dict:
+def linear(query: str, fields: dict | None = None, **variables: object) -> dict:
+    """What Linear answers. ``fields`` is the query's ``$input``."""
     command = ["linear", "api", query, "--variables-json", json.dumps(variables)]
     given = ""
-    if body is not None:
+    if fields is not None:
         # On standard input it has no size limit, and no other user can read it. The CLI
-        # decodes what it reads there as JSON if it can, and else trims it. As a JSON string,
-        # any text arrives as it is.
-        command += ["--variable", "description=@-"]
-        given = json.dumps(body)
+        # decodes the JSON that it reads there.
+        command += ["--variable", "input=@-"]
+        given = json.dumps(fields)
     answer = run(command, 60, given)
     if answer.get("errors") or not isinstance(answer.get("data"), dict):
         raise Failed(f"Linear refused the request: {json.dumps(answer.get('errors'))[:300]}")
@@ -174,7 +174,7 @@ def whole(issue: dict) -> dict:
     return found
 
 
-def file_in_linear(args: argparse.Namespace, body: str) -> tuple[dict, bool]:
+def file_in_linear(args: argparse.Namespace, title: str, body: str) -> tuple[dict, bool]:
     """The issue, with at least its key, and whether an earlier run had filed it."""
     context = linear(CONTEXT, team=args.team, project=args.project)
     teams = context["teams"]["nodes"]
@@ -189,7 +189,6 @@ def file_in_linear(args: argparse.Namespace, body: str) -> tuple[dict, bool]:
         parent = (linear(PARENT, id=args.parent).get("issue") or {}).get("id")
         if not parent:
             raise Failed(f"Linear has no ticket {args.parent}")
-    title = args.title.strip()
     viewer = context["viewer"]["id"]
     ticket = json.dumps([viewer, teams[0]["id"], projects[0]["id"], parent, title, body])
     issue_id = str(uuid.UUID(bytes=hashlib.sha256(ticket.encode()).digest()[:16], version=4))
@@ -202,6 +201,7 @@ def file_in_linear(args: argparse.Namespace, body: str) -> tuple[dict, bool]:
         "projectId": projects[0]["id"],
         "assigneeId": viewer,
         "title": title,
+        "description": body,
     }
     if parent:
         fields["parentId"] = parent
@@ -210,7 +210,7 @@ def file_in_linear(args: argparse.Namespace, body: str) -> tuple[dict, bool]:
     if args.due_date:
         fields["dueDate"] = args.due_date
     try:
-        answer = linear(CREATE, body, **fields).get("issueCreate") or {}
+        answer = linear(CREATE, fields).get("issueCreate") or {}
         issue = answer.get("issue") if answer.get("success") else None
         why = "Linear did not return the ticket"
     except Failed as exc:
@@ -238,7 +238,7 @@ def apply_values(issue: dict, args: argparse.Namespace) -> tuple[dict, str]:
         return issue, ""
     key, changed = issue["identifier"], None
     try:
-        answer = linear(UPDATE, id=issue["id"], input=new).get("issueUpdate") or {}
+        answer = linear(UPDATE, new, id=issue["id"]).get("issueUpdate") or {}
         changed = answer.get("issue") if answer.get("success") else None
         why = "Linear did not confirm the change"
     except Failed as exc:
@@ -280,10 +280,9 @@ def store_in_kory_source(issue: dict) -> tuple[bool, str]:
 
     With the values of its copy that are not the ticket's.
     """
-    # The input is an argument: see the limits at the top. On Linux one holds about 128 KB.
-    given = json.dumps({"linear_issue": issue}, ensure_ascii=False)
+    given = json.dumps({"linear_issue": issue})
     # `kory` is also the server's name in the shared `.mcp.json`.
-    answer = run(["kory", "mcp-call", "kory", "put_work", "--args", given], 60)
+    answer = run(["kory", "mcp-call", "kory", "put_work", "--args", "-"], 60, given)
     work = stored(answer, issue["identifier"])
     if not work:
         raise Failed(f"it answered {json.dumps(answer)[:300]}")
@@ -304,7 +303,7 @@ def options() -> argparse.ArgumentParser:
     )
     parser.add_argument("--team", required=True, help="the team's key")
     parser.add_argument("--project", required=True, help="the project's exact name")
-    parser.add_argument("--title", required=True)
+    parser.add_argument("--title-file", required=True, help="a file with only the title")
     parser.add_argument("--description-file", required=True, help="a Markdown file")
     parser.add_argument("--parent", help="the key of the ticket above it")
     parser.add_argument("--priority", type=int, choices=range(5), help="1 is urgent, 4 is low")
@@ -315,20 +314,25 @@ def options() -> argparse.ArgumentParser:
 def main() -> int:
     parser = options()
     args = parser.parse_args()
-    if not args.title.strip():
+    texts = []
+    for name, path in (("title", args.title_file), ("description", args.description_file)):
+        try:
+            # Without ``newline`` Python would change the line endings.
+            with open(path, encoding="utf-8", newline="") as file:
+                texts.append(file.read())
+        except (OSError, ValueError) as exc:
+            parser.error(f"the {name} file cannot be read: {exc}")
+    title, body = texts[0].strip(), texts[1]
+    if not title:
         parser.error("the title is empty")
-    if EPIC.match(args.title):
+    if len(title.splitlines()) > 1:
+        parser.error("the title file must hold one line")
+    if EPIC.match(title):
         parser.error("an epic needs child tickets, and this files only one ticket")
     if args.parent is not None and not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*-[0-9]+", args.parent):
         parser.error("--parent must be a ticket key such as ENG-123")
     try:
-        # Without ``newline`` Python would change the line endings.
-        with open(args.description_file, encoding="utf-8", newline="") as file:
-            body = file.read()
-    except (OSError, ValueError) as exc:
-        parser.error(f"the description file cannot be read: {exc}")
-    try:
-        issue, before = file_in_linear(args, body)
+        issue, before = file_in_linear(args, title, body)
         key, url = issue["identifier"], issue["url"]
     except (Failed, AttributeError, KeyError, TypeError) as exc:
         print(f"Not confirmed as filed: {exc}", file=sys.stderr)
@@ -352,12 +356,17 @@ def main() -> int:
     try:
         same, behind = store_in_kory_source(whole(issue))
     except Failed as exc:
+        again = "Do not file it again."
+        if isinstance(exc, Unavailable):
+            again = "This can pass. The same command tries again and files no second ticket."
         if changed:
             print(f"Kory Source did not confirm the new {changed}: {exc}")
+            if isinstance(exc, Unavailable):
+                print(again)
             print(f"The Linear sync brings {key} level if Kory Source imports its team.")
             return 0
         print(f"{key} is in Linear but not in Kory Source yet: {exc}")
-        print(f"Do not file it again. The Linear sync adds {key} if Kory Source imports its team.")
+        print(f"{again} The Linear sync adds {key} if Kory Source imports its team.")
         return 0
     if same and behind:
         print(f"Kory Source still has the old {behind} of {key}. The Linear sync brings it level.")

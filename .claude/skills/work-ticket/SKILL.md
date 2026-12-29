@@ -21,7 +21,7 @@ CLI. If a host turned Linear off for this session, do not work around it. Say so
   ticket in Kory Source under the same key.
 
   ```bash
-  python3 .claude/skills/work-ticket/scripts/file_ticket.py --team <TEAM> --project "<project>" --title "<title>" --description-file <file>
+  python3 .claude/skills/work-ticket/scripts/file_ticket.py --team <TEAM> --project "<project>" --title-file <file> --description-file <file>
   ```
 
   It also takes `--parent <KEY>`, `--priority <0-4>` and `--due-date <YYYY-MM-DD>`.

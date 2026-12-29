@@ -24,18 +24,14 @@ import json, os, sys
 from pathlib import Path
 state = Path(os.environ["STATE"])
 saved = json.loads(state.read_text())
-query, given = sys.argv[2], json.loads(sys.argv[4])
-assert "Send it." not in " ".join(sys.argv)
-if sys.argv[5:] == ["--variable", "description=@-"]:
-    # As linear CLI 4.3.1 does: JSON when it parses, else the trimmed text.
-    text = sys.stdin.read().strip()
-    try:
-        given["description"] = json.loads(text)
-    except ValueError:
-        given["description"] = text
-    if not isinstance(given["description"], (str, type(None))):
-        sys.exit("description is not a String")
-saved["linear"].append([query, given])
+query, variables = sys.argv[2], json.loads(sys.argv[4])
+saved["argv"].append(sys.argv[1:])
+if sys.argv[5:]:
+    # As linear CLI 4.3.1 does with JSON on standard input.
+    assert sys.argv[5:] == ["--variable", "input=@-"]
+    variables["input"] = json.loads(sys.stdin.read())
+saved["linear"].append([query, variables])
+given = variables["input"] if "issueCreate" in query else variables
 mode = os.environ.get("LINEAR_MODE", "")
 data, code = {}, 0
 if "FilingContext" in query:
@@ -91,14 +87,21 @@ import json, os, sys
 from pathlib import Path
 state = Path(os.environ["STATE"])
 saved = json.loads(state.read_text())
-assert sys.argv[1:5] == ["mcp-call", "kory", "put_work", "--args"]
-given = json.loads(sys.argv[5])
+saved["argv"].append(sys.argv[1:])
+assert sys.argv[1:] == ["mcp-call", "kory", "put_work", "--args", "-"]
+if os.environ.get("KORY_MODE") == "old":
+    # A CLI from before `--args -`. It does not read its input.
+    sys.exit("Error: --args must be one JSON object")
+given = json.loads(sys.stdin.read())
 saved["kory"].append(given)
 state.write_text(json.dumps(saved))
 mode = os.environ.get("KORY_MODE", "")
 if mode == "bytes":
     sys.stdout.buffer.write(b"\xff\xfe")
     sys.exit(0)
+if mode == "late":
+    print("kory mcp-call: --args -: timed out after 20000 ms before the call", file=sys.stderr)
+    sys.exit(3)
 if mode == "down":
     sys.exit("connection refused")
 issue = given["linear_issue"]
@@ -120,15 +123,18 @@ print(json.dumps({"content": [{"type": "text", "text": text}], "isError": mode =
 class Box:
     def __init__(self, tmp: Path) -> None:
         self.bin, self.state, self.body = tmp / "bin", tmp / "state.json", tmp / "body.md"
+        self.title = tmp / "title.txt"
         self.bin.mkdir()
-        self.state.write_text(json.dumps({"issues": {}, "linear": [], "kory": [], "mark": 0}))
+        empty = {"issues": {}, "linear": [], "kory": [], "argv": [], "mark": 0}
+        self.state.write_text(json.dumps(empty))
         self.body.write_text("Send it.\n\n`$HOME` stays.\n")
         for name, code in (("linear", LINEAR), ("kory", KORY)):
             (self.bin / name).write_text(f"#!{sys.executable}\n{code}")
             (self.bin / name).chmod(0o755)
 
     def file(self, *more: str, title: str = "Add the report", **env: str):
-        words = ["--team", "ENG", "--project", "Reports", "--title", title]
+        self.title.write_text(title, encoding="utf-8")
+        words = ["--team", "ENG", "--project", "Reports", "--title-file", str(self.title)]
         words += ["--description-file", str(self.body), *more]
         return subprocess.run(
             [sys.executable, str(SCRIPT), *words],
@@ -160,7 +166,7 @@ def test_it_files_in_linear_and_then_stores_the_same_ticket(box):
     [issue] = box.saved["issues"].values()
     assert issue["description"] == box.body.read_text()
     assert box.saved["kory"] == [{"linear_issue": issue}]
-    fields = box.saved["linear"][-1][1]
+    fields = box.saved["linear"][-1][1]["input"]
     assert (fields["parentId"], fields["assigneeId"], fields["projectId"]) == (
         "uuid-ENG-9",
         "u1",
@@ -169,7 +175,7 @@ def test_it_files_in_linear_and_then_stores_the_same_ticket(box):
     assert (fields["priority"], fields["dueDate"]) == (2, "2027-01-15")
 
 
-@pytest.mark.parametrize("mode", ["down", "error", "flag", "bytes", "no source"])
+@pytest.mark.parametrize("mode", ["down", "error", "flag", "bytes", "no source", "old"])
 def test_a_failed_second_write_names_the_ticket_and_a_rerun_files_no_other(box, mode):
     done = box.file(KORY_MODE=mode)
     assert done.returncode == 0, done.stderr
@@ -191,20 +197,58 @@ def test_it_says_when_kory_source_kept_other_work(box):
 def test_each_user_files_their_own_ticket(box):
     for viewer, key in (("u1", "ENG-1"), ("u2", "ENG-2")):
         assert f"Filed {key} " in box.file(VIEWER=viewer).stdout
-        assert box.saved["linear"][-1][1]["assigneeId"] == viewer
+        assert box.saved["linear"][-1][1]["input"]["assigneeId"] == viewer
     for viewer, key in (("u1", "ENG-1"), ("u2", "ENG-2")):
         assert f"Already filed {key} " in box.file(VIEWER=viewer).stdout
     assert len(box.saved["issues"]) == 2
 
 
-def test_a_ticket_too_long_for_an_argument_is_filed_whole(box):
+def test_no_process_argument_holds_the_ticket(box):
+    """Other users of the machine can read the arguments of every process."""
+    box.file("--priority", "2", title="Add the report\n")
+    again = box.file("--priority", "1")
+    assert "ENG-1 has the new priority" in again.stdout, again.stderr
+    [issue] = box.saved["issues"].values()
+    assert issue["title"] == "Add the report" and len(box.saved["kory"]) == 2
+    given = json.dumps(box.saved["argv"])
+    assert "issueCreate" in given and "issueUpdate" in given and "put_work" in given
+    for private in ("Add the report", "Send it.", '\\"priority\\":'):
+        assert private not in given
+
+
+def test_a_temporary_failure_says_that_the_same_command_can_try_again(box):
+    done = box.file(KORY_MODE="late")
+    assert done.returncode == 0 and "Filed ENG-1 " in done.stdout, done.stderr
+    assert "not in Kory Source yet" in done.stdout and "timed out after 20000 ms" in done.stdout
+    assert "The same command tries again and files no second ticket." in done.stdout
+    assert "Do not file it again" not in done.stdout
+    changed = box.file("--priority", "1", KORY_MODE="late")
+    assert changed.returncode == 0 and "did not confirm the new priority" in changed.stdout
+    assert "The same command tries again" in changed.stdout
+    assert "ENG-1 is in Kory Source too." in box.file("--priority", "1").stdout
+    assert len(box.saved["issues"]) == 1
+
+
+def test_a_title_that_is_not_one_line_files_nothing(box):
+    for title, why in (("", "is empty"), (" \n", "is empty"), ("One\nTwo", "one line")):
+        done = box.file(title=title)
+        assert done.returncode == 2 and why in done.stderr
+    box.title.unlink()
+    words = ["--team", "ENG", "--project", "Reports", "--title-file", str(box.title)]
+    words += ["--description-file", str(box.body)]
+    done = subprocess.run([sys.executable, str(SCRIPT), *words], capture_output=True, text=True)
+    assert done.returncode == 2 and "the title file cannot be read" in done.stderr
+    assert box.saved["linear"] == []
+
+
+def test_a_ticket_too_long_for_an_argument_is_stored_whole_in_both(box):
     box.body.write_text("Send it. " * 40_000 + "é", encoding="utf-8")
     done = box.file()
     assert done.returncode == 0 and "Filed ENG-1 " in done.stdout, done.stderr
     [issue] = box.saved["issues"].values()
     assert issue["description"] == box.body.read_text(encoding="utf-8")
-    if sys.platform == "linux":
-        assert "Do not file it again" in done.stdout
+    assert "ENG-1 is in Kory Source too." in done.stdout
+    assert box.saved["kory"] == [{"linear_issue": issue}]
 
 
 @pytest.mark.parametrize(
@@ -380,7 +424,7 @@ def test_an_epic_is_refused_because_it_would_have_no_children(box):
 def test_an_unknown_project_or_option_files_nothing(box):
     assert "no project named Other" in box.file("--project", "Other").stderr
     parents = (["--parent", "a1b2-uuid"], ["--parent", ""])
-    for words in (["--titl", "x"], ["--label", "x"], ["extra"], *parents):
+    for words in (["--title", "x"], ["--label", "x"], ["extra"], *parents):
         assert box.file(*words).returncode == 2
     assert box.saved["issues"] == {}
 

@@ -219,8 +219,9 @@ def claude(installed, tmp_path):  # noqa: F811
 
 def filing_calls(agent: Agent) -> dict[str, dict]:
     """The same ticket, sent every way the hook covers."""
-    body = agent.home / "body.md"
+    body, title = agent.home / "body.md", agent.home / "title.txt"
     body.write_text(BODY)
+    title.write_text(TITLE + "\n")
     child = {"title": TITLE, "body": BODY}
     query = 'mutation($d: String) { issueCreate(input: {teamId: "t", title: "%s", description: $d}) { success } }'
     names = json.dumps({"d": BODY})
@@ -229,13 +230,13 @@ def filing_calls(agent: Agent) -> dict[str, dict]:
         "single": agent.post(child),
         "cli": agent.shell(f"linear issue create --title '{TITLE}' --description-file {body}"),
         "script": agent.shell(
-            f"python3 {FILER} --team ENG --project P --title '{TITLE}' --description-file {body}"
+            f"python3 {FILER} --team ENG --project P --title-file {title} --description-file {body}"
         ),
         "debugged": agent.shell(
-            f"python3 -m pdb -c continue {FILER} --team ENG --project P --title '{TITLE}' --description-file {body}"
+            f"python3 -m pdb -c continue {FILER} --team ENG --project P --title-file {title} --description-file {body}"
         ),
         "script itself": agent.shell(
-            f"X=1 ./{FILER} --title='{TITLE}' --description-file={body} --team ENG --project P"
+            f"X=1 ./{FILER} --title-file={title} --description-file={body} --team ENG --project P"
         ),
         "short": agent.shell(f"linear issue create -t '{TITLE}' -d '{BODY}' --team ENG"),
         "nested": agent.shell(
@@ -579,8 +580,9 @@ def test_a_check_counts_only_for_the_ticket_it_named(reader):
     child = {"title": TITLE, "body": BODY}
     query = 'mutation { issueCreate(input: {title: "T", description: "B", parentId: "%s"}) { id } }'
 
-    body = reader.home / "body.md"
+    body, title = reader.home / "body.md", reader.home / "title.txt"
     body.write_text(BODY)
+    title.write_text(TITLE)
 
     def calls(parent: str) -> list[dict]:
         text = f"linear issue create -t '{TITLE}' -d '{BODY}'"
@@ -598,7 +600,7 @@ def test_a_check_counts_only_for_the_ticket_it_named(reader):
     for call in calls("ENG-2"):
         assert reader.flagged(call), call
     # The script takes only a key, so its parent is always known.
-    script = f"python3 {FILER} --team ENG --project P --title '{TITLE}' --description-file {body} --parent"
+    script = f"python3 {FILER} --team ENG --project P --title-file {title} --description-file {body} --parent"
     assert reader.flagged(reader.shell(f"{script} eng-1")) is None
     assert reader.flagged(reader.shell(f"{script} ENG-2"))
     # The names of the ticket differ in case, or the request has only Linear's own id for it.
@@ -1304,22 +1306,22 @@ def test_a_preview_link_is_read(claude, monkeypatch, installed):  # noqa: F811
         'linear issue create --title "$T"',
         "linear issue create",
         "linear issue create --title T --description-file missing.md",
-        f"python3 {FILER} --team ENG --project P --title T",
+        f"python3 {FILER} --team ENG --project P --title-file request.json",
         f"python3 {FILER} --team ENG --project P --description-file request.json",
-        f'python3 {FILER} --team ENG --project P --title "$T" --description-file request.json',
-        f"python3 {FILER} --team ENG --project P --title T --description-file missing.md",
+        f'python3 {FILER} --team ENG --project P --title-file "$T" --description-file request.json',
+        f"python3 {FILER} --team ENG --project P --title-file request.json --description-file missing.md",
         f"python3 {FILER} --team ENG --project P --titl T --description-file request.json",
-        f"python3 {FILER} --project P --title T --description-file request.json",
-        f"python3 {FILER} --team ENG --title T --description-file request.json",
-        f"python3 make.py; python3 {FILER} --team ENG --project P --title T --description-file request.json",
-        f"uv run python -I {FILER} --team ENG --project P --title T",
-        f"uv run --with x python3 -W ignore {FILER} --team ENG --project P --title T",
-        f"python3 -m pdb {FILER} --team ENG --project P --title T",
-        f"python3 -m pdb -c continue {FILER} --team ENG --project P --title T",
-        f"python3 -m pdb -c help {FILER} --team ENG --project P --title T --description-file request.json",
-        f"python3 -m pdb --command=help {FILER} --team ENG --project P --title T --description-file request.json",
-        f"python3 {FILER} --team ENG --project P --title T --description-file request.json --parent 0b1c2d3e-0000-4000-8000-000000000000",
-        f"python3 {FILER} --team ENG --project P --title T --description-file request.json --parent=",
+        f"python3 {FILER} --project P --title-file request.json --description-file request.json",
+        f"python3 {FILER} --team ENG --title-file request.json --description-file request.json",
+        f"python3 make.py; python3 {FILER} --team ENG --project P --title-file request.json --description-file request.json",
+        f"uv run python -I {FILER} --team ENG --project P --title-file request.json",
+        f"uv run --with x python3 -W ignore {FILER} --team ENG --project P --title-file request.json",
+        f"python3 -m pdb {FILER} --team ENG --project P --title-file request.json",
+        f"python3 -m pdb -c continue {FILER} --team ENG --project P --title-file request.json",
+        f"python3 -m pdb -c help {FILER} --team ENG --project P --title-file request.json --description-file request.json",
+        f"python3 -m pdb --command=help {FILER} --team ENG --project P --title-file request.json --description-file request.json",
+        f"python3 {FILER} --team ENG --project P --title-file request.json --description-file request.json --parent 0b1c2d3e-0000-4000-8000-000000000000",
+        f"python3 {FILER} --team ENG --project P --title-file request.json --description-file request.json --parent=",
         "cd .claude/skills/work-ticket/scripts && python3 -m file_ticket --title T",
         f"python3 -c \"import subprocess; subprocess.run(['{FILER}', '--title', 'T'])\"",
         "python3 - <<'E'\nimport file_ticket\nfile_ticket.main()\nE",
