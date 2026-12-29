@@ -351,11 +351,30 @@ def test_a_plan_finding_still_refuses_without_asking_the_relay(claude, filing_re
     assert calls == []
 
 
-def test_a_cli_ticket_finding_asks_the_relay(claude, filing_relay):
+def test_a_requested_ticket_reports_each_distinct_ruling(claude, filing_relay):
     calls, _ = filing_relay
+    findings = [finding("reverses", f"Clause {index}") for index in range(10)]
+    findings.append(finding("reverses", BODY) | {"decision_id": "dec_abcdef012345"})
+    claude.check(TICKET, checked(contradictions=findings))
+    call = claude.post({"title": TITLE, "body": BODY, "citation": "owner"})
+    assert claude.denied(call) is None
+    [(_, _, sent)] = calls
+    [reported] = sent["findings"]
+    assert reported.count("dec_0123456789ab") == 1
+    assert "dec_abcdef012345" in reported
+
+
+@pytest.mark.parametrize("status", [200, None, 503])
+def test_a_cli_ticket_finding_asks_the_relay(claude, filing_relay, status):
+    calls, relay = filing_relay
+    relay.status = status
     claude.flag(TICKET)
     call = claude.shell(f"linear issue create -t {shlex.quote(TITLE)} -d {shlex.quote(BODY)}")
-    assert claude.denied(call) is None
+    refusal = claude.denied(call)
+    if status == 200:
+        assert refusal is None
+    else:
+        assert "found a problem" in refusal
     [(_, _, sent)] = calls
     assert sent["request"] is None and sent["cli"] is True
     assert "dec_0123456789ab" in sent["findings"][0]

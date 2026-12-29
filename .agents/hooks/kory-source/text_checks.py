@@ -1831,9 +1831,7 @@ def _refusal(action: str, findings: list[tuple[str, str, dict]]) -> str:
 
 
 def _filing_finding(name: str, check: dict) -> str:
-    decisions = ", ".join(
-        dict.fromkeys(row[1] for row in check.get("found", [])[:_FINDINGS] if row[1])
-    )
+    decisions = ", ".join(dict.fromkeys(row[1] for row in check.get("found", []) if row[1]))
     if decisions:
         return f"Kory Source text check flagged {decisions} for {name}."
     where = " in another session" if check.get("other_session") else ""
@@ -1851,10 +1849,12 @@ def _relay_address() -> tuple[int, str] | None:
 def _relay_allows_filing(
     address: tuple[int, str], request: dict | None, findings: list[str], deadline: float
 ) -> bool:
-    """The relay records findings for requested work. On outage it checks the filing itself."""
+    """The relay records findings for requested work and can check its own filing route later."""
+    # A Linear CLI command goes straight to Linear, so it needs a positive reply now.
+    defer = request is not None
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        return True
+        return defer
     port, session = address
     relay = HTTPConnection("127.0.0.1", port, timeout=remaining)
     try:
@@ -1866,11 +1866,11 @@ def _relay_allows_filing(
         )
         with relay.getresponse() as response:
             if response.status != 200:
-                return response.status >= 500
+                return defer and response.status >= 500
             reply = json.loads(response.read(4096))
             return isinstance(reply, dict) and reply.get("requested") is True
     except (OSError, HTTPException):
-        return True
+        return defer
     except (ValueError, RecursionError):
         return False
     finally:
