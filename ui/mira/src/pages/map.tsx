@@ -104,26 +104,32 @@ function Square({ swatch, said, dim, size = 17 }: { swatch: Swatch; said: boolea
   )
 }
 
+type PageView = "map" | "zoom"
+/** The view a bare page address opens. */
+const DEFAULT_VIEW = "map" as PageView
 // A link that carries one of these was made for the Map view.
 const MAP_PARAMS = ["map", "view", "by", "lens", "brand", "q", "role", "job", "panel", "open"]
 
-/** The page holds two views: the zoomable Processes view, and the Map. */
+/** The page holds two views: the Map, and the zoomable Processes view. */
 export function MapPage() {
   const [params, setParams] = useSearchParams()
   const show = params.get("show")
-  const map = show === "map" || (show !== "zoom" && MAP_PARAMS.some((k) => params.has(k)))
-  // Pin the view, so clearing the Map's last filter does not leave it.
+  const view: PageView =
+    show === "map" || show === "zoom" ? show : MAP_PARAMS.some((k) => params.has(k)) ? "map" : DEFAULT_VIEW
+  const map = view === "map"
+  // When a bare address would not open the Map, pin it, so clearing the Map's
+  // last filter does not leave it.
   useEffect(() => {
-    if (!map || show === "map") return
+    if (!map || show === "map" || DEFAULT_VIEW === "map") return
     setParams((prev) => new URLSearchParams([...prev, ["show", "map"]]), { replace: true })
   }, [map, show, setParams])
   const viewSwitch = (
     <Segmented
       label="Page View"
-      value={map ? "map" : "zoom"}
-      options={[["zoom", "Zoom"], ["map", "Map"]]}
+      value={view}
+      options={[["map", "Map"], ["zoom", "Zoom"]]}
       onChange={(v) => {
-        if ((v === "map") !== map) setParams(v === "map" ? { show: "map" } : {})
+        if (v !== view) setParams(v === DEFAULT_VIEW ? {} : { show: v })
       }}
     />
   )

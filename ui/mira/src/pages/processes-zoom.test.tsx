@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
-import { MemoryRouter } from "react-router"
+import { MemoryRouter, useLocation } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { makePose } from "@/components/plan-zoom/layout"
@@ -109,7 +109,7 @@ const WORK = {
   decisions: [{ id: "dec_example", title: "Buy rye from one mill" }],
 } as unknown as WorkView
 
-async function mount(url = "/map") {
+async function mount(url = "/map?show=zoom") {
   vi.spyOn(planGraphApi, "graph").mockResolvedValue(DATA)
   vi.spyOn(registryApi, "work").mockResolvedValue(WORK)
   const view = render(<MemoryRouter initialEntries={[url]}><MapPage /></MemoryRouter>)
@@ -132,15 +132,31 @@ describe("the Processes view", () => {
     vi.unstubAllGlobals()
   })
 
-  it("is the page's first view, with the Map one switch away", async () => {
+  it("is not what a bare page address opens: that stays the Map", async () => {
     vi.spyOn(processMapApi, "list").mockResolvedValue([])
-    await mount()
+    const graph = vi.spyOn(planGraphApi, "graph")
+    render(<MemoryRouter initialEntries={["/map"]}><MapPage /></MemoryRouter>)
+    expect(await screen.findByText("No map imported yet")).toBeTruthy()
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Map")
+    expect(screen.getByRole("button", { name: "Map" }).getAttribute("aria-pressed")).toBe("true")
+    expect(screen.queryByRole("application")).toBeNull()
+    expect(graph).not.toHaveBeenCalled()
+  })
+
+  it("opens from show=zoom, and the switch keeps the view in the address", async () => {
+    vi.spyOn(processMapApi, "list").mockResolvedValue([])
+    const Address = () => <output data-testid="address">{useLocation().search}</output>
+    vi.spyOn(planGraphApi, "graph").mockResolvedValue(DATA)
+    render(<MemoryRouter initialEntries={["/map?show=zoom"]}><MapPage /><Address /></MemoryRouter>)
+    expect(await screen.findByRole("application")).toBeTruthy()
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Processes")
     expect(document.title).toBe("Processes · Kory Source")
     fireEvent.click(screen.getByRole("button", { name: "Map" }))
     expect(await screen.findByText("No map imported yet")).toBeTruthy()
+    expect(screen.getByTestId("address").textContent).toBe("")
     fireEvent.click(screen.getByRole("button", { name: "Zoom" }))
     expect(await screen.findByRole("application")).toBeTruthy()
+    expect(screen.getByTestId("address").textContent).toBe("?show=zoom")
   })
 
   it("zooms through every level to a ticket with the keyboard, and back out", async () => {
@@ -216,7 +232,7 @@ describe("the Processes view", () => {
 
   it("says so when there is no map", async () => {
     vi.spyOn(planGraphApi, "graph").mockResolvedValue({ ...DATA, maps: [] })
-    render(<MemoryRouter><MapPage /></MemoryRouter>)
+    render(<MemoryRouter initialEntries={["/map?show=zoom"]}><MapPage /></MemoryRouter>)
     expect(await screen.findByText("No map imported yet")).toBeTruthy()
   })
 })
