@@ -53,6 +53,10 @@ def find(
     rows = _tied(reg, obj, fields, access)
     if _made_one(reg, rows, people):
         return None
+    # Before the word search, which an author of the named files does not need.
+    named = _authors(reg, paths) if paths else frozenset()
+    if named & people:
+        return None
     near: list[dict] = []
     if (free := MAX_CANDIDATES - len(rows)) > 0:
         # The slow part on a large registry, so only once the tied decisions leave room.
@@ -61,10 +65,10 @@ def find(
     area = rows or near
     if not area or (not rows and _made_one(reg, near, people)):
         return None
-    paths = paths or _anchor_paths(reg, area[:MAX_CANDIDATES])
-    named = listed(reg.db, paths) | _frequent(reg, paths)
-    if named & people:
-        return None
+    if not paths:
+        named = _authors(reg, _anchor_paths(reg, area[:MAX_CANDIDATES]))
+        if named & people:
+            return None
     compared, owners = [], {}
     for row in [*rows[:MAX_CANDIDATES], *near][:MAX_CANDIDATES]:
         made_by = reg.decision_owners(row)
@@ -74,6 +78,10 @@ def find(
     if not compared or not (named or any(owners.values()) or _anyone(reg, rows)):
         return None
     return Area(compared, owners)
+
+
+def _authors(reg: Registry, paths: list[Path]) -> frozenset[str]:
+    return listed(reg.db, paths) | _frequent(reg, paths)
 
 
 def _anyone(reg: Registry, rows: list[dict]) -> bool:

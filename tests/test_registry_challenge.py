@@ -808,6 +808,22 @@ def test_a_listed_owner_is_an_author(reg, client, rules, source):
     assert save(client, KIM)["challenge"] == "compare"
 
 
+def test_an_author_of_the_named_files_is_known_without_a_word_search(reg, monkeypatch):
+    owners = [{"path": AREA, "person": SAM}]
+    area_authors.set_owners(reg, rp.operator(), "page", REPO, owners, "importer")
+
+    def ranked(*_):
+        raise AssertionError("the words are not needed")
+
+    monkeypatch.setattr(Registry, "_human_word_candidates", ranked)
+    fields, actor = {"title": CHANGE, "anchors": [{"path": AREA}]}, agent_of(SAM)
+    obj, _, _ = reg.draft({**fields, "repo": REPO, "session": "s", "branch": "b"}, actor)
+    access = context_for_actor(actor)
+    assert area_authors.find(reg, obj, fields, frozenset({SAM}), access) is None
+    with pytest.raises(AssertionError):
+        area_authors.find(reg, obj, fields, frozenset({ALEX}), access)
+
+
 def test_owner_lists_replace_and_never_empty(reg, client):
     args = {
         "source": "page",

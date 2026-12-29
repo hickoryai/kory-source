@@ -1010,7 +1010,7 @@ def test_a_personal_check_that_skipped_its_screen_is_not_saved_as_done(
     monkeypatch.setattr(service, "judges_on_workstation", lambda _judge: elsewhere)
     monkeypatch.setattr(service, "_wake_recheck", lambda: None)
     monkeypatch.setattr(service.jev, "key", lambda: "example")
-    monkeypatch.setattr(reg, "_lexical_conflict_candidates", lambda *_a: ([], 0, None))
+    monkeypatch.setattr(service.Registry, "_lexical_conflict_candidates", lambda *_a: ([], 0, None))
     waiting = reg._recheck_waiting()
     obj = put(reg, TITLE, scope="personal")
     saved = (obj["conflict_check"], reg.conflict_check_reason(obj["id"]))

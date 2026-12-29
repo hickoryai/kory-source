@@ -402,6 +402,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A check whose citations were already judged can finish.** `complete_text_decision_check`
   refused every answer with `invalid or missing argument 'sentences'` when an earlier check
   of the same text had its citations on record.
+- **A save's conflict check no longer holds up or silences other saves.** After a save, the
+  look for conflicting decisions read on the one connection that all writes share, and so did
+  the background check. Other saves and agent session renewals waited for it, and a save that
+  started meanwhile skipped its area check without a log line. Both now read on pooled
+  connections, and only a thread's own snapshot read stops it from writing. With a seat judge
+  and Jev on, the save no longer looks at all: its answer was always `pending`, and the
+  background check looks again anyway. Limits, rules, candidates and answers stay the same.
+  More area checks run, so people may be asked about a change to another author's area more
+  often. See `docs/decision-provenance.md`.
 - **The shared command guard keeps both outcomes of a redirect that can fail.** The shell
   does not run a `break`, a `continue` or a whole `{ }`, `if` or loop block when its
   redirect fails, and the commands after it do run. The guard now reads them too. It also
