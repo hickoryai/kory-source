@@ -839,15 +839,35 @@ def test_warnings_get_one_fix_cycle_for_the_whole_pull_request():
     assert "a gate Warning while the PR's one cycle is unused" in finalize
     assert "A cycle used on the draft does not start again on the ready PR" in finalize
     # A round with only reportable Warnings goes past the push and the re-review request.
-    assert "such Warnings are the only findings left, skip steps 4 and 5" in finalize
+    assert "only reportable Warnings remain, skip steps 4 and 5" in finalize
     ship_page = " ".join((SHIP / "SKILL.md").read_text().split())
     assert "only such Warnings has no push and no re-review request" in ship_page
     assert "can join a push that a Blocker or a failed required check needs" in ship_page
-    # A verdict can hold both. The Blocker comes first, and the ack is for Warnings alone.
-    for page in (SHIP / "SKILL.md", SHIP / "references/ci-wait.md"):
-        text = " ".join(page.read_text().split())
-        assert "Fix every Blocker first" in text, page
-        assert "When it is used and the verdict has only Warnings, note them" in text, page
+
+
+def test_finalize_advances_a_draft_with_only_reportable_warnings():
+    page = (SKILLS / "finalize-pr/SKILL.md").read_text()
+    step = " ".join(
+        page.split("2. **Sort the findings.**")[1].split("3. **When a finding")[0].split()
+    )
+    assert "only reportable Warnings remain, skip steps 4 and 5" in step
+    assert "Go to section 5 when the Kory gate holds on this exact head" in step
+    assert "If the gate is still pending, do step 6" in step
+    assert "Pass the verdict's `ack=` only if the waiter supplied it" in step
+
+
+@pytest.mark.parametrize(
+    ("page", "verdict"),
+    [(SHIP / "SKILL.md", "`kory`"), (SHIP / "references/ci-wait.md", "`FEEDBACK kory …`")],
+)
+def test_warning_verdict_guidance_batches_fixes_and_acks_handled_warnings(page, verdict):
+    row = next(line for line in page.read_text().splitlines() if line.startswith(f"| {verdict} |"))
+    assert "Collect all Warnings before the push" in row
+    assert "Fix every Blocker first and batch the fixes with any failed required checks" in row
+    assert "a push that fixes Warnings" in row
+    assert "later opinion-only rule" in row
+    assert "If a Warning-only verdict is handled without a push" in row
+    assert "restart with the verdict's `ack=` if supplied, even if the cycle is unused" in row
 
 
 def test_only_people_of_the_repository_can_answer_a_finding(ship):

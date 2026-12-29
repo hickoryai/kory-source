@@ -177,8 +177,8 @@ something to read.
 
 | Verdict | Do |
 | --- | --- |
-| `kory` | Fix every Blocker first, push and request the re-review. Warnings get one fix cycle for the whole PR. When it is used and the verdict has only Warnings, note them for the report and start the waiter again with the verdict's `ack=`. |
-| `ci-failure` | Fix and push. |
+| `kory` | Collect all Warnings before the push. Fix every Blocker first and batch the fixes with any failed required checks. Warnings get one fix cycle for the whole PR. Use it for a push that fixes Warnings, subject to the later opinion-only rule. After a push, request the re-review and restart without an ack. If a Warning-only verdict is handled without a push, report the remaining Warnings and restart with the verdict's `ack=` if supplied, even if the cycle is unused. That leaves the unused cycle available. |
+| `ci-failure` | Fix the failed required checks. When `also=kory` is present, handle the review findings in the same batch. Collect Warnings before pushing once. |
 | `waiting-for-kory` | Request the review. Post one comment for that head. Start the waiter again. |
 | `outage-draft` | Mark the PR ready. Start the waiter again. |
 | `sha-changed` | Read the new head, then start again. |

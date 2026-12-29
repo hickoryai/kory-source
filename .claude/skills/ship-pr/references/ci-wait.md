@@ -44,9 +44,10 @@ path itself:
 ### Budget and ack
 
 The default budget is 30 minutes. A number as the second argument changes it:
-`<pr> 540 <ack>`. When a verdict names more than one event, read all of them. The next
-start passes the verdict's `ack=`, so the same Warning does not wake you again. A
-Blocker still does. Leave the ack out after a new push.
+`<pr> 540 <ack>`. When a verdict names more than one event, read all of them. When you
+restart on the same head after handling the events, pass the verdict's `ack=` if it
+supplied one, so the same Warning does not wake you again. A Blocker still does. Leave
+the ack out after a new push.
 
 ## The verdict line
 
@@ -55,8 +56,8 @@ says why on stderr. `complete` does not mean "no findings".
 
 | Verdict | Meaning | Do |
 | --- | --- | --- |
-| `FEEDBACK kory …` | A Blocker on this head, also from an incomplete review, or a Warning newer than the ack | Fix every Blocker first and push. Warnings get one fix cycle for the whole PR ([gate reference](kory-source-gate.md#one-warning-cycle)). When it is used and the verdict has only Warnings, note them for the report and start again with the verdict's `ack=` |
-| `FEEDBACK ci-failure …` | A required check failed. `also=kory` means the same poll has review findings | Fix both in one push |
+| `FEEDBACK kory …` | A Blocker on this head, also from an incomplete review, or a Warning newer than the ack | Collect all Warnings before the push. Fix every Blocker first and batch the fixes with any failed required checks. Warnings get [one fix cycle for the whole PR](kory-source-gate.md#one-warning-cycle). Use it for a push that fixes Warnings, subject to the [later opinion-only rule](kory-source-gate.md#opinion-only-rounds). If a Warning-only verdict is handled without a push, report the remaining Warnings and restart with the verdict's `ack=` if supplied, even if the cycle is unused. That leaves the unused cycle available. |
+| `FEEDBACK ci-failure …` | A required check failed. `also=kory` means the same poll has review findings | Collect Warnings and batch the review fixes with required check fixes in one push |
 | `FEEDBACK complete … head=<sha> bar=kory` | Required CI passed and this head meets the review bar | Read the findings of that sha again. Pin the merge to it |
 | `FEEDBACK complete … bar=outage-waiver` | Required CI passed, the outage was confirmed, and the PR comment that records the skip is posted | Read findings with `--outage --report`. Pin the merge to that sha. The `outage waiver` line on stderr names the basis. For `basis=declared`, check the declaration again right before the merge ([gate reference](kory-source-gate.md)) |
 | `FEEDBACK outage-draft …` | A confirmed outage on a draft | Mark it ready and start with `--ship` again |
