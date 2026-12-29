@@ -444,8 +444,8 @@ async def test_a_stop_while_an_answer_is_marked_does_not_lose_it(store, monkeypa
     marking, release = threading.Event(), threading.Event()
     mark = getattr(store, write)
 
-    def slow_mark(*args: Any) -> None:
-        mark(*args)
+    def slow_mark(*args: Any, **kwargs: Any) -> None:
+        mark(*args, **kwargs)
         marking.set()
         assert release.wait(10)
 
@@ -571,7 +571,10 @@ async def test_the_session_of_a_dropped_call_is_closed(store, monkeypatch) -> No
     assert sorted(seat.closed) == sorted([work.conversation_id, again.conversation_id])
 
 
-async def test_a_taken_over_session_uses_the_transcripts_one_reopen(store, monkeypatch) -> None:
+async def test_a_taken_over_session_uses_the_transcripts_one_reopen(
+    store, monkeypatch, caplog
+) -> None:
+    caplog.set_level(logging.INFO, logger=runner.__name__)
     job = _running(store)
     seat = _Worker(store)
     async with _running_review(store, job, monkeypatch, _with_lookups) as first:
@@ -596,3 +599,94 @@ async def test_a_taken_over_session_uses_the_transcripts_one_reopen(store, monke
         assert seat.answer(whole, json.dumps({"tool": "submit_review", "arguments": REVIEW}))
         await seat.serve_closes(third.task)
     assert store.get(job.id).state == "posted"
+    # The second run took one call over, sent it again whole, and asked the next one.
+    assert "reused=1 asked=2 taken_over=1 asked_again=0" in caplog.text
+
+
+def _hand_over(store: AutoReviewStore, request_id: str, lease_owner: str = "worker-c") -> None:
+    with store._cursor() as cur:
+        cur.execute(
+            "UPDATE auto_review_requests SET lease_owner = ? WHERE id = ?",
+            (lease_owner, request_id),
+        )
+
+
+@pytest.mark.parametrize("write", ["keep_answer", "set_open_key"])
+async def test_a_run_that_lost_its_lease_leaves_the_answer_to_the_next_run(
+    store, monkeypatch, write
+) -> None:
+    """The lease moves after the answer was delivered, before the old run marks it."""
+
+    async def review(llm: KoryProvider, _pr: Any) -> ReviewResult:
+        ask = llm.review if write == "keep_answer" else llm.complete
+        return ReviewResult(summary=json.loads(await ask(_ask("one")))["summary"])
+
+    job = _running(store)
+    seat = _Worker(store)
+    mark = getattr(store, write)
+
+    def late_mark(*args: Any, **kwargs: Any) -> None:
+        _hand_over(store, job.id)
+        mark(*args, **kwargs)
+
+    monkeypatch.setattr(store, write, late_mark)
+    old = asyncio.create_task(_run(store, job, monkeypatch, review))
+    work = await seat.take()
+    assert seat.answer(work)
+    async with asyncio.timeout(10):
+        await old
+    monkeypatch.setattr(store, write, mark)
+    [call], lost = store.open_calls(job.id)
+    assert (call[1], lost) == (work.id, [])
+    assert store.kept_answers(job.id) == []
+    await _run(store, store.get(job.id), monkeypatch, review)
+    assert store.get(job.id).state == "posted"
+    assert [call.id for call in _calls(store, job.id)] == [work.id]
+
+
+async def test_an_interrupted_old_run_does_not_reopen_a_saved_answer(store) -> None:
+    job = _running(store)
+    work_id = store.create_work(
+        job.id, prompt="p", model="auto", timeout_seconds=60, open_key="question"
+    )
+    assert store.claim_work("seat").id == work_id
+    assert store.answer_work(work_id, text=ANSWER, actual_model=CLAUDE, worker="seat")
+    _hand_over(store, job.id)
+    store.keep_answer(work_id, "saved", "worker-c")
+    store.set_open_key(work_id, "question", job.lease_owner)
+    assert store.open_calls(job.id) == ([], [])
+    # Nor when the next run waits in the queue again.
+    assert store.requeue_unposted(job.id)
+    store.set_open_key(work_id, "question", job.lease_owner)
+    assert store.open_calls(job.id) == ([], [])
+    assert len(store.kept_answers(job.id)) == 1
+
+
+async def test_a_dropped_call_with_an_answer_is_not_taken_over_later(store, monkeypatch) -> None:
+    job = _running(store)
+    seat = _Worker(store)
+    async with _running_review(store, job, monkeypatch, _with_lookups) as first:
+        work = await seat.take()
+        await first.stop()
+    assert seat.answer(work, _lookup("a.py"))
+
+    async def changed(_llm: KoryProvider, _pr: Any) -> ReviewResult:
+        return ReviewResult(summary="reviewed")
+
+    async with _running_review(store, _again(store, job.id), monkeypatch, changed) as second:
+        ended = asyncio.create_task(seat.take())
+        async with asyncio.timeout(10):
+            await second.task
+        ended.cancel()
+    assert seat.closed == [work.conversation_id]
+    assert store.open_calls(job.id) == ([], [])
+
+
+async def test_a_run_that_lost_its_lease_closes_no_session(store) -> None:
+    """The next run may use the session of an answer the old run had not marked."""
+    job = _running(store)
+    send = runner.seat_transport(store, job.id, job.lease_owner)
+    _hand_over(store, job.id)
+    body = {"conversation_id": "mira-1", "close": True}
+    assert (await send({"body": body, "timeout": 5}))["state"] == "closed"
+    assert store.work_for_request(job.id) == []

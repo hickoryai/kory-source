@@ -633,7 +633,7 @@ def test_a_key_is_the_same_in_every_process() -> None:
 
 
 async def test_unreadable_saved_answers_only_cost_new_calls(store, monkeypatch, caplog) -> None:
-    def broken(*_args: object) -> None:
+    def broken(*_args: object, **_kwargs: object) -> None:
         raise RuntimeError("database is busy")
 
     monkeypatch.setattr(store, "kept_answers", broken)
@@ -664,5 +664,5 @@ async def test_an_existing_database_gains_the_column(store) -> None:
     [work] = upgraded.work_for_request(job.id)
     assert (work.id, work.text) == (payload["work_id"], "answer")
     assert upgraded.kept_answers(job.id) == []
-    upgraded.keep_answer(work.id, "key")
+    upgraded.keep_answer(work.id, "key", job.lease_owner)
     assert upgraded.kept_answers(job.id) == [("key", "answer", CLAUDE)]

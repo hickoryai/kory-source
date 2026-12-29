@@ -139,6 +139,18 @@ _WORK_NOT_INHERITED = (
     "AND (r.state = 'queued' OR (r.state = 'running' AND r.lease_owner <> ?)))"
 )
 
+# The call's review runs under this lease owner.
+_WORK_HELD = (
+    "EXISTS (SELECT 1 FROM auto_review_requests r WHERE r.id = auto_review_work.request_id "
+    "AND r.state = 'running' AND r.lease_owner = ?)"
+)
+# No other run has the call's review. It can wait in the queue: a stopping run may
+# still save what it has for the next one.
+_WORK_NOT_TAKEN = (
+    "NOT EXISTS (SELECT 1 FROM auto_review_requests r WHERE r.id = auto_review_work.request_id "
+    "AND r.state = 'running' AND r.lease_owner <> ?)"
+)
+
 # One lapsed lease is one interruption, and the third skips the head. An orderly
 # shutdown gives its interruption back; see ``forgive_shutdown``.
 MAX_INTERRUPTIONS = 3
@@ -2422,17 +2434,19 @@ class AutoReviewStore:
             rows = cur.fetchall()
         return [AutoReviewWork(*row) for row in rows]
 
-    def keep_answer(self, work_id: str, key: str) -> None:
+    def keep_answer(self, work_id: str, key: str, lease_owner: str) -> None:
         """Let the next run of this request use an answer the review accepted.
 
         The call stops being open in the same step, so an interruption leaves
-        the next run either the open call or the saved answer.
+        the next run either the open call or the saved answer. Does nothing once
+        a run other than ``lease_owner``'s has the review.
         """
         with self._cursor() as cur:
             cur.execute(
                 "UPDATE auto_review_work SET replay_key = ?, open_key = '' "
-                "WHERE id = ? AND request_id <> '' AND state = 'answered' AND close = 0",
-                (key, work_id),
+                "WHERE id = ? AND request_id <> '' AND state = 'answered' AND close = 0 "
+                f"AND {_WORK_NOT_TAKEN}",
+                (key, work_id, lease_owner),
             )
 
     def kept_answers(self, request_id: str) -> list[tuple[str, str, str]]:
@@ -2474,23 +2488,35 @@ class AutoReviewStore:
                 answered.add(conversation)
         return live, lost
 
-    def set_open_key(self, work_id: str, open_key: str) -> None:
-        """Name the question a later run can take this call over for. "" is none."""
+    def set_open_key(self, work_id: str, open_key: str, lease_owner: str) -> None:
+        """Name the question a later run can take this call over for. "" is none.
+
+        Only the run that has the review ends an open call. It can open the call
+        again until another run has the review or the answer is saved.
+        """
         with self._cursor() as cur:
             cur.execute(
-                "UPDATE auto_review_work SET open_key = ? WHERE id = ?", (open_key, work_id)
+                "UPDATE auto_review_work SET open_key = ? WHERE id = ? AND "
+                + (f"replay_key = '' AND {_WORK_NOT_TAKEN}" if open_key else _WORK_HELD),
+                (open_key, work_id, lease_owner),
             )
 
     def drop_calls(self, request_id: str, lease_owner: str, work_ids: list[str]) -> bool:
-        """Expire calls this run did not take over. False when it lost the review.
+        """End calls this run did not take over. False when it lost the review.
 
-        The run that has the review now can be waiting for them, so they stay.
+        No later run takes them over, answered or not. The run that has the
+        review now can be waiting for them, so then they stay.
         """
         with self._cursor() as cur:
             for work_id in work_ids:
                 cur.execute(
                     "UPDATE auto_review_work SET state = 'expired' WHERE id = ? "
                     f"AND state = 'pending' AND {_WORK_NOT_INHERITED}",
+                    (work_id, lease_owner),
+                )
+                cur.execute(
+                    "UPDATE auto_review_work SET open_key = '' WHERE id = ? "
+                    f"AND state = 'answered' AND {_WORK_NOT_INHERITED}",
                     (work_id, lease_owner),
                 )
             cur.execute(

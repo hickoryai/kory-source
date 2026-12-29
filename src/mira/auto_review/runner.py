@@ -18,6 +18,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterable
 from contextvars import ContextVar
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 from mira import __version__, poll_threads
@@ -243,11 +244,20 @@ def seat_transport(
             if conversation and parent is not None and parent.state in ("queued", "running"):
                 left_open.add(conversation)
 
+    async def lost_review() -> bool:
+        """Whether another run has the review, and can use this run's sessions."""
+        if not lease_owner:
+            return False
+        parent = await poll_threads.seat_poll(store.get, request_id)
+        return (
+            parent is not None and parent.state == "running" and parent.lease_owner != lease_owner
+        )
+
     async def transport(request: dict[str, Any]) -> dict[str, Any]:
         body = request.get("body") or {}
         close = bool(body.get("close"))
         conversation = str(body.get("conversation_id") or "")
-        if close and conversation in left_open:
+        if close and (conversation in left_open or await lost_review()):
             return {"state": "closed", "conversation_id": conversation}
         timeout = int(body.get("timeout_seconds") or request.get("timeout") or CALL_TIMEOUT_SECONDS)
         if not request_id and not close:
@@ -938,7 +948,7 @@ def _provider_outage_code(exc: BaseException, *, seat_only: bool = False) -> str
     return None
 
 
-def _saved_answers(store: AutoReviewStore, request_id: str) -> Any:
+def _saved_answers(store: AutoReviewStore, request_id: str, lease_owner: str) -> Any:
     """What earlier runs of this request asked. Unreadable rows only cost new calls."""
     from mira.llm.kory import OpenCall, SavedAnswer, SavedAnswers, review_skill_line
 
@@ -955,8 +965,8 @@ def _saved_answers(store: AutoReviewStore, request_id: str) -> Any:
         kept,
         open_calls=live,
         lost=lost,
-        keep=store.keep_answer,
-        mark=store.set_open_key,
+        keep=partial(store.keep_answer, lease_owner=lease_owner),
+        mark=partial(store.set_open_key, lease_owner=lease_owner),
         # Read at each call: a gate review can move to a route that excludes more.
         excluded=lambda model: line_excludes(review_skill_line.get() or "", model),
     )
@@ -996,7 +1006,7 @@ async def _review(
         if section and section_for_head(pr_info.description, pr_info.head_sha) is None:
             body = (pr_info.description or "").rstrip()
             pr_info = replace(pr_info, description=f"{body}\n\n{section}" if body else section)
-        saved = await asyncio.to_thread(_saved_answers, store, req.id)
+        saved = await asyncio.to_thread(_saved_answers, store, req.id, req.lease_owner)
         reusing = saved_answers.set(saved)
         try:
             result = await engine.review_snapshot(pr_info, diff_text, **kwargs)
@@ -1052,8 +1062,6 @@ def _write_blocked(
 
 def _installation_provider(installation_id: int) -> Any:
     """GitHub writer for one installation."""
-    from functools import partial
-
     from mira.providers.github import GitHubProvider
 
     if _app_auth is None:
@@ -1063,8 +1071,6 @@ def _installation_provider(installation_id: int) -> Any:
 
 def _posting_provider(req: AutoReviewRequest) -> Any:
     """GitHub writer for the installation that delivered the webhook."""
-    from functools import partial
-
     from mira.providers.github import GitHubProvider
 
     if _app_auth is None:
@@ -1365,8 +1371,6 @@ class AutoReviewExecutor:
 
 
 def _reader_factory(app_auth: Any) -> ReaderFactory:
-    from functools import partial
-
     from mira.dashboard.api import _app_db
 
     async def factory(owner: str, repo: str, installation_id: int) -> SnapshotReader:

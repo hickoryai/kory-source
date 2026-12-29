@@ -402,6 +402,7 @@ class _Question:
 
     key: str
     taken: OpenCall | None  # cleared when the first attempt waits for it
+    sent_again: bool = False  # the call taken over was no use, so a new one is sent
     unused: str = ""  # the work id of a reply that no completion has accepted yet
 
 
@@ -871,6 +872,10 @@ class KoryProvider:
             if taken is not None:
                 request["take_over"] = taken.work_id
                 question.taken = None  # a further attempt sends a new call
+                question.sent_again = True
+            elif question.sent_again and (saved := saved_answers.get()) is not None:
+                saved.asked += 1
+                question.sent_again = False
         if self._relay:
             request["url"] = f"{self._relay_url()}/api/agent/llm-complete"
             request["headers"] = self._headers()

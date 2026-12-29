@@ -1445,7 +1445,8 @@ were refused and the next run asked again.
 - `src/mira/auto_review/store.py`: the `open_key` column of `auto_review_work`,
   `open_calls`, `set_open_key`, `drop_calls` and `release_worker`. `claim_next` closes the
   calls nobody holds. `answer_work` accepts an answer while the review is queued.
-  `keep_answer` saves an answer and ends its open call in one step.
+  `keep_answer` saves an answer and ends its open call in one step. A run that lost the
+  review changes neither.
 - `src/mira/auto_review/runner.py`: a stopping process leaves its open calls, and
   `seat_transport` can wait for a stored call. Only the run that still has the review
   expires a call it did not take over, and it closes that call's session.
