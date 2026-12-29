@@ -46,6 +46,10 @@ repository's default branch.
      cite a person's live decision on the finding. Correct it first. Ask the user only
      when no correction resolves it, and say which ones you tried. Your own record
      never settles it.
+   - After the first reviewed version, a round where only the opinion review has findings
+     causes no wait and no push. Fix a real opinion Blocker. Answer the others in one
+     line each. See "Opinion-only rounds" in the
+     [gate reference](references/kory-source-gate.md).
    - A failed required check is a finding. Fix it with the review findings.
      Optional checks are informational. Never wait for them, rerun them or start
      a fix cycle for them.
@@ -71,8 +75,8 @@ repository's default branch.
    - Use the verdict's full `head=` sha for the final review read and the merge.
      For an outage waiver, add `--outage --report` to that read, so any Blocker on
      the head still blocks. The waiter's `outage waiver` line on stderr names the basis.
-   - Answer the opinion findings. This never blocks. See "Opinion findings at
-     merge" in the gate reference.
+   - Answer the opinion findings. Only a real Blocker stops the merge. See "Opinion
+     findings at merge" in the gate reference.
    - Run the preflight. It prints the permitted merge method:
 
      ```bash

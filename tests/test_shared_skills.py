@@ -726,6 +726,44 @@ def test_a_deployments_own_app_is_not_another_author(monkeypatch):
     assert left(*own, *others, default) == [login for login, _ in own + others]
 
 
+def test_an_opinion_only_round_ends_the_wait_and_lists_its_findings(shell, ship):
+    """A clean gate completes a later version, whatever its opinion review says or if it is late."""
+    earlier = ship.review(sha="b" * 40)
+    ship.state["reviews"] = [earlier, ship.review()]
+    assert "bar=kory" in ship.wait(shell), "the opinion review has not arrived"
+    ship.state["reviews"].append(ship.review("Confidence: 2/5\n", "opinion") | {"id": 2})
+    ship.state["comments"] = [
+        ship.finding(badge, "opinion") | {"pull_request_review_id": 2, "line": line}
+        for line, badge in ((3, "🛑 Blocker — must fix before merge"), (4, "⚠️ Warning"))
+    ]
+    line = ship.wait(shell)
+    assert line.startswith("FEEDBACK complete ") and "bar=kory" in line
+    told = ship.report("--opinion", commit=None, issue=[])
+    assert told == "opinion_findings=2\nblocker a.py:3 Title\nwarning a.py:4 Title\n"
+    # The same Blocker from the gate still ends the wait as something to fix.
+    ship.state["comments"].append(ship.finding("🛑 Blocker — must fix before merge"))
+    assert ship.wait(shell).startswith("FEEDBACK kory ")
+
+
+def test_the_skills_allow_a_push_only_for_a_real_opinion_blocker():
+    gate = (SHIP / "references/kory-source-gate.md").read_text()
+    rule = " ".join(gate.split("## Opinion-only rounds\n")[1].split("\n## ")[0].split())
+    for said in (
+        "It still gets both reviews",
+        "Do not wait for the opinion review",
+        "**No push**, with one exception: a real opinion Blocker",
+        "**One line for each other finding**",
+        "An opinion Warning never starts one",
+    ):
+        assert said in rule, said
+    for page in (SHIP / "SKILL.md", SKILLS / "finalize-pr/SKILL.md"):
+        text = " ".join(page.read_text().split())
+        assert '"Opinion-only rounds" in the' in text, page
+        assert "causes no wait and no push. Fix a real opinion Blocker" in text, page
+    loop = (SKILLS / "finalize-pr/references/draft-first-loop.md").read_text()
+    assert "kory-source-gate.md#opinion-only-rounds" in loop
+
+
 def test_only_people_of_the_repository_can_answer_a_finding(ship):
     ship.state["reviews"] = [ship.review(role="opinion")]
     found = ship.finding("⚠️ Warning", "opinion") | {"pull_request_review_id": 1}

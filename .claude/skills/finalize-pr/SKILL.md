@@ -81,6 +81,10 @@ Each round:
    PR or ask the user for it. A `HUMAN ATTENTION:` finding never
    blocks: apply the owner's recorded rules, fix what you can, and list the
    rest in the report. A failed required check is a finding of the same round.
+   After the first reviewed version, a round where only the opinion review has findings
+   causes no wait and no push. Fix a real opinion Blocker and answer the others in one
+   line each ("Opinion-only rounds" in the
+   [gate reference](../ship-pr/references/kory-source-gate.md)).
 3. **When a finding and the code disagree, read the code** on the pushed branch, and the
    path the caller really reaches:
 
@@ -106,7 +110,8 @@ Each round:
 
 1. `gh pr ready <n>` when the draft is clean. It can start another CI run on the same sha.
    Check that the run registered before you trust a green read.
-2. Wait again. On a required CI failure or a finding, fix and push. The PR stays ready.
+2. Wait again. On a required CI failure, a gate finding or a real opinion Blocker, fix and
+   push. The PR stays ready.
 3. After every push the new head needs its own gate review. Follow section 4, step 5 after
    each push. When the user's live decision keeps a deviation and the round needs no push,
    follow it on the current head. Post the comments before you request the re-review.
@@ -118,7 +123,7 @@ Order and edge cases: [Draft-first loop](references/draft-first-loop.md).
 When the PR is ready, required CI is green and the gate holds on the head:
 
 - Read the gate once more. Answer the opinion findings as "Opinion findings at merge" in
-  the gate reference says. That needs no push.
+  the gate reference says. Only a real opinion Blocker needs a push.
 - Never push again just to catch up with `main`.
 - Report the full PR URL, the CI state, the Kory state with any open Warnings, and "ready
   for your review. I did not merge. `/ship-pr` merges it."
