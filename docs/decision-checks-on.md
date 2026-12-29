@@ -38,11 +38,17 @@ closest decisions, so the hooks count it as not finished.
 | Review: a major change nobody asked for | note that tells the agent to record its assumption and go on | Blocker |
 | Review: a smaller addition nobody asked for, such as a label, that goes against no decision | no finding | no finding |
 | Conflict from before the screening upgrade | waits for the background recheck, stops nothing | blocks push until the recheck finds it small or a person settles it |
-| Review: the model may ask for a person's decision with `decision_required`, for a design choice that is more than a smaller addition | no. A finding that says only that no decision covers it is a note that tells the agent to record its assumption and go on | yes, as a Blocker |
+| Review: the model may ask for a person's decision with `decision_required`, for a design choice that is more than a smaller addition | a finding that says only that no decision covers it is a note that tells the agent to record its assumption and go on. Repository checks listed by the operator in `human_decision_checks` still block | yes, as a Blocker. The repository review pass requires a valid operator rule pack on the default branch |
 | Scratch copy of a repository in a Kory Code session | note | note |
 | A turn that ends with a saved rule but no record | note | note |
 
 Nobody has a personal way past the checks. Only the operator turns them off.
+
+The repository review pass loads `.github/review-rules.yml` from the default branch and accepts
+findings for checks in that pack and lenses selected for the diff. With the switch on, an accepted
+model finding marked `decision_required` blocks even if the operator did not list its check in
+`human_decision_checks`. With the switch off, only the checks listed there require a person's
+decision in that pass. The general review passes use the decision switch directly.
 
 A conflict that was settled as a note while the checks were off stays a note. One that was
 kept open blocks again when they are turned on. Turning them off releases every conflict that

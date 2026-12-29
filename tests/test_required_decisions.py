@@ -279,7 +279,11 @@ def test_t3_exempt_wording_or_a_lower_badge_is_still_a_blocker(body: str, draft:
     assert _gate_counts_it(format_comment_body(comment, bot_name="kory-source"))
 
 
-def test_t3_the_parser_keeps_a_required_finding_outside_the_diff() -> None:
+@pytest.mark.parametrize("switch, decisions_block", [("off", False), ("off", True), ("on", False)])
+def test_t3_the_parser_keeps_a_required_finding_outside_the_diff(
+    switch: str, decisions_block: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", switch)
     response = LLMReviewResponse(
         comments=[
             LLMComment(
@@ -294,11 +298,13 @@ def test_t3_the_parser_keeps_a_required_finding_outside_the_diff() -> None:
             LLMComment(path="docs/policy.md", line=3, title="ordinary", body="x"),
         ]
     )
-    # Without the operator's own rule pack, a model cannot stop a merge for a decision.
-    assert convert_to_review_comments(response, valid_paths={"app/export.py"}) == []
-    [comment] = convert_to_review_comments(
-        response, valid_paths={"app/export.py"}, decisions_block=True
+    comments = convert_to_review_comments(
+        response, valid_paths={"app/export.py"}, decisions_block=decisions_block
     )
+    if switch == "off" and not decisions_block:
+        assert comments == []
+        return
+    [comment] = comments
     assert comment.decision_required
     assert comment.severity == Severity.BLOCKER
     assert (comment.path, comment.line) == ("docs/policy.md", 1)
@@ -2427,15 +2433,16 @@ def test_both_reviews_tell_a_store_of_records_from_a_saved_setting() -> None:
         [rule] = re.findall(r"^- `data_store`: .*?(?=^- `)", text, re.M | re.S)
         rule = " ".join(rule.split())
         assert (
-            "A new file that holds the only copy of application records, such as saved drafts, "
-            "is one." in rule
+            "A new file that the application uses as the authoritative store for records is one. "
+            "For example, a live drafts file remains the store of record when it has a read-only "
+            "backup." in rule
         )
         assert (
             "An ordinary setting, such as a display preference, is not one, even when it is saved "
             "in a new file." in rule
         )
-        # The old example made the file of any setting the main record of that setting.
         assert "main record" not in text
+        assert "only copy" not in rule
 
 
 @pytest.mark.parametrize("switch", ["on", "off"])
@@ -2443,7 +2450,10 @@ def test_a_store_of_drafts_is_a_finding_and_a_saved_setting_is_not(
     switch: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", switch)
-    drafts = _unrequested("Saved drafts are kept only in a new file.", major_change="data_store")
+    drafts = _unrequested(
+        "Saved drafts use a new authoritative file with a read-only backup.",
+        major_change="data_store",
+    )
     setting = _unrequested("The chosen theme is kept in a new file.", major_change="none")
     section, _blockers = format_decisions(_review(setting, drafts))
     assert "Saved drafts" in section and "theme" not in section

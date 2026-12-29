@@ -79,10 +79,11 @@ that the request does not call for is major:
   background, including one that deletes or changes stored data.
 - `data_store`: a new database, bucket, queue or other store of record, or a
   conversion of stored data that cannot be undone. A new column, log line,
-  cache or file of passing local state is not one. A new file that holds the
-  only copy of application records, such as saved drafts, is one. An ordinary
-  setting, such as a display preference, is not one, even when it is saved in a
-  new file.
+  cache or file of passing local state is not one. A new file that the
+  application uses as the authoritative store for records is one. For example,
+  a live drafts file remains the store of record when it has a read-only
+  backup. An ordinary setting, such as a display preference, is not one, even
+  when it is saved in a new file.
 - `credential`: a new secret or key, a new place that can use an existing one,
   or a new way to grant people or systems access.
 - `other`: another change of the same weight. Say in `behavior` why it is that

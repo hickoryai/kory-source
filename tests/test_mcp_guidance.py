@@ -109,9 +109,9 @@ def mirror(reg, ticket, corpus=rp.CORPUS_TAG, **fields):
 
 def test_the_reviewer_prompt_is_unchanged_by_sharing_the_approval_rule():
     prompt = _load_package()[0]
-    # Changes only when the v1 prompt does. Last: a saved setting is no data store.
+    # Changes only when the v1 prompt does. Last: backups preserve the store of record.
     assert hashlib.sha256(prompt.encode()).hexdigest() == (
-        "076a940f5a1d97d897f2bb138473bfaed4e37d239ab804ca341ff7e57bf5d1cc"
+        "d0b8f487ece3386484b7fb752524fc94525b5e61450b97590b09dfacb72a4d1d"
     )
 
 
