@@ -39,10 +39,12 @@ from array import array
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, NamedTuple
 
 from mira.registry.db import DecisionSearchTimeout
+from mira.registry.side_reads import SideReads
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +83,16 @@ MAX_READ = 4 * _MIB
 # word, in the same measure.
 _WORD_COST = 200
 _PROBE_COST = 4
+# To count changed decisions, a search reads all their words, so many decisions at a time.
+# It gets at most this many characters in all, half of them in each of two parts that run at
+# the same time. After that, and for a decision with more words than ``_MOST_WORDS``, the
+# database looks for each query word. The database can collect one batch in each part that it
+# then does not send, or not whole: under 15 MiB each, as a word has at most 48 characters.
+MAX_WORDS_READ = 16 * _MIB
+_MOST_WORDS = 5000
+_READ_AT_ONCE = 64
+# From this many changed decisions on, half of them are a side read.
+_SPLIT = 128
 # The builder works this long, then sleeps as long.
 _SLICE = 0.005
 _WORD = re.compile(r"[a-z0-9]+")
@@ -371,27 +383,96 @@ def _bits(number: int) -> Iterator[int]:
             byte ^= low
 
 
-def _count_now(db: Any, stems: Sequence[str], ids: Sequence[str]) -> dict[str, int]:
+def _count_now(
+    db: Any, stems: Sequence[str], ids: Sequence[str], side: SideReads | None = None
+) -> dict[str, int]:
     """How many stems each of ``ids`` matches in the index rows of this snapshot."""
+    if side is None or len(ids) < _SPLIT:
+        return _count_part(db, stems, ids, _Room(MAX_WORDS_READ))
+    half = len(ids) // 2
+    # A side read that fails is repeated on ``db``, with the room that it left.
+    room = _Room(MAX_WORDS_READ // 2)
+
+    def aside(other: Any) -> dict[str, int]:
+        # ``db`` has this lock since ``Copy.check``. A TRUNCATE that waits for it would make
+        # another connection wait as well, and ``db`` would wait for that one.
+        other.execute(f"{_LOCK} NOWAIT")
+        return _count_part(other, stems, ids[half:], room)
+
+    later = side.begin(aside)
+    return _count_part(db, stems, ids[:half], _Room(MAX_WORDS_READ // 2)) | later()
+
+
+@dataclass
+class _Room:
+    """How many more characters of words may be read."""
+
+    left: int
+
+
+def _count_part(db: Any, stems: Sequence[str], ids: Sequence[str], room: _Room) -> dict[str, int]:
+    """``_count_now``, reading at most ``room`` characters of words.
+
+    The database only collects each decision's words, and the stems are looked for here.
+    Comparing every word with every stem there took most of a search after a bulk edit.
+    """
+    starts = [f" {stem}" for stem in stems]
+    counts: dict[str, int] = {}
+    large: list[str] = []
+    for at in range(0, len(ids), _READ_AT_ONCE):
+        batch = list(ids[at : at + _READ_AT_ONCE])
+        if room.left <= 0:
+            large += batch
+            continue
+        db.check_search_deadline()
+        # The first decision that does not fit, and all after it, come without their words.
+        # The words of one that has too many are not even collected.
+        rows = db.execute(
+            "SELECT i, count, CASE WHEN SUM(length(words)) OVER (ORDER BY n) <= ? THEN words END "
+            "FROM (SELECT i, n, w.count, w.words FROM "
+            "unnest(?::text[]) WITH ORDINALITY u(i, n), LATERAL (SELECT COUNT(*), "
+            "' ' || string_agg(word, ' ') FILTER (WHERE many <= ?) AS words FROM "
+            "(SELECT word, COUNT(*) OVER () AS many FROM "
+            f"(SELECT word FROM {WORDS} WHERE object_id = i LIMIT ?) r) c) w) b",  # noqa: S608
+            (room.left, batch, _MOST_WORDS, _MOST_WORDS + 1),
+        )
+        room.left -= sum(len(words or "") for _, _, words in rows)
+        for object_id, count, words in rows:
+            if words is not None:
+                counts[object_id] = sum(start in words for start in starts)
+            elif count:
+                large.append(object_id)
+                if count <= _MOST_WORDS:
+                    room.left = 0
+    return counts | _count_large(db, stems, large)
+
+
+def _count_large(db: Any, stems: Sequence[str], ids: list[str]) -> dict[str, int]:
+    """The same with one lookup for each decision and stem, whatever words there are.
+
+    ``LIMIT 1`` keeps it so. PostgreSQL may turn an ``EXISTS`` into a join that reads all words.
+    """
     if not ids:
         return {}
-    ranges = " OR ".join("(word >= ? AND word <= ?)" for _ in stems)
-    held: dict[str, set[str]] = {}
-    for object_id, word in db.execute(
-        f"SELECT object_id, word FROM {WORDS} WHERE object_id = ANY(?) AND ({ranges})",  # noqa: S608
-        [list(ids), *(v for stem in stems for v in (stem, stem + "z" * 48))],
-    ):
-        held.setdefault(object_id, set()).add(word)
-    return {
-        object_id: sum(any(word.startswith(stem) for word in words) for stem in stems)
-        for object_id, words in held.items()
-    }
+    db.check_search_deadline()
+    return dict(
+        db.execute(
+            "SELECT i, COUNT(*) FROM unnest(?::text[]) i "
+            "CROSS JOIN unnest(?::text[], ?::text[]) s(a, b) "
+            f"CROSS JOIN LATERAL (SELECT 1 FROM {WORDS} w WHERE w.object_id = i "  # noqa: S608
+            "AND w.word >= s.a AND w.word <= s.b AND starts_with(w.word, s.a) LIMIT 1) hit "
+            "GROUP BY i",
+            (ids, list(stems), [stem + "z" * 48 for stem in stems]),
+        )
+    )
 
 
-def find(db: Any, stems: Sequence[str], wanted: int) -> tuple[Found | None, str]:
+def find(
+    db: Any, stems: Sequence[str], wanted: int, side: SideReads | None = None
+) -> tuple[Found | None, str]:
     """The best matches from memory, or None and why the SQL has to find them.
 
-    ``db`` is the search's connection, inside its snapshot.
+    ``db`` is the search's connection, inside its snapshot. ``side`` may read some of it.
     """
     keeper = _KEEPERS.get(getattr(db, "wording_cache_key", None) or db)
     if keeper is None:
@@ -405,12 +486,15 @@ def find(db: Any, stems: Sequence[str], wanted: int) -> tuple[Found | None, str]
         return None, "snapshot"
     if not all(_WORD.fullmatch(stem) for stem in stems):
         return None, "words"
+    if side is not None:
+        # PostgreSQL does not share a snapshot from inside a savepoint.
+        side.prepare()
     db.execute("SAVEPOINT search_copy")
     try:
         reason, changed = copy.check(db)
         found = None
         if not reason:
-            recounted = _count_now(db, stems, changed)
+            recounted = _count_now(db, stems, changed, side)
             found = copy.best(stems, wanted, changed, recounted, db.check_search_deadline)
             reason = "" if found else "ties"
         db.execute("RELEASE SAVEPOINT search_copy")

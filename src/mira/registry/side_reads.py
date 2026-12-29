@@ -51,6 +51,13 @@ class SideReads:
             begun.cancel()
         self._begun.clear()
 
+    def prepare(self) -> None:
+        """Share the snapshot now, for reads that begin inside a savepoint."""
+        db = self.db
+        if self._beside is None and not self._refused and db.postgres and db._snapshot:
+            self._beside = db.share_snapshot()
+            self._refused = self._beside is None
+
     def begin(self, read: Callable[[Any], T]) -> Callable[[], T]:
         """Start ``read(connection)`` if a thread is free. Returns how to get its result.
 
@@ -94,11 +101,9 @@ class SideReads:
 
     def _hand_over(self, read: Callable[[Any], T]) -> Future[T] | None:
         """Give ``read`` to a thread, or return None if the snapshot cannot be shared."""
-        if self._beside is None:
-            self._beside = self.db.share_snapshot()
+        self.prepare()
         beside = self._beside
         if beside is None:
-            self._refused = True
             return None
 
         def aside() -> T:
