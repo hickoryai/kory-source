@@ -351,16 +351,17 @@ async def test_a_lookup_from_before_the_replacement_gives_no_access(github, monk
     assert calls == [42, 43, 42]
 
 
-@pytest.mark.parametrize("late", [ProviderError("HTTP 502"), RepositoryMismatch("replaced")])
-async def test_a_late_failure_from_before_the_replacement_changes_nothing(
-    github, monkeypatch, late
-):
+async def late_reply(github, monkeypatch, replies) -> asyncio.Task:
+    """Account 42 asks, 43 sees a replacement and then has a newer yes, 42 hears back.
+
+    ``replies``: what GitHub says to each account, in order. The first one to 42 is
+    the late one. Returns the admission of 42 that waited for it.
+    """
     asked, go_on = asyncio.Event(), asyncio.Event()
-    replies = {42: [late, True], 43: [RepositoryMismatch("replaced"), True]}
-    calls = []
+    late = replies[42][0]
 
     async def lookup(key) -> bool:
-        calls.append(key.account_id)
+        github.calls.append(key.account_id)
         said = replies[key.account_id].pop(0)
         if said is late:
             asked.set()
@@ -374,17 +375,50 @@ async def test_a_late_failure_from_before_the_replacement_changes_nothing(
     await asyncio.wait_for(asked.wait(), 1)
     with pytest.raises(GitHubAccessUnchecked):
         await admit(actor(required=True, account=43), history=True)
-    # The repository is back, and an account has a newer answer about it.
     github.now += RETRY_SECONDS
     assert await ask(actor(required=True, account=43))
+    assert github.calls == [42, 43, 43]
     go_on.set()
+    await asyncio.wait([waiting], timeout=1)
+    return waiting
+
+
+async def test_a_late_failure_from_before_the_replacement_changes_nothing(github, monkeypatch):
+    replies = {
+        42: [ProviderError("HTTP 502"), True],
+        43: [RepositoryMismatch("replaced"), True],
+    }
+    waited = await late_reply(github, monkeypatch, replies)
     with pytest.raises(GitHubAccessUnchecked):
-        await waiting
+        waited.result()
     # The newer answer is still remembered, and no pause began for the late account.
     assert await ask(actor(required=True, account=43))
-    assert calls == [42, 43, 43]
+    assert github.calls == [42, 43, 43]
     assert await ask(actor(required=True))
-    assert calls == [42, 43, 43, 42]
+    assert github.calls == [42, 43, 43, 42]
+
+
+async def test_a_late_mismatch_is_asked_again_and_ends_no_newer_answer(github, monkeypatch):
+    replies = {42: [RepositoryMismatch("late"), True], 43: [RepositoryMismatch("replaced"), True]}
+    waited = await late_reply(github, monkeypatch, replies)
+    assert context_for_actor(waited.result()).has_corpus
+    assert await ask(actor(required=True, account=43))
+    assert github.calls == [42, 43, 43, 42]
+
+
+async def test_a_second_replacement_first_seen_by_a_late_lookup_ends_newer_answers(
+    github, monkeypatch
+):
+    replies = {
+        42: [RepositoryMismatch("late"), RepositoryMismatch("replaced again")],
+        43: [RepositoryMismatch("replaced"), True, RepositoryMismatch("replaced again")],
+    }
+    waited = await late_reply(github, monkeypatch, replies)
+    with pytest.raises(GitHubAccessUnchecked):
+        waited.result()
+    with pytest.raises(GitHubAccessUnchecked):
+        await admit(actor(required=True, account=43), history=True)
+    assert github.calls == [42, 43, 43, 42, 43]
 
 
 @pytest.mark.parametrize("remembered", [True, False])
@@ -764,6 +798,7 @@ async def test_a_missing_account_is_none_but_a_hidden_repository_is_an_error(api
         httpx.Response(200, json=[]),
         httpx.Response(200, json={}),
         httpx.Response(200, json={"id": 8, "node_id": "R_other"}),
+        httpx.Response(200, json={"id": 8, "node_id": "R_0"}),
     ],
 )
 async def test_a_missing_account_needs_a_reply_that_names_the_repository(api, found):

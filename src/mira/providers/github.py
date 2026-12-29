@@ -375,7 +375,8 @@ class GitHubProvider(BaseProvider):
                     found = await client.get(by_id)
                     if found.status_code != 200:
                         raise ProviderError(f"Repository lookup answered HTTP {found.status_code}")
-                    if not _is_repository(repository_id, found.json()):
+                    seen = found.json()
+                    if not _is_repository(repository_id, seen) or seen["id"] != repository["id"]:
                         raise ProviderError("Repository lookup answered with another repository")
                     return 0, "none"
             if resp.status_code != 200:

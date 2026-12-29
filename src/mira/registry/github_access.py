@@ -208,7 +208,7 @@ class WriteAccess:
             self._running[key] = task
         return task
 
-    async def _refresh(self, key: _Key) -> _Answer | None:
+    async def _refresh(self, key: _Key, *, again: bool = True) -> _Answer | None:
         # Age counts from the question, so a slow reply is never kept too long.
         started, replaced = self.clock(), self._times_replaced(key)
         try:
@@ -225,7 +225,11 @@ class WriteAccess:
                 "GitHub write access lookup failed: %s: %s", type(exc).__name__, str(exc)[:200]
             )
             if replaced != self._times_replaced(key):
-                return None  # too old to end newer answers or to begin a pause
+                # Too old to end newer answers or to begin a pause. A mismatch may
+                # still be the first sign of another replacement: ask anew, once.
+                if again and isinstance(exc, RepositoryMismatch):
+                    return await self._refresh(key, again=False)
+                return None
             if isinstance(exc, RepositoryMismatch):
                 self._forget(key.repository)
             _keep(self._failed, key, self.clock())
