@@ -258,7 +258,7 @@ def _quote_marks(text: str, blocks: Spans) -> list[_Mark]:
             block += 1
         apart = role != "open" and (
             leading
-            or (char != '"' and before in ("s", "S"))
+            or (char in "'’" and before in ("s", "S"))
             or (char in "\"'" and before.isdigit())
         )
         vague = short if role == "open" else apart or role == "either"
@@ -337,8 +337,9 @@ def _clean_pairs(marks: list[_Mark]) -> _Pairs | None:
             if mark.vague:
                 vague = True
                 doubtful.append((outer, outer))
-            elif opening.leads and opening.char in "'‘":
-                # When the opening mark is an apostrophe, this one may open a passage.
+            elif mark.leads or (opening.leads and opening.char in "'‘"):
+                # This one may open a passage: it is before a word, or the opening mark may
+                # be an apostrophe.
                 doubtful.append((outer, mark))
             if not unclosed:
                 spans.append((opening.start, mark.end))

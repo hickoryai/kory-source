@@ -410,6 +410,16 @@ ONE = f"They said {HIDDEN} today"
         ("Use \\\u201ddawn \\\u201cnow\\\u201d today", f"Use {HIDDEN} today"),
         ("Use \\\u201ddawn \u201cnow\u201d today", f"Use {HIDDEN} today"),
         ("\u4ed6\u8bf4 \u2019\u79c1 \u2018\u4e8b\u2019 \u4eca", f"\u4ed6\u8bf4 {HIDDEN} \u4eca"),
+        # A double mark after an s is not a possessive.
+        ("Use \u201cunfinished \u201dzebra kiwis\u201d today", f"Use {HIDDEN} today"),
+        ("Use \\\u201cunfinished \\\u201dzebra kiwis\\\u201d today", f"Use {HIDDEN} today"),
+        # One that seems to close may open, if a plain mark closes it.
+        ("Use \\\u201cunfinished \\\u201dzebra kiwi\u201d today", f"Use {HIDDEN} today"),
+        ("Use \\\u201cunfinished \\\u201dzebra kiwis\u201d today", f"Use {HIDDEN} today"),
+        (
+            "Use \\\u201cx\\\u201dthen \u201cy\u201d today",
+            f"Use {HIDDEN}then {HIDDEN} today",
+        ),
         # One that no later mark can close is an apostrophe.
         ("It\u2019s \u2019bout time", "It\u2019s \u2019bout time"),
         ("The jobs\u2019 limit in the \u201990s", "The jobs\u2019 limit in the \u201990s"),
