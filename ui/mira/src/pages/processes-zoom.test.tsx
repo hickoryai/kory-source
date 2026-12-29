@@ -154,6 +154,11 @@ describe("a level with very many groups", () => {
       const bands = new Set(pose.chips.filter((c) => c.panel === baking.id).map((c) => c.band))
       expect([...bands].sort()).toEqual(["how", "why"])
       expect(pose.anchors.has("m:plan/rye")).toBe(true)
+      for (const c of pose.chips) {
+        const band = pose.by.get(c.panel)!.bands[c.band as "why" | "where" | "how"]
+        expect(c.y).toBeGreaterThanOrEqual(band.y)
+        expect(c.y + c.h).toBeLessThanOrEqual(band.y + band.h + 0.01)
+      }
     }
   })
 

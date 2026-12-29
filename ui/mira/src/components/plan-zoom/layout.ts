@@ -116,7 +116,8 @@ function cells(P: Pose, p: Panel, band: "why" | "where" | "how", y: number, h: n
   if (!v.chips) return
   const { x, w } = p
   const size = clamp(h * 0.5, 9, 12)
-  const ch = size + 6
+  // Never taller than its band, so the drawing and the tap target stay inside it.
+  const ch = Math.min(size + 6, h)
   if (h < CHIP_BAND || w < 56) return
   const lines = Math.max(1, Math.floor((h - 2) / (ch + 2)))
   let cx = x + 5
