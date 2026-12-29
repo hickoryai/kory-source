@@ -1712,6 +1712,19 @@ def test_nested_loops_are_not_scanned_once_for_each_loop(saved_rules, tmp_path, 
     assert counts[2] - counts[1] <= 2.2 * (counts[1] - counts[0])
 
 
+@pytest.mark.parametrize(
+    ("count", "folders"),
+    [("0", {"other"}), ("2", {"."}), ("9", {"."}), ("$n", {".", "other"})],
+)
+def test_a_transfer_goes_to_the_loop_its_count_names(saved_rules, tmp_path, count, folders):
+    (tmp_path / "other").mkdir()
+    script = (
+        f"for i in 1; do for j in 1; do break {count}; done; cd ./other; done; echo x > notes.txt"
+    )
+    found = saved_rules.operations(script, str(tmp_path))
+    assert {os.path.relpath(folder, tmp_path) for _, _, folder in found} == folders
+
+
 def test_sibling_subshell_redirect_cleanup_is_linear(saved_rules, tmp_path, monkeypatch):
     parser = sys.modules["shell_commands"]
     initialize = parser._StepState.__init__

@@ -1252,7 +1252,8 @@ def _steps(
     loop_members = set()
     loops: list[tuple[int, tuple[int, ...], _Loop]] = []
     counted_boundaries: dict[int, int] = {}
-    loop_transfers: dict[int, list[tuple[int, _Loop]]] = {}
+    # For each break or continue: whether its count is known, and the ends it can jump to.
+    loop_transfers: dict[int, tuple[bool, list[tuple[int, _Loop]]]] = {}
     if budget:
         for index, command in enumerate(commands):
             for end in command.compound_ends:
@@ -1269,19 +1270,27 @@ def _steps(
                     loops.append((index, end.group, end.loop))
         # Backwards, so that the innermost loop around a command is the last active one.
         active: list[tuple[int, tuple[int, ...], _Loop]] = []
+        by_group: dict[tuple[int, ...], list[tuple[int, _Loop]]] = {}
         for index in range(len(commands) - 1, -1, -1):
             while active and active[-1][2].start > index:
-                active.pop()
+                by_group[active.pop()[1]].pop()
             while loops and loops[-1][0] == index:
                 active.append(loops.pop())
+                end_index, group, loop = active[-1]
+                by_group.setdefault(group, []).append((end_index, loop))
             if not active:
                 continue
             loop_members.add(index)
             inner = commands[index]
-            if inner.words[:1] in (["break"], ["continue"]):
-                loop_transfers[index] = [
-                    (end, loop) for end, group, loop in reversed(active) if group == inner.group
-                ]
+            around = by_group.get(inner.group)
+            if around and inner.words[:1] in (["break"], ["continue"]):
+                count = (inner.words[1:2] or ["1"])[0]
+                known = count.isascii() and count.isdecimal() and len(count) < 10
+                if known:
+                    levels = min(int(count), len(around))
+                    loop_transfers[index] = True, [around[-levels]] if levels else []
+                else:
+                    loop_transfers[index] = False, around[::-1]
     # A replay starts inside the already-entered loop. Enclosing short-circuit
     # operands are tested only on entry to the compound command.
     pending: deque[tuple[int, list[_StepState], int]] = deque([(0, [_StepState(cwd, place)], -1)])
@@ -1321,6 +1330,8 @@ def _steps(
                 # A jump can leave blocks it was in. The next iteration enters them again.
                 for end in command.compound_ends:
                     state.block_status.pop(end.branch, None)
+                    state.iterations.pop(end.branch, None)
+                    state.loop_status.pop(end.branch, None)
                 continue
             state.resume_at = 0
             if budget is not None:
@@ -1393,14 +1404,7 @@ def _steps(
                 )
             )
             if budget and index in loop_transfers and not concurrent:
-                count = command.words[1:2] or ["1"]
-                destinations = loop_transfers[index]
-                known = count[0].isascii() and count[0].isdecimal() and len(count[0]) < 10
-                if known:
-                    levels = int(count[0])
-                    destinations = (
-                        destinations[min(levels, len(destinations)) - 1 :][:1] if levels else []
-                    )
+                known, destinations = loop_transfers[index]
                 for target, loop in destinations:
                     jumped = state
                     # A redirect that fails keeps the builtin from running, so the body goes on.
@@ -1410,12 +1414,6 @@ def _steps(
                         successors.append(jumped)
                     jumped.resume_at = target
                     jumped.move_status[command.group] = True
-                    for inner_end, inner in loop_transfers[index]:
-                        if inner_end >= target:
-                            break
-                        jumped.iterations.pop(inner.branch, None)
-                        jumped.loop_status.pop(inner.branch, None)
-                        jumped.block_status.pop(inner.branch, None)
                     if command.words[0] == "break":
                         jumped.break_loop = loop.branch
         repeat: list[tuple[_Loop, _StepState, _StepState | None]] = []

@@ -153,7 +153,8 @@ class Agent(Session):
             return reason
         told = note(self.fire("PostToolUse", **tool))
         # A text the owner picked is still unchecked, and its note says both.
-        by_pick = PICKED in told and "Went on without" not in told and "cannot be read" not in told
+        others = ("Went on without", "cannot be read", "found a problem", "broke")
+        by_pick = PICKED in told and not any(other in told for other in others)
         return None if by_pick else told or None
 
     def ask(self, question: str, *labels: str, **more) -> dict:
@@ -315,6 +316,57 @@ def test_the_note_is_about_the_request_that_was_sent(reader, later, clean):
     else:
         assert "Went on without a finished" in told and "ticket 1 of this command" in told
         assert "Other" not in told and "cannot be read" not in told
+
+
+def test_a_fault_before_the_call_is_told_after_it(agent):
+    call = agent.post({"title": TITLE, "body": BODY})
+    checks = (agent.root / HOOK).with_name("text_checks.py")
+    good = checks.read_text()
+    checks.write_text(good + "\n\ndef refuse(*_):\n    raise RuntimeError('sentinel')\n")
+    assert agent.denied(call) is None
+    checks.write_text(good)
+    told = note(agent.fire("PostToolUse", **call))
+    assert "check of plans and tickets broke" in told and "sentinel" not in told
+    assert "Went on without a finished" in told  # The usual note comes too.
+    assert "broke" not in agent.flagged(call)
+
+
+def test_the_note_needs_no_second_reading_of_the_request(claude):
+    call = claude.post({"title": TITLE, "body": BODY})
+    assert claude.denied(call) is None
+    checks = (claude.root / HOOK).with_name("text_checks.py")
+    fault = "\n\ndef filings(*_):\n    raise RuntimeError('boom')\n"
+    checks.write_text(checks.read_text() + fault)
+    told = note(claude.fire("PostToolUse", **call))
+    assert "Went on without a finished" in told and "ticket 1 of this command" in told
+
+
+def test_two_calls_of_one_command_keep_their_own_requests(claude):
+    calls = []
+    for name in ("one", "two"):
+        call = claude.post({"title": name, "body": BODY}) | {"tool_use_id": name}
+        assert claude.denied(call) is None
+        calls.append(call)
+    assert calls[0]["tool_input"] == calls[1]["tool_input"]
+    claude.check(f"two\n\n{BODY}", about={"kind": "ticket"})
+    assert not note(claude.fire("PostToolUse", **calls[1]))
+    assert "ticket 1 of this command" in note(claude.fire("PostToolUse", **calls[0]))
+
+
+@pytest.mark.parametrize("check", [None, SCOPE_ONLY], ids=["clean", "scope only"])
+def test_a_parent_that_is_not_known_has_no_check(claude, check):
+    claude.check(TICKET, check, about={"ticket": "ENG-1"})
+    parent = {"parentId": "0b1c2d3e-0000-4000-8000-000000000000"}
+    told = claude.flagged(claude.post({"title": TITLE, "body": BODY} | parent))
+    assert "Went on without a finished" in told and "Every selected" not in told
+
+
+def test_a_finding_read_while_the_call_ran_is_reported(claude):
+    call = claude.post({"title": TITLE, "body": BODY})
+    assert claude.denied(call) is None
+    claude.read(TICKET, True, ticket="")
+    told = note(claude.fire("PostToolUse", **call))
+    assert "found a problem" in told and "Went on without" not in told
 
 
 def test_a_finding_the_broken_first_check_missed_is_still_reported(claude):
@@ -1406,7 +1458,7 @@ def test_a_broken_check_refuses_nothing(agent, fault):
     # Not every client shows the agent that stderr, so the note after the call says it too.
     done = agent.fire("PostToolUse", **calls[1])
     assert done.returncode == 0
-    assert "went on unchecked" in done.stdout and "Nothing was refused" in done.stdout
+    assert "nothing was refused" in done.stdout and "boom" not in done.stdout
     assert not agent.fire("PostToolUse", **agent.shell("ls")).stdout
 
 

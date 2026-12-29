@@ -1693,22 +1693,19 @@ def _refusal(action: str, findings: list[tuple[str, str, dict]]) -> str:
 
 def _went_on(payload: Payload, texts: list, plan: bool) -> str | None:
     """What to know about the texts that went on without a clean check, or None."""
-    checks, picked = {}, []
+    checks, findings, picked = {}, {}, []
     if texts and payload.session:
         with _open(payload.session) as session:
             checks, picked = session.get("checks", {}), session.get("picked", [])
+            findings = session.get("findings", {})
     found, compared, approved, unchecked = [], [], [], []
     for name, keys, *parent in texts:
-        known = _about(
-            checks,
-            keys,
-            "plan" if plan else "ticket",
-            *(None if key == _NO_KEY else key for key in parent),
-        )
-        said = [check.get("verdict") for check in known]
-        if "failed" in said:
+        kind = "plan" if plan else "ticket"
+        # A check for another ticket shows nothing, so a parent that is not known has none.
+        known = [] if parent == [_NO_KEY] else _about(checks, keys, kind, *parent)
+        if _finding_of(checks, findings, keys, kind, *parent) is not None:
             found.append(name)
-        elif "clean" in said:
+        elif any(check.get("verdict") == "clean" for check in known):
             continue
         elif known and all(check.get("scope_only") is True for check in known):
             compared.append(name)
@@ -1739,31 +1736,31 @@ def _went_on(payload: Payload, texts: list, plan: bool) -> str | None:
     return " ".join(notes) or None
 
 
-def _call_key(payload: Payload, cwd: str) -> str:
-    """One shell command, the same before and after it runs."""
-    return digest(f"{payload.command_cwd or cwd}\n{payload.command}")
-
-
-def _keep_filing(payload: Payload, cwd: str, texts: list[Filed], hidden: str) -> None:
+def _keep_filing(payload: Payload, texts: list[Filed], hidden: str) -> None:
     """Remember which texts a command files. It can change or remove its files when it runs."""
     if not payload.session or not (texts or hidden):
         return
     rows = [[digest(text), parent] for _, text, parent in texts]
     with _open(payload.session) as session:
-        filings = session.setdefault("filings", {})
-        filings[_call_key(payload, cwd)] = {"texts": rows, "hidden": bool(hidden)}
-        for key in list(filings)[:-_KEPT_FILINGS]:
-            del filings[key]  # Commands that never ran.
+        kept = session.setdefault("filings", {})
+        kept[digest(payload.call)] = {"texts": rows, "hidden": bool(hidden)}
+        for key in list(kept)[:-_KEPT_FILINGS]:
+            del kept[key]  # Commands that never ran.
 
 
 def _filing_note(payload: Payload, cwd: str) -> str | None:
     """What a filing that went on lacks."""
-    texts, hidden = filings(payload.command or "", payload.command_cwd or cwd)
-    rows = [(f"ticket {name!r}", [digest(text)], parent) for name, text, parent in texts]
     kept = None
     if payload.session:
         with _open(payload.session) as session:
-            kept = session.get("filings", {}).pop(_call_key(payload, cwd), None)
+            kept = session.get("filings", {}).pop(digest(payload.call), None)
+    try:
+        texts, hidden = filings(payload.command or "", payload.command_cwd or cwd)
+    except Exception:
+        if not kept:
+            raise
+        texts, hidden = [], ""  # Only the names are lost.
+    rows = [(f"ticket {name!r}", [digest(text)], parent) for name, text, parent in texts]
     if kept:
         # What was sent counts, not what its file holds now. State keeps no title.
         names = {keys[0]: name for name, keys, _ in rows}
@@ -1802,6 +1799,21 @@ def _offer_note(payload: Payload) -> str | None:
     return _went_on(payload, rows, plan=True)
 
 
+def _finding_of(
+    checks: dict, findings: dict, keys: list[str], kind: str, parent: str | None = None
+) -> dict | None:
+    """The finding on a text with one of these digests, also one of another session, or None."""
+    more = {"other_id": True} if parent == _NO_KEY else {}
+    ticket = None if parent == _NO_KEY else parent
+    for check in _about(checks, keys, kind, ticket):
+        if check.get("verdict") == "failed":
+            return check | more
+    for key, check in _named(findings, keys, kind, ticket).items():
+        if not check.get("owner") or checks.get(key, {}).get("owner") in (None, check["owner"]):
+            return {"other_session": True} | more
+    return None
+
+
 def _known_findings(payload: Payload, texts: list, kind: str) -> list:
     """Findings that apply to the exact text, kind and, when known, ticket."""
     if not texts or not payload.session:
@@ -1811,24 +1823,9 @@ def _known_findings(payload: Payload, texts: list, kind: str) -> list:
     rows = []
     for name, text, *parent in texts:
         keys = _keys(text) if kind == "plan" else [digest(text)]
-        other_id = {"other_id": True} if parent == [_NO_KEY] else {}
-        if other_id:
-            parent = []
-        bad = next(
-            (
-                check
-                for check in _about(checks, keys, kind, *parent)
-                if check.get("verdict") == "failed"
-            ),
-            None,
-        )
+        bad = _finding_of(checks, findings, keys, kind, *parent)
         if bad is not None:
-            rows.append((name, text, bad | other_id))
-        elif any(
-            not check.get("owner") or checks.get(key, {}).get("owner") in (None, check["owner"])
-            for key, check in _named(findings, keys, kind, *parent).items()
-        ):
-            rows.append((name, text, {"other_session": True} | other_id))
+            rows.append((name, text, bad))
     return rows
 
 
@@ -1868,5 +1865,5 @@ def refuse(payload: Payload, cwd: str) -> str | None:
     rows = [(f"ticket {name!r}", *rest) for name, *rest in texts]
     if bad := _known_findings(payload, rows, "ticket"):
         return _refusal("This ticket filing", bad)
-    _keep_filing(payload, cwd, texts, hidden)
+    _keep_filing(payload, texts, hidden)
     return None

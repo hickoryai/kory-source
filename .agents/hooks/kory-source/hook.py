@@ -11,6 +11,8 @@ its settings name it where the difference matters.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import re
 import signal
@@ -96,12 +98,29 @@ def _asks_or_files(payload) -> bool:  # noqa: ANN001 - payload loads later
     return bool(_ASKS.search(asked) and _FILES.search(asked))
 
 
-def _broke(exc: BaseException) -> str:
-    """Say on stderr that the check of plans and tickets broke, and return the same words."""
+# Fixed words: an error can quote private text, and some clients show a note as a system message.
+_BROKE = (
+    "Kory Source hook: the check of plans and tickets broke, so nothing was refused. This plan or "
+    "ticket went on without it. Go on with the work, say so in your report, and tell the person "
+    "that the hook is broken."
+)
+
+
+def _broke(exc: BaseException) -> None:
+    """Say on stderr why the check of plans and tickets broke."""
     why = "it took too long" if isinstance(exc, SystemExit) else repr(exc)
-    told = f"Kory Source hook: the check of plans and tickets broke: {why}. Nothing was refused."
-    print(told, file=sys.stderr)
-    return told
+    print(
+        f"Kory Source hook: the check of plans and tickets broke: {why}. Nothing was refused.",
+        file=sys.stderr,
+    )
+
+
+def _broken_mark(payload) -> Path:  # noqa: ANN001 - payload loads later
+    """A file that says that the check before this call broke. It needs no lock, which may hang."""
+    import saved_rules
+
+    key = hashlib.sha256(f"{payload.session}\n{payload.call}".encode("utf-8", "replace"))
+    return saved_rules._state_folder() / f"{key.hexdigest()[:32]}.broken"
 
 
 def _refuse_finding(payload) -> str | None:  # noqa: ANN001 - payload loads later
@@ -119,23 +138,29 @@ def _refuse_finding(payload) -> str | None:  # noqa: ANN001 - payload loads late
     except (Exception, SystemExit) as exc:
         # A decision check only warns. When it breaks, the work goes on.
         _broke(exc)
+        with contextlib.suppress(Exception):
+            if _asks_or_files(payload):
+                mark = _broken_mark(payload)
+                mark.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                mark.touch()
         return None
 
 
 def _note_after(payload) -> str | None:  # noqa: ANN001 - payload loads later
     """What the agent must know after a call. Not every client shows it the hook's stderr."""
+    looks, broke, note = _asks_or_files(payload), False, None
+    if looks:
+        with contextlib.suppress(Exception):
+            _broken_mark(payload).unlink()
+            broke = True
     try:
         import text_checks
 
-        return text_checks.after_tool(payload, str(ROOT))
+        note = text_checks.after_tool(payload, str(ROOT))
     except (Exception, SystemExit) as exc:
-        told = _broke(exc)
-        if not _asks_or_files(payload):
-            return None
-        return (
-            f"{told} This plan or ticket went on unchecked. Go on with the work, say so in your "
-            "report, and tell the person that the hook is broken."
-        )
+        _broke(exc)
+        broke = looks
+    return " ".join(filter(None, (_BROKE if broke else None, note))) or None
 
 
 def run(event: str, data: dict, client: str = "") -> int:
