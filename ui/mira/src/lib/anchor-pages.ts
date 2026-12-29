@@ -72,17 +72,11 @@ function locate(seen: Name[], rows: Name[], expected: number): Match | null {
   if (across?.sure && across.index === seen.length - 1 && across.at === expected) return across
 
   const names = new Set(seen.map((name) => name.key))
-  let lone: Match | null = null
-  for (let from = start; from < rows.length; from++) {
-    let to = from
-    while (to < rows.length && names.has(rows[to].key)) to++
-    const found = to > from ? match(seen, rows, pivot, from, to) : null
-    if (found?.sure) return found
-    lone ??= found
-    if (pivot >= 0) break
-    from = to
-  }
-  return pivot < 0 ? lone : { index: pivot, at: start - 1, sure: true, tied: true }
+  let from = start
+  if (pivot < 0) while (from < rows.length && !names.has(rows[from].key)) from++
+  let to = from
+  while (to < rows.length && names.has(rows[to].key)) to++
+  return match(seen, rows, pivot, from, to) ?? (pivot < 0 ? null : { index: pivot, at: start - 1, sure: true, tied: true })
 }
 
 /**
@@ -116,8 +110,7 @@ function match(seen: Name[], rows: Name[], pivot: number, from: number, to: numb
         const wins = (index === seen.length - 1 && at === expected) || (best !== null && at < best.at)
         if (score > most || (score === most && wins)) {
           most = score
-          // Alone, only the first record on screen can be trusted: a new row can follow it.
-          best = { index, at, sure: pivot >= 0 || score > 1 || index === 0, tied: pivot >= 0 }
+          best = { index, at, sure: pivot >= 0 || score > 1 || seen.length === 1, tied: pivot >= 0 }
         }
       }
       before = Math.max(before - 1, ended)
@@ -132,7 +125,7 @@ function match(seen: Name[], rows: Name[], pivot: number, from: number, to: numb
  * The route cuts pages by position, so a record saved or removed since the last
  * read moves the edge: the record on screen next to the wanted page. Each read
  * therefore also covers the edge. If it is not where it was, the page looks
- * where the new count puts it, then around its old place. If it is gone, the
+ * where the new count puts it, then around its old place, then a page to each side. If it is gone, the
  * nearest record on screen that is left takes its place. That record and the
  * page come from one answer, so nothing between them is missed. A place from an
  * older answer only says where to look.
@@ -165,8 +158,8 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
     ? { limit: ANCHOR_PAGE + 1, from: forward ? start : Math.max(0, start - ANCHOR_PAGE) }
     : around(start, shown.total)
   const tried = new Set<string>()
-  // The nearest record that an answer held, and its place then.
-  let nearest: { rank: number; edge: number } | null = null
+  // The nearest record that an answer held, and its place then. If that answer ended before the edge can come, also where that is.
+  let nearest: { rank: number; edge: number; ahead?: number } | null = null
   let settling = false
   let everFound = false
 
@@ -209,7 +202,10 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
         settling = true
         continue
       }
-      if (!nearest || rank >= nearest.rank) nearest = { rank, edge }
+      if (!nearest || rank >= nearest.rank) {
+        const ahead = found.at + last - found.index
+        nearest = { rank, edge, ahead: ahead >= rows.length ? placeOf(ahead) : undefined }
+      }
     }
     if (settling) {
       // The list moved again, and the record is not where it was. Look for it from the start.
@@ -219,7 +215,11 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
     }
 
     // The edge is not here. Look where the new count and its old place put it, then settle for the nearest one found.
-    const probe = [around(start + total - shown.total, total), around(start, total)].find((r) => !tried.has(`${r.limit}:${r.from}`))
+    // If no answer held any record on screen, they moved farther: look a page to each side.
+    const places = [start + total - shown.total, start]
+    if (!nearest) places.push(start + ANCHOR_PAGE, start - ANCHOR_PAGE)
+    else if (nearest.ahead !== undefined) places.push(nearest.ahead)
+    const probe = places.map((edge) => around(edge, total)).find((r) => !tried.has(`${r.limit}:${r.from}`))
     if (probe && left > 2) {
       next = probe
     } else if (nearest) {

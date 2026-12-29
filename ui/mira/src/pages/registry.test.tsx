@@ -380,7 +380,7 @@ it("pages by position when no record it showed is left, and reads no range twice
   anchors.mockClear()
   await turn("Next")
   expect(shown()).toEqual(range(1100, 1200))
-  expect(anchors.mock.calls).toEqual([[101, 99], [200, 0]])
+  expect(anchors.mock.calls).toEqual([[101, 99], [200, 0], [200, 100]])
 })
 
 /** Opens the tab and turns to the page that starts at `offset`. */
@@ -571,4 +571,42 @@ it("Previous sees a new record that is far behind the lookalikes of removed ones
   list.splice(199, 0, ...back)
   await turn("Previous")
   expect(shown().at(-1)).toBe(199)
+})
+
+it.each([2, 3, 30])("Next stops at a new record between one record left and %i lookalikes", async (many) => {
+  const list = range(0, 400).map(indexed)
+  serve(list)
+  await openAt(0, 400)
+  list.splice(0, 100, indexed(1), indexed(1000), ...range(100 - many, 100).map(indexed))
+  list.pop() // Else the count puts the edge at the last lookalike, as after a plain insert.
+  await turn("Next")
+  expect(shown()[0]).toBe(1000)
+})
+
+it.each([2, 3, 30])("Previous stops at a new record between one record left and %i lookalikes", async (many) => {
+  const list = range(0, 400).map(indexed)
+  serve(list)
+  await openAt(200, 400)
+  list.splice(200, 100, ...range(200, 200 + many).map(indexed), indexed(1000), indexed(298))
+  list.shift()
+  await turn("Previous")
+  expect(shown().at(-1)).toBe(1000)
+})
+
+it.each([
+  { name: "Next", at: 0, change: (l: AnchorGroup[]) => l.unshift(...groups(1000, 1200)), page: range(100, 200) },
+  { name: "Next", at: 0, change: (l: AnchorGroup[]) => l.unshift(...groups(1000, 1130)), page: range(100, 200) },
+  { name: "Previous", at: 200, change: (l: AnchorGroup[]) => l.unshift(...groups(1000, 1150)), page: range(100, 200) },
+  { name: "Previous", at: 300, change: (l: AnchorGroup[]) => l.splice(0, 150), page: range(200, 300) },
+] as const)("$name finds the page again when the records moved far and the count did not change ($at, $page.0)", async ({ name, at, change, page }) => {
+  const list = groups(0, 600)
+  const anchors = serve(list)
+  await openAt(at, 600)
+  change(list)
+  if (list.length > 600) list.splice(600)
+  else list.push(...groups(2000, 2600 - list.length))
+  anchors.mockClear()
+  await turn(name)
+  expect(shown()).toEqual(page)
+  expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
 })
