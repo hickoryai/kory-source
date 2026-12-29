@@ -104,12 +104,22 @@ def test_statistics_count_only_once_analyze_has_filled_them(bench, url):
 @on_postgres
 def test_the_check_follows_the_search_path_of_the_url(bench, url):
     bench.fill(url, RECORDS, 1)
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
     with _connect(url) as conn:
+        # An index of the same name on an unrelated table, which the name alone finds first.
         conn.execute("CREATE SCHEMA first")
+        conn.execute("CREATE TABLE first.unrelated (id INT)")
+        conn.execute(f"CREATE INDEX {INDEX} ON first.unrelated (id)")
+    given = conninfo_to_dict(url).get("options", "")
+
+    def on_path(path: str) -> str:
+        return make_conninfo(url, options=f"{given} -csearch_path={path}".strip())
+
     # The table is in ``public``, the second schema here.
-    assert bench.missing_live_indexes(f"{url}?options=-csearch_path%3Dfirst,public") == []
+    assert bench.missing_live_indexes(on_path("first,public")) == []
     both = [INDEX, live_indexes.STATISTICS]
-    assert bench.missing_live_indexes(f"{url}?options=-csearch_path%3Dfirst") == both
+    assert bench.missing_live_indexes(on_path("first")) == both
 
 
 @on_postgres

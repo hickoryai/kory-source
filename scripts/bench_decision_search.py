@@ -313,7 +313,7 @@ def missing_live_indexes(url: str) -> list[str]:
             name
             for name, target in live_indexes.INDEXES.items()
             if not conn.execute(
-                "SELECT 1 FROM pg_index WHERE indexrelid = to_regclass(%s) "
+                "SELECT 1 FROM pg_index JOIN pg_class c ON c.oid = indexrelid WHERE c.relname = %s "
                 "AND indrelid = to_regclass('registry_decisions') AND indisvalid AND indisready "
                 "AND split_part(pg_get_indexdef(indexrelid), ' USING btree ', 2) = %s",
                 (name, target[target.index("(") :]),
