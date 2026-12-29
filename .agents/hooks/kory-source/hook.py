@@ -142,7 +142,8 @@ def run(event: str, data: dict, client: str = "") -> int:
         # First and on its own, so that a fault in another check cannot hide a finding.
         if checks_on() and (reason := _refuse_finding(payload)):
             return _deny(payload.client, reason)
-        if "check_text_decisions" in payload.tool:
+        # A wrapper tool names the check in its input.
+        if "check_text_decisions" in f"{payload.tool} {json.dumps(payload.input)}".lower():
             with contextlib.suppress(Exception):
                 import text_checks
 

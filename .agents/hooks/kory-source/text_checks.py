@@ -45,7 +45,6 @@ _JOB = re.compile(r"txt_[0-9a-f]{8,64}")
 _WORK = re.compile(r"wrk_[0-9a-f]+_(?:[0-9a-f]+|s|r|t)")
 _NO_KEY = "?"  # A parent named using something other than its ticket key.
 _READ_TEXTS = 200  # As many as Kory Source takes in one call.
-_OPEN_STARTS = 64  # Checks of one session whose reply has not arrived.
 _PROMPT_SECONDS = 2 * 60 * 60  # As long as Kory Source keeps a check nobody continues.
 _REPORT = re.compile(r"/api/agent/report/?(?:[?#].*)?$")
 _RESULT = re.compile(r"^\W*Plan check:[ \t]*(clean|findings|not checked)\b([^\n]*)", re.I | re.M)
@@ -537,13 +536,26 @@ def before_tool(payload: Payload) -> None:
     if name := _call_id(payload):
         with _open(payload.session) as session:
             session["started"] = session.get("started", 0) + 1
-            starts = session.setdefault("starts", {})
-            starts[name] = session["started"]
-            for old in list(starts)[:-_OPEN_STARTS]:
-                del starts[old]  # A call that was stopped has no reply.
+            now = time.time()
+            # A call that was stopped has no reply. Its check is gone after this time.
+            starts = {
+                call: start
+                for call, start in session.get("starts", {}).items()
+                if now - start[1] < _PROMPT_SECONDS
+            }
+            session["starts"] = starts | {name: [session["started"], now]}
+
+
+def _taken_start(payload: Payload) -> int:
+    """The number of the check that this reply ends, or 0 when nobody numbered it."""
+    if not (name := _call_id(payload)):
+        return 0
+    with _open(payload.session) as session:
+        return session.get("starts", {}).pop(name, [0])[0]
 
 
 def _note_check(payload: Payload, tool: str, given: dict) -> None:
+    start = _taken_start(payload) if tool == "check_text_decisions" else 0
     result = None if payload.data.get("error") else _result(payload, payload.result)
     if result is None:
         return
@@ -554,7 +566,6 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
         if tool == "check_text_decisions":
             if not (key := _text_key(given)):
                 return
-            start = session.get("starts", {}).pop(_call_id(payload), 0)
             if job:
                 # A check that started before the newest one replied too late to say anything.
                 if start and start < session.get("newest", {}).get(key, {}).get("start", 0):
@@ -586,8 +597,8 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
         newest = session.setdefault("newest", {})
         if job and newest.get(key, {}).get("job") != job:
             newest[key] = {"verdict": "unchecked", "job": job}
-            if tool == "check_text_decisions" and start:
-                newest[key]["start"] = start
+        if job and start:
+            newest[key]["start"] = start
         if job and result.get("state") == "succeeded":
             newest[key]["answered"] = True
         if verdict == "failed":
@@ -628,7 +639,8 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
         if current.get("job") != job:
             # The older failure is still the check. What its answered recheck found counts too,
             # so that no late read from before it can clear the text.
-            if job and basis.get("finding") is True and newest[key].get("answered"):
+            # A reply from before the answer can arrive after it and says less.
+            if job and basis.get("finding") is True and result.get("state") == "succeeded":
                 _keep_finding(
                     session.setdefault("findings", {}), key, job, owner, before_answer=False
                 )

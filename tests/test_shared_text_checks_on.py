@@ -2587,10 +2587,27 @@ def test_a_finding_of_a_recheck_outlives_a_late_read_from_before_it(claude):
     assert "found a problem" in claude.denied(claude.offer())
 
 
-def test_a_late_reply_of_an_older_check_does_not_replace_a_newer_one(claude):
-    def start(call: str) -> dict:
-        given = {"text": PLAN, "session": "s", "kind": "plan", "ticket": "ENG-1"}
-        tool = claude._server_tool("check_text_decisions", given) | {"tool_use_id": call}
+def test_a_reply_from_before_the_answer_of_a_recheck_is_no_later_finding(claude):
+    claude.flag(PLAN)
+    claude.submit(PLAN, job=NEWER)
+    claude.finish(checked(), NEWER)
+    late = reply("wrk_0_1", job=NEWER, basis=KNOWN)
+    tell(claude, late, ANSWERED, job_id=NEWER)
+    assert claude.denied(claude.offer())
+    claude.read(PLAN, False, NEWER)
+    assert claude.denied(claude.offer()) is None
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("between", [0, 70])
+def test_a_late_reply_of_an_older_check_does_not_replace_a_newer_one(claude, wrapped, between):
+    def start(call: str, text: str = PLAN) -> dict:
+        given = {"text": text, "session": "s", "kind": "plan", "ticket": "ENG-1"}
+        tool = claude._server_tool("check_text_decisions", given)
+        if wrapped:
+            named = {"tool_name": "kory__check_text_decisions", "tool_input": given}
+            tool = claude._tool("use_tool", named)
+        tool |= {"tool_use_id": call}
         assert claude.denied(tool) is None
         return tool
 
@@ -2598,7 +2615,10 @@ def test_a_late_reply_of_an_older_check_does_not_replace_a_newer_one(claude):
         page = {"next_result_offset": None, "basis": basis}
         return {"id": job, "state": "succeeded", "decision_check": check} | page
 
-    older, newer = start("toolu_1"), start("toolu_2")
+    older = start("toolu_1")
+    for number in range(between):  # Calls that have no reply yet.
+        start(f"toolu_other_{number}", f"# Other {number}")
+    newer = start("toolu_2")
     claude._finish(newer, done(NEWER, FOUND, KNOWN))
     claude._finish(older, done(JOB, checked(), CLEARED))
     claude.finish(checked(), JOB, basis=CLEARED)
