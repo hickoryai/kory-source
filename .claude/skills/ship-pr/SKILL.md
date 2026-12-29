@@ -39,8 +39,12 @@ repository's default branch.
 3. **Loop on the draft until the Kory gate is clean**, or the ship waiter prints
    `outage-draft`. Then run `gh pr ready <n>` and earn the bar again on the head
    after ready. Order: [Draft-first loop](../finalize-pr/references/draft-first-loop.md).
-   - A Blocker blocks. A Warning gets one fix cycle. A `HUMAN ATTENTION:` finding
-     never blocks and needs no push. List it for the user.
+   - A Blocker blocks. Warnings get one fix cycle for the whole PR, not one for each
+     round, and marking the PR ready does not start another. See "One Warning cycle" in the
+     [gate reference](references/kory-source-gate.md). After it, report a Warning and do not
+     push for it. A round with only such Warnings has no push and no re-review request:
+     go on once the gate is clean. A `HUMAN ATTENTION:` finding never blocks and needs no push. List it for
+     the user.
    - A Blocker for a change that departs from a decision, or for a major change nobody
      asked for, has two ways out: change the code so that the conflict is gone, or
      cite a person's live decision on the finding. Correct it first. Ask the user only
@@ -57,8 +61,10 @@ repository's default branch.
      a fix cycle for them.
    - **Batch every fix into one push**, when the round has something to fix. Collect the
      Blockers, the Warnings and every failed required check. Fix, test, record the pass,
-     then push once.
+     then push once. When the PR's one Warning cycle is used, Warning fixes can join a push
+     that a Blocker or a failed required check needs, but they never start one.
    - Post one PR-level summary per batch that starts with `🤖`. Do not reply inline.
+     When the batch fixed Warnings, it has the `Warning fix cycle: used at <sha>` line.
      The summary cites the first kept deviation. When the round has no fix batch,
      post that citation in its own PR-level comment that starts with `🤖`, without a
      push. Each further one gets its own PR-level comment that starts with `🤖`.
@@ -171,7 +177,7 @@ something to read.
 
 | Verdict | Do |
 | --- | --- |
-| `kory` | Fix a Blocker, push and request the re-review. A Warning gets one fix cycle. |
+| `kory` | Fix every Blocker first, push and request the re-review. Warnings get one fix cycle for the whole PR. When it is used and the verdict has only Warnings, note them for the report and start the waiter again with the verdict's `ack=`. |
 | `ci-failure` | Fix and push. |
 | `waiting-for-kory` | Request the review. Post one comment for that head. Start the waiter again. |
 | `outage-draft` | Mark the PR ready. Start the waiter again. |

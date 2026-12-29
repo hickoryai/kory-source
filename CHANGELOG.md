@@ -304,6 +304,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Warnings get one fix cycle for each pull request, not each round.** The shared `ship-pr`
+  and `finalize-pr` skills now count one push that fixes Warnings for the whole pull request,
+  draft and ready together, and record it in the summary of that push. Later Warnings are
+  reported and start no push. Blockers and failed required checks are fixed as before.
 - **An opinion-only review round no longer costs a wait or a push.** After the first
   reviewed version of a pull request, the shared `ship-pr` and `finalize-pr` skills tell the
   agent to fix a real opinion Blocker and to answer every other opinion finding in one line.
