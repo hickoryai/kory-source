@@ -22,7 +22,7 @@ be matched with certainty is ``None``, never zero.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
@@ -151,35 +151,48 @@ def review_statuses(
     platform: str = "github",
 ) -> dict[int, ReviewStatus]:
     """Status of each pull request's newest commit, or of the one named in ``heads``."""
-    numbers = list(dict.fromkeys(pr_numbers))
-    by_pr: dict[int, list[StatusRow]] = {number: [] for number in numbers}
-    for row in store.status_rows(platform, owner, repo, numbers):
+    named = heads or {}
+    wanted = {number: [named.get(number, "")] for number in pr_numbers}
+    found = commit_statuses(store, owner, repo, wanted, platform=platform)
+    return {number: statuses[0] for number, statuses in found.items()}
+
+
+def commit_statuses(
+    store: AutoReviewStore,
+    owner: str,
+    repo: str,
+    wanted: Mapping[int, Sequence[str]],
+    *,
+    platform: str = "github",
+) -> dict[int, list[ReviewStatus]]:
+    """Status of each named commit of each pull request, in the order given.
+
+    An empty name stands for the pull request's newest commit. The stored rounds and
+    findings are read once, however many commits are named. A pull request with many
+    pushes has many of both, and reading them again for each commit kept the
+    interpreter busy while decision searches waited.
+    """
+    by_pr: dict[int, list[StatusRow]] = {number: [] for number in wanted}
+    for row in store.status_rows(platform, owner, repo, list(wanted)):
         by_pr[row.pr_number].append(row)
 
     newest = {number: _newest_head(rows) for number, rows in by_pr.items()}
-    selected = {
-        number: [
-            row for row in rows if row.head_sha == ((heads or {}).get(number) or newest[number])
-        ]
-        for number, rows in by_pr.items()
+    heads = {number: [sha or newest[number] for sha in shas] for number, shas in wanted.items()}
+    by_head: dict[tuple[int, str], list[StatusRow]] = {
+        (number, sha): [] for number, shas in heads.items() for sha in shas
     }
-    results = _results(
-        store,
-        platform,
-        owner,
-        repo,
-        [row for rows in selected.values() for row in rows if row.state == "posted"],
-    )
+    for rows in by_pr.values():
+        for row in rows:
+            if (group := by_head.get((row.pr_number, row.head_sha))) is not None:
+                group.append(row)
+    posted = [row for rows in by_head.values() for row in rows if row.state == "posted"]
+    results = _results(store, platform, owner, repo, posted)
     return {
-        number: _head_status(
-            number,
-            (heads or {}).get(number) or newest[number],
-            selected[number],
-            by_pr[number],
-            newest[number],
-            results,
-        )
-        for number in numbers
+        number: [
+            _head_status(number, sha, by_head[number, sha], by_pr[number], newest[number], results)
+            for sha in shas
+        ]
+        for number, shas in heads.items()
     }
 
 
@@ -429,9 +442,11 @@ def _results(
         else:
             unmatched.append(row)
     if unmatched:
-        events = _events(platform, owner, repo, sorted({row.pr_number for row in unmatched}))
+        events: dict[int, list[tuple[int, int, int, int, float]]] = {}
+        for event in _events(platform, owner, repo, sorted({row.pr_number for row in unmatched})):
+            events.setdefault(event[0], []).append(event)
         for row in unmatched:
-            results[row.id] = _event_result(row, events)
+            results[row.id] = _event_result(row, events.get(row.pr_number, ()))
     return results
 
 
@@ -448,11 +463,11 @@ def _events(
 
 
 def _event_result(row: StatusRow, events: Iterable[tuple[int, int, int, int, float]]) -> _Result:
+    """``events`` are the review events of the row's own pull request."""
     counts = {
         (blockers, warnings)
-        for number, blockers, warnings, duration_ms, created_at in events
-        if number == row.pr_number
-        and row.started_at > 0
+        for _, blockers, warnings, duration_ms, created_at in events
+        if row.started_at > 0
         and 0 <= created_at - row.finished_at <= _EVENT_DELAY_SECONDS
         and abs(created_at - duration_ms / 1000 - row.started_at) <= _EVENT_START_TOLERANCE
     }
