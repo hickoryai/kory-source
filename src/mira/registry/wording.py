@@ -354,7 +354,7 @@ def hide_quoted(text: str) -> str:
         spans += _whole_reach(plain, plain) if plain_pairs is None else plain_pairs[0]
         # A plain mark may close an escaped passage that has no sure end of its own.
         left = plain_pairs is None or plain_pairs[1]
-        if escaped_pairs is None or (left and any(m.vague for m in escaped)):
+        if escaped_pairs is None or (left and (escaped_pairs[1] or any(m.vague for m in escaped))):
             spans += _whole_reach(escaped, escaped + plain)
             continue
         spans += escaped_pairs[0]

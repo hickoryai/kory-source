@@ -350,6 +350,7 @@ ONE = f"They said {HIDDEN} today"
         (r'Use \"a\" and "b" then \"c" now', f"Use {HIDDEN} and {HIDDEN} now"),
         (r'Use \"a\" and then \"c" now', f"Use {HIDDEN} and then {HIDDEN} now"),
         (r"They said \'a 6\' pipe' today", ONE),
+        (r"They said\' stop ' today", f"They said{HIDDEN} today"),
         # An escaped mark does not close a plain one.
         (r'Said "unfinished and a \" mark', r'Said "unfinished and a \" mark'),
         (r'Said "unfinished, then \"stop\" now', f'Said "unfinished, then {HIDDEN} now'),
