@@ -623,6 +623,29 @@ it("Next keeps the earlier boundary when an adjacent probe only finds two lookal
   expect(shown()[0]).toBe(1000)
 })
 
+it("Next uses the edge two reads confirm after a displayed row is deleted", async () => {
+  const list = range(0, 500).map(indexed)
+  const anchors = serve(list)
+  await openAt(0, 500)
+  list.splice(50, 1)
+  list.unshift(indexed(0), ...range(1000, 1199).map(indexed))
+  list.splice(500)
+  anchors.mockClear()
+  await turn("Next")
+  expect(shown()[0]).toBe(100)
+  expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
+})
+
+it("Next skips isolated lookalikes before the intact page", async () => {
+  const list = range(0, 400).map(indexed)
+  serve(list)
+  await openAt(0, 400)
+  list.unshift(indexed(0), indexed(1000), indexed(1), indexed(1001))
+  list.splice(104, 0, indexed(1002))
+  await turn("Next")
+  expect(shown()[0]).toBe(1002)
+})
+
 it.each([
   { name: "Next", at: 0, change: (l: AnchorGroup[]) => l.unshift(...groups(1000, 1200)), page: range(100, 200) },
   { name: "Next", at: 0, change: (l: AnchorGroup[]) => l.unshift(...groups(1000, 1130)), page: range(100, 200) },

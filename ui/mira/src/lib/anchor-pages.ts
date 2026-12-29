@@ -59,6 +59,19 @@ function containsPage(seen: Name[], rows: Name[], start: number): boolean {
   return start >= 0 && seen.every((name, index) => name.key === rows[start + index]?.key)
 }
 
+/** A contiguous stretch of surviving rows that spans the displayed page in order. */
+function survivingPage(seen: Name[], rows: Name[], edge: number): Name[] {
+  let index = seen.length - 1
+  for (let at = edge; at >= 0; at--) {
+    while (index >= 0 && seen[index].key !== rows[at].key) index--
+    if (index < 0) break
+    // A pair of lookalikes can have the same offsets in both reads. Require most of the displayed page.
+    if (index === 0 && edge - at + 1 > seen.length / 2) return rows.slice(at, edge + 1)
+    index--
+  }
+  return []
+}
+
 /**
  * Finds the last record of `seen` that `rows` still holds. Both run toward the wanted page.
  *
@@ -92,14 +105,17 @@ function locate(seen: Name[], rows: Name[], expected: number): Match | null {
   if (!first || first.sure) return first
 
   // The whole displayed page can disambiguate an isolated lookalike. A partial run can still hide a new row.
-  const continuation = new Set(seen.slice(first.index + 1).map((name) => name.key))
+  const continuation = new Map(seen.slice(first.index + 1).map((name, index) => [name.key, index]))
   let continuesAcrossGap = false
+  let previous: number | undefined
   for (let at = to + 1; at + seen.length <= rows.length; at++) {
     if (containsPage(seen, rows, at)) {
       if (continuesAcrossGap) return { ...first, beforeGap: true }
       return { index: seen.length - 1, at: at + seen.length - 1, sure: true, tied: false }
     }
-    if (continuation.has(rows[at].key)) continuesAcrossGap = true
+    const index = continuation.get(rows[at].key)
+    if (index !== undefined && previous !== undefined && index > previous) continuesAcrossGap = true
+    previous = index
   }
   return first
 }
@@ -185,6 +201,7 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
   const tried = new Set<string>()
   let sideProbe = false
   let gap: { edge: number; key: string; nextKey: string } | undefined
+  let verifying: { edge: number; survivors: Name[] } | undefined
   // The nearest record that an answer held, and its place then. If that answer ended before the edge can come, also where that is.
   let nearest: { rank: number; edge: number; ahead?: number } | null = null
   let settling = false
@@ -193,6 +210,8 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
   for (let left = MOST_READS; left > 0; left--) {
     const { limit, from } = next
     const fromSide = sideProbe
+    const pending = verifying
+    verifying = undefined
     sideProbe = false
     tried.add(`${limit}:${from}`)
     const page = await registryApi.anchors(limit, from)
@@ -230,9 +249,17 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
 
     if (fromSide && nearest && found && !found.tied &&
         (found.index !== last || (found.at !== expectedEdge && !containsPage(seen, rows, found.at - last)))) {
+      const edge = placeOf(found.at)
+      if (found.index === last && pending?.edge === edge &&
+          containsPage(pending.survivors, rows, found.at + 1 - pending.survivors.length)) {
+        const result = beside(edge)
+        if (result) return result
+      }
       // A partial match may point to the displayed page. Read the whole sequence before replacing the fallback.
       const verify = around(placeOf(found.at + last - found.index), total)
       if (left > 2 && !tried.has(`${verify.limit}:${verify.from}`)) {
+        const survivors = found.index === last ? survivingPage(seen, rows, found.at) : []
+        if (survivors.length) verifying = { edge, survivors }
         next = verify
         sideProbe = true
         continue
