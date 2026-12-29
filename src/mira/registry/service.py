@@ -3042,9 +3042,13 @@ class Registry:
         return saved
 
     def _stands(self, object_id: str, judgment: dict) -> bool:
-        """Whether both records still say what the judge read, now and until the commit."""
+        """Whether both records still say what the judge read.
+
+        This locks no row of the other record: a save that holds the ownership lock may want
+        it. An edit right after this is still seen, because the verdict keeps the judged words.
+        """
         ids = (object_id, judgment["existing_id"])
-        return self._hold_rows(ids) and judgment["words"] == _screening.digest(*map(self.get, ids))
+        return judgment["words"] == _screening.digest(*map(self.get, ids))
 
     def _conflict_answered(self, new_id: str, old_id: str) -> bool:
         return any(
