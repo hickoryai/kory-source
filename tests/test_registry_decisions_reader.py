@@ -309,18 +309,43 @@ def test_an_anchor_page_reads_only_the_records_it_shows(anchored, monkeypatch):
     """The whole list once held the server for 43 s. A page's work must not grow with it."""
     from mira.registry import wording
 
-    read = []
+    read = set()
     infos = wording.Store.infos
 
-    def counted(self, ids):
+    def noted(self, ids):
         ids = list(ids)
-        read.append(len(ids))
+        read.update(ids)
         return infos(self, ids)
 
-    monkeypatch.setattr(wording.Store, "infos", counted)
+    monkeypatch.setattr(wording.Store, "infos", noted)
     page = _client().get("/api/registry/anchors?limit=3&offset=4").json()
     assert len(_records(page)) == 3
-    assert max(read) <= 3
+    assert read == {o["id"] for g in page for o in g["objects"]}
+
+
+def test_an_anchor_page_and_its_count_come_from_one_view(anchored, monkeypatch):
+    """A removal between the two reads once left a last page with a count and no rows."""
+    total = len(_records(anchored.anchor_index()))
+    execute = RegistryDB.execute
+    removed = []
+
+    def remove_after_count(self, sql, params=()):
+        rows = execute(self, sql, params)
+        if not removed and sql.startswith("SELECT COUNT(*) FROM (SELECT a.repo"):
+            assert self is not anchored.db
+            removed.append(True)
+            execute(anchored.db, "DELETE FROM registry_anchors WHERE path = ?", ("src/0.py",))
+        return rows
+
+    monkeypatch.setattr(RegistryDB, "execute", remove_after_count)
+    url = f"/api/registry/anchors?limit=5&offset={total - 1}"
+    response = _client().get(url)
+    assert removed
+    assert response.headers["X-Total-Count"] == str(total)
+    assert len(_records(response.json())) == 1
+    # The next request sees the removal.
+    after = _client().get(url)
+    assert (after.json(), int(after.headers["X-Total-Count"]) < total) == ([], True)
 
 
 def test_an_anchor_page_counts_and_shows_only_what_the_reader_may_see(anchored, monkeypatch):

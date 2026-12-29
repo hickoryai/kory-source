@@ -7041,10 +7041,6 @@ class Registry:
         parts = [self._anchor_source(rank, access, keys_only=True) for rank in ranks]
         union = " UNION ALL ".join(source for source, _ in parts)
         params = [value for _, bound in parts for value in bound]
-        total = self.db.execute(f"SELECT COUNT(*) FROM ({union}) listed", params)[0][0]
-        if offset >= total:
-            # Also keeps an offset too large for a database integer out of the query.
-            return [], total
         keys = ("repo", "path", "qualified_name", "repo_platform", "kind_rank", "object_id")
         joins = " ".join(
             f"LEFT JOIN {_tables.table(KINDS[rank])} o{rank} "
@@ -7053,13 +7049,20 @@ class Registry:
         )
         title = ", ".join(f"o{rank}.title" for rank in ranks)
         status = ", ".join(f"o{rank}.status" for rank in ranks)
-        rows = self.db.execute(
-            "SELECT p.repo, p.path, p.qualified_name, p.symbol_kind, p.anchor_id, "
-            f"p.repo_platform, p.object_id, COALESCE({title}), COALESCE({status}), p.kind_rank "
-            f"FROM (SELECT * FROM ({union}) listed ORDER BY {', '.join(keys)} "
-            f"LIMIT ? OFFSET ?) p {joins} ORDER BY {', '.join(f'p.{key}' for key in keys)}",
-            [*params, limit, offset],
-        )
+        # One view for both reads, so a change between them cannot make the count
+        # and the rows disagree.
+        with self.db.transaction(snapshot=True):
+            total = self.db.execute(f"SELECT COUNT(*) FROM ({union}) listed", params)[0][0]
+            if offset >= total:
+                # Also keeps an offset too large for a database integer out of the query.
+                return [], total
+            rows = self.db.execute(
+                "SELECT p.repo, p.path, p.qualified_name, p.symbol_kind, p.anchor_id, "
+                f"p.repo_platform, p.object_id, COALESCE({title}), COALESCE({status}), p.kind_rank "
+                f"FROM (SELECT * FROM ({union}) listed ORDER BY {', '.join(keys)} "
+                f"LIMIT ? OFFSET ?) p {joins} ORDER BY {', '.join(f'p.{key}' for key in keys)}",
+                [*params, limit, offset],
+            )
         return self._anchor_groups(rows, runs=True), total
 
     def _anchor_source(
