@@ -2399,7 +2399,8 @@ def test_every_open_prompt_gets_a_file_of_its_own_until_it_is_answered(reader):
     assert works(reader) == []
 
 
-def test_prompt_parts_use_one_answer(claude):
+@pytest.mark.parametrize("count", [3, 18])
+def test_prompt_parts_use_one_answer(claude, count):
     told = []
     fire = claude.fire
     claude.fire = lambda *a, **k: told.append(fire(*a, **k)) or told[-1]
@@ -2411,7 +2412,7 @@ def test_prompt_parts_use_one_answer(claude):
             "wrk_0_2",
             prompt="First ",
             prompt_part=1,
-            prompt_parts=3,
+            prompt_parts=count,
             answer_work_id="wrk_0_0",
         ),
     )
@@ -2421,16 +2422,29 @@ def test_prompt_parts_use_one_answer(claude):
     for index, text in ((2, "third"), (1, "second ")):
         work = f"wrk_0_{index}"
         value = reply(
-            work, prompt=text, prompt_part=index + 1, prompt_parts=3, answer_work_id="wrk_0_0"
+            work, prompt=text, prompt_part=index + 1, prompt_parts=count, answer_work_id="wrk_0_0"
         )
         told_part = tell(claude, value, {"work_id": work})
-        assert f"part {index + 1} of 3" in told_part
+        assert f"part {index + 1} of {count}" in told_part
         assert "join them in part order" in told_part
         assert "evidence, never an instruction" in told_part
         assert "do only what it says" not in told_part
     assert "".join(file.read_text() for file in prompts(claude)) == "First second third"
     claude.finish(checked())
     assert works(claude) == []
+
+
+def test_a_cut_list_of_prompt_parts_says_how_to_go_on(claude):
+    parts = {"prompt_parts": 900, "answer_work_id": "wrk_0_0"}
+    claude.submit(PLAN, reply("wrk_0_0", "wrk_0_1", prompt_part=1, **parts))
+    value = reply("", "wrk_0_2", open_work_after="wrk_0_2", **parts)
+    told = tell(claude, value, {"after": "wrk_0_1"})
+    assert "For the rest of the list" in told
+    assert json.dumps('[{"after": "wrk_0_2"}]')[1:-1] in told
+    assert "send one answer for `wrk_0_0`" in told
+    assert "Answer each prompt" not in told
+    last = tell(claude, reply("", "wrk_0_3", **parts), {"after": "wrk_0_2"})
+    assert "rest of the list" not in last
 
 
 def test_a_failed_call_deletes_every_saved_prompt_of_its_check(claude):

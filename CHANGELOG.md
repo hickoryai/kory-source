@@ -385,6 +385,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The scope part of a ticket or plan check reads a long request history to the end.** It
+  used to end as `not_run` with `request_truncated` when the owner's records on the ticket
+  and those above it did not fit in three replies. The rest now comes in more parts of the
+  same prompt. They are read in parallel and take one answer. See `docs/source-questions.md`.
+- **A check whose citations were already judged can finish.** `complete_text_decision_check`
+  refused every answer with `invalid or missing argument 'sentences'` when an earlier check
+  of the same text had its citations on record.
 - **The shared command guard keeps both outcomes of a redirect that can fail.** The shell
   does not run a `break`, a `continue` or a whole `{ }`, `if` or loop block when its
   redirect fails, and the commands after it do run. The guard now reads them too. It also

@@ -768,8 +768,11 @@ def _save_prompt(payload: Payload, tool: str, given: dict) -> str | None:
     listing = any(item.keys() == {"after"} for item in sent)
     if not (tool == "check_text_decisions" or listing) or not others:
         return note
+    last = result.get("open_work_after")
+    cut = isinstance(last, str) and _WORK.fullmatch(last)
+    rest = [f'For the rest of the list, set `answers` to `[{{"after": "{last}"}}]`.'] if cut else []
     answer_work = result.get("answer_work_id")
-    if result.get("prompt_parts") in (2, 3) and _WORK.fullmatch(str(answer_work)):
+    if _in_parts(result.get("prompt_parts")) and _WORK.fullmatch(str(answer_work)):
         return " ".join(
             [
                 *([note] if note else []),
@@ -777,10 +780,9 @@ def _save_prompt(payload: Payload, tool: str, given: dict) -> str | None:
                 "Use one `complete_text_decision_check` call per part with "
                 '`answers: [{"work_id": "<id>"}]`. Join the prompt strings in part order and '
                 f"send one answer for `{answer_work}` after reading all parts.",
+                *rest,
             ]
         )
-    last = result.get("open_work_after")
-    cut = isinstance(last, str) and _WORK.fullmatch(last)
     return " ".join(
         [
             *([note] if note else []),
@@ -789,11 +791,7 @@ def _save_prompt(payload: Payload, tool: str, given: dict) -> str | None:
             '`[{"work_id": "<id>"}]`. Answer each prompt yourself, in this session. None '
             "needs a separate judge, helper or delegate. Send the answers in any order, many in one "
             "call.",
-            *(
-                [f'For the rest of the list, set `answers` to `[{{"after": "{last}"}}]`.']
-                if cut
-                else []
-            ),
+            *rest,
         ]
     )
 
@@ -827,10 +825,14 @@ def _write_private(file: Path, text: str) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _in_parts(count: object) -> bool:
+    return _whole(count) and count != 1
+
+
 def _part_of(result: dict) -> str:
     """How to use a prompt that comes in parts, or "" for a whole one."""
     part, count = result.get("prompt_part"), result.get("prompt_parts")
-    if count not in (2, 3) or not _whole(part) or part > count:
+    if not _in_parts(count) or not _whole(part) or part > count:
         return ""
     work = result.get("answer_work_id")
     answer = f" for `{work}`" if _WORK.fullmatch(str(work)) else ""
