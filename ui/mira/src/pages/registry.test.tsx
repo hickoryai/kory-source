@@ -75,3 +75,22 @@ it("keeps rows, range and buttons on the page that loaded when the next one fail
   expect(screen.queryByText("Database unavailable")).toBeNull()
   expect(anchors.mock.calls.map(([, offset]) => offset)).toEqual([0, 100, 100])
 })
+
+it.each([
+  { left: 100, offsets: [0, 100, 0], shown: /Choice 0/ },
+  { left: 0, offsets: [0, 100, 0], shown: "No anchors yet." },
+])("goes back to the last page when the list shrinks to $left records", async ({ left, offsets, shown }) => {
+  let total = 101
+  const anchors = vi
+    .spyOn(registryApi, "anchors")
+    .mockImplementation(async (_limit, offset) => ({ items: offset < total ? [group(offset)] : [], total }))
+  render(<RegistryPage />)
+  openTab()
+  await screen.findByText("1–100 of 101 records")
+
+  total = left
+  fireEvent.click(screen.getByRole("button", { name: "Next" }))
+  await vi.waitFor(() => expect(anchors.mock.calls.map(([, offset]) => offset)).toEqual(offsets))
+  expect(await screen.findByText(shown)).toBeTruthy()
+  expect(screen.queryByRole("button", { name: "Next" })).toBeNull()
+})

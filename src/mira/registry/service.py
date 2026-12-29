@@ -7040,6 +7040,9 @@ class Registry:
         union = " UNION ALL ".join(source for source, _ in parts)
         params = [value for _, bound in parts for value in bound]
         total = self.db.execute(f"SELECT COUNT(*) FROM ({union}) listed", params)[0][0]
+        if offset >= total:
+            # Also keeps an offset too large for a database integer out of the query.
+            return [], total
         rows = self.db.execute(
             f"SELECT * FROM ({union}) listed ORDER BY repo, path, qualified_name, "
             "repo_platform, kind_rank, object_id LIMIT ? OFFSET ?",

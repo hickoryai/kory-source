@@ -267,6 +267,14 @@ def test_anchor_pages_hold_the_whole_list_once_and_in_order(anchored, size):
     assert pages == whole
 
 
+@pytest.mark.parametrize("offset", [10_000, 2**63])
+def test_an_anchor_page_past_the_end_is_empty(anchored, offset):
+    total = len(_records(anchored.anchor_index()))
+    response = _client().get(f"/api/registry/anchors?limit=5&offset={offset}")
+    assert (response.status_code, response.json()) == (200, [])
+    assert response.headers["X-Total-Count"] == str(total)
+
+
 def test_an_anchor_page_reads_only_the_records_it_shows(anchored, monkeypatch):
     """The whole list once held the server for 43 s. A page's work must not grow with it."""
     from mira.registry import wording

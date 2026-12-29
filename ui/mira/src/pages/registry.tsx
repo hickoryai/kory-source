@@ -230,14 +230,21 @@ export function RegistryPage() {
 
 const ANCHOR_PAGE = 100
 
+/** One page. If the list got shorter than `offset`, the last page it still has. */
+async function readAnchorPage(offset: number) {
+  let page = await registryApi.anchors(ANCHOR_PAGE, offset)
+  while (offset > 0 && offset >= page.total) {
+    offset = Math.max(0, Math.ceil(page.total / ANCHOR_PAGE) - 1) * ANCHOR_PAGE
+    page = await registryApi.anchors(ANCHOR_PAGE, offset)
+  }
+  return { ...page, offset }
+}
+
 /** Mounted, and so read, only while the Anchors tab is open. */
 function AnchorList({ onOpen }: { onOpen: (id: string) => void }) {
   // A new object for each click, so asking again for a page that failed reads it again.
   const [wanted, setWanted] = useState({ offset: 0 })
-  const page = useAsync(
-    async () => ({ ...(await registryApi.anchors(ANCHOR_PAGE, wanted.offset)), offset: wanted.offset }),
-    [wanted],
-  )
+  const page = useAsync(() => readAnchorPage(wanted.offset), [wanted])
   const total = page.data?.total ?? 0
   // The offset of the rows on screen: a failed read leaves the page before it there.
   const offset = page.data?.offset ?? 0
