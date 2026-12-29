@@ -418,6 +418,16 @@ ONE = f"They said {HIDDEN} today"
         ("Use \u201d dawn \u201d today", f"Use {HIDDEN} today"),
         ("Use \u2019 dawn \u2019 today", f"Use {HIDDEN} today"),
         ("They said\u201d dawn \u201d today", f"They said{HIDDEN} today"),
+        ("They said\u201d dawn \u201cnow\u201d today", f"They said{HIDDEN} today"),
+        ("They said\\\u201d dawn \\\u201cnow\\\u201d today", f"They said{HIDDEN} today"),
+        (
+            "Use \u201dthe clients\u2019 confidential plans \u201cplease\u201d today",
+            f"Use {HIDDEN} today",
+        ),
+        (
+            "Use \u2019 the clients\u2019 confidential plans \u2018please\u2019 today",
+            f"Use {HIDDEN} today",
+        ),
         ("A 6\u201d pipe and an 8\u201d pipe", "A 6\u201d pipe and an 8\u201d pipe"),
         # Its own closing mark keeps it apart from the next passage.
         ("Use \u201ddawn\u201d and \u201cnow\u201d today", f"Use {HIDDEN} and {HIDDEN} today"),
@@ -430,6 +440,10 @@ ONE = f"They said {HIDDEN} today"
         ("Use \u201cdawn\u201c today", f"Use {HIDDEN} today"),
         ("Use \u2018dawn\u2018 today", f"Use {HIDDEN} today"),
         ("Use \\\u201cdawn\\\u201c today", f"Use {HIDDEN} today"),
+        ("他说\u201c私事\u201c今天", f"他说{HIDDEN}今天"),
+        ("他说\\\u201c私事\\\u201c今天", f"他说{HIDDEN}今天"),
+        ("他说\u2018私事\u2018今天", f"他说{HIDDEN}今天"),
+        ("他说\\\u201d私事\u201c今天\\\u201c就走\\\u201d了", f"他说{HIDDEN}了"),
         # A double mark after an s is not a possessive.
         ("Use \u201cunfinished \u201dzebra kiwis\u201d today", f"Use {HIDDEN} today"),
         ("Use \\\u201cunfinished \\\u201dzebra kiwis\\\u201d today", f"Use {HIDDEN} today"),

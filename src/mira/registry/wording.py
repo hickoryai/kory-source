@@ -220,6 +220,7 @@ class _Mark(NamedTuple):
     vague: bool  # as either end, may be something else
     leads: bool  # stands where a passage starts. A right curly mark there may open one
     stuck: bool  # a right double mark after a word, which may open one if nothing else does
+    between_unspaced_words: bool
     block: int  # the block quote it is in, or -1
 
 
@@ -280,6 +281,7 @@ def _quote_marks(text: str, blocks: Spans) -> list[_Mark]:
                 vague,
                 leads,
                 stuck,
+                unspaced and _is_word(before) and _is_word(after),
                 block if inside else -1,
             )
         )
@@ -361,10 +363,12 @@ def _clean_pairs(marks: list[_Mark]) -> _Pairs | None:
 def _may_close(mark: _Mark) -> bool:
     """A straight mark before a word may still close, unless it stands for left-out letters.
 
-    So may a left curly mark that is not before a word.
+    A left curly mark may close at a word boundary without spaces or before punctuation.
     """
     if mark.role == "open":
-        return not (mark.leads if mark.char in "“‘" else mark.vague)
+        if mark.char in "“‘":
+            return not mark.leads or mark.between_unspaced_words
+        return not mark.vague
     return mark.role != "short"
 
 
@@ -375,15 +379,25 @@ def _may_open(mark: _Mark) -> bool:
 def _right_curly_reach(left: list[_Mark], loose: list[_Mark], marks: list[_Mark]) -> Spans:
     """What the right curly marks in ``left`` may open. People also open a passage with them.
 
-    A mark in ``loose`` closes it. With none after it, any of ``marks`` may, unless the
-    opening mark may be an apostrophe.
+    A loose closer normally ends the passage. If it could be a possessive or there
+    is no loose closer, a mark borrowed from another pair may end the passage.
     """
-    closing = [m for m in left if m.role in ("close", "short")]
-    last = max((m.start for m in loose if _may_close(m)), default=-1)
-    sure = [m for m in closing if m.leads and m.start >= last and (m.char == "“" or not m.apart)]
-    return _whole_reach([m for m in closing if m.leads or m.stuck], loose) + _whole_reach(
-        sure, marks
+    opening = [m for m in left if m.role in ("close", "short") and (m.leads or m.stuck)]
+    if not opening:
+        return []
+    last = max(
+        (
+            m.start
+            for m in loose
+            if _may_close(m) and not m.apart and not (m.role == "open" and m.leads)
+        ),
+        default=-1,
     )
+    # A double mark after a word can already be the closer of an earlier loose opener.
+    borrowed_end = [
+        m for m in opening if m.start >= last and not m.apart and (m.leads or m is opening[0])
+    ]
+    return _whole_reach(opening, loose) + _whole_reach(borrowed_end, marks)
 
 
 def _whole_reach(opening: Iterable[_Mark], closing: Iterable[_Mark]) -> Spans:
