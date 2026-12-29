@@ -157,7 +157,14 @@ def _route(reg: Registry):
 def _occupied(db: RegistryDB) -> bool:
     return any(
         db.execute(f"SELECT 1 FROM {table} LIMIT 1")  # noqa: S608
-        for table in ("registry_work", "registry_decisions", "map_maps", "roadmap_roadmaps")
+        for table in (
+            "registry_work",
+            "registry_decisions",
+            "map_maps",
+            "roadmap_roadmaps",
+            "roadmap_pull_requests",
+            "roadmap_pr_refs",
+        )
     )
 
 
@@ -204,9 +211,9 @@ def _measure(db: RegistryDB, args: argparse.Namespace) -> None:
         db.execute = execute  # type: ignore[method-assign]
         with db.transaction(snapshot=True):
             tickets = plan_read._tickets(db, CTX)
-            plan_read._parents(db, tickets)
+            plan_read._family(db, tickets)
             plan_read._placements(db)
-            plan_read._decisions(db, CTX)
+            plan_read._decisions(db, CTX, tickets)
             plan_read._pulls(db, CTX, tickets)
         db.execute = original  # type: ignore[method-assign]
         for sql, params in seen:

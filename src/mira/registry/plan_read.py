@@ -6,8 +6,9 @@ A ticket, a decision, and every count of them pass the reader's access check
 work is not part of the graph.
 
 The window applies to finished tickets only. One that last moved before it is not
-sent as a row, and each group it belongs to counts it in ``left_out``. A finished
-ticket with no known last move is sent. Empty fields are left out of rows.
+sent as a row, and each group it belongs to counts it in ``left_out``. One with
+children is still sent as an epic, so no count includes it. A finished ticket with
+no known last move is sent. Empty fields are left out of rows.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from mira.registry.process_map_read import _LIVE
 from mira.registry.repository_scope import disabled_repositories, record_visible
 from mira.registry.roadmap_read import _CREATED_SQL, View
 from mira.registry.roadmap_signals import enabled as signals_enabled
-from mira.registry.service import _OPERATIVE_REL, _work_status_sql
+from mira.registry.service import _OPERATIVE_REL, _work_status_sql, ticket_decisions_sql
 
 # Days of finished work each window keeps; ``None`` keeps all of it.
 WINDOWS: dict[str, int | None] = {"30": 30, "90": 90, "365": 365, "all": None}
@@ -39,6 +40,8 @@ _MOVED_SQL = (
 # The pull request shown for a ticket that has more than one: open before merged
 # before closed, then the newest change.
 _PULL_RANK = {"open": 2, "merged": 1, "deployed": 1, "closed": 0}
+# Ticket keys in one decisions statement; each is bound twice.
+_KEY_BATCH = 5000
 
 
 def _filled(row: dict) -> dict:
@@ -64,16 +67,18 @@ def _tickets(db: RegistryDB, access: AccessContext | None) -> dict[str, dict]:
     }
 
 
-def _parents(db: RegistryDB, tickets: dict[str, dict]) -> dict[str, str]:
-    """Child work id -> parent work id, both readable."""
-    out: dict[str, str] = {}
+def _family(db: RegistryDB, tickets: dict[str, dict]) -> tuple[dict[str, str], dict[str, set[str]]]:
+    """Child -> the parent its row names, and parent -> all its children. All readable."""
+    parents: dict[str, str] = {}
+    children: dict[str, set[str]] = {}
     for parent, child in db.execute(
         "SELECT r.source_id, r.target_id FROM registry_relationships r "  # noqa: S608
         f"WHERE r.type = 'parent_of' AND {_OPERATIVE_REL} ORDER BY r.created_at, r.id"
     ):
         if parent in tickets and child in tickets:
-            out.setdefault(child, parent)
-    return out
+            parents.setdefault(child, parent)
+            children.setdefault(parent, set()).add(child)
+    return parents, children
 
 
 def _placements(db: RegistryDB) -> list[tuple[str, str, str]]:
@@ -85,20 +90,49 @@ def _placements(db: RegistryDB) -> list[tuple[str, str, str]]:
     )
 
 
-def _decisions(db: RegistryDB, access: AccessContext | None) -> dict[str, list[str]]:
-    """Ticket key in upper case -> its readable live decisions, newest first.
+def _decisions(
+    db: RegistryDB, access: AccessContext | None, tickets: dict[str, dict]
+) -> dict[str, list[str]]:
+    """Work id -> the readable live decisions of that ticket, newest first.
 
-    Ids only: a decision's wording is read where its own rules apply to it.
+    A decision belongs to a ticket under ``ticket_decisions_sql``: its ``ticket``
+    field in any case, or a ``records`` link from the ticket that is in force. Ids
+    only: a decision's wording is read where its own rules apply to it.
     """
     pred, params = _access.visible_sql(access, "d")
-    out: dict[str, list[str]] = {}
-    for ticket, decision in db.execute(
-        f"SELECT d.ticket, d.id FROM registry_decisions d WHERE d.status IN ({_LIVE}) "  # noqa: S608
-        f"AND d.ticket <> '' AND {pred} ORDER BY d.updated_at DESC, d.id",
-        params,
-    ):
-        out.setdefault(ticket, []).append(decision)
-    return out
+    works: dict[str, list[str]] = {}  # ticket key -> work ids
+    for work, t in tickets.items():
+        works.setdefault(t["key"].upper(), []).append(work)
+    keys = sorted(works)
+    found: dict[str, dict[str, float]] = {}  # ticket key -> decision id -> changed
+    for start in range(0, len(keys), _KEY_BATCH):
+        batch = keys[start : start + _KEY_BATCH]
+        belongs = ticket_decisions_sql(batch, operative=True)
+        assert belongs  # a batch holds at least one key
+        readable = {
+            r[0]: (r[1].upper(), r[2])
+            for r in db.execute(
+                "SELECT d.id, d.ticket, d.updated_at FROM registry_decisions d "  # noqa: S608
+                f"WHERE d.status IN ({_LIVE}) AND {belongs[0]} AND {pred}",
+                [*belongs[1], *params],
+            )
+        }
+        for decision, (key, changed) in readable.items():
+            if key in works:
+                found.setdefault(key, {})[decision] = changed
+        marks = ", ".join("?" for _ in batch)
+        for source, decision in db.execute(
+            "SELECT r.source_id, r.target_id FROM registry_relationships r "  # noqa: S608
+            f"WHERE r.type = 'records' AND {_OPERATIVE_REL} AND r.source_id IN ({marks})",
+            [key.lower() for key in batch],
+        ):
+            if decision in readable:
+                found.setdefault(source.upper(), {})[decision] = readable[decision][1]
+    return {
+        work: sorted(ids, key=lambda i: (-ids[i], i))
+        for key, ids in found.items()
+        for work in works.get(key, ())
+    }
 
 
 def _pulls(db: RegistryDB, access: AccessContext, tickets: dict[str, dict]) -> dict[str, dict]:
@@ -287,16 +321,15 @@ def graph(
     days = WINDOWS[window]
     tickets = _tickets(db, access)
     since = None if days is None else now - days * _DAY
-    left = {
+    old = {
         work
         for work, t in tickets.items()
         if since is not None and t["state"] in _FINISHED and 0 < t["moved"] < since
     }
+    parents, children = _family(db, tickets)
+    # An old ticket with children is still sent, as an epic, so it is not left out.
+    left = old - children.keys()
     counts = _Counts(left)
-    parents = _parents(db, tickets)
-    children: dict[str, list[str]] = {}
-    for child, parent in parents.items():
-        children.setdefault(parent, []).append(child)
 
     placed: dict[tuple[str, str], set[str]] = {}
     jobs_of: dict[str, list[str]] = {}
@@ -304,23 +337,30 @@ def graph(
         if work in tickets:
             placed.setdefault((map_key, job), set()).add(work)
             jobs_of.setdefault(work, []).append(f"{map_key}/{job}")
-    decisions = _decisions(db, access)
+    decisions = _decisions(db, access, tickets)
 
     def decisions_of(works: Iterable[str]) -> set[str]:
-        return {d for w in works for d in decisions.get(w.upper(), ())}
+        return {d for w in works for d in decisions.get(w, ())}
 
     items_of: dict[str, list[str]] = {}
     roadmaps = _roadmaps(db, now, access, counts, items_of)
     pulls = _pulls(db, access, tickets)
 
-    sent = sorted(tickets.keys() - left)
+    sent = sorted(tickets.keys() - old)
     # A title gets the wording rules the Work page applies to it.
     titled = [
         {"kind": "work", "id": w, "title": tickets[w]["title"]} for w in sorted({*sent, *children})
     ]
     titles = {r["id"]: r["title"] for r in wording.present(db, titled, viewer)}
 
-    rows, by_ticket = [], {}
+    def where(work: str) -> dict:
+        return {
+            "parent": tickets[parents[work]]["key"] if work in parents else "",
+            "jobs": jobs_of.get(work),
+            "items": items_of.get(work),
+        }
+
+    rows = []
     for work in sent:
         t = tickets[work]
         rows.append(
@@ -329,17 +369,16 @@ def graph(
                     "key": t["key"],
                     "title": titles[work],
                     "state": t["state"],
-                    "parent": tickets[parents[work]]["key"] if work in parents else "",
-                    "jobs": jobs_of.get(work),
-                    "items": items_of.get(work),
+                    **where(work),
                     "moved": int(t["moved"]) or None,
                     "age": int(max(0, now - t["created"]) // _DAY) if t["created"] else None,
                     "pr": pulls.get(work),
                 }
             )
         )
-        if found := decisions.get(work.upper()):
-            by_ticket[t["key"]] = found
+    by_ticket = {
+        tickets[w]["key"]: decisions[w] for w in sorted({*sent, *children}) if w in decisions
+    }
     return {
         "window": window,
         "as_of": int(now),
@@ -349,6 +388,7 @@ def graph(
                 "key": tickets[w]["key"],
                 "title": titles[w],
                 "state": tickets[w]["state"],
+                **_filled(where(w)),
                 "left_out": counts.of(children[w]),
             }
             for w in sorted(children)

@@ -171,6 +171,63 @@ def test_several_roadmaps_share_one_ticket_body_scan(reg, monkeypatch):
     assert "archive/dl-index" in by_key(out["tickets"])["LIB-4"]["items"]
 
 
+def test_a_decision_belongs_to_a_ticket_by_its_field_in_any_case_or_its_link(reg):
+    world(reg)
+    linked = decide(reg, {"title": "Linked only", "scope": "org", "body": "a"})
+    lower = decide(reg, {"title": "Lower case", "scope": "org", "ticket": "LIB-4", "body": "b"})
+    dropped = decide(reg, {"title": "Link withdrawn", "scope": "org", "body": "c"})
+    reg.db.execute("UPDATE registry_decisions SET ticket = 'lib-4' WHERE id = ?", [lower["id"]])
+    for decision in (linked, dropped):
+        reg.link_work("lib-4", decision["id"], "records", PERSON)
+    reg.db.execute(
+        "UPDATE registry_relationships SET status = 'withdrawn' WHERE target_id = ?",
+        [dropped["id"]],
+    )
+    out = read(reg)
+    assert set(out["decisions"]["LIB-4"]) == {linked["id"], lower["id"]}
+    [acme] = out["maps"]
+    assert by_key(acme["jobs"], "id")["acme/j2"]["decisions"] == 2
+
+
+def test_an_old_finished_epic_keeps_its_place_and_is_not_counted_as_left_out(reg):
+    ticket(reg, "LIB-10", "In Progress")
+    ticket(reg, "LIB-20", "Done", OLD, parent="LIB-10")
+    ticket(reg, "LIB-21", parent="LIB-20")
+    load_map(reg, make_file())
+    place(reg, "LIB-20")
+    load_roadmap(reg)
+    mine = decide(reg, {"title": "On the epic", "scope": "org", "ticket": "LIB-20", "body": "x"})
+    reg.db.execute(
+        "UPDATE registry_work SET body = 'Roadmap-Item: library/dl-holds' WHERE id = 'lib-20'"
+    )
+    out = read(reg)
+    assert set(by_key(out["tickets"])) == {"LIB-10", "LIB-21"}
+    epics = by_key(out["epics"])
+    assert epics["LIB-20"]["parent"] == "LIB-10"
+    assert epics["LIB-20"]["jobs"] == ["acme/j2"]
+    assert "library/dl-holds" in epics["LIB-20"]["items"]
+    assert epics["LIB-10"]["left_out"] == 0
+    assert out["decisions"]["LIB-20"] == [mine["id"]]
+    assert by_key(out["maps"][0]["jobs"], "id")["acme/j2"]["left_out"] == 0
+    assert out["left_out"] == {"total": 0, "no_epic": 0, "no_job": 0, "no_item": 0}
+
+
+def test_a_child_of_two_parents_counts_under_each_and_once_in_total(reg):
+    ticket(reg, "LIB-10")
+    ticket(reg, "LIB-11")
+    ticket(reg, "LIB-20", "Done", OLD, parent="LIB-10")
+    # ``link_work`` refuses a second parent; stored rows can still hold one.
+    cols = "type, status, created_at"
+    reg.db.execute(
+        f"INSERT INTO registry_relationships (id, source_id, target_id, {cols}) "  # noqa: S608
+        f"SELECT 'second', 'lib-11', target_id, {cols} FROM registry_relationships "
+        "WHERE target_id = 'lib-20' AND type = 'parent_of'"
+    )
+    out = read(reg)
+    assert {e["key"]: e["left_out"] for e in out["epics"]} == {"LIB-10": 1, "LIB-11": 1}
+    assert out["left_out"]["total"] == 1
+
+
 def test_a_retired_ticket_and_a_suggested_job_are_not_in_the_graph(reg):
     world(reg)
     ticket(reg, "LIB-7")
@@ -233,3 +290,16 @@ def test_the_route_needs_a_session_and_a_known_window(reg):
     out = api.get("/api/registry/plan/graph").json()
     assert out["window"] == "90" and "LIB-9" not in str(out)
     assert {r["key"] for r in out["tickets"]} == {"LIB-100", "LIB-3", "LIB-4"}
+
+
+def test_the_route_compresses_its_answer_for_a_client_that_accepts_it(reg):
+    world(reg)
+    web = client(reg)
+    url = "/api/registry/plan/graph"
+    packed = web.get(url, headers={"accept-encoding": "br, gzip"})
+    assert packed.headers["content-encoding"] == "gzip"
+    assert packed.headers["vary"] == "Accept-Encoding"
+    for header in ("identity", "gzip;q=0"):
+        plain = web.get(url, headers={"accept-encoding": header})
+        assert "content-encoding" not in plain.headers
+        assert plain.json() == packed.json()
