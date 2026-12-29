@@ -222,6 +222,21 @@ def test_an_unreadable_signing_key_costs_only_the_task(reg, client, monkeypatch)
 # ── every repository, in a fair order ────────────────────────────────────
 
 
+def test_personal_matches_keep_their_search_order_across_repositories():
+    from mira.registry.question_judgments import own_repo_first
+
+    cross_repo = {"scope": "repo", "repo": OTHER}
+    own = {"scope": "repo", "repo": REPO}
+    personal = {"scope": "personal", "repo": ""}
+    org = {"scope": "org", "repo": ""}
+    assert own_repo_first([cross_repo, personal, own, org], REPO) == [
+        own,
+        org,
+        cross_repo,
+        personal,
+    ]
+
+
 def test_a_ruling_filed_under_another_repo_is_found_and_cited(reg, client):  # noqa: F811
     ruling = add(reg, RULING, repo=OTHER)
     noise = add(reg, "Ask the relay team before a merge freeze", repo="example/other")

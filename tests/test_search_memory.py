@@ -17,6 +17,8 @@ from mira.registry import search_postings, search_words
 from mira.registry.db import RegistryDB
 from mira.registry.search_postings import Copy, Keeper
 from mira.registry.service import Registry
+from mira.registry.service import _search_words_readable as search_readable
+from mira.registry.side_reads import SideReads
 from tests import registry_policy as rp
 from tests import test_search_count as counting
 from tests.server_db import BACKENDS, fresh_database
@@ -140,6 +142,157 @@ def test_every_reader_gets_what_the_database_finds(reg, change, caplog):
     with _matchers(caplog) as seen:
         assert ours == counting._answers(reg)
     assert not any("memory" in line for line in seen)
+
+
+def _same_words(reg: Registry) -> None:
+    """The words and title words of each match are the ones the index rows give."""
+    with reg.db.reader() as reader, reader.transaction(snapshot=True):
+        # Matches whose index rows are not current are read from their text instead.
+        current = {
+            row[0]
+            for row in reader.execute(
+                f"SELECT id FROM registry_decisions WHERE EXISTS ({search_words._CURRENT_DOC})"  # noqa: S608
+            )
+        }
+        for stems in (STEMS, ["rel", "release", "releases"], ["absent"], ["secret"]):
+            found, why = search_postings.find(reader, stems, 1000)
+            assert why == "exact"
+            ids = [i for i in found.ids if i in current]
+            for viewer in counting.VIEWERS.values():
+                test = search_readable(viewer)
+                with SideReads(reader) as side:
+                    ours, theirs = (
+                        search_words._details(side, ids, stems, test, search_words.Timer(), memory)
+                        for memory in (found, None)
+                    )
+                for row in (*ours.values(), *theirs.values()):
+                    row["words"].sort()
+                    row["title_words"].sort()
+                assert ours == theirs
+                assert ids == [] or any(row["words"] for row in ours.values())
+
+
+@pytest.mark.parametrize("change", CHANGES)
+def test_the_words_of_each_match_are_those_of_the_index(reg, change):
+    """HAI-16782: only their place comes from the row, never a word the reader may not see."""
+    hand = {"wording_source": "hand_typed", "typed_by": "other@example.com"}
+    counting._add(reg, 70, **hand, title="Secret audit", plain_title="", plain_summary="Queue it.")
+    counting._add(reg, 71, **hand, body="Secret gauge", plain_title="Audits", plain_summary="Win")
+    counting._add(reg, 72, title="RELEASE-audit's Queue", plain_summary="Secret label")
+    _copy(reg.db)
+    CHANGES[change](reg)
+    _same_words(reg)
+
+
+def test_only_changed_decisions_read_their_words_from_the_index(reg, monkeypatch, caplog):
+    """HAI-16782: the read took one index lookup for each match and query word."""
+    _copy(reg.db)
+    seen = counting._sql(monkeypatch)
+
+    def read() -> list[str]:
+        seen.clear()
+        with _matchers(caplog) as matchers:
+            assert counting._search(
+                reg, counting.VIEWERS["nobody"], counting.ACCESS["one corpus"], None
+            )[0]
+        assert matchers == ["memory reason=exact"]
+        return [sql for sql in seen if f"original, plain FROM {search_words.WORDS}" in sql]
+
+    assert read() == []
+    counting._change(reg, FIRST, body="Release the gauge.")
+    [sql] = read()
+    assert FIRST in sql
+    assert sql.count("dec_") == 1
+
+
+def _index_reads(seen: list[str]) -> list[int]:
+    """How many decisions each read of the index rows names."""
+    return [
+        sql.count("dec_") for sql in seen if f"original, plain FROM {search_words.WORDS}" in sql
+    ]
+
+
+def test_stems_of_too_many_words_read_the_index_rows(reg, monkeypatch, caplog):
+    """HAI-16782: going through thousands of words would hold up the server's other requests."""
+    copy = _copy(reg.db)
+    monkeypatch.setattr(search_words, "_DETAILS", 10)
+    seen = counting._sql(monkeypatch)
+    answers = []
+    for most in (search_postings.MAX_READ, 0):
+        monkeypatch.setattr(search_postings, "MAX_READ", most)
+        seen.clear()
+        with _matchers(caplog) as matchers:
+            answers.append(
+                counting._search(
+                    reg, counting.VIEWERS["nobody"], counting.ACCESS["one corpus"], None
+                )
+            )
+        assert matchers == ["memory reason=exact"]
+        reads = _index_reads(seen)
+        # In the same small batches as without a copy: PostgreSQL plans a large one badly.
+        assert bool(reads) == (most == 0)
+        assert max(reads, default=0) <= 10
+    assert answers[0] == answers[1]
+    assert answers[0][0]
+    # More words, and more decisions to look for among the same words, cost more.
+    assert copy._cost(["release", "audit"], 50) > copy._cost(["release"], 50)
+    assert copy._cost(["release"], 1000) > copy._cost(["release"], 50) > 0
+
+
+def test_every_read_of_a_search_counts_toward_one_budget(reg, monkeypatch):
+    """HAI-16782: a search that widens goes through the same words again for each read."""
+    copy = _copy(reg.db)
+    stems = ["release", "audit", "queue", "gauge"]
+
+    def best(budget: int) -> tuple[list[str], list[int]]:
+        with (
+            monkeypatch.context() as patch,
+            reg.db.reader() as reader,
+            reader.transaction(snapshot=True),
+        ):
+            patch.setattr(search_postings, "MAX_READ", budget)
+            seen = counting._sql(patch)
+            # Everything it keeps at first turns out to match less, so it has to look further.
+            rows = search_words.candidates(
+                reader,
+                stems,
+                "1 = 1",
+                [],
+                *search_readable(counting.VIEWERS["nobody"]),
+                2,
+                stale=False,
+                total=60,
+                recount=lambda rows: [{**row, "words": row["words"][:1]} for row in rows],
+            )
+            return [row["id"] for row in rows], _index_reads(seen)
+
+    monkeypatch.setattr(search_words, "_CHUNK", 5)
+    chunk = copy._cost(stems, 5)
+    whole, none = best(10**9)
+    first, some = best(chunk * 2)
+    never, every = best(0)
+    assert none == []
+    assert 0 < len(some) < len(every)
+    assert len(whole) == 2
+    assert whole == first == never
+
+
+def test_many_changed_matches_are_read_in_batches(reg, monkeypatch):
+    """HAI-16782: a copy may be used with 1,023 changed decisions, all of them matches."""
+    _copy(reg.db)
+    for i in range(1, 26):
+        counting._change(reg, f"dec_{i:012x}", body="Release the gauge.")
+    monkeypatch.setattr(search_words, "_DETAILS", 10)
+    _same_words(reg)
+    seen = counting._sql(monkeypatch)
+    with reg.db.reader() as reader, reader.transaction(snapshot=True):
+        found, _ = search_postings.find(reader, STEMS, 1000)
+        assert len(found.changed) == 25
+        with SideReads(reader) as side:
+            search_words._details(
+                side, found.ids, STEMS, search_readable(None), search_words.Timer(), found
+            )
+    assert sorted(_index_reads(seen)) == [5, 10, 10]
 
 
 def test_random_words_ties_and_edits(reg):

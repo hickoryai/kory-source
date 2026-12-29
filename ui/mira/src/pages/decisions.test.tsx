@@ -1,27 +1,30 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { MemoryRouter } from "react-router"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { processMapApi, type MapSummary } from "@/lib/api/process-map"
 import { registryApi, type DecisionJob, type RegistryObject } from "@/lib/api/registry"
 
+import { DecisionDetail } from "@/components/dashboard/decision-detail"
+
 import { DecisionsPage } from "./decisions"
 
-const account = vi.hoisted(() => ({ id: 1 }))
+const account = vi.hoisted(() => ({ id: 1, admin: true }))
 vi.mock("@/lib/auth", () => ({
-  useAuth: () => ({ user: { id: account.id, username: "example-user", is_admin: true } }),
+  useAuth: () => ({ user: { id: account.id, username: "example-user", is_admin: account.admin } }),
 }))
 
 afterEach(() => {
   account.id = 1
+  account.admin = true
   cleanup()
   vi.restoreAllMocks()
 })
 
 // A made-up bakery.
 const DECISIONS = [
-  { id: "dec_1", kind: "decision", title: "Proof the dough twice", status: "recorded", ticket: "BAK-1", repo: "example/bakery", created_at: 1, confidence: 0.9, summary: "x", body: "x", anchors: [], concepts: [] },
-  { id: "dec_2", kind: "decision", title: "Close at nine", status: "recorded", ticket: "", repo: "example/bakery", created_at: 2, confidence: 0.9, summary: "x", body: "x", anchors: [], concepts: [] },
+  { id: "dec_1", kind: "decision", title: "Proof the dough twice", status: "recorded", ticket: "BAK-1", repo: "example/bakery", scope: "personal", created_at: 1, confidence: 0.9, summary: "x", body: "x", anchors: [], concepts: [] },
+  { id: "dec_2", kind: "decision", title: "Close at nine", status: "recorded", ticket: "", repo: "example/bakery", scope: "org", created_at: 2, confidence: 0.9, summary: "x", body: "x", anchors: [], concepts: [] },
 ] as unknown as RegistryObject[]
 
 const JOB: DecisionJob = {
@@ -146,5 +149,120 @@ describe("Decisions by job", () => {
     // No request for the new account carries the old account's job.
     expect(decisions.mock.calls.slice(before).every(([q]) => q.job === undefined)).toBe(true)
     expect(screen.getByLabelText("Job").textContent).toBe("Any job")
+  })
+})
+
+describe("Retire", () => {
+  it.each([true, false])("follows the server's answer for a person who is no admin: %s", async (mine) => {
+    account.admin = false
+    setup(false)
+    vi.spyOn(registryApi, "detail").mockResolvedValue({
+      ...DECISIONS[0],
+      can_retire: mine,
+    } as never)
+    const batch = vi
+      .spyOn(registryApi, "batchDecision")
+      .mockResolvedValue({ results: [{ id: "dec_1", ok: true }], succeeded: 1, failed: 0 } as never)
+    await screen.findByText("Not anchored to code yet.")
+    expect(screen.queryByRole("button", { name: "Confirm as mine" })).toBeNull()
+    const retire = screen.queryByRole("button", { name: "Retire" })
+    if (!mine) {
+      expect(retire).toBeNull()
+      return
+    }
+    fireEvent.click(retire!)
+    await waitFor(() => expect(batch).toHaveBeenCalledWith(["dec_1"], "retire"))
+  })
+})
+
+describe("Decision scope", () => {
+  // jsdom has no layout, and the open list scrolls its choice into view.
+  beforeEach(() => {
+    Element.prototype.scrollIntoView = vi.fn()
+  })
+
+  const choose = async (label: string, option: string) => {
+    fireEvent.keyDown(screen.getByLabelText(label), { key: "Enter" })
+    fireEvent.click(await screen.findByRole("option", { name: option }))
+  }
+
+  it("labels each decision and filters by scope", async () => {
+    const { decisions } = setup(false)
+    await screen.findAllByText("Proof the dough twice")
+    expect(screen.getByRole("columnheader", { name: "Scope" })).toBeTruthy()
+    // Both list layouts and the open panel.
+    expect(screen.getAllByText("Personal")).toHaveLength(3)
+    expect(screen.getAllByText("Organization")).toHaveLength(2)
+    await choose("Scope", "Personal")
+    await waitFor(() => expect(decisions.mock.calls.at(-1)![0].scope).toBe("personal"))
+    await choose("Scope", "Any scope")
+    await waitFor(() => expect(decisions.mock.calls.at(-1)![0].scope).toBeUndefined())
+  })
+
+  it("corrects a scope only on the button, and only for those who may", async () => {
+    const { decisions } = setup(false)
+    await screen.findByText("Not anchored to code yet.")
+    expect(screen.queryByLabelText("Decision scope")).toBeNull()
+    cleanup()
+    vi.mocked(registryApi.detail).mockResolvedValue({ ...DECISIONS[0], can_set_scope: true } as never)
+    const setScope = vi.spyOn(registryApi, "setScope").mockResolvedValue(DECISIONS[0])
+    render(
+      <MemoryRouter initialEntries={["/decisions/dec_1"]}>
+        <DecisionsPage />
+      </MemoryRouter>,
+    )
+    await screen.findByLabelText("Decision scope")
+    const save = screen.getByRole("button", { name: "Change scope" })
+    expect(save).toHaveProperty("disabled", true)
+    await choose("Decision scope", "Organization")
+    expect(setScope).not.toHaveBeenCalled()
+    const reads = decisions.mock.calls.length
+    fireEvent.click(save)
+    await waitFor(() => expect(setScope).toHaveBeenCalledWith("dec_1", "org"))
+    await waitFor(() => expect(decisions.mock.calls.length).toBeGreaterThan(reads))
+  })
+
+  it("forgets an unsaved choice when another decision or a new saved scope is shown", async () => {
+    // The row's own fields keep the control on screen while the next record loads.
+    const may = (row: RegistryObject) => ({ ...row, can_set_scope: true }) as RegistryObject
+    const [mine, ours] = DECISIONS.map(may)
+    const detail = vi.spyOn(registryApi, "detail").mockResolvedValue(mine as never)
+    vi.spyOn(registryApi, "chain").mockResolvedValue([])
+    const panel = (obj: RegistryObject) => (
+      <MemoryRouter>
+        <DecisionDetail objectId={obj.id} preview={{ userId: 1, obj }} isAdmin onChanged={() => {}} />
+      </MemoryRouter>
+    )
+    const { rerender } = render(panel(mine))
+    await screen.findByText("Not anchored to code yet.")
+    await choose("Decision scope", "Organization")
+    expect(screen.getByRole("button", { name: "Change scope" })).toHaveProperty("disabled", false)
+
+    const other = { ...mine, id: "dec_3" }
+    detail.mockResolvedValue(other as never)
+    rerender(panel(other))
+    expect(screen.getByLabelText("Decision scope").textContent).toBe("Personal")
+    expect(screen.getByRole("button", { name: "Change scope" })).toHaveProperty("disabled", true)
+
+    // The record arrives with another saved scope than the row showed.
+    detail.mockResolvedValue({ ...ours, id: "dec_4" } as never)
+    rerender(panel({ ...mine, id: "dec_4" }))
+    await screen.findByText("Not anchored to code yet.")
+    expect(screen.getByLabelText("Decision scope").textContent).toBe("Organization")
+    expect(screen.getByRole("button", { name: "Change scope" })).toHaveProperty("disabled", true)
+  })
+
+  it("does not offer Repository for a decision with no repository", async () => {
+    setup(false)
+    cleanup()
+    vi.mocked(registryApi.detail).mockResolvedValue({ ...DECISIONS[0], repo: "", can_set_scope: true } as never)
+    render(
+      <MemoryRouter initialEntries={["/decisions/dec_1"]}>
+        <DecisionsPage />
+      </MemoryRouter>,
+    )
+    fireEvent.keyDown(await screen.findByLabelText("Decision scope"), { key: "Enter" })
+    const option = await screen.findByRole("option", { name: "Repository" })
+    expect(option.getAttribute("aria-disabled")).toBe("true")
   })
 })

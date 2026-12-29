@@ -277,12 +277,13 @@ before enabling it. Search includes high-confidence decisions
 outside the word matches. They alternate with the word matches, so the best
 word match stays first, and later pages reuse the first page's results.
 Replacing or removing the key invalidates cursors with Jev results.
-Writes reserve their judging window for the usual candidates. When there is
-room for more and a background judge is available, the check stays pending
-until the background recheck screens for additional matches. Otherwise
-the write follows the usual path. Flagged human decisions only fill slots that
-nothing else uses, so no existing candidate is displaced, and the existing
-judge decides them. If scoring fails, the original candidate order applies.
+Writes reserve their judging window for the usual candidates and never call
+Jev. When a background judge is available, the check stays pending until the
+background recheck screens for additional matches. Otherwise the write follows
+the usual path. Flagged human decisions fill the slots of the usual eight that
+nothing else uses, and at most two places after them. They are judged last, so
+no existing candidate is displaced or moved, and the existing judge decides
+them. If scoring fails, the original candidate order applies.
 Each call is recorded as ids, counts, scores and timings; see
 `docs/decision-search.md`.
 
@@ -665,13 +666,15 @@ Fork-owned files:
 - `src/mira/auto_review/worker.py` (the completion seam, the worker id, and
   `start_local_reviewer`) and `src/mira/auto_review/runner.py` (starts and
   stops it with the executor);
-- `Dockerfile`, `scripts/resolve_reviewer_deps.py`,
+- `Dockerfile`, `bundled/kory/` and `scripts/bundled_kory.py` (the agent CLI
+  executable), `scripts/resolve_reviewer_deps.py`,
   `scripts/build_reviewer_image.sh`, `scripts/smoke_reviewer_image.sh`,
   `scripts/update_dependencies.sh`, `scripts/audit_public_image.py` (the
   reviewed-string exception for the two rebuilt programs), and the release
   and reviewer-image workflows;
 - `tests/test_local_reviewer.py`, `tests/smoke/local_reviewer_smoke.py`,
-  `tests/fixtures/local_reviewer/stub_router.py`, and additions to
+  `tests/fixtures/local_reviewer/stub_router.py`, `tests/test_bundled_kory.py`,
+  and additions to
   `tests/test_public_image.py`.
 
 `src/mira/platforms/server.py` and `src/mira/core/engine.py` are unchanged.
@@ -894,6 +897,24 @@ The contract is in `docs/worker-pool.md`. One upstream file is edited.
 - `tests/test_worker_pool.py` (new), `tests/test_ticket_dispatch.py`,
   `tests/test_auto_review.py` and `tests/test_registry_migrations.py`.
 
+## Personal decisions (HAI-16644)
+
+A Personal decision is read only by its owner and by dashboard admins. The
+contract is in `docs/decision-scope.md`. The change stays inside the fork-owned
+`registry` package, one migration, and fork-owned dashboard files. No upstream
+file is edited.
+
+- `src/mira/registry/access.py`: the one rule, in SQL and in Python.
+- `src/mira/registry/migrations/051_personal_scope.sql` (new): one additive
+  column per record table.
+- `src/mira/registry/service.py`: writes set the owner, conflict checks keep
+  Personal and shared decisions apart, and `set_scope` corrects a scope.
+- `src/mira/registry/api.py`: the `scope` filter and the correction route.
+- `ui/mira/src/pages/decisions.tsx` and
+  `ui/mira/src/components/dashboard/decision-detail.tsx`: the label, the filter
+  and the correction control.
+- `tests/test_registry_personal_scope.py` (new): one privacy test per read path.
+
 ## Decision wording privacy (HAI-15390)
 
 A decision's hand-typed wording reaches only the person who typed it. Each
@@ -934,6 +955,8 @@ privacy rules:
 
 - `wording.py`: the six-word index updates row by row, and `scrub` looks runs
   up without copying the index.
+- `wording.py`: the index holds runs as hashes in one dict of numbers (HAI-16787), so
+  full garbage collections do not visit them.
 - `__init__.py`: the index is built at startup.
 - `ui/mira/src/lib/decision-format.ts` (`previewOf`): the decision panel shows a
   clicked row's plain title and summary while the full record loads. The page
@@ -1047,9 +1070,9 @@ person asked for. The exceptions are below.
 - `src/mira/registry/screening.py` (new): a judge answers fixed steps about each conflict,
   and `screen` turns them into `note`, `ask` or `stop`. Only a rule on production data
   approval, access control or secrets, an explicit prohibition of the exact action, or a
-  check the operator listed in `human_decision_checks` stops work. Migration 051 keeps outcomes and answers.
-- `src/mira/registry/text_checks.py`: an optional report on the 24 closest decisions, in
-  place of a required check on all of them.
+  check the operator listed in `human_decision_checks` stops work. Migration 054 keeps outcomes and answers.
+- `src/mira/registry/text_checks.py`: an optional report on at most the 24 closest
+  decisions. A conflict that screening makes a note is no retained finding.
 - `.agents/hooks/kory-source/`: only the guard on the installed files refuses, in both
   positions of the switch. The other hooks write to `notes.jsonl`.
 - `.agents/hooks/kory-source/text_checks.py`: with the switch on, a finding in a coordinator's
@@ -1225,7 +1248,7 @@ bounded stack sample without local values when a stall crosses the threshold.
 
 ## GitHub check for each review (HAI-16341)
 
-- `src/mira/auto_review/review_check.py` (new): maps `review_statuses` to one
+- `src/mira/auto_review/review_check.py` (new): maps `commit_statuses` to one
   check run per commit and publishes differences from the executor loop.
 - `src/mira/auto_review/store.py`: one additive table, `auto_review_checks`.
 - `src/mira/platforms/github/auth.py`: `app_headers` for requests as the App, and
@@ -1358,6 +1381,8 @@ unreviewed.
   the copy, its change log and the process that builds it.
 - `migrations.py` creates the PostgreSQL part. `search_words.py` asks for the matches
   and prunes the log. `registry/__init__.py` starts and stops the copy.
+- The copy also gives the words of the best matches (HAI-16782). `search_words.py` reads
+  only titles and plain texts for them.
 
 ## Side reads in wide decision searches (HAI-16745)
 
@@ -1365,6 +1390,21 @@ unreviewed.
   pooled connections. `db.py` shares the snapshot. `search_words.py` and
   `readable_words.py` hand reads to it.
 - `repository_scope.py`: one test clears records of repositories that are not disabled.
+- `readable_words.py`: a started server also prepares the answers of those whose words a
+  decision holds, for their agents (HAI-16766).
+
+## Private wording index: cheaper check (HAI-16775)
+
+- `src/mira/registry/wording.py`: on PostgreSQL `_stamp_sql` compares row versions
+  instead of text lengths. No schema, setting or interface changes.
+
+## Decision roadmap layers (HAI-16790)
+
+What a decision is part of, and what waits on that work.
+
+- `roadmap_read.py` and `roadmap_api.py`: `decision_context` and
+  `/{key}/decisions/{ticket}/context`, with `/{key}/decision-contexts` for
+  several tickets.
 
 ## Roadmap child tickets (HAI-16592)
 
@@ -1474,3 +1514,33 @@ read no longer stops every other request.
 Upstream files: `src/mira/dashboard/auth.py` (the middleware's two reads),
 `src/mira/dashboard/db.py` (a lock around a SQLite account write) and
 `src/mira/analysis/feedback.py` (the comment read on a server database).
+
+## Changes to another author's area (HAI-16646)
+
+A shared decision in an area that its person did not build is held until that person
+confirms it. See `docs/decision-challenges.md`.
+
+- `src/mira/registry/challenges.py`, `area_authors.py`, `decision_notices.py` and
+  `migrations/053_area_challenges.sql` (new): the held save, who the authors of an area
+  are, and what the earlier author is told.
+- `src/mira/registry/mcp.py`: `put_decision`, `complete_text_decision_check` and
+  `resolve_conflict` carry the question. `set_area_owners` is new.
+- `src/mira/registry/service.py`: `put_object` takes a confirmed save, `draft` builds a
+  decision without storing it, and an answered conflict is never opened again.
+- `src/mira/registry/__init__.py`: the agent clean-up job deletes a held save whose time
+  is up.
+- `src/mira/registry/api.py`, `ui/mira/src/pages/decision-notices.tsx` (new): the notices.
+
+No upstream file changes.
+
+## GitHub write access for registry callers (HAI-16767)
+
+`src/mira/registry/github_access.py` (new) checks a caller's signed GitHub
+account against the repositories the corpus policy lists.
+
+`review_api.service.start` gives it the GitHub App credentials.
+
+Upstream file: `src/mira/providers/github.py`. `get_account_permission` returns
+the account id and its permission from one answer, so a reused username is not
+trusted. It asks by the repository's verified id, so a repository that takes the
+name during the lookup does not answer (HAI-16796).

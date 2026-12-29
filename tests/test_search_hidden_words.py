@@ -361,7 +361,7 @@ def typed_during_a_read(reg, monkeypatch, *, halfway: bool) -> None:
         if halfway:
             # The new wording is being counted: some of its runs are in already.
             state = wording._INDEX[reg.db]
-            state._count(tuple(ELSE.split()[:6]), "lee@example.com", 1)
+            state._count(hash(tuple(ELSE.split()[:6])), "lee@example.com", 1)
         else:
             wording.hand_index(reg.db, OTHER)
         return answer
@@ -411,6 +411,44 @@ def test_new_private_wording_rechecks_only_records_that_share_its_words(make, mo
     assert ranked(reg, "bucket", OTHER)[0] == ["Gauge B"]
 
 
+def test_a_kept_answer_goes_when_a_run_with_the_same_hash_becomes_private(make, monkeypatch):
+    """HAI-16787: runs are kept as hashes, so a kept answer has to follow the hash too."""
+    other = "seven quiet harbors open before dawn"
+    same = {tuple(ELSE.split()[:6]), tuple(other.split())}
+    monkeypatch.setattr(wording, "hash", lambda v: 7 if v in same else hash(v), raising=False)
+    reg = make([("Gauge B", f"Plan: {ELSE}.")])
+    assert ranked(reg, "bucket", OTHER)[0] == ["Gauge B"]
+    typed = add(reg, 9000, "Typed", other, wording_source=HAND_TYPED, typed_by=TYPIST)
+    assert ranked(reg, "bucket", OTHER)[0] == []
+    # The same person's record now holds the other run, so the index looks the same.
+    reg.db.execute(
+        "UPDATE registry_decisions SET body = ?, updated_at = updated_at + 1 WHERE id = ?",
+        (" ".join(ELSE.split()[:6]), typed),
+    )
+    assert ranked(reg, "bucket", OTHER)[0] == []
+
+
+def test_a_kept_answer_goes_when_distinct_run_hashes_have_equal_signed_half_hashes(
+    make, monkeypatch
+):
+    old = "seven quiet harbors open before dawn"
+    new = "an ordinary bucket stands beside fences"
+    run_hashes = {tuple(old.split()): -0xFFFFFFFF, tuple(new.split()): -0x1FFFFFFFF}
+    monkeypatch.setattr(
+        wording, "hash", lambda value: run_hashes.get(value, hash(value)), raising=False
+    )
+    reg = make([("Gauge B", new)])
+    typed = add(reg, 9000, "Typed", old, wording_source=HAND_TYPED, typed_by=TYPIST)
+    assert ranked(reg, "bucket", OTHER)[0] == ["Gauge B"]
+    assert "dec_000000000001" in kept(reg).shared
+
+    reg.db.execute(
+        "UPDATE registry_decisions SET body = ?, updated_at = updated_at + 1 WHERE id = ?",
+        (new, typed),
+    )
+    assert ranked(reg, "bucket", OTHER)[0] == []
+
+
 def test_changes_too_old_to_know_recheck_everything(make, monkeypatch):
     monkeypatch.setattr(wording, "_CHANGES", 3)
     reg = make([("Gauge A", "Plain.")])
@@ -446,6 +484,234 @@ def test_a_started_server_has_checked_every_record(make, monkeypatch):
     assert not seen
 
 
+def own_answers_made(monkeypatch) -> list[str]:
+    """The ids that a search has to work out a reader's own answer for."""
+    made: list[str] = []
+    answer = readable_words._answer
+
+    def spy(redactor, info):
+        if redactor.viewer != NOBODY:
+            made.append(info.id)
+        return answer(redactor, info)
+
+    monkeypatch.setattr(readable_words, "_answer", spy)
+    return made
+
+
+AGENT_OF_TYPIST = Viewer(frozenset({TYPIST}), is_agent=True)
+
+
+def test_a_started_server_has_the_answers_of_those_whose_words_are_quoted(make, monkeypatch):
+    """Their first search on a topic made each one, in no logged step (HAI-16766)."""
+    reg = make([*((f"Gauge {i}", "So {said}.") for i in range(5)), ("Gauge B", "Plain.")])
+    readable_words.warm(reg.db)
+    who = (AGENT_OF_TYPIST.identities, True)
+    assert set(kept(reg).own) == {(who, f"dec_{i:012x}") for i in range(1, 6)}
+    made = own_answers_made(monkeypatch)
+    got = {v: ranked(reg, "gauge zeppelin", v) for v in (AGENT_OF_TYPIST, OTHER, NOBODY)}
+    assert not made
+    # The same answers as a server that prepared none.
+    readable_words._KEPT.clear()
+    assert got == {v: ranked(reg, "gauge zeppelin", v) for v in got}
+    assert len(made) == 5
+    # Nobody else is given them.
+    assert "zeppelin" not in repr([e[2] for e in kept(reg).shared.values()])
+    assert ranked(reg, "zeppelin", OTHER)[0] == []
+
+
+def test_preparing_answers_pushes_out_none_that_a_search_made(make, monkeypatch):
+    reg = make([(f"Gauge {i}", "So {said}.") for i in range(6)])
+    monkeypatch.setattr(readable_words, "KEPT_OWN", 4)
+    typist = READERS["typist"]
+    readable_words.Reader(reg.db, typist).words([f"dec_{i:012x}" for i in (1, 2, 3)])
+    searched = set(kept(reg).own)
+    readable_words.warm(reg.db)
+    newest = ((AGENT_OF_TYPIST.identities, True), "dec_000000000006")
+    assert len(searched) == 3 and set(kept(reg).own) == {*searched, newest}
+    # Full: a second pass checks those again and adds none.
+    readable_words.warm(reg.db)
+    assert set(kept(reg).own) == {*searched, newest}
+
+
+def before_prepared_answers_are_kept(monkeypatch, act) -> list[int]:
+    """Run ``act`` once, after the startup pass made answers and before it stores them."""
+    prepare, own, ran = readable_words.Reader.prepare, readable_words.Reader._own, []
+    preparing: list[int] = []
+
+    def watched(self, *args):
+        preparing.append(1)
+        prepare(self, *args)
+        preparing.clear()
+
+    def race(self, *args):
+        made = own(self, *args)
+        if preparing and not ran:
+            ran.append(1)
+            assert readable_words._LOCK.acquire(blocking=False), "held over reads"
+            readable_words._LOCK.release()
+            act()
+        return made
+
+    monkeypatch.setattr(readable_words.Reader, "prepare", watched)
+    monkeypatch.setattr(readable_words.Reader, "_own", race)
+    return ran
+
+
+def test_a_search_that_takes_the_last_room_keeps_its_answers(make, monkeypatch):
+    """The search runs after the startup pass counted the room and before it stores."""
+    reg = make([(f"Gauge {i}", "So {said}.") for i in range(6)])
+    monkeypatch.setattr(readable_words, "KEPT_OWN", 3)
+    typist, ids = READERS["typist"], [f"dec_{i:012x}" for i in (1, 2, 3)]
+    ran = before_prepared_answers_are_kept(
+        monkeypatch, lambda: readable_words.Reader(reg.db, typist).words(ids)
+    )
+    readable_words.warm(reg.db)
+    assert ran
+    assert set(kept(reg).own) == {((typist.identities, typist.is_agent), i) for i in ids}
+
+
+def test_the_newest_answers_get_the_room_a_search_leaves(make, monkeypatch):
+    """Whoever's words they hold: one person's older answer never goes before another's."""
+    reg = make([("Gauge 1", "So {said}."), ("Gauge 2", f"So {ELSE}."), ("Gauge 3", "So {said}.")])
+    sam = "sam@example.com"
+    add(reg, 9, "Kept too", ELSE, wording_source=HAND_TYPED, typed_by=sam)
+    monkeypatch.setattr(readable_words, "KEPT_OWN", 3)
+    typist = READERS["typist"]
+    ran = before_prepared_answers_are_kept(
+        monkeypatch, lambda: readable_words.Reader(reg.db, typist).words(["dec_000000000001"])
+    )
+    readable_words.warm(reg.db)
+    assert ran
+    assert set(kept(reg).own) == {
+        ((typist.identities, False), "dec_000000000001"),
+        ((frozenset({sam}), True), "dec_000000000002"),
+        ((AGENT_OF_TYPIST.identities, True), "dec_000000000003"),
+    }
+
+
+@pytest.mark.parametrize("again", [False, True], ids=["first pass", "later pass"])
+def test_a_newer_answer_that_a_search_made_is_not_replaced(make, monkeypatch, again):
+    reg = make([("Gauge A", "So {said}."), ("Gauge B", "So {said}.")])
+    first = "dec_000000000001"
+    if again:
+        readable_words.warm(reg.db)
+        reg._write({**reg.get(first), "body": f"Once, {SAID}."})
+
+    def edit_and_search():
+        reg._write({**reg.get(first), "body": f"Now with a walrus, {SAID}."})
+        assert ranked(reg, "walrus", AGENT_OF_TYPIST)[0] == ["Gauge A"]
+        newer.append(kept(reg).own[(AGENT_OF_TYPIST.identities, True), first])
+
+    newer: list[tuple] = []
+
+    def elsewhere():
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(edit_and_search).result(timeout=30)
+
+    before_prepared_answers_are_kept(monkeypatch, elsewhere)
+    readable_words.warm(reg.db)
+    assert newer and kept(reg).own[(AGENT_OF_TYPIST.identities, True), first] is newer[0]
+    made = own_answers_made(monkeypatch)
+    assert ranked(reg, "walrus", AGENT_OF_TYPIST)[0] == ["Gauge A"]
+    assert not made
+
+
+def test_the_startup_pass_reads_no_more_for_more_people(make, monkeypatch):
+    """One read of the stamps and one of the texts, however many people it prepares for."""
+    people = [f"person{i}@example.com" for i in range(5)]
+    said = [f"always keep the {w} lantern beside {w} kettles" for w in ("red", "tin", "old", "big")]
+    said.append("never lend the narrow ladder to passing travellers")
+    counts, reads = [], []
+    execute = RegistryDB.execute
+
+    def watched(self, sql, params=()):
+        if "alternatives FROM registry_decisions" in sql or " quote, section FROM" in sql:
+            reads.append("text")
+        elif "WITH links AS MATERIALIZED" in sql:
+            reads.append("stamp")
+        return execute(self, sql, params)
+
+    for owners in (1, 5):
+        # The last record holds the words of two people when there are more than one.
+        rows = [(f"Gauge {i}", f"So {said[i % owners]}.") for i in range(5)]
+        rows.append(("Gauge Q", f"So {said[0]}. And {said[owners - 1]}."))
+        reg = make(rows)
+        for i in range(owners):
+            typed = {"wording_source": HAND_TYPED, "typed_by": people[i]}
+            add(reg, 20 + i, f"Kept {i}", said[i], **typed)
+        monkeypatch.setattr(RegistryDB, "execute", watched)
+        for state in ("nothing kept", "shared kept", "older wording"):
+            if state == "shared kept":
+                kept(reg).own.clear()
+            if state == "older wording":
+                # Private wording that none of them holds: the kept answers are looked at again.
+                typed = {"wording_source": HAND_TYPED, "typed_by": people[0]}
+                add(reg, 30, "Kept last", "every harbour pilot whistles before dawn", **typed)
+            reads.clear()
+            readable_words.warm(reg.db)
+            counts.append(sorted(reads))
+            assert len(kept(reg).own) == (6 if owners == 1 else 7)
+        monkeypatch.setattr(RegistryDB, "execute", execute)
+        prepared = {key: entry[2] for key, entry in kept(reg).own.items()}
+        readable_words._KEPT.clear()
+        for ((who, agent), object_id), words in prepared.items():
+            fresh = readable_words.Reader(reg.db, Viewer(who, is_agent=agent)).words([object_id])
+            assert fresh == {object_id: words}
+    assert counts[:3] == counts[3:]
+
+
+def test_preparing_looks_up_only_each_persons_own_decisions(make, monkeypatch):
+    """Copying the batch's texts for each person grows with people times decisions."""
+    reg = make([(f"Gauge {i}", "So {said}.") for i in range(4)])
+    own, asked = readable_words.Reader._own, []
+
+    class LookupOnly:
+        def __init__(self, infos):
+            self.infos = infos
+
+        def __contains__(self, object_id):
+            return object_id in self.infos
+
+        def __getitem__(self, object_id):
+            return self.infos[object_id]
+
+        def get(self, object_id):
+            asked.append(object_id)
+            return self.infos.get(object_id)
+
+    monkeypatch.setattr(
+        readable_words.Reader,
+        "_own",
+        lambda self, known, infos, stamps: own(self, known, LookupOnly(infos), stamps),
+    )
+    readable_words.warm(reg.db)
+    # Not the fifth, which nobody quotes.
+    assert sorted(asked) == [f"dec_{i:012x}" for i in range(1, 5)]
+    assert len(kept(reg).own) == 4
+
+
+def test_searches_push_out_prepared_answers_first(make, monkeypatch):
+    reg = make([(f"Gauge {i}", "So {said}.") for i in range(6)])
+    monkeypatch.setattr(readable_words, "KEPT_OWN", 4)
+    typist = READERS["typist"]
+    readable_words.Reader(reg.db, typist).words(["dec_000000000001", "dec_000000000002"])
+    searched = set(kept(reg).own)
+    readable_words.warm(reg.db)
+    assert len(kept(reg).own) == 4
+    readable_words.Reader(reg.db, typist).words(["dec_000000000003", "dec_000000000004"])
+    assert len(kept(reg).own) == 4 and searched < set(kept(reg).own)
+
+
+def test_a_prepared_answer_is_made_again_after_a_change(make, monkeypatch):
+    reg = make([("Gauge A", "So {said}."), ("Gauge B", "So {said}.")])
+    readable_words.warm(reg.db)
+    row = reg.get("dec_000000000001")
+    reg._write({**row, "body": f"Now with a walrus, {SAID}."})
+    made = own_answers_made(monkeypatch)
+    assert ranked(reg, "walrus", AGENT_OF_TYPIST)[0] == ["Gauge A"]
+    assert set(made) <= {"dec_000000000001"} and made
+
+
 def test_a_started_server_prepares_as_many_answers_as_it_keeps(make, monkeypatch):
     """Any other limit in the startup query leaves decisions for each search to read."""
     # It was 100,000 when there were 130,000 decisions.
@@ -454,13 +720,13 @@ def test_a_started_server_prepares_as_many_answers_as_it_keeps(make, monkeypatch
     rows = reg.db.execute("SELECT id FROM registry_decisions ORDER BY created_at DESC")
     newest = [row[0] for row in rows]
     asked: list[str] = []
-    words = readable_words.Reader.words
+    shared = readable_words.Reader._shared
 
     def spy(self, ids):
         asked.extend(ids)
-        return words(self, ids)
+        return shared(self, ids)
 
-    monkeypatch.setattr(readable_words.Reader, "words", spy)
+    monkeypatch.setattr(readable_words.Reader, "_shared", spy)
     monkeypatch.setattr(readable_words, "KEPT_SHARED", 4)
     readable_words.warm(reg.db)
     assert len(newest) == 7 and asked == newest[:4]

@@ -823,6 +823,10 @@ class AgentNetwork:
         self.notifier.notify(address)
         for old in replaced:
             self.notifier.notify(old)
+        if not listed:
+            from mira.registry import decision_notices
+
+            decision_notices.tell_session(self, actor, address)
         return {
             "session_id": address,
             "lease": lease,

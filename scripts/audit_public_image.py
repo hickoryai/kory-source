@@ -12,8 +12,14 @@ import hashlib
 import json
 import re
 import tarfile
+import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
+
+try:
+    from scripts import bundled_kory
+except ImportError:  # run as a file, which puts this folder first on the path
+    import bundled_kory
 
 PATTERNS = {
     "organization-reference": re.compile(rb"hickory", re.I),
@@ -257,10 +263,26 @@ SHARED_INSTALL = (
 )
 
 
+# The Kory executable is stored compressed, which hides its contents from a scan
+# of the file. Its unpacked bytes are scanned under the path the image gives it.
+BUNDLED_KORY = "bundled/kory/kory-x86_64-unknown-linux-gnu.xz"
+BUNDLED_FILES = (BUNDLED_KORY, "bundled/kory/manifest.json", "scripts/bundled_kory.py")
+
+
+def audit_build_input(path: Path, name: str) -> set[str]:
+    if name != BUNDLED_KORY:
+        return scan(path.read_bytes())
+    # The image's own reader, so the bytes scanned are the bytes it installs.
+    with tempfile.TemporaryFile() as unpacked:
+        bundled_kory.unpack(unpacked, path.parent)
+        unpacked.seek(0)
+        return scan_stream(unpacked, "usr/local/bin/kory")
+
+
 def audit_source(root: Path) -> list[tuple[str, str]]:
     findings = []
     paths = [root / p for p in ("Dockerfile", "pyproject.toml", "README.md", "LICENSE")]
-    paths += [root / name for name in SHARED_INSTALL]
+    paths += [root / name for name in (*SHARED_INSTALL, *BUNDLED_FILES)]
     paths += list((root / "src/mira").rglob("*"))
     paths += list((root / "ui/mira/src").rglob("*"))
     paths += list((root / "ui/mira/public").rglob("*"))
@@ -271,8 +293,9 @@ def audit_source(root: Path) -> list[tuple[str, str]]:
         if path.is_symlink():
             findings.append((str(path.relative_to(root)), "build-input-symlink"))
         elif path.is_file():
-            for reason in scan(path.read_bytes()):
-                findings.append((str(path.relative_to(root)), reason))
+            name = path.relative_to(root).as_posix()
+            for reason in audit_build_input(path, name):
+                findings.append((name, reason))
     return findings
 
 
@@ -314,6 +337,7 @@ def audit_context(root: Path) -> list[tuple[str, str]]:
             allowed = (
                 name in required
                 or name in SHARED_INSTALL
+                or name in BUNDLED_FILES
                 or (
                     name.startswith("src/mira/")
                     and path.suffix in {".py", ".typed", ".json", ".sql", ".jinja2"}
@@ -328,7 +352,7 @@ def audit_context(root: Path) -> list[tuple[str, str]]:
             )
             if not allowed:
                 findings.append((name, "unexpected-context-input"))
-            for reason in scan(path.read_bytes()):
+            for reason in audit_build_input(path, name):
                 findings.append((name, reason))
     return findings
 

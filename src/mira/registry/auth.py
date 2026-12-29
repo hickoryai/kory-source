@@ -17,6 +17,11 @@ workstation connection, and is accepted only by the MCP verifier for a
 single bound call. Verified shared workstation tokens have separate MCP and
 receive-stream audiences and a pinned session. Ordinary tokens omit ``aud``.
 
+An RS256 token of any of these kinds may name the caller's GitHub account
+(``github_id``, a positive integer, with ``github_login``) and carry
+``github_access_required: true`` for a caller who has no other grant. See
+``github_access.py``. The three claims are dropped from an HS256 token.
+
 ``mint_token`` signs a token that ``verify_token`` accepts, for deployments
 without a gateway that issues them (see ``docs/mcp-standalone.md``).
 """
@@ -29,7 +34,13 @@ import time
 from dataclasses import replace
 
 from mira.registry.agent_network import _address, session_principal, workstation_session_address
-from mira.registry.model import Actor, OriginalTicketSession, RegistryError, TicketDispatchBinding
+from mira.registry.model import (
+    Actor,
+    GitHubCaller,
+    OriginalTicketSession,
+    RegistryError,
+    TicketDispatchBinding,
+)
 
 
 class AuthError(Exception):
@@ -59,6 +70,8 @@ _MESSAGING_REQUIRED = {
     "sub",
     "verified_workstation",
 }
+_GITHUB_CLAIMS = {"github_id", "github_login", "github_access_required"}
+_GITHUB_LOGIN = re.compile(r"[A-Za-z0-9_-]{1,100}")
 _WORKSTATION_ID = re.compile(r"w-[0-9a-f]{32}")
 _CONNECTION_ID = re.compile(r"c-[0-9a-f]{32}")
 _FENCE_ID = re.compile(r"[0-9a-f]{32}")
@@ -73,7 +86,7 @@ _WORKSTATION_STREAM_CLAIMS = {
     "iat",
     "nbf",
     "exp",
-}
+} | _GITHUB_CLAIMS
 _TICKET_DISPATCH_CLAIMS = _WORKSTATION_STREAM_CLAIMS | {
     "connection_id",
     "gateway_proof",
@@ -145,6 +158,8 @@ def _verified_claims(token: str) -> dict:
         raise AuthError(f"invalid token: {exc}") from None
     if claims.get("aud") == TICKET_DISPATCH_AUDIENCE and alg != "RS256":
         raise AuthError("ticket dispatch requires an RS256 gateway token")
+    if alg != "RS256":
+        claims = {name: value for name, value in claims.items() if name not in _GITHUB_CLAIMS}
     if claims.get("aud") in _MESSAGING_AUDIENCES:
         if alg != "RS256":
             raise AuthError("verified workstation messaging requires an RS256 gateway token")
@@ -170,7 +185,23 @@ def _actor_from_claims(claims: dict) -> Actor:
         owner=_optional_claim(claims, "owner"),
         client=_optional_claim(claims, "client"),
         session=_optional_claim(claims, "session"),
+        github=_github_caller(claims),
     )
+
+
+def _github_caller(claims: dict) -> GitHubCaller | None:
+    """The signed GitHub account and mark. ``_verified_claims`` kept them only for RS256."""
+    required = claims.get("github_access_required", False)
+    if not isinstance(required, bool):
+        raise AuthError("token github_access_required must be true or false")
+    account_id, login = claims.get("github_id"), claims.get("github_login")
+    if account_id is None and login is None:
+        return GitHubCaller(required=True) if required else None
+    if type(account_id) is not int or account_id <= 0:
+        raise AuthError("token github_id must be a positive integer")
+    if not isinstance(login, str) or not _GITHUB_LOGIN.fullmatch(login):
+        raise AuthError("token github_login must be a GitHub username")
+    return GitHubCaller(account_id, login, required)
 
 
 _MAX_FACT = 200
@@ -228,7 +259,11 @@ def verify_agent_stream_header(authorization: str) -> tuple[Actor, dict]:
 
 
 def _verified_workstation_actor(claims: dict) -> Actor:
-    if not _MESSAGING_REQUIRED <= claims.keys() <= _MESSAGING_REQUIRED | {"client"}:
+    if (
+        not _MESSAGING_REQUIRED
+        <= claims.keys()
+        <= _MESSAGING_REQUIRED | {"client"} | _GITHUB_CLAIMS
+    ):
         raise AuthError("missing or unexpected claims in verified workstation token")
     if claims["kind"] != "agent" or claims["verified_workstation"] is not True:
         raise AuthError("token must represent a verified workstation agent")

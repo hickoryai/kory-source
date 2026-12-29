@@ -73,10 +73,10 @@ Each round:
 2. **Sort the findings.** A Blocker blocks. A Warning gets one fix cycle. Fix nits and
    clear bugs. When a finding that does not block names a design detail that no
    decision covers, take the safest reading, write it as an assumption in the PR body and
-   go on. A Blocker for a change
-   that departs from a decision, or for behavior nobody asked for, stays until you remove
-   the change or cite a person's live decision on it. Any other decision note is
-   information: do not hold the PR or ask the user for it. A `HUMAN ATTENTION:` finding never
+   go on. A Blocker for a change that departs from a decision, or for behavior nobody
+   asked for, stays until you change the code so that the conflict is gone, or cite a
+   person's live decision on it. Any other decision note is information: do not hold the
+   PR or ask the user for it. A `HUMAN ATTENTION:` finding never
    blocks: apply the owner's recorded rules, fix what you can, and list the
    rest in the report. A failed required check is a finding of the same round.
 3. **When a finding and the code disagree, read the code** on the pushed branch, and the
@@ -121,11 +121,14 @@ When the PR is ready, required CI is green and the gate holds on the head:
 - Report the full PR URL, the CI state, the Kory state with any open Warnings, and "ready
   for your review. I did not merge. `/ship-pr` merges it."
 
-## Stop and ask
+## When a finding does not go away
 
-- A finding conflicts with the ticket or with a person's live decision. A missing decision
-  is no such conflict: record the assumption and go on.
-- The same Blocker or Warning comes back for a third round.
+- It conflicts with the ticket or a decision: follow the owner's decisions, correct the
+  code or the ticket text, record it and go on. A missing decision is no such conflict:
+  record the assumption. Ask the user only as a last resort, when no correction resolves
+  a real conflict. Name the decision, quote both sides and say which corrections you tried.
+- Take a Blocker or Warning that comes back for a third round to the user too.
+- Go on with the other findings until the user answers.
 
 ## Do not
 

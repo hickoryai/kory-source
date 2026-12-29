@@ -30,8 +30,9 @@ import hashlib
 import hmac
 import json
 import re
+import secrets
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from mira.registry.access import session_subject
@@ -76,11 +77,17 @@ class Evidence:
 
 @dataclass(frozen=True)
 class SignedInSessionQuote:
-    """Words forwarded by a signed-in agent without verification of who typed them."""
+    """Words forwarded by a signed-in agent without verification of who typed them.
+
+    One is built per tool call. ``action`` keeps that call's stored quote apart
+    from another call that repeats the same words, so a change to a Personal
+    decision never hides the approval of a shared one.
+    """
 
     session: str
     subject: str
     quote: str
+    action: str = field(default_factory=lambda: secrets.token_hex(8), compare=False)
 
 
 OwnerApproval = Evidence | SignedInSessionQuote

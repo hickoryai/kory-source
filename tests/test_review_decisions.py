@@ -1766,7 +1766,7 @@ async def test_invalid_rows_do_not_print_no_decision_changes(
             "wrong-change-flag",
             review([contradiction()], decision_changes=False),
             "unchecked",
-            "1 blocker(s), 0 warning(s)",
+            "No blockers",
         ),
         (
             "approval-verdict-without-human-approval",
@@ -1810,12 +1810,7 @@ async def test_gate_publishes_decision_review_status_after_result_round_trip(
     monkeypatch.setattr(review_decisions, "_print", rendered)
     seat = _review_seat(payload)
     result, _reader = await _run({}, seat)
-    if kind == "wrong-change-flag":
-        # The conflict it named still blocks.
-        assert result.decision_review.reason == "invalid_submission"
-        assert result.decisions_section.startswith(UNCHECKED)
-        state = "failure"
-    elif state == "unchecked":
+    if state == "unchecked":
         state = "success"
         reasons = {"missing-registry": "no_registry", "broken-package": "invalid_package"}
         _assert_unchecked(

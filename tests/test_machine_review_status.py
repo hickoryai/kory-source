@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from dataclasses import replace
 
 import jwt
 import pytest
@@ -309,7 +310,9 @@ def test_the_grant_is_no_read_context(source, recovered, signed, monkeypatch):
 
     monkeypatch.setattr(requests, "status_from_mcp", spy)
     source.ok(signed(), TOOL, **STATUS)
-    assert seen == [access.DENIED]
+    # Its own name opens only its own Personal decisions, and nothing in the corpus.
+    own = frozenset({ACCOUNT})
+    assert seen == [replace(access.DENIED, people=own)]
 
 
 def call(source, token, name, arguments) -> str:

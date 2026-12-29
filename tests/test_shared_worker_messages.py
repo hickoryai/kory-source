@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from tests.test_shared_text_checks_on import CLIENTS, NOT_RUN, Agent, checked, finding
+from tests.test_shared_text_checks_on import CLIENTS, JOB, NOT_RUN, Agent, checked, finding
 from tests.test_shared_tooling import HOOK, installed, installer, repo  # noqa: F401
 
 WORKER, OTHER = "0a1b2c3d-worker", "4e5f6a7b-worker"
@@ -36,6 +36,9 @@ UNREQUESTED = checked(contradictions=[finding("unrequested", "with a daily one")
 
 class Coordinator(Agent):
     reads = True  # A kory CLI build that sends its hooks each tool result.
+
+    def submit(self, text: str, value: dict | None = None, job: str = JOB, **more) -> None:
+        super().submit(text, value, job, **({"kind": "plan", "ticket": "ENG-1"} | more))
 
     def ran(self, command: str, output: str = "{}", **extra) -> None:
         """The command ran and printed ``output``, in the shape each client reports it."""
@@ -125,7 +128,7 @@ def test_a_finding_is_refused_until_the_message_is_corrected(coordinator, check,
     for _ in range(3):  # Sending it again does not wear the refusal out.
         reason = coordinator.send(WRONG)
         assert said in reason and "dec_0123456789ab" in reason
-    assert "change the message" in reason and "only when no change can settle it" in reason
+    assert "change your own text" in reason and "only as a last resort" in reason
     coordinator.check(TEXT, job=JOBS[0], about={"kind": "plan"})
     assert coordinator.send(TEXT, answer) is None
     assert coordinator.send(WRONG)
@@ -164,7 +167,35 @@ def test_a_finding_that_an_owner_ruling_settles_goes_out_after_a_recheck(coordin
     coordinator.workers()
     coordinator.check(WRONG, CONTRADICTS, about={"kind": "plan"})
     assert coordinator.send(WRONG)
+    # As for a plan, a clean reply that does not name its owner clears no finding.
     coordinator.check(WRONG, job=JOBS[0], about={"kind": "plan"})
+    assert "found a problem" in coordinator.send(WRONG)
+    settled = {"basis": {"owner": coordinator.owner, "finding": False}}
+    coordinator.check(WRONG, job=JOBS[1], about={"kind": "plan"}, **settled)
+    assert coordinator.send(WRONG) is None
+
+
+def test_a_finding_of_another_session_holds_the_message(coordinator):
+    """Kory Source tells this session of it in a findings read."""
+    coordinator.workers()
+    about = {"kind": "plan", "ticket": "ENG-1"}
+    coordinator.check(WRONG)
+    coordinator.read(WRONG, True, JOB, **about)
+    for _ in range(3):
+        assert "another session found a problem" in coordinator.send(WRONG)
+    assert coordinator.gaps() == []
+    # It says nothing about any other text, and a failed read is no finding.
+    coordinator.check(TEXT, job=JOBS[0])
+    coordinator.read(TEXT, None, JOBS[0], **about)
+    assert coordinator.send(TEXT) is None
+
+
+def test_a_finding_of_another_session_for_another_ticket(coordinator):
+    coordinator.workers()
+    coordinator.read(WRONG, True, kind="plan", ticket="ENG-2")
+    assert "another session found a problem" in coordinator.send(WRONG)
+    # A clean check for the worker's own ticket speaks for this send.
+    coordinator.check(WRONG)
     assert coordinator.send(WRONG) is None
 
 
@@ -212,7 +243,6 @@ def test_a_queued_message_is_rechecked_after_a_later_owner_instruction(coordinat
         (checked(total=0, checked=0), {}),
         (checked(checked=2), {}),
         (checked(chain_trusted=False), {}),
-        (checked(left_out=1), {}),
         (checked(checks_on=False), {}),
         (checked(scope={"status": "not_run", "reason": "no_owner_request"}), {}),
         (checked(status="not_run", complete=False, scope={"status": "not_run"}), {}),
@@ -747,7 +777,8 @@ def test_a_broken_check_holds_no_message_and_logs_none_of_it(claude):
     )
     assert claude.denied(claude.shell(claude.command(TEXT))) is None
     assert claude.gaps() == [
-        "The Kory Source check of plans, tickets and messages broke: ValueError. The text goes on."
+        "Kory Source hook: the check of plans, tickets and messages broke: ValueError. "
+        "Nothing was refused."
     ]
 
 

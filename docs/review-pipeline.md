@@ -90,13 +90,15 @@ Blockers that a recorded decision settled are not counted. A `null` count means
 the stored records cannot confirm the number.
 
 `mira.auto_review.status.review_statuses` holds this rule. Use it for every
-display of a review state. It also accepts a named older commit.
+display of a review state. It also accepts a named older commit. For several commits
+of one pull request use `commit_statuses`, which reads the stored rounds and findings
+once and applies the same rule.
 
 ## The check on GitHub
 
 When the GitHub App has the **Checks: write** permission, each reviewed commit
 carries one check named `Kory Source review`. Other tools find it by that exact
-name. `mira.auto_review.review_check` takes the state from `review_statuses`:
+name. `mira.auto_review.review_check` takes the state from `commit_statuses`:
 
 | Review state | Check |
 | --- | --- |

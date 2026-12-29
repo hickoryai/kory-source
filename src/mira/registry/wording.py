@@ -37,6 +37,7 @@ import re
 import threading
 import time
 import weakref
+from array import array
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -169,7 +170,7 @@ def grams_of(texts: Iterable[str], *, short: bool = True) -> Grams:
     whole text when it is shorter (at least ``MIN_WORDS``) and ``short``."""
     grams: Grams = {}
     for source in texts:
-        words = [t[2] for t in _tokens(source or "")]
+        words = _norms(source or "")
         if len(words) < (MIN_WORDS if short else COPIED_RUN):
             continue
         n = min(COPIED_RUN, len(words))
@@ -208,9 +209,14 @@ def _hidden_spans(
     hidden: Iterable[str] = (),
     index: Grams | HandRuns | None = None,
     *,
+    hidden_grams: Grams | None = None,
     include_unattributed_quotes: bool = True,
 ) -> Spans:
-    """The parts of ``text`` that ``scrub`` hides, in order and not overlapping."""
+    """The parts of ``text`` that ``scrub`` hides, in order and not overlapping.
+
+    ``hidden_grams`` is the ``grams_of`` the hidden texts, for a caller that looks
+    for them in several texts. It takes the place of ``hidden``.
+    """
     if not text.strip():
         return []
     spans: Spans = []
@@ -225,7 +231,8 @@ def _hidden_spans(
     norms = _norms(text)
     # The record's own hidden texts and the corpus index are looked up side by
     # side: copying the corpus index into a union per call costs its whole size.
-    lookups = [*grams_of(hidden).items(), *(index or {}).items()]
+    own = grams_of(hidden) if hidden_grams is None else hidden_grams
+    lookups = [*own.items(), *(index or {}).items()]
     if lookups and any(_holds(known, _runs_of(norms, n)) for n, known in lookups):
         tokens = _tokens(text)
         words = [t[2] for t in tokens]
@@ -396,16 +403,42 @@ _SIGNATURE = (
 _TEXTS = "title, summary, body, rationale, alternatives"
 
 
-def _hand_runs(typed_by: Any, source: Any, texts: list[Any]) -> tuple[str, frozenset]:
+# A row's word runs: the hash of each, packed.
+#
+# There are millions of runs. As tuples in sets and dicts, every full garbage collection
+# visited each of them, and the whole server stood still for about half a second. Bytes
+# and a dict of plain numbers are not visited. Two runs with one hash (64 bits) would
+# count as the same run everywhere, also in the marks and changes that tell whether a
+# kept answer still holds. So that can only hide too much.
+_Runs = bytes
+
+
+def _pack(numbers: Iterable[int]) -> _Runs:
+    return array("q", sorted(numbers)).tobytes()
+
+
+def _unpack(packed: _Runs) -> array:
+    return array("q", packed)
+
+
+def _mark_of(run: int, who: str) -> int:
+    """What ``who`` holding the run with this hash adds to the mark.
+
+    Use fixed-width bytes so Python's integer hash cannot fold distinct run keys together.
+    """
+    return hash((run.to_bytes(8, "little", signed=True), who))
+
+
+def _hand_runs(typed_by: Any, source: Any, texts: list[Any]) -> tuple[str, _Runs]:
     """Whose words a hand row is (``''``: nobody's) and its ``COPIED_RUN`` word runs."""
     who = identity(typed_by) if source in WORDING_SOURCES else ""
     words = [*texts[:4], *_strings(texts[4])]
     runs = grams_of([w for w in words if w], short=False).get(COPIED_RUN, set())
-    return who, frozenset(runs)
+    return who, _pack(set(map(hash, runs)))
 
 
 # A hand row as read: ``(id, signature, typist, runs, digest)``.
-_HandRow = tuple[str, tuple, str, frozenset, bytes]
+_HandRow = tuple[str, tuple, str, _Runs, bytes]
 
 
 @dataclass
@@ -416,8 +449,9 @@ class _HandState:
     ``_INDEX_LOCK``) applies changes, so every state a reader can see must
     hide every run that is private both before and after the change:
 
-    - ``runs`` maps a run to a ``{typist: count}`` dict that is replaced, never
-      changed in place, so a reader sees a whole dict, old or new;
+    - ``runs`` maps a run's hash to the key in ``holders`` of its
+      ``{typist: count}``. Those are only added, never changed, so a reader
+      sees a whole one, old or new;
     - ``apply`` adds every new count before it takes any old one away, so a
       run held before and after the change is never missing in between.
     """
@@ -428,20 +462,35 @@ class _HandState:
     # A digest of who holds which run. Equal marks mean equal private wording,
     # also after a full rebuild.
     mark: int = 0
-    # The last changes, as ``(mark before, mark after, runs that changed)``.
-    changes: deque[tuple[int, int, frozenset]] = field(
+    # The last changes, as ``(mark before, mark after, runs of the rows that changed)``.
+    changes: deque[tuple[int, int, tuple[_Runs, ...]]] = field(
         default_factory=lambda: deque(maxlen=_CHANGES)
     )
     # Each row's signature, typist, runs and digest (``_digest``).
-    rows: dict[str, tuple[tuple, str, frozenset, bytes]] = field(default_factory=dict)
-    runs: dict[tuple[str, ...], dict[str, int]] = field(default_factory=dict)
+    rows: dict[str, tuple[tuple, str, _Runs, bytes]] = field(default_factory=dict)
+    # Only numbers, so the garbage collector does not visit it.
+    runs: dict[int, int] = field(default_factory=dict)
+    # Every different ``{typist: count}`` so far. Few differ.
+    holders: dict[int, dict[str, int]] = field(default_factory=dict)
+
+    def held(self, run: int) -> dict[str, int]:
+        """Who holds the run with this hash, and in how many rows."""
+        key = self.runs.get(run)
+        return {} if key is None else self.holders[key]
+
+    def _key(self, held: dict[str, int]) -> int:
+        """The key of ``held`` in ``holders``, where it is before any run points to it."""
+        key = hash(frozenset(held.items()))
+        while self.holders.setdefault(key, held) != held:
+            key += 1
+        return key
 
     def apply(self, fresh: list[_HandRow], gone: Iterable[str]) -> None:
         """Rows read again and rows that left the hand set."""
         before = self.mark
-        old: list[tuple[str, frozenset]] = []
+        old: list[tuple[str, _Runs]] = []
         for row_id, sig, who, runs, digest in fresh:
-            for run in runs:
+            for run in _unpack(runs):
                 self._count(run, who, 1)
             previous = self.rows.get(row_id)
             if previous is not None:
@@ -456,13 +505,13 @@ class _HandState:
                 old.append((previous[1], previous[2]))
         # Only now, with every new count in place, do old counts go.
         for who, runs in old:
-            for run in runs:
+            for run in _unpack(runs):
                 self._count(run, who, -1)
         if self.mark != before:
-            touched = frozenset().union(*(r[3] for r in fresh), *(runs for _, runs in old))
+            touched = (*(r[3] for r in fresh), *(runs for _, runs in old))
             self.changes.append((before, self.mark, touched))
 
-    def changed(self, until: int) -> tuple[set[int], frozenset]:
+    def changed(self, until: int) -> tuple[set[int], list[_Runs]]:
         """The earlier marks whose changes up to ``until`` are all known, and those changes.
 
         Every remembered change counts for each of the marks. That can name a
@@ -471,20 +520,20 @@ class _HandState:
         steps = list(self.changes)
         while steps and steps[-1][1] != until:
             steps.pop()
-        return {s[0] for s in steps}, frozenset().union(*(s[2] for s in steps))
+        return {s[0] for s in steps}, [runs for s in steps for runs in s[2]]
 
-    def _count(self, run: tuple[str, ...], who: str, step: int) -> None:
-        held = dict(self.runs.get(run) or {})
+    def _count(self, run: int, who: str, step: int) -> None:
+        held = dict(self.held(run))
         before = held.get(who, 0)
         left = before + step
         if (before > 0) != (left > 0):
-            self.mark ^= hash((run, who))
+            self.mark ^= _mark_of(run, who)
         if left > 0:
             held[who] = left
         else:
             held.pop(who, None)
         if held:
-            self.runs[run] = held
+            self.runs[run] = self._key(held)
         else:
             self.runs.pop(run, None)
 
@@ -498,14 +547,12 @@ class HandRuns:
 
     def __init__(self, state: _HandState, viewer: Viewer) -> None:
         self._state = state
-        self._runs = state.runs
         self._viewer = viewer
         self.mark = state.mark
         self._changes: tuple[set[int], ChangedRuns] | None = None
 
     def __contains__(self, run: object) -> bool:
-        held = self._runs.get(run)  # type: ignore[call-overload]
-        return bool(held) and any(not self._viewer.typed(who) for who in held)
+        return any(not self._viewer.typed(who) for who in self._state.held(hash(run)))
 
     def follows(self, mark: int) -> bool:
         """Whether every run that changed since ``mark`` is known.
@@ -527,7 +574,7 @@ class HandRuns:
 
     def may_hold(self, runs: Iterable[tuple[str, ...]]) -> bool:
         """False only when none of ``runs`` is anyone's private wording."""
-        return not self._runs.keys().isdisjoint(runs)
+        return not self._state.runs.keys().isdisjoint(map(hash, runs))
 
     def for_nobody(self) -> HandRuns:
         """The same runs, at the same mark, for a reader who typed none of them."""
@@ -537,7 +584,7 @@ class HandRuns:
 
     def typists(self, runs: Iterable[tuple[str, ...]]) -> set[str]:
         """Everyone who typed one of ``runs``."""
-        return {who for run in runs for who in self._runs.get(run) or ()}
+        return {who for run in runs for who in self._state.held(hash(run))}
 
     def items(self) -> list[tuple[int, HandRuns]]:
         return [(COPIED_RUN, self)]
@@ -551,8 +598,24 @@ _REBUILDING: weakref.WeakSet = weakref.WeakSet()
 
 def _stamp(db: Any) -> tuple:
     """Any write moves updated_at to the newest; any change of text, typist or
-    classification (which does not touch updated_at) changes the lengths."""
-    return tuple(db.execute(_STAMP_SQL)[0])
+    classification (which does not touch updated_at) changes the lengths.
+
+    PostgreSQL would unpack every text to count its characters, and each read of
+    decisions runs this, a search three times. There the stored versions of the rows
+    are compared instead. Any write to a row makes a new one, also a write that keeps
+    the lengths or has an older updated_at. ``_catch_up`` then finds what changed.
+    """
+    return tuple(db.execute(_stamp_sql(db))[0])
+
+
+def _stamp_sql(db: Any) -> str:
+    if not db.postgres:
+        return _STAMP_SQL
+    return (
+        "SELECT COUNT(*), COALESCE(MAX(updated_at), 0), "
+        f"COALESCE(SUM(hashtextextended({_version('registry_decisions')}, 0)), 0) "
+        f"FROM registry_decisions WHERE {_HAND_ROWS}"
+    )
 
 
 def _signatures(db: Any) -> dict[str, tuple]:
@@ -586,18 +649,25 @@ def _full_build(db: Any) -> _HandState:
     the connection lock, so the index lock is never held while waiting for it.
     """
     state = _HandState(stamp=_stamp(db), built=time.monotonic())
-    # Nobody reads this state yet, so its counts change in place.
     held = state.runs
+    # Only the last count of a run that several rows hold is kept in ``holders``.
+    several: dict[int, dict[str, int]] = {}
     for row_id, sig, who, runs, digest in map(_hand_row, _read_hand_rows(db)):
         state.rows[row_id] = (sig, who, runs, digest)
-        for run in runs:
-            counts = held.get(run)
-            if counts is None or who not in counts:
-                state.mark ^= hash((run, who))
+        first = state._key({who: 1})
+        for run in _unpack(runs):
+            if run not in held:
+                held[run] = first
+                state.mark ^= _mark_of(run, who)
+                continue
+            counts = several.get(run)
             if counts is None:
-                held[run] = {who: 1}
-            else:
-                counts[who] = counts.get(who, 0) + 1
+                counts = several[run] = dict(state.held(run))
+            if who not in counts:
+                state.mark ^= _mark_of(run, who)
+            counts[who] = counts.get(who, 0) + 1
+    for run, counts in several.items():
+        held[run] = state._key(counts)
     return state
 
 
@@ -1166,20 +1236,19 @@ def _public_texts(info: _Info) -> list[str]:
 class ChangedRuns:
     """``COPIED_RUN`` word runs that changed, to look for in many records."""
 
-    def __init__(self, runs: frozenset) -> None:
-        self.runs = runs
-        # One word of each run, the longest as the likeliest to be rare. A text
-        # with none of them holds none of the runs.
-        self._marks = {max(run, key=len) for run in runs}
+    def __init__(self, runs: Iterable[_Runs]) -> None:
+        self.runs: set[int] = set()
+        for hashes in runs:
+            self.runs.update(_unpack(hashes))
 
     def touch(self, info: _Info) -> bool:
         """Whether any of the runs is in the texts others are shown."""
         if not self.runs:
             return False
         words = _norms(" ".join(_public_texts(info)))
-        return not self._marks.isdisjoint(words) and not self.runs.isdisjoint(
-            _runs_of(words, COPIED_RUN)
-        )
+        # By hash alone, as ``HandRuns`` does: a kept answer must go whenever a new one
+        # would hide more.
+        return not self.runs.isdisjoint(map(hash, _runs_of(words, COPIED_RUN)))
 
 
 class Redactor:
@@ -1194,6 +1263,7 @@ class Redactor:
         self._index = index
         self._spans: dict[tuple[str, str], Spans] = {}
         self._titles: dict[tuple[str, str], str] = {}
+        self._grams: tuple[str, dict[tuple[str, ...], Grams]] = ("", {})
         self._shared: set[tuple[str, int]] = set()
 
     @property
@@ -1378,6 +1448,19 @@ class Redactor:
             quote for quote, words in info.hidden if words.person_only and self._words_hidden(words)
         ]
 
+    def _grams_of(self, info: _Info, hidden: list[str]) -> Grams:
+        """``grams_of(hidden)``, worked out once for all the texts of a record.
+
+        Thousands of words can be linked to one record, and each of its texts is
+        searched for all of them. Only the last record's are kept.
+        """
+        if self._grams[0] != info.id:
+            self._grams = (info.id, {})
+        known, key = self._grams[1], tuple(hidden)
+        if key not in known:
+            known[key] = grams_of(key)
+        return known[key]
+
     def _scrub_signed_quotes(self, info: _Info, text: Any) -> Any:
         """Hide signed-in quotes even in fields the viewer can otherwise read verbatim."""
         hidden = self._hidden_signed_quotes(info)
@@ -1387,16 +1470,20 @@ class Redactor:
             return [self._scrub_signed_quotes(info, item) for item in text]
         if not isinstance(text, str):
             return text
-        return _mask(text, _hidden_spans(text, hidden, include_unattributed_quotes=False))
+        grams = self._grams_of(info, hidden)
+        return _mask(
+            text, _hidden_spans(text, hidden_grams=grams, include_unattributed_quotes=False)
+        )
 
     def _signed_title_spans(self, info: _Info, title: str, *texts: str) -> Spans:
         hidden = self._hidden_signed_quotes(info)
         if not hidden:
             return []
+        grams = self._grams_of(info, hidden)
         return _title_spans(
             title,
             (info.summary, info.body, *texts, *hidden),
-            lambda item: _hidden_spans(item, hidden, include_unattributed_quotes=False),
+            lambda item: _hidden_spans(item, hidden_grams=grams, include_unattributed_quotes=False),
         )
 
     def _signed_title(self, info: _Info, title: Any, *texts: str) -> Any:
@@ -1406,7 +1493,10 @@ class Redactor:
         if not spans:
             return title
         spans += _hidden_spans(
-            title, self._hidden(info), self.index, include_unattributed_quotes=False
+            title,
+            index=self.index,
+            hidden_grams=self._grams_of(info, self._hidden(info)),
+            include_unattributed_quotes=False,
         )
         return _mask(title, _merged(spans))
 
@@ -1421,7 +1511,8 @@ class Redactor:
         # One response shows the same text in several fields: search it once.
         key = (info.id, text)
         if key not in self._spans:
-            self._spans[key] = _hidden_spans(text, self._hidden(info), self.index)
+            grams = self._grams_of(info, self._hidden(info))
+            self._spans[key] = _hidden_spans(text, index=self.index, hidden_grams=grams)
         return self._spans[key]
 
     def _plain(self, info: _Info, text: str, *, title: bool = False) -> str:
@@ -1437,7 +1528,8 @@ class Redactor:
         hidden = self._hidden(info)
         if info.wording_source == HAND_TYPED:
             hidden += info.words
-        spans = _hidden_spans(text, hidden, self.index)
+        grams = self._grams_of(info, hidden)
+        spans = _hidden_spans(text, index=self.index, hidden_grams=grams)
         if title:
             spans += self._signed_title_spans(info, text)
         return _mask(text, _merged(spans))

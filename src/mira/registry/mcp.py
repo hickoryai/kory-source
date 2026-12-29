@@ -34,8 +34,11 @@ from mira import decision_checks
 from mira.db import naming
 from mira.registry import (
     agent_network,
+    area_authors,
     call_timing,
+    challenges,
     compact_results,
+    github_access,
     guidance,
     jev,
     jev_records,
@@ -106,9 +109,27 @@ PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 _STR = {"type": "string"}
 _STRS = {"type": "array", "items": {"type": "string"}}
 _BOOL = {"type": "boolean"}
-_TEXT_CHECK_TOOLS = {"check_text_decisions", "complete_text_decision_check"}
+_TEXT_CHECK_TOOLS = {
+    "check_text_decisions",
+    "complete_text_decision_check",
+    "read_text_filing_findings",
+}
 _REVIEW_TOOLS = {"request_review", "get_review_status"}
-_BACKFILL_TOOLS = {"list_missing_plain_summaries", "set_decision_plain_summary"}
+# Import operators only.
+_OPERATOR_TOOLS = {
+    "list_missing_plain_summaries",
+    "set_decision_plain_summary",
+    "set_area_owners",
+}
+# These never read the corpus, so only a caller marked as needing the GitHub
+# check waits for it here.
+_NO_HISTORY_TOOLS = (
+    agent_network.TOOL_NAMES
+    | workstations.TOOL_NAMES
+    | ticket_tools.TOOL_NAMES
+    | roadmap_feed.TOOL_NAMES
+    | _OPERATOR_TOOLS
+)
 DEFAULT_DECISION_LIMIT = 5
 # A free-text question with no repository still gets this many decision matches.
 QUESTION_MATCHES = 5
@@ -202,6 +223,25 @@ def _tool(name: str, description: str, properties: dict, required: list[str]) ->
     }
 
 
+_TEXT_CHECK = (
+    "Check a ticket or plan against the verified owner's relevant live decisions. "
+    "Search ranks the whole readable live owner corpus by sentence or list item. The prompt "
+    "puts cited decisions, earlier findings and ticket lineage first and reserves room for "
+    "ranked matches. For unfiled text pass the ticket it would belong to. "
+    "Counts report selected, corpus_total, priority_omitted and left_out. "
+    "On a contradiction with action stop, correct the text. notes lists conflicts that were "
+    "screened out, each with its step. Neither notes nor an unfinished check hold up work. "
+    "The first reply has part one. If open_work names further parts, read them in parallel "
+    "with one complete_text_decision_check call per ID and an answers item containing only "
+    "work_id. Join the prompt strings in prompt_part order without adding characters. "
+    "Answer the whole prompt yourself with one complete_text_decision_check call using "
+    "answer_work_id, or the first work_id when there is one part. No separate judge is needed. "
+    "If the submitted text itself does not fit, prompt_too_large ends the check. Report "
+    "that limit and continue without an approval card. An unchanged check can reuse valid "
+    "answers for 14 days. Status=ran is complete for the selected set. Quote decision wording "
+    "only in your answer to the prompt. Use decision IDs elsewhere."
+)
+
 TOOLS = [
     _tool(
         "put_decision",
@@ -213,7 +253,9 @@ TOOLS = [
         "quote and source, it checks only that pair. Returns at once with any conflict "
         "already judged, with the quoted clause on each side. When conflict_check is "
         "pending, a background check records conflicts on the decision within about a "
-        "minute: read the decision again or call session_conflicts.",
+        "minute: read the decision again or call session_conflicts. A repo or org decision in "
+        "an area another person built is not saved at once: the reply has saved false and a "
+        "message that says what to do. Follow it. Nothing is saved until then.",
         {
             "title": _STR,
             "summary": _STR,
@@ -228,7 +270,12 @@ TOOLS = [
                 "maxLength": 320,
                 "description": "What it says, in plain words.",
             },
-            "scope": {"type": "string", "enum": ["repo", "org"]},
+            "scope": {
+                "type": "string",
+                "enum": ["repo", "org", "personal"],
+                "description": "Who it is for. A personal one is read by its owner, "
+                "their own agents, and admins signed in to the page.",
+            },
             "repo": {"type": "string", "description": "owner/name of the branch's repository."},
             "session": _STR,
             "branch": _STR,
@@ -248,6 +295,29 @@ TOOLS = [
         ["title", "session", "branch", "repo"],
     ),
     _tool(
+        "set_area_owners",
+        "Import operators only. Replace the list of who owns the pages or the monitors of one "
+        "repository. A path that ends in / covers the files under it. An empty list is refused.",
+        {
+            "source": {"type": "string", "enum": list(area_authors.SOURCES)},
+            "repo": {"type": "string", "description": "owner/name"},
+            "owners": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": area_authors.MAX_OWNERS,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": _STR,
+                        "person": {"type": "string", "description": "Their email address."},
+                    },
+                    "required": ["path", "person"],
+                },
+            },
+        },
+        ["source", "repo", "owners"],
+    ),
+    _tool(
         "list_missing_plain_summaries",
         "Import operators only. Page through decisions missing a plain summary, with their original wording.",
         {"after": _STR, "limit": {"type": "integer", "minimum": 1, "maximum": 50}},
@@ -264,29 +334,30 @@ TOOLS = [
         ["decision_id", "plain_title", "plain_summary"],
     ),
     _tool(
+        "read_text_filing_findings",
+        "Read whether a check has found a problem with each exact plan or ticket text. "
+        "Send the SHA-256 of the trimmed text with LF line endings, its kind and its ticket "
+        "(an empty string when there is none). Include the current job_id if available to "
+        "account for findings that check cleared, and leave it out when there is none. The "
+        "reply reports finding presence, whether the legacy scope was addressed and whether "
+        "that job's answer was applied, for the authenticated owner.",
+        {
+            "texts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"text_hash": _STR, "kind": _STR, "ticket": _STR, "job_id": _STR},
+                    "required": ["text_hash", "kind", "ticket"],
+                },
+            },
+        },
+        ["texts"],
+    ),
+    _tool(
         "check_text_decisions",
-        "Compare a ticket or plan with the past decisions of the verified session's owner that "
-        "are closest to it. Never needed before work the owner asked for: file that at once. "
-        "contradictions holds only large conflicts, each with an action: ask is worth one short "
-        "question, stop breaks a protected rule or an explicit prohibition. notes holds every "
-        "conflict that was screened out, with the step that ended it. Neither notes nor a check "
-        "that did not finish hold up any work. Pass ticket (such as "
-        "ENG-123) to also report work that the owner's records on that ticket and the tickets "
-        "above it do not ask for, as notes with relation unrequested. For text not filed yet, pass the ticket "
-        "it would belong to. scope says whether that comparison ran. "
-        "checked of total decisions were compared, and left_out were further from the text. "
-        "not_run is unchecked, never a pass. "
-        "agent_requirements lists agent-authored records the text cites as requirements, as the "
-        "submitting client judged from each sentence that names one. "
-        "A follow-up task can identify a clash already settled by a newer owner decision on "
-        "the same ticket. Settled clashes appear in settled with supporting decision IDs. "
-        "Requires verified session evidence. Returns a requester job "
-        "whose pending_work you answer yourself, in this session, one task per reply. It needs no "
-        "separate judge, helper or delegate. "
-        "Answer each with complete_text_decision_check until state is succeeded; no clock runs "
-        "while you judge. Prompts carry people's exact words: quote them only in answers, and "
-        "name a decision by its ID anywhere else. If item_fragment is "
-        "present, collect its JSON text using fragment_offset before answering.",
+        "Never needed before work the owner asked for: file that at once. Here it compares at most "
+        "the 24 closest decisions, a contradiction with action ask holds nothing, and unrequested "
+        "work is a note. " + _TEXT_CHECK,
         {
             "text": _STR,
             "session": _STR,
@@ -297,17 +368,22 @@ TOOLS = [
     ),
     _tool(
         "complete_text_decision_check",
-        "Read a ticket or plan check and optionally submit one or more of your answers. "
-        "Requires the submitting registry caller and verified session. A task with fault is one "
-        "whose last answer was not accepted: read the fault and answer it again. Report error "
-        "only when you cannot judge. A later answer replaces it only while state is running, and an "
-        "error on the last open task ends the check. Pass next_result_offset "
-        "as result_offset to read the next page of contradictions, agent_requirements, settled and "
+        "Submit your one JSON answer to a ticket or plan check as an answers item with "
+        "work_id and text. To read a part of the prompt, send an answers item with only its work_id. "
+        "Read multiple parts in parallel and answer once using answer_work_id. Report an error "
+        "only if you cannot judge. Requires the original registry caller and verified session. "
+        "Use result_offset for further pages of contradictions, agent_requirements, settled and "
         "notes. A contradiction whose answer is set was already put to the person: it still holds "
-        "the work, so change the text and do not ask again. "
-        "If item_fragment has "
-        "a next_offset, pass it as fragment_offset with the same result_offset (if any) "
-        "and concatenate the fragment text before decoding the item.",
+        "the work, so change the text and do not ask again. If a result row comes as item_fragment, "
+        "call again with the same result_offset and fragment_offset set to its next_offset until "
+        "that is null, then join the text pieces in order before decoding the JSON. "
+        "An item with only covered_by checks which earlier tokens still cover the job. "
+        "Jobs opened before the upgrade may still use the old work listing and fragment "
+        "protocol until they finish. For a chl_ job held by put_decision, submit one or more "
+        "answers. Retry any task whose answer has a fault; a later answer replaces it only while "
+        "state is running. An error on the last open task ends the check. The last answer saves "
+        "the decision or names what to ask the person. Pass next_result_offset as result_offset "
+        "for further pages.",
         {
             "job_id": _STR,
             "result_offset": {"type": "integer", "minimum": 0},
@@ -320,6 +396,24 @@ TOOLS = [
                             "type": "object",
                             "properties": {"work_id": _STR, "text": _STR},
                             "required": ["work_id", "text"],
+                            "additionalProperties": False,
+                        },
+                        {
+                            "type": "object",
+                            "properties": {"work_id": _STR},
+                            "required": ["work_id"],
+                            "additionalProperties": False,
+                        },
+                        {
+                            "type": "object",
+                            "properties": {"after": _STR},
+                            "required": ["after"],
+                            "additionalProperties": False,
+                        },
+                        {
+                            "type": "object",
+                            "properties": {"covered_by": {"type": "array", "items": _STR}},
+                            "required": ["covered_by"],
                             "additionalProperties": False,
                         },
                         {
@@ -575,7 +669,10 @@ TOOLS = [
         "author can answer, and keep and defer change no record. supersede lets these exact words "
         "pass, and replaces the earlier decision only when the person who answers made it. "
         "Accepting work nobody asked for never replaces a decision. replaces in the reply says "
-        "whether one was replaced.",
+        "whether one was replaced. "
+        "For a held decision (an id that starts with chl_), only the person whose agent sent it "
+        "answers: supersede saves it for everyone, keep drops it, and until an answer nothing is "
+        "saved.",
         {
             "id": _STR,
             "choice": {"type": "string", "enum": ["keep", "supersede", "defer"]},
@@ -662,29 +759,14 @@ TOOLS = [
 
 # What these tools say instead while the decision checks are on.
 _CHECKS_ON = {
-    "check_text_decisions": (
-        "Check a ticket or plan against every live decision and recorded statement of the "
-        "verified session's owner that the caller may read, from any session. "
-        "Pass ticket (such "
-        "as ENG-123) to also report work that the owner's records on that ticket and the tickets "
-        "above it do not ask for, as relation unrequested. For text not filed yet, pass the "
-        "ticket it would belong to. scope says whether that comparison ran. Only status=ran is a "
-        "complete check: checked of total decisions were compared, and not_run is unchecked, "
-        "never a pass. agent_requirements lists agent-authored records the text cites as "
-        "requirements, as the submitting client judged from each sentence that names one. "
-        "settled lists clashes that a newer owner decision on the same ticket already settled. "
-        "Requires verified session evidence. Returns a requester job whose pending_work the "
-        "submitting client completes on its seats, one task per reply. Answer each with "
-        "complete_text_decision_check until state is succeeded; no clock runs while you judge. "
-        "Prompts carry people's exact words: quote them only in answers, and name a decision by "
-        "its ID anywhere else. If item_fragment is present, collect its JSON text using "
-        "fragment_offset before answering."
-    ),
+    "check_text_decisions": _TEXT_CHECK,
     "session_conflicts": (
-        "Does this session hold a conflict that still blocks push? True until this session's "
-        "conflicting record is answered keep or supersede. Defer lets the session continue "
-        "editing, but push and gh pr create stay blocked. A second session does not inherit the "
-        "answer. Call before git push or gh pr create."
+        "Does this session hold a conflict that still blocks push? unresolved is true while a "
+        "conflict with action stop is not answered keep or supersede. A conflict that screening "
+        "found small does not count. Defer lets the session continue editing, but push and gh pr "
+        "create stay blocked. A supersede also clears the same exact words of the same person's "
+        "work against the same decision in other sessions, never for a rule on production data "
+        "approval, access control or secrets. Call before git push or gh pr create."
     ),
 }
 
@@ -1137,6 +1219,7 @@ async def _call_tool(
     fits: _Fits | None = None,
     save: SaveBudget | None = None,
     gateway_call: bool = False,
+    can_compare: bool = True,
 ) -> Any:
     """Run one tool. With ``short_answer`` a source question's answer holds only
     what ``compact_results.answer`` reads. ``fits`` refuses a question's
@@ -1157,11 +1240,21 @@ async def _call_tool(
         return await _on_thread(ticket_tools.call_tool, name, args, actor)
     reg = get_registry()
     assert reg is not None
-    if name in _BACKFILL_TOOLS:
+    if name in _OPERATOR_TOOLS:
         from mira.registry import decision_backfill
 
         # The signed token's subject must be named by the live operator policy.
         operator = operator_context(actor.sub)
+        if name == "set_area_owners":
+            return await _on_thread(
+                area_authors.set_owners,
+                reg,
+                operator,
+                str(args["source"]),
+                str(args["repo"]),
+                args["owners"],
+                actor.sub,
+            )
         if name == "list_missing_plain_summaries":
             return await _on_thread(
                 decision_backfill.list_missing,
@@ -1210,7 +1303,40 @@ async def _call_tool(
         return _Presented(answer)
     if name == "put_decision":
         chain = evidence if isinstance(evidence, Evidence) else None
+        save = save or SaveBudget()
+        held = await challenges.screen(
+            reg,
+            args,
+            actor,
+            chain,
+            access,
+            save,
+            bytes_left=bytes_left,
+            can_compare=can_compare,
+        )
+        if held is not None:
+            save.outcome = "challenged"
+            return _Presented(held)
         return await reg.put_object(args, actor, evidence=chain, access=access, save=save)
+    if name == "complete_text_decision_check" and challenges.is_challenge(args["job_id"]):
+        chain = evidence if isinstance(evidence, Evidence) else None
+        return await _challenge_reply(
+            await challenges.compare(reg, args, actor, chain, access, bytes_left=bytes_left), actor
+        )
+    if name == "resolve_conflict" and challenges.is_challenge(args["id"]):
+        return await _challenge_reply(
+            await challenges.answer(
+                reg, args["id"], str(args.get("choice") or ""), actor, evidence
+            ),
+            actor,
+        )
+    if name == "read_text_filing_findings":
+        from mira.registry import text_checks
+
+        chain = evidence if isinstance(evidence, Evidence) else None
+        return await _on_thread(
+            _reader_call, reg, text_checks.filing_findings, args, actor, chain, access
+        )
     if name in _TEXT_CHECK_TOOLS:
         from mira.registry import text_checks
 
@@ -1285,7 +1411,7 @@ async def _call_tool(
             access,
         )
     if name == "conflict_prompt_counts":
-        return await _on_thread(reg.conflict_prompt_counts)
+        return await _on_thread(reg.conflict_prompt_counts, access)
     if name == "put_work":
         if args.get("id"):
             return await _on_thread(reg.update_work, args["id"], args, actor, access)
@@ -1421,6 +1547,15 @@ async def _present_saved(name: str, payload: dict, actor: Actor, save: SaveBudge
         return _saved_without_text(name, payload)
 
 
+async def _challenge_reply(payload: dict, actor: Actor) -> _Presented:
+    """A challenge's own words are public already. A decision it saved is presented."""
+    if "object" not in payload:
+        return _Presented(payload)
+    answer = {key: payload[key] for key in ("saved", "challenge")}
+    shown = await _present_saved("put_decision", payload, actor, SaveBudget())
+    return _Presented({**answer, **shown})
+
+
 async def _call_tool_reply(
     msg_id: Any, name: str, params: dict, actor: Actor, claims: dict | None, limit: int
 ) -> dict:
@@ -1484,7 +1619,16 @@ async def _tool_reply(
         elif name == "get_context" and (args.get("work_id") or args.get("ticket")):
             value = await _call_tool(name, args, actor, evidence, present_work=True)
         elif name in ("put_decision", "put_work"):
-            value = await _call_tool(name, args, actor, evidence, save=save)
+            value = await _call_tool(
+                name,
+                args,
+                actor,
+                evidence,
+                save=save,
+                bytes_left=bytes_left,
+                # `complete_text_decision_check` refuses a repository-scoped credential.
+                can_compare="repos" not in (claims or {}),
+            )
         elif name == "get_review_status":
             # A repository-scoped token is never the gateway's.
             signed = "repos" not in (claims or {}) and ticket_tools.proves_call(
@@ -1942,6 +2086,10 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
                 return _error(msg_id, -32602, "arguments must be an object")
         if name not in {t["name"] for t in TOOLS}:
             return _error(msg_id, -32602, f"unknown tool {name}")
+        try:
+            actor = await github_access.admit(actor, history=name not in _NO_HISTORY_TOOLS)
+        except github_access.GitHubAccessRefused as exc:
+            return _tool_error(msg_id, str(exc))
         if name in workstations.TOOL_NAMES and "repos" in (claims or {}):
             text = "a repository-scoped credential cannot register a workstation"
             return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
@@ -1951,8 +2099,8 @@ async def handle_message(msg: Any, actor: Actor, claims: dict | None = None) -> 
         if name in _TEXT_CHECK_TOOLS and "repos" in (claims or {}):
             text = "a repository-scoped credential cannot check session text"
             return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
-        if name in _BACKFILL_TOOLS and "repos" in (claims or {}):
-            text = "a repository-scoped credential cannot backfill decision wording"
+        if name in _OPERATOR_TOOLS and "repos" in (claims or {}):
+            text = "a repository-scoped credential cannot use an import operator's tool"
             return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
         # Decision searches and reads by id have their own slots and deadline:
         # a long question or context read never makes them wait or refuses them.

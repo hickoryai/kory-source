@@ -6,7 +6,9 @@ Every person, session, repository and phrase here is synthetic.
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -318,6 +320,7 @@ NO_DECISION_TEXT = {
     ("PUT", "/api/registry/agent-settings/organization"),
     ("GET", "/api/registry/workstations/{workstation_id}/pool"),
     ("PUT", "/api/registry/workstations/{workstation_id}/reserve"),
+    ("POST", "/api/registry/notices/seen"),
     ("GET", "/api/registry/github-logins"),
     ("PUT", "/api/registry/github-logins/{person}"),
     ("POST", "/api/registry/workstations/{workstation_id}/starts"),
@@ -415,6 +418,12 @@ def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
         ("GET", "/api/registry/roadmaps/{key}/items/{item}/packet"): [
             ("/api/registry/roadmaps/library/items/dl-shelf/packet", None)
         ],
+        ("GET", "/api/registry/roadmaps/{key}/decisions/{ticket}/context"): [
+            ("/api/registry/roadmaps/library/decisions/LIB-1/context", None)
+        ],
+        ("GET", "/api/registry/roadmaps/{key}/decision-contexts"): [
+            ("/api/registry/roadmaps/library/decision-contexts?ticket=LIB-1", None)
+        ],
         ("GET", "/api/registry/roadmaps/{key}/calendar"): [
             ("/api/registry/roadmaps/library/calendar", None)
         ],
@@ -462,6 +471,7 @@ def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
         ],
         ("POST", obj + "/{object_id}/reject"): [(f"{obj}/{h}/reject", {})],
         ("POST", obj + "/{object_id}/confirm"): [(f"{obj}/{b}/confirm", {})],
+        ("POST", obj + "/{object_id}/scope"): [(f"{obj}/{b}/scope", {"scope": "org"})],
         ("POST", obj + "/{object_id}/resolve"): [(f"{obj}/{b}/resolve", {"choice": "defer"})],
         ("POST", obj + "/batch-decision"): [
             (f"{obj}/batch-decision", {"ids": [s], "action": "confirm"})
@@ -470,6 +480,7 @@ def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
         ("GET", "/api/registry/session-conflicts"): [
             ("/api/registry/session-conflicts?session=sess-1", None)
         ],
+        ("GET", "/api/registry/notices"): [("/api/registry/notices", None)],
         ("GET", "/api/registry/conflict-prompts"): [("/api/registry/conflict-prompts", None)],
         ("GET", "/api/registry/expiry-recovery"): [("/api/registry/expiry-recovery", None)],
         ("GET", "/api/registry/concepts"): [("/api/registry/concepts", None)],
@@ -665,8 +676,14 @@ def _tool_cases(w) -> dict[str, list[dict]]:
         ],
         "check_text_decisions": [{"session": "sess-1", "text": "Release once a month."}],
         "complete_text_decision_check": [{"job_id": "txt_missing"}],
+        "read_text_filing_findings": [
+            {"texts": [{"kind": "ticket", "ticket": "ABC-1", "text_hash": "a" * 64}]}
+        ],
         "search_decisions": [{"query": CANARY}, {"query": "release cycle"}, {}],
         "list_missing_plain_summaries": [{}],
+        "set_area_owners": [
+            {"source": "page", "repo": REPO, "owners": [{"path": "a.py", "person": OTHER}]}
+        ],
         "set_decision_plain_summary": [
             {
                 "decision_id": h,
@@ -1170,6 +1187,84 @@ def test_an_old_index_is_read_again_in_the_background_before_it_expires(world, m
     assert new in index and old not in index
 
 
+def test_the_index_gives_the_garbage_collector_nothing_to_visit_for_each_run(world):
+    """HAI-16787: visiting millions of runs stopped the whole server for half a second."""
+    reg = world["reg"]
+    _hand_body(reg, world["spare"], LONG)
+    hand_index(reg.db, Viewer())
+    # Also after a row changed, which counts its runs again.
+    _hand_body(reg, world["spare"], f"{LONG} And a few more words of the same person.")
+    assert _run(LONG) in hand_index(reg.db, Viewer())
+    for state in (wording._INDEX[reg.db], wording._full_build(reg.db)):
+        assert len(state.runs) > 10
+        assert {type(n) for item in state.runs.items() for n in item} == {int}
+        assert {type(row[2]) for row in state.rows.values()} == {bytes}
+        if sys.version_info < (3, 14):  # Later versions visit every dict.
+            assert not gc.is_tracked(state.runs)
+
+
+def test_two_word_runs_with_one_hash_hide_too_much_and_never_too_little(world, monkeypatch):
+    reg = world["reg"]
+    nobody = Viewer()
+    other = "Seven quiet harbors open before the northern lights return again."
+    monkeypatch.setattr(
+        wording,
+        "hash",
+        lambda v: 7 if _run(LONG) == v or _run(other) == v else hash(v),
+        raising=False,
+    )
+    _hand_body(reg, world["spare"], LONG)
+    index = hand_index(reg.db, nobody)
+    assert _run(LONG) in index and _run(other) in index
+    row = reg._blank("decision", PERSON)
+    row.update(title="Harbors", body=other, wording_source=HAND_TYPED, typed_by=TYPIST)
+    reg._write(row, insert=True)
+    hand_index(reg.db, nobody)
+    reg.db.execute("DELETE FROM registry_decisions WHERE id = ?", (row["id"],))
+    # The run that is left is still counted, so it stays hidden.
+    assert _run(LONG) in hand_index(reg.db, nobody)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [(1, 1 + sys.hash_info.modulus), (-0xFFFFFFFF, -0x1FFFFFFFF)],
+    ids=["folded-integer", "signed-high-half"],
+)
+def test_a_run_that_takes_the_place_of_another_always_changes_the_mark(old, new):
+    """Change history distinguishes both whole integers and signed halves that hash alike."""
+
+    def row(run):
+        return ("dec_1", (run,), TYPIST, wording._pack([run]), b"")
+
+    state, fresh = wording._HandState(), wording._HandState()
+    state.apply([row(old)], [])
+    before = state.mark
+    state.apply([row(new)], [])
+    fresh.apply([row(new)], [])
+    assert state.mark == fresh.mark != before
+    marks, changes = state.changed(state.mark)
+    assert before in marks
+    assert {old, new} <= wording.ChangedRuns(changes).runs
+
+
+def test_a_run_of_many_typists_leaves_no_half_made_counts_behind(world):
+    reg = world["reg"]
+    people = [f"person{i}@example.com" for i in range(12)]
+    for who in [*people, people[0]]:
+        row = reg._blank("decision", PERSON)
+        row.update(title="Shared", body=LONG, wording_source=HAND_TYPED, typed_by=who)
+        reg._write(row, insert=True)
+    state = wording._full_build(reg.db)
+    assert state.held(hash(_run(LONG))) == dict.fromkeys(people, 1) | {people[0]: 2}
+    used = set(state.runs.values())
+    assert all(key in used for key, held in state.holders.items() if len(held) > 1)
+    # Counting one row at a time comes to the same.
+    slow = wording._HandState()
+    for row_id, (sig, who, runs, digest) in state.rows.items():
+        slow.apply([(row_id, sig, who, runs, digest)], [])
+    assert (slow.runs, slow.rows, slow.mark) == (state.runs, state.rows, state.mark)
+
+
 def test_an_expired_index_works_out_only_the_rows_that_changed(world, monkeypatch):
     """HAI-16538: working out every row again stalled each search on the server."""
     reg = world["reg"]
@@ -1208,10 +1303,11 @@ def test_an_older_snapshot_never_takes_newer_private_words_out(world):
 
     class Snapshot:
         wording_cache_key, in_transaction, search_deadline = reg.db, True, None
+        postgres = reg.db.postgres
         stored = {
             sql: reg.db.execute(sql)
             for sql in (
-                wording._STAMP_SQL,
+                wording._stamp_sql(reg.db),
                 f"SELECT id, {wording._SIGNATURE}, {wording._TEXTS} FROM registry_decisions "
                 f"WHERE {wording._HAND_ROWS} AND 1 = 1",
             )
@@ -1448,7 +1544,7 @@ def test_a_cut_title_adds_no_second_scrub_of_a_text(world, monkeypatch):
     calls = []
     spans = wording._hidden_spans
     monkeypatch.setattr(
-        wording, "_hidden_spans", lambda text, *a: calls.append(text) or spans(text, *a)
+        wording, "_hidden_spans", lambda text, *a, **k: calls.append(text) or spans(text, *a, **k)
     )
     present(reg.db, [dict(reg.get(oid))], Viewer(frozenset({OTHER})))
     assert sorted(filter(None, calls)) == sorted([title, NOTE])
@@ -1486,12 +1582,82 @@ def test_each_written_plain_field_is_scrubbed_once(world, monkeypatch):
     calls = []
     spans = wording._hidden_spans
     monkeypatch.setattr(
-        wording, "_hidden_spans", lambda text, *a: calls.append(text) or spans(text, *a)
+        wording, "_hidden_spans", lambda text, *a, **k: calls.append(text) or spans(text, *a, **k)
     )
     [seen] = present(reg.db, [dict(reg.get(oid))], Viewer(frozenset({OTHER})))
     assert [calls.count(text) for text in ("Release rule", TYPED)] == [1, 1]
     assert (seen["plain_title_written"], seen["plain_summary_written"]) == (True, False)
     assert seen["plain_summary"] == PLACEHOLDER_SUMMARY
+
+
+def _linked(object_id: str, **fields) -> wording._Info:
+    """A bot's record with every text filled in, and people's texts it may repeat."""
+    texts = {
+        "title": "Release note on gauges",
+        "summary": f"So {CANARY} it is.",
+        "body": f"Ship it. {TYPED} Done.",
+        "plain_title": "Gauges stay",
+        "plain_summary": f"We {CANARY} always.",
+    }
+    info = wording._Info(id=object_id, source=BOT_STEERING, **{**texts, **fields})
+    info.hidden = [
+        (text, wording._Words(True, TYPIST))
+        for text in (CANARY, TYPED, *(f"other words number {i} said here" for i in range(40)))
+    ]
+    return info
+
+
+def _redactor(viewer: Viewer = wording.NOBODY) -> wording.Redactor:
+    return wording.Redactor(None, viewer, index=wording.HandRuns(wording._HandState(), viewer))
+
+
+def test_texts_linked_to_a_record_are_split_into_runs_once(monkeypatch):
+    """Each text of a record was searched after splitting every linked text again."""
+    split = []
+    grams = wording.grams_of
+    monkeypatch.setattr(
+        wording, "grams_of", lambda texts, **k: split.extend(texts := list(texts)) or grams(texts)
+    )
+    info = _linked("dec_a")
+    titles, texts = _redactor().searchable(info)
+    assert "harbor" not in " ".join([*titles, *texts]) and HIDDEN in texts[0]
+    assert sorted(split) == sorted(text for text, _ in info.hidden)
+
+
+def test_hidden_texts_may_be_the_keys_of_a_mapping():
+    assert scrub("alpha beta gamma", {"alpha beta gamma": None}) == HIDDEN
+
+
+def test_runs_kept_for_one_record_or_text_never_serve_another():
+    """Same reader, one redactor: other linked texts, or another record, are split afresh."""
+    redactor = _redactor()
+    first, second = _linked("dec_a"), _linked("dec_b")
+    second.hidden = [("Release note on gauges", wording._Words(True, TYPIST))]
+    for info in (first, second, first):
+        assert redactor.searchable(info) == _redactor().searchable(info)
+    before = redactor.searchable(first)
+    first.hidden = second.hidden
+    redactor._spans, redactor._titles = {}, {}
+    assert redactor.searchable(first) == _redactor().searchable(first) != before
+    # The typist still reads their own words in a record someone else's reader does not.
+    typist = _redactor(Viewer(frozenset({TYPIST})))
+    assert CANARY in " ".join(typist.searchable(_linked("dec_a"))[1])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "It's a well-known (rule): \u201cKeep\u201d it \u2014 always!",
+        "Stra\u00dfe \ufb01x \u0130stanbul na\u00efve e\u0301t\u00e9 \u03a3\u03c2 \uff11\uff12",
+        "one\u00a0two\u2028three\x1cfour\x85five\u200bsix",
+        "... -- !? \u2026",
+        "_a_ b_c\n> quoted\ttext",
+        "",
+    ],
+)
+def test_the_quick_word_split_finds_the_words_that_are_placed(text):
+    """Linked texts are split the quick way and matched against words with places."""
+    assert wording._norms(text) == [norm for _, _, norm in wording._tokens(text)]
 
 
 @pytest.mark.parametrize("match", ["all", "any"])
@@ -1758,3 +1924,79 @@ def test_decision_tools_answer_the_same_as_when_every_text_was_read(any_world, m
     now = answers()
     monkeypatch.setattr(wording.Store, "revisions", _revisions_reading_every_text)
     assert now == answers()
+
+
+@pytest.mark.parametrize("save", ["statement", "late clock"])
+def test_an_edit_of_equal_bytes_is_hidden_at_once(any_world, save):
+    """HAI-16775: "ab" and "\u00e9" both take two bytes, so a check of byte sizes misses the edit."""
+    reg, spare, bot = any_world["reg"], any_world["spare"], any_world["bot"]
+    if reg.db.mysql:
+        pytest.skip("LENGTH counts bytes on MySQL, so it never saw this")
+    other = Viewer(frozenset({OTHER}))
+    old = "copper ab kettle schedule runs every tuesday night"
+    new = old.replace("ab", "\u00e9")
+    assert len(old.encode()) == len(new.encode()) and len(old) != len(new)
+    _hand_body(reg, spare, old)
+    reg.db.execute("UPDATE registry_decisions SET body = ? WHERE id = ?", (f"Note: {new}.", bot))
+    # Another private row is the newest, so the edited row's own time does not show.
+    reg.db.execute(
+        "UPDATE registry_decisions SET updated_at = updated_at + 1000 WHERE id = ?",
+        (any_world["hand"],),
+    )
+    before = hand_index(reg.db, other)
+    assert _run(old) in before and _run(new) not in before
+    newest_sql = f"SELECT MAX(updated_at) FROM registry_decisions WHERE {wording._HAND_ROWS}"
+    newest = reg.db.execute(newest_sql)
+
+    if save == "statement":  # updated_at stays
+        reg.db.execute("UPDATE registry_decisions SET body = ? WHERE id = ?", (new, spare))
+    else:  # the path of every supported save, on a server whose clock is behind
+        record = reg.get(spare)
+        reg.clock = lambda: record["updated_at"] - 60
+        reg._write({**record, "body": new})
+    assert reg.db.execute(newest_sql) == newest
+
+    [shown] = present(reg.db, [reg.get(bot)], other)
+    assert "kettle" not in shown["body"]
+    after = hand_index(reg.db, other)
+    assert _run(new) in after and _run(old) not in after
+
+
+def test_the_postgres_stamp_moves_with_any_write_and_unpacks_no_text(any_world):
+    reg, spare = any_world["reg"], any_world["spare"]
+    if not reg.db.postgres:
+        pytest.skip("only PostgreSQL has row versions")
+    assert "LENGTH" not in wording._stamp_sql(reg.db)
+    seen = {wording._stamp(reg.db)}
+    for sets in (
+        "body = body",
+        "body = 'ab'",
+        "body = '\u00e9'",
+        "typed_by = ''",
+        "updated_at = 1",
+    ):
+        reg.db.execute(f"UPDATE registry_decisions SET {sets} WHERE id = ?", (spare,))
+        assert wording._stamp(reg.db) not in seen, sets
+        seen.add(wording._stamp(reg.db))
+    assert wording._stamp(reg.db) in seen  # and stays without one
+
+
+def test_the_postgres_index_equals_a_full_read_after_each_kind_of_write(any_world):
+    reg = any_world["reg"]
+    hand_index(reg.db, NOBODY)
+    for oid, sets in (
+        (
+            any_world["spare"],
+            "body = 'one two three four five six seven eight nine', updated_at = 2",
+        ),
+        (any_world["spare"], "wording_source = 'bot_steering'"),
+        (any_world["spare"], "wording_source = 'hand_typed', typed_by = 'x@example.com'"),
+        (any_world["hand"], "confidence = 0.1"),
+    ):
+        reg.db.execute(f"UPDATE registry_decisions SET {sets} WHERE id = ?", (oid,))
+        hand_index(reg.db, NOBODY)
+        kept, full = wording._INDEX[reg.db], wording._full_build(reg.db)
+        assert (kept.runs, kept.rows, kept.mark) == (full.runs, full.rows, full.mark), sets
+    reg.db.execute("DELETE FROM registry_decisions WHERE id = ?", (any_world["spare"],))
+    hand_index(reg.db, NOBODY)
+    assert wording._INDEX[reg.db].runs == wording._full_build(reg.db).runs

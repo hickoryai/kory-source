@@ -149,19 +149,32 @@ a token, the reply has the matches and no task.
 
 The MCP tool `check_text_decisions(text, session, ticket?, kind?)` reports what a ticket
 or plan has to do with recorded decisions. With the
-[decision checks on](decision-checks-on.md), the default, the hooks let a ticket be filed and
-`Create EPIC` be offered only after a check of that exact text that compared every decision and
-found no conflict. With them switched off it is optional: filing a ticket, offering a plan and
-starting work never need it, and nothing waits for it. `kind` accepts `ticket` and `plan` and defaults to
-`plan`. The check compares the text with the live decisions closest to it that the verified
-session's owner made or said, from any session, that the caller may read. That
-includes statements imported from session transcripts. An agent's record never
-counts. A new session with no messages of its own gets the same check. By default every such
-decision is compared. With
-[`KORY_SOURCE_DECISION_CHECKS=off`](decision-checks-on.md) in the server the 24 closest are
-compared: those that share the most words with the text, then the newest. `left_out` counts the
-others, and `checks_on` says which of the two it was.
-The scope and the cited agent records take prompts of their own.
+[decision checks on](decision-checks-on.md), the default, agents check each text first. The
+hooks refuse to file a ticket or offer `Create EPIC` only while a check of that exact text has
+a finding. A check that is missing, failed or not finished and has returned no finding lets the
+action go on with a note. With the checks switched off it is optional: filing a ticket, offering
+a plan and starting work never need it. `kind` accepts `ticket` and `plan` and defaults to
+`plan`. The check selects relevant live decisions and recorded statements from the verified
+session owner's readable corpus. It applies investigation word matching across the whole
+corpus per sentence or list item. It uses word rarity and ruling length to order each
+search, ignores generic check vocabulary, and combines ranks across the text. It fits
+whole rulings into the prompt in this order: explicitly cited decisions, retained findings on this exact text,
+ticket and ancestor decisions newest first, then search results in rank order. A
+record that does not fit is skipped so a smaller one can still be selected. About
+half the space beside the submitted text is reserved for ranked matches. Scope refers
+to decisions by ID, using the same wording as the comparisons. An agent’s record is
+never an owner decision.
+A new session with no messages of its own gets the same selection.
+
+With [`KORY_SOURCE_DECISION_CHECKS=off`](decision-checks-on.md) in the server at most the 24
+first decisions of that order are compared. `left_out` counts the decisions that were not
+compared, and `checks_on` says which of the two it was.
+
+Each conflict is then [screened](registry-conflict-gate.md#which-conflicts-a-person-sees), with
+steps that the same answer gives. One that is small, about something else or already answered is a
+note. It is never a retained finding, so it stops no filing, now or later. A conflict with no valid
+screening holds the text while the checks are on, and its answer is not kept, so the next check
+judges it again.
 The gateway must bind the session chain and owner to the call with verified
 `decisionEvidence`. Missing, invalid, or mismatched evidence returns `not_run`
 with reason `unverified_session` and `chain_trusted: false`.
@@ -174,84 +187,104 @@ evidence-bound registry credential. Use the current signed
 session events. It can still access the job when the registry caller,
 verified person and session, and registry access scope match.
 
-- `check_text_decisions({text, session, ticket?, kind?})` creates a job and returns its
-  pending judge work in `structuredContent`.
-- `complete_text_decision_check({job_id, answers?})` gets the current job
-  without submitting answers when `answers` is omitted. Otherwise pass an
-  array of `{work_id, text}` completions or
-  `{work_id, error}` failures. The accepted failure values are
-  `timeout`, `seat_exhausted`, `workstation_outage`, and `model_mismatch`.
-  Nothing replaces an accepted answer. An accepted answer replaces a
-  failure only while `state` is `running`. A failure on the last open task ends
-  the check in that call.
+- `check_text_decisions({text, session, ticket?, kind?})` returns a terminal verdict
+  if the answers are already kept. Otherwise it returns the first part of one prompt
+  in `pending_work`. The prompt can occupy up to three replies of about 16 KB each.
+- When `open_work` lists the other parts, read them in parallel. Send
+  `complete_text_decision_check({job_id, answers: [{work_id}]})` once per listed ID.
+  Join the prompt strings in ascending `prompt_part` order with no added characters.
+- Answer once using `complete_text_decision_check({job_id, answers: [{work_id, text}]})`.
+  Use `answer_work_id` as the answer's `work_id` when there are multiple parts.
+  Put comparison verdicts under `comparisons` and provide the requested `scope`, `citations`
+  and `settlements` sections in that same JSON answer. A settlement must cite a later
+  same-ticket owner decision and an exact supporting quote. The reply reports valid
+  settlements in `settled` and unresolved clashes in `contradictions`.
+- Report a failure using `{work_id, error}` for `timeout`, `seat_exhausted`,
+  `workstation_outage` or `model_mismatch`. An invalid or partial answer ends unchecked.
+  Any valid findings still count.
+- Only text that exceeds the combined prompt budget on its own returns `prompt_too_large`.
+  If the text fits but no matching ruling fits beside it, the result is `no_decision_fits`.
+  Report the limit and continue without splitting the check or opening an approval card.
+  Other missing, failed and unfinished checks also let work continue. An omitted or
+  otherwise unchecked ruling cannot clear a previously observed finding.
+- A truncated ticket request cannot establish that work is unrequested. A clash
+  cannot be settled with an incomplete set of same-ticket decisions.
+- A job started before the upgrade can still continue under its previous protocol. Its work
+  items are separate prompts, and each `work_id` gets its own answer. An item that is too
+  large for one reply comes as `item_fragment`, with a piece of the item's JSON in `text`.
+  Call the tool again with `fragment_offset` set to `next_offset` until that is null. Join
+  the pieces in order, decode the JSON and answer the item's `work_id`.
+- Call `read_text_filing_findings` immediately before you file or offer the text, also
+  after a clean check. A finding stops the filing. If the read is unavailable, go on.
 
-Both tools return `{id, state, pending_work, pending_work_remaining, decision_check}` for a job.
-`state` is `running` or `succeeded`. Every work item is
-`{work_id, prompt, model, fault?}`. Run the prompt as provided and
-send its JSON output as the answer's `text`. The prompt specifies the answer, such
-as a verdict for each decision ID, including compatible decisions. A reply holds one
-work item, and `pending_work_remaining` counts the others. Submit its answer to
-receive the next one, until `state` is `succeeded`. A poll without answers
-returns the current item again. An unknown or unauthorized job produces an MCP
-tool error.
-
-The judge can always rule:
-
-- No clock runs while it works. Every call keeps the job, and a job is deleted
-  two hours after its last call.
-- An answer that does not rule on its whole task comes back with `fault`, which
-  says exactly what was wrong. Its valid verdicts, additions and citations are
-  kept, so a correction may hold only the rest. After three returns the task counts as failed.
-- The check ends when every task has an answer or a failure. A reported failure
-  is an outage: the check ends `not_run`, which is no pass.
-- No request or text is too large. One reply is at most 16,000 bytes, so that
-  every coding tool shows it whole, and a larger item arrives in fragments.
-- Decisions with identical wording are sent once, and the verdict counts for
-  each of them.
-
-After the comparisons, a follow-up prompt can determine whether a strictly newer
-decision by the owner on the same ticket settles a specific clash. The
-`settled` list, when present, holds these clashes with their supporting decision
-IDs in `settled_by`. They hold nothing. The other clashes stay in `contradictions` and, with the
-decision checks on, still block filing. This judge is not asked about a clash that is
-only a note, or that the person already accepted. It is also never asked about a rule on
-production data approval, access control or secrets, or an explicit prohibition of the exact
-action: only a person settles those.
+A conflict that is only a note needs no settlement. The owner's own newer decision on the
+ticket also settles a clash with a rule on production data approval, access control or
+secrets, with an explicit prohibition of the exact action, and one that was not screened. An
+agent's record never does. This holds for the check of a plan or ticket only: the review of
+the pull request still blocks code that breaks such a rule.
 
 A completed job has an empty `pending_work` array and a `decision_check` of
 `{status, reason, reasons, total, checked, complete, chain_trusted, contradictions, agent_requirements, settled, notes, scope, left_out, checks_on}`.
 `reasons` lists everything that left the check incomplete, and `reason` is the first of them.
-`total` counts the selected decisions. While work is
-pending, `decision_check` is null. Invalid session evidence on submission
+`total` and `selected` count the decisions selected for judgment. `corpus_total` counts
+the readable live owner corpus. `priority_omitted` counts cited, previously found,
+or ticket-lineage decisions that did not fit, counting each once. `request_omitted`
+counts omitted request decisions and `citation_omitted` counts omitted sentences
+citing agent records. These counts also accompany the prompt. A complete verdict
+covers the selected set. The separate `scope` field says whether the owner's ticket
+request was available and judged. A ruling may be missed if it shares few or no
+meaningful word stems, ranks below the cutoff, or is too large to fit. Use the
+verdict to report findings and quote the selected count when reporting a clean check.
+While work is pending, `decision_check` is null. Invalid session evidence on submission
 returns the check object directly with `status: not_run` and
 `chain_trusted: false`. Each result page includes the overall check status
 and counts. It lists contradictions first, followed by agent requirements,
 settled clashes and notes. `contradictions_remaining`, `agent_requirements_remaining`,
 `settled_remaining` and `notes_remaining` count the rows left to read. Pass `next_result_offset` as
 `result_offset` to `complete_text_decision_check` until the offset is null.
-The registry deletes submitted text and answers when judging ends, keeps
-the result while it is being read, and closes the job after the final page.
+The registry deletes the job's submitted text and answers when judging ends, retains a small terminal record for finding checks and for result paging. A legacy
+job may close after its last result page.
 The next valid submission prunes jobs left idle for two hours.
 
-If a single work item or result row cannot fit, the page includes
-`item_fragment` with a piece of the item's JSON in `text`. Call the completion
-tool with `fragment_offset` set to the fragment's `next_offset` and keep
-the same `result_offset` for fragments of a result row. When
-`next_offset` is null, concatenate the pieces and decode the item. Answer the
-decoded work item or follow the final fragment page's `next_result_offset`
-for more result rows.
+Each accepted answer is kept for 14 days, so that a check that starts again, such as after a
+restart, does not repeat it. It counts only for the same verified person, credential, access, ticket, `kind` and
+text part, and only while the decision's words and the judge's instructions are unchanged. A
+check that another credential submits for the same person is judged on its own. A running check
+keeps the instructions it started with.
+Every check selects from the live decisions again. A new or changed decision is judged
+if selected, and a changed ticket request repeats the scope comparison when it fits. A finding is kept like any
+other answer, so a check that starts again reports it without asking. A check that is already
+running reports only its own answers, and the newest answer for the same words is the one that is
+kept. A failed answer, or a finding
+with an invented quote, is not kept. The table `registry_text_check_verdicts` holds hashes,
+verdicts, decision IDs and the positions of quotes, never words.
 
-Decisions are grouped into prompts by size. Long text is split into
-overlapping parts, and each part is compared with every decision batch.
-No portion of the text is discarded. `checked` counts decisions
-with a valid verdict for every required comparison. `status` is `ran`, and
-`complete` true, only when `checked` equals a `total` above zero and every
-[agent record](#agent-records-cited-as-requirements) was judged. The
-[scope comparison](#work-the-owner-did-not-ask-for) has its own status, which counts too. When the owner has no
-record the caller may read, the check ends as `not_run` with reason
-`no_owner_decisions`, at once unless the text names an agent's record to judge.
-Failed comparisons yield `not_run` and keep any contradictions already found. The
-reason is `judge_timeout` for a reported timeout and `judge_error` for any other failure.
+`basis` on a reply is `{owner, token, covers}`: a hash of the verified person, a hash of exactly
+what this check compares, and the tokens of the earlier checks of this text that already held
+everything not cleared here. They count for every credential of the same person. That is each decision with no "none" verdict, in its present
+words, and the owner's request or the citations until they are judged clean. It is a comparison
+of sets, not of times, so an old decision that becomes visible later is not covered. `covers`
+is empty once anything was found, also when another credential's check of this text found it and
+the point is not cleared here. The registry keeps the hashes that this needs for 28 days, because
+an owner can pick days after the check. A finding is kept for 28 days from the last check that it
+still stops, so it outlives every approval given after it. A check that clears it does not renew it. When a reply has no room for every token, `basis` has
+`covers_cut: true`. Then `answers: [{"covered_by": ["<token>"]}]` returns in `covers` those of the
+given tokens that count, whatever their age or number, or the first of them that fit. One is enough
+to keep a pick. A check that ended unfinished stays for that question, and each reply looks again at
+what was found since. A reply to a read, or
+one with no room for it, has no `basis`. After any other reply without one, nothing is covered.
+`revision` grows with each reply, so that a client can drop one that arrives late. A very small
+reply can leave it out. For current hooks, a positive `basis.finding` reports a retained finding
+without exposing the underlying answer. Unknown coverage by itself does not block filing.
+See [the shared hook](shared-tooling.md#plan-and-ticket-check).
+
+A result row that does not fit can still arrive as an `item_fragment`. Read its
+remaining pieces with `fragment_offset`. Prompt parts use the work IDs above.
+
+`checked` counts selected decisions with a valid verdict. A complete verdict covers the
+selected decisions and any other judgment tasks issued with the prompt. The scope
+field reports missing or truncated request evidence separately.
+When the owner has no readable record, the reply can end immediately with `no_owner_decisions`.
 
 The prompts carry each decision's exact stored words, whoever typed them and
 whether or not that is known. Only the verified caller, person and session that
@@ -276,8 +309,8 @@ a protected rule or an explicit prohibition. Everything else is in `notes`. A no
 The person whose text it is, or the decision's author, answers one with `resolve_conflict`
 and its `conflict_id`. `answer` is what that person said to the same words before, or empty.
 When it is set the conflict still holds the work: change the text, and do not ask again. A
-contradiction without an exact quote of the text goes back to the judge. If it is never
-corrected, the finding stays with an empty `conflict_id`. `supersede` replaces the author's own decision. Another author's stays
+contradiction without an exact quote of the text stays a finding with an empty `conflict_id`,
+and its answer is not kept, so the next check judges it again. `supersede` replaces the author's own decision. Another author's stays
 in force, and only this conflict is settled.
 
 ### Agent records cited as requirements

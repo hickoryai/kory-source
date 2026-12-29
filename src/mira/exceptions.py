@@ -68,6 +68,10 @@ class ReviewOutputExhausted(LLMError):
     """No configured recovery route returned a usable review."""
 
 
+class ReviewTurnTimeout(NonRetriableLLMError):
+    """A review turn timed out after its in-place recovery attempt."""
+
+
 class ResponseParseError(MiraError):
     """Error parsing or validating LLM response."""
 
@@ -87,3 +91,7 @@ class StaleReviewError(ProviderError):
 class UnanchoredReviewError(ProviderError):
     """GitHub rejected a current-head review and it could not be posted with
     its findings in the body instead. A later pull request event may retry it."""
+
+
+class RepositoryMismatch(ProviderError):
+    """Another repository than the configured one has the name now."""

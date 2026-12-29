@@ -57,7 +57,9 @@ Stop and report instead of working around any of these:
 Use `--image-in-ci` only where no container runtime is available; the pull
 request's "Reviewer image" check must then pass before merge.
 
-The bundled reviewer programs and agent packages have no version in this
+The `kory` executable is kept in `bundled/kory` and changes only when someone
+replaces it (README, "The bundled Kory executable"). The other bundled agent
+packages have no version in this
 repository. Every release resolves the newest of each when it builds, and the
 release notes list them. To hold back a broken upstream for one release, run
 the Release workflow from the version tag with `overrides`; do not add a
@@ -99,8 +101,9 @@ the Kory Source repository, not here.
   `stop`: production data approval, access control, secrets, or a person's explicit
   prohibition of this exact action.
 - The decision checks are on by default, and the session start then says so. Follow what it
-  says. While they are on, asked-for work does need its check, and any conflict that nobody
-  settled has the action `stop`.
+  says. While they are on, check the exact text with the Kory Source `check_text_decisions`
+  tool before you offer `Create EPIC` or file a ticket. A hook refuses text only while its
+  check has a finding. Correct the text yourself. Do not wait for a check that cannot finish.
 - Do not edit or delete the installed files. If a session starts with a report
   that they are missing or old, tell the person.
 <!-- kory-source:end -->

@@ -30,6 +30,13 @@ ACCESS = {
     "one corpus": AccessContext(
         principal=PERSON, purpose="read", corpus_ids=frozenset({"corpus-a"})
     ),
+    # Reads their own Personal decisions too, as every signed-in person does.
+    "one person": AccessContext(
+        principal=PERSON,
+        purpose="read",
+        corpus_ids=frozenset({"corpus-a"}),
+        people=frozenset({PERSON}),
+    ),
     "no corpus": AccessContext(principal=PERSON, purpose="read", corpus_ids=frozenset()),
 }
 POSTGRES = SERVERS[0]
@@ -153,6 +160,7 @@ CHANGES = {
     "superseded": lambda reg: _change(reg, FIRST, status="superseded"),
     "moved to a corpus": lambda reg: _change(reg, FIRST, corpus_id="corpus-a"),
     "moved out of reach": lambda reg: _change(reg, FIRST, corpus_id="corpus-b"),
+    "made personal": lambda reg: _change(reg, FIRST, scope="personal", scope_owner=PERSON),
     "now hand typed": lambda reg: _change(
         reg, FIRST, wording_source="hand_typed", typed_by="other@example.com"
     ),

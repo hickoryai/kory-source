@@ -401,8 +401,13 @@ async def _attach(
     async def submitted(payload: dict[str, Any]) -> None:
         """Keep the conflicts of a valid answer, whatever happens to the pass after it."""
         _check_submission(payload, reads, submit)
+        # A refused answer proves nothing.
+        _check_verdicts(payload)
         for row in payload["rows"]:
             row.pop("passed", None)  # Only ``_apply_owner`` sets it.
+        if reads.context_read:
+            # The pass can end during the lookup. An answer nobody could read settles nothing.
+            run.proved = required_comments(payload, finished=False)
         try:
             await asyncio.to_thread(_apply_owner, payload, registry, meta)
         except Exception:
@@ -413,7 +418,6 @@ async def _attach(
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(_add_sources, payload, registry)
                 run.proved = required_comments(payload, finished=False)
-        _check_verdicts(payload)
 
     try:
         payload = await _ask(
@@ -471,7 +475,7 @@ def _apply_owner(payload: dict[str, Any], registry: Any, meta: Any) -> None:
             return
         answer = screening.answered(
             db, _one_line(row.get("decision_id")), _one_line(row.get("pr_clause")), person
-        )["answer"]
+        )
         if answer == "supersede" and not _stops({**row, "passed": True}):
             row["passed"] = True
 
@@ -1231,23 +1235,49 @@ def _stops(row: dict[str, Any]) -> bool:
     nothing says whether that is a protected rule.
     ``stops`` in decisions-summary.mjs is the same rule.
     """
-    if decision_checks.on():
-        try:
-            screening.read(row.get("screening"))
-        except ValueError:
+    steps = _steps(row)
+    if steps is None:
+        if decision_checks.on():
             return True
-    given = _field(row.get("screening"))
-    protected = given.get("protected")
-    steps: dict[str, Any] = {
-        "same_subject": given.get("same_subject") is True,
-        "standing_rule": given.get("standing_rule") is True,
-        "both_hold": given.get("both_hold") is not False,
-        "prohibits_exact_action": given.get("prohibits_exact_action") is True,
-        "protected": protected if protected in screening.PROTECTED else "none",
-        "stakes": given.get("stakes") or [],
-    }
+        steps = _known_stop(row)
+        if steps is None:
+            return False
     answer = "supersede" if row.get("passed") is True else ""
     return screening.screen(steps, answer=answer).action == "stop"
+
+
+def _steps(row: dict[str, Any]) -> dict | None:
+    """The reviewer's steps, or None when one is missing or not valid."""
+    try:
+        return screening.read(row.get("screening"))
+    except ValueError:
+        return None
+
+
+def _known_stop(row: dict[str, Any]) -> dict | None:
+    """The steps of a row that is not complete and still shows a protected rule or a prohibition.
+
+    Such a conflict stops the merge whatever it would cost, so ``stakes`` can be missing. A
+    prohibition stops it whatever kind of rule it is, so then ``protected`` and ``standing_rule`` can be missing too.
+    """
+    given = _field(row.get("screening"))
+    if given.get("same_subject") is not True or given.get("both_hold") is not False:
+        return None
+    standing = given.get("standing_rule") is True
+    known = given.get("protected") in screening.PROTECTED
+    prohibits = given.get("prohibits_exact_action") is True
+    if not (known and standing or prohibits):
+        return None
+    protected = given["protected"] if known else "none"
+    return screening.read(
+        {
+            **given,
+            "standing_rule": standing,
+            "protected": protected,
+            "prohibits_exact_action": prohibits,
+            "stakes": [],
+        }
+    )
 
 
 def _screened_out(row: dict[str, Any]) -> bool:
@@ -1258,39 +1288,18 @@ def _screened_out(row: dict[str, Any]) -> bool:
     """
     if _one_line(row.get("verdict")) not in _CONFLICT_VERDICTS or decision_checks.on():
         return False
-    given = _field(row.get("screening"))
-    if (
-        given.get("same_subject") is False
-        or given.get("standing_rule") is False
-        or given.get("both_hold") is True
-    ):
-        return True
-    return (
-        given.get("protected") == "none"
-        and given.get("prohibits_exact_action") is False
-        and given.get("stakes") == []
-    )
+    steps = _steps(row)
+    return steps is not None and screening.settled(steps).step in screening.SMALL
 
 
 def _unscreened(row: dict[str, Any]) -> bool:
-    """Whether the steps do not show that this conflict is real and large. One line says so.
+    """Whether nothing says if this conflict is real and large. One line says so.
 
     ``unscreened`` in decisions-summary.mjs is the same rule.
     """
     if _one_line(row.get("verdict")) not in _CONFLICT_VERDICTS or decision_checks.on():
         return False
-    given = _field(row.get("screening"))
-    real = (
-        given.get("same_subject") is True
-        and given.get("standing_rule") is True
-        and given.get("both_hold") is False
-    )
-    large = (
-        given.get("protected") in screening.PROTECTED
-        or given.get("prohibits_exact_action") is True
-        or (isinstance(given.get("stakes"), list) and bool(given["stakes"]))
-    )
-    return not (real and large) and not _screened_out(row)
+    return _steps(row) is None and _known_stop(row) is None
 
 
 def _merge_conflict(notes: list[dict[str, Any]], row: dict[str, Any]) -> None:

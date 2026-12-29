@@ -13,13 +13,53 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   no check they refuse once and name the steps. Any gap then lets the message go out with a log
   line. The exact ship and plan approval commands need none. See `docs/decision-checks-on.md`.
 - **One switch for all decision checks, on by default.** The server, the shared hooks and the
-  review printer hold work until a person settles each real, large conflict: a plan or ticket in
-  which a check found one, a plan report without its true `Plan check:` line, Blockers for
+  review printer hold work for each real, large conflict that nobody settled: a plan or ticket whose
+  check found one, a plan report without its true `Plan check:` line, Blockers for
   contradictions and for behavior nobody asked for, and blocked pushes. A small conflict is a
   note, and a check that is down or did not finish lets the work go on. With `KORY_SOURCE_DECISION_CHECKS=off` they leave
   notes, except for rules on production data approval, access control or
   secrets, explicit prohibitions of the exact action, and checks the operator listed in
   `human_decision_checks`. See `docs/decision-checks-on.md`.
+- **Changes to another author's area are asked about first.** When an agent saves a
+  repository or organization decision in an area that its person did not build,
+  `put_decision` stores nothing. The agent compares the text with the area's
+  decisions, and the person confirms or drops a change to them. A confirmed change
+  replaces only what it reverses, and the earlier author sees a notice on the Decisions
+  page and at their next session start (migration 053). A change to nobody's area, a
+  Personal decision and a save whose lookup is slow go through as before. Nothing here
+  blocks a push. See `docs/decision-challenges.md`.
+- **Registry access can follow GitHub write permission.** A gateway token may
+  name the caller's GitHub account (`github_id`, `github_login`). An account that can
+  write to any repository in the corpus policy reads imported history.
+  `github_write_access_repository` narrows this to one of them. A caller marked
+  `github_access_required` is refused on every tool and stream without write access.
+  Everyone else keeps the access they have. Answers are kept for 10 minutes, and up to
+  one hour while GitHub is down. When another repository takes a configured
+  name, its remembered answers are forgotten. See `docs/decision-provenance.md`.
+- **An archived repository gets no shared files update job.** Source reads whether
+  GitHub has archived the repository. A job that waits there is closed and its ticket
+  canceled. Once the repository is open again, it gets a new job. See
+  `docs/ticket-dispatch.md`.
+- **A read of a decision's place on the roadmap.**
+  `GET /api/registry/roadmaps/{key}/decisions/{ticket}/context` names the layers above a
+  ticket, from the company initiative down to the item that counts it, and the unshipped
+  items that need that item. `/{key}/decision-contexts` answers several tickets in one
+  request. No page shows it yet.
+- **Decision checks fail open.** The shared hook refuses a plan or a ticket
+  only while its check has a finding. A plan report still needs a true `Plan check:` line,
+  and `not checked` with a reason is one. A missing, unfinished or failed check no longer holds
+  anything: the agent gets a note and goes on. The shared skills tell the agent to correct a
+  conflict itself, to choose and record a point no decision covers, and to ask the owner only
+  when no correction works. See `docs/decision-checks-on.md`.
+- **Jev gets up to two places of its own in a conflict check.** With Jev on, the
+  background recheck now asks it also when the usual eight candidates are found,
+  and judges at most two flagged decisions after them. The eight keep their places
+  and order, and a write still never calls Jev. With Jev off nothing changes.
+- **People can retire their own decisions.** The Retire button and its routes now
+  work for the person who made a decision, or whose agent recorded it, as well as
+  for admins. Everyone else is refused by the service. Retiring a decision that
+  replaced an earlier one makes the earlier one apply again, unless it was itself
+  retired. See `docs/decision-history-import.md`.
 - **Building and Shipped set from agent work.** Sessions, pull requests and
   tickets now move roadmap items: a session can name its item (`roadmap_item`),
   so can a `Roadmap-Item:` line in a ticket or pull request body, and release
@@ -33,6 +73,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `/api/rules/repositories`, `MIRA_REPOSITORY_RULE_CHARS` and
   `MIRA_REPOSITORY_RULE_LINK_CHARS`. An existing `repository_rule_sources` table is
   left in place, unused.
+- **Wide decision searches take the matching words from memory.** On Postgres, reading the
+  words of the 1,000 best matches took one index lookup for each decision and query word.
+  The copy of the index that counts the matches now gives them. Answers do not change.
+- **A ticket or plan check uses one prompt and one answer.** It uses investigation
+  word matching across the owner’s live corpus per sentence, with length-aware ranking.
+  It fits cited decisions, earlier findings, ticket lineage and ranked matches into
+  one prompt of up to three parts. Additional parts are read in parallel.
+  It reports the selected count separately from the corpus size. Scope, cited
+  requirements and settled clashes share the same answer when their evidence fits. A missing, failed, unfinished
+  or oversized check reports its status and lets filing proceed.
+  A known finding stops the affected text so the agent can correct it. Accepted answers
+  are kept for 14 days and findings can be read through MCP. See `docs/source-questions.md`.
 - **Wide decision searches match words in memory.** On Postgres 13 or later each
   server keeps a compact copy of the word index and counts matches there, with the same
   results in the same order. Triggers record later changes, and a search counts those
@@ -72,6 +124,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   gives a ticket back is offered the next one and waits before it gets that ticket
   again: one minute, and up to 30 after failed launches in a row (migration 045).
   See `docs/ticket-dispatch.md`.
+- **Personal decisions.** A decision is Personal, Repository or Organization.
+  Only its owner, their agents and dashboard admins can read a Personal one, and
+  nobody else can tell that it exists, also not from a count. The Decisions page
+  labels and filters by scope, and the owner or an admin can correct it. The new
+  column `scope_owner` is added by migration 051, which changes no stored scope.
+  See `docs/decision-scope.md`.
 - **Roadmap milestones, work packets and write actions.** The Roadmap page gets
   the Milestones view and a work packet page, with prepared chat messages for
   each action. New agent tools read a roadmap and change owners, dates, work
@@ -81,6 +139,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a month, a quarter or a year. The Graph shows which deliverables need which and
   the path that decides a date. Team and fleets shows each person's initiatives,
   boxes and live agent sessions, and gives each person their own section.
+- **A started server prepares the search answers of people whose words are quoted.**
+  An agent's first search on a topic can reuse the answers the server had room to prepare
+  and still keeps, and works out only the others. Results and the number of kept answers
+  do not change. See `docs/decision-search.md`.
 - **Wide decision searches no longer join every decision to count them.** The new
   column `registry_decisions.search_indexed_at` and two indexes (migration 046) let
   a search count its scope from an index, with the same results in the same order.
@@ -207,18 +269,27 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `Create EPIC` and reporting a plan need no check. Of the shared hooks only the guard on the
   installed files refuses, as before; the others leave a note in `notes.jsonl`. The `Not checked` question, the `Plan check:` line and
   the refusals that could follow the owner's pick are off. With the checks on, which is the default, only
-  a conflict that a check found holds a text. The hook asks once for a check that nobody started. After a
-  check that failed or did not finish, the text goes on without a question, and the log says so. `check_text_decisions` is an
-  optional report on the 24 closest decisions, and says how many it left out.
-  A detail that no recorded decision covers is never a Blocker: the review leaves a note, and
-  reviewer, rules and skills tell the agent to record its assumption and go on.
+  a conflict that a check found holds a text. `check_text_decisions` is an
+  optional report on at most the 24 closest decisions, and says how many it left out.
+  In a review, a detail that no recorded decision covers and behavior nobody asked for are notes
+  that tell the agent to record its assumption and go on, and the review model cannot mark a
+  finding as needing a person's decision. With the checks on, `check_text_decisions` compares
+  every relevant decision that fits its one prompt, both are Blockers, and the model can mark such a finding.
   Repositories with an older copy of the hooks keep the old behavior until they are updated.
 - **A decision conflict reaches a person only when it is real and large.** Each one is
   screened first: same subject, lasting rule, both can hold, newer word of the same person,
-  size of the cost. An answer settles it for good, also `defer`. Only a rule on production data
-  approval, access control or secrets, or an explicit prohibition of the exact action, stops
-  work or a merge. Behavior nobody asked for is a note in a review again, and a review model
-  can no longer mark a finding as needing a person's decision. Migration 051.
+  size of the cost. With the checks on, a real, large one holds work and the merge until `keep` or
+  `supersede`; `defer` leaves it in force. With them off, an answer to the same words settles it, also
+  `defer`, and only a rule on production data approval, access control or secrets, or an explicit
+  prohibition of the exact action, stops work or a merge. Migration 054.
+- **The bundled agent CLI is kept in this repository.** `kory` and its resource
+  helper are one Linux x86-64 executable from a Kory App release, stored in
+  `bundled/kory` with its version, source commit, sizes and checksums. The image
+  no longer builds them from the archived CLI repository, and tests run the real
+  program. Neither needs a credential or a release download, so pull requests
+  from forks and Dependabot get the full check. The `agent_cli` override and
+  `AGENT_CLI_REPO` are removed. An image with the reviewer programs can no longer
+  be built for ARM.
 - **A verified workstation and team members can message each other by default.**
   The workstation counts as a team member for the team messaging rule and for
   nothing else, and its owner needs no dashboard account. A member who turned
@@ -273,6 +344,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The five-minute pass over GitHub review checks holds up decision searches far less.**
+  For each commit of a pull request it read all of that pull request's review rounds and
+  findings again, which kept the interpreter busy for seconds on a day with many pushes.
+  It now reads them once per repository in each pass. The checks it posts do not change.
+- **Decision reads on PostgreSQL check private wording faster.** Each search, read by id
+  and large answer checks whether the index of private wording is current. The check
+  unpacked every private text to count its characters, up to three times for one search.
+  It now compares the stored row versions, which every write changes. Answers do not change.
+- **Memory cleanup no longer stops the server for half a second.** Python's full garbage
+  collection visited every six-word run of private wording, millions of them. They are now
+  plain numbers, which it skips. The index also takes about a quarter of the memory. Answers
+  do not change.
 - **A wide decision search on PostgreSQL makes independent reads at the same time.**
   It reads the matched words, and checks that kept answers about hidden words are
   current, on other pooled connections that see its own snapshot (at most four more for a

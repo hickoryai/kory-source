@@ -214,7 +214,7 @@ newer owner decision has not settled blocks the offer and the filing while the d
 are on. Kory
 Source cannot prove how carefully a prompt was answered.
 
-**Prompt files.** The agent must read each prompt word for word. So the hook saves the prompt
+**Prompt files.** The agent must read each prompt word for word. So the hook saves each prompt
 that a check hands out, which holds decision wording, and names the file to the agent.
 
 - The file is in `kory-source-hooks/judge-prompts/` under `$XDG_STATE_HOME`, or under
@@ -224,14 +224,16 @@ that a check hands out, which holds decision wording, and names the file to the 
   checkout or `KORY_CODE_ROOT`. The hook cannot tell whether a folder is synced, so do
   not sync the state folder. The agent then reads the prompt in the
   tool's reply.
-- The file is deleted when the check hands out its next prompt, ends or fails, when a
-  new check of the text starts, and when the turn ends. Any later hook event of any
-  session deletes one that is two hours old. If no session runs, it stays until one does.
+- The file is deleted when its answer is sent, when the check ends, when a new check of
+  the text starts, and when the turn ends. Any later hook event of any session deletes one
+  that is two hours old. If no session runs, it stays until one does. A failed call
+  deletes every file of its check. Read the open prompts again.
 - Claude Code may not tell this hook about a failed tool call. The file then goes
   when the turn ends.
 - A prompt that Kory Source sends in fragments, for a very long text, gets no file.
 
-Kory Source hands out one prompt at a time.
+A new check presents one prompt for all judgments and takes one answer. The hook still
+reads older replies from jobs created before this change.
 
 | Client | Prompt file | The note reaches the agent |
 |---|---|---|
@@ -253,14 +255,23 @@ redirection, `rm`, `rmdir`, `unlink`, `shred`, `trash`, `mv`, `cp`, `install`,
 Bytes that are not UTF-8 in a settings file or `AGENTS.md` do not switch it off. If they
 are in the Kory Source part, only an edit that restores that part goes through.
 It follows `cd`, simple variables, `sudo` and `env` style wrappers, the folder of
-`env -C`, the command inside `env -S`, and `bash -c`. It follows a `cd`, `pushd` or `popd`
-only when the shell runs it, also through `command` or `builtin`. One behind `env`, `nice`,
+`env -C`, the command inside `env -S`, and `bash -c`. A plain `cd`, `pushd` or `popd`
+also moves the shell through `builtin`. A move wrapped in `command` or `builtin --` may
+leave the shell where it was, depending on the shell. The guard follows each possible
+outcome and refuses the command if a target resolves to an installed file from any folder
+the shell might be in. This includes mixed outcomes across moves, and changes made by
+`eval` that affect later commands in the same shell. Each child shell can handle its
+wrappers differently from its parent. A move behind `env`, `nice`,
 `sudo`, `nohup`, `timeout`, `xargs` or `exec`, or in `command -v cd`, leaves the shell where it
 is. So after `env cd DIR; rm hook.py` the guard checks `hook.py` in the folder before the `cd`,
 not in `DIR`. It also follows a folder change inside `eval` when the shell runs that `eval`
 itself. After a certain move, it checks later relative paths in the destination directory.
-If the move may fail or may be skipped, it also checks the starting directory. It follows
-explicit logical and physical `cd` modes and checks both destinations when a symlink and a
+If the move may fail or may be skipped, it also checks the starting directory. This
+includes conditional branches and loop bodies that may never run. The guard carries each
+possible directory and directory stack into later loop iterations. It uses known
+exit statuses of compound commands to follow `&&` and `||` and keeps both paths when
+the status is unknown. It follows explicit
+logical and physical `cd` modes and checks both destinations when a symlink and a
 parent component make the mode matter and the mode is unknown. It also accounts for Bash
 using a physical destination when a logical move would fail. Changes inside
 a background `eval` or a non-final pipeline stage stay in that stage. The guard skips changes

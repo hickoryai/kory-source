@@ -1342,3 +1342,174 @@ def test_a_reader_is_not_shown_or_counted_a_hidden_child(reg):
         ("LIB-11", ""),
     ]
     assert found["counts"] == {"done": 2, "open": 0}
+
+
+def context(reg, ticket: str, key: str = "library") -> dict:
+    response = client(reg).get(f"/api/registry/roadmaps/{key}/decisions/{ticket}/context")
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+NO_CONTEXT = {"steps": [], "sets_free": [], "more": 0}
+
+
+def link(reg, item: str, ticket: str) -> None:
+    add(reg, "work_links", item_id=row_id(reg, item), work_id=ticket, linked_at=0)
+
+
+def test_a_decisions_ticket_names_every_layer_above_it_and_what_waits(reg):
+    work(reg, "LIB-3", "In Progress")
+    load(reg)
+    link(reg, "dl-shelf", "lib-3")
+    reg.db.execute("DELETE FROM roadmap_work_links WHERE item_id = ?", [row_id(reg, "dl-holds")])
+
+    found = context(reg, "LIB-3")
+
+    assert [(s["layer"], s["title"]) for s in found["steps"]] == [
+        ("Company Initiative", "Easy borrowing"),
+        ("Initiative", "Quick front desk"),
+        ("Milestone", "Borrow at any branch"),
+        ("Deliverable", "Shared shelf list"),
+    ]
+    assert found["sets_free"] == [{"key": "dl-van", "title": "Book van route"}]
+    assert found["more"] == 0
+
+
+def test_a_shipped_item_no_longer_waits(reg):
+    work(reg, "LIB-4", "In Progress")
+    load(reg)
+    link(reg, "dl-shelf", "lib-4")
+    reg.db.execute(
+        "UPDATE roadmap_items SET shipped_at = ? WHERE id = ?",
+        [at("2031-04-01"), row_id(reg, "dl-van")],
+    )
+    assert context(reg, "LIB-4")["sets_free"] == []
+
+
+def test_an_item_without_a_milestone_has_no_milestone_layer(reg):
+    work(reg, "LIB-1", "Done")
+    load(reg)
+    assert [s["layer"] for s in context(reg, "LIB-1")["steps"]] == [
+        "Company Initiative",
+        "Initiative",
+        "Checkpoint",
+    ]
+
+
+def test_a_ticket_no_item_counts_has_no_layers(reg):
+    work(reg, "LIB-9", "Done")
+    load(reg)
+    for ticket in ("LIB-9", "LIB-404", "not-a-ticket-at-all"):
+        assert context(reg, ticket) == NO_CONTEXT
+
+
+def test_a_hidden_ticket_reads_like_an_unrecorded_one(reg):
+    work(reg, "LIB-1", "Done")
+    load(reg)
+    reg.db.execute("UPDATE registry_work SET corpus_id = 'private' WHERE id = 'lib-1'")
+    assert context(reg, "LIB-1") == NO_CONTEXT
+
+
+def test_a_child_ticket_sits_where_its_parent_does_unless_linked_itself(reg):
+    work(reg, "LIB-1", "Done")
+    load(reg)
+    child_of(reg, "LIB-1", "LIB-7", "In Progress", "2031-04-10")
+    assert context(reg, "LIB-7")["steps"][-1]["key"] == "cp-cards"
+
+    link(reg, "dl-shelf", "lib-7")
+    assert context(reg, "LIB-7")["steps"][-1]["key"] == "dl-shelf"
+
+
+def test_several_tickets_are_answered_in_one_read(reg, monkeypatch):
+    work(reg, "LIB-1", "Done")
+    work(reg, "LIB-2", "Done")
+    load(reg)
+    reg.db.execute("UPDATE registry_work SET corpus_id = 'private' WHERE id = 'lib-2'")
+    reads = []
+    visible = roadmap_read._visible_tickets
+    monkeypatch.setattr(
+        roadmap_read, "_visible_tickets", lambda *a: reads.append(a[1]) or visible(*a)
+    )
+
+    response = client(reg).get(
+        "/api/registry/roadmaps/library/decision-contexts",
+        params={"ticket": ["LIB-1", "LIB-2", "LIB-404"]},
+    )
+
+    assert response.status_code == 200, response.text
+    found = response.json()
+    assert list(found) == ["LIB-1", "LIB-2", "LIB-404"]
+    assert found["LIB-1"]["steps"][-1]["key"] == "cp-cards"
+    assert found["LIB-2"] == found["LIB-404"] == NO_CONTEXT
+    assert reads == [["lib-1", "lib-2", "lib-404"]]
+
+
+def test_more_counts_each_item_behind_the_first_ones_once(reg, monkeypatch):
+    work(reg, "LIB-5", "Done")
+    load(reg)
+    link(reg, "cp-cards", "lib-5")
+    # cards -> guide -> weekend -> walk, and cards -> weekend as well.
+    for source, target in (
+        ("cp-cards", "cp-guide"),
+        ("cp-guide", "cp-weekend"),
+        ("cp-cards", "cp-weekend"),
+        ("cp-weekend", "cp-walk"),
+    ):
+        reg.db.execute(
+            "INSERT INTO roadmap_needs (id, source_item_id, target_item_id) VALUES (?, ?, ?)",
+            [f"n_{source}_{target}", row_id(reg, source), row_id(reg, target)],
+        )
+    read_again = []  # item rows whose waiting items the walk asked the database for
+    rows = roadmap_read._rows
+
+    def spy(db, sql, ids, cols):
+        if "FROM roadmap_needs n " in sql:
+            read_again.extend(ids)
+        return rows(db, sql, ids, cols)
+
+    monkeypatch.setattr(roadmap_read, "_rows", spy)
+    found = context(reg, "LIB-5")
+    assert [i["key"] for i in found["sets_free"]] == ["cp-guide", "cp-weekend"]
+    assert found["more"] == 1
+    assert read_again == []  # one roadmap's chain is all in the view already
+
+
+def test_more_counts_what_waits_past_another_roadmaps_first_items(reg):
+    work(reg, "LIB-6", "Done")
+    load(reg)
+    link(reg, "dl-card", "lib-6")
+    # The library's van needs the shared card; nothing shared loads what needs the van.
+    for source, target in (("dl-van", "cp-rota"), ("cp-rota", "cp-walk")):
+        reg.db.execute(
+            "INSERT INTO roadmap_needs (id, source_item_id, target_item_id) VALUES (?, ?, ?)",
+            [f"n_{source}_{target}", row_id(reg, source), row_id(reg, target)],
+        )
+    found = context(reg, "LIB-6", key="shared")
+    assert [i["key"] for i in found["sets_free"]] == ["library/dl-van"]
+    assert found["more"] == 2
+
+
+def test_tickets_on_one_item_share_one_walk(reg, monkeypatch):
+    work(reg, "LIB-1", "Done")
+    load(reg)
+    child_of(reg, "LIB-1", "LIB-7", "In Progress", "2031-04-10")
+    child_of(reg, "LIB-1", "LIB-8", "In Progress", "2031-04-10")
+    walked = []
+    one = roadmap_read._decision_context
+    monkeypatch.setattr(
+        roadmap_read, "_decision_context", lambda *a: walked.append(a[1]) or one(*a)
+    )
+
+    found = (
+        client(reg)
+        .get(
+            "/api/registry/roadmaps/library/decision-contexts",
+            params={"ticket": ["LIB-1", "LIB-7", "LIB-8"]},
+        )
+        .json()
+    )
+
+    assert list(found) == ["LIB-1", "LIB-7", "LIB-8"]
+    assert found["LIB-1"] == found["LIB-7"] == found["LIB-8"]
+    assert found["LIB-1"]["steps"][-1]["key"] == "cp-cards"
+    assert walked == ["cp-cards"]

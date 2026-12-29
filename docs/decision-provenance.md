@@ -104,6 +104,9 @@ attributions.
   chose records relationship evidence whose `approving_evidence_id` is that
   event. The per-kind record tables stay
   the mutable current projection.
+- A source revision is refused, whole, to a caller who may not read a Personal
+  decision linked to it, also when a shared decision cites it. See
+  `docs/decision-scope.md`.
 - Legacy rows keep their status; `evidence_for` returns a legacy projection
   that marks quote, invoker and approval evidence unknown.
 
@@ -163,6 +166,8 @@ header grant nothing.
   PR reviewer, and an account's admin flag still grants nothing by itself.
   Anyone the deployment lets sign in to the dashboard then sees every imported
   ticket and decision, so set it only where that audience is approved.
+- `github_write_access_repository` (optional, one of `repositories`): see
+  [GitHub write access](#github-write-access).
 - One call needs no membership: a recovered shared machine's own account may read
   [review status](review-pipeline.md#see-where-a-review-stands) for a repository
   in the manifest. It reads nothing in the corpus.
@@ -180,6 +185,57 @@ header grant nothing.
   uncited advisories) reads with no corpus context. Linear ticket mirrors reach
   an uncited advisory only if `legacy_reviewer_sources` lists `linear`.
 - The write-time conflict judge compares claims the caller can read.
+
+### GitHub write access
+
+Anyone who can write to any repository in the policy's `repositories` reads the
+corpus, once the gateway names their GitHub account. The optional
+`"github_write_access_repository": "example/service"` narrows this to that one
+repository. It must match exactly one entry; any other value makes the policy
+invalid, and so does listing that repository twice.
+Kory Source can check only a repository where the GitHub App is installed.
+
+The gateway names the caller's GitHub account in its RS256 token:
+
+| Claim | Type | Meaning |
+|-------|------|---------|
+| `github_id` | positive integer | The account's numeric user id. |
+| `github_login` | string | Its username. Sent together with `github_id`. |
+| `github_access_required` | boolean | `true`: this caller has no other grant and needs write access for every call. |
+
+The claims are ignored in an HS256 token. A malformed one makes the token
+invalid. Kory Source asks GitHub for the username's permission and trusts it
+only when GitHub returns the same numeric id.
+
+| Caller | Write access | No write access, or no account | GitHub could not be checked |
+|--------|--------------|--------------------------------|-----------------------------|
+| `github_access_required: true` | Tools and corpus | Refused | Refused, "try again" |
+| Any other | Tools and corpus | Tools; corpus only for a listed reader | Same as no write access |
+
+One yes is enough. A caller has no write access only when every repository said
+no. When none said yes and one could not be checked, GitHub could not be checked.
+
+- A refusal covers every tool, `/mcp/agent-stream`, `/mcp/workstation-stream`
+  and the merge, deploy and roadmap reports, before any other work. `initialize`,
+  `ping` and `tools/list` still answer. With the policy missing or expired, or
+  without a repository in it, a marked caller is refused.
+- Each server process keeps an answer, yes or no, for 10 minutes. When GitHub
+  fails, the last answer holds until it is one hour old, and GitHub is asked
+  again at most every 15 seconds for that account. Answers are kept for each
+  repository. Up to eight are asked at the same time.
+- A caller who can go on without the answer waits at most 3 seconds in total. A
+  marked caller waits at most 20 seconds in total.
+- Access ends when the policy no longer covers the repository that gave it. A new
+  `id` under the same name is a different repository.
+- A stream is checked when it opens. It then stays open until its token expires,
+  also when the caller loses write access. Tool calls are checked each time.
+- After a repository is renamed or moved, update the policy. Until then it counts
+  as not checked. So does a repository whose GitHub id is not the policy's `id`,
+  which may be its node id or its number. When GitHub shows another id under the
+  name, every remembered answer about that repository is forgotten at once, and a
+  lookup that was still running does not count.
+- Tools with their own rule keep it: the wording backfill tools still need a
+  listed import operator, and a merge report still needs a `repos` claim.
 
 Outside a review job, `MIRA_REGISTRY_WORKER_CONFLICT_CHECKS=1` sends decision
 conflict checks to the existing automatic review seat workers. The deployment
@@ -201,9 +257,10 @@ reach a model. Otherwise a timed-out write saves `partial` or `failed` with
 `timeout`, as before, and a seat that is switched off or not configured fails
 at once with its reason. The whole write-time check, including
 candidate lookup and the save, ends within two seconds. Each check covers up to
-eight candidates, one at a time. The write-time judge admits up to two
-simultaneous calls per process and skips additional calls immediately.
-Standalone seat calls have no retries. Service logs record call count, outcome
+eight candidates, one at a time. With [Jev](../FORK.md#optional-jev-decision-screening)
+on, the background recheck may judge up to two more after them. The write-time
+judge admits up to two simultaneous calls per process and skips additional calls
+immediately. Standalone seat calls have no retries. Service logs record call count, outcome
 and duration.
 Decision writes and their conflict-check database work run on two dedicated
 threads, leaving the HTTP event loop and the shared thread pool available
@@ -291,7 +348,7 @@ Registry conflict recheck picked=20 finished=3 over_cap=15 unfinished=2 waiting=
 |---|---|
 | `picked` | Records this pass started. |
 | `finished` | Every candidate has a verdict; the check is `done`. |
-| `over_cap` | All 8 candidates have a verdict and more records matched. The check stays `partial` with `candidate_limit` and leaves the queue. |
+| `over_cap` | Every candidate (8, and up to 2 more from Jev) has a verdict and more records matched. The check stays `partial` with `candidate_limit` and leaves the queue. |
 | `unfinished` | A candidate got no verdict. |
 | `waiting` | Every record still in the queue after the pass, including those waiting for their retry time. |
 | `stopped` | `no`, or why the pass ended early: `foreground`, `hourly_limit`, `repeated_timeout` (three candidates in a row; `repeated_` with another reason for other failures), `no_model_available`, `disabled`, `lease_lost`, or `other_pass` (another server's pass is running). |

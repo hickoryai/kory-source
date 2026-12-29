@@ -31,6 +31,11 @@ CLI. If a host turned Linear off for this session, do not work around it. Say so
 
 - A ticket a person asked for needs no decision check. File it at once. Put a long
   body in a file and pass `--description-file`.
+- When the start of the session says that the decision checks are switched on, check the
+  ticket first, as `references/plan-check.md` of the `create-plan` skill says. A shared
+  hook refuses the ticket only while that check has a finding on its exact text. Then
+  correct the text and check it again. A check that is missing, unfinished or failed does
+  not hold the ticket.
 - The CLI reads `LINEAR_API_KEY` from the environment. An agent shell is not
   interactive, so a key exported only in an interactive shell profile is missing.
 - Never put a key or a customer's data in a ticket.

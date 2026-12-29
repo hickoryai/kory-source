@@ -4,6 +4,8 @@ import asyncio
 import json
 import threading
 import time
+from contextlib import closing, contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
@@ -441,7 +443,9 @@ async def busy(queue, tmp_path, monkeypatch):
                 )
                 return response.json()["work_id"] if response.status_code == 200 else None
 
-            yield SimpleNamespace(poll=poll, review=review, reviews=reviews, imports=imports)
+            yield SimpleNamespace(
+                poll=poll, review=review, reviews=reviews, imports=imports, client=client
+            )
 
 
 def _age(store, work_id, seconds):
@@ -570,6 +574,258 @@ async def test_an_import_whose_turn_cannot_be_recorded_is_put_back(queue, busy, 
     row = busy.imports.get(work_id)
     assert (row["state"], row["attempt"]) == ("pending", 0)
     assert await busy.poll(review) == f"{work_id}:1"
+
+
+async def test_a_claimed_import_is_not_sent_once_its_decision_is_personal(queue, busy, monkeypatch):
+    """The decision becomes Personal after the claim commits and before the reply."""
+    store, run = queue
+    db, oid = store.db, "dec_00000000c1a1"
+    db.execute(
+        "INSERT INTO registry_decisions (id, title, scope) VALUES (?, 'Ours', 'org')", (oid,)
+    )
+    try:
+        body = {"prompt": "what it says", "model": "grok-4.7", "timeout_seconds": 10}
+        work_id = store.enqueue(run["run_id"], rp.CORPUS, body, time.time() + 100, [oid])
+        record = busy.reviews._db.set_setting
+
+        def meanwhile(*args):
+            db.execute(
+                "UPDATE registry_decisions SET scope = 'personal', scope_owner = 'pat' WHERE id = ?",
+                (oid,),
+            )
+            return record(*args)
+
+        monkeypatch.setattr(busy.reviews._db, "set_setting", meanwhile)
+        assert await busy.poll() is None
+        assert (store.get(work_id)["state"], store.get(work_id)["attempt"]) == ("pending", 0)
+        # The next claim ends it and erases the text.
+        assert await busy.poll() is None
+        row = store.get(work_id)
+        assert (row["state"], row["error_code"]) == ("failed", "became_personal")
+        assert "what it says" not in row["body_json"]
+    finally:
+        db.execute("DELETE FROM registry_decisions WHERE id = ?", (oid,))
+
+
+@pytest.mark.parametrize("cause", ["admission", "error", "lease", "deadline"])
+async def test_import_handoff_returns_an_unsent_claim(queue, busy, monkeypatch, cause):
+    store, run = queue
+    work_id = enqueue(queue)
+    sending = store.sending
+
+    @contextmanager
+    def interrupted(wire_id):
+        if cause == "error":
+            raise RuntimeError("connection lost before handoff")
+        if cause == "admission":
+            store.db.execute(
+                "UPDATE registry_import_runs SET status = 'failed' WHERE run_id = ?",
+                (run["run_id"],),
+            )
+        else:
+            column = "lease_until" if cause == "lease" else "deadline_at"
+            store.db.execute(
+                f"UPDATE registry_import_work SET {column} = ? WHERE id = ?",  # noqa: S608
+                (time.time() - 1, work_id),
+            )
+        with sending(wire_id) as deadline:
+            yield deadline
+
+    monkeypatch.setattr(store, "sending", interrupted)
+    reply = await busy.client.post("/api/auto-review/work", json={"import_capacity": 1})
+    assert reply.status_code == 204
+    row = store.get(work_id)
+    assert (row["state"], row["attempt"]) == ("pending", 0)
+
+
+async def test_expired_import_response_cannot_deliver_a_prompt(queue):
+    store, _ = queue
+    work_id = enqueue(queue)
+    response = routes._ImportResponse(store, store.claim())
+    reached_body = asyncio.Event()
+    sent = []
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            reached_body.set()
+            await asyncio.Future()
+        sent.append(message)
+
+    with closing(store.db.sibling()) as db:
+        next_store = ImportWorkStore(Registry(db))
+        store.db.execute(
+            "UPDATE registry_import_work SET lease_until = ? WHERE id = ?",
+            (time.time() + 1, work_id),
+        )
+        task = asyncio.create_task(response({"type": "http"}, None, send))
+        await asyncio.wait_for(reached_body.wait(), timeout=3)
+        with pytest.raises(TimeoutError):
+            await task
+        next_item = await asyncio.to_thread(next_store.claim)
+    assert [message["type"] for message in sent] == ["http.response.start"]
+    assert next_item["work_id"] == f"{work_id}:2"
+
+
+@pytest.mark.parametrize("expiry", ["policy", "operator", "headers", "cancelled"])
+async def test_import_returns_claim_if_headers_fail_before_prompt(queue, monkeypatch, expiry):
+    from mira.registry import import_work
+
+    store, _ = queue
+    work_id = enqueue(queue)
+    response = routes._ImportResponse(store, store.claim())
+    policy = import_work.current_policy()
+    wall, monotonic = time.time(), time.monotonic()
+    if expiry in ("policy", "operator"):
+        deadline = wall + 1.0
+        if expiry == "policy":
+            policy = replace(policy, expires_at=deadline)
+        else:
+            grants = tuple(
+                replace(member, expires_at=deadline) for member in policy.import_operators
+            )
+            policy = replace(policy, import_operators=grants)
+        monkeypatch.setattr(import_work, "current_policy", lambda _now: policy)
+        clock = SimpleNamespace(time=lambda: wall, monotonic=lambda: monotonic)
+        monkeypatch.setattr(import_work, "time", clock)
+        monkeypatch.setattr(routes, "time", clock)
+        with store.sending(response.work_id) as expires_at:
+            assert expires_at == monotonic + 1.0
+
+    offered = []
+
+    async def send(message):
+        nonlocal wall, monotonic
+        offered.append(message["type"])
+        if expiry == "headers":
+            raise OSError("client disconnected before headers")
+        if expiry == "cancelled":
+            raise asyncio.CancelledError
+        wall += 1.5
+        monotonic += 1.5
+
+    expected = {"headers": OSError, "cancelled": asyncio.CancelledError}.get(expiry, TimeoutError)
+    with pytest.raises(expected):
+        await response({"type": "http"}, None, send)
+    assert offered == ["http.response.start"]
+    row = store.get(work_id)
+    assert (row["state"], row["attempt"]) == ("pending", 0)
+
+
+async def test_cancelling_import_request_twice_waits_for_claim_cleanup(queue, monkeypatch):
+    store, _ = queue
+    work_id = enqueue(queue)
+    response = routes._ImportResponse(store, store.claim())
+    reached_headers = asyncio.Event()
+    cleaning_up = asyncio.Event()
+    finish_cleanup = threading.Event()
+    loop = asyncio.get_running_loop()
+    hand_back = store.hand_back
+
+    def paused_hand_back(wire_id):
+        loop.call_soon_threadsafe(cleaning_up.set)
+        assert finish_cleanup.wait(timeout=5), "test never released the claim cleanup"
+        hand_back(wire_id)
+
+    monkeypatch.setattr(store, "hand_back", paused_hand_back)
+
+    async def send(message):
+        assert message["type"] == "http.response.start"
+        reached_headers.set()
+        await asyncio.Future()
+
+    task = asyncio.create_task(response({"type": "http"}, None, send))
+    try:
+        await asyncio.wait_for(reached_headers.wait(), timeout=3)
+        task.cancel()
+        await asyncio.wait_for(cleaning_up.wait(), timeout=3)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        finish_cleanup.set()
+        if not task.done() and not task.cancelling():
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    row = store.get(work_id)
+    assert (row["state"], row["attempt"]) == ("pending", 0)
+
+
+async def test_import_deadline_does_not_extend_when_wall_clock_sampling_pauses(queue, monkeypatch):
+    from mira.registry import import_work
+
+    store, _ = queue
+    work_id = enqueue(queue)
+    response = routes._ImportResponse(store, store.claim())
+    wall, monotonic = time.time(), time.monotonic()
+    policy = replace(import_work.current_policy(), expires_at=wall + 1.0)
+
+    def wall_time():
+        nonlocal monotonic
+        monotonic += 1.5
+        return wall
+
+    monkeypatch.setattr(import_work, "current_policy", lambda _now: policy)
+    monkeypatch.setattr(
+        import_work, "time", SimpleNamespace(time=wall_time, monotonic=lambda: monotonic)
+    )
+    monkeypatch.setattr(routes, "time", SimpleNamespace(monotonic=lambda: monotonic))
+    messages = []
+
+    async def send(message):
+        messages.append(message)
+
+    await response({"type": "http"}, None, send)
+    assert messages[0]["status"] == 204
+    assert messages[-1]["body"] == b""
+    assert store.get(work_id)["attempt"] == 0
+
+
+async def test_import_response_locks_its_run_without_holding_the_claim_lock(queue, monkeypatch):
+    from mira.registry.import_work import _CLAIM_LOCK
+
+    store, run = queue
+    if not store.db.server:
+        pytest.skip("SQLite holds the write lock for both operations")
+    monkeypatch.setattr(routes, "IMPORT_SEND_SECONDS", 8.0)
+    enqueue(queue)
+    response = routes._ImportResponse(store, store.claim())
+    reached_body = asyncio.Event()
+    resume_body = asyncio.Event()
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            reached_body.set()
+            await resume_body.wait()
+
+    with closing(store.db.sibling()) as db:
+        db.limit_lock_waits(0.15)
+        other = ImportWorkStore(Registry(db))
+
+        def stop_run():
+            with db.transaction():
+                db.execute(
+                    "UPDATE registry_import_runs SET status = 'incomplete' WHERE run_id = ?",
+                    (run["run_id"],),
+                )
+
+        def poll():
+            with db.transaction():
+                db.execute("SELECT pg_advisory_xact_lock(?)", (_CLAIM_LOCK,))
+            return other.claim()
+
+        task = asyncio.create_task(response({"type": "http"}, None, send))
+        try:
+            await asyncio.wait_for(reached_body.wait(), timeout=3)
+            with pytest.raises(RegistryBusy):
+                await asyncio.to_thread(stop_run)
+            assert await asyncio.wait_for(asyncio.to_thread(poll), timeout=2) is None
+            assert not task.done()
+        finally:
+            resume_body.set()
+            await task
+        stop_run()
+        assert not other.admitted(store.get(response.work_id.partition(":")[0]))
 
 
 async def test_an_import_whose_worker_was_lost_is_overdue_too(queue, busy):

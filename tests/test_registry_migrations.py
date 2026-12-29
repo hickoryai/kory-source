@@ -164,6 +164,7 @@ def _undo_016(conn: Any) -> None:
     for column in ("started_at", "released_by", "release_count", "retry_at"):
         conn.execute(f"ALTER TABLE registry_ticket_assignments DROP COLUMN {column}")
     conn.execute("ALTER TABLE registry_workstation_pools DROP COLUMN ahead_read_at")
+    conn.execute("ALTER TABLE registry_conflict_rechecks DROP COLUMN jev_candidates")
     conn.execute("ALTER TABLE roadmap_items DROP COLUMN file_proposed")
     conn.execute("ALTER TABLE roadmap_work_links DROP COLUMN linked_at")
     for column in ("brands_json",):
@@ -580,12 +581,12 @@ def test_044_keeps_bindings_made_for_dashboard_accounts(tmp_path, monkeypatch, k
 
 
 @pytest.mark.parametrize("kind", BACKENDS)
-def test_051_queues_only_open_conflicts_for_screening(tmp_path, monkeypatch, kind):
+def test_054_queues_only_open_conflicts_for_screening(tmp_path, monkeypatch, kind):
     known = migrations.available()
     manager = nullcontext("") if kind == "sqlite" else fresh_database(kind)
     with manager as url:
         target = {"url": url, "path": str(tmp_path / "r.db")}
-        monkeypatch.setattr(migrations, "available", lambda: [m for m in known if m.version < 51])
+        monkeypatch.setattr(migrations, "available", lambda: [m for m in known if m.version < 54])
         with closing(RegistryDB(**target)) as db:
             reg = Registry(db)
             ids = {}

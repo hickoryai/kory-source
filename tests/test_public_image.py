@@ -121,7 +121,7 @@ def test_no_bundled_version_is_written_in_the_dockerfile():
     for arg in PACKAGES.values():
         assert re.findall(rf"^ARG {arg}=(.*)$", text, re.M) == ["latest"], arg
     assert re.findall(r"^ARG AGENT_CLI_REVISION=(.*)$", text, re.M) == ["unset"]
-    # The session router is built from the agent CLI tree, never a separate one.
+    # The session router comes with the agent CLI, never from a separate program.
     assert not re.search(r"router[-_]acp", text, re.I)
     # Base images name a major line only; the digest comes from the resolver.
     images = dockerfile_images(root / "Dockerfile")
@@ -149,7 +149,8 @@ def test_resolver_rejects_unusable_overrides(tmp_path):
 
     root = Path(__file__).resolve().parents[1]
     bad_overrides = (
-        "agent_cli=main",
+        # The agent CLI is the copy in this repository. No build can swap it.
+        f"agent_cli={'a' * 40}",
         f"router_acp={'a' * 40}",
         "@openai/codex=latest",
         "image.node=node:22-slim",
@@ -161,10 +162,11 @@ def test_resolver_rejects_unusable_overrides(tmp_path):
         "agent_cli": "b" * 40,
         "packages": dict.fromkeys(deps.PACKAGES, "1.2.3"),
         "images": dict.fromkeys(deps.IMAGE_ARGS, "node:22-slim@sha256:" + "c" * 64),
-        "overrides": ["agent_cli"],
+        "overrides": ["@openai/codex"],
     }
     table = deps.markdown(manifest)
-    assert f"| Agent CLI and session router (main) | `{'b' * 40}` | yes |" in table
+    assert f"| Agent CLI and session router (from this repository) | `{'b' * 40}` | no |" in table
+    assert "| @openai/codex | `1.2.3` | yes |" in table
     assert "router_acp" not in table
 
 

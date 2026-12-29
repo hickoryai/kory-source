@@ -26,6 +26,7 @@ from mira.registry.review_decisions import (
 )
 from mira.registry.service import Registry
 from mira.tracing import review_usage
+from tests.screening_steps import PROHIBITION
 from tests.test_review_decisions import (
     BASE,
     DIFF,
@@ -403,6 +404,36 @@ async def test_a_conflict_already_proved_still_blocks_when_the_check_cannot_fini
     assert conflict.decision_required and conflict.severity == Severity.BLOCKER
 
 
+async def test_a_proved_conflict_still_blocks_when_the_owner_s_answers_come_too_late(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = MagicMock()
+    registry.context_groups.return_value = {"linked": [], "concepts": [], "company": []}
+    registry.get_visible.return_value = None
+    _use(monkeypatch, registry)
+    monkeypatch.setenv(review_decisions.SECONDS_ENV, "2")
+    monkeypatch.setattr(review_decisions, "_apply_owner", lambda *_: time.sleep(3))
+    result = await _check(_Model(rows=[contradiction()]), required=False)
+    assert result.decision_review.outcome == "unchecked"
+    [_code, conflict] = result.comments
+    assert conflict.decision_required and conflict.severity == Severity.BLOCKER
+
+
+async def test_a_refused_answer_leaves_no_conflict(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its rows name a contradiction, and its own summary says that nothing changes."""
+    registry = MagicMock()
+    registry.context_groups.return_value = {"linked": [], "concepts": [], "company": []}
+    registry.get_visible.return_value = None
+    _use(monkeypatch, registry)
+    valid = review
+    monkeypatch.setitem(
+        globals(), "review", lambda rows: {**valid(rows), "decision_changes": False}
+    )
+    result = await _check(_Model(rows=[contradiction()]), required=False)
+    assert result.decision_review.reason == "invalid_submission"
+    assert [c.source_pass for c in result.comments if c.source_pass == "decisions"] == []
+
+
 def test_the_budget_counts_every_send() -> None:
     budget = SendBudget(10)
     budget.charge("a" * 100)
@@ -426,3 +457,20 @@ async def test_a_lost_session_counts_as_a_resend(
         review_usage.current.reset(token)
     assert usage.resends == 1
     assert set(usage.lookup_bytes) == {"get_context", "explain_pr_decisions"}
+
+
+@pytest.mark.parametrize("switch", ["on", "off"])
+async def test_a_protected_conflict_stays_when_the_lookup_of_answers_never_ends(
+    monkeypatch: pytest.MonkeyPatch, switch: str
+) -> None:
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", switch)
+    monkeypatch.setenv(SECONDS_ENV, "2")
+    registry = MagicMock()
+    registry.context_groups.return_value = {"linked": [], "concepts": [], "company": []}
+    _use(monkeypatch, registry)
+    monkeypatch.setattr(review_decisions, "_apply_owner", lambda *_: time.sleep(3))
+    # An earlier answer can clear the second one, so it is not certain yet.
+    rows = [contradiction(), contradiction(decision_id="reg_other", screening=PROHIBITION)]
+    result = await _check(_Model(rows=rows), required=False)
+    assert result.decision_review.reason == "timed_out"
+    assert [c.decision_id for c in result.comments if c.source_pass == "decisions"] == ["reg_human"]

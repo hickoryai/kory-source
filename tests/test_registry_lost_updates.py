@@ -14,7 +14,9 @@ import pytest
 
 from mira.registry import Actor
 from mira.registry.db import RegistryDB
+from mira.registry.model import RegistryError
 from mira.registry.service import Registry
+from tests import registry_policy as rp
 
 HUMAN = Actor("human", "zane")
 AGENT = Actor("agent", "a1", "claude-opus-5-5")
@@ -115,7 +117,7 @@ async def test_push_does_not_undo_a_confirmation(reg, monkeypatch):
 
 async def test_push_does_not_undo_a_retirement(reg, monkeypatch):
     q = await _claim(reg)
-    interleave(reg, monkeypatch, q, lambda: reg.retire(q, HUMAN))
+    interleave(reg, monkeypatch, q, lambda: reg.retire(q, HUMAN, access=rp.page_admin()))
     assert _push(reg) == []
     assert (reg.get(q)["status"], reg.get(q)["realization"]) == ("retired", "stated")
     assert assert_consistent(reg, q)[-1] == ("retired", "stated")
@@ -123,7 +125,7 @@ async def test_push_does_not_undo_a_retirement(reg, monkeypatch):
 
 async def test_merge_event_does_not_undo_a_retirement(reg, monkeypatch):
     q = await _claim(reg)
-    interleave(reg, monkeypatch, q, lambda: reg.retire(q, HUMAN))
+    interleave(reg, monkeypatch, q, lambda: reg.retire(q, HUMAN, access=rp.page_admin()))
     assert _merge_event(reg) == []
     assert reg.get(q)["status"] == "retired" and reg.get(q)["merge_commit"] == ""
     assert assert_consistent(reg, q)[-1] == ("retired", "stated")
@@ -162,7 +164,12 @@ async def test_expiry_recovery_does_not_undo_a_person(reg, monkeypatch):
 async def test_supersession_does_not_overwrite_a_concurrently_retired_target(reg, monkeypatch):
     old = await _claim(reg, "Old", HUMAN, "b1")
     new = await _claim(reg, "New", HUMAN, "b2")
-    interleave(reg, monkeypatch, old, lambda: reg.retire(old, Actor("human", "pat")))
+    interleave(
+        reg,
+        monkeypatch,
+        old,
+        lambda: reg.retire(old, Actor("human", "pat"), access=rp.page_admin()),
+    )
     reg.supersede(new, old, HUMAN)
     assert reg.get(old)["status"] == "retired"  # the retirement stands
     assert reg.get(new)["status"] == "recorded"
@@ -170,11 +177,46 @@ async def test_supersession_does_not_overwrite_a_concurrently_retired_target(reg
     assert_consistent(reg, new)
 
 
+@pytest.mark.parametrize("replace", ["supersede", "correct"])
+async def test_a_target_retired_before_the_status_check_is_refused(reg, monkeypatch, replace):
+    """Retired while the caller waits to start its write: refused, and nothing is linked."""
+    # In both orders of the two ids, which is the order their locks are taken in.
+    for old_first in (True, False):
+        while True:
+            old = await _claim(reg, "Old", HUMAN, "b1")
+            new = await _claim(reg, "New", HUMAN, "b2")
+            if (old < new) is old_first:
+                break
+        real = reg.db.transaction
+        fired: list[int] = []
+
+        @contextmanager
+        def begin(*args, real=real, fired=fired, old=old, **kwargs):
+            # The caller has read both records and now waits for its write transaction.
+            if not fired:
+                fired.append(1)
+                reg.retire(old, Actor("human", "pat"), rp.page_admin())
+            with real(*args, **kwargs):
+                yield
+
+        with monkeypatch.context() as m:
+            m.setattr(reg.db, "transaction", begin)
+            with pytest.raises(RegistryError, match=f"{old} is already retired"):
+                getattr(reg, replace)(new, old, HUMAN)
+        assert fired and reg.get(old)["status"] == "retired"
+        assert not reg.relationships(new, direction="out")
+
+
 async def test_resolve_supersede_does_not_overwrite_a_concurrently_retired_target(reg, monkeypatch):
     approved = await _claim(reg, "A person's record", HUMAN, "b1")
     proposal = await _claim(reg, "An agent's record", AGENT, "b2")
     reg._add_rel(proposal, approved, "conflicts_with", HUMAN, status="active")
-    interleave(reg, monkeypatch, approved, lambda: reg.retire(approved, Actor("human", "pat")))
+    interleave(
+        reg,
+        monkeypatch,
+        approved,
+        lambda: reg.retire(approved, Actor("human", "pat"), access=rp.page_admin()),
+    )
     reg.resolve_conflict(proposal, "supersede", HUMAN)
     assert reg.get(approved)["status"] == "retired"
     assert assert_consistent(reg, approved)[-1] == ("retired", "stated")
@@ -182,6 +224,6 @@ async def test_resolve_supersede_does_not_overwrite_a_concurrently_retired_targe
 
 async def test_conflict_check_result_does_not_undo_a_status_change(reg, monkeypatch):
     q = await _claim(reg)
-    interleave(reg, monkeypatch, q, lambda: reg.retire(q, HUMAN))
+    interleave(reg, monkeypatch, q, lambda: reg.retire(q, HUMAN, access=rp.page_admin()))
     reg._set_conflict_check(q, "done")
     assert reg.get(q)["status"] == "retired" and reg.get(q)["conflict_check"] == "done"

@@ -26,7 +26,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import copy_context
 from dataclasses import asdict, dataclass
 from functools import partial
@@ -57,6 +57,7 @@ from mira.registry.authority import (
 )
 from mira.registry.busy import RegistryBusy, Retry, patience, retried
 from mira.registry.conflicts import (
+    JEV_EXTRA_CANDIDATES,
     MAX_CANDIDATES,
     RECHECK_JUDGE_TIMEOUT_SECONDS,
     WRITE_JUDGE_TIMEOUT_SECONDS,
@@ -67,6 +68,7 @@ from mira.registry.conflicts import (
     defers_from_write,
     judge_for_write,
     judge_of_public,
+    judges_on_workstation,
 )
 from mira.registry.db import SEARCH_SECONDS, RegistryDB, is_unique_violation
 from mira.registry.decision_evidence import (
@@ -90,6 +92,7 @@ from mira.registry.model import (
     LEGACY_LINK_TYPES,
     LIVE_STATUSES,
     RELATIONSHIP_TYPES,
+    SCOPES,
     STATUSES,
     WORK_LINKS,
     Actor,
@@ -177,6 +180,10 @@ _write_judge_slots = BoundedSemaphore(2)
 _WRITE_CHECK_SECONDS = 2.0
 _WRITE_CHECK_SAVE_SECONDS = 0.5
 QUEUED = "queued"
+# The judge would run on somebody else's computer, so a Personal decision is not sent.
+PRIVATE = "personal"
+# The ``relation`` of a replacement link that ended because its source was retired.
+_REPLACEMENT_RETIRED = "replacement_retired"
 # A write's own ``pending`` (blank reason) lasts at most ``_WRITE_CHECK_SECONDS``.
 # One older than this was never saved (a failed save or an error), so the
 # recheck takes it like a queued one.
@@ -253,6 +260,16 @@ async def _decision_db_call(fn: Callable[..., _T], *args: Any) -> _T:
     )
 
 
+@dataclass(frozen=True)
+class ConfirmedSave:
+    """What a save that waited for an answer adds to an ordinary one."""
+
+    # The idempotency key of the call that first sent the record.
+    key: str
+    # Runs in the transaction that stores the record; returns the record as it left it.
+    finish: Callable[[dict], dict]
+
+
 def _write_key(fields: dict, obj: dict, actor: Actor, evidence: Evidence | None) -> str:
     """The idempotency key of a claim write, or ``""`` when it quotes nothing.
 
@@ -262,8 +279,11 @@ def _write_key(fields: dict, obj: dict, actor: Actor, evidence: Evidence | None)
     quote = str(fields.get("quote") or "").strip()
     if not quote:
         return ""
+    writer = asdict(actor)
+    # GitHub access decides who may call, not who wrote: a retry keeps its key.
+    del writer["github"]
     value = {
-        "actor": asdict(actor),
+        "actor": writer,
         "evidence": asdict(evidence) if evidence is not None else None,
         "kind": obj["kind"],
         "record": {
@@ -284,6 +304,9 @@ def _check_status(reason: str, judged: bool, remainder: int) -> tuple[str, str]:
     """The saved ``conflict_check`` and its reason after a judge run."""
     if reason == QUEUED:
         return "pending", QUEUED
+    if reason == PRIVATE:
+        # Final, whatever was judged before: ``partial`` would stay open for good.
+        return "not_run", PRIVATE
     if reason in {"capacity_exhausted", "disabled"}:
         return ("partial" if judged else "not_run"), reason
     if reason:
@@ -298,23 +321,38 @@ class _JevScreen:
     """A pending Jev request for a conflict check, and how to apply its answer."""
 
     # Holds the API key. Keep it out of logs and tracebacks.
-    request: tuple[str, str, str, list[dict], float] = dataclasses.field(repr=False)
+    request: tuple[str, str, str, list[dict], float] | None = dataclasses.field(repr=False)
     ranked: list[dict]
     remainder: int
     pool: dict[str, dict]
     counted: set[str]
+    carried: list[str] = dataclasses.field(default_factory=list)
+    previous: list[str] = dataclasses.field(default_factory=list)
+    eligible_previous: list[str] = dataclasses.field(default_factory=list)
+    covered: dict[str, str] = dataclasses.field(default_factory=dict)
 
     def merge(self, flagged: list[str]) -> tuple[list[dict], int]:
-        """Flagged records take only free slots. No other candidate moves."""
-        room = MAX_CANDIDATES - len(self.ranked)
+        """Carried and flagged records go last, using free slots and then extra places.
+
+        Call only after a successful ranking. No usual candidate moves.
+        """
+        room = MAX_CANDIDATES + JEV_EXTRA_CANDIDATES - len(self.ranked)
         taken = {r["id"] for r in self.ranked}
-        added = [self.pool[oid] for oid in flagged if oid in self.pool and oid not in taken]
+        ordered = dict.fromkeys([*self.carried, *flagged])
+        added = [self.pool[oid] for oid in ordered if oid in self.pool and oid not in taken]
         added = [{**r, "found_by": "jev"} for r in added[:room]]
-        if not added:
-            return self.ranked, self.remainder
-        ranked = [*self.ranked, *added]
-        # A judged record that the word ranking counted as left out is no longer left out.
-        return ranked, max(0, self.remainder - len(self.counted & {r["id"] for r in added}))
+        accounted = self.covered.keys() | {r["id"] for r in added}
+        return [*self.ranked, *added], max(0, self.remainder - len(self.counted & accounted))
+
+
+@dataclass
+class _RecheckSelection:
+    """Candidates for this pass, including earlier answers that cover lexical overflow."""
+
+    candidates: list[dict]
+    remainder: int
+    covered: dict[str, str] = dataclasses.field(default_factory=dict)
+    deferred: bool = False
 
 
 def _in_use(slots: Any) -> bool:
@@ -359,8 +397,8 @@ async def _finish_in_thread(func: Callable[..., _T], *args: Any) -> _T:
 
 
 def _same_statement(before: dict, now: dict) -> bool:
-    """Whether a judged record still says the same, in the same status and corpus."""
-    fields = ("status", "corpus_id", "kind", "title", "summary", "body")
+    """Whether a judged record still says the same, in the same status, corpus and audience."""
+    fields = ("status", "corpus_id", "scope", "scope_owner", "kind", "title", "summary", "body")
     return all(before[field] == now[field] for field in fields)
 
 
@@ -413,6 +451,8 @@ _EXPLICIT_HUMAN = "authority_tier = 'explicit_human'"
 _SCOPED_CLAIM = f"({_LIVE} AND {_EXPLICIT_HUMAN})"
 # A live decision a review or conflict check may read across corpora.
 _TOUCH_LIVE = f"{_LIVE} AND ({_LEGACY_ONLY} OR {_EXPLICIT_HUMAN})"
+# The same for a review, whose findings everybody on the pull request reads.
+_REVIEW_LIVE = f"{_TOUCH_LIVE} AND {_access.SHARED_SQL}"
 # ``_linked`` without filtering: internal callers that never return rows.
 _UNFILTERED: Any = object()
 # Stale records excluded from conflict ranking by id; past this many the
@@ -520,8 +560,9 @@ def _same_person_later(new: dict, old: dict) -> bool:
     if not (is_person_record(new) and is_person_record(old)):
         return False
     who = [_wording.identity(r["decided_by"] or r["author"]) for r in (new, old)]
-    when = [r["decided_at"] or r["created_at"] for r in (new, old)]
-    return bool(who[0]) and who[0] == who[1] and when[0] > when[1]
+    # Without the date of a ruling, its row says only when it was entered.
+    when = [r["decided_at"] or 0 for r in (new, old)]
+    return bool(who[0]) and who[0] == who[1] and when[0] > when[1] > 0
 
 
 def work_status(obj: dict) -> str:
@@ -1153,6 +1194,14 @@ class Registry:
             yield
 
     @contextmanager
+    def _object_locks(self, object_ids: Iterable[str]) -> Iterator[None]:
+        """``_object_lock`` on each object, in id order so that two callers cannot deadlock."""
+        with ExitStack() as held:
+            for object_id in sorted(set(object_ids)):
+                held.enter_context(self._object_lock(object_id))
+            yield
+
+    @contextmanager
     def _ancestry_guard(self, type: str = "supersedes") -> Iterator[None]:
         """Serialize ancestry validation with its write (SQLite: BEGIN IMMEDIATE)."""
         if type not in ANCESTRY_TYPES:
@@ -1363,10 +1412,16 @@ class Registry:
         obj.update(title=name, scope="org")
         return self._write(obj, insert=True)
 
-    def _attach_concepts(self, object_id: str, names: Iterable[str], actor: Actor) -> None:
+    def _attach_concepts(self, obj: dict, names: Iterable[str], actor: Actor) -> None:
         for name in names:
-            if name and name.strip():
-                self._add_rel(object_id, self.concept(name, actor)["id"], "belongs_to", actor)
+            if not (name and name.strip()):
+                continue
+            if _access.is_personal(obj) and not self._select(
+                "LOWER(title) = ?", (name.strip().lower(),), kind="concept"
+            ):
+                # Everyone reads a concept's title, so a Personal decision adds none.
+                continue
+            self._add_rel(obj["id"], self.concept(name, actor)["id"], "belongs_to", actor)
 
     def link_anchor(
         self,
@@ -1626,7 +1681,7 @@ class Registry:
                 found.append(concept_id)
         if path_list:
             for oid in self.objects_on_paths(repo, path_list, platform=platform):
-                if not self._select(f"id = ? AND {_TOUCH_LIVE}", (oid,)):
+                if not self._select(f"id = ? AND {_REVIEW_LIVE}", (oid,)):
                     continue
                 for concept in self._linked(oid, "belongs_to"):
                     concept_id = concept["id"]
@@ -1646,6 +1701,7 @@ class Registry:
         evidence: Evidence | None = None,
         access: AccessContext | None = None,
         save: SaveBudget | None = None,
+        confirmed: ConfirmedSave | None = None,
     ) -> dict:
         """Record an object as what happened. Claims run the conflict check against
         people's records at write time and keep any conflict found with the record.
@@ -1657,13 +1713,16 @@ class Registry:
         The write ends within ``save``'s limits: ``SaveTimedOut`` means nothing
         was or will be stored. Once it is stored this returns the record, even
         if the check fails or a later step is slow.
+
+        ``confirmed`` is a save that waited for its person's answer
+        (``challenges``): its last step commits with the record, or neither does.
         """
         save = save or SaveBudget()
         kind = str(fields.get("kind") or "decision")
         kind = "decision" if kind in LEGACY_CLAIM_KINDS else kind
         try:
             obj, ignored, existing = await self._record_in_time(
-                save, kind, fields, actor, evidence, access
+                save, kind, fields, actor, evidence, access, confirmed
             )
         except SaveTimedOut:
             blockers.log_later(self.db, save.lock_wait)
@@ -1777,6 +1836,7 @@ class Registry:
         actor: Actor,
         evidence: Evidence | None,
         access: AccessContext | None,
+        confirmed: ConfirmedSave | None = None,
     ) -> tuple[dict, list[str], bool]:
         if kind not in KINDS or kind in IMPORT_ONLY_KINDS:
             raise RegistryError(
@@ -1806,23 +1866,10 @@ class Registry:
             obj = self._blank(kind, actor, object_id=key)
         else:
             obj = self._blank(kind, actor)
-        for key in _CALLER_FIELDS & stored:
-            if fields.get(key) not in (None, ""):
-                obj[key] = fields[key]
-        if not actor.is_human:
-            # An agent's token sub is its session id, not a name. Its record
-            # names nobody; readers show the agent from its attribution rows
-            # (``provenance.agent_name``), which keep the session id. Cleared
-            # after the caller fields, so no caller field can name an author.
-            obj.update(author="", decided_by="")
-        if isinstance(obj["alternatives"], str):
-            obj["alternatives"] = [obj["alternatives"]]
-        self._validate(obj)
-        if kind in CLAIM_KINDS and not (obj["session"] and obj["branch"]):
-            raise RegistryError(f"a {kind} needs both session and branch")
-        if obj["basis"] not in _CALLER_BASES:
-            raise RegistryError(f"basis must be one of {', '.join(_CALLER_BASES)}")
+        self._fill(obj, fields, actor)
         key = _write_key(fields, obj, actor, evidence) if kind in CLAIM_KINDS else ""
+        if confirmed is not None:
+            key = confirmed.key
         save.object_id = obj["id"]
         if not key:
             with self.db.save_limits(save):
@@ -1830,6 +1877,8 @@ class Registry:
                     # The record and who wrote it are saved together, or neither is.
                     with self.db.transaction():
                         new = self._store_new(kind, fields, actor, evidence, access, obj)
+                        if confirmed is not None:
+                            new = confirmed.finish(new)
                         save.record = new, ignored, False
                 except Exception as exc:
                     if kind != "work" or self.db.in_transaction or not is_unique_violation(exc):
@@ -1853,8 +1902,51 @@ class Registry:
                 save.record = self.get_visible(object_id, access), ignored, True
                 return save.record
             stored_obj = self._store_new(kind, fields, actor, evidence, access, obj)
+            if confirmed is not None:
+                stored_obj = confirmed.finish(stored_obj)
             save.record = stored_obj, ignored, False
         return stored_obj, ignored, False
+
+    def _fill(self, obj: dict, fields: dict, actor: Actor) -> None:
+        """Put the caller's fields on a blank record and refuse what may not be stored."""
+        for key in _CALLER_FIELDS & obj.keys():
+            if fields.get(key) not in (None, ""):
+                obj[key] = fields[key]
+        if not actor.is_human:
+            # An agent's token sub is its session id, not a name. Its record
+            # names nobody; readers show the agent from its attribution rows
+            # (``provenance.agent_name``), which keep the session id. Cleared
+            # after the caller fields, so no caller field can name an author.
+            obj.update(author="", decided_by="")
+        if isinstance(obj["alternatives"], str):
+            obj["alternatives"] = [obj["alternatives"]]
+        if _access.is_personal(obj):
+            obj["scope_owner"] = _wording.identity(
+                actor.owner or (actor.sub if actor.is_human else "")
+            )
+        self._validate(obj)
+        if obj["kind"] in CLAIM_KINDS and not (obj["session"] and obj["branch"]):
+            raise RegistryError(f"a {obj['kind']} needs both session and branch")
+        if obj["basis"] not in _CALLER_BASES:
+            raise RegistryError(f"basis must be one of {', '.join(_CALLER_BASES)}")
+
+    def draft(
+        self, fields: dict, actor: Actor, evidence: Evidence | None = None
+    ) -> tuple[dict, str, bool]:
+        """The decision ``put_object`` would store, its write key, and whether that is taken.
+
+        Stores nothing. Raises what the save would raise about the fields.
+        """
+        obj = self._blank("decision", actor)
+        self._fill(obj, fields, actor)
+        key = _write_key(fields, obj, actor, evidence)
+        return obj, key, bool(key) and self.write_key_taken(key)
+
+    def write_key_taken(self, key: str) -> bool:
+        """Whether a save with this idempotency key is stored."""
+        return bool(
+            self.db.execute("SELECT 1 FROM registry_write_keys WHERE key_sha256 = ?", (key,))
+        )
 
     def _store_new(
         self,
@@ -1897,16 +1989,26 @@ class Registry:
             obj.update(plain_text.validate(fields, private=private))
         self._write(obj, insert=True, require_visible_repo=True)
         self._record_writer(obj, actor, evidence)
-        self._attach_concepts(obj["id"], fields.get("concepts") or [], actor)
+        self._attach_concepts(obj, fields.get("concepts") or [], actor)
+        own = AccessContext(people=frozenset({obj["scope_owner"]} - {""}))
         for anchor in fields.get("anchors") or []:
-            self.link_anchor(obj["id"], anchor, actor)
+            self.link_anchor(obj["id"], anchor, actor, own)
         return obj
 
     def _validate(self, obj: dict) -> None:
         if not str(obj["title"]).strip():
             raise RegistryError("title is required")
-        if obj["scope"] not in ("org", "repo"):
-            raise RegistryError("scope must be org or repo")
+        if _access.is_personal(obj):
+            if obj["kind"] not in ("decision", "verification_evidence"):
+                raise RegistryError("only a decision can be personal")
+            if not obj["scope_owner"]:
+                raise RegistryError(
+                    "a personal decision needs its person: this caller's token names nobody"
+                )
+        elif obj["scope"] in ("org", "repo"):
+            obj["scope_owner"] = ""
+        else:
+            raise RegistryError("scope must be org, repo or personal")
         if obj["repo"] and not _REPO_RE.match(obj["repo"]):
             raise RegistryError("repo must be owner/name")
         if obj["scope"] == "repo" and not obj["repo"] and obj["kind"] != "concept":
@@ -2197,6 +2299,7 @@ class Registry:
             ],
         )
 
+    @retried()
     def put_evidence(self, fields: dict, actor: Actor, access: AccessContext | None = None) -> dict:
         """Record a verification result for one or more decisions at a revision.
 
@@ -2205,12 +2308,24 @@ class Registry:
         named = list(fields.get("decision_ids") or fields.get("requirement_ids") or [])
         if not named:
             raise RegistryError("evidence must name at least one decision")
+        # Held until the evidence is written, so that its audience is still theirs then.
+        with self._object_locks([self.get_visible(rid, access)["id"] for rid in named]):
+            return self._put_evidence_locked(named, fields, actor, access)
+
+    def _put_evidence_locked(
+        self, named: list[str], fields: dict, actor: Actor, access: AccessContext | None
+    ) -> dict:
         decision_ids = []
+        audiences = set()
         for rid in named:
             target = self.get_visible(rid, access)
             if target["kind"] != "decision":
                 raise RegistryError(f"{rid} is not a decision")
             decision_ids.append(target["id"])
+            audiences.add(target["scope_owner"] if _access.is_personal(target) else "")
+        if len(audiences) > 1:
+            raise RegistryError("record evidence for a personal decision on its own")
+        scope_owner = audiences.pop()
         result = str(fields.get("result") or "")
         if result not in EVIDENCE_RESULTS:
             raise RegistryError(f"result must be one of {', '.join(EVIDENCE_RESULTS)}")
@@ -2223,7 +2338,8 @@ class Registry:
             summary=fields.get("summary") or "",
             repo=fields.get("repo") or "",
             repo_platform=fields.get("repo_platform") or "",
-            scope="repo" if fields.get("repo") else "org",
+            scope=_access.PERSONAL if scope_owner else "repo" if fields.get("repo") else "org",
+            scope_owner=scope_owner,
             tested_revision=fields["tested_revision"],
             method=fields["method"],
             result=result,
@@ -2336,10 +2452,11 @@ class Registry:
         """Live claims to judge against ``obj`` and how many were left out.
 
         See ``_lexical_conflict_candidates``. With Jev enabled, human decisions
-        it flags may also take slots that nothing else needs.
+        it flags may also take slots that nothing else needs, and up to
+        ``JEV_EXTRA_CANDIDATES`` places after the last slot.
         """
         ranked, remainder, screen = self._lexical_conflict_candidates(obj, access)
-        if screen is None:
+        if screen is None or screen.request is None:
             return ranked, remainder
         call = jev.Call("conflict")
         flagged = jev.rank(*screen.request, call=call)
@@ -2348,29 +2465,54 @@ class Registry:
     def _merge_screen(
         self, obj: dict, screen: _JevScreen, flagged: list[str], call: jev.Call
     ) -> tuple[list[dict], int]:
-        merged, remainder = screen.merge(flagged)
-        added = [r["id"] for r in merged[len(screen.ranked) :]]
+        if call.outcome == "ok":
+            merged, remainder = screen.merge(flagged)
+        else:
+            merged = screen.ranked
+            remainder = max(0, screen.remainder - len(screen.covered))
+        # The trial measures what this call found. A carried comparison may
+        # be selected without a score from the latest ranking.
+        added = [r["id"] for r in merged[len(screen.ranked) :] if r["id"] in call.scores]
         jev_records.conflict(self, call, obj["id"], added)
         return merged, remainder
 
     async def _conflict_candidates_async(
-        self, obj: dict, access: Any, db_call: Callable[..., Any]
-    ) -> tuple[list[dict], int]:
-        """``conflict_candidates`` with only the database work on ``db_call``.
-
-        The Jev request waits on its own workers, so a write does not hold a
-        decision-db thread across a network call.
-        """
-        ranked, remainder, screen = await db_call(self._lexical_conflict_candidates, obj, access)
+        self, obj: dict, access: AccessContext, kept: dict[str, tuple[str, str]], run: _RecheckPass
+    ) -> _RecheckSelection | None:
+        """Choose background candidates and record a successful screen before judging."""
+        ranked, remainder, screen = await asyncio.to_thread(
+            self._lexical_conflict_candidates, obj, access, True, kept
+        )
         if screen is None:
-            return ranked, remainder
+            return _RecheckSelection(ranked, remainder)
+        if screen.request is None:
+            return _RecheckSelection(
+                ranked, max(0, remainder - len(screen.covered)), screen.covered
+            )
         call = jev.Call("conflict")
         token, state, instruction, public, budget = screen.request
         flagged = await jev.rank_async(token, state, instruction, public, budget, call)
-        return self._merge_screen(obj, screen, flagged, call)
+        merged, remainder = self._merge_screen(obj, screen, flagged, call)
+        if call.outcome != "ok":
+            return _RecheckSelection(merged, remainder, screen.covered)
+        selected = [cand["id"] for cand in merged[len(ranked) :]]
+        # Keep eligible earlier selections, including any that did not fit
+        # this pass and any whose verdict can cover lexical overflow later.
+        remembered = list(dict.fromkeys([*screen.eligible_previous, *selected]))
+        if remembered != screen.previous and not await _finish_in_thread(
+            self._remember_jev_candidates, run, obj, remembered
+        ):
+            return None
+        return _RecheckSelection(
+            merged, remainder, screen.covered, deferred=len(screen.carried) > len(selected)
+        )
 
     def _lexical_conflict_candidates(
-        self, obj: dict, access: Any = _UNFILTERED, screen_jev: bool = True
+        self,
+        obj: dict,
+        access: Any = _UNFILTERED,
+        screen_jev: bool = True,
+        kept: dict[str, tuple[str, str]] | None = None,
     ) -> tuple[list[dict], int, _JevScreen | None]:
         """Live claims to judge against ``obj``, how many were left out, and a Jev request.
 
@@ -2379,9 +2521,11 @@ class Registry:
         remaining slots next, ranked by word overlap, so an agent record that
         contradicts a person is judged even with no anchor or concept. Legacy
         org rules take any slots still free, also ranked by word overlap.
-        Each candidate's ``found_by`` names the step that found it.
+        Each candidate's ``found_by`` names the step that found it. A shared
+        record never meets a Personal one here (``access.comparable_sql``).
         """
         legacy_live = f"{_LIVE} AND {_LEGACY_ONLY}"
+        audience, owners = _access.comparable_sql(obj)
         own = self.anchors(obj["id"])
         anchor_ids: list[str] = []
         for a in own:
@@ -2400,19 +2544,20 @@ class Registry:
                 if oid in seen:
                     continue
                 seen.add(oid)
-                where = f"id = ? AND {_TOUCH_LIVE}"
+                where = f"id = ? AND {_TOUCH_LIVE} AND {audience}"
                 cand = (
-                    self._select(where, (oid,))
+                    self._select(where, (oid, *owners))
                     if access is _UNFILTERED
-                    else self._select_visible(access, where, (oid,))
+                    else self._select_visible(access, where, (oid, *owners))
                 )
                 batch += [{**c, "found_by": found_by} for c in cand]
             ranked += sorted(batch, key=_candidate_rank)
-        remainder = max(0, len(ranked) - MAX_CANDIDATES)
+        left_out = {c["id"] for c in ranked[MAX_CANDIDATES:]}
+        remainder = len(left_out)
         ranked = ranked[:MAX_CANDIDATES]
         mine = _words(f"{obj['title']} {obj['summary']} {obj['body']}")
         humans, dropped = self._human_word_candidates(
-            mine, seen, MAX_CANDIDATES - len(ranked), access
+            mine, seen, MAX_CANDIDATES - len(ranked), access, obj
         )
         remainder += dropped
         seen.update(c["id"] for c in humans)
@@ -2432,7 +2577,9 @@ class Registry:
             ranked += [{**c, "found_by": "org_rule"} for c in org[:free]]
         if not screen_jev:
             return ranked, remainder, None
-        screen = self._jev_screen(obj, access, ranked, remainder, seen, bool(_index_words(mine)))
+        screen = self._jev_screen(
+            obj, access, ranked, remainder, seen, left_out, _index_words(mine), kept
+        )
         return ranked, remainder, screen
 
     def _jev_screen(
@@ -2442,41 +2589,88 @@ class Registry:
         ranked: list[dict],
         remainder: int,
         seen: set[str],
-        indexed: bool,
+        left_out: set[str],
+        words: list[str],
+        kept: dict[str, tuple[str, str]] | None,
     ) -> _JevScreen | None:
-        """A Jev request for human decisions that could fill the free slots.
+        """A Jev request for human decisions that ``ranked`` does not hold.
 
-        Flagged records take only slots that no candidate uses, so no anchor,
-        concept, word-matched human or legacy org rule is ever displaced.
+        Flagged records take only slots that no candidate uses and the extra
+        places after them, so no anchor, concept, word-matched human or legacy
+        org rule is ever displaced. ``left_out`` holds the shared-anchor and
+        shared-concept records past the cap.
         """
         token = jev.key()
-        if not token or len(ranked) >= MAX_CANDIDATES or access is _UNFILTERED:
+        if access is _UNFILTERED:
             return None
-        where, params = self._live_human_where(access)
+        # A retry can still credit matching saved verdicts after the key is removed.
+        previous = _recheck_state.jev_candidates(self.db, obj["id"]) if kept is not None else []
+        if not token and not previous:
+            return None
+        where, params = self._live_human_where(access, obj)
         taken = {obj["id"], *(r["id"] for r in ranked)}
-        extra = self._select(
-            f"{where} ORDER BY created_at DESC, id LIMIT ?", [*params, jev.POOL_SIZE + len(taken)]
-        )
-        pool = {r["id"]: r for r in extra if r["id"] not in taken}
-        pool = dict(list(pool.items())[: jev.POOL_SIZE])
-        if not pool:
+        pool = {}
+        request = None
+        if token:
+            extra = self._select(
+                f"{where} ORDER BY created_at DESC, id LIMIT ?",
+                [*params, jev.POOL_SIZE + len(taken)],
+            )
+            pool = {r["id"]: r for r in extra if r["id"] not in taken}
+            pool = dict(list(pool.items())[: jev.POOL_SIZE])
+            public = _wording.public_records(self.db, [obj, *pool.values()]) if pool else []
+            if len(public) >= 2 and public[0].get("id") == obj["id"]:
+                request = (token, jev.excerpt(public[0]), jev.CONFLICT, public[1:], 0.45)
+        if request is None and not previous:
             return None
-        # A record whose word index is stale was already counted as left out.
-        marks = ", ".join("?" for _ in pool)
-        counted = (
-            set(self._stale_word_ids(f"{where} AND id IN ({marks})", [*params, *pool], seen))
-            if indexed
-            else set()
-        )
-        public = _wording.public_records(self.db, [obj, *pool.values()])
-        if len(public) < 2 or public[0].get("id") != obj["id"]:
-            return None
+        eligible_previous = []
+        carried = []
+        answered = {}
+        if previous:
+            by_id = {}
+            for at in range(0, len(previous), CANDIDATE_CHUNK):
+                chunk = previous[at : at + CANDIDATE_CHUNK]
+                marks = ", ".join("?" for _ in chunk)
+                eligible = self._select(f"{where} AND id IN ({marks})", [*params, *chunk])
+                by_id.update((r["id"], r) for r in eligible if r["id"] != obj["id"])
+            eligible_previous = [oid for oid in previous if oid in by_id]
+            outside = {oid: row for oid, row in by_id.items() if oid not in taken}
+            assert kept is not None
+            inputs = self._judge_inputs(obj, [row for oid, row in outside.items() if oid in kept])
+            answered = {
+                oid: digest for oid, digest in inputs.items() if kept.get(oid, ("",))[0] == digest
+            }
+            if token:
+                carried = [
+                    oid for oid in eligible_previous if oid in outside and oid not in answered
+                ]
+            pool.update(outside)
+        # Selectable records that ``remainder`` already counts: past the cap by anchor or
+        # concept, with a stale word index, or word matches that found no slot.
+        counted = left_out & pool.keys()
+        if words:
+            pool_ids = list(pool)
+            for at in range(0, len(pool_ids), CANDIDATE_CHUNK):
+                chunk = pool_ids[at : at + CANDIDATE_CHUNK]
+                marks = ", ".join("?" for _ in chunk)
+                in_pool, ids = f"{where} AND id IN ({marks})", [*params, *chunk]
+                stale = set(self._stale_word_ids(in_pool, ids, seen))
+                counted |= stale
+                if len(ranked) >= MAX_CANDIDATES:
+                    matches, _ = self._rank_word_matches(
+                        words, seen | stale, len(chunk), in_pool, ids
+                    )
+                    counted.update(matches)
         return _JevScreen(
-            request=(token, jev.excerpt(public[0]), jev.CONFLICT, public[1:], 0.45),
+            request=request,
             ranked=ranked,
             remainder=remainder,
             pool=pool,
             counted=counted,
+            carried=carried,
+            previous=previous,
+            eligible_previous=eligible_previous,
+            covered={oid: digest for oid, digest in answered.items() if oid in counted},
         )
 
     def live_candidate_chunks(self, obj: dict) -> Iterator[list[dict]]:
@@ -2489,9 +2683,9 @@ class Registry:
         members are keyset-paged in the database with the live, kind and corpus
         filter applied first, so an inactive id is never loaded. Each claim is
         yielded once: only the live ids already yielded are remembered, and
-        every one of them is judged anyway.
+        every one of them is judged anyway. A Personal claim is never yielded.
         """
-        live = "status = 'recorded' AND corpus_id = ?"
+        live = f"status = 'recorded' AND corpus_id = ? AND {_access.SHARED_SQL}"
         seen = {obj["id"]}
 
         def rows(ids: Iterable[str]) -> Iterator[list[dict]]:
@@ -2616,10 +2810,7 @@ class Registry:
                 or not still(new, old)
             ):
                 return "changed"
-            if any(
-                r["target_id"] == old_id and r["status"] != "active"
-                for r in self.relationships(new_id, direction="out", type="conflicts_with")
-            ):
+            if self._conflict_answered(new_id, old_id):
                 return "answered"
             self._add_rel(
                 new_id,
@@ -2672,13 +2863,17 @@ class Registry:
                     logger.info(
                         "Registry conflict judge count=0 outcome=no_model_available duration_s=0"
                     )
+                elif self._judge_is_elsewhere(obj):
+                    # Also with no candidate: no Jev screen or recheck follows.
+                    reason = PRIVATE
                 elif candidates and self.judge is not None and defers_from_write(self.judge):
                     reason = QUEUED
                 elif candidates:
                     reason = await self._judge_write_candidates(obj, candidates, judgments)
                     if reason == "timeout":
                         reason = late
-                if not reason and can_queue and len(candidates) < MAX_CANDIDATES and jev.key():
+                # The recheck asks Jev, also when every usual slot is taken.
+                if not reason and can_queue and jev.key():
                     reason = QUEUED
         except TimeoutError:
             reason = late
@@ -2716,6 +2911,14 @@ class Registry:
         if reason == QUEUED:
             _wake_recheck()
         return saved, judgments, reason
+
+    def _judge_is_elsewhere(self, obj: dict) -> bool:
+        """Whether judging ``obj`` would show a Personal decision to another person's computer."""
+        return (
+            _access.is_personal(obj)
+            and self.judge is not None
+            and judges_on_workstation(self.judge)
+        )
 
     async def _judge_write_candidates(
         self, obj: dict, candidates: list[dict], judgments: list[dict]
@@ -2831,13 +3034,24 @@ class Registry:
             return self.get(object_id)
         return saved
 
+    def _conflict_answered(self, new_id: str, old_id: str) -> bool:
+        return any(
+            r["target_id"] == old_id and r["status"] != "active"
+            for r in self.relationships(new_id, direction="out", type="conflicts_with")
+        )
+
     def _link_conflict(self, object_id: str, judgment: dict, actor: Actor) -> None:
-        """Screen a verdict that found a conflict. Link it only when a person should see it."""
+        """Screen a verdict that found a conflict. Link it only when a person should see it.
+
+        One that a person already answered is never opened again.
+        """
         if judgment["relation"] == "none":
             return
         outcome = self._screened(object_id, judgment)
         judgment["action"], judgment["step"] = outcome
-        if outcome.action != "note":
+        if outcome.action != "note" and not self._conflict_answered(
+            object_id, judgment["existing_id"]
+        ):
             self._add_rel(
                 object_id,
                 judgment["existing_id"],
@@ -2861,15 +3075,9 @@ class Registry:
         new, old = self.get(object_id), self.get(judgment["existing_id"])
         steps = judgment.get("screening")
         newest = _same_person_later(new, old)
-        said = _screening.answered(
-            self.db,
-            old["id"],
-            judgment["new_clause"],
-            self._whose(new),
-            new.get("ticket") or "",
-        )
-        outcome = _screening.screen(steps, replaced=newest, **said)
-        stored = _screening.settled(steps, newest, **said)
+        said = _screening.answered(self.db, old["id"], judgment["new_clause"], self._whose(new))
+        outcome = _screening.screen(steps, replaced=newest, answer=said)
+        stored = _screening.settled(steps, newest, said)
         if stored.action != "note" and not self._is_human(old):
             # A protected rule keeps its name: with the checks on it holds the work.
             step = stored.step if stored.step in _screening.PROTECTED else "agent_record"
@@ -3101,13 +3309,17 @@ class Registry:
         wanted = sorted(set(ids))
         if not self.db.server or not wanted:
             return True
-        marks = ", ".join("?" for _ in wanted)
-        rows = self.db.execute(
-            f"SELECT id FROM registry_decisions WHERE id IN ({marks}) "  # noqa: S608
-            "ORDER BY id FOR UPDATE SKIP LOCKED",
-            wanted,
-        )
-        return len(rows) == len(wanted)
+        for at in range(0, len(wanted), CANDIDATE_CHUNK):
+            chunk = wanted[at : at + CANDIDATE_CHUNK]
+            marks = ", ".join("?" for _ in chunk)
+            rows = self.db.execute(
+                f"SELECT id FROM registry_decisions WHERE id IN ({marks}) "  # noqa: S608
+                "ORDER BY id FOR UPDATE SKIP LOCKED",
+                chunk,
+            )
+            if len(rows) != len(chunk):
+                return False
+        return True
 
     def _still_reads(self, obj: dict, cand: dict, digest: str) -> bool:
         """Whether the judge would read the same text for this pair now, and until the commit."""
@@ -3141,12 +3353,14 @@ class Registry:
 
     @staticmethod
     def _recheck_access(obj: dict) -> AccessContext:
-        """What the record's own corpus may read."""
+        """What the record's own corpus, and a Personal record's own person, may read."""
         corpus = str(obj.get("corpus_id") or "")
+        person = obj["scope_owner"] if _access.is_personal(obj) else ""
         return AccessContext(
             principal=RECHECK_ACTOR.sub,
             purpose="read",
             corpus_ids=frozenset({corpus}) if corpus else frozenset(),
+            people=frozenset({person} - {""}),
         )
 
     async def _recheck_one(self, object_id: str, run: _RecheckPass) -> str:
@@ -3158,19 +3372,23 @@ class Registry:
         if run.stopped == "hourly_limit" and not kept:
             # It would need a call, so do not search its candidates for nothing.
             return "skipped"
-        candidates, remainder = await self._conflict_candidates_async(
-            obj, self._recheck_access(obj), asyncio.to_thread
-        )
+        selection = await self._conflict_candidates_async(obj, self._recheck_access(obj), kept, run)
+        if selection is None:
+            return "skipped"
+        candidates = selection.candidates
+        elsewhere = self._judge_is_elsewhere(obj)
         inputs = await asyncio.to_thread(self._judge_inputs, obj, candidates)
-        answered = {
-            cand["id"]: inputs[cand["id"]]
-            for cand in candidates
-            if kept.get(cand["id"], ("",))[0] == inputs[cand["id"]]
-        }
+        answered = {oid: digest for oid, digest in selection.covered.items() if oid not in inputs}
+        answered.update(
+            (oid, digest) for oid, digest in inputs.items() if kept.get(oid, ("",))[0] == digest
+        )
         reason = ""
         for cand in candidates:
             if cand["id"] in answered:
                 continue
+            if elsewhere:
+                reason = PRIVATE
+                break
             if await self._recheck_must_stop(run, judging=True):
                 return "unfinished" if reason else "skipped"
             pair = await asyncio.to_thread(self._prepare_pair, obj, cand)
@@ -3210,7 +3428,11 @@ class Registry:
                 run.stopped = f"repeated_{failed}"
             if run.stopped:
                 break
-        status, reason = _check_status(reason, bool(answered), remainder)
+        if selection.deferred and not reason:
+            if not await _finish_in_thread(self._put_off, run, object_id, False):
+                return "unfinished"
+            reason = "capacity_exhausted"
+        status, reason = _check_status(reason, bool(answered), selection.remainder)
         retried = reason in RECHECK_REASONS and status != "done"
         saved = await asyncio.to_thread(
             self._save_conflict_check,
@@ -3255,6 +3477,19 @@ class Registry:
         return self._judge_inputs(now, live) == answered
 
     @retried()
+    def _remember_jev_candidates(self, run: _RecheckPass, obj: dict, selected: list[str]) -> bool:
+        """Keep the selection while this pass owns the lease and the check is unchanged."""
+        oid = obj["id"]
+        with self._object_lock(oid):
+            if not self._holds_lease(run) or not self._hold_rows((oid,)):
+                return False
+            current = self._get_direct(oid)
+            if current is None or not _same_check(obj, current):
+                return False
+            _recheck_state.remember_jev(self.db, oid, selected)
+        return True
+
+    @retried()
     def _put_off(self, run: _RecheckPass, object_id: str, same_turn: bool) -> bool:
         """Save a failed record's retry time, unless another pass took over."""
         with self.db.transaction():
@@ -3288,7 +3523,8 @@ class Registry:
 
         A conflict is open while its ``conflicts_with`` finding is active (no
         person answered keep or supersede) and the record it names is a live
-        person's record. With ``access`` (a caller's view), blockers on objects
+        person's record. A Personal record never counts against a shared one,
+        whose realization everybody reads. With ``access`` (a caller's view), blockers on objects
         the caller cannot see are left out, so no hidden id is ever named.
         """
         reasons: list[str] = []
@@ -3303,7 +3539,7 @@ class Registry:
                 target = self.get(rel["target_id"])
             except NotFound:
                 continue
-            if not self._live_human(target):
+            if not self._live_human(target) or not _access.comparable(target, obj):
                 continue
             if access is not _UNFILTERED and not _access.visible(target, access):
                 continue
@@ -3339,12 +3575,21 @@ class Registry:
         return obj["status"] in LIVE_STATUSES and self._is_human(obj)
 
     def _open_conflicts(self, object_id: str) -> list[dict]:
-        """Active ``conflicts_with`` findings from ``object_id``: no person answered them."""
-        return [
+        """Active ``conflicts_with`` findings from ``object_id``: no person answered them.
+
+        A shared record has none with a Personal one, not even for its owner:
+        whoever answered it would learn that the Personal one exists.
+        """
+        found = [
             r
             for r in self.relationships(object_id, direction="out", type="conflicts_with")
             if r["status"] == "active"
         ]
+        if not found:
+            return []
+        obj = self.get(object_id)
+        targets = self._get_many(r["target_id"] for r in found)
+        return [r for r in found if _access.comparable(targets.get(r["target_id"], {}), obj)]
 
     def _record_prompt(self, session: str, object_id: str, candidate_id: str) -> None:
         # The hourly limit counts every server's calls, so one clock times them all.
@@ -3439,7 +3684,7 @@ class Registry:
                 # A link from an earlier release waits for the background recheck. While the
                 # decision checks are off it stops nothing until then.
                 waits = rel["target_id"] not in screened
-                action, step = screened.get(rel["target_id"], ("ask", "not_screened"))
+                action, step = screened.get(rel["target_id"], ("note", "not_screened"))
                 if decision_checks.on() and step not in _screening.SMALL:
                     action = "stop"
                 elif action == "note":
@@ -3449,7 +3694,7 @@ class Registry:
                     said = _screening.answered(
                         self.db, rel["target_id"], rel["new_clause"], self._whose(obj)
                     )
-                    if said["answer"] == "supersede":
+                    if said == "supersede":
                         continue
                 conflicts.append(
                     {
@@ -3473,13 +3718,23 @@ class Registry:
             "unfinished_checks": unfinished,
         }
 
-    def conflict_prompt_counts(self) -> dict:
-        """Judge prompts per session, and the keep / supersede / defer split."""
+    def conflict_prompt_counts(self, access: AccessContext | None = None) -> dict:
+        """Judge prompts per session, and the keep / supersede / defer split.
+
+        Leaves out those about a Personal decision ``access`` may not read.
+        """
+        own, people = _access.personal_sql(access, "d")
+        hidden = "NOT EXISTS (SELECT 1 FROM registry_decisions d WHERE d.id {} AND NOT " + own + ")"
         prompt_rows = self.db.execute(
-            "SELECT session, COUNT(*) FROM registry_conflict_prompts GROUP BY session"
+            "SELECT p.session, COUNT(*) FROM registry_conflict_prompts p WHERE "
+            f"{hidden.format('= p.object_id')} AND {hidden.format('= p.candidate_id')} "
+            "GROUP BY p.session",
+            [*people, *people],
         )
         answer_rows = self.db.execute(
-            "SELECT choice, COUNT(*) FROM registry_conflict_answers GROUP BY choice"
+            "SELECT a.choice, COUNT(*) FROM registry_conflict_answers a WHERE "
+            f"{hidden.format('= a.object_id')} GROUP BY a.choice",
+            people,
         )
         by_session = [{"session": r[0], "prompts": r[1]} for r in prompt_rows]
         answers = {"keep": 0, "supersede": 0, "defer": 0}
@@ -3493,7 +3748,7 @@ class Registry:
         }
 
     def _open_conflicting(self, decision_id: str, repo: str, branch: str) -> str | None:
-        """A live record on this branch with an open conflict against ``decision_id``."""
+        """A live shared record on this branch with an open conflict against ``decision_id``."""
         for rel in self.relationships(decision_id, direction="in", type="conflicts_with"):
             if rel["status"] != "active":
                 continue
@@ -3501,7 +3756,7 @@ class Registry:
                 src = self.get(rel["source_id"])
             except NotFound:
                 continue
-            if src["status"] not in LIVE_STATUSES:
+            if src["status"] not in LIVE_STATUSES or _access.is_personal(src):
                 continue
             if repo and src["repo"].lower() != repo.lower():
                 continue
@@ -3617,17 +3872,22 @@ class Registry:
             return {"status": "not_run", "hits": hits}
         return {"status": "ran", "hits": hits}
 
-    def _live_human_where(self, access: Any) -> tuple[str, list]:
+    def _live_human_where(self, access: Any, obj: dict | None = None) -> tuple[str, list]:
         """Live explicit_human decisions ``access`` may read, as a WHERE fragment.
+
+        With ``obj``, only those it may be compared with (``access.comparable_sql``).
 
         The write-time conflict check and the ticket and plan text checks share
         it. ``_UNFILTERED`` (internal callers) skips the access filter.
         """
-        where = f"{_LIVE} AND {_EXPLICIT_HUMAN}"
+        where, params = f"{_LIVE} AND {_EXPLICIT_HUMAN}", list[Any]()
+        if obj is not None:
+            audience, params = _access.comparable_sql(obj)
+            where = f"{where} AND {audience}"
         if access is _UNFILTERED:
-            return where, []
-        pred, params = _access.visible_sql(access)
-        return f"{pred} AND {where}", list(params)
+            return where, params
+        pred, pparams = _access.visible_sql(access)
+        return f"{pred} AND {where}", [*pparams, *params]
 
     def text_check_candidates(self, owner: str, access: AccessContext | None) -> list[dict]:
         """Every live record ``owner`` made or said that ``access`` may read, oldest first.
@@ -3690,7 +3950,12 @@ class Registry:
         return {row[0] for row in rows}
 
     def _human_word_candidates(
-        self, mine: set[str], seen: set[str], slots: int, access: Any
+        self,
+        mine: set[str],
+        seen: set[str],
+        slots: int,
+        access: Any,
+        obj: dict | None = None,
     ) -> tuple[list[dict], int]:
         """Up to ``slots`` live explicit_human records sharing words with ``mine``.
 
@@ -3710,7 +3975,7 @@ class Registry:
         words = _index_words(mine)
         if not words:
             return [], 0
-        where, params = self._live_human_where(access)
+        where, params = self._live_human_where(access, obj)
         with self.db.transaction(snapshot=True):
             stale = self._stale_word_ids(where, params, seen)
             if len(stale) > _STALE_WORD_IDS:
@@ -3797,7 +4062,7 @@ class Registry:
         title: str = "",
         body: str = "",
     ) -> list[dict]:
-        """Live claims the diff or its topic touches (``_TOUCH_LIVE``).
+        """Live claims the diff or its topic touches (``_REVIEW_LIVE``).
 
         A path or symbol anchor qualifies. So does a live claim that belongs
         to a concept named in the title, body, or changed paths, or to a
@@ -3816,7 +4081,7 @@ class Registry:
             if oid in seen:
                 continue
             seen.add(oid)
-            rows = self._select(f"id = ? AND {_TOUCH_LIVE}", (oid,))
+            rows = self._select(f"id = ? AND {_REVIEW_LIVE}", (oid,))
             if not rows:
                 continue
             obj = rows[0]
@@ -3999,7 +4264,7 @@ class Registry:
                 SourceRevision(
                     "registry",
                     SIGNED_IN_SESSION_QUOTE,
-                    canonical_sha256([corpus[0], owner.session]),
+                    canonical_sha256([corpus[0], owner.session, owner.action]),
                     owner.quote,
                     source_labels={
                         "subject": owner.subject,
@@ -4120,7 +4385,7 @@ class Registry:
         links and open conflicts are unchanged.
         """
         self._require_human(actor, "confirm")
-        object_id = self.current_id(object_id)
+        object_id = self.get_visible(object_id, access)["id"]
         with self._object_lock(object_id):
             obj = self.get_visible(object_id, access)
             if obj["status"] not in LIVE_STATUSES:
@@ -4152,6 +4417,8 @@ class Registry:
         so each gets its own lifecycle version and attribution. One record's
         failure does not stop the rest; each id reports its own outcome. A
         record the caller cannot see reports the same words as a missing one.
+        ``retire`` checks who may retire each one; whoever calls ``confirm`` has
+        already checked who may confirm.
         Any number of ids is accepted; each is read and written on its own.
         """
         action = _LEGACY_BATCH_ACTIONS.get(action, action)
@@ -4185,11 +4452,21 @@ class Registry:
         *,
         reason: str = "",
     ) -> dict:
-        """A person withdraws a live record. It stays stored, with the reason."""
+        """A person withdraws a live record. It stays stored, with the reason.
+
+        Only the person whose decision it is may, or an admin on the page
+        (``may_retire``). A decision this one replaced applies again. The caller
+        may be unable to read that one, so nothing here tells them about it.
+        """
         self._require_human(actor, "retire")
-        object_id = self.current_id(object_id)
-        with self._object_lock(object_id):
+        object_id = self.get_visible(object_id, access)["id"]
+        locked = {object_id, *self._replacement_ends(object_id)}
+        with self._object_locks(locked):
+            if not locked.issuperset(self._replacement_ends(object_id)):
+                raise RegistryBusy  # one was linked meanwhile: start again with its lock
             obj = self.get_visible(object_id, access)
+            if not self.may_retire(obj, access):
+                raise Forbidden("only the person who made this decision or an admin can retire it")
             if obj["status"] not in LIVE_STATUSES:
                 raise RegistryError(f"{object_id} is {obj['status']}, not recorded")
             obj.update(
@@ -4200,7 +4477,82 @@ class Registry:
             )
             self._write(obj)
             self._lifecycle(obj, "retired", actor)
-            return self.get(object_id)
+            queued = self._restore_replaced(object_id, actor)
+            retired = self.get(object_id)
+        if queued:
+            _wake_recheck()
+        return retired
+
+    def may_retire(self, obj: dict, access: AccessContext | None) -> bool:
+        """The record's own person (``decision_owners``), or an admin on the page."""
+        access = access or _access.DENIED
+        return access.all_personal or not access.people.isdisjoint(self.decision_owners(obj))
+
+    def _restore_replaced(self, object_id: str, actor: Actor) -> bool:
+        """Make the decisions the just-retired ``object_id`` replaced apply again.
+
+        Each active link to one is marked ``withdrawn``, so it stays as history,
+        with ``_REPLACEMENT_RETIRED`` to tell it from one that never took effect.
+        A decision that was itself retired stays retired. One that another
+        record still replaces stays superseded until that one is retired too.
+
+        Nothing recorded while a decision was replaced was compared with it, so
+        a restored one goes back to the background conflict recheck. A Personal
+        one does not when the judge is on another person's computer. The caller
+        holds the lock of each one, and wakes the recheck after the commit if
+        this returns true.
+        """
+        queued = False
+        links = [
+            r
+            for type in ANCESTRY_TYPES
+            for r in self.relationships(object_id, direction="out", type=type)
+            if r["status"] == "active"
+        ]
+        if not links:
+            return False
+        can_queue = background_judging_enabled(self.judge)
+        # Held to the end of the transaction: of two replacements retired at once,
+        # the second sees the first one's retirement.
+        with self._ancestry_guard():
+            for link in links:
+                old_id, type = link["target_id"], link["type"]
+                self._set_rel_status(object_id, old_id, type, "withdrawn", actor.sub)
+                self.db.execute(
+                    "UPDATE registry_relationships SET relation = ? "
+                    "WHERE source_id = ? AND target_id = ? AND type = ?",
+                    (_REPLACEMENT_RETIRED, object_id, old_id, type),
+                )
+                self._rel_receipt(object_id, old_id, type, actor, "replacement retired")
+                old = self.get(old_id)
+                if old["status"] != "superseded" or self._still_replaced(old_id):
+                    continue
+                old.update(status="recorded", status_reason="")
+                self._write(old)
+                self._lifecycle(old, "restored", actor, labels={"via_retired": object_id})
+                if self._judge_is_elsewhere(old):
+                    self._set_conflict_check(old_id, "not_run", PRIVATE)
+                elif can_queue:
+                    self._set_conflict_check(old_id, "pending", QUEUED)
+                    queued = True
+                else:
+                    self._set_conflict_check(old_id, "not_run", "no_model_available")
+        return queued
+
+    def _still_replaced(self, object_id: str) -> bool:
+        """Whether a link in force replaces ``object_id``."""
+        return any(
+            self._in_force(r)
+            for type in ANCESTRY_TYPES
+            for r in self.relationships(object_id, direction="in", type=type)
+        )
+
+    def _in_force(self, rel: dict) -> bool:
+        """Whether an ancestry link still replaces its target.
+
+        A record retired before retiring ended its links left them active.
+        """
+        return rel["status"] == "active" and self.get(rel["source_id"])["status"] != "retired"
 
     def supersede(
         self,
@@ -4229,6 +4581,7 @@ class Registry:
         """``new_id`` corrects ``old_id``: same lifecycle as supersede, kept as its own type."""
         return self._ancestry_link(new_id, old_id, "corrects", actor, access)
 
+    @retried()
     def _ancestry_link(
         self,
         new_id: str,
@@ -4238,16 +4591,29 @@ class Registry:
         access: AccessContext | None,
         owner: OwnerApproval | None = None,
     ) -> dict:
-        new_id, old_id = self.current_id(new_id), self.current_id(old_id)
-        with self._object_lock(new_id):
+        # Refused in the words asked, so a hidden record's current id is never named.
+        new_id = self.get_visible(new_id, access)["id"]
+        old_id = self.get_visible(old_id, access)["id"]
+        # Both, so that neither one's scope changes between the audience check and the link.
+        with self.db.transaction(), ExitStack() as held:
+            found = ""
+            for object_id in sorted({new_id, old_id}):
+                if object_id == old_id:
+                    # One retired before this read is refused. One retired while this
+                    # waits for its lock stays retired, and is still linked (``_replace``).
+                    found = self.get_visible(old_id, access)["status"]
+                held.enter_context(self._object_lock(object_id))
+            # Both servers run at READ COMMITTED, so these reads see what was committed
+            # during the wait, whatever was read before it.
             new, old = self.get_visible(new_id, access), self.get_visible(old_id, access)
             for o in (new, old):
                 if o["kind"] not in CLAIM_KINDS:
                     raise RegistryError(f"{o['id']} is a {o['kind']}; only claims supersede")
-            if old["status"] not in LIVE_STATUSES:
-                raise RegistryError(f"{old_id} is already {old['status']}")
+            if found not in LIVE_STATUSES:
+                raise RegistryError(f"{old_id} is already {found}")
             if new["status"] not in LIVE_STATUSES:
                 raise RegistryError(f"{new_id} is {new['status']}")
+            self._require_same_audience(new, old)
             # Protect any record a person may have written; only a verified
             # person's newer record (explicit_human) replaces one on its own.
             applied = (
@@ -4292,6 +4658,14 @@ class Registry:
                 if owner is None:
                     self._replace(old, actor)
             return {"new": self.get(new_id), "old": self.get(old_id), "applied": True}
+
+    @staticmethod
+    def _require_same_audience(new: dict, old: dict) -> None:
+        """Refuse a Personal decision that would end one other people still follow."""
+        if _access.is_personal(new) and new["scope_owner"] != old["scope_owner"]:
+            raise RegistryError(
+                f"{new['id']} is personal, so it cannot replace a decision other people follow"
+            )
 
     def _replace(self, old: dict | str, actor: Actor, owner: OwnerApproval | None = None) -> None:
         """Supersede ``old`` from its current row, never from a caller's snapshot.
@@ -4351,22 +4725,182 @@ class Registry:
             return False
         if actor.sub == obj["author"] and not self._named_by_session(obj):
             return True
-        ids = [obj["id"], *_split.old_ids(self.db, obj["id"])]
+        return any(
+            str(labels.get("actor") or "").partition(":")[2] == actor.sub
+            for labels in self._write_labels(obj["id"])
+        )
+
+    def _write_labels(self, object_id: str) -> list[dict]:
+        """The verified caller facts on a record's ``registry_write`` revisions."""
+        ids = [object_id, *_split.old_ids(self.db, object_id)]
         marks = ", ".join("?" for _ in ids)
         rows = self.db.execute(
             "SELECT source_labels FROM registry_source_revisions WHERE source_system = 'registry'"
             f" AND source_type = 'registry_write' AND source_id IN ({marks})",
             tuple(ids),
         )
+        out = []
         for (raw,) in rows:
             try:
-                labels = json.loads(raw) if isinstance(raw, str) else (raw or {})
+                labels = json.loads(raw) if isinstance(raw, str) else raw
             except ValueError:
                 continue
-            writer = str(labels.get("actor") or "") if isinstance(labels, dict) else ""
-            if writer.partition(":")[2] == actor.sub:
-                return True
-        return False
+            if isinstance(labels, dict):
+                out.append(labels)
+        return out
+
+    def decision_owners(self, obj: dict) -> frozenset[str]:
+        """The identities of the person whose decision ``obj`` is; empty when unknown.
+
+        A person's decision is its author's alone, whoever's agent wrote it
+        down. An agent's is the person's that its verified token or trusted
+        session named, or whose session history it was read from. An owner that
+        only a source's text states does not count. Neither does an imported
+        author that is not an email address: another system's account name can
+        equal someone else's dashboard name. A session id as the author stands
+        for the person whose session it is. A Personal decision is always its
+        ``scope_owner``'s.
+        """
+        if obj["kind"] not in CLAIM_KINDS:
+            return frozenset()
+        if _access.is_personal(obj):
+            return frozenset({str(obj["scope_owner"])})
+        from mira.registry.author_names import SESSION_ID, AuthorNames
+
+        author, system = str(obj["author"] or ""), obj["source_system"]
+        in_session = system in _wording._session_systems()
+        owners: set[str] = set()
+        if obj["author_kind"] == "human" and not (in_session and SESSION_ID.match(author)):
+            if author and (not system or "@" in author):
+                owners.add(author)
+                # A person's token may be an issuer's user id; its owner names them.
+                owners.update(
+                    str(labels.get("owner") or "")
+                    for labels in self._write_labels(obj["id"])
+                    if labels.get("actor") == f"human:{author}"
+                )
+        elif in_session:
+            owners.add(AuthorNames(self).session_owner(obj["id"]))
+        else:
+            owners.update(
+                str(labels.get("owner") or "")
+                for labels in self._write_labels(obj["id"])
+                if str(labels.get("actor") or "").startswith("agent:")
+            )
+        return frozenset(who for owner in owners if (who := _wording.identity(owner)))
+
+    def may_set_scope(self, obj: dict, access: AccessContext | None) -> bool:
+        """The decision's own person, or an admin on the page."""
+        return obj["kind"] == "decision" and self.may_retire(obj, access)
+
+    @retried()
+    def set_scope(
+        self, object_id: str, scope: str, actor: Actor, access: AccessContext | None = None
+    ) -> dict:
+        """Correct who a decision is for. Its text, status and links do not change.
+
+        A decision made Personal belongs to its own person (``decision_owners``),
+        whoever asks.
+        """
+        self._require_human(actor, "change a scope")
+        object_id = self.get_visible(object_id, access)["id"]
+        requeued = False
+        # Both ends of each replacement, so that no other one's scope changes
+        # between the audience check and the write.
+        locked = {object_id, *self._replacement_ends(object_id)}
+        with self._object_locks(locked):
+            if not locked.issuperset(self._replacement_ends(object_id)):
+                raise RegistryBusy  # one was linked meanwhile: start again with its lock
+            obj = self.get_visible(object_id, access)
+            if not self.may_set_scope(obj, access):
+                raise Forbidden("only the decision's owner or an admin can change its scope")
+            before = obj["scope"]
+            if scope == before:
+                return obj
+            owners = self.decision_owners(obj)
+            # A person can have an issuer's user id and an email address. Both the
+            # page and their agents' tokens know them by the address.
+            named = (access or _access.DENIED).people & owners or owners
+            owner = min(named, key=lambda who: ("@" not in who, who), default="")
+            obj.update(scope=scope, scope_owner=owner)
+            if scope == _access.PERSONAL:
+                if not owner:
+                    raise RegistryError(f"{object_id} names no person, so it cannot be personal")
+                for rel in self.relationships(object_id, direction="out"):
+                    if self._replaced_by_link(rel):
+                        self._require_same_audience(obj, self.get(rel["target_id"]))
+            elif before == _access.PERSONAL:
+                for rel in self.relationships(object_id, direction="in"):
+                    if self._replaced_by_link(rel) and _access.is_personal(
+                        self.get(rel["source_id"])
+                    ):
+                        raise RegistryError(
+                            f"a personal decision replaced {object_id}; share that one first"
+                        )
+            self._validate(obj)
+            # Shared decisions recorded while it was Personal were not compared with it.
+            requeued = self.conflict_check_reason(object_id) == PRIVATE or (
+                before == _access.PERSONAL and obj["status"] in LIVE_STATUSES
+            )
+            if requeued:
+                obj["conflict_check"] = "pending"
+            self._write(obj)
+            if requeued:
+                self.db.execute(
+                    "UPDATE registry_decisions SET conflict_check_reason = ? WHERE id = ?",
+                    (QUEUED, object_id),
+                )
+            self._lifecycle(
+                obj, "scope_changed", actor, labels={"scope_before": before, "scope": scope}
+            )
+            self._share_evidence_like(obj)
+            saved = self.get(object_id)
+        if requeued:
+            _wake_recheck()
+        return saved
+
+    @staticmethod
+    def _replaced_by_link(rel: dict) -> bool:
+        """Whether this link replaces a decision, or did until its source was retired.
+
+        The replaced decision's versions say that it ended and applied again, so
+        a retired replacement must not be hidden from its readers either. Any
+        other withdrawn link never replaced anything (``settle_waiting_links``).
+        """
+        return rel["type"] in ANCESTRY_TYPES and (
+            rel["status"] == "active"
+            or (rel["status"] == "withdrawn" and rel["relation"] == _REPLACEMENT_RETIRED)
+        )
+
+    def _replacement_ends(self, object_id: str) -> set[str]:
+        """Both ends of every link by which a record replaced another or was replaced."""
+        return {
+            end
+            for rel in self.relationships(object_id)
+            if self._replaced_by_link(rel)
+            for end in (rel["source_id"], rel["target_id"])
+        }
+
+    def _share_evidence_like(self, obj: dict) -> None:
+        """Give the evidence recorded for this decision the audience of all it verifies.
+
+        Evidence is Personal while any decision it verifies is. When those belong
+        to two people it names no owner, so only an admin on the page reads it.
+        """
+        links = self.relationships(obj["id"], direction="in", type="verifies")
+        for evidence_id in sorted({r["source_id"] for r in links}):
+            # Two of its decisions can change at once; the later one reads both.
+            with self._object_lock(evidence_id):
+                verified = self.relationships(evidence_id, direction="out", type="verifies")
+                targets = self._get_many(r["target_id"] for r in verified).values()
+                owners = {t["scope_owner"] for t in targets if _access.is_personal(t)}
+                evidence = self.get(evidence_id)
+                shared = "repo" if evidence["repo"] else "org"
+                evidence.update(
+                    scope=_access.PERSONAL if owners else shared,
+                    scope_owner=owners.pop() if len(owners) == 1 else "",
+                )
+                self._write(evidence)
 
     @retried()
     def resolve_conflict(
@@ -4389,8 +4923,12 @@ class Registry:
             raise Forbidden("resolve_conflict needs a person; an agent token cannot answer")
         if object_id.startswith(_screening.CONFLICT_PREFIX):
             return self._answer_text_conflict(object_id, choice, actor, access, owner)
-        object_id = self.current_id(object_id)
-        with self._object_lock(object_id):
+        object_id = self.get_visible(object_id, access)["id"]
+        replaced: set[str] = set()
+        if choice == "supersede":
+            # Locked with it, so that no scope changes after the audience check.
+            replaced = {r["target_id"] for r in self._open_conflicts(object_id)}
+        with self._object_locks({object_id, *replaced}):
             obj = self.get_visible(object_id, access)
             if self._wrote_record(actor, obj):
                 raise Forbidden("the author of a record cannot resolve its conflict")
@@ -4403,6 +4941,11 @@ class Registry:
                 raise RegistryError("no open conflict to answer")
             # Every object the answer touches must be visible to this caller.
             self._require_affected_visible(object_id, [r["target_id"] for r in conflicts], access)
+            if choice == "supersede":
+                if not replaced.issuperset(r["target_id"] for r in conflicts):
+                    raise RegistryBusy  # one was found meanwhile: start again with its lock
+                for r in conflicts:
+                    self._require_same_audience(obj, self.get(r["target_id"]))
             now = self.clock()
             if choice == "defer":
                 # The record and its conflict stay as they are. The question is not
@@ -4531,6 +5074,7 @@ class Registry:
                 raise Forbidden("only the person whose work this is about can answer it")
             replaces = choice == "supersede" and made
             replaces = replaces and found["relation"] != _screening.UNREQUESTED
+            # One transaction with the answer: the lock opened it, and nested ones join it.
             if replaces:
                 self._replace(existing, actor, owner)
             _screening.answer(self.db, key, choice, actor.owner or actor.sub, self.clock())
@@ -4868,6 +5412,8 @@ class Registry:
         decisions do not follow this merge (``no_merge_time``).
         """
         sessions = {s.strip() for s in session_ids if s and s.strip()}
+        # Sessions that only Personal evidence names: they match Personal claims alone.
+        private_sessions: set[str] = set()
         matched_by: list[str] = ["session_ids"] if sessions else []
         # Git SHAs are hex: compare them case-insensitively.
         revisions = sorted({s.strip().lower() for s in (head_sha, *commit_shas) if s and s.strip()})
@@ -4876,18 +5422,27 @@ class Registry:
             for chunk in _chunks(revisions):
                 marks = ", ".join("?" for _ in chunk)
                 rows = self.db.execute(
-                    "SELECT DISTINCT session FROM registry_evidence "  # noqa: S608
+                    "SELECT DISTINCT session, scope FROM registry_evidence "  # noqa: S608
                     "WHERE LOWER(repo) = ? "
                     f"AND session != '' AND LOWER(tested_revision) IN ({marks})",
                     (repo.lower(), *chunk),
                 )
-                found |= {str(r[0]) for r in rows if r[0]}
+                for session, scope in rows:
+                    named = private_sessions if scope == _access.PERSONAL else found
+                    named.add(str(session))
             if found - sessions:
                 matched_by.append("evidence_revision")
             sessions |= found
+            private_sessions -= sessions
+
+        def applies(obj: dict) -> bool:
+            return self._merge_candidate(obj, repo, sessions) or (
+                _access.is_personal(obj) and self._merge_candidate(obj, repo, private_sessions)
+            )
+
         changed: list[str] = []
         listed_rows: list[dict] = []
-        for chunk in _chunks(sorted(sessions)):
+        for chunk in _chunks(sorted(sessions | private_sessions)):
             marks = ", ".join("?" for _ in chunk)
             listed_rows += self._select(
                 f"LOWER(repo) = ? AND session IN ({marks}) "  # noqa: S608
@@ -4898,14 +5453,25 @@ class Registry:
         for listed in listed_rows:
             changed += self._locked_pull_request_event(
                 listed["id"],
-                lambda obj: self._merge_candidate(obj, repo, sessions),
+                applies,
                 ("closed", True, "", merge_sha),
                 merged_at,
             )
         changed += self._record_work_merge(repo, sessions, merge_sha)
-        # The tickets' other decisions in this repository follow this merge.
-        changed += self.follow_tickets_of(changed, repo=repo)
-        return {"changed": changed, "matched_by": matched_by or ["none"]}
+
+        # The report goes back to a CI job, which reads nobody's Personal decision.
+        def shared(ids: list[str]) -> list[str]:
+            rows = self._get_many(ids)
+            return [i for i in ids if not _access.is_personal(rows.get(i, {}))]
+
+        # The tickets' other decisions in this repository follow this merge, but
+        # not one that only a Personal decision matched: everyone reads them.
+        changed = shared(changed)
+        changed += shared(self.follow_tickets_of(changed, repo=repo))
+        return {
+            "changed": changed,
+            "matched_by": matched_by or ["none"],
+        }
 
     def _record_work_merge(self, repo: str, sessions: set[str], merge_sha: str) -> list[str]:
         """Set ``merge_commit`` on the matched sessions' work objects, once.
@@ -5016,7 +5582,8 @@ class Registry:
         merge commit only when the work item is in it: one repository's pull
         request never speaks for another's decisions. A decision whose PR
         state came from following another ticket (``via_ticket``) is not
-        evidence for this one.
+        evidence for this one. Neither is a Personal decision: its pull request
+        would move decisions of people who may not know that it exists.
 
         ``state`` is ``merged``, ``open`` (a decision carrying it is
         ``submitted`` and none was merged or abandoned), ``closed``, or
@@ -5036,7 +5603,7 @@ class Registry:
             where += " AND LOWER(repo) = ?"
             params.append(repo.lower())
         rows = self._select(
-            f"{where} AND (pr <> '' OR merge_commit <> '') "
+            f"{where} AND {_access.SHARED_SQL} AND (pr <> '' OR merge_commit <> '') "
             "AND realization IN ('submitted', 'merged', 'merged_with_conflict', 'abandoned')",
             params,
         )
@@ -5474,6 +6041,7 @@ class Registry:
         who: str | None = None,
         job: str | None = None,
         on_job: bool | None = None,
+        scope: str | None = None,
         limit: int | None = None,
         offset: int = 0,
         access: AccessContext | None = None,
@@ -5513,6 +6081,7 @@ class Registry:
             who=who,
             job=job,
             on_job=on_job,
+            scope=scope,
             access=access,
             match=match,
             viewer=viewer,
@@ -5942,6 +6511,7 @@ class Registry:
         who: str | None = None,
         job: str | None = None,
         on_job: bool | None = None,
+        scope: str | None = None,
         access: AccessContext | None = None,
         match: str = "all",
         viewer: _wording.Viewer | None = None,
@@ -5959,6 +6529,7 @@ class Registry:
             who=who,
             job=job,
             on_job=on_job,
+            scope=scope,
             access=access,
             match=match,
             viewer=viewer,
@@ -5994,6 +6565,7 @@ class Registry:
         viewer: _wording.Viewer | None = None,
         tickets: Iterable[str] | None = None,
         session: str | None = None,
+        scope: str | None = None,
     ) -> tuple[str, list, str, list, str] | None:
         """WHERE, its params, ORDER BY, its params and the kind whose table is read.
 
@@ -6035,6 +6607,11 @@ class Registry:
         params += st
         if who:
             where.append(WHO_FILTERS[who])
+        if scope:
+            if scope not in SCOPES:
+                raise RegistryError(f"scope must be one of {', '.join(SCOPES)}")
+            where.append("scope = ?")
+            params.append(scope)
         if (tickets is not None or session) and table_kind != "decision":
             raise RegistryError("tickets and session filter decision searches only")
         if tickets is not None:
@@ -6062,7 +6639,8 @@ class Registry:
                 where.append(f"{'' if on_job else 'NOT '}EXISTS ({placed})")
                 params += w_params
         if repo and not (path or symbol) and table_kind != "concept":
-            where.append("(LOWER(repo) = ? OR scope = 'org')")
+            # A Personal decision with no repository holds in every one, for its person.
+            where.append("(LOWER(repo) = ? OR scope = 'org' OR (scope = 'personal' AND repo = ''))")
             params.append(repo.lower())
         order = "ORDER BY confidence DESC, created_at DESC, id"
         order_params: list[str] = []
@@ -6096,8 +6674,9 @@ class Registry:
             id_list = sorted(ids)
             marks = ", ".join("?" for _ in id_list)
             if table_kind == "decision":
-                where[0] = f"({pred} OR ({_SCOPED_CLAIM} AND id IN ({marks})))"
-                params = [*pparams, *id_list, *params[len(pparams) :]]
+                own, people = _access.personal_sql(access)
+                where[0] = f"({pred} OR ({_SCOPED_CLAIM} AND {own} AND id IN ({marks})))"
+                params = [*pparams, *people, *id_list, *params[len(pparams) :]]
             where.append(f"id IN ({marks})")
             params += id_list
         repo_pred, repo_params = repository_sql()
@@ -6133,7 +6712,8 @@ class Registry:
             "WHERE r.source_id = o.id AND r.status = 'active' "
             "AND r.type = 'conflicts_with' AND t.status = 'recorded' "
             "AND (t.author_kind = 'human' OR t.authority_tier = 'explicit_human') "
-            f"AND {t_pred}))",
+            "AND (t.scope <> 'personal' OR (o.scope = 'personal' "
+            f"AND t.scope_owner = o.scope_owner)) AND {t_pred}))",
             [*o_params, *_OPEN_CHECKS, *t_params],
         )
         repos = [
@@ -6262,8 +6842,13 @@ class Registry:
         """The supersession chain through ``object_id``, oldest first, retired included.
 
         Legacy view: it follows the first edge each way. ``history_graph`` walks
-        every ancestry and cross-link edge for completeness claims.
+        every ancestry and cross-link edge for completeness claims. A link still
+        in force (``_in_force``) comes before one that is history.
         """
+
+        def ended(rel: dict) -> bool:
+            return not self._in_force(rel)
+
         object_id = self.get_visible(object_id, access)["id"]
         older, newer = [], []
         node = object_id
@@ -6276,7 +6861,7 @@ class Registry:
             ]
             if not rels:
                 break
-            node = rels[0]["target_id"]
+            node = min(rels, key=ended)["target_id"]
             seen.add(node)
             older.append(node)
         node = object_id
@@ -6288,7 +6873,7 @@ class Registry:
             ]
             if not rels:
                 break
-            node = rels[0]["source_id"]
+            node = min(rels, key=ended)["source_id"]
             seen.add(node)
             newer.append(node)
         nodes = [self.get(i) for i in [*reversed(older), object_id, *newer]]
@@ -6369,7 +6954,8 @@ class Registry:
         """The claims of ``context_for_paths`` by why they matched, each claim once.
 
         ``linked`` is anchored to the files or symbols, ``concepts`` shares a
-        concept, and ``company`` is every org-wide decision. In each group
+        concept, and ``company`` is every org-wide decision and the reader's own
+        Personal ones that name no repository. In each group
         people's records come first, then higher confidence. Rows carry no
         anchors or open conflicts, so thousands of records stay cheap to list.
         """
@@ -6392,6 +6978,7 @@ class Registry:
                     or obj["kind"] not in CLAIM_KINDS
                     or obj["status"] not in LIVE_STATUSES
                     or not record_visible(obj)
+                    or not _access.personal_visible(obj, access)
                     or not (
                         _access.visible(obj, access) or obj["authority_tier"] == "explicit_human"
                     )
@@ -6407,7 +6994,8 @@ class Registry:
             obj
             for obj in self._select_visible(
                 access,
-                f"scope = 'org' AND source_system = '' AND status IN ({marks})",
+                "(scope = 'org' OR (scope = 'personal' AND repo = '')) AND source_system = '' "
+                f"AND status IN ({marks})",
                 LIVE_STATUSES,
             )
             if obj["id"] not in seen
@@ -6591,7 +7179,9 @@ class Registry:
                 for row in self.db.execute(
                     "SELECT a.repo, a.path, a.qualified_name, a.symbol_kind, a.anchor_id, a.repo_platform, "
                     f"a.object_id, o.title, o.status FROM registry_anchors a "
-                    f"JOIN {_tables.table(kind)} o ON o.id = a.object_id WHERE {pred} AND {anchor_pred}",
+                    f"JOIN {_tables.table(kind)} o ON o.id = a.object_id WHERE {pred} AND {anchor_pred} "
+                    # Without an order, a record this reader may not see can change it.
+                    "ORDER BY a.object_id",
                     [*params, *anchor_params],
                 )
             ]
@@ -7056,7 +7646,9 @@ class Registry:
         previous_wording = (
             tuple(obj[key] for key in plain_text.WORDING_FIELDS) if kind == "decision" else ()
         )
-        for key in _CALLER_FIELDS - {"basis"}:
+        # A source does not know that somebody made this record Personal.
+        kept = {"basis", "scope"} if _access.is_personal(obj) else {"basis"}
+        for key in _CALLER_FIELDS - kept:
             if key in item and item[key] is not None:
                 obj[key] = item[key]
         for key in (
@@ -7091,7 +7683,7 @@ class Registry:
                 obj.update(pair)
             elif previous_wording != tuple(obj[key] for key in plain_text.WORDING_FIELDS):
                 obj.update(plain_title="", plain_summary="")
-        if not obj["repo"]:
+        if not obj["repo"] and not _access.is_personal(obj):
             obj["scope"] = "org"
         self._validate(obj)
         sync = "pending_links" if item.get("links") else "synced"
@@ -7106,7 +7698,7 @@ class Registry:
             # the caller retries the item, which compares versions against it.
             raise _ConcurrentInsert(source_id) from exc
         if item.get("concepts"):
-            self._attach_concepts(obj["id"], item["concepts"], actor)
+            self._attach_concepts(obj, item["concepts"], actor)
         return outcome, obj
 
     def _new_import(self, kind: str, item: dict, actor: Actor, system: str) -> dict:

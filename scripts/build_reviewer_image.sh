@@ -3,12 +3,11 @@
 #
 #   scripts/build_reviewer_image.sh <tag> [<tag> ...]
 #
-# Resolves the newest agent CLI commit (which carries the session router),
-# agent package versions and base image digests
-# (scripts/resolve_reviewer_deps.py), checks the source tree out at that
-# commit, and builds the image from it. The image is loaded into the local
-# daemon and never pushed. Nothing here is cached between releases except
-# Docker's own build cache.
+# Resolves the newest agent package versions and base image digests
+# (scripts/resolve_reviewer_deps.py) and builds the image from them. The agent
+# CLI, which carries the session router, is the copy in bundled/kory. The image
+# is loaded into the local daemon and never pushed. Nothing here is cached
+# between releases except Docker's own build cache.
 #
 # Environment:
 #   REVIEWER_MANIFEST   write the resolved manifest here (default: reviewer-manifest.json)
@@ -26,8 +25,6 @@ fi
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 manifest="${REVIEWER_MANIFEST:-reviewer-manifest.json}"
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
 
 overrides=()
 for pin in ${REVIEWER_OVERRIDES:-}; do
@@ -37,21 +34,7 @@ python3 "$root/scripts/resolve_reviewer_deps.py" --dockerfile "$root/Dockerfile"
   --output "$manifest" "${overrides[@]}"
 python3 "$root/scripts/resolve_reviewer_deps.py" --markdown "$manifest"
 
-# One shallow fetch of exactly the resolved commit. The git metadata is
-# removed so the build context is the source tree alone.
-checkout() {
-  local repo="$1" revision="$2" dest="$3"
-  git init --quiet "$dest"
-  git -C "$dest" fetch --quiet --depth 1 "$repo" "$revision"
-  git -C "$dest" checkout --quiet --detach FETCH_HEAD
-  test "$(git -C "$dest" rev-parse HEAD)" = "$revision"
-  rm -rf "$dest/.git"
-}
-read_manifest() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$manifest" "$1"; }
-checkout "${AGENT_CLI_REPO:-https://github.com/hickoryai/kory-cli}" "$(read_manifest agent_cli)" "$work/agent-cli"
-
-args=(--load --provenance=false --sbom=false
-  --build-context "agent-cli-src=$work/agent-cli")
+args=(--load --provenance=false --sbom=false)
 while IFS= read -r build_arg; do
   args+=(--build-arg "$build_arg")
 done < <(python3 "$root/scripts/resolve_reviewer_deps.py" --build-args "$manifest")

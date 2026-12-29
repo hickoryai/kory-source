@@ -251,9 +251,9 @@ async def test_recheck_reads_candidates_with_the_records_own_corpus(db):
     seen: list = []
     original = reg._lexical_conflict_candidates
 
-    def spy(obj, access=registry_service._UNFILTERED):
+    def spy(obj, access=registry_service._UNFILTERED, *args):
         seen.append(access)
-        return original(obj, access)
+        return original(obj, access, *args)
 
     reg._lexical_conflict_candidates = spy
     await reg.recheck_conflicts()
@@ -641,6 +641,47 @@ async def test_a_reused_verdict_never_reopens_an_answered_link(db, monkeypatch):
     _later(reg, recheck_state.FIRST_RETRY_SECONDS + 1)
     assert (await reg.recheck_conflicts())["finished"] == 1
     assert reg._open_conflicts(new) == []
+
+
+@pytest.mark.parametrize("edited", [False, True])
+@pytest.mark.parametrize(
+    ("status", "reopened"),
+    [
+        ("active", True),  # not answered; "defer" leaves a link like this
+        ("kept_both", False),
+        ("kept_existing", False),
+        ("superseded_existing", False),
+    ],
+)
+async def test_a_new_verdict_opens_only_an_unanswered_link(db, status, reopened, edited):
+    """An answer holds for the pair, also when the record's text is edited later."""
+    reg, old, new = await _many(db, 2)
+    reg._add_rel(new, old[0], "conflicts_with", PERSON, status=status, relation="narrows")
+    if edited:
+        db.execute("UPDATE registry_decisions SET body = 'Shelf rule edit.' WHERE id = ?", (new,))
+    reg.judge = judge = Scripted(conflicts=set(old))
+
+    assert (await reg.recheck_conflicts())["finished"] == 1
+    assert old[0] in judge.calls
+    # The other pair was never answered, so its conflict opens as before.
+    assert {r["target_id"] for r in reg._open_conflicts(new)} == {
+        old[1],
+        *([old[0]] if reopened else []),
+    }
+
+
+async def test_a_deferred_conflict_is_still_reported_after_a_recheck(db):
+    reg, (old,), new = await _many(db, 1)
+    reg.judge = Scripted(conflicts={old})
+    await reg.recheck_conflicts()
+    reg.resolve_conflict(new, "defer", PERSON)
+    reg._set_conflict_check(new, "pending", "queued")
+
+    assert (await reg.recheck_conflicts())["finished"] == 1
+    session = reg.session_conflicts(FIELDS["session"])
+    assert session["unresolved"] is True
+    assert [c["object_id"] for c in session["conflicts"]] == [new]
+    assert {r["target_id"] for r in reg._open_conflicts(new)} == {old}
 
 
 @pytest.mark.parametrize("edited", ["record", "candidate"])

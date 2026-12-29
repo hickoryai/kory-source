@@ -5,10 +5,11 @@ from __future__ import annotations
 from typing import Any
 
 from mira.registry import plain_text, search_words, wording
-from mira.registry.access import AccessContext, operator_context, require_import
+from mira.registry.access import SHARED_SQL, AccessContext, operator_context, require_import
 from mira.registry.model import NotFound, RegistryError
 
-_SCOPE = "(corpus_id = ? OR (corpus_id = '' AND source_system = ''))"
+# An import operator is no decision's owner, so it reads no Personal one.
+_SCOPE = f"(corpus_id = ? OR (corpus_id = '' AND source_system = '')) AND {SHARED_SQL}"
 MAX_PAGE = 50
 
 

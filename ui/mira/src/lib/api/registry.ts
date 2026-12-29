@@ -224,6 +224,10 @@ export interface RegistryDetail extends RegistryObject {
   anchors: RegistryAnchor[]
   concepts: string[]
   relationships: RegistryRelationship[]
+  /** Whether the signed-in account may retire it: its own decision, or an admin. */
+  can_retire?: boolean
+  /** Whether the signed-in account may correct who this decision is for. */
+  can_set_scope?: boolean
 }
 
 export interface AnchorGroup extends RegistryAnchor {
@@ -429,6 +433,7 @@ export interface DecisionQuery {
   q?: string
   status?: string
   who?: "person" | "agent" | "unknown"
+  scope?: "personal" | "repo" | "org"
   repo?: string
   /** A map node id, or "on" or "off" for decisions on any job or on none. */
   job?: string
@@ -462,6 +467,17 @@ function workParams(query: WorkQuery, page: boolean): URLSearchParams {
   return params
 }
 
+/** A change another person confirmed to one of the reader's own decisions. */
+export interface DecisionNotice {
+  new_id: string
+  new_title: string
+  old_id: string
+  old_title: string
+  relation: "narrows" | "widens" | "reverses"
+  by: string
+  created_at: number
+}
+
 export const registryApi = {
   queue: () => fetchJson<RegistryObject[]>(`${base}/queue`),
   concepts: () => fetchJson<RegistryObject[]>(`${base}/concepts`),
@@ -475,6 +491,7 @@ export const registryApi = {
     if (query.q) params.set("q", query.q)
     if (query.status) params.set("status", query.status)
     if (query.who) params.set("who", query.who)
+    if (query.scope) params.set("scope", query.scope)
     if (query.repo) params.set("repo", query.repo)
     if (query.job === "on" || query.job === "off") params.set("on_job", String(query.job === "on"))
     else if (query.job) params.set("job", query.job)
@@ -489,10 +506,18 @@ export const registryApi = {
           `${base}/decision-jobs?ids=${ids.map(id).join(",")}`,
         ),
   decisionCounts: () => fetchJson<DecisionCounts>(`${base}/decision-counts`),
+  notices: () => fetchJson<{ items: DecisionNotice[] }>(`${base}/notices`),
+  dismissNotice: (notice: DecisionNotice) =>
+    postJson<{ ok: boolean }>(`${base}/notices/seen`, {
+      new_id: notice.new_id,
+      old_id: notice.old_id,
+    }),
   retire: (objectId: string) => postJson<RegistryObject>(`${base}/objects/${id(objectId)}/retire`, {}),
   confirm: (objectId: string) => postJson<RegistryObject>(`${base}/objects/${id(objectId)}/confirm`, {}),
   batchDecision: (ids: string[], action: "confirm" | "retire", reason = "") =>
     postJson<BatchDecisionResult>(`${base}/objects/batch-decision`, { ids, action, reason }),
+  setScope: (objectId: string, scope: string) =>
+    postJson<RegistryObject>(`${base}/objects/${id(objectId)}/scope`, { scope }),
   resolve: (objectId: string, choice: "keep" | "supersede" | "defer") =>
     postJson<RegistryObject>(`${base}/objects/${id(objectId)}/resolve`, { choice }),
   sessionConflicts: (session: string) =>

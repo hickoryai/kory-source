@@ -1,7 +1,8 @@
 """Dashboard API under ``/api/registry``.
 
 Mira's ``AuthMiddleware`` already requires a dashboard session on ``/api/*``.
-Every caller here is a person; status changes and imports need an admin.
+Every caller here is a person; status changes and imports need an admin, except
+that a person may retire their own decision (``Registry.may_retire``).
 
 Every route derives an access context from the session's immutable account id.
 Admin rights grant no corpus access: imported history is visible
@@ -20,13 +21,13 @@ from collections.abc import Callable, Coroutine
 from contextlib import nullcontext
 from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
-from mira.registry import process_map_decisions
+from mira.registry import decision_notices, process_map_decisions
 from mira.registry.access import (
     DENIED,
     AccessContext,
@@ -126,6 +127,10 @@ class BatchDecisionBody(BaseModel):
     reason: str = ""
 
 
+class ScopeBody(BaseModel):
+    scope: str
+
+
 class ResolveBody(BaseModel):
     choice: str
 
@@ -182,6 +187,11 @@ class QuestionBody(BaseModel):
     as_of_commit: str | None = None
 
 
+class NoticeBody(BaseModel):
+    new_id: str
+    old_id: str
+
+
 class ImportBody(BaseModel):
     source_system: str
     items: list[dict[str, Any]] = Field(default_factory=list)
@@ -196,6 +206,17 @@ def _actor(request: Request, *, admin: bool = False) -> Actor:
     return Actor(kind="human", sub=user.username)
 
 
+def _json_only(request: Request) -> None:
+    """Refuse what a page of another origin can send with the session cookie.
+
+    A browser sends JSON to another origin only after a preflight, which the
+    dashboard's CORS rules refuse. A form or a request without a body needs none.
+    """
+    kind = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if kind != "application/json":
+        raise HTTPException(status_code=415, detail="send this request as application/json")
+
+
 def _access(request: Request) -> AccessContext:
     """The caller's corpus context, from the session only. Never from the request body.
 
@@ -206,6 +227,12 @@ def _access(request: Request) -> AccessContext:
     if user is None:
         return DENIED
     return context_for_dashboard_user(user)
+
+
+def _own_names(request: Request) -> frozenset[str]:
+    """Who the signed-in account is, as a decision's owner is written."""
+    _actor(request)
+    return viewer_for_user(request.state.user).identities
 
 
 def _reg() -> Any:
@@ -257,13 +284,15 @@ def search(
     who: str | None = None,
     job: str | None = None,
     on_job: Annotated[bool | None, Query()] = None,
+    scope: str | None = None,
     limit: int = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[dict]:
     """One page of matching records; ``X-Total-Count`` carries the full match count.
 
     ``kind`` may repeat to match any of several kinds. ``who`` is ``person``,
-    ``agent`` or ``unknown`` (see ``WHO_FILTERS``). Each item carries the
+    ``agent`` or ``unknown`` (see ``WHO_FILTERS``). ``scope`` is ``org``,
+    ``repo`` or ``personal``. Each item carries the
     visible ``concepts`` it belongs to. The body stays a plain list so callers
     that read only the first page keep working.
     """
@@ -278,6 +307,7 @@ def search(
         "who": who,
         "job": job,
         "on_job": on_job,
+        "scope": scope or None,
         "access": ctx,
         "viewer": viewer_for_user(request.state.user),
     }
@@ -318,7 +348,12 @@ def decision_jobs(request: Request, ids: str = "") -> dict:
 def detail(object_id: str, request: Request) -> dict:
     ctx = _access(request)
     with _reg().work_reader() as reader:
-        return _with_agents(reader, [_call(reader.detail, object_id, ctx)], ctx)[0]
+        obj = _with_agents(reader, [_call(reader.detail, object_id, ctx)], ctx)[0]
+        return {
+            **obj,
+            "can_retire": obj["status"] == "recorded" and reader.may_retire(obj, ctx),
+            "can_set_scope": reader.may_set_scope(obj, ctx),
+        }
 
 
 @_decisions_get("/objects/{object_id}/chain")
@@ -420,14 +455,22 @@ def reject(object_id: str, request: Request, body: RetireBody | None = None) -> 
 
 @router.post("/objects/batch-decision")
 def batch_decision(body: BatchDecisionBody, request: Request) -> dict:
-    """Confirm or retire many records in one call. Admins only.
+    """Confirm or retire many records in one call.
+
+    Only an admin may confirm. Anyone may ask to retire; a record that is not
+    theirs reports a failure unless they are an admin.
 
     Each record is decided on its own and gets its own audit entry; the
     response lists every id with its outcome.
     """
-    actor = _actor(request, admin=True)
+    actor = _actor(request, admin=body.action not in ("retire", "reject"))
     results = _call(
-        _reg().batch_decision, body.ids, body.action, actor, body.reason, _access(request)
+        _reg().batch_decision,
+        body.ids,
+        body.action,
+        actor,
+        body.reason,
+        _access(request),
     )
     return {
         "results": results,
@@ -436,15 +479,22 @@ def batch_decision(body: BatchDecisionBody, request: Request) -> dict:
     }
 
 
-@router.post("/objects/{object_id}/retire")
+@router.post("/objects/{object_id}/retire", dependencies=[Depends(_json_only)])
 def retire(object_id: str, request: Request, body: RetireBody | None = None) -> dict:
+    """A person withdraws their own decision; an admin may withdraw any."""
     return _call(
         _reg().retire,
         object_id,
-        _actor(request, admin=True),
+        _actor(request),
         _access(request),
         reason=body.reason if body else "",
     )
+
+
+@router.post("/objects/{object_id}/scope")
+def set_scope(object_id: str, body: ScopeBody, request: Request) -> dict:
+    """Correct who a decision is for. Its owner or an admin."""
+    return _call(_reg().set_scope, object_id, body.scope, _actor(request), _access(request))
 
 
 @router.post("/objects/{object_id}/resolve")
@@ -456,6 +506,20 @@ def resolve(object_id: str, body: ResolveBody, request: Request) -> dict:
         _actor(request, admin=True),
         _access(request),
     )
+
+
+@router.get("/notices")
+def notices(request: Request) -> dict:
+    """Changes other people confirmed to the reader's own decisions, until dismissed."""
+    ctx = _access(request)
+    with _reg().work_reader() as reader:
+        return {"items": decision_notices.for_page(reader, _own_names(request), ctx)}
+
+
+@router.post("/notices/seen")
+def dismiss_notice(body: NoticeBody, request: Request) -> dict:
+    decision_notices.dismiss(_reg(), _own_names(request), body.new_id, body.old_id)
+    return {"ok": True}
 
 
 @router.get("/session-conflicts")
@@ -471,9 +535,9 @@ def session_conflicts(session: str, request: Request) -> dict:
 
 
 @router.get("/conflict-prompts")
-def conflict_prompts() -> dict:
+def conflict_prompts(request: Request) -> dict:
     """Judge-prompt volume and the keep / supersede / defer split."""
-    return _reg().conflict_prompt_counts()
+    return _reg().conflict_prompt_counts(_access(request))
 
 
 @router.get("/expiry-recovery")

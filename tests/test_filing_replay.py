@@ -29,15 +29,13 @@ from tests.test_registry_text_check import (
     READS,
     RULE,
     SESSION,
-    complete,
-    prompt,
     record,
     reg,  # noqa: F401
-    respond,
 )
 from tests.test_shared_text_checks import CLIENTS, EPIC, TICKETS, Agent
 from tests.test_shared_text_checks_on import ASKED_ABOUT_THE_CHECK, NOT_MARKED
 from tests.test_shared_tooling import installed, installer, repo  # noqa: F401
+from tests.test_single_text_check import finish
 
 ROOT = Path(__file__).parent.parent
 PLAN = "# Faster CI\n\n1. Cache the build.\n2. Run the test parts together."
@@ -115,7 +113,8 @@ def test_no_installed_instruction_asks_for_a_check_first(path):
     for gone in ("Not checked", "Plan check:", "clean check", "File as shown"):
         assert gone not in text
     if "check_text_decisions" in text:
-        assert "only when a person asks" in text
+        # The default needs the check, and says that nothing waits for it.
+        assert "only when a person asks" in text or "Do not wait for a check" in text
 
 
 def test_the_check_tool_says_that_it_is_optional():
@@ -129,11 +128,9 @@ async def test_a_check_someone_asked_for_finishes_for_an_unknown_ticket(reg):  #
     args = {"session": SESSION, "text": RULE, "kind": "ticket", "ticket": "ENG-999"}
     evidence, reads = Evidence(SESSION, OWNER.sub, ()), READS
     job = submit(reg, args, AGENT, evidence, reads)
-    [item] = job["pending_work"]
-    same = dict.fromkeys(prompt(item)["decisions"], {"relation": "none", "confidence": 0.9})
-    check = complete(reg, job, [respond(item, same)], access=reads)["decision_check"]
-    # Not complete, and still a full comparison with no finding, so it holds no ticket.
-    assert (check["status"], check["checked"], check["total"]) == ("not_run", 1, 1)
+    check = finish(reg, job, evidence=evidence, access=reads)["decision_check"]
+    # A full comparison with no finding. Only the scope waits for the ticket.
+    assert (check["status"], check["checked"], check["total"]) == ("ran", 1, 1)
     assert check["scope"] == {
         "status": "not_run",
         "reason": "ticket_unresolved",

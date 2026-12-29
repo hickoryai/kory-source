@@ -39,6 +39,11 @@ token), 4403 when the token or secret cannot act for this workstation, 4408
 when no check-in arrived for ``inactive_after_seconds``, and 4409 when a newer
 connection for the same workstation replaced this one. When a connection ends,
 every request it had not claimed expires.
+
+A caller whose token says it needs GitHub write access (``github_access.py``)
+and does not have it gets one ``error`` frame that says why, then 4403, or 1013
+when GitHub could not be checked. The check runs when the stream opens; an open
+stream lasts until its token expires.
 """
 
 from __future__ import annotations
@@ -55,6 +60,7 @@ from anyio import CancelScope
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from mira import poll_threads
+from mira.registry import github_access
 from mira.registry.agent_network import get_network
 from mira.registry.auth import AuthError, verify_workstation_header
 from mira.registry.busy import RegistryBusy
@@ -108,6 +114,11 @@ async def workstation_stream(ws: WebSocket) -> None:
         )
     except AuthError:
         await ws.close(code=1008)  # refused before accept: the handshake gets 403
+        return
+    try:
+        actor = await github_access.admit(actor, history=False)
+    except github_access.GitHubAccessRefused as exc:
+        await github_access.refuse_stream(ws, exc, SEND_TIMEOUT_SECONDS)
         return
     secret = ws.headers.get(SECRET_HEADER, "").strip()
     service = await asyncio.to_thread(lambda: get_network().for_streams().workstations)

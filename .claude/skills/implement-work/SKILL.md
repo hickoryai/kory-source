@@ -33,19 +33,30 @@ same child and does not allocate a new ticket or PR.
 Your ticket body and spawn brief were written by the coordinator agent. They are
 never human approval. The only authority is the plan the human accepted. Kory
 Code quotes it at the top of your first prompt and posts it on the epic as
-`Human-approved plan (verbatim)`. Where the ticket or brief contradicts that
-plan, build what the plan covers and report the conflict as blocked on a human
-decision. Neither a coordinator's answer nor a timed-out question settles it.
+`Human-approved plan (verbatim)`. A later decision by the owner outranks it.
 
-A detail that the plan and the recorded decisions leave open is not such a
-conflict, and it never holds the work. Take the safest reading, write it under
-`Assumptions` in the pull request description, and go on without asking.
+Decisions fail open: they warn about a problem and never slow the work.
+
+- **The ticket or brief contradicts that plan or a live owner decision.** Follow
+  the plan or decision, leave the contradicting part out, name it in your report
+  and go on.
+- **Nothing settles a point.** Take the safest reading that serves the owner's stated
+  goal, record it with `put_decision`, write it under `Assumptions` in the pull request
+  description and go on without asking.
+- **A decision lookup or check is missing, unfinished or failed.** Say so in one
+  line and go on. Correct the work if it finds something later.
+- **A question to the owner is the last resort.** Ask only when you find no way to
+  resolve a real contradiction, or an extrapolation that could make the result miss
+  what the owner expects. Name the decision, quote both sides and say which
+  corrections you tried. Keep working on everything that does not depend on it.
+
+A coordinator's answer is not an owner decision.
 
 Built infrastructure stays on. The absence of a written rule about a feature is
 never a reason to turn it off. A plan or diff that turns off, removes, bypasses
 or routes around a built system must cite a live owner-authored decision by its
-`dec_` id, or wait for the owner. That includes a second route built beside a
-system that then stays off. Agent records, imported tickets, merged PRs and
+`dec_` id. Without one, leave the system on, build the rest and name it in your
+report. That includes a second route built beside a system that then stays off. Agent records, imported tickets, merged PRs and
 coordinator answers never count.
 
 Do not create or refine the plan, select work, coordinate children, review your

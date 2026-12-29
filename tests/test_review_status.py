@@ -14,7 +14,7 @@ import pytest
 from mira.auto_review import store as store_module
 from mira.auto_review.activity import record_posted_review
 from mira.auto_review.poster import REQUIRED_CHECK_INCOMPLETE
-from mira.auto_review.status import ReviewStatus, review_statuses
+from mira.auto_review.status import ReviewStatus, commit_statuses, review_statuses
 from mira.auto_review.store import (
     POST_TRANSIENT_FAILED_CODE,
     PROVIDER_ERROR_CODE,
@@ -137,6 +137,27 @@ def test_no_review_on_record(store):
     assert (found.state, found.head_sha, found.roles) == ("none", "", ())
     push(store)
     assert status(store, OLD).state == "none"
+
+
+def test_status_shows_confirmed_account_limits_without_the_provider_detail(store):
+    job = start(store)
+    store.mark_skipped(job.id, PROVIDER_ERROR_CODE, f"kory_seat_exhausted: {SECRET}")
+    found = status(store)
+    assert found.state == "skipped"
+    assert found.reason == "No eligible review account has room."
+
+
+def test_status_shows_a_live_room_wait(store):
+    job = start(store)
+    work = store.create_work(job.id, prompt="check", model="auto", timeout_seconds=60)
+    with store._cursor() as cur:
+        cur.execute(
+            "UPDATE auto_review_work SET room_wait_until = ? WHERE id = ?", (time.time() + 60, work)
+        )
+    assert status(store).state == "waiting"
+    assert status(store).reason == "Waiting for room on a review account."
+    assert store.claim_work("seat").id == work
+    assert status(store).state == "reviewing"
 
 
 def test_queued_then_reviewing(store):
@@ -505,6 +526,31 @@ def test_many_pull_requests_use_a_fixed_number_of_indexed_reads(tmp_path, monkey
     for sql in reads:
         plan = [row[3] for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}")]
         assert any("SEARCH" in line for line in plan) and not any("SCAN" in line for line in plan)
+
+
+def test_several_commits_get_the_status_each_gets_alone(store):
+    """Blockers, a clean review, a rerun, a replaced push, a live review and no review."""
+    other = PR + 1
+    shas = [letter * 40 for letter in "123456"]
+    post(store, 2, 1, 2, sha=shas[0], review_id=901)
+    post(store, 4, 0, 1, sha=shas[1], role="opinion", review_id=903)
+    post(store, 5, sha=shas[1], review_id=902)
+    post(store, 3, 1, sha=shas[2], review_id=904, event=False)
+    push(store, shas[3])
+    start(store, shas[4], number=other)
+    wanted = {PR: [*shas, ""], other: [shas[4], shas[0], ""]}
+
+    found = commit_statuses(store, OWNER, REPO, wanted)
+
+    assert found == {
+        number: [
+            review_statuses(store, OWNER, REPO, [number], heads={number: sha})[number]
+            for sha in named
+        ]
+        for number, named in wanted.items()
+    }
+    assert [s.head_sha for s in found[PR]][:-1] == shas
+    assert len({s.state for named in found.values() for s in named}) >= 4
 
 
 @pytest.fixture

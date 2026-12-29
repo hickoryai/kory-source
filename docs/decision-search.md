@@ -131,8 +131,9 @@ Their replies are built on their own threads, not the shared pool.
 A wide search checks its 1,000 best matches with statements that do not need each other's
 rows: the words that matched, and whether each kept answer about hidden words is still
 current. On PostgreSQL it runs them at the same time (`mira.registry.side_reads`): it hands
-the second half of the words and both halves of the check to other pooled read
-connections, and reads the first half of the words itself. All of them see the search's
+both halves of the check to other pooled read connections, and reads the words itself. When
+those come from the database and not from [memory](#matching-in-memory), it hands over the
+second half of them as well. All of them see the search's
 own snapshot, so the results are the same as from one connection. A server opens at
 most four more connections for this, and all its searches share them. A read
 that finds no free thread runs on the search's own connection, and so does one whose
@@ -175,6 +176,15 @@ the copy might not be exact, and says why in the log line:
 | `sql` | `untracked` | No copy was built, because a trigger is missing or switched off (tried again every 5 minutes), or because the database has no change log. |
 | `sql` | `sort_order` | The database's sort order is not supported (see below). Not tried again until the server restarts. |
 | `sql` | `words`, `error` | A query word the index cannot hold, or a read or a build that failed. |
+
+The copy also gives the matching words of the 1,000 best matches. In the database that
+takes one index lookup for each decision and query word. The ranking also needs to know
+which words are in a title, which the copy does not hold, so the search reads the titles
+with the rest of the row. Where the reader may read only the plain texts, it reads those and
+keeps only their words. Decisions that changed since the copy, and every search that does
+not count in memory, still read their words from the index rows. So does a search whose query
+words start so many others that going through them would hold up the server's other requests,
+such as several words of one letter. The words are the same.
 
 A separate process with low priority and one connection builds the copy into a file that
 the server only maps, so no request waits for a build. It works for 5 ms, then sleeps for
@@ -221,10 +231,36 @@ wording up to date from the database, whichever server instance wrote it.
 
 A server that starts prepares these answers in the background, for up to 300,000
 decisions (`KEPT_SHARED`), newest first, on its own thread and for at most about
-half of one core. Until it finishes, a search prepares the ones it needs and is
+half of one core. Where a decision holds a person's words, it also prepares the answer
+for that person's agents, as long as there is room among the 20,000 such answers it
+keeps (`KEPT_OWN`). Until it finishes, a search prepares the ones it needs and is
 slower.
 
-It keeps at most that many shared answers, the most recently used. On PostgreSQL a
+Each read first runs a quick check of whether the index of private wording is current
+(`mira.registry.wording`):
+
+- **SQLite and MySQL** compare the number of private rows, their newest write time and the
+  total length of their texts, typists and kinds. SQLite counts characters and MySQL counts
+  bytes. The quick check misses an edit that leaves all three values unchanged.
+- **PostgreSQL** would unpack every text to count its characters, so it compares the number
+  of rows, the newest write time and the stored versions of the rows. Every write to a row
+  makes a new version, so every edit is noticed.
+
+When the check notices a change, the read compares each private row with what the index
+holds: who typed it, its kind, its write time and the length of each text (characters on
+SQLite and PostgreSQL, bytes on MySQL). It reads again only the rows that differ. A save
+normally sets a new write time, so the next read finds it. An edit that keeps all of these
+is missed on every database, also on PostgreSQL, where the check noticed the write. It waits
+for the next full read, which compares the texts themselves.
+
+No timer starts a full read. The first read that finds the index 5 minutes old or older
+(`_INDEX_TTL`) does the full read before it answers, so that read already sees the edit.
+Reads that arrive meanwhile wait for it or do their own. While
+the index is at least 4 minutes old (`_INDEX_REFRESH`) but not yet 5, a read on the
+registry's shared connection starts the full read in the background and answers without
+waiting for it. Searches use other connections and do not start it early.
+
+A server keeps at most `KEPT_SHARED` shared answers, the most recently used. On PostgreSQL a
 search uses a current shared answer without reading the decision's texts. It reads them
 when that answer is missing or has to be checked again. A reader who typed words in the
 decision also needs an answer of their own, so the search reads the texts when that one

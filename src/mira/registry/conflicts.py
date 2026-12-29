@@ -25,6 +25,9 @@ logger = logging.getLogger(__name__)
 Judge = Callable[[dict, dict], Awaitable[dict]]
 
 MAX_CANDIDATES = 8
+# Jev may add at most this many candidates after place ``MAX_CANDIDATES``. They are
+# judged last, and only in the background recheck: a write never asks Jev.
+JEV_EXTRA_CANDIDATES = 2
 # A decision write never waits on a seat model turn. Production
 # worker judgments took p50 11.3 s, p95 15.0 s, p99 19.3 s and at most 24.8 s
 # (404 answered calls, 2026-12-15 12:00Z to 2026-12-16 01:30Z), and a write must
@@ -140,11 +143,11 @@ def seat_judge(llm: Any) -> Judge:
         ):
             raise UnreadableJudgment("judge quoted a clause absent from its statement")
         if verdict["relation"] != "none":
+            # Without valid steps the conflict still counts, as one that nobody screened.
             try:
-                data = json.loads(raw)
-                verdict["screening"] = screening.read(data.get("screening"))
-            except ValueError as exc:
-                raise UnreadableJudgment(str(exc)) from exc
+                verdict["screening"] = screening.read(json.loads(raw).get("screening"))
+            except ValueError:
+                verdict["screening"] = None
         return verdict
 
     return _judge
@@ -299,6 +302,11 @@ def judge_for_write(judge: Judge) -> Judge:
     if judge is requester_judge() and job_llm.get() is None:
         return _WORKER_WRITE_JUDGE if _worker_checks_enabled() else _SERVER_WRITE_JUDGE
     return judge
+
+
+def judges_on_workstation(judge: Judge) -> bool:
+    """Whether a judgment runs on a person's computer: a review worker's or a requester's."""
+    return judge_for_write(judge) in (_WORKER_WRITE_JUDGE, requester_judge())
 
 
 def defers_from_write(judge: Judge) -> bool:

@@ -71,7 +71,7 @@ _STALE = "search_indexed_at <> updated_at"
 # wording read, so that the count never visits the table.
 _COUNTED = (
     *("status", "corpus_id", "source_system", "wording_source", "typed_by"),
-    *("repo", "scope", "repo_platform", "source_id"),
+    *("repo", "scope", "scope_owner", "repo_platform", "source_id"),
 )
 # PostgreSQL refuses an index row of more than 2,704 bytes, and so the save of its
 # decision. No rule limits these texts, so the index leaves out a decision where they
@@ -485,12 +485,21 @@ def candidates(
     first = times * cap
     # The wide read counts every indexed decision, so allow for those the scope drops.
     inner = max(first, -(-first * indexed // total)) if wide else first
+    # The copy of the index that counted the matches, which also knows their words.
+    memory: _postings.Found | None = None
+    kept = [term[:MAX_WORD] for term in terms]
+    spent = 0
 
     def read(rows: Sequence[Sequence[Any]]) -> list[dict]:
+        nonlocal memory, spent
         ids = [r[0] for r in rows]
+        if memory is not None:
+            spent += memory.cost(kept, len(ids))
+            if spent > _postings.MAX_READ:
+                memory = None
         if ahead is not None:
             ahead(ids, side)
-        found = list(_details(side, ids, terms, test, timer).values())
+        found = list(_details(side, ids, terms, test, timer, memory).values())
         if exact:
             return [{**f, "hits": hits[f["id"]]} for f in found]
         return recounted(found, stems, recount)
@@ -498,12 +507,13 @@ def candidates(
     def top(limit: int) -> tuple[list[tuple], bool]:
         # Only the first read is wide. If the scope or hidden words took too many
         # of the best, the next one reads every match.
+        nonlocal memory
         with timer.part("matches"):
             found = None
             if wide and limit == first:
-                kept = [term[:MAX_WORD] for term in terms]
                 found, reason = _postings.find(db, kept, inner)
                 timer.matcher = ("sql" if found is None else "memory", reason)
+                memory = found
             elif timer.matcher[0] == "memory":
                 timer.matcher = ("memory", "widening")
             rows, more = _top_matches(
@@ -585,18 +595,25 @@ def _indexed_decisions(db: Any) -> int:
 
 
 def _details(
-    side: SideReads, ids: Sequence[str], terms: Sequence[str], test: tuple, timer: Timer
+    side: SideReads,
+    ids: Sequence[str],
+    terms: Sequence[str],
+    test: tuple,
+    timer: Timer,
+    memory: _postings.Found | None = None,
 ) -> dict[str, dict]:
     """Each decision's tie-break fields and its readable words that match a stem.
 
-    Every batch after the first may be read at the same time as the first.
+    Every batch after the first may be read at the same time as the first. With
+    ``memory`` there is usually little to read, so it is one batch.
     """
 
     def read(db: Any, batch: list[str]) -> dict[str, dict]:
         with timer.part("words"):
-            return _batch(db, batch, terms, test)
+            return _batch(db, batch, terms, test, memory)
 
-    batches = [list(ids[at : at + _DETAILS]) for at in range(0, len(ids), _DETAILS)]
+    size = _DETAILS if memory is None else max(len(ids), 1)
+    batches = [list(ids[at : at + size]) for at in range(0, len(ids), size)]
     later = [side.begin(partial(read, batch=batch)) for batch in batches[1:]]
     found = read(side.db, batches[0]) if batches else {}
     for result in later:
@@ -604,16 +621,42 @@ def _details(
     return found
 
 
-def _batch(db: Any, ids: list[str], terms: Sequence[str], test: tuple) -> dict[str, dict]:
+def _batch(
+    db: Any,
+    ids: list[str],
+    terms: Sequence[str],
+    test: tuple,
+    memory: _postings.Found | None = None,
+) -> dict[str, dict]:
+    """``_details`` of one batch.
+
+    Reading the words from the index rows takes one lookup for each decision and stem.
+    ``memory`` has the same words, but not where they are. A word is in some text of its
+    decision, so that matters only for the titles, and for the plain texts where the
+    viewer may read no others. Those texts are short and in the row that is read anyway.
+    """
     readable, readable_params = test
+    held = (
+        memory.words([term[:MAX_WORD] for term in terms], ids, db.check_search_deadline)
+        if memory is not None
+        else {}
+    )
+    texts, text_params = "", []
+    if held:
+        # Never the text that the viewer may not read.
+        texts = (
+            f", CASE WHEN {readable} THEN title ELSE '' END, plain_title, "
+            f"CASE WHEN {readable} THEN '' ELSE plain_summary END"
+        )
+        text_params = [*readable_params, *readable_params]
     found: dict[str, dict] = {}
-    ranges = " OR ".join("(word >= ? AND word <= ?)" for _ in terms)
-    range_params = [v for term in terms for v in word_range(term)]
+
     listed, bound = _wording._id_list(ids)
-    for rid, may_read, a_kind, tier, confidence, created_at in db.execute(
+    for rid, may_read, a_kind, tier, confidence, created_at, *shown in db.execute(
         f"SELECT id, CASE WHEN {readable} THEN 1 ELSE 0 END, author_kind, "  # noqa: S608
-        f"authority_tier, confidence, created_at FROM registry_decisions WHERE id IN ({listed})",
-        [*readable_params, *bound],
+        f"authority_tier, confidence, created_at{texts} "
+        f"FROM registry_decisions WHERE id IN ({listed})",
+        [*readable_params, *text_params, *bound],
     ):
         found[rid] = {
             "id": rid,
@@ -624,20 +667,34 @@ def _batch(db: Any, ids: list[str], terms: Sequence[str], test: tuple) -> dict[s
             "title_words": [],
             "words": [],
         }
-    for object_id, word, original, plain in db.execute(
-        f"SELECT object_id, word, original, plain FROM {WORDS} "  # noqa: S608
-        f"WHERE object_id IN ({listed}) AND ({ranges})",
-        [*bound, *range_params],
-    ):
-        row = found.get(object_id)
-        if row is None:
-            continue
-        original = int(original) if row["readable"] else 0
-        plain = int(plain)
-        if original or plain:
-            row["words"].append(word)
-        if original == 2 or plain == 2:
-            row["title_words"].append(word)
+        if words := held.get(rid):
+            title, plain_title, plain_summary = (str(text or "").lower() for text in shown)
+            titles = {*_WORD.findall(title), *_WORD.findall(plain_title)}
+            if not may_read:
+                shown_words = titles.union(_WORD.findall(plain_summary))
+                words = [word for word in words if word in shown_words]
+            found[rid]["words"] = words
+            found[rid]["title_words"] = [word for word in words if word in titles]
+    if rest := [i for i in ids if i not in held]:
+        ranges = " OR ".join("(word >= ? AND word <= ?)" for _ in terms)
+        range_params = [v for term in terms for v in word_range(term)]
+        # PostgreSQL plans this badly for many decisions at once.
+        for at in range(0, len(rest), _DETAILS):
+            listed, bound = _wording._id_list(rest[at : at + _DETAILS])
+            for object_id, word, original, plain in db.execute(
+                f"SELECT object_id, word, original, plain FROM {WORDS} "  # noqa: S608
+                f"WHERE object_id IN ({listed}) AND ({ranges})",
+                [*bound, *range_params],
+            ):
+                row = found.get(object_id)
+                if row is None:
+                    continue
+                original = int(original) if row["readable"] else 0
+                plain = int(plain)
+                if original or plain:
+                    row["words"].append(word)
+                if original == 2 or plain == 2:
+                    row["title_words"].append(word)
     return found
 
 

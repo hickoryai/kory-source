@@ -17,7 +17,7 @@ from collections.abc import Callable
 from mira import decision_checks
 from mira.config import load_config
 from mira.dashboard.models_config import llm_config_for
-from mira.exceptions import ResponseParseError, ReviewOutputExhausted
+from mira.exceptions import ResponseParseError, ReviewOutputExhausted, ReviewTurnTimeout
 from mira.llm import create_llm
 from mira.llm.base import LLMProviderProtocol
 from mira.llm.prompts.review import (
@@ -124,7 +124,7 @@ async def _agentic_steps(
     for step in range(max_steps):
         try:
             msg = await llm.complete_agentic(convo, tools=tools)
-        except ReviewOutputExhausted:
+        except (ReviewOutputExhausted, ReviewTurnTimeout):
             raise
         except Exception as exc:
             logger.warning("Agentic step %d failed: %s", step + 1, exc)
@@ -211,8 +211,9 @@ async def security_review_pass(
 ) -> list[ReviewComment]:
     """Dedicated security review on the security tier (``security_model`` → review model).
 
-    Runs in parallel with the main review. Returns ``[]`` on any failure
-    so a transient LLM/API error doesn't kill the main review.
+    Runs in parallel with the main review. Propagates an exhausted turn
+    timeout so automatic reviews can retry from saved answers. Other
+    failures return ``[]`` if the fallback also fails.
 
     `narrowed` is `files` with migrations/lockfiles/specs stripped (caller
     decides what counts); falls back to `files` if `narrowed` is empty.
@@ -257,20 +258,40 @@ async def security_review_pass(
         budget,
     )
     sem = asyncio.Semaphore(load_config().review.max_concurrent_chunks)
+    timed_out = False
 
     async def _bounded(chunk_files_list: list) -> list[ReviewComment]:
+        nonlocal timed_out
         async with sem:
-            return await _security_scan_once(
-                sec_llm,
-                llm,
-                chunk_files_list,
-                pr_title,
-                executor=agentic_executor_factory() if agentic_executor_factory else None,
-                incremental=incremental,
-            )
+            if timed_out:
+                return []
+            try:
+                return await _security_scan_once(
+                    sec_llm,
+                    llm,
+                    chunk_files_list,
+                    pr_title,
+                    executor=agentic_executor_factory() if agentic_executor_factory else None,
+                    incremental=incremental,
+                )
+            except ReviewTurnTimeout:
+                timed_out = True
+                raise
 
-    results = await asyncio.gather(*[_bounded(c.files) for c in chunks])
-    return [c for chunk_comments in results for c in chunk_comments]
+    tasks = [asyncio.create_task(_bounded(c.files)) for c in chunks]
+    await drain_review_tasks(*tasks)
+    return [comment for task in tasks for comment in task.result()]
+
+
+async def drain_review_tasks(*tasks: asyncio.Task) -> None:
+    """Let started calls save their answers before propagating any error."""
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    for result in results:
+        if isinstance(result, ReviewTurnTimeout):
+            raise result
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
 
 
 async def _security_scan_once(
@@ -288,13 +309,16 @@ async def _security_scan_once(
     (executor bug, uncaught tool error), the one-shot call below is the
     floor; the existing ``except`` path then retries on ``fallback_llm``,
     so the pass still returns ``[]`` on total failure rather than
-    propagating into the main review.
+    propagating into the main review. An exhausted turn timeout propagates
+    directly because the provider has already used its timeout retry.
     """
     messages = build_security_review_prompt(files=files, pr_title=pr_title, incremental=incremental)
     raw = ""
     if executor is not None:
         try:
             raw = await agentic_review_loop(sec_llm, messages, executor)
+        except ReviewTurnTimeout:
+            raise
         except Exception as exc:
             logger.warning(
                 "Security pass agentic loop failed (%s); falling back to one-shot",
@@ -308,6 +332,8 @@ async def _security_scan_once(
                 tools=[submit_review_tool()],
                 temperature=0.0,
             )
+    except ReviewTurnTimeout:
+        raise
     except Exception as exc:
         # Retry on the main LLM rather than drop the security pass entirely.
         if sec_llm is not fallback_llm:
@@ -321,6 +347,8 @@ async def _security_scan_once(
                     tools=[submit_review_tool()],
                     temperature=0.0,
                 )
+            except ReviewTurnTimeout:
+                raise
             except Exception as exc2:
                 logger.warning("Security review pass failed: %s", exc2)
                 return []
@@ -647,11 +675,22 @@ async def regenerate_summary(
     if not comments and not key_issues:
         return "No issues found."
 
-    filed_lines = []
-    for c in comments:
-        filed_lines.append(f"- {c.path}:{c.line} [{c.severity.name} / {c.category}] {c.title}")
+    # The model never sees a finding that waits for a person. Its text can quote the pull
+    # request, and that must not decide whether the agent is told to wait.
+    waiting = [c for c in comments if c.decision_required]
+    places = {(c.path, c.line) for c in waiting}
+    filed_lines = [
+        f"- {c.path}:{c.line} [{c.severity.name} / {c.category}] {c.title}"
+        for c in comments
+        if not c.decision_required
+    ]
     for ki in key_issues:
+        if (ki.path, ki.line) in places:
+            continue
         filed_lines.append(f"- KEY: {ki.path}:{ki.line} — {ki.issue[:200]}")
+
+    if not filed_lines:
+        return _with_waiting("", waiting)
 
     title_line = f"PR title: {pr_title}\n" if pr_title else ""
     desc_line = f"PR description: {pr_description[:400]}\n" if pr_description else ""
@@ -665,7 +704,8 @@ async def regenerate_summary(
         "bullets. Name each file path and the change to make. No greetings "
         "or courtesy. Refer to the reviewer only as Kory Source. If a listed "
         "issue needs a human decision, say HUMAN ATTENTION and tell the "
-        f"agent to {decision_checks.when_undecided()}. Never say HUMAN ATTENTION about how "
+        f"agent to {decision_checks.when_undecided()}. "
+        "Never say HUMAN ATTENTION about how "
         "the reviewer sorts or prints decisions (decision rows, verdict names, "
         "the Decisions section).\n\n"
         f"{title_line}{desc_line}\n"
@@ -685,9 +725,30 @@ async def regenerate_summary(
         )
     except Exception as exc:
         logger.warning("Summary regen LLM call failed: %s", exc)
-        return cap_review_summary(fallback) or "No issues found."
+        text = ""
 
-    return cap_review_summary(text or "") or cap_review_summary(fallback) or "No issues found."
+    text = cap_review_summary(text or "") or cap_review_summary(fallback)
+    return _with_waiting(text, waiting) or "No issues found."
+
+
+def _with_waiting(text: str, waiting: list[ReviewComment]) -> str:
+    """``text`` with each finding that waits for a person.
+
+    What the agent must do comes first, so the length limit cuts only the quotes at the end.
+    The finding itself is posted in full.
+    """
+    from mira.registry.required_decisions import clean_text
+
+    asks, quotes = [], []
+    for c in waiting:
+        place = f"`{c.path}:{c.line}`"
+        title = " ".join(clean_text(c.title).split())
+        title += "" if title.endswith((".", "?", "!")) else "."
+        asks.append(f"A person must decide {place}: {title} Ask your human and wait.")
+        if body := clean_text(c.body):
+            quoted = "\n".join(f"> {line}".rstrip() for line in body.splitlines())
+            quotes.append(f"The finding at {place} says:\n\n{quoted}")
+    return cap_review_summary("\n\n".join(filter(None, [*asks, text, *quotes])))
 
 
 async def generate_pr_summary(

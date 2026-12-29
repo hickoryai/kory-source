@@ -6,6 +6,7 @@ programs. The Grok, agy and kory CLI ones follow the shapes in test_shared_tooli
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -16,6 +17,8 @@ import pytest
 from tests.test_shared_tooling import HOOK, Session, installed, installer, repo  # noqa: F401
 
 JOB = "txt_" + "a" * 32
+NEWER = "txt_" + "c" * 32
+ANSWERED = {"work_id": "wrk_0_0", "text": "{}"}
 PLAN = "# Two reports\n\n1. Add the weekly report.\n2. Add the monthly report."
 TITLE, BODY = "Add the weekly report", "Send it on Monday.\n\nUse `$TOTAL` as is."
 TICKET = f"{TITLE}\n\n{BODY}"
@@ -54,6 +57,32 @@ class Agent(Session):
     # Older builds of the kory CLI send its hooks no tool result.
     reads = False
 
+    owner = "0" * 32
+
+    def read(self, text: str, says: bool | None, job: str = "", **more) -> None:
+        """Read the findings of ``text`` through MCP. With ``says`` None, the call fails."""
+        scope = {"kind": "plan" if text.startswith("#") else "ticket", "ticket": "ENG-1"}
+        scope |= {name: more.pop(name) for name in ("kind", "ticket") if name in more}
+        words = text.replace("\r\n", "\n").strip()
+        item = scope | {"text_hash": hashlib.sha256(words.encode()).hexdigest()}
+        tool = self._server_tool(
+            "read_text_filing_findings", {"texts": [item | ({"job_id": job} if job else {})]}
+        )
+        if says is None:
+            self.fire("PostToolUse", **tool, error="service unavailable")
+        else:
+            value = {
+                "owner": self.owner,
+                "found": [says],
+                "scope_known": [True],
+                "answered": [bool(job)],
+            } | more
+            self._finish(tool, {k: v for k, v in value.items() if v is not None})
+
+    def flag(self, text: str, job: str = JOB, **about) -> None:
+        """A check of ``text`` that finds a problem."""
+        self.check(text, FOUND, job, about)
+
     def _server_tool(self, name: str, given: dict) -> dict:
         prefix = {"grok": "kory__", "agy": "mcp_kory_", "kory": "kory__"}.get(
             self.client, "mcp__kory__"
@@ -74,7 +103,8 @@ class Agent(Session):
 
     def submit(self, text: str, value: dict | None = None, job: str = JOB, **more) -> None:
         """``more`` replaces the kind and the ticket. A text with a heading is a plan here."""
-        context = {"kind": "plan" if text.startswith("#") else "ticket", "ticket": "ENG-1"} | more
+        kind = "plan" if text.startswith("#") else "ticket"
+        context = {"kind": kind, "ticket": "ENG-1" if kind == "plan" else ""} | more
         running = {"id": job, "state": "running", "pending_work": [], "decision_check": None}
         tool = self._server_tool("check_text_decisions", {"text": text, "session": "s"} | context)
         self._finish(tool, value or running)

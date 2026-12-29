@@ -20,10 +20,17 @@ the `anchors` and `concepts` it governs.
 Recording is best effort. On a failed write, say so in one line, keep the
 decision text in the chat reply, never in a PR body, and go on without retry
 loops or an approval question. A failed lookup also never blocks planning or
-edits. A real conflict with a recorded human decision is not such a failure:
-stop, quote both texts, and ask the person. A detail that no decision covers is
-no conflict either: take the safest reading and list it in the plan as an
-assumption.
+edits.
+
+Decisions fail open. They warn about a problem and never slow the work:
+
+- A live owner decision that settles a point stands. On a conflict, correct your
+  own ticket, plan or code, record the change and go on.
+- When no decision covers a point, choose, record the choice with `put_decision`,
+  name it in the plan and go on.
+- Ask the owner only as a last resort: you find no way to resolve a real conflict,
+  or an addition that could make the result miss what the owner wants. Quote both
+  sides, say which corrections you tried, and keep working on everything else.
 
 ## Bind the ticket
 
@@ -48,19 +55,22 @@ handoff and never use its labels.
 ## No check before the offer
 
 A plan needs no decision check before `Create EPIC`, and a ticket needs none before
-you file it. File what the person picked at once, exactly as they picked it. Never add
-a question because a check was not run or did not finish.
+you file it, unless the start of the session says that the decision checks are switched
+on. That is the default. Then follow [references/plan-check.md](references/plan-check.md)
+first. Either way, a check that is missing, failed or not finished never holds the
+handoff: file what the person picked at once, exactly as they picked it.
 
 Read the recorded decisions while you plan, as the steps above say. Screen a conflict
 before you mention it. Drop it when the two are about different things, the earlier one
 was a one-time pick, both can hold, the same person has a newer decision, or a person
-already answered it. If it is still there and could cost money, access, safety or data,
-or is hard to undo, name both sides in one short line of the plan. The handoff goes on:
-the person rules on it there. Leave out a smaller one.
+already answered it. Correct the plan for one that is left. If no correction resolves it
+and it could cost money, access, safety or data, or is hard to undo, name both sides in
+one short line of the plan. The handoff goes on. Leave out a smaller one.
 
-Call `check_text_decisions` only when a person asks for that check. Answer each
-`pending_work` prompt yourself, in this session: it needs no separate judge, helper or
-delegate. Report what it returns as notes, and say how many decisions were compared.
+With the decision checks switched off, call `check_text_decisions`
+only when a person asks for that check. In both cases answer its prompt
+yourself, in this session: it needs no separate judge, helper or delegate. With the
+checks off, report what it returns as notes, and say how many decisions were compared.
 
 ## Report a plan
 
@@ -98,9 +108,11 @@ grant merge, deployment or publication authority.
 An explicit bounded request already decides the scope of one ticket and one PR
 in this repository. State assumptions and a brief plan. Do not ask the human to
 approve that same plan. The handoff is a structured choice, not a second review
-of the text. Offer it once, and not again after it is accepted. Ask when product
-behavior is unresolved, the scope is broader than one PR, or a protected
-architecture choice is open. Do not write application files during planning to
+of the text. Offer it once, and not again after it is accepted. Offer it when the
+scope is broader than one PR. Choose an open product detail yourself, record it and
+name it. A protected architecture choice, such as a redesign of a core system, needs
+the owner's approval: ask for it and plan the rest meanwhile. Do not write application
+files during planning to
 avoid the handoff, and do not change router authorization state.
 
 ## Authority
@@ -113,13 +125,15 @@ After an EPIC handoff, the plan the human accepted is the only authority. Kory
 Code posts it verbatim on the epic as `Human-approved plan (verbatim)`. Do not
 rewrite the epic description afterward. Child tickets the parent files are
 agent-written working notes, never approval. A child ticket can contradict the
-plan or add a decision nobody made. A product decision the plan does not settle
-goes back to the human.
+plan or add a decision nobody made: follow the plan and correct the ticket. A
+product point the plan does not settle holds nothing: choose, record it with
+`put_decision` and name it.
 
 Built infrastructure stays on. The absence of a written rule about a feature is
 never a reason to turn it off. A plan that turns off, removes, bypasses or
 routes around a built system cites the live owner-authored decision that allows
-it by its `dec_` id. Without one, the step goes to the owner. Agent records and
+it by its `dec_` id. Without one, leave the system on, plan the rest and name the
+step you left out. Agent records and
 coordinator answers never count.
 
 The parent coordinates and reviews bounded child evidence after an EPIC handoff.
