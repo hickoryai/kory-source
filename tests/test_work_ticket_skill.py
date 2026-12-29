@@ -348,7 +348,7 @@ def test_a_rerun_says_when_kory_source_is_behind(box):
     down = box.file("--priority", "1", KORY_MODE="down")
     assert down.returncode == 0 and "did not confirm the new priority" in down.stdout
     assert "The Linear sync brings ENG-1 level" in down.stdout
-    # An import replaced the copy, so only the next one may change it.
+    # It answered, but did not take the values.
     behind = box.file("--priority", "3", "--due-date", "2027-02-01", KORY_MODE="behind")
     assert behind.returncode == 0
     assert "Kory Source still has the old priority and due date of ENG-1." in behind.stdout

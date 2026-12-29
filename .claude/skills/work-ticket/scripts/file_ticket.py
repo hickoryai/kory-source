@@ -11,8 +11,12 @@ gives, the ticket gets the new one, in Linear first too.
 If only Kory Source fails, the ticket is filed and the exit code is 0.
 
 It calls Linear through the `linear` CLI and Kory Source through `kory mcp-call`, so it holds
-no key. Works on Python 3.9. The shared ticket check reads these options from the command: a
-new one must be added to `text_checks.py` too.
+no key. `kory mcp-call` takes its input only as an argument, which has two limits. Other users
+of the machine can read the ticket's title, text and people in the process list while it runs.
+A ticket too long for one argument waits for the sync.
+
+Works on Python 3.9. The shared ticket check reads these options from the command: a new one
+must be added to `text_checks.py` too.
 """
 
 from __future__ import annotations
@@ -276,8 +280,7 @@ def store_in_kory_source(issue: dict) -> tuple[bool, str]:
 
     With the values of its copy that are not the ticket's.
     """
-    # `mcp-call` takes its input only as an argument. A ticket too long for one, about
-    # 128 KB on Linux, is left to the sync.
+    # The input is an argument: see the limits at the top. On Linux one holds about 128 KB.
     given = json.dumps({"linear_issue": issue}, ensure_ascii=False)
     # `kory` is also the server's name in the shared `.mcp.json`.
     answer = run(["kory", "mcp-call", "kory", "put_work", "--args", given], 60)

@@ -225,9 +225,12 @@ issue object that Linear returned from the create, with the fields the tool list
 - The work is the same as an imported one, with the same key, text and links. The next
   Linear import confirms or corrects it, and reads the decisions in its text. If the
   copy has a wrong Linear id, the import of that key replaces it all the same.
-- It never changes work that already holds the ticket, imported or recorded by hand. The
-  answer is that work, with `existing: true`. Only a copy stored this way that no import
-  has replaced gives way to a newer version of the same issue from a later call.
+- It never changes work recorded by hand under the ticket. The
+  answer is that work, with `existing: true`.
+- A later call with a newer version of the same issue replaces a copy that no import has
+  replaced. On an imported ticket it sets only the priority and due date, and the next
+  import of the issue replaces them with what Linear holds. An issue that is not newer
+  changes nothing.
 - The caller must be a reader in the corpus access policy, and the ticket's team must
   be one of the policy's `linear_teams`.
 - Kory Source does not call Linear for this and needs no Linear key.

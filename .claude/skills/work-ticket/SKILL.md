@@ -25,7 +25,10 @@ CLI. If a host turned Linear off for this session, do not work around it. Say so
 
   It also takes `--parent <KEY>`, `--priority <0-4>` and `--due-date <YYYY-MM-DD>`.
   It refuses a title that starts with "EPIC", because it cannot file an epic's children.
-  It needs the `linear` CLI, and the `kory` CLI for the second step.
+  It needs the `linear` CLI, and the `kory` CLI for the second step. That step passes the
+  ticket as a command argument, so other users of the same machine can read its title, text
+  and people in the process list while it runs. A ticket too long for one argument waits
+  for the sync.
   - When it says that the ticket is not in Kory Source yet, the ticket is filed. Do not
     file it again. The Linear sync adds it if Kory Source imports the ticket's team.
   - When it says that Kory Source already had other work under the key, the ticket is
@@ -35,7 +38,8 @@ CLI. If a host turned Linear off for this session, do not work around it. Say so
     parent makes another ticket, and so does another signed-in user.
   - Run it again with another `--priority` or `--due-date` to change that value of the
     ticket, in Linear first and then in Kory Source. An option left out changes nothing.
-    When it says that Kory Source still has the old value, the Linear sync brings it level.
+    When it says that Kory Source did not confirm the new value or still has the old one,
+    the Linear sync brings it level.
 - Always give a project. Ask the user when it is unclear. Projects belong to
   teams, so list only the started projects of the ticket's team. Another team's
   project makes the create fail.

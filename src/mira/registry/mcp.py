@@ -685,8 +685,9 @@ TOOLS = [
         "update, pass id. Creating a ticket that already has work changes nothing and "
         "returns that work with existing=true, so a retry is safe. With both, id and "
         "ticket must name the same work. To store a ticket you just filed in Linear, pass "
-        "only linear_issue. It never changes a ticket that is already imported. "
-        "A copy that no import has replaced gives way to a newer version of its issue.",
+        "only linear_issue. A newer version of "
+        "the issue replaces a copy that no import has replaced. On an imported ticket it "
+        "changes only the priority and due date, until the next import of the issue.",
         {
             "id": _STR,
             "title": _STR,

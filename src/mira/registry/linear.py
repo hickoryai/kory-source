@@ -802,6 +802,7 @@ def issue_item(node: dict) -> dict:
         "source_created_at": to_epoch(node.get("createdAt")),
         "source_updated_at": to_epoch(node.get("updatedAt")),
         "source_archived_at": to_epoch(node.get("archivedAt")),
+        "source_refs": {},  # Clears what `put_work` noted there.
         "links": links,
     }
 

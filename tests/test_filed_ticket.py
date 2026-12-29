@@ -138,20 +138,69 @@ async def test_a_newer_version_replaces_a_filed_copy_as_a_whole(
     importer(reg, client, clock).run(apply=True)
     synced = row(reg, "HAI-1")
     assert (synced["priority"], synced["due_date"]) == (2, "")  # What Linear holds.
-    await put(issue | newer | {"updatedAt": "2030-01-01T00:00:00Z"})
-    assert row(reg, "HAI-1") == synced
 
 
-async def test_an_imported_ticket_is_never_overwritten(reg, fake, client, clock):  # noqa: F811
-    issue = node(fake, "HAI-1")
+async def test_an_imported_ticket_takes_only_a_newer_priority_and_due_date(
+    reg,  # noqa: F811
+    fake,  # noqa: F811
+    client,  # noqa: F811
+    clock,  # noqa: F811
+):
+    node(fake, "HAI-9")
+    issue = node(fake, "HAI-1", priority=2, priorityLabel="High")
     importer(reg, client, clock).run(apply=True)
-    before = row(reg, "HAI-1")
-    result = await put(issue | {"title": "Changed", "updatedAt": "2030-01-01T00:00:00Z"})
-    assert result["structuredContent"]["existing"] is True
-    assert row(reg, "HAI-1") == before
+    before, linked = row(reg, "HAI-1"), links(reg)
+    other = {"title": "Changed", "description": "Changed", "parent": {"id": "uuid-HAI-9"}}
+    other |= {"state": {"name": "Done", "type": "completed"}, "archivedAt": lin.to_iso(T0)}
+    urgent = {"priority": 1, "priorityLabel": "Urgent", "dueDate": "2027-01-15"}
+    for stamp in (T0 - 20, T0 - 30):  # Equal and older.
+        await put(issue | other | urgent | {"updatedAt": lin.to_iso(stamp)})
+        assert row(reg, "HAI-1") == before
+
+    done = await put(issue | other | urgent | {"updatedAt": lin.to_iso(T0 - 5)})
+    assert done["structuredContent"]["existing"] is True
+    after = row(reg, "HAI-1")
+    new = {"priority": 1, "priority_label": "Urgent", "due_date": "2027-01-15"}
+    assert {k: after[k] for k in new} == new and links(reg) == linked
+    changed = {k for k in after if after[k] != before[k]}
+    assert changed <= {*new, "source_version", "source_refs", "updated_at"}
+    assert after["source_version"] < before["source_version"]  # Not at the newer version.
+    # A call that is older than those values comes late.
+    await put(issue | {"priority": 4, "updatedAt": lin.to_iso(T0 - 8)})
+    assert row(reg, "HAI-1") == after
+    # A second change does not move the version further down.
+    await put(issue | urgent | {"dueDate": None, "updatedAt": lin.to_iso(T0 - 4)})
+    last = row(reg, "HAI-1")
+    assert (last["due_date"], last["source_version"]) == ("", after["source_version"])
     # Another issue may not take its key either.
     assert "already imported" in error(await put(issue | {"id": "uuid-other"}))
-    assert row(reg, "HAI-1") == before
+    assert row(reg, "HAI-1") == last
+
+
+@pytest.mark.parametrize("real", [True, False])
+async def test_the_next_import_restores_what_linear_holds(
+    reg,  # noqa: F811
+    fake,  # noqa: F811
+    client,  # noqa: F811
+    clock,  # noqa: F811
+    real,
+):
+    """Also when Linear never had the change, so that its version is the one already stored."""
+    issue = node(fake, "HAI-1", priority=2, priorityLabel="High")
+    importer(reg, client, clock).run(apply=True)
+    before = row(reg, "HAI-1")
+    await put(issue | {"priority": 1, "priorityLabel": "Urgent", "updatedAt": lin.to_iso(T0 - 5)})
+    assert row(reg, "HAI-1")["priority"] == 1
+    held = dict(issue)
+    if real:
+        held |= {"priority": 1, "title": "Renamed", "updatedAt": lin.to_iso(T0 - 5)}
+    [result] = reg.import_items(
+        "linear", [lin.issue_item(held)], lin.IMPORT_ACTOR, corpus=rp.CORPUS_TAG
+    )
+    assert result["outcome"] == "updated"
+    work = row(reg, "HAI-1")
+    assert (work["priority"], work["title"]) == ((1, "Renamed") if real else (2, before["title"]))
+    assert work["source_version"] == lin.version(held["updatedAt"]) and work["source_refs"] == {}
 
 
 async def test_the_sync_corrects_content_that_linear_does_not_hold(
