@@ -495,8 +495,11 @@ class RegistryDB:
 
     @property
     def can_write(self) -> bool:
-        """Whether a statement may write now: not read-only, not in a snapshot read."""
-        return not self._read_only and not self._snapshot
+        """Whether this thread may write: not read-only, not inside its own snapshot read.
+
+        Another thread's snapshot read only makes a write wait for the connection.
+        """
+        return not self._read_only and not (self._snapshot and self.held_by_this_thread)
 
     @property
     def in_transaction(self) -> bool:
