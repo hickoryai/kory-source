@@ -194,13 +194,47 @@ def scrub(text: str, hidden: Iterable[str] = (), index: Grams | HandRuns | None 
     return _mask(text, _hidden_spans(text, hidden, index))
 
 
+# ``hide_quoted`` finds each passage by its opening mark, then the first mark that
+# closes it. An apostrophe opens nothing after a letter and closes nothing before one
+# ("don't"). After an "s" it closes nothing when the passage goes on to a later closing
+# mark ("the dogs' bowl"). An escaped mark closes only a passage an escaped mark opened.
+_OPENING = re.compile(r"""\\?"|“|‘|(?<![\w\\])\\?'""")
+_PLURAL = r"(?!(?<=s{0})(?:[^{0}]|(?<=\w){0}(?=\w))*[^\s{0}]{0}(?!\w))"
+_CLOSING = {
+    '"': re.compile(r'(?<!\\)"'),
+    '\\"': re.compile(r'"'),
+    "“": re.compile("”"),
+    "‘": re.compile(r"’(?!\w)" + _PLURAL.format("’")),
+    "'": re.compile(r"(?<!\\)'(?!\w)" + _PLURAL.format("'")),
+    "\\'": re.compile(r"'(?!\w)"),
+}
+# A block quote runs to the next blank line: Markdown also quotes the lines after a
+# ``>`` line that have no ``>`` themselves.
+_WHOLE_BLOCKQUOTE = re.compile(r"^[ \t]*>[^\n]*(?:\n[ \t]*\S[^\n]*)*", re.M)
+
+
 def hide_quoted(text: str) -> str:
     """``text`` with every quoted passage replaced by ``HIDDEN``, however short.
 
     For public text with no known words to compare it to, where ``scrub`` would
     leave a quotation of fewer than ``MIN_WORDS`` words.
     """
-    return _QUOTED.sub(HIDDEN, _BLOCKQUOTE.sub(HIDDEN, text))
+    text = _WHOLE_BLOCKQUOTE.sub(HIDDEN, text)
+    spans: Spans = []
+    unclosed: set[str] = set()  # nothing later closes these, so do not look again
+    at = 0
+    while opening := _OPENING.search(text, at):
+        at = opening.end()
+        mark = opening.group()
+        if mark in unclosed:
+            continue
+        closing = _CLOSING[mark].search(text, at)
+        if closing is None:
+            unclosed.add(mark)
+            continue
+        at = closing.end()
+        spans.append((opening.start(), at))
+    return _mask(text, spans)
 
 
 Spans = list[tuple[int, int]]
