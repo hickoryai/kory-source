@@ -13,6 +13,7 @@ import {
 import { Input } from "@/components/ui/input"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
+import { ANCHOR_PAGE, readAnchorPage, type WantedPage } from "@/lib/anchor-pages"
 import {
   registryApi,
   type Attribution,
@@ -228,23 +229,11 @@ export function RegistryPage() {
   )
 }
 
-const ANCHOR_PAGE = 100
-
-/** One page. If the list got shorter than `offset`, the last page it still has. */
-async function readAnchorPage(offset: number, isOpen: () => boolean) {
-  let page = await registryApi.anchors(ANCHOR_PAGE, offset)
-  while (isOpen() && offset > 0 && offset >= page.total) {
-    offset = Math.max(0, Math.ceil(page.total / ANCHOR_PAGE) - 1) * ANCHOR_PAGE
-    page = await registryApi.anchors(ANCHOR_PAGE, offset)
-  }
-  return { ...page, offset }
-}
-
 /** Mounted, and so read, only while the Anchors tab is open. */
 function AnchorList({ onOpen }: { onOpen: (id: string) => void }) {
   // A new object for each click, so asking again for a page that failed reads it again.
-  const [wanted, setWanted] = useState({ offset: 0 })
-  // Closing the tab stops a read that would go on to an earlier page.
+  const [wanted, setWanted] = useState<WantedPage>({})
+  // Closing the tab stops a read that would go on to another page.
   const open = useRef(true)
   useEffect(() => {
     open.current = true
@@ -252,7 +241,7 @@ function AnchorList({ onOpen }: { onOpen: (id: string) => void }) {
       open.current = false
     }
   }, [])
-  const page = useAsync(() => readAnchorPage(wanted.offset, () => open.current), [wanted])
+  const page = useAsync(() => readAnchorPage(wanted, () => open.current), [wanted])
   const total = page.data?.total ?? 0
   // The offset of the rows on screen: a failed read leaves the page before it there.
   const offset = page.data?.offset ?? 0
@@ -260,7 +249,7 @@ function AnchorList({ onOpen }: { onOpen: (id: string) => void }) {
     <>
       {page.error && <p className="text-sm text-destructive">{page.error}</p>}
       {page.error && !page.data && (
-        <Button size="sm" variant="outline" onClick={() => setWanted({ offset: 0 })}>
+        <Button size="sm" variant="outline" onClick={() => setWanted({})}>
           Retry
         </Button>
       )}
@@ -296,7 +285,7 @@ function AnchorList({ onOpen }: { onOpen: (id: string) => void }) {
               size="sm"
               variant="outline"
               disabled={offset === 0 || page.loading}
-              onClick={() => setWanted({ offset: offset - ANCHOR_PAGE })}
+              onClick={() => setWanted({ shown: page.data ?? undefined })}
             >
               Previous
             </Button>
@@ -304,7 +293,7 @@ function AnchorList({ onOpen }: { onOpen: (id: string) => void }) {
               size="sm"
               variant="outline"
               disabled={offset + ANCHOR_PAGE >= total || page.loading}
-              onClick={() => setWanted({ offset: offset + ANCHOR_PAGE })}
+              onClick={() => setWanted({ shown: page.data ?? undefined, forward: true })}
             >
               Next
             </Button>

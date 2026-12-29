@@ -23,23 +23,38 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+/** The route over `list`, which a test may change between two clicks. */
+const serve = (list: AnchorGroup[]) =>
+  vi.spyOn(registryApi, "anchors").mockImplementation(async (limit, offset) => ({
+    items: list.slice(offset, offset + limit),
+    total: list.length,
+  }))
+const groups = (from: number, to: number) => Array.from({ length: to - from }, (_, n) => group(from + n))
+const shown = () => screen.queryAllByText(/^dec_/).map((row) => Number(row.textContent!.match(/^dec_(-?\d+)/)![1]))
+const range = (from: number, to: number) => Array.from({ length: to - from }, (_, n) => from + n)
+/** Clicks and waits for the read to end. */
+const turn = async (name: "Next" | "Previous") => {
+  fireEvent.click(screen.getByRole("button", { name }))
+  await vi.waitFor(() => expect(screen.queryByText("Loading...")).toBeNull())
+}
+
 const openTab = () => fireEvent.mouseDown(screen.getByRole("tab", { name: "Anchors" }), { button: 0 })
 
 it("reads anchors only once their tab is open, a page at a time", async () => {
-  const anchors = vi
-    .spyOn(registryApi, "anchors")
-    .mockImplementation(async (_limit, offset) => ({ items: [group(offset)], total: 250 }))
+  const anchors = serve(groups(0, 250))
   render(<RegistryPage />)
   await screen.findByText("No open conflicts.")
   expect(anchors).not.toHaveBeenCalled()
 
   openTab()
-  expect(await screen.findByText(/Choice 0/)).toBeTruthy()
+  expect(await screen.findByText(/Choice 0$/)).toBeTruthy()
   expect(screen.getByText("1–100 of 250 records")).toBeTruthy()
   expect(anchors.mock.calls).toEqual([[100, 0]])
 
   fireEvent.click(screen.getByRole("button", { name: "Next" }))
-  expect(await screen.findByText(/Choice 100/)).toBeTruthy()
+  expect(await screen.findByText(/Choice 100$/)).toBeTruthy()
+  // One record more than a page: the last one on screen, to see that the list did not move.
+  expect(anchors.mock.calls.at(-1)).toEqual([101, 99])
   fireEvent.click(screen.getByRole("button", { name: "Next" }))
   expect(await screen.findByText("201–250 of 250 records")).toBeTruthy()
   expect(screen.getByRole("button", { name: "Next" }).hasAttribute("disabled")).toBe(true)
@@ -81,9 +96,7 @@ it("asks for no earlier page once the tab is closed", async () => {
 })
 
 it("keeps rows, range and buttons on the page that loaded when the next one fails", async () => {
-  const anchors = vi
-    .spyOn(registryApi, "anchors")
-    .mockImplementation(async (_limit, offset) => ({ items: [group(offset)], total: 250 }))
+  const anchors = serve(groups(0, 250))
   render(<RegistryPage />)
   openTab()
   await screen.findByText("1–100 of 250 records")
@@ -92,33 +105,30 @@ it("keeps rows, range and buttons on the page that loaded when the next one fail
   fireEvent.click(screen.getByRole("button", { name: "Next" }))
   expect(await screen.findByText("Database unavailable")).toBeTruthy()
   expect(await screen.findByText("1–100 of 250 records")).toBeTruthy()
-  expect(screen.getByText(/Choice 0/)).toBeTruthy()
+  expect(shown()).toEqual(range(0, 100))
   expect(screen.getByRole("button", { name: "Previous" }).hasAttribute("disabled")).toBe(true)
 
   fireEvent.click(screen.getByRole("button", { name: "Next" }))
   expect(await screen.findByText("101–200 of 250 records")).toBeTruthy()
-  expect(screen.getByText(/Choice 100/)).toBeTruthy()
-  expect(screen.queryByText(/Choice 0 *$/)).toBeNull()
+  expect(shown()).toEqual(range(100, 200))
   expect(screen.queryByText("Database unavailable")).toBeNull()
-  expect(anchors.mock.calls.map(([, offset]) => offset)).toEqual([0, 100, 100])
+  expect(anchors.mock.calls.map(([, offset]) => offset)).toEqual([0, 99, 99])
 })
 
 it.each([
-  { left: 100, offsets: [0, 100, 0], shown: /Choice 0/ },
-  { left: 0, offsets: [0, 100, 0], shown: "No anchors yet." },
-])("goes back to the last page when the list shrinks to $left records", async ({ left, offsets, shown }) => {
-  let total = 101
-  const anchors = vi
-    .spyOn(registryApi, "anchors")
-    .mockImplementation(async (_limit, offset) => ({ items: offset < total ? [group(offset)] : [], total }))
+  { left: 100, offsets: [0, 99, 0], text: /Choice 0$/ },
+  { left: 0, offsets: [0, 99], text: "No anchors yet." },
+])("goes back to the last page when the list shrinks to $left records", async ({ left, offsets, text }) => {
+  const list = groups(0, 101)
+  const anchors = serve(list)
   render(<RegistryPage />)
   openTab()
   await screen.findByText("1–100 of 101 records")
 
-  total = left
+  list.splice(left)
   fireEvent.click(screen.getByRole("button", { name: "Next" }))
   await vi.waitFor(() => expect(anchors.mock.calls.map(([, offset]) => offset)).toEqual(offsets))
-  expect(await screen.findByText(shown)).toBeTruthy()
+  expect(await screen.findByText(text)).toBeTruthy()
   expect(screen.queryByRole("button", { name: "Next" })).toBeNull()
 })
 
@@ -146,18 +156,127 @@ it("keeps apart anchors that differ only by platform", async () => {
   const on = (platform: string, n: number): AnchorGroup => ({
     ...group(n), path: "src/same.py", repo_platform: platform,
   })
-  vi.spyOn(registryApi, "anchors").mockImplementation(async (_limit, offset) => ({
-    items: offset ? [on("gitlab", 2)] : [on("github", 1), on("gitlab", 2)],
-    total: 101,
-  }))
+  serve([on("github", 1), on("gitlab", 2), ...groups(3, 101), on("gitlab", 2)])
   render(<RegistryPage />)
   openTab()
-  expect(await screen.findByText(/Choice 1/)).toBeTruthy()
-  expect(screen.getByText(/Choice 2/)).toBeTruthy()
+  expect(await screen.findByText(/Choice 1$/)).toBeTruthy()
+  expect(screen.getByText(/Choice 2$/)).toBeTruthy()
 
   fireEvent.click(screen.getByRole("button", { name: "Next" }))
   await screen.findByText("101–101 of 101 records")
-  expect(screen.queryByText(/Choice 1/)).toBeNull()
-  expect(screen.getByText(/Choice 2/)).toBeTruthy()
+  expect(shown()).toEqual([2])
   expect(errors).not.toHaveBeenCalled()
+})
+
+// Records -200 to -1 sort before record 0. Each case changes the list between the two clicks.
+it.each<{ name: string; change: (list: AnchorGroup[]) => void; next: number[]; reads: number }>([
+  { name: "nothing changed", change: () => {}, next: range(100, 200), reads: 1 },
+  { name: "one was added before", change: (l) => l.unshift(group(-1)), next: range(100, 200), reads: 2 },
+  { name: "one was removed before", change: (l) => l.splice(5, 1), next: range(100, 200), reads: 3 },
+  { name: "the last one shown was removed", change: (l) => l.splice(99, 1), next: range(100, 200), reads: 3 },
+  { name: "the last 30 shown were removed", change: (l) => l.splice(70, 30), next: range(100, 200), reads: 3 },
+  {
+    name: "one was added and another removed, so the count is the same",
+    change: (l) => { l.splice(5, 1); l.push(group(400)) },
+    next: range(100, 200), reads: 3,
+  },
+  { name: "one was added right after the page", change: (l) => l.splice(100, 0, group(999)), next: [999, ...range(100, 199)], reads: 1 },
+  { name: "150 were added before", change: (l) => l.unshift(...groups(-150, 0)), next: range(100, 200), reads: 4 },
+  { name: "200 were added before", change: (l) => l.unshift(...groups(-200, 0)), next: range(100, 200), reads: 4 },
+])("Next repeats and skips nothing when $name", async ({ change, next, reads }) => {
+  const list = groups(0, 400)
+  const anchors = serve(list)
+  render(<RegistryPage />)
+  openTab()
+  await screen.findByText("1–100 of 400 records")
+  expect(shown()).toEqual(range(0, 100))
+
+  change(list)
+  anchors.mockClear()
+  await turn("Next")
+  expect(shown()).toEqual(next)
+  expect(anchors.mock.calls.length).toBeLessThanOrEqual(reads)
+  const first = list.findIndex((g) => g.objects[0].id === `dec_${next[0]}`)
+  expect(screen.getByText(`${first + 1}–${first + 100} of ${list.length} records`)).toBeTruthy()
+})
+
+it.each<{ name: string; change: (list: AnchorGroup[]) => void; previous: number[] }>([
+  { name: "nothing changed", change: () => {}, previous: range(100, 200) },
+  { name: "one was added before", change: (l) => l.unshift(group(-1)), previous: range(100, 200) },
+  { name: "one was removed before", change: (l) => l.splice(5, 1), previous: range(100, 200) },
+  { name: "the first one shown was removed", change: (l) => l.splice(200, 1), previous: range(100, 200) },
+])("Previous repeats and skips nothing when $name", async ({ change, previous }) => {
+  const list = groups(0, 400)
+  serve(list)
+  render(<RegistryPage />)
+  openTab()
+  await screen.findByText("1–100 of 400 records")
+  await turn("Next")
+  await turn("Next")
+  expect(shown()).toEqual(range(200, 300))
+
+  change(list)
+  await turn("Previous")
+  expect(shown()).toEqual(previous)
+})
+
+it("Previous reaches the start of the list when fewer than a page are before", async () => {
+  const list = groups(0, 250)
+  serve(list)
+  render(<RegistryPage />)
+  openTab()
+  await screen.findByText("1–100 of 250 records")
+  list.splice(0, 40)
+  await turn("Next")
+  expect(shown()).toEqual(range(100, 200))
+
+  await turn("Previous")
+  expect(shown()).toEqual(range(40, 140))
+  expect(screen.getByRole("button", { name: "Previous" }).hasAttribute("disabled")).toBe(true)
+})
+
+it("cuts an anchor with many records at the record", async () => {
+  // One file holds records 50 to 249.
+  const records = range(0, 300).map((n) => ({ n, path: n >= 50 && n < 250 ? "src/busy.py" : `src/${n}.py` }))
+  vi.spyOn(registryApi, "anchors").mockImplementation(async (limit, offset) => {
+    const items: AnchorGroup[] = []
+    for (const { n, path } of records.slice(offset, offset + limit)) {
+      if (items.at(-1)?.path === path) items.at(-1)!.objects.push(...group(n).objects)
+      else items.push({ ...group(n), path })
+    }
+    return { items, total: records.length }
+  })
+  render(<RegistryPage />)
+  openTab()
+  await screen.findByText("1–100 of 300 records")
+  records.splice(60, 1)
+  await turn("Next")
+  expect(shown()).toEqual(range(100, 200))
+  expect(screen.getAllByText(/busy\.py/)).toHaveLength(1)
+})
+
+it("knows the last record shown again after its file was renamed", async () => {
+  const list = groups(0, 400).map((g, n) => ({ ...g, anchor_id: `sym-${n}` }))
+  serve(list)
+  render(<RegistryPage />)
+  openTab()
+  await screen.findByText("1–100 of 400 records")
+  list[99] = { ...list[99], path: "src/renamed.py", resolution_status: "renamed" }
+  list.unshift(group(-1))
+  await turn("Next")
+  expect(shown()).toEqual(range(100, 200))
+})
+
+it("stops looking and pages by position when no record it showed is left", async () => {
+  const list = groups(0, 400)
+  const anchors = serve(list)
+  render(<RegistryPage />)
+  openTab()
+  await screen.findByText("1–100 of 400 records")
+  list.splice(0, 400, ...groups(1000, 1400))
+  anchors.mockClear()
+  await turn("Next")
+  expect(shown()).toEqual(range(1100, 1200))
+  expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
+  expect(anchors.mock.calls.every(([limit]) => limit <= 200)).toBe(true)
 })
