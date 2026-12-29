@@ -64,6 +64,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Wide decision searches take the matching words from memory.** On Postgres, reading the
   words of the 1,000 best matches took one index lookup for each decision and query word.
   The copy of the index that counts the matches now gives them. Answers do not change.
+- **A bulk edit slows wide decision searches less.** When more than 500 of the best matches
+  changed since the copy was made, the search reads their words in two reads at the same
+  time instead of one after the other. Answers do not change.
 - **A ticket or plan check uses one prompt and one answer.** It uses investigation
   word matching across the owner’s live corpus per sentence, with length-aware ranking.
   It fits cited decisions, earlier findings, ticket lineage and ranked matches into
