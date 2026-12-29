@@ -117,7 +117,7 @@ def sentences(registry: Any, text: str, access: AccessContext | None) -> list[di
     return list(found.values())
 
 
-def prompt(batch: dict[str, dict]) -> str:
+def prompt(batch: dict[str, dict], instructions: str = INSTRUCTIONS) -> str:
     """The judge prompt for one batch of sentences, keyed by sentence id."""
     shown = {
         key: {
@@ -127,7 +127,7 @@ def prompt(batch: dict[str, dict]) -> str:
         }
         for key, row in batch.items()
     }
-    return INSTRUCTIONS + "\n\n" + json.dumps({"sentences": shown}, ensure_ascii=False)
+    return instructions + "\n\n" + json.dumps({"sentences": shown}, ensure_ascii=False)
 
 
 def verdict(raw: str, batch: dict[str, dict]) -> dict:

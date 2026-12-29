@@ -1242,6 +1242,7 @@ def test_mcp_tools_and_put_decision(mcp_client, reg):
         "set_decision_plain_summary",
         "check_text_decisions",
         "complete_text_decision_check",
+        "read_text_filing_findings",
         "search_decisions",
         "get_live_decisions",
         "get_pair_comparisons",

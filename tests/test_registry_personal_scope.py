@@ -14,6 +14,7 @@ import threading
 import time
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
+from hashlib import sha256
 
 import pytest
 
@@ -185,6 +186,7 @@ READ_POSTS = [("POST", "/api/registry/questions")]
 BY_ID = sorted(key for key in REST_CASES if "{object_id}" in key[1])
 READ_TOOLS = (
     "check_text_decisions",
+    "read_text_filing_findings",
     "search_decisions",
     "get_live_decisions",
     "get_decision_chain",
@@ -630,6 +632,48 @@ def test_a_plan_check_holds_a_plan_against_its_own_authors_personal_decisions_on
     assert oid in {o["id"] for o in reg.text_check_candidates(OWNER, mine())}
     for ctx in (theirs(), rp.reader(), access.DENIED):
         assert oid not in {o["id"] for o in reg.text_check_candidates(OWNER, ctx)}
+
+
+def test_a_finding_against_a_personal_decision_is_read_by_its_owner_only(world):
+    from mira.registry import text_checks
+    from mira.registry.decision_evidence import Evidence
+    from tests import test_single_text_check as single
+
+    reg = world["reg"]
+    text = f"Open the release cycle reports with no {MARK}."
+    ask = {"kind": "ticket", "ticket": "", "text_hash": sha256(text.encode()).hexdigest()}
+    people = {who: Actor("agent", "worker", "model-x", owner=who) for who in (OWNER, OTHER)}
+
+    def check(who: str) -> dict:
+        args = {"session": "sess-9", "text": text, "kind": "ticket"}
+        evidence, ctx = Evidence("sess-9", who, ()), context_for_actor(people[who])
+        return text_checks.submit(reg, args, people[who], evidence, ctx)
+
+    def read(who: str, **more) -> dict:
+        ctx = context_for_actor(people[who])
+        evidence = Evidence("sess-9", who, ())
+        args = {"texts": [ask | more]}
+        return text_checks.filing_findings(reg, args, people[who], evidence, ctx)
+
+    check(OTHER)
+    before = read(OTHER)
+    oid = add_personal(world)
+    page = check(OWNER)
+    assert oid in single.shown(page)["decisions"]
+    done = single.finish(
+        reg,
+        page,
+        clashes={oid},
+        actor=people[OWNER],
+        evidence=Evidence("sess-9", OWNER, ()),
+        access=context_for_actor(people[OWNER]),
+    )
+    assert oid in {hit["decision_id"] for hit in done["decision_check"]["contradictions"]}
+    assert read(OWNER)["found"] == [True]
+    # The other person learns nothing, also with the id of the owner's check.
+    assert read(OTHER) == read(OTHER, job_id=page["id"]) == before
+    assert before["found"] == [False]
+    assert oid not in json.dumps(check(OTHER))
 
 
 def test_a_saved_comparison_with_a_personal_decision_is_private(world):
