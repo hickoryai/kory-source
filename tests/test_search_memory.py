@@ -554,6 +554,35 @@ def test_many_large_decisions_leave_the_room_to_the_others(reg, monkeypatch):
     assert [sorted(part) for part in counted] == [ids[:-1]]
 
 
+def test_the_database_looks_up_each_large_decision_and_stem_once(reg, monkeypatch):
+    """With an EXISTS, PostgreSQL could read all words of the index and join them."""
+    _copy(reg.db)
+    large = "dec_000000000001"
+    counting._change(reg, large, body=" ".join(f"gauge{i}" for i in range(400)))
+    asked = []
+    real = RegistryDB.execute
+
+    def execute(self, sql, params=()):
+        if "starts_with(w.word" in sql:
+            asked.append((sql, params))
+        return real(self, sql, params)
+
+    with reg.db.reader() as reader, reader.transaction(snapshot=True):
+        monkeypatch.setattr(RegistryDB, "execute", execute)
+        # Many words match both stems.
+        assert search_postings._count_large(reader, ["gauge", "gau", "nothing"], [large]) == {
+            large: 2
+        }
+        monkeypatch.undo()
+        # A planner that avoids this kind of join still has no other way.
+        reader.execute("SET LOCAL enable_nestloop = off")
+        [(sql, params)] = asked
+        plan = [line for (line,) in reader.execute("EXPLAIN " + sql, params)]
+    assert any("->  Limit" in line for line in plan)
+    [reads] = [line for line in plan if "Index Cond" in line]
+    assert all(part in reads for part in ("object_id = i.i", "word >= s.a", "word <= s.b"))
+
+
 def test_a_truncate_that_waits_does_not_hold_up_a_side_read(reg, monkeypatch):
     """The search has the lock that the TRUNCATE waits for, and must not wait behind it."""
     _copy(reg.db)

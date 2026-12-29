@@ -448,15 +448,20 @@ def _count_part(db: Any, stems: Sequence[str], ids: Sequence[str], room: _Room) 
 
 
 def _count_large(db: Any, stems: Sequence[str], ids: list[str]) -> dict[str, int]:
-    """The same with one lookup for each decision and stem, whatever words there are."""
+    """The same with one lookup for each decision and stem, whatever words there are.
+
+    ``LIMIT 1`` keeps it so. PostgreSQL may turn an ``EXISTS`` into a join that reads all words.
+    """
     if not ids:
         return {}
     db.check_search_deadline()
     return dict(
         db.execute(
-            "SELECT i, COUNT(*) FROM unnest(?::text[]) i, unnest(?::text[], ?::text[]) s(a, b) "
-            f"WHERE EXISTS (SELECT 1 FROM {WORDS} w WHERE w.object_id = i "  # noqa: S608
-            "AND w.word >= s.a AND w.word <= s.b AND starts_with(w.word, s.a)) GROUP BY i",
+            "SELECT i, COUNT(*) FROM unnest(?::text[]) i "
+            "CROSS JOIN unnest(?::text[], ?::text[]) s(a, b) "
+            f"CROSS JOIN LATERAL (SELECT 1 FROM {WORDS} w WHERE w.object_id = i "  # noqa: S608
+            "AND w.word >= s.a AND w.word <= s.b AND starts_with(w.word, s.a) LIMIT 1) hit "
+            "GROUP BY i",
             (ids, list(stems), [stem + "z" * 48 for stem in stems]),
         )
     )
