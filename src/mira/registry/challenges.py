@@ -12,8 +12,8 @@ the switch is handed to one of that person's live agent sessions as a message. W
 session, or no comparison in ``PAGE_COMPARE_SECONDS``, the switch goes through.
 
 No model runs here. The lookup has a short limit inside the save's own time limit, and
-when it fails or is too slow the save goes on as if nothing had been found. The
-background conflict check still judges that decision.
+when it fails or is too slow the save goes on as if nothing had been found, and so does
+a replacement or a switch. The background conflict check still judges that decision.
 """
 
 from __future__ import annotations
@@ -33,7 +33,12 @@ from typing import Any
 from mira.registry import access as _access
 from mira.registry import area_authors, busy, decision_notices, text_checks, wording
 from mira.registry.access import AccessContext, context_for_actor, context_for_dashboard_user
-from mira.registry.agent_network import AgentNetwork, claimed_owner, get_network
+from mira.registry.agent_network import (
+    AgentNetwork,
+    claimed_owner,
+    get_network,
+    resolve_person,
+)
 from mira.registry.conflicts import judge_statement
 from mira.registry.decision_evidence import (
     Event,
@@ -51,6 +56,7 @@ from mira.registry.model import (
     RegistryError,
 )
 from mira.registry.pair_comparisons import comparison_revision
+from mira.registry.repository_scope import app_db
 from mira.registry.save_budget import SaveBudget, SaveTimedOut, SaveUnconfirmed, emit
 from mira.registry.service import _TOUCH_LIVE, ConfirmedSave, Registry, _wake_recheck
 
@@ -198,8 +204,8 @@ class _Caller:
     person: str
     people: frozenset[str]
     access: AccessContext
-    # A change on the page is compared by one of the person's agent sessions, sent a message.
-    by_message: bool = False
+    # A change on the page is compared by one of this account's agent sessions, sent a message.
+    account: str | None = None
     # A token that may not answer a comparison: its person is asked without one.
     can_compare: bool = True
 
@@ -295,7 +301,7 @@ async def screen_replacement(
         return _Asked(
             new,
             _ties(reader, new, access),
-            _readable_statement(reader, new, people),
+            _readable_statement(reader, new, people) if can_compare else "",
             {"actor": _stored(actor), "person": person, "replace": [new["id"], old["id"]]},
             lambda: {"change": change, "actor": _stored(actor)},
             old=old,
@@ -316,7 +322,7 @@ async def screen_share(
     """
     if scope not in ("repo", "org") or not reg.db.can_write:
         return None
-    account = {key: getattr(user, key, None) for key in ("id", "username", "email")}
+    account = _account(user)
     access = _as_owner(account)
 
     def ask(reader: Registry) -> _Asked | None:
@@ -347,7 +353,7 @@ async def screen_share(
             person=now["scope_owner"],
         )
 
-    caller = _Caller("", "", access.people, access, by_message=True)
+    caller = _Caller("", "", access.people, access, account=account["username"] or "")
     held = await _held_in_time(reg, ask, caller, SaveBudget(), None)
     return held and _on_page(held, scope)
 
@@ -441,7 +447,7 @@ def _hold(
             _settled(reader, waiting)
             or _outdated(reader, waiting, access)
             or _change(waiting).get("scope", scope) != scope
-            or (waiting["state"] == _COMPARE and not caller.can_compare)
+            or (waiting["state"] != _ASK and not caller.can_compare)
         ):
             return _state(reader, waiting, access, bytes_left)
         area = area_authors.find(reader, asked.obj, asked.fields, caller.people, access, asked.old)
@@ -465,11 +471,11 @@ def _hold(
         payload["changes"] = _changes(payload)
         challenge.update(state=_ASK, deadline_at=_now() + ANSWER_SECONDS)
     reply = _state(reg, challenge, access, bytes_left)
-    network = get_network() if caller.by_message else None
+    network = get_network() if caller.account is not None else None
     # A message is sent under the agent network's own lock, which has to be the first one.
     alone = network._locked() if network else reg.db.transaction()
     with reg.db.save_limits(limit), alone:
-        session = _own_session(network, caller.people) if network else None
+        session = _own_session(network, caller.account) if network else None
         if network and session is None:
             return None  # nobody can compare it, so the check does not hold the change
         ended = waiting["id"] if waiting else ""
@@ -477,16 +483,23 @@ def _hold(
         twin = _row(reg, "digest = ?", digest, lock=True) if network else None
         if twin and _change(twin)["scope"] != scope:
             ended = twin["id"]
-        reg.db.execute(
-            "DELETE FROM registry_challenges WHERE digest = ? AND (deadline_at <= ? OR id = ?)",
-            (digest, _now(), ended),
-        )
+        # A comparison that this caller may not answer gives way, also one stored since then.
+        gives_way = "" if caller.can_compare else f" OR state <> '{_ASK}'"
         columns = list(challenge)
-        stored = reg.db.execute_rowcount(
-            f"INSERT INTO registry_challenges ({', '.join(columns)}) "  # noqa: S608
-            f"VALUES ({', '.join('?' for _ in columns)}) ON CONFLICT (digest) DO NOTHING",
-            tuple({**challenge, "payload": json.dumps(payload)}.values()),
-        )
+        stored = 0
+        for _ in range(1 if caller.can_compare else 3):
+            reg.db.execute(
+                "DELETE FROM registry_challenges "  # noqa: S608
+                f"WHERE digest = ? AND (deadline_at <= ? OR id = ?{gives_way})",
+                (digest, _now(), ended),
+            )
+            stored = reg.db.execute_rowcount(
+                f"INSERT INTO registry_challenges ({', '.join(columns)}) "  # noqa: S608
+                f"VALUES ({', '.join('?' for _ in columns)}) ON CONFLICT (digest) DO NOTHING",
+                tuple({**challenge, "payload": json.dumps(payload)}.values()),
+            )
+            if stored:
+                break  # else one was stored between the two: again, unless it is a question
         # A twin that was confirmed during the lookup took the write key as it deleted its
         # question, and this insert waited for that. The save then finds its record.
         saved = bool(stored and key) and reg.write_key_taken(key)
@@ -505,15 +518,22 @@ def _hold(
         first = _row(reader, "digest = ?", digest)
         if first is None or _settled(reader, first) or _outdated(reader, first, access):
             raise _Changed()  # as any unconfirmed question: the save must be sent again
+        if first["state"] != _ASK and not caller.can_compare:
+            raise _Changed()
         return _state(reader, first, access, bytes_left)
 
 
-def _own_session(network: AgentNetwork, people: frozenset[str]) -> dict | None:
-    """The newest live session of this person that can receive a message."""
+def _own_session(network: AgentNetwork, account: str | None) -> dict | None:
+    """The newest live session of this dashboard account that can receive a message.
+
+    Accounts that differ only by case are different people (``resolve_person``).
+    """
+    if not account:
+        return None
     members = network.members()
     for row in network.live_sessions():
         owner = claimed_owner(row, members)
-        if wording.identity(owner) in people and not int(row["listed_only"]):
+        if resolve_person(owner, members) == account and not int(row["listed_only"]):
             return {**row, "owner": owner}
     return None
 
@@ -543,7 +563,16 @@ def _reads(row: dict, caller: Actor) -> AccessContext:
     user = row["payload"].get("user")
     if user is None:
         return context_for_actor(_writer(row, caller))
-    return _as_owner(user)
+    # The account as it is now: one that was removed reads nothing, so it shares nothing.
+    accounts = app_db()
+    now = accounts and next((u for u in accounts.list_users() if u.id == user["id"]), None)
+    if now is None:
+        return _access.DENIED
+    return _as_owner(_account(now))
+
+
+def _account(user: Any) -> dict:
+    return {key: getattr(user, key, None) for key in ("id", "username", "email")}
 
 
 def _as_owner(account: dict) -> AccessContext:

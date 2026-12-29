@@ -15,6 +15,8 @@ import time
 
 import pytest
 
+from mira.dashboard import api as dashboard
+from mira.dashboard.db import AppDatabase
 from mira.registry import Actor, area_authors, challenges
 from mira.registry import access as access_rules
 from tests import registry_policy as rp
@@ -242,6 +244,35 @@ def test_a_scoped_tokens_replacement_is_asked_about_without_a_comparison(
     assert scoped(client, own, rules["stalled"], ALEX)["applied"] is True
 
 
+def test_overlapping_calls_leave_a_scoped_token_a_question_it_can_answer(
+    reg, client, rules, new, monkeypatch
+):
+    """The unrestricted call stores its comparison after the scoped call looked for one."""
+    find, first = area_authors.find, []
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 30)
+
+    def overlapped(*args):
+        if not first:
+            first.append(None)
+            first[0] = supersede(client, new, rules["outage"])
+        return find(*args)
+
+    monkeypatch.setattr(area_authors, "find", overlapped)
+    asked = scoped(client, new, rules["outage"])
+    assert first[0]["challenge"] == "compare" and asked["challenge"] == "ask_person"
+    assert [c["decision_id"] for c in asked["changes"]] == [rules["outage"]]
+    assert held(reg) == 1 and status(reg, rules["outage"]) == "recorded"
+    # And a question that is there already is the one that both get.
+    assert supersede(client, new, rules["outage"])["id"] == asked["id"]
+    assert resolve(client, asked, "supersede")["applied"] is True
+
+
+def test_a_scoped_tokens_question_needs_no_text_to_compare(reg, client, rules, new, monkeypatch):
+    monkeypatch.setattr(challenges, "_readable_statement", lambda *_: 1 / 0)
+    asked = scoped(client, new, rules["outage"])
+    assert asked["challenge"] == "ask_person" and status(reg, rules["outage"]) == "recorded"
+
+
 def test_the_replaced_decisions_files_name_its_owner(reg, client):
     """The new decision names another file, which nobody owns."""
     nobody = Actor("agent", "old-session", "model-x")
@@ -359,7 +390,21 @@ def inbox(client, session: dict, person: str = SAM) -> list[str]:
 
 
 @pytest.fixture
-def mine(reg, client, rules) -> str:
+def accounts(tmp_path, monkeypatch) -> AppDatabase:
+    """The dashboard's accounts. Sam's has the id that the test client signs in with."""
+    db = AppDatabase(f"sqlite:///{tmp_path}/accounts.db", "synthetic-password")
+    for user in db.list_users():
+        db.delete_user(user.id)
+    db._sqlite_conn.execute(
+        "INSERT INTO users (id, username, password_hash) VALUES (1, ?, 'x')", (SAM,)
+    )
+    db._sqlite_conn.commit()
+    monkeypatch.setattr(dashboard, "_app_db", db)
+    return db
+
+
+@pytest.fixture
+def mine(reg, client, rules, accounts) -> str:
     return put(reg, CHANGE, SAM, scope="personal")
 
 
@@ -463,6 +508,58 @@ def test_a_switch_whose_agent_never_answers_is_made(reg, client, rules, mine, mo
     challenges.end_expired(reg)
     assert reg.get(mine)["scope"] == "org" and held(reg) == 0
     assert question(client, mine) is None
+
+
+def test_a_switch_is_not_made_for_an_account_that_was_removed(
+    reg, client, rules, mine, accounts, monkeypatch
+):
+    start(client)
+    page(client, mine, scope="org")
+    accounts.delete_user(1)
+    expire(reg, monkeypatch, challenges.PAGE_COMPARE_SECONDS)
+    assert reg.get(mine)["scope"] == "personal" and held(reg) == 0
+
+
+def test_a_removed_accounts_question_is_not_confirmed_by_its_agent(
+    reg, client, rules, mine, accounts
+):
+    asked = compared(client, mine, narrowed(rules))
+    accounts.delete_user(1)
+    before = tables(reg)
+    resolve(client, asked, "supersede", ok=False)
+    assert tables(reg) == before and reg.get(mine)["scope"] == "personal"
+
+
+def test_a_failed_look_at_the_accounts_leaves_the_switch_for_the_next_pass(
+    reg, client, rules, mine, accounts, monkeypatch
+):
+    start(client)
+    page(client, mine, scope="org")
+    with monkeypatch.context() as patch:
+        patch.setattr(accounts, "list_users", lambda: 1 / 0)
+        expire(reg, patch, challenges.PAGE_COMPARE_SECONDS)
+        assert reg.get(mine)["scope"] == "personal" and held(reg) == 1
+    expire(reg, monkeypatch, challenges.PAGE_COMPARE_SECONDS)
+    assert reg.get(mine)["scope"] == "org" and held(reg) == 0
+
+
+def test_a_switch_is_handed_to_no_account_that_differs_only_by_case(
+    reg, client, rules, mine, accounts
+):
+    other = SAM.capitalize()
+    accounts.create_user(other, "synthetic-password")
+    own, others = start(client), start(client, other)  # the other one is newer
+    shown = page(client, mine, scope="repo")["held"]
+    assert inbox(client, others, other) == []
+    [message] = inbox(client, own)
+    assert shown["id"] in message
+
+
+def test_a_session_signed_in_another_case_is_still_the_accounts_own(reg, client, rules, mine):
+    session = start(client, SAM.capitalize())
+    shown = page(client, mine, scope="repo")["held"]
+    [message] = inbox(client, session, SAM.capitalize())
+    assert shown["id"] in message
 
 
 def test_keep_still_counts_until_a_late_switch_is_made(reg, client, rules, mine, monkeypatch):

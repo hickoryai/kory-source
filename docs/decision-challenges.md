@@ -62,7 +62,8 @@ itself is no part of its area, so it makes nobody an author.
 the agent has answered, always one of the `changes` with `reverses`, whatever it found. So
 the person is asked also when the agent reports that the comparison failed. A
 repository-scoped token may not answer a comparison, so its call goes straight to the
-question, which then names only the decision to be replaced.
+question, which then names only the decision to be replaced. A comparison of the same
+replacement that waits for an unrestricted token gives way to that question.
 Decisions that the person already answered about are not compared again. `supersede` makes
 the replacement, `keep` leaves both decisions as they are. A call that is refused, such as
 one for an unknown id, is refused at once. Nothing is asked when either decision is
@@ -73,7 +74,8 @@ A session's quoted owner words do not skip the question, as for a save.
 decision's own person. An admin who corrects someone else's scope is not asked.
 
 1. The page has no agent, and no model runs on the server. So Kory Source sends an agent
-   message to that person's newest live session. It holds the `chl_` id and no text.
+   message to the newest live session of that dashboard account. It holds the `chl_` id and
+   no text. Accounts that differ only by case count as different people.
 2. That agent answers the comparison through `complete_text_decision_check`. Any agent of
    the same person may. If no decision is changed, the last answer shares the decision.
 3. Otherwise the page shows the `changes`, and the person answers there or through their
@@ -82,7 +84,8 @@ decision's own person. An admin who corrects someone else's scope is not asked.
 The check does not hold the switch when it cannot run: with no live session that can
 receive messages, the decision is shared at once. When no agent answers within 5 minutes of
 the switch or of its last answer, the agent clean-up job shares it. A question that the
-person does not answer in 7 days is deleted, and the decision stays Personal.
+person does not answer in 7 days is deleted, and the decision stays Personal. So does the
+decision of an account that is removed while its switch waits.
 
 `GET /api/registry/objects/{id}/scope-question` gives the owner the state of a waiting
 switch, and `POST` answers it with the question's `id` and a `choice`. To everybody else
