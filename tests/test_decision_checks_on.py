@@ -219,10 +219,11 @@ async def test_an_answered_conflict_that_still_holds_says_so(reg):  # noqa: F811
 
     async def check():
         job = start(reg)
-        [item] = job["pending_work"]
-        verdicts = dict.fromkeys(prompt(item)["decisions"], {**reverse(), "screening": ACCESS_RULE})
-        done = complete(reg, job, [respond(item, verdicts)])
-        [found] = done["decision_check"]["contradictions"]
+        for item in job["pending_work"]:  # None the second time: the answer is kept.
+            clash = {**reverse(), "screening": ACCESS_RULE}
+            verdicts = dict.fromkeys(prompt(item)["decisions"], clash)
+            job = complete(reg, job, [respond(item, verdicts)])
+        [found] = job["decision_check"]["contradictions"]
         return found
 
     first = await check()

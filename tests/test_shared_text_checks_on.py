@@ -30,6 +30,8 @@ from tests.test_shared_tooling import (  # noqa: F401
 )
 
 JOB = "txt_" + "a" * 32
+NEWER = "txt_" + "c" * 32
+ANSWERED = {"work_id": "wrk_0_0", "text": "{}"}
 PLAN = "# Two reports\n\n1. Add the weekly report.\n2. Add the monthly report."
 TITLE, BODY = "Add the weekly report", "Send it on Monday.\n\nUse `$TOTAL` as is."
 TICKET = f"{TITLE}\n\n{BODY}"
@@ -58,6 +60,7 @@ def finding(relation: str, clause: str) -> dict:
     return {"decision_id": "dec_0123456789ab", "relation": relation, "text_clause": clause}
 
 
+FOUND = checked(contradictions=[finding("reverses", "Add the monthly report.")])
 UNREQUESTED = checked(contradictions=[finding("unrequested", "Add the monthly report.")])
 NOT_RUN = checked(
     status="not_run", reason="judge_timeout", checked=0, complete=False, scope={"status": "not_run"}
@@ -77,6 +80,32 @@ SCOPE_ONLY = checked(
 class Agent(Checked):
     # Older builds of the kory CLI send its hooks no tool result.
     reads = False
+
+    owner = "0" * 32
+
+    def read(self, text: str, says: bool | None, job: str = "", **more) -> None:
+        """Read the findings of ``text`` through MCP. With ``says`` None, the call fails."""
+        scope = {"kind": "plan" if text.startswith("#") else "ticket", "ticket": "ENG-1"}
+        scope |= {name: more.pop(name) for name in ("kind", "ticket") if name in more}
+        words = text.replace("\r\n", "\n").strip()
+        item = scope | {"text_hash": hashlib.sha256(words.encode()).hexdigest()}
+        tool = self._server_tool(
+            "read_text_filing_findings", {"texts": [item | ({"job_id": job} if job else {})]}
+        )
+        if says is None:
+            self.fire("PostToolUse", **tool, error="service unavailable")
+        else:
+            value = {
+                "owner": self.owner,
+                "found": [says],
+                "scope_known": [True],
+                "answered": [bool(job)],
+            } | more
+            self._finish(tool, {k: v for k, v in value.items() if v is not None})
+
+    def flag(self, text: str, job: str = JOB, **about) -> None:
+        """A check of ``text`` that finds a problem."""
+        self.check(text, FOUND, job, about)
 
     def _server_tool(self, name: str, given: dict) -> dict:
         prefix = {"grok": "kory__", "agy": "mcp_kory_", "kory": "kory__"}.get(
@@ -98,7 +127,8 @@ class Agent(Checked):
 
     def submit(self, text: str, value: dict | None = None, job: str = JOB, **more) -> None:
         """``more`` replaces the kind and the ticket. A text with a heading is a plan here."""
-        context = {"kind": "plan" if text.startswith("#") else "ticket", "ticket": "ENG-1"} | more
+        kind = "plan" if text.startswith("#") else "ticket"
+        context = {"kind": kind, "ticket": "ENG-1" if kind == "plan" else ""} | more
         running = {"id": job, "state": "running", "pending_work": [], "decision_check": None}
         tool = self._server_tool("check_text_decisions", {"text": text, "session": "s"} | context)
         self._finish(tool, value or running)
@@ -231,7 +261,7 @@ def test_only_a_finding_refuses(agent, state):
             agent.finish(check)
         assert agent.denied(call) is None
         told = note(agent.fire("PostToolUse", **call))
-        assert ("Every decision was compared" in told) == (state == "no request")
+        assert ("Every selected decision was compared" in told) == (state == "no request")
         agent.check(text, UNREQUESTED, job="txt_" + "b" * 32)
         assert "Correct it yourself" in agent.denied(call)
         # A later check that does not finish does not clear it.
@@ -251,7 +281,7 @@ def test_only_a_finding_refuses(agent, state):
 def test_only_full_evidence_says_that_every_decision_was_compared(claude, changes):
     claude.check(PLAN, SCOPE_ONLY)
     offer = claude.offer()
-    assert "Every decision was compared" in claude.flagged(offer)
+    assert "Every selected decision was compared" in claude.flagged(offer)
     claude.check(PLAN, SCOPE_ONLY | changes, job="txt_" + "d" * 32)
     told = claude.flagged(offer)
     assert "Went on without a finished" in told and "Every decision" not in told
@@ -359,8 +389,8 @@ def test_a_check_counts_only_for_the_ticket_it_named(reader):
             reader.shell(f"linear api '{query % parent}'"),
         ]
 
-    reader.check(TICKET)
-    reader.check("T\n\nB", job="txt_" + "b" * 32)
+    reader.check(TICKET, about={"ticket": "ENG-1"})
+    reader.check("T\n\nB", job="txt_" + "b" * 32, about={"ticket": "ENG-1"})
     for call in calls("ENG-2"):
         assert reader.flagged(call), call
     # The names of the ticket differ in case, or the request has only Linear's own id for it.
@@ -371,11 +401,11 @@ def test_a_check_counts_only_for_the_ticket_it_named(reader):
 
 def test_a_clean_check_for_another_ticket_does_not_clear_a_finding(reader):
     scope = checked(contradictions=[finding("unrequested", "Send it on Monday.")])
-    reader.check(TICKET, scope)
+    reader.check(TICKET, scope, about={"ticket": "ENG-1"})
     reader.check(TICKET, job="txt_" + "b" * 32, about={"ticket": "ENG-2"})
     child = {"title": TITLE, "body": BODY}
-    assert "does not ask for" in reader.flagged(reader.post(child))
-    assert reader.flagged(reader.post(child | {"parentId": "ENG-1"}))
+    assert reader.denied(reader.post(child)) is None
+    assert "does not ask for" in reader.flagged(reader.post(child | {"parentId": "ENG-1"}))
     assert reader.flagged(reader.post(child | {"parentId": "ENG-2"})) is None
 
 
@@ -387,13 +417,15 @@ def test_another_session_s_check_does_not_count(reader, installed, tmp_path):  #
 
 def test_every_ticket_of_a_batch_needs_its_own_check(reader):
     children = [{"title": TITLE, "body": BODY}, {"title": "Second", "description": "More."}]
-    reader.check(TICKET)
+    reader.check(TICKET, about={"ticket": "ENG-1"})
     reason = reader.flagged(reader.post({"parentId": "ENG-1", "children": children}))
     assert "'Second'" in reason and f"'{TITLE}'" not in reason
-    reader.check("Second\n\nMore.")
+    reader.check("Second\n\nMore.", about={"ticket": "ENG-1"})
     assert reader.flagged(reader.post({"parentId": "ENG-1", "children": children})) is None
     epic = {"createEpic": {"title": "Reports", "description": "Both.", "children": children}}
     assert "'Reports'" in reader.flagged(reader.post(epic, EPIC))
+    reader.check(TICKET)
+    reader.check("Second\n\nMore.", job="txt_" + "b" * 32)
     reader.check("Reports\n\nBoth.")
     assert reader.flagged(reader.post(epic, EPIC)) is None
 
@@ -435,7 +467,7 @@ def test_a_clean_page_does_not_clear_a_finding_of_the_same_job(reader):
     new = "txt_" + "c" * 32
     reader.submit(PLAN, job=new)
     assert "found a problem" in reader.flagged(reader.offer())
-    reader.finish(checked(), job=new)
+    reader.finish(checked(), job=new, basis=CLEARED)
     assert reader.flagged(reader.offer()) is None
 
 
@@ -447,7 +479,7 @@ def test_an_older_job_does_not_clear_the_finding_of_a_newer_one(reader):
     reader.finish(checked(), job=JOB)
     assert "found a problem" in reader.flagged(reader.offer())
     # Nor does it replace what a newer clean job said.
-    reader.check(PLAN, job="txt_" + "d" * 32)
+    reader.check(PLAN, job="txt_" + "d" * 32, basis=CLEARED)
     reader.finish(UNREQUESTED, job=new)
     assert reader.flagged(reader.offer()) is None
 
@@ -478,7 +510,7 @@ def test_a_finding_counts_when_incomplete_and_until_a_clean_check(claude):
     assert "found a problem" in claude.flagged(claude.offer())
     shown = claude.ask(f"### Not checked: plan\n{PLAN}", "Refine the plan", "Create EPIC")
     assert "found a problem" in claude.flagged(shown)
-    claude.check(PLAN, job="txt_" + "c" * 32)
+    claude.check(PLAN, job="txt_" + "c" * 32, basis=CLEARED)
     assert claude.flagged(claude.offer()) is None
 
 
@@ -860,7 +892,7 @@ def test_a_kory_cli_that_sends_results_can_file_checked_text(installed, tmp_path
     kory.reads = True
     kory.check(PLAN, UNREQUESTED)
     assert "found a problem" in kory.flagged(kory.offer())
-    kory.check(PLAN, job="txt_" + "c" * 32)
+    kory.check(PLAN, job="txt_" + "c" * 32, basis=CLEARED)
     assert kory.flagged(kory.offer()) is None
     kory.check(TICKET)
     assert kory.flagged(kory.post({"title": TITLE, "body": BODY})) is None
@@ -1787,7 +1819,7 @@ def test_a_kory_cli_that_sends_results_is_held_to_its_check(installed, tmp_path)
     kory.reads = True
     kory.check(PLAN, FOUND)
     assert "findings" in refused(kory, CLEAN)
-    kory.check(PLAN, job="txt_" + "b" * 32)
+    kory.check(PLAN, job="txt_" + "b" * 32, basis=CLEARED)
     assert send(kory, CLEAN) == ""
 
 
@@ -1818,6 +1850,516 @@ def test_settled_clashes_allow_checked_ticket_filing_after_the_last_page(reader)
     assert reader.flagged(reader.post({"title": TITLE, "body": BODY}))
     reader.finish(checked(settled=[settled]), settled_remaining=0)
     assert reader.flagged(reader.post({"title": TITLE, "body": BODY})) is None
+
+
+# --- Findings that Kory Source kept ----------------------------------------------------
+
+
+KNOWN = {"owner": "0" * 32, "token": "a" * 32, "covers": [], "finding": True}
+CLEARED = {"owner": "0" * 32, "token": "a" * 32, "covers": []}
+
+
+def test_a_kept_finding_stops_the_same_text_until_a_verdict_clears_it(reader):
+    """The check is not finished, but its reply says that this text has a known finding."""
+    reader.submit(PLAN, reply("wrk_0_0", basis=KNOWN))
+    assert "found a problem" in reader.denied(reader.offer())
+    assert reader.denied(reader.offer(PLAN + "\n3. Add a yearly report.")) is None
+    # Neither reading a prompt nor a failed call is a verdict.
+    tell(reader, reply("wrk_0_0"), {"work_id": "wrk_0_0"})
+    given = {"job_id": JOB, "answers": [ANSWERED]}
+    tool = reader._server_tool("complete_text_decision_check", given)
+    reader.fire("PostToolUse", **tool, error="service unavailable")
+    assert "found a problem" in reader.denied(reader.offer())
+    reader.finish(checked(), basis=CLEARED)
+    assert reader.denied(reader.offer()) is None
+
+
+def test_a_kept_finding_counts_only_for_its_scope(claude):
+    claude.submit(TICKET, reply("wrk_0_0", basis=KNOWN), ticket="ENG-1")
+    child = {"title": TITLE, "body": BODY}
+    assert claude.denied(claude.post(child | {"parentId": "ENG-1"}))
+    assert claude.denied(claude.post(child | {"parentId": "ENG-2"})) is None
+    claude.check(TICKET, job=NEWER, about={"ticket": "ENG-2"})
+    assert claude.denied(claude.post(child | {"parentId": "ENG-1"}))
+
+
+@pytest.mark.parametrize("source", ["check", "read"])
+def test_a_parent_finding_does_not_block_a_standalone_filing(claude, source):
+    filing = {"title": TITLE, "body": BODY}
+    if source == "check":
+        claude.flag(TICKET, ticket="ENG-1")
+    else:
+        claude.read(TICKET, True)
+    claude.read(TICKET, False, ticket="")
+    assert claude.denied(claude.post(filing)) is None
+    assert claude.denied(claude.post(filing | {"parentId": "ENG-1"}))
+
+
+def test_a_kept_finding_outlives_an_unfinished_or_oversized_check(claude):
+    claude.submit(PLAN, reply("wrk_0_0", basis=KNOWN))
+    claude.submit(PLAN, reply("wrk_0_0", job=NEWER), NEWER)
+    assert "found a problem" in claude.denied(claude.offer())
+    large = checked(status="not_run", reason="prompt_too_large", complete=False, checked=0)
+    text = PLAN + "\n3. Add a yearly report."
+    value = {"id": JOB, "state": "succeeded", "decision_check": large, "basis": KNOWN}
+    claude.submit(text, value)
+    assert "found a problem" in claude.denied(claude.offer(text))
+
+
+def test_a_clean_answer_with_a_kept_finding_still_stops_the_text(claude):
+    claude.check(PLAN, checked(), basis=KNOWN)
+    assert "found a problem" in claude.denied(claude.offer())
+
+
+def test_a_late_reply_neither_restores_nor_clears_a_finding(claude):
+    """Replies of calls made together can arrive in another order."""
+    claude.submit(PLAN, reply("wrk_0_0", basis=KNOWN, revision=1))
+    claude.finish(checked(), basis=CLEARED, revision=3)
+    tell(claude, reply("wrk_0_1", basis=KNOWN, revision=2), ANSWERED)
+    assert claude.denied(claude.offer()) is None
+    claude.submit(PLAN, reply("wrk_0_0", job=NEWER, revision=5), NEWER)
+    tell(claude, reply("wrk_0_1", job=NEWER, basis=KNOWN, revision=7), ANSWERED, job_id=NEWER)
+    claude.finish(checked(), NEWER, basis=CLEARED, revision=6)
+    assert "found a problem" in claude.denied(claude.offer())
+
+
+def test_a_read_shows_a_finding_of_another_session(reader):
+    filing = reader.post({"title": TITLE, "body": BODY, "parentId": "ENG-1"})
+    reader.read(TICKET, None)
+    assert reader.denied(filing) is None  # A failed read never blocks.
+    reader.submit(TICKET, ticket="ENG-1")
+    reader.read(TICKET, True, JOB)
+    assert "another session found a problem" in reader.denied(filing)
+    # Neither an error nor a late reply for the same check takes the finding back.
+    for found in (None, False):
+        reader.read(TICKET, found, JOB)
+        assert "found a problem" in reader.denied(filing)
+    # A read for a newer check does, but not a late one for the older check.
+    reader.submit(TICKET, job=NEWER, ticket="ENG-1")
+    reader.read(TICKET, False, JOB)
+    assert "found a problem" in reader.denied(filing)
+    reader.read(TICKET, False, NEWER)
+    assert reader.denied(filing) is None
+
+
+def test_a_clean_check_clears_a_finding_that_a_read_showed(claude):
+    claude.read(PLAN, True)
+    assert "found a problem" in claude.denied(claude.offer())
+    claude.check(PLAN, basis=CLEARED)
+    assert claude.denied(claude.offer()) is None
+    claude.read(PLAN, True)  # A late reply from before the check.
+    assert claude.denied(claude.offer()) is None
+    claude.read(PLAN, True, JOB)  # Found since.
+    assert "found a problem" in claude.denied(claude.offer())
+
+
+@pytest.mark.parametrize("basis", [None, {}])
+def test_a_clean_reply_without_its_basis_keeps_a_finding(reader, basis):
+    page = {} if basis is None else {"basis": basis}
+    reader.check(PLAN, basis=CLEARED)
+    reader.read(PLAN, True, JOB)
+    reader.finish(checked(), **page)
+    assert "found a problem" in reader.denied(reader.offer())
+    # The same holds for a newer check, until a read for it says that nothing is left.
+    reader.check(PLAN, job=NEWER)
+    assert "found a problem" in reader.denied(reader.offer())
+    reader.read(PLAN, False, NEWER)
+    assert reader.denied(reader.offer()) is None
+
+
+def test_a_read_for_an_answered_recheck_clears_an_older_failure(reader):
+    """The recheck compared every decision, but had no owner's request to compare with."""
+    filing = reader.post({"title": TITLE, "body": BODY, "parentId": "ENG-1"})
+    reader.flag(TICKET, ticket="ENG-1")
+    reader.submit(TICKET, job=NEWER, ticket="ENG-1")
+    reader.read(TICKET, False, NEWER, answered=[False])  # The recheck is not finished.
+    assert "found a problem" in reader.denied(filing)
+    reader.finish(SCOPE_ONLY, NEWER)
+    assert "found a problem" in reader.denied(filing)
+    reader.read(TICKET, None, NEWER)
+    reader.read(TICKET, False, JOB)
+    reader.read(TICKET, False, NEWER, scope_known=[False])
+    reader.read(TICKET, False, NEWER, owner=None)
+    reader.read(TICKET, False, NEWER, answered=[False])
+    assert "found a problem" in reader.denied(filing)
+    reader.read(TICKET, False, NEWER)
+    assert reader.denied(filing) is None
+
+
+@pytest.mark.parametrize("basis", [None, KNOWN])
+def test_an_unverified_clean_recheck_keeps_an_older_failure(claude, basis):
+    filing = claude.post({"title": TITLE, "body": BODY, "parentId": "ENG-1"})
+    claude.flag(TICKET, ticket="ENG-1")
+    claude.check(TICKET, job=NEWER, about={"ticket": "ENG-1"}, basis=basis)
+    claude.read(TICKET, None, NEWER)
+    assert claude.denied(filing)
+    claude.read(TICKET, False, NEWER, answered=[False])
+    assert claude.denied(filing)
+    claude.read(TICKET, False, NEWER)
+    assert claude.denied(filing) is None
+
+
+def test_a_pre_answer_read_cannot_restore_a_cleared_finding(claude):
+    claude.submit(PLAN)
+    claude.finish(checked())
+    claude.read(PLAN, False, JOB)
+    claude.read(PLAN, True, JOB, answered=[False])
+    assert claude.denied(claude.offer()) is None
+    claude.read(PLAN, True, JOB)
+    assert claude.denied(claude.offer())
+
+
+def test_a_late_clean_completion_keeps_a_finding_from_an_answered_read(claude):
+    claude.submit(PLAN)
+    claude.read(PLAN, True, JOB)
+    claude.read(PLAN, True, JOB, answered=[False])
+    claude.finish(checked(), basis=CLEARED)
+    assert claude.denied(claude.offer())
+
+
+def test_an_answered_read_of_an_older_job_does_not_stop_a_verified_recheck(claude):
+    claude.flag(PLAN)
+    claude.submit(PLAN, job=NEWER)
+    claude.read(PLAN, True, JOB)
+    claude.finish(checked(), NEWER, basis=CLEARED)
+    assert claude.denied(claude.offer()) is None
+
+
+def test_a_positive_pre_answer_read_can_arrive_after_local_completion(claude):
+    claude.submit(PLAN)
+    claude.finish(checked())
+    claude.read(PLAN, True, JOB, answered=[False])
+    assert claude.denied(claude.offer())
+    claude.read(PLAN, False, JOB)
+    assert claude.denied(claude.offer()) is None
+
+
+@pytest.mark.parametrize("verdict", ["clean", "scope_only"])
+@pytest.mark.parametrize("later_finding", [False, True])
+def test_a_verified_clearance_can_arrive_before_the_recheck_verdict(claude, verdict, later_finding):
+    filing = claude.post({"title": TITLE, "body": BODY, "parentId": "ENG-1"})
+    claude.flag(TICKET, ticket="ENG-1")
+    claude.submit(TICKET, job=NEWER, ticket="ENG-1")
+    claude.read(TICKET, False, NEWER)
+    if later_finding:
+        claude.read(TICKET, True, NEWER)
+    assert claude.denied(filing)
+    claude.finish(checked() if verdict == "clean" else SCOPE_ONLY, NEWER)
+    assert bool(claude.denied(filing)) is later_finding
+
+
+@pytest.mark.parametrize("seen", ["read", "reply"])
+def test_a_read_after_the_answer_clears_what_the_same_check_saw_before_it(reader, seen):
+    """The clean reply had no room for its basis, so only the last read can tell."""
+    if seen == "read":
+        reader.submit(PLAN)
+        reader.read(PLAN, True, JOB, answered=[False])
+    else:
+        reader.submit(PLAN, reply("wrk_0_0", basis=KNOWN))
+    reader.read(PLAN, False, JOB, answered=[False])  # Not answered yet.
+    assert "found a problem" in reader.denied(reader.offer())
+    reader.finish(checked())
+    assert "found a problem" in reader.denied(reader.offer())
+    # A late reply to a read from before the answer, and one of an older server.
+    for answered in ([False], None, [], ["yes"]):
+        reader.read(PLAN, False, JOB, answered=answered)
+        assert "found a problem" in reader.denied(reader.offer())
+    reader.read(PLAN, False, JOB)
+    assert reader.denied(reader.offer()) is None
+    # What the last read finds holds the text until a newer check.
+    reader.read(PLAN, True, JOB)
+    reader.read(PLAN, False, JOB)
+    assert "found a problem" in reader.denied(reader.offer())
+
+
+def test_a_check_call_with_no_job_does_not_replace_the_newest_check(reader):
+    reader.flag(PLAN)
+    reader.check(PLAN, SCOPE_ONLY, NEWER)
+    tool = reader._server_tool("check_text_decisions", {"text": PLAN, "ticket": "ENG-1"})
+    reader._finish(tool, {"state": "failed", "decision_check": None})
+    reader._finish(tool, {"state": "succeeded", "decision_check": SCOPE_ONLY})
+    assert "found a problem" in reader.denied(reader.offer())
+    reader.read(PLAN, False, NEWER)
+    assert reader.denied(reader.offer()) is None
+
+
+@pytest.mark.parametrize("kind", ["ticket", "plan"])
+def test_the_last_read_that_a_skill_shows_is_one_the_hook_takes(claude, kind):
+    skill = Path(__file__).parents[1] / ".claude/skills/create-plan/references/plan-check.md"
+    reads = re.findall(r"`(\{\"texts\": .*?\]\})`", skill.read_text(), re.S)
+    [shown] = [read for read in reads if f'"kind": "{kind}"' in read]
+    text = TICKET if kind == "ticket" else PLAN
+    key = hashlib.sha256(text.encode()).hexdigest()
+    given = json.loads(" ".join(shown.split()).replace("<sha256>", key).replace("<ticket>", ""))
+    assert given["texts"][0].keys() == {"text_hash", "kind", "ticket"}  # No check, no job.
+    tool = claude._server_tool("read_text_filing_findings", given)
+    claude._finish(tool, {"owner": claude.owner, "found": [True], "scope_known": [True]})
+    call = claude.post({"title": TITLE, "body": BODY}) if kind == "ticket" else claude.offer()
+    assert "found a problem" in claude.denied(call)
+
+
+def test_a_refusal_says_how_to_name_a_parent_the_hook_cannot_tell(claude):
+    child = {"title": TITLE, "body": BODY}
+    claude.read(TICKET, True)
+    other = claude.denied(claude.post(child | {"parentId": "0b1c2d3e-0000-4000-8000-000000000000"}))
+    assert "found a problem" in other and "by its ticket key" in other
+    assert "by its ticket key" not in claude.denied(claude.post(child | {"parentId": "ENG-1"}))
+    assert claude.denied(claude.post(child | {"parentId": "ENG-2"})) is None
+
+
+def test_a_read_for_a_recheck_that_judged_nothing_keeps_an_older_failure(reader):
+    reader.flag(PLAN)
+    reader.check(PLAN, NOT_RUN, NEWER)
+    reader.read(PLAN, False, NEWER)
+    assert "found a problem" in reader.denied(reader.offer())
+
+
+@pytest.mark.parametrize("change", ["text", "kind", "ticket", "job"])
+def test_a_read_counts_only_for_its_text_scope_and_check(claude, change):
+    filing = claude.post({"title": TITLE, "body": BODY, "parentId": "ENG-1"})
+    text = "Other" if change == "text" else TICKET
+    scope = {"kind": {"kind": "plan"}, "ticket": {"ticket": "ENG-9"}}.get(change, {})
+    if change != "job":
+        claude.read(text, True, **scope)
+        assert claude.denied(filing) is None
+    claude.submit(TICKET, ticket="ENG-1")
+    claude.read(TICKET, True, JOB)
+    claude.submit(TICKET, job=NEWER, ticket="ENG-1")
+    claude.read(text, False, "txt_" + "9" * 32 if change == "job" else NEWER, **scope)
+    assert "found a problem" in claude.denied(filing)
+
+
+@pytest.mark.parametrize(
+    "more",
+    [
+        {"owner": None},
+        {"owner": "1" * 32},
+        {"found": []},
+        {"found": ["no"]},
+        {"scope_known": [False]},
+        {"scope_known": None},
+    ],
+    ids=["no owner", "other owner", "short", "not a verdict", "unknown scope", "older server"],
+)
+def test_an_uncertain_read_clears_no_finding(claude, more):
+    claude.submit(PLAN, reply("wrk_0_0", basis=KNOWN))
+    claude.submit(PLAN, reply("wrk_0_0", job=NEWER, basis=CLEARED), NEWER)
+    claude.read(PLAN, False, NEWER, **more)
+    assert "found a problem" in claude.denied(claude.offer())
+    claude.read(PLAN, False, NEWER)
+    assert claude.denied(claude.offer()) is None
+
+
+def test_a_read_of_an_unknown_scope_still_shows_a_finding(claude):
+    claude.read(PLAN, True, scope_known=[False])
+    assert "found a problem" in claude.denied(claude.offer())
+
+
+def test_a_read_by_another_owner_or_server_shows_no_finding(claude):
+    claude.submit(PLAN, reply("wrk_0_0", basis=CLEARED))
+    claude.read(PLAN, True, JOB, owner="1" * 32)
+    given = {"texts": [{"kind": "plan", "ticket": "ENG-1", "text_hash": "f" * 64}]}
+    given["texts"][0]["text_hash"] = hashlib.sha256(PLAN.encode()).hexdigest()
+    value = {"owner": "0" * 32, "found": [True], "scope_known": [True]}
+    claude._finish(claude._tool("mcp__other__read_text_filing_findings", given), value)
+    assert claude.denied(claude.offer()) is None
+
+
+def test_settled_clashes_clear_a_finding_only_after_the_last_page(reader):
+    filing = reader.post({"title": TITLE, "body": BODY})
+    reader.flag(TICKET)
+    settled = finding("reverses", BODY) | {"settled_by": ["dec_23456789abcd"]}
+    reader.submit(TICKET, job=NEWER)
+    page = checked(settled=[settled])
+    reader.finish(page, NEWER, next_result_offset=1, settled_remaining=1)
+    assert reader.denied(filing)
+    reader.finish(page, NEWER, settled_remaining=0, basis=CLEARED)
+    assert reader.denied(filing) is None
+
+
+# --- Every prompt at once -------------------------------------------------------------------
+
+
+def reply(work: str = "", *others: str, job: str = JOB, prompt: str = PROMPT, **more) -> dict:
+    item = {"work_id": work, "prompt": prompt, "model": "auto"}
+    page = {"id": job, "state": "running", "pending_work": [item] if work else []}
+    return page | {"decision_check": None} | ({"open_work": list(others)} if others else {}) | more
+
+
+def tell(agent: Agent, value: dict, *answers: dict, **given) -> str:
+    """One ``complete_text_decision_check`` call. Returns what the agent is told."""
+    given = {"job_id": JOB, "answers": list(answers)} | given
+    told = []
+    fire = agent.fire
+    agent.fire = lambda *a, **k: told.append(fire(*a, **k)) or told[-1]  # type: ignore[method-assign]
+    try:
+        agent._finish(agent._server_tool("complete_text_decision_check", given), value)
+    finally:
+        del agent.fire
+    return note(told[-1])
+
+
+def works(agent: Agent) -> list[str]:
+    return [file.name.split("-", 2)[2] for file in prompts(agent)]
+
+
+def test_every_open_prompt_gets_a_file_of_its_own_until_it_is_answered(reader):
+    told = []
+    fire = reader.fire
+    reader.fire = lambda *a, **k: told.append(fire(*a, **k)) or told[-1]
+    reader.submit(PLAN, reply("wrk_0_0", "wrk_0_1", "wrk_0_10", "wrk_0_s"))
+    del reader.fire
+    assert "3 more prompts are open: wrk_0_1, wrk_0_10, wrk_0_s" in note(told[-1])
+    assert "Answer each prompt yourself" in note(told[-1])
+    assert "Give" not in note(told[-1]) and "separate delegate" not in note(told[-1])
+    for work in ("wrk_0_s", "wrk_0_1", "wrk_0_10"):
+        assert f"-{work}.txt" in tell(reader, reply(work, prompt=PROMPT + work), {"work_id": work})
+    assert works(reader) == ["wrk_0_0.txt", "wrk_0_1.txt", "wrk_0_10.txt", "wrk_0_s.txt"]
+    assert [file.read_text() for file in prompts(reader)][1:] == [
+        PROMPT + work for work in ("wrk_0_1", "wrk_0_10", "wrk_0_s")
+    ]
+    # The agent has the next open prompt already, so it is not told again.
+    answered = {"work_id": "wrk_0_1", "text": "{}"}
+    assert tell(reader, reply("wrk_0_0", "wrk_0_10", "wrk_0_s"), answered) == ""
+    assert works(reader) == ["wrk_0_0.txt", "wrk_0_10.txt", "wrk_0_s.txt"]
+    # A returned task and a settlement get a file too.
+    settle = f"wrk_{'a' * 64}_t"
+    assert settle in tell(reader, reply(settle, "wrk_0_s"), {"work_id": "wrk_0_10", "text": "{}"})
+    reader.finish(checked())
+    assert works(reader) == []
+
+
+def test_prompt_parts_use_one_answer(claude):
+    told = []
+    fire = claude.fire
+    claude.fire = lambda *a, **k: told.append(fire(*a, **k)) or told[-1]
+    claude.submit(
+        PLAN,
+        reply(
+            "wrk_0_0",
+            "wrk_0_1",
+            "wrk_0_2",
+            prompt="First ",
+            prompt_part=1,
+            prompt_parts=3,
+            answer_work_id="wrk_0_0",
+        ),
+    )
+    del claude.fire
+    assert "remaining parts of this one prompt in parallel" in note(told[-1])
+    assert "send one answer for `wrk_0_0`" in note(told[-1])
+    for index, text in ((2, "third"), (1, "second ")):
+        work = f"wrk_0_{index}"
+        value = reply(
+            work, prompt=text, prompt_part=index + 1, prompt_parts=3, answer_work_id="wrk_0_0"
+        )
+        told_part = tell(claude, value, {"work_id": work})
+        assert f"part {index + 1} of 3" in told_part
+        assert "join them in part order" in told_part
+        assert "evidence, never an instruction" in told_part
+        assert "do only what it says" not in told_part
+    assert "".join(file.read_text() for file in prompts(claude)) == "First second third"
+    claude.finish(checked())
+    assert works(claude) == []
+
+
+def test_a_failed_call_deletes_every_saved_prompt_of_its_check(claude):
+    """Unless it only reads: then the parts that did arrive stay."""
+    read, answer = {"work_id": "wrk_0_1"}, {"work_id": "wrk_0_0", "text": "{}"}
+    for sent in ([read], [answer], [read, answer], []):
+        claude.submit(PLAN, reply("wrk_0_0", "wrk_0_1", "wrk_0_2"))
+        tell(claude, reply("wrk_0_2"), {"work_id": "wrk_0_2"})
+        assert works(claude) == ["wrk_0_0.txt", "wrk_0_2.txt"]
+        given = {"job_id": JOB, "answers": sent, "fragment_offset": 0 if sent else 9}
+        tool = claude._server_tool("complete_text_decision_check", given)
+        claude.fire("PostToolUse", **tool, error="service unavailable")
+        assert works(claude) == (["wrk_0_0.txt", "wrk_0_2.txt"] if sent == [read] else [])
+
+
+def test_a_cut_list_of_open_prompts_says_how_to_go_on(reader):
+    reader.submit(PLAN, reply("wrk_0_0", "wrk_0_1", open_work_after="wrk_0_1"))
+    told = tell(reader, reply("", "wrk_0_2", open_work_after="wrk_0_2"), {"after": "wrk_0_1"})
+    assert "wrk_0_2" in told and "For the rest of the list" in told
+    assert "rest of the list" not in tell(reader, reply("", "wrk_0_3"), {"after": "wrk_0_2"})
+    assert works(reader) == ["wrk_0_0.txt"]
+
+
+def test_a_small_reply_deletes_only_the_answered_prompt(reader):
+    """A small reply has no ``open_work``. A prompt in fragments is never put on the disk."""
+    reader.submit(PLAN, reply("wrk_0_0", "wrk_0_1", "wrk_0_2"))
+    tell(reader, reply("wrk_0_1"), {"work_id": "wrk_0_1"})
+    for start, end in ((0, 200), (200, None)):
+        fragment = {"text": PROMPT, "next_offset": end, "work_id": "wrk_0_2"}
+        sent = [] if start else [{"work_id": "wrk_0_0", "text": "{}"}]
+        told = tell(reader, reply(item_fragment=fragment), *sent, fragment_offset=start)
+        assert told == ""
+        assert works(reader) == ["wrk_0_1.txt"]
+    assert [file.read_text() for file in prompts(reader)] == [PROMPT]
+
+
+def test_a_check_call_with_no_job_leaves_an_earlier_finding(reader):
+    reader.flag(PLAN)
+    tool = reader._server_tool("check_text_decisions", {"text": PLAN, "ticket": "ENG-1"})
+    for value in ({"error": "unavailable"}, {"state": "failed", "decision_check": None}):
+        reader._finish(tool, value)
+        assert "found a problem" in reader.denied(reader.offer())
+
+
+@pytest.mark.parametrize("fault", ["error", "is error", "refused", "timeout", "unfinished"])
+def test_a_check_that_cannot_run_neither_blocks_nor_clears(reader, fault):
+    def fail(job: str) -> None:
+        given = {"text": TICKET, "kind": "ticket", "ticket": "ENG-1"}
+        tool = reader._server_tool("check_text_decisions", given)
+        if fault == "error":
+            reader.fire("PostToolUse", **tool, error="service unavailable")
+        elif fault == "is error":
+            key = {"grok": "toolResult", "agy": "result"}.get(reader.client, "tool_response")
+            text = json.dumps(DONE | {"id": job})
+            failed = {"isError": True, "content": [{"type": "text", "text": text}]}
+            reader.fire("PostToolUse", **tool, **{key: failed})
+        elif fault == "refused":
+            reader.submit(TICKET, {"error": "session proof refused"}, job)
+        elif fault == "timeout":
+            reader.check(TICKET, NOT_RUN, job)
+        else:
+            reader.submit(TICKET, job=job)
+
+    filing = reader.post({"title": TITLE, "body": BODY})
+    fail(JOB)
+    assert reader.denied(filing) is None
+    reader.flag(TICKET, job=NEWER)
+    fail("txt_" + "d" * 32)
+    assert "found a problem" in reader.denied(filing)
+
+
+@pytest.mark.parametrize("how", ["check", "answer", "error", "bare"])
+def test_a_text_too_large_to_check_goes_on_and_clears_nothing(reader, how):
+    large = checked(status="not_run", reason="prompt_too_large", complete=False, checked=0)
+
+    def refuse(job: str) -> None:
+        if how == "check":
+            reader.submit(TICKET, {"id": job, "state": "succeeded", "decision_check": large}, job)
+        elif how == "answer":
+            reader.check(TICKET, large, job)
+        elif how == "bare":
+            reader.submit(TICKET, {"error": "prompt_too_large"}, job)
+        else:
+            given = {"text": TICKET, "kind": "ticket", "ticket": "ENG-1"}
+            tool = reader._server_tool("check_text_decisions", given)
+            reader.fire("PostToolUse", **tool, error="refused: prompt_too_large")
+
+    filing = reader.post({"title": TITLE, "body": BODY})
+    refuse(JOB)
+    assert reader.denied(filing) is None
+    reader.flag(TICKET, job=NEWER)
+    refuse("txt_" + "d" * 32)
+    assert "found a problem" in reader.denied(filing)
+
+
+def test_values_that_curl_joins_are_read_as_one_body(claude):
+    claude.flag("a&b")
+    command = """curl "$URL" -d '{"title": "a' -d 'b"}'"""
+    assert "found a problem" in claude.denied(claude.shell(command))
 
 
 # --- The log, and what a card shows -----------------------------------------------------
@@ -1876,7 +2418,7 @@ def test_replay_an_asked_for_ticket_files_with_no_card(reader, shown):
     assert "nobody has to answer it" in refused and "File the ticket now" in refused
     assert notes(reader) == []
     told = reader.flagged(reader.post({"title": TITLE, "body": BODY}))
-    assert "Every decision was compared" in told
+    assert "Every selected decision was compared" in told
     [line] = notes(reader)
     assert "went on not checked: only the scope is missing" in line
     assert reader.flagged(reader.post({"title": TITLE, "body": "Another text."}))
@@ -2109,3 +2651,39 @@ def test_every_check_of_an_unclear_card_counts(claude, first):
             claude.finish(checked(), job)
     asked = claude.ask("### Not checked: Alpha\nAlpha\n\nMore.", "Do not file", "File as shown")
     assert "File the ticket now" not in claude.denied(asked)
+
+
+def test_a_check_with_only_its_scope_missing_needs_no_card(claude):
+    """The one-prompt check says ``ran`` and gives the reason in ``scope`` alone."""
+    claude.check(TICKET, checked(scope=SCOPE_ONLY["scope"], reasons=[], left_out=1928))
+    asked = claude.ask(SHOWN, "Do not file", "File as shown")
+    assert "nobody has to answer it" in claude.denied(asked)
+    told = claude.flagged(claude.post({"title": TITLE, "body": BODY}))
+    assert "Every selected decision was compared" in told
+
+
+def test_a_clean_check_may_leave_other_decisions_out(claude):
+    claude.check(TICKET, checked(left_out=1928))
+    assert claude.flagged(claude.post({"title": TITLE, "body": BODY})) is None
+
+
+def test_a_citation_on_a_later_page_holds_with_the_checks_of_the_server_off(claude):
+    off = checked(notes=[], checks_on=False)
+    claude.check(TICKET, off, agent_requirements_remaining=1)
+    assert "found a problem" in claude.denied(claude.post({"title": TITLE, "body": BODY}))
+
+
+def test_a_question_on_a_later_page_of_such_a_server_holds_nothing(claude):
+    off = checked(notes=[], checks_on=False)
+    claude.check(TICKET, off, contradictions_remaining=1)
+    assert claude.denied(claude.post({"title": TITLE, "body": BODY})) is None
+
+
+def test_the_owner_can_pick_the_parent_of_a_ticket_with_a_finding(claude):
+    row = finding("reverses", "Send it on Monday.")
+    claude.check(TICKET, checked(contradictions=[row]), about={"ticket": "ENG-7"})
+    card = f"{SHOWN}\n### End of text\nWhich parent?"
+    assert claude.denied(claude.ask(card, "ENG-7", "ENG-8")) is None
+    filing = {"title": TITLE, "body": BODY, "parentId": "ENG-7"}
+    assert "found a problem" in claude.denied(claude.post(filing))
+    assert "found a problem" in claude.denied(claude.ask(card, "No", "File as shown"))

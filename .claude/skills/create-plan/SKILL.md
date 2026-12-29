@@ -68,7 +68,7 @@ and it could cost money, access, safety or data, or is hard to undo, name both s
 one short line of the plan. The handoff goes on. Leave out a smaller one.
 
 With the decision checks switched off, call `check_text_decisions`
-only when a person asks for that check. In both cases answer each `pending_work` prompt
+only when a person asks for that check. In both cases answer its prompt
 yourself, in this session: it needs no separate judge, helper or delegate. With the
 checks off, report what it returns as notes, and say how many decisions were compared.
 

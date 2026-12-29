@@ -7,19 +7,15 @@ from pathlib import Path
 import pytest
 
 from mira.registry import screening, text_checks
-from mira.registry.access import DENIED
-from mira.registry.decision_evidence import Evidence
 from mira.registry.model import Actor
-from mira.registry.text_checks import submit
 from tests.screening_steps import ACCESS_RULE, LARGE, PROHIBITION, SMALL
 from tests.test_registry_text_check import (
-    AGENT,
     CHILD,
     OTHER,
     OWNER,
     PLAN,
     RULE,
-    SESSION,
+    ask,
     complete,
     finish_scope,
     prompt,
@@ -27,6 +23,9 @@ from tests.test_registry_text_check import (
     reg,  # noqa: F401
     respond,
     reverse,
+    settle,
+    shown,
+    start,
     submit_scope,
     tree,  # noqa: F401
 )
@@ -77,23 +76,12 @@ def test_the_review_skill_has_the_same_steps():
 
 
 async def _check(reg, steps, *, ticket="", **verdict):  # noqa: F811
-    args = {"session": SESSION, "text": PLAN, "ticket": ticket}
-    job = submit(reg, args, AGENT, Evidence(SESSION, OWNER.sub, ()), DENIED)
-    [item] = job["pending_work"]
-    answers = {
-        key: {**reverse(), "screening": steps, **verdict}
-        if shown == RULE
-        else {"relation": "none", "confidence": 0.9}
-        for key, shown in _shown(item).items()
-    }
-    return complete(reg, job, [respond(item, answers)])["decision_check"]
-
-
-def _shown(item) -> dict[str, str]:
-    return {
-        key: next(text for text in (RULE, "Backups go after one day.") if text in str(value))
-        for key, value in prompt(item)["decisions"].items()
-    }
+    job = ask(reg, ticket=ticket)
+    if job["state"] == "running":  # A kept answer ends the check at once.
+        clash = {**reverse(), "screening": steps, **verdict}
+        found = {key: clash for key, words in shown(job)["decisions"].items() if RULE in words}
+        job = settle(reg, job, found=found)
+    return job["decision_check"]
 
 
 async def test_an_answered_conflict_does_not_come_back(reg):  # noqa: F811
@@ -295,55 +283,6 @@ async def test_a_clash_nobody_screened_holds_until_it_is_settled(tree, monkeypat
     assert "settled" not in check
 
 
-async def test_settlement_tasks_are_built_once_until_a_comparison_changes(
-    tree,  # noqa: F811
-    monkeypatch,
-):
-    built = []
-    build = text_checks._settlement_items
-
-    def counted(*args):
-        tasks = build(*args)
-        built.append(len(tasks))
-        return tasks
-
-    monkeypatch.setattr(text_checks, "_settlement_items", counted)
-    _twice(monkeypatch, " Again.")
-    clause = "Backups go after one day."
-    await record(tree)
-    newer = await record(tree, body=clause, ticket=CHILD)
-    job = submit_scope(tree, PLAN)
-    base = [item for item in job["pending_work"] if "decisions" in prompt(item)]
-    failed = {"work_id": base[1]["work_id"], "error": "timeout"}
-    scope = [respond(i, {"additions": []}) for i in job["pending_work"] if i not in base]
-
-    def verdict(item):
-        rows = prompt(item)["decisions"].items()
-        none = {"relation": "none", "confidence": 0.9}
-        return respond(
-            item,
-            {k: {**reverse(), "screening": LARGE} if RULE in str(v) else none for k, v in rows},
-        )
-
-    finish_scope(tree, job, scope)
-    built.clear()
-    finish_scope(tree, job, [])  # Comparisons are open: that there is no task yet is kept too.
-    assert built == []
-    job = finish_scope(tree, job, [verdict(base[0]), failed])
-    assert len(job["pending_work"]) == 1
-    built.clear()
-    job = finish_scope(tree, job, [])
-    assert built == []
-    job = finish_scope(tree, job, [verdict(base[1])])  # The failed comparison is corrected.
-    assert built == [2]
-    support = {"settled_by": [{"decision_id": newer, "clause": clause}]}
-    while job["state"] != "succeeded":
-        job = finish_scope(tree, job, [respond(job["pending_work"][0], support)])
-    assert built == [2]
-    check = job["decision_check"]
-    assert (check["contradictions"], len(check["settled"])) == ([], 1)
-
-
 async def test_an_agent_cannot_answer_a_conflict(reg):  # noqa: F811
     await record(reg)
     [found] = (await _check(reg, LARGE))["contradictions"]
@@ -417,8 +356,7 @@ def test_an_answer_covers_only_that_persons_work(reg):  # noqa: F811
 async def test_a_clash_the_judge_never_screens_is_kept(reg, monkeypatch, switch, steps):  # noqa: F811
     monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", switch)
     old = await record(reg)
-    args = {"session": SESSION, "text": PLAN, "ticket": ""}
-    job = submit(reg, args, AGENT, Evidence(SESSION, OWNER.sub, ()), DENIED)
+    job = start(reg)
     faults = 0
     while job["state"] != "succeeded":
         [item] = job["pending_work"]
@@ -490,8 +428,7 @@ async def test_a_retry_that_leaves_out_a_clash_keeps_its_fault(reg, monkeypatch,
     monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
     old = await record(reg)
     other = await record(reg, body="Backups go after one day.")
-    args = {"session": SESSION, "text": PLAN, "ticket": ""}
-    job = submit(reg, args, AGENT, Evidence(SESSION, OWNER.sub, ()), DENIED)
+    job = start(reg)
     bare = {key: value for key, value in reverse().items() if key != "screening"}
     none = {"relation": "none", "confidence": 0.9}
     [item] = job["pending_work"]

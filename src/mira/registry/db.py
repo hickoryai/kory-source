@@ -270,6 +270,18 @@ SCHEMA = [
         PRIMARY KEY (job_id, work_id)
     )
     """,
+    # Judge answers kept for a check that starts again. Hashes and positions, never words.
+    """
+    CREATE TABLE IF NOT EXISTS registry_text_check_verdicts (
+        scope TEXT NOT NULL,
+        item TEXT NOT NULL,
+        answer TEXT NOT NULL,
+        kept_at DOUBLE PRECISION NOT NULL,
+        PRIMARY KEY (scope, item)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS registry_text_check_verdicts_kept "
+    "ON registry_text_check_verdicts (kept_at)",
 ]
 
 

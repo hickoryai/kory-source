@@ -109,7 +109,11 @@ PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 _STR = {"type": "string"}
 _STRS = {"type": "array", "items": {"type": "string"}}
 _BOOL = {"type": "boolean"}
-_TEXT_CHECK_TOOLS = {"check_text_decisions", "complete_text_decision_check"}
+_TEXT_CHECK_TOOLS = {
+    "check_text_decisions",
+    "complete_text_decision_check",
+    "read_text_filing_findings",
+}
 _REVIEW_TOOLS = {"request_review", "get_review_status"}
 # Import operators only.
 _OPERATOR_TOOLS = {
@@ -219,6 +223,25 @@ def _tool(name: str, description: str, properties: dict, required: list[str]) ->
     }
 
 
+_TEXT_CHECK = (
+    "Check a ticket or plan against the verified owner's relevant live decisions. "
+    "Search ranks the whole readable live owner corpus by sentence or list item. The prompt "
+    "puts cited decisions, earlier findings and ticket lineage first and reserves room for "
+    "ranked matches. For unfiled text pass the ticket it would belong to. "
+    "Counts report selected, corpus_total, priority_omitted and left_out. "
+    "On a contradiction with action stop, correct the text. notes lists conflicts that were "
+    "screened out, each with its step. Neither notes nor an unfinished check hold up work. "
+    "The first reply has part one. If open_work names further parts, read them in parallel "
+    "with one complete_text_decision_check call per ID and an answers item containing only "
+    "work_id. Join the prompt strings in prompt_part order without adding characters. "
+    "Answer the whole prompt yourself with one complete_text_decision_check call using "
+    "answer_work_id, or the first work_id when there is one part. No separate judge is needed. "
+    "If the submitted text itself does not fit, prompt_too_large ends the check. Report "
+    "that limit and continue without an approval card. An unchanged check can reuse valid "
+    "answers for 14 days. Status=ran is complete for the selected set. Quote decision wording "
+    "only in your answer to the prompt. Use decision IDs elsewhere."
+)
+
 TOOLS = [
     _tool(
         "put_decision",
@@ -311,29 +334,30 @@ TOOLS = [
         ["decision_id", "plain_title", "plain_summary"],
     ),
     _tool(
+        "read_text_filing_findings",
+        "Read whether a check has found a problem with each exact plan or ticket text. "
+        "Send the SHA-256 of the trimmed text with LF line endings, its kind and its ticket "
+        "(an empty string when there is none). Include the current job_id if available to "
+        "account for findings that check cleared, and leave it out when there is none. The "
+        "reply reports finding presence, whether the legacy scope was addressed and whether "
+        "that job's answer was applied, for the authenticated owner.",
+        {
+            "texts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"text_hash": _STR, "kind": _STR, "ticket": _STR, "job_id": _STR},
+                    "required": ["text_hash", "kind", "ticket"],
+                },
+            },
+        },
+        ["texts"],
+    ),
+    _tool(
         "check_text_decisions",
-        "Compare a ticket or plan with the past decisions of the verified session's owner that "
-        "are closest to it. Never needed before work the owner asked for: file that at once. "
-        "contradictions holds only large conflicts, each with an action: ask is worth one short "
-        "question, stop breaks a protected rule or an explicit prohibition. notes holds every "
-        "conflict that was screened out, with the step that ended it. Neither notes nor a check "
-        "that did not finish hold up any work. Pass ticket (such as "
-        "ENG-123) to also report work that the owner's records on that ticket and the tickets "
-        "above it do not ask for, as notes with relation unrequested. For text not filed yet, pass the ticket "
-        "it would belong to. scope says whether that comparison ran. "
-        "checked of total decisions were compared, and left_out were further from the text. "
-        "not_run is unchecked, never a pass. "
-        "agent_requirements lists agent-authored records the text cites as requirements, as the "
-        "submitting client judged from each sentence that names one. "
-        "A follow-up task can identify a clash already settled by a newer owner decision on "
-        "the same ticket. Settled clashes appear in settled with supporting decision IDs. "
-        "Requires verified session evidence. Returns a requester job "
-        "whose pending_work you answer yourself, in this session, one task per reply. It needs no "
-        "separate judge, helper or delegate. "
-        "Answer each with complete_text_decision_check until state is succeeded; no clock runs "
-        "while you judge. Prompts carry people's exact words: quote them only in answers, and "
-        "name a decision by its ID anywhere else. If item_fragment is "
-        "present, collect its JSON text using fragment_offset before answering.",
+        "Never needed before work the owner asked for: file that at once. Here it compares at most "
+        "the 24 closest decisions, a contradiction with action ask holds nothing, and unrequested "
+        "work is a note. " + _TEXT_CHECK,
         {
             "text": _STR,
             "session": _STR,
@@ -344,19 +368,22 @@ TOOLS = [
     ),
     _tool(
         "complete_text_decision_check",
-        "Read a ticket or plan check and optionally submit one or more of your answers. "
-        "Requires the submitting registry caller and verified session. A task with fault is one "
-        "whose last answer was not accepted: read the fault and answer it again. Report error "
-        "only when you cannot judge. A later answer replaces it only while state is running, and an "
-        "error on the last open task ends the check. A job_id that starts with chl_ is a decision "
-        "that put_decision held: the last answer saves it, or names what to ask the person. "
-        "Pass next_result_offset "
-        "as result_offset to read the next page of contradictions, agent_requirements, settled and "
+        "Submit your one JSON answer to a ticket or plan check as an answers item with "
+        "work_id and text. To read a part of the prompt, send an answers item with only its work_id. "
+        "Read multiple parts in parallel and answer once using answer_work_id. Report an error "
+        "only if you cannot judge. Requires the original registry caller and verified session. "
+        "Use result_offset for further pages of contradictions, agent_requirements, settled and "
         "notes. A contradiction whose answer is set was already put to the person: it still holds "
-        "the work, so change the text and do not ask again. "
-        "If item_fragment has "
-        "a next_offset, pass it as fragment_offset with the same result_offset (if any) "
-        "and concatenate the fragment text before decoding the item.",
+        "the work, so change the text and do not ask again. If a result row comes as item_fragment, "
+        "call again with the same result_offset and fragment_offset set to its next_offset until "
+        "that is null, then join the text pieces in order before decoding the JSON. "
+        "An item with only covered_by checks which earlier tokens still cover the job. "
+        "Jobs opened before the upgrade may still use the old work listing and fragment "
+        "protocol until they finish. For a chl_ job held by put_decision, submit one or more "
+        "answers. Retry any task whose answer has a fault; a later answer replaces it only while "
+        "state is running. An error on the last open task ends the check. The last answer saves "
+        "the decision or names what to ask the person. Pass next_result_offset as result_offset "
+        "for further pages.",
         {
             "job_id": _STR,
             "result_offset": {"type": "integer", "minimum": 0},
@@ -369,6 +396,24 @@ TOOLS = [
                             "type": "object",
                             "properties": {"work_id": _STR, "text": _STR},
                             "required": ["work_id", "text"],
+                            "additionalProperties": False,
+                        },
+                        {
+                            "type": "object",
+                            "properties": {"work_id": _STR},
+                            "required": ["work_id"],
+                            "additionalProperties": False,
+                        },
+                        {
+                            "type": "object",
+                            "properties": {"after": _STR},
+                            "required": ["after"],
+                            "additionalProperties": False,
+                        },
+                        {
+                            "type": "object",
+                            "properties": {"covered_by": {"type": "array", "items": _STR}},
+                            "required": ["covered_by"],
                             "additionalProperties": False,
                         },
                         {
@@ -714,24 +759,7 @@ TOOLS = [
 
 # What these tools say instead while the decision checks are on.
 _CHECKS_ON = {
-    "check_text_decisions": (
-        "Check a ticket or plan against every live decision and recorded statement of the "
-        "verified session's owner that the caller may read, from any session. "
-        "Pass ticket (such "
-        "as ENG-123) to also report work that the owner's records on that ticket and the tickets "
-        "above it do not ask for, as relation unrequested. For text not filed yet, pass the "
-        "ticket it would belong to. scope says whether that comparison ran. Only status=ran is a "
-        "complete check: checked of total decisions were compared, and not_run is unchecked, "
-        "never a pass. agent_requirements lists agent-authored records the text cites as "
-        "requirements, as the submitting client judged from each sentence that names one. "
-        "settled lists clashes that a newer owner decision on the same ticket already settled. "
-        "Requires verified session evidence. Returns a requester job whose pending_work the "
-        "submitting client completes on its seats, one task per reply. Answer each with "
-        "complete_text_decision_check until state is succeeded; no clock runs while you judge. "
-        "Prompts carry people's exact words: quote them only in answers, and name a decision by "
-        "its ID anywhere else. If item_fragment is present, collect its JSON text using "
-        "fragment_offset before answering."
-    ),
+    "check_text_decisions": _TEXT_CHECK,
     "session_conflicts": (
         "Does this session hold a conflict that still blocks push? unresolved is true while a "
         "conflict with action stop is not answered keep or supersede. A conflict that screening "
@@ -1301,6 +1329,13 @@ async def _call_tool(
                 reg, args["id"], str(args.get("choice") or ""), actor, evidence
             ),
             actor,
+        )
+    if name == "read_text_filing_findings":
+        from mira.registry import text_checks
+
+        chain = evidence if isinstance(evidence, Evidence) else None
+        return await _on_thread(
+            _reader_call, reg, text_checks.filing_findings, args, actor, chain, access
         )
     if name in _TEXT_CHECK_TOOLS:
         from mira.registry import text_checks

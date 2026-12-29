@@ -1071,8 +1071,8 @@ person asked for. The exceptions are below.
   and `screen` turns them into `note`, `ask` or `stop`. Only a rule on production data
   approval, access control or secrets, an explicit prohibition of the exact action, or a
   check the operator listed in `human_decision_checks` stops work. Migration 054 keeps outcomes and answers.
-- `src/mira/registry/text_checks.py`: an optional report on the 24 closest decisions, in
-  place of a required check on all of them.
+- `src/mira/registry/text_checks.py`: an optional report on at most the 24 closest
+  decisions. A conflict that screening makes a note is no retained finding.
 - `.agents/hooks/kory-source/`: only the guard on the installed files refuses, in both
   positions of the switch. The other hooks write to `notes.jsonl`.
 - `src/mira/registry/review_decisions.py` and both copies of `decisions-summary.mjs`:

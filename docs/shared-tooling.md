@@ -214,7 +214,7 @@ newer owner decision has not settled blocks the offer and the filing while the d
 are on. Kory
 Source cannot prove how carefully a prompt was answered.
 
-**Prompt files.** The agent must read each prompt word for word. So the hook saves the prompt
+**Prompt files.** The agent must read each prompt word for word. So the hook saves each prompt
 that a check hands out, which holds decision wording, and names the file to the agent.
 
 - The file is in `kory-source-hooks/judge-prompts/` under `$XDG_STATE_HOME`, or under
@@ -224,14 +224,16 @@ that a check hands out, which holds decision wording, and names the file to the 
   checkout or `KORY_CODE_ROOT`. The hook cannot tell whether a folder is synced, so do
   not sync the state folder. The agent then reads the prompt in the
   tool's reply.
-- The file is deleted when the check hands out its next prompt, ends or fails, when a
-  new check of the text starts, and when the turn ends. Any later hook event of any
-  session deletes one that is two hours old. If no session runs, it stays until one does.
+- The file is deleted when its answer is sent, when the check ends, when a new check of
+  the text starts, and when the turn ends. Any later hook event of any session deletes one
+  that is two hours old. If no session runs, it stays until one does. A failed call
+  deletes every file of its check. Read the open prompts again.
 - Claude Code may not tell this hook about a failed tool call. The file then goes
   when the turn ends.
 - A prompt that Kory Source sends in fragments, for a very long text, gets no file.
 
-Kory Source hands out one prompt at a time.
+A new check presents one prompt for all judgments and takes one answer. The hook still
+reads older replies from jobs created before this change.
 
 | Client | Prompt file | The note reaches the agent |
 |---|---|---|

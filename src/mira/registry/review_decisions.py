@@ -401,6 +401,8 @@ async def _attach(
     async def submitted(payload: dict[str, Any]) -> None:
         """Keep the conflicts of a valid answer, whatever happens to the pass after it."""
         _check_submission(payload, reads, submit)
+        # A refused answer proves nothing.
+        _check_verdicts(payload)
         for row in payload["rows"]:
             row.pop("passed", None)  # Only ``_apply_owner`` sets it.
         if reads.context_read:
@@ -416,7 +418,6 @@ async def _attach(
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(_add_sources, payload, registry)
                 run.proved = required_comments(payload, finished=False)
-        _check_verdicts(payload)
 
     try:
         payload = await _ask(

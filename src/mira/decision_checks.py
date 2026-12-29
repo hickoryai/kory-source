@@ -3,8 +3,8 @@
 Off: a conflict with a past decision, or behavior nobody asked for, is a note. Only a
 protected rule or an explicit prohibition stops work (``screening``).
 On: unrequested behavior and every real, large conflict hold the work until a person settles
-them, and a text is compared with every decision. A check that did not finish holds nothing. The installed hooks and
-``decisions-summary.mjs`` read the same variable from their own environment.
+them, and a text is compared with every relevant decision that fits one prompt. A check that did
+not finish holds nothing. The installed hooks and ``decisions-summary.mjs`` read the same variable from their own environment.
 """
 
 from __future__ import annotations

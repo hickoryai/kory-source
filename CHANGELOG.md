@@ -72,6 +72,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Wide decision searches take the matching words from memory.** On Postgres, reading the
   words of the 1,000 best matches took one index lookup for each decision and query word.
   The copy of the index that counts the matches now gives them. Answers do not change.
+- **A ticket or plan check uses one prompt and one answer.** It uses investigation
+  word matching across the owner’s live corpus per sentence, with length-aware ranking.
+  It fits cited decisions, earlier findings, ticket lineage and ranked matches into
+  one prompt of up to three parts. Additional parts are read in parallel.
+  It reports the selected count separately from the corpus size. Scope, cited
+  requirements and settled clashes share the same answer when their evidence fits. A missing, failed, unfinished
+  or oversized check reports its status and lets filing proceed.
+  A known finding stops the affected text so the agent can correct it. Accepted answers
+  are kept for 14 days and findings can be read through MCP. See `docs/source-questions.md`.
 - **Wide decision searches match words in memory.** On Postgres 13 or later each
   server keeps a compact copy of the word index and counts matches there, with the same
   results in the same order. Triggers record later changes, and a search counts those
@@ -257,11 +266,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   installed files refuses, as before; the others leave a note in `notes.jsonl`. The `Not checked` question, the `Plan check:` line and
   the refusals that could follow the owner's pick are off. With the checks on, which is the default, only
   a conflict that a check found holds a text. `check_text_decisions` is an
-  optional report on the 24 closest decisions, and says how many it left out.
+  optional report on at most the 24 closest decisions, and says how many it left out.
   In a review, a detail that no recorded decision covers and behavior nobody asked for are notes
   that tell the agent to record its assumption and go on, and the review model cannot mark a
   finding as needing a person's decision. With the checks on, `check_text_decisions` compares
-  every decision, both are Blockers, and the model can mark such a finding.
+  every relevant decision that fits its one prompt, both are Blockers, and the model can mark such a finding.
   Repositories with an older copy of the hooks keep the old behavior until they are updated.
 - **A decision conflict reaches a person only when it is real and large.** Each one is
   screened first: same subject, lasting rule, both can hold, newer word of the same person,

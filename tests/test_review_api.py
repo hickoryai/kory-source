@@ -18,6 +18,7 @@ import sqlite3
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -2131,9 +2132,34 @@ def _work_text(client, tok, evidence, job, answers=None):
     return _text_rpc(client, tok, evidence, "complete_text_decision_check", args)
 
 
-def _answer_text(item, decision_id, *, clause=_TEXT_RULE):
-    prompt = json.loads(item["prompt"].split("\n\n", 1)[1])
-    verdicts = {key: {"relation": "none"} for key in prompt["decisions"]}
+def _text_prompt(item):
+    """What the judge compares: the JSON after all the instructions."""
+    return json.loads(item["prompt"].rsplit("\n\n", 1)[1])
+
+
+@contextmanager
+def _previous_release_submits():
+    """Store a job as the previous release did, through the same authenticated call.
+
+    Only the calls inside this block. What follows it is all the current server.
+    """
+    from mira.registry import text_checks
+    from tests.legacy_text_checks import seed_legacy_job
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(text_checks, "submit", seed_legacy_job)
+        yield
+
+
+def _answer_text(item, decision_id, *, clause=_TEXT_RULE, **sections):
+    """The one answer to the one prompt of a check."""
+    answer = _legacy_answer_text(item, decision_id, clause=clause)
+    comparisons = json.loads(answer["text"])
+    return {**answer, "text": json.dumps({"comparisons": comparisons, **sections})}
+
+
+def _legacy_answer_text(item, decision_id, *, clause=_TEXT_RULE):
+    verdicts = {key: {"relation": "none"} for key in _text_prompt(item)["decisions"]}
     verdicts[decision_id] = {
         "relation": "reverses",
         "new_clause": _SUBMITTED_TEXT,
@@ -2165,12 +2191,12 @@ def test_authenticated_text_checks_use_client_work(env, text_registry, kind):
         job = created["id"]
         assert created["state"] == "running"
         [item] = created["pending_work"]
-        prompt = json.loads(item["prompt"].split("\n\n", 1)[1])
+        assert (created["pending_work_remaining"], created["open_work"]) == (0, [])
+        prompt = _text_prompt(item)
         assert (prompt["kind"], prompt["text"]) == (kind, _SUBMITTED_TEXT)
         # Both records hold the same words, so they are sent and judged once.
-        [judged] = prompt["decisions"]
-        assert judged in (decision, unworded)
-        assert _TEXT_RULE in prompt["decisions"][judged]
+        assert list(prompt["decisions"]) == [unworded]
+        assert _TEXT_RULE in prompt["decisions"][unworded]
         assert client.get(f"/api/reviews/{job}", headers=_auth(tok)).status_code == 401
         assert (
             client.post(
@@ -2181,25 +2207,29 @@ def test_authenticated_text_checks_use_client_work(env, text_registry, kind):
             == 401
         )
         assert client.get(f"/api/reviews/{job}", headers=_auth()).status_code == 404
-        answer = _answer_text(item, judged, clause=_TEXT_RULE)
+        answer = _answer_text(item, unworded, clause=_TEXT_RULE)
         done = _work_text(client, tok, evidence, job, [answer])["structuredContent"]
-        # The owner's own agent reads the same tasks, and is quoted the words.
+        # The kept answer ends the same check at once.
+        again = _submit_text(client, tok, evidence, kind)
+        assert (again["state"], again["pending_work"]) == ("succeeded", [])
+        # A token that names the owner may read more, so it judges for itself. It is quoted
+        # the words.
         own_token = _text_token(evidence)
         own = _submit_text(client, own_token, evidence, kind)
         assert own["pending_work"][0]["prompt"] == item["prompt"]
         own = _work_text(client, own_token, evidence, own["id"], [answer])["structuredContent"]
+        assert (own["state"], own["pending_work"]) == ("succeeded", [])
         quoted = own["decision_check"]["contradictions"]
         assert [hit["decision_clause"] for hit in quoted] == [_TEXT_RULE] * 2
     assert done["state"] == "succeeded"
     assert done["pending_work"] == []
     check = done["decision_check"]
-    assert (check["status"], check["reason"]) == ("not_run", "no_ticket")
-    assert (check["checked"], check["total"], check["complete"]) == (2, 2, False)
+    assert (check["status"], check["reason"]) == ("ran", "")
+    assert (check["checked"], check["total"], check["complete"]) == (2, 2, True)
     assert check["scope"] == {"status": "not_run", "reason": "no_ticket", "tickets": []}
     hits = check["contradictions"]
-    titles = {hit["decision_id"]: hit["decision_title"] for hit in hits}
-    assert titles.keys() == {decision, unworded}
-    assert titles[decision] == "Backup retention"
+    assert [hit["decision_id"] for hit in hits] == [unworded, decision]
+    assert hits[1]["decision_title"] == "Backup retention"
     assert {hit["text_clause"] for hit in hits} == {_SUBMITTED_TEXT}
     # A clause of a typed record stays hidden from a caller that is not its typist.
     assert {hit["decision_clause"] for hit in hits} == {HIDDEN}
@@ -2222,40 +2252,30 @@ def test_unrequested_work_is_reported_in_a_session_with_no_messages(env, text_re
     readers = manifest(readers=[{"namespace": "registry-jwt", "id": "caller-one"}])
     with policy(readers), _client() as client:
         created = _submit_text(client, tok, evidence, ticket="ENG-1")
-        # One task per reply, so that no coding tool cuts it.
-        [compare] = created["pending_work"]
-        assert created["pending_work_remaining"] == 1
-        decisions = json.loads(compare["prompt"].split("\n\n", 1)[1])["decisions"]
-        compatible = json.dumps({key: {"relation": "none"} for key in decisions})
-        answer = {"work_id": compare["work_id"], "text": compatible}
-        page = _work_text(client, tok, evidence, created["id"], [answer])["structuredContent"]
-        [scope] = page["pending_work"]
-        request = json.loads(scope["prompt"].split("\n\n", 1)[1])["request"]
-        assert list(request) == [decision]
-        assert _TEXT_RULE in request[decision]["text"]
+        # The comparison and the scope question come in the same prompt.
+        [item] = created["pending_work"]
+        assert created["pending_work_remaining"] == 0
+        shown = _text_prompt(item)
+        assert list(shown["decisions"]) == list(shown["request"]) == [decision]
+        assert isinstance(shown["request"][decision], str)
+        assert _TEXT_RULE in shown["decisions"][decision]
         for other in (
             _text_token(evidence, subject="caller-two"),
             _text_token({**evidence, "subject": "different@example.com"}),
         ):
             refused = _work_text(client, other, evidence, created["id"])
             assert refused["isError"] and _TEXT_RULE not in json.dumps(refused)
-        answers = [
-            {
-                "work_id": scope["work_id"],
-                "text": json.dumps(
-                    {
-                        "additions": [
-                            {
-                                "text_clause": _SUBMITTED_TEXT,
-                                "request_id": decision,
-                                "request_clause": _TEXT_RULE,
-                                "confidence": 1,
-                            }
-                        ]
-                    }
-                ),
-            },
-        ]
+        addition = {
+            "text_clause": _SUBMITTED_TEXT,
+            "request_id": decision,
+            "request_clause": _TEXT_RULE,
+            "confidence": 1,
+        }
+        answer = {
+            "comparisons": {decision: {"relation": "none"}},
+            "scope": {"additions": [addition]},
+        }
+        answers = [{"work_id": item["work_id"], "text": json.dumps(answer)}]
         done = _work_text(client, tok, evidence, created["id"], answers)["structuredContent"]
     check = done["decision_check"]
     assert (check["status"], check["scope"]["status"]) == ("ran", "ran")
@@ -2346,8 +2366,11 @@ def test_a_reported_judge_failure_ends_the_check_unchecked(env, text_registry):
         failed = [{"work_id": item["work_id"], "error": "timeout"}]
         done = _work_text(client, tok, evidence, job, failed)["structuredContent"]
         late = _work_text(client, tok, evidence, job, [_answer_text(item, "dec_late")])
-        assert late["isError"]
-    assert not text_registry.db.execute("SELECT id FROM registry_text_checks")
+        # The finished check gives its result again. An answer after it changes nothing.
+        assert late["structuredContent"]["decision_check"] == done["decision_check"]
+    # The submitted text and the prompt are not kept with the result.
+    [[stored]] = text_registry.db.execute("SELECT payload FROM registry_text_checks")
+    assert _SUBMITTED_TEXT not in stored and _TEXT_RULE not in stored
     assert not text_registry.db.execute("SELECT work_id FROM registry_text_check_answers")
     assert done["state"] == "succeeded"
     check = done["decision_check"]
@@ -2370,7 +2393,7 @@ def test_text_checks_work_without_the_review_executor(env, text_registry, monkey
         assert done["decision_check"]["checked"] == 1
 
 
-def test_text_checks_page_all_work_and_results_within_mcp_limit(env, text_registry, monkeypatch):
+def test_a_job_of_the_previous_release_pages_all_work_and_results(env, text_registry, monkeypatch):
     from mira.registry import text_checks
 
     budget = 9_000
@@ -2391,9 +2414,10 @@ def test_text_checks_page_all_work_and_results_within_mcp_limit(env, text_regist
         return _text_rpc(client, tok, evidence, name, args, budget=budget)["structuredContent"]
 
     with _client() as client:
-        page = call(
-            client, "check_text_decisions", {"session": _TEXT_SESSION, "text": _SUBMITTED_TEXT}
-        )
+        with _previous_release_submits():
+            page = call(
+                client, "check_text_decisions", {"session": _TEXT_SESSION, "text": _SUBMITTED_TEXT}
+            )
         assert page["pending_work_remaining"] > 0
         first_page_count = len(page["pending_work"]) + page["pending_work_remaining"]
         args = {"job_id": page["id"]}
@@ -2409,7 +2433,9 @@ def test_text_checks_page_all_work_and_results_within_mcp_limit(env, text_regist
                     seen.add(decision_id)
                     assert decisions[decision_id] in statement
                     verdicts[decision_id] = json.loads(
-                        _answer_text(item, decision_id, clause=decisions[decision_id])["text"]
+                        _legacy_answer_text(item, decision_id, clause=decisions[decision_id])[
+                            "text"
+                        ]
                     )[decision_id]
                 answers.append({"work_id": item["work_id"], "text": json.dumps(verdicts)})
             assert answers
@@ -2437,7 +2463,41 @@ def test_text_checks_page_all_work_and_results_within_mcp_limit(env, text_regist
         assert not text_registry.db.execute("SELECT id FROM registry_text_checks")
 
 
-def test_text_check_can_deliver_one_oversized_item_in_fragments(env, text_registry, monkeypatch):
+def test_a_job_of_the_previous_release_lists_open_work_in_a_small_reply(
+    env, text_registry, monkeypatch
+):
+    from mira.registry import text_checks
+
+    budget = 1_600
+    monkeypatch.setenv("MIRA_MCP_MAX_RESPONSE_BYTES", str(budget))
+    monkeypatch.setattr(text_checks, "_DECISION_BATCH_BYTES", 100)
+    for idx in range(40):
+        decision = _record_text_decision(text_registry)
+        text_registry.db.execute(
+            "UPDATE registry_decisions SET body = ? WHERE id = ?", (f"Rule {idx}.", decision)
+        )
+    evidence = _text_evidence()
+    tok = _text_token(evidence)
+    with _client() as client:
+        args = {"session": _TEXT_SESSION, "text": _SUBMITTED_TEXT}
+        with _previous_release_submits():
+            page = _text_rpc(client, tok, evidence, "check_text_decisions", args, budget=budget)
+        page = page["structuredContent"]
+        assert 0 < len(page["open_work"]) < page["pending_work_remaining"]
+        job, work_id = page["id"], page["item_fragment"]["work_id"]
+        text = page["item_fragment"]["text"]
+        while (offset := page["item_fragment"]["next_offset"]) is not None:
+            args = {"job_id": job, "fragment_offset": offset}
+            name = "complete_text_decision_check"
+            page = _text_rpc(client, tok, evidence, name, args, budget=budget)["structuredContent"]
+            assert page["item_fragment"]["work_id"] == work_id
+            text += page["item_fragment"]["text"]
+        assert json.loads(text)["work_id"] == work_id
+
+
+def test_a_job_of_the_previous_release_delivers_an_oversized_item_in_fragments(
+    env, text_registry, monkeypatch
+):
     budget = 1_600
     monkeypatch.setenv("MIRA_MCP_MAX_RESPONSE_BYTES", str(budget))
     text = _SUBMITTED_TEXT + " Trailing context. 📝" * 70
@@ -2466,7 +2526,8 @@ def test_text_check_can_deliver_one_oversized_item_in_fragments(env, text_regist
                     {"job_id": page["id"], "fragment_offset": fragment["next_offset"]},
                 )
 
-        created = call("check_text_decisions", {"session": _TEXT_SESSION, "text": text})
+        with _previous_release_submits():
+            created = call("check_text_decisions", {"session": _TEXT_SESSION, "text": text})
         item = join(created)
         prompt = json.loads(item["prompt"].split("\n\n", 1)[1])
         assert prompt["text"] == text
@@ -2475,13 +2536,79 @@ def test_text_check_can_deliver_one_oversized_item_in_fragments(env, text_regist
             "complete_text_decision_check",
             {
                 "job_id": created["id"],
-                "answers": [_answer_text(item, decision, clause=summary.strip())],
+                "answers": [_legacy_answer_text(item, decision, clause=summary.strip())],
             },
         )
         hit = join(done)
         assert hit["decision_id"] == decision
         assert hit["decision_clause"] == summary.strip()
         assert not text_registry.db.execute("SELECT id FROM registry_text_checks")
+
+
+def test_a_new_check_pages_its_result_within_mcp_limit(env, text_registry, monkeypatch):
+    """The one prompt fits, but not every finding of its answer. Each comes once, in order."""
+    budget = 14_000
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")  # Off, 24 are compared.
+    monkeypatch.setenv("MIRA_MCP_MAX_RESPONSE_BYTES", str(budget))
+    rules = {}
+    for idx in range(30):
+        title = f"Keep backup {idx} for thirty days."
+        rules[_record_text_decision(text_registry, title=title, plain=False)] = title
+    evidence = _text_evidence()
+    tok = _text_token(evidence)
+
+    def call(client, name, args):
+        return _text_rpc(client, tok, evidence, name, args, budget=budget)["structuredContent"]
+
+    with _client() as client:
+        page = call(
+            client, "check_text_decisions", {"session": _TEXT_SESSION, "text": _SUBMITTED_TEXT}
+        )
+        [item] = page["pending_work"]
+        selected = _text_prompt(item)["decisions"]
+        assert selected.keys() == rules.keys()
+        verdicts = {
+            key: {
+                "relation": "reverses",
+                "new_clause": _SUBMITTED_TEXT,
+                "existing_clause": rule,
+                "confidence": 1,
+                "screening": PROHIBITION,
+            }
+            for key, rule in rules.items()
+        }
+        answer = {"work_id": item["work_id"], "text": json.dumps({"comparisons": verdicts})}
+        args = {"job_id": page["id"]}
+        page = call(client, "complete_text_decision_check", {**args, "answers": [answer]})
+        assert page["contradictions_remaining"] > 0
+        hits = [hit["decision_id"] for hit in page["decision_check"]["contradictions"]]
+        while (offset := page["next_result_offset"]) is not None:
+            assert offset == len(hits)
+            page = call(client, "complete_text_decision_check", {**args, "result_offset": offset})
+            hits += [hit["decision_id"] for hit in page["decision_check"]["contradictions"]]
+        assert hits == list(selected)
+
+
+def test_text_too_large_for_one_prompt_says_so_and_judges_nothing(env, text_registry):
+    from mira.registry import text_checks
+
+    text = _SUBMITTED_TEXT + " More context." * 5_000
+    _record_text_decision(text_registry)
+    evidence = _text_evidence()
+    with _client() as client:
+        page = _submit_text(client, _text_token(evidence), evidence, text=text)
+    check = page["decision_check"]
+    assert (page["state"], page["pending_work"]) == ("succeeded", [])
+    assert (check["status"], check["reasons"]) == ("not_run", ["prompt_too_large"])
+    assert (check["checked"], check["complete"], check["contradictions"]) == (0, False, [])
+    assert (check["selected"], check["total"], check["corpus_total"]) == (0, 0, 1)
+    assert not text_registry.db.execute("SELECT id FROM registry_text_checks")
+    # Nothing was compared, so the check gives no approval anything to stand on.
+    assert "basis" not in page
+    assert not text_registry.db.execute(
+        "SELECT scope FROM registry_text_check_verdicts WHERE item NOT LIKE ?",
+        (text_checks._SCOPE_ALIASES + "%",),
+    )
 
 
 def test_review_api_finishes_results_with_the_shared_step(env, monkeypatch):
