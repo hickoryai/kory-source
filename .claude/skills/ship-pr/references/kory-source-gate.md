@@ -89,6 +89,24 @@ more than one is kept, the summary cites only the first. Post a separate PR-leve
 for each other one, which also starts with `🤖` and has the same four parts. An agent's
 record, a coordinator's answer and a merge never settle it.
 
+## Opinion-only rounds
+
+The first reviewed version gets an opinion review and a gate review. Fix the findings that
+have arrived from both in one push. A later version is a head pushed after Kory Source
+reviewed an earlier head of this PR. It still gets both reviews. When only its opinion
+review has findings:
+
+- **No wait.** Do not wait for the opinion review, and do not hold the ship for it. The
+  gate and required CI decide.
+- **No push**, with one exception: a real opinion Blocker. Read the code on this head
+  first. If the defect is there, fix it, push once and request the re-review.
+- **One line for each other finding**, as "Opinion findings at merge" below says. That is
+  every Warning, and every Blocker that the code disproves or that a person's cited
+  live decision settles ("Severities" above).
+
+When a gate finding or a failed required check needs a push anyway, opinion fixes can join
+that push. On a later version, an opinion Warning alone never starts one.
+
 ## The 30 minutes
 
 They run from the head commit's committer date, not from the start of the waiter. A
@@ -220,8 +238,13 @@ GitHub and does not need it.
 
 ## Opinion findings at merge
 
-This step records what happened to the findings of an opinion review. It never blocks and
-needs no push. Do it after `complete` with `bar=kory`, before the merge.
+This step records what happened to the findings of an opinion review. A real Blocker stops
+the merge: fix it as "Opinion-only rounds" says. On the first reviewed version, a Warning
+that has arrived and had no fix cycle gets it now, also when the PR is already ready. On a
+later version nothing else here blocks or needs a push. Do not wait for an opinion review
+that has not arrived. Do it after `complete` with `bar=kory`, before the merge. With
+`bar=outage-waiver`, "Confirmed outage waiver" above decides instead: any Blocker of any
+role stops the merge, also one the code disproves.
 
 1. List the Blockers and Warnings of the newest opinion review of this head that have no
    line yet. Also read the PR-level comments:
@@ -233,8 +256,9 @@ needs no push. Do it after `complete` with `bar=kory`, before the merge.
 
 2. `opinion_findings=0`: write nothing. `opinion_findings=unreadable`: say so in the
    report and go on.
-3. Otherwise add one line per finding to the PR-level summary of this head, or to one more
-   comment that starts with `🤖`. Do not reply inline.
+3. Otherwise check each Blocker against the code. Then add one line per finding to the
+   PR-level summary of this head, or to one more comment that starts with `🤖`. Do not
+   reply inline.
 
 ```
 <!-- kory-opinion-dispositions head=<full 40-character sha> -->

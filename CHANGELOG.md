@@ -293,6 +293,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **An opinion-only review round no longer costs a wait or a push.** After the first
+  reviewed version of a pull request, the shared `ship-pr` and `finalize-pr` skills tell the
+  agent to fix a real opinion Blocker and to answer every other opinion finding in one line.
+  Every head still gets both reviews, and the gate still decides the merge.
 - **With the decision checks switched off, they hold up no asked-for work.** Filing a ticket, offering
   `Create EPIC` and reporting a plan need no check. Of the shared hooks only the guard on the
   installed files refuses, as before; the others leave a note in `notes.jsonl`. The `Not checked` question, the `Plan check:` line and

@@ -8,6 +8,9 @@ before people are asked to look and before CI runs again for each fix.
    [Kory gate](../../ship-pr/references/kory-source-gate.md) on this head. One push, one
    summary and one [re-review request](../../ship-pr/references/kory-source-gate.md#re-review)
    per batch of fixes. Never push to get a review. A failed required check is a finding too.
+   After the first reviewed version, opinion findings alone cause
+   [no wait and no push](../../ship-pr/references/kory-source-gate.md#opinion-only-rounds),
+   unless one is a real Blocker.
 3. **Mark it ready:** `gh pr ready <n>`. For an authorized ship, an `outage-draft` verdict
    also allows this.
 4. **Wait on the ready PR** with the [waiter](../../ship-pr/references/ci-wait.md). A green
