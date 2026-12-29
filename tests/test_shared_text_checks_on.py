@@ -1017,11 +1017,9 @@ def test_quotes_that_are_part_of_the_ticket_can_be_filed(claude):
     claude.check(TICKET)
     assert claude.denied(asked) is None
     claude.answer(asked, "File as shown")
-    assert claude.flagged(claude.post(whole)) is None
     # The line says ``ticket``, so all the text below it is the body.
-    [picked] = picks(claude)
-    text = f"{TITLE}\n\n{BODY}\n\n{QUOTES}"
-    assert picked == "ticket:" + hashlib.sha256(text.encode()).hexdigest()
+    assert PICKED in note(claude.fire("PostToolUse", **claude.post(whole)))
+    assert claude.flagged(claude.post(whole | {"body": whole["body"] + " Edited."}))
 
 
 def test_an_end_line_that_is_part_of_the_ticket_does_not_end_it(claude):
@@ -2614,12 +2612,6 @@ def test_values_that_curl_joins_are_read_as_one_body(claude):
 
 def notes(agent: Agent) -> list[str]:
     return [json.loads(x)["note"] for f in _state(agent, "*.jsonl") for x in f.splitlines()]
-
-
-def picks(agent: Agent) -> list[str]:
-    """What the owner picked to file, as the hook remembers it."""
-    states = [json.loads(text) for text in _state(agent, "*.json")]
-    return [key for state in states for key in state.get("picked", [])]
 
 
 def _state(agent: Agent, names: str) -> list[str]:
