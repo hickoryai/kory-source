@@ -8,7 +8,7 @@ import { RegistryPage } from "./registry"
 vi.mock("@/lib/auth", () => ({ useAuth: () => ({ user: null }) }))
 
 const group = (n: number): AnchorGroup => ({
-  repo: "example/widget", path: `src/${n}.py`, qualified_name: "run",
+  repo_platform: "github", repo: "example/widget", path: `src/${n}.py`, qualified_name: "run",
   symbol_kind: "function", anchor_id: "", resolution_status: "",
   objects: [{ id: `dec_${n}`, title: `Choice ${n}`, status: "recorded", kind: "decision" }],
 })
@@ -120,4 +120,44 @@ it.each([
   await vi.waitFor(() => expect(anchors.mock.calls.map(([, offset]) => offset)).toEqual(offsets))
   expect(await screen.findByText(shown)).toBeTruthy()
   expect(screen.queryByRole("button", { name: "Next" })).toBeNull()
+})
+
+it("says that the first page is loading, also after Retry", async () => {
+  let settle: { resolve: (page: { items: AnchorGroup[]; total: number }) => void; reject: (e: Error) => void }
+  const anchors = vi
+    .spyOn(registryApi, "anchors")
+    .mockImplementation(() => new Promise((resolve, reject) => (settle = { resolve, reject })))
+  render(<RegistryPage />)
+  openTab()
+  expect(await screen.findByText("Loading...")).toBeTruthy()
+
+  settle!.reject(new Error("Database unavailable"))
+  fireEvent.click(await screen.findByRole("button", { name: "Retry" }))
+  expect(await screen.findByText("Loading...")).toBeTruthy()
+  await vi.waitFor(() => expect(anchors).toHaveBeenCalledTimes(2))
+
+  settle!.resolve({ items: [group(0)], total: 1 })
+  expect(await screen.findByText(/Choice 0/)).toBeTruthy()
+  expect(screen.queryByText("Loading...")).toBeNull()
+})
+
+it("keeps apart anchors that differ only by platform", async () => {
+  const errors = vi.spyOn(console, "error").mockImplementation(() => {})
+  const on = (platform: string, n: number): AnchorGroup => ({
+    ...group(n), path: "src/same.py", repo_platform: platform,
+  })
+  vi.spyOn(registryApi, "anchors").mockImplementation(async (_limit, offset) => ({
+    items: offset ? [on("gitlab", 2)] : [on("github", 1), on("gitlab", 2)],
+    total: 101,
+  }))
+  render(<RegistryPage />)
+  openTab()
+  expect(await screen.findByText(/Choice 1/)).toBeTruthy()
+  expect(screen.getByText(/Choice 2/)).toBeTruthy()
+
+  fireEvent.click(screen.getByRole("button", { name: "Next" }))
+  await screen.findByText("101–101 of 101 records")
+  expect(screen.queryByText(/Choice 1/)).toBeNull()
+  expect(screen.getByText(/Choice 2/)).toBeTruthy()
+  expect(errors).not.toHaveBeenCalled()
 })

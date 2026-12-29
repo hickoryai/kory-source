@@ -7060,7 +7060,7 @@ class Registry:
             f"LIMIT ? OFFSET ?) p {joins} ORDER BY {', '.join(f'p.{key}' for key in keys)}",
             [*params, limit, offset],
         )
-        return self._anchor_groups(rows), total
+        return self._anchor_groups(rows, runs=True), total
 
     def _anchor_source(
         self, rank: int, access: AccessContext | None, *, keys_only: bool = False
@@ -7079,8 +7079,14 @@ class Registry:
             [*params, *anchor_params],
         )
 
-    def _anchor_groups(self, rows: list[tuple]) -> list[dict]:
+    def _anchor_groups(self, rows: list[tuple], *, runs: bool = False) -> list[dict]:
+        """The rows by the anchor each one resolves to today.
+
+        ``runs`` groups only neighbors, so the records keep the order of the rows
+        when two stored paths resolve to one anchor.
+        """
         grouped: dict[tuple, dict] = {}
+        last, run = None, 0
         for row in rows:
             anchor = self._current_anchor(row[:6])
             key = (
@@ -7089,7 +7095,9 @@ class Registry:
                 anchor["path"],
                 anchor["qualified_name"],
             )
-            entry = grouped.setdefault(key, {**anchor, "objects": []})
+            if runs and key != last:
+                last, run = key, run + 1
+            entry = grouped.setdefault((*key, run), {**anchor, "objects": []})
             entry["objects"].append(
                 {"id": row[6], "title": row[7], "status": row[8], "kind": KINDS[row[9]]}
             )

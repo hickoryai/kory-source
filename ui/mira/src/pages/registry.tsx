@@ -265,8 +265,10 @@ function AnchorList({ onOpen }: { onOpen: (id: string) => void }) {
         </Button>
       )}
       {page.data?.total === 0 && <p className="text-sm text-muted-foreground">No anchors yet.</p>}
-      {page.data?.items.map((a) => (
-        <div key={`${a.repo}:${a.path}:${a.qualified_name}`} className="border-b pb-3 last:border-0">
+      {page.loading && !page.data && <p className="text-sm text-muted-foreground">Loading...</p>}
+      {/* One anchor can come twice on a page, with others between, after a rename. */}
+      {page.data?.items.map((a, n) => (
+        <div key={`${n}:${a.repo_platform}:${a.repo}:${a.path}:${a.qualified_name}`} className="border-b pb-3 last:border-0">
           <p className="font-mono text-sm">
             {a.repo} {a.path} {a.qualified_name}
             {a.resolution_status && (

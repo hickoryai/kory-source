@@ -231,6 +231,7 @@ export interface RegistryDetail extends RegistryObject {
 }
 
 export interface AnchorGroup extends RegistryAnchor {
+  repo_platform: string
   objects: { id: string; title: string; status: string; kind: string }[]
 }
 

@@ -281,6 +281,30 @@ def test_an_anchor_page_past_the_end_is_empty(anchored, offset):
     assert response.headers["X-Total-Count"] == str(total)
 
 
+def test_anchor_pages_keep_their_order_when_two_paths_became_one(reg):
+    for path in ("src/a.py", "src/m.py", "src/z.py"):
+        fields = {
+            "kind": "decision",
+            "title": f"Choice for {path}",
+            "plain_title": f"Choice for {path}",
+            "plain_summary": "A summary",
+            "repo": REPO,
+            "branch": "main",
+            "session": f"session-{path}",
+            "anchors": [{"path": path, "qualified_name": "run", "anchor_id": f"id-{path}"}],
+        }
+        asyncio.run(reg.put_object(fields, AGENT))
+    moved = {"path": "src/new.py", "qualified_name": "run", "resolution_status": "renamed"}
+    reg.anchor_lookup = lambda repo, anchor_id: None if "m.py" in anchor_id else moved
+
+    def read(size):
+        url = f"/api/registry/anchors?limit={size}&offset="
+        return [g for n in range(0, 3, size) for g in _client().get(f"{url}{n}").json()]
+
+    assert [g["path"] for g in read(200)] == ["src/new.py", "src/m.py", "src/new.py"]
+    assert _records(read(1)) == _records(read(200))
+
+
 def test_an_anchor_page_reads_only_the_records_it_shows(anchored, monkeypatch):
     """The whole list once held the server for 43 s. A page's work must not grow with it."""
     from mira.registry import wording
