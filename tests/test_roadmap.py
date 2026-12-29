@@ -1569,7 +1569,7 @@ def test_a_ticket_list_up_to_the_cap_is_answered_whole(reg, count):
 
 
 @pytest.mark.parametrize("repeated", [False, True])
-def test_a_ticket_list_over_the_cap_is_refused(reg, repeated):
+def test_a_ticket_list_over_the_cap_is_refused(reg, monkeypatch, repeated):
     from mira.registry import roadmap_tools
     from mira.registry.access import DENIED
 
@@ -1577,15 +1577,21 @@ def test_a_ticket_list_over_the_cap_is_refused(reg, repeated):
     cap = roadmap_read.MAX_CONTEXT_TICKETS
     tickets = ["LIB-1" if repeated else f"LIB-{n}" for n in range(1, cap + 2)]
     refusal = f"ask for at most {cap} tickets in one call; you sent {cap + 1}"
-    args = {"roadmap": "library", "tickets": tickets}
-    with pytest.raises(RegistryError, match=refusal):
-        roadmap_tools.call_tool(reg, "get_roadmap_decision_contexts", args, PERSON, DENIED)
-    by_route = client(reg).get(
-        "/api/registry/roadmaps/library/decision-contexts", params={"ticket": tickets}
-    )
+    web = client(reg)
+    built = []
+    monkeypatch.setattr(roadmap_read, "View", lambda *a: built.append(a))
+    # An unknown roadmap gets the same refusal: the list is checked before anything is read.
+    for key in ("library", "no-such-roadmap"):
+        args = {"roadmap": key, "tickets": tickets}
+        with pytest.raises(RegistryError, match=refusal):
+            roadmap_tools.call_tool(reg, "get_roadmap_decision_contexts", args, PERSON, DENIED)
+        by_route = web.get(
+            f"/api/registry/roadmaps/{key}/decision-contexts", params={"ticket": tickets}
+        )
 
-    assert by_route.status_code == 400, by_route.text
-    assert by_route.json() == {"detail": refusal}
+        assert by_route.status_code == 400, by_route.text
+        assert by_route.json() == {"detail": refusal}
+    assert not built
 
 
 @pytest.mark.parametrize("tickets", [None, "LIB-1", [1]])

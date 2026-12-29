@@ -253,6 +253,7 @@ def call_tool(reg: Any, name: str, args: dict, actor: Actor, access: AccessConte
         tickets = args.get("tickets")
         if not isinstance(tickets, list) or not all(isinstance(t, str) for t in tickets):
             raise RegistryError("tickets must be a list of ticket ids")
+        rr.check_context_tickets(tickets)
     with reg.work_reader() as reader, reader.db.transaction(snapshot=True):
         if name == "get_roadmap" and not args.get("roadmap"):
             return {"roadmaps": rr.list_roadmaps(reader.db, reg.clock(), access)}

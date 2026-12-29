@@ -1849,19 +1849,25 @@ def packet(
 MAX_CONTEXT_TICKETS = 100
 
 
+def check_context_tickets(tickets: list[str]) -> None:
+    """Refuse more than ``MAX_CONTEXT_TICKETS`` ids, repeats counted.
+
+    Call it before a ``View`` is built, so a refused list reads nothing.
+    """
+    if len(tickets) > MAX_CONTEXT_TICKETS:
+        raise RegistryError(
+            f"ask for at most {MAX_CONTEXT_TICKETS} tickets in one call; you sent {len(tickets)}"
+        )
+
+
 def decision_contexts(view: View, tickets: list[str], access: AccessContext) -> dict[str, dict]:
     """What a decision asked on each of ``tickets`` is part of, and what waits on that work.
 
     ``steps`` runs from the company initiative down to the item that counts the
     ticket. ``sets_free`` names the unshipped items that need it, the soonest
     first, and ``more`` counts those behind them. Nothing is guessed: a ticket
-    that no item counts, or that the reader may not see, has no steps. More than
-    ``MAX_CONTEXT_TICKETS`` ids, repeats counted, are refused.
+    that no item counts, or that the reader may not see, has no steps.
     """
-    if len(tickets) > MAX_CONTEXT_TICKETS:
-        raise RegistryError(
-            f"ask for at most {MAX_CONTEXT_TICKETS} tickets in one call; you sent {len(tickets)}"
-        )
     works = {ticket: work_key(ticket) for ticket in tickets}
     visible = _visible_tickets(view, [w for w in works.values() if w], access)
     rm = view.rm
