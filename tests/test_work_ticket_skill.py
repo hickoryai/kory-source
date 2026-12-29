@@ -317,14 +317,14 @@ def test_a_missing_kory_cli_is_a_failed_second_write(box):
 
 def test_an_answer_lost_after_the_create_is_found_again(box):
     done = box.file(LINEAR_MODE="lost")
-    assert done.returncode == 0 and "Filed ENG-1 " in done.stdout
+    assert done.returncode == 0 and "Already filed ENG-1 " in done.stdout
     assert len(box.saved["issues"]) == 1
 
 
 def test_a_field_that_linear_cannot_answer_does_not_hide_the_ticket(box):
-    for said in ("Filed ENG-1 ", "Already filed ENG-1 "):
+    for _ in range(2):
         done = box.file(LINEAR_MODE="partial")
-        assert done.returncode == 0 and said in done.stdout, done.stderr
+        assert done.returncode == 0 and "Already filed ENG-1 " in done.stdout, done.stderr
         assert "botActor cannot be read" in done.stdout and "Do not file it again" in done.stdout
     assert len(box.saved["issues"]) == 1 and box.saved["kory"] == []
     assert "ENG-1 is in Kory Source too." in box.file().stdout
@@ -412,10 +412,12 @@ def test_a_ticket_that_another_run_files_first_gets_the_values_too(box):
     """Both runs look before either files. The second create is refused as a duplicate."""
     box.file("--priority", "2")
     box.mark()
-    done = box.file("--priority", "1", LINEAR_MODE="race")
-    assert done.returncode == 0 and "ENG-1 has the new priority in Linear." in done.stdout
-    assert updates(box) == [{"priority": 1}] and len(box.saved["issues"]) == 1
-    assert box.saved["kory"][-1]["linear_issue"]["priority"] == 1
+    done = box.file("--priority", "1", "--due-date", "2027-02-01", LINEAR_MODE="race")
+    assert done.returncode == 0 and "ENG-1 has the new priority and due date" in done.stdout
+    assert updates(box) == [{"priority": 1, "dueDate": "2027-02-01"}]
+    assert len(box.saved["issues"]) == 1
+    copied = box.saved["kory"][-1]["linear_issue"]
+    assert (copied["priority"], copied["dueDate"]) == (1, "2027-02-01")
 
 
 def test_a_create_that_linear_does_not_confirm_is_not_stored(box):

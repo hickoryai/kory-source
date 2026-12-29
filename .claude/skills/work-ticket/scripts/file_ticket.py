@@ -235,7 +235,7 @@ def file_in_linear(args: argparse.Namespace, title: str, body: str) -> tuple[dic
         issue = None
     if not issue:
         raise Failed(why)
-    return own(issue, viewer), False
+    return own(issue, viewer), True
 
 
 def named(fields: object) -> str:
@@ -357,7 +357,7 @@ def main() -> int:
         return 1
     print(f"{'Already filed' if before else 'Filed'} {key} {url}")
     changed = ""
-    if "team" not in issue:  # Found, and not just created with the values asked for.
+    if before:
         try:
             issue, changed = apply_values(issue, args)
         except (Failed, AttributeError, KeyError, TypeError) as exc:
