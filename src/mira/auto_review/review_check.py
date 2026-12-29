@@ -1,6 +1,6 @@
 """Keep one GitHub check on each reviewed commit in line with its review.
 
-``review_statuses`` decides the state. This module only maps it to a check run
+``commit_statuses`` decides the state. This module only maps it to a check run
 and writes the difference between that and what was last posted. A restart, a
 lost reply or a cleared finding therefore needs no code of its own: the next
 pass sees a difference and corrects it.
@@ -24,7 +24,7 @@ from typing import Any
 
 import httpx
 
-from mira.auto_review.status import ReviewState, ReviewStatus, review_statuses
+from mira.auto_review.status import ReviewState, ReviewStatus, commit_statuses
 from mira.auto_review.store import AutoReviewStore, ReviewedCommit, StoredCheck
 from mira.db import naming
 
@@ -285,10 +285,8 @@ class ReviewCheckPublisher:
             for number in commit.pr_numbers:
                 heads_by_pr.setdefault(number, []).append(commit.head_sha)
         found: dict[str, list[ReviewStatus]] = {commit.head_sha: [] for commit in commits}
-        # One call answers for one commit of each pull request.
-        for turn in range(max(map(len, heads_by_pr.values()), default=0)):
-            heads = {n: shas[turn] for n, shas in heads_by_pr.items() if turn < len(shas)}
-            for status in review_statuses(self.store, owner, repo, heads, heads=heads).values():
+        for statuses in commit_statuses(self.store, owner, repo, heads_by_pr).values():
+            for status in statuses:
                 found[status.head_sha].append(status)
         return found
 
