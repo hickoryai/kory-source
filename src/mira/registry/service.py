@@ -3086,13 +3086,14 @@ class Registry:
                 outcome = stored
         words = _screening.words(new, old)
         # One that only the switch holds stays a note when it was one while the switch was off.
-        if outcome.step == "checks_on" and stored.action == "note":
-            *_, noted = _screening.outcomes(self.db, new["id"]).get(old["id"], ("", "", ""))
-            if noted == words:
-                outcome = stored
+        *_, noted = _screening.outcomes(self.db, new["id"]).get(old["id"], ("", "", ""))
+        kept = noted == words
+        if kept and outcome.step == "checks_on" and stored.action == "note":
+            outcome = stored
         # A protected rule, and a conflict that nobody could screen, hold work once it is on.
         held = stored.step in (*_screening.PROTECTED, "not_screened")
-        noted = words if outcome.action == "note" and not held else ""
+        kept = (kept or not decision_checks.on()) and outcome.action == "note" and not held
+        noted = words if kept else ""
         _screening.save(self.db, new["id"], old["id"], stored, self.clock(), noted=noted)
         return outcome
 

@@ -174,7 +174,13 @@ async def test_an_open_conflict_noted_while_the_checks_were_off_stays_a_note(
         return held["unresolved"], bool(held["conflicts"])
 
     assert screen_again("on") == (True, True)  # It was never a note.
+    # A small result with the checks on excuses no large one.
+    assert screen_again("on", SMALL) == (False, False)
+    assert screen_again("on") == (True, True)
     assert screen_again("off") == (False, False)
+    assert screen_again("on") == (False, False)
+    # Nor does it end what was a note with them off.
+    assert screen_again("on", SMALL) == (False, False)
     assert screen_again("on") == (False, False)
     for steps in (PROHIBITION, ACCESS_RULE):
         assert screen_again("on", steps) == (True, True)
