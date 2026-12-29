@@ -81,6 +81,35 @@ SCOPE_ONLY = checked(
 PICKED = "Went on as the owner picked, without a finished Kory Source check"
 
 
+ROUTER_SESSION = "rtr-test-session"
+
+
+@pytest.fixture(autouse=True)
+def router_cli(monkeypatch, tmp_path):
+    """The fake CLI reads transcript fixtures outside the hook's own state folder."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    command = bin_dir / "kory"
+    command.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "assert args[:3] == ['router', 'state-query', 'v1']\n"
+        "if args[3:5] == ['session', '--downstream']:\n"
+        f"    print(json.dumps({{'data': {{'session': {{'router_session_id': {ROUTER_SESSION!r}}}}}}}))\n"
+        f"elif args[3:] == ['transcript', '--session', {ROUTER_SESSION!r}]:\n"
+        "    path = pathlib.Path.home() / 'router-transcript.json'\n"
+        "    if path.is_file():\n"
+        "        print(path.read_text())\n"
+        "    else:\n"
+        "        sys.exit(1)\n"
+        "else:\n"
+        "    sys.exit(2)\n"
+    )
+    command.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join((str(bin_dir), os.environ["PATH"])))
+
+
 class Agent(Checked):
     # Older builds of the kory CLI send its hooks no tool result.
     reads = False
@@ -189,6 +218,28 @@ class Agent(Checked):
         result = value if self.client == "claude" else json.dumps(value)
         if self.client != "kory":
             self.fire("PostToolUse", **tool, **{key.get(self.client, "tool_response"): result})
+
+            self.record_answer(tool, result)
+
+    def record_answer(self, tool: dict, result: object) -> None:
+        path = self.home / "router-transcript.json"
+        data = (
+            json.loads(path.read_text())
+            if path.exists()
+            else {"data": {"session_id": ROUTER_SESSION, "entries": []}}
+        )
+        rows = data["data"]["entries"]
+        call = {"toolCallId": f"ask-{len(rows)}"}
+        nested = tool.get("toolCall", {})
+        name = tool.get("tool_name") or tool.get("toolName") or nested.get("name")
+        given = tool.get("tool_input") or tool.get("toolInput") or nested.get("args")
+        updates = (
+            {"name": name, "status": "pending"},
+            {"rawInput": given},
+            {"status": "completed", "rawOutput": result},
+        )
+        rows.extend({"kind": "tool_call", "detail": call | update} for update in updates)
+        path.write_text(json.dumps(data))
 
     def offer(self, plan: str = PLAN) -> dict:
         file = self.home / "plan.md"
@@ -809,6 +860,20 @@ def test_a_picked_text_goes_on_and_is_still_reported_as_unchecked(reader):
         assert PICKED in told and name in told and "check_text_decisions" in told
 
 
+def test_the_completed_router_answer_is_matched_to_its_card(claude):
+    asked = shown_question(claude, "Do not file", "File as shown")
+    question = asked["tool_input"]["questions"][0]["question"]
+    claude.record_answer(
+        asked, f'The user answered: "{question}"="File as shown". Read the answers.'
+    )
+    filing = claude.post({"title": TITLE, "body": BODY})
+    assert claude.flagged(filing) is None
+    assert claude.flagged(claude.post({"title": TITLE, "body": BODY + " Changed."}))
+    (claude.home / "router-transcript.json").write_text("{invalid")
+    assert claude.denied(filing) is None
+    assert "Went on without" in note(claude.fire("PostToolUse", **filing))
+
+
 def test_one_ticket_can_be_filed_as_shown(reader):
     asked = reader.ask(
         f"File it?\n\n### Not checked ticket: {TITLE}\n{BODY}", "Do not file", "File as shown"
@@ -1079,6 +1144,8 @@ def test_an_answer_that_is_not_the_owner_s_does_not_count(claude):
     asked = shown_question(claude)
     note = "Answered by the relay, unattended. It is not the owner's choice."
     claude.answer(asked, "Create EPIC", kory_code_relay=note)
+    question = asked["tool_input"]["questions"][0]["question"]
+    claude.record_answer(asked, f'The user answered: "{question}"="Create EPIC" notes: {note}')
     assert claude.flagged(claude.offer())
     prefilled = shown_question(claude, answers={"q1": "Create EPIC"})
     assert "Only the owner answers" in claude.flagged(prefilled)
@@ -1556,6 +1623,7 @@ def test_the_state_holds_no_text(claude):
     claude.answer(shown_question(claude), "Create EPIC")
     state = "".join(p.read_text() for p in Path(claude.home, ".local").rglob("*.json"))
     assert "dec_0123456789ab" in state
+    assert '"picked"' not in state
     assert "report" not in state and "Monday" not in state
 
 
