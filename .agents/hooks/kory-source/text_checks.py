@@ -48,6 +48,7 @@ _NO_KEY = "?"  # A parent named using something other than its ticket key.
 _KEPT_FILINGS = 20  # Commands whose note is still to come.
 _OVERLAP_SECONDS = 10 * 60  # After this, a command with no note yet is taken as never run.
 _READ_TEXTS = 200  # As many as Kory Source takes in one call.
+_TRANSCRIPT_LIMIT = 20_000  # Recent rows that can be read within the hook's budget.
 _PROMPT_SECONDS = 2 * 60 * 60  # As long as Kory Source keeps a check nobody continues.
 _REPORT = re.compile(r"/api/agent/report/?(?:[?#].*)?$")
 _RESULT = re.compile(r"^\W*Plan check:[ \t]*(clean|findings|not checked)\b([^\n]*)", re.I | re.M)
@@ -1290,10 +1291,10 @@ def _picked(given: dict, result: object) -> Iterator[str]:
             )
 
 
-def _state_query(query: str, option: str, session: str, timeout: float) -> object:
+def _state_query(*args: str, timeout: float) -> object:
     try:
         reply = subprocess.run(
-            ["kory", "router", "state-query", "v1", query, option, session],
+            ["kory", "router", "state-query", "v1", *args],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             check=True,
@@ -1312,7 +1313,9 @@ def _prior_picks(payload: Payload) -> set[str]:
         session = _get(_get(data, "session"), "router_session_id")
     if not isinstance(session, str) or not session.startswith("rtr-"):
         return set()
-    data = _state_query("transcript", "--session", session, timeout=4)
+    data = _state_query(
+        "transcript", "--session", session, "--limit", str(_TRANSCRIPT_LIMIT), timeout=4
+    )
     entries = _get(data, "entries")
     if _get(data, "session_id") != session or not isinstance(entries, list):
         return set()
@@ -1326,7 +1329,8 @@ def _prior_picks(payload: Payload) -> set[str]:
         name, call = _get(detail, "name"), _get(detail, "toolcallid")
         if not isinstance(call, str) or not call:
             continue
-        if isinstance(name, str) and name.lower() in _ASKERS:
+        update = _get(detail, "sessionupdate")
+        if update == "tool_call" and isinstance(name, str) and name.lower() in _ASKERS:
             calls.setdefault(call, {})
         if call not in calls:
             continue

@@ -79,8 +79,6 @@ SCOPE_ONLY = checked(
 
 
 PICKED = "Went on as the owner picked, without a finished Kory Source check"
-
-
 ROUTER_SESSION = "rtr-test-session"
 
 
@@ -97,10 +95,12 @@ def router_cli(monkeypatch, tmp_path):
         "assert args[:3] == ['router', 'state-query', 'v1']\n"
         "if args[3:5] == ['session', '--downstream']:\n"
         f"    print(json.dumps({{'data': {{'session': {{'router_session_id': {ROUTER_SESSION!r}}}}}}}))\n"
-        f"elif args[3:] == ['transcript', '--session', {ROUTER_SESSION!r}]:\n"
+        f"elif args[3:] == ['transcript', '--session', {ROUTER_SESSION!r}, '--limit', '20000']:\n"
         "    path = pathlib.Path.home() / 'router-transcript.json'\n"
         "    if path.is_file():\n"
-        "        print(path.read_text())\n"
+        "        data = json.loads(path.read_text())\n"
+        "        data['data']['entries'] = data['data']['entries'][-int(args[-1]):]\n"
+        "        print(json.dumps(data))\n"
         "    else:\n"
         "        sys.exit(1)\n"
         "else:\n"
@@ -218,7 +218,6 @@ class Agent(Checked):
         result = value if self.client == "claude" else json.dumps(value)
         if self.client != "kory":
             self.fire("PostToolUse", **tool, **{key.get(self.client, "tool_response"): result})
-
             self.record_answer(tool, result)
 
     def record_answer(self, tool: dict, result: object) -> None:
@@ -234,9 +233,9 @@ class Agent(Checked):
         name = tool.get("tool_name") or tool.get("toolName") or nested.get("name")
         given = tool.get("tool_input") or tool.get("toolInput") or nested.get("args")
         updates = (
-            {"name": name, "status": "pending"},
-            {"rawInput": given},
-            {"status": "completed", "rawOutput": result},
+            {"sessionUpdate": "tool_call", "name": name, "status": "pending"},
+            {"sessionUpdate": "tool_call_update", "rawInput": given},
+            {"sessionUpdate": "tool_call_update", "status": "completed", "rawOutput": result},
         )
         rows.extend({"kind": "tool_call", "detail": call | update} for update in updates)
         path.write_text(json.dumps(data))
@@ -869,7 +868,15 @@ def test_the_completed_router_answer_is_matched_to_its_card(claude):
     filing = claude.post({"title": TITLE, "body": BODY})
     assert claude.flagged(filing) is None
     assert claude.flagged(claude.post({"title": TITLE, "body": BODY + " Changed."}))
-    (claude.home / "router-transcript.json").write_text("{invalid")
+    path = claude.home / "router-transcript.json"
+    data = json.loads(path.read_text())
+    entries = data["data"]["entries"]
+    entries[1]["detail"]["name"] = "AskUserQuestion"
+    entries.extend({"kind": "agent_response"} for _ in range(19_998))
+    path.write_text(json.dumps(data))
+    assert "Went on without" in claude.flagged(filing)
+
+    path.write_text("{invalid")
     assert claude.denied(filing) is None
     assert "Went on without" in note(claude.fire("PostToolUse", **filing))
 
@@ -2994,20 +3001,20 @@ def test_the_refusal_pairs_each_form_of_a_card_with_its_own_parent(claude):
 
 
 def test_a_pick_saved_by_released_hooks_does_not_count(claude):
-    """They saved a digest without its kind, also of the tickets under ``Create EPIC``."""
+    """Neither format of the old list can stand in for a transcript answer."""
     card = f"### Not checked ticket: {TITLE}\n{BODY}"
     asked = claude.ask(card, "Do not file", "File as shown")
-    claude.answer(asked, "File as shown")
+    claude.submit(PLAN)
     [state] = [
-        file
-        for file in Path(claude.home, ".local").rglob("*.json")
-        if json.loads(file.read_text()).get("picked")
+        file for file in Path(claude.home, ".local").rglob("*.json") if JOB in file.read_text()
     ]
     saved = json.loads(state.read_text())
-    saved["picked"] = [key.removeprefix("ticket:") for key in saved["picked"]]
+    key = hashlib.sha256(TICKET.encode()).hexdigest()
+    saved["picked"] = [key, f"ticket:{key}"]
     state.write_text(json.dumps(saved))
     filing = claude.post({"title": TITLE, "body": BODY})
     assert claude.flagged(filing)
+    assert "picked" not in json.loads(state.read_text())
     claude.answer(asked, "File as shown")
     assert claude.flagged(filing) is None
 
