@@ -351,8 +351,171 @@ async def test_a_lookup_from_before_the_replacement_gives_no_access(github, monk
     assert calls == [42, 43, 42]
 
 
+async def late_reply(github, monkeypatch, replies) -> asyncio.Task:
+    """Account 42 asks, 43 sees a replacement and then has a newer yes, 42 hears back.
+
+    ``replies``: what GitHub says to each account, in order. The first one to 42 is
+    the late one. Returns the admission of 42 that waited for it.
+    """
+    asked, go_on = asyncio.Event(), asyncio.Event()
+    late = replies[42][0]
+
+    async def lookup(key) -> bool:
+        github.calls.append(key.account_id)
+        said = replies[key.account_id].pop(0)
+        if said is late:
+            asked.set()
+            await go_on.wait()
+        if isinstance(said, Exception):
+            raise said
+        return said
+
+    monkeypatch.setattr(github.access, "_lookup", lookup)
+    waiting = asyncio.create_task(admit(actor(required=True), history=True))
+    await asyncio.wait_for(asked.wait(), 1)
+    with pytest.raises(GitHubAccessUnchecked):
+        await admit(actor(required=True, account=43), history=True)
+    github.now += RETRY_SECONDS
+    assert await ask(actor(required=True, account=43))
+    assert github.calls == [42, 43, 43]
+    go_on.set()
+    await asyncio.wait([waiting], timeout=1)
+    return waiting
+
+
+async def test_a_late_failure_from_before_the_replacement_changes_nothing(github, monkeypatch):
+    replies = {
+        42: [ProviderError("HTTP 502"), True],
+        43: [RepositoryMismatch("replaced"), True],
+    }
+    waited = await late_reply(github, monkeypatch, replies)
+    with pytest.raises(GitHubAccessUnchecked):
+        waited.result()
+    # The newer answer is still remembered, and no pause began for the late account.
+    assert await ask(actor(required=True, account=43))
+    assert github.calls == [42, 43, 43]
+    assert await ask(actor(required=True))
+    assert github.calls == [42, 43, 43, 42]
+
+
+async def test_a_late_mismatch_is_asked_again_and_ends_no_newer_answer(github, monkeypatch):
+    replies = {42: [RepositoryMismatch("late"), True], 43: [RepositoryMismatch("replaced"), True]}
+    waited = await late_reply(github, monkeypatch, replies)
+    assert context_for_actor(waited.result()).has_corpus
+    assert await ask(actor(required=True, account=43))
+    assert github.calls == [42, 43, 43, 42]
+
+
+async def test_a_second_replacement_first_seen_by_a_late_lookup_ends_newer_answers(
+    github, monkeypatch
+):
+    replies = {
+        42: [RepositoryMismatch("late"), RepositoryMismatch("replaced again")],
+        43: [RepositoryMismatch("replaced"), True, RepositoryMismatch("replaced again")],
+    }
+    waited = await late_reply(github, monkeypatch, replies)
+    with pytest.raises(GitHubAccessUnchecked):
+        waited.result()
+    with pytest.raises(GitHubAccessUnchecked):
+        await admit(actor(required=True, account=43), history=True)
+    assert github.calls == [42, 43, 43, 42, 43]
+
+
+async def test_a_mismatch_overtaken_twice_still_ends_newer_answers(github, monkeypatch):
+    """The second question of account 42 is overtaken as well, by what 44 sees."""
+    gates = [asyncio.Event(), asyncio.Event()]
+    asked = [asyncio.Event(), asyncio.Event()]
+    back = False
+
+    async def lookup(key) -> bool:
+        github.calls.append(key.account_id)
+        nth = github.calls.count(42) - 1
+        if key.account_id == 42 and nth < len(gates):
+            asked[nth].set()
+            await gates[nth].wait()
+        if back:
+            return True
+        raise RepositoryMismatch("replaced")
+
+    monkeypatch.setattr(github.access, "_lookup", lookup)
+    waiting = asyncio.create_task(admit(actor(required=True), history=True))
+    for nth, other in enumerate((43, 44)):
+        await asyncio.wait_for(asked[nth].wait(), 1)
+        with pytest.raises(GitHubAccessUnchecked):
+            await admit(actor(required=True, account=other), history=True)
+        if nth == 0:
+            gates[0].set()
+    github.now += RETRY_SECONDS
+    back = True
+    assert await ask(actor(required=True, account=43))
+    back = False
+    gates[1].set()
+    with pytest.raises(GitHubAccessUnchecked):
+        await asyncio.wait_for(waiting, 1)
+    with pytest.raises(GitHubAccessUnchecked):
+        await admit(actor(required=True, account=43), history=True)
+    assert github.calls == [42, 43, 42, 44, 43, 42, 43]
+
+
+@pytest.mark.parametrize(("back", "lookups"), [(False, 11), (True, 20)])
+async def test_late_mismatches_share_one_confirming_lookup(github, monkeypatch, back, lookups):
+    """Ten accounts hear of a replacement together. Then it holds, or the repository is back."""
+    go_on = asyncio.Event()
+
+    async def lookup(key) -> bool:
+        github.calls.append(key.account_id)
+        first = github.calls.count(key.account_id) == 1
+        await go_on.wait()
+        await asyncio.sleep(0)  # so that replies of one round arrive together
+        if back and not first:
+            return True
+        raise RepositoryMismatch("replaced")
+
+    monkeypatch.setattr(github.access, "_lookup", lookup)
+    keys = [github_access._Key(("R_0", REPO), account, "octo-writer") for account in range(1, 11)]
+    waiting = [asyncio.create_task(github.access.check([key], needed=True)) for key in keys]
+    while len(github.calls) < len(keys):
+        await asyncio.sleep(0)
+    if back:
+        github.access._forget(("R_0", REPO))
+    go_on.set()
+    found = await asyncio.wait_for(asyncio.gather(*waiting), 1)
+    assert [one.key for one in found] == (keys if back else [None] * 10)
+    assert len(github.calls) == lookups
+
+
+async def test_the_time_limit_during_a_second_question_begins_no_pause(github, monkeypatch):
+    monkeypatch.setattr(github_access, "LOOKUP_SECONDS", 1)
+    go_on = asyncio.Event()
+
+    async def lookup(key) -> bool:
+        github.calls.append(key.account_id)
+        nth = github.calls.count(key.account_id)
+        if key.account_id == 42 and nth == 1:
+            await go_on.wait()
+        elif key.account_id == 42 and nth == 2:
+            await asyncio.Event().wait()  # until the limit ends it
+        elif key.account_id == 42:
+            return True
+        raise RepositoryMismatch("replaced")
+
+    monkeypatch.setattr(github.access, "_lookup", lookup)
+    waiting = asyncio.create_task(admit(actor(required=True), history=True))
+    while not github.calls:
+        await asyncio.sleep(0)
+    with pytest.raises(GitHubAccessUnchecked):
+        await admit(actor(required=True, account=43), history=True)
+    go_on.set()
+    with pytest.raises(GitHubAccessUnchecked):
+        await waiting
+    assert await ask(actor(required=True))
+    assert github.calls == [42, 43, 42, 42]
+
+
 @pytest.mark.parametrize("remembered", [True, False])
 async def test_a_no_overtaken_by_a_replacement_is_no_refusal(github, monkeypatch, remembered):
+    # One at a time: OTHER is asked only after the no about REPO was taken in.
+    monkeypatch.setattr(github_access, "MAX_LOOKUPS", 1)
     rp.install(policy(REPO, OTHER))
     asked, go_on = asyncio.Event(), asyncio.Event()
 
@@ -716,6 +879,26 @@ async def test_a_missing_account_is_none_but_a_hidden_repository_is_an_error(api
         await provider.get_account_permission(*ASKED)
     api["/repositories/7"] = FOUND
     assert await provider.get_account_permission(*ASKED) == (0, "none")
+
+
+@pytest.mark.parametrize(
+    "found",
+    [
+        httpx.Response(200),
+        httpx.Response(200, text="not json"),
+        httpx.Response(200, json=[]),
+        httpx.Response(200, json={}),
+        httpx.Response(200, json={"id": 8, "node_id": "R_other"}),
+        httpx.Response(200, json={"id": 8, "node_id": "R_0"}),
+    ],
+)
+async def test_a_missing_account_needs_a_reply_that_names_the_repository(api, found):
+    """An unknown answer, like a failed call. It confirms no replacement either."""
+    api[f"/repos/{REPO}"] = FOUND
+    api["/repositories/7"] = found
+    with pytest.raises(ProviderError) as failed:
+        await GitHubProvider("token").get_account_permission(*ASKED)
+    assert not isinstance(failed.value, RepositoryMismatch)
 
 
 @pytest.mark.parametrize(
