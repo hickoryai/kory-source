@@ -59,9 +59,12 @@ publish their text on your pull request.
 
 - **Kory Code:** the session id is `$KORY_CODE_SESSION_ID`.
 - **Claude Code elsewhere:** it is `$CLAUDE_CODE_SESSION_ID`.
-- **Another CLI, or when that variable is empty:** use a folder that `mktemp -d` makes, in the
-  same command as `gh`. Or run the `gh` command: the shared hook refuses a shared path and
+- **Another CLI, or when that variable is empty:** use a file that `mktemp` makes, in the same
+  command as `gh`: `f=$(mktemp)`, then `--body-file "$f"`. Or run the `gh` command: the shared hook refuses a shared path and
   prints the folder to use.
+
+When `TMPDIR` holds a space and the path must stay unquoted, use
+`/tmp/kory-session-<session id>`. The shared hook accepts that folder too.
 
 Make it with `mkdir -p`. Keep every file there whose text goes to GitHub: the description,
 the author review and each comment.

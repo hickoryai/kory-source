@@ -494,14 +494,17 @@ sure which file it sends, even if that file is harmless. Write the path in one o
 - written out in full. A relative path works too, if nothing in the command changes the folder;
 - with `HOME`, `TMPDIR`, `KORY_CODE_SESSION_ID` or `CLAUDE_CODE_SESSION_ID`, if the command does
   not set that variable;
-- with a variable that the same command sets once from a single `mktemp` or `mktemp -d`.
-  Use `"$f"` for the file or `"$d/body.md"` for one literal child of the directory. Capture
+- with a variable that the same command sets once from a single `mktemp`, used as `"$f"`.
+  A folder from `mktemp -d` does not count, because a path in it is wrong when it fails. Capture
   the full output without redirects, and keep the working directory fixed for a relative
   result. `$TMPDIR` needs to be set, or be written `${TMPDIR:-/tmp}`.
 
 Any other variable, a wildcard, or a `gh` command with a text file inside `eval`, `env -S` or
 `bash -c`, or after `sudo`, `find` or `xargs`, is refused. The hooks do not read the options of a
 program that runs `gh`, so they can also refuse a command that only prints such words.
+
+Text from a pipe, as in `cat <file> | gh pr create --body-file -`, is refused too, because the pipe
+can send any file. A heredoc is accepted.
 
 A command that publishes a text file and also runs `cp`, `install`, `link`, `ln`, `mv`, `rename` or
 `rsync` is refused, in any order and for any target, because that program can replace the file. Run
@@ -516,8 +519,8 @@ file. So write out the number, and put quotes around other variables:
 - accepted: `gh pr edit 7 --title "$T"`, `gh api "repos/acme/app/pulls/$N"`,
   `gh api <path> -f title="$T"`.
 
-This checks a path, nothing more. It does not see `--body "$(cat /tmp/body.md)"`, a pipe
-into `gh`, a script that runs `gh`, a path that only the shell knows, or
+This checks a path, nothing more. It does not see `--body "$(cat /tmp/body.md)"`, a
+script that runs `gh`, a path that only the shell knows, or
 another program that replaces the file in the same tool call.
 
 ### Report at session start

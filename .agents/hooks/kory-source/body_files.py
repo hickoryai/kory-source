@@ -37,10 +37,9 @@ _NAMES = {
 # Marks a path that ``mktemp`` makes in this command. It is new in each run of the hook, so no
 # path that is written out can hold it.
 _MADE = secrets.token_hex(16)
-# A file that ``mktemp`` made, or a file right in the folder that it made. If the command skips
-# ``mktemp``, the variable is empty, and such a path names nothing that a session can write.
-_MADE_PATH = rf"/?{_MADE}(?P<kind>[fd]) ?"
-_OWN = re.compile(rf"{_MADE_PATH}(?:/(?P<child>(?!\.\.?$)[^/]+))?")
+# The whole path of a file that ``mktemp`` made. If ``mktemp`` does not run or fails, the variable
+# is empty, and ``gh`` gets no file. A path in a new folder would then start at the root folder.
+_OWN = re.compile(rf"/?{_MADE} ?")
 _BARE = UNKNOWN + "\0"  # A value can become several unquoted words.
 _UNCERTAIN_PATH = re.compile(rf"[{UNKNOWN}$`*?\[{{~]")
 _STDIN = {"-", "/dev/stdin", "/dev/fd/0"}
@@ -112,8 +111,9 @@ def _options(args: list[str], letters: str) -> tuple[list[tuple[str, str]], list
                 rest.append(UNKNOWN)
         elif word.startswith("-"):
             # Options without a value can stand before it in one word, as in ``-dF file``.
-            ends = letters + UNKNOWN
-            at = next((i for i, letter in enumerate(word) if i and letter in ends), None)
+            # After a ``=`` comes the value of such an option, as in ``-d=FALSE``.
+            ends, names = letters + UNKNOWN, word.partition("=")[0]
+            at = next((i for i, letter in enumerate(names) if i and letter in ends), None)
             if at is not None and word[at] == UNKNOWN:
                 rest.append(UNKNOWN)
             elif at is not None:
@@ -163,8 +163,7 @@ class _Names(dict):
     def __setitem__(self, name: str, value: str) -> None:
         # If the command skips this step, a value from the environment stays.
         value = value.removesuffix(_BARE)
-        made = _OWN.fullmatch(value) and "/" not in value[1:]
-        made = made and name not in os.environ and self._settled(name, 1)
+        made = _OWN.fullmatch(value) and name not in os.environ and self._settled(name, 1)
         super().__setitem__(name, value if made else UNKNOWN)
 
     def temp_output(self, text: str, commands: list[Command]) -> str:
@@ -180,18 +179,14 @@ class _Names(dict):
                 return UNKNOWN
         except ValueError:
             return UNKNOWN
-        options, folder, suffix, template, kind = True, None, "", "", "f"
+        options, folder, suffix, template = True, None, "", ""
         left = iter(words[1:])
         for word in left:
             if options and word == "--":
                 options = False
-            elif options and (short := re.fullmatch(r"-([dq]*)(?:p(.*))?", word)):
-                if "d" in short[1]:
-                    kind = "d"
-                if short[2] is not None:
-                    folder = short[2] or next(left, "")
-            elif options and word == "--directory":
-                kind = "d"
+            elif options and (short := re.fullmatch(r"-q*(?:p(.*))?", word)):
+                if short[1] is not None:
+                    folder = short[1] or next(left, "")
             elif options and word == "--quiet":
                 continue
             elif options and (word == "--tmpdir" or word.startswith("--tmpdir=")):
@@ -216,7 +211,7 @@ class _Names(dict):
             return UNKNOWN
         # Shell field splitting and globbing still matter when the result is unquoted.
         space = " " if re.search(r"[ \t\n*?\[]", path) else ""
-        return f"{'/' if os.path.isabs(path) else ''}{_MADE}{kind}{space}"
+        return f"{'/' if os.path.isabs(path) else ''}{_MADE}{space}"
 
 
 def _gh_files(args: list[str], appended: bool = False) -> list[str]:
@@ -314,6 +309,14 @@ def _wrapped_files(command: Command, depth: int = 0) -> list[str]:
     return found + [UNCLEAR for part in parts if _wrapped_files(part, depth + 1)][:1]
 
 
+def _moves(command: Command) -> bool:
+    """Whether a command can change the folder of the shell."""
+    name = os.path.basename("".join(command.words[:1]))
+    if name in ("builtin", "command"):
+        return not _MOVES.isdisjoint(command.words)
+    return name in _MOVES or name == "." or UNKNOWN in name
+
+
 def _replaces(command: Command) -> bool:
     """Whether a command names a program that can replace a file. Which file does not matter."""
     name = os.path.basename("".join(command.words[:1]))
@@ -324,8 +327,9 @@ def _replaces(command: Command) -> bool:
 
 def _sent(command: Command, files: list[str]) -> list[str]:
     """The files, with the one that standard input reads in place of ``-``."""
-    if command.source and not command.input:  # A pipe or a text. This check does not follow it.
+    if "0" in command.opened and not command.input:  # A text in the command.
         return [path for path in files if path not in _STDIN]
+    # A pipe can send any file, so its text is not certain.
     return [(command.input or UNCLEAR) if path in _STDIN else path for path in files]
 
 
@@ -379,7 +383,7 @@ def check(payload: Payload, root: str) -> str | None:
         return None
     names = _Names(text)
     ids, commands = _ids(payload), parse(text, names, temp_output=names.temp_output)
-    moves = any(_MOVES & {*part.words} or part.words[:1] == ["."] for part in commands)
+    moves = any(map(_moves, commands))
     files = [file for command in commands for file in _files(command)]
     if files and any(map(_replaces, commands)):
         return (
@@ -390,13 +394,13 @@ def check(payload: Payload, root: str) -> str | None:
     for path, plain in files:
         # A relative path needs a folder that nothing in this command changes.
         settled = os.path.isabs(path) or plain and not moves
-        made = _OWN.fullmatch(path)
-        own = made and (made["kind"] == "d" or not made["child"])
+        own = _OWN.fullmatch(path)
         if not settled or _UNCERTAIN_PATH.search(path) or (_MADE in path and not own):
             return (
                 "This check cannot be sure which file `gh` would publish, so it refuses the "
                 "command. Run `gh` directly, not through `sudo`, `xargs`, `eval` or `bash -c`, "
-                "and write out the full path of the file and any number or option. Put quotes "
+                "and do not send it text through a pipe. Write "
+                "out the full path of the file and any number or option. Put quotes "
                 f"around other variables. {_advice(ids)}"
             )
         if not own and (full := _shared(path, payload.command_cwd or root, ids)):

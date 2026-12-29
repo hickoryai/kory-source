@@ -70,6 +70,9 @@ def test_every_client_refuses_the_shared_file_and_accepts_the_session_folder(fir
         "gh pr create -F /tmp/body.md",
         "X=gh; $X pr create -F /tmp/body.md",
         "gh pr create -dF/tmp/body.md",
+        "gh pr create -d=F --body-file /tmp/body.md",
+        "gh pr create -d=FALSE -F /tmp/body.md",
+        "{ gh pr create --body-file -; } < /tmp/body.md",
         "gh pr comment 7 -F '/tmp/body.md'",
         "gh pr review 7 --comment --body-file /tmp/review.md",
         "gh issue create --title x --body-file /tmp/body.md",
@@ -113,12 +116,15 @@ def test_refuses_a_file_that_other_sessions_can_write(fire, command):
     [
         f"mkdir -p {OWN} && gh pr edit 7 -F {OWN}/body.md",
         "gh pr create --body-file /tmp/client/abc-123/scratchpad/body.md",
-        'd=$(mktemp -d); echo x > "$d/body.md"; gh pr create --body-file "$d/body.md"',
+        'f=$(mktemp); echo x > "$f"; gh pr create --body-file "$f"',
         "f=$(mktemp /tmp/body.XXXXXX) && gh pr create --body-file $f",
         "f=$(mktemp -p /tmp/up) && gh pr create --body-file $f",
         "f=$(mktemp -qp/tmp/up --suffix -u) && gh pr create --body-file $f",
         "gh pr create --body-file notes/body.md",
-        "echo x | gh pr create --body-file -",
+        "gh pr create --body-file - <<< 'some text'",
+        "gh pr create --title cd --body-file notes/body.md",
+        "echo source; gh pr create --body-file notes/body.md",
+        "gh pr create -d=FALSE --body-file notes/body.md",
         "gh pr create --body-file - <<'EOF'\nSee /tmp/body.md\nEOF",
         "gh pr create --body 'Use --body-file /tmp/body.md'",
         "gh pr create --title -F/tmp/body.md --body x",
@@ -152,6 +158,15 @@ def test_accepts_the_sessions_own_text(fire, command):
         "B=/tmp/body.md; gh pr create --body-file $B",
         "bash -c 'gh pr create --body-file /tmp/body.md'",
         "gh pr create --body-file /tmp/body-$NUMBER.md",
+        "echo x | gh pr create --body-file -",
+        "cat /tmp/body.md | gh pr create --body-file -",
+        "cat /tmp/body.json | gh api repos/acme/app/pulls/7 --input -",
+        "{ gh pr create --body-file -; } < $BODY",
+        "command cd /tmp; gh pr create --body-file body.md",
+        ". ./setup; gh pr create --body-file body.md",
+        'd=$(mktemp -d); gh pr create --body-file "$d/body.md"',
+        'd=$(mktemp -d) && gh pr create --body-file "$d/body.md"',
+        "f=$(mktemp --directory); gh pr create --body-file $f",
         "f=$(mktemp -u); gh pr create --body-file $f",
         "f=$(mktemp --dry-run); gh pr create --body-file $f",
         "f=$(mktemp --dry); gh pr create --body-file $f",
@@ -309,6 +324,8 @@ def test_quotes_preserve_a_temp_path_with_spaces(fire):
     assert "cannot be sure" in fire(f"gh pr create -F {path}", TMPDIR=tmp)
     assert fire('f=$(mktemp); gh pr create -F "$f"', TMPDIR=tmp) is None
     assert "cannot be sure" in fire("f=$(mktemp); gh pr create -F $f", TMPDIR=tmp)
+    # The skills name this folder for a client that needs a path without quotes.
+    assert fire(f"gh pr create -F {OWN}/body.md", TMPDIR=tmp) is None
     advice = fire("gh pr create -F /tmp/shared.md", TMPDIR=tmp)
     mkdir, body = (piece for piece in advice.split("`")[1::2] if piece.startswith(("mkdir", "'")))
     assert shlex.split(mkdir) == ["mkdir", "-p", f"{tmp}/kory-session-abc-123"]
