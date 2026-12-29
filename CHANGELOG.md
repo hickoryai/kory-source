@@ -364,7 +364,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The note on an unchecked ticket or plan is about what was sent.** It no longer depends
   on a request file that the command removes or changes, or on a check under another parent.
   A text the owner picked still goes on, and its note says that it was not checked. When
-  the check itself breaks, the agent reads that in the note, not only on stderr.
+  the check itself breaks, the agent reads that in the note, not only on stderr. A finding
+  that was read while the command ran is in the note too.
 - **The `review-work` skill puts a later owner decision above the accepted plan**, as
   `implement-work` does.
 - **The five-minute pass over GitHub review checks holds up decision searches far less.**

@@ -1698,16 +1698,17 @@ def _went_on(payload: Payload, texts: list, plan: bool) -> str | None:
         with _open(payload.session) as session:
             checks, picked = session.get("checks", {}), session.get("picked", [])
             findings = session.get("findings", {})
-    found, compared, approved, unchecked = [], [], [], []
+    found, by_id, compared, approved, unchecked = [], [], [], [], []
     for name, keys, *parent in texts:
         kind = "plan" if plan else "ticket"
-        # A check for another ticket shows nothing, so a parent that is not known has none.
-        known = [] if parent == [_NO_KEY] else _about(checks, keys, kind, *parent)
+        opaque = parent == [_NO_KEY]
+        known = _about(checks, keys, kind, *([] if opaque else parent))
         if _finding_of(checks, findings, keys, kind, *parent) is not None:
             found.append(name)
         elif any(check.get("verdict") == "clean" for check in known):
-            continue
-        elif known and all(check.get("scope_only") is True for check in known):
+            if opaque:
+                by_id.append(name)
+        elif not opaque and known and all(check.get("scope_only") is True for check in known):
             compared.append(name)
         elif any(key in picked for key in keys):
             approved.append(name)
@@ -1717,6 +1718,12 @@ def _went_on(payload: Payload, texts: list, plan: bool) -> str | None:
     if found:  # The check before the call broke, or the finding came while the call ran.
         notes.append(
             f"Went on, but the Kory Source check found a problem: {', '.join(found)}. {CORRECT}"
+        )
+    if by_id:
+        notes.append(
+            f"Went on: {', '.join(by_id)}. A check of this text is clean, but the request names its "
+            "parent by an ID that the hook cannot match to a ticket. If that check was for another "
+            "ticket, check the text again for this one."
         )
     if compared:
         notes.append(

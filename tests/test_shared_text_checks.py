@@ -353,9 +353,8 @@ def test_two_calls_of_one_command_keep_their_own_requests(claude):
     assert "ticket 1 of this command" in note(claude.fire("PostToolUse", **calls[0]))
 
 
-@pytest.mark.parametrize("check", [None, SCOPE_ONLY], ids=["clean", "scope only"])
-def test_a_parent_that_is_not_known_has_no_check(claude, check):
-    claude.check(TICKET, check, about={"ticket": "ENG-1"})
+def test_a_scope_only_check_does_not_count_for_a_parent_that_is_not_known(claude):
+    claude.check(TICKET, SCOPE_ONLY, about={"ticket": "ENG-1"})
     parent = {"parentId": "0b1c2d3e-0000-4000-8000-000000000000"}
     told = claude.flagged(claude.post({"title": TITLE, "body": BODY} | parent))
     assert "Went on without a finished" in told and "Every selected" not in told
@@ -481,9 +480,12 @@ def test_a_check_counts_only_for_the_ticket_it_named(reader):
     for call in calls("ENG-2"):
         assert reader.flagged(call), call
     # The names of the ticket differ in case, or the request has only Linear's own id for it.
-    for parent in ("eng-1", "0b1c2d3e-0000-4000-8000-000000000000"):
-        for call in calls(parent):
-            assert reader.flagged(call) is None, call
+    for call in calls("eng-1"):
+        assert reader.flagged(call) is None, call
+    for call in calls("0b1c2d3e-0000-4000-8000-000000000000"):
+        told = reader.flagged(call) or ""
+        assert "check of this text is clean" in told and "cannot match" in told, call
+        assert "without a finished" not in told, call
 
 
 def test_a_clean_check_for_another_ticket_does_not_clear_a_finding(reader):
