@@ -17,6 +17,7 @@ import pytest
 
 from mira.registry import Actor, area_authors, challenges
 from mira.registry import access as access_rules
+from tests import registry_policy as rp
 from tests import test_decision_wording as dw
 from tests.test_registry_challenge import (
     ALEX,
@@ -34,7 +35,6 @@ from tests.test_registry_challenge import (
     notices,
     put,
     reg,
-    retire,
     rules,
     verdict,
 )
@@ -60,6 +60,11 @@ def resolve(client, asked: dict, choice: str, person: str = SAM, **kwargs):
 
 def status(reg, object_id: str) -> str:
     return reg.get(object_id)["status"]
+
+
+def retire(reg, object_id: str) -> None:
+    """Alex, who made it, withdraws it."""
+    reg.retire(object_id, Actor("human", ALEX), access=rp.page_admin())
 
 
 def tables(reg) -> dict:
@@ -155,8 +160,6 @@ def test_an_area_author_replaces_at_once(reg, client, rules):
     assert supersede(client, mine, rules["outage"], ALEX)["applied"] is True
     assert held(reg) == 0
     owners = [{"path": "ovens/", "person": KIM}]
-    from tests import registry_policy as rp
-
     area_authors.set_owners(reg, rp.operator(), "page", REPO, owners, "importer")
     theirs = put(reg, "Bake on paper.", KIM)
     assert supersede(client, theirs, rules["stalled"], KIM)["applied"] is True

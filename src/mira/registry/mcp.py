@@ -388,10 +388,10 @@ TOOLS = [
         "Jobs opened before the upgrade may still use the old work listing and fragment "
         "protocol until they finish. A chl_ job is a decision that put_decision held, a "
         "replacement that supersede_decision held, or a decision that the person is sharing on "
-        "the Decisions page: submit one or more answers. Retry any task whose answer has a fault; a later answer replaces it only while "
-        "state is running. An error on the last open task ends the check. The last answer "
-        "carries it out or names what to ask the person. Pass next_result_offset as result_offset "
-        "for further pages.",
+        "the Decisions page: submit one or more answers. Retry any task whose answer has a "
+        "fault; a later answer replaces it only while state is running. An error on the last open "
+        "task ends the check. The last answer carries it out or names what to ask the person. "
+        "Pass next_result_offset as result_offset for further pages.",
         {
             "job_id": _STR,
             "result_offset": {"type": "integer", "minimum": 0},
