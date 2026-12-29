@@ -1920,13 +1920,14 @@ def _check_questions(payload: Payload) -> str | None:
         if bad := _known_findings(payload, texts, "plan" if plan else "ticket"):
             return _refusal(action, bad)
     # Only a question about filing is needless. Another one, as about the parent, is not.
-    filing = not offering and all(question.offers(_FILE) for question in showing)
-    if filing and (over := _checked_for(payload, showing)):
+    filing = [question for question in showing if question.offers(_FILE)]
+    if not offering and (over := _checked_for(payload, filing)):
+        others = " Ask the other questions of this call without it." * (len(filing) < len(asked))
         return (
             f"{action} is refused, because nobody has to answer it. The check of each exact text is "
             f"over and found no conflict: {over}. File the ticket now, with that text and a "
             "parent that this same text was checked for. For any other text or parent, run its "
-            "check first."
+            f"check first.{others}"
         )
     if unclear := [name for q in showing for name in q.unclear]:
         return (

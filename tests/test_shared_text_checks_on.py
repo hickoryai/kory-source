@@ -2549,6 +2549,18 @@ def test_a_question_about_the_parent_reaches_the_owner(claude):
     )
 
 
+def test_a_needless_filing_question_is_refused_beside_another_question(claude):
+    claude.check(TICKET, SCOPE_ONLY)
+    parent = claude.ask(f"{SHOWN}\n### End of text\nWhich one?", "ENG-7", "ENG-8")
+    both = claude.ask(SHOWN, "Do not file", "File as shown")
+    alone = claude.denied(both)
+    both["tool_input"]["questions"] += parent["tool_input"]["questions"]
+    told = claude.denied(both)
+    assert "File the ticket now" in told and "Ask the other questions" in told
+    assert "Ask the other questions" not in alone
+    assert claude.denied(parent) is None
+
+
 def test_the_log_tells_two_tickets_with_one_title_apart(claude):
     claude.check(TICKET, SCOPE_ONLY, about={"ticket": "ENG-7"})
     children = [{"title": TITLE, "body": BODY}, {"title": TITLE, "body": "Else."}]
