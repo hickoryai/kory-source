@@ -510,16 +510,37 @@ def test_a_send_that_can_repeat_is_a_gap(claude):
             "until {}; do sleep 1; done",
             "while true; do {}; done",
             "printf 'a\nb\n' | xargs -I_ {}",
+            "printf 'a\nb\n' | xargs -n1 sh -c {}",
+            "printf 'a\nb\n' | xargs -n1 bash -c {}",
         )
     ):
         claude.check(TEXT, job=JOBS[number], about={"kind": "plan"})
-        told = claude.lacks(wrap.format(claude.command(TEXT)))
+        sent = claude.command(TEXT)
+        if "bash -c" in wrap:  # A shell in a shell.
+            sent = f"sh -c {shlex.quote(sent)}"
+        if "sh -c" in wrap:
+            sent = shlex.quote(sent)
+        told = claude.lacks(wrap.format(sent))
         assert told and "more than once" in told, wrap
         assert "more than once" in claude.gaps()[number]
     config.write_text("silent\n")
-    claude.check(TEXT, job=JOBS[6], about={"kind": "plan"})
+    claude.check(TEXT, about={"kind": "plan"})
     assert claude.lacks(f"{claude.command(TEXT)} -K {config}") is None
-    assert len(claude.gaps()) == 6
+    assert len(claude.gaps()) == 8
+
+
+@pytest.mark.parametrize("checks", [0, 1])
+def test_equal_calls_at_once_without_ids_each_keep_their_note(coordinator, checks):
+    coordinator.workers()
+    if checks:
+        coordinator.check(TEXT, about={"kind": "plan"})
+    command = coordinator.shell(coordinator.command(TEXT))
+    command.get("toolCall", {}).pop("id", None)
+    for _ in range(2):  # Both start before either ends.
+        assert coordinator.denied(command) is None
+    told = [coordinator.ran(command) for _ in range(3)]
+    assert sum(one.startswith(LATE) for one in told) == 2 - checks
+    assert not told[2]
 
 
 @pytest.mark.parametrize("other", [f" {TEXT}", f"{TEXT}\n", TEXT.replace("\n", "\r\n")])

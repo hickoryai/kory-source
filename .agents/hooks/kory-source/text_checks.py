@@ -1984,16 +1984,27 @@ def settle(payload: Payload, refused: bool) -> None:
     if refused and _claimed:
         with _open(payload.session) as session:
             session["sent"] = [job for job in session.get("sent", []) if job not in _claimed]
-    if not refused and _gaps:
+    if not refused and (_gaps or _claimed):
         for name, why in _gaps:
             _log_gap(payload, f"A message to {name} went on without a clean check: {why}.")
-        with _open(payload.session) as session:  # For the note after the command.
-            kept = session.setdefault("gaps", {})
-            kept[digest(payload.call)] = _gaps[:]
-            for key in list(kept)[:-_KEPT_FILINGS]:
-                del kept[key]  # Commands that never ran.
+        _keep_gaps(payload)
     _claimed.clear()
     _gaps.clear()
+
+
+def _keep_gaps(payload: Payload) -> None:
+    """Remember what the messages of this call lack, for the note after the command."""
+    key, now = digest(payload.call), time.time()
+    with _open(payload.session) as session:
+        kept = session.setdefault("message_gaps", {})
+        # Only a call without an id can share its key with another one that still runs.
+        old = [] if payload.call_id else kept.get(key, [])
+        kept.pop(key, None)
+        old = [one for one in old if now - one[0] < _OVERLAP_SECONDS]
+        if old or _gaps:  # Next to another call, one that lacks nothing counts too.
+            kept[key] = [*old, [now, _gaps[:]]]
+        for key in list(kept)[:-_KEPT_FILINGS]:
+            del kept[key]  # Commands that never ran.
 
 
 def _refuse_message(payload: Payload, cwd: str) -> str | None:
@@ -2010,7 +2021,6 @@ def _refuse_message(payload: Payload, cwd: str) -> str | None:
     lines, gaps = [], []
     with _open(payload.session) as session:
         tickets, used = session.get("workers", {}), list(session.get("sent", []))
-        session.get("gaps", {}).pop(digest(payload.call), None)  # Of the same call that never ran.
         for one in sent:
             ticket = tickets.get(one.worker, "")
             if check := _message_finding(session, one.text, ticket):
@@ -2044,7 +2054,11 @@ def _message_note(payload: Payload) -> str | None:
     if not payload.session:
         return None
     with _open(payload.session) as session:
-        gaps = session.get("gaps", {}).pop(digest(payload.call), None)
+        pending, key = session.get("message_gaps", {}), digest(payload.call)
+        # The newest goes first, so that a call that never ran keeps its own entry and expires.
+        _, gaps = pending[key].pop() if key in pending else (0, [])
+        if not pending.get(key):
+            pending.pop(key, None)
     if not gaps:
         return None
     parts = ["Went on without a clean Kory Source check:"]

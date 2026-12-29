@@ -804,7 +804,7 @@ class Run:
     def __init__(self, words: list[str], stdin: str, folder: str, settled: bool, quoted: bool):
         self.words, self.stdin, self.folder = words, stdin, folder
         self.settled, self.quoted = settled, quoted
-        self.repeats = False  # It is in a loop, a function or another block.
+        self.repeats = False  # It is in a loop, a function or another block, or under ``xargs``.
         self.typed, self.mixed = "", False  # As in ``Command``.
 
     def file(self, path: str) -> str:
@@ -918,6 +918,8 @@ def runs(text: str, cwd: str, depth: int = 0) -> list[Run]:
         if not words:
             continue
         name = os.path.basename(words[0])
+        around = command.words[: len(command.words) - len(words)]
+        repeats = command.in_block or any(os.path.basename(word) == "xargs" for word in around)
         if name in _MOVES:
             folders.move(command, words)
         elif name in SHELLS | {"eval"} and depth < 4:
@@ -926,13 +928,11 @@ def runs(text: str, cwd: str, depth: int = 0) -> list[Run]:
             inner = runs(" ".join(words[1:]) if name == "eval" else script, inside, depth + 1)
             for run in inner:
                 run.settled = run.settled and settled
-                run.repeats = run.repeats or command.in_block
+                run.repeats = run.repeats or repeats
             found += inner
         else:
             found.append(Run(words, command.stdin, inside, settled, quoted))
-            around = command.words[: len(command.words) - len(words)]
-            many = any(os.path.basename(word) == "xargs" for word in around)
-            found[-1].repeats = command.in_block or many
+            found[-1].repeats = repeats
             found[-1].typed, found[-1].mixed = command.typed, command.mixed
         writes = name == "curl" and any(re.match(r"-[a-zA-Z]*[oO]|--(?:out|rem)", w) for w in words)
         settled = settled and (name in _READERS or name == "curl" and not writes)
