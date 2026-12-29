@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 
 import pytest
 
 from mira.registry import Actor, area_authors, challenges
+from mira.registry import access as access_rules
 from tests import test_decision_wording as dw
 from tests.test_registry_challenge import (
     ALEX,
@@ -173,16 +175,11 @@ def test_an_area_with_no_named_author_asks_nobody(reg, client):
     assert supersede(client, put(reg, CHANGE, SAM, anchors=[]), old)["applied"] is True
 
 
-@pytest.mark.parametrize("why", ["slow", "broken", "failed comparison", "scoped token"])
+@pytest.mark.parametrize("why", ["slow", "broken", "scoped token"])
 def test_a_check_that_cannot_run_does_not_hold_a_replacement(
     reg, client, rules, new, monkeypatch, why
 ):
-    if why == "failed comparison":
-        reply = supersede(client, new, rules["outage"])
-        failed = [{"work_id": i["work_id"], "error": "timeout"} for i in reply["pending_work"]]
-        args = {"job_id": reply["id"], "answers": failed}
-        reply = call(client, SAM, "complete_text_decision_check", args)
-    elif why == "scoped token":
+    if why == "scoped token":
         token = dw._token(SAM, sub=f"session-of-{SAM}", repos=[REPO])
         args = {"new_id": new, "old_id": rules["outage"]}
         result = dw._tool(client, token, "supersede_decision", args)
@@ -195,6 +192,49 @@ def test_a_check_that_cannot_run_does_not_hold_a_replacement(
         reply = supersede(client, new, rules["outage"])
     assert reply["applied"] is True and status(reg, rules["outage"]) == "superseded"
     assert held(reg) == 0
+
+
+@pytest.mark.parametrize("choice", ["supersede", "keep"])
+def test_a_replacement_is_asked_about_though_the_agent_could_not_compare(
+    reg, client, rules, new, choice
+):
+    reply = supersede(client, new, rules["outage"])
+    failed = [{"work_id": i["work_id"], "error": "timeout"} for i in reply["pending_work"]]
+    args = {"job_id": reply["id"], "answers": failed}
+    asked = call(client, SAM, "complete_text_decision_check", args)
+    assert asked["challenge"] == "ask_person"
+    [change] = asked["changes"]
+    assert (change["decision_id"], change["relation"]) == (rules["outage"], "reverses")
+    assert status(reg, rules["outage"]) == "recorded"
+    done = resolve(client, asked, choice)
+    made = choice == "supersede"
+    assert done["saved"] is made
+    assert status(reg, rules["outage"]) == ("superseded" if made else "recorded")
+    assert len(notices(client, ALEX)) == made
+
+
+def hide(monkeypatch, object_id: str) -> None:
+    """Take the reader's access to this one decision away."""
+    seen = access_rules.visible
+    monkeypatch.setattr(
+        access_rules, "visible", lambda obj, ctx: obj["id"] != object_id and seen(obj, ctx)
+    )
+
+
+def test_a_replacement_ends_when_its_new_decision_may_not_be_read(
+    reg, client, rules, new, monkeypatch
+):
+    before = tables(reg)
+    waiting = supersede(client, new, rules["outage"])
+    with monkeypatch.context() as patch:
+        hide(patch, new)
+        args = {"job_id": waiting["id"]}
+        refused = call(client, SAM, "complete_text_decision_check", args, ok=False)
+        assert "changed" in refused and CHANGE not in refused
+    asked = judge(client, supersede(client, new, rules["outage"]), {})
+    hide(monkeypatch, new)
+    assert "changed" in resolve(client, asked, "supersede", ok=False)
+    assert tables(reg) == before
 
 
 @pytest.mark.parametrize("what", ["old ended", "new edited", "old personal"])
@@ -415,6 +455,67 @@ def test_another_target_scope_takes_the_first_ones_place(reg, client, rules, min
     second = page(client, mine, scope="org")["held"]
     assert second["id"] != first["id"] and held(reg) == 1
     assert question(client, mine)["scope"] == "org"
+
+
+def test_overlapping_switches_to_two_scopes_leave_the_question_they_show(
+    reg, client, rules, mine, monkeypatch
+):
+    start(client)
+    find, first = area_authors.find, []
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 30)
+
+    def overlapped(*args):
+        if not first:
+            first.append(None)
+            first[0] = page(client, mine, scope="repo")["held"]
+        return find(*args)
+
+    monkeypatch.setattr(area_authors, "find", overlapped)
+    shown = page(client, mine, scope="org")["held"]
+    assert first[0]["scope"] == "repo" and first[0]["id"] != shown["id"]
+    now = question(client, mine)
+    assert (now["id"], now["scope"]) == (shown["id"], shown["scope"]) == (shown["id"], "org")
+    assert held(reg) == 1
+
+
+def test_a_slow_first_look_at_the_decision_does_not_hold_the_switch(
+    reg, client, rules, mine, monkeypatch
+):
+    start(client)
+    look, go_on = challenges._own_personal, threading.Event()
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 0.3)
+    monkeypatch.setattr(challenges, "_own_personal", lambda *a: (go_on.wait(20), look(*a))[1])
+    try:
+        started = time.monotonic()
+        assert page(client, mine, scope="repo")["scope"] == "repo"
+        assert time.monotonic() - started < 15
+    finally:
+        go_on.set()
+
+
+def test_a_switch_and_its_answer_must_be_sent_as_json(reg, client, rules, mine):
+    asked = compared(client, mine, narrowed(rules))
+    before = tables(reg)
+    for what, body in (
+        ("scope", {"scope": "repo"}),
+        ("scope-question", {"id": asked["id"], "choice": "supersede"}),
+    ):
+        url = f"/api/registry/objects/{mine}/{what}"
+        sent = client.post(url, content=json.dumps(body), headers={"x-test-user": SAM})
+        assert sent.status_code == 415, sent.text
+    assert tables(reg) == before and question(client, mine)["id"] == asked["id"]
+
+
+def test_an_agent_that_may_not_read_the_decision_does_not_compare_it(
+    reg, client, rules, mine, monkeypatch
+):
+    start(client)
+    shown = page(client, mine, scope="repo")["held"]
+    hide(monkeypatch, mine)
+    args = {"job_id": shown["id"]}
+    refused = call(client, SAM, "complete_text_decision_check", args, ok=False)
+    assert "no such" in refused and CHANGE not in refused
+    assert held(reg) == 1  # it waits for another agent
 
 
 def test_a_switch_is_nobody_elses_to_see_or_answer(reg, client, rules, mine):

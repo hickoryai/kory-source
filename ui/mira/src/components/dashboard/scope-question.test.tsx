@@ -49,10 +49,33 @@ it("waits for the agent, then names what sharing changes", async () => {
   await vi.advanceTimersByTimeAsync(3100)
   const region = await screen.findByRole("region", { name: "Sharing this decision" })
   await waitFor(() => expect(region.textContent).toContain("Nobody bakes in an outage by alex@example.com"))
-  const reads = read.mock.calls.length
-  await vi.advanceTimersByTimeAsync(10000)
-  expect(read.mock.calls.length).toBe(reads)
   expect(onDone).not.toHaveBeenCalled()
+})
+
+it.each([
+  ["org", 1],
+  ["personal", 0],
+])("notices an answer given through an agent that leaves it %s", async (scope, times) => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  const read = vi.spyOn(registryApi, "scopeQuestion").mockResolvedValue({ held: ASK })
+  vi.spyOn(registryApi, "detail").mockResolvedValue({ scope } as never)
+  const { onDone } = show(ASK)
+  await screen.findByRole("button", { name: "Share it anyway" })
+  read.mockResolvedValue({ held: null })
+  await vi.advanceTimersByTimeAsync(3100)
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Share it anyway" })).toBeNull())
+  expect(onDone).toHaveBeenCalledTimes(times)
+  expect(screen.queryByText(/^Not shared. The question was answered elsewhere/) !== null).toBe(times === 0)
+})
+
+it.each([
+  ["org", "Organization"],
+  ["repo", "Repository"],
+])("names who a reopened question for %s would share it with", async (scope, audience) => {
+  vi.spyOn(registryApi, "scopeQuestion").mockResolvedValue({ held: { ...ASK, scope } })
+  show(null)
+  const region = await screen.findByRole("region", { name: "Sharing this decision" })
+  expect(region.textContent).toContain(`from Personal to ${audience}`)
 })
 
 it("reports once a switch that waited was made", async () => {
@@ -66,7 +89,7 @@ it("says so when a switch that waited ended without being made", async () => {
   vi.spyOn(registryApi, "scopeQuestion").mockResolvedValue({ held: null })
   vi.spyOn(registryApi, "detail").mockResolvedValue({ scope: "personal" } as never)
   const { onDone } = show(COMPARE)
-  await screen.findByText(/^Not shared. A decision that was being compared changed/)
+  await screen.findByText(/^Not shared. The question was answered elsewhere, or it ended/)
   expect(onDone).not.toHaveBeenCalled()
 })
 
@@ -83,14 +106,17 @@ it.each([
   ["Share it anyway", "supersede"],
   ["Keep it Personal", "keep"],
 ])("sends the answer of %s", async (name, choice) => {
+  const read = vi.spyOn(registryApi, "scopeQuestion").mockResolvedValue({ held: ASK })
   const answer = vi.spyOn(registryApi, "answerScopeQuestion").mockResolvedValue({ saved: true })
   const { onDone } = show(ASK)
   fireEvent.click(screen.getByRole("button", { name }))
   await waitFor(() => expect(onDone).toHaveBeenCalled())
   expect(answer).toHaveBeenCalledWith("dec_1", "chl_1", choice)
+  expect(read).toHaveBeenCalledTimes(1)
 })
 
 it("keeps the question when the answer fails", async () => {
+  vi.spyOn(registryApi, "scopeQuestion").mockResolvedValue({ held: ASK })
   vi.spyOn(registryApi, "answerScopeQuestion").mockRejectedValue(new Error("offline"))
   const { onDone } = show(ASK)
   fireEvent.click(screen.getByRole("button", { name: "Share it anyway" }))

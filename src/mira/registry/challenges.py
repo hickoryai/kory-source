@@ -39,7 +39,6 @@ from mira.registry.decision_evidence import (
     Event,
     Evidence,
     OwnerApproval,
-    SignedInSessionQuote,
     canonical_sha256,
 )
 from mira.registry.model import (
@@ -184,6 +183,8 @@ class _Asked:
     # What carrying it out needs later.
     held: Callable[[], dict]
     key: str = ""
+    # Whose question it is, when only the lookup tells.
+    person: str = ""
     # The decision it replaces, and those its person already answered about.
     old: dict | None = None
     answered: Callable[[str], bool] = lambda _: False
@@ -291,7 +292,7 @@ async def screen_replacement(
             _ties(reader, new, access),
             _readable_statement(reader, new, people),
             {"actor": _stored(actor), "person": person, "replace": [new["id"], old["id"]]},
-            lambda: {"change": change, "actor": _stored(actor), "approval": _kept(owner)},
+            lambda: {"change": change, "actor": _stored(actor)},
             old=old,
             answered=lambda i: i != old["id"] and reader._conflict_answered(new["id"], i),
         )
@@ -310,12 +311,9 @@ async def screen_share(
     """
     if scope not in ("repo", "org") or not reg.db.can_write:
         return None
-    obj = await asyncio.to_thread(_own_personal, reg, object_id, access)
-    if obj is None:
-        return None
 
     def ask(reader: Registry) -> _Asked | None:
-        now = _own_personal(reader, obj["id"], access)
+        now = _own_personal(reader, object_id, access)
         if now is None or (scope == "repo" and not now["repo"]):
             return None
         try:
@@ -339,9 +337,10 @@ async def screen_share(
                 "actor": _stored(actor),
                 "user": {key: getattr(user, key, None) for key in ("id", "username", "email")},
             },
+            person=now["scope_owner"],
         )
 
-    caller = _Caller("", obj["scope_owner"], access.people, access, by_message=True)
+    caller = _Caller("", "", access.people, access, by_message=True)
     held = await _held_in_time(reg, ask, caller, SaveBudget(), None)
     return held and _on_page(held, scope)
 
@@ -382,20 +381,6 @@ def _readable_statement(reg: Registry, obj: dict, people: frozenset[str]) -> str
     rows = [dict(obj)]
     wording.Redactor(reg.db, wording.Viewer(people)).present(rows)
     return judge_statement(rows[0])
-
-
-def _kept(owner: OwnerApproval | None) -> dict | None:
-    if owner is None:
-        return None
-    return {"quoted": isinstance(owner, SignedInSessionQuote), "proof": asdict(owner)}
-
-
-def _approval(kept: dict | None) -> OwnerApproval | None:
-    if kept is None:
-        return None
-    if kept["quoted"]:
-        return SignedInSessionQuote(**kept["proof"])
-    return _evidence(kept["proof"])
 
 
 def _evidence(proof: dict) -> Evidence:
@@ -462,7 +447,7 @@ def _hold(
         "id": PREFIX + uuid.uuid4().hex,
         "digest": digest,
         "principal": caller.principal,
-        "person": caller.person,
+        "person": asked.person or caller.person,
         "state": _COMPARE,
         "deadline_at": 0.0,
         "payload": payload,
@@ -476,9 +461,14 @@ def _hold(
         session = _own_session(network, caller.people) if network else None
         if network and session is None:
             return None  # nobody can compare it, so the check does not hold the change
+        ended = waiting["id"] if waiting else ""
+        # A switch to another scope may have been asked about since the lookup.
+        twin = _row(reg, "digest = ?", digest, lock=True) if network else None
+        if twin and _change(twin)["scope"] != scope:
+            ended = twin["id"]
         reg.db.execute(
             "DELETE FROM registry_challenges WHERE digest = ? AND (deadline_at <= ? OR id = ?)",
-            (digest, _now(), waiting["id"] if waiting else ""),
+            (digest, _now(), ended),
         )
         columns = list(challenge)
         stored = reg.db.execute_rowcount(
@@ -722,7 +712,7 @@ def _outdated(reg: Registry, row: dict, access: AccessContext) -> bool:
     One that ended is still what was compared, and no longer counts. A replacement or
     switch is also outdated when it is no longer the one that was asked for.
     """
-    if _void(reg, row):
+    if _void(reg, row, access):
         return True
     if row["state"] == _ASK:
         return False
@@ -730,13 +720,14 @@ def _outdated(reg: Registry, row: dict, access: AccessContext) -> bool:
     return len(_shared(reg, ids, access)) < len(ids) or _moved(row, _live(reg, ids, access))
 
 
-def _void(reg: Registry, row: dict) -> bool:
-    """Whether the stored decisions a replacement or switch is about changed meanwhile."""
+def _void(reg: Registry, row: dict, access: AccessContext) -> bool:
+    """Whether the stored decisions a replacement or switch is about changed meanwhile, or
+    ``access`` may no longer read the one whose text is compared."""
     change = _change(row)
     if not change["type"]:
         return False
     try:
-        now = reg.get(change["id"])
+        now = reg.get_visible(change["id"], access)
     except NotFound:
         return True
     if comparison_revision(now) != change["revision"]:
@@ -806,11 +797,17 @@ def _take_answers(
 
 
 def _comparable(reg: Registry, row: dict, access: AccessContext) -> bool:
-    """Whether this agent may read all that its person's switch is compared with.
+    """Whether this agent may read its person's decision and all it is compared with.
 
     The page may read more than an agent's token. The switch then waits for another agent.
     """
-    if _change(row)["type"] != _SHARE or row["state"] == _ASK:
+    if _change(row)["type"] != _SHARE:
+        return True
+    try:
+        reg.get_visible(_change(row)["id"], access)
+    except NotFound:
+        return False
+    if row["state"] == _ASK:
         return True
     ids = list(row["payload"]["decisions"])
     return _shared(reg, ids, access).keys() == _shared(reg, ids, None).keys()
@@ -840,10 +837,10 @@ def _compared(reg: Registry, row: dict, messages: list) -> None:
 def _changes(payload: dict) -> list[dict]:
     """One finding for each changed decision: the strongest, then the surest.
 
-    The decision to be replaced is one of them, whatever the agent found about it. When its
-    own comparison failed, it is named only beside another change: alone it asks nothing.
+    The decision to be replaced is always one of them, also when the agent could not
+    compare it: the call itself replaces it. As for the others, a failure asks nothing.
     """
-    hits, unread, _ = text_checks._comparison_findings(payload, payload["answers"])
+    hits, _, _ = text_checks._comparison_findings(payload, payload["answers"])
     hits.sort(key=lambda hit: (_STRENGTH[hit["relation"]], hit["confidence"]), reverse=True)
     found: dict[str, dict] = {}
     for hit in hits:
@@ -860,7 +857,7 @@ def _changes(payload: dict) -> list[dict]:
     old = (payload.get("change") or {}).get("old", "")
     if old in found:
         found[old]["relation"] = "reverses"
-    elif old and (found or old not in unread):
+    elif old:
         found[old] = {
             "decision_id": old,
             "author": payload["decisions"][old][0],
@@ -931,7 +928,9 @@ def _answerable(
             )
         # Also one that it did not change before: its new text was never compared.
         compared = _live(reg, row["payload"]["decisions"], None)
-        moved = choice == "supersede" and (_moved(row, compared) or _void(reg, row))
+        moved = choice == "supersede" and (
+            _moved(row, compared) or _void(reg, row, _reads(row, actor))
+        )
         if moved:
             _delete(reg, challenge_id)
     if moved:
@@ -952,7 +951,7 @@ def _share_row(reg: Registry, object_id: str, access: AccessContext) -> dict | N
 def share_question(reg: Registry, object_id: str, access: AccessContext) -> dict | None:
     """The state of the reader's own switch of this decision, while it waits."""
     row = _share_row(reg, object_id, access)
-    if row is None or _void(reg, row):
+    if row is None or _void(reg, row, access):
         return None
     scope = _change(row)["scope"]
     if row["state"] != _ASK:
@@ -1098,15 +1097,11 @@ def _carry_out(
             with reg._object_locks({new_id, *ends, *now["payload"]["decisions"]}):
                 if not unchecked:
                     _require_unchanged(reg, now, changes, access)
-                elif _void(reg, now):
+                elif _void(reg, now, access):
                     raise _Changed()
                 _delete(reg, row["id"])
                 if share:
                     reg.set_scope(new_id, change["scope"], writer, access)
-                elif not changes:
-                    # Nothing was asked, so it is the call as it was sent.
-                    approval = _approval(row["payload"]["approval"])
-                    reg.supersede(new_id, change["old"], writer, access, owner=approval)
                 if changes:
                     _apply(reg, reg.get(new_id), row, changes, person, access, owner)
             new = reg.get(new_id)

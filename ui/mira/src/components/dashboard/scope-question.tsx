@@ -25,6 +25,8 @@ export function ScopeQuestion({
   const [error, setError] = useState<string | null>(null)
   const [ended, setEnded] = useState(false)
   const done = useRef(onDone)
+  // Set while an answer is sent and after it was taken, so that no poll speaks over it.
+  const answering = useRef<"no" | "sent" | "taken">("no")
   useEffect(() => {
     done.current = onDone
   })
@@ -36,23 +38,24 @@ export function ScopeQuestion({
     const read = async () => {
       try {
         const now = (await registryApi.scopeQuestion(objectId)).held
-        // One that ended is either made, or void because a compared decision changed.
+        // One that ended was made, or was dropped through an agent, or is out of date.
         const made = now === null && waiting && (await registryApi.detail(objectId)).scope !== "personal"
-        if (stopped) return
-        setHeld(now)
-        if (now === null) {
-          if (made) done.current()
-          else setEnded(waiting)
-          return
+        if (stopped || answering.current === "taken") return
+        if (answering.current === "no") {
+          setHeld(now)
+          if (now === null) {
+            if (made) done.current()
+            else setEnded(waiting)
+            return
+          }
+          waiting = true
         }
-        waiting = true
-        if (now.challenge === "ask_person") return
       } catch {
         if (stopped || !waiting) return
       }
       timer = window.setTimeout(() => void read(), POLL_MS)
     }
-    if (asked?.challenge !== "ask_person") void read()
+    void read()
     return () => {
       stopped = true
       window.clearTimeout(timer)
@@ -62,26 +65,30 @@ export function ScopeQuestion({
   if (ended) {
     return (
       <p className="mt-2 text-sm">
-        Not shared. A decision that was being compared changed meanwhile. Change the scope again to share it.
+        Not shared. The question was answered elsewhere, or it ended. To share the decision, change its scope again.
       </p>
     )
   }
   if (held === null) return null
 
   const answer = async (choice: "keep" | "supersede") => {
+    answering.current = "sent"
     setBusy(true)
     setError(null)
     try {
       await registryApi.answerScopeQuestion(objectId, held.id, choice)
+      answering.current = "taken"
       setHeld(null)
       onDone()
     } catch (err) {
+      answering.current = "no"
       setError(err instanceof Error ? err.message : "Request failed")
     } finally {
       setBusy(false)
     }
   }
 
+  const audience = held.scope === "org" ? "Organization" : "Repository"
   const comparing = held.challenge === "compare"
   return (
     <div role="region" aria-label="Sharing this decision" className="mt-2 rounded-md border p-3 text-sm">
@@ -92,7 +99,10 @@ export function ScopeQuestion({
         </p>
       ) : (
         <>
-          <p>Not shared yet. Sharing this decision changes decisions in an area that you did not build:</p>
+          <p>
+            Not shared yet. Changing the scope from Personal to {audience} changes decisions in an area that you
+            did not build:
+          </p>
           <ul className="my-2 space-y-2">
             {held.changes.map((change) => (
               <li key={change.decision_id}>

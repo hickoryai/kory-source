@@ -59,7 +59,8 @@ Two other changes are held by the same rules, limits and answers. For both, the 
 itself is no part of its area, so it makes nobody an author.
 
 **`supersede_decision`.** The decision to be replaced is always part of the area and, once
-the comparison ran, always one of the `changes` with `reverses`, whatever the agent found.
+the agent has answered, always one of the `changes` with `reverses`, whatever it found. So
+the person is asked also when the agent reports that the comparison failed.
 Decisions that the person already answered about are not compared again. `supersede` makes
 the replacement, `keep` leaves both decisions as they are. A call that is refused, such as
 one for an unknown id, is refused at once. Nothing is asked when either decision is
@@ -153,7 +154,8 @@ No model runs on the server. The lookup may take 2 seconds, inside the save's ow
 and the background conflict check still judges it. The one exception is a question whose
 own write was sent but not confirmed in time: then the save answers that it timed out, and
 sending it again finds the question or starts over. A comparison that the agent reports as
-failed does not hold the save either.
+failed does not hold the save either. Only a direct replacement is still asked about then,
+because the call itself names what it replaces.
 
 ## Page and monitor owners
 

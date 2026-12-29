@@ -509,7 +509,7 @@ def retire(object_id: str, request: Request, body: RetireBody | None = None) -> 
     )
 
 
-@router.post("/objects/{object_id}/scope")
+@router.post("/objects/{object_id}/scope", dependencies=[Depends(_json_only)])
 async def set_scope(object_id: str, body: ScopeBody, request: Request) -> dict:
     """Correct who a decision is for. Its owner or an admin.
 
@@ -534,7 +534,7 @@ def scope_question(object_id: str, request: Request) -> dict:
         return {"held": challenges.share_question(reader, object_id, ctx)}
 
 
-@router.post("/objects/{object_id}/scope-question")
+@router.post("/objects/{object_id}/scope-question", dependencies=[Depends(_json_only)])
 async def answer_scope_question(object_id: str, body: ScopeAnswerBody, request: Request) -> dict:
     """The owner shares the decision anyway (``supersede``) or leaves it Personal (``keep``)."""
     ctx = _access(request)
