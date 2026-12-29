@@ -209,3 +209,10 @@ def test_a_fault_in_the_look_at_a_save_loses_no_saved_rule(claude):  # noqa: F81
     done = claude.fire("PostToolUse", **call, tool_response=json.dumps(SAVED))
     assert done.returncode == 0 and "broke" in done.stderr
     assert claude.stop("I saved your rule for next time.") is None
+
+
+def test_the_case_of_a_tool_name_does_not_matter(claude):  # noqa: F811
+    personal = {"object": {"id": "dec_0123456789ab", "scope": "personal"}}
+    call = claude._server_tool("put_decision", {"title": "Bake daily", "body": "Bake."})
+    call["tool_name"] = call["tool_name"].replace("put_decision", "Put_Decision")
+    assert "saved this decision as Personal" in finish(claude, call, personal)

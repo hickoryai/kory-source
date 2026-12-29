@@ -29,7 +29,7 @@ _FILES = re.compile(
     r"|\blinear\b.*\b(?:create|api)\b",
     re.I | re.S,
 )
-_SAVES = re.compile(r"put_decision|complete_text_decision_check|resolve_conflict")
+_SAVES = re.compile(r"put_decision|complete_text_decision_check|resolve_conflict", re.I)
 _ASKS = re.compile(r'"(?:questions|options|choices)"', re.I)
 
 # No cache files in the repository.
