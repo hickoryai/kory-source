@@ -2434,6 +2434,19 @@ def test_prompt_parts_use_one_answer(claude, count):
     assert works(claude) == []
 
 
+def test_a_cut_list_of_prompt_parts_says_how_to_go_on(claude):
+    parts = {"prompt_parts": 900, "answer_work_id": "wrk_0_0"}
+    claude.submit(PLAN, reply("wrk_0_0", "wrk_0_1", prompt_part=1, **parts))
+    value = reply("", "wrk_0_2", open_work_after="wrk_0_2", **parts)
+    told = tell(claude, value, {"after": "wrk_0_1"})
+    assert "For the rest of the list" in told
+    assert json.dumps('[{"after": "wrk_0_2"}]')[1:-1] in told
+    assert "send one answer for `wrk_0_0`" in told
+    assert "Answer each prompt" not in told
+    last = tell(claude, reply("", "wrk_0_3", **parts), {"after": "wrk_0_2"})
+    assert "rest of the list" not in last
+
+
 def test_a_failed_call_deletes_every_saved_prompt_of_its_check(claude):
     """Unless it only reads: then the parts that did arrive stay."""
     read, answer = {"work_id": "wrk_0_1"}, {"work_id": "wrk_0_0", "text": "{}"}

@@ -44,6 +44,8 @@ handoff question, such as at a plan checkpoint.
 2. Read the prompt in `pending_work`, or the private file named by the shared hook.
    If `open_work` lists more parts, read them in parallel. Make one
    `complete_text_decision_check` call per ID with `answers: [{"work_id": "<id>"}]`.
+   If the reply has `open_work_after`, list the remaining IDs with
+   `answers: [{"after": "<that id>"}]`, and repeat while there is one.
    Join the prompt strings in `prompt_part` order without adding characters.
    A check that reuses all its answers may return its result immediately.
 3. Answer the entire prompt yourself in this session. Do not start a separate judge,

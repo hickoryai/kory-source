@@ -1411,8 +1411,12 @@ def _pack_single(
         citation_omitted=len(sentences),
     )
 
+    listing = {"open_work": _prompt_work(_PROMPT_PARTS)}
+
     def measured(prompt: str) -> tuple[int, ...]:
-        page = _prompt_reply(job_id, payload, prompt, revision, part=0, count=_PROMPT_PARTS)
+        page = _prompt_reply(
+            job_id, payload, prompt, revision, part=0, count=_PROMPT_PARTS, listing=listing
+        )
         return _prompt_room(payload, page, bytes_left)
 
     empty = measured("")
@@ -1510,8 +1514,18 @@ def _pack_single(
     return _issue_prompt(job_id, payload, bytes_left, revision)
 
 
-def _prompt_work(count: int) -> list[str]:
-    return [f"wrk_0_{part:x}" for part in range(count)]
+def _prompt_work(count: int, first: int = 1) -> list[str]:
+    """The IDs of the parts from ``first`` on. The first part, 0, has the answer's own ID."""
+    return [f"wrk_0_{part:x}" for part in range(first, count)]
+
+
+def _prompt_part(work_id: str, count: int) -> int:
+    """Which of the ``count`` parts this ID names."""
+    match = _WORK_ID.fullmatch(work_id)
+    part = int(match[2], 16) if match and match[2] not in ("s", "r", "t") else count
+    if part >= count or work_id != f"wrk_0_{part:x}":
+        raise NotFound("no such text check prompt part")
+    return part
 
 
 def _request_history(payload: dict) -> dict[str, dict]:
@@ -1523,13 +1537,30 @@ def _request_history(payload: dict) -> dict[str, dict]:
     }
 
 
-def _prompt_reply(job_id, payload, prompt, revision, *, part, count) -> dict:
-    work_ids = _prompt_work(count)
-    others = work_ids[1:] if part == 0 else []
+def _prompt_listing(job_id, payload, bytes_left, revision, count) -> dict:
+    """The part IDs that the first reply lists, and ``open_work_after`` when there are more.
+
+    The room for them does not depend on ``count``, so fewer parts never take more of it.
+    """
+    if count <= _PROMPT_PARTS:
+        return {"open_work": _prompt_work(count)}
+    most = {"open_work": [], "open_work_after": ""}
+    page = _prompt_reply(job_id, payload, "", revision, part=0, count=10**6, listing=most)
+
+    def room(page: dict) -> int:
+        return min(_prompt_room(payload, page, bytes_left))
+
+    least = max(room(page) * 3 // 4, room(page) - _LISTING_BYTES)
+    return _list_work(_prompt_work(count), page, room, least)
+
+
+def _prompt_reply(job_id, payload, prompt, revision, *, part, count, listing=None) -> dict:
+    listing = listing or {"open_work": []}
+    others = count - 1 if part == 0 else 0
     page = {
-        **_running(job_id, [{"work_id": work_ids[part], "prompt": prompt}], len(others)),
+        **_running(job_id, [{"work_id": f"wrk_0_{part:x}", "prompt": prompt}], others),
         "revision": revision,
-        "open_work": others,
+        **listing,
     }
     if "corpus_total" in payload:
         page.update(_selection_counts(payload))
@@ -1558,12 +1589,14 @@ def _issue_prompt(job_id, payload, bytes_left, revision) -> dict | None:
     while (cuts := _prompt_cuts(job_id, payload, prompt, bytes_left, revision, count)) is not None:
         if len(cuts) <= count:
             payload["prompt_cuts"] = cuts
+            count = len(cuts)
+            listing = _prompt_listing(job_id, payload, bytes_left, revision, count)
             return _prompt_reply(
-                job_id, payload, prompt[: cuts[0]], revision, part=0, count=len(cuts)
+                job_id, payload, prompt[: cuts[0]], revision, part=0, count=count, listing=listing
             )
         if not _request_history(payload):
             break
-        # The first part lists the others, so more parts leave it less room.
+        # The first part lists others, so more parts can leave it less room.
         count = len(cuts)
     return None
 
@@ -1572,12 +1605,19 @@ def _prompt_cuts(job_id, payload, prompt, bytes_left, revision, count) -> list[i
     """Where each slice ends when the first one lists ``count`` parts, or None if none fits."""
     cuts: list[int] = []
     start = 0
+    listing: dict | None = _prompt_listing(job_id, payload, bytes_left, revision, count)
     while start < len(prompt):
         part = min(len(cuts), count - 1)
 
-        def fits(end: int, start: int = start, part: int = part) -> bool:
+        def fits(end: int, start: int = start, part: int = part, listing=listing) -> bool:
             page = _prompt_reply(
-                job_id, payload, prompt[start:end], revision, part=part, count=count
+                job_id,
+                payload,
+                prompt[start:end],
+                revision,
+                part=part,
+                count=count,
+                listing=listing,
             )
             return min(_prompt_room(payload, page, bytes_left)) >= 0
 
@@ -1595,6 +1635,7 @@ def _prompt_cuts(job_id, payload, prompt, bytes_left, revision, count) -> list[i
             return None
         cuts.append(high)
         start = high
+        listing = None  # Only the first part lists the others.
     return cuts
 
 
@@ -1602,12 +1643,37 @@ def _single_page(job_id, payload, bytes_left, revision, part=0) -> dict:
     prompt = _single_text(payload)
     cuts = payload.get("prompt_cuts", [len(prompt)])
     start = cuts[part - 1] if part else 0
+    count = len(cuts)
+    listing = None if part else _prompt_listing(job_id, payload, bytes_left, revision, count)
     page = _prompt_reply(
-        job_id, payload, prompt[start : cuts[part]], revision, part=part, count=len(cuts)
+        job_id,
+        payload,
+        prompt[start : cuts[part]],
+        revision,
+        part=part,
+        count=count,
+        listing=listing,
     )
     if min(_prompt_room(payload, page, bytes_left)) >= 0:
         return page
     return _single_size_limit(job_id, payload, bytes_left, revision, changed=True)
+
+
+def _list_parts(job_id, payload, after: str, bytes_left, revision) -> dict:
+    """The IDs of the parts that follow ``after``, or of all but the first one after ""."""
+    count = len(payload.get("prompt_cuts", [0]))
+    first = _prompt_part(after, count) + 1 if after else 1
+    page = {
+        **_running(job_id, [], count),
+        "revision": revision,
+        "prompt_parts": count,
+        "answer_work_id": _SINGLE_WORK,
+    }
+    room = _reply_room(bytes_left)
+    page |= _list_work(_prompt_work(count, first), page, room or (lambda _: 0), 0)
+    if room and room(page) < 0:
+        raise RegistryError("MCP byte limit is too small for the text-check reply")
+    return page
 
 
 def _single_text(payload: dict) -> str:
@@ -1641,8 +1707,9 @@ def _single_text(payload: dict) -> str:
     ]
     if history:
         sections.append(
-            "This prompt comes in several parts. Read every part in open_work, join them in part "
-            f"order, then answer once as {_SINGLE_WORK}."
+            "This prompt comes in several parts. Read every part in open_work, and those listed "
+            "after open_work_after when the reply has one. Join them in part order, then answer "
+            f"once as {_SINGLE_WORK}."
         )
     shown = {"kind": payload["kind"], "text": payload["parts"][0], "decisions": decisions}
     if decisions:
@@ -1780,12 +1847,10 @@ def _finish_single(reg, payload, args, actor, messages, renewed, bytes_left) -> 
             basis = _basis(reg, _coverage(reg, payload, answers))
             return _covered_page(job_id, 1, basis, message.covered_by, bytes_left, revision)
         if isinstance(message, Read):
-            allowed = _prompt_work(len(payload.get("prompt_cuts", [0])))
-            if message.work_id not in allowed:
-                raise NotFound("no such text check prompt part")
-            return _single_page(
-                job_id, payload, bytes_left, revision, allowed.index(message.work_id)
-            )
+            part = _prompt_part(message.work_id, len(payload.get("prompt_cuts", [0])))
+            return _single_page(job_id, payload, bytes_left, revision, part)
+        if isinstance(message, Listing):
+            return _list_parts(job_id, payload, message.after, bytes_left, revision)
         if not isinstance(message, (Completion, Failure)):
             raise RegistryError("this text check has one prompt")
         answers, settlements = _single_answers(reg, payload, message)

@@ -47,8 +47,20 @@ def start(tree, text=TEXT, *, actor=AGENT, evidence=FRESH, **kwargs):  # noqa: F
 def assembled(tree, page, *, bytes_left=None):  # noqa: F811
     [item] = page["pending_work"]
     parts = {1: item["prompt"]}
+    work_ids, listing = list(page["open_work"]), page
+    while after := listing.get("open_work_after"):
+        listing = text_checks.work(
+            tree,
+            {"job_id": page["id"], "answers": [{"after": after}]},
+            AGENT,
+            FRESH,
+            READS,
+            bytes_left=bytes_left,
+        )
+        assert bytes_left(listing) >= 0
+        work_ids += listing["open_work"]
     # Retrieve in reverse order to verify reads are independent.
-    for work_id in reversed(page["open_work"]):
+    for work_id in reversed(work_ids):
         piece = text_checks.work(
             tree,
             {"job_id": page["id"], "answers": [{"work_id": work_id}]},
@@ -65,14 +77,16 @@ def assembled(tree, page, *, bytes_left=None):  # noqa: F811
         assert part["work_id"] == work_id
         parts[piece["prompt_part"]] = part["prompt"]
     assert len(parts) == page.get("prompt_parts", 1)
-    assert len(parts) <= 3 or "request_history" in item["prompt"]
-    return "".join(parts[index] for index in sorted(parts))
+    whole = "".join(parts[index] for index in sorted(parts))
+    assert len(parts) <= 3 or "request_history" in whole
+    return whole
 
 
 def shown(page, prompt=None):
     [item] = page["pending_work"]
     assert "item_fragment" not in page
-    assert page["pending_work_remaining"] == len(page["open_work"])
+    listed = len(page["open_work"])
+    assert page["pending_work_remaining"] == listed or "open_work_after" in page
     assert prompt is not None or not page["open_work"]
     return json.loads("{" + (prompt or item["prompt"]).split("\n\n{", 1)[1])
 
@@ -671,6 +685,50 @@ async def test_the_scope_question_reads_a_long_request_history_in_one_round(tree
     # The answer is kept, so the same check needs no second reading.
     again = start(tree, evidence=Evidence("restarted", FRESH.subject, ()), bytes_left=room)
     assert again["decision_check"] == check
+
+
+async def test_a_part_list_longer_than_a_reply_is_read_in_pages(tree, monkeypatch):  # noqa: F811
+    from starlette.responses import JSONResponse
+
+    from mira.registry.mcp import _tool_success
+
+    limit = 6_000
+
+    def room(page):
+        return limit - len(JSONResponse(_tool_success(1, page)).body)
+
+    first = await record(tree, ticket=EPIC, body="Report the backups.")
+    last = await record(tree, ticket=EPIC, body="placeholder")
+    tree.db.execute(
+        "UPDATE registry_decisions SET body = ?, decided_at = 1 WHERE id = ?",
+        ("Retain every worksheet. " * 32_000 + "Delete them last.", last),
+    )
+    built = []
+    build = text_checks._prompt_work
+    monkeypatch.setattr(text_checks, "_prompt_work", lambda *a: built.append(a) or build(*a))
+    page = start(tree, bytes_left=room)
+    count = page["prompt_parts"]
+    assert room({"open_work": build(count)}) < 0  # The whole list alone is over the limit.
+    assert len(page["open_work"]) < count - 1
+    assert len(built) < 10  # Sizing a later part builds no list.
+    built.clear()
+    full_prompt = assembled(tree, page, bytes_left=room)
+    assert len(built) < 10  # Only the listing calls build one, not the reads.
+    prompt = shown(page, full_prompt)
+    assert (list(prompt["request"]), list(prompt["request_history"])) == ([first], [last])
+    beyond = addition(TEXT, "Delete them last.", source=last)
+    done = finish(tree, page, additions=[beyond], prompt=full_prompt)
+    assert done["decision_check"]["scope"]["status"] == "ran"
+    assert [hit["decision_id"] for hit in done["decision_check"]["contradictions"]] == [last]
+
+
+@pytest.mark.parametrize("work_id", ["wrk_0_ff", "wrk_1_1", "wrk_0_01", "wrk_0_s"])
+async def test_an_unknown_part_is_refused(tree, work_id):  # noqa: F811
+    await long_history(tree, 60)
+    page = start(tree)
+    for sent in ({"work_id": work_id}, {"after": work_id}):
+        with pytest.raises(text_checks.NotFound, match="no such text check prompt part"):
+            text_checks.work(tree, {"job_id": page["id"], "answers": [sent]}, AGENT, FRESH, READS)
 
 
 async def test_an_answer_to_one_part_names_the_right_work_item(tree):  # noqa: F811

@@ -195,6 +195,8 @@ verified person and session, and registry access scope match.
   reads, never more answers.
 - When `open_work` lists the other parts, read them in parallel. Send
   `complete_text_decision_check({job_id, answers: [{work_id}]})` once per listed ID.
+  A very long list is cut: `open_work_after` then names its last ID, and
+  `answers: [{"after": "<that id>"}]` lists the IDs that follow. Repeat while there is one.
   Join the prompt strings in ascending `prompt_part` order with no added characters.
 - Answer once using `complete_text_decision_check({job_id, answers: [{work_id, text}]})`.
   Use `answer_work_id` as the answer's `work_id` when there are multiple parts.
