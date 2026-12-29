@@ -316,9 +316,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   asked for" is now raised only for a major change far beyond the request, such as a new
   service, pipeline, scheduled job, data store or credential. A smaller addition is no
   finding and no note. An ordinary setting stays small even when it is saved in a new file, and
-  a new file that holds the only copy of application records, such as saved drafts, is a data
-  store. The review names what makes a change major, and a change whose size
-  it does not name still counts. A change of any size that goes against a recorded
+  a new file that serves as the authoritative store for application records, such as saved
+  drafts, is a data store even if it has a backup. The review names what makes a change major,
+  and a change whose size it does not name still counts. A change of any size that goes against a recorded
   decision is checked as before. The finding's title, text and id are unchanged.
 - **With the decision checks switched off, they hold up no asked-for work.** Filing a ticket, offering
   `Create EPIC` and reporting a plan need no check. Of the shared hooks only the guard on the

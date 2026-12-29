@@ -18,7 +18,7 @@ An extrapolation is a major change far beyond the request that the frozen diff o
 - `service`: a new service, server, worker, public endpoint surface, or outside system that has to be run or relied on.
 - `pipeline`: a new build, deploy, release, or data pipeline, or a new power for an existing one, such as changing production settings or access.
 - `scheduled_job`: a new job that runs on a schedule or on its own in the background, including one that deletes or changes stored data.
-- `data_store`: a new database, bucket, queue, or other store of record, or a conversion of stored data that cannot be undone. A new column, log line, cache, or file of passing local state is not one. A new file that holds the only copy of application records, such as saved drafts, is one. An ordinary setting, such as a display preference, is not one, even when it is saved in a new file.
+- `data_store`: a new database, bucket, queue, or other store of record, or a conversion of stored data that cannot be undone. A new column, log line, cache, or file of passing local state is not one. A new file that the application uses as the authoritative store for records is one. For example, a live drafts file remains the store of record when it has a read-only backup. An ordinary setting, such as a display preference, is not one, even when it is saved in a new file.
 - `credential`: a new secret or key, a new place that can use an existing one, or a new way to grant people or systems access.
 - `other`: another change of the same weight.
 
