@@ -907,6 +907,33 @@ def test_a_later_card_pick_survives_earlier_answers(claude, first_answer, recogn
         assert "Went on without" in told
 
 
+@pytest.mark.parametrize(
+    ("questions", "answered", "recognized"),
+    [
+        ((0, 1), (0,), True),
+        ((0, 1, 2), (0, 2), True),
+        ((1, 0), (0,), True),
+        ((0, 1), (1, 0), False),
+    ],
+    ids=["skipped last", "skipped middle", "skipped first", "out of order"],
+)
+def test_a_card_pick_on_a_partly_answered_card(claude, questions, answered, recognized):
+    asked = shown_question(claude, "Do not file", "File as shown")
+    ticket = asked["tool_input"]["questions"][0]
+    others = [
+        ticket | {"id": f"q{index + 1}", "question": f"Any other changes for item {index}?"}
+        for index in (1, 2)
+    ]
+    items = [ticket, *others]
+    asked["tool_input"]["questions"] = [items[index] for index in questions]
+    choices = ["File as shown", "No", "No"]
+    answers = ", ".join(f'"{items[i]["question"]}"="{choices[i]}"' for i in answered)
+    claude.record_answer(asked, f"The user answered: {answers}.")
+    filing = claude.post({"title": TITLE, "body": BODY})
+    told = note(claude.fire("PostToolUse", **filing))
+    assert (PICKED in told) is recognized
+
+
 def test_one_ticket_can_be_filed_as_shown(reader):
     asked = reader.ask(
         f"File it?\n\n### Not checked ticket: {TITLE}\n{BODY}", "Do not file", "File as shown"

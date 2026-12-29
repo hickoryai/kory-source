@@ -1258,26 +1258,31 @@ def _claude_answers(result: str, asked: list[Question]) -> dict:
         "or that you not proceed — and follow what they actually say."
     ).removesuffix(".")
 
-    markers: list[tuple[str, str]] = []
-    for question in asked:
+    markers: dict[str, tuple[int, str]] = {}
+    for index, question in enumerate(asked):
         text = _get(question.data, "question")
         if not isinstance(text, str):
             return {}
-        markers.append((text, f'"{text}"="'))
-    if not markers or not tail.startswith(markers[0][1]):
-        return {}
-    tail = tail.removeprefix(markers[0][1])
-
-    answers = {}
-    for index, (text, _) in enumerate(markers):
-        if index + 1 == len(markers):
-            segment = tail
-        else:
-            segment, separator, tail = tail.partition(", " + markers[index + 1][1])
-            if not separator:
-                return {}
-        if _NOT_OWNER.search(segment):
+        marker = f'"{text}"="'
+        if marker in markers:
             return {}
+        markers[marker] = (index, text)
+    if not markers:
+        return {}
+
+    pattern = re.compile(r"(?:^|, )(" + "|".join(map(re.escape, markers)) + ")")
+    matches = list(pattern.finditer(tail))
+    if not matches or matches[0].start() != 0:
+        return {}
+    answers = {}
+    previous = -1
+    for index, match in enumerate(matches):
+        position, text = markers[match[1]]
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(tail)
+        segment = tail[match.end() : end]
+        if position <= previous or _NOT_OWNER.search(segment):
+            return {}
+        previous = position
         answer, note_marker, _ = segment.partition('" notes: ')
         if not note_marker and not answer.endswith('"'):
             return {}
