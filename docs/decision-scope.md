@@ -86,6 +86,10 @@ whose agent recorded it. An imported author counts only when it is an email
 address, because another system's account name can equal someone else's name here.
 A record that names a session id belongs to the person whose session it is.
 
+When the owner shares their own Personal decision in an area that another person built,
+nothing changes until they have answered a question (`docs/decision-challenges.md`). The
+route then answers `{"held": {...}}` instead of the decision.
+
 An admin who makes a decision Personal does not become its owner. The change is
 refused when no owner is known, or when the decision already replaced a shared
 one. A decision that a Personal one replaced can be shared only after that one.

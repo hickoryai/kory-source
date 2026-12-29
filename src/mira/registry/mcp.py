@@ -386,10 +386,11 @@ TOOLS = [
         "that is null, then join the text pieces in order before decoding the JSON. "
         "An item with only covered_by checks which earlier tokens still cover the job. "
         "Jobs opened before the upgrade may still use the old work listing and fragment "
-        "protocol until they finish. For a chl_ job held by put_decision, submit one or more "
-        "answers. Retry any task whose answer has a fault; a later answer replaces it only while "
-        "state is running. An error on the last open task ends the check. The last answer saves "
-        "the decision or names what to ask the person. Pass next_result_offset as result_offset "
+        "protocol until they finish. A chl_ job is a decision that put_decision held, a "
+        "replacement that supersede_decision held, or a decision that the person is sharing on "
+        "the Decisions page: submit one or more answers. Retry any task whose answer has a fault; a later answer replaces it only while "
+        "state is running. An error on the last open task ends the check. The last answer "
+        "carries it out or names what to ask the person. Pass next_result_offset as result_offset "
         "for further pages.",
         {
             "job_id": _STR,
@@ -537,7 +538,9 @@ TOOLS = [
         "supersede_decision",
         "Mark new_id as replacing old_id. The link is active when written. An agent's "
         "record never replaces a person's record: unless the owner's own words in this "
-        "session ask for it, a conflict is recorded instead for a person to answer.",
+        "session ask for it, a conflict is recorded instead for a person to answer. In an area "
+        "another person built, nothing is replaced at once: the reply has saved false and a "
+        "message that says what to do. Follow it.",
         {"new_id": _STR, "old_id": _STR},
         ["new_id", "old_id"],
     ),
@@ -696,7 +699,7 @@ TOOLS = [
         "whether one was replaced. "
         "For a held decision (an id that starts with chl_), only the person whose agent sent it "
         "answers: supersede saves it for everyone, keep drops it, and until an answer nothing is "
-        "saved.",
+        "saved. A held replacement or switch to shared is answered the same way.",
         {
             "id": _STR,
             "choice": {"type": "string", "enum": ["keep", "supersede", "defer"]},
@@ -1416,6 +1419,18 @@ async def _call_tool(
     if name == "save_pair_comparison":
         return await _on_thread(save_pair_comparison, reg, args, actor, access)
     if name == "supersede_decision":
+        held = await challenges.screen_replacement(
+            reg,
+            args["new_id"],
+            args["old_id"],
+            actor,
+            evidence,
+            access,
+            bytes_left=bytes_left,
+            can_compare=can_compare,
+        )
+        if held is not None:
+            return _Presented(held)
         return await _on_thread(
             functools.partial(
                 reg.supersede, args["new_id"], args["old_id"], actor, access, owner=evidence
@@ -1615,6 +1630,8 @@ async def _present_saved(name: str, payload: dict, actor: Actor, save: SaveBudge
 
 async def _challenge_reply(payload: dict, actor: Actor) -> _Presented:
     """A challenge's own words are public already. A decision it saved is presented."""
+    if "new" in payload:  # a replacement that was made
+        return _Presented(await _on_thread(_present, payload, actor))
     if "object" not in payload:
         return _Presented(payload)
     answer = {key: payload[key] for key in ("saved", "challenge")}
@@ -1684,7 +1701,7 @@ async def _tool_reply(
             value = await _call_tool(name, args, actor, evidence, bytes_left=bytes_left)
         elif name == "get_context" and (args.get("work_id") or args.get("ticket")):
             value = await _call_tool(name, args, actor, evidence, present_work=True)
-        elif name in ("put_decision", "put_work"):
+        elif name in ("put_decision", "put_work", "supersede_decision"):
             value = await _call_tool(
                 name,
                 args,

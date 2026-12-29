@@ -9,7 +9,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import { registryApi, type RegistryDetail, type RegistryObject } from "@/lib/api/registry"
+import { registryApi, type HeldScope, type RegistryDetail, type RegistryObject } from "@/lib/api/registry"
 import { useAuth } from "@/lib/auth"
 import {
   type DecisionPreview,
@@ -27,6 +27,8 @@ import { useAsync } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
 import { ROBOT, whoOf } from "@/lib/who"
 import { withBase } from "@/lib/base-path"
+
+import { ScopeQuestion } from "./scope-question"
 
 // The one decision detail panel (fork-owned; see FORK.md). The Decisions page
 // shows it beside its list and the Work page slides it in over a ticket, so
@@ -236,14 +238,17 @@ export function DecisionDetail({
   }
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
+  // A switch to shared that waits, for the account and decision it was made for.
+  const [held, setHeld] = useState<{ readFor: string; question: HeldScope } | null>(null)
 
-  const act = async (action: () => Promise<string | null>) => {
+  /** ``action`` returns why it failed, or true when nothing changed yet. */
+  const act = async (action: () => Promise<string | boolean | null>) => {
     setBusy(true)
     setMessage(null)
     try {
-      const failure = await action()
-      if (failure) setMessage(failure)
-      else onChanged()
+      const outcome = await action()
+      if (typeof outcome === "string") setMessage(outcome)
+      else if (!outcome) onChanged()
     } catch (err) {
       setMessage(err instanceof Error ? err.message : "Request failed")
     } finally {
@@ -340,10 +345,19 @@ export function DecisionDetail({
           busy={busy}
           onSave={(scope) =>
             act(async () => {
-              await registryApi.setScope(objectId, scope)
-              return null
+              const outcome = await registryApi.setScope(objectId, scope)
+              if ("held" in outcome) setHeld({ readFor, question: outcome.held })
+              return "held" in outcome
             })
           }
+        />
+      )}
+      {obj.can_set_scope && obj.scope === "personal" && (
+        <ScopeQuestion
+          key={`${readFor}:${held?.question.id ?? ""}:${held?.question.scope ?? ""}`}
+          objectId={objectId}
+          asked={held?.readFor === readFor ? held.question : null}
+          onDone={onChanged}
         />
       )}
 

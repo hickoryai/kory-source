@@ -53,6 +53,44 @@ the agent sends `put_decision` again. The save checks this once more in its own 
 under a lock on each of those decisions. If the person's access no longer covers a decision
 that the question names, the confirmation is refused and the question stays.
 
+## A direct replacement and a switch to shared
+
+Two other changes are held by the same rules, limits and answers. For both, the decision
+itself is no part of its area, so it makes nobody an author.
+
+**`supersede_decision`.** The decision to be replaced is always part of the area and, once
+the comparison ran, always one of the `changes` with `reverses`, whatever the agent found.
+Decisions that the person already answered about are not compared again. `supersede` makes
+the replacement, `keep` leaves both decisions as they are. A call that is refused, such as
+one for an unknown id, is refused at once. Nothing is asked when either decision is
+Personal: only its owner can then make the call, and it changes nothing for anybody else.
+A session's quoted owner words do not skip the question, as for a save.
+
+**Personal to Repository or Organization on the Decisions page.** This is asked only of the
+decision's own person. An admin who corrects someone else's scope is not asked.
+
+1. The page has no agent, and no model runs on the server. So Kory Source sends an agent
+   message to that person's newest live session. It holds the `chl_` id and no text.
+2. That agent answers the comparison through `complete_text_decision_check`. Any agent of
+   the same person may. If no decision is changed, the last answer shares the decision.
+3. Otherwise the page shows the `changes`, and the person answers there or through their
+   agent with `resolve_conflict`. `keep` leaves it Personal, also before the comparison ends.
+
+The check does not hold the switch when it cannot run: with no live session that can
+receive messages, the decision is shared at once. When no agent answers within 5 minutes of
+the switch or of its last answer, the agent clean-up job shares it. A question that the
+person does not answer in 7 days is deleted, and the decision stays Personal.
+
+`GET /api/registry/objects/{id}/scope-question` gives the owner the state of a waiting
+switch, and `POST` answers it with the question's `id` and a `choice`. To everybody else
+nothing waits. The earlier author gets a notice only once the decision is shared.
+
+If either decision of a replacement, or the one to be shared, is edited or ends while the
+change is held, the change is not made and has to be sent again.
+
+A confirmed replacement or switch adds a `change_confirmed` version to the decision's
+history. Who decided it, and when, stay as they were.
+
 ## Plans and tickets
 
 `check_text_decisions` looks for the same areas before a text is filed. It uses the

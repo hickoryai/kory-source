@@ -1,10 +1,15 @@
-"""Ask before a shared decision changes an area its writer did not build.
+"""Ask before a shared decision changes an area its person did not build.
 
 ``put_decision`` holds such a save instead of storing it. The calling agent compares
 the held text with the area's decisions, through ``complete_text_decision_check``.
 When it changes none of them, the last answer saves it. Otherwise the reply names each
 decision, and the person answers through ``resolve_conflict``: ``supersede`` saves the
 decision for everybody, ``keep`` drops it. No answer saves nothing.
+
+Two other changes wait the same way: ``supersede_decision``, and a person's switch of their
+own Personal decision to shared on the Decisions page. The page has no agent of its own, so
+the switch is handed to one of that person's live agent sessions as a message. With no such
+session, or no comparison in ``PAGE_COMPARE_SECONDS``, the switch goes through.
 
 No model runs here. The lookup has a short limit inside the save's own time limit, and
 when it fails or is too slow the save goes on as if nothing had been found. The
@@ -21,16 +26,26 @@ import uuid
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
+from types import SimpleNamespace
 from typing import Any
 
 from mira.registry import access as _access
-from mira.registry import area_authors, decision_notices, text_checks, wording
-from mira.registry.access import AccessContext, context_for_actor
+from mira.registry import area_authors, busy, decision_notices, text_checks, wording
+from mira.registry.access import AccessContext, context_for_actor, context_for_dashboard_user
+from mira.registry.agent_network import AgentNetwork, claimed_owner, get_network
 from mira.registry.conflicts import judge_statement
-from mira.registry.decision_evidence import Event, Evidence, OwnerApproval, canonical_sha256
+from mira.registry.decision_evidence import (
+    Event,
+    Evidence,
+    OwnerApproval,
+    SignedInSessionQuote,
+    canonical_sha256,
+)
 from mira.registry.model import (
+    CLAIM_KINDS,
     LEGACY_CLAIM_KINDS,
+    LIVE_STATUSES,
     Actor,
     Forbidden,
     NotFound,
@@ -38,7 +53,7 @@ from mira.registry.model import (
 )
 from mira.registry.pair_comparisons import comparison_revision
 from mira.registry.save_budget import SaveBudget, SaveTimedOut, SaveUnconfirmed, emit
-from mira.registry.service import _TOUCH_LIVE, ConfirmedSave, Registry
+from mira.registry.service import _TOUCH_LIVE, ConfirmedSave, Registry, _wake_recheck
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +64,8 @@ LOOKUP_SECONDS = 2.0
 # How long a held save waits for the agent's comparison, then for the person's answer.
 COMPARE_SECONDS = 2 * 60 * 60
 ANSWER_SECONDS = 7 * 24 * 60 * 60
+# How long a switch on the page waits for each comparison. The person is looking at it.
+PAGE_COMPARE_SECONDS = 5 * 60
 # A lookup that ran out of time still ends on its own thread, never on a save's.
 _executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="area-lookup")
 _now = time.time
@@ -83,6 +100,34 @@ _CLEAR_MESSAGE = (
     "complete_text_decision_check with this id as job_id to save it."
 )
 
+# What a held change is, beside a save, which has no "change" in its payload.
+_REPLACE, _SHARE = "replace", "share"
+# The same sentences for them: a save's words, and what stands in their place.
+_WORDS = {
+    _REPLACE: (
+        ("Nothing is saved yet.", "Nothing is replaced yet."),
+        ("Nothing is saved.", "Nothing is replaced."),
+        ("nothing is saved", "nothing is replaced"),
+        ("saves this one", "makes the replacement"),
+        ("to save it", "to make the replacement"),
+        ("This decision changes", "This replacement changes"),
+    ),
+    _SHARE: (
+        ("Nothing is saved yet.", "The decision is not shared yet."),
+        ("Nothing is saved.", "The decision is not shared."),
+        ("nothing is saved", "it stays Personal"),
+        ("saves this one", "shares this one"),
+        ("to save it", "to share it"),
+        ("This decision changes", "Sharing this decision changes"),
+    ),
+}
+_HAND_OVER = (
+    "Kory Source: on the Decisions page, this person asked to share a decision of theirs in an "
+    "area that has another author. Compare it now: call complete_text_decision_check with "
+    "job_id {id} and answer its pending_work. If the last reply has challenge ask_person, "
+    "tell the person that their answer is needed. They can also give it on that page."
+)
+
 _BytesLeft = Callable[[dict], int] | None
 
 
@@ -91,8 +136,8 @@ class _Changed(RegistryError):
 
     def __init__(self) -> None:
         super().__init__(
-            "an earlier decision of this area changed meanwhile, so nothing is saved; "
-            "send put_decision again"
+            "a decision that was compared changed meanwhile, so nothing is saved; "
+            "send the same change again"
         )
 
 
@@ -100,18 +145,63 @@ def is_challenge(object_id: Any) -> bool:
     return isinstance(object_id, str) and object_id.startswith(PREFIX)
 
 
-def _people(actor: Actor, evidence: Evidence | None = None) -> frozenset[str]:
+def _people(actor: Actor, evidence: OwnerApproval | None = None) -> frozenset[str]:
     """Every identity of the person a verified call acts for; empty when it names nobody."""
     named = {evidence.subject} if evidence is not None and not actor.owner else set()
     return wording.viewer_for_actor(actor).identities | {wording.identity(n) for n in named}
 
 
-def _person(actor: Actor, evidence: Evidence | None = None) -> str:
+def _person(actor: Actor, evidence: OwnerApproval | None = None) -> str:
     who = actor.owner or (actor.sub if actor.is_human else "")
     return wording.identity(who or (evidence.subject if evidence is not None else ""))
 
 
-# ── holding a save ───────────────────────────────────────────────────────
+def _change(row: dict) -> dict:
+    """The held replacement or switch, or an empty one for a held save."""
+    return row["payload"].get("change") or {"type": ""}
+
+
+def _worded(row: dict, message: str) -> str:
+    for said, instead in _WORDS.get(_change(row)["type"], ()):
+        message = message.replace(said, instead)
+    return message
+
+
+# ── holding a change ─────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class _Asked:
+    """A change that may have to wait."""
+
+    # The decision as it would stand, and the anchors and concepts that tie it to an area.
+    obj: dict
+    fields: dict
+    # What the agent compares.
+    statement: str
+    # Equal for the same change sent again.
+    same: dict
+    # What carrying it out needs later.
+    held: Callable[[], dict]
+    key: str = ""
+    # The decision it replaces, and those its person already answered about.
+    old: dict | None = None
+    answered: Callable[[str], bool] = lambda _: False
+
+
+@dataclass(frozen=True)
+class _Caller:
+    """Who a held change belongs to: ``principal`` may compare it, ``person`` answers."""
+
+    principal: str
+    person: str
+    people: frozenset[str]
+    access: AccessContext
+    # A change on the page is compared by one of the person's agent sessions, sent a message.
+    by_message: bool = False
+
+
+_Ask = Callable[[Registry], _Asked | None]
 
 
 async def screen(
@@ -138,13 +228,189 @@ async def screen(
         or not reg.db.can_write
     ):
         return None
+    person = _person(actor, evidence)
+
+    def ask(reader: Registry) -> _Asked | None:
+        obj, key, taken = reader.draft(fields, actor, evidence)
+        if taken:
+            return None  # a repeat of a stored save
+        return _Asked(
+            obj,
+            fields,
+            judge_statement(obj),
+            {"actor": _stored(actor), "person": person, "fields": fields},
+            lambda: {
+                "fields": fields,
+                "actor": _stored(actor),
+                "evidence": _proof(reader, fields, evidence, access),
+            },
+            key,
+        )
+
+    caller = _Caller(actor.sub, person, _people(actor, evidence), access)
+    return await _held_in_time(reg, ask, caller, save, bytes_left)
+
+
+async def screen_replacement(
+    reg: Registry,
+    new_id: str,
+    old_id: str,
+    actor: Actor,
+    owner: OwnerApproval | None,
+    access: AccessContext,
+    *,
+    bytes_left: _BytesLeft = None,
+    can_compare: bool = True,
+) -> dict | None:
+    """The reply for a ``supersede_decision`` that must wait, or None when it goes on now."""
+    person = _person(actor, owner)
+    if not can_compare or not person or not reg.db.can_write:
+        return None
+    people = _people(actor, owner)
+
+    def ask(reader: Registry) -> _Asked | None:
+        try:
+            new, old = (reader.get_visible(i, access) for i in (new_id, old_id))
+        except RegistryError:
+            return None  # the call itself refuses it, in its own words
+        if new["id"] == old["id"] or any(
+            row["kind"] not in CLAIM_KINDS
+            or row["status"] not in LIVE_STATUSES
+            or _access.is_personal(row)
+            for row in (new, old)
+        ):
+            return None
+        change = {
+            "type": _REPLACE,
+            "id": new["id"],
+            "old": old["id"],
+            "revision": comparison_revision(new),
+        }
+        return _Asked(
+            new,
+            _ties(reader, new, access),
+            _readable_statement(reader, new, people),
+            {"actor": _stored(actor), "person": person, "replace": [new["id"], old["id"]]},
+            lambda: {"change": change, "actor": _stored(actor), "approval": _kept(owner)},
+            old=old,
+            answered=lambda i: i != old["id"] and reader._conflict_answered(new["id"], i),
+        )
+
+    caller = _Caller(actor.sub, person, people, access)
+    return await _held_in_time(reg, ask, caller, SaveBudget(), bytes_left)
+
+
+async def screen_share(
+    reg: Registry, object_id: str, scope: str, user: Any, actor: Actor, access: AccessContext
+) -> dict | None:
+    """What the page shows for a switch to shared that must wait, or None when it goes on.
+
+    Only a person's switch of their own Personal decision waits. An admin who corrects
+    someone else's scope is not asked.
+    """
+    if scope not in ("repo", "org") or not reg.db.can_write:
+        return None
+    obj = await asyncio.to_thread(_own_personal, reg, object_id, access)
+    if obj is None:
+        return None
+
+    def ask(reader: Registry) -> _Asked | None:
+        now = _own_personal(reader, obj["id"], access)
+        if now is None or (scope == "repo" and not now["repo"]):
+            return None
+        try:
+            reader.require_shareable(now["id"])
+        except RegistryError:
+            return None
+        change = {
+            "type": _SHARE,
+            "id": now["id"],
+            "scope": scope,
+            "revision": comparison_revision(now),
+        }
+        shared = {**now, "scope": scope, "scope_owner": ""}
+        return _Asked(
+            shared,
+            _ties(reader, now, access),
+            _readable_statement(reader, shared, access.people),
+            _same_share(now),
+            lambda: {
+                "change": change,
+                "actor": _stored(actor),
+                "user": {key: getattr(user, key, None) for key in ("id", "username", "email")},
+            },
+        )
+
+    caller = _Caller("", obj["scope_owner"], access.people, access, by_message=True)
+    held = await _held_in_time(reg, ask, caller, SaveBudget(), None)
+    return held and _on_page(held, scope)
+
+
+def _own_personal(reg: Registry, object_id: str, access: AccessContext) -> dict | None:
+    """The reader's own live Personal decision with this id, if it is one."""
+    try:
+        obj = reg.get_visible(object_id, access)
+    except RegistryError:
+        return None
+    mine = _access.is_personal(obj) and obj["scope_owner"] in access.people
+    return obj if mine and obj["kind"] == "decision" and obj["status"] in LIVE_STATUSES else None
+
+
+def _same_share(obj: dict) -> dict:
+    """One question for each decision: another target scope takes the place of the first."""
+    return {"share": obj["id"], "person": obj["scope_owner"]}
+
+
+def _on_page(reply: dict, scope: str) -> dict:
+    """A switch's state for the page, which shows the changes and never the comparison."""
+    return {
+        "id": reply["id"],
+        "challenge": reply["challenge"],
+        "scope": scope,
+        "changes": reply.get("changes", []),
+    }
+
+
+def _ties(reg: Registry, obj: dict, access: AccessContext) -> dict:
+    """What ties a stored decision to an area, as a save's fields name it."""
+    concepts = reg.concept_titles([obj["id"]], access)[obj["id"]]
+    return {"anchors": reg.anchors(obj["id"]), "concepts": concepts}
+
+
+def _readable_statement(reg: Registry, obj: dict, people: frozenset[str]) -> str:
+    """Its words as this person may read them: another person's typed words stay hidden."""
+    rows = [dict(obj)]
+    wording.Redactor(reg.db, wording.Viewer(people)).present(rows)
+    return judge_statement(rows[0])
+
+
+def _kept(owner: OwnerApproval | None) -> dict | None:
+    if owner is None:
+        return None
+    return {"quoted": isinstance(owner, SignedInSessionQuote), "proof": asdict(owner)}
+
+
+def _approval(kept: dict | None) -> OwnerApproval | None:
+    if kept is None:
+        return None
+    if kept["quoted"]:
+        return SignedInSessionQuote(**kept["proof"])
+    return _evidence(kept["proof"])
+
+
+def _evidence(proof: dict) -> Evidence:
+    events = tuple(Event(**event) for event in proof["events"])
+    return Evidence(proof["session"], proof["subject"], events)
+
+
+async def _held_in_time(
+    reg: Registry, ask: _Ask, caller: _Caller, save: SaveBudget, bytes_left: _BytesLeft
+) -> dict | None:
+    """``_hold`` within the time a lookup has. None when it finds nothing, fails or is late."""
     limit = SaveBudget()
     limit.deadline = min(limit.started + LOOKUP_SECONDS, save.deadline)
     work = asyncio.get_running_loop().run_in_executor(
-        _executor,
-        copy_context().run,
-        _hold,
-        *(reg, fields, actor, evidence, access, limit, bytes_left),
+        _executor, copy_context().run, _hold, *(reg, ask, caller, limit, bytes_left)
     )
     work.add_done_callback(lambda done: None if done.cancelled() else done.exception())
     try:
@@ -169,44 +435,47 @@ async def screen(
 
 
 def _hold(
-    reg: Registry,
-    fields: dict,
-    actor: Actor,
-    evidence: Evidence | None,
-    access: AccessContext,
-    limit: SaveBudget,
-    bytes_left: _BytesLeft,
+    reg: Registry, ask: _Ask, caller: _Caller, limit: SaveBudget, bytes_left: _BytesLeft
 ) -> dict | None:
     limit.check()  # its time may have passed while it waited for a thread
-    person = _person(actor, evidence)
+    access = caller.access
     with reg.work_reader() as reader:
-        obj, key, taken = reader.draft(fields, actor, evidence)
-        if taken:
-            return None  # a repeat of a stored save
-        digest = canonical_sha256({"actor": _stored(actor), "person": person, "fields": fields})
+        asked = ask(reader)
+        if asked is None:
+            return None
+        digest, key, scope = canonical_sha256(asked.same), asked.key, asked.obj["scope"]
         waiting = _row(reader, "digest = ?", digest)
         if waiting is not None and not (
-            _settled(reader, waiting) or _outdated(reader, waiting, access)
+            _settled(reader, waiting)
+            or _outdated(reader, waiting, access)
+            or _change(waiting).get("scope", scope) != scope
         ):
             return _state(reader, waiting, access, bytes_left)
-        area = area_authors.find(reader, obj, fields, _people(actor, evidence), access)
-        payload = area and _payload(reader, obj, fields, actor, evidence, access, key, area)
+        area = area_authors.find(reader, asked.obj, asked.fields, caller.people, access, asked.old)
+        payload = area and _payload(reader, asked, area)
     if payload is None:
         if waiting is not None:
             with reg.db.save_limits(limit), reg.db.transaction():
                 _delete(reg, waiting["id"])
         return None
-    challenge = {
+    challenge: dict[str, Any] = {
         "id": PREFIX + uuid.uuid4().hex,
         "digest": digest,
-        "principal": actor.sub,
-        "person": person,
+        "principal": caller.principal,
+        "person": caller.person,
         "state": _COMPARE,
-        "deadline_at": _now() + COMPARE_SECONDS,
+        "deadline_at": 0.0,
         "payload": payload,
     }
+    challenge["deadline_at"] = _compare_until(challenge)
     reply = _compare_reply(challenge, bytes_left)
-    with reg.db.save_limits(limit), reg.db.transaction():
+    network = get_network() if caller.by_message else None
+    # A message is sent under the agent network's own lock, which has to be the first one.
+    alone = network._locked() if network else reg.db.transaction()
+    with reg.db.save_limits(limit), alone:
+        session = _own_session(network, caller.people) if network else None
+        if network and session is None:
+            return None  # nobody can compare it, so the check does not hold the change
         reg.db.execute(
             "DELETE FROM registry_challenges WHERE digest = ? AND (deadline_at <= ? OR id = ?)",
             (digest, _now(), waiting["id"] if waiting else ""),
@@ -222,6 +491,12 @@ def _hold(
         saved = bool(stored and key) and reg.write_key_taken(key)
         if saved:
             _delete(reg, challenge["id"])
+        if stored and network and session:
+            sender = Actor("agent", decision_notices.SENDER, owner=session["owner"])
+            body = _HAND_OVER.format(id=challenge["id"])
+            network.send(sender, {"to": session["id"], "body": body})
+    if stored and network and session:
+        network.notifier.notify(session["id"])  # ``send`` did so before the commit
     if stored:
         return None if saved else reply
     # The same save, sent twice at once: both get the one question.
@@ -230,6 +505,21 @@ def _hold(
         if first is None or _settled(reader, first) or _outdated(reader, first, access):
             raise _Changed()  # as any unconfirmed question: the save must be sent again
         return _state(reader, first, access, bytes_left)
+
+
+def _own_session(network: AgentNetwork, people: frozenset[str]) -> dict | None:
+    """The newest live session of this person that can receive a message."""
+    members = network.members()
+    for row in network.live_sessions():
+        owner = claimed_owner(row, members)
+        if wording.identity(owner) in people and not int(row["listed_only"]):
+            return {**row, "owner": owner}
+    return None
+
+
+def _compare_until(row: dict) -> float:
+    share = _change(row)["type"] == _SHARE
+    return _now() + (PAGE_COMPARE_SECONDS if share else COMPARE_SECONDS)
 
 
 def _stored(actor: Actor) -> dict:
@@ -247,38 +537,34 @@ def _writer(row: dict, caller: Actor) -> Actor:
     return replace(Actor(**row["payload"]["actor"]), github=caller.github)
 
 
-def _payload(
-    reg: Registry,
-    obj: dict,
-    fields: dict,
-    actor: Actor,
-    evidence: Evidence | None,
-    access: AccessContext,
-    key: str,
-    area: area_authors.Area,
-) -> dict:
+def _reads(row: dict, caller: Actor) -> AccessContext:
+    """What the call that sent the change may read, by today's policy."""
+    user = row["payload"].get("user")
+    if user is None:
+        return context_for_actor(_writer(row, caller))
+    # Their own decision, so an admin's wider sight plays no part.
+    return context_for_dashboard_user(SimpleNamespace(**user, is_admin=False))
+
+
+def _payload(reg: Registry, asked: _Asked, area: area_authors.Area) -> dict:
+    decisions = [row for row in area.decisions if not asked.answered(row["id"])]
     # Other people's decisions, so as anyone may read them: no hand-typed words.
-    shown = wording.public_records(reg.db, area.decisions)
+    shown = wording.public_records(reg.db, decisions)
     statements, same = text_checks._distinct(shown)
     parts = text_checks._parts(
-        judge_statement(obj), text_checks._TEXT_PART_BYTES, text_checks._PART_OVERLAP_BYTES
+        asked.statement, text_checks._TEXT_PART_BYTES, text_checks._PART_OVERLAP_BYTES
     )
     return {
         "kind": "decision",
         "parts": parts,
         "batches": text_checks._batches(statements, text_checks._batch_bytes(parts)),
         "same": same,
-        "decisions": {
-            row["id"]: [area_authors.shown_author(row, area.owners[row["id"]]), ""]
-            for row in area.decisions
-        },
-        "owners": {i: sorted(owners) for i, owners in area.owners.items()},
-        "revisions": {row["id"]: comparison_revision(row) for row in area.decisions},
+        "decisions": {row["id"]: [area_authors.shown_author(row, area.owners[row["id"]]), ""] for row in decisions},
+        "owners": {row["id"]: sorted(area.owners[row["id"]]) for row in decisions},
+        "revisions": {row["id"]: comparison_revision(row) for row in decisions},
         "answers": {},
-        "fields": fields,
-        "actor": _stored(actor),
-        "evidence": _proof(reg, fields, evidence, access),
-        "key": key,
+        "key": asked.key,
+        **asked.held(),
     }
 
 
@@ -303,12 +589,15 @@ def _proof(
 _COLUMNS = ("id", "digest", "principal", "person", "state", "deadline_at", "payload")
 
 
-def _row(reg: Registry, where: str, value: str, *, lock: bool = False) -> dict | None:
+def _row(
+    reg: Registry, where: str, value: str, *, lock: bool = False, late: bool = False
+) -> dict | None:
+    """One held change. ``late`` also finds one whose time is up."""
     rows = reg.db.execute(
         f"SELECT {', '.join(_COLUMNS)} FROM registry_challenges "  # noqa: S608
         f"WHERE {where} AND deadline_at > ? ORDER BY deadline_at DESC LIMIT 1"
         + (" FOR UPDATE" if lock and reg.db.server else ""),
-        (value, _now()),
+        (value, 0.0 if late else _now()),
     )
     if not rows:
         return None
@@ -336,7 +625,7 @@ def _state(
 
 def _compare_reply(row: dict, bytes_left: _BytesLeft, fragment: int = 0) -> dict:
     message = _CLEAR_MESSAGE if row["state"] == _CLEAR else _COMPARE_MESSAGE
-    more = {"saved": False, "challenge": _COMPARE, "message": message}
+    more = {"saved": False, "challenge": _COMPARE, "message": _worded(row, message)}
     room = None if bytes_left is None else lambda page: bytes_left({**more, **page})
     payload = row["payload"]
     page = text_checks._work_page(row["id"], payload, payload["answers"], room, fragment)
@@ -379,7 +668,7 @@ def _ask_reply(
             "id": row["id"],
             "saved": False,
             "challenge": _ASK,
-            "message": _ASK_MESSAGE,
+            "message": _worded(row, _ASK_MESSAGE),
             "changes": shown,
         }
         if omitted:
@@ -430,12 +719,31 @@ def _moved(row: dict, live: dict[str, dict]) -> bool:
 def _outdated(reg: Registry, row: dict, access: AccessContext) -> bool:
     """Whether a comparison shows a text that changed or that ``access`` may not read now.
 
-    One that ended is still what was compared, and no longer counts.
+    One that ended is still what was compared, and no longer counts. A replacement or
+    switch is also outdated when it is no longer the one that was asked for.
     """
+    if _void(reg, row):
+        return True
     if row["state"] == _ASK:
         return False
     ids = list(row["payload"]["decisions"])
     return len(_shared(reg, ids, access)) < len(ids) or _moved(row, _live(reg, ids, access))
+
+
+def _void(reg: Registry, row: dict) -> bool:
+    """Whether the stored decisions a replacement or switch is about changed meanwhile."""
+    change = _change(row)
+    if not change["type"]:
+        return False
+    try:
+        now = reg.get(change["id"])
+    except NotFound:
+        return True
+    if comparison_revision(now) != change["revision"]:
+        return True
+    if change["type"] == _SHARE:
+        return not (_access.is_personal(now) and now["scope_owner"] == row["person"])
+    return _access.is_personal(now) or not _live(reg, [change["old"]], None)
 
 
 # ── comparing ────────────────────────────────────────────────────────────
@@ -477,7 +785,13 @@ def _take_answers(
     fragment = text_checks.offset_of(args, "fragment_offset")
     with reg.db.transaction():
         row = _row(reg, "id = ?", args["job_id"], lock=True)
-        if row is None or row["principal"] != actor.sub or row["person"] not in people:
+        # A switch on the page names no principal: any agent of its person compares it.
+        if (
+            row is None
+            or row["principal"] not in ("", actor.sub)
+            or row["person"] not in people
+            or not _comparable(reg, row, access)
+        ):
             raise _missing()
         outdated = _outdated(reg, row, access)
         if outdated:
@@ -491,6 +805,17 @@ def _take_answers(
     raise _Changed()
 
 
+def _comparable(reg: Registry, row: dict, access: AccessContext) -> bool:
+    """Whether this agent may read all that its person's switch is compared with.
+
+    The page may read more than an agent's token. The switch then waits for another agent.
+    """
+    if _change(row)["type"] != _SHARE or row["state"] == _ASK:
+        return True
+    ids = list(row["payload"]["decisions"])
+    return _shared(reg, ids, access).keys() == _shared(reg, ids, None).keys()
+
+
 def _compared(reg: Registry, row: dict, messages: list) -> None:
     """Store the agent's answers. The last one ends the comparison, for good."""
     payload = row["payload"]
@@ -500,7 +825,7 @@ def _compared(reg: Registry, row: dict, messages: list) -> None:
         payload["answers"][work_id] = answer
     if payload["answers"] == before:
         return  # nothing new, so the text is not kept longer either
-    row["deadline_at"] = _now() + COMPARE_SECONDS
+    row["deadline_at"] = _compare_until(row)
     if not text_checks._open_count(payload, payload["answers"], {}):
         payload["changes"] = _changes(payload)
         row["state"] = _CLEAR
@@ -513,8 +838,12 @@ def _compared(reg: Registry, row: dict, messages: list) -> None:
 
 
 def _changes(payload: dict) -> list[dict]:
-    """One finding for each changed decision: the strongest, then the surest."""
-    hits, _, _ = text_checks._comparison_findings(payload, payload["answers"])
+    """One finding for each changed decision: the strongest, then the surest.
+
+    The decision to be replaced is one of them, whatever the agent found about it. As for
+    the others, a comparison that failed asks nothing.
+    """
+    hits, unread, _ = text_checks._comparison_findings(payload, payload["answers"])
     hits.sort(key=lambda hit: (_STRENGTH[hit["relation"]], hit["confidence"]), reverse=True)
     found: dict[str, dict] = {}
     for hit in hits:
@@ -528,6 +857,17 @@ def _changes(payload: dict) -> list[dict]:
                 "decision_clause": hit["existing_clause"],
             },
         )
+    old = (payload.get("change") or {}).get("old", "")
+    if old in found:
+        found[old]["relation"] = "reverses"
+    elif old and old not in unread:
+        found[old] = {
+            "decision_id": old,
+            "author": payload["decisions"][old][0],
+            "relation": "reverses",
+            "text_clause": "",
+            "decision_clause": "",
+        }
     return [found[i] for i in payload["decisions"] if i in found]
 
 
@@ -540,13 +880,19 @@ async def answer(
     choice: str,
     actor: Actor,
     owner: OwnerApproval | None,
+    people: frozenset[str] | None = None,
 ) -> dict:
-    """The person whose agent sent the decision confirms it, drops it or decides later."""
+    """The person whose agent sent the decision confirms it, drops it or decides later.
+
+    ``people`` are the identities of a page's account, which its actor does not all name.
+    """
     if not actor.is_human:
         raise Forbidden("resolve_conflict needs a person; an agent token cannot answer")
     if choice not in CHOICES:
         raise RegistryError("choice must be keep, supersede, or defer")
-    row, changes = await asyncio.to_thread(_answerable, reg, challenge_id, choice, actor)
+    row, changes = await asyncio.to_thread(
+        _answerable, reg, challenge_id, choice, actor, people or _people(actor)
+    )
     if choice == "supersede":
         return await _save(reg, row, changes, actor, owner)
     dropped = choice == "keep"
@@ -554,18 +900,21 @@ async def answer(
         "id": challenge_id,
         "saved": False,
         "challenge": "dropped" if dropped else _ASK,
-        "message": "Nothing is saved. The earlier decisions stand."
-        if dropped
-        else "Nothing is saved. The question stays open until its time is up.",
+        "message": _worded(
+            row,
+            "Nothing is saved. The earlier decisions stand."
+            if dropped
+            else "Nothing is saved. The question stays open until its time is up.",
+        ),
     }
 
 
 def _answerable(
-    reg: Registry, challenge_id: str, choice: str, actor: Actor
+    reg: Registry, challenge_id: str, choice: str, actor: Actor, people: frozenset[str]
 ) -> tuple[dict, list[dict]]:
     with reg.db.transaction():
         row = _row(reg, "id = ?", challenge_id, lock=True)
-        if row is None or row["person"] not in _people(actor):
+        if row is None or row["person"] not in people:
             raise _missing()
         if choice == "keep":
             _delete(reg, challenge_id)
@@ -574,7 +923,7 @@ def _answerable(
             raise RegistryError("the agent has not compared this decision yet; nothing is saved")
         # Read as the call that was shown them, so that none is left out unsaid.
         found = row["payload"]["changes"]
-        live = _live(reg, [c["decision_id"] for c in found], context_for_actor(_writer(row, actor)))
+        live = _live(reg, [c["decision_id"] for c in found], _reads(row, actor))
         if choice == "supersede" and _standing(reg, row) - live.keys():
             raise Forbidden(
                 "this person's access no longer covers a decision that the question names; "
@@ -582,7 +931,7 @@ def _answerable(
             )
         # Also one that it did not change before: its new text was never compared.
         compared = _live(reg, row["payload"]["decisions"], None)
-        moved = choice == "supersede" and _moved(row, compared)
+        moved = choice == "supersede" and (_moved(row, compared) or _void(reg, row))
         if moved:
             _delete(reg, challenge_id)
     if moved:
@@ -590,10 +939,64 @@ def _answerable(
     return row, [c for c in found if c["decision_id"] in live]
 
 
-def delete_expired(reg: Registry) -> int:
-    """Delete every held save whose time is up. A background job of each server calls it."""
-    return reg.db.execute_rowcount(
-        "DELETE FROM registry_challenges WHERE deadline_at <= ?", (_now(),)
+def _share_row(reg: Registry, object_id: str, access: AccessContext) -> dict | None:
+    obj = _own_personal(reg, object_id, access)
+    if obj is None:
+        return None
+    digest = canonical_sha256(_same_share(obj))
+    # One whose comparison is late still waits, for the background job that ends it.
+    row = _row(reg, "digest = ?", digest, late=True)
+    return None if row is None or (row["state"] == _ASK and row["deadline_at"] <= _now()) else row
+
+
+def share_question(reg: Registry, object_id: str, access: AccessContext) -> dict | None:
+    """The state of the reader's own switch of this decision, while it waits."""
+    row = _share_row(reg, object_id, access)
+    if row is None or _void(reg, row):
+        return None
+    scope = _change(row)["scope"]
+    if row["state"] != _ASK:
+        return _on_page({"id": row["id"], "challenge": _COMPARE}, scope)
+    return _on_page(_ask_reply(reg, row, access, None, 0, 0), scope)
+
+
+async def answer_share(
+    reg: Registry,
+    object_id: str,
+    challenge_id: str,
+    choice: str,
+    actor: Actor,
+    access: AccessContext,
+) -> dict:
+    """``answer``, given on the page of the decision that the question is about."""
+    row = await asyncio.to_thread(_share_row, reg, object_id, access)
+    if row is None or row["id"] != challenge_id:
+        raise _missing()
+    return await answer(reg, challenge_id, choice, actor, None, access.people)
+
+
+def end_expired(reg: Registry) -> None:
+    """End every held change whose time is up. A background job of each server calls it.
+
+    Unanswered, it is deleted. A switch on the page that no agent compared in time is
+    made: a check that did not run holds nothing.
+    """
+    late = f"principal = '' AND state <> '{_ASK}' AND deadline_at <= ?"
+    for (challenge_id,) in reg.db.execute(
+        f"SELECT id FROM registry_challenges WHERE {late}",  # noqa: S608
+        (_now(),),
+    ):
+        row = _row(reg, "id = ?", challenge_id, late=True)
+        if row is None:
+            continue
+        try:
+            _carry_out(reg, row, [], Actor(**row["payload"]["actor"]), None, unchecked=True)
+        except Exception as error:
+            # Refused, it is gone. After any other failure the next pass tries again.
+            logger.warning("A switch was not made without its check: %s", type(error).__name__)
+    reg.db.execute(
+        f"DELETE FROM registry_challenges WHERE deadline_at <= ? AND NOT ({late})",  # noqa: S608
+        (_now(), _now()),
     )
 
 
@@ -610,28 +1013,20 @@ async def _save(
     reg: Registry, row: dict, changes: list[dict], person: Actor, owner: OwnerApproval | None
 ) -> dict:
     """Save the held decision as the call that sent it, with its links, or nothing at all."""
+    if _change(row)["type"]:
+        return await asyncio.to_thread(_carry_out, reg, row, changes, person, owner)
     payload = row["payload"]
     writer = _writer(row, person)
     access = context_for_actor(writer)
     proof = payload["evidence"]
-    evidence = proof and Evidence(
-        proof["session"], proof["subject"], tuple(Event(**e) for e in proof["events"])
-    )
+    evidence = proof and _evidence(proof)
 
     def finish(new: dict) -> dict:
         now = _row(reg, "id = ?", row["id"], lock=True)
         if now is None:
             raise _missing()  # answered on another connection meanwhile
-        agreed = {change["decision_id"] for change in changes}
         with reg._object_locks({new["id"], *now["payload"]["decisions"]}):
-            # Under the locks: nobody edits these between this check and the commit.
-            if (
-                now["state"] == _COMPARE
-                or not _standing(reg, now) <= agreed
-                or _moved(now, _live(reg, now["payload"]["decisions"], None))
-                or _outdated(reg, now, access)
-            ):
-                raise _Changed()
+            _require_unchanged(reg, now, changes, access)
             _delete(reg, row["id"])
             if changes:
                 _apply(reg, new, row, changes, person, access, owner)
@@ -665,6 +1060,76 @@ async def _save(
     return {"saved": True, "challenge": "confirmed" if changes else "no_change", **result}
 
 
+def _require_unchanged(
+    reg: Registry, now: dict, changes: list[dict], access: AccessContext
+) -> None:
+    """Under the locks: nobody edits these between this check and the commit."""
+    if (
+        now["state"] == _COMPARE
+        or not _standing(reg, now) <= {change["decision_id"] for change in changes}
+        or _moved(now, _live(reg, now["payload"]["decisions"], None))
+        or _outdated(reg, now, access)
+    ):
+        raise _Changed()
+
+
+def _carry_out(
+    reg: Registry,
+    row: dict,
+    changes: list[dict],
+    person: Actor,
+    owner: OwnerApproval | None,
+    *,
+    unchecked: bool = False,
+) -> dict:
+    """Make the held replacement or switch, with its links and notices, or nothing at all.
+
+    ``unchecked``: its comparison did not come in time.
+    """
+    change, access, writer = _change(row), _reads(row, person), _writer(row, person)
+    new_id, share = change["id"], change["type"] == _SHARE
+
+    def commit() -> dict:
+        with reg.db.transaction():
+            now = _row(reg, "id = ?", row["id"], lock=True, late=unchecked)
+            if now is None or (unchecked and now["deadline_at"] > _now()):
+                raise _missing()  # answered on another connection meanwhile
+            ends = reg._replacement_ends(new_id)
+            with reg._object_locks({new_id, *ends, *now["payload"]["decisions"]}):
+                if not unchecked:
+                    _require_unchanged(reg, now, changes, access)
+                elif _void(reg, now):
+                    raise _Changed()
+                _delete(reg, row["id"])
+                made = {"applied": True}
+                if share:
+                    reg.set_scope(new_id, change["scope"], writer, access)
+                elif not changes:
+                    # Nothing was asked, so it is the call as it was sent.
+                    approval = _approval(row["payload"]["approval"])
+                    made = reg.supersede(new_id, change["old"], writer, access, owner=approval)
+                if changes:
+                    _apply(reg, reg.get(new_id), row, changes, person, access, owner)
+            new = reg.get(new_id)
+            if share:
+                return {"saved": True, "object": new, "conflict_check": new["conflict_check"]}
+            old = reg.get(change["old"])
+            return {"saved": made["applied"], "new": new, "old": old, "applied": made["applied"]}
+
+    try:
+        done = busy.call(reg.db, commit)
+    except RegistryError:
+        # Not one that an agent's answer kept waiting after its time was up.
+        reg.db.execute(
+            "DELETE FROM registry_challenges WHERE id = ? AND deadline_at <= ?",
+            (row["id"], _now() if unchecked else row["deadline_at"] + ANSWER_SECONDS),
+        )
+        raise
+    if share:
+        _wake_recheck()  # again, now that its transaction is committed
+    return {"challenge": "confirmed" if changes else "no_change", **done}
+
+
 def _apply(
     reg: Registry,
     new: dict,
@@ -678,10 +1143,16 @@ def _apply(
     ids = [change["decision_id"] for change in changes]
     with reg._object_locks({new["id"], *ids}):
         new = reg.get(new["id"])
-        new.update(decided_by=person.sub, decided_at=reg.clock())
-        reg._write(new)
-        reg._lifecycle(new, "challenge_confirmed", person, owner)
-        words = reg._current_words(new["id"]) if owner else ""
+        event, quoted = "challenge_confirmed", list[str]()
+        if _change(row)["type"]:
+            # Stored before, it keeps who decided it and when. Its person confirmed what it
+            # does to others, which does not make an agent's record their own.
+            event = "change_confirmed"
+        else:
+            new.update(decided_by=person.sub, decided_at=reg.clock())
+            reg._write(new)
+        reg._lifecycle(new, event, person, owner, quoted)
+        words = quoted[0] if quoted else ""
         live = _live(reg, ids, access)
         for change in changes:
             old_id, relation = change["decision_id"], change["relation"]

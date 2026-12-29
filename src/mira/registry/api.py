@@ -17,8 +17,8 @@ the person who typed it, whichever route returns it.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Coroutine
-from contextlib import nullcontext
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
+from contextlib import contextmanager, nullcontext
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -27,7 +27,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
-from mira.registry import decision_notices, process_map_decisions
+from mira.registry import challenges, decision_notices, process_map_decisions
 from mira.registry.access import (
     DENIED,
     AccessContext,
@@ -129,6 +129,12 @@ class BatchDecisionBody(BaseModel):
 
 class ScopeBody(BaseModel):
     scope: str
+
+
+class ScopeAnswerBody(BaseModel):
+    # The question that the page showed, so that no other one is answered.
+    id: str
+    choice: str
 
 
 class ResolveBody(BaseModel):
@@ -242,8 +248,20 @@ def _reg() -> Any:
 
 
 def _call(fn: Any, *args: Any, **kwargs: Any) -> Any:
-    try:
+    with _refusals():
         return fn(*args, **kwargs)
+
+
+async def _acall(work: Awaitable[Any]) -> Any:
+    with _refusals():
+        return await work
+
+
+@contextmanager
+def _refusals() -> Iterator[None]:
+    """A refusal of the registry as its HTTP error."""
+    try:
+        yield
     except NotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from None
     except AccessDenied:
@@ -492,9 +510,37 @@ def retire(object_id: str, request: Request, body: RetireBody | None = None) -> 
 
 
 @router.post("/objects/{object_id}/scope")
-def set_scope(object_id: str, body: ScopeBody, request: Request) -> dict:
-    """Correct who a decision is for. Its owner or an admin."""
-    return _call(_reg().set_scope, object_id, body.scope, _actor(request), _access(request))
+async def set_scope(object_id: str, body: ScopeBody, request: Request) -> dict:
+    """Correct who a decision is for. Its owner or an admin.
+
+    ``held`` in the answer: nothing changed yet, because the owner shares it in an area
+    that another person built (``challenges.screen_share``).
+    """
+    reg, actor, ctx = _reg(), _actor(request), _access(request)
+    user = request.state.user
+    held = await _acall(challenges.screen_share(reg, object_id, body.scope, user, actor, ctx))
+    if held is not None:
+        return {"held": held}
+    return await run_in_threadpool(_call, reg.set_scope, object_id, body.scope, actor, ctx)
+
+
+@router.get("/objects/{object_id}/scope-question")
+def scope_question(object_id: str, request: Request) -> dict:
+    """The reader's own switch of this decision to shared, while it waits; else null."""
+    _actor(request)
+    ctx = _access(request)
+    with _reg().work_reader() as reader:
+        _call(reader.get_visible, object_id, ctx)
+        return {"held": challenges.share_question(reader, object_id, ctx)}
+
+
+@router.post("/objects/{object_id}/scope-question")
+async def answer_scope_question(object_id: str, body: ScopeAnswerBody, request: Request) -> dict:
+    """The owner shares the decision anyway (``supersede``) or leaves it Personal (``keep``)."""
+    ctx = _access(request)
+    return await _acall(
+        challenges.answer_share(_reg(), object_id, body.id, body.choice, _actor(request), ctx)
+    )
 
 
 @router.post("/objects/{object_id}/resolve")

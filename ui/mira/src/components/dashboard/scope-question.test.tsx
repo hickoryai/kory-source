@@ -1,0 +1,90 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { MemoryRouter } from "react-router"
+import { afterEach, expect, it, vi } from "vitest"
+
+import { registryApi, type HeldScope } from "@/lib/api/registry"
+
+import { ScopeQuestion } from "./scope-question"
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+  vi.useRealTimers()
+})
+
+const COMPARE: HeldScope = { id: "chl_1", challenge: "compare", scope: "org", changes: [] }
+const ASK: HeldScope = {
+  ...COMPARE,
+  challenge: "ask_person",
+  changes: [
+    {
+      decision_id: "dec_9",
+      title: "Nobody bakes in an outage",
+      author: "alex@example.com",
+      relation: "narrows",
+      effect: "It stays in force.",
+      text_clause: "bake anyway",
+      decision_clause: "nobody bakes",
+    },
+  ],
+}
+
+const show = (asked: HeldScope | null) => {
+  const onDone = vi.fn()
+  const view = render(
+    <MemoryRouter>
+      <ScopeQuestion objectId="dec_1" asked={asked} onDone={onDone} />
+    </MemoryRouter>,
+  )
+  return { onDone, ...view }
+}
+
+it("waits for the agent, then names what sharing changes", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  const read = vi.spyOn(registryApi, "scopeQuestion").mockResolvedValue({ held: COMPARE })
+  const { onDone } = show(COMPARE)
+  await screen.findByText(/one of your agents is comparing/)
+  expect(screen.queryByRole("button", { name: "Share it anyway" })).toBeNull()
+  read.mockResolvedValue({ held: ASK })
+  await vi.advanceTimersByTimeAsync(3100)
+  const region = await screen.findByRole("region", { name: "Sharing this decision" })
+  await waitFor(() => expect(region.textContent).toContain("Nobody bakes in an outage by alex@example.com"))
+  const reads = read.mock.calls.length
+  await vi.advanceTimersByTimeAsync(10000)
+  expect(read.mock.calls.length).toBe(reads)
+  expect(onDone).not.toHaveBeenCalled()
+})
+
+it("reports once a switch that waited has ended", async () => {
+  vi.spyOn(registryApi, "scopeQuestion").mockResolvedValue({ held: null })
+  const { onDone } = show(COMPARE)
+  await waitFor(() => expect(onDone).toHaveBeenCalledTimes(1))
+})
+
+it("shows nothing and reports nothing when no switch waits", async () => {
+  const read = vi.spyOn(registryApi, "scopeQuestion").mockResolvedValue({ held: null })
+  const { onDone, container } = show(null)
+  await waitFor(() => expect(read).toHaveBeenCalled())
+  await Promise.resolve()
+  expect(container.innerHTML).toBe("")
+  expect(onDone).not.toHaveBeenCalled()
+})
+
+it.each([
+  ["Share it anyway", "supersede"],
+  ["Keep it Personal", "keep"],
+])("sends the answer of %s", async (name, choice) => {
+  const answer = vi.spyOn(registryApi, "answerScopeQuestion").mockResolvedValue({ saved: true })
+  const { onDone } = show(ASK)
+  fireEvent.click(screen.getByRole("button", { name }))
+  await waitFor(() => expect(onDone).toHaveBeenCalled())
+  expect(answer).toHaveBeenCalledWith("dec_1", "chl_1", choice)
+})
+
+it("keeps the question when the answer fails", async () => {
+  vi.spyOn(registryApi, "answerScopeQuestion").mockRejectedValue(new Error("offline"))
+  const { onDone } = show(ASK)
+  fireEvent.click(screen.getByRole("button", { name: "Share it anyway" }))
+  await screen.findByText("offline")
+  expect(onDone).not.toHaveBeenCalled()
+})

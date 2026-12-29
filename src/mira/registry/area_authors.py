@@ -67,15 +67,24 @@ def shown_author(row: dict, owners: frozenset[str]) -> str:
 
 
 def find(
-    reg: Registry, obj: dict, fields: dict, people: frozenset[str], access: AccessContext
+    reg: Registry,
+    obj: dict,
+    fields: dict,
+    people: frozenset[str],
+    access: AccessContext,
+    old: dict | None = None,
 ) -> Area | None:
     """The area ``obj`` would change, or None when ``people`` are not to be asked about it.
 
     None when they are an author of it, when no source names an author, and when
-    there is no decision to compare. ``obj`` is not stored.
+    there is no decision to compare. ``obj`` itself, when it is stored, is no part of
+    the area. ``old`` is a decision it is to replace, which always is.
     """
     paths = _paths(obj, fields.get("anchors") or [])
-    rows = _tied(reg, obj, fields, access)
+    apart = {obj["id"], old["id"] if old else ""}
+    rows = [row for row in _tied(reg, obj, fields, access) if row["id"] not in apart]
+    if old is not None:
+        rows.insert(0, old)
     if _made_one(reg, rows, people):
         return None
     # Before the word search, which an author of the named files does not need.
@@ -94,7 +103,8 @@ def find(
     if (free := MAX_CANDIDATES - len(rows)) > 0:
         # The slow part on a large registry, so only once the tied decisions leave room.
         words = _words(f"{obj['title']} {obj['summary']} {obj['body']}")
-        near, _ = reg._human_word_candidates(words, {row["id"] for row in rows}, free, access, obj)
+        seen = {obj["id"], *(row["id"] for row in rows)}
+        near, _ = reg._human_word_candidates(words, seen, free, access, obj)
     return _others(
         reg,
         rows,
