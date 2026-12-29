@@ -7,13 +7,14 @@ import random
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
 
 import mira.registry as registry_pkg
-from mira.registry import search_postings, search_words
+from mira.registry import search_postings, search_words, side_reads
 from mira.registry.db import RegistryDB
 from mira.registry.search_postings import Copy, Keeper
 from mira.registry.service import Registry
@@ -303,8 +304,11 @@ def test_later_batches_of_changed_matches_are_side_reads(reg, monkeypatch):
         counting._change(reg, object_id, body="Release the gauge.")
     monkeypatch.setattr(search_words, "_DETAILS", 10)
     batches: list[tuple[bool, list[str], bool]] = []
-    started = threading.Semaphore(0)
-    real = search_words._batch
+    # Opens only when a statement of all three batches is due, so not one after another.
+    together = threading.Barrier(3, timeout=20)
+    due = threading.local()
+    failed: list[BaseException] = []
+    real, execute = search_words._batch, RegistryDB.execute
 
     with reg.db.reader() as reader, reader.transaction(snapshot=True):
         found, _ = search_postings.find(reader, STEMS, 1000)
@@ -322,16 +326,48 @@ def test_later_batches_of_changed_matches_are_side_reads(reg, monkeypatch):
 
         def batch(db, ids, terms, test, memory=None):
             batches.append((db is reader, ids, memory is not None))
-            if db is not reader:
-                started.release()
-            elif memory is not None:
-                # A side read that has not started by the end of this one would run here.
-                for _ in range(2):
-                    assert started.acquire(timeout=30), "a later batch is not a side read"
+            if db is reader and memory is None:
+                # A side read that failed is repeated here, where nothing would wait with it.
+                raise AssertionError("a later batch is not a side read") from next(
+                    iter(failed), None
+                )
+            due.first = True
             return real(db, ids, terms, test, memory)
 
+        def first_together(db, sql, params=()):
+            if getattr(due, "first", False):
+                due.first = False
+                try:
+                    together.wait()
+                except threading.BrokenBarrierError:
+                    raise AssertionError("the batches are not read at the same time") from next(
+                        iter(failed), None
+                    )
+            return execute(db, sql, params)
+
+        def submit(read):
+            def noted():
+                try:
+                    return read()
+                except BaseException as exc:
+                    # Before the future ends, which is when the search may go on.
+                    failed.append(exc)
+                    together.abort()
+                    raise
+
+            return ThreadPoolExecutor.submit(threads, noted)
+
         monkeypatch.setattr(search_words, "_batch", batch)
-        got = details(found)
+        monkeypatch.setattr(RegistryDB, "execute", first_together)
+        # Its own threads, so that no other search takes one. They end before the snapshot.
+        with ThreadPoolExecutor(2) as threads:
+            monkeypatch.setattr(threads, "submit", submit)
+            monkeypatch.setattr(side_reads, "_pool", threads)
+            monkeypatch.setattr(side_reads, "_free", threading.Semaphore(2))
+            try:
+                got = details(found)
+            finally:
+                together.abort()
     for row in (*got.values(), *expected.values()):
         row["words"].sort()
         row["title_words"].sort()
