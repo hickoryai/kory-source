@@ -382,3 +382,97 @@ it("pages by position when no record it showed is left, and reads no range twice
   expect(shown()).toEqual(range(1100, 1200))
   expect(anchors.mock.calls).toEqual([[101, 99], [200, 50]])
 })
+
+/** Opens the tab and turns to the page that starts at `offset`. */
+const openAt = async (offset: number, total: number) => {
+  render(<RegistryPage />)
+  openTab()
+  await screen.findByText(`1–100 of ${total} records`)
+  for (let at = 0; at < offset; at += 100) await turn("Next")
+}
+const ids = (list: AnchorGroup[]) => list.map((g) => Number(g.objects[0].id.slice(4)))
+
+it("Previous shows all that is left when the list ends before the page", async () => {
+  const list = groups(0, 400)
+  serve(list)
+  await openAt(200, 400)
+  list.splice(80)
+  await turn("Previous")
+  expect(shown()).toEqual(range(0, 80))
+  expect(screen.queryByText(/Try again/)).toBeNull()
+})
+
+it.each([{ indexed: true }, { indexed: false }])(
+  "Next uses no place from an older answer (index ids: $indexed)",
+  async ({ indexed }) => {
+    const list = groups(0, 400).map((g, n) => (indexed ? { ...g, anchor_id: `sym-${n}` } : g))
+    const longer = [...groups(1000, 1100), ...list]
+    const anchors = serve(list)
+    await openAt(0, 400)
+    // The records come back out right after the first answer that holds the edge.
+    let found = false
+    anchors.mockImplementation(async (limit, offset) => {
+      const now = found ? list : longer
+      found ||= offset <= 199 && offset + limit > 199
+      return { items: now.slice(offset, offset + limit), total: now.length }
+    })
+    await turn("Next")
+    expect(shown()).toEqual(range(100, 200))
+  },
+)
+
+it("Next repeats nothing when a lookalike came just before the last one shown", async () => {
+  const list = groups(0, 400)
+  list[99] = twin()
+  serve(list)
+  await openAt(0, 400)
+  list.splice(3, 1)
+  list.splice(98, 0, twin())
+  await turn("Next")
+  expect(shown()).toEqual(range(100, 200))
+})
+
+// Records 40 to 99 and a block that looks the same, as after the rename of a file with many records.
+it.each([{ removed: 0 }, { removed: 1 }])("Next does not jump past a block of lookalikes, $removed removed", async ({ removed }) => {
+  const list = groups(0, 400).map((g, n) => ({ ...g, anchor_id: `sym-${n}` }))
+  list.splice(105, 60, ...list.slice(40, 100))
+  const after = ids(list.slice(100, 200))
+  serve(list)
+  await openAt(0, 400)
+  list.splice(70, removed)
+  await turn("Next")
+  expect(shown()).toEqual(after)
+})
+
+it.each([{ removed: 0 }, { removed: 1 }])("Previous does not jump past a block of lookalikes, $removed removed", async ({ removed }) => {
+  const list = groups(0, 400).map((g, n) => ({ ...g, anchor_id: `sym-${n}` }))
+  list.splice(135, 60, ...list.slice(200, 260))
+  const before = ids(list.slice(100, 200))
+  serve(list)
+  await openAt(200, 400)
+  list.splice(230, removed)
+  await turn("Previous")
+  expect(shown()).toEqual(before)
+})
+
+it("Next takes no lookalike for the last one shown after that one was removed", async () => {
+  const list = groups(0, 400)
+  list[99] = twin()
+  list[105] = twin()
+  serve(list)
+  await openAt(0, 400)
+  list.splice(99, 1)
+  await turn("Next")
+  expect(shown()).toEqual(ids(list.slice(99, 199)))
+})
+
+it("Previous takes no lookalike for the first one shown after that one was removed", async () => {
+  const list = groups(0, 400)
+  list[200] = twin()
+  list[194] = twin()
+  serve(list)
+  await openAt(200, 400)
+  list.splice(200, 1)
+  await turn("Previous")
+  expect(shown()).toEqual(ids(list.slice(100, 200)))
+})
