@@ -71,8 +71,11 @@ repository's default branch.
      Follow the citation rule under "Severities" in the
      [gate reference](references/kory-source-gate.md).
    - Then request the re-review with Kory Source's `request_review` MCP tool or a
-     separate PR comment that says only `@kory-source re-review`. Never push to get
-     a review.
+     separate PR comment that says only `@kory-source re-review`. After the first reviewed
+     version, if the round has only opinion findings and no real opinion Blocker, skip
+     the re-review request, push, and wait for those opinions, including for a finding
+     settled by a cited live decision. The gate and required CI still decide. Never push
+     to get a review.
    - Fix nits and clear bugs. A finding that does not block and names a design detail
      no decision covers never waits for the user: take the safest reading and write it as
      an assumption in the PR body.
