@@ -32,9 +32,9 @@ Decisions fail open. They warn about a problem and never slow the work:
   own ticket, plan or code, record the change and go on.
 - When no decision covers a point, choose, record the choice with `put_decision`,
   name it in the plan and go on.
-- A shared decision by another author, in an area this person did not build, is the
-  one conflict that asks a question. Change your text, or ask the person: name the
-  decision, its author and what changes. Only the person's own answer confirms it.
+- A shared decision by another author, in an area this person did not build, holds
+  for this person too. Change your text first. Only when no correction keeps what the
+  person asked for, ask them: name the decision, its author and what changes. Only the person's own answer confirms it.
   Then record the change with `put_decision`, follow its reply and check the text
   again. With no answer, leave the change out and say that nothing was saved. This
   never holds a push or a pull request.
@@ -78,8 +78,8 @@ ticket text the same way.
    decision compared (`checked` equals a `total` above zero), `chain_trusted=true`, a
    `scope` that ran, no finding and no further page. `not_run` is unchecked,
    never a pass.
-4. On a finding, correct the text and check it again. Ask only for the last resort
-   above or for a finding with `other_author` set. That question does not offer
+4. On a finding, correct the text and check it again, also when it has `other_author`
+   set. Ask only for the last resort above. That question does not offer
    `Create EPIC`. If `area.status` in the result is `not_run`, other authors'
    decisions were not all compared. Say so in one line and go on.
 5. If the check is missing, cannot run or is not finished, go on. Do not wait and

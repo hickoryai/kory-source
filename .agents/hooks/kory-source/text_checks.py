@@ -136,8 +136,8 @@ CORRECT = (
 )
 
 OTHER_AUTHOR = (
-    "A decision marked as another author's covers an area that this person did not build. When "
-    "your text needs that change, ask the person: name the decision, its author and what changes. "
+    "A decision marked as another author's covers an area that this person did not build. Correct "
+    "your text here too. Only when no correction keeps what the person asked for, ask them: name the decision, its author and what changes. "
     "Only their own answer confirms it. Then save the change with `put_decision` and `scope` "
     "`repo` or `org`, follow its reply, and check this text again. Without an answer, leave the "
     "change out."

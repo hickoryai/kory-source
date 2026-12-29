@@ -15,7 +15,6 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from itertools import islice
 from typing import Any
 
 from mira.registry import access as _access
@@ -108,8 +107,7 @@ def _others(
     return Area(compared, owners)
 
 
-# How many different words of a text are searched, and how many are read at once.
-_MAX_WORDS = 300
+# How many words of a text are read at once.
 _WORD_BATCH = 50
 # A paragraph, or one item of a list.
 _PASSAGE = re.compile(r"\n[ \t]*\n|\n(?=[ \t]*(?:[-*+]|\d+[.)])[ \t])")
@@ -191,7 +189,7 @@ def _matches(
     words are read once for all passages. ``_human_word_candidates`` for each of them would
     take many times as long. A decision that is not indexed yet is not found.
     """
-    words = _searched([set(_index_words(_words(passage))) for passage in passages])
+    words = [set(_index_words(_words(passage))) for passage in passages]
     uses = _uses(reg, set().union(*words), people, access)
     ranks = []
     for each, known in zip(words, tied, strict=True):
@@ -244,22 +242,6 @@ class _Rank:
 
     def best(self) -> list[str]:
         return [i for _, i in self.found[:MAX_CANDIDATES]]
-
-
-def _searched(passages: list[set[str]]) -> list[set[str]]:
-    """The words of each passage to search, at most ``_MAX_WORDS`` different ones in all.
-
-    The longest words of every passage come first, as they say most about a topic. An order
-    by how rare a word is would depend on every record, also on what the reader may not see.
-    """
-    ordered = [sorted(words, key=lambda word: (-len(word), word)) for words in passages]
-    kept: dict[str, None] = {}
-    left, at = ordered, 0
-    while (left := [each for each in left if at < len(each)]) and len(kept) < _MAX_WORDS:
-        kept |= dict.fromkeys(each[at] for each in left)
-        at += 1
-    some = set(islice(kept, _MAX_WORDS))
-    return [words & some for words in passages]
 
 
 def _uses(

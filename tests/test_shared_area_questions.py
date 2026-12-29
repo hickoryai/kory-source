@@ -45,8 +45,8 @@ def finish(agent, call: dict, value: dict) -> str:
     return note(agent.fire("PostToolUse", **call, **{key: result}))
 
 
-def hold(agent, state: str = "ask_person") -> str:
-    put(agent, {"id": HELD, "saved": False, "challenge": "compare"}, scope="repo")
+def hold(agent, state: str = "ask_person", **given) -> str:
+    put(agent, {"id": HELD, "saved": False, "challenge": "compare"}, scope="repo", **given)
     if state != "ask_person":
         return ""
     call = agent._server_tool("complete_text_decision_check", {"job_id": HELD, "answers": []})
@@ -147,6 +147,17 @@ def test_a_held_save_counts_once_it_is_stored(reader, last):  # noqa: F811
             reader, override(reader), {"saved": True, "challenge": "confirmed", "object": stored}
         )
     assert reader.stop("I saved your rule for next time.") is None
+
+
+@pytest.mark.parametrize("dropped", [False, True])
+def test_nobody_asks_for_the_record_of_a_memory_that_a_held_save_names(reader, dropped):  # noqa: F811
+    file = reader.memory()
+    hold(reader, body=f"Bake.\nMemory file: {file.name}")
+    if dropped:
+        finish(
+            reader, override(reader, "keep"), {"id": HELD, "saved": False, "challenge": "dropped"}
+        )
+    assert reader.stop("Nothing is saved yet.") is None
 
 
 # --- The plan and ticket check ------------------------------------------------------

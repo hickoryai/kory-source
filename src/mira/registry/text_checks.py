@@ -45,9 +45,13 @@ _area_executor = ThreadPoolExecutor(_AREA_WORKERS, thread_name_prefix="text-area
 # A search that would only wait behind this many others is skipped at once.
 _area_slots = threading.BoundedSemaphore(4 * _AREA_WORKERS)
 _CONFIRMED = (
-    "A person already confirmed the change below to this decision, and it holds for everyone. "
+    "A person already confirmed the change below to this decision. It holds for every person. "
     "Text within it is compatible with this decision. Any change that goes "
     "beyond it still counts:"
+)
+_ONLY_IN = (
+    "This change holds only for work in the repository {repo}. It covers no text about another "
+    "repository:"
 )
 # An unfinished check is deleted this long after its last call. It never ends one.
 JOB_SECONDS = 2 * 60 * 60
@@ -1000,13 +1004,21 @@ def _area_row(
     exceptions = [dict(newer) for newer in area_authors.confirmed(reg, row["id"], access)]
     if exceptions:
         wording.Redactor(reg.db, wording.Viewer(people)).present(exceptions)
-        said = "\n\n".join(map(_statement, exceptions))
+        said = "\n\n".join(_exception(newer, row) for newer in exceptions)
         public["body"] = f"{public['body'] or ''}\n\n{_CONFIRMED}\n{said}".strip()
     return {
         **public,
         "author": area_authors.shown_author(row, owners),
         "source_url": "",
     }
+
+
+def _exception(newer: dict, row: dict) -> str:
+    """A confirmed change to ``row``, and where it holds when that is less than ``row`` covers."""
+    said = _statement(newer)
+    if newer["scope"] != "repo" or (row["scope"], row["repo"]) == ("repo", newer["repo"]):
+        return said
+    return f"{_ONLY_IN.format(repo=newer['repo'])}\n{said}"
 
 
 def submit(

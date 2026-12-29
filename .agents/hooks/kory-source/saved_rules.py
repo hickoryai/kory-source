@@ -432,10 +432,11 @@ def _early(session: dict) -> list[list[str]]:
     return [session.get("early", []), session.get("tied", {}).get("early", [])]
 
 
-def after_tool(payload: Payload, root: Path, stored: str | None = None) -> None:
+def after_tool(payload: Payload, root: Path, stored: str | None = None, held: bool = False) -> None:
     """Note a memory file this call wrote, or a decision it saved.
 
-    ``stored`` is the text of a held decision that this call stored.
+    ``stored`` is the text of a held decision that this call stored. ``held`` says that Kory
+    Source holds this call's own decision. The agent sent it, so nobody asks for it again.
     """
     if not payload.session:
         return
@@ -445,7 +446,7 @@ def after_tool(payload: Payload, root: Path, stored: str | None = None) -> None:
     if stored is not None:
         text, saved = stored, True
     written = _written(payload, cwd)  # One shell call can write a memory and save a decision.
-    if not (saved or written or payload.client == "kory"):
+    if not (saved or written or held or payload.client == "kory"):
         return
     with _open(payload.session) as session:
         session["tools"] = True
@@ -462,6 +463,9 @@ def after_tool(payload: Payload, root: Path, stored: str | None = None) -> None:
                 recorded[path] = _digest(path)
             elif path not in pending:
                 pending.append(path)
+        if held:
+            sent = [path for path in pending if _names(str(text), path)]
+            session.setdefault("asked", {}).update({path: _digest(path) for path in sent})
         if saved:
             if payload.prompt:
                 tied = session.setdefault("tied", {"prompt": payload.prompt, "early": []})

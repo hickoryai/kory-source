@@ -321,6 +321,17 @@ def test_an_exception_that_another_person_confirmed_counts(reg, client, rules): 
     assert told.index("already confirmed") < told.index(CHANGE)
 
 
+def test_a_repository_exception_to_a_wider_rule_names_its_repository(reg, client, rules):  # noqa: F811
+    question = ask(client, rules, "narrows")
+    args = {"id": question["id"], "choice": "supersede"}
+    assert call(client, SAM, "resolve_conflict", args, kind="human")["saved"]
+    # The rule itself covers this repository only, so there is nothing to add.
+    assert "holds only for work in" not in shown(check(reg))["decisions"][rules["outage"]]
+    reg.db.execute("UPDATE registry_decisions SET scope = 'org' WHERE id = ?", (rules["outage"],))
+    told = shown(check(reg))["decisions"][rules["outage"]]
+    assert told.index(f"only for work in the repository {REPO}") < told.index(CHANGE)
+
+
 def test_a_newer_decision_of_the_owner_on_the_same_ticket_settles_a_clash(reg, rules):  # noqa: F811
     imported(reg, issue(EPIC), issue(CHILD, EPIC))
     exception = "The parcel labels may skip the oven check."
@@ -395,7 +406,7 @@ def test_a_finding_of_an_earlier_release_stays_when_the_search_fails(reg, rules,
     """It names no decision."""
     flag(reg, rules)
     own_decision(reg)
-    reg.db.execute("DELETE FROM registry_text_check_verdicts WHERE item LIKE 'found-on:%'")
+    reg.db.execute("DELETE FROM registry_text_check_verdicts WHERE item LIKE ?", ("found-on:%",))
 
     def broken(*_):
         raise RuntimeError("no database")
@@ -445,8 +456,7 @@ def ranked(reg, text=PLAN) -> list[str]:  # noqa: F811
     return [row["id"] for row in near]
 
 
-def test_personal_and_hidden_words_change_no_match(reg, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(area_authors, "_MAX_WORDS", 2)
+def test_personal_and_hidden_words_change_no_match(reg):  # noqa: F811
     for number in range(4):
         state(reg, f"Outage bakery rule {number}.")
     typed = {"title": "Kept words.", "repo": REPO, "session": "s", "branch": "b"}
@@ -480,14 +490,6 @@ def test_a_finished_passage_waits_for_a_longer_one():
         long.take(read)
     assert rounds == 3
     assert short.best() == ["dec_a"] and long.best() == ["dec_19"]
-
-
-def test_a_long_passage_uses_what_short_ones_leave(monkeypatch):
-    monkeypatch.setattr(area_authors, "_MAX_WORDS", 6)
-    short = [{"oven"}, {"rye"}]
-    long = {f"word{n}" for n in range(9)}
-    *rest, most = area_authors._searched([*short, long])
-    assert rest == short and most == {f"word{n}" for n in range(4)}
 
 
 def test_private_words_that_another_decision_copies_do_not_match(reg):  # noqa: F811

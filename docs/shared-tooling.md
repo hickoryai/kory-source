@@ -180,7 +180,8 @@ Session state is kept in `~/.local/state/kory-source-hooks/`. It holds file
 paths, hashes and times, never memory or reply text.
 
 A save that Kory Source holds (see [decision-challenges.md](decision-challenges.md)) is not
-a save yet. It counts once the comparison or the person's answer stored it.
+a save yet. It counts once the comparison or the person's answer stored it. The hook does not
+ask for the record of a memory file that a held save names, because the agent sent it.
 
 ## Scope and another author's area
 
@@ -249,8 +250,8 @@ check of that exact text still counts, so a short outage cannot cancel it.
 
 **Another author's decision.** Kory Source also compares the text with up to 8 shared
 decisions of other authors, in areas that this person did not build. A finding on one
-refuses the action like any other. The refusal adds that the person can confirm the
-change. Once they did, through `put_decision` and its question, a new check of the text no
+refuses the action like any other, and the agent corrects its text. The refusal adds that
+the person can confirm the change when no correction keeps what they asked for. Once they did, through `put_decision` and its question, a new check of the text no
 longer finds it. `area` in the result says how many were compared, and whether the search
 finished. A search that did not finish does not make a check "not checked".
 

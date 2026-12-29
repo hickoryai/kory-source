@@ -67,7 +67,8 @@ decision of the ticket's owner on the same ticket settles it when it covers the 
 It also ends when the text changes, when the earlier decision ends, or when a new check of
 the text no longer finds it. A decision that a person already narrowed or widened is still
 compared, together with the change they confirmed. That change holds for everyone, whoever
-confirmed it. So text within it passes, and text that goes further is found.
+confirmed it. So text within it passes, and text that goes further is found. A change with
+repository scope covers only text about that repository.
 
 The search may take 2 seconds. If it takes longer or fails, the check goes on with what was
 found, and `area` in the result has the status `not_run`. A finding from an earlier check of

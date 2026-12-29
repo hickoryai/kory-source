@@ -142,14 +142,14 @@ def run(event: str, data: dict, client: str = "") -> int:
     import saved_rules
 
     if event == "PostToolUse":
-        told, stored = None, None
+        told, stored, held = None, None, False
         try:
             import area_questions
 
-            told, stored = area_questions.after_tool(payload)
+            told, stored, held = area_questions.after_tool(payload)
         finally:
             try:
-                saved_rules.after_tool(payload, ROOT, stored)
+                saved_rules.after_tool(payload, ROOT, stored, held)
             finally:
                 import text_checks
 
