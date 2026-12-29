@@ -364,8 +364,10 @@ from mira.registry.db import RegistryDB
 
 url = sys.argv[1]
 db = RegistryDB(url=url)
-built = live_indexes.build(db)
-db.close()
+try:
+    built = live_indexes.build(db)
+finally:
+    db.close()
 if built is None:
     raise SystemExit("Not built: a server holds the lock. Stop it and run this again.")
 
@@ -378,8 +380,10 @@ with psycopg.connect(url) as conn:
     ).fetchone()
     # The row is there before ANALYZE has filled it, so look at a value.
     statistics = conn.execute(
-        "SELECT 1 FROM pg_stats_ext_exprs WHERE tablename = 'registry_decisions' "
-        "AND statistics_name = 'registry_decisions_repo_lower' AND n_distinct IS NOT NULL"
+        "SELECT 1 FROM pg_stats_ext_exprs s JOIN pg_class t ON t.relname = s.tablename "
+        "AND t.relnamespace = to_regnamespace(quote_ident(s.schemaname)) "
+        "WHERE t.oid = to_regclass('registry_decisions') AND s.expr = 'lower(repo)' "
+        "AND s.statistics_name = 'registry_decisions_repo_lower' AND s.n_distinct IS NOT NULL"
     ).fetchone()
 if not (index and statistics):
     raise SystemExit(f"Not ready: index {bool(index)}, statistics {bool(statistics)}")

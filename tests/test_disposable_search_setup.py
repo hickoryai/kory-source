@@ -27,11 +27,13 @@ def url(request) -> Iterator[str]:
     """A database with a few decisions that no server has started on."""
     with fresh_database(request.param) as found:
         reg = Registry(RegistryDB(url=found))
-        for i in range(20):
-            row = reg._blank("decision", Actor("agent", "example-agent", model="example-model"))
-            row.update(title=f"Synthetic decision {i}", repo=f"example/repo{i % 3}")
-            reg._write(row, insert=True)
-        reg.db.close()
+        try:
+            for i in range(20):
+                row = reg._blank("decision", Actor("agent", "example-agent", model="example-model"))
+                row.update(title=f"Synthetic decision {i}", repo=f"example/repo{i % 3}")
+                reg._write(row, insert=True)
+        finally:
+            reg.db.close()
         yield found
 
 
@@ -85,6 +87,49 @@ def test_the_recipe_refuses_statistics_that_analyze_never_filled(prepare, url):
             prepare(url)
         conn.execute("ANALYZE registry_decisions")
     prepare(url)
+
+
+@on_postgres
+def test_the_recipe_refuses_statistics_on_another_expression(prepare, url):
+    prepare(url)
+    name = live_indexes.STATISTICS
+    with _connect(url) as conn:
+        conn.execute(f"DROP STATISTICS {name}")
+        conn.execute(f"CREATE STATISTICS {name} ON (lower(title)) FROM registry_decisions")
+        conn.execute("ANALYZE registry_decisions")
+    with pytest.raises(SystemExit, match="index True, statistics False"):
+        prepare(url)
+
+
+@on_postgres
+def test_the_recipe_refuses_statistics_on_a_table_in_another_schema(prepare, url):
+    prepare(url)
+    name = live_indexes.STATISTICS
+    with _connect(url) as conn:
+        conn.execute("CREATE SCHEMA other")
+        conn.execute("CREATE TABLE other.registry_decisions AS SELECT * FROM registry_decisions")
+        conn.execute(
+            f"CREATE STATISTICS other.{name} ON (lower(repo)) FROM other.registry_decisions"
+        )
+        conn.execute("ANALYZE other.registry_decisions")
+        conn.execute(f"DROP STATISTICS {name}")
+        conn.execute(f"CREATE STATISTICS {name} ON (lower(repo)) FROM registry_decisions")
+    with pytest.raises(SystemExit, match="index True, statistics False"):
+        prepare(url)
+
+
+@on_postgres
+def test_the_recipe_closes_its_connection_when_the_build_fails(prepare, url, monkeypatch):
+    closed, close = [], RegistryDB.close
+    monkeypatch.setattr(RegistryDB, "close", lambda db: (closed.append(db), close(db)))
+
+    def fails(db):
+        raise RuntimeError("no build")
+
+    monkeypatch.setattr(live_indexes, "build", fails)
+    with pytest.raises(RuntimeError, match="no build"):
+        prepare(url)
+    assert len(closed) == 1
 
 
 @on_postgres
