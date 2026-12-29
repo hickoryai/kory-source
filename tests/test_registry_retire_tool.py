@@ -170,3 +170,12 @@ async def test_a_reason_without_the_persons_words_is_not_stored(reg):
     assert reg.get(oid)["status_reason"] == "retired"
     seen = await call("get_live_decisions", {"ids": [oid]}, actor=OTHER)
     assert oid in json.dumps(seen) and WORDS not in json.dumps(seen)
+
+
+async def test_the_expiry_recovery_leaves_a_persons_retirement(reg):
+    """The reason may be the word the former expiry used. It is stored as given."""
+    oid = await decision(reg, "Retry three times", "b1", OWNER_ACTOR)
+    out = await owner_call("retire_decision", {"id": oid, "reason": "expired"})
+    assert (out["status"], out["status_reason"]) == ("retired", "expired")
+    assert reg.recover_expired() == {"recorded": 0, "superseded": 0, "by_source": {}}
+    assert reg.get(oid)["status"] == "retired"

@@ -4952,7 +4952,9 @@ class Registry:
                         self._lifecycle(old, "superseded", actor, owner)
             return self.get(object_id)
 
-    _EXPIRED = "status IN ('rejected', 'retired') AND status_reason = 'expired'"
+    # The expiry wrote ``rejected``. A ``retired`` row was retired by a person, who may
+    # give any reason.
+    _EXPIRED = "status = 'rejected' AND status_reason = 'expired'"
     _RECOVERED_EVENT = "recovered_from_expiry"
 
     @retried()
@@ -4977,9 +4979,7 @@ class Registry:
             for row in listed:
                 with self._object_lock(row["id"]):
                     obj = self.get(row["id"])  # re-read: a person may have acted since
-                    if obj["status"] not in ("rejected", "retired") or (
-                        obj["status_reason"] != "expired"
-                    ):
+                    if (obj["status"], obj["status_reason"]) != ("rejected", "expired"):
                         continue
                     if self._replaced(obj):
                         obj.update(status="superseded", status_reason="superseded")
@@ -5013,7 +5013,7 @@ class Registry:
             f"SELECT 1 FROM {_tables.table(obj['kind'])} WHERE source_system = ? "
             "AND source_id LIKE ? ESCAPE '!' AND source_id <> ? AND id <> ? AND created_at > ? "
             # A later row the expiry also caught counts: recovery brings it back too.
-            f"AND ({_LIVE} OR (status IN ('rejected', 'retired') AND status_reason = 'expired')) "
+            f"AND ({_LIVE} OR ({self._EXPIRED})) "
             "LIMIT 1",
             (system, f"{identity}:%", source_id, obj["id"], obj["created_at"]),
         )
