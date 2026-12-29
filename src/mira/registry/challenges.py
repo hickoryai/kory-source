@@ -840,8 +840,8 @@ def _compared(reg: Registry, row: dict, messages: list) -> None:
 def _changes(payload: dict) -> list[dict]:
     """One finding for each changed decision: the strongest, then the surest.
 
-    The decision to be replaced is one of them, whatever the agent found about it. As for
-    the others, a comparison that failed asks nothing.
+    The decision to be replaced is one of them, whatever the agent found about it. When its
+    own comparison failed, it is named only beside another change: alone it asks nothing.
     """
     hits, unread, _ = text_checks._comparison_findings(payload, payload["answers"])
     hits.sort(key=lambda hit: (_STRENGTH[hit["relation"]], hit["confidence"]), reverse=True)
@@ -860,7 +860,7 @@ def _changes(payload: dict) -> list[dict]:
     old = (payload.get("change") or {}).get("old", "")
     if old in found:
         found[old]["relation"] = "reverses"
-    elif old and old not in unread:
+    elif old and (found or old not in unread):
         found[old] = {
             "decision_id": old,
             "author": payload["decisions"][old][0],
@@ -1101,20 +1101,20 @@ def _carry_out(
                 elif _void(reg, now):
                     raise _Changed()
                 _delete(reg, row["id"])
-                made = {"applied": True}
                 if share:
                     reg.set_scope(new_id, change["scope"], writer, access)
                 elif not changes:
                     # Nothing was asked, so it is the call as it was sent.
                     approval = _approval(row["payload"]["approval"])
-                    made = reg.supersede(new_id, change["old"], writer, access, owner=approval)
+                    reg.supersede(new_id, change["old"], writer, access, owner=approval)
                 if changes:
                     _apply(reg, reg.get(new_id), row, changes, person, access, owner)
             new = reg.get(new_id)
             if share:
                 return {"saved": True, "object": new, "conflict_check": new["conflict_check"]}
             old = reg.get(change["old"])
-            return {"saved": made["applied"], "new": new, "old": old, "applied": made["applied"]}
+            applied = old["status"] == "superseded"
+            return {"saved": applied, "new": new, "old": old, "applied": applied}
 
     try:
         done = busy.call(reg.db, commit)

@@ -112,6 +112,28 @@ def test_a_confirmed_replacement_applies_and_tells_the_earlier_author(reg, clien
     assert (notice["new_id"], notice["old_id"], notice["by"]) == (new, rules["outage"], SAM)
 
 
+def test_a_confirmed_replacement_is_made_though_its_own_comparison_failed(reg, client, rules, new):
+    reply = supersede(client, new, rules["outage"])
+    [item] = reply["pending_work"]
+    # The agent judges the others, one of them as narrowed, and never the replaced one.
+    found = {rules["record"]: verdict("narrows", CLAUSES["record"])}
+    found[rules["stalled"]] = {"relation": "none"}
+    asked = reply
+    for answer in ({"text": json.dumps(found)}, {"error": "timeout"}):
+        args = {"job_id": reply["id"], "answers": [{"work_id": item["work_id"], **answer}]}
+        asked = call(client, SAM, "complete_text_decision_check", args)
+    assert {(c["decision_id"], c["relation"]) for c in asked["changes"]} == {
+        (rules["outage"], "reverses"),
+        (rules["record"], "narrows"),
+    }
+    done = resolve(client, asked, "supersede")
+    assert done["applied"] is True and done["old"]["status"] == "superseded"
+    assert status(reg, rules["outage"]) == "superseded"
+    assert status(reg, rules["record"]) == "recorded"
+    told = {(n["old_id"], n["relation"]) for n in notices(client, ALEX)}
+    assert told == {(rules["outage"], "reverses"), (rules["record"], "narrows")}
+
+
 def test_a_kept_or_unanswered_replacement_changes_nothing(reg, client, rules, new, monkeypatch):
     before = tables(reg)
     asked = judge(client, supersede(client, new, rules["outage"]), {})
