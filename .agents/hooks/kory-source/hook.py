@@ -4,10 +4,9 @@
 Every agent CLI runs this file from its own settings, with the event's JSON on
 stdin. ``guard`` always refuses a change to the installed files, and
 ``body_files`` a pull request text of another session. By default ``text_checks``
-refuses a plan, a ticket or a message to a worker only while its check has a finding, asks once
-for the check of a message that has none, and refuses a plan report without its true check
-result. An error in any of them lets the agent go on. Codex sends the same JSON as Claude Code,
-so its settings name it where the difference matters.
+refuses a plan, a ticket or a message to a worker only while its check has a finding, and a plan
+report without its true check result. An error in any of them lets the agent go on. Codex sends
+the same JSON as Claude Code, so its settings name it where the difference matters.
 
 ``scratch_copies`` and ``saved_rules`` only leave notes: a line in the log ``notes.jsonl`` in
 the state folder, and the same text for the agent. With ``KORY_SOURCE_DECISION_CHECKS=off`` in the

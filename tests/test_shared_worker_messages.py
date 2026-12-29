@@ -1,4 +1,4 @@
-"""A finding in a message to a worker holds it and a gap never does, for every client's payloads.
+"""A finding in a message to a worker holds it and a gap never delays it, for every client's payloads.
 
 The relay takes a message on one route, whether it reaches the worker now or waits in a
 queue. All texts, ids and decisions here are made up.
@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from tests.test_shared_text_checks_on import CLIENTS, JOB, NOT_RUN, Agent, checked, finding
+from tests.test_shared_text_checks_on import CLIENTS, JOB, NOT_RUN, Agent, checked, finding, note
 from tests.test_shared_tooling import HOOK, installed, installer, repo  # noqa: F401
 
 WORKER, OTHER = "0a1b2c3d-worker", "4e5f6a7b-worker"
@@ -28,7 +28,9 @@ WRONG = "Replace the weekly report with a daily one."
 LIST = f'curl -s "{SESSIONS}" -H "X-Session: $ID"'
 # Both answers of the relay: the worker has it now, or it waits until the worker rests.
 QUEUED, DELIVERED = {"queued": True, "fingerprint": "f"}, {"ok": True}
-NO_CHECK = "no check of it was started"
+NO_CHECK = "no check of it has a result"
+UNREAD = "the hook could not read it"
+LATE = "Went on without a clean Kory Source check"
 JOBS = [f"txt_{number:032x}" for number in range(1, 9)]
 CONTRADICTS = checked(contradictions=[finding("reverses", "Replace the weekly report")])
 UNREQUESTED = checked(contradictions=[finding("unrequested", "with a daily one")])
@@ -40,8 +42,11 @@ class Coordinator(Agent):
     def submit(self, text: str, value: dict | None = None, job: str = JOB, **more) -> None:
         super().submit(text, value, job, **({"kind": "plan", "ticket": "ENG-1"} | more))
 
-    def ran(self, command: str, output: str = "{}", **extra) -> None:
-        """The command ran and printed ``output``, in the shape each client reports it."""
+    def ran(self, command: str | dict, output: str = "{}", **extra) -> str:
+        """The command ran and printed ``output``, in the shape each client reports it.
+
+        Returns what the hook then tells the agent.
+        """
         result: dict = {
             "claude": {"tool_response": {"stdout": output, "stderr": "", "interrupted": False}},
             "codex": {"tool_response": f"Exit code: 0\nOutput:\n{output}"},
@@ -49,7 +54,19 @@ class Coordinator(Agent):
             "agy": {"result": json.dumps({"content": [{"type": "text", "text": output}]})},
             "kory": {"tool_output": {"content": [{"type": "text", "text": output}]}},
         }[self.client]
-        self.fire("PostToolUse", **self.shell(command), **result, **extra)
+        tool = self.shell(command) if isinstance(command, str) else command
+        return self.told(self.fire("PostToolUse", **tool, **result, **extra))
+
+    def told(self, done: subprocess.CompletedProcess[str]) -> str:
+        """The note in the answer of the hook, in the shape this client takes."""
+        if not done.stdout:
+            return ""
+        answer = json.loads(done.stdout)
+        if self.client == "agy":
+            return answer["injectSteps"][0]["systemMessage"]["systemMessage"]
+        if self.client == "kory":
+            return answer["banner"]
+        return answer["hookSpecificOutput"]["additionalContext"]
 
     def workers(self, command: str = LIST, **tickets: str) -> None:
         rows = [
@@ -67,13 +84,22 @@ class Coordinator(Agent):
         file.write_text(json.dumps({key: text} | more))
         return f'curl -s -X POST "{url}" -H "X-Session: $ID" -d @{file}'
 
+    def lacks(self, command: str | dict, answer: dict | None = None) -> str | None:
+        """Why the command is refused, or what the note after it says. None: it went out checked.
+
+        Only a finding may refuse it.
+        """
+        tool = self.shell(command) if isinstance(command, str) else command
+        if reason := self.denied(tool):
+            assert "found a problem" in reason, reason
+            return reason
+        told = self.ran(tool, json.dumps(answer or QUEUED))
+        assert not told or told.startswith(LATE), told
+        return told or None
+
     def send(self, text: str, answer: dict | None = None, **more) -> str | None:
-        """Why the message is refused, or None when it went out."""
-        command = self.command(text, **more)
-        reason = self.denied(self.shell(command))
-        if reason is None:
-            self.ran(command, json.dumps(answer or QUEUED))
-        return reason
+        """The same for one message."""
+        return self.lacks(self.command(text, **more), answer)
 
 
 @pytest.fixture(params=CLIENTS)
@@ -95,13 +121,12 @@ def test_a_matching_message_goes_out_with_no_question(coordinator, answer):
 
 
 @pytest.mark.parametrize("answer", [QUEUED, DELIVERED])
-def test_a_message_with_no_check_is_asked_about_once_and_then_goes_out(coordinator, answer):
+def test_a_message_with_no_check_goes_out_at_once_with_a_note(coordinator, answer):
     coordinator.workers()
-    reason = coordinator.send(TEXT)
-    assert NO_CHECK in reason and "ask nobody" in reason
-    assert coordinator.gaps() == []
-    assert coordinator.send(TEXT, answer) is None
-    assert coordinator.send(TEXT, answer) is None
+    for _ in range(2):
+        told = coordinator.send(TEXT, answer)
+        assert told.startswith(LATE) and f"worker {WORKER}: {NO_CHECK}" in told
+        assert "do not ask the owner" in told and "send the worker a corrected message" in told
     # The log names the worker and the gap, never the message.
     assert (
         coordinator.gaps()
@@ -109,12 +134,11 @@ def test_a_message_with_no_check_is_asked_about_once_and_then_goes_out(coordinat
     )
 
 
-def test_the_hook_asks_once_for_each_text(claude):
+def test_a_command_that_never_ran_leaves_no_note_for_another(claude):
     claude.workers()
-    assert claude.send(TEXT)
-    assert claude.send(WRONG)
+    assert claude.denied(claude.shell(claude.command(TEXT))) is None
+    claude.check(TEXT)
     assert claude.send(TEXT) is None
-    assert claude.send(WRONG) is None
 
 
 @pytest.mark.parametrize("answer", [QUEUED, DELIVERED])
@@ -226,14 +250,14 @@ def test_unchanged_text_after_a_registry_update_is_compared_again(coordinator):
     assert "reverses the decision" in coordinator.send(WRONG)
 
 
-def test_a_used_check_is_asked_about_once_and_is_not_clean_again(coordinator):
+def test_a_used_check_is_not_clean_again(coordinator):
     coordinator.workers()
     coordinator.check(TEXT, about={"kind": "plan"})
     assert coordinator.send(TEXT) is None
     assert "used for an earlier send" in coordinator.send(TEXT)
     coordinator.finish(checked())  # Another page of the used check.
-    assert coordinator.send(TEXT) is None
-    assert ["used for an earlier send" in note for note in coordinator.gaps()] == [True]
+    assert "used for an earlier send" in coordinator.send(TEXT)
+    assert len(coordinator.gaps()) == 2
 
 
 def test_a_queued_message_is_rechecked_after_a_later_owner_instruction(coordinator):
@@ -271,7 +295,7 @@ def test_a_check_that_is_not_clean_holds_nothing_and_is_never_called_clean(claud
     claude.workers()
     claude.check(TEXT, check, about={"kind": "plan"}, **page)
     for answer in (QUEUED, DELIVERED):
-        assert claude.send(TEXT, answer) is None
+        assert "its check did not finish" in claude.send(TEXT, answer)
     assert [note.endswith("clean check: its check did not finish.") for note in claude.gaps()] == [
         True,
         True,
@@ -280,10 +304,11 @@ def test_a_check_that_is_not_clean_holds_nothing_and_is_never_called_clean(claud
 
 def test_a_check_that_fails_to_start_holds_nothing(coordinator):
     coordinator.workers()
-    given = {"text": TEXT, "kind": "plan", "ticket": "ENG-1"}
-    tool = coordinator._server_tool("check_text_decisions", given)
-    coordinator._finish(tool, {"error": "unavailable"}, error="unavailable")
-    assert coordinator.send(TEXT) is None
+    for kind in ("plan", "ticket"):
+        given = {"text": TEXT, "kind": kind, "ticket": "ENG-1"}
+        tool = coordinator._server_tool("check_text_decisions", given)
+        coordinator._finish(tool, {"error": "unavailable"}, error="unavailable")
+    assert NO_CHECK in coordinator.send(TEXT)
     assert len(coordinator.gaps()) == 1
 
 
@@ -292,7 +317,7 @@ def test_a_newer_unfinished_check_takes_the_place_of_a_clean_one(coordinator):
     coordinator.check(TEXT, about={"kind": "plan"})
     coordinator.submit(TEXT, job=JOBS[0], kind="plan")
     coordinator.finish(checked())  # A late page of the older job.
-    assert coordinator.send(TEXT) is None
+    assert "did not finish" in coordinator.send(TEXT)
     assert "did not finish" in coordinator.gaps()[0]
 
 
@@ -307,7 +332,6 @@ def test_a_check_for_another_kind_or_ticket_is_a_gap(coordinator, about, why):
     coordinator.workers()
     coordinator.check(TEXT, about=about)
     assert why in coordinator.send(TEXT)
-    assert coordinator.send(TEXT) is None
     assert why in coordinator.gaps()[0]
 
 
@@ -331,10 +355,9 @@ def test_the_owner_s_pick_is_not_a_clean_check(claude):
 
 def test_a_worker_whose_ticket_was_not_seen_is_a_gap(coordinator):
     coordinator.check(TEXT, about={"kind": "plan"})
-    reason = coordinator.send(TEXT)
-    assert "has not seen the worker's ticket" in reason
-    assert "[.sessions[] | {id, ticket}]" in reason
-    assert coordinator.send(TEXT) is None
+    told = coordinator.send(TEXT)
+    assert "has not seen the worker's ticket" in told
+    assert "[.sessions[] | {id, ticket}]" in told
     assert "has not seen the worker's ticket" in coordinator.gaps()[0]
     coordinator.workers()
     assert coordinator.send(TEXT) is None
@@ -378,6 +401,11 @@ def test_a_plain_filter_keeps_the_ticket(coordinator, filtered, output):
         LIST.replace(":${KORY_CODE_RELAY_PORT}", ""),
         "curl -s https://example.com/api/agent/sessions",
         f'curl -s "{SESSIONS}/{WORKER}/transcript"',
+        f"http_proxy=http://127.0.0.1:9 {LIST}",
+        f"{LIST} | PATH=/tmp/bin jq '.sessions'",
+        f"{LIST} --connect-to ::127.0.0.1:9",
+        f"{LIST} -o /dev/null -w '%{{json}}'",
+        f"{LIST} -K options.txt",
     ],
 )
 def test_no_other_output_names_a_ticket(claude, command):
@@ -403,12 +431,36 @@ def test_a_failed_list_names_no_ticket(claude):
     assert "has not seen the worker's ticket" in claude.send(TEXT)
 
 
+def test_a_list_that_codex_says_failed_names_no_ticket(installed, tmp_path):  # noqa: F811
+    codex = Coordinator("codex", installed, tmp_path / "home")
+    rows = json.dumps({"sessions": [{"id": WORKER, "ticket": {"id": "ENG-1"}}]})
+    result = {"tool_response": f"Exit code: 7\nOutput:\n{rows}"}
+    codex.fire("PostToolUse", **codex.shell(LIST), **result)
+    codex.check(TEXT)
+    assert "has not seen the worker's ticket" in codex.send(TEXT)
+
+
+def test_half_a_surrogate_pair_is_not_a_question_mark(claude):
+    claude.workers()
+    claude.check("Keep it?")
+    assert "other blank space" in claude.send("Keep it\ud800")
+
+
+def test_a_clean_check_of_other_blank_space_clears_no_finding(claude):
+    claude.workers()
+    claude.check(WRONG, CONTRADICTS, about={"ticket": "ENG-2"})
+    claude.check(f"{WRONG}\n", job=JOBS[0])
+    for _ in range(2):
+        assert "reverses the decision" in claude.send(WRONG)
+    claude.check(WRONG, job=JOBS[1])
+    assert claude.send(WRONG) is None
+
+
 def test_an_id_that_the_shell_builds_is_a_gap(claude):
     claude.workers()
     claude.check(TEXT, about={"kind": "plan"})
     url = f"{SESSIONS}/$CHILD_ID/message"
     assert "a worker: the hook has not seen" in claude.send(TEXT, url=url)
-    assert claude.send(TEXT, url=url) is None
     claude.check(WRONG, CONTRADICTS, job=JOBS[0], about={"kind": "plan"})
     assert "reverses the decision" in claude.send(WRONG, url=url)
 
@@ -416,21 +468,15 @@ def test_an_id_that_the_shell_builds_is_a_gap(claude):
 def test_each_worker_needs_a_check_of_its_own(claude):
     claude.workers(**{WORKER: "ENG-1", OTHER: "ENG-1"})
     claude.check(TEXT, about={"kind": "plan"})
-    both = f'{claude.command(TEXT)} "{SESSIONS}/{OTHER}/message"'
-    assert "used for an earlier send" in claude.denied(claude.shell(both))
-    # A refused command uses no check.
-    assert claude.send(TEXT) is None
-    assert claude.gaps() == []
+    told = claude.lacks(f'{claude.command(TEXT)} "{SESSIONS}/{OTHER}/message"')
+    assert f"worker {OTHER}: its check was used for an earlier send" in told and WORKER not in told
 
 
-def test_an_unknown_address_beside_a_known_worker_is_asked_about(claude):
+@pytest.mark.parametrize("other", ["$URL", f"{SESSIONS}/$CHILD_ID/message"])
+def test_an_unknown_address_beside_a_known_worker_is_a_gap(claude, other):
     claude.workers()
     claude.check(TEXT, about={"kind": "plan"})
-    for other in ("$URL", f"{SESSIONS}/$CHILD_ID/message"):
-        both = f'{claude.command(TEXT)} "{other}"'
-        assert claude.denied(claude.shell(both))
-    assert claude.send(TEXT) is None
-    assert claude.gaps() == []
+    assert "a worker: " in claude.lacks(f'{claude.command(TEXT)} "{other}"')
 
 
 def test_two_sends_cannot_use_one_check(coordinator):
@@ -438,9 +484,8 @@ def test_two_sends_cannot_use_one_check(coordinator):
     coordinator.workers()
     coordinator.check(TEXT, about={"kind": "plan"})
     assert coordinator.denied(coordinator.shell(coordinator.command(TEXT))) is None
-    other = coordinator.shell(coordinator.command(TEXT) + " --max-time 5")
-    assert "used for an earlier send" in coordinator.denied(other)
-    assert coordinator.denied(other) is None
+    other = coordinator.command(TEXT) + " --max-time 5"
+    assert "used for an earlier send" in coordinator.lacks(other)
     assert "used for an earlier send" in coordinator.gaps()[0]
 
 
@@ -449,8 +494,8 @@ def test_a_quoted_name_of_curl_uses_the_check_too(claude, name):
     claude.workers()
     claude.check(TEXT, about={"kind": "plan"})
     command = claude.shell(claude.command(TEXT).replace("curl", name, 1))
-    assert claude.denied(command) is None
-    assert "used for an earlier send" in claude.denied(command)
+    assert claude.lacks(command) is None
+    assert "used for an earlier send" in claude.lacks(command)
 
 
 def test_a_send_that_can_repeat_is_a_gap(claude):
@@ -464,17 +509,17 @@ def test_a_send_that_can_repeat_is_a_gap(claude):
             f"{{}} -K {config}",
             "until {}; do sleep 1; done",
             "while true; do {}; done",
+            "printf 'a\nb\n' | xargs -I_ {}",
         )
     ):
         claude.check(TEXT, job=JOBS[number], about={"kind": "plan"})
-        command = claude.shell(wrap.format(claude.command(TEXT)))
-        assert "more than once" in claude.denied(command), wrap
-        assert claude.denied(command) is None
+        told = claude.lacks(wrap.format(claude.command(TEXT)))
+        assert told and "more than once" in told, wrap
         assert "more than once" in claude.gaps()[number]
     config.write_text("silent\n")
     claude.check(TEXT, job=JOBS[6], about={"kind": "plan"})
-    assert claude.denied(claude.shell(f"{claude.command(TEXT)} -K {config}")) is None
-    assert len(claude.gaps()) == 5
+    assert claude.lacks(f"{claude.command(TEXT)} -K {config}") is None
+    assert len(claude.gaps()) == 6
 
 
 @pytest.mark.parametrize("other", [f" {TEXT}", f"{TEXT}\n", TEXT.replace("\n", "\r\n")])
@@ -493,7 +538,7 @@ def test_a_request_file_deleted_after_the_send_still_uses_the_check(claude):
     command = f"{claude.command(TEXT)}; rm -f {claude.home}/message.json"
     assert claude.denied(claude.shell(command)) is None
     (claude.home / "message.json").unlink()
-    claude.ran(command)
+    assert not claude.ran(command)
     assert "used for an earlier send" in claude.send(TEXT)
 
 
@@ -559,20 +604,23 @@ def test_message_is_read_before_prompt(claude):
         f"http POST {ROUTE} message=x",
         'curl "$URL" -d \'{"message": "Do it"}\'',
         'curl "$BASE/message" -d \'{"prompt": "Do it"}\'',
+        'curl "$BASE/message" -d "$BODY"',
+        f"curl {ROUTE} -d '{'[' * 100000}'",
         f"python3 -c 'import requests; requests.post(\"{ROUTE}\", json=x)'",
         "python3 - <<'E'\nimport requests\nrequests.post(f'{b}/api/agent/sessions/{c}/message')\nE",
     ],
 )
-def test_a_message_that_cannot_be_read_is_asked_about(claude, command):
-    assert "cannot be read" in claude.denied(claude.shell(command))
+def test_a_message_that_cannot_be_read_goes_out_with_a_note(claude, command):
+    told = claude.lacks(command)
+    assert UNREAD in told and "<<'EOF'" in told
+    assert any(UNREAD in gap for gap in claude.gaps())
 
 
-def test_a_message_that_cannot_be_read_goes_out_the_second_time(coordinator):
-    command = coordinator.shell(f'curl -X POST {ROUTE} -d "$BODY"')
-    reason = coordinator.denied(command)
-    assert "cannot be read" in reason and "<<'EOF'" in reason and "ask nobody" in reason
-    assert coordinator.denied(command) is None
-    assert coordinator.gaps() == ["A message to a worker went on: the hook could not read it."]
+def test_the_log_names_the_worker_whose_message_cannot_be_read(coordinator):
+    told = coordinator.lacks(f'curl -X POST {ROUTE} -d "$BODY"')
+    assert f"worker {WORKER}: {UNREAD}" in told and "do not ask the owner" in told
+    (line,) = coordinator.gaps()
+    assert f"worker {WORKER} " in line and UNREAD in line and "$BODY" not in line
 
 
 @pytest.mark.parametrize("answer", [QUEUED, DELIVERED])
@@ -580,13 +628,9 @@ def test_an_unrelated_finding_does_not_hold_a_message_that_cannot_be_read(coordi
     coordinator.workers()
     coordinator.check("# Another plan\n\nDrop the daily report.", CONTRADICTS)
     coordinator.check(WRONG, CONTRADICTS, job=JOBS[0], about={"kind": "plan"})
-    text = f'curl -X POST {ROUTE} -d "$BODY"'
-    command = coordinator.shell(text)
-    reason = coordinator.denied(command)
-    assert "cannot be read" in reason and "ask nobody" in reason
-    assert coordinator.denied(command) is None
-    coordinator.ran(text, json.dumps(answer))
-    assert coordinator.gaps() == ["A message to a worker went on: the hook could not read it."]
+    for _ in range(2):
+        assert UNREAD in coordinator.lacks(f'curl -X POST {ROUTE} -d "$BODY"', answer)
+    assert len(coordinator.gaps()) == 2
     # The text with the finding stays held, however often it is sent.
     for _ in range(3):
         assert "reverses the decision" in coordinator.send(WRONG)
@@ -602,6 +646,7 @@ def test_an_unrelated_finding_does_not_hold_a_message_that_cannot_be_read(coordi
         "{send} -K missing.txt",
         "{hidden}",
         "{send}; python3 -c 'import requests; requests.post(\"{route}\", json=x)'",
+        "curl {route} -d '" + "[" * 100000 + "'; {send}",
     ],
 )
 @pytest.mark.parametrize(
@@ -617,12 +662,10 @@ def test_an_unreadable_part_does_not_let_a_known_finding_out(claude, command, ch
     assert claude.gaps() == []
 
 
-def test_one_refusal_asks_for_everything_a_command_lacks(claude):
+def test_one_note_names_everything_a_command_lacks(claude):
     claude.workers()
-    call = claude.shell(f'{claude.command(TEXT)}; curl -X POST {ROUTE} -d "$BODY"')
-    reason = claude.denied(call)
-    assert "cannot be read" in reason and NO_CHECK in reason
-    assert claude.denied(call) is None
+    told = claude.lacks(f'{claude.command(TEXT)}; curl -X POST {ROUTE} -d "$BODY"')
+    assert UNREAD in told and NO_CHECK in told
     assert len(claude.gaps()) == 2
 
 
@@ -630,9 +673,9 @@ def test_a_literal_heredoc_is_read(claude):
     claude.workers()
     body = json.dumps({"message": TEXT})
     command = f"curl -s -X POST \"{ROUTE}\" --data-binary @- <<'EOF'\n{body}\nEOF"
-    assert NO_CHECK in claude.denied(claude.shell(command))
+    assert NO_CHECK in claude.lacks(command)
     claude.check(TEXT, about={"kind": "plan"})
-    assert claude.denied(claude.shell(command)) is None
+    assert claude.lacks(command) is None
 
 
 # --- What was checked is what is sent ----------------------------------------------
@@ -679,9 +722,9 @@ def test_the_checked_heredoc_is_what_the_relay_gets(coordinator, relay, how):
     port, bodies = relay
     coordinator.workers()
     command = heredoc(HARD, **how)
-    assert NO_CHECK in coordinator.denied(coordinator.shell(command))
+    assert NO_CHECK in coordinator.lacks(command)
     coordinator.check(HARD, about={"kind": "plan"})
-    assert coordinator.denied(coordinator.shell(command)) is None
+    assert coordinator.lacks(command) is None
     run(command, port)
     assert bodies == [json.dumps({"message": HARD}, **how).encode() + b"\n"]
     assert json.loads(bodies[0])["message"] == HARD
@@ -699,12 +742,12 @@ def test_checked_inline_and_file_text_is_what_the_relay_gets(coordinator, relay,
         file.write_text(body)
         given = f"@{file}"
     command = f'curl -s -X POST "{ROUTE}" {option} {given}'
-    assert NO_CHECK in coordinator.denied(coordinator.shell(command))
+    assert NO_CHECK in coordinator.lacks(command)
     coordinator.check(HARD, about={"kind": "plan"})
-    assert coordinator.denied(coordinator.shell(command)) is None
+    assert coordinator.lacks(command) is None
     run(command, port)
     assert bodies == [body.encode()]
-    assert coordinator.gaps() == []
+    assert len(coordinator.gaps()) == 1
 
 
 def test_a_heredoc_in_a_list_command_is_what_the_relay_gets(installed, tmp_path, relay):  # noqa: F811
@@ -717,8 +760,7 @@ def test_a_heredoc_in_a_list_command_is_what_the_relay_gets(installed, tmp_path,
     assert codex.denied(codex._tool("shell", {"command": words})) is None
     run(words, port)
     assert json.loads(bodies[0])["message"] == HARD
-    codex.ran(shlex.join(words))
-    assert "used for an earlier send" in codex.denied(codex._tool("shell", {"command": words}))
+    assert "used for an earlier send" in codex.lacks(codex._tool("shell", {"command": words}))
 
 
 @pytest.mark.parametrize(
@@ -730,19 +772,41 @@ def test_a_heredoc_in_a_list_command_is_what_the_relay_gets(installed, tmp_path,
         "3<<'EOF'",
         "3< {file} <<'EOF' 0<&3",
         "<<'EOF' <&-",
-        "<<'EOF' <<< '{{}}'",
+        "<<'EOF' 00< {file}",
         "<<EOF",
     ],
 )
-def test_a_redirect_that_changes_the_input_is_refused(claude, redirects):
+def test_a_redirect_that_changes_the_input_is_a_gap(claude, redirects):
     claude.workers()
     claude.check(HARD, about={"kind": "plan"})
     (claude.home / "other.json").write_text(json.dumps({"message": WRONG}))
     command = heredoc(HARD, redirects.format(file=claude.home / "other.json"))
-    assert "cannot be read" in claude.denied(claude.shell(command))
+    assert UNREAD in claude.lacks(command)
 
 
-def test_an_unquoted_heredoc_with_backslashes_is_refused(claude, relay):
+@pytest.mark.parametrize(
+    "command",
+    [
+        "{curl} 3<<'AUX' <<'EOF'\nnotes\nAUX\n{body}\nEOF",
+        "{curl} <<'EOF' 3<<'AUX'\n{body}\nEOF\nnotes\nAUX",
+        "{curl} 3<<<'notes' <<'EOF'\n{body}\nEOF",
+        "{curl} <<'EOF' 3<<<'notes'\n{body}\nEOF",
+        "{curl} 00<<'EOF'\n{body}\nEOF",
+        "{curl} <<'EOF' <<< {quoted}\nnotes\nEOF",
+    ],
+)
+def test_a_heredoc_for_another_descriptor_hides_no_message(claude, relay, command):
+    port, bodies = relay
+    claude.workers()
+    claude.check(HARD, CONTRADICTS)
+    curl, body = f'curl -s -X POST "{ROUTE}" --data-binary @-', json.dumps({"message": HARD})
+    command = command.format(curl=curl, body=body, quoted=shlex.quote(body))
+    assert "found a problem" in claude.lacks(command)
+    run(command, port)
+    assert json.loads(bodies[0])["message"] == HARD
+
+
+def test_an_unquoted_heredoc_with_backslashes_is_a_gap(claude, relay):
     port, bodies = relay
     text = r"Keep C:\new."
     claude.workers()
@@ -750,8 +814,8 @@ def test_an_unquoted_heredoc_with_backslashes_is_refused(claude, relay):
     command = heredoc(text, "<<EOF")
     run(command, port)
     assert json.loads(bodies[0])["message"] != text  # The shell takes one backslash out.
-    assert "cannot be read" in claude.denied(claude.shell(command))
-    assert claude.denied(claude.shell(heredoc(text))) is None
+    assert UNREAD in claude.lacks(command)
+    assert claude.lacks(heredoc(text)) is None
 
 
 @pytest.mark.parametrize("how", ["inline", "heredoc", "file"])
@@ -786,22 +850,21 @@ def test_the_guard_of_body_files_and_the_check_of_a_message_both_hold(coordinato
 
 def test_a_call_that_another_check_refuses_logs_no_message_that_went_on(claude):
     claude.workers()
-    assert NO_CHECK in claude.send(TEXT)
     refused = f"{claude.command(TEXT)}\ngh pr edit 7 --body-file /tmp/body.md"
     assert "other agent sessions" in claude.denied(claude.shell(refused))
     assert claude.gaps() == []
-    assert claude.send(TEXT) is None
+    assert NO_CHECK in claude.send(TEXT)
     assert len(claude.gaps()) == 1
 
 
-def test_the_heredoc_in_the_refusal_is_one_the_hook_reads(coordinator, relay):
+def test_the_heredoc_in_the_note_is_one_the_hook_reads(coordinator, relay):
     port, bodies = relay
     coordinator.workers()
-    reason = coordinator.denied(coordinator.shell(f'curl {ROUTE} -d "$BODY"'))
-    command = re.search(r"^curl .*?^EOF$", reason, re.M | re.S)[0]
+    told = coordinator.lacks(f'curl {ROUTE} -d "$BODY"')
+    command = re.search(r"^curl .*?^EOF$", told, re.M | re.S)[0]
     command = command.replace("<id>", WORKER).replace("<the exact text>", "Keep it.")
     coordinator.check("Keep it.", about={"kind": "plan"})
-    assert coordinator.denied(coordinator.shell(command)) is None
+    assert coordinator.lacks(command) is None
     run(command, port)
     assert json.loads(bodies[0]) == {"message": "Keep it."}
 
@@ -822,7 +885,7 @@ def test_the_heredoc_in_the_refusal_is_one_the_hook_reads(coordinator, relay):
     ],
 )
 def test_other_commands_go_on(claude, command):
-    assert claude.denied(claude.shell(command)) is None
+    assert claude.lacks(command) is None
 
 
 # --- The switch, faults and state --------------------------------------------------
@@ -838,13 +901,13 @@ def test_with_the_checks_off_nothing_is_held_or_noted(coordinator):
     assert coordinator._log() == []
 
 
-def test_a_kory_cli_that_sends_no_result_is_asked_once(installed, tmp_path):  # noqa: F811
+def test_a_kory_cli_that_sends_no_result_still_sends(installed, tmp_path):  # noqa: F811
     old = Agent("kory", installed, tmp_path / "home")
     old.check(TEXT, about={"kind": "plan"})
-    command = old.shell(f"curl {ROUTE} -d '{json.dumps({'message': 'Do it'})}'")
-    assert "clean check" in old.denied(command)
+    command = old.shell(f"curl {ROUTE} -d '{json.dumps({'message': TEXT})}'")
     assert old.denied(command) is None
-    assert old.denied(old.shell(f"curl {ROUTE} -d '{json.dumps({'message': SHIP})}'")) is None
+    assert NO_CHECK in note(old.fire("PostToolUse", **command))
+    assert len(old._log()) == 1
 
 
 def test_a_broken_check_holds_no_message_and_logs_none_of_it(claude):
@@ -877,10 +940,11 @@ def test_the_session_start_names_the_check(claude):
     assert "send a worker a correction" in claude.start()
 
 
-def test_the_command_in_the_refusal_is_one_the_hook_reads(claude):
-    """An agent copies it from the refusal, so it must parse and lead to a pass."""
-    reason = claude.send(TEXT)
-    command = reason.split("in a command of its own: `")[1].split("`.")[0]
+def test_the_command_in_the_note_is_one_the_hook_reads(claude):
+    """An agent copies it from the note, so it must parse and lead to a pass."""
+    claude.check(TEXT)
+    told = claude.send(TEXT)
+    command = told.split("in a command of its own: `")[1].split("`.")[0]
     assert subprocess.run(["bash", "-n", "-c", command], check=False).returncode == 0
     claude.ran(command, json.dumps([{"id": WORKER, "ticket": {"id": "ENG-1"}}]))
     claude.check(TEXT, about={"kind": "plan"})

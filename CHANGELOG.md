@@ -9,9 +9,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - **A decision check of each message to a worker.** With the decision checks on, the shared
-  hooks refuse a coordinator's message in which a check of its exact text found a conflict. With
-  no check they refuse once and name the steps. Any gap then lets the message go out with a log
-  line. The exact ship and plan approval commands need none. See `docs/decision-checks-on.md`.
+  hooks refuse a coordinator's message in which a check of its exact text found a conflict. A
+  missing or unfinished check never delays a message: it goes out, with a note to the agent and a
+  log line. The exact ship and plan approval commands need none. See `docs/decision-checks-on.md`.
 - **One switch for all decision checks, on by default.** The server, the shared hooks and the
   review printer hold work for each real, large conflict that nobody settled: a plan or ticket whose
   check found one, a plan report without its true `Plan check:` line, Blockers for

@@ -98,8 +98,9 @@ no check. A finding stops the filing. If the read is unavailable, go on.
 ## Check a message before you send it to a worker
 
 Do this for every message to a worker except an exact `/ship-pr <PR URL>` or `/approve-plan`.
-A conflict that a check found stops the message. A gap never does: with no check the hook refuses
-once, so that you start one, and the same message then goes out.
+A conflict that a check found stops the message. A gap never does: the message goes out, and a
+note tells you what was missing. Then check the text at once, and send a corrected message if the
+check finds something.
 
 1. List your workers with `curl` on `/api/agent/sessions`, so that the hook can read their
    tickets. Pipe it to nothing but `jq -c '[.sessions[] | {id, ticket}]'`.

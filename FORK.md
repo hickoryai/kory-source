@@ -1077,11 +1077,11 @@ person asked for. The exceptions are below.
   check the operator listed in `human_decision_checks` stops work. Migration 055 keeps outcomes and answers.
 - `src/mira/registry/text_checks.py`: an optional report on at most the 24 closest
   decisions. A conflict that screening makes a note is no retained finding.
-- `.agents/hooks/kory-source/`: only the guard on the installed files refuses, in both
-  positions of the switch. The other hooks write to `notes.jsonl`.
-- `.agents/hooks/kory-source/text_checks.py`: with the switch on, a finding in a coordinator's
-  message to a worker holds that text, and a gap is asked about once and logged. Tests:
-  `tests/test_shared_worker_messages.py` (new).
+- `.agents/hooks/kory-source/`: the guard on the installed files and the one on `gh` body files
+  refuse in both positions of the switch. With `off`, the other hooks only write to `notes.jsonl`.
+  With the switch on, `text_checks.py` also refuses a plan, a ticket or a coordinator's message to
+  a worker while its check has a finding. A message with a gap goes on, with a note and a log
+  line. Tests: `tests/test_shared_worker_messages.py` (new).
 - `src/mira/registry/review_decisions.py` and both copies of `decisions-summary.mjs`:
   only a stopping row is a Blocker. New behavior nobody asked for is a note, and a conflict
   that is not real or not large does not print. One line says when a conflict was not screened. `core/attention.py` makes a finding whose

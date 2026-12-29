@@ -28,7 +28,7 @@ closest decisions, so the hooks count it as not finished.
 | Offering `Create EPIC`, filing an epic or a ticket | no check | refused only while the check of that exact text has a finding. The agent corrects the text |
 | Check that is missing, down, refused or unfinished | nothing | the text goes on with a note to the agent and one line in `notes.jsonl`, no question |
 | Worker's plan report | no check | needs its true `Plan check:` line |
-| Message to a worker, other than an exact ship or plan approval command | no check | refused when a check of that exact text found a conflict. For a gap, refused at most once with the steps, then sent with one line in `notes.jsonl` |
+| Message to a worker, other than an exact ship or plan approval command | no check | refused when a check of that exact text found a conflict. With a gap it goes on, with a note to the agent and one line in `notes.jsonl` |
 | `check_text_decisions` | at most the 24 closest decisions | every relevant decision that fits one prompt. `left_out` counts the others |
 | Work the owner's request does not ask for | note | finding |
 | Text check: a clash that the follow-up judge finds settled by the owner's newer decisions on the same ticket | listed as `settled` | the same |
@@ -278,13 +278,14 @@ and for one it queues. The hook reads `message`, or `prompt` when there is no `m
 |---|---|---|
 | A clean check for the worker's ticket | goes on | goes on |
 | A contradiction, or work the owner's request does not ask for, also from a check that did not finish | goes on | refused until the text is corrected, or a new check is clean because an owner ruling settled it |
-| A check that failed, is down, did not finish, compared nothing or only a part, or is not trusted | goes on | goes on, one log line, no prompt |
-| No check, a check for another ticket or already used, a ticket the hook has not seen, a text the hook cannot read | goes on | refused once with the steps, then goes on with one log line |
+| A check that failed, is down, did not finish, compared nothing or only a part, or is not trusted | goes on | goes on, with a note after the command and one log line |
+| No check, a check for another ticket or already used, a ticket the hook has not seen, a text the hook cannot read | goes on | the same |
 | A whole message that is `/ship-pr <GitHub PR URL>`, or `/approve-plan` with only `Investigated:` lines | goes on | goes on |
 
 A gap is never written down as clean. Its log line names the worker and the kind of gap, never the
-message or a hash of it. The prompt comes once for each text, or once for each used check. It
-needs no answer from anyone: the same command goes out the second time.
+message or a hash of it. The note says what was missing and how to check the text now, so that
+the coordinator can still correct it. As for a plan or ticket, nothing is asked first: a missing
+check never delays work.
 
 Off changes what the hook does, not what a decision means. The coordinator still sends no
 message that it knows contradicts a decision, and a missing check gives it no right to change
@@ -301,11 +302,13 @@ the design.
   check of these hooks refused, such as the one for `gh` body files. A `--retry`, a loop or
   another block can send twice, so it is a gap.
 - A clean check counts only for the same text to the last character. A finding also counts for
-  the text with other blank space around it or other line ends.
+  the text with other blank space around it or other line ends, and only a clean check of the
+  exact text outweighs one for another ticket.
 - **The worker's ticket** comes from the relay's own answer to a request that starts a worker or
   lists them: a plain `curl` to `/api/agent/sessions` on this machine, at the port in
   `KORY_CODE_RELAY_PORT`, alone or piped straight to
-  `jq '.sessions'` or `jq '[.sessions[] | {id, ticket}]'`. The prompt gives the command. Write the
+  `jq '.sessions'` or `jq '[.sessions[] | {id, ticket}]'`. An option or variable that can change
+  whom `curl` asks or what it prints makes the answer not count. The note gives the command. Write the
   worker's id out, because a variable hides it.
 - **Send the message inside the command**: `curl --data-binary @-` with a heredoc whose mark has
   quotes, `<<'EOF'`. The command is the one thing the hook and the shell both get, so the text
@@ -340,7 +343,7 @@ between the hook's reading and curl's. The heredoc has no such gap. The hook can
 a file: it reads the file, answers, and ends before `curl` opens the file again. It would have to
 rewrite the command to send a copy of its own. `agy` has no such answer, and Codex takes one only
 together with an approval of the command, which would skip the person's own approval. The kory CLI needs a build that sends its hooks each tool result. On an older one
-no check can be seen, so each message is asked about once, and a finding is not caught.
+no check can be seen, so each message gets the note, and a finding is not caught.
 
 | Client | Message, check and worker list |
 |---|---|
