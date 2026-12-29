@@ -1368,7 +1368,8 @@ unreviewed.
 
 - `src/mira/registry/side_reads.py` (new): reads of a search's own snapshot on other
   pooled connections. `db.py` shares the snapshot. `search_words.py` and
-  `readable_words.py` hand reads to it.
+  `readable_words.py` hand reads to it. A side read of matched words never waits for a
+  table lock (HAI-16825).
 - `repository_scope.py`: one test clears records of repositories that are not disabled.
 - `readable_words.py`: a started server also prepares the answers of those whose words a
   decision holds, for their agents (HAI-16766).

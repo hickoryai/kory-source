@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 import psycopg
@@ -384,6 +384,75 @@ def test_later_batches_of_changed_matches_are_side_reads(reg, monkeypatch):
     # No decision is read twice, and the rows of every batch are in the result.
     assert sorted(i for _, ids, _ in batches for i in ids) == sorted(found.ids) == sorted(got)
     assert all(got[i]["words"] for _, ids, _ in later for i in ids)
+
+
+@pytest.mark.parametrize("table", [search_words.WORDS, "registry_decisions"])
+@pytest.mark.parametrize("copied", [True, False], ids=["copy", "no copy"])
+def test_later_batches_do_not_wait_behind_a_truncate(reg, monkeypatch, table, copied):
+    """HAI-16825: it waits for the search, which waited for its side read until the deadline."""
+    import psycopg
+
+    _copy(reg.db)
+    for i in range(1, 26):
+        counting._change(reg, f"dec_{i:012x}", body="Release the gauge.")
+    monkeypatch.setattr(search_words, "_DETAILS", 10)
+    real, readers = search_words._batch, []
+
+    def batch(db, *args):
+        readers.append(db)
+        return real(db, *args)
+
+    with (
+        closing(psycopg.connect(reg.db._url, autocommit=True)) as other,
+        reg.db.reader(deadline=time.monotonic() + 30) as reader,
+        reader.transaction(snapshot=True),
+    ):
+        found, _ = search_postings.find(reader, STEMS, 1000)
+        ids = [
+            row[0]
+            for row in reader.execute(
+                "SELECT id FROM registry_decisions WHERE id = ANY(?)", (found.ids,)
+            )
+        ]
+
+        def details() -> dict[str, dict]:
+            with SideReads(reader) as side:
+                got = search_words._details(
+                    side,
+                    ids,
+                    STEMS,
+                    search_readable(None),
+                    search_words.Timer(),
+                    found if copied else None,
+                )
+            for row in got.values():
+                row["words"].sort()
+                row["title_words"].sort()
+            return got
+
+        expected = details()
+
+        def truncate() -> None:
+            with suppress(psycopg.errors.QueryCanceled):
+                other.execute(f"TRUNCATE {table} CASCADE")
+
+        waiting = threading.Thread(target=truncate, daemon=True)
+        waiting.start()
+        try:
+            queued = f"SELECT 1 FROM pg_locks WHERE pid = {other.info.backend_pid} AND NOT granted"
+            until = time.monotonic() + 30
+            while not reg.db.execute(queued):
+                assert time.monotonic() < until
+                time.sleep(0.01)
+            monkeypatch.setattr(search_words, "_batch", batch)
+            assert details() == expected
+            assert waiting.is_alive()
+        finally:
+            other.cancel()
+            waiting.join(30)
+    # Every batch was read once, on the search's own connection and in its snapshot.
+    assert len(readers) == (3 if copied else len(range(0, len(ids), 10)))
+    assert all(db is reader for db in readers)
 
 
 def test_a_read_of_changed_matches_only_skips_the_words_of_the_copy(reg, monkeypatch):
