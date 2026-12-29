@@ -87,6 +87,9 @@ def find(
         rows.insert(0, old)
     if _made_one(reg, rows, people):
         return None
+    if old is not None and paths:
+        # Its files count too: the new decision names other ones.
+        paths = list(dict.fromkeys([*_anchor_paths(reg, [old]), *paths]))
     # Before the word search, which an author of the named files does not need.
     named = listed(reg.db, paths) if paths else None
     if named and named & people:

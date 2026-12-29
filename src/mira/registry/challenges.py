@@ -200,6 +200,8 @@ class _Caller:
     access: AccessContext
     # A change on the page is compared by one of the person's agent sessions, sent a message.
     by_message: bool = False
+    # A token that may not answer a comparison: its person is asked without one.
+    can_compare: bool = True
 
 
 _Ask = Callable[[Registry], _Asked | None]
@@ -263,9 +265,12 @@ async def screen_replacement(
     bytes_left: _BytesLeft = None,
     can_compare: bool = True,
 ) -> dict | None:
-    """The reply for a ``supersede_decision`` that must wait, or None when it goes on now."""
+    """The reply for a ``supersede_decision`` that must wait, or None when it goes on now.
+
+    With ``can_compare`` false the question names only the decision to be replaced.
+    """
     person = _person(actor, owner)
-    if not can_compare or not person or not reg.db.can_write:
+    if not person or not reg.db.can_write:
         return None
     people = _people(actor, owner)
 
@@ -297,12 +302,12 @@ async def screen_replacement(
             answered=lambda i: i != old["id"] and reader._conflict_answered(new["id"], i),
         )
 
-    caller = _Caller(actor.sub, person, people, access)
+    caller = _Caller(actor.sub, person, people, access, can_compare=can_compare)
     return await _held_in_time(reg, ask, caller, SaveBudget(), bytes_left)
 
 
 async def screen_share(
-    reg: Registry, object_id: str, scope: str, user: Any, actor: Actor, access: AccessContext
+    reg: Registry, object_id: str, scope: str, user: Any, actor: Actor
 ) -> dict | None:
     """What the page shows for a switch to shared that must wait, or None when it goes on.
 
@@ -311,6 +316,8 @@ async def screen_share(
     """
     if scope not in ("repo", "org") or not reg.db.can_write:
         return None
+    account = {key: getattr(user, key, None) for key in ("id", "username", "email")}
+    access = _as_owner(account)
 
     def ask(reader: Registry) -> _Asked | None:
         now = _own_personal(reader, object_id, access)
@@ -335,7 +342,7 @@ async def screen_share(
             lambda: {
                 "change": change,
                 "actor": _stored(actor),
-                "user": {key: getattr(user, key, None) for key in ("id", "username", "email")},
+                "user": account,
             },
             person=now["scope_owner"],
         )
@@ -434,6 +441,7 @@ def _hold(
             _settled(reader, waiting)
             or _outdated(reader, waiting, access)
             or _change(waiting).get("scope", scope) != scope
+            or (waiting["state"] == _COMPARE and not caller.can_compare)
         ):
             return _state(reader, waiting, access, bytes_left)
         area = area_authors.find(reader, asked.obj, asked.fields, caller.people, access, asked.old)
@@ -453,7 +461,11 @@ def _hold(
         "payload": payload,
     }
     challenge["deadline_at"] = _compare_until(challenge)
-    reply = _compare_reply(challenge, bytes_left)
+    if not caller.can_compare:
+        payload["batches"] = []  # nothing to compare, so only the replacement itself is named
+        payload["changes"] = _changes(payload)
+        challenge.update(state=_ASK, deadline_at=_now() + ANSWER_SECONDS)
+    reply = _state(reg, challenge, access, bytes_left)
     network = get_network() if caller.by_message else None
     # A message is sent under the agent network's own lock, which has to be the first one.
     alone = network._locked() if network else reg.db.transaction()
@@ -532,8 +544,12 @@ def _reads(row: dict, caller: Actor) -> AccessContext:
     user = row["payload"].get("user")
     if user is None:
         return context_for_actor(_writer(row, caller))
-    # Their own decision, so an admin's wider sight plays no part.
-    return context_for_dashboard_user(SimpleNamespace(**user, is_admin=False))
+    return _as_owner(user)
+
+
+def _as_owner(account: dict) -> AccessContext:
+    """What a page's account reads for its own decision: an admin's wider sight plays no part."""
+    return context_for_dashboard_user(SimpleNamespace(**account, is_admin=False))
 
 
 def _payload(reg: Registry, asked: _Asked, area: area_authors.Area) -> dict:
@@ -888,7 +904,7 @@ async def answer(
     if choice not in CHOICES:
         raise RegistryError("choice must be keep, supersede, or defer")
     row, changes = await asyncio.to_thread(
-        _answerable, reg, challenge_id, choice, actor, people or _people(actor)
+        _answerable, reg, challenge_id, choice, actor, people or _people(actor), bool(people)
     )
     if choice == "supersede":
         return await _save(reg, row, changes, actor, owner)
@@ -907,11 +923,20 @@ async def answer(
 
 
 def _answerable(
-    reg: Registry, challenge_id: str, choice: str, actor: Actor, people: frozenset[str]
+    reg: Registry,
+    challenge_id: str,
+    choice: str,
+    actor: Actor,
+    people: frozenset[str],
+    on_page: bool,
 ) -> tuple[dict, list[dict]]:
     with reg.db.transaction():
-        row = _row(reg, "id = ?", challenge_id, lock=True)
+        row = _row(reg, "id = ?", challenge_id, lock=True, late=choice == "keep")
         if row is None or row["person"] not in people:
+            raise _missing()
+        # The page shows a late comparison until the background job shares the decision.
+        shown = _change(row)["type"] == _SHARE and row["state"] != _ASK
+        if row["deadline_at"] <= _now() and not shown:
             raise _missing()
         if choice == "keep":
             _delete(reg, challenge_id)
@@ -921,6 +946,9 @@ def _answerable(
         # Read as the call that was shown them, so that none is left out unsaid.
         found = row["payload"]["changes"]
         live = _live(reg, [c["decision_id"] for c in found], _reads(row, actor))
+        if not on_page and _change(row)["type"] == _SHARE:
+            # An agent's token may read less than the page, and then showed less.
+            live = _live(reg, live, context_for_actor(actor))
         if choice == "supersede" and _standing(reg, row) - live.keys():
             raise Forbidden(
                 "this person's access no longer covers a decision that the question names; "

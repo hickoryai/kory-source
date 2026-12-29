@@ -178,21 +178,15 @@ def test_an_area_with_no_named_author_asks_nobody(reg, client):
     assert supersede(client, put(reg, CHANGE, SAM, anchors=[]), old)["applied"] is True
 
 
-@pytest.mark.parametrize("why", ["slow", "broken", "scoped token"])
+@pytest.mark.parametrize("why", ["slow", "broken"])
 def test_a_check_that_cannot_run_does_not_hold_a_replacement(
     reg, client, rules, new, monkeypatch, why
 ):
-    if why == "scoped token":
-        token = dw._token(SAM, sub=f"session-of-{SAM}", repos=[REPO])
-        args = {"new_id": new, "old_id": rules["outage"]}
-        result = dw._tool(client, token, "supersede_decision", args)
-        reply = json.loads(result["content"][0]["text"])
-    else:
-        find = area_authors.find
-        monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 0.3)
-        slow = lambda *a: (time.sleep(1), find(*a))[1]  # noqa: E731
-        monkeypatch.setattr(area_authors, "find", slow if why == "slow" else lambda *_: 1 / 0)
-        reply = supersede(client, new, rules["outage"])
+    find = area_authors.find
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 0.3)
+    slow = lambda *a: (time.sleep(1), find(*a))[1]  # noqa: E731
+    monkeypatch.setattr(area_authors, "find", slow if why == "slow" else lambda *_: 1 / 0)
+    reply = supersede(client, new, rules["outage"])
     assert reply["applied"] is True and status(reg, rules["outage"]) == "superseded"
     assert held(reg) == 0
 
@@ -214,6 +208,43 @@ def test_a_replacement_is_asked_about_though_the_agent_could_not_compare(
     assert done["saved"] is made
     assert status(reg, rules["outage"]) == ("superseded" if made else "recorded")
     assert len(notices(client, ALEX)) == made
+
+
+def scoped(client, new_id: str, old_id: str, person: str = SAM) -> dict:
+    """The same call with a token for one repository, which may not answer a comparison."""
+    token = dw._token(person, sub=f"session-of-{person}", repos=[REPO])
+    result = dw._tool(client, token, "supersede_decision", {"new_id": new_id, "old_id": old_id})
+    return json.loads(result["content"][0]["text"])
+
+
+def test_a_scoped_tokens_replacement_is_asked_about_without_a_comparison(reg, client, rules, new):
+    before = tables(reg)
+    supersede(client, new, rules["outage"])  # one that waits for a comparison gives way
+    asked = scoped(client, new, rules["outage"])
+    assert asked["saved"] is False and asked["challenge"] == "ask_person"
+    [change] = asked["changes"]
+    assert (change["decision_id"], change["relation"]) == (rules["outage"], "reverses")
+    assert scoped(client, new, rules["outage"])["id"] == asked["id"] and held(reg) == 1
+    assert tables(reg) == before
+    assert resolve(client, asked, "supersede")["applied"] is True
+    assert status(reg, rules["outage"]) == "superseded"
+    [notice] = notices(client, ALEX)
+    assert notice["old_id"] == rules["outage"]
+    own = put(reg, "Log the oven checks.", ALEX)
+    assert scoped(client, own, rules["stalled"], ALEX)["applied"] is True
+
+
+def test_the_replaced_decisions_files_name_its_owner(reg, client):
+    """The new decision names another file, which nobody owns."""
+    nobody = Actor("agent", "old-session", "model-x")
+    fields = {"title": RULES["outage"], "repo": REPO, "session": "s", "branch": "b"}
+    fields["anchors"] = [{"path": "ovens/bake.py"}]
+    old = asyncio.run(reg.put_object(fields, nobody))["object"]["id"]
+    owners = [{"path": "ovens/", "person": KIM}]
+    area_authors.set_owners(reg, rp.operator(), "page", REPO, owners, "importer")
+    other = put(reg, "Label every tray.", SAM, anchors=[{"path": "trays/label.py"}])
+    assert supersede(client, other, old)["challenge"] == "compare"
+    assert status(reg, old) == "recorded"
 
 
 def hide(monkeypatch, object_id: str) -> None:
@@ -355,9 +386,11 @@ def test_a_confirmed_switch_shares_it_and_tells_the_earlier_author(reg, client, 
     if where == "page":
         body = {"id": asked["id"], "choice": "supersede"}
         done = page(client, mine, "scope-question", **body)
+        assert done == {"saved": True, "challenge": "confirmed"}  # none of its words
     else:
         done = resolve(client, asked, "supersede")
-    assert done["saved"] is True and done["object"]["id"] == mine
+        assert done["object"]["id"] == mine
+    assert done["saved"] is True
     assert reg.get(mine)["scope"] == "org" and held(reg) == 0
     [link] = reg.relationships(mine, direction="out", type="conflicts_with")
     assert (link["target_id"], link["status"]) == (rules["outage"], "kept_both")
@@ -409,6 +442,53 @@ def test_a_switch_whose_agent_never_answers_is_made(reg, client, rules, mine, mo
     challenges.end_expired(reg)
     assert reg.get(mine)["scope"] == "org" and held(reg) == 0
     assert question(client, mine) is None
+
+
+def test_keep_still_counts_until_a_late_switch_is_made(reg, client, rules, mine, monkeypatch):
+    start(client)
+    shown = page(client, mine, scope="org")["held"]
+    now = time.time() + challenges.PAGE_COMPARE_SECONDS + 1
+    monkeypatch.setattr(challenges, "_now", lambda: now)
+    page(client, mine, "scope-question", id=shown["id"], choice="keep")
+    challenges.end_expired(reg)
+    assert reg.get(mine)["scope"] == "personal" and held(reg) == 0
+
+
+def test_an_agent_confirms_only_a_switch_whose_changes_it_may_read(
+    reg, client, rules, mine, monkeypatch
+):
+    asked = compared(client, mine, narrowed(rules))
+    reads = challenges.context_for_actor
+    live = challenges._live
+    token = []
+
+    def for_actor(actor, **kwargs):
+        token.append(reads(actor, **kwargs))
+        return token[-1]
+
+    def less(reg, ids, access):
+        rows = live(reg, ids, access)
+        return {} if any(access is ctx for ctx in token) else rows
+
+    with monkeypatch.context() as patch:
+        patch.setattr(challenges, "context_for_actor", for_actor)
+        patch.setattr(challenges, "_live", less)
+        assert "access" in resolve(client, asked, "supersede", ok=False)
+        assert reg.get(mine)["scope"] == "personal" and held(reg) == 1
+        body = {"id": asked["id"], "choice": "supersede"}
+        assert page(client, mine, "scope-question", **body)["saved"] is True
+
+
+def test_a_switch_is_compared_as_its_owner_reads_and_not_as_an_admin(
+    reg, client, rules, mine, monkeypatch
+):
+    start(client)
+    find, seen = area_authors.find, []
+    monkeypatch.setattr(area_authors, "find", lambda *a: (seen.append(a[4]), find(*a))[1])
+    page(client, mine, scope="repo")
+    row = challenges._row(reg, "person = ?", SAM)
+    assert [ctx.all_personal for ctx in seen] == [False]
+    assert seen[0].people == challenges._reads(row, Actor("human", SAM)).people
 
 
 def test_a_late_answer_keeps_a_switch_from_being_made_unasked(

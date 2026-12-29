@@ -131,6 +131,33 @@ it("never answers a question that replaced the one being pressed", async () => {
   await waitFor(() => expect(answer).toHaveBeenCalledWith("dec_1", "chl_2", "supersede"))
 })
 
+it("finds a question that already waits though the first look failed", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  const read = vi.spyOn(registryApi, "scopeQuestion").mockRejectedValueOnce(new Error("offline"))
+  read.mockResolvedValue({ held: ASK })
+  show(null)
+  await vi.advanceTimersByTimeAsync(3100)
+  await screen.findByRole("button", { name: "Share it anyway" })
+  await screen.findByRole("button", { name: "Keep it Personal" })
+})
+
+it.each([
+  ["API error 404: not found", false],
+  ["API error 502: later", true],
+])("after a poll that fails with %s, the question stays: %s", async (message, stays) => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  const read = vi.spyOn(registryApi, "scopeQuestion").mockResolvedValue({ held: ASK })
+  const { onDone, container } = show(ASK)
+  await screen.findByRole("button", { name: "Share it anyway" })
+  read.mockRejectedValue(new Error(message))
+  await vi.advanceTimersByTimeAsync(3100)
+  await waitFor(() => expect(container.innerHTML !== "").toBe(stays))
+  const reads = read.mock.calls.length
+  await vi.advanceTimersByTimeAsync(6100)
+  expect(read.mock.calls.length > reads).toBe(stays)
+  expect(onDone).not.toHaveBeenCalled()
+})
+
 it("keeps the question when the answer fails", async () => {
   vi.spyOn(registryApi, "scopeQuestion").mockResolvedValue({ held: ASK })
   vi.spyOn(registryApi, "answerScopeQuestion").mockRejectedValue(new Error("offline"))

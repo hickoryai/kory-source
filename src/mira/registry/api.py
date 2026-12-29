@@ -518,7 +518,7 @@ async def set_scope(object_id: str, body: ScopeBody, request: Request) -> dict:
     """
     reg, actor, ctx = _reg(), _actor(request), _access(request)
     user = request.state.user
-    held = await _acall(challenges.screen_share(reg, object_id, body.scope, user, actor, ctx))
+    held = await _acall(challenges.screen_share(reg, object_id, body.scope, user, actor))
     if held is not None:
         return {"held": held}
     return await run_in_threadpool(_call, reg.set_scope, object_id, body.scope, actor, ctx)
@@ -538,9 +538,11 @@ def scope_question(object_id: str, request: Request) -> dict:
 async def answer_scope_question(object_id: str, body: ScopeAnswerBody, request: Request) -> dict:
     """The owner shares the decision anyway (``supersede``) or leaves it Personal (``keep``)."""
     ctx = _access(request)
-    return await _acall(
+    answer = await _acall(
         challenges.answer_share(_reg(), object_id, body.id, body.choice, _actor(request), ctx)
     )
+    # Not the record itself, which may hold words that this reader may not see.
+    return {key: answer[key] for key in ("id", "saved", "challenge", "message") if key in answer}
 
 
 @router.post("/objects/{object_id}/resolve")

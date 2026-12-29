@@ -23,9 +23,9 @@ their files stored. A GitHub login counts for a person when an administrator lin
 When the decision names no file, the files of the area's decisions are used.
 
 Nobody is asked when no source names an author, when the save is Personal, or when the
-caller's token names no person. A repository-scoped token is not asked either: it may not
-answer a comparison, so its save goes on as when the check cannot run. A Personal decision never makes an author and is never
-compared, named or counted.
+caller's token names no person. A save with a repository-scoped token is not asked about
+either: it may not answer a comparison, so its save goes on as when the check cannot run. A
+Personal decision never makes an author and is never compared, named or counted.
 
 ## The steps
 
@@ -60,7 +60,9 @@ itself is no part of its area, so it makes nobody an author.
 
 **`supersede_decision`.** The decision to be replaced is always part of the area and, once
 the agent has answered, always one of the `changes` with `reverses`, whatever it found. So
-the person is asked also when the agent reports that the comparison failed.
+the person is asked also when the agent reports that the comparison failed. A
+repository-scoped token may not answer a comparison, so its call goes straight to the
+question, which then names only the decision to be replaced.
 Decisions that the person already answered about are not compared again. `supersede` makes
 the replacement, `keep` leaves both decisions as they are. A call that is refused, such as
 one for an unknown id, is refused at once. Nothing is asked when either decision is
