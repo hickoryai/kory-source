@@ -111,7 +111,7 @@ def test_the_reviewer_prompt_is_unchanged_by_sharing_the_approval_rule():
     prompt = _load_package()[0]
     # Keep the packaged guidance for authoritative stores and neighbouring rulings.
     assert hashlib.sha256(prompt.encode()).hexdigest() == (
-        "7071f4ead8d84e27af3310be998a8845fddbc58a0790361083aac5c73364ab06"
+        "85cdf6e27e129939f4586361d3c35a9a48b846cb0a956b650f3d80b00db2b6b3"
     )
 
 

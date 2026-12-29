@@ -186,7 +186,8 @@ def submit_review_tool() -> dict[str, Any]:
         "description": (
             "True when the only reason for this finding is that no recorded decision covers the "
             "point. Leave decision_required false then. The finding is a Warning. Leave this "
-            "false for a defect, and when the change goes against a recorded decision."
+            "false for a defect, when the change goes against a recorded decision, and for a "
+            "major change nobody asked for."
         ),
     }
     return tool

@@ -1978,6 +1978,25 @@ def test_a_missing_ruling_is_a_warning_in_every_reviewer_text(
     props = comments["items"]["properties"]
     assert "is a Warning" in props["decision_missing"]["description"]
     assert "missing" not in props["decision_required"]["description"]
+    # A major change nobody asked for is another reason, so the mark is not for it.
+    assert "or for a major change nobody asked for" in template
+    assert "major change nobody asked for" in props["decision_missing"]["description"]
+    instructions = " ".join(_load_package()[0].split())
+    assert "the diff adds a major change far beyond the request" in instructions
+    assert "A detail that the requested work leaves open is not this verdict" in instructions
+
+
+def test_a_major_change_blocks_beside_a_missing_decision_warning(checks_on: None) -> None:
+    major = _unrequested(MAJOR["service"], major_change="service")
+    small = _unrequested(SMALLER[0], major_change="none")
+    comments = [_parsed(decision_missing=True), *required_comments(_review(major, small))]
+    result = _result(*comments)
+    finish_review(result, DIFF)
+    found = {(c.title, c.severity, c.decision_required) for c in result.comments}
+    assert found == {
+        ("Choose the export order", Severity.WARNING, False),
+        ("New behavior nobody asked for", Severity.BLOCKER, True),
+    }
 
 
 # ── A citation is bound to the exact reviewed head ──

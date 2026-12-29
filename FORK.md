@@ -1108,7 +1108,8 @@ HUMAN ATTENTION is information that does not block. A model can set
 `decision_required` only while the decision checks are on. A finding whose only reason is that no
 decision exists is then marked `decision_missing` and is a Warning, never a Blocker. With the checks off it is a note.
 Only the general and dependency reviews read that mark: a security finding, a defect and a
-repository rule keep their severity, and `decision_required` wins over it. One with no diff line is posted on the nearest changed line of its
+repository rule keep their severity, and `decision_required` wins over it. It is not for a major change
+nobody asked for: the decision review names that in `major_change`, and it is a Blocker while the checks are on. One with no diff line is posted on the nearest changed line of its
 file, else the first changed line of the diff, and names its true place.
 Informational notes and ordinary findings are unchanged. A check that did
 not finish posts only the contradictions it proved. The packaged printer also
