@@ -476,3 +476,48 @@ it("Previous takes no lookalike for the first one shown after that one was remov
   await turn("Previous")
   expect(shown()).toEqual(ids(list.slice(100, 200)))
 })
+
+const indexed = (n: number): AnchorGroup => ({ ...group(n), anchor_id: `sym-${n}` })
+
+it("Next misses no new record in front of several lookalikes of removed ones", async () => {
+  const list = groups(0, 400)
+  list.splice(98, 2, indexed(98), indexed(99))
+  serve(list)
+  await openAt(0, 400)
+  const copies = list.splice(98, 2)
+  list.splice(99, 0, ...copies)
+  await turn("Next")
+  expect(shown()).toEqual([100, 98, 99, ...range(101, 198)])
+})
+
+it("Previous misses no new record behind several lookalikes of removed ones", async () => {
+  const list = groups(0, 400)
+  list.splice(200, 2, indexed(200), indexed(201))
+  serve(list)
+  await openAt(200, 400)
+  const copies = list.splice(200, 2)
+  list.splice(199, 0, ...copies)
+  await turn("Previous")
+  expect(shown()).toEqual([...range(102, 199), 200, 201, 199])
+})
+
+it("Next prefers the first record shown to a lone lookalike of the last one", async () => {
+  const list = groups(0, 400)
+  list[99] = indexed(99)
+  serve(list)
+  await openAt(0, 400)
+  list.splice(1, 99, ...groups(1000, 1099))
+  list.splice(250, 0, indexed(99))
+  list.push(...groups(2000, 2249))
+  await turn("Next")
+  expect(shown()).toEqual([...range(1000, 1099), 100])
+})
+
+it.each([5, 50, 95])("Next repeats nothing when one was added at %i among records with index ids", async (at) => {
+  const list = range(0, 400).map(indexed)
+  serve(list)
+  await openAt(0, 400)
+  list.splice(at, 0, indexed(1000))
+  await turn("Next")
+  expect(shown()).toEqual(range(100, 200))
+})

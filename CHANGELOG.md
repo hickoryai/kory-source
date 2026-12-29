@@ -461,8 +461,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `limit` it still returns the whole list. The page's other reads do not change.
 - **Next and Previous on the Registry page's anchor list keep their place.** A record saved
   or removed between two clicks moved the page edge, so a record could come twice or be
-  missed. The page now finds the last record it showed and goes on from there. If so much
-  changed that none of its records can be found, it still pages by position.
+  missed. The page now finds the last record it showed and goes on from there. If it cannot
+  be sure which record that is, it goes on from an earlier one, so some can come twice. If
+  none of its records can be found, it still pages by position.
 - **Decision reads on PostgreSQL check private wording faster.** Each search, read by id
   and large answer checks whether the index of private wording is current. The check
   unpacked every private text to count its characters, up to three times for one search.

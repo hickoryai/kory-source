@@ -59,8 +59,18 @@ interface Match {
  * those records are matched as a sequence: each one found counts for it, and each
  * row it jumps over counts against it. A tie goes to the earlier place. That can
  * repeat a record, but a later one could miss some.
+ *
+ * A row that was not on screen ends the sequence, because lookalikes could follow
+ * it. Only if the edge is then at `expected`, where the count puts it, was that row
+ * added among the records on screen.
  */
-function locate(seen: Name[], rows: Name[]): Match | null {
+function locate(seen: Name[], rows: Name[], expected: number): Match | null {
+  const across = match(seen, rows, true)
+  if (across?.sure && across.index === seen.length - 1 && across.at === expected) return across
+  return match(seen, rows, false)
+}
+
+function match(seen: Name[], rows: Name[], acrossNew: boolean): Match | null {
   const places = new Map(rows.map((row, at) => [row.key, at]))
   const pivot = seen.reduce((found, name, index) => (name.own && places.has(name.key) ? index : found), -1)
   const start = pivot < 0 ? 0 : places.get(seen[pivot].key)! + 1
@@ -73,7 +83,9 @@ function locate(seen: Name[], rows: Name[]): Match | null {
   let cost = 0
   for (let at = start; at < rows.length; at++) {
     begin[at] = -cost
-    if (pivot >= 0 || names.has(rows[at].key)) cost++
+    const isNew = !names.has(rows[at].key)
+    if (pivot >= 0 && isNew && !acrossNew) cost = Infinity
+    else if (pivot >= 0 || !isNew) cost++
   }
   // The best score of a sequence that ends before this record of `seen`, by the row it ends at.
   const ends: number[] = new Array(rows.length).fill(-Infinity)
@@ -89,7 +101,7 @@ function locate(seen: Name[], rows: Name[]): Match | null {
           best = { index, at, sure: pivot >= 0 || score > 1 || seen.length === 1 }
         }
       }
-      before = Math.max(before - 1, ended)
+      before = acrossNew || names.has(rows[at].key) ? Math.max(before - 1, ended) : -Infinity
     }
   }
   return best
@@ -155,14 +167,17 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
       return { items: cut(page.items, first - from, stop - from), total, offset: first }
     }
 
-    const found = locate(seen, rows)
+    /** Where the edge is in `rows` if it is at this place in the list. */
+    const rowOf = (place: number) => (forward ? place - from : end - 1 - place)
+    // If all changes were among the records on screen or behind them, only Next's edge moved.
+    const found = locate(seen, rows, rowOf(forward ? start + total - shown.total : start))
     // One record alone that can be a lookalike ranks last.
-    const rank = found?.sure ? found.index : 0
+    const rank = found?.sure ? found.index + 1 : 0
     if (found) {
       everFound = true
       if (found.index === last && found.sure) {
         // Rows right after the edge can look just like it. The edge is one of those only if its old place and the count agree.
-        const expected = [start, start + total - shown.total].map((edge) => (forward ? edge - from : end - 1 - edge))
+        const expected = [start, start + total - shown.total].map(rowOf)
         while (found.at < Math.min(...expected) && rows[found.at + 1]?.key === seen[last].key) found.at++
       }
       const edge = placeOf(found.at)
