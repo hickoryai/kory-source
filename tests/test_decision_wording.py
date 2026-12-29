@@ -697,6 +697,7 @@ def _tool_cases(w) -> dict[str, list[dict]]:
         ],
         "get_pair_comparisons": [{"pairs": [pair]}],
         "supersede_decision": [{"new_id": b, "old_id": w["spare"]}],
+        "retire_decision": [{"id": w["spare"]}],
         "get_decision_chain": [{"id": h}, {"id": b}],
         "link_anchor": [{"id": b, "path": "src/other.py"}],
         "get_context": [{"repo": REPO, "paths": ["src/app.py"]}, {"ticket": "ABC-1"}],

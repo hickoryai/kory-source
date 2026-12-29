@@ -137,6 +137,17 @@ def _refuse_finding(payload) -> str | None:  # noqa: ANN001 - payload loads late
         return None
 
 
+def _names_check(payload) -> bool:  # noqa: ANN001 - payload loads later
+    """Whether a call is to the check of a text. Only the names are read, not the whole input."""
+    from payload import WRAPPERS
+
+    names = [payload.tool]
+    if payload.tool in WRAPPERS:
+        fields = ("toolname", "tool_name", "name")
+        names += [value for key, value in payload.input.items() if key.lower() in fields]
+    return any(isinstance(n, str) and "check_text_decisions" in n.lower() for n in names)
+
+
 def run(event: str, data: dict, client: str = "") -> int:
     from payload import Payload
 
@@ -145,6 +156,11 @@ def run(event: str, data: dict, client: str = "") -> int:
         # First and on its own, so that a fault in another check cannot hide a finding.
         if checks_on() and (reason := _refuse_finding(payload)):
             return _deny(payload.client, reason)
+        if _names_check(payload):
+            with contextlib.suppress(Exception):
+                import text_checks
+
+                text_checks.before_tool(payload)
         import guard
 
         # Not behind the switch: it protects the hooks themselves.

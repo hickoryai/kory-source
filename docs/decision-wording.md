@@ -131,8 +131,8 @@ Hand-typed text includes:
 
 - a `hand_typed` record's title, summary, body, rationale and alternatives;
 - the owner words a session forwards to approve `supersede_decision`,
-  `resolve_conflict`, `link_work` or `link_anchor` (`owner_message` source
-  revisions);
+  `retire_decision`, `resolve_conflict`, `link_work` or `link_anchor`
+  (`owner_message` source revisions);
 - quotes of a person's messages kept as decision evidence;
 - a judge's quoted clause of a `hand_typed` record;
 - the stored source text around these: session transcripts, owner messages,

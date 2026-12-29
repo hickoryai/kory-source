@@ -37,8 +37,8 @@ from posixpath import normpath
 from typing import NamedTuple
 from urllib.parse import unquote
 
-from payload import Payload
-from saved_rules import KORY, WRAPPERS, _open, _state_folder, log
+from payload import WRAPPERS, Payload
+from saved_rules import KORY, _open, _state_folder, log
 from shell_commands import SHELLS, UNKNOWN, Run, Unreadable, parse, runs, scripts
 
 _CHECK = "check_text_decisions|complete_text_decision_check"
@@ -571,7 +571,41 @@ def _text_key(given: dict) -> str | None:
     return f"{kind}:{ticket_id(given.get('ticket'))}:{digest(text)}"
 
 
+def _call_id(payload: Payload) -> str:
+    call = payload.data.get("tool_use_id") or payload.data.get("toolUseId")
+    return call if isinstance(call, str) else ""
+
+
+def before_tool(payload: Payload) -> None:
+    """Number each new check when it starts, because replies can arrive in another order."""
+    call = _kory_call(payload, _CHECK)
+    if not call or call[0] != "check_text_decisions" or not payload.session:
+        return
+    if name := _call_id(payload):
+        with _open(payload.session) as session:
+            session["started"] = session.get("started", 0) + 1
+            now = time.time()
+            # A call that was stopped has no reply. Its check is gone after this time.
+            # An earlier version of this hook kept the number without the time.
+            starts = {
+                call: [start, now] if isinstance(start, int) else start
+                for call, start in session.get("starts", {}).items()
+                if isinstance(start, int) or now - start[1] < _PROMPT_SECONDS
+            }
+            session["starts"] = starts | {name: [session["started"], now]}
+
+
+def _taken_start(payload: Payload) -> int:
+    """The number of the check that this reply ends, or 0 when nobody numbered it."""
+    if not (name := _call_id(payload)):
+        return 0
+    with _open(payload.session) as session:
+        start = session.get("starts", {}).pop(name, 0)
+        return start if isinstance(start, int) else start[0]
+
+
 def _note_check(payload: Payload, tool: str, given: dict) -> None:
+    start = _taken_start(payload) if tool == "check_text_decisions" else 0
     result = None if payload.data.get("error") else _result(payload, payload.result)
     if result is None:
         text = given.get("text")
@@ -588,6 +622,9 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
             if not (key := _text_key(given)):
                 return
             if job:
+                # A check that started before the newest one replied too late to say anything.
+                if start and start < session.get("newest", {}).get(key, {}).get("start", 0):
+                    return
                 # Only the newest job speaks for a text. A late page of an older one is dropped.
                 for old_job in [name for name, of in jobs.items() if of == key and name != job]:
                     del jobs[old_job]
@@ -616,6 +653,8 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
         newest = session.setdefault("newest", {})
         if job and newest.get(key, {}).get("job") != job:
             newest[key] = {"verdict": "unchecked", "job": job}
+        if job and start:
+            newest[key]["start"] = start
         if job and result.get("state") == "succeeded":
             newest[key]["answered"] = True
         if verdict == "failed":
@@ -651,7 +690,16 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
                     newest[key]["owner"] = owner
                 _promote_cleared_recheck(checks, key, newest[key])
         current = checks.get(key, {})
-        if current.get("job") != job or _only_reads(given):
+        if _only_reads(given):
+            return
+        if current.get("job") != job:
+            # The older failure is still the check. What its answered recheck found counts too,
+            # so that no late read from before it can clear the text.
+            # A reply from before the answer can arrive after it and says less.
+            if job and basis.get("finding") is True and result.get("state") == "succeeded":
+                _keep_finding(
+                    session.setdefault("findings", {}), key, job, owner, before_answer=False
+                )
             return
         if _whole(revision):
             current["revision"] = revision
@@ -737,8 +785,9 @@ def _save_prompt(payload: Payload, tool: str, given: dict) -> str | None:
             drop_prompts(payload.session, old)
     sent = [item for item in _sent_answers(given) if isinstance(item, dict)]
     if result is None:
-        # A failed read leaves the parts that did arrive.
-        if not sent or any(item.keys() != {"work_id"} for item in sent):
+        # A failed call that sent no answer leaves the parts that did arrive.
+        reads: tuple[set[str], ...] = ({"work_id"}, {"after"}, {"covered_by"})
+        if not sent or any(item.keys() not in reads for item in sent):
             drop_prompts(payload.session, job)  # An open prompt can be read again.
         return None
     read = next((item.get("work_id") for item in sent if item.keys() == {"work_id"}), None)
@@ -2260,14 +2309,16 @@ def _check_questions(payload: Payload) -> str | None:
         if bad := _known_findings(payload, texts, "plan" if plan else "ticket"):
             return _refusal(action, bad)
     # Only a question about filing is needless. Another one, as about the parent, is not.
-    filing = [question for question in showing if question.offers(_FILE)]
-    if not offering and (over := _checked_for(payload, filing)):
-        others = " Ask the other questions of this call without it." * (len(filing) < len(asked))
+    filing = [q for q in showing if q.offers(_FILE) and not q.offers(_OFFER)]
+    if over := [told for q in filing if (told := _checked_for(payload, [q]))]:
+        one = len(over) == len(asked)
         return (
-            f"{action} is refused, because nobody has to answer it. The check of each exact text is "
-            f"over and found no conflict: {over}. File the ticket now, with that text and a "
-            "parent that this same text was checked for. For any other text or parent, run its "
-            f"check first.{others}"
+            f"{action if one else 'This call'} is refused, because nobody has to answer "
+            f"{'it' if one else 'its question about each ticket named here'}. The check of each "
+            f"exact text is over and found no conflict: {', '.join(over)}. File the ticket now, "
+            "with that text and a parent that this same text was checked for. For any other text "
+            "or parent, run its check first."
+            + ("" if one else " Ask the other questions of this call without it.")
         )
     if unclear := [name for q in showing for name in q.unclear]:
         return (

@@ -9,6 +9,7 @@ programs. The Grok, agy and kory CLI ones follow the shapes in test_shared_tooli
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -1996,6 +1997,9 @@ def test_an_unverified_clean_recheck_keeps_an_older_failure(claude, basis):
     claude.read(TICKET, False, NEWER, answered=[False])
     assert claude.denied(filing)
     claude.read(TICKET, False, NEWER)
+    # A finding in the reply of the recheck itself holds until a newer check, as for a first check.
+    assert bool(claude.denied(filing)) is (basis is KNOWN)
+    claude.check(TICKET, job="txt_" + "d" * 32, about={"ticket": "ENG-1"}, basis=CLEARED)
     assert claude.denied(filing) is None
 
 
@@ -2266,14 +2270,16 @@ def test_prompt_parts_use_one_answer(claude):
 def test_a_failed_call_deletes_every_saved_prompt_of_its_check(claude):
     """Unless it only reads: then the parts that did arrive stay."""
     read, answer = {"work_id": "wrk_0_1"}, {"work_id": "wrk_0_0", "text": "{}"}
-    for sent in ([read], [answer], [read, answer], []):
+    after, covered = {"after": "wrk_0_1"}, {"covered_by": ["0" * 16]}
+    only_reads = ([read], [after], [covered])
+    for sent in (*only_reads, [answer], [read, answer], [covered, answer], []):
         claude.submit(PLAN, reply("wrk_0_0", "wrk_0_1", "wrk_0_2"))
         tell(claude, reply("wrk_0_2"), {"work_id": "wrk_0_2"})
         assert works(claude) == ["wrk_0_0.txt", "wrk_0_2.txt"]
         given = {"job_id": JOB, "answers": sent, "fragment_offset": 0 if sent else 9}
         tool = claude._server_tool("complete_text_decision_check", given)
         claude.fire("PostToolUse", **tool, error="service unavailable")
-        assert works(claude) == (["wrk_0_0.txt", "wrk_0_2.txt"] if sent == [read] else [])
+        assert works(claude) == (["wrk_0_0.txt", "wrk_0_2.txt"] if sent in only_reads else [])
 
 
 def test_a_cut_list_of_open_prompts_says_how_to_go_on(reader):
@@ -2559,6 +2565,113 @@ def test_a_needless_filing_question_is_refused_beside_another_question(claude):
     assert "File the ticket now" in told and "Ask the other questions" in told
     assert "Ask the other questions" not in alone
     assert claude.denied(parent) is None
+
+
+def test_each_filing_question_of_a_call_is_judged_on_its_own(claude):
+    claude.check(TICKET, SCOPE_ONLY)
+    needless = claude.ask(SHOWN, "Do not file", "File as shown")
+    other = claude.ask("### Not checked ticket: Other\nMore.", "Do not file", "File as shown")
+    for valid in (claude.offer(), other):
+        assert claude.denied(valid) is None
+        both = json.loads(json.dumps(valid))
+        both["tool_input"]["questions"] += needless["tool_input"]["questions"]
+        told = claude.denied(both)
+        assert repr(TITLE) in told and "'Other'" not in told
+        assert "This call is refused" in told and "Ask the other questions" in told
+
+
+def test_a_finding_of_a_recheck_outlives_a_late_read_from_before_it(claude):
+    claude.flag(PLAN)
+    claude.submit(PLAN, job=NEWER)
+    claude.finish(checked(), NEWER, basis=KNOWN)
+    claude.read(PLAN, False, NEWER)
+    assert "found a problem" in claude.denied(claude.offer())
+
+
+def test_a_reply_from_before_the_answer_of_a_recheck_is_no_later_finding(claude):
+    claude.flag(PLAN)
+    claude.submit(PLAN, job=NEWER)
+    claude.finish(checked(), NEWER)
+    late = reply("wrk_0_1", job=NEWER, basis=KNOWN)
+    tell(claude, late, ANSWERED, job_id=NEWER)
+    assert claude.denied(claude.offer())
+    claude.read(PLAN, False, NEWER)
+    assert claude.denied(claude.offer()) is None
+
+
+def started(agent: Agent, call: str, text: str = PLAN, wrapped: bool = False) -> dict:
+    """The call of a check that has no reply yet."""
+    given = {"text": text, "session": "s", "kind": "plan", "ticket": "ENG-1"}
+    tool = agent._server_tool("check_text_decisions", given)
+    if wrapped:
+        named = {"tool_name": "kory__check_text_decisions", "tool_input": given}
+        tool = agent._tool("use_tool", named)
+    tool |= {"tool_use_id": call}
+    assert agent.denied(tool) is None
+    return tool
+
+
+def done(job: str, check: dict, basis: dict) -> dict:
+    page = {"next_result_offset": None, "basis": basis}
+    return {"id": job, "state": "succeeded", "decision_check": check} | page
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("between", [0, 70])
+def test_a_late_reply_of_an_older_check_does_not_replace_a_newer_one(claude, wrapped, between):
+    older = started(claude, "toolu_1", wrapped=wrapped)
+    for number in range(between):  # Calls that have no reply yet.
+        started(claude, f"toolu_other_{number}", f"# Other {number}", wrapped)
+    newer = started(claude, "toolu_2", wrapped=wrapped)
+    claude._finish(newer, done(NEWER, FOUND, KNOWN))
+    claude._finish(older, done(JOB, checked(), CLEARED))
+    claude.finish(checked(), JOB, basis=CLEARED)
+    assert "found a problem" in claude.denied(claude.offer())
+    # A check that starts after both can clear the text.
+    third = started(claude, "toolu_3", wrapped=wrapped)
+    claude._finish(third, done("txt_" + "d" * 32, checked(), CLEARED))
+    assert claude.denied(claude.offer()) is None
+
+
+def test_checks_that_an_earlier_hook_numbered_keep_their_order(claude):
+    first, second = (started(claude, f"toolu_{number}") for number in (1, 2))
+    [file] = [
+        file
+        for file in Path(claude.home, ".local").rglob("*.json")
+        if "starts" in json.loads(file.read_text())
+    ]
+    state = json.loads(file.read_text())
+    assert [number for number, _ in state["starts"].values()] == [1, 2]
+    state["starts"] = {"toolu_1": 1, "toolu_2": 2}  # Without a time, as that hook kept them.
+    file.write_text(json.dumps(state))
+    claude._finish(second, done(JOB, FOUND, KNOWN))  # Before any new check starts.
+    assert "found a problem" in claude.denied(claude.offer())
+    newer = started(claude, "toolu_3")
+    [[number, _], _] = json.loads(file.read_text())["starts"].values()
+    assert number == 1
+    claude._finish(newer, done(NEWER, FOUND, KNOWN))
+    claude._finish(first, done("txt_" + "d" * 32, checked(), CLEARED))
+    assert "found a problem" in claude.denied(claude.offer())
+
+
+def test_only_the_names_of_a_call_say_that_it_is_a_check(monkeypatch):
+    file = Path(__file__).parents[1] / HOOK
+    monkeypatch.syspath_prepend(str(file.parent))
+    spec = importlib.util.spec_from_file_location("kory_source_hook", file)
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    from payload import Payload
+
+    def names(tool: str, **given) -> bool:
+        return hook._names_check(Payload({"tool_name": tool, "tool_input": given}))
+
+    unreadable = object()  # Turning the whole input into text would fail.
+    check = "kory__check_text_decisions"
+    assert not names("apply_patch", command=unreadable)
+    assert not names("Bash", name=check, command=unreadable)
+    assert not names("use_tool", tool_name="kory__put_decision", tool_input=unreadable)
+    assert names("use_tool", toolName=check, tool_input=unreadable)
+    assert names("mcp__kory__check_text_decisions", text=unreadable)
 
 
 def test_the_log_tells_two_tickets_with_one_title_apart(claude):

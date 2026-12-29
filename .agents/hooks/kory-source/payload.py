@@ -12,6 +12,8 @@ import shlex
 from pathlib import Path
 from typing import NamedTuple
 
+# Only these client tools pass a call on to the server and tool that their input names.
+WRAPPERS = {"call_mcp_tool", "use_tool"}
 _PATHS = ("resolvedPath", "file_path", "filePath", "path", "target_file", "Path", "TargetFile")
 _CONTENTS = ("content", "contents", "file_text", "Content", "CodeContent")
 _OLD = ("old_string", "oldString", "old_str", "before", "Target", "TargetContent")

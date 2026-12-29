@@ -175,6 +175,23 @@ def test_a_finding_that_an_owner_ruling_settles_goes_out_after_a_recheck(coordin
     assert coordinator.send(WRONG) is None
 
 
+def test_a_late_clean_reply_of_an_older_check_lets_no_message_out(claude):
+    claude.workers()
+    given = {"text": WRONG, "session": "s", "kind": "plan", "ticket": "ENG-1"}
+    calls = [
+        claude._server_tool("check_text_decisions", given) | {"tool_use_id": f"toolu_{number}"}
+        for number in (1, 2)
+    ]
+    for call in calls:
+        assert claude.denied(call) is None
+    settled = {"basis": {"owner": claude.owner, "finding": False}, "next_result_offset": None}
+    for call, job, check in ((calls[1], JOBS[1], CONTRADICTS), (calls[0], JOBS[0], checked())):
+        value = {"id": job, "state": "succeeded", "decision_check": check}
+        claude._finish(call, value | (settled if job == JOBS[0] else {}))
+        assert "reverses the decision" in claude.send(WRONG)
+    assert claude.gaps() == []
+
+
 def test_a_finding_of_another_session_holds_the_message(coordinator):
     """Kory Source tells this session of it in a findings read."""
     coordinator.workers()

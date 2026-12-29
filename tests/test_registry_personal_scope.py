@@ -286,6 +286,7 @@ def test_a_personal_decision_asked_for_by_id_reads_as_missing(world, route):
         ("get_decision_chain", {"id": "ID"}),
         ("supersede_decision", {"new_id": "BOT", "old_id": "ID"}),
         ("supersede_decision", {"new_id": "ID", "old_id": "BOT"}),
+        ("retire_decision", {"id": "ID"}),
         ("link_anchor", {"id": "ID", "path": "src/other.py"}),
         ("link_work", {"work_id": "abc-1", "target_id": "ID", "type": "records"}),
         ("resolve_conflict", {"id": "ID", "choice": "keep"}),
@@ -322,6 +323,7 @@ def test_every_route_and_tool_is_accounted_for():
         "set_area_owners",
         "save_pair_comparison",
         "supersede_decision",
+        "retire_decision",
         "link_anchor",
         "resolve_conflict",
         "put_work",
@@ -1915,7 +1917,8 @@ def test_the_migration_changes_no_stored_scope(world):
         "search_copy",
         "roadmap_signals",
     ]
-    assert migrations.migrate(db)[:3] == [51, 52, 53]
+    later = [m.version for m in migrations.available() if m.version >= 51]
+    assert migrations.migrate(db) == later
     if not db.mysql:
         catalog = (
             "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?"
