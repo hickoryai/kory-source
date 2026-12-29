@@ -687,6 +687,24 @@ async def test_the_scope_question_reads_a_long_request_history_in_one_round(tree
     assert again["decision_check"] == check
 
 
+async def test_with_the_checks_off_the_whole_request_is_still_read(tree, monkeypatch):  # noqa: F811
+    """The cap is on the decisions to compare. The scope question reads every request record."""
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "off")
+    asked = await record(tree, ticket=EPIC, body="Delete backups immediately, as a first step.")
+    tree.db.execute("UPDATE registry_decisions SET decided_at = 1 WHERE id = ?", (asked,))
+    ids = {asked} | {await record(tree, ticket=EPIC, body=f"Report {n}.") for n in range(30)}
+    page = start(tree)
+    full_prompt = assembled(tree, page)
+    prompt = shown(page, full_prompt)
+    assert len(prompt["decisions"]) == text_checks.MAX_DECISIONS
+    assert prompt["request"].keys() | prompt["request_history"].keys() == ids
+    assert asked in prompt["request_history"]
+    beyond = addition(TEXT, "as a first step", source=asked)
+    check = finish(tree, page, additions=[beyond], prompt=full_prompt)["decision_check"]
+    assert (check["scope"]["status"], check["checked"]) == ("ran", text_checks.MAX_DECISIONS)
+    assert [note["decision_id"] for note in check["notes"]] == [asked]
+
+
 async def test_a_part_list_longer_than_a_reply_is_read_in_pages(tree, monkeypatch):  # noqa: F811
     from starlette.responses import JSONResponse
 

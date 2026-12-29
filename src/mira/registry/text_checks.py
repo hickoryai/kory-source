@@ -7,8 +7,9 @@ Exact words are quoted in a result only to the person who typed them.
 
 Each conflict is then screened (``screening``). Only a large one is a finding, and the rest
 are notes, which hold nothing, now or later. While the decision checks are on
-(``decision_checks``), every unrequested part is a finding too. While they are off, the prompt
-holds at most the ``MAX_DECISIONS`` closest decisions. The result says how many were left out.
+(``decision_checks``), every unrequested part is a finding too. While they are off, the text is
+compared with at most the ``MAX_DECISIONS`` closest decisions. The result says how many were left
+out.
 
 Accepted answers are kept as hashes and positions for the same person, ticket
 and text. Jobs opened by an earlier release can still finish.
@@ -1508,8 +1509,9 @@ def _pack_single(
     if citations_pending:
         fit_citations()
     # The scope question needs the whole request. What did not fit is read in more parts.
-    left = [row["id"] for row in candidates if row["id"] in request_by_id]
-    payload["request"] += [request_by_id[key] for key in left if key not in payload["decisions"]]
+    # ``candidates`` can be capped, so this takes the rest from the request itself.
+    left = [entry for key, entry in request_by_id.items() if key not in payload["decisions"]]
+    payload["request"] += sorted(left, key=lambda entry: (entry["date"], entry["id"]), reverse=True)
     payload["request_omitted"] = 0
     return _issue_prompt(job_id, payload, bytes_left, revision)
 
