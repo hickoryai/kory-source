@@ -118,7 +118,8 @@ class Agent(Session):
 
     def submit(self, text: str, value: dict | None = None, job: str = JOB, **more) -> None:
         """``more`` replaces the kind and the ticket. A text with a heading is a plan here."""
-        context = {"kind": "plan" if text.startswith("#") else "ticket", "ticket": "ENG-1"} | more
+        kind = "plan" if text.startswith("#") else "ticket"
+        context = {"kind": kind, "ticket": "ENG-1" if kind == "plan" else ""} | more
         running = {"id": job, "state": "running", "pending_work": [], "decision_check": None}
         tool = self._server_tool("check_text_decisions", {"text": text, "session": "s"} | context)
         self._finish(tool, value or running)
@@ -379,8 +380,8 @@ def test_a_check_counts_only_for_the_ticket_it_named(reader):
             reader.shell(f"linear api '{query % parent}'"),
         ]
 
-    reader.check(TICKET)
-    reader.check("T\n\nB", job="txt_" + "b" * 32)
+    reader.check(TICKET, about={"ticket": "ENG-1"})
+    reader.check("T\n\nB", job="txt_" + "b" * 32, about={"ticket": "ENG-1"})
     for call in calls("ENG-2"):
         assert reader.flagged(call), call
     # The names of the ticket differ in case, or the request has only Linear's own id for it.
@@ -391,11 +392,11 @@ def test_a_check_counts_only_for_the_ticket_it_named(reader):
 
 def test_a_clean_check_for_another_ticket_does_not_clear_a_finding(reader):
     scope = checked(contradictions=[finding("unrequested", "Send it on Monday.")])
-    reader.check(TICKET, scope)
+    reader.check(TICKET, scope, about={"ticket": "ENG-1"})
     reader.check(TICKET, job="txt_" + "b" * 32, about={"ticket": "ENG-2"})
     child = {"title": TITLE, "body": BODY}
-    assert "does not ask for" in reader.flagged(reader.post(child))
-    assert reader.flagged(reader.post(child | {"parentId": "ENG-1"}))
+    assert reader.denied(reader.post(child)) is None
+    assert "does not ask for" in reader.flagged(reader.post(child | {"parentId": "ENG-1"}))
     assert reader.flagged(reader.post(child | {"parentId": "ENG-2"})) is None
 
 
@@ -407,13 +408,15 @@ def test_another_session_s_check_does_not_count(reader, installed, tmp_path):  #
 
 def test_every_ticket_of_a_batch_needs_its_own_check(reader):
     children = [{"title": TITLE, "body": BODY}, {"title": "Second", "description": "More."}]
-    reader.check(TICKET)
+    reader.check(TICKET, about={"ticket": "ENG-1"})
     reason = reader.flagged(reader.post({"parentId": "ENG-1", "children": children}))
     assert "'Second'" in reason and f"'{TITLE}'" not in reason
-    reader.check("Second\n\nMore.")
+    reader.check("Second\n\nMore.", about={"ticket": "ENG-1"})
     assert reader.flagged(reader.post({"parentId": "ENG-1", "children": children})) is None
     epic = {"createEpic": {"title": "Reports", "description": "Both.", "children": children}}
     assert "'Reports'" in reader.flagged(reader.post(epic, EPIC))
+    reader.check(TICKET)
+    reader.check("Second\n\nMore.", job="txt_" + "b" * 32)
     reader.check("Reports\n\nBoth.")
     assert reader.flagged(reader.post(epic, EPIC)) is None
 
@@ -455,7 +458,7 @@ def test_a_clean_page_does_not_clear_a_finding_of_the_same_job(reader):
     new = "txt_" + "c" * 32
     reader.submit(PLAN, job=new)
     assert "found a problem" in reader.flagged(reader.offer())
-    reader.finish(checked(), job=new)
+    reader.finish(checked(), job=new, basis=CLEARED)
     assert reader.flagged(reader.offer()) is None
 
 
@@ -467,7 +470,7 @@ def test_an_older_job_does_not_clear_the_finding_of_a_newer_one(reader):
     reader.finish(checked(), job=JOB)
     assert "found a problem" in reader.flagged(reader.offer())
     # Nor does it replace what a newer clean job said.
-    reader.check(PLAN, job="txt_" + "d" * 32)
+    reader.check(PLAN, job="txt_" + "d" * 32, basis=CLEARED)
     reader.finish(UNREQUESTED, job=new)
     assert reader.flagged(reader.offer()) is None
 
@@ -498,7 +501,7 @@ def test_a_finding_counts_when_incomplete_and_until_a_clean_check(claude):
     assert "found a problem" in claude.flagged(claude.offer())
     shown = claude.ask(f"### Not checked: plan\n{PLAN}", "Refine the plan", "Create EPIC")
     assert "found a problem" in claude.flagged(shown)
-    claude.check(PLAN, job="txt_" + "c" * 32)
+    claude.check(PLAN, job="txt_" + "c" * 32, basis=CLEARED)
     assert claude.flagged(claude.offer()) is None
 
 
@@ -867,7 +870,7 @@ def test_a_kory_cli_that_sends_results_can_file_checked_text(installed, tmp_path
     kory.reads = True
     kory.check(PLAN, UNREQUESTED)
     assert "found a problem" in kory.flagged(kory.offer())
-    kory.check(PLAN, job="txt_" + "c" * 32)
+    kory.check(PLAN, job="txt_" + "c" * 32, basis=CLEARED)
     assert kory.flagged(kory.offer()) is None
     kory.check(TICKET)
     assert kory.flagged(kory.post({"title": TITLE, "body": BODY})) is None
@@ -1794,7 +1797,7 @@ def test_a_kory_cli_that_sends_results_is_held_to_its_check(installed, tmp_path)
     kory.reads = True
     kory.check(PLAN, FOUND)
     assert "findings" in refused(kory, CLEAN)
-    kory.check(PLAN, job="txt_" + "b" * 32)
+    kory.check(PLAN, job="txt_" + "b" * 32, basis=CLEARED)
     assert send(kory, CLEAN) == ""
 
 
@@ -1845,12 +1848,24 @@ def test_a_kept_finding_stops_the_same_text_until_a_verdict_clears_it(reader):
 
 
 def test_a_kept_finding_counts_only_for_its_scope(claude):
-    claude.submit(TICKET, reply("wrk_0_0", basis=KNOWN))
+    claude.submit(TICKET, reply("wrk_0_0", basis=KNOWN), ticket="ENG-1")
     child = {"title": TITLE, "body": BODY}
     assert claude.denied(claude.post(child | {"parentId": "ENG-1"}))
     assert claude.denied(claude.post(child | {"parentId": "ENG-2"})) is None
     claude.check(TICKET, job=NEWER, about={"ticket": "ENG-2"})
     assert claude.denied(claude.post(child | {"parentId": "ENG-1"}))
+
+
+@pytest.mark.parametrize("source", ["check", "read"])
+def test_a_parent_finding_does_not_block_a_standalone_filing(claude, source):
+    filing = {"title": TITLE, "body": BODY}
+    if source == "check":
+        claude.flag(TICKET, ticket="ENG-1")
+    else:
+        claude.read(TICKET, True)
+    claude.read(TICKET, False, ticket="")
+    assert claude.denied(claude.post(filing)) is None
+    assert claude.denied(claude.post(filing | {"parentId": "ENG-1"}))
 
 
 def test_a_kept_finding_outlives_an_unfinished_or_oversized_check(claude):
@@ -1885,7 +1900,7 @@ def test_a_read_shows_a_finding_of_another_session(reader):
     filing = reader.post({"title": TITLE, "body": BODY, "parentId": "ENG-1"})
     reader.read(TICKET, None)
     assert reader.denied(filing) is None  # A failed read never blocks.
-    reader.submit(TICKET)
+    reader.submit(TICKET, ticket="ENG-1")
     reader.read(TICKET, True, JOB)
     assert "another session found a problem" in reader.denied(filing)
     # Neither an error nor a late reply for the same check takes the finding back.
@@ -1893,7 +1908,7 @@ def test_a_read_shows_a_finding_of_another_session(reader):
         reader.read(TICKET, found, JOB)
         assert "found a problem" in reader.denied(filing)
     # A read for a newer check does, but not a late one for the older check.
-    reader.submit(TICKET, job=NEWER)
+    reader.submit(TICKET, job=NEWER, ticket="ENG-1")
     reader.read(TICKET, False, JOB)
     assert "found a problem" in reader.denied(filing)
     reader.read(TICKET, False, NEWER)
@@ -1928,8 +1943,8 @@ def test_a_clean_reply_without_its_basis_keeps_a_finding(reader, basis):
 def test_a_read_for_an_answered_recheck_clears_an_older_failure(reader):
     """The recheck compared every decision, but had no owner's request to compare with."""
     filing = reader.post({"title": TITLE, "body": BODY, "parentId": "ENG-1"})
-    reader.flag(TICKET)
-    reader.submit(TICKET, job=NEWER)
+    reader.flag(TICKET, ticket="ENG-1")
+    reader.submit(TICKET, job=NEWER, ticket="ENG-1")
     reader.read(TICKET, False, NEWER)  # The recheck is not finished.
     assert "found a problem" in reader.denied(filing)
     reader.finish(SCOPE_ONLY, NEWER)
@@ -1944,12 +1959,42 @@ def test_a_read_for_an_answered_recheck_clears_an_older_failure(reader):
     assert reader.denied(filing) is None
 
 
+@pytest.mark.parametrize("basis", [None, KNOWN])
+def test_an_unverified_clean_recheck_keeps_an_older_failure(claude, basis):
+    filing = claude.post({"title": TITLE, "body": BODY, "parentId": "ENG-1"})
+    claude.flag(TICKET, ticket="ENG-1")
+    claude.check(TICKET, job=NEWER, about={"ticket": "ENG-1"}, basis=basis)
+    claude.read(TICKET, None, NEWER)
+    assert claude.denied(filing)
+    claude.read(TICKET, False, NEWER, answered=[False])
+    assert claude.denied(filing)
+    claude.read(TICKET, False, NEWER)
+    assert claude.denied(filing) is None
+
+
+def test_a_pre_answer_read_cannot_restore_a_cleared_finding(claude):
+    claude.submit(PLAN)
+    claude.finish(checked())
+    claude.read(PLAN, False, JOB)
+    claude.read(PLAN, True, JOB, answered=[False])
+    assert claude.denied(claude.offer()) is None
+    claude.read(PLAN, True, JOB)
+    assert claude.denied(claude.offer())
+
+
+def test_a_late_clean_completion_keeps_a_finding_from_an_answered_read(claude):
+    claude.submit(PLAN)
+    claude.read(PLAN, True, JOB)
+    claude.finish(checked(), basis=CLEARED)
+    assert claude.denied(claude.offer())
+
+
 @pytest.mark.parametrize("seen", ["read", "reply"])
 def test_a_read_after_the_answer_clears_what_the_same_check_saw_before_it(reader, seen):
     """The clean reply had no room for its basis, so only the last read can tell."""
     if seen == "read":
         reader.submit(PLAN)
-        reader.read(PLAN, True, JOB)
+        reader.read(PLAN, True, JOB, answered=[False])
     else:
         reader.submit(PLAN, reply("wrk_0_0", basis=KNOWN))
     reader.read(PLAN, False, JOB)  # Not answered yet.
@@ -2018,9 +2063,9 @@ def test_a_read_counts_only_for_its_text_scope_and_check(claude, change):
     if change != "job":
         claude.read(text, True, **scope)
         assert claude.denied(filing) is None
-    claude.submit(TICKET)
+    claude.submit(TICKET, ticket="ENG-1")
     claude.read(TICKET, True, JOB)
-    claude.submit(TICKET, job=NEWER)
+    claude.submit(TICKET, job=NEWER, ticket="ENG-1")
     claude.read(text, False, "txt_" + "9" * 32 if change == "job" else NEWER, **scope)
     assert "found a problem" in claude.denied(filing)
 
@@ -2069,7 +2114,7 @@ def test_settled_clashes_clear_a_finding_only_after_the_last_page(reader):
     page = checked(settled=[settled])
     reader.finish(page, NEWER, next_result_offset=1, settled_remaining=1)
     assert reader.denied(filing)
-    reader.finish(page, NEWER, settled_remaining=0)
+    reader.finish(page, NEWER, settled_remaining=0, basis=CLEARED)
     assert reader.denied(filing) is None
 
 

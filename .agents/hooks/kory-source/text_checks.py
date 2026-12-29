@@ -150,19 +150,21 @@ def ticket_id(value: object) -> str:
     return value.upper() if _TICKET.fullmatch(value) else ""
 
 
-def _named(checks: dict, texts: list[str], kind: str = "", ticket: str = "") -> dict[str, dict]:
+def _named(
+    checks: dict, texts: list[str], kind: str = "", ticket: str | None = None
+) -> dict[str, dict]:
     """The checks of one of ``texts``, as this ``kind`` and for ``ticket`` when they are known."""
     keys = {digest(text) for text in texts}
     found = {}
     for key, check in checks.items():
         of, _, rest = key.partition(":")
         named, _, text = rest.rpartition(":")
-        if text in keys and kind in ("", of) and ticket in ("", named):
+        if text in keys and kind in ("", of) and ticket in (None, named):
             found[key] = check
     return found
 
 
-def _about(checks: dict, texts: list[str], kind: str, ticket: str = "") -> list[dict]:
+def _about(checks: dict, texts: list[str], kind: str, ticket: str | None = None) -> list[dict]:
     """The checks of one of ``texts`` as this ``kind``, for ``ticket`` when it is known.
 
     Without a known ticket, a finding for any ticket comes before a clean check for another.
@@ -425,17 +427,25 @@ def _note_reads(payload: Payload, given: dict) -> None:
         findings = session.setdefault("findings", {})
         for index, (key, job) in enumerate(asked.items()):
             check = checks.get(key, {})
-            bound = check.get("owner")
-            if bound and bound != owner:
+            latest = session.get("newest", {}).get(key, {})
+            if any(record.get("owner") not in (None, owner) for record in (check, latest)):
                 continue
             newest = _newest_job(session, key)
             current = job == newest
+            answer_applied = bool(job) and applied[index] is True
             if found[index] and (current or check.get("verdict") != "clean"):
+                if current and latest.get("cleared_for") == owner and not answer_applied:
+                    continue
                 findings[key] = {"job": newest, "owner": owner}
-                if not session.get("newest", {}).get(key, {}).get("answered"):
+                if (
+                    not answer_applied
+                    and not latest.get("answered")
+                    and latest.get("cleared_for") != owner
+                ):
                     findings[key]["before_answer"] = True
             elif not found[index] and current and known[index] is True:
-                answered = session.get("newest", {}).get(key, {})
+                if answer_applied and latest.get("job") == job:
+                    latest["cleared_for"] = owner
                 earlier = findings.get(key)
                 if (
                     earlier
@@ -445,8 +455,8 @@ def _note_reads(payload: Payload, given: dict) -> None:
                         earlier["job"] != job
                         or (
                             earlier.get("before_answer")
-                            and answered.get("answered")
-                            and applied[index] is True
+                            and latest.get("answered")
+                            and answer_applied
                         )
                     )
                 ):
@@ -455,10 +465,10 @@ def _note_reads(payload: Payload, given: dict) -> None:
                 if (
                     check.get("verdict") == "failed"
                     and check.get("job") != job
-                    and answered.get("scope_only") is True
-                    and applied[index] is True
+                    and (latest.get("verdict") == "clean" or latest.get("scope_only") is True)
+                    and answer_applied
                 ):
-                    checks[key] = answered | {"owner": owner}
+                    checks[key] = latest | {"owner": owner}
 
 
 def _sent_answers(given: dict) -> list:
@@ -505,6 +515,15 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
         said = result.get("decision_check")
         counts = [said.get("checked"), said.get("total")] if isinstance(said, dict) else []
         before = checks.get(key, {})
+        basis = result.get("basis")
+        basis = basis if isinstance(basis, dict) else {}
+        owner = basis.get("owner")
+        owner = owner if isinstance(owner, str) and owner else None
+        clears_failure = (
+            owner is not None
+            and before.get("owner") in (None, owner)
+            and (basis.get("finding") is not True)
+        )
         revision = result.get("revision")
         if before.get("job") == job and _whole(revision) and revision < before.get("revision", 0):
             return
@@ -522,7 +541,7 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
             or before.get("verdict") == "unchecked"
             # A clean page cannot clear a finding on another page of the same job.
             or verdict == "clean"
-            and (before.get("verdict") != "failed" or before.get("job") != job)
+            and (before.get("verdict") != "failed" or (before.get("job") != job and clears_failure))
             # A new check takes the place of an older one before it has finished, and so does
             # what it covers. Only a clean verdict takes the place of a finding.
             # A call that returned no job says nothing about the text.
@@ -534,19 +553,25 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
             checks[key] = {"verdict": verdict, "job": job, "counts": counts}
             if _only_scope_missing(result):
                 checks[key]["scope_only"] = True
-        elif job and before.get("job") != job and _only_scope_missing(result):
+        elif job and before.get("job") != job:
             # The older failure stays until a findings read for this job says it is cleared.
-            newest[key] |= {"counts": counts, "scope_only": True}
-        basis = result.get("basis")
-        basis = basis if isinstance(basis, dict) else {}
+            if verdict == "clean" or _only_scope_missing(result):
+                newest[key] |= {
+                    "verdict": verdict,
+                    "counts": counts,
+                    "scope_only": verdict != "clean",
+                }
+                if owner is not None:
+                    newest[key]["owner"] = owner
         current = checks.get(key, {})
         if current.get("job") != job or _only_reads(given):
             return
         if _whole(revision):
             current["revision"] = revision
-        if isinstance(basis.get("owner"), str):
-            current["owner"] = basis["owner"]
+        if owner is not None:
+            current["owner"] = owner
         findings = session.setdefault("findings", {})
+        earlier = findings.get(key, {})
         if basis.get("finding") is True:
             findings[key] = {"job": job or "", "owner": current.get("owner")}
             if not newest.get(key, {}).get("answered"):
@@ -554,8 +579,9 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
         elif (
             current.get("verdict") == "clean"
             # A small reply can leave the basis out. That says nothing about a kept finding.
-            and isinstance(basis.get("owner"), str)
-            and findings.get(key, {}).get("owner") in (None, basis["owner"])
+            and owner is not None
+            and earlier.get("owner") in (None, owner)
+            and (earlier.get("job") != job or earlier.get("before_answer"))
         ):
             findings.pop(key, None)
 
@@ -1656,7 +1682,7 @@ def _open_texts(payload: Payload, texts: list, picks: bool, plan: bool = True) -
             checks,
             forms,
             "plan" if plan else "ticket",
-            *("" if key == _NO_KEY else key for key in parent),
+            *(None if key == _NO_KEY else key for key in parent),
         )
         bad = next((check for check in known if check.get("verdict") == "failed"), None)
         if bad is None and any(check.get("verdict") == "clean" for check in known):
@@ -1739,7 +1765,7 @@ def _known_findings(payload: Payload, texts: list, kind: str) -> list:
         forms = _forms(text) if kind == "plan" else [text]
         other_id = {"other_id": True} if parent == [_NO_KEY] else {}
         if other_id:
-            parent = [""]
+            parent = []
         bad = next(
             (
                 check
