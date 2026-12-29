@@ -1,0 +1,206 @@
+"""``GET /api/registry/plan/graph``: the reader filter, the finished window and the
+left-out count of each group. Every ticket, person and company is made up."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from mira.registry import plan_read, roadmap_read, set_registry
+from mira.registry.access import DENIED, AccessContext
+from mira.registry.db import RegistryDB
+from mira.registry.service import Registry
+from mira.registry.wording import NOBODY
+from tests.server_db import BACKENDS, fresh_database
+from tests.test_process_map import PERSON, decide, make_file
+from tests.test_process_map import load as load_map
+from tests.test_roadmap import NOW, at, client
+from tests.test_roadmap import load as load_roadmap
+
+PRIVATE = AccessContext(corpus_ids=frozenset({"private"}))
+OLD, RECENT = at("2029-06-01"), at("2031-04-10")
+
+
+@pytest.fixture(params=BACKENDS)
+def reg(request, tmp_path):
+    NOW[0] = at("2031-04-20")
+
+    def build(**kwargs):
+        registry = Registry(RegistryDB(**kwargs), judge=None, clock=lambda: NOW[0])
+        set_registry(registry)
+        return registry
+
+    if request.param == "sqlite":
+        yield build(path=str(tmp_path / "r.db"))
+    else:
+        with fresh_database(request.param) as url:
+            yield build(url=url)
+    set_registry(None)
+
+
+def ticket(reg, key, status="Todo", moved=RECENT, *, parent="", title="", corpus=""):
+    fields = {"title": title or f"Ticket {key}", "scope": "org", "ticket": key}
+    asyncio.run(reg.put_work(fields, PERSON))
+    if parent:
+        reg.link_work(parent.lower(), key.lower(), "parent_of", PERSON)
+    reg.db.execute(
+        "UPDATE registry_work SET status_name = ?, updated_at = ?, corpus_id = ? WHERE id = ?",
+        [status, moved, corpus, key.lower()],
+    )
+
+
+def place(reg, key, job="j2", state="placed"):
+    map_id, node = reg.db.execute(
+        "SELECT map_id, id FROM map_nodes WHERE node_kind = 'job' AND ext_id = ?", [job]
+    )[0]
+    reg.db.execute(
+        "INSERT INTO map_work_links (id, map_id, node_id, work_id, state) VALUES (?, ?, ?, ?, ?)",
+        [f"l-{key}", map_id, node, key.lower(), state],
+    )
+
+
+def read(reg, window="90", access=None):
+    with reg.db.transaction(snapshot=True):
+        return plan_read.graph(reg.db, NOW[0], access or DENIED, NOBODY, window)
+
+
+def by_key(rows, field="key"):
+    return {r[field]: r for r in rows}
+
+
+def world(reg):
+    """An epic with an open, a recent and two old finished children, on a job and
+    linked to roadmap items. ``LIB-9`` is in a corpus the reader is not in."""
+    ticket(reg, "LIB-100", "In Progress", title="Lending epic")
+    ticket(reg, "LIB-1", "Done", OLD, parent="LIB-100")
+    ticket(reg, "LIB-2", "Canceled", OLD, parent="LIB-100")
+    ticket(reg, "LIB-3", "Done", RECENT, parent="LIB-100")
+    ticket(reg, "LIB-4", "Todo", OLD, parent="LIB-100")
+    ticket(reg, "LIB-9", "Done", OLD, parent="LIB-100", corpus="private")
+    load_map(reg, make_file())
+    for key in ("LIB-1", "LIB-3", "LIB-4", "LIB-9"):
+        place(reg, key)
+    load_roadmap(reg)
+
+
+def test_the_window_drops_finished_tickets_only_and_each_group_counts_them(reg):
+    world(reg)
+    out = read(reg)
+    tickets = by_key(out["tickets"])
+    assert set(tickets) == {"LIB-100", "LIB-3", "LIB-4"}
+    assert tickets["LIB-4"]["state"] == "todo" and tickets["LIB-4"]["parent"] == "LIB-100"
+    assert tickets["LIB-4"]["jobs"] == ["acme/j2"]
+    assert tickets["LIB-4"]["moved"] == int(OLD)
+    [epic] = out["epics"]
+    assert (epic["key"], epic["title"], epic["left_out"]) == ("LIB-100", "Lending epic", 2)
+    [acme] = out["maps"]
+    jobs, processes = by_key(acme["jobs"], "id"), by_key(acme["processes"], "id")
+    assert jobs["acme/j2"]["left_out"] == 1 and jobs["acme/j3"]["left_out"] == 0
+    assert jobs["acme/j2"]["activity"] == "Quote"
+    assert processes[jobs["acme/j2"]["process"]]["left_out"] == 1
+    [library] = [r for r in out["roadmaps"] if r["key"] == "library"]
+    items, initiatives = by_key(library["items"]), by_key(library["initiatives"])
+    assert items["library/cp-cards"]["left_out"] == 1  # LIB-1
+    assert items["library/cp-guide"]["left_out"] == 1  # LIB-2
+    assert initiatives["desk"]["left_out"] == 2
+    assert initiatives["lending"]["left_out"] == 2  # its initiatives' too
+    assert out["left_out"] == {"total": 2, "no_epic": 0, "no_job": 1, "no_item": 0}
+
+
+@pytest.mark.parametrize(("window", "left"), [("30", 3), ("365", 2), ("all", 0)])
+def test_each_window(reg, window, left):
+    world(reg)
+    ticket(reg, "LIB-5", "Done", NOW[0] - 45 * 86400, parent="LIB-100")
+    out = read(reg, window)
+    assert out["left_out"]["total"] == left
+    assert len(out["tickets"]) + left == 6
+
+
+def test_an_unreadable_ticket_appears_nowhere_and_in_no_count(reg):
+    world(reg)
+    ticket(reg, "LIB-6", "Todo", corpus="private", title="Secret plan")
+    mine = decide(reg, {"title": "Open", "scope": "org", "ticket": "LIB-4", "body": "x"})
+    theirs = decide(reg, {"title": "Closed", "scope": "org", "ticket": "LIB-4", "body": "y"})
+    unread = decide(reg, {"title": "Under it", "scope": "org", "ticket": "LIB-9", "body": "z"})
+    reg.db.execute(
+        "UPDATE registry_decisions SET corpus_id = 'private' WHERE id = ?", [theirs["id"]]
+    )
+    before = read(reg)
+    assert before["decisions"] == {"LIB-4": [mine["id"]]}
+    text = str(before)
+    for secret in ("LIB-6", "LIB-9", "Secret plan", theirs["id"], unread["id"]):
+        assert secret not in text
+
+    reg.db.execute("DELETE FROM registry_work WHERE id IN ('lib-6', 'lib-9')")
+    reg.db.execute("DELETE FROM map_work_links WHERE work_id = 'lib-9'")
+    gone = read(reg)
+    for part in ("tickets", "epics", "maps", "decisions", "left_out"):
+        assert gone[part] == before[part]
+
+    ticket(reg, "LIB-9", "Done", OLD, parent="LIB-100", corpus="private")
+    assert read(reg, access=PRIVATE)["left_out"]["total"] == 3
+
+
+def test_a_retired_ticket_and_a_suggested_job_are_not_in_the_graph(reg):
+    world(reg)
+    ticket(reg, "LIB-7")
+    ticket(reg, "LIB-8")
+    place(reg, "LIB-7", state="suggested")
+    reg.db.execute("UPDATE registry_work SET status = 'retired' WHERE id = 'lib-8'")
+    tickets = by_key(read(reg)["tickets"])
+    assert "jobs" not in tickets["LIB-7"] and "LIB-8" not in tickets
+
+
+def test_a_finished_ticket_with_no_known_last_move_is_sent(reg):
+    ticket(reg, "LIB-1", "Done", OLD)
+    reg.db.execute("UPDATE registry_work SET source_system = 'linear', corpus_id = 'private'")
+    [row] = read(reg, access=PRIVATE)["tickets"]
+    assert "moved" not in row and "age" not in row
+
+
+def test_item_state_is_the_roadmaps_own(reg):
+    world(reg)
+    view = roadmap_read.View(reg.db, "library", NOW[0])
+    [library] = [r for r in read(reg)["roadmaps"] if r["key"] == "library"]
+    assert {i["key"]: i["state"] for i in library["items"]} == {
+        f"library/{k}": view.rm.state(k).state for k in view.rm.items
+    }
+    [desk] = [i for i in library["initiatives"] if i["key"] == "desk"]
+    assert desk["track"] == view.rm.track("desk").as_dict()
+    assert desk["jobs"] == ["library/j1"]
+    assert by_key(read(reg)["tickets"])["LIB-3"]["items"] == ["library/dl-holds"]
+
+
+def pull(reg, number, state, *works, deployed=0):
+    reg.db.execute(
+        "INSERT INTO roadmap_pull_requests (repo, pr_number, url, state, deployed_at, confirmed, "
+        "updated_at) VALUES ('example/widget', ?, ?, ?, ?, 1, ?)",
+        [number, f"https://example.test/pull/{number}", state, deployed, RECENT],
+    )
+    for work in works:
+        reg.db.execute(
+            "INSERT INTO roadmap_pr_refs (repo, pr_number, kind, ref, origin) "
+            "VALUES ('example/widget', ?, 'work', ?, 'branch')",
+            [number, work],
+        )
+
+
+def test_a_ticket_shows_one_pull_request_unless_it_names_unreadable_work(reg):
+    world(reg)
+    pull(reg, 1, "merged", "lib-4", deployed=RECENT)
+    pull(reg, 2, "open", "lib-4")
+    pull(reg, 3, "open", "lib-3", "lib-9")
+    tickets = by_key(read(reg)["tickets"])
+    assert tickets["LIB-4"]["pr"] == {"url": "https://example.test/pull/2", "state": "open"}
+    assert "pr" not in tickets["LIB-3"]
+
+
+def test_the_route_needs_a_session_and_a_known_window(reg):
+    world(reg)
+    assert client(reg, signed_in=False).get("/api/registry/plan/graph").status_code == 401
+    api = client(reg)
+    assert api.get("/api/registry/plan/graph?window=7").status_code == 400
+    out = api.get("/api/registry/plan/graph").json()
+    assert out["window"] == "90" and "LIB-9" not in str(out)
+    assert {r["key"] for r in out["tickets"]} == {"LIB-100", "LIB-3", "LIB-4"}

@@ -633,6 +633,7 @@ def install(app: Any) -> None:
     from mira.registry.api import router
     from mira.registry.mcp import router as mcp_router
     from mira.registry.merge_api import router as merge_router
+    from mira.registry.plan_api import router as plan_router
     from mira.registry.process_map_api import router as process_map_router
     from mira.registry.process_map_api import work_router as process_map_work_router
     from mira.registry.roadmap_api import router as roadmap_router
@@ -658,6 +659,7 @@ def install(app: Any) -> None:
     app.include_router(process_map_router)
     app.include_router(process_map_work_router)
     app.include_router(roadmap_router)
+    app.include_router(plan_router)
     app.include_router(mcp_router)
     app.include_router(agent_stream_router)
     app.include_router(workstation_stream_router)

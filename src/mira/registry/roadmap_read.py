@@ -420,6 +420,8 @@ class View:
         )
 
     def _items(self, rows: list[dict], names: dict[str, str], *, outside: bool) -> list[rs.Item]:
+        if not rows:
+            return []  # Nothing to link, so nothing to scan ticket bodies for.
         db, ids = self.db, [r["id"] for r in rows]
 
         def child(table: str, cols: str, names_: tuple[str, ...], col: str = "item_id"):
