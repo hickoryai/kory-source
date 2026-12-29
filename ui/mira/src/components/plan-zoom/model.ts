@@ -30,6 +30,13 @@ export function countStates(items: ZoomItem[]): Record<ZoomState, number> {
   return out
 }
 
+/** Each decision once, with the items it is tied to. */
+export function decisionsOf(items: ZoomItem[]): Map<string, ZoomItem[]> {
+  const out = new Map<string, ZoomItem[]>()
+  for (const t of items) for (const id of t.decisionIds) out.set(id, [...(out.get(id) ?? []), t])
+  return out
+}
+
 export type Health = "moving" | "stalled" | "wait" | "done" | "empty" | "late"
 export const HEALTH: Record<Health, { mark: string; word: string; tone: string }> = {
   moving: { mark: "●", word: "Moving", tone: "doing" },

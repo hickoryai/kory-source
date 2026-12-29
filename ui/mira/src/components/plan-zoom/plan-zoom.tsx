@@ -9,7 +9,7 @@ import { decisionPath } from "@/lib/decision-links"
 import { ZoomController, type SheetRequest, type ZoomView } from "./controller"
 import { chipTarget, itemsFor } from "./layout"
 import { TravelContext } from "./travel"
-import { AGE_BANDS, countStates, HEALTH, healthOf, itemKeyOf, itemsOf, many, STATE_MARK, STATE_ORDER } from "./model"
+import { AGE_BANDS, countStates, decisionsOf, HEALTH, healthOf, itemKeyOf, itemsOf, many, STATE_MARK, STATE_ORDER } from "./model"
 import { BANDS, type ZoomGraph, type ZoomItem, type ZoomNode } from "./types"
 import "./plan-zoom.css"
 
@@ -32,7 +32,9 @@ export function PlanZoom({ graph, label, renderItem }: PlanZoomProps) {
   const [sheet, setSheet] = useState<SheetRequest | null>(null)
   // Where focus goes back to when the side list closes.
   const opener = useRef<HTMLElement | null>(null)
+  const wentElsewhere = useRef(false)
   const openSheet = useCallback((request: SheetRequest) => {
+    wentElsewhere.current = false
     const from = document.activeElement
     if (from instanceof HTMLElement && !from.closest('[role="dialog"]')) opener.current = from
     setSheet(request)
@@ -220,9 +222,13 @@ export function PlanZoom({ graph, label, renderItem }: PlanZoomProps) {
 
       <Sheet modal={false} open={sheet !== null} onOpenChange={(o) => !o && setSheet(null)}>
         <SheetContent
+          onInteractOutside={() => {
+            wentElsewhere.current = true
+          }}
           onCloseAutoFocus={(e) => {
             e.preventDefault()
-            opener.current?.focus({ preventScroll: true })
+            // Someone who clicked or tabbed elsewhere stays there.
+            if (!wentElsewhere.current) opener.current?.focus({ preventScroll: true })
           }}
           side="right" aria-describedby={undefined} className="gap-0 bg-popover p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-[400px]" onKeyDown={(e) => e.stopPropagation()}>
           {sheet && (
@@ -252,7 +258,7 @@ function GroupLists({ node, items, open }: { node: ZoomNode; items: ZoomItem[]; 
     ["Why", node.why.chips?.length ?? 0, { kind: "chips", id, chips: node.why.chips, band: "why" }],
     ["Where", node.where.chips?.length ?? 0, { kind: "chips", id, chips: node.where.chips, band: "where" }],
     ["Pull Requests", items.filter((t) => t.prUrl).length, { kind: "pulls", id }],
-    ["Decisions", items.reduce((sum, t) => sum + t.decisionIds.length, 0), { kind: "decisions", id }],
+    ["Decisions", decisionsOf(items).size, { kind: "decisions", id }],
   ]
   const shown = lists.filter(([, n]) => n > 0)
   if (!shown.length) return null
@@ -306,12 +312,18 @@ function SheetRows({
               key: t.key,
               body: <a className="underline underline-offset-2" href={t.prUrl} target="_blank" rel="noreferrer noopener">{t.key} · {t.title}</a>,
             }))
-          : items.flatMap((t) =>
-              t.decisionIds.map((id, i) => ({
-                key: `${t.key}|${id}`,
-                body: <Link className="underline underline-offset-2" to={decisionPath(id)}>Decision {i + 1} on {t.key} · {t.title}</Link>,
-              })),
-            )
+          : [...decisionsOf(items)].map(([id, tied]) => {
+              const t = tied[0]!
+              const others = tied.length > 1 ? ` and ${tied.length - 1} more` : ""
+              return {
+                key: id,
+                body: (
+                  <Link className="underline underline-offset-2" to={decisionPath(id)}>
+                    Decision {t.decisionIds.indexOf(id) + 1} on {t.key}{others} · {t.title}
+                  </Link>
+                ),
+              }
+            })
   }
   return (
     <>

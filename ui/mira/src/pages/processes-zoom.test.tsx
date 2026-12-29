@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { MemoryRouter, useLocation } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -90,6 +90,25 @@ describe("grouping", () => {
     expect(of("j:bakery/j2")).toBe("done")
     expect(of("j:bakery/j3")).toBe("empty")
     expect(of("u")).toBe("wait")
+  })
+
+  it("counts an old finished epic, sent only as an epic, as older finished work", () => {
+    const old = processesGraph({
+      ...DATA,
+      epics: [...DATA.epics, { key: "BK-90", title: "Old refit", state: "done", jobs: ["bakery/j3"], left_out: 0 }],
+    })
+    const job = old.nodes.get("j:bakery/j3")!
+    expect([job.leftOut, job.emptyNote]).toEqual([1, "Only older finished tickets"])
+    expect(healthOf(job, [], NOW)).toBe("done")
+    expect(old.nodes.get("p:bakery/")!.leftOut).toBe(1)
+    expect(old.nodes.get("r")!.leftOut).toBe(DATA.left_out.total + 1)
+  })
+
+  it("counts a decision tied to two tickets once", () => {
+    const tied = processesGraph({ ...DATA, decisions: { "BK-1": ["dec_example"], "BK-2": ["dec_example"] } })
+    const pose = makePose(tied, "j:bakery/j1", 1200, 640, false, (s, size) => s.length * size * 0.55)
+    expect(pose.panels[0]!.items).toHaveLength(2)
+    expect(pose.panels[0]!.bands.how.chips!.map((c) => c.label)).toContain("1 decision")
   })
 
   it("draws every ticket as a box on every group level", () => {
@@ -252,14 +271,56 @@ describe("the Processes view", () => {
   })
 
   it("drops the pick when a wheel zooms to another level", async () => {
+    // With motion on: a wheel then scrubs between levels and settles.
+    vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
     await mount()
     await press("ArrowRight")
-    const canvas = screen.getByRole("application")
-    act(() => { fireEvent.wheel(canvas, { deltaY: -160, clientX: 100, clientY: 40 }) })
+    act(() => { fireEvent.wheel(screen.getByRole("application"), { deltaY: -160, clientX: 100, clientY: 40 }) })
+    await waitFor(() => expect((screen.getByRole("button", { name: "Zoom Out" }) as HTMLButtonElement).disabled).toBe(false))
+    await act(() => new Promise((done) => setTimeout(done, 600)))
     expect(trail()).toEqual(["ViewProcesses", "ProcessBaking"])
     expect(screen.queryByRole("button", { name: "Clear" })).toBeNull()
+  })
+
+  it("keeps the pick when a reader leaves a ticket page", async () => {
+    await mount()
+    await press("ArrowRight")
+    for (let i = 0; i < 3; i++) await press("Enter")
+    await press("ArrowRight")
+    await press("ArrowRight")
     await press("Enter")
-    expect(trail()).toHaveLength(3)
+    await press("Escape")
+    expect(screen.getByRole("status").textContent).toContain("BK-1 · Autumn menu")
+  })
+
+  it("scrolls a pick into view", async () => {
+    const scrolled = vi.fn()
+    Element.prototype.scrollIntoView = scrolled
+    await mount()
+    await press("End")
+    expect(scrolled).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" })
+    delete (Element.prototype as Partial<Element>).scrollIntoView
+  })
+
+  it("returns focus to the opener on Escape, not after a click elsewhere", async () => {
+    await mount()
+    await press("ArrowRight")
+    const opener = screen.getByRole("button", { name: "Decisions (1)" })
+    const elsewhere = screen.getByRole("button", { name: "Map" })
+    opener.focus()
+    fireEvent.click(opener)
+    fireEvent.keyDown(await screen.findByRole("dialog"), { key: "Escape" })
+    await waitFor(() => expect(document.activeElement).toBe(opener))
+    fireEvent.click(opener)
+    await screen.findByRole("dialog")
+    // The list starts to watch for outside presses a tick after it opens.
+    await act(() => new Promise((done) => setTimeout(done, 10)))
+    elsewhere.focus()
+    fireEvent.pointerDown(elsewhere)
+    fireEvent.click(elsewhere)
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    await act(() => new Promise((done) => setTimeout(done, 10)))
+    expect(document.activeElement).not.toBe(opener)
   })
 
   it("moves by row, page and to either end", async () => {

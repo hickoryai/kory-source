@@ -21,6 +21,9 @@ export interface PlanEpic {
   key: string
   title: string
   state: string
+  parent?: string
+  jobs?: string[]
+  items?: string[]
   left_out: number
 }
 

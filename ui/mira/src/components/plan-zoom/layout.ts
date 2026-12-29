@@ -1,5 +1,5 @@
 /** Where everything on one level sits. Pure: text is measured by the caller. */
-import { ageBand, countStates, healthOf, itemId, itemKeyOf, itemsOf, many, orderItems, STATE_MARK, STATE_ORDER, type Health } from "./model"
+import { ageBand, countStates, decisionsOf, healthOf, itemId, itemKeyOf, itemsOf, many, orderItems, STATE_MARK, STATE_ORDER, type Health } from "./model"
 import type { BandKey, ZoomBand, ZoomGraph, ZoomItem, ZoomNode, ZoomState } from "./types"
 
 export type Measure = (text: string, size: number, weight?: number) => number
@@ -91,7 +91,7 @@ function howBand(items: ZoomItem[], id: string): ZoomBand & { bar?: Record<ZoomS
   if (!items.length) return { empty: "No tickets" }
   const n = countStates(items)
   const prs = items.filter((t) => t.prUrl).length
-  const decisions = items.reduce((sum, t) => sum + t.decisionIds.length, 0)
+  const decisions = decisionsOf(items).size
   const chips = [{ id: `#states:${id}`, label: STATE_ORDER.filter((s) => n[s]).map((s) => `${STATE_MARK[s].mark} ${n[s]}`).join("  ") }]
   if (prs) chips.push({ id: `#pulls:${id}`, label: many(prs, "pull request") })
   if (decisions) chips.push({ id: `#decisions:${id}`, label: many(decisions, "decision") })

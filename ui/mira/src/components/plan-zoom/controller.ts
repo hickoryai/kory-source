@@ -218,7 +218,8 @@ export class ZoomController {
 
   out() {
     if (this.level === 0) return
-    this.selected = null
+    // Leaving an item's page keeps its pick, so the keys go on from there.
+    if (!this.atItem) this.selected = null
     this.go(this.level - 1)
   }
 
@@ -343,6 +344,16 @@ export class ZoomController {
     const hit = hits[next]!
     this.selected = { id: hit.id, at: hit.at, hit }
     this.emit()
+    this.reveal(hit.box ?? hit.panel!)
+  }
+
+  /** The stage can be taller than the window: bring a pick into view. */
+  private reveal(at: { x: number; y: number; h: number }) {
+    const mark = document.createElement("span")
+    Object.assign(mark.style, { position: "absolute", left: `${at.x}px`, top: `${at.y}px`, width: "1px", height: `${Math.min(at.h, 200)}px` })
+    this.stage.append(mark)
+    mark.scrollIntoView?.({ block: "nearest", inline: "nearest" })
+    mark.remove()
   }
 
   /** Returns true when the key was used. */
@@ -388,8 +399,9 @@ export class ZoomController {
       L = Math.floor(this.depth + 1e-6)
     }
     this.depth = clamp(this.depth + delta, L, L + 1)
-    // A pick belongs to the level it was made on.
-    this.hover = this.selected = null
+    this.hover = null
+    // A pick belongs to the level it was made on. An item's page and its group share it.
+    if (itemKeyOf(this.path[L + 1]!) === null) this.selected = null
     this.emit()
     return true
   }
@@ -411,7 +423,9 @@ export class ZoomController {
   wheel = (e: WheelEvent) => {
     const d = -clamp(e.deltaY, -160, 160) * (e.ctrlKey ? 0.012 : 0.0032)
     // On an item's page a plain wheel scrolls; only a pinch (ctrl) zooms.
-    if (!d || (this.atItem && !e.ctrlKey)) return
+    // Part way through a zoom is not yet on the page.
+    const onPage = this.atItem && this.depth === this.level
+    if (!d || (onPage && !e.ctrlKey)) return
     const [x, y] = this.spot(e)
     // Keep the page still while the canvas can zoom; otherwise it scrolls.
     if (!this.scrub(d, x, y)) return

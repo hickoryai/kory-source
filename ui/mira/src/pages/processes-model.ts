@@ -56,6 +56,12 @@ export function processesGraph(data: PlanGraph): ZoomGraph {
     for (const j of jobs) inJob.set(j, [...(inJob.get(j) ?? []), t.key])
   }
 
+  // An old finished ticket with children is sent only as an epic. It has no box,
+  // so it counts as older finished work wherever it sits.
+  const old = data.epics.filter((e) => !items.has(e.key)).map((e) => (e.jobs ?? []).filter((j) => jobNames.has(j)))
+  const oldIn = (jobs: string[]) => old.filter((held) => held.some((j) => jobs.includes(j))).length
+  const oldUnplaced = old.filter((held) => !held.length).length
+
   /** Why: the roadmap items these tickets serve. */
   const why = (keys: string[]) => {
     const n = new Map<string, number>()
@@ -119,8 +125,8 @@ export function processesGraph(data: PlanGraph): ZoomGraph {
           parent: id,
           items: held,
           where,
-          leftOut: j.left_out,
-          emptyNote: emptyNote(j.left_out),
+          leftOut: j.left_out + oldIn([j.id]),
+          emptyNote: emptyNote(j.left_out + oldIn([j.id])),
         })
         nodes.get(jobId)!.children = epicGroups(jobId, held, where, false)
         return jobId
@@ -135,8 +141,8 @@ export function processesGraph(data: PlanGraph): ZoomGraph {
         items: keys,
         where: { text: [map.name, p.group].filter(Boolean).join(" · ") },
         cluster: map.key,
-        leftOut: p.left_out,
-        emptyNote: emptyNote(p.left_out),
+        leftOut: p.left_out + oldIn(p.jobs.map((j) => j.id)),
+        emptyNote: emptyNote(p.left_out + oldIn(p.jobs.map((j) => j.id))),
       })
       return id
     })
@@ -154,7 +160,7 @@ export function processesGraph(data: PlanGraph): ZoomGraph {
     items: unplaced,
     where: noPlace,
     loose: true,
-    leftOut: data.left_out.no_job,
+    leftOut: data.left_out.no_job + oldUnplaced,
     emptyNote: "Every ticket has a job",
   })
   nodes.get(UNPLACED)!.children = epicGroups(UNPLACED, unplaced, noPlace, true)
@@ -166,7 +172,7 @@ export function processesGraph(data: PlanGraph): ZoomGraph {
     children: [...processes, UNPLACED],
     items: [...items.keys()],
     where: {},
-    leftOut: data.left_out.total,
+    leftOut: data.left_out.total + old.length,
   })
 
   return { root: ROOT, nodes, items, levels: LEVELS, asOf: data.as_of }
