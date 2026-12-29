@@ -93,7 +93,9 @@ async def test_another_persons_decision_is_refused(reg, writer, words):
     oid = await decision(reg, "Retry three times", "b1", writer)
     value = chain() if words else None
     result = await call("retire_decision", {"id": oid}, **bound(value))
-    assert "only the person who made this decision" in text(result)
+    assert "only the person who made this decision, or an admin on the Decisions page" in text(
+        result
+    )
     assert reg.get(oid)["status"] == "recorded"
     assert owner_messages(reg) == 0
 
@@ -108,7 +110,9 @@ async def test_an_admins_token_retires_only_their_own(reg):
     theirs = await decision(reg, "Retry three times", "b1", OTHER)
     own = await decision(reg, "Cache the list", "b2", OWNER_ACTOR)
     refused = await call("retire_decision", {"id": theirs}, **bound(chain()))
-    assert "only the person who made this decision" in text(refused)
+    assert "only the person who made this decision, or an admin on the Decisions page" in text(
+        refused
+    )
     assert reg.get(theirs)["status"] == "recorded"
     assert (await owner_call("retire_decision", {"id": own}))["status"] == "retired"
 
@@ -138,7 +142,7 @@ async def test_a_missing_or_already_retired_decision_is_refused(reg):
     oid = await decision(reg, "Retry three times", "b1", OWNER_ACTOR)
     await owner_call("retire_decision", {"id": oid})
     again = await call("retire_decision", {"id": oid}, **bound(chain()))
-    assert text(again) == f"{oid} is retired, not recorded"
+    assert text(again) == "this decision is already retired"
 
 
 @pytest.mark.parametrize(

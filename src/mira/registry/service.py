@@ -4399,9 +4399,12 @@ class Registry:
                 raise RegistryBusy  # one was linked meanwhile: start again with its lock
             obj = self.get_visible(object_id, access)
             if not self.may_retire(obj, access):
-                raise Forbidden("only the person who made this decision or an admin can retire it")
+                raise Forbidden(
+                    "only the person who made this decision, or an admin on the Decisions page, "
+                    "can retire it"
+                )
             if obj["status"] not in LIVE_STATUSES:
-                raise RegistryError(f"{object_id} is {obj['status']}, not recorded")
+                raise RegistryError(f"this decision is already {obj['status']}")
             obj.update(
                 status="retired",
                 status_reason=self._retire_reason(reason, owner),
