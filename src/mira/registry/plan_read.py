@@ -163,10 +163,21 @@ def _decisions(
 
 def _name_rows(tickets: dict[str, dict]) -> None:
     """Give each ticket the ``ref`` its rows are told apart by: its key, or its work
-    id when another readable work item has the same key."""
+    id when another readable work item has the same key or uses that key as its ref."""
     seen = Counter(t["key"].upper() for t in tickets.values())
+    by_key: dict[str, str] = {}  # unshared key -> its work id
+    moving: list[str] = []  # work ids that become refs
     for work, t in tickets.items():
-        t["ref"] = work if seen[t["key"].upper()] > 1 else t["key"]
+        t["ref"] = t["key"]
+        if seen[t["key"].upper()] > 1:
+            moving.append(work)
+        else:
+            by_key[t["key"]] = work
+    while moving:
+        work = moving.pop()
+        tickets[work]["ref"] = work
+        if work in by_key:  # another row's key is this id, so that row moves too
+            moving.append(by_key.pop(work))
 
 
 def _by_ticket(

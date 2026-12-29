@@ -381,3 +381,22 @@ def test_the_route_reads_every_accept_encoding_line(reg):
     assert "content-encoding" not in web.get(url, headers=lines).headers
     lines = [("accept-encoding", "br"), ("accept-encoding", "gzip")]
     assert web.get(url, headers=lines).headers["content-encoding"] == "gzip"
+
+
+def test_a_work_id_used_as_a_row_id_never_matches_another_rows_key(reg):
+    """``lib-6`` and ``lib-7`` share ``LIB-6``; ``w-7`` has the ticket key ``lib-7``."""
+    world(reg)
+    for key in ("LIB-6", "LIB-7", "LIB-8"):
+        ticket(reg, key)
+    ticket(reg, "LIB-20", parent="LIB-7")
+    reg.db.execute("UPDATE registry_work SET ticket = 'LIB-6' WHERE id = 'lib-7'")
+    reg.db.execute("UPDATE registry_work SET id = 'w-7', ticket = 'lib-7' WHERE id = 'lib-8'")
+    mine = {}
+    for work in ("lib-7", "w-7"):
+        mine[work] = decide(reg, {"title": f"On {work}", "scope": "org", "body": work})["id"]
+        reg.link_work(work, mine[work], "records", PERSON)
+    out = read(reg)
+    assert out["decisions"] == {"lib-7": [mine["lib-7"]], "w-7": [mine["w-7"]]}
+    rows = by_key(out["tickets"])
+    assert rows["lib-7"]["id"] == "w-7"
+    assert rows["LIB-20"]["parent"] == "lib-7"

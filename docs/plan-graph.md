@@ -45,7 +45,7 @@ Empty fields are left out of rows. A job is named `map/job`, an item
 | `decisions` | A row's `id`, else its `key`, to the ids of its live decisions, newest first, for the tickets and epics sent |
 
 Two work items can have the same ticket key. Their rows then also carry `id`, the
-stored work id. A row is identified by `id` when it has one and by `key`
+stored work id. So does a row whose key is the same text as such an id. A row is identified by `id` when it has one and by `key`
 otherwise; `parent` and `decisions` use that identity.
 
 A job's `decisions` counts those of all its placed tickets, left out ones too.
