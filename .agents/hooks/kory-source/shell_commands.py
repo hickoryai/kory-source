@@ -511,7 +511,8 @@ class _Reader:
         op = found.group() if found else ">"
         number, self.number = self.number, ""
         if op.startswith("<") or number and not number.strip("0"):
-            self.now.inputs.append(number + op)
+            named = "}" if self.text[max(self.at - 1, 0)] == "}" else ""  # As in ``{name}<file``.
+            self.now.inputs.append(named + number + op)
         self.at += len(op)
         self.blanks()
         target = self.word() if self.at < len(self.text) else ""

@@ -325,7 +325,7 @@ def _sent(command: Command, files: list[str]) -> list[str]:
     group around it, or anything with a descriptor can send any file.
     """
     given = UNCLEAR
-    if not any(re.fullmatch(r"\{\w+\}", word) for word in command.words):  # ``{name}<file``
+    if command.before not in ("|", "|&"):  # Zsh reads a pipe and a redirect, one after the other.
         if command.inputs == ["<"]:
             given = command.input or UNCLEAR
         elif len(command.inputs) == 1 and command.inputs[0] in ("<<", "<<-", "<<<"):
