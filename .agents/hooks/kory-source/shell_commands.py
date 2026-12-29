@@ -40,49 +40,6 @@ _WRAPPER_VALUES = {
     "timeout": {"-s", "-k"},
     "xargs": {"-I", "-n", "-P", "-L", "-d"},
 }
-# Extra wrapper syntax used when identifying the executable of a publishing call.
-_PUBLISH_WRAPPER_VALUES = {
-    "sudo": {
-        "-C",
-        "-D",
-        "-h",
-        "-p",
-        "-r",
-        "-R",
-        "-t",
-        "-T",
-        "-U",
-        "--chdir",
-        "--chroot",
-        "--close-from",
-        "--command-timeout",
-        "--group",
-        "--host",
-        "--other-user",
-        "--prompt",
-        "--role",
-        "--type",
-        "--user",
-    },
-    "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
-    "doas": {"-u", "-C"},
-    "time": {"-f", "-o", "--format", "--output"},
-    "setsid": set(),
-    "xargs": {
-        "-a",
-        "-E",
-        "-s",
-        "--arg-file",
-        "--max-chars",
-        "--max-args",
-        "--max-procs",
-        "--max-lines",
-        "--delimiter",
-        "--process-slot-var",
-    },
-}
-# The options of ``sudo`` in one word, up to the first that takes a value, as in ``-nD/srv``.
-_SUDO_SHORT = re.compile(r"-(?P<flags>[A-Za-z]*?)(?:(?P<name>[CDghpRrTtuU])(?P<value>.*))?", re.S)
 # The wrappers that run a command in the shell itself, with the options that keep it so. Any other
 # option, such as the -v of ``command -v cd``, only looks the name up or fails.
 _IN_SHELL = {"command": re.compile(r"-p+|--"), "builtin": re.compile(r"--")}
@@ -146,8 +103,6 @@ class Command:
         self.sure = True  # It runs whatever the commands before it return.
         self.background = False  # Its enclosing command list runs asynchronously.
         self.in_pipeline = False  # Syntactic membership, even if stdin is redirected.
-        self.jobs: set[object] = set()  # Each asynchronous list around it.
-        self.stages: dict[object, int] = {}  # Its place in each pipeline around it.
         self.source: object | None = None  # The pipe it reads, and the one it writes to.
         self.pipe: object | None = None
         self.opened: dict[str, str] = {}  # Its descriptors that read, each with its file.
@@ -197,8 +152,6 @@ class _ShellPart(NamedTuple):
     in_pipeline: bool
     list_start: int
     negated: bool
-    pipeline: object | None
-    stage: int
 
 
 class _Reader:
@@ -222,8 +175,6 @@ class _Reader:
         self.first = 0  # Where this part of a pipeline starts in ``done``.
         self.concurrent_first = 0  # Also includes first-command substitutions in a group.
         self.in_pipeline = False
-        self.pipeline: object | None = None  # The innermost one that is still open, if any.
-        self.stage = 0
         self.list_start = 0  # Where this and-or list starts in ``done``.
         self.closed = False  # It is a whole group, so what follows are its redirects.
         self.skips = False  # This pipeline is after ``&&`` or ``||``, so it may not run.
@@ -244,11 +195,8 @@ class _Reader:
                 self.in_pipeline,
                 self.list_start,
                 negated,
-                self.pipeline,
-                self.stage,
             )
         )
-        self.pipeline = None
         self.list_start = concurrent_first
         self.closed = False
 
@@ -256,9 +204,7 @@ class _Reader:
         self, end: str, command: Command, branch: object | None = None, loop: _Loop | None = None
     ) -> None:
         if self.parts and self.parts[-1].end == end:
-            self.finish_stage()
             part = self.parts.pop()
-            self.pipeline, self.stage = part.pipeline, part.stage
             if end == ")" and part.concurrent_first < len(self.done):
                 self.done[part.concurrent_first].subshells.append(self.group)
                 self.done[-1].compound_ends.append(_CompoundEnd(self.group, True, part.negated))
@@ -271,34 +217,21 @@ class _Reader:
             self.in_pipeline, self.list_start = part.in_pipeline, part.list_start
             self.closed = True
 
-    def finish_stage(self) -> None:
-        if self.pipeline is not None:
-            for command in self.done[self.concurrent_first :]:
-                command.stages[self.pipeline] = self.stage
-
     def connect(self, mark: str) -> None:
         """Called after each separator: what the next command reads."""
         if mark in ("|", "|&"):
             self.source = object()
             self.in_pipeline = True
-            if self.pipeline is None:
-                self.pipeline, self.stage = object(), 0
-            self.finish_stage()
-            self.stage += 1
             for command in self.done[self.first :]:
                 command.pipe = command.pipe or self.source
             for command in self.done[self.concurrent_first :]:
                 command.in_pipeline = True
         elif mark == "\n" and self.first == len(self.done):
             if self.closed:
-                self.finish_stage()
-                self.pipeline = None
                 self.in_pipeline = bool(self.parts and self.parts[-1].in_pipeline)
                 self.concurrent_first = len(self.done)
             return  # A line may end just after its ``|``.
         else:
-            self.finish_stage()
-            self.pipeline = None
             self.source = self.parts[-1].source if self.parts else None
             self.in_pipeline = bool(self.parts and self.parts[-1].in_pipeline)
         self.first = self.concurrent_first = len(self.done)
@@ -420,10 +353,8 @@ class _Reader:
             last.in_pipeline = self.in_pipeline
             self.done.append(last)
         if operator == "&":
-            job = object()
             for command in self.done[self.list_start :]:
                 command.background = True
-                command.jobs.add(job)
         continued = empty and operator == "\n" and last.before in ("&&", "||", "|", "|&")
         context = (self.group, self.blocks)
         if operator not in ("(", "|", "|&") and not continued:
@@ -680,30 +611,7 @@ def _split_string(text: str) -> list[str]:
     return words if word is None else [*words, word]
 
 
-def _sudo_option(words: list[str], start: str, folder: str) -> tuple[int, str]:
-    """How many words the first option of ``sudo`` takes, and the folder that it leaves."""
-    word = words[0]
-    if short := _SUDO_SHORT.fullmatch(word):
-        name, value = short["name"] or "", short["value"] or ""
-        size = 2 if name and not value else 1
-        login = "i" in short["flags"]
-    else:
-        given, equals, value = word.partition("=")
-        # GNU takes the start of a long name too.
-        names = sorted(_PUBLISH_WRAPPER_VALUES["sudo"])
-        name = next((full for full in names if len(given) > 2 and full.startswith(given)), "")
-        size = 2 if name and not equals else 1
-        login = len(given) > 3 and "--login".startswith(given)
-    if name in ("D", "--chdir"):
-        to = value if size == 1 else "".join(words[1:2])
-        return size, to if to.startswith(UNKNOWN) else os.path.join(start, to)
-    # A login shell starts in the home folder of its user, and another root holds other files.
-    return size, UNKNOWN if login or name in ("R", "--chroot") else folder
-
-
-def _unwrap(
-    words: list[str], folder: str = "", *, seen: set[str] | None = None
-) -> tuple[list[str], str, bool, bool]:
+def _unwrap(words: list[str], folder: str = "") -> tuple[list[str], str, bool, bool]:
     """A command without its wrappers, the folder it runs in when the shell is in ``folder``, and
     whether the shell can run it itself, and whether that depends on the shell's wrappers.
 
@@ -711,13 +619,7 @@ def _unwrap(
     """
     in_shell = True  # Whether the shell runs the command itself, whatever wrappers follow.
     uncertain = False
-    while words and (
-        (name := os.path.basename(words[0])) in _WRAPPERS
-        or seen is not None
-        and name in _PUBLISH_WRAPPER_VALUES
-    ):
-        if seen is not None:
-            seen.add(name)
+    while words and (name := os.path.basename(words[0])) in _WRAPPERS:
         keeps = _IN_SHELL.get(words[0])  # By the full word: /usr/bin/command is a program.
         in_shell = in_shell and keeps is not None
         uncertain = uncertain or words[0] == "command"
@@ -729,24 +631,17 @@ def _unwrap(
                 given = text["short"] or (text["long"] or "")[1:]
                 size = 1 if text["short"] or text["long"] is not None else 2
                 given = given if size == 1 else "".join(words[1:2])
-                if seen is not None:
-                    seen.add("env -S")
                 # The new words can hold options of ``env`` too.
                 words = _split_string(given) + words[size:]
                 continue
-            takes_value = words[0] in _WRAPPER_VALUES.get(name, ()) or (
-                seen is not None and words[0] in _PUBLISH_WRAPPER_VALUES.get(name, ())
-            )
-            size = 2 if takes_value else 1
-            if name == "sudo" and seen is not None and words[0].startswith("-"):
-                size, folder = _sudo_option(words, start, folder)
+            size = 2 if words[0] in _WRAPPER_VALUES.get(name, ()) else 1
             if name == "env" and (into := _ENV_FOLDER.fullmatch(words[0])):
                 to = into["short"] or (into["long"] or "")[1:]
                 if not into["short"] and into["long"] is None:
                     to, size = "".join(words[1:2]), 2
                 # The last one counts. An unknown folder may be anywhere, not only below this one.
                 folder = to if to.startswith(UNKNOWN) else os.path.join(start, to)
-            ends = (keeps or seen is not None) and words[0] == "--"
+            ends = keeps and words[0] == "--"
             words = words[size:]
             if ends:
                 break  # The next word is the command, even when it looks like an option.

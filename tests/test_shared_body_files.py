@@ -130,17 +130,12 @@ def test_refuses_a_file_that_other_sessions_can_write(fire, command):
         "gh api repos/acme/app/pulls -F page=2",
         "cat /tmp/body.md; gh pr view 7",
         "echo gh pr create --body-file /tmp/body.md",
-        "env echo gh pr create --body-file /tmp/body.md",
         "/usr/bin/xargs -n 1 gh pr view",
         'f=$(mktemp body.XXXXXX); gh pr create --body-file "$f"',
         f"printf text > {OWN}/body.md; gh pr edit 7 -F {OWN}/body.md",
         f"gh pr create -F {OWN}/body.md; ln -s /tmp/example.md {OWN}/body.md",
-        f"gh pr create -F {OWN}/body.md | cat; ln -s /tmp/example.md {OWN}/body.md | cat",
-        f"{{ gh pr create -F {OWN}/body.md; ln -s /tmp/x {OWN}/body.md; }} &",
-        f"( gh pr create -F {OWN}/body.md | cat; ln -s /tmp/x {OWN}/body.md | cat )",
-        f"{{ gh pr create -F {OWN}/body.md; ln -s /tmp/x {OWN}/body.md; }} | cat",
-        f"gh pr create -F {OWN}/body.md && ln -s /tmp/x {OWN}/body.md &",
-        f"sudo -D /srv ln -s /tmp/x body.md; gh pr create -F {OWN}/body.md",
+        f"gh pr create -F {OWN}/body.md | cat",
+        f"gh pr create -F {OWN}/body.md &",
     ],
 )
 def test_accepts_the_sessions_own_text(fire, command):
@@ -194,28 +189,18 @@ def test_accepts_the_sessions_own_text(fire, command):
         "xargs gh api repos/acme/demo/issues",
         "/usr/bin/xargs gh pr",
         "env xargs --arg-file /tmp/args gh issue",
-        f"ln -s /tmp/example.md {OWN}/body.md; gh pr create -F {OWN}/body.md",
-        f"mv /tmp/link {OWN}; gh pr create -F {OWN}/link/body.md",
-        f"gh pr create -F {OWN}/body.md & ln -s /tmp/example.md {OWN}/body.md",
-        f"gh pr create -F {OWN}/body.md | ln -s /tmp/example.md {OWN}/body.md",
-        f"{{ gh pr create -F {OWN}/body.md; true; }} & ln -s /tmp/x {OWN}/body.md",
-        f"{{ gh pr create -F {OWN}/body.md & ln -s /tmp/x {OWN}/body.md; }} &",
-        f"( gh pr create -F {OWN}/body.md & ); ln -s /tmp/x {OWN}/body.md",
-        f"( gh pr create -F {OWN}/body.md | ln -s /tmp/x {OWN}/body.md )",
-        f"gh pr create -F {OWN}/body.md | cat | {{ true; ln -s /tmp/x {OWN}/body.md; }}",
-        f"gh pr create -F {OWN}/body.md |\n ( ln -s /tmp/x {OWN}/body.md )",
-        f"{{ gh pr create -F {OWN}/body.md; true; }} | ln -s /tmp/x {OWN}/body.md",
-        f"echo $(gh pr create -F {OWN}/body.md) | ln -s /tmp/x {OWN}/body.md",
-        *(
-            f"sudo {option} ln -s /tmp/x body.md; gh pr create -F {OWN}/body.md"
-            for option in (
-                *(f"-D {OWN}", f"-D{OWN}", f"-nD {OWN}", f"--chdir {OWN}", f"--chdir={OWN}"),
-                *(f"--chd {OWN}", "-i", "--login", "-nu agent -i", "-R /srv"),
-            )
-        ),
-        f"git -c core.quotePath=false -C {OWN} mv old-link body.md; gh pr create -F {OWN}/body.md",
-        'f=$(mktemp sub/file.XXXXXX); mv /tmp/link sub; gh pr create -F "$f"',
-        f'd=$(mktemp -dp {OWN}); ln -s /tmp/example.md {OWN}; gh pr create -F "$d/body.md"',
+        f"sudo -R /srv gh pr create -F {OWN}/body.md",
+        "sudo -p prompt --user agent gh pr create -F /tmp/body.md",
+        "sudo -nu agent bash -c 'gh pr create -F /tmp/body.md'",
+        "doas -a style gh pr create -F /tmp/body.md",
+        "xargs -I G gh G create -F /tmp/body.md",
+        "xargs -I A gh pr A 7 -F /tmp/body.md",
+        "find . -exec gh pr create --title + --body-file /tmp/body.md \\;",
+        f"find . -exec gh pr create -F /tmp/x \\; -exec gh pr create -F {OWN}/body.md \\;",
+        "bash -c 'gh pr create -F /tmp/body.md' gh",
+        r"env -S 'gh\_pr\_create\_-F\_/tmp/body.md'",
+        "env -S 'gh pr create' -F /tmp/body.md",
+        "env bash -c 'cd /tmp; gh pr create -F body.md'",
         f"env -C /tmp -S 'gh pr create --body-file {OWN}/body.md'",
         "gh pr edit $N --title x",
         'gh pr edit "$N" --title x',
@@ -265,6 +250,11 @@ def test_refuses_a_file_it_cannot_be_sure_about(fire, command):
         "cd notes && gh pr create --fill",
         f"timeout 60 gh pr edit 7 --body-file {OWN}/body.md",
         f"cd /tmp && gh pr edit 7 --body-file {OWN}/body.md",
+        "ls | xargs -I{} gh pr view {} --json body",
+        "sudo gh pr create --fill",
+        "sudo bash -c 'gh pr comment 7 --body \"use -F x\"'",
+        "find . -name x -exec gh run view {} \\;",
+        "git commit -m 'Use gh pr create --body-file /tmp/body.md'",
     ],
 )
 def test_leaves_a_command_that_sends_no_unclear_file(fire, command):
@@ -293,12 +283,8 @@ def test_escaped_gh_and_wrapped_gh_still_check_the_file(fire):
     for command in (
         r"\g\h p\r cre\ate -F /tmp/body.md",
         "env gh pr create -F /tmp/body.md",
-        "sudo -p prompt --user agent --group staff gh pr create -F /tmp/body.md",
-        "sudo -nu agent gh pr create -F /tmp/body.md",
-        "find . -exec gh pr create --title + --body-file /tmp/body.md \\;",
-        "find . -ok gh pr create --title {} + --body-file /tmp/body.md \\;",
-        "find . -exec true {} + -exec gh pr create -F /tmp/body.md \\;",
-        f"find . -exec gh pr create -F /tmp/body.md \\; -exec gh pr create -F {OWN}/body.md \\;",
+        "nice --adjustment 5 gh pr create -F /tmp/body.md",
+        "env echo gh pr create --body-file /tmp/body.md",  # Refused too: no option is read.
     ):
         assert "other agent sessions" in fire(command)
 

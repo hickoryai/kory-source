@@ -5,7 +5,8 @@ text of a pull request, an issue or a comment comes from a folder named after th
 from a file that ``mktemp`` makes in the same command, or from a checkout.
 
 This does not follow what a shell would do. It accepts the few plain ways to name such a file, and
-refuses a command where it cannot be sure of the file.
+refuses a command where it cannot be sure of the file. It judges each path as it is before the
+command runs, so it does not see a command that replaces the file.
 """
 
 from __future__ import annotations
@@ -15,11 +16,10 @@ import re
 import secrets
 import shlex
 import subprocess
-from collections.abc import Iterator
 from copy import copy
 
 from payload import Payload
-from shell_commands import SHELLS, UNKNOWN, Command, _operations, _unwrap, parse
+from shell_commands import SHELLS, UNKNOWN, Command, _split_string, parse
 
 # The options that take a value, by command, so that a value is never read as an option.
 _LETTERS = {"review": "bFR", "comment": "bFR", "merge": "AbFtR", "api": "FHXfpqt"}
@@ -39,7 +39,7 @@ _NAMES = {
 _MADE = secrets.token_hex(16)
 # A file that ``mktemp`` made, or a file right in the folder that it made. If the command skips
 # ``mktemp``, the variable is empty, and such a path names nothing that a session can write.
-_MADE_PATH = rf"(?P<temp>/?{_MADE}\d+(?P<kind>[fd]) ?)"
+_MADE_PATH = rf"/?{_MADE}(?P<kind>[fd]) ?"
 _OWN = re.compile(rf"{_MADE_PATH}(?:/(?P<child>(?!\.\.?$)[^/]+))?")
 _BARE = UNKNOWN + "\0"  # A value can become several unquoted words.
 _UNCERTAIN_PATH = re.compile(rf"[{UNKNOWN}$`*?\[{{~]")
@@ -53,15 +53,35 @@ _HEREDOC = re.compile(r"<<-?[ \t]*[\\'\"]?(\w+)['\"]?([^\n]*)\n(?:.*?\n)??[ \t]*
 _MOVES = {"cd", "pushd", "popd", "chdir", "eval", "source"}
 _GROUPS = {"pr", "issue", "api"}
 _PUBLISH = {"create", "new", "edit", "comment", "review", "merge"}
-_REPLACES_PATH = {"ln", "mv", "cp", "install", "rsync"}
-_GIT_VALUES = {
-    "-c",
-    "--config-env",
-    "--git-dir",
-    "--work-tree",
-    "--namespace",
-    "--super-prefix",
-    "--attr-source",
+# These run the command in their arguments, some of them in another folder.
+_WRAPPERS = {"env", "command", "nohup", "nice", "timeout", "exec", "builtin", "time", "stdbuf"}
+_WRAPPERS |= {"setsid"}
+# These also change the user, the root folder or the arguments, so no file after them is certain.
+_CHANGERS = {"sudo", "doas", "find", "xargs", "parallel"}
+_TEXTS = {*SHELLS, "eval"}  # These run a text.
+_ENV_TEXT = re.compile(r"-[a-zA-Z0]*S|--s[a-z-]*=?")
+# With arguments that are not certain, only these are known to publish no text.
+_OTHER_GROUPS = {
+    "auth",
+    "cache",
+    "label",
+    "project",
+    "release",
+    "repo",
+    "run",
+    "search",
+    "workflow",
+}
+_OTHER_ACTIONS = {
+    "checkout",
+    "checks",
+    "close",
+    "diff",
+    "list",
+    "ready",
+    "reopen",
+    "status",
+    "view",
 }
 UNCLEAR = "?"  # In place of a path: some file, but which one is not clear.
 
@@ -113,7 +133,6 @@ class _Names(dict):
     def __init__(self, text: str):
         super().__init__()
         self.text = text
-        self.locations: dict[str, str] = {}
         for name in _KNOWN:
             value = os.environ.get(name, "")
             if name == "TMPDIR" and not re.search(r"\$\{?TMPDIR(?!:-/tmp\})", text):
@@ -141,15 +160,9 @@ class _Names(dict):
     def __setitem__(self, name: str, value: str) -> None:
         # If the command skips this step, a value from the environment stays.
         value = value.removesuffix(_BARE)
-        made = value in self.locations and name not in os.environ and self._settled(name, 1)
+        made = _OWN.fullmatch(value) and "/" not in value[1:]
+        made = made and name not in os.environ and self._settled(name, 1)
         super().__setitem__(name, value if made else UNKNOWN)
-
-    def temp_location(self, value: str) -> str | None:
-        """The known parent and a unique filename for comparison, without losing a literal child."""
-        match = _OWN.fullmatch(value)
-        if not match or not (location := self.locations.get(match["temp"])):
-            return None
-        return os.path.join(location, match["child"]) if match["child"] else location
 
     def temp_output(self, text: str, commands: list[Command]) -> str:
         """Mark only stdout from a single literal, file-creating mktemp."""
@@ -199,24 +212,24 @@ class _Names(dict):
         if _UNCERTAIN_PATH.search(parent):
             return UNKNOWN
         # Shell field splitting and globbing still matter when the result is unquoted.
-        tag = f"{_MADE}{len(self.locations)}{kind}"
-        marker = ("/" if os.path.isabs(path) else "") + tag
-        if re.search(r"[ \t\n*?\[]", path):
-            marker += " "
-        self.locations[marker] = os.path.join(parent, tag)
-        return marker
+        space = " " if re.search(r"[ \t\n*?\[]", path) else ""
+        return f"{'/' if os.path.isabs(path) else ''}{_MADE}{kind}{space}"
 
 
 def _gh_files(args: list[str], appended: bool = False) -> list[str]:
-    """Each file whose text ``gh`` with these arguments publishes."""
+    """Each file whose text ``gh`` with these arguments publishes.
+
+    ``appended``: another program adds or changes arguments.
+    """
     while args and args[0].startswith("-"):  # ``gh -R owner/name pr create``
         args = args[2 if args[0] in ("-R", "--repo") else 1 :]
     group, action = "".join(args[:1]), "".join(args[1:2])
-    if _unknown(group) or UNKNOWN in group or (appended and not group):
+    if appended:
+        other = group in _OTHER_GROUPS or group in ("pr", "issue") and action in _OTHER_ACTIONS
+        return [] if other else [UNCLEAR]
+    if _unknown(group) or UNKNOWN in group:
         return [UNCLEAR]
-    if group in ("pr", "issue") and (
-        _unknown(action) or UNKNOWN in action or appended and not action
-    ):
+    if group in ("pr", "issue") and (_unknown(action) or UNKNOWN in action):
         return [UNCLEAR]
     if group in ("pr", "issue") and action in _PUBLISH:
         options, rest = _options(args[2:], _LETTERS.get(action, _OTHER_LETTERS))
@@ -234,73 +247,75 @@ def _gh_files(args: list[str], appended: bool = False) -> list[str]:
     else:
         return []
     # An unknown word can be an option that names a file, or become several words.
-    if appended or any(map(_unknown, rest)) or any(_BARE in word for word in args):
+    if any(map(_unknown, rest)) or any(_BARE in word for word in args):
         named.append(UNCLEAR)
     return [name or UNCLEAR for name in named]
 
 
-def _find_command(option: str, tail: Iterator[str]) -> list[str]:
-    """The command that ``find`` runs for this option. Only after ``{}`` does a ``+`` end it."""
-    words: list[str] = []
-    for word in tail:
-        many = word == "+" and words[-1:] == ["{}"] and option in ("-exec", "-execdir")
-        if word == ";" or many:
-            break
-        words.append(word)
-    return [word.replace("{}", UNKNOWN) for word in words]
+def _is_gh(words: list[str], at: int) -> bool:
+    """Whether this word is ``gh``, or an unknown program with arguments like those of ``gh``."""
+    unknown = UNKNOWN in words[at] or "$" in words[at]
+    return (
+        os.path.basename(words[at]) == "gh" or unknown and bool({*words[at + 1 : at + 2]} & _GROUPS)
+    )
 
 
-def _files(command: Command, depth: int = 0) -> list[tuple[str, bool]]:
+def _files(command: Command) -> list[tuple[str, bool]]:
     """Each file that a command publishes, and whether ``gh`` runs as the plain command here."""
     words = command.words
     if not words:
         return []
-    seen: set[str] = set()
-    words, _, _, _ = _unwrap(words, seen=seen)
-    if not words:
+    if _is_gh(words, 0):
+        plain = os.path.basename(words[0]) == "gh"
+        return [(path, plain) for path in _sent(command, _gh_files(words[1:]))]
+    if os.path.basename(words[0]) not in _WRAPPERS | _CHANGERS | _TEXTS:
         return []
-    name = os.path.basename(words[0])
-    split = "env -S" in seen
-    if depth < 4 and name == "find":
-        found = []
-        tail = iter(words[1:])
-        for word in tail:
-            if word in ("-exec", "-execdir", "-ok", "-okdir"):
-                child = copy(command)
-                child.words = _find_command(word, tail)
-                found.extend(
-                    (UNCLEAR if split else path, False) for path, _ in _files(child, depth + 1)
-                )
-        return found
-    plain = not seen
-    if name == "gh" or UNKNOWN in name or "$" in name:
-        found = []
-        args = _gh_files(words[1:], appended="xargs" in seen)
-        for path in args if name == "gh" or {*words[1:2]} & _GROUPS else []:
-            if split:
-                path = UNCLEAR
-            if path in _STDIN:
-                if command.source and not command.input:
-                    continue  # A pipe or a text in the command. This check does not follow it.
-                path = command.input or UNCLEAR
-            found.append((path, plain and name == "gh"))
-        return found
-    if not (name in SHELLS or name == "eval") or depth == 4:
-        return []
-    # A command inside a text is no plain form, whatever file it names.
-    script = " ".join(words[1:])
-    inner = [*parse(script, _Names(script)), *parse(command.stdin, _Names(command.stdin))]
-    inner = [part for part in inner if not (part.words and part.words[0].startswith("-"))] + [
-        _without_options(part) for part in inner if part.words and part.words[0].startswith("-")
-    ]
-    return [(UNCLEAR, False) for part in inner if _files(part, depth + 1)][:1]
+    return [(path, False) for path in _wrapped_files(command)]
 
 
-def _without_options(command: Command) -> Command:
-    """The command after the options of the shell that runs it, as in ``-c gh pr create``."""
-    while command.words and command.words[0].startswith("-"):
-        command.words = command.words[1:]
-    return command
+def _wrapped_files(command: Command, depth: int = 0) -> list[str]:
+    """The same for a command that another program runs.
+
+    This does not read the options of that program. Any word that is ``gh`` counts, so a command
+    that only prints such words can be refused too.
+    """
+    words, found = command.words, []
+    names = [os.path.basename(word) for word in words]
+    starts = [at for at in range(len(words)) if _is_gh(words, at)]
+    for at in starts:
+        changed = not _CHANGERS.isdisjoint(names[:at])
+        files = _gh_files(
+            words[at + 1 :], appended=bool({"xargs", "find", "parallel"} & {*names[:at]})
+        )
+        found += [UNCLEAR for _ in files] if changed else _sent(command, files)
+    if depth == 4:
+        return found
+    before = names[: starts[0]] if starts else names
+    text = next((at for at, name in enumerate(before) if name in _TEXTS), None)
+    env = before.index("env") if "env" in before[:text] else None
+    options = words[env + 1 : len(before) if text is None else text] if env is not None else []
+    if any(map(_ENV_TEXT.match, options)):
+        # A command inside a text is no plain form, whatever file it names.
+        inner = copy(command)
+        inner.words = [
+            part
+            for word in words[env + 1 :]
+            for part in _split_string(_ENV_TEXT.sub("", word, count=1))
+        ]
+        parts = [inner]
+    elif text is not None:
+        script = " ".join(words[text + 1 :])
+        parts = [*parse(script, _Names(script)), *parse(command.stdin, _Names(command.stdin))]
+    else:
+        return found
+    return found + [UNCLEAR for part in parts if _wrapped_files(part, depth + 1)][:1]
+
+
+def _sent(command: Command, files: list[str]) -> list[str]:
+    """The files, with the one that standard input reads in place of ``-``."""
+    if command.source and not command.input:  # A pipe or a text. This check does not follow it.
+        return [path for path in files if path not in _STDIN]
+    return [(command.input or UNCLEAR) if path in _STDIN else path for path in files]
 
 
 def _in_checkout(full: str) -> bool:
@@ -320,69 +335,6 @@ def _in_checkout(full: str) -> bool:
     except (OSError, subprocess.TimeoutExpired):
         return False
     return result.returncode == 0 and result.stdout.strip() == "true"
-
-
-def _git_command(words: list[str], folder: str) -> tuple[list[str], str]:
-    """Find the Git subcommand and the directory selected by its global options."""
-    left = iter(words[1:])
-    for option in left:
-        if option == "-C" or option.startswith("-C"):
-            path = option[2:] or next(left, "")
-            folder = os.path.join(folder, path)
-        elif option in _GIT_VALUES:
-            next(left, None)
-            if option == "--work-tree":
-                folder = UNKNOWN
-        elif option.startswith("--work-tree="):
-            folder = UNKNOWN
-        elif not option.startswith("-"):
-            return [words[0], option, *left], folder
-    return [], folder
-
-
-def _path_changes(command: Command, folder: str, moves: bool, names: _Names) -> list[str]:
-    words, inside, _, _ = _unwrap(command.words, folder, seen=set())
-    if not words:
-        return []
-    name = os.path.basename(words[0])
-    if name == "git":
-        words, inside = _git_command(words, inside)
-    if name not in _REPLACES_PATH and not (name == "git" and words[1:2] == ["mv"]):
-        return []
-    targets = [names.temp_location(target) or target for _, target in _operations(words)]
-    return [
-        UNKNOWN
-        if moves and (inside != folder or not os.path.isabs(target))
-        else os.path.join(inside, target)
-        for target in targets or [UNKNOWN]
-    ]
-
-
-def _may_change(full: str, changes: list[str]) -> bool:
-    """Check the lexical path and the current target of each of its components."""
-    if not changes:
-        return False
-    while full != os.path.dirname(full):
-        paths = {os.path.normpath(full), os.path.realpath(full)}
-        if any(
-            _UNCERTAIN_PATH.search(change)
-            or paths.intersection((os.path.normpath(change), os.path.realpath(change)))
-            for change in changes
-        ):
-            return True
-        full = os.path.dirname(full)
-    return False
-
-
-def _overlaps(command: Command, later: Command) -> bool:
-    """Whether a later command can run before this one is done.
-
-    It can when this one is in a background job that the later one is outside of, or when both are
-    in one pipeline, in different stages. Commands in one job or stage run in order.
-    """
-    return bool(command.jobs - later.jobs) or any(
-        later.stages.get(pipeline, stage) != stage for pipeline, stage in command.stages.items()
-    )
 
 
 def _shared(path: str, folder: str, ids: list[str]) -> str | None:
@@ -416,41 +368,23 @@ def check(payload: Payload, root: str) -> str | None:
         return None
     names = _Names(text)
     ids, commands = _ids(payload), parse(text, names, temp_output=names.temp_output)
-    folder = payload.command_cwd or root
     moves = any(_MOVES & {*part.words} or part.words[:1] == ["."] for part in commands)
-    replacements = [_path_changes(command, folder, moves, names) for command in commands]
-    changes: list[str] = []
-    for index, command in enumerate(commands):
-        files = _files(command)
-        later = [
-            path
-            for at in range(index + 1, len(commands) if files else 0)
-            if _overlaps(command, commands[at])
-            for path in replacements[at]
-        ]
-        for path, plain in files:
+    for command in commands:
+        for path, plain in _files(command):
             # A relative path needs a folder that nothing in this command changes.
             settled = os.path.isabs(path) or plain and not moves
-            location = names.temp_location(path)
-            full = os.path.join(folder, location or path)
             made = _OWN.fullmatch(path)
-            safe_temp = location and made and (made["kind"] == "d" or not made["child"])
-            if (
-                not settled
-                or _UNCERTAIN_PATH.search(path)
-                or _may_change(full, changes + later)
-                or (_MADE in path and not safe_temp)
-            ):
+            own = made and (made["kind"] == "d" or not made["child"])
+            if not settled or _UNCERTAIN_PATH.search(path) or (_MADE in path and not own):
                 return (
                     "This check cannot be sure which file `gh` would publish, so it refuses the "
-                    "command. Run `gh` directly, not through `eval`, `env -S` or `bash -c`, and "
-                    f"write out the full path of the file and any number or option. Put quotes around "
-                    f"other variables. {_advice(ids)}"
+                    "command. Run `gh` directly, not through `sudo`, `xargs`, `eval` or `bash -c`, "
+                    "and write out the full path of the file and any number or option. Put quotes "
+                    f"around other variables. {_advice(ids)}"
                 )
-            if not safe_temp and (full := _shared(path, folder, ids)):
+            if not own and (full := _shared(path, payload.command_cwd or root, ids)):
                 return (
                     f"`gh` would publish the text of {full}, a file that other agent sessions on "
                     f"this machine can write too. {_advice(ids)}"
                 )
-        changes.extend(replacements[index])
     return None

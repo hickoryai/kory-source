@@ -500,8 +500,8 @@ sure which file it sends, even if that file is harmless. Write the path in one o
   result. `$TMPDIR` needs to be set, or be written `${TMPDIR:-/tmp}`.
 
 Any other variable, a wildcard, or a `gh` command with a text file inside `eval`, `env -S` or
-`bash -c` is refused. If a command such as `ln` or `mv` may replace a path component
-before or during publication, write and publish in separate tool calls.
+`bash -c`, or after `sudo`, `find` or `xargs`, is refused. The hooks do not read the options of a
+program that runs `gh`, so they can also refuse a command that only prints such words.
 
 In a command that can publish text (`gh pr` or `gh issue` with `create`, `edit`, `comment`,
 `review` or `merge`, and every `gh api`), an unknown value can also hide an option that names a
@@ -513,7 +513,8 @@ file. So write out the number, and put quotes around other variables:
   `gh api <path> -f title="$T"`.
 
 This checks a path, nothing more. It does not see `--body "$(cat /tmp/body.md)"`, a pipe
-into `gh`, a script that runs `gh`, or a path that only the shell knows.
+into `gh`, a script that runs `gh`, a path that only the shell knows, or a command such as `ln`
+or `mv` that replaces the file in the same tool call.
 
 ### Report at session start
 
