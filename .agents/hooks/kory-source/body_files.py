@@ -5,8 +5,8 @@ text of a pull request, an issue or a comment comes from a folder named after th
 from a file that ``mktemp`` makes in the same command, or from a checkout.
 
 This does not follow what a shell would do. It accepts the few plain ways to name such a file, and
-refuses a command where it cannot be sure of the file. It judges each path as it is before the
-command runs, so it does not see a command that replaces the file.
+refuses a command where it cannot be sure of the file. A path is judged as it is before the call
+runs, so a call that publishes a file and also holds a program that can replace one is refused.
 """
 
 from __future__ import annotations
@@ -59,6 +59,9 @@ _WRAPPERS |= {"setsid"}
 # These also change the user, the root folder or the arguments, so no file after them is certain.
 _CHANGERS = {"sudo", "doas", "find", "xargs", "parallel"}
 _TEXTS = {*SHELLS, "eval"}  # These run a text.
+# These can put another file, or a link to one, at a path.
+_REPLACERS = {"cp", "install", "link", "ln", "mv", "rename", "rsync"}
+_REPLACER = re.compile(rf"(?<![\w.-])(?:{'|'.join(sorted(_REPLACERS))})(?![\w.-])")
 _ENV_TEXT = re.compile(r"-[a-zA-Z0]*S|--s[a-z-]*=?")
 # With arguments that are not certain, only these are known to publish no text.
 _OTHER_GROUPS = {
@@ -311,6 +314,14 @@ def _wrapped_files(command: Command, depth: int = 0) -> list[str]:
     return found + [UNCLEAR for part in parts if _wrapped_files(part, depth + 1)][:1]
 
 
+def _replaces(command: Command) -> bool:
+    """Whether a command names a program that can replace a file. Which file does not matter."""
+    name = os.path.basename("".join(command.words[:1]))
+    if name in _WRAPPERS | _CHANGERS | _TEXTS | {"git"}:  # Any word can be the program, or a text.
+        return bool(_REPLACER.search("\n".join([*command.words, command.stdin])))
+    return name in _REPLACERS
+
+
 def _sent(command: Command, files: list[str]) -> list[str]:
     """The files, with the one that standard input reads in place of ``-``."""
     if command.source and not command.input:  # A pipe or a text. This check does not follow it.
@@ -369,22 +380,28 @@ def check(payload: Payload, root: str) -> str | None:
     names = _Names(text)
     ids, commands = _ids(payload), parse(text, names, temp_output=names.temp_output)
     moves = any(_MOVES & {*part.words} or part.words[:1] == ["."] for part in commands)
-    for command in commands:
-        for path, plain in _files(command):
-            # A relative path needs a folder that nothing in this command changes.
-            settled = os.path.isabs(path) or plain and not moves
-            made = _OWN.fullmatch(path)
-            own = made and (made["kind"] == "d" or not made["child"])
-            if not settled or _UNCERTAIN_PATH.search(path) or (_MADE in path and not own):
-                return (
-                    "This check cannot be sure which file `gh` would publish, so it refuses the "
-                    "command. Run `gh` directly, not through `sudo`, `xargs`, `eval` or `bash -c`, "
-                    "and write out the full path of the file and any number or option. Put quotes "
-                    f"around other variables. {_advice(ids)}"
-                )
-            if not own and (full := _shared(path, payload.command_cwd or root, ids)):
-                return (
-                    f"`gh` would publish the text of {full}, a file that other agent sessions on "
-                    f"this machine can write too. {_advice(ids)}"
-                )
+    files = [file for command in commands for file in _files(command)]
+    if files and any(map(_replaces, commands)):
+        return (
+            "This check cannot be sure which file `gh` would publish, because the same command also "
+            "runs a program such as `cp`, `ln` or `mv`, which can replace that file. Run that "
+            f"program in a separate tool call. {_advice(ids)}"
+        )
+    for path, plain in files:
+        # A relative path needs a folder that nothing in this command changes.
+        settled = os.path.isabs(path) or plain and not moves
+        made = _OWN.fullmatch(path)
+        own = made and (made["kind"] == "d" or not made["child"])
+        if not settled or _UNCERTAIN_PATH.search(path) or (_MADE in path and not own):
+            return (
+                "This check cannot be sure which file `gh` would publish, so it refuses the "
+                "command. Run `gh` directly, not through `sudo`, `xargs`, `eval` or `bash -c`, "
+                "and write out the full path of the file and any number or option. Put quotes "
+                f"around other variables. {_advice(ids)}"
+            )
+        if not own and (full := _shared(path, payload.command_cwd or root, ids)):
+            return (
+                f"`gh` would publish the text of {full}, a file that other agent sessions on "
+                f"this machine can write too. {_advice(ids)}"
+            )
     return None

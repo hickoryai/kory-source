@@ -503,6 +503,10 @@ Any other variable, a wildcard, or a `gh` command with a text file inside `eval`
 `bash -c`, or after `sudo`, `find` or `xargs`, is refused. The hooks do not read the options of a
 program that runs `gh`, so they can also refuse a command that only prints such words.
 
+A command that publishes a text file and also runs `cp`, `install`, `link`, `ln`, `mv`, `rename` or
+`rsync` is refused, in any order and for any target, because that program can replace the file. Run
+it in a separate tool call.
+
 In a command that can publish text (`gh pr` or `gh issue` with `create`, `edit`, `comment`,
 `review` or `merge`, and every `gh api`), an unknown value can also hide an option that names a
 file. So write out the number, and put quotes around other variables:
@@ -513,8 +517,8 @@ file. So write out the number, and put quotes around other variables:
   `gh api <path> -f title="$T"`.
 
 This checks a path, nothing more. It does not see `--body "$(cat /tmp/body.md)"`, a pipe
-into `gh`, a script that runs `gh`, a path that only the shell knows, or a command such as `ln`
-or `mv` that replaces the file in the same tool call.
+into `gh`, a script that runs `gh`, a path that only the shell knows, or
+another program that replaces the file in the same tool call.
 
 ### Report at session start
 
