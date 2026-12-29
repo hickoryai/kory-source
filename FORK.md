@@ -1423,6 +1423,8 @@ A child of a linked ticket counts on that item.
 
 - `src/mira/registry/roadmap_tools.py`: `get_roadmap_decision_contexts`, a read
   that calls `roadmap_read.decision_contexts`, as the route does.
+- `src/mira/registry/roadmap_read.py`: `MAX_CONTEXT_TICKETS`, the most ticket ids
+  one call of the tool or the route may name.
 
 No upstream file changes.
 

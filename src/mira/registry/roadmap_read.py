@@ -28,7 +28,7 @@ from mira.registry import roadmap_signals as signals
 from mira.registry import roadmap_state as rs
 from mira.registry.access import AccessContext, current_policy
 from mira.registry.db import RegistryDB
-from mira.registry.model import NotFound
+from mira.registry.model import NotFound, RegistryError
 from mira.registry.repository_scope import disabled_repositories, record_visible
 from mira.registry.service import _work_status_sql
 from mira.registry.tables import work_key
@@ -1843,6 +1843,21 @@ def packet(
         "decisions": _decision_ids(view, tickets, access),
         **_edges(view, key),
     }
+
+
+# Ticket ids one read may name. The Kory Code question card asks in batches of 50.
+MAX_CONTEXT_TICKETS = 100
+
+
+def check_context_tickets(tickets: list[str]) -> None:
+    """Refuse more than ``MAX_CONTEXT_TICKETS`` ids, repeats counted.
+
+    Call it before a ``View`` is built, so a refused list reads nothing.
+    """
+    if len(tickets) > MAX_CONTEXT_TICKETS:
+        raise RegistryError(
+            f"ask for at most {MAX_CONTEXT_TICKETS} tickets in one call; you sent {len(tickets)}"
+        )
 
 
 def decision_contexts(view: View, tickets: list[str], access: AccessContext) -> dict[str, dict]:
