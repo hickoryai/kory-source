@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 from collections import deque
+from collections.abc import Callable
 from copy import copy
 from typing import NamedTuple
 
@@ -106,6 +107,7 @@ class Command:
         self.pipe: object | None = None
         self.opened: dict[str, str] = {}  # Its descriptors that read, each with its file.
         self.input = ""  # The file that its standard input reads, if any.
+        self.inputs: list[str] = []  # Each redirect that can change what it reads, as written.
         self.fed: Command | None = None  # Holds the input redirect of its group.
         self.onto: Command | None = None  # Holds the output redirects of its group.
         self.conditional: list[_Conditional] = []
@@ -154,8 +156,14 @@ class _ShellPart(NamedTuple):
 
 
 class _Reader:
-    def __init__(self, text: str, names: dict[str, str]):
+    def __init__(
+        self,
+        text: str,
+        names: dict[str, str],
+        temp_output: Callable[[str, list[Command]], str] | None,
+    ):
         self.text, self.names, self.at = text, names, 0
+        self.temp_output = temp_output
         self.done: list[Command] = []
         self.now = Command()
         self.command_start = 0  # Includes substitutions parsed before the command ends.
@@ -408,7 +416,9 @@ class _Reader:
                 inner, self.at = text[start + 2 : stop - 1], stop
             if inner.split("2>")[0].strip() == _ROOT_COMMAND:
                 return self.names.get("ROOT/", UNKNOWN)
-            commands, group = parse(inner, self.names), self.enter()
+            commands = parse(inner, self.names, temp_output=self.temp_output)
+            made = self.temp_output(inner, commands) if self.temp_output else self.made(commands)
+            group = self.enter()
             for command in commands:
                 command.outer = command.outer if command.group else self.now.before
                 command.depth += self.now.depth
@@ -425,7 +435,7 @@ class _Reader:
                 ]
                 command.pipe = command.pipe or object()  # Its output becomes a word.
             self.done += commands
-            return self.made(commands)
+            return made
         found = re.compile(r"\$(?:\{(\w+)[^}]*\}|(\w+))").match(text, start)
         if not found:
             self.at += 1
@@ -480,7 +490,12 @@ class _Reader:
                         self.at += 1
                 self.at += 1
             elif char in "$`":
-                out.append(self.expand())
+                value = self.expand()
+                if (bare := self.names.get("BARE/")) and (
+                    value == UNKNOWN or re.search(r"[ \t\n*?\[]", value)
+                ):
+                    value += bare
+                out.append(value)
             else:
                 out.append(char)
                 self.at += 1
@@ -495,6 +510,9 @@ class _Reader:
         found = re.compile(r"&>>|&>|<<<|<<-|<<|<>|<&|>>|>\||>&|<|>").match(self.text, self.at)
         op = found.group() if found else ">"
         number, self.number = self.number, ""
+        if op.startswith("<") or number and not number.strip("0"):
+            named = "}" if self.text[max(self.at - 1, 0)] == "}" else ""  # As in ``{name}<file``.
+            self.now.inputs.append(named + number + op)
         self.at += len(op)
         self.blanks()
         target = self.word() if self.at < len(self.text) else ""
@@ -556,8 +574,13 @@ class _Reader:
         return self.done
 
 
-def parse(text: str, names: dict[str, str]) -> list[Command]:
-    return _Reader(text, names).read()
+def parse(
+    text: str,
+    names: dict[str, str],
+    *,
+    temp_output: Callable[[str, list[Command]], str] | None = None,
+) -> list[Command]:
+    return _Reader(text, names, temp_output).read()
 
 
 def _split_string(text: str) -> list[str]:

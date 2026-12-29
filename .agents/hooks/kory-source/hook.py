@@ -2,7 +2,8 @@
 """The one entry point of the shared Kory Source hooks: ``hook.py <event> [client]``.
 
 Every agent CLI runs this file from its own settings, with the event's JSON on
-stdin. ``guard`` always refuses a change to the installed files. By default ``text_checks``
+stdin. ``guard`` always refuses a change to the installed files, and
+``body_files`` a pull request text of another session. By default ``text_checks``
 refuses a plan or ticket only while its check has a finding, and a plan report without its
 true check result. An error in any of them lets the agent go on. Codex sends the same JSON as
 Claude Code, so its settings name it where the difference matters.
@@ -162,6 +163,11 @@ def run(event: str, data: dict, client: str = "") -> int:
 
         # Not behind the switch: it protects the hooks themselves.
         if reason := guard.check(payload, str(ROOT)):
+            return _deny(payload.client, reason)
+        import body_files
+
+        # Not behind the switch either: it is no decision check.
+        if reason := body_files.check(payload, str(ROOT)):
             return _deny(payload.client, reason)
         import scratch_copies
 

@@ -20,6 +20,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   or replace it there, and it takes effect without a redeploy. It is stored encrypted, like
   the Jev key (migration 054), and never shown. `KORY_SOURCE_TICKET_GITHUB_TOKEN` is used
   while no token is saved. See `docs/ticket-dispatch.md`.
+- **Agents can read where a ticket sits on a roadmap.** `get_roadmap_decision_contexts`
+  takes a roadmap and ticket ids and returns what the route
+  `GET /api/registry/roadmaps/{key}/decision-contexts` returns, under the same access
+  rule.
 - **Changes to another author's area are asked about first.** When an agent saves a
   repository or organization decision in an area that its person did not build,
   `put_decision` stores nothing. The agent compares the text with the area's
@@ -109,11 +113,19 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   totals. Dates and contribution days follow the viewer's time zone. PostgreSQL
   now stores contribution times with double precision to preserve day boundaries.
 
+- **Decisions changed in bulk are counted faster in wide searches.** On Postgres, each
+  search made the database compare every word of every decision changed since the copy was
+  made with every query word. Now it reads those words in two reads at the same time and
+  compares them itself. Answers do not change.
 - **Child tickets count on their parent's Roadmap item.** A ticket filed under
   an item's ticket, at any depth, counts on that item unless it has its own link
   to an item. The work packet shows done and open counts, names the parent of
   each inherited ticket and marks those created after the link was made
   (migration 047). See `docs/roadmap.md`.
+- **Agent sessions no longer publish each other's pull request text.** The shared hooks
+  refuse a `gh` body file at a path that other sessions can write, such as
+  `/tmp/body.md`, and name a folder that belongs to the session. The shared skills use
+  that folder. See `docs/shared-tooling.md`.
 - **The review worker hands assigned tickets to the relay.** With `KORY_CODE_ROOT`
   set, it asks the relay on its machine every 20 seconds to take the tickets
   assigned to that workstation. The relay claims and starts them. A slow ticket

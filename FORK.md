@@ -1382,6 +1382,7 @@ unreviewed.
   the copy, its change log and the process that builds it.
 - `migrations.py` creates the PostgreSQL part. `search_words.py` asks for the matches
   and prunes the log. `registry/__init__.py` starts and stops the copy.
+- A search reads the words of changed decisions once, half of them aside (HAI-16807).
 - The copy also gives the words of the best matches (HAI-16782). `search_words.py` reads
   only titles and plain texts for them. The words of changed matches after the first 500
   are a side read (HAI-16804).
@@ -1416,6 +1417,13 @@ A child of a linked ticket counts on that item.
   `migrations/047_roadmap_link_time.sql` (new):
   `roadmap_work_links.linked_at`.
 - `roadmap_read.py`, `roadmap_import.py` and the work packet page call or show it.
+
+## Roadmap context of tickets, as an agent tool (HAI-16818)
+
+- `src/mira/registry/roadmap_tools.py`: `get_roadmap_decision_contexts`, a read
+  that calls `roadmap_read.decision_contexts`, as the route does.
+
+No upstream file changes.
 
 ## Roadmap proof and values (HAI-16535)
 
