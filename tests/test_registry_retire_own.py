@@ -354,3 +354,34 @@ def test_a_page_of_another_origin_cannot_retire_with_the_owners_session(reg, sen
     assert [status(reg, old), status(reg, new)] == ["superseded", "recorded"]
     assert http.post(url, json={}).status_code == 200
     assert [status(reg, old), status(reg, new)] == ["recorded", "retired"]
+
+
+# ── a person's retirement stands ───────────────────────────────────
+
+
+@pytest.mark.parametrize("person", [True, False], ids=["a person", "the source"])
+@pytest.mark.parametrize("job", ["import", "passage"])
+def test_a_source_brings_back_only_what_it_retired(reg, job, person):
+    """Also when the person's reason is the word the job itself uses."""
+    reason = "source_deleted" if job == "import" else "source_retired"
+
+    def imported(version: int, **fields) -> None:
+        item = {"source_id": "d1", "source_version": version, "kind": "decision"}
+        reg.import_items("git", [item | {"title": "Ship weekly"} | fields], OWNERS_AGENT)
+
+    imported(1)
+    made = reg.by_source("git", "d1")["id"]
+    if person:
+        reader = AccessContext(principal="reader", legacy_sources=frozenset({"git"}))
+        reg.retire(made, ADMIN, rp.page_admin(reader), reason=reason)
+    elif job == "import":
+        imported(2, status="retired", status_reason=reason)
+    else:
+        reg._settle_passages("git", {made}, set())
+    assert (status(reg, made), reg.get(made)["status_reason"]) == ("retired", reason)
+    if job == "import":
+        imported(3, status="recorded")
+    else:
+        reg._settle_passages("git", {made}, {made})
+    assert status(reg, made) == ("retired" if person else "recorded")
+    assert reg.get(made)["status_reason"] == (reason if person else "")

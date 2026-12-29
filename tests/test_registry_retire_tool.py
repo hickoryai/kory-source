@@ -32,6 +32,7 @@ from tests.test_owner_words_approval import (
     owner_messages,
     signed_quote,
 )
+from tests.test_registry_retire_own import client
 
 OWNERS_AGENT = Actor("agent", "agent-session-1", "model-x", owner=OWNER)
 OTHER = Actor("human", "user-0002", owner="other@example.test")
@@ -172,10 +173,16 @@ async def test_a_reason_without_the_persons_words_is_not_stored(reg):
     assert oid in json.dumps(seen) and WORDS not in json.dumps(seen)
 
 
-async def test_the_expiry_recovery_leaves_a_persons_retirement(reg):
+@pytest.mark.parametrize("path", ["agent", "page"])
+async def test_the_expiry_recovery_leaves_a_persons_retirement(reg, path):
     """The reason may be the word the former expiry used. It is stored as given."""
     oid = await decision(reg, "Retry three times", "b1", OWNER_ACTOR)
-    out = await owner_call("retire_decision", {"id": oid, "reason": "expired"})
-    assert (out["status"], out["status_reason"]) == ("retired", "expired")
-    assert reg.recover_expired() == {"recorded": 0, "superseded": 0, "by_source": {}}
-    assert reg.get(oid)["status"] == "retired"
+    if path == "agent":
+        await owner_call("retire_decision", {"id": oid, "reason": "expired"})
+    else:
+        page = client(Actor("human", OWNER))
+        sent = page.post(f"/api/registry/objects/{oid}/retire", json={"reason": "expired"})
+        assert sent.status_code == 200, sent.text
+    reg.recover_expired()
+    stored = reg.get(oid)
+    assert (stored["status"], stored["status_reason"]) == ("retired", "expired")

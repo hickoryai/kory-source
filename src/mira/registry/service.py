@@ -4434,6 +4434,20 @@ class Registry:
         access = access or _access.DENIED
         return access.all_personal or not access.people.isdisjoint(self.decision_owners(obj))
 
+    def retired_by_person(self, object_id: str) -> bool:
+        """Whether a person retired this decision (``retire``), whatever reason they gave.
+
+        A job that brings back what a source or the registry itself retired asks
+        this first. The reason alone does not say who retired the decision.
+        """
+        return bool(
+            self.db.execute(
+                "SELECT 1 FROM registry_decision_versions "
+                "WHERE object_id = ? AND authority_reasons LIKE ? LIMIT 1",
+                (object_id, "%lifecycle event retired by human:%"),
+            )
+        )
+
     def _restore_replaced(self, object_id: str, actor: Actor) -> bool:
         """Make the decisions the just-retired ``object_id`` replaced apply again.
 
@@ -7538,6 +7552,7 @@ class Registry:
             stated_status == "recorded"
             and obj["status"] == "retired"
             and obj["status_reason"] in _SOURCE_RETIRE_REASONS
+            and not self.retired_by_person(obj["id"])
         ):
             # The source restored what it had withdrawn (an untrashed ticket).
             obj.update(status="recorded", status_reason="")
@@ -7924,7 +7939,9 @@ class Registry:
                     obj = self.get(listed["id"])
                     live = obj["status"] in LIVE_STATUSES
                     source_retired = (
-                        obj["status"] == "retired" and obj["status_reason"] == "source_retired"
+                        obj["status"] == "retired"
+                        and obj["status_reason"] == "source_retired"
+                        and not self.retired_by_person(obj["id"])
                     )
                     if object_id not in stated and live:
                         obj.update(status="retired", status_reason="source_retired")
