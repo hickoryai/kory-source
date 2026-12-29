@@ -74,7 +74,7 @@
                   "other",
                   "none"
                 ],
-                "description": "Required on an extrapolates row: what makes the addition a major change far beyond the request. none means it is a smaller addition, which is no finding."
+                "description": "Required on an extrapolates row: what makes the addition a major change far beyond the request. none means it is a smaller addition, which prints nothing on such a row."
               },
               "earlier": {
                 "type": "object",

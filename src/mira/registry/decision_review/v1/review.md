@@ -86,14 +86,17 @@ that the request does not call for is major:
   large. Do not use this for a change that is only visible, useful or
   unrequested.
 
-A smaller addition is no finding, even when nobody asked for it and a person
-can see it. Submit no row for it. Examples are a message, label, notice, layout
-or indicator, a limit, timeout, default, retry or fallback, handling of an edge
+A smaller addition never gets an `extrapolates` row, even when nobody asked for
+it and a person can see it. Examples are a message, label, notice, layout or
+indicator, a limit, timeout, default, retry or fallback, handling of an edge
 case or error, a check or guard inside an existing tool, a setting, a log line,
 a test, a refactor, and a change to written guidance. Many small additions
-together do not make a major one. Do not report a smaller addition as a
-contradiction because a decision does not mention it. A contradiction needs a
-decision that the diff goes against.
+together do not make a major one.
+
+Size matters only for `extrapolates`. Check every change against the live
+decisions, however small it is. A small default, setting or message that goes
+against one is `contradicted-without-approval`, with its `screening`. That a
+decision does not mention an addition is not a contradiction.
 
 This size rule wins over a broader definition of new behavior in a repository
 document. These changes are rare, and most pull requests have none.

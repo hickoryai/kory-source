@@ -2368,6 +2368,17 @@ def test_a_smaller_addition_hides_no_other_finding(checks_on: None) -> None:
     assert MAJOR["service"] in comments[1].body
 
 
+@pytest.mark.parametrize("switch", ["on", "off"])
+def test_a_small_change_against_a_standing_rule_is_a_blocker(
+    switch: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", switch)
+    small = _unrequested("Viewers can open reports by default.", major_change="none")
+    conflict = _row("Viewers can open reports by default.", DECISION) | {"major_change": "none"}
+    [comment] = required_comments(_review(small, conflict))
+    assert comment.severity == Severity.BLOCKER and comment.decision_id == DECISION
+
+
 @pytest.mark.parametrize("stated", [True, False])
 def test_a_smaller_addition_never_voids_the_check(stated: bool) -> None:
     small = _unrequested(SMALLER[0], major_change="none")
@@ -2390,7 +2401,6 @@ def test_every_kind_the_reviewer_can_name_is_explained_to_it() -> None:
     assert kinds == [*MAJOR, "none"]
     for kind in MAJOR:
         assert f"\n- `{kind}`: " in instructions
-    assert "A smaller addition is no finding" in instructions
     # The shared review mode names the same kinds, by the same tests.
     skill = Path(".claude/skills/investigate")
     shared = (skill / "references/review-verdicts.md").read_text(encoding="utf-8")
@@ -2401,6 +2411,10 @@ def test_every_kind_the_reviewer_can_name_is_explained_to_it() -> None:
             assert f"- `{kind}`: " in text
         assert "a new power for an existing one" in text
         assert "conversion of stored data that cannot be undone" in text
+        # Size settles only this verdict. A small change can still go against a decision.
+        assert "never gets an `extrapolates` row" in text
+        assert "Check every change against the live decisions, however small it is" in text
+        assert "no row" not in text
 
 
 @pytest.mark.parametrize("steps", [LARGE, SMALL, {**ACCESS_RULE, "standing_rule": False}, None])

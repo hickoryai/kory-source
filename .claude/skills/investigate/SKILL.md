@@ -101,7 +101,7 @@ When an agent record, a record by an unknown author, or the frozen diff narrows,
 
 The frozen diff can narrow, widen, or reverse a human decision. That is the same unresolved contradiction when no human decision resolves it. An agent record is not required. The diff clause is the later clause.
 
-An extrapolation is a [major change](references/review-verdicts.md#major-changes) the frozen diff or an agent record introduces that no human decision asked for or approved. Read that first. A smaller addition gets no row.
+An extrapolation is a [major change](references/review-verdicts.md#major-changes) the frozen diff or an agent record introduces that no human decision asked for or approved. Read that first. A smaller addition gets no `extrapolates` row.
 
 An implementation detail that carries out an approved human decision is not an extrapolation.
 
