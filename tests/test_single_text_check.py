@@ -726,7 +726,7 @@ async def test_a_part_list_longer_than_a_reply_is_read_in_pages(tree, monkeypatc
     monkeypatch.setattr(text_checks, "_prompt_work", lambda *a: built.append(a) or build(*a))
     page = start(tree, bytes_left=room)
     count = page["prompt_parts"]
-    assert room({"open_work": build(count)}) < 0  # The whole list alone is over the limit.
+    assert room({"open_work": list(build(count))}) < 0  # The whole list alone is over the limit.
     assert len(page["open_work"]) < count - 1
     assert len(built) < 10  # Sizing a later part builds no list.
     built.clear()
@@ -782,3 +782,115 @@ async def test_a_check_finishes_when_its_citations_were_kept(tree):  # noqa: F81
     done = finish(tree, page)
     assert done["state"] == "succeeded" and done["decision_check"]["complete"]
     assert tree.db.execute(kept_at) == before  # A recalled answer keeps its own time.
+
+
+def reply_room(limit):
+    from starlette.responses import JSONResponse
+
+    from mira.registry.mcp import _tool_success
+
+    return lambda page: limit - len(JSONResponse(_tool_success(1, page)).body)
+
+
+def stored(tree, page):  # noqa: F811
+    [(encoded,)] = tree.db.execute(
+        "SELECT payload FROM registry_text_checks WHERE id = ?", (page["id"],)
+    )
+    return json.loads(encoded)
+
+
+async def test_reading_the_parts_never_builds_the_prompt_again(tree, monkeypatch):  # noqa: F811
+    room = reply_room(16_000)
+    asked = await long_history(tree)
+    page = start(tree, bytes_left=room)
+    payload = stored(tree, page)
+    expected = text_checks._single_text(payload)
+    built = []
+    build = text_checks._single_text
+    monkeypatch.setattr(text_checks, "_single_text", lambda p: built.append(1) or build(p))
+    prompt = assembled(tree, page, bytes_left=room)
+    first = text_checks.work(tree, {"job_id": page["id"]}, AGENT, FRESH, READS, bytes_left=room)
+    assert not built
+    assert prompt == expected == "".join(payload["prompt_slices"])
+    assert len(payload["prompt_slices"]) == page["prompt_parts"] > 16
+    assert first["pending_work"] == page["pending_work"]
+    assert first["open_work"] == page["open_work"]
+    # The finished job keeps no copy of the submitted text.
+    beyond = addition(TEXT, "as a first step", source=asked)
+    assert finish(tree, page, additions=[beyond], prompt=prompt)["state"] == "succeeded"
+    assert stored(tree, page).keys() == {"single", "result", "coverage"}
+
+
+async def test_a_job_stored_with_only_its_cuts_reads_the_same_parts(tree):  # noqa: F811
+    room = reply_room(16_000)
+    asked = await long_history(tree, 60)
+    page = start(tree, bytes_left=room)
+    assert page["prompt_parts"] > 3
+    expected = assembled(tree, page, bytes_left=room)
+    payload = stored(tree, page)
+    del payload["prompt_slices"]
+    tree.db.execute(
+        "UPDATE registry_text_checks SET payload = ? WHERE id = ?",
+        (json.dumps(payload), page["id"]),
+    )
+    again = text_checks.work(tree, {"job_id": page["id"]}, AGENT, FRESH, READS, bytes_left=room)
+    assert again["pending_work"] == page["pending_work"]
+    assert assembled(tree, again, bytes_left=room) == expected
+    beyond = addition(TEXT, "as a first step", source=asked)
+    done = finish(tree, again, additions=[beyond], prompt=expected)
+    assert done["decision_check"]["complete"]
+
+
+async def test_a_job_stored_before_prompts_had_parts_is_read_whole(tree):  # noqa: F811
+    await record(tree, ticket=CHILD, body=RULE)
+    page = start(tree)
+    payload = stored(tree, page)
+    del payload["prompt_slices"], payload["prompt_cuts"]
+    tree.db.execute(
+        "UPDATE registry_text_checks SET payload = ? WHERE id = ?",
+        (json.dumps(payload), page["id"]),
+    )
+    again = text_checks.work(tree, {"job_id": page["id"]}, AGENT, FRESH, READS)
+    assert again["pending_work"] == page["pending_work"]
+    assert again["open_work"] == []
+
+
+async def test_a_page_of_the_part_list_builds_only_its_own_ids(tree, monkeypatch):  # noqa: F811
+    room = reply_room(6_000)
+    await record(tree, ticket=EPIC, body="Report the backups.")
+    last = await record(tree, ticket=EPIC, body="placeholder")
+    tree.db.execute(
+        "UPDATE registry_decisions SET body = ?, decided_at = 1 WHERE id = ?",
+        ("Retain every worksheet. " * 32_000, last),
+    )
+    page = start(tree, bytes_left=room)
+    taken = []
+    build = text_checks._prompt_work
+
+    def counted(*args):
+        for work_id in build(*args):
+            taken.append(work_id)
+            yield work_id
+
+    monkeypatch.setattr(text_checks, "_prompt_work", counted)
+    first = text_checks.work(tree, {"job_id": page["id"]}, AGENT, FRESH, READS, bytes_left=room)
+    # One more ID than the page lists shows that the list goes on.
+    assert taken[:-1] == first["open_work"] == page["open_work"]
+    listed, pages, after = [], 0, ""
+    while after is not None:
+        taken.clear()
+        listing = text_checks.work(
+            tree,
+            {"job_id": page["id"], "answers": [{"after": after}]},
+            AGENT,
+            FRESH,
+            READS,
+            bytes_left=room,
+        )
+        after = listing.get("open_work_after")
+        assert taken[: len(listing["open_work"])] == listing["open_work"]
+        assert len(taken) == len(listing["open_work"]) + (after is not None)
+        listed += listing["open_work"]
+        pages += 1
+    assert pages > 1
+    assert listed == [f"wrk_0_{part:x}" for part in range(1, page["prompt_parts"])]

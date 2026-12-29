@@ -1412,7 +1412,7 @@ def _pack_single(
         citation_omitted=len(sentences),
     )
 
-    listing = {"open_work": _prompt_work(_PROMPT_PARTS)}
+    listing = {"open_work": list(_prompt_work(_PROMPT_PARTS))}
 
     def measured(prompt: str) -> tuple[int, ...]:
         page = _prompt_reply(
@@ -1516,9 +1516,12 @@ def _pack_single(
     return _issue_prompt(job_id, payload, bytes_left, revision)
 
 
-def _prompt_work(count: int, first: int = 1) -> list[str]:
-    """The IDs of the parts from ``first`` on. The first part, 0, has the answer's own ID."""
-    return [f"wrk_0_{part:x}" for part in range(first, count)]
+def _prompt_work(count: int, first: int = 1) -> Iterator[str]:
+    """The IDs of the parts from ``first`` on. The first part, 0, has the answer's own ID.
+
+    Each ID is built when it is taken, so a page of a long list builds only its own.
+    """
+    return (f"wrk_0_{part:x}" for part in range(first, count))
 
 
 def _prompt_part(work_id: str, count: int) -> int:
@@ -1545,7 +1548,7 @@ def _prompt_listing(job_id, payload, bytes_left, revision, count) -> dict:
     The room for them does not depend on ``count``, so fewer parts never take more of it.
     """
     if count <= _PROMPT_PARTS:
-        return {"open_work": _prompt_work(count)}
+        return {"open_work": list(_prompt_work(count))}
     most = {"open_work": [], "open_work_after": ""}
     page = _prompt_reply(job_id, payload, "", revision, part=0, count=10**6, listing=most)
 
@@ -1590,11 +1593,15 @@ def _issue_prompt(job_id, payload, bytes_left, revision) -> dict | None:
     count = _PROMPT_PARTS
     while (cuts := _prompt_cuts(job_id, payload, prompt, bytes_left, revision, count)) is not None:
         if len(cuts) <= count:
+            # A server of an earlier release reads only the cuts.
             payload["prompt_cuts"] = cuts
+            starts = [0, *cuts[:-1]]
+            slices = [prompt[start:end] for start, end in zip(starts, cuts, strict=True)]
+            payload["prompt_slices"] = slices
             count = len(cuts)
             listing = _prompt_listing(job_id, payload, bytes_left, revision, count)
             return _prompt_reply(
-                job_id, payload, prompt[: cuts[0]], revision, part=0, count=count, listing=listing
+                job_id, payload, slices[0], revision, part=0, count=count, listing=listing
             )
         if not _request_history(payload):
             break
@@ -1642,15 +1649,19 @@ def _prompt_cuts(job_id, payload, prompt, bytes_left, revision, count) -> list[i
 
 
 def _single_page(job_id, payload, bytes_left, revision, part=0) -> dict:
-    prompt = _single_text(payload)
-    cuts = payload.get("prompt_cuts", [len(prompt)])
-    start = cuts[part - 1] if part else 0
-    count = len(cuts)
+    if "prompt_slices" in payload:
+        count = len(payload["prompt_slices"])
+        prompt = payload["prompt_slices"][part]
+    else:  # Only a job that an earlier release stored.
+        whole = _single_text(payload)
+        cuts = payload.get("prompt_cuts", [len(whole)])
+        count = len(cuts)
+        prompt = whole[cuts[part - 1] if part else 0 : cuts[part]]
     listing = None if part else _prompt_listing(job_id, payload, bytes_left, revision, count)
     page = _prompt_reply(
         job_id,
         payload,
-        prompt[start : cuts[part]],
+        prompt,
         revision,
         part=part,
         count=count,
@@ -2304,18 +2315,21 @@ def _covered_page(
     return {**page, **field}
 
 
-def _list_work(work_ids: list[str], page: dict, room: Callable[[dict], int], least: int) -> dict:
+def _list_work(
+    work_ids: Iterable[str], page: dict, room: Callable[[dict], int], least: int
+) -> dict:
     """``open_work``: the ids that fit beside ``page``, and which one to go on after, if any.
 
     The first is always listed, because without an id nobody could ask for the rest.
     """
     listed: list[str] = []
+    cut = False
     for work_id in work_ids:
         more = {"open_work": [*listed, work_id], "open_work_after": work_id}
         if listed and room({**page, **more}) < least:
+            cut = True
             break
         listed.append(work_id)
-    cut = len(listed) < len(work_ids)
     return {"open_work": listed, **({"open_work_after": listed[-1]} if cut else {})}
 
 
