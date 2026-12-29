@@ -34,7 +34,7 @@ def _gzip_accepted(header: str) -> bool:
 def _sent(request: Request, payload: dict) -> Response:
     """``payload`` as JSON, compressed here: it is large, and a proxy may not compress it."""
     response = JSONResponse(payload, headers={"Vary": "Accept-Encoding"})
-    if not _gzip_accepted(request.headers.get("accept-encoding", "")):
+    if not _gzip_accepted(",".join(request.headers.getlist("accept-encoding"))):
         return response
     return Response(
         gzip.compress(bytes(response.body), compresslevel=5),

@@ -229,7 +229,7 @@ def test_a_link_counts_only_on_the_job_of_the_work_item_it_comes_from(reg):
     linked = decide(reg, {"title": "Linked only", "scope": "org", "body": "a"})
     reg.link_work("lib-6", linked["id"], "records", PERSON)
     out = read(reg)
-    assert out["decisions"] == {"LIB-6": [linked["id"]]}
+    assert out["decisions"] == {"lib-6": [linked["id"]]}
     jobs = by_key(out["maps"][0]["jobs"], "id")
     assert (jobs["acme/j2"]["decisions"], jobs["acme/j3"]["decisions"]) == (1, 0)
 
@@ -244,9 +244,13 @@ def test_a_left_out_work_item_sends_no_decision_under_a_shared_key(reg):
     linked = decide(reg, {"title": "Linked only", "scope": "org", "body": "a"})
     reg.link_work("lib-6", linked["id"], "records", PERSON)
     out = read(reg)
-    assert "LIB-6" in by_key(out["tickets"]) and "LIB-6" not in out["decisions"]
+    [shown] = [r for r in out["tickets"] if r["key"] == "LIB-6"]
+    assert shown["id"] == "w-6" and out["decisions"] == {}
     assert by_key(out["maps"][0]["jobs"], "id")["acme/j2"]["decisions"] == 1
-    assert read(reg, "all")["decisions"]["LIB-6"] == [linked["id"]]
+    every = read(reg, "all")
+    assert sorted(r["id"] for r in every["tickets"] if r["key"] == "LIB-6") == ["lib-6", "w-6"]
+    assert every["decisions"] == {"lib-6": [linked["id"]]}
+    assert [r for r in every["tickets"] if r["key"] != "LIB-6" and "id" in r] == []
 
 
 def test_an_old_finished_epic_keeps_its_place_and_is_not_counted_as_left_out(reg):
@@ -367,3 +371,13 @@ def test_the_route_compresses_its_answer_for_a_client_that_accepts_it(reg):
         plain = web.get(url, headers={"accept-encoding": header})
         assert "content-encoding" not in plain.headers
         assert plain.json() == packed.json()
+
+
+def test_the_route_reads_every_accept_encoding_line(reg):
+    world(reg)
+    web = client(reg)
+    url = "/api/registry/plan/graph"
+    lines = [("accept-encoding", "*;q=1"), ("accept-encoding", "gzip;q=0")]
+    assert "content-encoding" not in web.get(url, headers=lines).headers
+    lines = [("accept-encoding", "br"), ("accept-encoding", "gzip")]
+    assert web.get(url, headers=lines).headers["content-encoding"] == "gzip"

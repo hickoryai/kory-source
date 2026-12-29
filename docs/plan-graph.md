@@ -38,11 +38,15 @@ Empty fields are left out of rows. A job is named `map/job`, an item
 
 | Part | Fields |
 |---|---|
-| `tickets` | `key`, `title`, `state`, `parent`, `jobs`, `items`, `moved` (epoch seconds), `age` (days), `pr` (`url`, `state`) |
-| `epics` | Tickets with children: `key`, `title`, `state`, `parent`, `jobs`, `items`, `left_out` |
+| `tickets` | `key`, `id`, `title`, `state`, `parent`, `jobs`, `items`, `moved` (epoch seconds), `age` (days), `pr` (`url`, `state`) |
+| `epics` | Tickets with children: `key`, `id`, `title`, `state`, `parent`, `jobs`, `items`, `left_out` |
 | `maps` | `key`, `name`, `processes` (`id`, `title`, `group`, `left_out`), `jobs` (`id`, `process`, `activity`, `title`, `decisions`, `left_out`) |
 | `roadmaps` | `key`, `name`, `initiatives` (`key`, `name`, `parent`, `track`, `target`, `jobs`, `left_out`), `items` (`key`, `initiative`, `title`, `kind`, `state`, `word`, `late_days`, `date`, `milestone`, `jobs`, `left_out`) |
-| `decisions` | Ticket key to the ids of its live decisions, newest first, for the tickets and epics sent |
+| `decisions` | A row's `id`, else its `key`, to the ids of its live decisions, newest first, for the tickets and epics sent |
+
+Two work items can have the same ticket key. Their rows then also carry `id`, the
+stored work id. A row is identified by `id` when it has one and by `key`
+otherwise; `parent` and `decisions` use that identity.
 
 A job's `decisions` counts those of all its placed tickets, left out ones too.
 Decisions are ids only: read their wording from the Decisions or Work routes.

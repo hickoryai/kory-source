@@ -13,6 +13,7 @@ no known last move is sent. Empty fields are left out of rows.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterable
 from functools import cache
 
@@ -160,15 +161,20 @@ def _decisions(
     return found
 
 
+def _name_rows(tickets: dict[str, dict]) -> None:
+    """Give each ticket the ``ref`` its rows are told apart by: its key, or its work
+    id when another readable work item has the same key."""
+    seen = Counter(t["key"].upper() for t in tickets.values())
+    for work, t in tickets.items():
+        t["ref"] = work if seen[t["key"].upper()] > 1 else t["key"]
+
+
 def _by_ticket(
     decisions: dict[str, dict[str, float]], tickets: dict[str, dict], sent: Iterable[str]
 ) -> dict[str, list[str]]:
-    """Ticket key -> the decisions of its work items that are sent, newest first."""
-    merged: dict[str, dict[str, float]] = {}
-    for work in sent:
-        if work in decisions:
-            merged.setdefault(tickets[work]["key"], {}).update(decisions[work])
-    return {key: sorted(ids, key=lambda i: (-ids[i], i)) for key, ids in sorted(merged.items())}
+    """Row ``ref`` -> the decisions of each work item that is sent, newest first."""
+    held = {tickets[work]["ref"]: decisions[work] for work in sent if work in decisions}
+    return {ref: sorted(ids, key=lambda i: (-ids[i], i)) for ref, ids in sorted(held.items())}
 
 
 def _pulls(db: RegistryDB, access: AccessContext, tickets: dict[str, dict]) -> dict[str, dict]:
@@ -364,6 +370,7 @@ def graph(
     """The whole graph as ``viewer`` may read it. Run it in one snapshot transaction."""
     days = WINDOWS[window]
     tickets = _tickets(db, access)
+    _name_rows(tickets)
     since = None if days is None else now - days * _DAY
     old = {
         work
@@ -397,9 +404,13 @@ def graph(
     ]
     titles = {r["id"]: r["title"] for r in wording.present(db, titled, viewer)}
 
+    def named(work: str) -> dict:
+        t = tickets[work]
+        return {"key": t["key"]} | ({"id": t["ref"]} if t["ref"] != t["key"] else {})
+
     def where(work: str) -> dict:
         return {
-            "parent": tickets[parents[work]]["key"] if work in parents else "",
+            "parent": tickets[parents[work]]["ref"] if work in parents else "",
             "jobs": jobs_of.get(work),
             "items": items_of.get(work),
         }
@@ -410,7 +421,7 @@ def graph(
         rows.append(
             _filled(
                 {
-                    "key": t["key"],
+                    **named(work),
                     "title": titles[work],
                     "state": t["state"],
                     **where(work),
@@ -426,7 +437,7 @@ def graph(
         "tickets": rows,
         "epics": [
             {
-                "key": tickets[w]["key"],
+                **named(w),
                 "title": titles[w],
                 "state": tickets[w]["state"],
                 **_filled(where(w)),
