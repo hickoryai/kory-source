@@ -23,7 +23,7 @@ from bisect import bisect_left
 from collections.abc import Iterator
 from pathlib import Path
 
-from payload import Payload
+from payload import WRAPPERS, Payload
 from shell_commands import operations, parse, scripts
 
 try:
@@ -40,8 +40,6 @@ _INDEXES = ("MEMORY.md", "hub-*.md")
 # Any server can offer a tool of this name, so the name must say that it is Kory's.
 KORY = r"(?:claude_ai_)?kory(?:[-_]source)?"
 _SAVE_TOOL = re.compile(rf"(?:mcp__?)?{KORY}__?put_decision", re.I)
-# Only these client tools pass a call on to the server and tool that their input names.
-WRAPPERS = {"call_mcp_tool", "use_tool"}
 _RECORD_ID = re.compile(r'"id"\s*:\s*"(?:dec|reg)_[0-9a-f]+"')
 _NAMED = re.compile(r"Memory file:[ \t]*(\S[^\n]*?\.(?:md|txt|json))\b")
 

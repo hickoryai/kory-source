@@ -9,6 +9,7 @@ programs. The Grok, agy and kory CLI ones follow the shapes in test_shared_tooli
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -2598,34 +2599,79 @@ def test_a_reply_from_before_the_answer_of_a_recheck_is_no_later_finding(claude)
     assert claude.denied(claude.offer()) is None
 
 
+def started(agent: Agent, call: str, text: str = PLAN, wrapped: bool = False) -> dict:
+    """The call of a check that has no reply yet."""
+    given = {"text": text, "session": "s", "kind": "plan", "ticket": "ENG-1"}
+    tool = agent._server_tool("check_text_decisions", given)
+    if wrapped:
+        named = {"tool_name": "kory__check_text_decisions", "tool_input": given}
+        tool = agent._tool("use_tool", named)
+    tool |= {"tool_use_id": call}
+    assert agent.denied(tool) is None
+    return tool
+
+
+def done(job: str, check: dict, basis: dict) -> dict:
+    page = {"next_result_offset": None, "basis": basis}
+    return {"id": job, "state": "succeeded", "decision_check": check} | page
+
+
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("between", [0, 70])
 def test_a_late_reply_of_an_older_check_does_not_replace_a_newer_one(claude, wrapped, between):
-    def start(call: str, text: str = PLAN) -> dict:
-        given = {"text": text, "session": "s", "kind": "plan", "ticket": "ENG-1"}
-        tool = claude._server_tool("check_text_decisions", given)
-        if wrapped:
-            named = {"tool_name": "kory__check_text_decisions", "tool_input": given}
-            tool = claude._tool("use_tool", named)
-        tool |= {"tool_use_id": call}
-        assert claude.denied(tool) is None
-        return tool
-
-    def done(job: str, check: dict, basis: dict) -> dict:
-        page = {"next_result_offset": None, "basis": basis}
-        return {"id": job, "state": "succeeded", "decision_check": check} | page
-
-    older = start("toolu_1")
+    older = started(claude, "toolu_1", wrapped=wrapped)
     for number in range(between):  # Calls that have no reply yet.
-        start(f"toolu_other_{number}", f"# Other {number}")
-    newer = start("toolu_2")
+        started(claude, f"toolu_other_{number}", f"# Other {number}", wrapped)
+    newer = started(claude, "toolu_2", wrapped=wrapped)
     claude._finish(newer, done(NEWER, FOUND, KNOWN))
     claude._finish(older, done(JOB, checked(), CLEARED))
     claude.finish(checked(), JOB, basis=CLEARED)
     assert "found a problem" in claude.denied(claude.offer())
     # A check that starts after both can clear the text.
-    claude._finish(start("toolu_3"), done("txt_" + "d" * 32, checked(), CLEARED))
+    third = started(claude, "toolu_3", wrapped=wrapped)
+    claude._finish(third, done("txt_" + "d" * 32, checked(), CLEARED))
     assert claude.denied(claude.offer()) is None
+
+
+def test_checks_that_an_earlier_hook_numbered_keep_their_order(claude):
+    first, second = (started(claude, f"toolu_{number}") for number in (1, 2))
+    [file] = [
+        file
+        for file in Path(claude.home, ".local").rglob("*.json")
+        if "starts" in json.loads(file.read_text())
+    ]
+    state = json.loads(file.read_text())
+    assert [number for number, _ in state["starts"].values()] == [1, 2]
+    state["starts"] = {"toolu_1": 1, "toolu_2": 2}  # Without a time, as that hook kept them.
+    file.write_text(json.dumps(state))
+    claude._finish(second, done(JOB, FOUND, KNOWN))  # Before any new check starts.
+    assert "found a problem" in claude.denied(claude.offer())
+    newer = started(claude, "toolu_3")
+    [[number, _], _] = json.loads(file.read_text())["starts"].values()
+    assert number == 1
+    claude._finish(newer, done(NEWER, FOUND, KNOWN))
+    claude._finish(first, done("txt_" + "d" * 32, checked(), CLEARED))
+    assert "found a problem" in claude.denied(claude.offer())
+
+
+def test_only_the_names_of_a_call_say_that_it_is_a_check(monkeypatch):
+    file = Path(__file__).parents[1] / HOOK
+    monkeypatch.syspath_prepend(str(file.parent))
+    spec = importlib.util.spec_from_file_location("kory_source_hook", file)
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    from payload import Payload
+
+    def names(tool: str, **given) -> bool:
+        return hook._names_check(Payload({"tool_name": tool, "tool_input": given}))
+
+    unreadable = object()  # Turning the whole input into text would fail.
+    check = "kory__check_text_decisions"
+    assert not names("apply_patch", command=unreadable)
+    assert not names("Bash", name=check, command=unreadable)
+    assert not names("use_tool", tool_name="kory__put_decision", tool_input=unreadable)
+    assert names("use_tool", toolName=check, tool_input=unreadable)
+    assert names("mcp__kory__check_text_decisions", text=unreadable)
 
 
 def test_the_log_tells_two_tickets_with_one_title_apart(claude):

@@ -33,8 +33,8 @@ from posixpath import normpath
 from typing import NamedTuple
 from urllib.parse import unquote
 
-from payload import Payload
-from saved_rules import KORY, WRAPPERS, _open, _state_folder, log
+from payload import WRAPPERS, Payload
+from saved_rules import KORY, _open, _state_folder, log
 from shell_commands import SHELLS, UNKNOWN, Run, Unreadable, runs, scripts
 
 _CHECK = "check_text_decisions|complete_text_decision_check"
@@ -538,10 +538,11 @@ def before_tool(payload: Payload) -> None:
             session["started"] = session.get("started", 0) + 1
             now = time.time()
             # A call that was stopped has no reply. Its check is gone after this time.
+            # An earlier version of this hook kept the number without the time.
             starts = {
-                call: start
+                call: [start, now] if isinstance(start, int) else start
                 for call, start in session.get("starts", {}).items()
-                if now - start[1] < _PROMPT_SECONDS
+                if isinstance(start, int) or now - start[1] < _PROMPT_SECONDS
             }
             session["starts"] = starts | {name: [session["started"], now]}
 
@@ -551,7 +552,8 @@ def _taken_start(payload: Payload) -> int:
     if not (name := _call_id(payload)):
         return 0
     with _open(payload.session) as session:
-        return session.get("starts", {}).pop(name, [0])[0]
+        start = session.get("starts", {}).pop(name, 0)
+        return start if isinstance(start, int) else start[0]
 
 
 def _note_check(payload: Payload, tool: str, given: dict) -> None:
