@@ -56,11 +56,13 @@ Push without a rebase: `git push --force-with-lease -u origin <branch>`. Rebase 
 [this rule](../ship-pr/references/rebase-only-when-needed.md) says.
 
 ```bash
-gh pr create --draft --base main --head <branch> --title "<title>" --body-file <body.md>
+gh pr create --draft --base main --head <branch> --title "<title>" --body-file <session-folder>/body.md
 ```
 
 The body holds the author section and what the PR template or `CONTRIBUTING.md` asks. Use
 `--body-file`, because `\n` inside a quoted `--body` stays a backslash and an n.
+Write the file in [this session's own folder](../ship-pr/references/repository.md#session-folder),
+`${TMPDIR:-/tmp}/kory-session-<session id>`, never at a shared path such as `/tmp/body.md`.
 
 Show the full PR URL as soon as it exists, and in every status update after that.
 
