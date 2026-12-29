@@ -1395,6 +1395,14 @@ unreviewed.
 - `src/mira/registry/wording.py`: on PostgreSQL `_stamp_sql` compares row versions
   instead of text lengths. No schema, setting or interface changes.
 
+## Decision roadmap layers (HAI-16790)
+
+What a decision is part of, and what waits on that work.
+
+- `roadmap_read.py` and `roadmap_api.py`: `decision_context` and
+  `/{key}/decisions/{ticket}/context`, with `/{key}/decision-contexts` for
+  several tickets.
+
 ## Roadmap child tickets (HAI-16592)
 
 A child of a linked ticket counts on that item.

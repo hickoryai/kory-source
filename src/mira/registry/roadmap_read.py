@@ -1845,6 +1845,108 @@ def packet(
     }
 
 
+def decision_contexts(view: View, tickets: list[str], access: AccessContext) -> dict[str, dict]:
+    """What a decision asked on each of ``tickets`` is part of, and what waits on that work.
+
+    ``steps`` runs from the company initiative down to the item that counts the
+    ticket. ``sets_free`` names the unshipped items that need it, the soonest
+    first, and ``more`` counts those behind them. Nothing is guessed: a ticket
+    that no item counts, or that the reader may not see, has no steps.
+    """
+    works = {ticket: work_key(ticket) for ticket in tickets}
+    visible = _visible_tickets(view, [w for w in works.values() if w], access)
+    rm = view.rm
+    # The index and the walk are built once, however many tickets are asked.
+    holders: dict[str, list[str]] = {}  # work id -> the items that count it, in roadmap order
+    for key in rm.items:
+        for work in view.work[key]:
+            holders.setdefault(work, []).append(key)
+    chosen: dict[str, str] = {}  # ticket -> the item its layers are read from
+    for ticket, work in works.items():
+        held = holders.get(work, []) if work in visible else []
+        if held:
+            # An item linked to the ticket itself, before one that counts it through a parent.
+            chosen[ticket] = next((k for k in held if work not in view.inherited[k]), held[0])
+    items = dict.fromkeys(chosen.values())
+    needed_by = _needed_by(view, [view.item_ids[k] for k in items])
+    keys = {row_id: key for key, row_id in view.item_ids.items()}
+    found = {key: _decision_context(view, key, needed_by, keys) for key in items}
+    return {
+        ticket: found[chosen[ticket]]
+        if ticket in chosen
+        else {"steps": [], "sets_free": [], "more": 0}
+        for ticket in works
+    }
+
+
+def _needed_by(view: View, item_ids: list[str]) -> dict[str, set[str]]:
+    """Each item row reached from ``item_ids``, to the unshipped item rows that need it.
+
+    A view holds every need of its own roadmap's items, so those are not read again.
+    It holds only the first items of another roadmap that need one of its own, so
+    what waits on another roadmap's item is read here, one step of the walk at a time.
+    """
+    rm = view.rm
+    own = {view.item_ids[key] for key in rm.items}
+    out: dict[str, set[str]] = {}
+    for need in rm.needs:
+        if need.source in rm.items and not rm.state(need.target).shipped:
+            out.setdefault(view.item_ids[need.source], set()).add(view.item_ids[need.target])
+    seen, pending = set(item_ids), set(item_ids)
+    while pending:
+        found = set().union(*(out.get(row_id, ()) for row_id in pending & own))
+        for row in _rows(
+            view.db,
+            "SELECT n.source_item_id, i.id, i.shipped_at FROM roadmap_needs n "
+            "JOIN roadmap_items i ON i.id = n.target_item_id "
+            "WHERE i.dropped = 0 AND n.source_item_id IN ({marks})",
+            sorted(pending - own),
+            ("source", "target", "shipped"),
+        ):
+            shipped_on = view._day(row["shipped"])
+            if shipped_on is None or shipped_on > view.today:
+                out.setdefault(row["source"], set()).add(row["target"])
+                found.add(row["target"])
+        pending = found - seen
+        seen |= found
+    return out
+
+
+def _decision_context(
+    view: View, key: str, needed_by: dict[str, set[str]], keys: dict[str, str]
+) -> dict:
+    rm = view.rm
+    item = rm.items[key]
+    initiative = rm.initiatives[item.initiative]
+    steps = []
+    if initiative.parent:
+        company = rm.initiatives[initiative.parent]
+        steps.append({"layer": "Company Initiative", "key": company.key, "title": company.name})
+    steps.append({"layer": "Initiative", "key": initiative.key, "title": initiative.name})
+    milestone = next((m for m in rm.milestones if m.key == item.milestone), None)
+    if milestone:
+        steps.append({"layer": "Milestone", "key": milestone.key, "title": milestone.name})
+    steps.append({"layer": item.kind.capitalize(), "key": key, "title": item.title})
+
+    own = view.item_ids[key]
+    near = needed_by.get(own, set())
+    seen, pending = {own, *near}, list(near)
+    while pending:
+        found = needed_by.get(pending.pop(), set()) - seen
+        seen |= found
+        pending += found
+    # The first items that wait are always in the view; those behind them are only counted.
+    soonest = sorted(
+        (keys[row_id] for row_id in near),
+        key=lambda k: (rm.all_items[k].due_on, rm.all_items[k].order, k),
+    )
+    return {
+        "steps": steps,
+        "sets_free": [{"key": k, "title": rm.all_items[k].title} for k in soonest],
+        "more": len(seen - near - {own}),
+    }
+
+
 def calendar(view: View, start: date, end: date) -> dict:
     rm = view.rm
     items = sorted(rm.items.values(), key=lambda o: (o.due_on, o.order))
