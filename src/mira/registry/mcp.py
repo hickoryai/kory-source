@@ -96,7 +96,7 @@ from mira.registry.save_budget import (
 from mira.registry.search_cursor import decode_cursor as _decode_cursor
 from mira.registry.search_cursor import encode_cursor as _encode_cursor
 from mira.registry.service import compact_work
-from mira.registry.wording import present, viewer_for_actor
+from mira.registry.wording import hide_quoted, present, viewer_for_actor
 from mira.tracing import datadog
 
 logger = logging.getLogger(__name__)
@@ -533,6 +533,23 @@ TOOLS = [
         "session ask for it, a conflict is recorded instead for a person to answer.",
         {"new_id": _STR, "old_id": _STR},
         ["new_id", "old_id"],
+    ),
+    _tool(
+        "retire_decision",
+        "Withdraw a live decision, only when the person asks. A person retires only their own "
+        "decisions, or ones their agent recorded for them; an admin retires other people's on "
+        "the page. Refused for agent tokens. It stays stored with the reason. A decision it "
+        "replaced applies again. Returns the retired decision.",
+        {
+            "id": _STR,
+            "reason": {
+                "type": "string",
+                "description": "Optional. Why, in your own words. Everyone who reads the "
+                "decision can read it, so never repeat the person's words. Quoted text in it "
+                "is hidden when the call carries no words of the person.",
+            },
+        },
+        ["id"],
     ),
     _tool(
         "get_decision_chain",
@@ -1371,6 +1388,22 @@ async def _call_tool(
         return await _on_thread(
             functools.partial(
                 reg.supersede, args["new_id"], args["old_id"], actor, access, owner=evidence
+            )
+        )
+    if name == "retire_decision":
+        reason = str(args.get("reason") or "")
+        if evidence is None:
+            # Everyone reads the reason, and there are no words of the person to check
+            # it against. So whatever it quotes is hidden.
+            reason = hide_quoted(reason)
+        return await _on_thread(
+            functools.partial(
+                reg.retire,
+                args["id"],
+                actor,
+                access,
+                reason=reason,
+                owner=evidence,
             )
         )
     if name == "get_decision_chain":

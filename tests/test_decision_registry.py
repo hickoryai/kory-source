@@ -1265,6 +1265,7 @@ def test_mcp_tools_and_put_decision(mcp_client, reg):
         "get_pair_comparisons",
         "save_pair_comparison",
         "supersede_decision",
+        "retire_decision",
         "get_decision_chain",
         "link_anchor",
         "get_context",
@@ -1484,6 +1485,15 @@ def test_learned_rule_mirror_preserves_weight_and_suppression(reg, tmp_path):
     restored = reg.get(obj["id"])
     assert restored["status"] == "recorded"
     assert restored["confidence"] == pytest.approx(weighted * 10)
+    # A person's retirement stands, with the rule still there and with it suppressed.
+    reg.retire(obj["id"], HUMAN, rp.page_admin(), reason="source_suppressed")
+    import_learned_rules(reg, repos, open_store=open_store)
+    assert reg.get(obj["id"])["status"] == "retired"
+    store.set_learned_rule_evidence(
+        rule.id, confidence=0.1, source_event_ids=[1, 2], provenance="bot", suppressed=True
+    )
+    assert import_learned_rules(reg, repos, open_store=open_store)["retired"] == 0
+    assert reg.get(obj["id"])["status_reason"] == "source_suppressed"
     store.close()
 
 

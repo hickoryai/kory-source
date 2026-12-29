@@ -16,6 +16,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   notes, except for rules on production data approval, access control or
   secrets, explicit prohibitions of the exact action, and checks the operator listed in
   `human_decision_checks`. See `docs/decision-checks-on.md`.
+- **The ticket dispatcher's GitHub token is set in Settings.** An administrator can set
+  or replace it there, and it takes effect without a redeploy. It is stored encrypted, like
+  the Jev key (migration 054), and never shown. `KORY_SOURCE_TICKET_GITHUB_TOKEN` is used
+  while no token is saved. See `docs/ticket-dispatch.md`.
 - **Changes to another author's area are asked about first.** When an agent saves a
   repository or organization decision in an area that its person did not build,
   `put_decision` stores nothing. The agent compares the text with the area's
@@ -51,6 +55,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   background recheck now asks it also when the usual eight candidates are found,
   and judges at most two flagged decisions after them. The eight keep their places
   and order, and a write still never calls Jev. With Jev off nothing changes.
+- **Agents can retire a person's decision for them.** The MCP tool `retire_decision`
+  withdraws a decision that its person made, or that their agent recorded. It checks
+  and stores the person's words as `supersede_decision` does. An admin retires other
+  people's decisions on the page only.
 - **People can retire their own decisions.** The Retire button and its routes now
   work for the person who made a decision, or whose agent recorded it, as well as
   for admins. Everyone else is refused by the service. Retiring a decision that
@@ -72,6 +80,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Wide decision searches take the matching words from memory.** On Postgres, reading the
   words of the 1,000 best matches took one index lookup for each decision and query word.
   The copy of the index that counts the matches now gives them. Answers do not change.
+- **A bulk edit slows wide decision searches less.** When more than 500 of the best matches
+  changed since the copy was made, the search reads their words in two reads at the same
+  time instead of one after the other. Answers do not change.
 - **A ticket or plan check uses one prompt and one answer.** It uses investigation
   word matching across the owner’s live corpus per sentence, with length-aware ranking.
   It fits cited decisions, earlier findings, ticket lineage and ranked matches into
@@ -277,7 +288,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   size of the cost. With the checks on, a real, large one holds work and the merge until `keep` or
   `supersede`; `defer` leaves it in force. With them off, an answer to the same words settles it, also
   `defer`, and only a rule on production data approval, access control or secrets, or an explicit
-  prohibition of the exact action, stops work or a merge. Migration 054.
+  prohibition of the exact action, stops work or a merge. Migration 055.
 - **The bundled agent CLI is kept in this repository.** `kory` and its resource
   helper are one Linux x86-64 executable from a Kory App release, stored in
   `bundled/kory` with its version, source commit, sizes and checksums. The image

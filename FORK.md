@@ -307,6 +307,10 @@ file if the database has no Jev setting and the service can encrypt it. It
 removes the file only after confirming a readable committed setting. A saved
 disable prevents a stale file from enabling Jev again.
 
+Migration 054 stores the ticket dispatcher's GitHub token in the same way, in its
+own table and with the `kory-source/ticket-github-token/v1` context. It is read from
+the database at each use, not from a snapshot. See `docs/ticket-dispatch.md`.
+
 ## Upstream sync
 
 Upstream `miracodeai/mira` is merged into this fork with a merge commit.
@@ -1070,7 +1074,7 @@ person asked for. The exceptions are below.
 - `src/mira/registry/screening.py` (new): a judge answers fixed steps about each conflict,
   and `screen` turns them into `note`, `ask` or `stop`. Only a rule on production data
   approval, access control or secrets, an explicit prohibition of the exact action, or a
-  check the operator listed in `human_decision_checks` stops work. Migration 054 keeps outcomes and answers.
+  check the operator listed in `human_decision_checks` stops work. Migration 055 keeps outcomes and answers.
 - `src/mira/registry/text_checks.py`: an optional report on at most the 24 closest
   decisions. A conflict that screening makes a note is no retained finding.
 - `.agents/hooks/kory-source/`: only the guard on the installed files refuses, in both
@@ -1379,7 +1383,8 @@ unreviewed.
 - `migrations.py` creates the PostgreSQL part. `search_words.py` asks for the matches
   and prunes the log. `registry/__init__.py` starts and stops the copy.
 - The copy also gives the words of the best matches (HAI-16782). `search_words.py` reads
-  only titles and plain texts for them.
+  only titles and plain texts for them. The words of changed matches after the first 500
+  are a side read (HAI-16804).
 
 ## Side reads in wide decision searches (HAI-16745)
 

@@ -1,6 +1,7 @@
 import { fetchJson, putJson } from "./http"
 
 type JevStatus = { enabled: boolean; warning?: string }
+type TokenStatus = { set: boolean; warning?: string }
 
 // Model selection, cost estimate, and admin review-config overrides.
 export const settingsApi = {
@@ -10,6 +11,10 @@ export const settingsApi = {
       "/api/settings/jev",
       key === null ? { enabled: false } : { enabled: true, api_key: key }
     ),
+  getTicketGithubToken: () =>
+    fetchJson<TokenStatus>("/api/settings/ticket-github-token"),
+  saveTicketGithubToken: (token: string) =>
+    putJson<TokenStatus>("/api/settings/ticket-github-token", { token }),
   getModels: () =>
     fetchJson<{
       indexing_model: string

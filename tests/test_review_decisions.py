@@ -88,6 +88,7 @@ index 3333333..4444444 100644
 _WRITE_TOOLS = {
     "put_decision",
     "supersede_decision",
+    "retire_decision",
     "link_anchor",
     "resolve_conflict",
     "put_work",

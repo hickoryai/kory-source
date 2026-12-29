@@ -91,18 +91,20 @@ def to_epoch(iso: str | None) -> float:
 class GitHubReadClient:
     def __init__(
         self,
-        token: str,
+        token: str | Callable[[], str],
         *,
         base: str = API,
         http: httpx.Client | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
+        """``token`` may be a function. It is then called for each attempt, retries
+        included, and its answer is not kept."""
         if not token:
             raise GitHubError("GITHUB_HISTORY_TOKEN is not set")
+        self._token = token
         self._http = http or httpx.Client(timeout=30.0)
         self._base = base.rstrip("/")
         self._headers = {
-            "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github+json",
             "User-Agent": "kory-source-history-import",
             "X-GitHub-Api-Version": "2022-11-28",
@@ -117,8 +119,10 @@ class GitHubReadClient:
             raise ReadOnlyViolation("the GitHub history client only calls the configured API")
         last = ""
         for attempt in range(MAX_ATTEMPTS):
+            token = self._token() if callable(self._token) else self._token
+            headers = {"Authorization": f"Bearer {token}", **self._headers}
             try:
-                resp = self._http.request("GET", url, headers=self._headers, params=params)
+                resp = self._http.request("GET", url, headers=headers, params=params)
             except httpx.TransportError as exc:
                 last = f"transport error: {exc}"
             else:

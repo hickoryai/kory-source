@@ -295,6 +295,86 @@ def test_many_changed_matches_are_read_in_batches(reg, monkeypatch):
     assert sorted(_index_reads(seen)) == [5, 10, 10]
 
 
+def test_later_batches_of_changed_matches_are_side_reads(reg, monkeypatch):
+    """HAI-16804: they ran one after another, each as long as a whole read without a copy."""
+    _copy(reg.db)
+    changed = {f"dec_{i:012x}" for i in range(1, 26)}
+    for object_id in sorted(changed):
+        counting._change(reg, object_id, body="Release the gauge.")
+    monkeypatch.setattr(search_words, "_DETAILS", 10)
+    batches: list[tuple[bool, list[str], bool]] = []
+    started = threading.Semaphore(0)
+    real = search_words._batch
+
+    with reg.db.reader() as reader, reader.transaction(snapshot=True):
+        found, _ = search_postings.find(reader, STEMS, 1000)
+
+        def details(memory) -> dict[str, dict]:
+            with SideReads(reader) as side:
+                return search_words._details(
+                    side, found.ids, STEMS, search_readable(None), search_words.Timer(), memory
+                )
+
+        with monkeypatch.context() as patch:
+            # One batch after another on this connection, from the index rows alone.
+            patch.setattr(SideReads, "begin", lambda side, read: lambda: read(side.db))
+            expected = details(None)
+
+        def batch(db, ids, terms, test, memory=None):
+            batches.append((db is reader, ids, memory is not None))
+            if db is not reader:
+                started.release()
+            elif memory is not None:
+                # A side read that has not started by the end of this one would run here.
+                for _ in range(2):
+                    assert started.acquire(timeout=30), "a later batch is not a side read"
+            return real(db, ids, terms, test, memory)
+
+        monkeypatch.setattr(search_words, "_batch", batch)
+        got = details(found)
+    for row in (*got.values(), *expected.values()):
+        row["words"].sort()
+        row["title_words"].sort()
+    assert got == expected
+    assert found.changed == changed
+    # The search itself reads all that the copy knows, and other connections the rest.
+    [(own, first, _)] = [b for b in batches if b[2]]
+    later = [b for b in batches if not b[2]]
+    assert own
+    assert [own for own, _, _ in later] == [False, False]
+    assert set(found.ids) - changed <= set(first)
+    assert len(changed & set(first)) == 10
+    # No decision is read twice, and the rows of every batch are in the result.
+    assert sorted(i for _, ids, _ in batches for i in ids) == sorted(found.ids) == sorted(got)
+    assert all(got[i]["words"] for _, ids, _ in later for i in ids)
+
+
+def test_a_read_of_changed_matches_only_skips_the_words_of_the_copy(reg, monkeypatch):
+    """HAI-16804: it went through every word that starts with a stem and found nothing."""
+    copy = _copy(reg.db)
+    counting._change(reg, FIRST, body="Release the gauge.")
+    with reg.db.reader() as reader, reader.transaction(snapshot=True):
+        found, _ = search_postings.find(reader, STEMS, 1000)
+    assert found.changed == {FIRST}
+    kept = next(i for i in found.ids if i != FIRST)
+    # Each match that was counted in the copy has its own number there.
+    assert set(found.numbers) == set(found.ids) - {FIRST}
+    assert all(copy._id(n).decode() == i for i, n in found.numbers.items())
+    whole = found.words(STEMS, [FIRST, kept], lambda: None)
+    assert list(whole) == [kept]
+    assert whole[kept]
+
+    looked: list[str] = []
+    word_range = Copy._range
+    monkeypatch.setattr(
+        Copy, "_range", lambda self, stem: looked.append(stem) or word_range(self, stem)
+    )
+    assert found.words(STEMS, [FIRST], lambda: None) == {}
+    assert looked == []
+    assert found.words(STEMS, [FIRST, kept], lambda: None) == whole
+    assert looked == STEMS
+
+
 def test_random_words_ties_and_edits(reg):
     rng = random.Random(16668)
     vocabulary = [f"{a}{b}" for a in "abcdef" for b in ("", "a", "b1", "cab", "zz", "9")]
