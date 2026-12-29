@@ -27,7 +27,6 @@ HELD = "chl_" + "a" * 32
 SAVED = {"object": {"id": "dec_0123456789ab", "scope": "repo"}}
 OTHER = "chl_" + "b" * 32
 RULE = "dec_00000000aaaa"
-WAITS = "I saved no record yet: nothing is saved until you answer."
 
 
 def put(agent, reply: dict, **given) -> str:
@@ -112,7 +111,7 @@ def test_a_personal_decision_on_code_is_questioned(reader):  # noqa: F811
 
 
 def test_an_override_waits_for_the_persons_answer(reader):  # noqa: F811
-    assert RULE in hold(reader)
+    assert HELD in hold(reader)
     assert "Only the person's own answer" in reader.denied(override(reader))
     assert reader.denied(override(reader, "keep")) is None
     assert reader.denied(override(reader, "defer")) is None
@@ -160,6 +159,50 @@ def test_a_decision_that_two_saves_change_does_not_tell_which(claude):  # noqa: 
     assert claude.denied(override(claude, held=OTHER)) is None
 
 
+def test_a_shared_title_does_not_tell_which(claude):  # noqa: F811
+    title = "Bake daily during an outage"
+    hold(claude, title=title)
+    told = hold(claude, held=OTHER, title=title)
+    assert OTHER in told and RULE not in told
+    claude.answer(claude.ask(f"Apply {title}?", "Yes", "No"), "Yes")
+    assert claude.denied(override(claude)) and claude.denied(override(claude, held=OTHER))
+    claude.answer(claude.ask(f"Apply {title} ({OTHER})?", "Yes", "No"), "Yes")
+    assert claude.denied(override(claude))
+    assert claude.denied(override(claude, held=OTHER)) is None
+
+
+def test_one_question_can_name_two_saves_in_different_ways(claude):  # noqa: F811
+    hold(claude)
+    hold(claude, held=OTHER, changes=("dec_00000000bbbb",))
+    asked = claude.ask(f"Apply {HELD}, and replace dec_00000000bbbb?", "Yes", "No")
+    claude.answer(asked, "Yes")
+    assert claude.denied(override(claude)) is None
+    assert claude.denied(override(claude, held=OTHER)) is None
+
+
+def test_only_the_latest_reply_counts(claude):  # noqa: F811
+    hold(claude)
+    hold(claude, held=OTHER, changes=("dec_00000000bbbb",))
+    claude.stop(f"May I apply {HELD}?")
+    claude.stop(f"May I apply {OTHER}?", again=True)
+    claude.fire("UserPromptSubmit", prompt="Yes.")
+    assert claude.denied(override(claude))
+    assert claude.denied(override(claude, held=OTHER)) is None
+
+
+@pytest.mark.parametrize("answered", ["bread", "save"])
+def test_an_answer_counts_for_its_own_question(claude, answered):  # noqa: F811
+    hold(claude)
+    options = [{"label": "Yes"}, {"label": f"Not {HELD}"}]
+    bread = {"question": "Do you like rye?", "options": options}
+    save = {"question": f"Apply {HELD}?", "options": options}
+    tool = claude._tool("AskUserQuestion", {"questions": [bread, save]})
+    picked = {"bread": bread, "save": save}[answered]["question"]
+    reply = {"questions": [bread, save], "answers": {picked: "Yes"}}
+    claude.fire("PostToolUse", **tool, tool_response=reply)
+    assert (claude.denied(override(claude)) is None) is (answered == "save")
+
+
 def test_an_unrelated_message_confirms_nothing(claude):  # noqa: F811
     hold(claude)
     hold(claude, held=OTHER, changes=("dec_00000000bbbb",))
@@ -192,43 +235,15 @@ def test_what_the_hook_did_not_see_refuses_nothing(claude):  # noqa: F811
 
 
 @pytest.mark.parametrize("state", ["ask_person", "compare"])
-def test_an_open_question_holds_the_turn_once(reader, state):  # noqa: F811
-    hold(reader, state)
-    reason = reader.stop("Done.")
-    assert "nothing is saved yet" in reason
-    assert ("ask the person" in reason) is (state == "ask_person")
-    assert reader.stop("Done.", again=True) is None
-    reader.prompt()
+def test_an_open_question_holds_no_turn(reader, state):  # noqa: F811
+    told = hold(reader, state)
+    assert ("say plainly that nothing is saved" in told) is (state == "ask_person")
     assert reader.stop("Done.") is None
-
-
-def test_a_reply_that_says_nothing_is_saved_may_end(reader):  # noqa: F811
-    hold(reader)
-    assert reader.stop(WAITS) is None
-
-
-@pytest.mark.parametrize(
-    ("reply", "ends"),
-    [
-        ("The decision is not saved yet.", True),
-        ("The rule about the oven outage isn't saved.", True),
-        ("I have not saved your decision.", True),
-        ("No decision was recorded.", True),
-        ("Nothing has been saved.", True),
-        ("No logs were saved.", False),
-        ("The report was not saved, because the disk is full.", False),
-        ("The decision log says that the file was not saved.", False),
-        ("Nothing changed in the logs that were saved.", False),
-    ],
-)
-def test_only_a_reply_about_the_decision_ends_the_turn(claude, reply, ends):  # noqa: F811
-    hold(claude)
-    assert (claude.stop(reply) is None) is ends
 
 
 def test_a_held_save_is_no_saved_rule(claude):  # noqa: F811
     hold(claude)
-    assert "nothing is saved" in claude.stop("I saved your rule for next time.")
+    assert claude.stop("I saved your rule for next time.")
 
 
 @pytest.mark.parametrize("last", ["comparison", "answer"])
@@ -250,7 +265,7 @@ def test_a_held_save_counts_once_it_is_stored(reader, last):  # noqa: F811
 def test_a_memory_waits_with_its_held_save(claude):  # noqa: F811
     file = claude.memory()
     hold(claude, body=f"Bake.\nMemory file: {file.name}")
-    assert claude.stop(WAITS) is None
+    assert claude.stop("Done.") is None
     claude.prompt()
     call = override(claude, "keep")
     finish(claude, call, {"id": HELD, "saved": False, "challenge": "dropped"})

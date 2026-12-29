@@ -338,6 +338,39 @@ def test_a_found_decision_is_compared_again_when_better_matches_come(reg, rules)
     assert rules["outage"] not in shown(check(reg, f"{PLAN} Thanks."))["decisions"]
 
 
+@pytest.mark.parametrize("fault", ["slow", "broken"])
+def test_a_finding_stays_when_nobody_can_tell_whether_it_ended(reg, rules, monkeypatch, fault):  # noqa: F811
+    flag(reg, rules)
+    own_decision(reg)
+
+    def standing(*_):
+        if fault == "broken":
+            raise RuntimeError("no database")
+        time.sleep(3)
+        return set()
+
+    monkeypatch.setattr(area_authors, "standing", standing)
+    monkeypatch.setattr(text_checks, "AREA_SECONDS", 1.0)
+    started = time.monotonic()
+    done = finished(reg, check(reg))
+    assert time.monotonic() - started < 3
+    assert done["decision_check"]["area"] == NOTHING
+    assert done["basis"]["finding"] is True
+
+
+def test_a_finding_of_an_earlier_release_stays_when_the_search_fails(reg, rules, monkeypatch):  # noqa: F811
+    """It names no decision."""
+    flag(reg, rules)
+    own_decision(reg)
+    reg.db.execute("DELETE FROM registry_text_check_verdicts WHERE item LIKE 'found-on:%'")
+
+    def broken(*_):
+        raise RuntimeError("no database")
+
+    monkeypatch.setattr(area_authors, "of_text", broken)
+    assert finished(reg, check(reg))["basis"]["finding"] is True
+
+
 @pytest.mark.parametrize("ended", [False, True])
 def test_a_finding_stays_while_its_decision_is_live_and_not_compared(
     reg,  # noqa: F811
@@ -351,7 +384,9 @@ def test_a_finding_stays_while_its_decision_is_live_and_not_compared(
         reg.db.execute(
             "UPDATE registry_decisions SET status = 'superseded' WHERE id = ?", (rules["outage"],)
         )
-    monkeypatch.setattr(text_checks, "_area_decisions", lambda *_: ([], True))
+    monkeypatch.setattr(
+        text_checks, "_area_decisions", lambda *_: ([], True, set() if ended else {rules["outage"]})
+    )
     for _ in range(2):  # Also after a check that carried it on.
         again = check(reg)
         done = finished(reg, again)
@@ -373,13 +408,12 @@ def test_a_file_of_ones_own_hides_no_other_file(reg):  # noqa: F811
 
 def ranked(reg, text=PLAN) -> list[str]:  # noqa: F811
     access = context_for_actor(agent_of(SAM))
-    [near] = area_authors._matches(reg, [text], frozenset({SAM}), access)
+    [near] = area_authors._matches(reg, [text], [set()], frozenset({SAM}), access)
     return [row["id"] for row in near]
 
 
 def test_personal_and_hidden_words_change_no_match(reg, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(area_authors, "_MAX_USES", 6)
-    monkeypatch.setattr(area_authors, "_WORD_BATCH", 1)
+    monkeypatch.setattr(area_authors, "_MAX_WORDS", 2)
     for number in range(4):
         state(reg, f"Outage bakery rule {number}.")
     typed = {"title": "Kept words.", "repo": REPO, "session": "s", "branch": "b"}
@@ -401,6 +435,31 @@ def test_private_words_that_another_decision_copies_do_not_match(reg):  # noqa: 
     copy = state(reg, "Pets stay outside.", KIM, body=f"Alex wrote: {said}.")
     assert ranked(reg, "Keep pets outside") == [copy]
     assert ranked(reg, "Buy a striped zebra") == []
+
+
+def test_copied_private_words_take_no_place_from_a_readable_match(reg):  # noqa: F811
+    said = "striped zebra pantry shelves need seven oak boards"
+    typed = {"title": said, "repo": REPO, "session": "s", "branch": "b"}
+    asyncio.run(reg.put_object(typed, Actor("human", ALEX)))
+    real = [state(reg, f"Boards come from mill {number}.", KIM) for number in range(2)]
+    text = f"The {said}."
+    before = ranked(reg, text)
+    assert set(before) == set(real)
+    for number in range(20):
+        state(reg, f"Note {number}.", KIM, body=f"Alex wrote: {said}.")
+    assert ranked(reg, text) == before
+
+
+def test_decisions_on_a_named_file_take_no_place_from_other_matches(reg):  # noqa: F811
+    """Sam made the ones on the file, and they share more words with the plan."""
+    text = f"During an outage, bake the rye loaves in `{AREA}` and cool the kiln."
+    for number in range(12):
+        title = f"During an outage, bake the rye loaves, tray {number}."
+        state(reg, title, SAM, anchors=[{"path": AREA}])
+    other = state(reg, "The kiln stays warm.", ALEX)
+    access = context_for_actor(agent_of(SAM))
+    areas = area_authors.of_text(reg, text, frozenset({SAM}), access)
+    assert other in {row["id"] for area in areas for row in area.decisions}
 
 
 def test_the_plain_summary_of_hidden_words_still_matches(reg):  # noqa: F811

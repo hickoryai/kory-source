@@ -933,16 +933,19 @@ def _area_decisions(
     people: frozenset[str],
     access: AccessContext,
     earlier: Iterable[str] = (),
-) -> tuple[list[dict], bool]:
-    """Other authors' shared decisions in the areas ``text`` would change, and whether the
-    search finished. It may take ``AREA_SECONDS``. What it prepared by then still counts.
+) -> tuple[list[dict], bool, set[str]]:
+    """Other authors' shared decisions in the areas ``text`` would change, whether the
+    search finished, and which of ``earlier`` may still be live.
 
-    ``earlier`` names the decisions that a check of this text found. They come first."""
+    It may take ``AREA_SECONDS``. What it prepared by then still counts. ``earlier`` names the
+    decisions that a check of this text found. They come first."""
+    earlier = set(earlier)
     if not _area_slots.acquire(blocking=False):
         logger.warning("A text check skipped its area: too many searches wait")
-        return [], False
+        return [], False, earlier
     started = time.monotonic()
     ready: list[dict] = []
+    standing: list[set[str]] = []
     complete = threading.Event()
 
     def look() -> None:
@@ -956,6 +959,9 @@ def _area_decisions(
         except Exception as error:
             missed = error
         with reg.work_reader(deadline=started + AREA_SECONDS) as reader:
+            if earlier:
+                standing.append(area_authors.standing(reader, earlier))
+                reader.db.check_search_deadline()
             for row, owners in _best_of(areas):
                 reader.db.check_search_deadline()
                 ready.append(_area_row(reader, row, owners, people, access))
@@ -973,7 +979,7 @@ def _area_decisions(
         logger.warning("A text check missed part of its area: %s", type(error).__name__)
     work.cancel()
     finished = complete.is_set()
-    return list(ready), finished
+    return list(ready), finished, standing[0] if standing else earlier
 
 
 def _best_of(areas: list[area_authors.Area]) -> list[tuple[dict, frozenset[str]]]:
@@ -1049,7 +1055,7 @@ def submit(
         for key in json.loads(answer)
     }
     found_on = _found_on(reg, covered, earlier_findings)
-    area, area_finished = _area_decisions(reg, text, people, access, set(found_on.values()))
+    area, area_finished, standing = _area_decisions(reg, text, people, access, found_on.values())
     own = {row["id"] for row in candidates}
     area = [row for row in area if row["id"] not in own]
     searched = {
@@ -1134,9 +1140,12 @@ def submit(
     payload["revisions"] = revisions
     payload["unselected"] = [value for key, value in live_revisions.items() if key not in revisions]
     # What an earlier check found stays until its decision is compared again or has ended.
-    left = area_authors.standing(reg, set(found_on.values()) - revisions.keys())
-    kept_open = {key: on for key, on in found_on.items() if on in left}
-    payload["unselected"] = sorted({*payload["unselected"], *kept_open})
+    kept_open = {key: on for key, on in found_on.items() if on in standing - revisions.keys()}
+    # A finding with no decision noted comes from an earlier release.
+    unknown = set() if area_finished else earlier_findings - found_on.keys()
+    payload["unselected"] = sorted(
+        {*payload["unselected"], *kept_open, *(unknown - set(live_revisions.values()))}
+    )
     _note_found_on(reg, covered, kept_open)
     payload["wholes"] = {
         key: _digest(told["compare"], words)[:16]

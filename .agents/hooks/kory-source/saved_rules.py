@@ -371,30 +371,6 @@ def _stored(value: object, depth: int = 0) -> bool:
 
 # --- A decision that Kory Source holds ---------------------------------------
 ASK, COMPARE = "ask_person", "compare"  # What ``area_questions`` noted about it.
-# A reply that says the held decision is not saved: "Nothing is saved", "The rule about the
-# oven is not saved yet", "I have not saved your decision". "No logs were saved" is not one.
-_THING = r"(?:decisions?|rules?|overrides?|preferences?)"
-_KEPT = r"(?:saved|recorded|stored)"
-_UNSAVED = re.compile(
-    rf"\bnothing(?:\s+(?:is|was|has|been|gets|will|be|else|yet|new)){{0,4}}\s+{_KEPT}\b"
-    rf"|\bno\s+(?:\w+\s+)?{_THING}\s+(?:(?:is|was|were|has|have|been|yet)\s+){{0,3}}{_KEPT}\b"
-    rf"|\b{_THING}(?:\s+(?:about|on|for|that|to|from|in|of)\b[^.,;\n]{{0,80}}?)?"
-    r"\s+(?:is|was|were|are|has|have|will)(?:\s+(?:still|also))?(?:\s+not|n['’]t)"
-    rf"(?:\s+(?:yet|been|be))*\s+{_KEPT}\b"
-    rf"|(?:\bnot|n['’]t|\bnever)(?:\s+yet)?\s+{_KEPT}\s+(?:(?:the|your|this|that|a|any)\s+)?"
-    rf"(?:\w+\s+)?{_THING}\b",
-    re.I,
-)
-OPEN_QUESTION = (
-    "Kory Source holds a decision that changes another author's area, and nothing is saved yet. "
-    "Before you finish, ask the person whether it should apply, with each decision it changes, "
-    "its author and what changes, or say plainly that nothing is saved."
-)
-OPEN_COMPARISON = (
-    "Kory Source holds a decision until you compare it with its area, and nothing is saved yet. "
-    "Before you finish, answer its `pending_work` with `complete_text_decision_check`, or say "
-    "plainly that the decision is not saved."
-)
 
 
 def _file_name(path: str) -> str:
@@ -408,16 +384,6 @@ def waiting(session: dict) -> set[str]:
         for known in session.get("challenges", {}).values()
         for name in known.get("files", [])
     }
-
-
-def open_question(session: dict, reply: str) -> str | None:
-    """What the agent must still do or say about a held save. Each one is named once."""
-    new = [known for known in session.get("challenges", {}).values() if not known.get("told")]
-    if not new or _UNSAVED.search(reply):
-        return None
-    for known in new:
-        known["told"] = True
-    return OPEN_QUESTION if any(k["state"] == ASK for k in new) else OPEN_COMPARISON
 
 
 # --- Session state ------------------------------------------------------------
@@ -528,10 +494,8 @@ def after_tool(payload: Payload, root: Path, stored: str | None = None) -> None:
         _note(root)
 
 
-def _message(paths: list[str], claimed: bool, question: str | None = None) -> str:
-    if question and not paths:
-        return f"{question} This check holds a turn only once."
-    lines = [question] if question else []
+def _message(paths: list[str], claimed: bool) -> str:
+    lines = []
     if paths:
         lines.append("These agent memories were saved with no Kory Source record:")
         lines += [f"- {path}" for path in paths]
@@ -585,7 +549,6 @@ def _hold(payload: Payload, root: Path, session: dict) -> str | None:
     if session.get("held"):
         return None
     recorded, asked = session.get("recorded", {}), session.setdefault("asked", {})
-    question = open_question(session, payload.reply)
     held = waiting(session)
     later = [p for p in session.get("pending", []) if os.path.basename(p) in held]
     open_files = {}
@@ -603,8 +566,8 @@ def _hold(payload: Payload, root: Path, session: dict) -> str | None:
         # the reply. Its answer repeats here, together with the text from before a hold.
         with _open(f"activity:{root}") as activity:
             claimed = activity.get("at", 0) < session.get("started", time.time() - 3600)
-    if not open_files and not claimed and not question:
+    if not open_files and not claimed:
         return None
     asked.update(open_files)
     session["held"] = True
-    return _message(sorted(open_files), claimed, question)
+    return _message(sorted(open_files), claimed)

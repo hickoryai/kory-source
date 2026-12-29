@@ -15,6 +15,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from itertools import islice, zip_longest
 from typing import Any
 
 from mira.registry import access as _access
@@ -107,8 +108,8 @@ def _others(
     return Area(compared, owners)
 
 
-# How many (word, decision) pairs the search for a text keeps, and the words it reads at once.
-_MAX_USES = 100_000
+# How many different words of a text are searched, and how many are read at once.
+_MAX_WORDS = 300
 _WORD_BATCH = 50
 # A paragraph, or one item of a list.
 _PASSAGE = re.compile(r"\n[ \t]*\n|\n(?=[ \t]*(?:[-*+]|\d+[.)])[ \t])")
@@ -159,10 +160,8 @@ def of_text(
                 area := _others(reg, rows, [], [path], people, owners_of)
             ):
                 yield area
-    matches = _matches(reg, passages, people, access)
-    for similar, known in zip(matches, tied, strict=True):
+    for near in _matches(reg, passages, tied, people, access):
         reg.db.check_search_deadline()
-        near = [row for row in similar if row["id"] not in known]
         if area := _others(reg, [], near, [], people, owners_of):
             yield area
 
@@ -180,45 +179,91 @@ def _by_id(reg: Registry, ids: Iterable[str], access: AccessContext) -> list[dic
 
 
 def _matches(
-    reg: Registry, passages: list[str], people: frozenset[str], access: AccessContext
+    reg: Registry,
+    passages: list[str],
+    tied: list[set[str]],
+    people: frozenset[str],
+    access: AccessContext,
 ) -> list[list[dict]]:
     """For each passage, people's live shared decisions that share most words with it.
 
-    The words are read once for all passages. ``_human_word_candidates`` for each of them
-    would take many times as long. A decision that is not indexed yet is not found.
+    ``tied`` names the decisions on each passage's files, which were looked at already. The
+    words are read once for all passages. ``_human_word_candidates`` for each of them would
+    take many times as long. A decision that is not indexed yet is not found.
     """
-    words = [set(_index_words(_words(passage))) for passage in passages]
+    words = _searched([set(_index_words(_words(passage))) for passage in passages])
     uses = _uses(reg, set().union(*words), people, access)
-    near = [Counter(i for word in each & uses.keys() for i in uses[word]) for each in words]
-    first = [_most(shared)[: 2 * MAX_CANDIDATES] for shared in near]
-    # The index also holds words of a person that another decision copies. Count without them.
-    hidden = _readable_words.Reader(reg.db, wording.Viewer(people)).words(
-        dict.fromkeys(i for best in first for i in best)
-    )
-    ranked: list[list[str]] = []
-    for each, best, shared in zip(words, first, near, strict=True):
-        left = {
-            i: shared[i] if (shown := hidden.get(i)) is None else len(each & set(shown[1].split()))
-            for i in best
-        }
-        ranked.append(_most({i: n for i, n in left.items() if n})[:MAX_CANDIDATES])
-    rows = {row["id"]: row for row in _by_id(reg, (i for best in ranked for i in best), access)}
-    return [[rows[i] for i in best if i in rows] for best in ranked]
+    ranks = []
+    for each, known in zip(words, tied, strict=True):
+        shared = Counter(i for word in each & uses.keys() for i in uses[word])
+        ranks.append(_Rank(each, {i: n for i, n in shared.items() if i not in known}))
+    # The index also holds words of a person that another decision copies. A decision never
+    # shares more words than it has in the index, so reading on in that order is exact.
+    reader = _readable_words.Reader(reg.db, wording.Viewer(people))
+    while wanted := dict.fromkeys(i for rank in ranks for i in rank.next()):
+        reg.db.check_search_deadline()
+        shown = reader.words(wanted)
+        for rank in ranks:
+            rank.take(shown)
+    best = [rank.best() for rank in ranks]
+    rows = {row["id"]: row for row in _by_id(reg, (i for ids in best for i in ids), access)}
+    return [[rows[i] for i in ids if i in rows] for ids in best]
 
 
-def _most(shared: Mapping[str, int]) -> list[str]:
-    return sorted(shared, key=lambda i: (-shared[i], i))
+class _Rank:
+    """The best matches of one passage, counted by the words that the reader may read."""
+
+    def __init__(self, words: set[str], indexed: dict[str, int]):
+        self.words, self.indexed = words, indexed
+        self.left = sorted(indexed, key=lambda i: (-indexed[i], i))
+        self.found: list[tuple[int, str]] = []  # (minus the shared words, id), best first
+
+    def next(self) -> list[str]:
+        """The decisions to count next, or none when no other one can be among the best."""
+        if not self.left:
+            return []
+        first = (-self.indexed[self.left[0]], self.left[0])
+        if len(self.found) >= MAX_CANDIDATES and self.found[MAX_CANDIDATES - 1] < first:
+            return []
+        return self.left[:MAX_CANDIDATES]
+
+    def take(self, shown: Mapping[str, Any]) -> None:
+        batch = self.next()
+        self.left = self.left[len(batch) :]
+        for i in batch:
+            seen = shown[i]
+            count = self.indexed[i] if seen is None else len(self.words & set(seen[1].split()))
+            if count:
+                self.found.append((-count, i))
+        self.found.sort()
+
+    def best(self) -> list[str]:
+        return [i for _, i in self.found[:MAX_CANDIDATES]]
+
+
+def _searched(passages: list[set[str]]) -> list[set[str]]:
+    """The words of each passage to search, at most ``_MAX_WORDS`` different ones in all.
+
+    The longest words of every passage come first, as they say most about a topic. An order
+    by how rare a word is would depend on every record, also on what the reader may not see.
+    """
+    ordered = [sorted(words, key=lambda word: (-len(word), word)) for words in passages]
+    kept: dict[str, None] = {}
+    for tier in zip_longest(*ordered):
+        kept |= dict.fromkeys(word for word in tier if word is not None)
+        if len(kept) >= _MAX_WORDS:
+            break
+    some = set(islice(kept, _MAX_WORDS))
+    return [words & some for words in passages]
 
 
 def _uses(
     reg: Registry, words: set[str], people: frozenset[str], access: AccessContext
 ) -> dict[str, list[str]]:
-    """The decisions that use each of ``words``, up to about ``_MAX_USES`` in all.
+    """The decisions that use each of ``words``.
 
-    Only what ``people`` may read counts: shared decisions, and the plain wording alone where
-    a decision's own words are hidden from them. The longest words are read first, as they
-    say most about a topic. An order by how rare a word is would depend on every record, also
-    on a Personal one.
+    Only shared decisions count, and the plain wording alone where a decision's own words are
+    hidden from ``people``.
     """
     where, params = reg._live_human_where(access, {"scope": "org"})
     readable, mine = _search_words_readable(wording.Viewer(people))
@@ -230,11 +275,8 @@ def _uses(
         )
     )
     found: dict[str, list[str]] = {}
-    left = _MAX_USES
-    ordered = sorted(words, key=lambda word: (-len(word), word))
+    ordered = sorted(words)
     for start in range(0, len(ordered), _WORD_BATCH):
-        if left <= 0:
-            break
         reg.db.check_search_deadline()
         for word, object_id, original, plain in reg.db.execute(
             f"SELECT word, object_id, original, plain FROM {_search_words.WORDS} "
@@ -243,7 +285,6 @@ def _uses(
             own_words = live.get(object_id)
             if own_words is not None and (plain or (own_words and original)):
                 found.setdefault(word, []).append(object_id)
-                left -= 1
     return found
 
 

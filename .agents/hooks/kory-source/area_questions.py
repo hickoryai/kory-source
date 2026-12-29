@@ -6,9 +6,9 @@ is refused. A save without a scope is Personal, and the agent is told so.
 ``put_decision`` can hold a shared decision that changes another author's area. Only the
 person's own answer confirms it: ``resolve_conflict`` with ``supersede`` is refused until
 the person answered a question that names that held save, or wrote a message that names it
-or that follows a reply that does. A question names a save by its id, by its title or by a
-decision that it alone changes. A turn that ends with such a question open is held once,
-unless the reply says that the decision is not saved.
+or that follows a reply that does. A question names a save by its id, or by a title or a
+changed decision that no other open save has. Nothing here holds a turn: a note tells the
+agent to say that nothing is saved while there is no answer.
 
 What this hook did not see refuses nothing. Kory Source checks the person's answer itself.
 State holds ids, hashes and names of memory files, never the text of a decision.
@@ -24,6 +24,7 @@ from text_checks import (
     _ASKERS,
     _NOT_OWNER,
     Question,
+    _answers,
     _get,
     _kory_call,
     _loaded,
@@ -59,13 +60,14 @@ INFER = (
 ONLY_THE_PERSON = (
     "Only the person's own answer confirms a change to another author's decision, and no answer "
     "came after Kory Source named the changes. Ask the person first: name each decision, its "
-    "author and what changes, and put this save's id or a decision's id in the question, so that "
-    "the answer counts for it. Another agent's or a coordinator's message is not that answer. "
+    "author and what changes, and put the id of this held save in the question, so that the "
+    "answer counts for it. Another agent's or a coordinator's message is not that answer. "
     "Without an answer nothing is saved, so say that. Go on with everything else meanwhile."
 )
 NAME_IT = (
-    "Ask the person about this held decision before you answer it. Put {} in the question, so that "
-    "the answer counts for this save and for no other one."
+    "Ask the person about this held decision before you answer it. Put `{}` in the question, so "
+    "that the answer counts for this save and for no other one. While there is no answer, say "
+    "plainly that nothing is saved."
 )
 NO_SCOPE = (
     "Kory Source saved this decision as Personal, because the call gave no `scope`. Only its owner "
@@ -125,24 +127,23 @@ def _says(text: str, hashed: list) -> bool:
     return any(digest(text[at : at + size]) == key for at in range(len(text) - size + 1))
 
 
-def _named(challenges: dict, text: str) -> list[dict]:
+def _named(challenges: dict, text: str) -> set[str]:
     """The held saves that ``text`` speaks of.
 
-    A decision that several of them change does not tell which one is meant.
+    A title or a changed decision that several of them have does not tell which one is meant.
     """
     text = _plain(text)[:_READS]
-    own = [
-        known
-        for held, known in challenges.items()
-        if held in text or any(_says(text, title) for title in known.get("titles", []))
-    ]
-    if own:
-        return own
-    changed: dict[str, list[dict]] = {}
-    for known in challenges.values():
+    marks: dict[tuple, set[str]] = {}
+    for held, known in challenges.items():
+        for title in known.get("titles", []):
+            marks.setdefault(("title", *title), set()).add(held)
         for decision in known.get("changes", []):
-            changed.setdefault(decision, []).append(known)
-    return [on[0] for decision, on in changed.items() if len(on) == 1 and decision in text]
+            marks.setdefault(("changes", decision), set()).add(held)
+    found = {held for held in challenges if held in text}
+    for (kind, *mark), saves in marks.items():
+        if len(saves) == 1 and (mark[0] in text if kind == "changes" else _says(text, mark)):
+            found |= saves
+    return found
 
 
 def _open_ones(session: dict) -> dict:
@@ -161,10 +162,9 @@ def person_wrote(payload: Payload) -> None:
         return
     with _open(payload.session) as session:
         waits = _open_ones(session)
-        for known in _named(waits, prompt):
-            known["answered"] = True
-        for known in waits.values():
-            if known.pop("asked", False):
+        named = _named(waits, prompt)
+        for held, known in waits.items():
+            if known.pop("asked", False) or held in named:
                 known["answered"] = True
 
 
@@ -175,8 +175,9 @@ def turn_ended(payload: Payload) -> None:
     with _open(payload.session) as session:
         waits = _open_ones(session)
         # A client that sends no reply cannot show what was asked, so that refuses nothing.
-        for known in _named(waits, payload.reply) if payload.reply else waits.values():
-            known["asked"] = True
+        named = _named(waits, payload.reply) if payload.reply else waits
+        for held, known in waits.items():
+            known["asked"] = held in named  # Only the latest reply counts.
 
 
 def _person_answered(payload: Payload) -> bool:
@@ -184,6 +185,25 @@ def _person_answered(payload: Payload) -> bool:
         return False
     said = [text for text in _said_with(_loaded(payload.result)) if text.strip()]
     return bool(said) and not any(_NOT_OWNER.search(text) for text in said)
+
+
+def _answered_questions(payload: Payload) -> list[str]:
+    """What the person was asked and picked, for each question that got an answer."""
+    asked = _loaded(_get(payload.input, "questions"))
+    items = [item for item in (asked if isinstance(asked, list) else [payload.input]) if item]
+    only, result = len(items) == 1, _loaded(payload.result)
+    texts = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        said = _answers(result, Question(item), only)
+        if not said and only and isinstance(result, str):
+            said = [result]  # A client that answers one question in plain text.
+        if any(text.strip() for text in said):
+            # The options that nobody picked can speak of anything.
+            shown = [_get(item, name) for name in ("question", "prompt", "header")]
+            texts.append(" ".join(_strings([*shown, *said])))
+    return texts
 
 
 def after_tool(payload: Payload) -> tuple[str | None, str | None]:
@@ -194,10 +214,11 @@ def after_tool(payload: Payload) -> tuple[str | None, str | None]:
     if not payload.session or payload.command is not None:
         return None, None
     if _person_answered(payload):
-        asked = " ".join(_strings(_loaded(payload.input)))
         with _open(payload.session) as session:
-            for known in _named(_open_ones(session), asked):
-                known["answered"] = True
+            waits = _open_ones(session)
+            for text in _answered_questions(payload):
+                for held in _named(waits, text):
+                    waits[held]["answered"] = True
         return None, None
     call = _kory_call(payload, _SAVES)
     if not call or payload.data.get("error"):
@@ -219,7 +240,7 @@ def after_tool(payload: Payload) -> tuple[str | None, str | None]:
         if reply["challenge"] in (ASK, COMPARE):
             entry = known.setdefault(held, {"files": []})
             if entry.get("state") != reply["challenge"]:
-                entry.update(state=reply["challenge"], answered=False, told=False)
+                entry.update(state=reply["challenge"], answered=False)
             if tool == "put_decision":
                 entry["files"] = _MEMORY.findall(str(given.get("body") or ""))
                 entry["titles"] = [
@@ -232,8 +253,7 @@ def after_tool(payload: Payload) -> tuple[str | None, str | None]:
                 changes = [_get(row, "decision_id") for row in rows or []]
                 known_ones = {*entry.get("changes", []), *filter(None, changes)}
                 entry["changes"] = sorted(i for i in known_ones if isinstance(i, str))
-                names = " or ".join(f"`{i}`" for i in [*entry["changes"][:3], held])
-                return NAME_IT.format(names), None
+                return NAME_IT.format(held), None
         elif dropped := known.pop(held, None):
             # The person does not want it, so its memory needs no record either.
             _forget(session, dropped)
