@@ -87,9 +87,9 @@ def works_in(reg, repo: str) -> None:  # noqa: F811
     )
 
 
-def check(reg, text=PLAN, person=SAM, **more):  # noqa: F811
+def check(reg, text=PLAN, person=SAM, *, kind="plan", **more):  # noqa: F811
     actor = agent_of(person)
-    args = {"session": "now", "text": text, "ticket": "", "kind": "plan"}
+    args = {"session": "now", "text": text, "ticket": "", "kind": kind}
     evidence = Evidence("now", person, ())
     return text_checks.submit(reg, args, actor, evidence, context_for_actor(actor), **more)
 
@@ -743,6 +743,40 @@ def test_a_repository_of_the_same_name_on_another_platform_is_left_out(reg):  # 
     # Nothing says which one it is.
     reg.db.execute("UPDATE registry_agent_sessions SET repo_platform = ''")
     assert set(shown(check(reg, f"Tidy `{path}`."))["decisions"]) == set(rules.values())
+
+
+@pytest.mark.parametrize("kind", ["plan", "ticket"])
+@pytest.mark.parametrize("subject", ["Tidy `labels/print.py`", "Tags use a serif font"])
+def test_an_explicit_repository_link_matches_its_platform(reg, kind, subject, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("MIRA_GITLAB_API_URL", "https://forge.example/api/v4")
+    works_in(reg, "acme/console")
+    reg.db.execute("UPDATE registry_agent_sessions SET repo_platform = 'github'")
+    checkout = state(
+        reg,
+        "Tags use a serif font on cards.",
+        repo="acme/console",
+        anchors=[{"path": "labels/print.py"}],
+    )
+    rules = {
+        platform: state(
+            reg,
+            f"Tags use a serif font on {item}.",
+            repo="acme/kiosk",
+            repo_platform=platform,
+            anchors=[{"path": "labels/print.py"}],
+        )
+        for platform, item in (("github", "boxes"), ("gitlab", "bottles"), ("", "crates"))
+    }
+    for reference, expected in (
+        ("https://gitlab.com/acme/kiosk/-/issues/12", {"gitlab", ""}),
+        ("git@github.com:acme/kiosk.git", {"github", ""}),
+        ("ssh://git@forge.example:2222/acme/kiosk.git", {"gitlab", ""}),
+        ("gitlab:acme/kiosk", {"gitlab", ""}),
+        ("acme/kiosk", set(rules)),
+        ("https://code.example/acme/kiosk", set(rules)),
+    ):
+        page = check(reg, f"{subject} in {reference}.", kind=kind)
+        assert set(shown(page)["decisions"]) == {checkout, *(rules[p] for p in expected)}
 
 
 def test_an_owner_of_the_file_is_an_author_where_the_decision_names_no_repository(reg):  # noqa: F811

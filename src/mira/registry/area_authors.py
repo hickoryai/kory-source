@@ -16,8 +16,10 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import Any
 
+from mira.index.repository_identity import RepositoryIdentities
 from mira.registry import access as _access
 from mira.registry import readable_words as _readable_words
 from mira.registry import repository_scope, wording
@@ -119,15 +121,33 @@ class _About:
     home: str = ""
     platform: str = ""
 
-    def covers(self, repo: str, platform: str) -> bool:
-        """Whether a decision of ``repo`` may count. One without a repository holds in each.
+    @cached_property
+    def _identities(self) -> RepositoryIdentities:
+        return RepositoryIdentities(())
 
-        Another platform can have a repository with the name of ``home``. That is another one,
-        unless a platform is not known. In the text, that name means ``home``.
-        """
-        if repo and repo != self.home:
-            return _names_repo(self.text, repo)
-        return not repo or not platform or not self.platform or platform == self.platform
+    @cached_property
+    def _lower_text(self) -> str:
+        return self.text.lower()
+
+    def covers(self, repo: str, platform: str, *, unnamed: bool = False) -> bool:
+        """Decisions may apply everywhere, in the checkout, or in a repository named in the text."""
+        if not repo or (
+            repo == self.home and (not platform or not self.platform or platform == self.platform)
+        ):
+            return True
+        named = self._named_platforms(repo)
+        if not named:
+            return unnamed
+        return not platform or platform in named or (repo != self.home and "" in named)
+
+    def _named_platforms(self, repo: str) -> set[str]:
+        if repo not in self._lower_text:
+            return set()
+        named = rf"(?<![\w./-]){_REPO_PREFIX}{re.escape(repo)}(?:\.git)?(?![\w-]|\.\w)"
+        return {
+            qualifier or self._identities.platform_for_host(host)
+            for host, qualifier in re.findall(named, self._lower_text)
+        }
 
 
 # How many words of a text are read at once.
@@ -319,7 +339,7 @@ def _uses(
     elsewhere = {
         place
         for place in {(repo, platform) for _, _, repo, platform in records}
-        if about.home and not about.covers(place[0], place[1] or "")
+        if not about.covers(place[0], place[1] or "", unnamed=not about.home)
     }
     live = {row[0]: row[1] for row in records if (row[2], row[3]) not in elsewhere}
     found: dict[str, list[str]] = {}
@@ -369,16 +389,11 @@ def _on_files(
     }
 
 
-# What can stand before a repository's name: the host of a link, or of a clone address.
-_HOST = r"(?:(?:https?://|ssh://)?(?:[\w.-]+@)?[\w-]+(?:\.[\w-]+)+(?::\d+)?[/:])?"
-
-
-def _names_repo(text: str, repo: str) -> bool:
-    """Whether ``text`` has the full name of ``repo``, also in a link to it."""
-    if not repo:
-        return False
-    named = rf"(?<![\w./-]){_HOST}{re.escape(repo)}(?:\.git)?(?![\w-]|\.\w)"
-    return bool(re.search(named, text, re.I))
+# What can stand before a repository's name: a link or clone host, or a platform qualifier.
+_REPO_PREFIX = (
+    r"(?:(?:https?://|ssh://)?(?:[\w.-]+@)?([\w-]+(?:\.[\w-]+)+)(?::\d+)?[/:]"
+    rf"|({'|'.join(sorted(repository_scope.PLATFORMS))}):)?"
+)
 
 
 def confirmed(reg: Registry, object_id: str, access: AccessContext) -> list[dict]:
