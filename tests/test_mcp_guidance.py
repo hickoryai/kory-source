@@ -111,7 +111,7 @@ def test_the_reviewer_prompt_is_unchanged_by_sharing_the_approval_rule():
     prompt = _load_package()[0]
     # Changes only when the v1 prompt does. Last: only a major change nobody asked for counts.
     assert hashlib.sha256(prompt.encode()).hexdigest() == (
-        "5cce591ef48cb3075db64191b3f4fd1cfbeb6dc3e0368ad4501fae7920199300"
+        "bbad86b6876fb438fe6698dfddd1c73f8b8d228a5fa180f3f6bf8bd8cf3471b4"
     )
 
 

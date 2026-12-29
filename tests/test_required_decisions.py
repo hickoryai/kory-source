@@ -2350,8 +2350,12 @@ def test_a_major_change_nobody_asked_for_is_a_blocker(kind: str, checks_on: None
     assert rd.finding_key(comment) == rd.finding_key(unsized[0])
 
 
+@pytest.mark.parametrize("switch", ["on", "off"])
 @pytest.mark.parametrize("behavior", SMALLER)
-def test_a_smaller_addition_is_no_finding(behavior: str) -> None:
+def test_a_smaller_addition_is_no_finding(
+    behavior: str, switch: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", switch)
     payload = _review(_unrequested(behavior, major_change="none"))
     assert required_comments(payload) == []
     assert format_decisions(payload) == ("## Decisions\n\nNo decision changes.", "")
@@ -2411,6 +2415,8 @@ def test_every_kind_the_reviewer_can_name_is_explained_to_it() -> None:
             assert f"- `{kind}`: " in text
         assert "a new power for an existing one" in text
         assert "conversion of stored data that cannot be undone" in text
+        plain = " ".join(text.split())
+        assert "A new file that becomes the main record of something is one." in plain
         # Size settles only this verdict. A small change can still go against a decision.
         assert "never gets an `extrapolates` row" in text
         assert "Check every change against the live decisions, however small it is" in text
