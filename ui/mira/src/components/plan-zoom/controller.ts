@@ -37,6 +37,19 @@ const reducedMotion = () => typeof matchMedia === "function" && matchMedia("(pre
 const FALLBACK_WIDTH = 960
 const STEP_KEYS = ["ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp", "PageDown", "PageUp", "Home", "End"]
 const PAGE_ROWS = 10
+/** The longest canvas side every browser still draws. It also keeps the area within iOS Safari's limit. */
+const MAX_BITMAP = 4096
+
+const boxHit = (P: Pose, b: Box): Hit => ({ id: itemId(b.item.key), at: [b.x + b.w / 2, b.y + b.h / 2], box: b, panel: P.by.get(b.panel) })
+
+/** The hit `by` rows below `from` that is nearest across. Past either end, the first or last hit. */
+function inRow(hits: Hit[], from: Hit, by: number): number {
+  const rows = [...new Set(hits.map((h) => h.at[1]))].sort((a, b) => a - b)
+  const y = rows[rows.indexOf(from.at[1]) + by]
+  if (y === undefined) return by < 0 ? 0 : hits.length - 1
+  const off = (h: Hit) => Math.abs(h.at[0] - from.at[0])
+  return hits.indexOf(hits.filter((h) => h.at[1] === y).reduce((a, b) => (off(b) < off(a) ? b : a)))
+}
 
 export class ZoomController {
   private graph: ZoomGraph
@@ -115,16 +128,29 @@ export class ZoomController {
     if (W !== this.W || H !== this.H) {
       this.W = W
       this.H = H
-      const dpr = Math.min(2, window.devicePixelRatio || 1)
-      this.canvas.width = W * dpr
-      this.canvas.height = H * dpr
+      // A very tall stage draws at a lower density rather than not at all.
+      const dpr = Math.min(2, window.devicePixelRatio || 1, MAX_BITMAP / W, MAX_BITMAP / H)
+      this.canvas.width = Math.floor(W * dpr)
+      this.canvas.height = Math.floor(H * dpr)
       this.canvas.style.width = `${W}px`
       this.canvas.style.height = `${H}px`
       this.painter.g?.setTransform(dpr, 0, 0, dpr, 0, 0)
       this.poses.clear()
-      this.selected = this.hover = null
+      this.selected = this.repick()
+      this.hover = null
     }
     this.emit()
+  }
+
+  /** A picked ticket of the open group outlives a new layout, with its place read again. */
+  private repick(): Selection | null {
+    const key = this.selected && itemKeyOf(this.selected.id)
+    if (key === null || this.graph.nodes.get(this.path[this.canvasLevel]!)!.children.length) return null
+    const P = this.pose(this.canvasLevel)
+    const box = P.boxes.find((b) => b.item.key === key)
+    if (!box) return null
+    const hit = boxHit(P, box)
+    return { id: hit.id, at: hit.at, hit }
   }
 
   private get level() {
@@ -328,24 +354,22 @@ export class ZoomController {
     const P = this.pose(this.canvasLevel)
     const leaf = !this.graph.nodes.get(P.focus)!.children.length
     const hits: Hit[] = leaf
-      ? P.boxes.map((b) => ({ id: itemId(b.item.key), at: [b.x + b.w / 2, b.y + b.h / 2], box: b, panel: P.by.get(b.panel) }))
+      ? P.boxes.map((b) => boxHit(P, b))
       : P.panels.map((p) => ({ id: p.id, at: panelTop(p), panel: p }))
     if (!hits.length) return
     const i = hits.findIndex((h) => h.id === this.selected?.id)
-    // Items in the first row, or panels in it: how far Up and Down move.
-    const row = hits.filter((h) => Math.abs(h.at[1] - hits[0]!.at[1]) < 1).length
-    const page = row * PAGE_ROWS
-    const to: Record<string, number> = {
-      ArrowRight: i + 1,
-      ArrowLeft: i - 1,
-      ArrowDown: i + row,
-      ArrowUp: i - row,
-      PageDown: i + page,
-      PageUp: i - page,
-      Home: 0,
-      End: hits.length - 1,
+    const down = (by: number) => () => inRow(hits, hits[i]!, by)
+    const to: Record<string, () => number> = {
+      ArrowRight: () => i + 1,
+      ArrowLeft: () => i - 1,
+      ArrowDown: down(1),
+      ArrowUp: down(-1),
+      PageDown: down(PAGE_ROWS),
+      PageUp: down(-PAGE_ROWS),
+      Home: () => 0,
+      End: () => hits.length - 1,
     }
-    const next = i < 0 && key !== "End" ? 0 : clamp(to[key]!, 0, hits.length - 1)
+    const next = i < 0 && key !== "End" ? 0 : clamp(to[key]!(), 0, hits.length - 1)
     const hit = hits[next]!
     this.selected = { id: hit.id, at: hit.at, hit }
     this.emit()

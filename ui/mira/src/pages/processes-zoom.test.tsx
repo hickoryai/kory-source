@@ -123,6 +123,16 @@ describe("grouping", () => {
   })
 })
 
+describe("older finished work with no place", () => {
+  const placed = { ...DATA, tickets: DATA.tickets.filter((t) => t.key !== "BK-5") }
+
+  it("says so in the empty group, and only then", () => {
+    expect(processesGraph(placed).nodes.get("u")!.emptyNote).toBe("Every ticket has a job")
+    const old = processesGraph({ ...placed, epics: [...DATA.epics, { key: "BK-9", title: "Old menu", state: "done", left_out: 0 }] })
+    expect([old.nodes.get("u")!.leftOut, old.nodes.get("u")!.emptyNote]).toEqual([1, "Only older finished tickets"])
+  })
+})
+
 describe("a level with very many groups", () => {
   const processes = Array.from({ length: 150 }, (_, i) => ({ id: `p${i}`, title: `Process ${i}`, left_out: 0 }))
   const graph = processesGraph({ ...DATA, maps: [{ ...DATA.maps[0]!, processes: [...DATA.maps[0]!.processes, ...processes.slice(2)] }] })
@@ -133,6 +143,18 @@ describe("a level with very many groups", () => {
     expect(height).toBeGreaterThan(700)
     const pose = makePose(graph, "r", width, height, phone, measure)
     for (const p of pose.panels) expect(p.h).toBeGreaterThanOrEqual(SHORTEST_PANEL)
+  })
+
+  it("draws the chips and their anchors on a panel of the shortest height", () => {
+    const crowded = { ...DATA, maps: [{ ...DATA.maps[0]!, processes: [...DATA.maps[0]!.processes, ...processes.slice(2)] }] }
+    for (const [width, phone] of [[358, true], [1100, false]] as const) {
+      const g = processesGraph(crowded)
+      const pose = makePose(g, "r", width, stageHeight(g, "r", width, 700, phone), phone, measure)
+      const baking = pose.panels.find((p) => p.node.title === "Baking")!
+      const bands = new Set(pose.chips.filter((c) => c.panel === baking.id).map((c) => c.band))
+      expect([...bands].sort()).toEqual(["how", "why"])
+      expect(pose.anchors.has("m:plan/rye")).toBe(true)
+    }
   })
 
   it("never draws bands past a panel that is still too short", () => {
@@ -412,6 +434,72 @@ describe("the Processes view", () => {
     job.focus()
     fireEvent.click(job)
     expect(document.activeElement).toBe(canvas)
+  })
+
+  it("keeps the picked ticket when landing on its page resizes the stage", async () => {
+    const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(900)
+    vi.stubGlobal("innerWidth", 600)
+    await mount()
+    await pickSecond()
+    // The new width is read on arrival, as a grown or phone stage is laid out again.
+    width.mockReturnValue(700)
+    await press("Enter")
+    expect(trail().at(-1)).toBe("TicketBK-1 · Autumn menu")
+    await press("Escape")
+    expect(screen.getByRole("status").textContent).toContain("BK-1 · Autumn menu")
+    await press("Enter")
+    expect(trail().at(-1)).toBe("TicketBK-1 · Autumn menu")
+  })
+
+  it("keeps the bitmap of a very tall stage within what a browser draws", async () => {
+    vi.stubGlobal("devicePixelRatio", 2)
+    const processes = Array.from({ length: 300 }, (_, i) => ({ id: `q${i}`, title: `Process ${i}`, left_out: 0 }))
+    await mount("/map?show=zoom", { ...DATA, maps: [{ ...DATA.maps[0]!, processes: [...DATA.maps[0]!.processes, ...processes] }] })
+    const canvas = screen.getByRole("application") as HTMLCanvasElement
+    expect(Number.parseInt(canvas.style.height)).toBeGreaterThan(2048)
+    expect(canvas.height).toBeLessThanOrEqual(4096)
+    expect(canvas.width).toBeLessThanOrEqual(4096)
+    // Both sides shrink together, so the picture is not stretched.
+    expect(canvas.width / canvas.height).toBeCloseTo(960 / Number.parseInt(canvas.style.height), 2)
+  })
+
+  it("moves up and down by the rows as drawn, past a short one", async () => {
+    const processes = ["Icing", "Packing", "Selling"].map((title, i) => ({ id: `q${i}`, title, left_out: 0 }))
+    const data = { ...DATA, maps: [{ ...DATA.maps[0]!, processes: [...DATA.maps[0]!.processes, ...processes] }] }
+    await mount("/map?show=zoom", data)
+    const height = Number.parseInt(screen.getByRole("application").style.height)
+    const { panels } = makePose(processesGraph(data), "r", 960, height, false, (s, size) => s.length * size * 0.55)
+    const main = panels.slice(0, -1)
+    const first = main.filter((p) => p.y === main[0]!.y)
+    const last = main.filter((p) => p.y === main.at(-1)!.y)
+    expect(last.length).toBeLessThan(first.length)
+    const spoken = () => screen.getByRole("status").textContent
+    await press("End")
+    await press("ArrowUp")
+    // The row just above the full-width group, not the first one.
+    expect(last.some((p) => spoken()!.startsWith(p.node.title))).toBe(true)
+    await press("ArrowDown")
+    expect(spoken()).toContain("No Place Yet")
+  })
+
+  it("returns focus to the list button that was clicked without taking focus", async () => {
+    await mount()
+    await press("ArrowRight")
+    const button = screen.getByRole("button", { name: "Decisions (1)" })
+    screen.getByRole("application").focus()
+    fireEvent.click(button)
+    fireEvent.keyDown(await screen.findByRole("dialog"), { key: "Escape" })
+    await waitFor(() => expect(document.activeElement).toBe(button))
+  })
+
+  it("focuses the canvas when a pinch closes the ticket page under the focus", async () => {
+    await mount()
+    await pickSecond()
+    await press("Enter")
+    const linear = await screen.findByRole("link", { name: /Open In Linear/ })
+    linear.focus()
+    act(() => { fireEvent.wheel(linear, { deltaY: 160, ctrlKey: true }) })
+    expect(document.activeElement).toBe(screen.getByRole("application"))
   })
 
   it("says so when there is no map", async () => {

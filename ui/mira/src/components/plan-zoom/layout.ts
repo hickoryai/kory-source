@@ -79,9 +79,14 @@ function fit(n: number, w: number, h: number, cap: number) {
   return { s: Math.min(cap, w / cols), cols }
 }
 
+/** A side band shorter than this draws no chips. */
+const CHIP_BAND = 12
+/** A panel this tall still shows its title, its bands with their chips and a row of boxes. */
+export const SHORTEST_PANEL = 64
+
 function bandHeights(h: number, phone: boolean): Bands {
   const hd = clamp(h * 0.15, phone ? 12 : 9, 24)
-  const side = clamp(h * 0.14, 5, h > 300 ? 54 : 30)
+  const side = clamp(h * 0.14, h >= SHORTEST_PANEL ? CHIP_BAND : 5, h > 300 ? 54 : 30)
   // Too short for every band: keep the title and the boxes, never draw past the panel.
   if (hd + side * 3 + 4 > h) return { hd: Math.min(hd, h), why: 0, what: Math.max(0, h - hd), where: 0, how: 0 }
   return { hd, why: side, what: h - hd - side * 3, where: side, how: side }
@@ -112,7 +117,7 @@ function cells(P: Pose, p: Panel, band: "why" | "where" | "how", y: number, h: n
   const { x, w } = p
   const size = clamp(h * 0.5, 9, 12)
   const ch = size + 6
-  if (h < 12 || w < 56) return
+  if (h < CHIP_BAND || w < 56) return
   const lines = Math.max(1, Math.floor((h - 2) / (ch + 2)))
   let cx = x + 5
   let line = 0
@@ -192,8 +197,6 @@ function grid(graph: ZoomGraph, focus: string, W: number, H: number, phone: bool
   return { node, gutter, gap, loose, main, looseH, gh, gw, n, cols, rows, rh }
 }
 
-/** A panel this tall still shows its title, its bands and a row of boxes. */
-export const SHORTEST_PANEL = 56
 const TALLEST_STAGE = 6000
 
 /** `base`, or taller when a level has so many groups that their panels would be crushed. */

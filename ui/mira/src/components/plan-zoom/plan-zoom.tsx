@@ -33,9 +33,10 @@ export function PlanZoom({ graph, label, renderItem }: PlanZoomProps) {
   // Where focus goes back to when the side list closes.
   const opener = useRef<HTMLElement | null>(null)
   const wentElsewhere = useRef(false)
-  const openSheet = useCallback((request: SheetRequest) => {
+  // A button names itself: Safari does not focus one that is clicked.
+  const openSheet = useCallback((request: SheetRequest, button?: HTMLElement) => {
     wentElsewhere.current = false
-    const from = document.activeElement
+    const from = button ?? document.activeElement
     if (from instanceof HTMLElement && !from.closest('[role="dialog"]')) opener.current = from
     setSheet(request)
   }, [])
@@ -94,6 +95,14 @@ export function PlanZoom({ graph, label, renderItem }: PlanZoomProps) {
     // The control that was pressed is gone after the move.
     opener.current = canvas.current
     canvas.current?.focus({ preventScroll: true })
+  }, [])
+
+  // A wheel or pinch can close an item's page under the focus; the canvas takes it over.
+  const itemPage = useCallback((page: HTMLDivElement | null) => {
+    if (!page) return
+    return () => {
+      if (page.contains(document.activeElement)) canvas.current?.focus({ preventScroll: true })
+    }
   }, [])
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -172,7 +181,7 @@ export function PlanZoom({ graph, label, renderItem }: PlanZoomProps) {
           aria-label={`${label}. Arrow keys pick, Enter opens, Escape goes out, plus and minus zoom.`}
         />
         {item && view.settled && (
-          <div key={item.key} className="absolute inset-0 overflow-auto rounded-[6px] border bg-card" data-zoom-item={item.key}>
+          <div key={item.key} ref={itemPage} className="absolute inset-0 overflow-auto rounded-[6px] border bg-card" data-zoom-item={item.key}>
             <TravelContext value={travel}>{renderItem(item)}</TravelContext>
           </div>
         )}
@@ -252,7 +261,7 @@ export function PlanZoom({ graph, label, renderItem }: PlanZoomProps) {
 }
 
 /** A group's lists as real buttons: on the canvas they are only drawings. */
-function GroupLists({ node, items, open }: { node: ZoomNode; items: ZoomItem[]; open: (s: SheetRequest) => void }) {
+function GroupLists({ node, items, open }: { node: ZoomNode; items: ZoomItem[]; open: (s: SheetRequest, button: HTMLElement) => void }) {
   const id = node.id
   const lists: [string, number, SheetRequest][] = [
     ["Why", node.why.chips?.length ?? 0, { kind: "chips", id, chips: node.why.chips, band: "why" }],
@@ -266,7 +275,7 @@ function GroupLists({ node, items, open }: { node: ZoomNode; items: ZoomItem[]; 
     <div className="flex flex-wrap items-center gap-1.5 text-[12.5px]" role="group" aria-label={`Lists for ${node.title}`}>
       <span className="text-muted-foreground">{node.title}:</span>
       {shown.map(([name, n, request]) => (
-        <Button key={name} size="sm" variant="outline" onClick={() => open(request)}>
+        <Button key={name} size="sm" variant="outline" onClick={(e) => open(request, e.currentTarget)}>
           {name} ({n.toLocaleString("en-US")})
         </Button>
       ))}
