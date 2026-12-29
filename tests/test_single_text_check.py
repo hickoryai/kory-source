@@ -8,6 +8,7 @@ import pytest
 
 from mira.registry import text_checks
 from mira.registry.decision_evidence import Evidence
+from tests import registry_policy as rp
 from tests.test_registry_text_check import (  # noqa: F401
     AGENT,
     CHILD,
@@ -269,7 +270,7 @@ async def test_filing_ignores_old_clashes_with_inactive_rulings(tree, monkeypatc
 
     monkeypatch.setattr(text_checks.time, "time", lambda: 1001)
     if change == "retire":
-        tree.retire(clash, OWNER)
+        tree.retire(clash, OWNER, access=rp.page_admin())
     else:
         replacement = await record(tree, body="Backups may be removed after the nightly run.")
         assert tree.supersede(replacement, clash, OWNER)["applied"]

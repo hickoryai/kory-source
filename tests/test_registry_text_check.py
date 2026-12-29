@@ -1509,7 +1509,7 @@ async def test_a_decision_added_or_changed_since_is_still_compared(tree, clock):
     tree.db.execute(
         "UPDATE registry_decisions SET body = ? WHERE id = ?", ("Keep them for a year.", changed)
     )
-    tree.retire(decisions[3], OWNER)
+    tree.retire(decisions[3], OWNER, access=rp.page_admin())
     again = begin(tree, evidence=RESTARTED)
     asked = [key for item in again["pending_work"] for key in prompt(item)["decisions"]]
     assert set(asked) == {added, changed}
