@@ -12,7 +12,9 @@ new head sha
        absent, head < 30 min old   -> keep waiting
        absent, head >= 30 min old  -> request it, keep waiting, say so, do not merge
        present, Blocker            -> fix, push, request the re-review, do not merge
-       present, new Warning        -> one fix cycle, then report what is left
+       present, Warning, and
+         the PR's cycle is unused  -> the one fix cycle of this PR
+         the PR's cycle is used    -> no push for it, report it, ship
        present, clean              -> ship
   -> no gate review, but a 5/5 review of this sha with no Blocker
                                    -> ship, do not wait for a gate review
@@ -58,8 +60,9 @@ Prose that says "warning" is not a badge.
 
 - 🛑 `Blocker — must fix before merge`. Fix it. Do not argue it away and ship. If you
   cannot fix it, stop and report.
-- ⚠️ `Warning`. One fix cycle. Then report the ones left open, as a follow-up ticket when
-  the repository uses them. Do not loop until there are none.
+- ⚠️ `Warning`. One fix cycle for the whole PR, not one for each round ("One Warning cycle"
+  below). Then report the ones left open, as a follow-up ticket when the repository uses
+  them. Do not loop until there are none.
 - 💡 `Suggestion` and 💬 `Nitpick`. Optional.
 
 Two kinds of row never block, whatever their badge. The waiter does not count them and
@@ -88,6 +91,35 @@ decision id and why it covers the change. Kory Source reads one finding per comm
 more than one is kept, the summary cites only the first. Post a separate PR-level comment
 for each other one, which also starts with `🤖` and has the same four parts. An agent's
 record, a coordinator's answer and a merge never settle it.
+
+## One Warning cycle
+
+A PR gets one fix cycle for Warnings. The cycle is one push that fixes Warnings Kory Source
+posted on this PR, from the gate or the opinion review. Before that push, collect every
+Warning that has arrived on the head. The push uses up the cycle, whatever the next review
+finds.
+
+- **It does not start again** with a new head, a re-review, the change from draft to ready,
+  a rebase, another session or the step from `finalize-pr` to `ship-pr`.
+- **After it, no Warning starts a push**, also a new one, one that came back or one in a
+  line the fix changed. Report each one with its `path:line`. It does not hold the merge.
+- **A Blocker or a failed required check still needs its fix**, in as many rounds as it
+  takes. That push does not use up the cycle when it fixes no Warning. When the cycle is
+  used, Warning fixes can join such a push, but they never start one.
+- On a later version, an opinion Warning alone does not start the cycle, also when it is
+  unused ("Opinion-only rounds" below).
+- A round that only declines or reports Warnings needs no push and does not use the cycle.
+
+Record it, so that a later session can tell. The PR-level summary of that push, which starts
+with `🤖`, has this line:
+
+```
+Warning fix cycle: used at <full 40-character sha of the push>
+```
+
+Before you fix a Warning, look for that line in the PR-level comments of an owner, member or
+collaborator of the repository. Without the line, read the earlier summaries and commits:
+when a push already fixed a Kory Source Warning on this PR, the cycle is used.
 
 ## Opinion-only rounds
 
