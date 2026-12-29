@@ -101,6 +101,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   totals. Dates and contribution days follow the viewer's time zone. PostgreSQL
   now stores contribution times with double precision to preserve day boundaries.
 
+- **Decisions changed in bulk are counted faster in wide searches.** On Postgres, each
+  search made the database compare every word of every decision changed since the copy was
+  made with every query word. Now it reads those words in two reads at the same time and
+  compares them itself. Answers do not change.
 - **Child tickets count on their parent's Roadmap item.** A ticket filed under
   an item's ticket, at any depth, counts on that item unless it has its own link
   to an item. The work packet shows done and open counts, names the parent of

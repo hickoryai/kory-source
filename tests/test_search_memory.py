@@ -402,6 +402,134 @@ def test_random_words_ties_and_edits(reg):
     assert not copy.spent
 
 
+def _word_reads(monkeypatch) -> list[tuple[RegistryDB, list[str]]]:
+    """Each later read of all words of changed decisions: its connection and the decisions."""
+    reads: list[tuple[RegistryDB, list[str]]] = []
+    real = RegistryDB.execute
+
+    def execute(self, sql, params=()):
+        if "string_agg(word" in sql:
+            reads.append((self, list(params[1])))
+        return real(self, sql, params)
+
+    monkeypatch.setattr(RegistryDB, "execute", execute)
+    return reads
+
+
+def test_half_of_many_changed_decisions_are_a_side_read(reg, monkeypatch):
+    """HAI-16807: a bulk edit made each search compare all their words with every stem."""
+    _copy(reg.db)
+    ids = [f"dec_{i:012x}" for i in range(1, 26)]
+    for object_id in ids:
+        counting._change(reg, object_id, body="Release the gauge.")
+    _write(reg.db, f"DELETE FROM {search_words.WORDS} WHERE object_id = ?", (ids[4],))  # noqa: S608
+    monkeypatch.setattr(search_postings, "_READ_AT_ONCE", 5)
+    reads = _word_reads(monkeypatch)
+    for split, aside in ((26, 0), (25, 13)):
+        monkeypatch.setattr(search_postings, "_SPLIT", split)
+        reads.clear()
+        with (
+            reg.db.reader() as reader,
+            reader.transaction(snapshot=True),
+            SideReads(reader) as side,
+        ):
+            found, why = search_postings.find(reader, STEMS, 1000, side)
+            assert why == "exact"
+            assert (dict(zip(found.ids, found.hits, strict=True)), found.counted) == _by_sql(
+                reader, STEMS, 1000
+            )
+            assert sum(len(read) for db, read in reads if db is not reader) == aside
+        # Each is read once.
+        assert sorted(i for _, read in reads for i in read) == ids
+
+
+def _large_counts(monkeypatch) -> list[dict[str, int]]:
+    """What the database counted for the decisions whose words a search does not get."""
+    counted: list[dict[str, int]] = []
+    real = search_postings._count_large
+
+    def count(db, stems, ids):
+        found = real(db, stems, ids)
+        assert set(found) <= set(ids)
+        if ids:
+            counted.append({object_id: found.get(object_id, 0) for object_id in ids})
+        return found
+
+    monkeypatch.setattr(search_postings, "_count_large", count)
+    return counted
+
+
+def test_the_database_counts_a_decision_of_too_many_words(reg, monkeypatch):
+    _copy(reg.db)
+    large, small = "dec_000000000001", "dec_000000000002"
+    # Many words match both stems, and the database returns one count for them.
+    counting._change(reg, large, body="absent " + " ".join(f"gauge{i}" for i in range(400)))
+    counting._change(reg, small, body="Release the gauge.")
+    monkeypatch.setattr(search_postings, "_MOST_WORDS", 300)
+    counted = _large_counts(monkeypatch)
+    _same(reg.db, ["gauge", "gau", "nothing"], 1000)
+    # It takes no room, so the one after it in the same read is counted from its words.
+    assert counted == [{large: 2}]
+
+
+@pytest.mark.parametrize("split", [100, 2])
+def test_a_search_never_gets_more_words_than_its_limit(reg, monkeypatch, split):
+    """The limit falls inside a read of several decisions, in each of the two parts."""
+    _copy(reg.db)
+    ids = [f"dec_{i:012x}" for i in range(1, 21)]
+    for n, object_id in enumerate(ids):
+        counting._change(reg, object_id, body="gauge " + " ".join(f"w{i}" for i in range(n, 40)))
+    monkeypatch.setattr(search_postings, "_SPLIT", split)
+    monkeypatch.setattr(search_postings, "_READ_AT_ONCE", 4)
+    counted = _large_counts(monkeypatch)
+    got: list[tuple[RegistryDB, list[int]]] = []
+    real = RegistryDB.execute
+
+    def execute(self, sql, params=()):
+        rows = real(self, sql, params)
+        if "string_agg(word" in sql:
+            got.append((self, [len(words) for _, _, words in rows if words is not None]))
+        return rows
+
+    monkeypatch.setattr(RegistryDB, "execute", execute)
+    # One decision has about 170 characters, so a part ends within its second read or so.
+    for limit in (0, 1, 400, 1999, 2000, 2001, 100_000):
+        monkeypatch.setattr(search_postings, "MAX_WORDS_READ", limit)
+        got.clear()
+        counted.clear()
+        with (
+            reg.db.reader() as reader,
+            reader.transaction(snapshot=True),
+            SideReads(reader) as side,
+        ):
+            found, why = search_postings.find(reader, [*STEMS, "w1", "w"], 1000, side)
+            assert why == "exact"
+            assert (dict(zip(found.ids, found.hits, strict=True)), found.counted) == _by_sql(
+                reader, [*STEMS, "w1", "w"], 1000
+            )
+        parts: dict[RegistryDB, list[list[int]]] = {}
+        for db, sizes in got:
+            parts.setdefault(db, []).append(sizes)
+        room = limit if split == 100 else limit // 2
+        assert all(sum(map(sum, reads)) <= room for reads in parts.values())
+        assert sum(len(sizes) for _, sizes in got) + sum(map(len, counted)) == len(ids)
+        if limit == 2000:
+            # Some decisions of one read came with their words, and the others without.
+            assert any(0 < len(reads[-1]) < 4 for reads in parts.values())
+            # Nothing was read after that one.
+            assert all(len(sizes) == 4 for reads in parts.values() for sizes in reads[:-1])
+        assert bool(counted) == (limit < 100_000)
+
+
+def test_a_stem_matches_only_the_start_of_a_changed_word(reg, monkeypatch):
+    _copy(reg.db)
+    counting._change(reg, FIRST, body="Regauge the prerelease, 9lives and gauges.")
+    for most in (5000, 0):
+        monkeypatch.setattr(search_postings, "_MOST_WORDS", most)
+        for stem in ("gauge", "release", "lives", "9", "regauge", "s"):
+            _same(reg.db, [stem], 1000)
+
+
 def test_a_search_older_than_the_copy_uses_the_database(reg):
     with reg.db.reader() as before, before.transaction(snapshot=True):
         assert before.execute("SELECT COUNT(*) FROM registry_decisions") == [(60,)]

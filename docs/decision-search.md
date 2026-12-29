@@ -156,7 +156,12 @@ results, their order and the totals are the same.
 A copy is one snapshot of the index. Triggers on `registry_search_words` record the
 decisions that each later transaction changes, in `registry_search_changes`. A search
 reads the changes its own snapshot shows, leaves those decisions out of the copy and
-counts them from the index rows. The search uses the database's count instead whenever
+counts them from the index rows. For that it reads all their words, 64 decisions at a time,
+and looks for the query words itself. From 128 changed decisions on, half of them are a
+[side read](#side-reads). A search gets at most 16 million characters of these words, or 8
+million in each half. For the decisions after that, and for one with more than 5,000
+different words, the database looks for each query word instead. In each half the database
+can collect the words of one more batch, under 15 MiB, that it does not send. The search uses the database's count instead whenever
 the copy might not be exact, and says why in the log line:
 
 | `matcher=` | `reason=` | Meaning |
