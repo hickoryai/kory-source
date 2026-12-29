@@ -82,6 +82,8 @@ export function PlanZoom({ graph, label, renderItem }: PlanZoomProps) {
   const titleOf = (id: string): string => {
     const key = itemKeyOf(id)
     if (key !== null) return `${graph.items.get(key)?.name ?? ""} · ${graph.items.get(key)?.title ?? ""}`
+    const more = /^more:(.*):(why|where|how)$/.exec(id)
+    if (more) return `More ${BANDS.find(([k]) => k === more[2])![1]} · ${graph.nodes.get(more[1]!)?.title ?? ""}`
     const target = chipTarget(id)
     const chip = () => {
       for (const n of graph.nodes.values()) for (const c of [...(n.why.chips ?? []), ...(n.where.chips ?? [])]) if (c.id === target) return c.label
@@ -157,7 +159,7 @@ export function PlanZoom({ graph, label, renderItem }: PlanZoomProps) {
             <span className="text-muted-foreground">
               {many(items.length, "ticket")}
               {STATE_ORDER.filter((s) => counts[s]).map((s) => ` · ${STATE_MARK[s].mark} ${counts[s].toLocaleString("en-US")} ${STATE_MARK[s].word}`)}
-              {node?.leftOut ? ` · ${many(node.leftOut, "older finished ticket")} not shown` : ""}
+              {node?.leftOut ? ` · ${node.leftOutAtLeast ? "at least " : ""}${many(node.leftOut, "older finished ticket")} not shown` : ""}
             </span>
           </>
         )}
@@ -334,12 +336,14 @@ function SheetRows({
               }
             })
   }
+  // Zooming narrows a list only while there are groups below this one.
+  const zoomReaches = Boolean(graph.nodes.get(sheet.id)?.children.length)
   return (
     <>
       {rows.slice(0, SHEET_ROWS).map((r) => (
         <li key={r.key}>{r.body}</li>
       ))}
-      {rows.length > SHEET_ROWS && <li className="text-muted-foreground">{(rows.length - SHEET_ROWS).toLocaleString("en-US")} more not listed. Zoom in to reach them.</li>}
+      {rows.length > SHEET_ROWS && <li className="text-muted-foreground">{(rows.length - SHEET_ROWS).toLocaleString("en-US")} more not listed.{zoomReaches && " Zoom in to reach them."}</li>}
     </>
   )
 }

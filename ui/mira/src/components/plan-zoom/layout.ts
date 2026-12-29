@@ -134,7 +134,7 @@ function cells(P: Pose, p: Panel, band: "why" | "where" | "how", y: number, h: n
       cx = x + 5
     }
     const room = Math.min(cw, x + w - 5 - (line === lines - 1 && more ? 34 : 0) - cx)
-    if (room < 36) break
+    if (room < Math.min(36, cw)) break
     const top = y + (lines === 1 ? (h - ch) / 2 : 1 + line * (ch + 2))
     const one: Chip = { ...chip, x: cx, y: top, w: room, h: ch, size, panel: p.id, band, bar: chip.id.startsWith("#states:") ? bar : undefined }
     P.chips.push(one)
@@ -145,6 +145,7 @@ function cells(P: Pose, p: Panel, band: "why" | "where" | "how", y: number, h: n
   if (shown < v.chips.length) {
     const one: Chip = { id: `more:${p.id}:${band}`, label: `+${v.chips.length - shown}`, x: x + w - 34, y: y + (h - ch) / 2, w: 30, h: ch, size, panel: p.id, band, all: v.chips }
     P.chips.push(one)
+    anchor(P, one.id, one.x + 15, one.y + ch / 2)
     for (const c of v.chips.slice(shown)) anchor(P, c.id, one.x + 15, one.y + ch / 2)
   }
 }
@@ -169,7 +170,7 @@ function boxes(P: Pose, p: Panel, x: number, y: number, w: number, h: number, le
     bw = bh = f.s
   }
   list.forEach((item, i) => {
-    const b: Box = { item, x: x + (i % cols) * bw, y: y + Math.floor(i / cols) * bh, w: bw, h: bh, age: p.node.loose ? ageBand(Math.max(0, item.age ?? 0)) : -1, panel: p.id }
+    const b: Box = { item, x: x + (i % cols) * bw, y: y + Math.floor(i / cols) * bh, w: bw, h: bh, age: p.node.loose && item.age !== null ? ageBand(Math.max(0, item.age)) : -1, panel: p.id }
     P.boxes.push(b)
     anchor(P, itemId(item.key), b.x + bw / 2, b.y + bh / 2)
   })

@@ -123,6 +123,38 @@ describe("grouping", () => {
     expect(shared.nodes.get("r")!.items).toEqual(["work_a", "work_b", "BK-8"])
   })
 
+  it("puts an epic under another epic in its own group", () => {
+    const nested = processesGraph({
+      ...DATA,
+      tickets: [
+        ticket("BK-1", "Autumn menu", { jobs: ["bakery/j1"] }),
+        ticket("BK-2", "Breads", { jobs: ["bakery/j1"], parent: "BK-1" }),
+        ticket("BK-3", "Rye", { jobs: ["bakery/j1"], parent: "BK-2" }),
+      ],
+      epics: ["BK-1", "BK-2"].map((key) => ({ key, title: key, state: "progress", left_out: 0 })),
+    })
+    expect(nested.nodes.get("g:j:bakery/j1|BK-2")!.items).toEqual(["BK-2", "BK-3"])
+    expect(nested.nodes.get("g:j:bakery/j1|BK-1")!.items).toEqual(["BK-1"])
+  })
+
+  it("keeps older finished work in Other Jobs, as a floor when jobs can share it", () => {
+    const [map] = DATA.maps
+    const stray = (...counts: number[]) =>
+      processesGraph({
+        ...DATA,
+        maps: [{ ...map!, jobs: [...map!.jobs, ...counts.map((left_out, i) => ({ id: `bakery/s${i}`, title: `Stray ${i}`, decisions: 0, left_out }))] }],
+      }).nodes.get("p:bakery/")!
+    expect([stray(2).leftOut, stray(2).leftOutAtLeast]).toEqual([2, false])
+    expect([stray(2, 3).leftOut, stray(2, 3).leftOutAtLeast]).toEqual([3, true])
+  })
+
+  it("draws every short chip that fits, and no age color for an unknown age", () => {
+    const g = processesGraph({ ...DATA, tickets: [ticket("BK-9", "Sweep", { state: "done", age: undefined })], decisions: { "BK-9": ["dec_example"] } })
+    const pose = makePose(g, "u", 1200, 640, false, (s, size) => s.length * size * 0.55)
+    expect(pose.chips.filter((c) => c.band === "how").map((c) => c.label)).toEqual(["✓ 1", "1 decision"])
+    expect(makePose(g, "r", 1200, 640, false, (s, size) => s.length * size * 0.55).boxes[0]!.age).toBe(-1)
+  })
+
   it("counts a decision tied to two tickets once", () => {
     const tied = processesGraph({ ...DATA, decisions: { "BK-1": ["dec_example"], "BK-2": ["dec_example"] } })
     const pose = makePose(tied, "j:bakery/j1", 1200, 640, false, (s, size) => s.length * size * 0.55)
@@ -301,13 +333,13 @@ describe("the Processes view", () => {
 
   it("lists a band's chips and opens a list from there", async () => {
     // A canvas too narrow for the chips folds them into one "+N" chip.
-    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(360)
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(150)
     await mount()
     await press("+")
     await press("+")
     await press("+")
     const canvas = screen.getByRole("application")
-    const pose = makePose(processesGraph(DATA), "g:j:bakery/j1|BK-1", 360, Number.parseInt(canvas.style.height), false, (s, size) => s.length * size * 0.55)
+    const pose = makePose(processesGraph(DATA), "g:j:bakery/j1|BK-1", 150, Number.parseInt(canvas.style.height), false, (s, size) => s.length * size * 0.55)
     const more = pose.chips.find((c) => c.all && c.band === "how")!
     const tap = { pointerId: 1, pointerType: "mouse", clientX: more.x + 2, clientY: more.y + 2 }
     fireEvent.pointerDown(canvas, tap)
@@ -524,6 +556,66 @@ describe("the Processes view", () => {
     linear.focus()
     act(() => { fireEvent.wheel(linear, { deltaY: 160, ctrlKey: true }) })
     expect(document.activeElement).toBe(screen.getByRole("application"))
+  })
+
+  const motionOn = () => {
+    vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
+    vi.stubGlobal("requestAnimationFrame", (frame: FrameRequestCallback) => window.setTimeout(() => frame(performance.now()), 16))
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => window.clearTimeout(id))
+  }
+  const rest = () => act(() => new Promise((done) => setTimeout(done, 900)))
+
+  it("keeps the picked group when Enter is pressed twice mid-zoom", async () => {
+    await mount()
+    motionOn()
+    await press("ArrowRight")
+    await press("ArrowRight")
+    const picked = screen.getByRole("status").textContent!.split(".")[0]!
+    await press("Enter")
+    await press("Enter")
+    await rest()
+    expect(trail()[1]).toBe(`Process${picked}`)
+  })
+
+  it("uncovers the canvas as soon as it starts to zoom out of a ticket", async () => {
+    const view = await mount()
+    await pickSecond()
+    await press("Enter")
+    motionOn()
+    await press("Escape")
+    expect(view.container.querySelector("[data-zoom-item]")).toBeNull()
+    await rest()
+    expect(trail().at(-1)).toBe("EpicAutumn menu")
+  })
+
+  it("scrolls a stage taller than the window with a plain wheel, and zooms it with ctrl", async () => {
+    vi.stubGlobal("innerHeight", 300)
+    await mount()
+    await press("+")
+    const canvas = screen.getByRole("application")
+    expect(fireEvent.wheel(canvas, { deltaY: 160 })).toBe(true)
+    expect(trail()).toHaveLength(2)
+    act(() => { fireEvent.wheel(canvas, { deltaY: 160, ctrlKey: true }) })
+    expect(trail()).toHaveLength(1)
+  })
+
+  it("opens a ticket by two taps on a box too small to aim at", async () => {
+    const many = Array.from({ length: 1500 }, (_, i) => ticket(`BK-${100 + i}`, `Loaf ${i}`, { jobs: ["bakery/j1"] }))
+    const data = { ...DATA, tickets: many, epics: [] }
+    await mount("/map?show=zoom", data)
+    await press("ArrowRight")
+    for (let i = 0; i < 3; i++) await press("Enter")
+    const canvas = screen.getByRole("application")
+    const id = processesGraph(data).nodes.get("j:bakery/j1")!.children[0]!
+    const pose = makePose(processesGraph(data), id, 960, Number.parseInt(canvas.style.height), false, (s, size) => s.length * size * 0.55)
+    const box = pose.boxes.at(-1)!
+    expect(box.w).toBeLessThan(22)
+    const tap = { pointerId: 1, pointerType: "touch", clientX: box.x + box.w / 2, clientY: box.y + box.h / 2 }
+    for (let i = 0; i < 2; i++) {
+      fireEvent.pointerDown(canvas, tap)
+      fireEvent.pointerUp(canvas, tap)
+    }
+    expect(trail().at(-1)).toBe(`Ticket${box.item.name} · ${box.item.title}`)
   })
 
   it("says so when there is no map", async () => {

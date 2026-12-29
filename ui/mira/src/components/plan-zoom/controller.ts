@@ -71,6 +71,7 @@ export class ZoomController {
   private stepped = 0
   /** The stage is taller than the window asks, to fit a level with many groups. */
   private grown = false
+  private dead = false
 
   private canvas: HTMLCanvasElement
   private stage: HTMLElement
@@ -89,6 +90,7 @@ export class ZoomController {
   }
 
   destroy() {
+    this.dead = true
     cancelAnimationFrame(this.frame)
     clearTimeout(this.wheelTimer)
   }
@@ -108,6 +110,8 @@ export class ZoomController {
   }
 
   restyle() {
+    // The fonts can be ready after the canvas has gone.
+    if (this.dead) return
     this.painter.palette = readPalette(this.stage)
     this.painter.forgetWidths()
     this.poses.clear()
@@ -118,7 +122,9 @@ export class ZoomController {
     this.phone = window.innerWidth < 700
     const focus = this.graph.nodes.get(this.path[this.canvasLevel]!)!
     const cards = focus.children.length || 1
-    const top = this.stage.getBoundingClientRect().top
+    // Where the stage sits in the unscrolled page, so scrolling does not change its size.
+    let top = this.stage.getBoundingClientRect().top
+    for (let el = this.stage.parentElement; el; el = el.parentElement) top += el.scrollTop
     const base = this.phone
       ? Math.round(clamp(Math.ceil(cards / 3) * 92 + 170, 460, 1100))
       : Math.round(clamp(window.innerHeight - top - 130, 520, 900))
@@ -174,7 +180,7 @@ export class ZoomController {
   }
 
   private emit() {
-    this.onView({ path: this.path.slice(0, this.level + 1), settled: this.depth === this.level, selected: this.selected, height: this.H })
+    this.onView({ path: this.path.slice(0, this.level + 1), settled: !this.anim && this.depth === this.level, selected: this.selected, height: this.H })
     this.ask()
   }
 
@@ -205,7 +211,7 @@ export class ZoomController {
       return
     }
     this.anim = { from: this.depth, to, t0: performance.now(), ms: ms * clamp(Math.abs(to - this.depth), 0.4, 1.4) }
-    this.ask()
+    this.emit()
   }
 
   private arrived() {
@@ -213,6 +219,20 @@ export class ZoomController {
     const focus = this.path[this.canvasLevel]!
     if (this.phone || this.grown || stageHeight(this.graph, focus, this.W, this.H, this.phone) > this.H) this.resize()
     else this.emit()
+  }
+
+  /** A button, key or link takes over: a wheel that has not settled yet is dropped. */
+  private halt() {
+    clearTimeout(this.wheelTimer)
+    this.stepped = 0
+  }
+
+  /** Ends a move under way, so the next one starts from where it was going. */
+  private land() {
+    if (!this.anim) return
+    this.depth = this.anim.to
+    this.anim = null
+    this.arrived()
   }
 
   private push(id: string) {
@@ -228,6 +248,7 @@ export class ZoomController {
   }
 
   jump(path: string[], keep = false) {
+    this.halt()
     this.anim = null
     this.path = [...path]
     this.depth = path.length - 1
@@ -243,11 +264,14 @@ export class ZoomController {
 
   /** Back to a level of the trail. */
   zoomTo(level: number) {
+    this.halt()
     this.selected = null
     this.go(level)
   }
 
   out() {
+    this.halt()
+    this.land()
     if (this.level === 0) return
     // Leaving an item's page keeps its pick, so the keys go on from there.
     if (!this.atItem) this.selected = null
@@ -297,6 +321,8 @@ export class ZoomController {
   }
 
   into(x?: number, y?: number) {
+    this.halt()
+    this.land()
     const id = this.wayIn(x, y)
     if (id) this.push(id)
   }
@@ -308,7 +334,9 @@ export class ZoomController {
     if (chip) return { id: chip.id, at: [chip.x + chip.w / 2, chip.y + chip.h / 2], chip }
     const box = this.hitBox(P, x, y)
     const panel = this.panelAt(P, x, y)
-    if (box && box.w >= (touch ? 22 : 3)) return { id: itemId(box.item.key), at: [box.x + box.w / 2, box.y + box.h / 2], box, panel }
+    // At the last group level the box is all there is to aim at, however small.
+    const leaf = !this.graph.nodes.get(this.path[this.level]!)!.children.length
+    if (box && (leaf || box.w >= (touch ? 22 : 3))) return { id: itemId(box.item.key), at: [box.x + box.w / 2, box.y + box.h / 2], box, panel }
     return panel ? { id: panel.id, at: panelTop(panel), panel } : null
   }
 
@@ -387,6 +415,7 @@ export class ZoomController {
 
   /** Returns true when the key was used. */
   key(key: string, onCanvas: boolean): boolean {
+    this.land()
     const open = itemKeyOf(this.path[this.level]!) !== null
     if (key === "Escape") {
       if (this.selected && !open) this.clear()
@@ -454,7 +483,9 @@ export class ZoomController {
     // On an item's page a plain wheel scrolls; only a pinch (ctrl) zooms.
     // Part way through a zoom is not yet on the page.
     const onPage = this.atItem && this.depth === this.level
-    if (!d || (onPage && !e.ctrlKey)) return
+    // A stage taller than the window scrolls the same way, to reach what is below.
+    const tall = this.depth === this.level && (this.grown || this.H > window.innerHeight)
+    if (!d || ((onPage || tall) && !e.ctrlKey)) return
     const [x, y] = this.spot(e)
     // Keep the page still while the canvas can zoom; otherwise it scrolls.
     if (!this.scrub(d, x, y)) return
@@ -525,7 +556,11 @@ export class ZoomController {
   }
 
   pointerLeave(e: PointerEvent) {
-    if (e.pointerType !== "mouse" || !this.hover) return
+    if (e.pointerType !== "mouse") return
+    // The mouse is not captured, so a release outside the stage is never seen.
+    this.points.delete(e.pointerId)
+    if (this.down?.id === e.pointerId) this.down = null
+    if (!this.hover) return
     this.hover = null
     this.ask()
   }
@@ -593,7 +628,8 @@ export class ZoomController {
       return { ...b, x, y, w: x2 - x, h: y2 - y }
     }
     for (const a of A.boxes) {
-      const b = there.get(a.item.key)
+      // A ticket can sit in several groups: only the one being opened moves.
+      const b = a.panel === R.id ? there.get(a.item.key) : undefined
       if (b && !met.has(a.item.key)) {
         met.add(a.item.key)
         moving.push({ ...b, x: lerp(a.x, b.x, e), y: lerp(a.y, b.y, e), w: lerp(a.w, b.w, e), h: lerp(a.h, b.h, e) })

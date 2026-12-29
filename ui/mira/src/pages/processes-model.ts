@@ -1,6 +1,6 @@
 /** The planning graph as the Processes view zooms it: map, process, job, epic, ticket. */
 import type { ZoomGraph, ZoomItem, ZoomNode, ZoomState } from "@/components/plan-zoom/types"
-import { rowId, type PlanGraph, type PlanTicket } from "@/lib/api/plan-graph"
+import { rowId, type PlanGraph, type PlanMap, type PlanTicket } from "@/lib/api/plan-graph"
 
 export const ROOT = "r"
 export const UNPLACED = "u"
@@ -55,7 +55,11 @@ export function processesGraph(data: PlanGraph): ZoomGraph {
       links: [...jobs.map(jobNodeId), ...(t.items ?? []).map(itemChip)],
     })
     if (!jobs.length) unplaced.push(key)
-    for (const j of jobs) inJob.set(j, [...(inJob.get(j) ?? []), key])
+    for (const j of jobs) {
+      const held = inJob.get(j)
+      if (held) held.push(key)
+      else inJob.set(j, [key])
+    }
   }
 
   // An old finished ticket with children is sent only as an epic. It has no box,
@@ -96,8 +100,10 @@ export function processesGraph(data: PlanGraph): ZoomGraph {
     const by = new Map<string, string[]>()
     for (const k of keys) {
       const t = items.get(k)!
-      const epic = t.parent && epics.has(t.parent) ? t.parent : epics.has(k) ? k : ""
-      by.set(epic, [...(by.get(epic) ?? []), k])
+      const epic = epics.has(k) ? k : t.parent && epics.has(t.parent) ? t.parent : ""
+      const held = by.get(epic)
+      if (held) held.push(k)
+      else by.set(epic, [k])
     }
     const open = (list: string[]) => list.filter((k) => !["done", "canceled"].includes(items.get(k)!.state)).length
     const named = [...by].filter(([e]) => e).sort((a, b) => open(b[1]) - open(a[1]) || b[1].length - a[1].length)
@@ -119,9 +125,16 @@ export function processesGraph(data: PlanGraph): ZoomGraph {
   const processes: string[] = []
   for (const map of data.maps) {
     const known = new Set(map.processes.map((p) => p.id))
-    const list = map.processes.map((p) => ({ ...p, jobs: map.jobs.filter((j) => j.process === p.id) }))
+    const list: (PlanMap["processes"][number] & { jobs: PlanMap["jobs"]; atLeast?: boolean })[] = map.processes.map(
+      (p) => ({ ...p, jobs: map.jobs.filter((j) => j.process === p.id) }),
+    )
     const stray = map.jobs.filter((j) => !j.process || !known.has(j.process))
-    if (stray.length) list.push({ id: "", title: "Other Jobs", left_out: 0, jobs: stray })
+    if (stray.length) {
+      // Two jobs can count one ticket, so with several only the largest count is sure.
+      const leftOut = Math.max(...stray.map((j) => j.left_out))
+      const atLeast = stray.filter((j) => j.left_out).length > 1
+      list.push({ id: "", title: "Other Jobs", left_out: leftOut, atLeast, jobs: stray })
+    }
     const ids = list.map((p) => {
       const id = `p:${map.key}/${p.id}`
       const keys = [...new Set(p.jobs.flatMap((j) => inJob.get(j.id) ?? []))]
@@ -155,6 +168,7 @@ export function processesGraph(data: PlanGraph): ZoomGraph {
         where: { text: [map.name, p.group].filter(Boolean).join(" · ") },
         cluster: map.key,
         leftOut: older,
+        leftOutAtLeast: p.atLeast,
         emptyNote: emptyNote(older),
       })
       return id

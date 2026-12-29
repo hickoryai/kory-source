@@ -55,6 +55,8 @@ export interface ZoomNode {
   due?: string
   /** Finished items the time window left out of `items`. */
   leftOut?: number
+  /** `leftOut` is a floor: the groups' counts overlap. */
+  leftOutAtLeast?: boolean
   /** Columns to lay children in, when the node set wants a fixed number. */
   columns?: number
   /** Shown in the What band when the node holds nothing. */
