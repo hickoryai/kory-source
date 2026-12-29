@@ -92,14 +92,14 @@ def _placements(db: RegistryDB) -> list[tuple[str, str, str]]:
 
 def _decisions(
     db: RegistryDB, access: AccessContext | None, tickets: dict[str, dict]
-) -> dict[str, list[str]]:
-    """Work id -> the readable live decisions of that ticket, newest first.
+) -> dict[str, dict[str, float]]:
+    """Work id -> its readable live decisions, each with the time it last changed.
 
     A decision belongs to a ticket under ``ticket_decisions_sql``: its ``ticket``
     field in any case, or a ``records`` link from the ticket that is in force. A
-    link's source is the work item with that id. A key in lower case stands for
-    its ticket only when no stored work item has that id. Ids only: a decision's
-    wording is read where its own rules apply to it.
+    link's source is the work item with that id, and counts for that item alone.
+    A key in lower case stands for its ticket only when no stored work item has
+    that id. Ids only: a decision's wording is read where its own rules apply to it.
     """
     pred, params = _access.visible_sql(access, "d")
     works: dict[str, list[str]] = {}  # ticket key -> work ids
@@ -119,15 +119,15 @@ def _decisions(
             )
         }
     free = set(aliases) - owned
-    found: dict[str, dict[str, float]] = {}  # ticket key -> decision id -> changed
+    found: dict[str, dict[str, float]] = {}  # work id -> decision id -> changed
     for start in range(0, len(keys), _KEY_BATCH):
         batch = keys[start : start + _KEY_BATCH]
         belongs = ticket_decisions_sql(batch, operative=True)
         assert belongs  # a batch holds at least one key
         matches, bound = belongs
-        # Link source -> ticket key.
-        sources = {key.lower(): key for key in batch if key.lower() in free}
-        sources.update({work: key for key in batch for work in works[key]})
+        # Link source -> the work ids it counts for.
+        sources = {key.lower(): works[key] for key in batch if key.lower() in free}
+        sources.update({work: [work] for key in batch for work in works[key]})
         # The shared rule already matches links from a key in lower case.
         own = sorted(sources.keys() - {key.lower() for key in batch})
         if own:
@@ -146,8 +146,8 @@ def _decisions(
             )
         }
         for decision, (key, changed) in readable.items():
-            if key in works:
-                found.setdefault(key, {})[decision] = changed
+            for work in works.get(key, ()):
+                found.setdefault(work, {})[decision] = changed
         marks = ", ".join("?" for _ in sources)
         for source, decision in db.execute(
             "SELECT r.source_id, r.target_id FROM registry_relationships r "  # noqa: S608
@@ -155,12 +155,21 @@ def _decisions(
             list(sources),
         ):
             if decision in readable:
-                found.setdefault(sources[source], {})[decision] = readable[decision][1]
-    return {
-        work: sorted(ids, key=lambda i: (-ids[i], i))
-        for key, ids in found.items()
-        for work in works.get(key, ())
-    }
+                for work in sources[source]:
+                    found.setdefault(work, {})[decision] = readable[decision][1]
+    return found
+
+
+def _by_ticket(
+    decisions: dict[str, dict[str, float]], tickets: dict[str, dict], sent: Iterable[str]
+) -> dict[str, list[str]]:
+    """Ticket key -> the decisions of all its work items, newest first."""
+    keys = {tickets[work]["key"] for work in sent}
+    merged: dict[str, dict[str, float]] = {}
+    for work, ids in decisions.items():
+        if tickets[work]["key"] in keys:
+            merged.setdefault(tickets[work]["key"], {}).update(ids)
+    return {key: sorted(ids, key=lambda i: (-ids[i], i)) for key, ids in sorted(merged.items())}
 
 
 def _pulls(db: RegistryDB, access: AccessContext, tickets: dict[str, dict]) -> dict[str, dict]:
@@ -412,9 +421,6 @@ def graph(
                 }
             )
         )
-    by_ticket = {
-        tickets[w]["key"]: decisions[w] for w in sorted({*sent, *children}) if w in decisions
-    }
     return {
         "window": window,
         "as_of": int(now),
@@ -431,7 +437,7 @@ def graph(
         ],
         "maps": _maps(db, placed, counts, decisions_of),
         "roadmaps": roadmaps,
-        "decisions": by_ticket,
+        "decisions": _by_ticket(decisions, tickets, {*sent, *children}),
         # All of them, and those in no epic, on no job and on no roadmap item.
         "left_out": {
             "total": len(left),

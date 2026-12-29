@@ -217,6 +217,23 @@ def test_a_work_id_wins_over_another_tickets_key(reg):
     assert by_key(acme["jobs"], "id")["acme/j2"]["decisions"] == 1
 
 
+def test_a_link_counts_only_on_the_job_of_the_work_item_it_comes_from(reg):
+    """``lib-6`` names no ticket and ``w-6`` names ``LIB-6``: one key, two items."""
+    world(reg)
+    ticket(reg, "LIB-6")
+    ticket(reg, "LIB-7")
+    reg.db.execute("UPDATE registry_work SET ticket = '' WHERE id = 'lib-6'")
+    reg.db.execute("UPDATE registry_work SET id = 'w-6', ticket = 'LIB-6' WHERE id = 'lib-7'")
+    place(reg, "lib-6", "j2")
+    place(reg, "w-6", "j3")
+    linked = decide(reg, {"title": "Linked only", "scope": "org", "body": "a"})
+    reg.link_work("lib-6", linked["id"], "records", PERSON)
+    out = read(reg)
+    assert out["decisions"] == {"LIB-6": [linked["id"]]}
+    jobs = by_key(out["maps"][0]["jobs"], "id")
+    assert (jobs["acme/j2"]["decisions"], jobs["acme/j3"]["decisions"]) == (1, 0)
+
+
 def test_an_old_finished_epic_keeps_its_place_and_is_not_counted_as_left_out(reg):
     ticket(reg, "LIB-10", "In Progress")
     ticket(reg, "LIB-20", "Done", OLD, parent="LIB-10")
