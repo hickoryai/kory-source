@@ -61,7 +61,8 @@ names and people's decisions that share words with it. A file is looked up in th
 that the agent's session registered and in those that the text names. With neither,
 only words are matched. Among decisions that share words, one for
 a single other repository is left out when the session's repository is known. A decision that
-names no repository holds in each. The author rules above hold for each
+names no repository holds in each. A repository with the same name on another platform is
+another one. The author rules above hold for each
 area and for each file, so an author of one topic is still told about another. At most 8
 decisions are compared in one text. The comparison reads their exact words, and a result
 quotes hand-typed words only to the person who typed them. Those words are not searched, and
@@ -85,7 +86,7 @@ The comparison is told which repository the session registered, and what is kept
 only there. An answer to a `conflict_id` counts in each of the person's texts with these
 words. Only when the decision has a confirmed change with a narrower repository scope does an
 answer stay in the repository where it was given. When the session registered none, it stays
-in that session. The same name on another platform is another repository.
+in that session.
 
 The search may take 2 seconds. If it takes longer or fails, the check goes on with what was
 found by then, and `area` in the result has the status `not_run`. A finding from an earlier

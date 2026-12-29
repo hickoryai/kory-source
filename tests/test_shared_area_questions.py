@@ -113,6 +113,9 @@ def test_the_switch_does_not_let_the_scope_question_through(claude):  # noqa: F8
         ("Where does the rule for the token go?", ("Repository", "Organization")),
         ("Which scope should the rule's token have?", ("Repository", "Organization")),
         ("Should the rule's token be scoped to one of these?", ("Repository", "Organization")),
+        ("Should the branch protection rule be scoped to one?", ("Repository", "Organization")),
+        ("Which rule scoped to this workspace should we remove?", ("Repository", "Organization")),
+        ("Should we remove the rule scoped to one of these?", ("Repository", "Organization")),
     ],
 )
 def test_other_questions_go_on(claude, question, labels):  # noqa: F811

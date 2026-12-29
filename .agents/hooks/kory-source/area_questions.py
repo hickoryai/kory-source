@@ -23,7 +23,9 @@ _ABOUT_A_DECISION = re.compile(r"\b(?:decisions?|rules?|preferences?|Kory Source
 _FOR_A_SCOPE = re.compile(
     r"\bscope\b[^.?!\n]{0,20}?\b(?:this|that|the|your|my|a|new) (?:decision|rule|preference)\b(?!['’])"
     r"|\b(?:decision|rule|preference)(?:['’]s)? scope\b"
-    r"|\b(?:decision|rule|preference)s?(?: (?:be|is|are|get|stay))? scoped\b",
+    r"|\b(?:this|that|these|those|the|your|my|a|new) (?:decision|rule|preference)s? "
+    r"(?:be|is|are|get|stay) scoped\b"
+    r"|\bhow (?:is|are) (?:this|that|these|those|the|your|my) (?:decision|rule|preference)s? scoped\b",
     re.I,
 )
 _SCOPES = {

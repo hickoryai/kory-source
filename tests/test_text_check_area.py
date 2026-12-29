@@ -722,6 +722,45 @@ def test_the_same_path_in_another_repository_is_another_file(reg):  # noqa: F811
     assert found("Tags use a serif font.", "acme/pottery") == {here}
 
 
+def test_a_repository_of_the_same_name_on_another_platform_is_left_out(reg):  # noqa: F811
+    path = "labels/print.py"
+    rules = {}
+    for platform in ("github", "gitlab"):
+        rules[platform] = state(
+            reg, f"Tags use a serif font, says {platform}.", ALEX, anchors=[{"path": path}]
+        )
+        for table, key in (("registry_decisions", "id"), ("registry_anchors", "object_id")):
+            reg.db.execute(
+                f"UPDATE {table} SET repo_platform = ? WHERE {key} = ?",  # noqa: S608
+                (platform, rules[platform]),
+            )
+    works_in(reg, REPO)
+    for platform in rules:
+        reg.db.execute("UPDATE registry_agent_sessions SET repo_platform = ?", (platform,))
+        # By the file, by the words, and where the text names the repository.
+        for text in (f"Tidy `{path}`.", "Tags use a serif font.", f"Tidy `{path}` in {REPO}."):
+            assert set(shown(check(reg, text))["decisions"]) == {rules[platform]}
+    # Nothing says which one it is.
+    reg.db.execute("UPDATE registry_agent_sessions SET repo_platform = ''")
+    assert set(shown(check(reg, f"Tidy `{path}`."))["decisions"]) == set(rules.values())
+
+
+def test_an_owner_of_the_file_is_an_author_where_the_decision_names_no_repository(reg):  # noqa: F811
+    path = "labels/print.py"
+    rule = state(reg, "Tags use a serif font.", ALEX, scope="org", anchors=[{"path": path}])
+    reg.db.execute("UPDATE registry_anchors SET repo = '' WHERE object_id = ?", (rule,))
+    reg.db.execute("UPDATE registry_decisions SET repo = '' WHERE id = ?", (rule,))
+    reg.db.execute(
+        "INSERT INTO registry_area_owners (source, repo, owners, set_by, set_at) "
+        "VALUES ('page', ?, ?, 'x', 1)",
+        (REPO, json.dumps([{"path": path, "person": SAM}])),
+    )
+    works_in(reg, REPO)
+    text = f"Tidy `{path}`."
+    assert rule in shown(check(reg, text, KIM))["decisions"]
+    assert not check(reg, text, SAM).get("pending_work")
+
+
 def test_the_repository_of_the_session_is_the_one_a_plan_is_about(reg):  # noqa: F811
     path = "labels/print.py"
     here = state(reg, "Tags use a serif font.", ALEX, anchors=[{"path": path}])
@@ -732,7 +771,9 @@ def test_the_repository_of_the_session_is_the_one_a_plan_is_about(reg):  # noqa:
 
 def ranked(reg, text=PLAN) -> list[str]:  # noqa: F811
     access = context_for_actor(agent_of(SAM))
-    [(_, near)] = area_authors._matches(reg, [text], [set()], frozenset({SAM}), access)
+    [(_, near)] = area_authors._matches(
+        reg, [text], [set()], frozenset({SAM}), access, area_authors._About()
+    )
     return [row["id"] for row in near]
 
 

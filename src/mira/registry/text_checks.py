@@ -994,9 +994,13 @@ def _area_decisions(
                     "SELECT repo, repo_platform FROM registry_agent_sessions WHERE id = ?",
                     (session,),
                 )
-                home = str(known[0][0] or "").strip().lower() if known else ""
-                written_in = _repository(home, known[0][1]) if home else ""
-                for area in area_authors.of_text(reader, text, people, access, earlier, home):
+                home, platform = (
+                    str(part or "").strip().lower() for part in (known or [("", "")])[0]
+                )
+                written_in = _repository(home, platform) if home else ""
+                for area in area_authors.of_text(
+                    reader, text, people, access, earlier, home, platform
+                ):
                     areas.append(area)
                     reader.db.check_search_deadline()
             missed = None

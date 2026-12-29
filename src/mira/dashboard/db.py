@@ -17,7 +17,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -616,6 +616,7 @@ class AppDatabase:
         self._admin_password = admin_password
         self._pg_conn = None
         self._read_deadline: float | None = None
+        self._end_read_guard: Callable[[], None] = lambda: None
         self._pg_lock = threading.Lock()
         self._sqlite_conn: sqlite3.Connection | None = None
         self._sqlite_lock = threading.Lock()
@@ -660,6 +661,7 @@ class AppDatabase:
         try:
             yield worker
         finally:
+            worker._end_read_guard()
             worker.close()
 
     def _init_sqlite(self, url: str) -> None:
@@ -889,11 +891,21 @@ class AppDatabase:
             conn.execute(f"SET SESSION statement_timeout = {left}")
 
     def _connect_to_read(self) -> Any:
-        """A server connection for the time left, which the drivers count in whole seconds."""
-        from mira.db.postgres import connect
+        """A server connection for the time left. Drivers count the connecting in whole seconds."""
+        from mira.db.postgres import connect, shut_down_after
 
+        self._end_read_guard()
+        self._end_read_guard = lambda: None
+        if self._pg_conn is not None:
+            with suppress(Exception):
+                self._pg_conn.close()
         conn = connect(self._url, timeout=math.ceil(self._read_seconds()))
         try:
+            if self._backend == "mysql":
+                # It would open a new session by itself, which nothing ends in time.
+                conn.reconnects = False
+            # A moment later than the server's own limit, whose error says more.
+            self._end_read_guard = shut_down_after(conn, self._read_seconds() + 0.1)
             self._limit_read(conn)
         except BaseException:
             conn.close()
@@ -903,7 +915,7 @@ class AppDatabase:
     @contextmanager
     def _pg_cursor(self) -> Iterator[Any]:
         """Yield a server (Postgres or MySQL) cursor that reconnects once on a lost connection."""
-        from mira.db.postgres import ReconnectingCursor, reconnect
+        from mira.db.postgres import ReconnectingCursor, is_lost_connection, reconnect
 
         def refresh() -> Any:
             with self._pg_lock:
@@ -915,8 +927,13 @@ class AppDatabase:
 
         with self._pg_lock:
             conn = self._live_pg_conn()
-            if self._read_deadline is not None:
+        if self._read_deadline is not None:
+            try:
                 self._limit_read(conn)
+            except Exception as exc:
+                if not is_lost_connection(exc):
+                    raise
+                conn = refresh()  # It has its limit already.
         with ReconnectingCursor(conn.cursor(), on_reconnect=refresh) as cur:
             yield cur
 

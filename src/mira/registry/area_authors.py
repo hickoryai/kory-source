@@ -111,6 +111,25 @@ def _others(
     return Area(compared, owners)
 
 
+@dataclass(frozen=True)
+class _About:
+    """The repositories that a text is about: its writer's own one, and each that it names."""
+
+    text: str = ""
+    home: str = ""
+    platform: str = ""
+
+    def covers(self, repo: str, platform: str) -> bool:
+        """Whether a decision of ``repo`` may count. One without a repository holds in each.
+
+        Another platform can have a repository with the name of ``home``. That is another one,
+        unless a platform is not known. In the text, that name means ``home``.
+        """
+        if repo and repo != self.home:
+            return _names_repo(self.text, repo)
+        return not repo or not platform or not self.platform or platform == self.platform
+
+
 # How many words of a text are read at once.
 _WORD_BATCH = 50
 # A paragraph, or one item of a list.
@@ -127,29 +146,31 @@ def of_text(
     access: AccessContext,
     earlier: Iterable[str] = (),
     home: str = "",
+    platform: str = "",
 ) -> Iterator[Area]:
     """The areas of other authors that a plan or ticket would change, one at a time.
 
     First the decisions ``earlier`` that a check of this text found, then each decision that
     the text names, then every file it names, then for each passage the decisions that share
-    words with it. ``home`` is the repository its writer works in. A plan covers several
+    words with it. ``home`` is the repository its writer works in, on ``platform``. A plan covers several
     topics, so its writer can be an author of one area only. A search past its reader's
     deadline ends with an error, after the areas that were complete by then.
     """
     with _history_until(reg.db.search_deadline) as history:
-        yield from _areas(reg, text, people, access, earlier, home.strip().lower(), history)
+        about = _About(text, home.strip().lower(), platform.strip().lower())
+        yield from _areas(reg, about, people, access, earlier, history)
 
 
 def _areas(
     reg: Registry,
-    text: str,
+    about: _About,
     people: frozenset[str],
     access: AccessContext,
     earlier: Iterable[str],
-    home: str,
     history: Any,
 ) -> Iterator[Area]:
     """What ``of_text`` finds, with the past changes read from ``history``."""
+    text = about.text
     made: dict[str, frozenset[str]] = {}
 
     def owners_of(row: dict) -> frozenset[str]:
@@ -169,16 +190,18 @@ def _areas(
     passages = list(dict.fromkeys(_PASSAGE.split(_CITED.sub("", text))))
     tied: list[set[str]] = []
     for passage in passages:
-        on_files = _on_files(reg, _NAMED_FILE.findall(passage), access, text, home)
+        on_files = _on_files(reg, _NAMED_FILE.findall(passage), access, about)
         tied.append({row["id"] for rows in on_files.values() for row in rows})
         for path, rows in on_files.items():
             reg.db.check_search_deadline()
-            # Each file has its own authors, also the same path in another repository.
+            # Each file has its own authors, also the same path in another repository. Where the
+            # decision names no repository, the text means the file of its writer's own one.
+            path = path[0] or about.home, path[1]
             if not _made_one(reg, rows, people) and (
                 area := _others(reg, rows, [], [path], people, owners_of, history)
             ):
                 yield area
-    for place, near in _matches(reg, passages, tied, people, access, text, home):
+    for place, near in _matches(reg, passages, tied, people, access, about):
         reg.db.check_search_deadline()
         if area := _others(reg, [], near, [], people, owners_of, history):
             yield replace(area, passage=place)
@@ -202,8 +225,7 @@ def _matches(
     tied: list[set[str]],
     people: frozenset[str],
     access: AccessContext,
-    text: str = "",
-    home: str = "",
+    about: _About,
 ) -> Iterator[tuple[int, list[dict]]]:
     """For each passage, its place and people's live shared decisions that share most words.
 
@@ -215,7 +237,7 @@ def _matches(
     take many times as long. A decision that is not indexed yet is not found.
     """
     words = [set(_index_words(_words(passage))) for passage in passages]
-    uses = _uses(reg, set().union(*words), people, access, text, home)
+    uses = _uses(reg, set().union(*words), people, access, about)
     ranks = []
     for each, known in zip(words, tied, strict=True):
         shared = Counter(i for word in each & uses.keys() for i in uses[word])
@@ -278,29 +300,28 @@ def _uses(
     words: set[str],
     people: frozenset[str],
     access: AccessContext,
-    text: str,
-    home: str,
+    about: _About,
 ) -> dict[str, list[str]]:
     """The decisions that use each of ``words``.
 
     Only shared decisions count, and the plain wording alone where a decision's own words are
-    hidden from ``people``. With a ``home``, a decision for one repository counts only there or
-    when ``text`` names that repository.
+    hidden from ``people``. When the writer's repository is known, a decision for one repository
+    counts only if the text is ``about`` it.
     """
     where, params = reg._live_human_where(access, {"scope": "org"})
     readable, mine = _search_words_readable(wording.Viewer(people))
     records = reg.db.execute(
         f"SELECT id, CASE WHEN {readable} THEN 1 ELSE 0 END, "
-        "CASE WHEN scope = 'repo' THEN LOWER(repo) ELSE '' END "
+        "CASE WHEN scope = 'repo' THEN LOWER(repo) ELSE '' END, LOWER(repo_platform) "
         f"FROM {_tables.table('decision')} WHERE {where}",
         [*mine, *params],
     )
     elsewhere = {
-        repo
-        for repo in {row[2] for row in records} - {"", home}
-        if home and not _names_repo(text, repo)
+        place
+        for place in {(repo, platform) for _, _, repo, platform in records}
+        if about.home and not about.covers(place[0], place[1] or "")
     }
-    live = {object_id: own for object_id, own, repo in records if repo not in elsewhere}
+    live = {row[0]: row[1] for row in records if (row[2], row[3]) not in elsewhere}
     found: dict[str, list[str]] = {}
     ordered = sorted(words)
     for start in range(0, len(ordered), _WORD_BATCH):
@@ -316,12 +337,11 @@ def _uses(
 
 
 def _on_files(
-    reg: Registry, files: list[str], access: AccessContext, text: str, home: str
+    reg: Registry, files: list[str], access: AccessContext, about: _About
 ) -> dict[Path, list[dict]]:
-    """Live shared decisions tied to each of ``files``, in the repositories that ``text`` is about.
+    """Live shared decisions tied to each of ``files``, in the repositories the text is ``about``.
 
-    Those are ``home`` and each one that the text names. The same path elsewhere is another file.
-    A decision that names no repository holds in each of them.
+    The same path elsewhere is another file.
     """
     paths = list(dict.fromkeys(re.sub(r"^(?:\./)+", "", file) for file in files))[:_MAX_PATHS]
     if not paths:
@@ -329,18 +349,20 @@ def _on_files(
     visible, params = repository_scope.endpoint_visible_sql()
     marks = ", ".join("?" for _ in paths)
     tied = reg.db.execute(
-        "SELECT DISTINCT repo, path, object_id FROM registry_anchors "
+        "SELECT DISTINCT repo, path, object_id, repo_platform FROM registry_anchors "
         f"WHERE path IN ({marks}) AND {visible}",
         [*paths, *params],
     )
-    rows = {row["id"]: row for row in _by_id(reg, (i for _, _, i in tied), access)}
+    rows = {row["id"]: row for row in _by_id(reg, (row[2] for row in tied), access)}
     found: dict[Path, dict[str, dict]] = {}
-    for repo, path, object_id in tied:
-        if row := rows.get(object_id):
-            place = str(repo or row["repo"] or "").strip().lower(), path
-            found.setdefault(place, {})[object_id] = row
-    about = {where for where, _ in found if _names_repo(text, where)} | {home, ""}
-    found = {place: tied_to for place, tied_to in found.items() if place[0] in about}
+    for repo, path, object_id, platform in tied:
+        if not (row := rows.get(object_id)):
+            continue
+        own = str(row["repo"] or "").strip().lower()
+        repo = str(repo or "").strip().lower() or own
+        platform = platform or (row["repo_platform"] if repo == own else "")
+        if about.covers(repo, str(platform or "").lower()):
+            found.setdefault((repo, path), {})[object_id] = row
     return {
         place: sorted(found[place].values(), key=_candidate_rank)
         for place in sorted(found, key=lambda place: (paths.index(place[1]), place[0]))
