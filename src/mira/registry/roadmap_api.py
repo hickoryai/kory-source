@@ -5,9 +5,9 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from datetime import date, timedelta
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from mira.registry import roadmap_read
 from mira.registry.api import WorkPresentedRoute, _access, _actor, _call, _reg
@@ -137,6 +137,22 @@ def packet(key: str, item: str, request: Request) -> dict:
         key,
         lambda v: roadmap_read.packet(v, item, access, v.readable_fleet(fleet, access)),
     )
+
+
+@router.get("/{key}/decisions/{ticket}/context")
+def decision_context(key: str, ticket: str, request: Request) -> dict:
+    access = _access(request)
+    return _view(
+        request, key, lambda v: roadmap_read.decision_contexts(v, [ticket], access)[ticket]
+    )
+
+
+@router.get("/{key}/decision-contexts")
+def decision_contexts(
+    key: str, request: Request, ticket: Annotated[list[str] | None, Query()] = None
+) -> dict:
+    access = _access(request)
+    return _view(request, key, lambda v: roadmap_read.decision_contexts(v, ticket or [], access))
 
 
 @router.get("/{key}/calendar")

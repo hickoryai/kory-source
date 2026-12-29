@@ -28,6 +28,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   GitHub has archived the repository. A job that waits there is closed and its ticket
   canceled. Once the repository is open again, it gets a new job. See
   `docs/ticket-dispatch.md`.
+- **A read of a decision's place on the roadmap.**
+  `GET /api/registry/roadmaps/{key}/decisions/{ticket}/context` names the layers above a
+  ticket, from the company initiative down to the item that counts it, and the unshipped
+  items that need that item. `/{key}/decision-contexts` answers several tickets in one
+  request. No page shows it yet.
 - **Decision checks fail open.** The shared hook refuses a plan or a ticket
   only while its check has a finding. A plan report still needs a true `Plan check:` line,
   and `not checked` with a reason is one. A missing, unfinished or failed check no longer holds
