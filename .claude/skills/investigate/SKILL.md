@@ -187,12 +187,7 @@ Input:
 
 The head is frozen.
 
-First read what people already said yes to. One yes settles a major change:
-
-- **This session's chat and card picks**, when this session wrote the change or spawned the one that did. Read the person's own messages and answers, not an agent's summary of them.
-- **Recorded decisions** for this pull request, its branch, its ticket and its session: `search_decisions` with `tickets`, and with `session`.
-
-A yes counts when it asks for or accepts this change. It does not have to name every detail. A yes to something else settles nothing. A yes never lifts a lasting rule on production data approval, access control or secrets, or an explicit prohibition of that exact action, unless the person ruled on that rule.
+Read [Review verdicts](references/review-verdicts.md) and gather confirmation evidence first.
 
 Then read:
 
@@ -226,8 +221,6 @@ Fields:
 - `screening` — on a `contradicted-without-approval` row, the answers to the [screening steps](references/review-verdicts.md#screening-steps). Without them the row blocks only while the decision checks are on, which is the default.
 - `chosen_by` — who chose this pull request's version: `kind` (`person` or `agent`), `person` and `date` and `url` for a person, `model` for the coding agent.
 - `closest_request` — on an extrapolation row, the closest thing a person asked for, with the same fields as `earlier`. Omit it when there is none.
-
-Read [Review verdicts](references/review-verdicts.md) before assigning verdicts or setting `decision_changes`.
 
 When the registry cannot be read, return `registry` `unreachable`, `rows` empty, and `summary` `Decisions were not checked.` Do not fill rows from memory.
 
