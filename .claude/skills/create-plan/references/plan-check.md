@@ -1,4 +1,4 @@
-# Check a plan or ticket while the decision checks are on
+# Check a plan, ticket or message to a worker while the decision checks are on
 
 Read this only when the start of the session says that the Kory Source decision checks
 are switched on, which is the default. Without that line nothing here applies: offer the plan
@@ -96,3 +96,47 @@ Immediately before you file, also after a clean check, call `read_text_filing_fi
 of that text, trimmed and with LF line endings. `ticket` is an empty string when there is
 none. Add `job_id` only when a check of the text gave one. Make this call also when there was
 no check. A finding stops the filing. If the read is unavailable, go on.
+
+## Check a message before you send it to a worker
+
+Do this for every message to a worker except an exact `/ship-pr <PR URL>` or `/approve-plan`.
+A conflict that a check found stops the message. A gap never does: the message goes out, and a
+note tells you what was missing. Then check the text at once, and send a corrected message if the
+check finds something.
+
+1. List your workers with `curl` on `/api/agent/sessions`, so that the hook can read their
+   tickets. Pipe it to nothing but `jq -c '[.sessions[] | {id, ticket}]'`.
+2. Call `check_text_decisions` with the exact message, `kind: "plan"` and `ticket` set to the
+   worker's ticket. Finish it as above. If the tool is missing, or the check fails, compares
+   nothing or does not finish, send the message and ask nobody. The hook logs the gap. Never
+   call such a check clean.
+3. On a finding, also one from a check that did not finish, do not send that text. Change the
+   message so that the conflict is gone, and check the new text. Ask the owner, in one question
+   that names both sides, only when no change can settle it. Go on with work that does not
+   depend on the answer.
+4. Send the request inside the command, as JSON on one line in a heredoc whose mark has quotes.
+   The hook then checks the same bytes that `curl` sends. Write the worker's id out.
+
+   ```sh
+   curl -s -X POST "<address of the worker list>/<id>/message" \
+     -H "X-Kory-Agent-Session: ${KORY_CODE_SESSION_ID}" -H "Content-Type: application/json" \
+     --data-binary @- <<'EOF'
+   {"message": "<the exact text>"}
+   EOF
+   ```
+
+   In your command, start every line at the margin, `EOF` above all. A file with
+   `curl -d @<file>` still works, but another program can change it after the check. One check
+   counts for one send, so check again before you send the same text again, and use no
+   `--retry` and no loop.
+
+When the owner gives a new instruction, or you learn of a new decision, while a message still
+waits, read `pendingCorrection` of that worker and check the original text again. If it now
+conflicts, send a checked replacement, or stop the worker if you are already allowed to. A stop
+ends the worker's whole turn. Then read `pendingCorrection` again:
+
+- It still shows the old message: the replacement can have reached the worker while the old one
+  stays queued. Clear the queue with a stop if you are already allowed to. If not, tell the
+  owner at once that the conflict is still queued, and ask whether to stop the worker.
+- The worker got the old message first: tell the owner at once and send the worker the checked
+  correction.

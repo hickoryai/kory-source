@@ -4,9 +4,9 @@
 Every agent CLI runs this file from its own settings, with the event's JSON on
 stdin. ``guard`` always refuses a change to the installed files, and
 ``body_files`` a pull request text of another session. By default ``text_checks``
-refuses a plan or ticket only while its check has a finding, and a plan report without its
-true check result. An error in any of them lets the agent go on. Codex sends the same JSON as
-Claude Code, so its settings name it where the difference matters.
+refuses a plan, a ticket or a message to a worker only while its check has a finding, and a plan
+report without its true check result. An error in any of them lets the agent go on. Codex sends
+the same JSON as Claude Code, so its settings name it where the difference matters.
 
 ``scratch_copies`` and ``saved_rules`` only leave notes: a line in the log ``notes.jsonl`` in
 the state folder, and the same text for the agent. With ``KORY_SOURCE_DECISION_CHECKS=off`` in the
@@ -35,6 +35,8 @@ _FILES = re.compile(
     r"|file as shown|\blinear\b.*\b(?:create|api)\b",
     re.I | re.S,
 )
+# A command that may send a message to a worker. No note follows one, so its gap goes in the log.
+_MESSAGE = re.compile(r"[^\s/]/message(?![\w.-])")
 _ASKS = re.compile(r'"(?:questions|options|choices)"', re.I)
 
 # No cache files in the repository.
@@ -103,8 +105,8 @@ def _start_report(root: Path, client: str) -> str:
         parts.append(
             "The Kory Source decision checks are switched on here, so the rule that asked-for work "
             "needs no decision check does not apply. Before you offer `Create EPIC`, "
-            "file a ticket or report a plan, follow references/plan-check.md of the create-plan "
-            "skill."
+            "file a ticket, report a plan or send a worker a correction, follow "
+            "references/plan-check.md of the create-plan skill."
         )
     return "\n\n".join(parts)
 
@@ -125,13 +127,18 @@ _BROKE = (
 )
 
 
-def _broke(exc: BaseException) -> None:
-    """Say on stderr why the check of plans and tickets broke."""
-    why = "it took too long" if isinstance(exc, SystemExit) else repr(exc)
-    print(
-        f"Kory Source hook: the check of plans and tickets broke: {why}. Nothing was refused.",
-        file=sys.stderr,
+def _why_broken(exc: BaseException) -> str:
+    """What broke. Only the kind of error is named: its words can hold a part of the text."""
+    why = "it took too long" if isinstance(exc, SystemExit) else type(exc).__name__
+    return (
+        f"Kory Source hook: the check of plans, tickets and messages broke: {why}. "
+        "Nothing was refused."
     )
+
+
+def _broke(exc: BaseException) -> None:
+    """Say on stderr why the check of plans, tickets and messages broke."""
+    print(_why_broken(exc), file=sys.stderr)
 
 
 def _broken_mark(payload) -> Path:  # noqa: ANN001 - payload loads later
@@ -157,6 +164,11 @@ def _refuse_finding(payload) -> str | None:  # noqa: ANN001 - payload loads late
     except (Exception, SystemExit) as exc:
         # A decision check only warns. When it breaks, the work goes on.
         _broke(exc)
+        with contextlib.suppress(Exception):
+            if _MESSAGE.search(payload.command or ""):
+                import saved_rules
+
+                saved_rules.log(payload, "text_checks", _why_broken(exc))
         with contextlib.suppress(Exception):
             if _asks_or_files(payload):
                 mark = _broken_mark(payload)
@@ -194,28 +206,39 @@ def _names_check(payload) -> bool:  # noqa: ANN001 - payload loads later
     return any(isinstance(n, str) and "check_text_decisions" in n.lower() for n in names)
 
 
+def _refuse_call(payload) -> str | None:  # noqa: ANN001 - payload loads later
+    """Why this tool call must not run, or None."""
+    # First and on its own, so that a fault in another check cannot hide a finding.
+    if checks_on() and (reason := _refuse_finding(payload)):
+        return reason
+    if _names_check(payload):
+        with contextlib.suppress(Exception):
+            import text_checks
+
+            text_checks.before_tool(payload)
+    import guard
+
+    # Not behind the switch: it protects the hooks themselves.
+    if reason := guard.check(payload, str(ROOT)):
+        return reason
+    import body_files
+
+    # Not behind the switch either: it is no decision check.
+    return body_files.check(payload, str(ROOT))
+
+
 def run(event: str, data: dict, client: str = "") -> int:
     from payload import Payload
 
     payload = Payload(data)
     if event == "PreToolUse":
-        # First and on its own, so that a fault in another check cannot hide a finding.
-        if checks_on() and (reason := _refuse_finding(payload)):
-            return _deny(payload.client, reason)
-        if _names_check(payload):
-            with contextlib.suppress(Exception):
-                import text_checks
-
-                text_checks.before_tool(payload)
-        import guard
-
-        # Not behind the switch: it protects the hooks themselves.
-        reason = guard.check(payload, str(ROOT))
-        if not reason:
-            import body_files
-
-            # Not behind the switch either: it is no decision check.
-            reason = body_files.check(payload, str(ROOT))
+        reason = None
+        try:
+            reason = _refuse_call(payload)
+        finally:  # A call also goes on when a check breaks.
+            if used := sys.modules.get("text_checks"):
+                with contextlib.suppress(Exception):
+                    used.settle(payload, refused=bool(reason))
         if reason:
             with contextlib.suppress(Exception):
                 _broken_mark(payload).unlink()  # No note follows a call that does not run.
