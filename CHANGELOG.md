@@ -16,6 +16,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   notes, except for rules on production data approval, access control or
   secrets, explicit prohibitions of the exact action, and checks the operator listed in
   `human_decision_checks`. See `docs/decision-checks-on.md`.
+- **One read for the planning graph.** `GET /api/registry/plan/graph` returns tickets,
+  epics, map jobs, roadmap items and each ticket's decisions in one answer. A window
+  (30, 90, 365 days or all; 90 by default) leaves old finished tickets out, and each
+  group counts them. See `docs/plan-graph.md`.
 - **The ticket dispatcher's GitHub token is set in Settings.** An administrator can set
   or replace it there, and it takes effect without a redeploy. It is stored encrypted, like
   the Jev key (migration 054), and never shown. `KORY_SOURCE_TICKET_GITHUB_TOKEN` is used

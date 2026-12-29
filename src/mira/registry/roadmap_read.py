@@ -115,7 +115,14 @@ class View:
     ``db.transaction(snapshot=True)`` so a load cannot change the rows between them.
     """
 
-    def __init__(self, db: RegistryDB, key: str, now: float) -> None:
+    def __init__(
+        self,
+        db: RegistryDB,
+        key: str,
+        now: float,
+        marked: Callable[[], dict[str, set[str]]] | None = None,
+    ) -> None:
+        """``marked`` gives ``marked_work``'s answer to a caller that loads several."""
         head = db.execute(
             "SELECT id, roadmap_key, name, starts_on, timezone, people_json, leader, brands_json "
             "FROM roadmap_roadmaps WHERE roadmap_key = ?",
@@ -124,6 +131,7 @@ class View:
         if not head:
             raise NotFound(f"no roadmap {key!r}")
         self.db, self.now = db, now
+        self._marked = marked
         self.id, self.key, self.name, starts_on, zone, people, leader, brands = head[0]
         self.brands: list[str] = json.loads(brands or "[]")
         self.zone = ZoneInfo(zone)
@@ -420,6 +428,8 @@ class View:
         )
 
     def _items(self, rows: list[dict], names: dict[str, str], *, outside: bool) -> list[rs.Item]:
+        if not rows:
+            return []  # Nothing to link, so nothing to scan ticket bodies for.
         db, ids = self.db, [r["id"] for r in rows]
 
         def child(table: str, cols: str, names_: tuple[str, ...], col: str = "item_id"):
@@ -467,7 +477,7 @@ class View:
         self._map_links(db, ids)
         work = child("roadmap_work_links", "work_id, linked_at", ("work", "linked_at"))
         names_of = {r["id"]: f"{r['road_key']}/{r['key']}" for r in rows}
-        marked = roadmap_inherit.marked_work(db)
+        marked = self._marked() if self._marked else roadmap_inherit.marked_work(db)
         own = signals.own_works(db, names_of, marked)
         inherited = roadmap_inherit.inherited(db, own, marked)
         linked = signals.links(
