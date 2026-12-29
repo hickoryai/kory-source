@@ -553,9 +553,23 @@ def concepts(request: Request) -> list[dict]:
 
 
 @_decisions_get("/anchors")
-def anchors(request: Request) -> list[dict]:
+def anchors(
+    request: Request,
+    response: Response,
+    limit: Annotated[int | None, Query(ge=1, le=200)] = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[dict]:
+    """Anchors with their records. ``limit`` returns a page of that many records.
+
+    ``X-Total-Count`` then carries the full record count. Without ``limit`` the
+    whole list comes back, which on a large registry holds up every other request.
+    """
     with _reg().work_reader() as reader:
-        return reader.anchor_index(_access(request))
+        if limit is None:
+            return reader.anchor_index(_access(request))
+        items, total = reader.anchor_page(limit, offset, _access(request))
+        response.headers["X-Total-Count"] = str(total)
+        return items
 
 
 def _work_filters(

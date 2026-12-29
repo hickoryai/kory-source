@@ -170,9 +170,9 @@ async def _run(
     return github
 
 
-def _again(store: AutoReviewStore, request_id: str) -> Any:
+def _again(store: AutoReviewStore, request_id: str, worker: str = "worker-b") -> Any:
     _backoff_over(store, request_id)
-    job = store.claim_next("worker-b", lease_seconds=60, deadline_seconds=60, keep_gate=True)
+    job = store.claim_next(worker, lease_seconds=60, deadline_seconds=60, keep_gate=True)
     assert job is not None and job.id == request_id
     return job
 
@@ -633,7 +633,7 @@ def test_a_key_is_the_same_in_every_process() -> None:
 
 
 async def test_unreadable_saved_answers_only_cost_new_calls(store, monkeypatch, caplog) -> None:
-    def broken(*_args: object) -> None:
+    def broken(*_args: object, **_kwargs: object) -> None:
         raise RuntimeError("database is busy")
 
     monkeypatch.setattr(store, "kept_answers", broken)
@@ -664,5 +664,5 @@ async def test_an_existing_database_gains_the_column(store) -> None:
     [work] = upgraded.work_for_request(job.id)
     assert (work.id, work.text) == (payload["work_id"], "answer")
     assert upgraded.kept_answers(job.id) == []
-    upgraded.keep_answer(work.id, "key")
+    upgraded.keep_answer(work.id, "key", job.run_id)
     assert upgraded.kept_answers(job.id) == [("key", "answer", CLAUDE)]

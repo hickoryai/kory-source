@@ -128,6 +128,9 @@ _WORK_ACTIVE = (
     "(request_id = '' OR EXISTS (SELECT 1 FROM auto_review_requests r "
     "WHERE r.id = auto_review_work.request_id AND r.state = 'running')) "
 )
+# A restart puts a review back in the queue while a worker still answers its call.
+# The next run of the same request reads that answer.
+_WORK_ANSWERABLE = _WORK_ACTIVE.replace("r.state = 'running'", "r.state IN ('running', 'queued')")
 
 # One lapsed lease is one interruption, and the third skips the head. An orderly
 # shutdown gives its interruption back; see ``forgive_shutdown``.
@@ -210,7 +213,8 @@ _REQUEST_SCHEMA = """
     posted_confidence INTEGER NOT NULL DEFAULT 0,
     seat_retry_count INTEGER NOT NULL DEFAULT 0,
     verify_pending_post INTEGER NOT NULL DEFAULT 0,
-    required_check_incomplete INTEGER NOT NULL DEFAULT 0
+    required_check_incomplete INTEGER NOT NULL DEFAULT 0,
+    run_id TEXT NOT NULL DEFAULT ''
 """
 
 SCHEMA = f"""
@@ -374,7 +378,7 @@ _REQUEST_COLUMNS = (
     "state, posted_review_id, error_code, error_message, lease_owner, lease_expires_at, "
     "created_at, updated_at, started_at, finished_at, interrupt_count, role, skill, reviewer_routing_json, "
     "post_attempts, post_retry_since, retry_at, retry_result_json, posted_confidence, "
-    "seat_retry_count, verify_pending_post, required_check_incomplete"
+    "seat_retry_count, verify_pending_post, required_check_incomplete, run_id"
 )
 # Queue mutations address the current table. Reads that include earlier rounds use both.
 _REQUEST_HISTORY = (
@@ -446,6 +450,9 @@ class AutoReviewRequest:
     seat_retry_count: int = 0
     verify_pending_post: int = 0
     required_check_incomplete: int = 0
+    # Names the newest run. A new claim changes it, and a requeue keeps it, so a run
+    # that lost the review stays distinct from the next one while the review waits.
+    run_id: str = ""
 
 
 _DISPOSITION_COLUMNS = (
@@ -584,6 +591,10 @@ class _PgCursor:
     @property
     def rowcount(self) -> int:
         return int(self._cur.rowcount)
+
+
+def _new_run_id() -> str:
+    return "run_" + uuid.uuid4().hex
 
 
 class AutoReviewStore:
@@ -1414,18 +1425,39 @@ class AutoReviewStore:
                 break
             if not self._skip_if_final(candidate):
                 break
+        self._close_lost_calls(candidate.id)
         now = time.time()
         with self._cursor() as cur:
             cur.execute(
                 "UPDATE auto_review_requests SET state = 'running', lease_owner = ?, "
-                "lease_expires_at = ?, started_at = ?, updated_at = ? "
+                "run_id = ?, lease_expires_at = ?, started_at = ?, updated_at = ? "
                 "WHERE id = ? AND state = 'queued'",
-                (worker, now + lease_seconds, now, now, candidate.id),
+                (worker, _new_run_id(), now + lease_seconds, now, now, candidate.id),
             )
             claimed = cur.rowcount == 1
         if not claimed:
             return None
         return self.get(candidate.id)
+
+    def _close_lost_calls(self, request_id: str) -> None:
+        """Close a queued review's calls that nobody holds or no run can take over.
+
+        The next run asks them again. An earlier run's session closes end here too,
+        because the next run may continue the session. ``create_work`` stores no
+        more of them, so no worker is offered one once the next run has started. This happens before the review runs,
+        because a worker may take its calls from then on. It is a transaction of
+        its own, so it locks calls before reviews, as ``answer_work`` does.
+        """
+        now = time.time()
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_work SET state = 'expired' WHERE request_id = ? "
+                "AND state = 'pending' AND (close = 1 OR open_key = '' "
+                "OR claim_owner = '' OR claim_expires_at < ? OR deadline_at < ?) "
+                "AND EXISTS (SELECT 1 FROM auto_review_requests r "
+                "WHERE r.id = auto_review_work.request_id AND r.state = 'queued')",
+                (request_id, now, now),
+            )
 
     def heartbeat(self, request_id: str, worker: str, lease_seconds: float) -> bool:
         now = time.time()
@@ -1524,6 +1556,8 @@ class AutoReviewStore:
             ("usage_json", "usage_json TEXT NOT NULL DEFAULT ''"),
             # Names the question of an accepted answer, for the request's next run.
             ("replay_key", "replay_key TEXT NOT NULL DEFAULT ''"),
+            # Names the question of a call until a run has used its answer.
+            ("open_key", "open_key TEXT NOT NULL DEFAULT ''"),
         )
         if self._db._backend == "sqlite":
             cur.execute("PRAGMA table_info(auto_review_work)")
@@ -1632,19 +1666,19 @@ class AutoReviewStore:
             ("verify_pending_post", "verify_pending_post INTEGER NOT NULL DEFAULT 0"),
             ("required_check_incomplete", "required_check_incomplete INTEGER NOT NULL DEFAULT 0"),
         )
-        if self._db._backend == "sqlite":
-            cur.execute("PRAGMA table_info(auto_review_requests)")
-            names = {row[1] for row in cur.fetchall()}
-            for name, column in columns:
+        run_id = ("run_id", "run_id TEXT NOT NULL DEFAULT ''")
+        for table, added in (
+            ("auto_review_requests", (*columns, run_id)),
+            ("auto_review_history", (run_id,)),
+        ):
+            names: set[str] = set()
+            exists = "IF NOT EXISTS "
+            if self._db._backend == "sqlite":
+                cur.execute(f"PRAGMA table_info({table})")
+                names, exists = {row[1] for row in cur.fetchall()}, ""
+            for name, column in added:
                 if name not in names:
-                    cur.execute(
-                        "ALTER TABLE auto_review_requests ADD COLUMN " + column  # noqa: S608
-                    )
-            return
-        for _name, column in columns:
-            cur.execute(
-                "ALTER TABLE auto_review_requests ADD COLUMN IF NOT EXISTS " + column  # noqa: S608
-            )
+                    cur.execute(f"ALTER TABLE {table} ADD COLUMN {exists}{column}")  # noqa: S608
 
     def _ensure_head_role_unique(self, cur: Any) -> None:
         """Keep the deployed queue key and migrate rows from the intermediate schema."""
@@ -1995,13 +2029,14 @@ class AutoReviewStore:
                     "AND waiting.repo = target.repo AND waiting.pr_number = target.pr_number "
                     "AND waiting.role = target.role AND waiting.head_sha != target.head_sha "
                     "AND waiting.state = 'queued' "
-                    "SET target.state = 'running', target.lease_owner = ?, "
+                    "SET target.state = 'running', target.lease_owner = ?, target.run_id = ?, "
                     "target.lease_expires_at = ?, target.started_at = ?, target.updated_at = ? "
                     "WHERE target.platform = ? AND target.owner = ? AND target.repo = ? "
                     "AND target.pr_number = ? AND target.head_sha = ? AND target.role = ? "
                     "AND target.state IN ('queued', 'superseded') AND waiting.id IS NULL",
                     (
                         old.lease_owner,
+                        _new_run_id(),
                         old.lease_expires_at,
                         now,
                         now,
@@ -2016,7 +2051,7 @@ class AutoReviewStore:
             else:
                 cur.execute(
                     "UPDATE auto_review_requests SET state = 'running', lease_owner = ?, "  # noqa: S608
-                    "lease_expires_at = ?, started_at = ?, updated_at = ? "
+                    "run_id = ?, lease_expires_at = ?, started_at = ?, updated_at = ? "
                     "WHERE platform = ? AND owner = ? AND repo = ? AND pr_number = ? "
                     "AND head_sha = ? AND role = ? AND state IN ('queued', 'superseded') "
                     "AND NOT EXISTS (SELECT 1 FROM auto_review_requests AS waiting "
@@ -2029,6 +2064,7 @@ class AutoReviewStore:
                     "AND waiting.state = 'queued')",
                     (
                         old.lease_owner,
+                        _new_run_id(),
                         old.lease_expires_at,
                         now,
                         now,
@@ -2307,8 +2343,14 @@ class AutoReviewStore:
         conversation_id: str = "",
         close: bool = False,
         priority: str = "review",
+        open_key: str = "",
+        run_id: str = "",
     ) -> str:
-        """Queue one seat call. A body the relay would refuse is stored as failed."""
+        """Queue one seat call. A body the relay would refuse is stored as failed.
+
+        ``open_key`` names its question, so the request's next run can take it over.
+        With ``run_id``, stores nothing and returns "" once that run lost the review.
+        """
         work_id = "aw_" + uuid.uuid4().hex
         now = time.time()
         work = AutoReviewWork(
@@ -2339,10 +2381,12 @@ class AutoReviewStore:
                     "(state <> 'answered' AND deadline_at < ?) OR deadline_at < ?)",
                     (now - WORK_LEASE_SECONDS, now - LATE_ANSWER_KEEP_SECONDS),
                 )
+            if run_id and self._lock_run(cur, request_id) != ("running", run_id):
+                return ""
             cur.execute(
-                f"INSERT INTO auto_review_work ({_WORK_COLUMNS}) VALUES "
-                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                astuple(work),
+                f"INSERT INTO auto_review_work ({_WORK_COLUMNS}, open_key) VALUES "
+                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (*astuple(work), open_key),
             )
         return work_id
 
@@ -2387,11 +2431,42 @@ class AutoReviewStore:
             rows = cur.fetchall()
         return [AutoReviewWork(*row) for row in rows]
 
-    def keep_answer(self, work_id: str, key: str) -> None:
-        """Let the next run of this request use an answer the review accepted."""
+    def _lock_run(self, cur: Any, request_id: str) -> tuple[str, str]:
+        """The state and newest run of a review, which no claim changes until commit.
+
+        Lock calls first and the review last, as ``answer_work`` does.
+        """
+        lock = "" if self._db._backend == "sqlite" else " FOR UPDATE"
+        cur.execute(
+            f"SELECT state, run_id FROM auto_review_requests WHERE id = ?{lock}",  # noqa: S608
+            (request_id,),
+        )
+        row = cur.fetchone()
+        return (str(row[0]), str(row[1])) if row else ("", "")
+
+    def _lock_call(self, cur: Any, work_id: str) -> str:
+        """Lock one call and return its review's id."""
+        lock = "" if self._db._backend == "sqlite" else " FOR UPDATE"
+        cur.execute(
+            f"SELECT request_id FROM auto_review_work WHERE id = ?{lock}",  # noqa: S608
+            (work_id,),
+        )
+        row = cur.fetchone()
+        return str(row[0]) if row else ""
+
+    def keep_answer(self, work_id: str, key: str, run_id: str) -> None:
+        """Let the next run of this request use an answer the review accepted.
+
+        The call stops being open in the same step, so an interruption leaves
+        the next run either the open call or the saved answer. Only the newest
+        run can do this, also while the review waits for the next one.
+        """
         with self._cursor() as cur:
+            _state, newest = self._lock_run(cur, self._lock_call(cur, work_id))
+            if newest != run_id:
+                return
             cur.execute(
-                "UPDATE auto_review_work SET replay_key = ? "
+                "UPDATE auto_review_work SET replay_key = ?, open_key = '' "
                 "WHERE id = ? AND request_id <> '' AND state = 'answered' AND close = 0",
                 (key, work_id),
             )
@@ -2406,6 +2481,98 @@ class AutoReviewStore:
                 (request_id,),
             )
             return [(str(key), str(text), str(model)) for key, text, model in cur.fetchall()]
+
+    def open_calls(
+        self, request_id: str
+    ) -> tuple[list[tuple[str, str, str, bool, bool]], list[str]]:
+        """What an interrupted run of this request asked and never used.
+
+        First the calls to take over, oldest first: (key, work id, conversation
+        id, whether that conversation had an earlier turn, whether a worker was
+        given a close of it). A worker still answers each one, or its answer came
+        after the run ended. Then the keys of the calls that nobody answers any
+        more, which ``claim_next`` closed.
+        """
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT open_key, id, conversation_id, state FROM auto_review_work "
+                "WHERE request_id = ? AND request_id <> '' AND close = 0 "
+                "ORDER BY created_at, id",
+                (request_id,),
+            )
+            rows = [tuple(str(value) for value in row) for row in cur.fetchall()]
+            # A worker acts on a close it was given, also after the row has expired.
+            cur.execute(
+                "SELECT DISTINCT conversation_id FROM auto_review_work "
+                "WHERE request_id = ? AND close = 1 AND claim_id <> ''",
+                (request_id,),
+            )
+            closed = {str(row[0]) for row in cur.fetchall()}
+        live: list[tuple[str, str, str, bool, bool]] = []
+        lost: list[str] = []
+        answered: set[str] = set()  # conversations with an answered turn so far
+        for key, work_id, conversation, state in rows:
+            if key and state in ("pending", "answered"):
+                live.append(
+                    (key, work_id, conversation, conversation in answered, conversation in closed)
+                )
+            elif key and state in ("expired", "failed"):
+                lost.append(key)
+            if conversation and state == "answered":
+                answered.add(conversation)
+        return live, lost
+
+    def set_open_key(self, work_id: str, open_key: str, run_id: str) -> None:
+        """Name the question a later run can take this call over for. "" is none.
+
+        Only the newest run can. It ends an open call only while it has the
+        review, and can open the call again while the review waits.
+        """
+        with self._cursor() as cur:
+            state, newest = self._lock_run(cur, self._lock_call(cur, work_id))
+            if newest != run_id or (not open_key and state != "running"):
+                return
+            cur.execute(
+                "UPDATE auto_review_work SET open_key = ? WHERE id = ? AND replay_key = ''",
+                (open_key, work_id),
+            )
+
+    def drop_calls(self, request_id: str, run_id: str, work_ids: list[str]) -> bool:
+        """End calls this run did not take over. False when it lost the review.
+
+        No later run takes them over, answered or not. While the review waits or
+        a newer run has it, the calls stay, because that run can need them.
+        """
+        with self._cursor() as cur:
+            owned = [
+                work_id
+                for work_id in sorted(work_ids)
+                if self._lock_call(cur, work_id) == request_id
+            ]
+            state, newest = self._lock_run(cur, request_id)
+            if newest != run_id or state == "queued":
+                return False
+            for work_id in owned:
+                cur.execute(
+                    "UPDATE auto_review_work SET state = 'expired' "
+                    "WHERE id = ? AND state = 'pending'",
+                    (work_id,),
+                )
+                cur.execute(
+                    "UPDATE auto_review_work SET open_key = '' WHERE id = ? AND state = 'answered'",
+                    (work_id,),
+                )
+            return state == "running"
+
+    def release_worker(self, worker: str) -> None:
+        """Give up the calls and reviews of a worker that has stopped for good."""
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_work SET claim_owner = '', claim_expires_at = 0, "
+                "claim_id = ? WHERE state = 'pending' AND claim_owner = ?",
+                (_released_claim(), worker),
+            )
+            cur.execute("DELETE FROM auto_review_workers WHERE id = ?", (worker,))
 
     def get_work(self, work_id: str) -> AutoReviewWork | None:
         with self._cursor() as cur:
@@ -2867,7 +3034,7 @@ class AutoReviewStore:
                 "claim_owner = '', claim_expires_at = 0, claim_id = ? "
                 "WHERE id = ? AND state = 'pending' AND claim_owner = ? AND claim_id = ? "
                 "AND claim_expires_at >= ? AND deadline_at >= ? "
-                f"AND request_id <> '' AND close = 0 AND {_WORK_ACTIVE}",
+                f"AND request_id <> '' AND close = 0 AND {_WORK_ANSWERABLE}",
                 (
                     MAX_FULL_HAND_BACKS,
                     current,
@@ -2926,6 +3093,9 @@ class AutoReviewStore:
     ) -> bool:
         """Record one answer if the item is still pending and in time.
 
+        A review that a restart put back in the queue still takes the answer,
+        for its next run. A superseded or finished review does not.
+
         "In time" is the deadline the claim set: for a standalone call, the
         claim time plus ``timeout_seconds``. A claimed call takes an answer only
         from the worker that holds the claim. A worker whose lease lapsed and
@@ -2950,7 +3120,7 @@ class AutoReviewStore:
                 "usage_json = ? WHERE id = ? AND state = 'pending' "
                 "AND deadline_at >= ? AND ((claim_owner = '' AND ? = 0) OR claim_owner = ?) "
                 "AND (? = 0 OR (claim_id = ? AND claim_id <> '')) "
-                f"AND {_WORK_ACTIVE}",
+                f"AND {_WORK_ANSWERABLE}",
                 (
                     new_state,
                     text,
