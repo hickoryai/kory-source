@@ -4141,9 +4141,6 @@ class Registry:
         read most of the index in three processes and compiled the statement, on each
         save, and that slowed the searches beside it. Needs the caller's transaction.
         """
-        # Compiling takes longer than it saves.
-        previous = self.db.execute("SELECT current_setting('jit')")[0][0]
-        self.db.execute("SET LOCAL jit = off")
         table = _tables.table("decision")
         listed = _word_literals(words)
         # A few words are looked up one by one. For more, reading all of a decision's
@@ -4157,14 +4154,25 @@ class Registry:
             f"FROM {_search_words.WORDS} w WHERE w.object_id = d.id AND w.original > 0"
         )
         skip_sql = f" AND d.id NOT IN ({', '.join('?' for _ in skipped)})" if skipped else ""
-        rows = self.db.execute(
+        # If no original word matches anywhere, no eligible decision can match.
+        # Keep the one-time probe and per-decision counts in the same snapshot.
+        # An ordered lookup per word lets a miss seek in the word/object index.
+        sql = (
             f"SELECT d.id, COUNT(*) OVER () "
             f"FROM (SELECT id, confidence, updated_at FROM {table} WHERE {where}) d {docs}"
             f"CROSS JOIN LATERAL ({count}) c WHERE c.n > 0{skip_sql} "
+            f"AND EXISTS (SELECT 1 FROM unnest(ARRAY[{listed}]) AS term(word) "
+            f"CROSS JOIN LATERAL (SELECT 1 FROM {_search_words.WORDS} probe "
+            "WHERE probe.word = term.word AND probe.original > 0 "
+            "ORDER BY probe.object_id LIMIT 1) hit) "
             "ORDER BY c.n DESC, COALESCE(d.confidence, 0) DESC, d.id "
-            f"LIMIT {max(int(slots), 1)}",
-            (*params, *skipped),
+            f"LIMIT {max(int(slots), 1)}"
         )
+        args = (*params, *skipped)
+        # Compiling takes longer than it saves.
+        previous = self.db.execute("SELECT current_setting('jit')")[0][0]
+        self.db.execute("SET LOCAL jit = off")
+        rows = self.db.execute(sql, args)
         # An error aborts the transaction, so only success gets here.
         self.db.execute("SELECT set_config('jit', ?, true)", (previous,))
         return [r[0] for r in rows], int(rows[0][1]) if rows else 0

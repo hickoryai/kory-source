@@ -141,11 +141,24 @@ def test_the_ranking_gives_the_transaction_its_jit_setting_back(filled, jit):
         filled.db.execute(f"SET LOCAL jit = {jit}")
         filled._rank_word_matches(WORDS[:10], set(), 5, where, params)
         assert filled.db.execute("SHOW jit") == [(jit,)]
+        assert filled._rank_word_matches(["absent"], set(), 5, where, params) == ([], 0)
+        assert filled.db.execute("SHOW jit") == [(jit,)]
+
+
+@pytest.mark.parametrize("filled", SERVERS[:1], indirect=True)
+def test_invalid_ranking_input_leaves_jit_alone_inside_the_transaction(filled):
+    where, params = filled._live_human_where(rp.reader(), None)
+    with filled.db.transaction(snapshot=True):
+        filled.db.execute("SET LOCAL jit = on")
+        with pytest.raises(ValueError, match="not an index word"):
+            filled._rank_word_matches(["invalid-word"], set(), 5, where, params)
+        assert filled.db.execute("SHOW jit") == [("on",)]
 
 
 @pytest.mark.parametrize("filled", SERVERS[:1], indirect=True)
 @pytest.mark.parametrize("count", [10, 70])
-def test_the_ranking_reads_no_words_of_other_decisions(filled, count, monkeypatch):
+@pytest.mark.parametrize("hit", [False, True])
+def test_ranking_probes_once_and_counts_only_eligible_decisions(filled, count, hit, monkeypatch):
     db, real, plans = filled.db, RegistryDB.execute, []
 
     def explained(self, sql, params=()):
@@ -165,19 +178,44 @@ def test_the_ranking_reads_no_words_of_other_decisions(filled, count, monkeypatc
     # On so small a table reading all of it is the cheapest plan. It never is in production.
     db.execute("SET enable_seqscan = off")
     where, params = filled._live_human_where(rp.reader(), None)
+    # A word present only in plain wording cannot trigger the counts.
+    db.execute(
+        f"INSERT INTO {search_words.WORDS} (object_id, word, plain) VALUES (?, ?, 1)",
+        ("dec_human0000000", "plainonly"),
+    )
+    words = ["plainonly", *(f"absent{i}" for i in range(count - 1))]
+    if hit:
+        words[1 : 1 + count // 2] = WORDS[: count // 2]
+    skip = {"dec_human0000000"}
     with db.transaction(snapshot=True):
-        filled._rank_word_matches(WORDS[:count], set(), 5, where, params)
+        got = filled._rank_word_matches(words, skip, 5, where, params)
+    assert got == _expected(filled, words, skip, 5)
     # Off for the ranking alone: the shared connection keeps its setting.
     assert db.execute("SHOW jit") == [("on",)]
 
     [[plan]] = plans
     assert "JIT" not in plan
-    assert not _unbound_word_reads(plan["Plan"])
+    [probe] = _unbound_word_reads(plan["Plan"])
+    assert probe["Alias"] == "probe"
+    assert probe["Index Name"] == "registry_search_words_word"
+    assert "word = term.word" in probe["Index Cond"]
+    [once] = [
+        n
+        for n in _nodes(plan["Plan"])
+        if n.get("Parent Relationship") == "InitPlan" and probe in list(_nodes(n))
+    ]
+    assert once["Actual Loops"] == 1
+    assert once["Actual Rows"] == int(hit)
     read = sum(
         (n["Actual Rows"] + n.get("Rows Removed by Filter", 0)) * n["Actual Loops"]
         for n in _nodes(plan["Plan"])
-        if n.get("Relation Name") == search_words.WORDS
+        if n.get("Relation Name") == search_words.WORDS and n.get("Alias") != "probe"
     )
+    if not hit:
+        assert probe["Actual Loops"] == count
+        assert read == 0
+        assert all(n["Actual Loops"] == 0 for n in _nodes(plan["Plan"]) if n.get("Alias") == "w")
+        return
     [(theirs,)] = db.execute(
         f"SELECT COUNT(*) FROM {search_words.WORDS} WHERE object_id NOT LIKE ?", ("dec_agent%",)
     )
