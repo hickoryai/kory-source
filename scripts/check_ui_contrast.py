@@ -3,7 +3,8 @@
 
 Body text must reach 4.5:1 and input borders 3:1 on every surface in both
 themes. Amber text (4.5:1) and amber lines (3:1) are held to the surfaces they
-are drawn on: paper, cards, and the washes behind them. Run it after changing a token; it exits 1 when a pair falls short.
+are drawn on: paper, cards, and the washes behind them. Run it after changing a
+token; it exits 1 when a pair falls short.
 """
 
 from __future__ import annotations
