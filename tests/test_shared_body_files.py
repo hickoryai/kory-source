@@ -136,6 +136,11 @@ def test_refuses_a_file_that_other_sessions_can_write(fire, command):
         f"printf text > {OWN}/body.md; gh pr edit 7 -F {OWN}/body.md",
         f"gh pr create -F {OWN}/body.md; ln -s /tmp/example.md {OWN}/body.md",
         f"gh pr create -F {OWN}/body.md | cat; ln -s /tmp/example.md {OWN}/body.md | cat",
+        f"{{ gh pr create -F {OWN}/body.md; ln -s /tmp/x {OWN}/body.md; }} &",
+        f"( gh pr create -F {OWN}/body.md | cat; ln -s /tmp/x {OWN}/body.md | cat )",
+        f"{{ gh pr create -F {OWN}/body.md; ln -s /tmp/x {OWN}/body.md; }} | cat",
+        f"gh pr create -F {OWN}/body.md && ln -s /tmp/x {OWN}/body.md &",
+        f"sudo -D /srv ln -s /tmp/x body.md; gh pr create -F {OWN}/body.md",
     ],
 )
 def test_accepts_the_sessions_own_text(fire, command):
@@ -193,6 +198,21 @@ def test_accepts_the_sessions_own_text(fire, command):
         f"mv /tmp/link {OWN}; gh pr create -F {OWN}/link/body.md",
         f"gh pr create -F {OWN}/body.md & ln -s /tmp/example.md {OWN}/body.md",
         f"gh pr create -F {OWN}/body.md | ln -s /tmp/example.md {OWN}/body.md",
+        f"{{ gh pr create -F {OWN}/body.md; true; }} & ln -s /tmp/x {OWN}/body.md",
+        f"{{ gh pr create -F {OWN}/body.md & ln -s /tmp/x {OWN}/body.md; }} &",
+        f"( gh pr create -F {OWN}/body.md & ); ln -s /tmp/x {OWN}/body.md",
+        f"( gh pr create -F {OWN}/body.md | ln -s /tmp/x {OWN}/body.md )",
+        f"gh pr create -F {OWN}/body.md | cat | {{ true; ln -s /tmp/x {OWN}/body.md; }}",
+        f"gh pr create -F {OWN}/body.md |\n ( ln -s /tmp/x {OWN}/body.md )",
+        f"{{ gh pr create -F {OWN}/body.md; true; }} | ln -s /tmp/x {OWN}/body.md",
+        f"echo $(gh pr create -F {OWN}/body.md) | ln -s /tmp/x {OWN}/body.md",
+        *(
+            f"sudo {option} ln -s /tmp/x body.md; gh pr create -F {OWN}/body.md"
+            for option in (
+                *(f"-D {OWN}", f"-D{OWN}", f"-nD {OWN}", f"--chdir {OWN}", f"--chdir={OWN}"),
+                *(f"--chd {OWN}", "-i", "--login", "-nu agent -i", "-R /srv"),
+            )
+        ),
         f"git -c core.quotePath=false -C {OWN} mv old-link body.md; gh pr create -F {OWN}/body.md",
         'f=$(mktemp sub/file.XXXXXX); mv /tmp/link sub; gh pr create -F "$f"',
         f'd=$(mktemp -dp {OWN}); ln -s /tmp/example.md {OWN}; gh pr create -F "$d/body.md"',
@@ -274,6 +294,10 @@ def test_escaped_gh_and_wrapped_gh_still_check_the_file(fire):
         r"\g\h p\r cre\ate -F /tmp/body.md",
         "env gh pr create -F /tmp/body.md",
         "sudo -p prompt --user agent --group staff gh pr create -F /tmp/body.md",
+        "sudo -nu agent gh pr create -F /tmp/body.md",
+        "find . -exec gh pr create --title + --body-file /tmp/body.md \\;",
+        "find . -ok gh pr create --title {} + --body-file /tmp/body.md \\;",
+        "find . -exec true {} + -exec gh pr create -F /tmp/body.md \\;",
         f"find . -exec gh pr create -F /tmp/body.md \\; -exec gh pr create -F {OWN}/body.md \\;",
     ):
         assert "other agent sessions" in fire(command)

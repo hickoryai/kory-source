@@ -15,8 +15,8 @@ import re
 import secrets
 import shlex
 import subprocess
+from collections.abc import Iterator
 from copy import copy
-from itertools import takewhile
 
 from payload import Payload
 from shell_commands import SHELLS, UNKNOWN, Command, _operations, _unwrap, parse
@@ -239,6 +239,17 @@ def _gh_files(args: list[str], appended: bool = False) -> list[str]:
     return [name or UNCLEAR for name in named]
 
 
+def _find_command(option: str, tail: Iterator[str]) -> list[str]:
+    """The command that ``find`` runs for this option. Only after ``{}`` does a ``+`` end it."""
+    words: list[str] = []
+    for word in tail:
+        many = word == "+" and words[-1:] == ["{}"] and option in ("-exec", "-execdir")
+        if word == ";" or many:
+            break
+        words.append(word)
+    return [word.replace("{}", UNKNOWN) for word in words]
+
+
 def _files(command: Command, depth: int = 0) -> list[tuple[str, bool]]:
     """Each file that a command publishes, and whether ``gh`` runs as the plain command here."""
     words = command.words
@@ -256,10 +267,7 @@ def _files(command: Command, depth: int = 0) -> list[tuple[str, bool]]:
         for word in tail:
             if word in ("-exec", "-execdir", "-ok", "-okdir"):
                 child = copy(command)
-                child.words = [
-                    arg.replace("{}", UNKNOWN)
-                    for arg in takewhile(lambda arg: arg not in (";", "+"), tail)
-                ]
+                child.words = _find_command(word, tail)
                 found.extend(
                     (UNCLEAR if split else path, False) for path, _ in _files(child, depth + 1)
                 )
@@ -366,16 +374,15 @@ def _may_change(full: str, changes: list[str]) -> bool:
     return False
 
 
-def _pipeline_end(commands: list[Command], start: int) -> int:
-    for index in range(start, len(commands)):
-        command = commands[index]
-        if not command.in_pipeline or (
-            command.words
-            and not (command.group or command.in_block)
-            and command.before in (";", "\n", "&&", "||", "&")
-        ):
-            return index
-    return len(commands)
+def _overlaps(command: Command, later: Command) -> bool:
+    """Whether a later command can run before this one is done.
+
+    It can when this one is in a background job that the later one is outside of, or when both are
+    in one pipeline, in different stages. Commands in one job or stage run in order.
+    """
+    return bool(command.jobs - later.jobs) or any(
+        later.stages.get(pipeline, stage) != stage for pipeline, stage in command.stages.items()
+    )
 
 
 def _shared(path: str, folder: str, ids: list[str]) -> str | None:
@@ -415,12 +422,12 @@ def check(payload: Payload, root: str) -> str | None:
     changes: list[str] = []
     for index, command in enumerate(commands):
         files = _files(command)
-        later = []
-        if files and command.background:
-            later = [path for group in replacements[index + 1 :] for path in group]
-        elif files and command.in_pipeline:
-            end = _pipeline_end(commands, index + 1)
-            later = [path for group in replacements[index + 1 : end] for path in group]
+        later = [
+            path
+            for at in range(index + 1, len(commands) if files else 0)
+            if _overlaps(command, commands[at])
+            for path in replacements[at]
+        ]
         for path, plain in files:
             # A relative path needs a folder that nothing in this command changes.
             settled = os.path.isabs(path) or plain and not moves
