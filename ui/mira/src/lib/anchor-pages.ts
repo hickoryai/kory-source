@@ -44,64 +44,83 @@ function cut(items: AnchorGroup[], from: number, to: number): AnchorGroup[] {
   })
 }
 
-/** A record of `seen` in an answer: its index in `seen`, its place in `rows`, and if it is surely that record. */
+/** A record of `seen` in an answer: its index in `seen`, its place in `rows`, and if it is likely that record. */
 interface Match {
   index: number
   at: number
   sure: boolean
+  /** The answer holds a record with a name of its own, so no new row before the match is overlooked. */
+  tied: boolean
 }
 
 /**
  * Finds the last record of `seen` that `rows` still holds. Both run toward the wanted page.
  *
  * A record with a name of its own is where its name is. After the last of those,
- * a name can also belong to a lookalike. The order of the list never changes, so
- * those records are matched as a sequence: each one found counts for it, and each
- * row it jumps over counts against it. A tie goes to the earlier place. That can
- * repeat a record, but a later one could miss some.
+ * a name can also belong to a lookalike, so those records are matched in order.
  *
- * A row that was not on screen ends the sequence, because lookalikes could follow
- * it. Only if the edge is then at `expected`, where the count puts it, was that row
+ * A row that was not on screen ends the match, because lookalikes could follow it.
+ * Only if the edge is then at `expected`, where the count puts it, was that row
  * added among the records on screen.
  */
 function locate(seen: Name[], rows: Name[], expected: number): Match | null {
-  const across = match(seen, rows, true)
-  if (across?.sure && across.index === seen.length - 1 && across.at === expected) return across
-  return match(seen, rows, false)
-}
-
-function match(seen: Name[], rows: Name[], acrossNew: boolean): Match | null {
   const places = new Map(rows.map((row, at) => [row.key, at]))
   const pivot = seen.reduce((found, name, index) => (name.own && places.has(name.key) ? index : found), -1)
   const start = pivot < 0 ? 0 : places.get(seen[pivot].key)! + 1
-  let best: Match | null = pivot < 0 ? null : { index: pivot, at: start - 1, sure: true }
-  let most = 0
 
+  const across = match(seen, rows, pivot, start, rows.length, expected)
+  if (across?.sure && across.index === seen.length - 1 && across.at === expected) return across
+
+  const names = new Set(seen.map((name) => name.key))
+  let lone: Match | null = null
+  for (let from = start; from < rows.length; from++) {
+    let to = from
+    while (to < rows.length && names.has(rows[to].key)) to++
+    const found = to > from ? match(seen, rows, pivot, from, to) : null
+    if (found?.sure) return found
+    lone ??= found
+    if (pivot >= 0) break
+    from = to
+  }
+  return pivot < 0 ? lone : { index: pivot, at: start - 1, sure: true, tied: true }
+}
+
+/**
+ * Matches the records of `seen` after `pivot` with the rows `from` up to `to`, as a sequence.
+ *
+ * The order of the list never changes. So each record found counts for a sequence,
+ * and each row it jumps over counts against it. A tie goes to the edge at `expected`,
+ * then to the earlier place: that can repeat a record, but a later one could miss some.
+ */
+function match(seen: Name[], rows: Name[], pivot: number, from: number, to: number, expected = -1): Match | null {
   const names = new Set(seen.map((name) => name.key))
   // What it costs to begin at each row. Rows before the page on screen cost nothing, but only if it does not hold them.
   const begin: number[] = []
   let cost = 0
-  for (let at = start; at < rows.length; at++) {
+  for (let at = from; at < to; at++) {
     begin[at] = -cost
-    const isNew = !names.has(rows[at].key)
-    if (pivot >= 0 && isNew && !acrossNew) cost = Infinity
-    else if (pivot >= 0 || !isNew) cost++
+    if (pivot >= 0 || names.has(rows[at].key)) cost++
   }
+  let best: Match | null = null
+  // After a pivot, a sequence must be better than none.
+  let most = pivot < 0 ? -Infinity : 0
   // The best score of a sequence that ends before this record of `seen`, by the row it ends at.
   const ends: number[] = new Array(rows.length).fill(-Infinity)
   for (let index = pivot + 1; index < seen.length; index++) {
     let before = -Infinity
-    for (let at = start; at < rows.length; at++) {
+    for (let at = from; at < to; at++) {
       const ended = ends[at]
       if (rows[at].key === seen[index].key) {
         const score = 1 + Math.max(begin[at], before)
         ends[at] = Math.max(ended, score)
-        if (score > most || (score === most && best && at < best.at)) {
+        const wins = (index === seen.length - 1 && at === expected) || (best !== null && at < best.at)
+        if (score > most || (score === most && wins)) {
           most = score
-          best = { index, at, sure: pivot >= 0 || score > 1 || seen.length === 1 }
+          // Alone, only the first record on screen can be trusted: a new row can follow it.
+          best = { index, at, sure: pivot >= 0 || score > 1 || index === 0, tied: pivot >= 0 }
         }
       }
-      before = acrossNew || names.has(rows[at].key) ? Math.max(before - 1, ended) : -Infinity
+      before = Math.max(before - 1, ended)
     }
   }
   return best
@@ -113,7 +132,7 @@ function match(seen: Name[], rows: Name[], acrossNew: boolean): Match | null {
  * The route cuts pages by position, so a record saved or removed since the last
  * read moves the edge: the record on screen next to the wanted page. Each read
  * therefore also covers the edge. If it is not where it was, the page looks
- * around its old place, then where the new count puts it. If it is gone, the
+ * where the new count puts it, then around its old place. If it is gone, the
  * nearest record on screen that is left takes its place. That record and the
  * page come from one answer, so nothing between them is missed. A place from an
  * older answer only says where to look.
@@ -132,12 +151,13 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
   const pageFrom = (edge: number, total: number) =>
     Math.max(0, !forward ? Math.min(edge, total) - ANCHOR_PAGE : edge + 1 < total ? edge + 1 : total - ANCHOR_PAGE)
   /**
-   * The widest read for the page beside `edge`. An edge that can have lookalikes needs
-   * the whole page on screen with it. Else the page is in the middle, in case the list moves again.
+   * The widest read for the page beside `edge`. It covers the whole page on screen too, so
+   * no new row among those records is overlooked. An edge that was found by a name of its
+   * own needs no such care: the wanted page is in the middle, in case the list moves again.
    */
-  const around = (edge: number, total: number) => {
+  const around = (edge: number, total: number, certain = false) => {
     const spare = WIDEST_READ - ANCHOR_PAGE
-    return { limit: WIDEST_READ, from: Math.max(0, pageFrom(edge, total) - (ownEdge ? spare / 2 : forward ? spare : 0)) }
+    return { limit: WIDEST_READ, from: Math.max(0, pageFrom(edge, total) - (certain ? spare / 2 : forward ? spare : 0)) }
   }
 
   // If the edge has a name of its own, it alone shows that nothing moved.
@@ -171,8 +191,8 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
     const rowOf = (place: number) => (forward ? place - from : end - 1 - place)
     // If all changes were among the records on screen or behind them, only Next's edge moved.
     const found = locate(seen, rows, rowOf(forward ? start + total - shown.total : start))
-    // One record alone that can be a lookalike ranks last.
-    const rank = found?.sure ? found.index + 1 : 0
+    // One record alone that can be a lookalike ranks last, and an answer with a record that cannot be one first.
+    const rank = found?.sure ? found.index + 1 + (found.tied ? seen.length : 0) : 0
     if (found) {
       everFound = true
       if (found.index === last && found.sure) {
@@ -185,7 +205,7 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
         const result = beside(edge)
         if (result) return result
         nearest = { rank, edge }
-        next = around(edge, total)
+        next = around(edge, total, ownEdge && found.index === last)
         settling = true
         continue
       }
@@ -198,8 +218,8 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
       settling = false
     }
 
-    // The edge is not here. Look where it can be, then settle for the nearest one found.
-    const probe = [around(start, total), around(start + total - shown.total, total)].find((r) => !tried.has(`${r.limit}:${r.from}`))
+    // The edge is not here. Look where the new count and its old place put it, then settle for the nearest one found.
+    const probe = [around(start + total - shown.total, total), around(start, total)].find((r) => !tried.has(`${r.limit}:${r.from}`))
     if (probe && left > 2) {
       next = probe
     } else if (nearest) {

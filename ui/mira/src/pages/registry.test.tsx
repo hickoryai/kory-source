@@ -380,7 +380,7 @@ it("pages by position when no record it showed is left, and reads no range twice
   anchors.mockClear()
   await turn("Next")
   expect(shown()).toEqual(range(1100, 1200))
-  expect(anchors.mock.calls).toEqual([[101, 99], [200, 50]])
+  expect(anchors.mock.calls).toEqual([[101, 99], [200, 0]])
 })
 
 /** Opens the tab and turns to the page that starts at `offset`. */
@@ -513,11 +513,62 @@ it("Next prefers the first record shown to a lone lookalike of the last one", as
   expect(shown()).toEqual([...range(1000, 1099), 100])
 })
 
-it.each([5, 50, 95])("Next repeats nothing when one was added at %i among records with index ids", async (at) => {
+it.each([1, 5, 50, 95, 99])("Next repeats nothing when one was added at %i among records with index ids", async (at) => {
   const list = range(0, 400).map(indexed)
   serve(list)
   await openAt(0, 400)
   list.splice(at, 0, indexed(1000))
   await turn("Next")
   expect(shown()).toEqual(range(100, 200))
+})
+
+it.each([201, 205, 250, 299])("Previous repeats nothing when one was added at %i among records with index ids", async (at) => {
+  const list = range(0, 400).map(indexed)
+  serve(list)
+  await openAt(200, 400)
+  list.splice(at, 0, indexed(1000))
+  await turn("Previous")
+  expect(shown()).toEqual(range(100, 200))
+})
+
+// The lookalikes are far more than the records left, but the count does not put the edge there.
+it.each([1, 20])("Next stops at a new record in front of a long block of lookalikes, %i left", async (left) => {
+  const list = range(0, 400).map(indexed)
+  serve(list)
+  await openAt(0, 400)
+  list.splice(left, 0, indexed(1000))
+  list.pop()
+  await turn("Next")
+  expect(shown()).toEqual([1000, ...range(left, left + 99)])
+})
+
+it.each([1, 20])("Previous stops at a new record behind a long block of lookalikes, %i left", async (left) => {
+  const list = range(0, 400).map(indexed)
+  serve(list)
+  await openAt(200, 400)
+  list.splice(300 - left, 0, indexed(1000))
+  list.shift()
+  await turn("Previous")
+  expect(shown()).toEqual([...range(201 - left, 300 - left), 1000])
+})
+
+it("Next sees a new record that is far in front of the lookalikes of removed ones", async () => {
+  // Every other record has an index id. The last 60 shown were removed, and those with one came back.
+  const list = groups(0, 400).map((g, n) => (n % 2 ? g : indexed(n)))
+  serve(list)
+  await openAt(0, 400)
+  const back = list.splice(40, 60).filter((g) => g.anchor_id)
+  list.splice(41, 0, ...back)
+  await turn("Next")
+  expect(shown()[0]).toBe(100)
+})
+
+it("Previous sees a new record that is far behind the lookalikes of removed ones", async () => {
+  const list = groups(0, 400).map((g, n) => (n % 2 ? indexed(n) : g))
+  serve(list)
+  await openAt(200, 400)
+  const back = list.splice(200, 60).filter((g) => g.anchor_id)
+  list.splice(199, 0, ...back)
+  await turn("Previous")
+  expect(shown().at(-1)).toBe(199)
 })
