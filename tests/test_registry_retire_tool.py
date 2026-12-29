@@ -402,6 +402,14 @@ ONE = f"They said {HIDDEN} today"
             "\u4ed6\u8bf4 \u2019\u79c1\u4e8b\u2019 \u4eca\u5929",
             f"\u4ed6\u8bf4 {HIDDEN} \u4eca\u5929",
         ),
+        # Also between words with no space, and up to a mark that seems to close another.
+        ("\u4ed6\u8bf4\u201d\u79c1\u4e8b\u201d", f"\u4ed6\u8bf4{HIDDEN}"),
+        ("\u4ed6\u8bf4\u2019\u79c1\u4e8b\u2019\u4eca", f"\u4ed6\u8bf4{HIDDEN}\u4eca"),
+        ("They said\u201ddawn\u201d today", f"They said{HIDDEN} today"),
+        ("Use \u201ddawn \u201cnow\u201d today", f"Use {HIDDEN} today"),
+        ("Use \\\u201ddawn \\\u201cnow\\\u201d today", f"Use {HIDDEN} today"),
+        ("Use \\\u201ddawn \u201cnow\u201d today", f"Use {HIDDEN} today"),
+        ("\u4ed6\u8bf4 \u2019\u79c1 \u2018\u4e8b\u2019 \u4eca", f"\u4ed6\u8bf4 {HIDDEN} \u4eca"),
         # One that no later mark can close is an apostrophe.
         ("It\u2019s \u2019bout time", "It\u2019s \u2019bout time"),
         ("The jobs\u2019 limit in the \u201990s", "The jobs\u2019 limit in the \u201990s"),
@@ -426,6 +434,10 @@ ONE = f"They said {HIDDEN} today"
         ("Use \\\u2019bout days\\\u2019 secrets\u2019 today", f"Use {HIDDEN} today"),
         ("Use \\\u2019til days\\\u2019 secret \u2019 today", f"Use {HIDDEN} today"),
         (r"The jobs\' secret ' today", f"The jobs{HIDDEN} today"),
+        (
+            r"The jobs\' secret ' today then \'unfinished",
+            rf"The jobs{HIDDEN} today then \'unfinished",
+        ),
         (r"The jobs\' limit is the dogs' own", r"The jobs\' limit is the dogs' own"),
         # An escaped mark does not close a plain one.
         (r'Said "unfinished and a \" mark', r'Said "unfinished and a \" mark'),

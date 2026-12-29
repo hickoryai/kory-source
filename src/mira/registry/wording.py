@@ -243,8 +243,13 @@ def _quote_marks(text: str, blocks: Spans) -> list[_Mark]:
         role = _role(char, before, after, unspaced, _is_word(text[run : run + 1]))
         short = char in "'‘’" and bool(_SHORTENED.match(text, at + 1))
         # It may be an apostrophe ("'bout"), unless the word after it cannot start with one.
-        leads = _is_word(after) and not (char in "”’" and _is_word(before))
-        leading = char == "’" and leads and not _UNSPACED_CHAR.match(after)
+        leads = _is_word(after) and (char != "’" or unspaced or not _is_word(before))
+        leading = (
+            char == "’"
+            and _is_word(after)
+            and not _is_word(before)
+            and not _UNSPACED_CHAR.match(after)
+        )
         if leading and short and (not before or before in "([{<" or before.isspace()):
             role = "short"
         if not role:
@@ -357,9 +362,15 @@ def _may_open(mark: _Mark) -> bool:
     return mark.role != "close" or not mark.apart or mark.leads
 
 
-def _right_curly(marks: list[_Mark]) -> list[_Mark]:
-    """The right curly marks before a word. People also open a passage with them."""
-    return [m for m in marks if m.leads and m.role in ("close", "short")]
+def _right_curly_reach(left: list[_Mark], loose: list[_Mark], marks: list[_Mark]) -> Spans:
+    """What the right curly marks in ``left`` may open. People also open a passage with them.
+
+    One that may be an apostrophe needs a mark in ``loose`` to close it. Any of ``marks``
+    may close another one.
+    """
+    leading = [m for m in left if m.leads and m.role in ("close", "short")]
+    sure = [m for m in leading if m.char == "“" or not m.apart]
+    return _whole_reach(leading, loose) + _whole_reach(sure, marks)
 
 
 def _whole_reach(opening: Iterable[_Mark], closing: Iterable[_Mark]) -> Spans:
@@ -391,7 +402,7 @@ def hide_quoted(text: str) -> str:
             loose = plain
         else:
             spans += plain_pairs.spans
-            spans += _whole_reach(_right_curly(plain_pairs.left), plain_pairs.left)
+            spans += _right_curly_reach(plain_pairs.left, plain_pairs.left, plain)
             # An "either" mark may close an escaped passage, not open the plain one it is in.
             loose = plain_pairs.left + [m for m in plain if m.role == "either"]
         if escaped_pairs is None:
@@ -407,10 +418,9 @@ def hide_quoted(text: str) -> str:
         # or one that no escaped mark closes.
         left = escaped_pairs.left
         spans += _whole_reach([m for m in left if not m.apart], plain)
-        spans += _whole_reach(_right_curly(left), left + loose)
-        if all(m.apart for m in left):
-            # What looks like a possessive may open one, if the plain mark is not one too.
-            spans += _whole_reach(left, [m for m in loose if not m.apart])
+        spans += _right_curly_reach(left, left + loose, escaped + plain)
+        # What looks like a possessive may open one, if the plain mark is not one too.
+        spans += _whole_reach([m for m in left if m.apart], [m for m in loose if not m.apart])
     return _mask(text, _merged(spans))
 
 
