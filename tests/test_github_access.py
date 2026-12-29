@@ -457,6 +457,61 @@ async def test_a_mismatch_overtaken_twice_still_ends_newer_answers(github, monke
     assert github.calls == [42, 43, 42, 44, 43, 42, 43]
 
 
+@pytest.mark.parametrize(("back", "lookups"), [(False, 11), (True, 20)])
+async def test_late_mismatches_share_one_confirming_lookup(github, monkeypatch, back, lookups):
+    """Ten accounts hear of a replacement together. Then it holds, or the repository is back."""
+    go_on = asyncio.Event()
+
+    async def lookup(key) -> bool:
+        github.calls.append(key.account_id)
+        first = github.calls.count(key.account_id) == 1
+        await go_on.wait()
+        await asyncio.sleep(0)  # so that replies of one round arrive together
+        if back and not first:
+            return True
+        raise RepositoryMismatch("replaced")
+
+    monkeypatch.setattr(github.access, "_lookup", lookup)
+    keys = [github_access._Key(("R_0", REPO), account, "octo-writer") for account in range(1, 11)]
+    waiting = [asyncio.create_task(github.access.check([key], needed=True)) for key in keys]
+    while len(github.calls) < len(keys):
+        await asyncio.sleep(0)
+    if back:
+        github.access._forget(("R_0", REPO))
+    go_on.set()
+    found = await asyncio.wait_for(asyncio.gather(*waiting), 1)
+    assert [one.key for one in found] == (keys if back else [None] * 10)
+    assert len(github.calls) == lookups
+
+
+async def test_the_time_limit_during_a_second_question_begins_no_pause(github, monkeypatch):
+    monkeypatch.setattr(github_access, "LOOKUP_SECONDS", 1)
+    go_on = asyncio.Event()
+
+    async def lookup(key) -> bool:
+        github.calls.append(key.account_id)
+        nth = github.calls.count(key.account_id)
+        if key.account_id == 42 and nth == 1:
+            await go_on.wait()
+        elif key.account_id == 42 and nth == 2:
+            await asyncio.Event().wait()  # until the limit ends it
+        elif key.account_id == 42:
+            return True
+        raise RepositoryMismatch("replaced")
+
+    monkeypatch.setattr(github.access, "_lookup", lookup)
+    waiting = asyncio.create_task(admit(actor(required=True), history=True))
+    while not github.calls:
+        await asyncio.sleep(0)
+    with pytest.raises(GitHubAccessUnchecked):
+        await admit(actor(required=True, account=43), history=True)
+    go_on.set()
+    with pytest.raises(GitHubAccessUnchecked):
+        await waiting
+    assert await ask(actor(required=True))
+    assert github.calls == [42, 43, 42, 42]
+
+
 @pytest.mark.parametrize("remembered", [True, False])
 async def test_a_no_overtaken_by_a_replacement_is_no_refusal(github, monkeypatch, remembered):
     # One at a time: OTHER is asked only after the no about REPO was taken in.

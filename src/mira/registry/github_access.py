@@ -113,6 +113,8 @@ class WriteAccess:
         self._failed: dict[_Key, float] = {}
         self._running: dict[_Key, asyncio.Task[_Answer | None]] = {}
         self._replaced: dict[tuple[str, str], int] = {}
+        # Per repository: ends with the lookup that checks a late mismatch for everyone.
+        self._confirming: dict[tuple[str, str], asyncio.Event] = {}
 
     async def check(self, keys: Iterable[_Key], *, needed: bool) -> _Found:
         """The first of ``keys`` with write access, or whether all of them said no.
@@ -211,12 +213,14 @@ class WriteAccess:
     async def _refresh(self, key: _Key) -> _Answer | None:
         # Age counts from the question, so a slow reply is never kept too long.
         started, replaced = self.clock(), self._times_replaced(key)
+        asked_again, confirming = False, None
+        limit = asyncio.timeout(LOOKUP_SECONDS)
         try:
             # Another call may have asked while this one was waiting its turn.
             known, remembered = self._remembered(key)
             if known:
                 return remembered
-            async with asyncio.timeout(LOOKUP_SECONDS):
+            async with limit:
                 while True:
                     try:
                         write = await self._lookup(key)
@@ -224,17 +228,26 @@ class WriteAccess:
                     except RepositoryMismatch:
                         if replaced == self._times_replaced(key):
                             raise
-                        # Too old to end newer answers, but it may be the first sign
-                        # of yet another replacement: only a current answer can tell.
-                        started, replaced = self.clock(), self._times_replaced(key)
+                    # Too old to end newer answers, but it may be the first sign of
+                    # yet another replacement: only a current answer can tell.
+                    asked_again, replaced = True, self._times_replaced(key)
+                    if confirming is None:
+                        other = self._confirming.get(key.repository)
+                        if other is None:
+                            confirming = self._confirming[key.repository] = asyncio.Event()
+                        else:
+                            await other.wait()
+                            if replaced != self._times_replaced(key):
+                                return None  # confirmed, so no older answer is left
+                    started = self.clock()
             if replaced != self._times_replaced(key):
                 return None  # not a failure, so the next call may ask at once
         except Exception as exc:
             logger.warning(
                 "GitHub write access lookup failed: %s: %s", type(exc).__name__, str(exc)[:200]
             )
-            if replaced != self._times_replaced(key):
-                return None  # too old to begin a pause
+            if replaced != self._times_replaced(key) or (asked_again and limit.expired()):
+                return None  # too old to begin a pause, or a late reply used up the time
             if isinstance(exc, RepositoryMismatch):
                 self._forget(key.repository)
             _keep(self._failed, key, self.clock())
@@ -245,6 +258,9 @@ class WriteAccess:
             self._failed.pop(key, None)
             return answer
         finally:
+            if confirming is not None:
+                del self._confirming[key.repository]
+                confirming.set()
             if self._running.get(key) is asyncio.current_task():
                 del self._running[key]
 
