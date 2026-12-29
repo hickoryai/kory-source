@@ -53,7 +53,11 @@ export function ScopeQuestion({
       } catch (err) {
         if (stopped || answering.current === "taken") return
         // Gone, or no longer theirs to read. Any other failure is tried again.
-        if (err instanceof Error && /^API error 40[34]\b/.test(err.message)) {
+        if (
+          answering.current === "no" &&
+          err instanceof Error &&
+          /^API error 40[34]\b/.test(err.message)
+        ) {
           setHeld(null)
           return
         }

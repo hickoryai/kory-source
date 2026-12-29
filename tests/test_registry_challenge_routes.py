@@ -217,10 +217,18 @@ def scoped(client, new_id: str, old_id: str, person: str = SAM) -> dict:
     return json.loads(result["content"][0]["text"])
 
 
-def test_a_scoped_tokens_replacement_is_asked_about_without_a_comparison(reg, client, rules, new):
+def test_a_scoped_tokens_replacement_is_asked_about_without_a_comparison(
+    reg, client, rules, new, monkeypatch
+):
     before = tables(reg)
     supersede(client, new, rules["outage"])  # one that waits for a comparison gives way
+    prepared = []
+    batches = challenges.text_checks._batches
+    monkeypatch.setattr(
+        challenges.text_checks, "_batches", lambda *a: (prepared.append(a), batches(*a))[1]
+    )
     asked = scoped(client, new, rules["outage"])
+    assert prepared == []
     assert asked["saved"] is False and asked["challenge"] == "ask_person"
     [change] = asked["changes"]
     assert (change["decision_id"], change["relation"]) == (rules["outage"], "reverses")
@@ -245,6 +253,19 @@ def test_the_replaced_decisions_files_name_its_owner(reg, client):
     other = put(reg, "Label every tray.", SAM, anchors=[{"path": "trays/label.py"}])
     assert supersede(client, other, old)["challenge"] == "compare"
     assert status(reg, old) == "recorded"
+
+
+def test_a_new_decision_without_files_takes_those_of_its_whole_area(reg, client):
+    """Kim owns the file of another decision on the same concept, so Kim is an area author."""
+    concept = {"concepts": ["oven checks"]}
+    old = put(reg, RULES["outage"], ALEX, anchors=[{"path": "ovens/bake.py"}], **concept)
+    put(reg, "Label every tray.", ALEX, anchors=[{"path": "trays/label.py"}], **concept)
+    owners = [{"path": "trays/", "person": KIM}]
+    area_authors.set_owners(reg, rp.operator(), "page", REPO, owners, "importer")
+    sams = put(reg, CHANGE, SAM, anchors=[], **concept)
+    kims = put(reg, CHANGE + " Kim agrees.", KIM, anchors=[], **concept)
+    assert supersede(client, sams, old)["challenge"] == "compare"
+    assert supersede(client, kims, old, KIM)["applied"] is True
 
 
 def hide(monkeypatch, object_id: str) -> None:

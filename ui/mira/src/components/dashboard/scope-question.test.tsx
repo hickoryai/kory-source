@@ -158,6 +158,23 @@ it.each([
   expect(onDone).not.toHaveBeenCalled()
 })
 
+it("shows why an answer failed though a poll found no question meanwhile", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  const read = vi.spyOn(registryApi, "scopeQuestion").mockResolvedValue({ held: ASK })
+  let fail: (error: Error) => void = () => {}
+  const pending = new Promise<{ saved: boolean }>((_, reject) => {
+    fail = reject
+  })
+  vi.spyOn(registryApi, "answerScopeQuestion").mockReturnValue(pending)
+  show(ASK)
+  fireEvent.click(await screen.findByRole("button", { name: "Share it anyway" }))
+  read.mockRejectedValue(new Error("API error 404: not found"))
+  await vi.advanceTimersByTimeAsync(3100)
+  screen.getByRole("button", { name: "Share it anyway" })
+  fail(new Error("offline"))
+  await screen.findByText("offline")
+})
+
 it("keeps the question when the answer fails", async () => {
   vi.spyOn(registryApi, "scopeQuestion").mockResolvedValue({ held: ASK })
   vi.spyOn(registryApi, "answerScopeQuestion").mockRejectedValue(new Error("offline"))

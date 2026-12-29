@@ -445,7 +445,7 @@ def _hold(
         ):
             return _state(reader, waiting, access, bytes_left)
         area = area_authors.find(reader, asked.obj, asked.fields, caller.people, access, asked.old)
-        payload = area and _payload(reader, asked, area)
+        payload = area and _payload(reader, asked, area, caller.can_compare)
     if payload is None:
         if waiting is not None:
             with reg.db.save_limits(limit), reg.db.transaction():
@@ -462,7 +462,6 @@ def _hold(
     }
     challenge["deadline_at"] = _compare_until(challenge)
     if not caller.can_compare:
-        payload["batches"] = []  # nothing to compare, so only the replacement itself is named
         payload["changes"] = _changes(payload)
         challenge.update(state=_ASK, deadline_at=_now() + ANSWER_SECONDS)
     reply = _state(reg, challenge, access, bytes_left)
@@ -552,18 +551,25 @@ def _as_owner(account: dict) -> AccessContext:
     return context_for_dashboard_user(SimpleNamespace(**account, is_admin=False))
 
 
-def _payload(reg: Registry, asked: _Asked, area: area_authors.Area) -> dict:
-    decisions = [row for row in area.decisions if not asked.answered(row["id"])]
-    # Other people's decisions, so as anyone may read them: no hand-typed words.
-    shown = wording.public_records(reg.db, decisions)
-    statements, same = text_checks._distinct(shown)
-    parts = text_checks._parts(
-        asked.statement, text_checks._TEXT_PART_BYTES, text_checks._PART_OVERLAP_BYTES
-    )
+def _payload(reg: Registry, asked: _Asked, area: area_authors.Area, can_compare: bool) -> dict:
+    parts: list = []
+    batches: list = []
+    same: dict = {}
+    if can_compare:
+        decisions = [row for row in area.decisions if not asked.answered(row["id"])]
+        # Other people's decisions, so as anyone may read them: no hand-typed words.
+        shown = wording.public_records(reg.db, decisions)
+        statements, same = text_checks._distinct(shown)
+        parts = text_checks._parts(
+            asked.statement, text_checks._TEXT_PART_BYTES, text_checks._PART_OVERLAP_BYTES
+        )
+        batches = text_checks._batches(statements, text_checks._batch_bytes(parts))
+    else:  # the question then names only the decision to be replaced
+        decisions = [row for row in area.decisions if asked.old and row["id"] == asked.old["id"]]
     return {
         "kind": "decision",
         "parts": parts,
-        "batches": text_checks._batches(statements, text_checks._batch_bytes(parts)),
+        "batches": batches,
         "same": same,
         "decisions": {row["id"]: [area_authors.shown_author(row, area.owners[row["id"]]), ""] for row in decisions},
         "owners": {row["id"]: sorted(area.owners[row["id"]]) for row in decisions},
