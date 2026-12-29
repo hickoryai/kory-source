@@ -16,7 +16,7 @@ from mira.registry import service as registry_service
 from mira.registry.db import RegistryDB
 from mira.registry.model import Actor
 from mira.registry.service import Registry
-from tests.screening_steps import ACCESS_RULE
+from tests.screening_steps import ACCESS_RULE, SMALL
 from tests.server_db import BACKENDS, fresh_database
 
 PERSON = Actor("human", "person@example.com")
@@ -1420,3 +1420,55 @@ async def test_foreground_work_that_starts_during_admission_stops_the_call(db, m
     assert await reg.recheck_conflicts() == _counts(picked=1, waiting=1, stopped="foreground")
     assert judge.calls == []
     assert _rows(db, "registry_conflict_prompts") == before
+
+
+@pytest.mark.parametrize("edited", ["old", "new"])
+@pytest.mark.parametrize("found", ["small", "none"])
+async def test_an_edit_of_either_record_screens_their_open_conflict_again(
+    db, monkeypatch, edited, found
+):
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
+    reg, judge, old_id = await _registry(db)
+    new_id = await _skipped_write(reg)
+    await reg.recheck_conflicts()
+    session = FIELDS["session"]
+    assert reg.session_conflicts(session)["unresolved"] is True
+    calls = []
+
+    async def small(new, existing):
+        calls.append((new["id"], existing["id"]))
+        said = {"relation": "none", "new_clause": "", "existing_clause": "", "confidence": 0.9}
+        if found == "none" and len(calls) > 1 or existing["id"] != old_id:
+            return said
+        clauses = {"new_clause": new["title"], "existing_clause": existing["title"]}
+        return {**said, **clauses, "relation": "narrows", "screening": SMALL}
+
+    reg.judge = small
+
+    def edit(title):
+        obj = reg.get({"old": old_id, "new": new_id}[edited])
+        reg._write({**obj, "title": title})
+
+    edit("Each rack carries a dozen boxes.")
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert calls == [(new_id, old_id)]
+    assert reg.session_conflicts(session)["unresolved"] is False
+    # No word in common, so the usual lookup would not find the older record.
+    edit("Zebra quartz.")
+    assert reg.session_conflicts(session)["unresolved"] is True
+    assert await reg.recheck_conflicts() == _counts(picked=1, finished=1)
+    assert calls == [(new_id, old_id)] * 2
+    assert reg.session_conflicts(session)["unresolved"] is False
+    # Nothing changed since, so nothing is asked again.
+    assert await reg.recheck_conflicts() == _counts()
+    assert len(calls) == 2
+
+
+async def test_a_changed_conflict_is_not_taken_up_for_a_retired_record(db):
+    reg, judge, old_id = await _registry(db)
+    await _skipped_write(reg)
+    await reg.recheck_conflicts()
+    judge.calls.clear()
+    reg._write({**reg.get(old_id), "title": "Other words.", "status": "retired"})
+    assert await reg.recheck_conflicts() == _counts()
+    assert judge.calls == []

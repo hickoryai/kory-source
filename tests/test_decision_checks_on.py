@@ -198,7 +198,7 @@ async def test_an_open_conflict_noted_while_the_checks_were_off_stays_a_note(
 
 
 @pytest.mark.parametrize("edited", ["new", "old"])
-@pytest.mark.parametrize("steps", NOTES)
+@pytest.mark.parametrize("steps", [*NOTES, LARGE])
 async def test_an_open_conflict_waits_again_when_a_record_changes(
     gate,  # noqa: F811
     seat,  # noqa: F811
@@ -222,13 +222,13 @@ async def test_an_open_conflict_waits_again_when_a_record_changes(
         gate.db.execute("UPDATE registry_decisions SET body = ? WHERE id = ?", said)
         return gate.session_conflicts("sess-a")
 
-    assert screen(steps) is False
+    assert screen(steps) is (steps is LARGE)
     held = edit("Other words.")
     assert [(c["action"], c["step"]) for c in held["conflicts"]] == [("stop", "not_screened")]
     monkeypatch.setenv(SWITCH, "off")
     assert gate.session_conflicts("sess-a")["conflicts"] == []
     monkeypatch.setenv(SWITCH, "on")
-    assert screen(steps) is False
+    assert screen(steps) is (steps is LARGE)
     # A rule that stops by itself still does until the new words are screened.
     assert screen(ACCESS_RULE) is True
     monkeypatch.setenv(SWITCH, "off")

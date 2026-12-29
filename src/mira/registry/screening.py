@@ -26,6 +26,11 @@ Action = Literal["note", "ask", "stop"]
 CONFLICT_PREFIX = "cfl_"
 UNREQUESTED = "unrequested"
 PROTECTED = ("production_data", "access_control", "secrets")
+# The checks that the background recheck does not take up again by itself.
+FINISHED = (
+    "(n.conflict_check = 'done' "
+    "OR (n.conflict_check = 'partial' AND n.conflict_check_reason = 'candidate_limit'))"
+)
 # The steps at which a conflict turns out to be small or about something else.
 SMALL = ("other_subject", "one_time_pick", "both_hold", "small")
 
@@ -177,6 +182,38 @@ def outcomes(db: Any, object_id: str) -> dict[str, Screened]:
         (object_id,),
     )
     return {row[0]: Screened(row[1], row[2], row[3], bool(row[4])) for row in rows}
+
+
+def renew(db: Any, object_id: str, existing_id: str, words: str) -> None:
+    """Let what is kept of a pair stand for what both records say now."""
+    db.execute(
+        "UPDATE registry_conflict_screens SET words = ? WHERE object_id = ? AND existing_id = ?",
+        (words, object_id, existing_id),
+    )
+
+
+def changed(db: Any) -> list[str]:
+    """Records with a finished check and an open conflict whose words changed since its screening."""
+    rows = db.execute(
+        "SELECT s.object_id, s.words, n.title, n.summary, n.body, o.title, o.summary, o.body "
+        "FROM registry_conflict_screens s "
+        "JOIN registry_relationships r ON r.source_id = s.object_id "
+        "AND r.target_id = s.existing_id AND r.type = 'conflicts_with' AND r.status = 'active' "
+        "JOIN registry_decisions n ON n.id = s.object_id AND n.status = 'recorded' "
+        "JOIN registry_decisions o ON o.id = s.existing_id AND o.status = 'recorded' "
+        f"WHERE {FINISHED} ORDER BY s.object_id"  # noqa: S608
+    )
+    names = ("title", "summary", "body")
+    return list(
+        dict.fromkeys(
+            row[0]
+            for row in rows
+            if row[1]
+            != digest(
+                dict(zip(names, row[2:5], strict=True)), dict(zip(names, row[5:8], strict=True))
+            )
+        )
+    )
 
 
 def conflict_id(existing_id: str, clause: str, person: str, relation: str = "") -> str:

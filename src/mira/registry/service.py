@@ -3046,6 +3046,11 @@ class Registry:
         One that a person already answered is never opened again.
         """
         if judgment["relation"] == "none":
+            # An open link stays, and what was kept of it now stands for these words.
+            if judgment["existing_id"] in _screening.outcomes(self.db, object_id):
+                pair = (self.get(object_id), self.get(judgment["existing_id"]))
+                words = _screening.digest(*pair)
+                _screening.renew(self.db, object_id, judgment["existing_id"], words)
             return
         outcome = self._screened(object_id, judgment)
         judgment["action"], judgment["step"] = outcome
@@ -3199,6 +3204,7 @@ class Registry:
         run = _RecheckPass(owner)
         try:
             await asyncio.to_thread(self._sweep_rechecks, run)
+            await asyncio.to_thread(self._queue_changed_conflicts)
             for object_id in await asyncio.to_thread(self._recheck_queue, limit):
                 if await self._recheck_must_stop(run):
                     break
@@ -3280,6 +3286,49 @@ class Registry:
         with self.db.transaction():
             if self._holds_lease(run):
                 _recheck_state.sweep(self.db, *self._unfinished_check())
+
+    def _changed_conflicts(self, obj: dict) -> list[dict]:
+        """The other record of each open conflict of ``obj`` whose words changed since screening."""
+        screened = _screening.outcomes(self.db, obj["id"])
+        ids = [
+            r["target_id"] for r in self._open_conflicts(obj["id"]) if r["target_id"] in screened
+        ]
+        if not ids:
+            return []
+        audience, owners = _access.comparable_sql(obj)
+        marks = ", ".join("?" for _ in ids)
+        found = self._select_visible(
+            self._recheck_access(obj),
+            f"id IN ({marks}) AND {_TOUCH_LIVE} AND {audience}",
+            (*ids, *owners),
+        )
+        return [
+            {**old, "found_by": "conflict"}
+            for old in found
+            if screened[old["id"]].words != _screening.digest(obj, old)
+        ]
+
+    def _queue_changed_conflicts(self) -> None:
+        """Take up a finished check again when a record of one of its open conflicts changed.
+
+        An edit of the older record alone does not touch the check of the newer one.
+        """
+        for object_id in _screening.changed(self.db):
+            try:
+                self._queue_changed(object_id)
+            except RegistryBusy:
+                continue  # The next pass sees it again.
+
+    @retried()
+    def _queue_changed(self, object_id: str) -> None:
+        with self._object_lock(object_id):
+            obj = self.get(object_id)
+            if (
+                object_id in _screening.changed(self.db)
+                and not self._judge_is_elsewhere(obj)
+                and self._changed_conflicts(obj)
+            ):
+                self._set_conflict_check(object_id, "pending", QUEUED)
 
     def _prepare_pair(self, obj: dict, cand: dict) -> tuple[Judge, str] | None:
         """A judge for this one pair and the digest of exactly what it will read.
@@ -3386,7 +3435,13 @@ class Registry:
         selection = await self._conflict_candidates_async(obj, self._recheck_access(obj), kept, run)
         if selection is None:
             return "skipped"
-        candidates = selection.candidates
+        # The usual lookup may leave out a record that this one is in conflict with.
+        changed = await asyncio.to_thread(self._changed_conflicts, obj)
+        chosen = {cand["id"] for cand in selection.candidates}
+        candidates = [
+            *(cand for cand in changed if cand["id"] not in chosen),
+            *selection.candidates,
+        ]
         elsewhere = self._judge_is_elsewhere(obj)
         inputs = await asyncio.to_thread(self._judge_inputs, obj, candidates)
         answered = {oid: digest for oid, digest in selection.covered.items() if oid not in inputs}
@@ -3695,9 +3750,9 @@ class Registry:
                 # A link from an earlier release waits for the background recheck. While the
                 # decision checks are off it stops nothing until then.
                 found = screened.get(rel["target_id"])
-                # So does a note about other words than the records have now. A stop stays one.
+                # So does one about other words than the records have now. Only a stop stays.
                 waits = found is None or (
-                    found.action == "note" and found.words != _screening.digest(obj, target)
+                    found.action != "stop" and found.words != _screening.digest(obj, target)
                 )
                 # One that was a note while the checks were off stays one.
                 if found and found.noted and not waits:
