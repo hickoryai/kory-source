@@ -18,6 +18,7 @@ from mira.registry.db import RegistryDB
 from mira.registry.model import Actor
 from mira.registry.service import Registry
 from tests import registry_policy as rp
+from tests.screening_steps import LARGE
 from tests.server_db import BACKENDS, fresh_database
 from tests.test_import_provenance import _session_run, _store_quote
 
@@ -69,6 +70,7 @@ async def test_agent_decision_with_no_anchor_or_concept_is_judged_against_a_sess
         if cand["id"] == human_id:
             return {
                 "relation": "reverses",
+                "screening": LARGE,
                 "new_clause": "Turn the nightly export on",
                 "existing_clause": "Keep the nightly export disabled",
             }

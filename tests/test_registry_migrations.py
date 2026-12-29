@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import sqlite3
 import threading
@@ -12,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from mira.registry import migrations
+from mira.registry import Actor, Registry, migrations
 from mira.registry.db import SCHEMA, RegistryDB
 from mira.registry.migrations import Migration, MigrationError
 from tests import registry_policy as rp
@@ -577,3 +578,53 @@ def test_044_keeps_bindings_made_for_dashboard_accounts(tmp_path, monkeypatch, k
                 "SELECT workstation_id, machine_sha256, credential_version, machine_owner "
                 "FROM registry_workstation_recovery_bindings"
             ) == [("w-1", "m", 3, 0)]
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_055_queues_only_open_conflicts_for_screening(tmp_path, monkeypatch, kind):
+    known = migrations.available()
+    manager = nullcontext("") if kind == "sqlite" else fresh_database(kind)
+    with manager as url:
+        target = {"url": url, "path": str(tmp_path / "r.db")}
+        monkeypatch.setattr(migrations, "available", lambda: [m for m in known if m.version < 55])
+        with closing(RegistryDB(**target)) as db:
+            reg = Registry(db)
+            ids = {}
+            for title, status in (
+                ("Open", "active"),
+                ("Limit", "active"),
+                ("Kept", "kept_existing"),
+                ("None", ""),
+            ):
+                made = asyncio.run(
+                    reg.put_object(
+                        {"title": title, "repo": "example/widget", "session": title, "branch": "b"},
+                        Actor("agent", "worker"),
+                    )
+                )
+                ids[title] = made["object"]["id"]
+                if status:
+                    reg._add_rel(
+                        ids[title], "dec_old" + title, "conflicts_with", Actor("agent", "worker")
+                    )
+                    db.execute(
+                        "UPDATE registry_relationships SET status = ? WHERE source_id = ?",
+                        (status, ids[title]),
+                    )
+            db.execute("UPDATE registry_decisions SET conflict_check = 'done'")
+            db.execute(
+                "UPDATE registry_decisions SET conflict_check = 'partial', "
+                "conflict_check_reason = 'candidate_limit' WHERE id = ?",
+                (ids["Limit"],),
+            )
+        monkeypatch.setattr(migrations, "available", lambda: known)
+        with closing(RegistryDB(**target)) as db:
+            checks = dict(db.execute("SELECT id, conflict_check FROM registry_decisions"))
+            reasons = dict(db.execute("SELECT id, conflict_check_reason FROM registry_decisions"))
+            assert reasons[ids["Open"]] == reasons[ids["Limit"]] == "timeout"
+            assert {title: checks[key] for title, key in ids.items()} == {
+                "Open": "partial",
+                "Limit": "partial",
+                "Kept": "done",
+                "None": "done",
+            }

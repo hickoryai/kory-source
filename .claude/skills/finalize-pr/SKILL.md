@@ -73,9 +73,12 @@ Each round:
 1. **Read the gate of this head**, with the review body and all inline findings. "No
    inline findings" is not "no findings". CI green is not review clean.
 2. **Sort the findings.** A Blocker blocks. A Warning gets one fix cycle. Fix nits and
-   clear bugs. Take design feedback to the user and go on with the other findings meanwhile.
-   A Blocker for a change that departs from a decision, or that nobody asked for, stays
-   until you change the code so that the conflict is gone, or cite the user's own live decision on it. A `HUMAN ATTENTION:` finding never
+   clear bugs. When a finding that does not block names a design detail that no
+   decision covers, take the safest reading, write it as an assumption in the PR body and
+   go on. A Blocker for a change that departs from a decision, or for behavior nobody
+   asked for, stays until you change the code so that the conflict is gone, or cite a
+   person's live decision on it. Any other decision note is information: do not hold the
+   PR or ask the user for it. A `HUMAN ATTENTION:` finding never
    blocks: apply the owner's recorded rules, fix what you can, and list the
    rest in the report. A failed required check is a finding of the same round.
 3. **When a finding and the code disagree, read the code** on the pushed branch, and the
@@ -91,7 +94,9 @@ Each round:
    that starts with `🤖`. Follow the citation rule under "Severities" in the
    [gate reference](../ship-pr/references/kory-source-gate.md). Then request the re-review with
    Kory Source's `request_review` MCP tool or a separate PR comment that says only
-   `@kory-source re-review`. Do not ask for another reviewer.
+   `@kory-source re-review`. Do not ask for another reviewer. When every finding of a round is
+   a kept deviation, there is no batch to push: post the first citation as its own comment on
+   the current head, each further one the same way, then request the re-review.
 6. **Wait with `<ship-pr>/scripts/wait-for-pr-feedback.sh <n>`** in the background. How to
    start it and what each verdict means: [Waiting on a PR](../ship-pr/references/ci-wait.md).
    `waiting-for-kory` means request the review once for that head, start the waiter again
@@ -121,11 +126,10 @@ When the PR is ready, required CI is green and the gate holds on the head:
 ## When a finding does not go away
 
 - It conflicts with the ticket or a decision: follow the owner's decisions, correct the
-  code or the ticket text, record it and go on. Ask the user only as a last resort, when no
-  correction resolves a real conflict. Name the decision, quote both sides and say which
-  corrections you tried.
-- Take these to the user too: a design or behavior change, and a Blocker or Warning that
-  comes back for a third round.
+  code or the ticket text, record it and go on. A missing decision is no such conflict:
+  record the assumption. Ask the user only as a last resort, when no correction resolves
+  a real conflict. Name the decision, quote both sides and say which corrections you tried.
+- Take a Blocker or Warning that comes back for a third round to the user too.
 - Go on with the other findings until the user answers.
 
 ## Do not

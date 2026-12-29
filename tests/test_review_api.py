@@ -46,6 +46,7 @@ from mira.review_api.snapshot import (
     SnapshotReader,
 )
 from mira.review_api.store import ReviewJobStore
+from tests.screening_steps import LARGE, PROHIBITION
 
 OWNER, REPO = "hickoryai", "widget"
 HEAD = "a" * 40
@@ -1100,6 +1101,7 @@ async def test_put_decision_conflict_check_outside_review_job(
                         "relation": "unknown" if mode == "bad_answer" else "reverses",
                         "new_clause": "Use the lower shelf",
                         "existing_clause": invalid_clauses.get(mode, "Use the upper shelf"),
+                        "screening": PROHIBITION,
                     }
                 ),
                 "actual_model": "example/model",
@@ -1230,6 +1232,7 @@ async def test_put_decision_bounds_the_whole_conflict_check(env, monkeypatch, sl
             await asyncio.Event().wait()
         return {
             "relation": "reverses",
+            "screening": LARGE,
             "new_clause": "Use the lower shelf",
             "existing_clause": "Use the upper shelf",
         }
@@ -1600,6 +1603,7 @@ async def test_standalone_decision_uses_review_worker_with_default_model_config(
                     "relation": "reverses",
                     "new_clause": "Use the lower shelf",
                     "existing_clause": "Use the upper shelf",
+                    "screening": PROHIBITION,
                 }
             ),
         }
@@ -2147,20 +2151,21 @@ def _previous_release_submits():
         yield
 
 
-def _answer_text(item, decision_id, *, clause=_TEXT_SUMMARY, **sections):
+def _answer_text(item, decision_id, *, clause=_TEXT_RULE, **sections):
     """The one answer to the one prompt of a check."""
     answer = _legacy_answer_text(item, decision_id, clause=clause)
     comparisons = json.loads(answer["text"])
     return {**answer, "text": json.dumps({"comparisons": comparisons, **sections})}
 
 
-def _legacy_answer_text(item, decision_id, *, clause=_TEXT_SUMMARY):
+def _legacy_answer_text(item, decision_id, *, clause=_TEXT_RULE):
     verdicts = {key: {"relation": "none"} for key in _text_prompt(item)["decisions"]}
     verdicts[decision_id] = {
         "relation": "reverses",
         "new_clause": _SUBMITTED_TEXT,
         "existing_clause": clause,
         "confidence": 1,
+        "screening": PROHIBITION,
     }
     return {"work_id": item["work_id"], "text": json.dumps(verdicts)}
 
@@ -2275,9 +2280,10 @@ def test_unrequested_work_is_reported_in_a_session_with_no_messages(env, text_re
     check = done["decision_check"]
     assert (check["status"], check["scope"]["status"]) == ("ran", "ran")
     assert (check["checked"], check["total"], check["complete"]) == (1, 1, True)
-    [hit] = check["contradictions"]
-    assert (hit["relation"], hit["decision_clause"]) == ("unrequested", _TEXT_RULE)
-    assert hit["decision_id"] == decision
+    assert check["contradictions"] == []
+    [note] = check["notes"]
+    assert (note["relation"], note["decision_id"]) == ("unrequested", decision)
+    assert _TEXT_RULE not in json.dumps(note)
     _assert_no_side_effects(env)
 
 
@@ -2390,7 +2396,7 @@ def test_text_checks_work_without_the_review_executor(env, text_registry, monkey
 def test_a_job_of_the_previous_release_pages_all_work_and_results(env, text_registry, monkeypatch):
     from mira.registry import text_checks
 
-    budget = 6_000
+    budget = 9_000
     monkeypatch.setenv("MIRA_MCP_MAX_RESPONSE_BYTES", str(budget))
     monkeypatch.setattr(text_checks, "_DECISION_BATCH_BYTES", 1_200)
     decisions = {}
@@ -2453,7 +2459,7 @@ def test_a_job_of_the_previous_release_pages_all_work_and_results(env, text_regi
                 break
             assert offset == len(hits)
             page = call(client, "complete_text_decision_check", {**args, "result_offset": offset})
-        assert hits == list(decisions)
+        assert sorted(hits) == sorted(decisions)
         assert not text_registry.db.execute("SELECT id FROM registry_text_checks")
 
 
@@ -2492,7 +2498,7 @@ def test_a_job_of_the_previous_release_lists_open_work_in_a_small_reply(
 def test_a_job_of_the_previous_release_delivers_an_oversized_item_in_fragments(
     env, text_registry, monkeypatch
 ):
-    budget = 1_200
+    budget = 1_600
     monkeypatch.setenv("MIRA_MCP_MAX_RESPONSE_BYTES", str(budget))
     text = _SUBMITTED_TEXT + " Trailing context. 📝" * 70
     summary = "Keep the backup for thirty days. 🔒 " * 16
@@ -2542,6 +2548,7 @@ def test_a_job_of_the_previous_release_delivers_an_oversized_item_in_fragments(
 def test_a_new_check_pages_its_result_within_mcp_limit(env, text_registry, monkeypatch):
     """The one prompt fits, but not every finding of its answer. Each comes once, in order."""
     budget = 14_000
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")  # Off, 24 are compared.
     monkeypatch.setenv("MIRA_MCP_MAX_RESPONSE_BYTES", str(budget))
     rules = {}
     for idx in range(30):
@@ -2566,6 +2573,7 @@ def test_a_new_check_pages_its_result_within_mcp_limit(env, text_registry, monke
                 "new_clause": _SUBMITTED_TEXT,
                 "existing_clause": rule,
                 "confidence": 1,
+                "screening": PROHIBITION,
             }
             for key, rule in rules.items()
         }

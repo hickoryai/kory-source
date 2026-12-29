@@ -13,6 +13,7 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader
 
+from mira import decision_checks
 from mira.config import load_config
 from mira.core.engine import ReviewEngine
 from mira.core.review_status import tracker as review_tracker
@@ -46,6 +47,7 @@ _THREAD_REPLY_ENV = Environment(
     lstrip_blocks=True,
 )
 
+_THREAD_REPLY_ENV.globals["when_undecided"] = decision_checks.when_undecided
 _THREAD_REPLY_TEMPLATE = _THREAD_REPLY_ENV.get_template("thread_reply.jinja2")
 
 # New pauses use this label. Older pauses used ``mira-paused``; that label

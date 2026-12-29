@@ -1061,30 +1061,53 @@ Fork-owned, with no upstream drift:
   database.
 - `tests/test_work_edit_and_speed.py` (new).
 
+## Decision checks have a switch
+
+With the switch on, which is the default, a real, large conflict, unrequested behavior or a
+protected rule holds work. A gap never does. With it off, no decision check holds up work a
+person asked for. The exceptions are below.
+
+- `src/mira/decision_checks.py` (new): `KORY_SOURCE_DECISION_CHECKS`, on by default. `off`
+  turns the checks that hold work into notes, in the server, the hooks and the review printer.
+  See `docs/decision-checks-on.md`. The points below describe `off`.
+
+- `src/mira/registry/screening.py` (new): a judge answers fixed steps about each conflict,
+  and `screen` turns them into `note`, `ask` or `stop`. Only a rule on production data
+  approval, access control or secrets, an explicit prohibition of the exact action, or a
+  check the operator listed in `human_decision_checks` stops work. Migration 055 keeps outcomes and answers.
+- `src/mira/registry/text_checks.py`: an optional report on at most the 24 closest
+  decisions. A conflict that screening makes a note is no retained finding.
+- `.agents/hooks/kory-source/`: only the guard on the installed files refuses, in both
+  positions of the switch. The other hooks write to `notes.jsonl`.
+- `src/mira/registry/review_decisions.py` and both copies of `decisions-summary.mjs`:
+  only a stopping row is a Blocker. New behavior nobody asked for is a note, and a conflict
+  that is not real or not large does not print. One line says when a conflict was not screened. `core/attention.py` makes a finding whose
+  point is a missing decision a note too. Prompts, rules and skills tell the agent to record
+  its assumption and go on.
+
+Tests: `tests/test_decision_checks_on.py`, `test_shared_text_checks_on.py` (the default),
+`test_conflict_screening.py`,
+`test_filing_replay.py` (new) and the tests of each file above.
+
 ## Required decisions block the merge
 
 A finding that cannot proceed without a person's decision is a Blocker. The
-reviewer marks it with `decision_required` on `submit_review`; a decision row
-judged `contradicted-without-approval`, or `extrapolates` for behavior no person
-asked for or approved, becomes one too, at the confidence the reviewer gave that
-row (none given is shown as "not given", never made up). A repository-check rule that calls for a
-person's decision is marked the same way. All take one path: a Blocker never
+`decision_required` mark is set only for a check that the operator listed in
+`human_decision_checks`, and for a decision row judged `contradicted-without-approval`
+whose screening stops work, at the confidence the reviewer gave that
+row (none given is shown as "not given", never made up). All take one path: a Blocker never
 turned into a HUMAN ATTENTION note and never dropped by the noise filter, the
 dedupe or the critic. Its posted text never opens a line with
 `HUMAN ATTENTION:`, a legacy decision-row title or the FYI line, and it shows
 its finding id and the reviewer's confidence. The reviewer prompt, the
-security and repository-check prompts and the tool schema say the same
-thing: HUMAN ATTENTION is information that does not block;
-`decision_required` is the only way to say a person must decide before
-merge. One with no diff line is posted on the nearest changed line of its
+security and repository-check prompts and the tool schema say that
+HUMAN ATTENTION is information that does not block. A model can set
+`decision_required` only while the decision checks are on. One with no diff line is posted on the nearest changed line of its
 file, else the first changed line of the diff, and names its true place.
-Informational notes and ordinary findings are unchanged. A new-behavior finding
-names no earlier decision, so its disposition is `needs_owner`. A check that did
+Informational notes and ordinary findings are unchanged. A check that did
 not finish posts only the contradictions it proved. The packaged printer also
-writes both kinds as Blockers, for a review that posts one body; the automatic
-review drops that text and posts each once, inline.
-This reverses the earlier rules that decision rows, and then new-behavior rows,
-never block.
+writes a stopping row as a Blocker, for a review that posts one body; the automatic
+review drops that text and posts it once, inline.
 
 Each required finding has a finding id fixed before anchoring (two findings
 on one line stay distinct; an exact duplicate gets a derived id), printed as
@@ -1562,3 +1585,10 @@ Upstream file: `src/mira/providers/github.py`. `get_account_permission` returns
 the account id and its permission from one answer, so a reused username is not
 trusted. It asks by the repository's verified id, so a repository that takes the
 name during the lookup does not answer (HAI-16796).
+
+## Registry anchors a page at a time (HAI-16799)
+
+`Registry.anchor_page` lets the database order and cut the anchor list.
+`GET /api/registry/anchors` uses it when a caller sends `limit`, and
+`ui/mira/src/pages/registry.tsx` does so once the Anchors tab is open. No upstream file
+changes.

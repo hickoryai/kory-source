@@ -6,7 +6,7 @@ check is the agent's own ``check_text_decisions`` call, read from its result.
 
 Decision checks fail open. Only a finding refuses, and the agent then corrects its own text.
 A text whose check is missing, unfinished or failed goes on, and so does a request that cannot
-be read here. The agent gets a note afterwards that says what was not checked.
+be read here. The agent gets a note afterwards that says what was not checked, and so does the log.
 
 A worker's plan report is held too, when its ``Plan check:`` line is missing, gives no
 reason for ``not checked``, or is not what the check said. A true ``findings`` or ``not
@@ -33,8 +33,8 @@ from posixpath import normpath
 from typing import NamedTuple
 from urllib.parse import unquote
 
-from payload import Payload
-from saved_rules import KORY, WRAPPERS, _open, _state_folder
+from payload import WRAPPERS, Payload
+from saved_rules import KORY, _open, _state_folder, log
 from shell_commands import SHELLS, UNKNOWN, Run, Unreadable, runs, scripts
 
 _CHECK = "check_text_decisions|complete_text_decision_check"
@@ -59,7 +59,10 @@ _SAID = {"clean": "clean", "failed": "findings"}
 _SAVED_TO = re.compile(r"[Oo]utput has been saved to (/[^\n]+?\.(?:txt|json))\.?(?:\n|$)")
 _OFFER = "create epic"
 _FILE = "file as shown"
-_SHOWN = re.compile(r"^#{1,6}[ \t]+Not checked:[ \t]*(\S.*?)[ \t]*$", re.I | re.M)
+# With ``ticket``, the line names a ticket and all the text below it is the body.
+_SHOWN = re.compile(
+    r"^#{1,6}[ \t]+Not checked(?P<ticket>[ \t]+ticket)?:[ \t]*(?P<name>\S.*?)[ \t]*$", re.I | re.M
+)
 # What ends a shown text when the question goes on: this line, or notes on the owner's recorded
 # decisions, each a quoted link and why it does not answer the question. Other lines could be
 # a part of the text. Neither counts in a code block.
@@ -295,6 +298,11 @@ def _whole(value: object) -> bool:
     return type(value) is int and value > 0
 
 
+def _made_with_checks_on(check: dict) -> bool:
+    """Whether the server says so. One from before the switch says nothing, and lists no notes."""
+    return check.get("checks_on") is True or not {"checks_on", "notes"} & check.keys()
+
+
 def _verdict(result: dict) -> tuple[str, list]:
     """``clean``, ``failed`` or ``unchecked``, and each finding without its wording."""
     check = result.get("decision_check")
@@ -305,12 +313,18 @@ def _verdict(result: dict) -> tuple[str, list]:
     for rows, cites in ((contradictions, False), (cited, True)):
         for row in rows if isinstance(rows, list) else []:
             row = row if isinstance(row, dict) else {}
+            if row.get("action") == "ask":
+                continue  # Only a server with its checks off says so. It stops nothing there.
             clause = str(row.get("text_clause") or "")
             relation = "cites" if cites else str(row.get("relation") or "contradicts")
             entry = [relation, str(row.get("decision_id") or ""), digest(clause), len(clause)]
             found.append([*entry, _OTHER] if row.get("other_author") is True else entry)
-    more = [result.get(f"{name}_remaining") for name in ("contradictions", "agent_requirements")]
-    if found or any(map(_whole, more)):
+    # With its checks off, a server lists conflicts that stop nothing, and counts those on later
+    # pages that do stop work. A citation always counts.
+    more = _whole(result.get("stopping_contradictions_remaining")) or (
+        _made_with_checks_on(check) and _whole(result.get("contradictions_remaining"))
+    )
+    if found or more or _whole(result.get("agent_requirements_remaining")):
         return "failed", found
     scope = check.get("scope")
     clean = (
@@ -321,6 +335,7 @@ def _verdict(result: dict) -> tuple[str, list]:
         and check.get("complete") is True
         and _whole(check.get("total"))
         and check.get("checked") == check.get("total")
+        and _made_with_checks_on(check)
         and check.get("chain_trusted") is True
         and isinstance(scope, dict)
         and scope.get("status") == "ran"
@@ -338,12 +353,14 @@ def _only_scope_missing(result: dict) -> bool:
         isinstance(scope, dict)
         and scope.get("status") == "not_run"
         and bool(scope.get("reason"))
-        and check.get("reasons") == [scope["reason"]]
+        # The one-prompt check gives this reason in ``scope`` alone.
+        and check.get("reasons") in ([], [scope["reason"]])
         and result.get("state") == "succeeded"
         and result.get("next_result_offset") is None
         and "item_fragment" not in result
         and _whole(check.get("total"))
         and check.get("checked") == check.get("total")
+        and _made_with_checks_on(check)
         and check.get("chain_trusted") is True
         and check.get("contradictions") == []
         and check.get("agent_requirements") == []
@@ -365,41 +382,47 @@ def _nothing_left(result: dict) -> bool:
         and result.get("next_result_offset") is None
         and "item_fragment" not in result
         and check.get("total") == 0
+        and _made_with_checks_on(check)
         and check.get("chain_trusted") is True
         and check.get("contradictions") == []
         and check.get("agent_requirements") == []
     )
 
 
-def after_tool(payload: Payload, cwd: str) -> str | None:
-    """Note what a check or findings read said.
+def after_tool(payload: Payload, cwd: str, holds: bool = True) -> str | None:
+    """Note what a check or findings read said, or that the owner picked to file shown texts.
 
     Returns what the agent should know: where a check's prompt is, what a plan report lacks, or
-    which text went on without a clean check.
+    which text went on without a clean check. Without ``holds``, the switch is off and only the
+    prompt matters.
     """
     drop_prompts()
-    if not payload.session:
-        return None
-    if payload.client == "kory" and payload.result is not None:
+    if payload.session and payload.client == "kory" and payload.result is not None:
         with _open(payload.session) as session:
             session["results"] = True
     if call := _kory_call(payload, _CHECK):
+        if not payload.session:
+            return None
         try:
             _note_check(payload, *call)
         finally:
             told = _save_prompt(payload, *call)
         return told
+    if not holds:
+        return None
     if read := _kory_call(payload, _READ):
-        _note_reads(payload, read[1])
+        if payload.session:
+            _note_reads(payload, read[1])
         return None
     if payload.command is not None:
         notes = (_report_note(payload, cwd), _filing_note(payload, cwd))
         return " ".join(filter(None, notes)) or None
     # Any other tool can return anything, so only the client's question tool counts.
-    if payload.tool.lower() in _ASKERS and (texts := _picked(payload)):
+    if payload.session and payload.tool.lower() in _ASKERS and (texts := _picked(payload)):
         with _open(payload.session) as session:
             picked = session.setdefault("picked", [])
-            picked += [key for key in map(digest, texts) if key not in picked]
+            keys = [f"{kind}:{digest(text)}" for kind, text in texts]
+            picked += [key for key in keys if key not in picked]
     return _offer_note(payload)
 
 
@@ -540,7 +563,51 @@ def _text_key(given: dict) -> str | None:
     return f"{kind}:{ticket_id(given.get('ticket'))}:{digest(text)}"
 
 
+def _call_id(payload: Payload) -> str:
+    call = payload.data.get("tool_use_id") or payload.data.get("toolUseId")
+    return call if isinstance(call, str) else ""
+
+
+def _last_number(session: dict) -> int:
+    """The highest number an earlier version of this hook gave. It kept no count of its own."""
+    starts = session.get("starts", {}).values()
+    numbers = [start[0] if isinstance(start, list) else start for start in starts]
+    numbers += [newest.get("start", 0) for newest in session.get("newest", {}).values()]
+    return max(map(int, numbers), default=0)
+
+
+def before_tool(payload: Payload) -> None:
+    """Number each new check when it starts, because replies can arrive in another order."""
+    call = _kory_call(payload, _CHECK)
+    if not call or call[0] != "check_text_decisions" or not payload.session:
+        return
+    if name := _call_id(payload):
+        with _open(payload.session) as session:
+            if "check_number" not in session:
+                session["check_number"] = _last_number(session)
+            session["check_number"] += 1
+            now = time.time()
+            # A call that was stopped has no reply. Its check is gone after this time.
+            # An earlier version of this hook kept the number without the time.
+            starts = {
+                call: start if isinstance(start, list) else [start, now]
+                for call, start in session.get("starts", {}).items()
+                if not isinstance(start, list) or now - start[1] < _PROMPT_SECONDS
+            }
+            session["starts"] = starts | {name: [session["check_number"], now]}
+
+
+def _taken_start(payload: Payload) -> float:
+    """The number of the check that this reply ends, or 0 when nobody numbered it."""
+    if not (name := _call_id(payload)):
+        return 0
+    with _open(payload.session) as session:
+        start = session.get("starts", {}).pop(name, 0)
+        return start[0] if isinstance(start, list) else start
+
+
 def _note_check(payload: Payload, tool: str, given: dict) -> None:
+    start = _taken_start(payload) if tool == "check_text_decisions" else 0
     result = None if payload.data.get("error") else _result(payload, payload.result)
     if result is None:
         return
@@ -552,6 +619,9 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
             if not (key := _text_key(given)):
                 return
             if job:
+                # A check that started before the newest one replied too late to say anything.
+                if start and start < session.get("newest", {}).get(key, {}).get("start", 0):
+                    return
                 # Only the newest job speaks for a text. A late page of an older one is dropped.
                 for old_job in [name for name, of in jobs.items() if of == key and name != job]:
                     del jobs[old_job]
@@ -579,6 +649,8 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
         newest = session.setdefault("newest", {})
         if job and newest.get(key, {}).get("job") != job:
             newest[key] = {"verdict": "unchecked", "job": job}
+        if job and start:
+            newest[key]["start"] = start
         if job and result.get("state") == "succeeded":
             newest[key]["answered"] = True
         if verdict == "failed":
@@ -616,7 +688,16 @@ def _note_check(payload: Payload, tool: str, given: dict) -> None:
                     newest[key]["owner"] = owner
                 _promote_cleared_recheck(checks, key, newest[key])
         current = checks.get(key, {})
-        if current.get("job") != job or _only_reads(given):
+        if _only_reads(given):
+            return
+        if current.get("job") != job:
+            # The older failure is still the check. What its answered recheck found counts too,
+            # so that no late read from before it can clear the text.
+            # A reply from before the answer can arrive after it and says less.
+            if job and basis.get("finding") is True and result.get("state") == "succeeded":
+                _keep_finding(
+                    session.setdefault("findings", {}), key, job, owner, before_answer=False
+                )
             return
         if _whole(revision):
             current["revision"] = revision
@@ -702,8 +783,9 @@ def _save_prompt(payload: Payload, tool: str, given: dict) -> str | None:
             drop_prompts(payload.session, old)
     sent = [item for item in _sent_answers(given) if isinstance(item, dict)]
     if result is None:
-        # A failed read leaves the parts that did arrive.
-        if not sent or any(item.keys() != {"work_id"} for item in sent):
+        # A failed call that sent no answer leaves the parts that did arrive.
+        reads: tuple[set[str], ...] = ({"work_id"}, {"after"}, {"covered_by"})
+        if not sent or any(item.keys() not in reads for item in sent):
             drop_prompts(payload.session, job)  # An open prompt can be read again.
         return None
     read = next((item.get("work_id") for item in sent if item.keys() == {"work_id"}), None)
@@ -999,6 +1081,8 @@ class Question:
         texts = [text for name in ("question", "prompt") for text in _strings(_get(data, name))]
         self.fields = [*texts, *_strings(_get(data, "header")), *_strings(self.options)]
         self.shown = [block for text in texts for block in _blocks(text)]
+        self.tickets = [found for text in texts for found in _split(text)[0]]
+        self.unclear = [found.name for found in self.tickets if found.unclear]
 
     @property
     def names(self) -> list[str]:
@@ -1081,23 +1165,48 @@ def _prose(text: str) -> Iterator[tuple[int, str, bool]]:
         yield start, line, not fence
 
 
-def _split(field: str) -> tuple[list[tuple[str, str, bool]], list[str]]:
-    """Each shown text with its name and whether a line ends it, and the parts around them."""
-    shown: list[tuple[str, str, bool]] = []
+class Shown(NamedTuple):
+    """A text a card shows, with the name in its ``Not checked`` line."""
+
+    name: str
+    text: str
+    ended: bool  # Another line of the card ends it.
+    marked: bool  # Its line says that it is a ticket.
+
+    @property
+    def kind(self) -> str:
+        return "ticket" if self.marked or self.name.casefold() != "plan" else "plan"
+
+    @property
+    def exact(self) -> bool:
+        """Whether it is clear where it ends, so that notes on decisions at its end belong to it."""
+        return self.ended or self.marked
+
+    @property
+    def unclear(self) -> bool:
+        """Whether its first line can be the ticket's title again, or the start of the body."""
+        first = self.text.partition("\n")[0].strip()
+        return self.kind == "ticket" and not self.marked and first == self.name
+
+
+def _split(field: str) -> tuple[list[Shown], list[str]]:
+    """Each shown text, and the parts around them."""
+    shown: list[Shown] = []
     around = []
-    name, start = "", 0
+    name, marked, start = "", False, 0
     for at, line, prose in _prose(field):
         mark = _SHOWN.match(line) if prose else None
         if not mark and not (name and prose and _END.fullmatch(line)):
             continue
         part = field[start:at]
         if name:
-            shown.append((name, _clean(part), not mark))
+            shown.append(Shown(name, _clean(part), not mark, marked))
         else:
             around.append(part)
-        name, start = mark.group(1).strip() if mark else "", at + len(line)
+        name, start = mark["name"].strip() if mark else "", at + len(line)
+        marked = bool(mark and mark["ticket"])
     if name:
-        shown.append((name, _clean(field[start:]), False))
+        shown.append(Shown(name, _clean(field[start:]), False, marked))
     else:
         around.append(field[start:])
     return shown, around
@@ -1115,29 +1224,27 @@ def _without_notes(text: str) -> str:
     return _clean(text[:end])
 
 
-def _blocks(field: str) -> list[tuple[str, str]]:
-    """Each text ``field`` shows under its own ``Not checked`` line.
+def _blocks(field: str) -> list[tuple[str, str, str]]:
+    """The name, text and kind of each text ``field`` shows under its own ``Not checked`` line.
 
     Notes on decisions at the end can belong to the text or to the question. The owner saw
-    the text both ways, so it counts with and without them. A ticket counts only with the
-    title in that line, which the text may repeat as its first line. It counts in no other form.
+    the text both ways, so it counts with and without them. Under a line that says ``ticket``
+    they are a part of the body. A ticket counts only with the
+    title in that line and all the text below it as its body. A text that is unclear about
+    its title does not count, and nor does an empty one that its line does not call a ticket.
     """
     found = []
-    for name, text, ended in _split(field)[0]:
+    for shown in _split(field)[0]:
+        name, text = shown.name, shown.text
+        if shown.unclear or not (text or shown.marked):
+            continue
         forms = [text]
-        if not ended and (rest := _without_notes(text)) != text:
+        if not shown.exact and (rest := _without_notes(text)) != text:
             forms.append(rest)
-        if text and name.casefold() != "plan":
-            forms = [_titled(name, form) for form in forms]
-        found += [(name, form) for form in forms]
+        if shown.kind == "ticket":
+            forms = [ticket_text(name, form) for form in forms]
+        found += [(name, form, shown.kind) for form in forms]
     return found
-
-
-def _titled(title: str, text: str) -> str:
-    """``text`` as ``ticket_text`` writes it, with ``title`` once above the body."""
-    first, _, rest = text.partition("\n")
-    body = rest if first.strip() == title else text
-    return _clean(f"{title}\n\n{body.strip()}")
 
 
 def questions(payload: Payload) -> list[Question]:
@@ -1182,7 +1289,8 @@ def _said_with(value: object, depth: int = 0) -> Iterator[str]:
             yield from _said_with(item, depth + 1)
 
 
-def _picked(payload: Payload) -> list[str]:
+def _picked(payload: Payload) -> list[tuple[str, str]]:
+    """The kind and text of each text the owner picked to file."""
     asked = [question for question in questions(payload) if question.shown]
     if not asked or payload.data.get("error"):
         return []
@@ -1196,7 +1304,9 @@ def _picked(payload: Payload) -> list[str]:
         answer = [a for a in _answers(result, question, only) if not a.startswith("user_note:")]
         approves = len(answer) == 1 and _label(answer[0]) in (_OFFER, _FILE)
         if approves and question.pick_is_deliberate and question.offers(_label(answer[0])):
-            texts += [text for _, text in question.shown]
+            # One option files tickets, the other approves the plan. Neither does both.
+            picked = "ticket" if _label(answer[0]) == _FILE else "plan"
+            texts += [(kind, text) for _, text, kind in question.shown if kind == picked]
     return texts
 
 
@@ -1731,6 +1841,11 @@ def _refusal(action: str, findings: list[tuple[str, str, dict]]) -> str:
     return "\n".join([*lines, CORRECT, *([OTHER_AUTHOR] if others else [])])
 
 
+def _log_unchecked(payload: Payload, kind: str, key: str, why: str) -> None:
+    with contextlib.suppress(OSError):  # The text may go on without this line.
+        log(payload, "text_checks", f"The {kind} {key[:12]} went on not checked: {why}.")
+
+
 def _went_on(payload: Payload, texts: list, plan: bool) -> str | None:
     """What to know about the texts that went on without a clean check, or None."""
     checks, findings, picked = {}, {}, []
@@ -1750,10 +1865,12 @@ def _went_on(payload: Payload, texts: list, plan: bool) -> str | None:
                 by_id.append(name)
         elif not opaque and known and all(check.get("scope_only") is True for check in known):
             compared.append(name)
-        elif any(key in picked for key in keys):
+            _log_unchecked(payload, kind, keys[0], "only the scope is missing")
+        elif any(f"{kind}:{key}" in picked for key in keys):
             approved.append(name)
         else:
             unchecked.append(name)
+            _log_unchecked(payload, kind, keys[0], "no finished check")
     notes = []
     if found:  # The check before the call broke, or the finding came while the call ran.
         notes.append(
@@ -1856,7 +1973,7 @@ def _offer_note(payload: Payload) -> str | None:
             found = [(f"the plan ({exc})", "")]
         plans += found
         # A plan under a `Not checked` line needs no note: the question says it itself.
-        if not found and not any(n.casefold() == "plan" and text for n, text in question.shown):
+        if not found and not any(of == "plan" and text for _, text, of in question.shown):
             plans.append(("the plan, which the hook cannot find in the question or its files", ""))
     rows = [(name, _keys(text)) for name, text in plans]
     return _went_on(payload, rows, plan=True)
@@ -1892,20 +2009,95 @@ def _known_findings(payload: Payload, texts: list, kind: str) -> list:
     return rows
 
 
+def _checked_for(payload: Payload, asked: list[Question]) -> str | None:
+    """Each shown ticket with the parent it was checked for, when no check is open or has a finding.
+
+    None when any of them is not checked in full, every word the card shows. An unclear card
+    shows the title again or leaves it out, and either form counts. When more than one form was
+    checked, each parent is named with the form that was checked for it.
+    """
+    shown = [ticket for question in asked for ticket in question.tickets]
+    if not payload.session or not shown or any(it.kind != "ticket" for it in shown):
+        return None
+    with _open(payload.session) as session:
+        checks, findings = session.get("checks", {}), session.get("findings", {})
+    found = []
+    for ticket in shown:
+        texts = {ticket.text: ""}
+        if not ticket.exact:  # Notes on decisions at the end can belong to the card.
+            texts.setdefault(
+                _without_notes(ticket.text), "without the notes on decisions at its end"
+            )
+        forms: dict[str, str] = {}
+        for text, less in texts.items():
+            again = "with its title as the first line of the body" if ticket.unclear else ""
+            how = " and ".join(filter(None, [again, less])) or "with the whole body shown"
+            forms.setdefault(digest(ticket_text(ticket.name, text)), how)
+            if ticket.unclear:
+                once = " and ".join(filter(None, ["with its title not in the body", less]))
+                forms.setdefault(digest(text), once)
+        # Two forms can be checked under one parent, so every check counts.
+        known = [
+            (key.split(":")[1], forms[key.rpartition(":")[2]], check)
+            for key, check in checks.items()
+            if key.startswith("ticket:") and key.rpartition(":")[2] in forms
+        ]
+        if any(k.startswith("ticket:") and k.rpartition(":")[2] in forms for k in findings):
+            return None
+        if not known or not all(
+            check.get("scope_only") is True or check.get("verdict") == "clean"
+            for *_, check in known
+        ):
+            return None
+        several = len({how for _, how, _ in known}) > 1
+        parents = dict.fromkeys(
+            (f"{how} " if several else "") + (f"for {parent}" if parent else "for no parent")
+            for parent, how, _ in known
+        )
+        found.append(f"{ticket.name!r} {' and '.join(parents)}")
+    return ", ".join(found)
+
+
 def _check_questions(payload: Payload) -> str | None:
     asked = questions(payload)
     offering = [question for question in asked if question.offers(_OFFER)]
-    showing = [question for question in asked if question.shown or question.offers(_FILE)]
+    showing = [q for q in asked if q.shown or q.unclear or q.offers(_FILE)]
     if not offering and not showing:
         return None
     if _get(payload.input, "answers"):
         return "Only the owner answers this question. Ask it with no `answers` in it."
     action = "This `Create EPIC` offer" if offering else "This question"
-    shown = [block for question in showing for block in question.shown]
+    # Only filing is held. The owner can still answer another question, as about the parent.
+    held = [q for q in showing if q.offers(_FILE) or q.offers(_OFFER)]
+    # As in ``_picked``: one option files tickets, the other approves the plan.
+    shown = [
+        block
+        for question in held
+        for block in question.shown
+        if question.offers(_OFFER if block[2] == "plan" else _FILE)
+    ]
     for plan in (True, False):
-        texts = [row for row in shown if (row[0].casefold() == "plan") is plan]
+        texts = [row[:2] for row in shown if (row[2] == "plan") is plan]
         if bad := _known_findings(payload, texts, "plan" if plan else "ticket"):
             return _refusal(action, bad)
+    # Only a question about filing is needless. Another one, as about the parent, is not.
+    filing = [q for q in showing if q.offers(_FILE) and not q.offers(_OFFER)]
+    if over := [told for q in filing if (told := _checked_for(payload, [q]))]:
+        one = len(over) == len(asked)
+        return (
+            f"{action if one else 'This call'} is refused, because nobody has to answer "
+            f"{'it' if one else 'its question about each ticket named here'}. The check of each "
+            f"exact text is over and found no conflict: {', '.join(over)}. File the ticket now, "
+            "with that text and a parent that this same text was checked for. For any other text "
+            "or parent, run its check first."
+            + ("" if one else " Ask the other questions of this call without it.")
+        )
+    if unclear := [name for q in showing for name in q.unclear]:
+        return (
+            f"{action} is refused. The text of the ticket {unclear[0]!r} starts with its title, so "
+            "the owner cannot tell whether that line is a part of the body. Show the ticket "
+            "under the line `### Not checked ticket: <title>`, with only its exact body below."
+        )
     for question in offering:
         try:
             plans = _plans(payload, question, len(offering) == 1)

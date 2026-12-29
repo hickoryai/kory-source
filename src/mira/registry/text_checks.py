@@ -4,6 +4,11 @@ The agent reads the wording of selected decisions in one prompt and submits one
 answer. New checks never page prompts. An unchecked result lets work continue.
 Exact words are quoted in a result only to the person who typed them.
 
+Each conflict is then screened (``screening``). Only a large one is a finding, and the rest
+are notes, which hold nothing, now or later. While the decision checks are on
+(``decision_checks``), every unrequested part is a finding too. While they are off, the prompt
+holds at most the ``MAX_DECISIONS`` closest decisions. The result says how many were left out.
+
 Accepted answers are kept as hashes and positions for the same person, ticket
 and text. Jobs opened by an earlier release can still finish.
 """
@@ -16,6 +21,7 @@ import re
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
@@ -27,7 +33,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from mira.registry import agent_requirements, area_authors, search_rank, wording
+from mira import decision_checks
+from mira.registry import agent_requirements, area_authors, screening, search_rank, wording
 from mira.registry.access import AccessContext, context_for_actor
 from mira.registry.conflicts import MAX_CANDIDATES, judge_statement, parse_judgment
 from mira.registry.decision_evidence import Evidence
@@ -53,6 +60,8 @@ _ONLY_IN = (
     "This change holds only for work in the repository {repo}. It covers no text about another "
     "repository:"
 )
+# The most decisions a text is compared with while the checks are off. The owner set the number.
+MAX_DECISIONS = 24
 # An unfinished check is deleted this long after its last call. It never ends one.
 JOB_SECONDS = 2 * 60 * 60
 # How long an accepted answer is kept for the same person, ticket and text.
@@ -91,7 +100,9 @@ Neither is another repository. A shared topic alone is no contradiction: when no
 submitted text does what the decision's own words or reason rule out, answer none.
 Return a JSON object keyed by decision ID. Use {"relation":"none"} for compatible decisions.
 For a contradiction also include "new_clause" and "existing_clause" as exact quotes from the two
-statements, and "confidence" as a number from zero to one. Include every decision ID."""
+statements, and "confidence" as a number from zero to one. Include every decision ID.
+"""
+    + screening.STEPS
     + _PRIVATE
 )
 _SCOPE_INSTRUCTIONS = (
@@ -308,9 +319,9 @@ def _decision_check(
 ) -> dict:
     """The check object. ``ran`` only when every comparison and judgment was made.
 
-    Nothing selected, or anything left uncompared, is ``not_run``. ``complete``
-    says the same, so ``checked == total`` never reads as a finished check when
-    the scope comparison did not run or a cited record was not judged.
+    Nothing selected, or anything left uncompared, is ``not_run``. ``scope`` has a
+    status of its own: a ticket Kory Source does not know yet takes nothing away
+    from the comparison with past decisions. Comparing nothing is no pass.
     ``reasons`` lists every reason; ``reason`` is the first of them.
     """
     reasons = sorted(set(reasons))
@@ -326,6 +337,10 @@ def _decision_check(
         "chain_trusted": chain_trusted,
         "contradictions": [],
         "agent_requirements": [],
+        "notes": [],
+        "left_out": 0,
+        # The hooks read their own switch. With this one off a contradiction can be a note.
+        "checks_on": decision_checks.on(),
         "scope": _scope_status(reason),
     }
 
@@ -450,12 +465,14 @@ def _keepers(payload: dict, settlements: dict) -> Iterator[tuple[str, str, _Pack
             clauses = verdict["new_clause"], verdict["existing_clause"]
             if verdict["relation"] == "none":
                 found[_statement_key(wholes[decision_id], statement)] = []
-            elif all(clauses):  # A finding with an invented quote is judged again.
+            elif all(clauses) and verdict.get("screening"):
+                # A finding with an invented quote or no valid screening is judged again.
                 marks = _mark(clauses[0], part), _mark(clauses[1], statement)
                 found[_statement_key(wholes[decision_id], statement)] = [
                     verdict["relation"],
                     verdict["confidence"],
                     *marks,
+                    verdict["screening"],
                 ]
         return found
 
@@ -465,12 +482,14 @@ def _keepers(payload: dict, settlements: dict) -> Iterator[tuple[str, str, _Pack
             value = kept.get(_statement_key(wholes[decision_id], statement))
             if value is None:
                 continue
-            relation, confidence, new, existing = value or ("none", 0.0, [0, 0], [0, 0])
+            # A finding kept by an earlier release has no screening.
+            relation, confidence, new, existing, *steps = value or ("none", 0.0, [0, 0], [0, 0])
             verdicts[decision_id] = {
                 "relation": relation,
                 "new_clause": _marked(new, part),
                 "existing_clause": _marked(existing, statement),
                 "confidence": confidence,
+                **({"screening": steps[0] if steps else None} if value else {}),
             }
         # A part of a batch counts too, so that only the rest is judged.
         partial_answer = {} if verdicts.keys() == batch.keys() else {"partial": True}
@@ -744,9 +763,13 @@ _GENERIC_CHECK_TERMS = frozenset(search_rank.query_terms("ticket plan owner deci
 
 
 def _selected_decisions(
-    rows: list[dict], text: str, linked: set[str], findings: set[str] | None = None
+    rows: list[dict],
+    text: str,
+    linked: set[str],
+    findings: set[str] | None = None,
+    most: int | None = None,
 ) -> list[dict]:
-    """Keep explicit and contextual evidence ahead of investigation search matches."""
+    """Explicit and contextual evidence ahead of investigation search matches, ``most`` at most."""
     by_id = {row["id"]: row for row in rows}
     cited = set(re.findall(r"\bdec_[a-f0-9]+\b", text)) & by_id.keys()
     findings = findings or set()
@@ -784,7 +807,7 @@ def _selected_decisions(
             *matching,
         ]
     )
-    return [by_id[key] for key in ordered if key in by_id]
+    return [by_id[key] for key in islice((key for key in ordered if key in by_id), most)]
 
 
 def _note_coverage(reg: Registry, payload: dict) -> None:
@@ -843,8 +866,11 @@ def _upsert_retention(reg: Registry, rows: Iterable[tuple[str, str, str, float]]
         )
 
 
-def _coverage(payload: dict, answers: dict) -> dict | None:
-    """What is not cleared here and what was found, as hashes. It outlives the submitted text."""
+def _coverage(reg: Registry, payload: dict, answers: dict) -> dict | None:
+    """What is not cleared here and what was found, as hashes. It outlives the submitted text.
+
+    Only a conflict that holds work is found. One that the screening makes a note is cleared.
+    """
     if "token" not in payload:
         return None  # An earlier release stored this job.
     revisions, same, inputs = payload["revisions"], payload["same"], payload["inputs"]
@@ -853,19 +879,23 @@ def _coverage(payload: dict, answers: dict) -> dict | None:
     for work_id, _, batch in _comparisons(payload):
         verdicts = (answers.get(work_id) or {}).get("verdicts", {})
         for key in batch:
-            relation = verdicts.get(key, {}).get("relation")
-            if relation != "none":
-                each = [revisions[name] for name in (key, *same.get(key, []))]
-                uncleared.update(each)
-                found.update(each if relation else [])
+            verdict = verdicts.get(key)
+            for name in (key, *same.get(key, [])):
+                if verdict is None:
+                    uncleared.add(revisions[name])
+                elif verdict["relation"] != "none" and _stops(reg, payload, name, verdict):
+                    uncleared.add(revisions[name])
+                    found.add(revisions[name])
     for name, items, hits in (
         ("scope", _scope_items(payload), "additions"),
         ("citations", _sentence_items(payload), "cited"),
     ):
         given = [answers.get(work_id) or {} for work_id, _ in items]
-        if any(answer.get(hits) for answer in given) and not (
-            name == "scope" and payload.get("request_omitted")
-        ):
+        rows = [row for answer in given for row in answer.get(hits, [])]
+        if name == "scope":
+            held = decision_checks.on() and not payload.get("request_omitted")
+            rows = [row for row in rows if held and not _accepted(reg, payload, row)]
+        if rows:
             found.add(inputs[name])
         absent = (name == "scope" and (payload["scope"] or payload.get("request_omitted"))) or (
             name == "citations" and payload.get("citation_omitted")
@@ -1050,8 +1080,9 @@ def submit(
 
     _prune_expired_jobs(reg)
     job_id = "txt_" + uuid.uuid4().hex
-    candidates = reg.text_check_candidates(person, access)
+    owned = reg.text_check_candidates(person, access)
     people = wording.viewer_for_actor(actor).identities | {person}
+    strict = decision_checks.on()
     sentences = agent_requirements.sentences(reg, text, access)
     covered = _approval_scope(
         person, ticket, kind, sha256(text.replace("\r\n", "\n").strip().encode()).hexdigest()
@@ -1070,7 +1101,7 @@ def submit(
     area, area_finished, standing = _area_decisions(
         reg, text, people, access, found_on.values(), evidence.session
     )
-    own = {row["id"] for row in candidates}
+    own = {row["id"] for row in owned}
     area = [row for row in area if row["id"] not in own]
     searched = {
         "status": "ran" if area_finished else "not_run",
@@ -1078,8 +1109,8 @@ def submit(
     }
     request: list[dict] = []
     tickets: list[str] = []
-    if candidates:
-        request, tickets, scope = _owner_request(reg, ticket.strip(), candidates, access)
+    if owned:
+        request, tickets, scope = _owner_request(reg, ticket.strip(), owned, access)
     else:
         scope = "no_owner_decisions"
         # A check that found something needs a new job to say what became of it.
@@ -1096,13 +1127,14 @@ def submit(
                 bytes_left,
             )
     linked = reg.decisions_of_tickets(tickets) if scope else {entry["id"] for entry in request}
-    live = candidates
+    live = owned
     told = _current_instructions()
     live_revisions = {
         row["id"]: _digest(told["compare"], row["id"], _statement(row))[:16]
         for row in [*live, *area]
     }
     findings = {key for key, revision in live_revisions.items() if revision in earlier_findings}
+    most = None if strict else MAX_DECISIONS
     parts = [text]
     # With the caller's own credential and access: what one submits never clears a check of another.
     caller = [person, actor.kind, actor.sub, access.cache_key]
@@ -1119,11 +1151,14 @@ def submit(
     )
 
     def candidates_in_order() -> list[dict]:
-        """What comes first in the own decisions, then the area's, then the other matches."""
+        """What comes first in the own decisions, then the area's, then the other matches.
+
+        ``most`` holds for all of them together."""
         ranked = _selected_decisions(live, text, linked, findings)
         first = [row for row in ranked if row["id"] in priority]
         others = sorted(area, key=lambda row: row["id"] not in priority)
-        return [*first, *others, *(row for row in ranked if row["id"] not in priority)]
+        rest = (row for row in ranked if row["id"] not in priority)
+        return [*first, *others, *rest][:most]
 
     payload = {
         "single": True,
@@ -1136,6 +1171,10 @@ def submit(
         "covered": covered,
         "corpus_total": len(live),
         "area": {**searched, "ids": [row["id"] for row in area]},
+        "ticket": ticket.strip(),
+        "session": evidence.session,
+        "person": person,
+        "strict": strict,
         "scope": scope,
         "tickets": tickets,
     }
@@ -1177,7 +1216,7 @@ def submit(
     }
     kept = _kept(reg, keep)
     payload["kept"] = answers = _recall(payload, kept, {})
-    settlements = _settlement_items(payload, answers)
+    settlements = _settlement_items(reg, payload, answers)
     if settlements:
         answers.update(_recall(payload, kept, settlements))
     if page is not None:
@@ -1195,12 +1234,12 @@ def submit(
         # An oversized prompt produces no new judgment, but can still report a
         # finding already established for these words.
         payload["token"] = _digest(payload["covered"], "unchecked")[:16]
-        basis = _basis(reg, _coverage(payload, answers))
+        basis = _basis(reg, _coverage(reg, payload, answers))
         if basis and basis.get("finding"):
             page.update(_fit_basis(basis, page, _reply_room(bytes_left), alone=True))
         return page
     _note_coverage(reg, payload)
-    basis = _basis(reg, _coverage(payload, answers))
+    basis = _basis(reg, _coverage(reg, payload, answers))
     reg.db.execute(
         "INSERT INTO registry_text_checks (id, principal, person, session, access_key, "
         "deadline_at, payload) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -1243,7 +1282,7 @@ def _verdicts(raw: str, before: dict, *, part: str, batch: dict[str, str]) -> di
     if not isinstance(answer, dict):
         return {"verdicts": verdicts, **_fault(["the answer is not a JSON object"])}
 
-    wrong = {}
+    wrong, unscreened = {}, {}
     for decision_id, statement in batch.items():
         if decision_id not in answer:
             continue
@@ -1254,6 +1293,13 @@ def _verdicts(raw: str, before: dict, *, part: str, batch: dict[str, str]) -> di
             verdicts.pop(decision_id, None)
             wrong[decision_id] = str(exc)[:200]
             continue
+        if verdict["relation"] != "none":
+            try:
+                verdict["screening"] = screening.read(answer[decision_id].get("screening"))
+            except ValueError as exc:
+                # Without its steps a clash is still a clash, and counts as not screened.
+                verdict["screening"] = None
+                unscreened[decision_id] = str(exc)[:200]
         if verdict["new_clause"] not in part:
             verdict["new_clause"] = ""
         if verdict["existing_clause"] not in statement:
@@ -1263,6 +1309,21 @@ def _verdicts(raw: str, before: dict, *, part: str, batch: dict[str, str]) -> di
         f"{decision_id}: {wrong.get(decision_id, 'no verdict')}"
         for decision_id in batch
         if decision_id not in verdicts
+    ]
+    # The finding stays if either of these is never corrected.
+    # A reply that leaves a decision out keeps its earlier verdict, and what that one lacks.
+    missing = '"screening" is missing or not valid'
+    problems += [
+        f"{decision_id}: {unscreened.get(decision_id, missing)}"
+        for decision_id, verdict in verdicts.items()
+        if verdict["relation"] != "none" and verdict.get("screening") is None
+    ]
+    # Without its exact words nobody can answer it, and no newer decision can settle it.
+    problems += [
+        f"{decision_id}: {field} must be an exact quote of the {source}"
+        for decision_id, verdict in verdicts.items()
+        for field, source in (("new_clause", "text"), ("existing_clause", "decision"))
+        if verdict["relation"] != "none" and not verdict[field].strip()
     ]
     return {"verdicts": verdicts, **_fault(problems)}
 
@@ -1518,6 +1579,12 @@ def _selection_counts(payload: dict) -> dict:
         "request_omitted": payload["request_omitted"],
         "citation_omitted": payload["citation_omitted"],
     }
+
+
+def _left_out(payload: dict) -> int:
+    """How many of the owner's decisions were not compared. Other authors' are no part of them."""
+    others = payload.get("area", {}).get("ids", ())
+    return payload["corpus_total"] - len(payload["decisions"].keys() - set(others))
 
 
 def _pack_single(
@@ -1796,7 +1863,7 @@ def _single_size_limit(job_id, payload, bytes_left, revision, *, changed=False) 
     code = "reply_limit_changed" if changed else "prompt_too_large"
     reason = _decision_check(reasons=[code], total=len(payload["decisions"]))
     if "corpus_total" in payload:
-        reason.update(_selection_counts(payload))
+        reason.update(_selection_counts(payload), left_out=_left_out(payload))
     reason["detail"] = (
         "The issued prompt no longer fits this reply limit."
         if changed
@@ -1809,7 +1876,9 @@ def _single_size_limit(job_id, payload, bytes_left, revision, *, changed=False) 
         raise RegistryError(f"{code}: {reason['detail']}") from None
 
 
-def _single_answers(payload: dict, message: Completion | Failure) -> tuple[dict, dict]:
+def _single_answers(
+    reg: Registry, payload: dict, message: Completion | Failure
+) -> tuple[dict, dict]:
     """Expand the one externally submitted answer into the existing validated verdicts."""
     if message.work_id != _SINGLE_WORK:
         raise NotFound("no such text check work item")
@@ -1836,7 +1905,7 @@ def _single_answers(payload: dict, message: Completion | Failure) -> tuple[dict,
         if key == "wrk_0_s" and payload.get("request_omitted"):
             checked = {"complete": True, "additions": []}
         answers[key] = checked
-    settlements = _settlement_items(payload, answers)
+    settlements = _settlement_items(reg, payload, answers)
     proposed = given.get("settlements")
     proposed = proposed if isinstance(proposed, dict) else {}
     for key, task in settlements.items():
@@ -1858,13 +1927,13 @@ def _finish_single(reg, payload, args, actor, messages, renewed, bytes_left) -> 
     job_id = args["job_id"]
     revision = _revision(renewed)
     answers = payload["kept"]
-    settlements = _settlement_items(payload, answers)
+    settlements = _settlement_items(reg, payload, answers)
     if len(messages) > 1:
         raise RegistryError("this text check accepts one answer")
     if messages:
         message = messages[0]
         if isinstance(message, Covered):
-            basis = _basis(reg, _coverage(payload, answers))
+            basis = _basis(reg, _coverage(reg, payload, answers))
             return _covered_page(job_id, 1, basis, message.covered_by, bytes_left, revision)
         if isinstance(message, Read):
             allowed = _PROMPT_WORK[: len(payload.get("prompt_cuts", [0]))]
@@ -1875,18 +1944,18 @@ def _finish_single(reg, payload, args, actor, messages, renewed, bytes_left) -> 
             )
         if not isinstance(message, (Completion, Failure)):
             raise RegistryError("this text check has one prompt")
-        answers, settlements = _single_answers(payload, message)
+        answers, settlements = _single_answers(reg, payload, message)
         _keep(reg, job_id, payload, answers, settlements)
     elif _open_count(payload, answers, settlements):
         return _single_page(job_id, payload, bytes_left, revision)
     result = _result(reg, payload, answers, settlements)
-    coverage = _coverage(payload, answers)
+    coverage = _coverage(reg, payload, answers)
     assert coverage is not None
     settled = {payload["revisions"][row["decision_id"]] for row in result.get("settled", ())}
     unresolved = {
         payload["revisions"][row["decision_id"]]
         for row in result["contradictions"]
-        if row["decision_id"] in payload["revisions"]
+        if row["relation"] != screening.UNREQUESTED and row["decision_id"] in payload["revisions"]
     }
     cleared = settled - unresolved
     coverage["found"] = sorted(set(coverage["found"]) - cleared)
@@ -1950,6 +2019,9 @@ def work(
         payload = json.loads(encoded)
         if time.time() >= deadline:
             raise NotFound("no such text check")
+        # A job of an earlier release does not name them. The row is of this person and session.
+        payload.setdefault("person", person)
+        payload.setdefault("session", evidence.session)
         # Later than the last one, also when two servers' clocks differ.
         renewed = max(time.time() + JOB_SECONDS, deadline + 0.002)
         renew = "UPDATE registry_text_checks SET deadline_at = ? WHERE id = ?"
@@ -2003,7 +2075,7 @@ def work(
 
         def settle() -> dict:
             """The settlement tasks. An answer kept from an earlier check counts for its task."""
-            found = _settlement_items(payload, answers)
+            found = _settlement_items(reg, payload, answers)
             if found and "keep" in payload:
                 recalled = _recall(payload, _kept(reg, payload["keep"][-1:]), found)
                 answers.update({k: v for k, v in recalled.items() if k in found.keys() - answers})
@@ -2030,7 +2102,7 @@ def work(
             settlements = settle()
         _keep(reg, job_id, payload, accepted, settlements)
         asks_basis = tokens is not None or not reading
-        coverage = _coverage(payload, answers) if asks_basis else None
+        coverage = _coverage(reg, payload, answers) if asks_basis else None
         basis = _basis(reg, coverage)
         # A read or a list never ends the check, so the result waits for the call that expects it.
         if not (reading or _open_count(payload, answers, settlements)):
@@ -2414,20 +2486,26 @@ def _result_page(
     basis: dict | None = None,
     revision: int = 0,
 ) -> dict:
-    # One offset walks the blocking findings first, then the informational rows.
-    found, flagged = result["contradictions"], result.get("agent_requirements", [])
-    settled = result.get("settled", [])
-    hits = [*found, *flagged, *settled]
+    # One offset walks all lists: contradictions, agent requirements, settled clashes, notes.
+    # Results stored by an earlier release may lack some of them.
+    names = ["contradictions", "agent_requirements", "settled", "notes"]
+    # A hook knows a result from before the switch by its missing ``notes``.
+    names = [name for name in names if name in result or name not in ("settled", "notes")]
+    lists = {name: result.get(name, []) for name in names}
+    hits = [(name, row) for name, rows in lists.items() for row in rows]
     room = _reply_room(bytes_left)
     more: dict = {}
     if offset and offset >= len(hits):
         raise RegistryError("invalid result_offset")
 
     def render(rows: list[dict], omitted: int) -> dict:
-        split = max(0, len(found) - offset)
-        split_settled = max(0, len(found) + len(flagged) - offset)
-        settled_left = min(omitted, len(settled))
-        flagged_left = min(omitted - settled_left, len(flagged))
+        end = len(hits) - omitted
+        shown = [name for name, _ in hits[end - len(rows) : end]]
+        left = Counter(name for name, _ in hits[end:])
+        stopping = sum(
+            name == "contradictions" and row.get("action", "stop") == "stop"
+            for name, row in hits[end:]
+        )
         return {
             "id": job_id,
             "state": "succeeded",
@@ -2435,22 +2513,22 @@ def _result_page(
             "pending_work_remaining": 0,
             "decision_check": {
                 **result,
-                "contradictions": rows[:split],
-                "agent_requirements": rows[split:split_settled],
-                **({"settled": rows[split_settled:]} if "settled" in result else {}),
+                **{
+                    name: [row for at, row in zip(shown, rows, strict=True) if at == name]
+                    for name in lists
+                },
             },
-            "contradictions_remaining": omitted - flagged_left - settled_left,
-            "agent_requirements_remaining": flagged_left,
-            **({"settled_remaining": settled_left} if settled else {}),
+            **{f"{name}_remaining": left[name] for name in lists},
+            "stopping_contradictions_remaining": stopping,
             **more,
-            "next_result_offset": len(hits) - omitted if omitted else None,
+            "next_result_offset": end if omitted else None,
         }
 
     left = len(hits) - offset
     more |= _fit_revision(revision, render([], left), room, _FRAGMENT_BYTES if left else 0)
     more |= _fit_basis(basis, render([], left), room, alone=not left)
     return _fit_page(
-        islice(hits, offset, None),
+        (row for _, row in hits[offset:]),
         len(hits) - offset,
         render,
         room,
@@ -2494,6 +2572,8 @@ def _comparison_findings(payload: dict, answers: dict) -> tuple[list[dict], set[
     # A job from an earlier release may name a record it never sent to the judge.
     incomplete = metadata.keys() - judged
     reasons = {"judge_error"} if incomplete else set()
+    if payload.get("scope") == "no_owner_decisions":
+        reasons.add("no_owner_decisions")
     hits: dict[tuple, dict] = {}
     for work_id, part, batch in _comparisons(payload):
         answer = answers[work_id]
@@ -2524,18 +2604,25 @@ def _comparison_findings(payload: dict, answers: dict) -> tuple[list[dict], set[
                         "source_url": source_url,
                         "contexts": {},
                     }
-                hits[key]["contexts"][part, batch[decision_id]] = None
+                # By task: two tasks may show the same words and screen them differently.
+                hits[key]["contexts"][work_id] = {
+                    "text": part,
+                    "decision": batch[decision_id],
+                    "screening": verdict.get("screening"),
+                }
     return list(hits.values()), incomplete, reasons
 
 
-def _settlement_id(hit: dict, context: tuple[str, str]) -> str:
+def _settlement_id(hit: dict, context: dict) -> str:
     # Bind the answer to the exact clash, even if a failed comparison is retried
     # while other settlement tasks are open.
-    key = json.dumps([_finding_row(hit), context], sort_keys=True)
+    shown = (context["text"], context["decision"])
+    key = json.dumps([_finding_row(hit), shown], sort_keys=True)
     return f"wrk_{sha256(key.encode()).hexdigest()}_t"
 
 
-def _settlement_items(payload: dict, answers: dict) -> dict:
+def _settlement_items(reg: Registry, payload: dict, answers: dict) -> dict:
+    """The follow-up tasks: each clash that holds work, with the newer decisions it may cite."""
     if (
         not payload.get("same_ticket")
         or payload.get("settlement_omitted")
@@ -2551,6 +2638,8 @@ def _settlement_items(payload: dict, answers: dict) -> dict:
     hits, _, _ = _comparison_findings(payload, answers)
     tasks = {}
     for hit in hits:
+        if _screened(reg, payload, hit).action == "note":
+            continue  # It holds nothing.
         older = dates.get(hit["existing_id"])
         if older is None or not (hit["text_clause"].strip() and hit["existing_clause"].strip()):
             continue
@@ -2564,8 +2653,7 @@ def _settlement_items(payload: dict, answers: dict) -> dict:
         }
         if not newer:
             continue
-        for context in hit["contexts"]:
-            part, decision = context
+        for context in hit["contexts"].values():
             tasks[_settlement_id(hit, context)] = {
                 "kind": payload["kind"],
                 "ticket": payload["tickets"][0],
@@ -2575,8 +2663,8 @@ def _settlement_items(payload: dict, answers: dict) -> dict:
                     "text_clause": hit["text_clause"],
                     "decision_clause": hit["existing_clause"],
                 },
-                "text": part,
-                "older_decision": decision,
+                "text": context["text"],
+                "older_decision": context["decision"],
                 "newer": newer,
             }
     return tasks
@@ -2630,7 +2718,7 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
         checked=len(payload["decisions"]) - len(incomplete),
     )
     if "corpus_total" in payload:
-        result.update(_selection_counts(payload))
+        result.update(_selection_counts(payload), left_out=_left_out(payload))
     area = payload.get("area", {})  # A job of an earlier release has none.
     others = set(area.get("ids", ()))
     if area:
@@ -2639,24 +2727,120 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
             "reason": area["reason"],
             "compared": len(others & payload["decisions"].keys() - incomplete),
         }
+
+    def finding_row(hit: dict) -> dict:
+        marked = {"other_author": True} if hit["existing_id"] in others else {}
+        return _finding_row(hit) | marked
+
     result["agent_requirements"] = agent_requirements.rows(reg.db, cited)
     result["scope"] = _scope_status(min(unscoped, default=""), payload.get("tickets", ()))
+    now = time.time()
+    ticket, session = payload.get("ticket", ""), payload.get("session", "")
+    person = payload.get("person", "")
+    findings: list[dict] = []
+    notes: list[dict] = []
     for hit in hits:
-        row = _finding_row(hit)
-        if hit["existing_id"] in others:
-            row["other_author"] = True
-        evidence = (
-            [
-                answers.get(_settlement_id(hit, context), {}).get("settled_by", [])
-                for context in hit["contexts"]
-            ]
-            if settlements
-            else []
-        )
-        if evidence and all(evidence):
+        outcome = _screened(reg, payload, hit)
+        row = {**hit, "action": outcome.action, "step": outcome.step}
+        evidence = [
+            answers.get(_settlement_id(hit, context), {}).get("settled_by", [])
+            for context in hit["contexts"].values()
+        ]
+        if outcome.action == "note":
+            notes.append(row)
+        elif settlements and all(evidence):
             supporting_ids = dict.fromkeys(key for ids in evidence for key in ids)
-            result.setdefault("settled", []).append({**row, "settled_by": list(supporting_ids)})
+            result.setdefault("settled", []).append(
+                {**finding_row(hit), "settled_by": list(supporting_ids)}
+            )
         else:
-            result["contradictions"].append(row)
-    result["contradictions"].extend(map(_finding_row, additions))
+            findings.append(row)
+    # The switch chose what to compare at the start. What a clash means follows the switch now.
+    if decision_checks.on():
+        for found in additions:
+            passed = _accepted(reg, payload, {**found, "request_id": found["existing_id"]})
+            (notes if passed else findings).append(
+                {**found, "step": "answered" if passed else "not_requested"}
+            )
+    else:
+        notes += additions
+    result["contradictions"] = [
+        {
+            **finding_row(hit),
+            "action": hit.get("action", "stop"),
+            "step": hit.get("step", "not_requested"),
+            # Without the exact words an answer would cover any other clash too.
+            "conflict_id": screening.open_question(
+                reg.db, hit["existing_id"], hit["text_clause"], ticket, person, now, hit["relation"]
+            )
+            if hit["text_clause"].strip()
+            else "",
+            # What the person said to these words before. It still holds the work.
+            "answer": screening.answered(
+                reg.db, hit["existing_id"], hit["text_clause"], person, relation=hit["relation"]
+            ),
+        }
+        for hit in findings
+    ]
+    # A note names the decision and the text. It quotes no one, so it needs no presentation.
+    result["notes"] = [
+        {
+            "decision_id": note["existing_id"],
+            "relation": note["relation"],
+            "text_clause": note["text_clause"],
+            "step": note.get("step", "not_requested"),
+        }
+        for note in notes
+    ]
+    result["checks_on"] = _strict(payload) and decision_checks.on()
+    logger.info(
+        "text check session=%s ticket=%r checked=%d left_out=%d findings=%s notes=%s",
+        session,
+        ticket,
+        result["checked"],
+        result["left_out"],
+        [(hit["decision_id"], hit["step"]) for hit in result["contradictions"]],
+        [(note["decision_id"], note["step"]) for note in result["notes"]],
+    )
     return result
+
+
+def _worst(hit: dict, **context) -> screening.Outcome:
+    """How one conflict ends. Where its words were judged more than once, the strictest counts."""
+    ends = [screening.screen(judged["screening"], **context) for judged in hit["contexts"].values()]
+    order = ("note", "ask", "stop")
+    # The switch stops everything, so a rule that stops by itself is the better reason to show.
+    return max(ends, key=lambda end: (order.index(end.action), end.step != "checks_on"))
+
+
+def _screened(reg: Registry, payload: dict, hit: dict) -> screening.Outcome:
+    person = payload.get("person", "")
+    said = screening.answered(reg.db, hit["existing_id"], hit["text_clause"], person)
+    return _worst(hit, answer=said)
+
+
+def _strict(payload: dict) -> bool:
+    """Whether the checks were on when this job started. A job that does not say follows now."""
+    return payload.get("strict", decision_checks.on())
+
+
+def _stops(reg: Registry, payload: dict, decision_id: str, verdict: dict) -> bool:
+    """Whether a judged conflict holds work, in the same way as in the result."""
+    hit = {
+        "existing_id": decision_id,
+        "text_clause": verdict["new_clause"],
+        "contexts": {"": {"screening": verdict.get("screening")}},
+    }
+    return _screened(reg, payload, hit).action == "stop"
+
+
+def _accepted(reg: Registry, payload: dict, addition: dict) -> bool:
+    """Whether the person accepted this unrequested work, in these words."""
+    said = screening.answered(
+        reg.db,
+        addition["request_id"],
+        addition["text_clause"],
+        payload.get("person", ""),
+        relation=screening.UNREQUESTED,
+    )
+    return said == "supersede"

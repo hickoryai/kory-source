@@ -7,6 +7,11 @@ never a Key Issue. A finding that asks a person to add, choose, set or
 introduce a cap or a limit is not posted at all. A finding that only
 mentions a limit, such as a db_max_connections setting, stays a note.
 
+A finding whose title says only that no decision covers something becomes such a
+note too, unless the decision checks are on (``mira.decision_checks``). The agent
+takes the safest reading, records the assumption and goes on. A security finding
+is never read that way.
+
 A finding marked ``decision_required`` is not a note: a person must decide
 it before merge, so it stays a Blocker whatever its wording
 (``mira.registry.required_decisions``).
@@ -17,6 +22,7 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 
+from mira import decision_checks
 from mira.models import KeyIssue, ReviewComment, Severity
 
 # The finding's own label: ``HUMAN ATTENTION:`` at the start of a line, the
@@ -93,6 +99,33 @@ _ASKS_FOR_LIMIT = tuple(
         rf"{_MODAL}(?:\s+[\w'-]+){{0,4}}?\s+be\s+(?:capped|truncated)(?![\w-])",
     )
 )
+_PROCEED = (
+    "Take the safest reading, write it as an assumption in the pull request description and go "
+    "on. Do not ask anyone."
+)
+_LABEL = re.compile(r"^(?:[\s>*_`#-]*HUMAN ATTENTION\s*:[\s*_`]*)+", re.I)
+# A sentence that sends the agent to a person, or holds the merge. A fact about the code stays.
+_PERSON = r"(?:owner|human|person|people|someone|somebody|maintainers?|admins?)"
+_RULES = r"(?:decid|approv|confirm|answer|choos|agree)"
+_GOES = r"proceed|continue|go\s+on|go\s+ahead|start|begin|build|implement|ship|deploy|release"
+# A word that names the work itself. "Stop retrying failed requests" is a fix, not a hold.
+# One flat list: a repeat inside the repeat of ``_HOLDS`` takes exponential time.
+_WORK = (
+    r"(?:on|with|all|any|this|that|the|further|your|work|changes?|pr|pull\s+request|"
+    r"implementation|task|fix|feature|migration|rollout|release|deployment|code|branch|it|here)"
+)
+_HOLDS = re.compile(
+    r"^\W*(?:please\s+)?(?:"
+    r"(?:ask|check\s+with|wait\s+(?:for|until)|get|obtain|request|confirm\s+with|have|let)\b.*"
+    rf"\b(?:{_PERSON}|decision|approval|ruling|answer|sign-?off)\b"
+    r"|(?:hold|stop|pause|block|do\s+not|don['’]t)\b.*\bmerg"
+    rf"|(?:hold|stop|pause|block|(?:do\s+not|don['’]t)\s+(?:{_GOES}))(?:\s+off)?(?:\s+{_WORK})*"
+    rf"\s+(?:until|without|before|pending|for)\b.*"
+    rf"\b(?:{_PERSON}|decision|approval|ruling|answer|sign-?off)\b)"
+    rf"|\b(?:before|until)\b.*\b(?:merg|{_PERSON}\s+{_RULES})"
+    rf"|\b{_PERSON}\s+(?:must|should|needs?\s+to|has\s+to)\s+(?:first\s+)?{_RULES}",
+    re.I,
+)
 _SENTENCE_END = re.compile(r"(?<=[.!?;])\s+|\n+")
 
 
@@ -128,6 +161,23 @@ def asks_for_a_limit(comment: ReviewComment) -> bool:
     )
 
 
+def misses_a_decision(comment: ReviewComment) -> bool:
+    """True when the finding's point is that nobody decided this, and that must not block."""
+    return (
+        not decision_checks.on()
+        and "security" not in (comment.source_pass, (comment.category or "").lower())
+        and decision_checks.names_a_missing_decision(comment.title or "")
+    )
+
+
+def as_undecided(comment: ReviewComment) -> ReviewComment:
+    """The finding with one instruction, to go on. Its own request to ask or wait is left out."""
+    said = [_LABEL.sub("", s) for s in _SENTENCE_END.split(comment.body or "")]
+    facts = [s for s in said if s.strip() and not _HOLDS.search(s)]
+    told = f"HUMAN ATTENTION: No decision covers this. {_PROCEED}"
+    return replace(comment, body="\n\n".join([told, *facts]), agent_prompt=_PROCEED)
+
+
 def attention_as_notes(
     comments: list[ReviewComment], key_issues: list[KeyIssue]
 ) -> tuple[list[ReviewComment], list[KeyIssue]]:
@@ -151,6 +201,8 @@ def attention_as_notes(
             ordinary.add((comment.path, comment.line))
             kept.append(settle(comment))
             continue
+        if misses_a_decision(comment):
+            comment = as_undecided(comment)
         if not needs_attention(comment):
             ordinary.add((comment.path, comment.line))
             kept.append(comment)

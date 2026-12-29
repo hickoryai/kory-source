@@ -16,6 +16,8 @@ import pytest
 from mira.registry import Actor, area_authors, text_checks, wording
 from mira.registry.access import context_for_actor
 from mira.registry.decision_evidence import Event, Evidence
+from tests import test_registry_challenge as challenge
+from tests.screening_steps import LARGE, SMALL
 from tests.test_registry_challenge import (  # noqa: F401
     ALEX,
     AREA,
@@ -33,11 +35,20 @@ from tests.test_registry_challenge import (  # noqa: F401
     put,
     reg,
     save,
-    verdict,
 )
 from tests.test_registry_text_check import CHILD, EPIC, READS, imported, issue
 
 PLAN = f"# Outage plan\n\n{CHANGE}"
+
+
+@pytest.fixture(autouse=True)
+def checks_on(monkeypatch):
+    """The default. A test of the other position sets the switch itself."""
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
+
+
+def verdict(relation: str, existing: str, steps: dict = LARGE) -> dict:
+    return challenge.verdict(relation, existing) | {"screening": steps}
 
 
 def state(reg, title: str, person: str = ALEX, **fields) -> str:  # noqa: F811
@@ -122,6 +133,38 @@ def test_a_plan_is_compared_with_another_authors_area(reg, rules):  # noqa: F811
     assert hit["other_author"] is True and hit["source_url"] == ""
     assert result["area"] == {"status": "ran", "reason": "", "compared": 3}
     assert filing(reg, page)
+
+
+def test_a_small_clash_with_another_author_holds_nothing(reg, rules):  # noqa: F811
+    page = check(reg)
+    done = answer(reg, page, {rules["outage"]: verdict("reverses", CLAUSES["outage"], SMALL)})
+    result = done["decision_check"]
+    assert not result["contradictions"]
+    assert [(n["decision_id"], n["step"]) for n in result["notes"]] == [(rules["outage"], "small")]
+    assert not filing(reg, page)
+
+
+def test_the_persons_own_answer_lets_the_words_pass_and_replaces_nothing(reg, client, rules):  # noqa: F811
+    found = {rules["outage"]: verdict("reverses", CLAUSES["outage"])}
+    [hit] = answer(reg, check(reg), found)["decision_check"]["contradictions"]
+    args = {"id": hit["conflict_id"], "choice": "supersede"}
+    assert call(client, SAM, "resolve_conflict", args, kind="human")["replaces"] is False
+    assert reg.get(rules["outage"])["status"] == "recorded"
+    again = check(reg)
+    assert not finished(reg, again)["decision_check"]["contradictions"]
+    assert not filing(reg, again)
+
+
+def test_with_the_checks_off_the_limit_counts_other_authors_too(reg, rules, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "off")
+    monkeypatch.setattr(text_checks, "MAX_DECISIONS", 4)
+    for number in range(5):
+        state(reg, f"Parcel labels use ink number {number}.", SAM)
+    page = check(reg, f"{PLAN}\n\n- Print parcel labels with new ink.")
+    compared = set(shown(page)["decisions"])
+    assert len(compared) == 4 and set(rules.values()) < compared
+    # Only the person's own decisions are counted as left out.
+    assert answer(reg, page)["decision_check"]["left_out"] == 4
 
 
 def test_an_own_decision_is_not_marked_as_another_authors(reg):  # noqa: F811

@@ -66,7 +66,13 @@ decisions are compared in one text. The comparison reads their exact words, and 
 quotes hand-typed words only to the person who typed them. Those words are not searched, and
 a Personal decision never takes part.
 
-A finding on one has `other_author: true` and the author's name. As with any clash, a newer
+Each clash is screened like any other: a small one is a note and holds nothing. With the
+decision checks off (see [decision-checks-on.md](decision-checks-on.md)), the 24 decisions
+that a text is compared with include these.
+
+A finding on one has `other_author: true` and the author's name. The person whose text it is
+can answer its `conflict_id` with `supersede` in `resolve_conflict`. That lets these exact
+words pass and changes no decision. As with any clash, a newer
 decision of the ticket's owner on the same ticket settles it when it covers the same point.
 It also ends when the text changes, when the earlier decision ends, or when a new check of
 the text no longer finds it. A decision that a person already narrowed or widened is still

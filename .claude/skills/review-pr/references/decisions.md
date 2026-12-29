@@ -20,7 +20,7 @@ The object has `mode`, `repo`, `base`, `head`, `registry`, `decision_changes`, `
 
 Each row has `decision_id`, `status`, `chain`, `author_kind`, `authority_tier`, `relation`, `verdict`, `human_clause`, `pr_clause`, `file_anchor`, `approval`, `approver`, and `source_url`.
 
-A row also has the note fields `behavior`, `requested`, `earlier`, `chosen_by`, and `closest_request`. `behavior` is one plain sentence about what a person sees change. `requested` is true when a person asked for the behavior. `earlier` and `closest_request` each have `person`, `date`, `source`, `quote`, and `url`. `chosen_by` has `kind` (`person` or `agent`), `person`, `model`, `date`, and `url`. The printer reads only these fields and `verdict`, `approval`, `human_clause`, `source_url`, and `author_kind` as fallbacks.
+A row also has the note fields `behavior`, `requested`, `earlier`, `chosen_by`, and `closest_request`. `behavior` is one plain sentence about what a person sees change. `requested` is true when a person asked for the behavior. `earlier` and `closest_request` each have `person`, `date`, `source`, `quote`, and `url`. `chosen_by` has `kind` (`person` or `agent`), `person`, `model`, `date`, and `url`. A `contradicted-without-approval` row also has `screening`, the answers to the screening steps. The printer reads only these fields and `verdict`, `approval`, `human_clause`, `source_url`, and `author_kind` as fallbacks.
 
 `relation` is `narrows`, `widens`, `reverses`, `extrapolates`, or `none`.
 
@@ -36,7 +36,7 @@ The mode already resolved the history. Do not resolve it again.
 - An agent statement, an unknown author, or this frozen diff that narrows, widens, or reverses a human decision with no human resolution is `contradicted-without-approval`. An agent record is not required. The diff clause is `pr_clause`.
 - A new concept, mechanism, file or store of record, workflow, rule, or user-visible behavior that no human decision asked for or approved is `extrapolates`. `relation` is `extrapolates`. `pr_clause` is that new text. `decision_id` is the nearest human decision the change claims to serve. It may be empty. When `decision_id` is empty, `human_clause` is empty. When `decision_id` is set, `human_clause` is that decision's verbatim text. `approval` is `none`. This verdict wins over `compatible`, even when `explain_pr_decisions` says `compatible`. The mode does not emit both verdicts for the same row. The mode does not use this verdict for an implementation detail that carries out an approved human decision.
 - An extrapolation that a later human decision approved is `changed-with-approval`, not `compatible`. This holds even when `explain_pr_decisions` says `compatible`. `relation` is `extrapolates`. `decision_id` is that approving decision. `approval` is `human`. `approver` is a name or email when one is present. Otherwise `approver` is empty. `human_clause` cites that decision and does not make the row a human decision. `pr_clause` is the new text. The row is not a finding.
-- `author` `linear-import` and the sentence `Kory Code provenance: agent-authored` are not a human decision. The mode applies that rule. The agent that wrote a person's ask down is the recorder. When a ticket, a session, a pull request, or a question pick shows that a person asked for the behavior, that person is the maker. Record that person decision with that person as its maker. Do not emit `extrapolates` or `contradicted-without-approval` for that person's ask.
+- `author` `linear-import` and the sentence `Kory Code provenance: agent-authored` are not a human decision. The mode applies that rule. The agent that wrote a person's ask down is the recorder. When a ticket, a session, a pull request, or a question pick shows that a person asked for the behavior, that person is the maker. Record that person decision with that person as its maker. Do not emit `extrapolates` for that person's ask. The ask resolves an earlier human decision as any later human decision does, and then do not emit `contradicted-without-approval`. That holds only when the evidence shows that the ask came after the decision. An ask with no date, or whose order cannot be shown, resolves nothing. An ask alone also never resolves a lasting rule on production data approval, access control or secrets, or a decision that explicitly prohibits that exact action. In each of these cases still emit `contradicted-without-approval`, unless a person's recorded decision resolves the clash. A recorded decision resolves the clash only when it shows that a person ruled on the earlier decision or its rule: it names it, replaces it, or answers a question that showed both sides. A ticket or a record that only repeats the request is still an ask.
 - A merge does not approve a change and does not supersede a decision. `basis` of `merged_pr` is not approval. A `proposed_supersession` is not approval. The mode maps `confirmed_supersession` only when the override is authorized. An agent ticket, an agent record, and a merged pull request are not a human decision.
 - A `compatible` row is not a change. Do not use `compatible` for an unapproved extrapolation. An `insufficient-evidence` row is not a change. Do not guess a relation.
 - An `implicitly-superseded` row is history. An agent decision change is not a finding.
@@ -58,7 +58,7 @@ The note never blocks.
 
 ## Notes
 
-The printer turns rows into short plain-language notes. A person reads a note without knowing how the review works. Under the section it prints each noted change once more as a Blocker. A Blocker stays until the change is removed, or a person's live decision covers it and the next review reads that decision. An agent's record, a coordinator's answer and a merge do not settle it. The filter in `rubric.md` does not drop a note or its Blocker, lower it, or merge it away.
+The printer turns rows into short plain-language notes. A person reads a note without knowing how the review works. Under the section it prints each noted change once more as a Blocker. With `KORY_SOURCE_DECISION_CHECKS=off` most notes are information and block nothing: only a change is printed as a Blocker whose `screening` says that the change breaks a lasting rule on production data approval, access control or secrets, or does what a person explicitly prohibited. Such a Blocker stays until the change is removed, or a person's live decision covers it and the next review reads that decision. An agent's record, a coordinator's answer and a merge do not settle it. With the checks off, a row with no `screening` never blocks. The filter in `rubric.md` does not drop a note or its Blocker, lower it, or merge it away.
 
 A `contradicted-without-approval` row prints a decision note:
 
@@ -69,7 +69,9 @@ Earlier decision: <Person>, <date>, in <Kory Code / Linear / GitHub>: "<short qu
 Who chose this PR's version: <Person, date (link)> or "the coding agent (<model>), not a person"
 ```
 
-An `extrapolates` or `extrapolated-without-approval` row prints a new-behavior note:
+The title says `(for information, does not block)` instead when the note has no Blocker.
+
+An `extrapolates` or `extrapolated-without-approval` row prints a new-behavior note. With the checks off it never blocks, its title says `(for information, does not block)`, and it ends with `Next: write it as an assumption in the pull request description and go on.`:
 
 ```
 ℹ️ New behavior nobody asked for (blocks the merge until settled)
@@ -82,12 +84,13 @@ The printer leaves out the closest-ask line when the row has none.
 
 Rules:
 
-1. One note per behavior change, not per line or per pasted clause. Rows with the same `behavior` sentence merge into one note. A merged note keeps the most specific chooser: a named person or model wins over a generic label. When one change departs from two earlier decisions, the note lists both. A new-behavior row whose behavior already has a decision note prints nothing more.
+1. One note per behavior change, not per line or per pasted clause. Rows with the same `behavior` sentence merge into one note. A merged note keeps the most specific chooser: a named person or model wins over a generic label. When one change departs from two earlier decisions, the note lists both. A new-behavior row whose behavior already has a decision note prints nothing more. When that decision note does not block and the new behavior does, the new-behavior note and its Blocker print in its place.
 2. `behavior` describes what a person sees change. It is never pasted rule, skill, or code text. The printer never prints `pr_clause`. A row with no `behavior` prints `The review did not describe this change in plain words.`
 3. Names, dates, and links to the source. The printer strips registry ids and verdict names. It drops a link that carries a registry id, and any link that is not a plain `http` or `https` URL free of spaces, brackets, parentheses, angle brackets, and backticks. It prints no approval wording.
-4. A new-behavior row with `requested` true or `approval` `human` prints nothing. A `contradicted-without-approval` row always prints its note. A `changed-with-approval`, `implicitly-superseded`, `compatible`, or `insufficient-evidence` row prints nothing.
-5. A note never asks anyone to approve, confirm, reply to the bot, or act in Kory Source. Its Blocker says how the change is settled.
-6. Every note has one Blocker, with the row's `file_anchor` as its place. A row that prints no note prints no Blocker.
+4. A new-behavior row with `requested` true or `approval` `human` prints nothing. With `KORY_SOURCE_DECISION_CHECKS` on, every `contradicted-without-approval` row prints its note. With it off, the row prints only when its `screening` shows a real, large conflict: the same subject, a standing rule, both cannot hold, and a protected rule, a prohibition of this exact action or something at stake. The section says in one line that smaller conflicts were left out, and in one line that a conflict had no complete `screening`. A `changed-with-approval`, `implicitly-superseded`, `compatible`, or `insufficient-evidence` row prints nothing.
+5. A note never asks anyone to approve, confirm, reply to the bot, or act in Kory Source. A note that does not block tells the coding agent to go on, never to ask. A Blocker says how the change is settled.
+6. With `KORY_SOURCE_DECISION_CHECKS` on, a new-behavior note blocks, and so does a `contradicted-without-approval` row, unless its complete `screening` shows another subject, a one-time pick, two statements that can both hold, or a small conflict with no protected rule or prohibition. A `contradicted-without-approval` row with missing or incomplete `screening` blocks too. With it off, only a row that breaks a lasting rule on production data approval, access control or secrets, or that does what a person explicitly prohibited, blocks, also when the change is small. In both positions, a row with `passed` true does not block: the author of the pull request answered `supersede` to these exact words against this decision before. Only Kory Source sets `passed`. It never clears a rule on production data approval, access control or secrets. With the checks on it does not clear a row with missing or incomplete `screening` either.
+7. A blocking note has one Blocker, with the row's `file_anchor` as its place. No other note has one.
 
 There is no limit on the number of notes or the length of their text.
 
@@ -95,7 +98,7 @@ A code finding that rests on an approved item quotes that `decision_id`.
 
 ## Decisions section
 
-Print the section from `posting.md` in the gate pass and the opinion pass. The notes appear only in Kory review output. The self-review pass runs the same check but does not print the section in its body. That body goes into the PR description and a PR comment, and a PR never carries a Decisions section or a human quote. The PR-body hook refuses one. The self-review pass shows the notes and their Blockers in chat for the author instead. The author settles each one like any other Blocker before recording the pass.
+Print the section from `posting.md` in the gate pass and the opinion pass. The notes appear only in Kory review output. The self-review pass runs the same check but does not print the section in its body. That body goes into the PR description and a PR comment, and a PR never carries a Decisions section or a human quote. The PR-body hook refuses one. The self-review pass shows the notes and any Blockers in chat for the author instead. The author settles each Blocker before recording the pass.
 
 Write the mode's JSON and print it with the pack script. In the gate pass and the opinion pass, paste its stdout into the body. Do not reword it. The self-review pass shows that stdout in chat only.
 
@@ -105,7 +108,7 @@ node <review-pr>/scripts/decisions-summary.mjs <<'EOF'
 EOF
 ```
 
-The script prints the notes and their Blockers. It does not classify the rows again. Kory Source's automatic review prints the notes with the same script and posts each Blocker once, as an inline comment.
+The script prints the notes and any Blockers. It does not classify the rows again. Kory Source's automatic review prints the notes with the same script and posts each Blocker once, as an inline comment.
 
 When no note remains, the section body is `No decision changes.`
 

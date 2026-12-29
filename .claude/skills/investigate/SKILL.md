@@ -89,7 +89,7 @@ A record that is neither a human decision nor an agent decision is unknown. Say 
 
 A record whose author is `linear-import`, and whose text contains `Kory Code provenance: agent-authored`, is an agent decision. Do not treat that record as a human decision.
 
-When a ticket, a session, a pull request, or a question pick shows that a person asked for the behavior, that ask is the person's decision. Record that person as its maker. The agent that wrote the ask down is the recorder. The agent record stays an agent decision. Do not emit `extrapolates` or `contradicted-without-approval` for that person's ask.
+When a ticket, a session, a pull request, or a question pick shows that a person asked for the behavior, that ask is evidence that the person requested the behavior. Record that person as the maker of the request. The agent that wrote the ask down is the recorder. The agent record stays an agent decision. Do not emit `extrapolates` for that person's ask. The ask resolves an earlier human decision as any later human decision does, and then do not emit `contradicted-without-approval`. That holds only when the evidence shows that the ask came after the decision. An ask with no date, or whose order cannot be shown, resolves nothing. An ask alone also never resolves a lasting rule on production data approval, access control or secrets, or a decision that explicitly prohibits that exact action. In these cases still emit `contradicted-without-approval`, unless a person's recorded decision resolves the clash. It does so only when it shows that a person ruled on the earlier decision or its rule: it names it, replaces it, or answers a question that showed both sides. A ticket or a record that only repeats the request is still an ask.
 
 A pick the relay or an agent gave is not a person's ask. An answer marked as the relay's or an agent's is that kind of pick. So is an `Unattended decision` comment. Treat it as an agent record.
 
@@ -215,6 +215,7 @@ Fields:
 - `behavior` — one or two plain sentences on what a person sees change. Describe behavior. Never paste rule, skill, or code text. Rows about the same behavior change use the same sentence, so the printer merges them into one note.
 - `requested` — `true` when a ticket, a session, a pull request, or a question pick shows that a person asked for this behavior. Otherwise `false`.
 - `earlier` — the earlier decision on a `contradicted-without-approval` row: `person` (a name, or `the coding agent, not a person` for an agent record), `date` (`YYYY-MM-DD`), `source` (`Kory Code`, `Linear`, or `GitHub`), `quote` (a short verbatim quote), and `url` (a link to that source, not to a registry object).
+- `screening` — on a `contradicted-without-approval` row, the answers to the [screening steps](references/review-verdicts.md#screening-steps). Without them the row blocks only while the decision checks are on, which is the default.
 - `chosen_by` — who chose this pull request's version: `kind` (`person` or `agent`), `person` and `date` and `url` for a person, `model` for the coding agent.
 - `closest_request` — on an extrapolation row, the closest thing a person asked for, with the same fields as `earlier`. Omit it when there is none.
 
@@ -235,4 +236,4 @@ When the registry cannot be read, return `registry` `unreachable`, `rows` empty,
 }
 ```
 
-This JSON is the contract for the review-pr Decisions summary. review-pr does not cap these rows. It prints a `contradicted-without-approval` row and an `extrapolates` row as a plain-language note in the Decisions section and as a Blocker. Only an `extrapolates` row that a person asked for or approved prints nothing. A `contradicted-without-approval` row always prints. The Blocker stays until the change is removed or a person's live decision covers it. A `changed-with-approval` row is a recorded change. An `implicitly-superseded` row is history. A `compatible` row is not a change.
+This JSON is the contract for the review-pr Decisions summary. `## Notes` in its `references/decisions.md` says which rows print a note or a Blocker, with the checks on and off. By default a `contradicted-without-approval` row has a Blocker unless its complete `screening` shows a small conflict or another subject, and so has an `extrapolates` row that no person asked for or approved. The Blocker stays until the change is removed or a person's live decision covers it. `changed-with-approval` is a recorded change, `implicitly-superseded` is history, and `compatible` is no change.

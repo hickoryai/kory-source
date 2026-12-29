@@ -88,6 +88,8 @@ def installed(repo, installer):
 class Session:
     """One agent session of ``client`` in ``root``, talking to the installed hook."""
 
+    switch: dict[str, str] = {"KORY_SOURCE_DECISION_CHECKS": "off"}
+
     def __init__(self, client: str, root: Path, home: Path, session: str = "s-1"):
         self.client, self.root, self.home, self.id = client, root, home, session
         self.ids: dict = {}  # Sent with every event: a prompt id, and an agent id for a subagent.
@@ -99,7 +101,7 @@ class Session:
         return done.stdout
 
     def fire(self, event: str, *args: str, **fields) -> subprocess.CompletedProcess[str]:
-        env = {"PATH": os.environ["PATH"], "HOME": str(self.home)}
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.home), **self.switch}
         base: dict = {"cwd": str(self.root)}
         if self.client in ("claude", "codex"):
             base |= {"session_id": self.id, "hook_event_name": event}
@@ -161,6 +163,10 @@ class Session:
         }[self.client]
         return self._tool(name, dict(zip(keys, (path, old, new), strict=True)))
 
+    def _log(self) -> list[dict]:
+        file = self.home / ".local/state/kory-source-hooks/notes.jsonl"
+        return [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
+
     def denied(self, tool: dict) -> str | None:
         done = self.fire("PreToolUse", **tool)
         if not done.stdout:
@@ -176,7 +182,7 @@ class Session:
         """Write a memory file the way an agent does: the tool runs, then its hook."""
         file = self.home / ".claude/projects/-work-repo/memory" / name
         tool = self.write(file, text)
-        assert self.denied(tool) is None  # a memory is never blocked
+        assert self.denied(tool) is None
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(text)
         self.fire("PostToolUse", **tool)
@@ -199,9 +205,43 @@ class Session:
         key = {"grok": "toolResult", "agy": "result"}.get(self.client, "tool_response")
         self.fire("PostToolUse", **tool, **{key: json.dumps(result) if key == "result" else result})
 
-    def prompt(self) -> None:
-        if self.client != "agy":  # agy has no such event
-            self.fire("UserPromptSubmit", prompt="next")
+    def prompt(self) -> str:
+        """The start of a turn, and what the hook tells the agent there."""
+        if self.client == "agy":  # agy has no such event
+            return ""
+        return self.fire("UserPromptSubmit", prompt="next").stdout
+
+    def stop(self, reply: str = "Done.", again: bool = False) -> str | None:
+        """End the turn. Returns the note it leaves."""
+        fields: dict = {"last_assistant_message": reply, "stop_hook_active": again}
+        if self.client == "grok":
+            fields = {"lastAssistantMessage": reply, "stopHookActive": again, "reason": "end_turn"}
+        elif self.client == "kory":
+            fields = {"last_assistant_message": reply}
+        elif self.client == "agy":
+            transcript = self.home / "transcript.jsonl"
+            steps = [
+                {"source": "MODEL", "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "x"}]},
+                {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": reply},
+            ]
+            transcript.write_text("\n".join(map(json.dumps, steps)))
+            fields = {
+                "transcriptPath": str(transcript),
+                "continuationActive": again,
+                "terminationReason": "NO_TOOL_CALL",
+            }
+        before = len(self._log())
+        done = self.fire("Stop", **fields)
+        assert (done.returncode, done.stdout) == (0, "")  # A turn is never held.
+        new = [line["note"] for line in self._log()[before:]]
+        assert len(new) <= 1
+        return new[0] if new else None
+
+
+class Checked(Session):
+    """A session with the default, the decision checks on."""
+
+    switch: dict[str, str] = {}
 
     def stop(self, reply: str = "Done.", again: bool = False) -> str | None:
         fields: dict = {"last_assistant_message": reply, "stop_hook_active": again}
@@ -977,6 +1017,15 @@ def test_guard_blocks_edits_and_deletes_in_every_client(session):
     assert session.denied(session.shell(f"cat {HOOK} > /tmp/copy.py")) is None
 
 
+def test_the_switch_does_not_change_the_guard(session):
+    """The owner keeps this guard on for everyone, whatever the decision checks are set to."""
+    checked = Checked(session.client, session.root, session.home, session.id)
+    for tool in (session.write(HOOK), session.shell(f"rm {HOOK}"), session.shell("rm -rf .agents")):
+        assert session.denied(tool) == checked.denied(tool) != None  # noqa: E711
+    assert session.denied(session.write("src/app.py")) is None
+    assert session._log() == []  # A refusal, not a note.
+
+
 def test_guard_protects_only_the_kory_source_part_of_a_merged_file(session):
     root = session.root
     rules = root / "AGENTS.md"
@@ -1317,8 +1366,8 @@ def test_a_wrapper_that_cannot_move_the_shell_leaves_its_folder(
         f"cd .agents/hooks/kory-source; pushd /tmp; {start}popd; popd; rm hook.py",
     ):
         assert session.denied(session.shell(command)), command
-    found = sys.modules["shell_commands"].runs(f"{start}cd /tmp; gh pr create", "/r")
-    assert [run.folder for run in found if run.words[0] == "gh"] == ["/r"]
+    found = sys.modules["shell_commands"].steps(f"{start}cd /tmp; gh pr create", "/r")
+    assert [step.folder for step in found if step.words[:1] == ["gh"]] == ["/r"]
 
 
 @pytest.mark.parametrize(
@@ -2399,31 +2448,32 @@ def test_replays_the_reported_turn(session):
     assert "scoring-pr-scope.md" in reason and "put_decision" in reason
     assert "no `put_decision` call succeeded" in reason
     assert memory.exists()
-    # The agent records it and finishes.
+    # The agent reads the note at its next turn, once, and records the rule then.
+    told = session.prompt()
+    assert "scoring-pr-scope.md" in told or session.client == "agy"
+    assert session.prompt() == ""
     session.save("Score by scope.\nMemory file: scoring-pr-scope.md")
-    assert session.stop("Your rule is saved in Kory Source.", again=True) is None
+    assert session.stop("Your rule is saved in Kory Source.") is None
     session.prompt()
     assert session.stop("Done.") is None
 
 
-def test_an_outage_holds_the_turn_only_once(session):
+def test_an_outage_leaves_one_note_for_a_memory(session):
     session.prompt()
     memory = session.memory()
     assert session.stop(SAVED_REPLY)
-    session.save("Memory file: scoring-pr-scope.md", ok=False)
-    # Even a reply that still claims it ends the turn: there is never a second hold.
-    assert session.stop(SAVED_REPLY, again=True) is None
     session.prompt()
+    session.save("Memory file: scoring-pr-scope.md", ok=False)
     assert session.stop("Done.") is None
     assert memory.exists()
 
 
-def test_a_quoted_claim_is_not_held(session):
+def test_a_quoted_claim_leaves_no_note(session):
     session.prompt()
     assert session.stop(QUOTED_REPLY) is None
 
 
-def test_a_claim_beside_a_quoted_one_is_held(session):
+def test_a_claim_beside_a_quoted_one_leaves_a_note(session):
     session.prompt()
     assert "The reply claims" in session.stop(f"{QUOTED_REPLY} {SAVED_REPLY}")
 
@@ -2477,7 +2527,7 @@ def test_a_failed_save_still_leaves_a_memory_without_a_record(session):
     assert reason and "scoring-pr-scope.md" in reason and "The reply claims" not in reason
 
 
-def test_a_saved_rule_is_not_held(session):
+def test_a_saved_rule_leaves_no_note(session):
     session.prompt()
     session.memory()
     session.save("Score by scope.\nMemory file: scoring-pr-scope.md")
@@ -2496,7 +2546,6 @@ def test_each_turn_needs_its_own_save_and_each_version_its_own_record(session):
     assert session.stop(SAVED_REPLY) is None
     session.prompt()
     assert session.stop(SAVED_REPLY)
-    assert session.stop("Correction: nothing new was stored.", again=True) is None
     session.prompt()
     session.memory(text="Score by risk.\n")
     assert "scoring-pr-scope.md" in session.stop("Done.")
@@ -2536,11 +2585,11 @@ def test_a_message_during_the_turn_keeps_its_save(claude):
     assert claude.stop(SAVED_REPLY) is None
 
 
-def test_a_save_after_a_hold_supports_the_claim(claude):
+def test_a_save_after_a_note_supports_the_claim(claude):
     _interrupted_save(claude)
     assert claude.stop(SAVED_REPLY)
     claude.save()
-    assert claude.stop(SAVED_REPLY, again=True) is None
+    assert claude.stop(SAVED_REPLY) is None
     # That turn ended, so its save supports nothing later.
     claude.ids = {"prompt_id": "p-3"}
     claude.prompt()
@@ -2731,7 +2780,7 @@ def test_kory_cli_trusts_the_agent_it_runs(installed, tmp_path):
     assert outer.stop(SAVED_REPLY)
 
 
-def test_a_cancelled_turn_is_not_held(installed, tmp_path):
+def test_a_cancelled_turn_leaves_no_note(installed, tmp_path):
     agy = Session("agy", installed, tmp_path / "home")
     agy.memory()
     assert agy.fire("Stop", terminationReason="USER_CANCELED").stdout == ""
@@ -2748,15 +2797,16 @@ def test_hook_errors_let_the_agent_go_on(installed, stdin, event, tmp_path):
     env = {"PATH": os.environ["PATH"], "HOME": str(blocked), "XDG_STATE_HOME": str(blocked)}
     run = [sys.executable, str(installed / HOOK), event]
     done = subprocess.run(run, input=stdin, capture_output=True, text=True, env=env, timeout=30)
-    assert (done.returncode, done.stdout) == (0, "")
+    assert done.returncode == 0
+    # The start of a session still says that the decision checks are on.
+    assert done.stdout == "" or (event == "SessionStart" and "switched on here" in done.stdout)
 
 
-def test_no_hold_when_it_cannot_be_remembered(installed, tmp_path):
-    """Without its state on disk, a hold could repeat for ever."""
+def test_a_note_that_cannot_be_written_holds_nothing(installed, tmp_path):
     home = tmp_path / "home"
     (home / ".local").mkdir(parents=True)
     (home / ".local/state").write_text("not a folder")
-    data = {"session_id": "s", "stop_hook_active": False, "last_assistant_message": SAVED_REPLY}
+    data = {"session_id": "s", "last_assistant_message": SAVED_REPLY}
     done = subprocess.run(
         [sys.executable, str(installed / HOOK), "Stop"],
         input=json.dumps(data),
@@ -2862,6 +2912,14 @@ def test_not_claims(saved_rules, reply):
     assert not saved_rules.claims_saved_rule(reply)
 
 
-def test_the_hold_text_is_not_itself_a_claim(saved_rules):
+def test_the_note_is_not_itself_a_claim(saved_rules):
     text = saved_rules._message(["/m/rule.md"], True)
     assert not saved_rules.claims_saved_rule(text.replace("Kory Source", "the registry"))
+
+
+@pytest.mark.parametrize("value", [None, "", "on", "0", "off", " OFF "])
+def test_the_hooks_hold_work_unless_the_switch_is_off(installed, tmp_path, value):
+    session = Session("claude", installed, tmp_path / "home")
+    session.switch = {} if value is None else {"KORY_SOURCE_DECISION_CHECKS": value}
+    told = session.start() or ""
+    assert ("decision checks are switched on here" in told) is ("off" not in (value or "").lower())

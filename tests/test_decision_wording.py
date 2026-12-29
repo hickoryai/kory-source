@@ -39,6 +39,7 @@ from mira.registry.wording import (
     viewer_for_actor,
     viewer_for_user,
 )
+from tests.screening_steps import LARGE
 from tests.server_db import BACKENDS, fresh_database
 
 REPO = "example/widget"
@@ -483,7 +484,10 @@ def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
         ("GET", "/api/registry/conflict-prompts"): [("/api/registry/conflict-prompts", None)],
         ("GET", "/api/registry/expiry-recovery"): [("/api/registry/expiry-recovery", None)],
         ("GET", "/api/registry/concepts"): [("/api/registry/concepts", None)],
-        ("GET", "/api/registry/anchors"): [("/api/registry/anchors", None)],
+        ("GET", "/api/registry/anchors"): [
+            ("/api/registry/anchors", None),
+            ("/api/registry/anchors?limit=200", None),
+        ],
         ("GET", "/api/registry/work"): [("/api/registry/work", None)],
         ("GET", "/api/registry/work-counts"): [("/api/registry/work-counts", None)],
         ("POST", "/api/registry/work"): [
@@ -829,6 +833,7 @@ def test_a_review_hit_never_quotes_a_persons_words(world):
             "relation": "reverses",
             "new_clause": "drop it",
             "existing_clause": f"Keep the {CANARY}",
+            "screening": LARGE,
         }
 
     reg.judge = judge

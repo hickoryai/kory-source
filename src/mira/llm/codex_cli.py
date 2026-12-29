@@ -311,10 +311,10 @@ class CodexCLIProvider:
         return {"content": "", "tool_calls": []}
 
     async def review(self, messages: list[dict[str, str]], temperature: float | None = None) -> str:
-        from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL
+        from mira.llm.tool_schemas import submit_review_tool
 
         return await self.complete_with_tools(
-            messages, tools=[SUBMIT_REVIEW_TOOL], temperature=temperature
+            messages, tools=[submit_review_tool()], temperature=temperature
         )
 
     async def walkthrough(self, messages: list[dict[str, str]]) -> str:

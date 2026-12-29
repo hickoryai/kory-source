@@ -177,3 +177,42 @@ async def test_invalid_pack_retains_its_required_check_declaration(required):
     ) == ([], [])
     assert outcome.required_check_incomplete is required
     llm.complete_agentic.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on", [False, True])
+@pytest.mark.parametrize("operator", [False, True])
+async def test_only_the_operator_or_the_switch_requires_a_persons_decision(
+    monkeypatch, on, operator
+):
+    if on:
+        monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
+    pack = {**PACK, "human_decision_checks": ["reuse"] if operator else []}
+    provider = AsyncMock()
+    provider.get_default_branch_file.return_value = yaml.safe_dump(pack)
+    rows = [
+        {
+            "path": "access.py",
+            "line": line,
+            "severity": "warning" if rule == "reuse" else "blocker",
+            "category": rule,
+            "title": rule,
+            "body": "Who may do this?",
+            "confidence": 0.9,
+            "decision_required": True,
+        }
+        for line, rule in ((1, "reuse"), (2, "scope"))
+    ]
+    llm = AsyncMock()
+    llm.complete_agentic.return_value = {
+        "choices": [{"message": {"role": "assistant", "content": json.dumps({"comments": rows})}}]
+    }
+    llm.complete_with_tools.return_value = json.dumps({"comments": rows})
+    info = PRInfo(
+        "title", "", "default", "head", "https://example.test/1", 1, "org", "repo", head_sha="head"
+    )
+    files = diff("access.py", "@@ -1 +1,2 @@\n-pass\n+one()\n+two()\n")
+    findings, _ = await repository_review_pass(llm, provider, info, files, files, "base", "")
+    assert [f.decision_required for f in findings] == [on or operator, on]
+    # Without it, the severity a model gave stops nothing either.
+    assert [f.severity.name == "BLOCKER" for f in findings] == [on or operator, on]

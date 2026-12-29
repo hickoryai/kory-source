@@ -2,12 +2,17 @@
 """The one entry point of the shared Kory Source hooks: ``hook.py <event> [client]``.
 
 Every agent CLI runs this file from its own settings, with the event's JSON on
-stdin. ``guard``, ``scratch_copies`` and ``body_files`` check a tool call before it runs.
-``saved_rules`` checks a turn before it ends. ``text_checks`` refuses a plan or ticket
-only while its check has a finding, and a plan report without its true check result.
-``area_questions`` refuses a question for a decision's scope.
-An error in any of them lets the agent go on. Codex sends the same JSON as Claude Code, so
-its settings name it where the difference matters.
+stdin. ``guard`` always refuses a change to the installed files, and
+``body_files`` a pull request text of another session. By default ``text_checks``
+refuses a plan or ticket only while its check has a finding, and a plan report without its
+true check result. ``area_questions`` refuses a question for a decision's scope, whatever the
+switch says, because it compares nothing. An error in any of them lets the agent go on. Codex
+sends the same JSON as Claude Code, so its settings name it where the difference matters.
+
+``scratch_copies`` and ``saved_rules`` only leave notes: a line in the log ``notes.jsonl`` in
+the state folder, and the same text for the agent. With ``KORY_SOURCE_DECISION_CHECKS=off`` in the
+environment, ``text_checks`` refuses nothing either. It then only saves the prompt of a check the
+agent started.
 """
 
 from __future__ import annotations
@@ -15,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import re
 import signal
 import sys
@@ -23,10 +29,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 _SECONDS = 8
+SWITCH = "KORY_SOURCE_DECISION_CHECKS"
 # Questions that may offer or file a plan or ticket.
 _FILES = re.compile(
-    r"create\s+epic|createEpic|/api/agent/ticket|issue(?:Batch)?Create|not checked:|file as shown"
-    r"|\blinear\b.*\b(?:create|api)\b",
+    r"create\s+epic|createEpic|/api/agent/ticket|issue(?:Batch)?Create|not checked(?:[ \t]+ticket)?:"
+    r"|file as shown|\blinear\b.*\b(?:create|api)\b",
     re.I | re.S,
 )
 _SAVES = re.compile(r"put_decision|complete_text_decision_check|resolve_conflict", re.I)
@@ -35,6 +42,11 @@ _ASKS = re.compile(r'"(?:questions|options|choices)"', re.I)
 # No cache files in the repository.
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
+
+
+def checks_on() -> bool:
+    """Whether the decision checks hold work. Only the value ``off`` turns them off."""
+    return os.environ.get(SWITCH, "").strip().lower() != "off"
 
 
 def _deny(client: str, reason: str) -> int:
@@ -89,6 +101,13 @@ def _start_report(root: Path, client: str) -> str:
             f"{why} Kory Source tools such as `put_decision` are available here only if the "
             "person's own client settings add the server."
         )
+    if checks_on():
+        parts.append(
+            "The Kory Source decision checks are switched on here, so the rule that asked-for work "
+            "needs no decision check does not apply. Before you offer `Create EPIC`, "
+            "file a ticket or report a plan, follow references/plan-check.md of the create-plan "
+            "skill."
+        )
     return "\n\n".join(parts)
 
 
@@ -108,8 +127,13 @@ _BROKE = (
 )
 
 
+_time_is_up = False
+
+
 def _broke(exc: BaseException) -> None:
     """Say on stderr why the check of plans and tickets broke."""
+    global _time_is_up
+    _time_is_up = _time_is_up or isinstance(exc, SystemExit)
     why = "it took too long" if isinstance(exc, SystemExit) else repr(exc)
     print(
         f"Kory Source hook: the check of plans and tickets broke: {why}. Nothing was refused.",
@@ -125,23 +149,18 @@ def _broken_mark(payload) -> Path:  # noqa: ANN001 - payload loads later
     return saved_rules._state_folder() / f"{key.hexdigest()[:32]}.broken"
 
 
-def _refuse_text(payload) -> str | None:  # noqa: ANN001 - payload loads later
-    """Why a question or filing must not go on. An error lets it go on."""
+def _refuse_finding(payload) -> str | None:  # noqa: ANN001 - payload loads later
+    """Why a plan or ticket whose check has a finding must not go on. An error lets it go on."""
     asked = payload.command
     if asked is None:
-        if not _ASKS.search(json.dumps(payload.input)):
+        if not _asks_or_files(payload):
             return None
     elif "patch" in payload.tool.lower() and asked.startswith("*** Begin Patch"):
         return None  # A patch tool runs no command. A shell runs what follows such a line.
     try:
         import text_checks
 
-        files = asked is not None or _asks_or_files(payload)
-        if files and (reason := text_checks.refuse(payload, str(ROOT))):
-            return reason
-        import area_questions
-
-        return area_questions.refuse(payload)
+        return text_checks.refuse(payload, str(ROOT))
     except (Exception, SystemExit) as exc:
         # A decision check only warns. When it breaks, the work goes on.
         _broke(exc)
@@ -155,7 +174,8 @@ def _refuse_text(payload) -> str | None:  # noqa: ANN001 - payload loads later
 
 def _note_after(payload) -> str | None:  # noqa: ANN001 - payload loads later
     """What the agent must know after a call. Not every client shows it the hook's stderr."""
-    looks, broke, note = _asks_or_files(payload), False, None
+    # With the switch off nothing checks a plan or a ticket, so nothing can be missing.
+    looks, broke, note = checks_on() and _asks_or_files(payload), False, None
     if looks:
         with contextlib.suppress(Exception):
             _broken_mark(payload).unlink()
@@ -163,11 +183,25 @@ def _note_after(payload) -> str | None:  # noqa: ANN001 - payload loads later
     try:
         import text_checks
 
-        note = text_checks.after_tool(payload, str(ROOT))
+        note = text_checks.after_tool(payload, str(ROOT), holds=checks_on())
     except (Exception, SystemExit) as exc:
         _broke(exc)
         broke = looks
     return " ".join(filter(None, (_BROKE if broke else None, note))) or None
+
+
+def _refuse_scope(payload) -> str | None:  # noqa: ANN001 - payload loads later
+    """Why a question must not ask for a decision's scope. A fault lets it go on."""
+    if _time_is_up:  # The alarm rings once, so nothing would stop another slow check.
+        return None
+    if payload.command is None and _ASKS.search(json.dumps(payload.input)):
+        try:
+            import area_questions
+
+            return area_questions.refuse(payload)
+        except Exception as exc:
+            print(f"Kory Source hook: the look at a question broke: {exc!r}", file=sys.stderr)
+    return None
 
 
 def _about_save(payload) -> tuple[str | None, str | None]:  # noqa: ANN001 - payload loads later
@@ -182,30 +216,56 @@ def _about_save(payload) -> tuple[str | None, str | None]:  # noqa: ANN001 - pay
     return None, None
 
 
+def _names_check(payload) -> bool:  # noqa: ANN001 - payload loads later
+    """Whether a call is to the check of a text. Only the names are read, not the whole input."""
+    from payload import WRAPPERS
+
+    names = [payload.tool]
+    if payload.tool in WRAPPERS:
+        fields = ("toolname", "tool_name", "name")
+        names += [value for key, value in payload.input.items() if key.lower() in fields]
+    return any(isinstance(n, str) and "check_text_decisions" in n.lower() for n in names)
+
+
 def run(event: str, data: dict, client: str = "") -> int:
     from payload import Payload
 
     payload = Payload(data)
     if event == "PreToolUse":
         # First and on its own, so that a fault in another check cannot hide a finding.
-        if reason := _refuse_text(payload):
+        if checks_on() and (reason := _refuse_finding(payload)):
             return _deny(payload.client, reason)
+        if _names_check(payload):
+            with contextlib.suppress(Exception):
+                import text_checks
+
+                text_checks.before_tool(payload)
         import guard
 
+        # Not behind the switch: it protects the hooks themselves.
         reason = guard.check(payload, str(ROOT))
-        if not reason:
-            import scratch_copies
-
-            reason = scratch_copies.check(payload, str(ROOT))
         if not reason:
             import body_files
 
+            # Not behind the switch either: it is no decision check.
             reason = body_files.check(payload, str(ROOT))
         if not reason:
-            return 0
-        with contextlib.suppress(Exception):
-            _broken_mark(payload).unlink()  # No note follows a call that does not run.
-        return _deny(payload.client, reason)
+            reason = _refuse_scope(payload)
+        if reason:
+            with contextlib.suppress(Exception):
+                _broken_mark(payload).unlink()  # No note follows a call that does not run.
+            return _deny(payload.client, reason)
+        import scratch_copies
+
+        if note := scratch_copies.check(payload, str(ROOT)):
+            import saved_rules
+
+            saved_rules.log(payload, "scratch_copies", note)
+            if payload.client == "claude":
+                _context(payload.client, note, event)
+            else:
+                print(note, file=sys.stderr)
+        return 0
     import saved_rules
 
     if event == "PostToolUse":
@@ -216,18 +276,22 @@ def run(event: str, data: dict, client: str = "") -> int:
             if notes := " ".join(filter(None, (told, _note_after(payload)))):
                 _context(payload.client, notes, event)
     elif event == "UserPromptSubmit":
-        saved_rules.start_turn(payload)
+        if note := saved_rules.start_turn(payload):
+            _context(payload.client, note, event)
     elif event == "Stop":
-        if reason := saved_rules.end_turn(payload, ROOT):
-            decision = "continue" if payload.client == "agy" else "block"
-            print(json.dumps({"decision": decision, "reason": reason}))
+        try:
+            saved_rules.end_turn(payload, ROOT)
+        finally:  # A log that cannot be written must not leave the prompts behind.
+            import text_checks
+
+            # A check whose turn ended is abandoned. Reading it again saves its prompt again.
+            text_checks.drop_prompts(payload.session)
     elif event == "SessionStart" and (report := _start_report(ROOT, client or payload.client)):
         _context(payload.client, report)
-    if event in ("SessionStart", "Stop"):
-        import text_checks  # Last, so that a fault in it cannot stop the checks above.
+    if event == "SessionStart":
+        import text_checks
 
-        # A check whose turn ended is abandoned. Reading it again saves its prompt again.
-        text_checks.drop_prompts(payload.session if event == "Stop" else "")
+        text_checks.drop_prompts("")
     return 0
 
 

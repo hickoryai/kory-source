@@ -70,13 +70,18 @@ does not wake for them:
   `Contradicts what a human said`, or one that says `FYI — for the author`.
 - **A finding that opens with `HUMAN ATTENTION:`**.
 
-Apply the owner's recorded rules, fix what you can, and list the rest for your user. Do
+Apply the owner's recorded rules and fix what you can. When such a row names a detail that no decision
+covers, take the safest reading, write it as an assumption in the PR body and go on. Do
 not push only to clear such a row, and never ask a person to reply to the bot.
 
-The note is not counted because the same change has its own inline Blocker, and that one
-blocks. It is titled `This change departs from an earlier decision` or `New behavior nobody
-asked for`. Change the code so that the conflict is gone. Ask your user only when no correction
-resolves it, and say which ones you tried. When they decided to keep the change, cite their
+A note is information. A change that departs from a decision, and behavior nobody asked for,
+also has an inline Blocker by default, and that one blocks. Where Kory Source runs with its
+decision checks off, only a change that breaks a rule on production data approval, access
+control or secrets, or that a person explicitly prohibited, has one. It is titled
+`This change departs from an earlier decision` or `New behavior nobody asked for`. Change the
+code so that the conflict is gone, or cite a person's live decision that covers it. Ask your
+user only when no correction resolves it, and say which ones you tried. When they decide to keep
+the change, cite their
 live decision in the PR-level summary that starts with `🤖`. Do not reply inline. Copy the
 finding's `rdf_…@<head>` reference and the reviewer's tag from the finding, and add the
 decision id and why it covers the change. Kory Source reads one finding per comment. When

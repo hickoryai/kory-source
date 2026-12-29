@@ -9,7 +9,7 @@ import json
 
 import pytest
 
-from tests.test_shared_text_checks import (  # noqa: F401
+from tests.test_shared_text_checks_on import (  # noqa: F401
     HOOK,
     PLAN,
     READS,
@@ -23,7 +23,9 @@ from tests.test_shared_text_checks import (  # noqa: F401
     reader,
     repo,
 )
+from tests.test_shared_tooling import Session
 
+# ``Session.stop`` returns the note that the guard of saved rules leaves.
 HELD = "chl_" + "a" * 32
 SAVED = {"object": {"id": "dec_0123456789ab", "scope": "repo"}}
 RULE = "dec_00000000aaaa"
@@ -78,6 +80,13 @@ def test_a_question_for_a_decisions_scope_is_refused(reader, labels):  # noqa: F
     assert "Work it out yourself and do not ask" in reader.denied(asked)
 
 
+def test_the_switch_does_not_let_the_scope_question_through(claude):  # noqa: F811
+    """It compares nothing with a decision, so it is none of the decision checks."""
+    claude.switch = Session.switch
+    asked = claude.ask("Who should this decision apply to?", "Personal", "Repository")
+    assert "Work it out yourself" in claude.denied(asked)
+
+
 @pytest.mark.parametrize(
     ("question", "labels"),
     [
@@ -127,12 +136,12 @@ def test_the_hook_refuses_no_answer(reader, choice):  # noqa: F811
 @pytest.mark.parametrize("state", ["ask_person", "compare"])
 def test_an_open_question_holds_no_turn(reader, state):  # noqa: F811
     assert ("nothing is saved" in hold(reader, state)) is (state == "ask_person")
-    assert reader.stop("Done.") is None
+    assert Session.stop(reader, "Done.") is None
 
 
 def test_a_held_save_is_no_saved_rule(claude):  # noqa: F811
     hold(claude)
-    assert claude.stop("I saved your rule for next time.")
+    assert Session.stop(claude, "I saved your rule for next time.")
 
 
 @pytest.mark.parametrize("last", ["comparison", "answer"])
@@ -147,7 +156,7 @@ def test_a_held_save_counts_once_it_is_stored(reader, last):  # noqa: F811
         finish(
             reader, override(reader), {"saved": True, "challenge": "confirmed", "object": stored}
         )
-    assert reader.stop("I saved your rule for next time.") is None
+    assert Session.stop(reader, "I saved your rule for next time.") is None
 
 
 # --- The plan and ticket check ------------------------------------------------------
@@ -197,7 +206,7 @@ def test_a_fault_in_the_look_at_a_save_loses_no_saved_rule(claude):  # noqa: F81
     call = claude._server_tool("put_decision", given)
     done = claude.fire("PostToolUse", **call, tool_response=json.dumps(SAVED))
     assert done.returncode == 0 and "broke" in done.stderr
-    assert claude.stop("I saved your rule for next time.") is None
+    assert Session.stop(claude, "I saved your rule for next time.") is None
 
 
 def test_the_case_of_a_tool_name_does_not_matter(claude, tmp_path):  # noqa: F811
