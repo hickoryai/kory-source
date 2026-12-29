@@ -64,6 +64,7 @@
     --radius-3xl: 6px;
     --radius-4xl: 6px;
     --color-attention: var(--attention);
+    --color-attention-ink: var(--attention-ink);
     --color-nav-current: var(--nav-current);
     --color-button-fill: var(--button-fill);
     --color-button-fill-foreground: var(--button-fill-foreground);
@@ -103,7 +104,14 @@
     --accent: rgba(17, 30, 22, 0.08);
     --accent-foreground: #111613;
     --destructive: #a3302a;
-    --attention: #8a5000;
+    /* Amber takes three steps on light: a bright fill (dots, bars, washes), a
+       mid line (thin lines and icons) and a deep step for small text only,
+       because dark amber reads as brown on anything larger. Ink is the text on
+       an amber fill. Same values as Kory Code. */
+    --attention: #f0a000;
+    --attention-line: #c27400;
+    --attention-text: #a34700;
+    --attention-ink: #1c1405;
     --border: rgba(17, 30, 22, 0.16);
     --input: rgba(17, 30, 22, 0.56);
     --ring: #1f6a44;
@@ -124,7 +132,7 @@
 
     /* Roles in a RACI grid. */
     --raci-r: #2a62b5;
-    --raci-a: #8a5000;
+    --raci-a: var(--attention);
     --raci-c: #2f6a3a;
     --raci-i: #515d56;
 
@@ -163,11 +171,11 @@
     --row-hover: rgba(17, 30, 22, 0.05);
     --tone-ok: #1d6b3a;
     --tone-ok-fill: #dff1e4;
-    --tone-agent: #8a5000;
+    --tone-agent: var(--attention-text);
     --tone-agent-fill: #f8ecc8;
     --tone-bad: #a3302a;
     --tone-bad-fill: #f9e0dd;
-    --warn-edge: #c8962a;
+    --warn-edge: var(--attention-line);
     --warn-fill: #fbf3dc;
 }
 
@@ -207,6 +215,9 @@
     --sidebar-ring: #ffc670;
 
     --attention: #ffc670;
+    --attention-line: #ffc670;
+    --attention-text: #ffc670;
+    --attention-ink: #1c1405;
     --nav-current: rgba(236, 234, 226, 0.08);
     --button-fill: #5f9e62;
     --button-fill-foreground: #07130a;
@@ -250,6 +261,13 @@
     --tone-bad-fill: rgba(224, 104, 95, 0.2);
     --warn-edge: #b98a2c;
     --warn-fill: rgba(255, 198, 112, 0.12);
+}
+
+/* Light: the amber utility classes (badges, bars, severity dots) take the same
+   steps as the tokens. Dark keeps Tailwind's own. */
+html:not(.dark) {
+    --color-amber-500: var(--attention);
+    --color-amber-700: var(--attention-text);
 }
 
 /* Theme-aware scrollbar — colors track the active theme via CSS vars. */

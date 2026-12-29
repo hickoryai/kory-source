@@ -2,7 +2,8 @@
 """Contrast ratios for the dashboard color tokens in ui/mira/src/index.css.
 
 Body text must reach 4.5:1 and input borders 3:1 on every surface in both
-themes. Run it after changing a token; it exits 1 when a pair falls short.
+themes. Amber text (4.5:1) and amber lines (3:1) are held to the surfaces they
+are drawn on: paper, cards, and the washes behind them. Run it after changing a token; it exits 1 when a pair falls short.
 """
 
 from __future__ import annotations
@@ -20,6 +21,12 @@ def _blocks(css: str) -> dict[str, dict[str, str]]:
         start = css.index(selector) + len(selector)
         body = css[start : css.index("\n}", start)]
         out[name] = dict(re.findall(r"--([\w-]+):\s*([^;]+);", body))
+    # A token may name another one: `--tone-agent: var(--attention-text)`.
+    for tok in out.values():
+        for key, value in tok.items():
+            while m := re.fullmatch(r"var\(--([\w-]+)\)", value.strip()):
+                value = tok[m.group(1)]
+            tok[key] = value
     return out
 
 
@@ -72,7 +79,6 @@ def main() -> int:
                 ("text", "foreground", 4.5),
                 ("secondary text", "muted-foreground", 4.5),
                 ("link/action", "primary", 4.5),
-                ("attention", "attention", 4.5),
                 ("input border", "input", 3.0),
             ):
                 fg = _rgba(tok[key])
@@ -83,6 +89,18 @@ def main() -> int:
             print(f"  on {sname:11s}: " + ", ".join(rows))
             hair = ratio(_over(_rgba(tok["border"]), sc), sc)
             print(f"  {'':14s}(hairline border {hair:.1f}, decorative)")
+        card = surf["card"]
+        for label, key, back, floor in (
+            *(("amber text", "attention-text", n, 4.5) for n in ("background", "card", "muted")),
+            *(("amber line", "attention-line", n, 3.0) for n in ("background", "card", "muted")),
+            ("agent pill", "tone-agent", "tone-agent-fill", 4.5),
+            ("warning edge", "warn-edge", "warn-fill", 3.0),
+            ("ink on amber", "attention-ink", "attention", 4.5),
+        ):
+            under = _over(_rgba(tok[back]), card)
+            r = ratio(_over(_rgba(tok[key]), under), under)
+            failed |= r < floor
+            print(f"  {label} on {back}: {r:.1f}{'' if r >= floor else ' FAIL'}")
         b, f = _rgba(tok["button-fill"])[:3], _rgba(tok["button-fill-foreground"])[:3]
         r = ratio(f, b)
         failed |= r < 4.5

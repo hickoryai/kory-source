@@ -71,7 +71,8 @@
 .rd .bx small { display:block;font-weight:400;font-size:11.5px;line-height:15px;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis }
 .rd button.bx:hover { border-color:var(--mute) }
 .rd button.bx.cp { border-color:var(--ink);box-shadow:0 0 0 1px var(--ink) }
-.rd button.bx[aria-current="true"] { background:color-mix(in srgb,var(--ink) 14%,var(--solid)) }
+/* The amber line is too faint on this darker wash, so it takes the text step. */
+.rd button.bx[aria-current="true"] { background:color-mix(in srgb,var(--ink) 14%,var(--solid));--amber-line:var(--t-amb) }
 .rd .gb.hov .bx:not(.lit) { opacity:.38 }
 .rd .e { fill:none;stroke:var(--seg);stroke-width:1.2 }
 .rd .e.cp { stroke:var(--ink);stroke-width:2 }
@@ -123,7 +124,7 @@
 .rd .p5 { display:grid;grid-template-columns:repeat(5,7px);gap:2px }
 .rd .p5 i { height:7px;border-radius:2px;box-shadow:inset 0 0 0 1px var(--seg) }
 .rd .p5 i.ready { background:var(--ok);box-shadow:none }
-.rd .p5 i.wait { box-shadow:inset 0 0 0 1.5px var(--amber) }
+.rd .p5 i.wait { box-shadow:inset 0 0 0 1.5px var(--amber-line) }
 
 /* Six view names do not fit a phone: the row scrolls. */
 @media (max-width:760px) {
