@@ -187,7 +187,14 @@ Input:
 
 The head is frozen.
 
-Read:
+First read what people already said yes to. One yes settles a major change:
+
+- **This session's chat and card picks**, when this session wrote the change or spawned the one that did. Read the person's own messages and answers, not an agent's summary of them.
+- **Recorded decisions** for this pull request, its branch, its ticket and its session: `search_decisions` with `tickets`, and with `session`.
+
+A yes counts when it asks for or accepts this change. It does not have to name every detail. A yes to something else settles nothing. A yes never lifts a lasting rule on production data approval, access control or secrets, or an explicit prohibition of that exact action, unless the person ruled on that rule.
+
+Then read:
 
 1. When `pr_number` is present, call `explain_pr_decisions` with `repo`, `pr_number`, and `expected_head_sha` set to the frozen head. When `pr_number` is absent, skip that call.
 2. Call `get_context` with `repo`, the paths, the symbols, and the concepts. Do not pass `work_id` or `ticket`. Do not cap the items.

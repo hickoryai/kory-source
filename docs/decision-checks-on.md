@@ -56,6 +56,35 @@ A conflict that was settled as a note while the checks were off stays a note. On
 kept open blocks again when they are turned on. Turning them off releases every conflict that
 only the switch held.
 
+## One yes settles it
+
+Before a review raises a decision finding, it reads what people already said yes to for the
+pull request (`review_confirmations.py`):
+
+- decisions of a person recorded for the pull request, its branch, or its ticket and the
+  tickets above it
+- decisions of a person from a session that worked on it, or from one that spawned that
+  session. They include chat words and card picks from imported session history
+- decisions already accepted for a finding on an earlier version
+
+A record tied to another pull request is not listed. The reviewer still judges whether a yes
+covers the change. It reads typed chat words only as their plain summary. The raw words stay
+with the person who typed them, so the author's agent records a new yes with `put_decision`
+before it pushes. If the list cannot be read, the check counts as not finished.
+
+A finding keeps the text of its lines and up to three lines on each side. While the diff still
+shows that exact text once in that file, also after a rebase:
+
+| Finding on the earlier version | Next version |
+|---|---|
+| settled by a person's decision that is still live | not raised again |
+| open | stays open under the same id, also when the review leaves it out or cannot finish |
+
+An open finding ends when the review says, with a reason, that the change is gone, or names a
+person's live decision that covers it. When the lines changed, the change is judged afresh.
+Another conflict or another kind of major change on the same lines is still raised. Nothing
+carries to another pull request. With the checks off, open findings do not carry.
+
 At the start of a session the hook tells the agent that the checks are on. The steps for the
 agent are in `references/plan-check.md` of the `create-plan` skill.
 

@@ -18,6 +18,10 @@ a limit on the text it sends. When it cannot finish, for any reason, the review
 posts with its real score and the exact unchecked line. A conflict the pass had
 already proved still posts as a Blocker.
 
+Before it judges, the seat is given what people already said yes to for this pull request
+(``mira.registry.review_confirmations``) and the findings of earlier versions whose lines did
+not change (``mira.registry.decision_carry``).
+
 The pass is complete only when the seat was sent every live person's record that
 touches the change, shares one of its concepts, or applies company-wide.
 """
@@ -47,7 +51,14 @@ from mira import decision_checks
 from mira.exceptions import SendBudgetExceeded
 from mira.llm.kory import SendBudget, send_budget
 from mira.models import DecisionReviewReceipt, ReviewComment, ReviewResult, Severity
-from mira.registry import compact_results, get_registry, mcp_limits, screening
+from mira.registry import (
+    compact_results,
+    decision_carry,
+    get_registry,
+    mcp_limits,
+    review_confirmations,
+    screening,
+)
 from mira.registry.access import AccessDenied, reviewer_context
 from mira.registry.guidance import PACKAGE_REVISION, review_instructions
 from mira.registry.model import NotFound, RegistryError
@@ -277,11 +288,13 @@ async def attach_review_decisions(
     result: ReviewResult,
     *,
     required: bool = True,
+    recorded: Callable[[], tuple[list[Any], str]] | None = None,
 ) -> None:
     """Attach the pass, or say plainly that decisions were not checked.
 
     It always returns inside the time limit and never withholds the review. A
     ``required`` pass that fails is tried again while time and text remain.
+    ``recorded`` reads the pull request's recorded findings and its last reviewed head.
     """
     result.decisions_section = UNCHECKED
     head = getattr(getattr(snapshot, "meta", None), "head_sha", "")
@@ -290,6 +303,7 @@ async def attach_review_decisions(
     run = _Run(
         SendBudget(mcp_limits.positive_int(EXTRA_BYTES_ENV, DEFAULT_EXTRA_BYTES)),
         close_seconds=min(_CLOSE_SECONDS, seconds / 10),
+        recorded=recorded,
     )
     reason = ""
     limited = send_budget.set(run.budget)
@@ -309,11 +323,12 @@ async def attach_review_decisions(
             await asyncio.sleep(RETRY_DELAY_SECONDS)
     finally:
         send_budget.reset(limited)
-    if reason and run.proved:
-        result.comments = [*result.comments, *run.proved]
-        result.decisions_section = (
-            f"{UNCHECKED} {_PROVED_NOTE_ON if decision_checks.on() else _PROVED_NOTE}"
-        )
+    if reason:
+        proved, carried = _carried(run.carry, run.proved)
+        result.comments = [*result.comments, *proved, *carried]
+        notes = [_PROVED_NOTE_ON if decision_checks.on() else _PROVED_NOTE] if proved else []
+        notes += [_CARRIED_OPEN] if carried else []
+        result.decisions_section = " ".join([UNCHECKED, *notes])
     outcome: Literal["checked", "unchecked"] = "unchecked" if reason else "checked"
     result.decision_review = DecisionReviewReceipt(PACKAGE_REVISION, head, outcome, reason)
     logger.info(
@@ -361,6 +376,11 @@ _PROVED_NOTE_ON = (
 )
 
 
+_CARRIED_OPEN = (
+    "A decision finding from an earlier version stays open, because its lines did not change."
+)
+
+
 @dataclass
 class _Run:
     """What the attempts of one pass share."""
@@ -369,6 +389,9 @@ class _Run:
     close_seconds: float
     # Blockers of the last valid answer, kept when the pass then cannot finish.
     proved: list[ReviewComment] = field(default_factory=list)
+    recorded: Callable[[], tuple[list[Any], str]] | None = None
+    # The findings of earlier versions that hold on this one, once they are read.
+    carry: decision_carry.Carry | None = None
 
 
 async def _attach(
@@ -395,9 +418,17 @@ async def _attach(
     if llm is None or not hasattr(llm, "complete_agentic"):
         raise _Unchecked("no_seat")
     context = await _repository_context(reader, meta.base_sha)
+    try:
+        carry, known = await asyncio.to_thread(
+            _known_first, registry, meta, run.recorded, diff_text or ""
+        )
+    except Exception as exc:
+        # Without them the review could ask again for a yes that was given.
+        raise _Unchecked("registry_read_failed") from exc
+    run.carry = carry
     messages = [
         {"role": "system", "content": instructions},
-        {"role": "user", "content": _prompt(context, snapshot, diff_text or "")},
+        {"role": "user", "content": _prompt(context, snapshot, diff_text or "", known)},
     ]
     reads = _DecisionReads(
         registry,
@@ -412,21 +443,23 @@ async def _attach(
         _check_submission(payload, reads, submit)
         for row in payload["rows"]:
             row.pop("passed", None)  # Only ``_apply_owner`` sets it.
+        _keep_settled(payload, carry)
         if reads.context_read:
             # The pass can end during the lookup. An answer nobody could read settles nothing.
-            run.proved = required_comments(payload, finished=False)
+            run.proved = required_comments(payload, finished=False, diff=carry.diff)
         try:
             await asyncio.to_thread(_apply_owner, payload, registry, meta)
         except Exception:
             # What is prohibited then stays a Blocker.
             logger.warning("the owner's answers could not be read", exc_info=True)
         if reads.context_read:
-            run.proved = required_comments(payload, finished=False)
+            run.proved = required_comments(payload, finished=False, diff=carry.diff)
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(_add_sources, payload, registry)
-                run.proved = required_comments(payload, finished=False)
+                run.proved = required_comments(payload, finished=False, diff=carry.diff)
         # Last: a conflict that an answer names stays, also when the answer disagrees with itself.
         _check_verdicts(payload)
+        carry.ended = await asyncio.to_thread(_ended, payload, carry, registry)
 
     try:
         payload = await _ask(
@@ -456,7 +489,10 @@ async def _attach(
         raise _Unchecked("renderer_failed") from exc
     if not section.startswith(_SECTION_START) or not section[len(_SECTION_START) :].strip():
         raise _Unchecked("invalid_renderer_output")
-    comments = required_comments(payload)
+    comments, carried = _carried(carry, required_comments(payload, diff=carry.diff))
+    if carried:
+        section = _with_carried(section, carried)
+        comments = [*comments, *carried]
     result.comments = [*result.comments, *comments]
     if comments:
         why = (
@@ -466,6 +502,97 @@ async def _attach(
         )
         section += f"\n\n{why} It is posted as a Blocker that a person must settle."
     result.decisions_section = section
+
+
+def _known_first(
+    registry: Any,
+    meta: Any,
+    recorded: Callable[[], tuple[list[Any], str]] | None,
+    diff_text: str,
+) -> tuple[decision_carry.Carry, dict[str, Any]]:
+    """What the seat reads before it judges: earlier findings and people's confirmations."""
+    rows, last_head = recorded() if recorded is not None else ([], "")
+    carry = decision_carry.load(
+        rows, last_head, diff_text, lambda decision_id: _is_live_word(registry, decision_id)
+    )
+    # Every accepted answer is listed, also one for lines that changed since.
+    accepted = {row.decision_id for row in rows if row.decision_id}
+    confirmations, more = review_confirmations.for_pull_request(registry, meta, accepted)
+    known: dict[str, Any] = {"confirmations": confirmations}
+    if more:
+        known["more_confirmations"] = more
+    known["earlier_findings"] = carry.prompt()
+    return carry, known
+
+
+def _is_live_word(registry: Any, decision_id: str) -> bool:
+    """Whether the id is a live decision of a person that this review may read."""
+    if not decision_id:
+        return False
+    row = registry._get_many([decision_id]).get(decision_id)
+    return row is not None and row["kind"] == "decision" and review_confirmations.readable(row)
+
+
+def _subject(row: dict[str, Any]) -> decision_carry.Subject:
+    conflict = _one_line(row.get("verdict")) in _CONFLICT_VERDICTS
+    decision = _one_line(row.get("decision_id"))
+    return decision_carry.Subject(
+        conflict,
+        "" if conflict else _one_line(row.get("major_change")),
+        frozenset({decision} - {""}) if conflict else frozenset(),
+        decision_carry.place_of(row.get("file_anchor")),
+    )
+
+
+def _keep_settled(payload: dict[str, Any], carry: decision_carry.Carry) -> None:
+    """Turn a row that repeats a settled finding into the approved change that it is."""
+    for row in payload["rows"]:
+        if row["verdict"] not in _UNAPPROVED_VERDICTS or row.get("approval") == "human":
+            continue
+        if (settled := carry.settled_as(_subject(row))) is not None:
+            row.update(
+                verdict="changed-with-approval",
+                approval="human",
+                decision_id=settled.settled_by,
+            )
+
+
+def _ended(payload: dict[str, Any], carry: decision_carry.Carry, registry: Any) -> set[str]:
+    """The open findings that this answer ends. A claim without its evidence ends nothing."""
+    ended = set()
+    answers = payload.get("earlier_findings")
+    for answer in answers if isinstance(answers, list) else []:
+        if not isinstance(answer, dict) or not _one_line(answer.get("why")):
+            continue
+        state = answer.get("state")
+        if state == "removed" or (
+            state == "approved" and _is_live_word(registry, _one_line(answer.get("decision_id")))
+        ):
+            ended.add(_one_line(answer.get("id")))
+    return ended
+
+
+def _carried(
+    carry: decision_carry.Carry | None, comments: list[ReviewComment]
+) -> tuple[list[ReviewComment], list[ReviewComment]]:
+    """This review's findings under their earlier ids, and the open ones it did not repeat.
+
+    With the checks off, only the changes that this review finds can block.
+    """
+    if carry is None or not decision_checks.on():
+        return comments, []
+    return carry.apply(comments)
+
+
+def _with_carried(section: str, carried: list[ReviewComment]) -> str:
+    notes = []
+    for comment in carried:
+        facts = comment.body.rpartition("\n\n")[0].split("\n")
+        title = f"\u2139\ufe0f {comment.title} ({_BLOCKS})"
+        notes.append(_HARD_BREAK.join([title, *(line for line in facts if line)]))
+    body = section[len(_SECTION_START) :].strip()
+    kept = [] if body == "No decision changes." else [body]
+    return _SECTION_START + "\n\n".join([*kept, *notes])
 
 
 def _apply_owner(payload: dict[str, Any], registry: Any, meta: Any) -> None:
@@ -649,7 +776,12 @@ def _json_lines(value: Any) -> str:
     return json.dumps(value, default=str, indent=2)
 
 
-def _prompt(context: dict[str, str], snapshot: Any, diff_text: str) -> str:
+def _prompt(
+    context: dict[str, str],
+    snapshot: Any,
+    diff_text: str,
+    known: dict[str, Any] | None = None,
+) -> str:
     meta = snapshot.meta
     facts = {
         "mode": "review",
@@ -657,6 +789,7 @@ def _prompt(context: dict[str, str], snapshot: Any, diff_text: str) -> str:
         "pr_number": meta.number,
         "base": meta.base_sha,
         "head": meta.head_sha,
+        **(known or {}),
         "changed_paths": list(snapshot.changed_paths),
         "title": meta.title,
         "body": _lines(meta.description),
@@ -1343,6 +1476,7 @@ def _merge_conflict(notes: list[dict[str, Any]], row: dict[str, Any]) -> None:
                 note["earlier"] = [item for item in note["earlier"] if item != _NO_FACTS]
                 note["earlier"].append(earlier)
             note["chooser"] = _better_chooser(note["chooser"], _conflict_chooser(row))
+            note["decisions"].append(_one_line(row.get("decision_id")))
             if _stops(row) and not note["stops"]:
                 note.update(stops=True, row=row)
             return
@@ -1351,6 +1485,7 @@ def _merge_conflict(notes: list[dict[str, Any]], row: dict[str, Any]) -> None:
             "key": key,
             "behavior": behavior,
             "earlier": [earlier],
+            "decisions": [_one_line(row.get("decision_id"))],
             "chooser": _conflict_chooser(row),
             "row": row,
             "stops": _stops(row),
@@ -1601,8 +1736,26 @@ def _confidence(row: dict[str, Any]) -> float:
     return 0.0
 
 
+def _basis(
+    note: dict[str, Any], diff: decision_carry.DiffLines | None, *, conflict: bool
+) -> dict[str, Any]:
+    """What the finding is about, for the next version. {} when its lines cannot be told apart."""
+    lines = diff.basis(decision_carry.place_of(note["row"].get("file_anchor"))) if diff else {}
+    if not lines:
+        return {}
+    if conflict:
+        decisions = sorted({decision for decision in note["decisions"] if decision})
+        return {**lines, "decisions": decisions} if decisions else {}
+    return {**lines, "kind": _one_line(note["row"].get("major_change"))}
+
+
 def _required(
-    row: dict[str, Any], title: str, facts: list[str], remedy: str, decision_id: str = ""
+    row: dict[str, Any],
+    title: str,
+    facts: list[str],
+    remedy: str,
+    decision_id: str = "",
+    basis: dict[str, Any] | None = None,
 ) -> ReviewComment:
     path, line = _anchor_of(row)
     return ReviewComment(
@@ -1617,10 +1770,13 @@ def _required(
         source_pass="decisions",
         decision_required=True,
         decision_id=decision_id,
+        decision_basis=basis or {},
     )
 
 
-def required_comments(payload: Any, *, finished: bool = True) -> list[ReviewComment]:
+def required_comments(
+    payload: Any, *, finished: bool = True, diff: decision_carry.DiffLines | None = None
+) -> list[ReviewComment]:
     """One required-decision Blocker per change that breaks a protected rule or a prohibition.
 
     With the decision checks on, also per change that contradicts a decision and per major
@@ -1629,7 +1785,8 @@ def required_comments(payload: Any, *, finished: bool = True) -> list[ReviewComm
 
     Any other change is a note in the Decisions section. Printer text (an older base
     script's FYI line or badge) is never posted. The finding is built from the rows.
-    ``finish_review`` anchors it on a diff line.
+    ``finish_review`` anchors it on a diff line. ``diff`` is the pull request's diff: with it,
+    each finding keeps the text of its lines, so that it can carry to the next version.
     """
     if not _is_review(payload):
         return []
@@ -1649,6 +1806,7 @@ def required_comments(payload: Any, *, finished: bool = True) -> list[ReviewComm
             _conflict_facts(note),
             _CONFLICT_REMEDY,
             _one_line(note["row"].get("decision_id")),
+            _basis(note, diff, conflict=True),
         )
         for note in conflicts
         if note["stops"]
@@ -1656,7 +1814,13 @@ def required_comments(payload: Any, *, finished: bool = True) -> list[ReviewComm
     if finished:
         # The nearest decision does not cover the behavior, so the finding names none.
         comments.extend(
-            _required(note["row"], _ADDITION_TITLE, _addition_facts(note), _ADDITION_REMEDY)
+            _required(
+                note["row"],
+                _ADDITION_TITLE,
+                _addition_facts(note),
+                _ADDITION_REMEDY,
+                basis=_basis(note, diff, conflict=False),
+            )
             for note in additions
             if note["stops"]
         )

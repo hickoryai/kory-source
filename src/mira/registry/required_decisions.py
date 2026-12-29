@@ -26,7 +26,8 @@ the judgment finds that it settles the finding (never guessed), and the clause
 it relies on is a literal quote of the record. A decision settles a finding when
 it approves the change, or when the same choice or its reason, made for a
 neighbouring case, gives the answer. A refusal names the part that stays open.
-A new head starts again: its findings are judged afresh.
+On a new head, a decision finding keeps its state while its lines still identify
+the same change. Other findings are judged afresh.
 
 A finding whose only reason is that no decision exists is not one of these. The
 reviewer marks it ``decision_missing`` and it is posted as a Warning.

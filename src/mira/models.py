@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import enum
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 REPOSITORY_CHECK_PASS = "repository-check"
 
@@ -152,6 +152,9 @@ class ReviewComment:
     decision_id: str = ""
     # The finding id of a required finding, fixed before it is anchored.
     decision_key: str = ""
+    # What a finding of the decision pass is about, with the text of its lines, so that the
+    # next version can tell whether they changed (``mira.registry.decision_carry``). Not posted.
+    decision_basis: dict[str, Any] = field(default_factory=dict)
 
 
 def _format_stats_breakdown(stats: dict[Severity, int]) -> str:

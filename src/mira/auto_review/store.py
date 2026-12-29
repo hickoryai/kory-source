@@ -3239,6 +3239,12 @@ class AutoReviewStore:
             (owner, repo, int(pr_number), head_sha),
         )
 
+    def dispositions_for_pull(self, owner: str, repo: str, pr_number: int) -> list[Disposition]:
+        """Every required finding recorded on one pull request, oldest first."""
+        return self._dispositions(
+            "owner = ? AND repo = ? AND pr_number = ?", (owner, repo, int(pr_number))
+        )
+
     def disposition_by_comment(
         self, owner: str, repo: str, pr_number: int, comment_id: int
     ) -> Disposition | None:

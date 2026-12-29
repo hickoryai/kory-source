@@ -14,6 +14,8 @@ Pass `mode: review`. Pass `repo`, the pull request number when the diff has one,
 
 `paths` are the changed files. `symbols` are the functions, types, and methods those hunks define or call. `concepts` are the domain names those symbols use. A concept match is a topic match. It counts the same as a code anchor.
 
+The mode reads the session's chat, its card picks and the recorded decisions before it raises a finding.
+
 The mode returns one JSON object and no prose. Paste that object into the pack script below. Do not add, drop, or rewrite a row.
 
 The object has `mode`, `repo`, `base`, `head`, `registry`, `decision_changes`, `summary`, and `rows`.
@@ -99,6 +101,8 @@ A code finding that rests on an approved item quotes that `decision_id`.
 ## Decisions section
 
 Print the section from `posting.md` in the gate pass and the opinion pass. The notes appear only in Kory review output. The self-review pass runs the same check but does not print the section in its body. That body goes into the PR description and a PR comment, and a PR never carries a Decisions section or a human quote. The PR-body hook refuses one. The self-review pass shows the notes and any Blockers in chat for the author instead. The author settles each Blocker before recording the pass.
+
+The self-review pass runs where the chat is, and the gate cannot read typed chat words. So before the push, the author records each yes that the diff relies on and that has no record yet: a person's message or card pick that asks for or accepts a major change, or that changes an earlier decision. Use `put_decision` with the person's exact words as `quote`, this session, the branch, the repository and the ticket, and a `plain_summary` that names the change it accepts. One record is enough for the whole pull request. Never record a yes the person did not give, and do not ask again for one they gave. If the save fails, say so and go on.
 
 Write the mode's JSON and print it with the pack script. In the gate pass and the opinion pass, paste its stdout into the body. Do not reword it. The self-review pass shows that stdout in chat only.
 

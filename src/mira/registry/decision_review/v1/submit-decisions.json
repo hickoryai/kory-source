@@ -258,6 +258,40 @@
               "verdict"
             ]
           }
+        },
+        "earlier_findings": {
+          "type": "array",
+          "description": "One answer for each open finding of the input's earlier_findings. One with no answer stays open.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "The finding's id, copied from the input."
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "open",
+                  "removed",
+                  "approved"
+                ],
+                "description": "removed: this version no longer makes that change. approved: a person's live decision covers it."
+              },
+              "decision_id": {
+                "type": "string",
+                "description": "Required with approved: that person's decision."
+              },
+              "why": {
+                "type": "string",
+                "description": "Required with removed and approved: the evidence, in one sentence."
+              }
+            },
+            "required": [
+              "id",
+              "state"
+            ]
+          }
         }
       },
       "required": [

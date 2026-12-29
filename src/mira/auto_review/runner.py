@@ -1011,7 +1011,13 @@ async def _review(
             # own call that a worker was still answering, with the same text.
             saved.forget_finished()
             await attach_review_decisions(
-                engine, reader, snapshot, snapshot.diff_text, result, required=req.role == "gate"
+                engine,
+                reader,
+                snapshot,
+                snapshot.diff_text,
+                result,
+                required=req.role == "gate",
+                recorded=partial(_recorded_findings, store, req, snapshot.meta.head_sha),
             )
         finally:
             saved_answers.reset(reusing)
@@ -1041,6 +1047,15 @@ async def _review(
                     abandoned = [call.conversation_id for call in calls if call.conversation_id]
         # Close before checking the head: cleanup can itself take a seat call.
         await _close_seats(engine, abandoned)
+
+
+def _recorded_findings(
+    store: AutoReviewStore, req: AutoReviewRequest, head_sha: str
+) -> tuple[list[Any], str]:
+    """The decision findings of this pull request, and the version reviewed before this one."""
+    pull = (req.owner, req.repo, req.pr_number)
+    last = store.latest_posted_head(req.platform, *pull, exclude_sha=head_sha)
+    return store.dispositions_for_pull(*pull), last or ""
 
 
 def _write_blocked(
