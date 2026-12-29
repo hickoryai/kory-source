@@ -345,15 +345,17 @@ def test_later_batches_of_changed_matches_are_side_reads(reg, monkeypatch):
                     )
             return execute(db, sql, params)
 
-        def ended(side_read):
-            if not side_read.cancelled() and side_read.exception():
-                failed.append(side_read.exception())
-                together.abort()
-
         def submit(read):
-            side_read = ThreadPoolExecutor.submit(threads, read)
-            side_read.add_done_callback(ended)
-            return side_read
+            def noted():
+                try:
+                    return read()
+                except BaseException as exc:
+                    # Before the future ends, which is when the search may go on.
+                    failed.append(exc)
+                    together.abort()
+                    raise
+
+            return ThreadPoolExecutor.submit(threads, noted)
 
         monkeypatch.setattr(search_words, "_batch", batch)
         monkeypatch.setattr(RegistryDB, "execute", first_together)
