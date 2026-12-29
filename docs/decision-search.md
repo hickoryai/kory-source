@@ -331,10 +331,7 @@ code before a change.
 `scripts/bench_decision_search.py` fills a disposable Postgres database with 130,000
 generated decisions and times wide searches on it: each step, then the count and the
 whole search with four at once, on new topics, on the same ones again, and while saves
-run. Equal digests on two versions mean equal results in the same order. The fill also
-builds the indexes that a server builds after startup, and fails if they are not usable. A
-database filled another way needs `mira.registry.live_indexes.build` first. Without them a
-full search with Jev on scans every decision for its first rows, and takes too long.
+run. Equal digests on two versions mean equal results in the same order.
 
 `tests/test_decision_read_budget.py` holds the budgets on a 20,000-decision
 synthetic corpus: a 12-word search under one second, a ticket-filtered read
@@ -345,6 +342,52 @@ A topic of 15, 20 and 25 words is timed through the whole search with Jev on: th
 first read, a simulated Jev delay of 234 ms, and the second read, while another
 thread writes. On Postgres each must answer inside the two seconds that a caller
 waits for a lookup beside a save.
+
+### Prepare a disposable database for a full search
+
+A server builds one index and one set of statistics in the background after it starts
+(`mira.registry.live_indexes`). A database that no server has started on does not have
+them, also after `fill`. There a full search with Jev on scans every decision for its first
+rows, so a replay through a server that skips this step measures times that are too long.
+Run this once after the fill, before the first measurement. Use it on a disposable database
+only: it writes to the one that you name.
+
+<!-- tests/test_disposable_search_setup.py runs this block as it is. -->
+```python
+"""python prepare.py postgresql://user@host:port/db"""
+import sys
+
+import psycopg
+
+from mira.registry import live_indexes
+from mira.registry.db import RegistryDB
+
+url = sys.argv[1]
+db = RegistryDB(url=url)
+built = live_indexes.build(db)
+db.close()
+if built is None:
+    raise SystemExit("Not built: a server holds the lock. Stop it and run this again.")
+
+with psycopg.connect(url) as conn:
+    conn.read_only = True
+    index = conn.execute(
+        "SELECT 1 FROM pg_index WHERE indrelid = to_regclass('registry_decisions') "
+        "AND indisvalid AND indisready AND pg_get_indexdef(indexrelid) LIKE "
+        "'%INDEX registry_decisions_newest ON % USING btree (confidence, created_at)'"
+    ).fetchone()
+    # The row is there before ANALYZE has filled it, so look at a value.
+    statistics = conn.execute(
+        "SELECT 1 FROM pg_stats_ext_exprs WHERE tablename = 'registry_decisions' "
+        "AND statistics_name = 'registry_decisions_repo_lower' AND n_distinct IS NOT NULL"
+    ).fetchone()
+if not (index and statistics):
+    raise SystemExit(f"Not ready: index {bool(index)}, statistics {bool(statistics)}")
+print("ready")
+```
+
+Both sides of a comparison need the same preparation. Times from databases without it can
+be compared with each other, but not with a time limit.
 
 ## Jev records
 

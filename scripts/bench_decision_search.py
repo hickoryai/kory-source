@@ -10,12 +10,8 @@ Usage::
 with their index rows and everything a search may follow from a decision to
 people's words: evidence quotes, versions, source revisions, attributions and
 relationships. A benchmark without those links cannot see what reading them costs.
-Last it builds the indexes that a server builds after startup (``live_indexes``) and checks
-them. Without them a full search with Jev on also scans every decision for its first rows,
-which a server stops doing once they are built.
 
-``time`` runs the word ranking of a search for topics of several lengths. It never builds
-those indexes, but says when they are missing. It prints
+``time`` runs the word ranking of a search for topics of several lengths. It prints
 the median and the slowest time of each step, the statements and kilobytes read, a
 digest of the ranked ids, and the machine's load. Run it on two versions to compare:
 equal digests mean equal results in the same order. It then runs four searches at
@@ -33,8 +29,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib
-import importlib.util
 import json
 import os
 import random
@@ -45,7 +39,6 @@ import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from itertools import accumulate
 from pathlib import Path
-from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[1]
 CORPUS = "bench"
@@ -263,73 +256,6 @@ def fill(url: str, records: int, workers: int) -> None:
             conn.execute("UPDATE registry_decisions SET search_indexed_at = updated_at")
         conn.execute("VACUUM ANALYZE")
     print(f"wrote {done} decisions in {time.monotonic() - started:.0f}s")
-    build_live_indexes(url)
-
-
-def _live_indexes() -> ModuleType | None:
-    """The module, or None in an older version, whose servers build no such indexes.
-
-    Only a missing module means that. An error while it loads is raised.
-    """
-    name = "mira.registry.live_indexes"
-    return importlib.import_module(name) if importlib.util.find_spec(name) else None
-
-
-def build_live_indexes(url: str) -> None:
-    """Build what a server builds in the background after startup, and check it."""
-    live_indexes = _live_indexes()
-    if live_indexes is None:
-        print("live indexes: this version has none")
-        return
-    from mira.registry.db import RegistryDB
-
-    db = RegistryDB(url=url)
-    try:
-        built = live_indexes.build(db)
-    finally:
-        db.close()
-    if built is None:
-        raise SystemExit(
-            "live indexes: not built, because a server holds their lock. Stop every server "
-            "that uses this database, then fill an empty one again."
-        )
-    if missing := missing_live_indexes(url):
-        raise SystemExit(f"live indexes: not usable after the build: {', '.join(missing)}")
-    print(f"live indexes: ready ({', '.join(built) or 'already built'})")
-
-
-def missing_live_indexes(url: str) -> list[str]:
-    """The live indexes and statistics that PostgreSQL cannot use here. Only reads."""
-    live_indexes = _live_indexes()
-    if live_indexes is None:
-        return []
-    import psycopg
-
-    with psycopg.connect(url) as conn:
-        # Set here and not in ``options``, which would replace those in the URL.
-        conn.read_only = True
-        # Both belong to the table that this connection's search path finds.
-        missing = [
-            name
-            for name, target in live_indexes.INDEXES.items()
-            if not conn.execute(
-                "SELECT 1 FROM pg_index JOIN pg_class c ON c.oid = indexrelid WHERE c.relname = %s "
-                "AND indrelid = to_regclass('registry_decisions') AND indisvalid AND indisready "
-                "AND split_part(pg_get_indexdef(indexrelid), ' USING btree ', 2) = %s",
-                (name, target[target.index("(") :]),
-            ).fetchone()
-        ]
-        # The view also has a row, without values, before ANALYZE has filled the statistics.
-        if not conn.execute(
-            "SELECT 1 FROM pg_statistic_ext s JOIN pg_namespace n ON n.oid = s.stxnamespace "
-            "JOIN pg_stats_ext_exprs v "
-            "ON v.statistics_schemaname = n.nspname AND v.statistics_name = s.stxname "
-            "WHERE s.stxrelid = to_regclass('registry_decisions') AND s.stxname = %s "
-            "AND '(' || v.expr || ')' = %s AND v.n_distinct IS NOT NULL",
-            (live_indexes.STATISTICS, live_indexes.STATISTICS_ON),
-        ).fetchone():
-            missing.append(live_indexes.STATISTICS)
-    return missing
 
 
 class _Meter:
@@ -373,8 +299,6 @@ def measure(url: str, runs: int, reader_name: str, max_kb: int) -> int:
     from mira.registry.db import DecisionSearchTimeout, RegistryDB
     from mira.registry.service import Registry
 
-    if missing := missing_live_indexes(url):
-        print(f"live indexes: MISSING {', '.join(missing)}. A server builds them after startup.")
     registry_policy.install(registry_policy.manifest())
     db = RegistryDB(url=url)
     reg = Registry(db)
