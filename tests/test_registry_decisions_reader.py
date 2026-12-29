@@ -260,6 +260,9 @@ def test_anchor_pages_hold_the_whole_list_once_and_in_order(anchored, size):
     # The database orders the pages, so its letter order can differ from the list's.
     whole = _records(_client().get("/api/registry/anchors?limit=200").json())
     assert sorted(whole, key=repr) == sorted(listed, key=repr)
+    # Every database puts these names in this order, whatever it does with "Busy" and "busy".
+    paths = list(dict.fromkeys(path for _, _, path, *_ in whole if path[4].isdigit()))
+    assert paths == [f"src/{n}.py" for n in range(5)]
     pages = []
     for offset in range(0, len(whole) + size, size):
         response = _client().get(f"/api/registry/anchors?limit={size}&offset={offset}")
