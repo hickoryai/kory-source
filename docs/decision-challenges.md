@@ -31,7 +31,18 @@ Personal decision never makes an author and is never compared, named or counted.
 
 1. `put_decision` answers with `saved: false`, `challenge: "compare"`, an `id` that starts
    with `chl_`, and `pending_work`. Sending the same save again returns the same challenge,
-   also when both calls arrive at once.
+   also when both calls arrive at once or quote different messages. The submitted fields
+   must match. Changing a field such as `source` makes it a different save.
+   When the second save sees an equal confirmation committed since its first read, it
+   returns that stored decision with `existing: true`. If several equal confirmations
+   committed in that interval, it returns the first one, ahead of the ordinary quote key.
+   The committed record is visible even if the writer's acknowledgment is delayed or lost.
+   If the second save's first read queues until after the confirmation becomes visible,
+   the second save may open one extra question. This can happen whether the confirming
+   COMMIT starts before or after the second request arrives.
+   If the first read fails or exceeds half a second, the area check
+   still runs within its original deadline. A slow or failed area check lets the save
+   go on without a question.
 2. The agent answers `pending_work` through `complete_text_decision_check`, with the id as
    `job_id`. If no decision is changed, the last answer saves the new one
    (`saved: true`, `challenge: "no_change"`).

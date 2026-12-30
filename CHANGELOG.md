@@ -10,6 +10,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Bare `!` on a small flagged box.** The first band's placeholder marks no longer paint
   over it, and it stays inside the red strip of its own box.
+- **Equal shared saves reuse the held question and its confirmed decision.** When an
+  equal confirmation commits during the second save's lookup, the second call can return
+  that decision. See `docs/decision-challenges.md` for the timing limit.
 - **Processes zoom view with no map.** The time window control stays on screen, so keyboard
   focus moves to it when Retry succeeds, and a failed window change offers Retry there too.
 

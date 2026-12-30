@@ -70,6 +70,7 @@ ANSWER_SECONDS = 7 * 24 * 60 * 60
 PAGE_COMPARE_SECONDS = 5 * 60
 # A lookup that ran out of time still ends on its own thread, never on a save's.
 _executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="area-lookup")
+_first_look = ThreadPoolExecutor(max_workers=2, thread_name_prefix="area-first-look")
 _now = time.time
 
 # ``clear``: compared, and it changes nothing that stands. Only this state, or a question
@@ -230,6 +231,8 @@ async def screen(
 ) -> dict | None:
     """The reply for a save that must wait, or None when the save goes on now.
 
+    A confirmed equal save can also be returned as an existing decision.
+
     ``can_compare`` is false for a caller that may not answer a comparison: a held
     save could then never end, so it goes on as when the check cannot run.
     """
@@ -242,6 +245,7 @@ async def screen(
     ):
         return None
     person = _person(actor, evidence)
+    same = {"actor": _stored(actor), "person": person, "fields": fields}
 
     def ask(reader: Registry) -> _Asked | None:
         obj, key, taken = reader.draft(fields, actor, evidence)
@@ -251,7 +255,7 @@ async def screen(
             obj,
             fields,
             judge_statement(obj),
-            {"actor": _stored(actor), "person": person, "fields": fields},
+            same,
             lambda: {
                 "fields": fields,
                 "actor": _stored(actor),
@@ -261,7 +265,7 @@ async def screen(
         )
 
     caller = _Caller(actor.sub, person, _people(actor, evidence), access)
-    return await _held_in_time(reg, ask, caller, save, bytes_left)
+    return await _held_in_time(reg, ask, caller, save, bytes_left, canonical_sha256(same))
 
 
 async def screen_replacement(
@@ -406,13 +410,30 @@ def _evidence(proof: dict) -> Evidence:
 
 
 async def _held_in_time(
-    reg: Registry, ask: _Ask, caller: _Caller, save: SaveBudget, bytes_left: _BytesLeft
+    reg: Registry,
+    ask: _Ask,
+    caller: _Caller,
+    save: SaveBudget,
+    bytes_left: _BytesLeft,
+    digest: str = "",
 ) -> dict | None:
     """``_hold`` within the time a lookup has. None when it finds nothing, fails or is late."""
     limit = SaveBudget()
     limit.deadline = min(limit.started + LOOKUP_SECONDS, save.deadline)
-    work = asyncio.get_running_loop().run_in_executor(
-        _executor, copy_context().run, _hold, *(reg, ask, caller, limit, bytes_left)
+    loop = asyncio.get_running_loop()
+    before: str | None = None
+    if digest:
+        # Read committed state on its own executor before queueing the area lookup.
+        first_read = loop.run_in_executor(
+            _first_look, copy_context().run, _stored_before, reg, digest, limit
+        )
+        try:
+            async with asyncio.timeout(min(LOOKUP_SECONDS / 4, limit.remaining())):
+                before = await first_read
+        except Exception as error:
+            logger.warning("An equal save is not looked for: %s", type(error).__name__)
+    work = loop.run_in_executor(
+        _executor, copy_context().run, _hold, *(reg, ask, caller, limit, bytes_left, digest, before)
     )
     work.add_done_callback(lambda done: None if done.cancelled() else done.exception())
     try:
@@ -439,25 +460,41 @@ async def _held_in_time(
 
 
 def _hold(
-    reg: Registry, ask: _Ask, caller: _Caller, limit: SaveBudget, bytes_left: _BytesLeft
+    reg: Registry,
+    ask: _Ask,
+    caller: _Caller,
+    limit: SaveBudget,
+    bytes_left: _BytesLeft,
+    digest: str,
+    before: str | None,
 ) -> dict | None:
     limit.check()  # its time may have passed while it waited for a thread
     access = caller.access
     with reg.work_reader() as reader:
         asked = ask(reader)
         if asked is None:
-            return None
-        digest, key, scope = canonical_sha256(asked.same), asked.key, asked.obj["scope"]
+            return _twin_reply(reader, digest, before, access)
+        digest = digest or canonical_sha256(asked.same)
+        key, scope = asked.key, asked.obj["scope"]
         waiting = _row(reader, "digest = ?", digest)
         _check_waiting_account(waiting, caller.account)
+        reply = None
         if waiting is not None and _usable(reader, waiting, caller, scope):
-            return _state(reader, waiting, access, bytes_left)
+            reply = _state(reader, waiting, access, bytes_left)
+        # The question may have been confirmed while we read it.
+        if twin := _twin_reply(reader, digest, before, access):
+            return twin
+        if reply is not None:
+            return reply
         area = area_authors.find(reader, asked.obj, asked.fields, caller.people, access, asked.old)
-        payload = area and _payload(reader, asked, area, caller.can_compare)
+        payload = _payload(reader, asked, area, caller.can_compare) if area else None
+        if payload is None and waiting is None:
+            return _twin_reply(reader, digest, before, access)
     if payload is None:
         if waiting is not None:
             with reg.db.save_limits(limit), reg.db.transaction():
                 _delete(reg, waiting["id"])
+                return _twin_reply(reg, digest, before, access)
         return None
     challenge: dict[str, Any] = {
         "id": PREFIX + uuid.uuid4().hex,
@@ -491,6 +528,8 @@ def _hold(
             # answered since, and another call may have stored one.
             now = _row(reg, "digest = ?", digest, lock=True)
             _check_waiting_account(now, caller.account)
+            if twin := _twin_reply(reg, digest, before, access):
+                return twin
             if now is not None and _usable(reg, now, caller, scope):
                 break
             # So is the new one: what it was built from may have changed since the lookup.
@@ -509,9 +548,8 @@ def _hold(
             )
             if stored:
                 break  # else another call stored one just now: look at that one
-        # A twin that was confirmed during the lookup took the write key as it deleted its
-        # question, and this insert waited for that. The save then finds its record.
-        saved = bool(stored and key) and reg.write_key_taken(key)
+        # The insert can wait for a confirmation that deletes the existing question.
+        saved = bool(stored) and _twin_saved(reg, digest, before, key)
         if saved:
             _delete(reg, challenge["id"])
         if stored and network and session:
@@ -520,14 +558,80 @@ def _hold(
             network.send(sender, {"to": session["id"], "body": body})
     if stored and network and session:
         network.notifier.notify(session["id"])  # ``send`` did so before the commit
-    if stored:
-        return None if saved else reply
+    if stored and not saved:
+        return reply
     # The same save, sent twice at once: both get the one question.
     with reg.work_reader() as reader:
+        if saved:
+            return _twin_reply(reader, digest, before, access)
         first = _row(reader, "digest = ?", digest)
-        if first is None or not _usable(reader, first, caller, scope):
+        reply = (
+            _state(reader, first, access, bytes_left)
+            if first is not None and _usable(reader, first, caller, scope)
+            else None
+        )
+        if twin := _twin_reply(reader, digest, before, access):
+            return twin
+        if reply is None:
             raise _Changed()  # as any unconfirmed question: the save must be sent again
-        return _state(reader, first, access, bytes_left)
+        return reply
+
+
+def _stored_before(reg: Registry, digest: str, limit: SaveBudget) -> str:
+    """The last equal confirmation visible to the first read."""
+    limit.check()
+    with reg.work_reader() as reader:
+        return _saved_as(reader, digest)
+
+
+def _saved_key(digest: str, after: str | None = None) -> str:
+    return canonical_sha256(
+        {"held_save": digest} if after is None else {"held_save": digest, "after": after}
+    )
+
+
+def _saved_as(reg: Registry, digest: str, after: str | None = None) -> str:
+    rows = reg.db.execute(
+        "SELECT object_id FROM registry_write_keys WHERE key_sha256 = ?",
+        (_saved_key(digest, after),),
+    )
+    return rows[0][0] if rows else ""
+
+
+def _keep_saved(reg: Registry, digest: str, object_id: str) -> None:
+    """Record the latest confirmation and link its predecessor to it."""
+    previous = _saved_as(reg, digest)
+    for key in (_saved_key(digest), _saved_key(digest, previous)):
+        reg.db.execute(
+            "INSERT INTO registry_write_keys (key_sha256, object_id, created_at) "
+            "VALUES (?, ?, ?) ON CONFLICT (key_sha256) DO UPDATE SET "
+            "object_id = excluded.object_id, created_at = excluded.created_at",
+            (key, object_id, _now()),
+        )
+
+
+def _twin(reg: Registry, digest: str, before: str | None) -> str:
+    return "" if before is None else _saved_as(reg, digest, before)
+
+
+def _twin_saved(reg: Registry, digest: str, before: str | None, key: str) -> bool:
+    return bool(_twin(reg, digest, before)) or bool(key) and reg.write_key_taken(key)
+
+
+def _twin_reply(
+    reg: Registry, digest: str, before: str | None, access: AccessContext
+) -> dict | None:
+    twin = _twin(reg, digest, before)
+    if not twin:
+        return None
+    obj = reg.get_visible(twin, access)
+    return {
+        "object": obj,
+        "conflict_check": obj["conflict_check"],
+        "conflicts": [],
+        "judgments": [],
+        "existing": True,
+    }
 
 
 def _usable(reg: Registry, row: dict, caller: _Caller, scope: str) -> bool:
@@ -1216,6 +1320,7 @@ async def _save(
         with reg._object_locks({new["id"], *now["payload"]["decisions"]}):
             current = _require_unchanged(reg, now, changes, access)
             _delete(reg, row["id"])
+            _keep_saved(reg, row["digest"], new["id"])
             if current:
                 _apply(reg, new, row, current, person, access, owner)
         return reg.get(new["id"])
