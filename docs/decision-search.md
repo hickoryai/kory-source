@@ -118,9 +118,10 @@ agent network never makes them wait. They are not counted against the heavy-call
 slots that questions and context reads share.
 
 A server keeps up to seven of these connections open between searches
-(`SEARCH_READER_POOL_SIZE`): three searches at once and their four [side reads](#side-reads).
-Other pooled reads keep up to four of their own (`READER_POOL_SIZE`) and never take the
-place of a search's. A search that finds none open has to connect first. On a remote database
+(`SEARCH_READER_POOL_SIZE`): enough for three searches at once and their four
+[side reads](#side-reads). Ranked searches and reads by id share these seven. Pooled reads
+without a search deadline keep up to four of their own (`READER_POOL_SIZE`) and never take
+the place of one of the seven. A read that finds none open has to connect first. On a remote database
 each one took about 80 ms at the median, and one in ten took half a second. So a server
 can hold eleven idle read connections in all.
 
