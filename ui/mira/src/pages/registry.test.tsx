@@ -711,19 +711,20 @@ it.each([
 })
 
 it.each([
-  { name: "a new row comes before a complete copy", skip: 0, insert: true, removeTail: true, append: false, next: [1000, ...range(0, 99)] },
-  { name: "the count points to a complete copy after a new row", skip: 0, insert: true, removeTail: true, append: true, next: [1000, ...range(0, 99)] },
-  { name: "a complete copy follows directly", skip: 0, insert: false, removeTail: true, append: true, next: range(0, 100) },
-  { name: "the count points to an incomplete copy", skip: 1, insert: true, removeTail: false, append: false, next: [1000, ...range(1, 100)] },
-])("Next keeps the surviving edge when $name", async ({ skip, insert, removeTail, append, next }) => {
+  { name: "a new row comes before a complete copy", removed: 97, skip: 0, insert: true, removeTail: true, append: false, next: [1000, ...range(0, 99)] },
+  { name: "the count points to a complete copy after a new row", removed: 97, skip: 0, insert: true, removeTail: true, append: true, next: [1000, ...range(0, 99)] },
+  { name: "a complete copy follows directly", removed: 97, skip: 0, insert: false, removeTail: true, append: true, next: range(0, 100) },
+  { name: "the count points to an incomplete copy", removed: 97, skip: 1, insert: true, removeTail: false, append: false, next: [1000, ...range(1, 100)] },
+  { name: "only the exact-path edge survives", removed: 99, skip: 0, insert: true, removeTail: false, append: false, next: [1000, ...range(0, 99)] },
+])("Next keeps the surviving edge when $name", async ({ removed, skip, insert, removeTail, append, next }) => {
   const list = range(0, 150).map(indexed)
   const anchors = serve(list)
   await openAt(0, 150)
   const copies = list.slice(skip, 100).map((row) => ({ ...row, path: `copy/${row.path}` }))
-  list.splice(0, 97)
+  list.splice(0, removed)
   if (removeTail) list.pop()
   const added = insert ? [indexed(1000), ...copies] : copies
-  list.splice(3, 0, ...added)
+  list.splice(100 - removed, 0, ...added)
   if (append) list.push(indexed(1001))
   anchors.mockClear()
   await turn("Next")

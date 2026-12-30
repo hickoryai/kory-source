@@ -92,9 +92,9 @@ function locate(seen: Name[], rows: Name[], expected: number): Match | null {
   if (!found || found.tied || found.index !== last || rows[found.at].path === seen[last].path) return found
 
   // A later key-only match can obscure the original edge, even within one run.
-  // Require an ordered match at the earlier stored paths before choosing it.
+  // An exact stored path can identify a lone survivor in that comparison.
   const earlier = match(seen, rows, -1, 0, found.at, -1, true)
-  return earlier?.sure ? { ...earlier, beforeGap: true } : found
+  return earlier ? { ...earlier, sure: true, beforeGap: true } : found
 }
 
 function locateByKey(seen: Name[], rows: Name[], expected: number): Match | null {
