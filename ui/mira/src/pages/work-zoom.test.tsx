@@ -1,10 +1,10 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, renderHook, screen, within } from "@testing-library/react"
 import { MemoryRouter, useLocation, useNavigate } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { makePose } from "@/components/plan-zoom/layout"
 import { itemPath } from "@/components/plan-zoom/model"
-import { planGraphApi, type PlanGraph, type PlanTicket } from "@/lib/api/plan-graph"
+import { planGraphApi, usePlanGraph, type PlanGraph, type PlanTicket } from "@/lib/api/plan-graph"
 import { processMapApi } from "@/lib/api/process-map"
 import { registryApi, type WorkView } from "@/lib/api/registry"
 
@@ -123,6 +123,14 @@ afterEach(() => {
 })
 
 describe("the Work page", () => {
+  it("reads the default window when none is named, with no retry under way", async () => {
+    vi.spyOn(planGraphApi, "graph").mockResolvedValue(DATA)
+    const { result } = renderHook(() => usePlanGraph())
+    expect([result.current.retrying, result.current.error]).toEqual([false, null])
+    await act(async () => {})
+    expect(result.current.data).toBe(DATA)
+  })
+
   it("opens on the list, and the switch keeps the zoom view in the address", async () => {
     vi.spyOn(processMapApi, "list").mockResolvedValue([])
     vi.spyOn(registryApi, "workCounts").mockResolvedValue({ by_status: {}, teams: [], owners: [], repos: [], to_place: 0 } as never)
@@ -175,6 +183,68 @@ describe("the Work page", () => {
     fireEvent.click(screen.getByRole("button", { name: "90 Days" }))
     expect(await screen.findByRole("application")).toBeTruthy()
     expect(graph).toHaveBeenLastCalledWith("90")
+  })
+
+  const VIEWS = [["/work?show=zoom", WorkPage], ["/map?show=zoom", MapPage]] as const
+
+  it.each(VIEWS)("reads the same window again on Retry after the first read of %s fails", async (url, Page) => {
+    localStorage.setItem("kory-plan-window", "365")
+    const graph = vi.spyOn(planGraphApi, "graph").mockRejectedValueOnce(new Error("graph down")).mockResolvedValue({ ...DATA, window: "365" })
+    render(<MemoryRouter initialEntries={[url]}><Page /></MemoryRouter>)
+    expect((await screen.findByRole("alert")).textContent).toContain("graph down")
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }))
+    expect(await screen.findByRole("application")).toBeTruthy()
+    expect(screen.queryByRole("alert")).toBeNull()
+    expect(graph.mock.calls).toEqual([["365"], ["365"]])
+  })
+
+  it.each(VIEWS)("retries a new window that failed to load on %s, keeping the old data meanwhile", async (url, Page) => {
+    const graph = vi.spyOn(planGraphApi, "graph").mockResolvedValueOnce(DATA).mockRejectedValueOnce(new Error("graph down"))
+      .mockRejectedValueOnce(new Error("still down")).mockResolvedValue({ ...DATA, window: "all" })
+    render(<MemoryRouter initialEntries={[url]}><Page /></MemoryRouter>)
+    await screen.findByRole("application")
+    fireEvent.click(screen.getByRole("button", { name: "All Time" }))
+    expect((await screen.findByRole("alert")).textContent).toContain("graph down")
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }))
+    expect(await screen.findByText(/still down/)).toBeTruthy()
+    expect(screen.getByText("from the last 90 days")).toBeTruthy()
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }))
+    expect(await screen.findByText("from all time")).toBeTruthy()
+    expect(screen.queryByRole("alert")).toBeNull()
+    expect(graph.mock.calls.map(([w]) => w)).toEqual(["90", "all", "all", "all"])
+  })
+
+  it.each([
+    ["/work?show=zoom", WorkPage, false], ["/map?show=zoom", MapPage, false],
+    ["/work?show=zoom", WorkPage, true], ["/map?show=zoom", MapPage, true],
+  ])("keeps focus on Retry while %s reads again, then hands it to the chosen window", async (url, Page, stale) => {
+    let settle!: { resolve: (g: PlanGraph) => void; reject: (e: Error) => void }
+    const held = () => new Promise<PlanGraph>((resolve, reject) => { settle = { resolve, reject } })
+    const graph = vi.spyOn(planGraphApi, "graph")
+    if (stale) graph.mockResolvedValueOnce(DATA)
+    graph.mockRejectedValueOnce(new Error("graph down")).mockImplementation(held)
+    render(<MemoryRouter initialEntries={[url]}><Page /></MemoryRouter>)
+    if (stale) {
+      await screen.findByRole("application")
+      fireEvent.click(screen.getByRole("button", { name: "All Time" }))
+    }
+    const retry = await screen.findByRole("button", { name: "Retry" })
+    retry.focus()
+    fireEvent.click(retry)
+    expect(document.activeElement).toBe(retry)
+    expect(retry.textContent).toBe("Retrying…")
+    expect(retry.getAttribute("aria-disabled")).toBe("true")
+    const reads = graph.mock.calls.length
+    fireEvent.click(retry)
+    expect(graph).toHaveBeenCalledTimes(reads)
+    await act(async () => settle.reject(new Error("still down")))
+    expect(screen.getByRole("alert").textContent).toContain("still down")
+    expect(document.activeElement).toBe(retry)
+    expect(retry.textContent).toBe("Retry")
+    fireEvent.click(retry)
+    await act(async () => settle.resolve({ ...DATA, window: stale ? "all" : "90" }))
+    expect(screen.queryByRole("alert")).toBeNull()
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: stale ? "All Time" : "90 Days" }))
   })
 
   it("adds no history entry when the view on screen is picked again", async () => {

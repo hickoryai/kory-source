@@ -1,3 +1,5 @@
+import { useState } from "react"
+
 import { useAsync } from "@/lib/hooks"
 
 import { fetchJson } from "./http"
@@ -74,7 +76,21 @@ export const planGraphApi = {
   graph: (window = "90") => fetchJson<PlanGraph>(`/api/registry/plan/graph?window=${encodeURIComponent(window)}`),
 }
 
-/** The one place the planning views read their data. */
+/**
+ * The one place the planning views read their data. `retry` reads the same window again.
+ * The failure it answers stays in `error` while it runs, so its button stays on screen.
+ */
 export function usePlanGraph(window?: string) {
-  return useAsync(() => planGraphApi.graph(window), [window])
+  const [attempt, setAttempt] = useState(0)
+  const read = useAsync(() => planGraphApi.graph(window), [window, attempt])
+  const [failed, setFailed] = useState<{ window?: string; error: string } | null>(null)
+  // Forget it for another window, so that coming back does not show it again.
+  if (failed && failed.window !== window) setFailed(null)
+  const retrying = read.loading && failed !== null && failed.window === window
+  const retry = () => {
+    if (read.error === null) return
+    setFailed({ window, error: read.error })
+    setAttempt((n) => n + 1)
+  }
+  return { ...read, error: retrying ? failed.error : read.error, retrying, retry }
 }

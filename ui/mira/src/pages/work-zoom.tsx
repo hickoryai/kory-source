@@ -6,12 +6,12 @@ import { TimeWindow, usePlanWindow } from "@/components/plan-zoom/time-window"
 import { Skeleton } from "@/components/ui/skeleton"
 import { usePlanGraph } from "@/lib/api/plan-graph"
 
-import { TicketPage } from "./processes-zoom"
+import { ReadError, TicketPage } from "./processes-zoom"
 import { workGraph } from "./work-model"
 
 export function WorkZoom() {
   const [chosen, choose] = usePlanWindow()
-  const { data, loading, error } = usePlanGraph(chosen)
+  const { data, loading, error, retrying, retry } = usePlanGraph(chosen)
   const graph = useMemo(() => (data ? workGraph(data) : null), [data])
   const navigate = useNavigate()
   const toProcesses = useCallback(() => navigate("/map?show=zoom"), [navigate])
@@ -20,7 +20,7 @@ export function WorkZoom() {
       <TimeWindow value={chosen} onChange={choose} shown={data?.window} />
       {data && graph ? (
         <>
-          {error && <p className="text-sm text-destructive" role="alert">Could not load that time window. {error}</p>}
+          {error && <ReadError retrying={retrying} onRetry={retry}>Could not load that time window. {error}</ReadError>}
           <PlanZoom
             graph={graph}
             label="Zoomable view of the work by state"
@@ -28,10 +28,10 @@ export function WorkZoom() {
             renderItem={(item) => <TicketPage item={item} graph={graph} data={data} />}
           />
         </>
-      ) : loading ? (
+      ) : loading && !retrying ? (
         <Skeleton className="h-[520px] w-full" />
       ) : (
-        <p className="text-sm text-destructive" role="alert">Could not load the work. {error}</p>
+        <ReadError retrying={retrying} onRetry={retry}>Could not load the work. {error}</ReadError>
       )}
     </div>
   )
