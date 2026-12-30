@@ -225,8 +225,11 @@ export class Painter {
       } else if (flag && loud) {
         // No room for a header: the mark alone, so the flag never rests on color. Never muted.
         g.globalAlpha = alpha
-        const mx = x + (w - this.measure(flag.mark, size, 600)) / 2
-        this.text(flag.mark, mx, y + Math.max(0, (hd - size) / 2), size, loud === 3 ? this.palette.panel : this.palette.idle, 600)
+        // Shrunk with a box smaller than the text, so it never reaches a neighbor.
+        const wash = Math.min(h, Math.max(8, hd))
+        const mw = this.measure(flag.mark, size, 600)
+        const k = Math.min(1, wash / size, w / mw)
+        this.text(flag.mark, x + (w - mw * k) / 2, y + (wash - size * k) / 2, size * k, loud === 3 ? this.palette.panel : this.palette.idle, 600)
         g.globalAlpha = alpha * (p.node.quiet ? 0.6 : 1)
       }
       for (const band of ["why", "where", "how"] as const) {

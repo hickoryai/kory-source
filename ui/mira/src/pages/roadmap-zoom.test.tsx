@@ -146,9 +146,11 @@ describe("the Idle signal", () => {
     ["narrow", 20 / 1200, 1],
     ["narrow and short", 20 / 1200, 0.05],
     ["wide and short", 1, 0.05],
+    ["smaller than the mark", 0.006, 0.006],
   ])("draws the bare mark on a flagged box that is %s", (_, sx, sy) => {
-    const drawn: [string, number, number, string][] = []
-    const state: Record<string, unknown> = { fillText: (s: string, x: number, y: number) => drawn.push([s, x, y, state.fillStyle as string]), measureText: (s: string) => ({ width: s.length * 6 }) }
+    const drawn: [string, number, number, string, number][] = []
+    const px = () => Number(/([\d.]+)px/.exec(state.font as string)![1])
+    const state: Record<string, unknown> = { fillText: (s: string, x: number, y: number) => drawn.push([s, x, y, state.fillStyle as string, px()]), measureText: (s: string) => ({ width: s.length * px() * 0.6 }) }
     const g = new Proxy(state, { get: (target, key: string) => target[key] ?? (() => {}) }) as unknown as CanvasRenderingContext2D
     const painter = new Painter(g)
     painter.palette = { ...readPalette(document.body), idle: "red", panel: "white" }
@@ -158,10 +160,12 @@ describe("the Idle signal", () => {
     const marks = drawn.filter(([s]) => s === "!")
     expect(marks).toHaveLength(3)
     flagged.forEach((p, i) => {
-      const [, x, y, color] = marks[i]!
-      expect(x).toBeGreaterThanOrEqual(p.x * sx)
-      expect(x + 6).toBeLessThanOrEqual((p.x + p.w) * sx)
-      expect(y).toBeGreaterThanOrEqual(p.y * sy)
+      const [, x, y, color, size] = marks[i]!
+      // Inside the header wash on all four sides.
+      expect(x).toBeGreaterThanOrEqual(p.x * sx - 1e-6)
+      expect(x + size * 0.6).toBeLessThanOrEqual((p.x + p.w) * sx + 1e-6)
+      expect(y).toBeGreaterThanOrEqual(p.y * sy - 1e-6)
+      expect(y + size).toBeLessThanOrEqual(p.y * sy + Math.min(p.h * sy, Math.max(8, p.B.hd * sy)) + 1e-6)
       // On the solid header the mark takes the panel's color.
       expect(color).toBe(p.node.flag!.strength === 3 ? "white" : "red")
     })
