@@ -322,6 +322,31 @@ def test_item_state_is_the_roadmaps_own(reg):
     assert by_key(read(reg)["tickets"])["LIB-3"]["items"] == ["library/dl-holds"]
 
 
+@pytest.mark.parametrize(
+    ("status", "idle"),
+    [
+        ("Done", True),
+        ("Canceled", True),
+        ("Todo", False),
+        ("Backlog", False),
+        ("In Progress", False),
+    ],
+)
+def test_an_item_is_idle_when_its_linked_tickets_are_all_finished(reg, status, idle):
+    world(reg)
+    reg.db.execute("UPDATE registry_work SET status_name = ? WHERE id = 'lib-3'", [status])
+    [library] = [r for r in read(reg)["roadmaps"] if r["key"] == "library"]
+    items = by_key(library["items"])
+    held = items["library/dl-holds"]  # LIB-3's item
+    assert held.get("idle", False) is idle
+    assert "unlinked" not in held
+    view = roadmap_read.View(reg.db, "library", NOW[0])
+    for key, row in items.items():
+        z = view.rm.state(key.split("/")[1])
+        assert (row.get("idle", False), row.get("unlinked", False)) == (z.idle, not z.linked)
+    assert any(row.get("unlinked") and "idle" not in row for row in items.values())
+
+
 def pull(reg, number, state, *works, deployed=0):
     reg.db.execute(
         "INSERT INTO roadmap_pull_requests (repo, pr_number, url, state, deployed_at, confirmed, "

@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@t
 import { MemoryRouter } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+import { Painter, readPalette } from "@/components/plan-zoom/draw"
 import { makePose } from "@/components/plan-zoom/layout"
 import { planGraphApi, type PlanGraph, type PlanTicket } from "@/lib/api/plan-graph"
 import { roadmapApi } from "@/lib/api/roadmap"
@@ -69,6 +70,58 @@ const FULL: PlanGraph = {
 
 const build = (over: Partial<Parameters<typeof roadmapGraph>[1]> = {}, data = DATA) =>
   roadmapGraph(data, { roadmap: "lib", milestones: [], ...over })
+
+describe("the Idle signal", () => {
+  const [chosen] = DATA.roadmaps
+  const rows = [
+    item("far", "desk", { idle: true, date: "2031-09-01" }),
+    item("soon", "desk", { idle: true, date: "2031-05-20" }),
+    item("past", "desk", { idle: true, date: "2031-04-01", word: "Late", late_days: 19 }),
+    item("none", "desk", { unlinked: true }),
+    item("busy", "desk"),
+  ]
+  const made = () => build({}, { ...DATA, tickets: [ticket("LB-8", { items: ["lib/past"] })], roadmaps: [{ ...chosen!, items: rows }] })
+
+  it("marks an idle item louder as its date nears, and loudest after it", () => {
+    const { graph } = made()
+    const flag = (k: string) => graph.nodes.get(`m:lib/${k}`)!.flag
+    expect(["far", "soon", "past"].map((k) => [flag(k)!.word, flag(k)!.strength])).toEqual([["Idle", 1], ["Idle", 2], ["Idle", 3]])
+    expect(graph.nodes.get("m:lib/past")!.status!.word).toBe("Late")
+    expect(flag("busy")).toBeUndefined()
+  })
+
+  it("says an item with nothing linked is not linked yet, not idle", () => {
+    const { graph } = made()
+    const none = graph.nodes.get("m:lib/none")!
+    expect([none.flag!.word, none.flag!.tone, none.emptyNote]).toEqual(["Not linked yet", "mute", "Not linked yet"])
+    expect(graph.nodes.get("m:lib/busy")!.emptyNote).toBe("No ticket to show")
+  })
+
+  it("counts an initiative's idle items, through those below it, and names them in the legend", () => {
+    const { graph, detail } = made()
+    expect(graph.nodes.get("i:desk")!.flag!.word).toBe("3 Idle")
+    expect(graph.nodes.get("i:lending")!.flag!.word).toBe("3 Idle")
+    expect(graph.flags!.map((f) => f.word)).toEqual(["Idle: linked work, none open", "Idle, due within 30 days", "Idle, past its date", "Not linked yet"])
+    const words = detail.roadmaps[0]!.items.map((i) => i.word)
+    expect(words).toEqual(["! Idle · To come", "! Idle · To come", "! Idle · Late", "To come", "To come"])
+    expect(build().graph.flags).toEqual([])
+  })
+
+  it("draws the word on the box, beside the status", () => {
+    const { graph } = made()
+    const drawn: string[] = []
+    const g = new Proxy({ fillText: (s: string) => drawn.push(s), measureText: (s: string) => ({ width: s.length * 6 }) } as Record<string, unknown>, {
+      get: (target, key: string) => target[key] ?? (() => {}),
+      set: () => true,
+    }) as unknown as CanvasRenderingContext2D
+    const painter = new Painter(g)
+    painter.palette = readPalette(document.body)
+    const pose = makePose(graph, "i:desk", 1200, 640, false, painter.measure)
+    painter.panels(pose, 1, (x, y) => [x, y], 1200, 640)
+    expect(drawn.filter((s) => s === "! Idle")).toHaveLength(3)
+    expect(drawn).toContain("◆ Late")
+  })
+})
 
 describe("the roadmap zoom graph", () => {
   it("goes company initiative, initiative, item, epic, with the server's words", () => {

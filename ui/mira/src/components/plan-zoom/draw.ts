@@ -3,7 +3,7 @@ import { HEALTH, many, STATE_MARK, STATE_ORDER } from "./model"
 import { clamp, type Box, type Chip, type Link, type Pose } from "./layout"
 import { BANDS, type ZoomState } from "./types"
 
-export const COLORS = ["ink", "prose", "mute", "line", "panel", "raise", "done", "review", "doing", "todo", "stall", "late", "age0", "age1", "age2", "age3"] as const
+export const COLORS = ["ink", "prose", "mute", "line", "panel", "raise", "done", "review", "doing", "todo", "stall", "late", "idle", "age0", "age1", "age2", "age3"] as const
 export type Palette = Record<(typeof COLORS)[number], string>
 
 export const readPalette = (el: Element): Palette => {
@@ -12,6 +12,10 @@ export const readPalette = (el: Element): Palette => {
 }
 
 const STATE_COLOR: Record<ZoomState, keyof Palette> = { progress: "doing", review: "review", todo: "todo", done: "done", canceled: "todo" }
+/** How strong a flagged box is drawn, by its strength. */
+const IDLE_EDGE = { 1: 1.5, 2: 2.5, 3: 3.5 }
+const IDLE_WASH = { 1: 0.1, 2: 0.22, 3: 1 }
+
 const font = (size: number, weight = 400) => `${weight} ${size}px "Inter Variable", system-ui, sans-serif`
 
 export class Painter {
@@ -165,6 +169,22 @@ export class Painter {
       if (p.node.loose || p.health === "empty") g.setLineDash([3, 3])
       g.stroke()
       g.setLineDash([])
+      const flag = p.node.flag?.tone === "idle" ? p.node.flag : undefined
+      const loud = flag?.strength
+      if (loud) {
+        // At full strength on a muted panel too: the signal is not muted with it.
+        g.globalAlpha = alpha * IDLE_WASH[loud]
+        g.fillStyle = this.palette.idle
+        this.rect(x, y, w, Math.min(h, Math.max(3, p.B.hd * sy)), Math.min(8, w * 0.08))
+        g.fill()
+        g.globalAlpha = alpha
+        g.lineWidth = IDLE_EDGE[loud]
+        g.strokeStyle = this.palette.idle
+        this.rect(x, y, w, h, Math.min(8, w * 0.08))
+        g.stroke()
+        g.lineWidth = 1
+        g.globalAlpha = alpha * (p.node.quiet ? 0.6 : 1)
+      }
       g.fillStyle = this.palette.line
       let cy = y + p.B.hd * sy
       for (const [k] of BANDS) {
@@ -178,9 +198,19 @@ export class Painter {
         const tag = p.node.loose
           ? w > 200 ? many(p.items.length, "ticket") : p.items.length.toLocaleString("en-US")
           : w > 200 ? `${health.mark} ${health.word}` : health.mark
+        // The flag keeps its word longer than the status does.
+        const extra = flag ? (w > 120 ? `${flag.mark} ${flag.word}` : loud ? flag.mark : `${flag.mark}${flag.word.split(" ")[0]}`) : ""
         const tw = this.measure(tag, size - 1, 600)
-        this.text(this.cut(p.node.title, w - tw - 16, size, 600), x + 5, y + (hd - size) / 2, size, p.node.quiet ? this.palette.mute : this.palette.ink, 600)
-        this.text(tag, x + w - tw - 5, y + (hd - size) / 2 + 0.5, size - 1, this.palette[(p.node.loose ? "prose" : health.tone) as keyof Palette], 600)
+        const fw = extra ? this.measure(extra, size - 1, 600) + 6 : 0
+        // The loudest header is solid, so its words take the panel's color.
+        const solid = loud === 3
+        if (solid) g.globalAlpha = alpha
+        const title = solid ? this.palette.panel : p.node.quiet ? this.palette.mute : this.palette.ink
+        this.text(this.cut(p.node.title, w - tw - fw - 16, size, 600), x + 5, y + (hd - size) / 2, size, title, 600)
+        const tone = this.palette[(p.node.loose ? "prose" : health.tone) as keyof Palette]
+        this.text(tag, x + w - tw - 5, y + (hd - size) / 2 + 0.5, size - 1, solid ? this.palette.panel : tone, 600)
+        if (extra) this.text(extra, x + w - tw - fw - 5, y + (hd - size) / 2 + 0.5, size - 1, solid ? this.palette.panel : this.palette.idle, 600)
+        g.globalAlpha = alpha * (p.node.quiet ? 0.6 : 1)
       }
       for (const band of ["why", "where", "how"] as const) {
         const v = p.bands[band]

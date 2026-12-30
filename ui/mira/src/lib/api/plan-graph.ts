@@ -49,6 +49,10 @@ export interface PlanRoadmap {
     state: string
     word: string
     late_days?: number
+    /** Work is linked, none of it is open and it is not shipped. */
+    idle?: boolean
+    /** No work is linked to it yet. */
+    unlinked?: boolean
     date: string
     milestone?: string
     jobs?: string[]
