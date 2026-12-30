@@ -814,10 +814,12 @@ it.each([
   { name: "other symbols keep their stored paths", grouped: false, siblings: 2, adjacentRenames: false, change: "rename-edge", last: 1000 },
   { name: "a distant displayed row also renames", grouped: false, siblings: 2, adjacentRenames: false, change: "rename-distant", last: 1000 },
   { name: "an off-page copy also renames", grouped: false, siblings: 2, adjacentRenames: false, change: "rename-off-page", last: 1000 },
+  { name: "an off-page copy in displayed order at another path also moves", grouped: false, siblings: 2, adjacentRenames: false, change: "rename-ordered-copy", last: 1000 },
   { name: "all immediate neighbors are renamed", grouped: true, siblings: 2, adjacentRenames: true, change: "rename", last: 1000 },
   { name: "a renamed copy precedes the surviving group", grouped: true, siblings: 2, adjacentRenames: false, change: "insert", last: 1001 },
   { name: "a copy replaces the edge and its siblings stay put", grouped: true, siblings: 2, adjacentRenames: false, change: "replace", last: 1001 },
   { name: "new rows interrupt other symbols", grouped: false, siblings: 2, adjacentRenames: false, change: "replace", last: 1001 },
+  { name: "new rows follow a neighbor that was renamed earlier", grouped: false, siblings: 2, adjacentRenames: false, change: "replace-after-rename", last: 1001 },
 ])("Previous keeps the right boundary when $name between reads", async ({ grouped, siblings, adjacentRenames, change, last }) => {
   const list = range(0, 250).map(indexed)
   const edge = list[200]
@@ -833,11 +835,11 @@ it.each([
       const renamed = list.slice(first, end).map((row) => ({ ...row, path: "src/renamed.py" }))
       if (change === "insert") list.splice(first, 0, ...renamed, indexed(1001))
       else if (change === "rename-edge") list[first] = renamed[0]
-      else if (change === "rename-distant" || change === "rename-off-page") {
+      else if (change === "rename-distant" || change === "rename-off-page" || change === "rename-ordered-copy") {
         list[first] = renamed[0]
         const other = change === "rename-distant" ? 210 : list.length - 1
         list[other] = { ...list[other], path: "src/other-rename.py" }
-      } else if (change === "replace") {
+      } else if (change === "replace" || change === "replace-after-rename") {
         list[first] = renamed[0]
         list[end] = indexed(1001)
       } else list.splice(first, renamed.length, ...renamed)
@@ -857,10 +859,39 @@ it.each([
   const adjacent = indexed(1000)
   list.splice(140, 0, ...copies, adjacentRenames ? { ...edge, objects: adjacent.objects } : adjacent)
   if (change === "rename-off-page") list.push(list[list.length - 1])
+  // The displayed record is gone, and a copy of it in the edge's file follows the page.
+  if (change === "rename-ordered-copy") list.push({ ...list.pop()!, path: edge.path })
+  if (change === "replace-after-rename") list[192] = { ...list[192], path: "src/renamed-earlier.py" }
   anchors.mockClear()
   renameOnFollowUp = true
   await turn("Previous")
   expect(shown().at(-1)).toBe(last)
+  expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
+})
+
+it("Previous keeps a surviving path as context when another path of the same record is gone", async () => {
+  const list = [...range(0, 204).map(indexed), { ...indexed(203), path: "src/203-other.py" }]
+  const anchors = serve(list)
+  await openAt(200, 205)
+  const [edge, near, far, , survivor] = list.slice(200)
+  list.splice(203, 1)
+  const copies = [edge, near, far, indexed(203), survivor].map((row) => ({ ...row, path: `copy/${row.path}` }))
+  list.splice(200, 0, ...copies, indexed(1000))
+  list.splice(0, 20)
+  const boundary = 186
+  expect(list[boundary]).toBe(edge)
+  anchors.mockClear()
+  anchors.mockImplementation(async (limit, offset) => {
+    if (anchors.mock.calls.length === 2) {
+      // Lookalikes and a new record take the saved places, and the renamed edge moves behind them.
+      const renamed = { ...edge, path: "src/renamed.py" }
+      list.splice(boundary, 1, renamed, near, far, indexed(1001), renamed)
+    }
+    return { items: list.slice(offset, offset + limit), total: list.length }
+  })
+  await turn("Previous")
+  expect(anchors.mock.calls.length).toBeGreaterThan(1)
+  expect(shown().at(-1)).toBe(1001)
   expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
 })
 
