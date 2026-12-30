@@ -501,6 +501,7 @@ def _approved(
         "verdict": "changed-with-approval",
         "approval": "human",
         "human_clause": clause,
+        "open_part": "",
     }
 
 
@@ -934,6 +935,38 @@ async def test_t7_clearing_one_leaves_the_others_in_force(
             "did not judge",
         ),
         (_record(), [_approved(clause="Exports keep a different order")], None, "own words"),
+        (
+            _record(),
+            [{**_approved(), "open_part": "Whether imports keep the order too."}],
+            None,
+            "Still open: Whether imports keep the order too. This finding",
+        ),
+        (
+            _record(),
+            [
+                _approved(),
+                {
+                    "decision_id": DECISION,
+                    "verdict": "insufficient-evidence",
+                    "open_part": "Whether imports keep the order too.",
+                },
+            ],
+            None,
+            "Still open: Whether imports keep the order too. This finding",
+        ),
+        (
+            _record(),
+            [
+                {
+                    "decision_id": DECISION,
+                    "verdict": "insufficient-evidence",
+                    "open_part": "Whether imports keep the order too.",
+                },
+                _approved(),
+            ],
+            None,
+            "Still open: Whether imports keep the order too. This finding",
+        ),
         (_record(), [_approved()], f"{DECISION}", "reason"),
         (_record(), [_approved()], "the owner said so", "Cite the decision id"),
     ],
@@ -966,6 +999,227 @@ async def test_t8_a_bad_or_unjudged_citation_leaves_the_blocker(
     assert github.statuses == before
     assert why in github.replies[-1][1]
     assert "stays a Blocker" in github.replies[-1][1]
+    if text != "the owner said so":
+        assert rd.STILL_OPEN in github.replies[-1][1]
+
+
+# ── An earlier ruling settles a neighbouring case (HAI-16852) ──
+
+NEIGHBOUR = _record(
+    title="Reports keep the legacy column order",
+    summary="Reports keep the legacy column order.",
+    rationale="Readers load these files by column position.",
+)
+
+
+async def _cite_neighbour(
+    db: AppDatabase, row: dict[str, Any], finding: ReviewComment | None = None
+) -> tuple[Any, _GitHub, _Seat]:
+    store = AutoReviewStore(db)
+    github = _GitHub()
+    await _post(store, github, _result(finding or _finding()))
+    seat = _Seat([row])
+    await rd.handle_thread_reply(
+        store,
+        github,
+        _pr(),
+        100,
+        f"{DECISION} the same choice was made for reports.",
+        llm=seat,
+        registry=_Registry(NEIGHBOUR),
+    )
+    [stored] = store.dispositions_for_head(OWNER, REPO, NUMBER, HEAD)
+    return stored, github, seat
+
+
+@pytest.mark.parametrize(
+    "clause",
+    ["Reports keep the legacy column order", "Readers load these files by column position."],
+    ids=["choice", "reason"],
+)
+async def test_a_ruling_on_a_neighbouring_case_settles_the_finding(
+    db: AppDatabase, clause: str
+) -> None:
+    row, github, seat = await _cite_neighbour(db, _approved(clause=clause))
+    assert (row.status, row.decision_id) == (rd.STATUS_RESOLVED, DECISION)
+    assert github.replies[-1][1].startswith("Accepted")
+    # The judge is told the rule, and reads the reason next to the choice.
+    assert "the same choice for a neighbouring case" in seat.prompts[0]
+    assert "Readers load these files by column position." in seat.prompts[0]
+
+
+@pytest.mark.parametrize("nothing", ["", "None", "Nothing."])
+def test_a_judgment_that_says_nothing_is_open_is_accepted(nothing: str) -> None:
+    payload = {"registry": "ok", "rows": [{**_approved(), "open_part": nothing}]}
+    assert rd.verdict_refusal(payload, DECISION, STATEMENT) == ""
+
+
+@pytest.mark.parametrize("extra", [{}, {"open_part": None}, {"open_part": []}])
+def test_a_judgment_that_does_not_say_what_is_open_is_refused(extra: dict) -> None:
+    row = {key: value for key, value in _approved().items() if key != "open_part"}
+    payload = {"registry": "ok", "rows": [{**row, **extra}]}
+    assert "whether anything stays open" in rd.verdict_refusal(payload, DECISION, STATEMENT)
+
+
+def test_a_judgment_with_only_a_period_in_its_open_part_is_refused() -> None:
+    payload = {"registry": "ok", "rows": [{**_approved(), "open_part": "."}]}
+    assert "did not judge" in rd.verdict_refusal(payload, DECISION, STATEMENT)
+
+
+@pytest.mark.parametrize(
+    "part",
+    ["Contradicts a human decision", "**Contradicts a human decision**", "@someone", "FYI:"],
+)
+async def test_an_open_part_that_cleaning_removes_still_refuses(db: AppDatabase, part: str) -> None:
+    row, github, _seat = await _cite_neighbour(
+        db, {**_approved(clause="Reports keep the legacy column order"), "open_part": part}
+    )
+    assert row.status == rd.STATUS_NEEDS_OWNER
+    assert github.edits == {}
+    assert rd.STILL_OPEN in github.replies[-1][1]
+    assert "stays a Blocker" in github.replies[-1][1]
+
+
+async def test_a_neighbouring_ruling_still_needs_its_exact_quote(db: AppDatabase) -> None:
+    row, github, _seat = await _cite_neighbour(db, _approved(clause="Files keep their order"))
+    assert row.status == rd.STATUS_NEEDS_OWNER
+    assert "own words" in github.replies[-1][1]
+    assert "Still open: Owner must rule on the export column order." in github.replies[-1][1]
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("Choose the export order @someone\nfor reports.", "Choose the export order for reports."),
+        ("@someone", "the whole finding."),
+    ],
+)
+async def test_citation_refusal_cleans_the_fallback_title(
+    db: AppDatabase, title: str, expected: str
+) -> None:
+    row, github, _seat = await _cite_neighbour(
+        db, _approved(clause="Files keep their order"), _finding(title=title)
+    )
+    assert row.status == rd.STATUS_NEEDS_OWNER
+    reply = github.replies[-1][1]
+    assert f"Still open: {expected} This finding stays a Blocker." in reply
+    assert "@someone" not in reply
+    assert "\n" not in reply
+
+
+async def test_a_ruling_on_an_unrelated_choice_is_refused_naming_the_open_part(
+    db: AppDatabase,
+) -> None:
+    row, github, seat = await _cite_neighbour(
+        db,
+        {
+            "decision_id": DECISION,
+            "verdict": "insufficient-evidence",
+            "open_part": "HUMAN ATTENTION: @someone Who may download an export.",
+        },
+        _finding(title="Owner must rule on who may download an export"),
+    )
+    assert "a decision on a different choice settles nothing here" in seat.prompts[0]
+    assert row.status == rd.STATUS_NEEDS_OWNER
+    assert github.edits == {}
+    # The judge's sentence pings nobody and opens no line a gate would exempt.
+    assert "Still open: Who may download an export. This finding stays" in github.replies[-1][1]
+
+
+def _parsed(*, options: dict[str, bool] | None = None, **fields: Any) -> ReviewComment:
+    raw = {
+        "path": "app/export.py",
+        "line": 12,
+        "severity": "blocker",
+        "category": "uncovered-choice",
+        "title": "Choose the export order",
+        "body": "Choose the order that serves the stated goal and record it.",
+        "confidence": 0.9,
+        **fields,
+    }
+    response = LLMReviewResponse(comments=[LLMComment(**raw)])
+    [comment] = convert_to_review_comments(
+        response, valid_paths={"app/export.py"}, **(options or {})
+    )
+    return comment
+
+
+@pytest.fixture
+def _checks_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
+
+
+@pytest.mark.usefixtures("_checks_on")
+def test_a_finding_whose_only_reason_is_a_missing_decision_is_a_warning() -> None:
+    comment = _parsed(decision_missing=True)
+    assert (comment.severity, comment.decision_required) == (Severity.WARNING, False)
+    result = _result(comment)
+    [posted] = finish_review(result, DIFF).inline_comments
+    assert posted.severity == Severity.WARNING
+    assert rd.dispositions(result, HEAD) == []
+    assert not _gate_counts_it(format_comment_body(posted, "kory-source"))
+
+
+def test_with_the_checks_off_a_missing_decision_is_a_note(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "off")
+    comment = _parsed(decision_missing=True)
+    assert not comment.decision_required
+    assert comment.body.startswith("HUMAN ATTENTION: No decision covers this.")
+    [[note], _issues] = attention_as_notes([comment], [])
+    assert note.severity == Severity.NITPICK
+    # A reason of its own, or a pass that does not read the mark, keeps the severity.
+    assert _parsed(decision_missing=True, category="bug").severity == Severity.BLOCKER
+    kept = _parsed(decision_missing=True, options={"undecided_as_note": False})
+    assert kept.severity == Severity.BLOCKER
+
+
+@pytest.mark.parametrize("checks", ["on", "off"])
+@pytest.mark.parametrize("category", ["configuration", "performance", "other"])
+def test_the_missing_mark_requires_the_uncovered_choice_category(
+    monkeypatch: pytest.MonkeyPatch, checks: str, category: str
+) -> None:
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", checks)
+    comment = _parsed(decision_missing=True, category=category)
+    [[posted], _issues] = attention_as_notes([comment], [])
+    assert posted.severity == Severity.BLOCKER
+
+
+@pytest.mark.usefixtures("_checks_on")
+@pytest.mark.parametrize(
+    ("fields", "options"),
+    [
+        ({"decision_required": True}, {}),
+        ({"category": "security"}, {}),
+        ({"category": "bug"}, {}),
+        ({}, {"undecided_as_note": False}),
+        ({"decision_required": True}, {"undecided_as_note": False}),
+        ({}, {"decisions_block": True}),
+        ({"decision_required": True}, {"decisions_block": True}),
+    ],
+    ids=[
+        "both-marks",
+        "security-finding",
+        "defect",
+        "security-pass",
+        "security-pass-both-marks",
+        "repository-pass",
+        "repository-pass-both-marks",
+    ],
+)
+def test_the_missing_mark_never_weakens_another_reason(fields: dict, options: dict) -> None:
+    comment = _parsed(decision_missing=True, options=options, **fields)
+    assert comment.severity == Severity.BLOCKER
+    assert comment.decision_required is fields.get("decision_required", False)
+
+
+@pytest.mark.usefixtures("_checks_on")
+def test_a_change_against_a_ruling_still_blocks() -> None:
+    comment = _parsed(title="Goes against the ruling on export order", decision_required=True)
+    assert comment.decision_required and comment.severity == Severity.BLOCKER
+    [row] = required_comments(_review(_row("Changes the order.", DECISION)))
+    assert row.severity == Severity.BLOCKER and row.decision_id == DECISION
 
 
 @pytest.mark.parametrize(
@@ -1751,6 +2005,7 @@ def test_decision_row_confidence_is_the_reviewers_own() -> None:
     rows = submit["properties"]["rows"]
     assert rows["type"] == "array"
     assert rows["items"]["properties"]["confidence"]["maximum"] == 1.0
+    assert "open_part" in rows["items"]["required"]
 
 
 def test_the_reviewer_prompt_has_one_rule_for_decisions() -> None:
@@ -1769,6 +2024,45 @@ def test_the_reviewer_prompt_has_one_rule_for_decisions() -> None:
     ]
     assert "when a human must decide" not in props["agent_prompt"]["description"]
     assert "decision_required" not in props
+
+
+def test_a_missing_ruling_is_a_warning_in_every_reviewer_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mira.llm.prompts.review import _get_template_env
+    from mira.llm.tool_schemas import submit_review_tool
+
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "on")
+    template = _get_template_env().get_template("review.jinja2").render()
+    assert "set `decision_missing` to true" in template
+    assert "category `uncovered-choice`" in template
+    [blocks] = [line for line in template.splitlines() if "set `decision_required` to true" in line]
+    assert "is missing" not in blocks and "a ruling the change departs from" in blocks
+    comments = submit_review_tool()["function"]["parameters"]["properties"]["comments"]
+    props = comments["items"]["properties"]
+    assert "is a Warning" in props["decision_missing"]["description"]
+    assert "uncovered-choice" in props["category"]["enum"]
+    assert "only with category uncovered-choice" in props["decision_missing"]["description"]
+    assert "missing" not in props["decision_required"]["description"]
+    # A major change nobody asked for is another reason, so the mark is not for it.
+    assert "or for a major change nobody asked for" in template
+    assert "major change nobody asked for" in props["decision_missing"]["description"]
+    instructions = " ".join(_load_package()[0].split())
+    assert "the diff adds a major change far beyond the request" in instructions
+    assert "A detail that the requested work leaves open is not this verdict" in instructions
+
+
+def test_a_major_change_blocks_beside_a_missing_decision_warning(checks_on: None) -> None:
+    major = _unrequested(MAJOR["service"], major_change="service")
+    small = _unrequested(SMALLER[0], major_change="none")
+    comments = [_parsed(decision_missing=True), *required_comments(_review(major, small))]
+    result = _result(*comments)
+    finish_review(result, DIFF)
+    found = {(c.title, c.severity, c.decision_required) for c in result.comments}
+    assert found == {
+        ("Choose the export order", Severity.WARNING, False),
+        ("New behavior nobody asked for", Severity.BLOCKER, True),
+    }
 
 
 # ── A citation is bound to the exact reviewed head ──

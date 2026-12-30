@@ -37,8 +37,10 @@ closest decisions, so the hooks count it as not finished.
 | Review: a change that contradicts a decision | note, only when it is real and large | Blocker when it is real and large or nobody screened it, else a note |
 | Review: a major change nobody asked for | note that tells the agent to record its assumption and go on | Blocker |
 | Review: a smaller addition nobody asked for, such as a label, that goes against no decision | no finding | no finding |
+| Review: a detail the requested work leaves open, where the only issue is a missing decision | note that tells the agent to record its assumption and go on | Warning that tells the agent to choose, record the choice and go on |
 | Conflict from before the screening upgrade | waits for the background recheck, stops nothing | blocks push until the recheck finds it small or a person settles it |
-| Review: the model may ask for a person's decision with `decision_required`, for a design choice that is more than a smaller addition | a finding that says only that no decision covers it is a note that tells the agent to record its assumption and go on. Repository checks listed by the operator in `human_decision_checks` still block | yes, as a Blocker. The repository review pass requires a valid operator rule pack on the default branch |
+| Review: a general review may require a person's decision with `decision_required` for a change that departs from a ruling, a risky migration or security policy | no | yes, as a Blocker |
+| Review: the repository pass requires a person's decision under a valid operator rule pack on the default branch | checks listed in `human_decision_checks` block | accepted findings marked `decision_required` block |
 | Scratch copy of a repository in a Kory Code session | note | note |
 | A turn that ends with a saved rule but no record | note | note |
 

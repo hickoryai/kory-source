@@ -44,10 +44,14 @@ who made the decision and what they approved.
 - `extrapolates`: the diff adds a major change far beyond the request, and no
   person asked for it or approved it. See "Major changes" below. Name what
   makes it major in `major_change`. Carry the closest human request when known.
-  Use this verdict even if a preliminary lookup says compatible. Use
-  `approval: none`. {{addition_effect}}
+  Use this verdict even if a preliminary lookup says compatible. A detail
+  that the requested work leaves open is not this verdict: a missing decision
+  alone is not enough. Use `approval: none`. {{addition_effect}}
 - `changed-with-approval`: the diff carries out a later human decision
-  that authorizes the change, including an extrapolation. Cite the
+  that authorizes the change, including an extrapolation. A live human
+  decision also authorizes new behavior when the same choice or its stated
+  reason, made for a neighbouring case, settles it. A shared topic is not
+  enough. Cite the
   approving decision and set `approval: human`. Keep the author of the
   implementation distinct from the approving person.
 - `implicitly-superseded`: the earlier decision is history and this diff

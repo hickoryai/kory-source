@@ -759,6 +759,61 @@ def login(reg, person: str, name: str) -> None:
     )
 
 
+@pytest.mark.parametrize("fallback", [False, True], ids=["explicit", "fallback"])
+@pytest.mark.parametrize("history_state", ["no-dashboard", "ineligible", "eligible"])
+def test_identity_reads_require_eligible_history(reg, history, mocker, fallback, history_state):
+    person = Actor("human", ALEX)
+    fields = {
+        "title": RULES["outage"],
+        "body": RULES["outage"],
+        "repo": REPO,
+        "session": "s",
+        "branch": "b",
+    }
+    old = asyncio.run(
+        reg.put_object(
+            {**fields, "anchors": [{"path": AREA}]},
+            person,
+            access=context_for_actor(person),
+        )
+    )["object"]["id"]
+    repo = REPO
+    if history_state == "ineligible":
+        # A legacy path can name a repository without an owner.
+        repo = "bakery"
+        reg.db.execute("UPDATE registry_anchors SET repo = ? WHERE object_id = ?", (repo, old))
+    login(reg, SAM, "sam-dev")
+    history("Sam-Dev", 1)
+    if history_state == "no-dashboard":
+        mocker.patch.object(area_authors, "_history", return_value=None)
+    registry_queries = mocker.spy(RegistryDB, "execute")
+    dashboard_queries = mocker.spy(AppDatabase, "_rows")
+
+    actor = agent_of(SAM)
+    fields = {"title": CHANGE, "body": CHANGE, "repo": REPO, "session": "now", "branch": "b"}
+    obj, _, _ = reg.draft(fields, actor)
+    if not fallback:
+        fields["anchors"] = [{"repo": repo, "path": AREA}]
+    area = area_authors.find(reg, obj, fields, frozenset({SAM}), context_for_actor(actor))
+
+    if history_state == "eligible":
+        assert area is None
+    else:
+        assert area is not None and area.owners == {old: frozenset({ALEX})}
+    expected = int(history_state == "eligible")
+    assert (
+        sum(
+            "FROM registry_github_logins" in call.args[1]
+            for call in registry_queries.call_args_list
+        )
+        == expected
+    )
+    assert (
+        sum("FROM pull_requests" in call.args[1] for call in dashboard_queries.call_args_list)
+        == expected
+    )
+
+
 @pytest.mark.parametrize(("mine", "challenged"), [(1, True), (2, False)])
 def test_a_fifth_of_the_years_changes_makes_an_author(
     reg, client, rules, history, mine, challenged
@@ -809,7 +864,7 @@ def test_a_listed_owner_is_an_author(reg, client, rules, source):
     assert save(client, KIM)["challenge"] == "compare"
 
 
-def test_an_author_of_the_named_files_is_known_without_a_word_search(reg, monkeypatch):
+def test_an_author_of_the_named_files_is_known_without_a_word_search(reg, monkeypatch, mocker):
     owners = [{"path": AREA, "person": SAM}]
     area_authors.set_owners(reg, rp.operator(), "page", REPO, owners, "importer")
     login(reg, SAM, "sam-dev")
@@ -819,28 +874,25 @@ def test_an_author_of_the_named_files_is_known_without_a_word_search(reg, monkey
 
     monkeypatch.setattr(Registry, "_human_word_candidates", ranked)
 
-    def history():
-        raise AssertionError("pull-request history is not needed")
-
-    monkeypatch.setattr(area_authors, "_history", history)
+    history = mocker.patch.object(area_authors, "_history", return_value=None)
+    identities = mocker.spy(area_authors, "_github_people")
     fields, actor = {"title": CHANGE, "anchors": [{"path": AREA}]}, agent_of(SAM)
     obj, _, _ = reg.draft({**fields, "repo": REPO, "session": "s", "branch": "b"}, actor)
     access = context_for_actor(actor)
     assert area_authors.find(reg, obj, fields, frozenset({SAM}), access) is None
+    history.assert_not_called()
+    identities.assert_not_called()
     with pytest.raises(AssertionError, match="the words are not needed"):
         area_authors.find(reg, obj, fields, frozenset({ALEX}), access)
 
 
-def test_an_unlinked_saver_without_an_area_does_not_read_history(reg, monkeypatch):
+def test_an_unlinked_saver_without_an_area_does_not_read_history(reg, history, mocker):
     login(reg, ALEX, "alex-dev")
-
-    def history():
-        raise AssertionError("without an area, nobody needs to look up its other owners")
-
-    monkeypatch.setattr(area_authors, "_history", history)
+    dashboard_queries = mocker.spy(AppDatabase, "_rows")
     fields, actor = {"title": CHANGE, "anchors": [{"path": AREA}]}, agent_of(SAM)
     obj, _, _ = reg.draft({**fields, "repo": REPO, "session": "s", "branch": "b"}, actor)
     assert area_authors.find(reg, obj, fields, frozenset({SAM}), context_for_actor(actor)) is None
+    dashboard_queries.assert_not_called()
 
 
 def test_owner_lists_replace_and_never_empty(reg, client):

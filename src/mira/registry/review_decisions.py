@@ -226,6 +226,15 @@ def citation_tools() -> list[dict[str, Any]]:
     submit = _load_submit_tool()
     envelope = submit["function"]["parameters"]
     envelope["required"] = ["head", "rows"]
+    row = envelope["properties"]["rows"]["items"]
+    row["required"] = [*row["required"], "open_part"]
+    row["properties"]["open_part"] = {
+        "type": "string",
+        "description": (
+            "What a person must still decide, in one plain sentence, when the cited decision "
+            "does not settle the whole finding. Empty when it does."
+        ),
+    }
     return [*_READ_TOOLS, submit]
 
 

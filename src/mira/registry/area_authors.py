@@ -81,11 +81,12 @@ def find(
     named = listed(reg.db, paths) if paths else None
     if named and named & people:
         return None
-    github_people = _github_people(reg) if paths else None
+    history_db, by_repo = _history_paths(paths, _history)
+    github_people = _github_people(reg) if history_db is not None else {}
     frequent = None
     # Only a linked saver can qualify from history before there is an area.
-    if github_people and people.intersection(github_people.values()):
-        frequent = _frequent(paths, github_people, _history)
+    if people.intersection(github_people.values()):
+        frequent = _frequent(history_db, by_repo, github_people)
         if frequent & people:
             return None
     near: list[dict] = []
@@ -102,7 +103,8 @@ def find(
         reg.decision_owners,
         _history,
         named=named,
-        github_people=github_people,
+        history_paths=(history_db, by_repo) if paths else None,
+        github_people=github_people if paths else None,
         frequent=frequent,
     )
 
@@ -117,6 +119,7 @@ def _others(
     history: Callable[[], Any],
     *,
     named: frozenset[str] | None = None,
+    history_paths: tuple[Any, dict[str, list[str]]] | None = None,
     github_people: dict[str, str] | None = None,
     frequent: frozenset[str] | None = None,
 ) -> Area | None:
@@ -130,9 +133,12 @@ def _others(
     if named & people:
         return None
     if frequent is None:
+        if history_paths is None:
+            history_paths = _history_paths(paths, history)
+        history_db, by_repo = history_paths
         if github_people is None:
-            github_people = _github_people(reg) if paths else {}
-        frequent = _frequent(paths, github_people, history)
+            github_people = _github_people(reg) if history_db is not None else {}
+        frequent = _frequent(history_db, by_repo, github_people)
         if frequent & people:
             return None
     named |= frequent
@@ -536,6 +542,17 @@ def _history_until(deadline: float | None) -> Iterator[Any]:
         yield limited
 
 
+def _history_paths(
+    paths: list[Path], history: Callable[[], Any]
+) -> tuple[Any, dict[str, list[str]]]:
+    """The dashboard and the repository paths it can match against PR history."""
+    by_repo: dict[str, list[str]] = {}
+    for repo, path in paths[:_MAX_PATHS]:
+        if "/" in repo:
+            by_repo.setdefault(repo.lower(), []).append(path)
+    return (history() if by_repo else None), by_repo
+
+
 def _github_people(reg: Registry) -> dict[str, str]:
     return {
         str(login).lower(): wording.identity(person)
@@ -545,22 +562,13 @@ def _github_people(reg: Registry) -> dict[str, str]:
     }
 
 
-def _frequent(
-    paths: list[Path], people: dict[str, str], history: Callable[[], Any]
-) -> frozenset[str]:
-    """People with a fifth or more of the past year's merged pull requests to ``paths``.
+def _frequent(db: Any, by_repo: dict[str, list[str]], people: dict[str, str]) -> frozenset[str]:
+    """People with a fifth or more of the past year's merged PRs to the grouped paths.
 
-    ``history`` opens access to the dashboard's database, if one exists.
     Only a pull request that was reviewed has its files stored. A GitHub login that
     nobody linked to a person names nobody, but its pull requests still count.
     """
-    if not people:
-        return frozenset()
-    by_repo: dict[str, list[str]] = {}
-    for repo, path in paths[:_MAX_PATHS]:
-        if "/" in repo:
-            by_repo.setdefault(repo.lower(), []).append(path)
-    if not by_repo or (db := history()) is None:
+    if db is None or not people:
         return frozenset()
     merged: dict[str, int] = {}
     for full_name, files in by_repo.items():
