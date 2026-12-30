@@ -1652,6 +1652,8 @@ No upstream behavior changes. The Work page holds two views.
 - `ui/mira/src/components/plan-zoom/`: an optional `beyond` for zooming out past the root.
 - `ui/mira/src/components/ui/segmented.tsx` (new): the switch, moved out of `map.tsx`.
 - `ui/mira/src/pages/work.tsx`: the view switch. The list is unchanged and stays the default.
+- `ui/mira/src/lib/api/plan-graph.ts`, `processes-zoom.tsx`, `work-zoom.tsx`: Retry after a
+  failed graph read (HAI-16929).
 
 ## The Roadmap zoom view and the quiet look (HAI-16820)
 

@@ -1,3 +1,5 @@
+import { useState } from "react"
+
 import { useAsync } from "@/lib/hooks"
 
 import { fetchJson } from "./http"
@@ -74,7 +76,9 @@ export const planGraphApi = {
   graph: (window = "90") => fetchJson<PlanGraph>(`/api/registry/plan/graph?window=${encodeURIComponent(window)}`),
 }
 
-/** The one place the planning views read their data. */
+/** The one place the planning views read their data. `retry` reads the same window again. */
 export function usePlanGraph(window?: string) {
-  return useAsync(() => planGraphApi.graph(window), [window])
+  const [attempt, setAttempt] = useState(0)
+  const read = useAsync(() => planGraphApi.graph(window), [window, attempt])
+  return { ...read, retry: () => setAttempt((n) => n + 1) }
 }

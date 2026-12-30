@@ -8,6 +8,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Retry on the Work and Processes zoom views.** When the planning graph cannot be read,
+  on first load or for a newly picked time window, Retry reads the chosen window again.
 - **Plans and tickets are compared with other authors' decisions too.**
   `check_text_decisions` adds up to 8 shared decisions in areas that the person did not
   build. The finding names the author, and only the person's own answer confirms the

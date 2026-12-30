@@ -177,6 +177,35 @@ describe("the Work page", () => {
     expect(graph).toHaveBeenLastCalledWith("90")
   })
 
+  const VIEWS = [["/work?show=zoom", WorkPage], ["/map?show=zoom", MapPage]] as const
+
+  it.each(VIEWS)("reads the same window again on Retry after the first read of %s fails", async (url, Page) => {
+    localStorage.setItem("kory-plan-window", "365")
+    const graph = vi.spyOn(planGraphApi, "graph").mockRejectedValueOnce(new Error("graph down")).mockResolvedValue({ ...DATA, window: "365" })
+    render(<MemoryRouter initialEntries={[url]}><Page /></MemoryRouter>)
+    expect((await screen.findByRole("alert")).textContent).toContain("graph down")
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }))
+    expect(await screen.findByRole("application")).toBeTruthy()
+    expect(screen.queryByRole("alert")).toBeNull()
+    expect(graph.mock.calls).toEqual([["365"], ["365"]])
+  })
+
+  it.each(VIEWS)("retries a new window that failed to load on %s, keeping the old data meanwhile", async (url, Page) => {
+    const graph = vi.spyOn(planGraphApi, "graph").mockResolvedValueOnce(DATA).mockRejectedValueOnce(new Error("graph down"))
+      .mockRejectedValueOnce(new Error("still down")).mockResolvedValue({ ...DATA, window: "all" })
+    render(<MemoryRouter initialEntries={[url]}><Page /></MemoryRouter>)
+    await screen.findByRole("application")
+    fireEvent.click(screen.getByRole("button", { name: "All Time" }))
+    expect((await screen.findByRole("alert")).textContent).toContain("graph down")
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }))
+    expect(await screen.findByText(/still down/)).toBeTruthy()
+    expect(screen.getByText("from the last 90 days")).toBeTruthy()
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }))
+    expect(await screen.findByText("from all time")).toBeTruthy()
+    expect(screen.queryByRole("alert")).toBeNull()
+    expect(graph.mock.calls.map(([w]) => w)).toEqual(["90", "all", "all", "all"])
+  })
+
   it("adds no history entry when the view on screen is picked again", async () => {
     vi.spyOn(processMapApi, "list").mockResolvedValue([])
     vi.spyOn(registryApi, "workCounts").mockResolvedValue({ by_status: {}, teams: [], owners: [], repos: [], to_place: 0 } as never)

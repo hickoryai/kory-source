@@ -17,7 +17,7 @@ import { useOlder } from "./zoom-older"
 
 export function ProcessesZoom() {
   const [chosen, choose] = usePlanWindow()
-  const { data, loading, error } = usePlanGraph(chosen)
+  const { data, loading, error, retry } = usePlanGraph(chosen)
   const { older, all, open, error: olderError } = useOlder(data)
   const graph = useMemo(() => (data ? processesGraph(data, older) : null), [data, older])
   if (!data || !graph) {
@@ -27,7 +27,7 @@ export function ProcessesZoom() {
         {loading ? (
           <Skeleton className="h-[520px] w-full" />
         ) : (
-          <p className="text-sm text-destructive" role="alert">Could not load the processes. {error}</p>
+          <ReadError onRetry={retry}>Could not load the processes. {error}</ReadError>
         )}
       </div>
     )
@@ -44,7 +44,7 @@ export function ProcessesZoom() {
   return (
     <div className="space-y-2" aria-busy={loading}>
       <TimeWindow value={chosen} onChange={choose} shown={data.window} />
-      {error && <p className="text-sm text-destructive" role="alert">Could not load that time window. {error}</p>}
+      {error && <ReadError onRetry={retry}>Could not load that time window. {error}</ReadError>}
       {olderError && <p className="text-sm text-destructive" role="alert">Could not load the older work. {olderError}</p>}
       {share.open > 0 && (
         <p className="text-[13px] text-muted-foreground">
@@ -59,6 +59,18 @@ export function ProcessesZoom() {
         renderItem={(item) => <TicketPage item={item} graph={graph} data={all!} />}
       />
     </div>
+  )
+}
+
+/** A failed graph read, with a way to ask for it again. */
+export function ReadError({ onRetry, children }: { onRetry: () => void; children: React.ReactNode }) {
+  return (
+    <p className="text-sm text-destructive" role="alert">
+      {children}{" "}
+      <button type="button" className="underline underline-offset-2" onClick={onRetry}>
+        Retry
+      </button>
+    </p>
   )
 }
 
