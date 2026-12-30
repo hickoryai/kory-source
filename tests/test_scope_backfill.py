@@ -374,6 +374,86 @@ def test_a_second_apply_and_a_new_preview_change_nothing(reg):
     assert records(reg) == before
 
 
+def _receipts(reg: Registry) -> list:
+    return reg.db.execute("SELECT * FROM registry_scope_backfill ORDER BY id")
+
+
+def _late(reg: Registry, monkeypatch, first) -> ScopeBackfill:
+    """A run that has read its rows when ``first``, another run, does all its work."""
+    late, read = backfill(reg), ScopeBackfill._rows
+
+    def rows(run_id, outcome=""):
+        found = read(late, run_id, outcome)
+        first()
+        return found
+
+    monkeypatch.setattr(late, "_rows", rows)
+    return late
+
+
+@pytest.mark.parametrize("loses_by", ["recheck", "refusal", "claim"])
+def test_a_late_apply_keeps_the_first_receipt_and_undo_still_works(reg, monkeypatch, loses_by):
+    oid = put(reg, "I prefer tea")
+    run = backfill(reg).preview()["preview_run"]
+    confirm = backfill(reg).report(run)["confirm"]
+    kept: list = []
+
+    def first():
+        assert backfill(reg).apply(run, confirm)["counts"] == {"applied": 1}
+        kept.append((_receipts(reg), records(reg)))
+        if loses_by == "refusal":
+
+            def refuse(*args, **kwargs):
+                raise RegistryError("refused")
+
+            monkeypatch.setattr(reg, "backfill_scope", refuse)
+        elif loses_by == "claim":
+            # Even a change that got past the recheck is rolled back without its claim.
+            change = reg.backfill_scope
+
+            def unchecked(object_id, scope, actor, **kwargs):
+                kwargs["still"] = lambda obj: True
+                return change(object_id, "org", actor, **kwargs)
+
+            monkeypatch.setattr(reg, "backfill_scope", unchecked)
+
+    late = _late(reg, monkeypatch, first)
+    out = late.apply(run, confirm)
+    assert out["counts"] == {"already_done": 1}
+    assert (_receipts(reg), records(reg)) == kept[0]
+    monkeypatch.undo()
+    monkeypatch.setenv("REGISTRY_IMPORT_OPERATOR", rp.OPERATOR)
+    assert backfill(reg).undo(out["apply_run"])["counts"] == {"undone": 1}
+    assert reg.get(oid)["scope"] == "repo"
+
+
+def test_a_late_apply_does_not_repeat_what_was_undone(reg, monkeypatch):
+    oid = put(reg, "I prefer tea")
+    run = backfill(reg).preview()["preview_run"]
+    confirm = backfill(reg).report(run)["confirm"]
+    kept: list = []
+
+    def first():
+        backfill(reg).undo(backfill(reg).apply(run, confirm)["apply_run"])
+        kept.append(_receipts(reg))
+
+    assert _late(reg, monkeypatch, first).apply(run, confirm)["counts"] == {"already_done": 1}
+    assert _receipts(reg) == kept[0] and reg.get(oid)["scope"] == "repo"
+
+
+def test_a_late_undo_keeps_the_first_receipt(reg, monkeypatch):
+    oid = put(reg, "I prefer tea")
+    _, out = applied(reg)
+    kept: list = []
+
+    def first():
+        assert backfill(reg).undo(out["apply_run"])["counts"] == {"undone": 1}
+        kept.append((_receipts(reg), records(reg)))
+
+    _late(reg, monkeypatch, first).undo(out["apply_run"])
+    assert (_receipts(reg), records(reg)) == kept[0] and reg.get(oid)["scope"] == "repo"
+
+
 def test_after_apply_only_its_owner_and_a_page_admin_read_it(reg):
     oid = put(reg, "I prefer the teal compass")
     reg.put_evidence(

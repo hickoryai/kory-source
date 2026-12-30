@@ -59,6 +59,7 @@ scope and owner, and none of the rules above. One that fails is counted
 `skipped_changed` and stays shared. The rest change as the page's Scope control changes
 them, with the same checks, evidence audience and `scope_changed` history. The history
 event also names the apply run. Running it again changes nothing, and goes on after a stop.
+When two runs overlap, the first result of each decision stands, so `undo` still finds it.
 
 ## Undo
 

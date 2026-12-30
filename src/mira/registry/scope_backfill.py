@@ -520,8 +520,9 @@ class ScopeBackfill:
             return fresh and self._settled(obj) == ("", "", row["owner"])
 
         def record(saved: dict) -> None:
-            self._set_state(
+            self._claim(
                 row,
+                "",
                 APPLIED,
                 applied_revision=int(saved["decision_revision"]),
                 applied_at=self.registry.clock(),
@@ -538,12 +539,12 @@ class ScopeBackfill:
             )
         except RegistryError as exc:
             logger.warning("scope of %s not changed: %s", row["decision_id"], type(exc).__name__)
-            self._set_state(row, REFUSED)
-            return REFUSED
-        if not changed:
-            self._set_state(row, SKIPPED)
-            return SKIPPED
-        return APPLIED
+            return self._give_up(row, REFUSED)
+        return APPLIED if changed else self._give_up(row, SKIPPED)
+
+    def _give_up(self, row: dict, state: str) -> str:
+        """Note why a candidate stays as it is, unless another run already dealt with it."""
+        return state if self._move(row, "", state) else "already_done"
 
     def undo(self, apply_run: str) -> dict:
         """Give back the scope of each decision that this apply run changed.
@@ -574,7 +575,7 @@ class ScopeBackfill:
             )
 
         def record(saved: dict) -> None:
-            self._set_state(row, UNDONE, undone_at=self.registry.clock())
+            self._claim(row, APPLIED, UNDONE, undone_at=self.registry.clock())
 
         try:
             changed = self.registry.backfill_scope(
@@ -602,12 +603,24 @@ class ScopeBackfill:
         evidence = self.registry.relationships(row["decision_id"], direction="in", type="verifies")
         return any(link["created_at"] > row["applied_at"] for link in evidence)
 
-    def _set_state(self, row: dict, state: str, **fields: float) -> None:
+    def _claim(self, row: dict, before: str, state: str, **fields: float) -> None:
+        """``_move`` inside a scope change, which is rolled back when another run was first."""
+        if not self._move(row, before, state, **fields):
+            raise RegistryError("another run already dealt with this decision")
+
+    def _move(self, row: dict, before: str, state: str, **fields: float) -> bool:
+        """Move a row from ``before`` to ``state``. False, and no write, when it is not there.
+
+        ``row`` can be old: a second run may have read it before the first one wrote. The
+        first receipt must stand, because ``undo`` finds its decisions by it.
+        """
         values = {"state": state, **fields}
-        self.db.execute(
-            f"UPDATE registry_scope_backfill SET {', '.join(f'{k} = ?' for k in values)} "
-            "WHERE id = ?",
-            (*values.values(), row["id"]),
+        return bool(
+            self.db.execute_rowcount(
+                f"UPDATE registry_scope_backfill SET {', '.join(f'{k} = ?' for k in values)} "
+                "WHERE id = ? AND state = ?",
+                (*values.values(), row["id"], before),
+            )
         )
 
 
