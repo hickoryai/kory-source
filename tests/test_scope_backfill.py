@@ -6,25 +6,17 @@ the report showed changes, and ``undo`` gives it back with its whole history.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import pathlib
 from contextlib import ExitStack, closing
 
 import pytest
 
-from mira.llm.kory import KoryProvider
 from mira.registry import Actor, migrations, set_registry
 from mira.registry import scope_backfill as sb
-from mira.registry.access import (
-    AccessDenied,
-    PolicyError,
-    context_for_dashboard_user,
-    parse_policy,
-)
+from mira.registry.access import AccessDenied, context_for_dashboard_user
 from mira.registry.db import RegistryDB
-from mira.registry.import_work import ImportWorkStore, _pass_streams
-from mira.registry.model import NotFound, RegistryError
+from mira.registry.model import Forbidden, NotFound, RegistryError
 from mira.registry.provenance import ProvenanceStore
 from mira.registry.scope_backfill import ScopeBackfill
 from mira.registry.service import QUEUED, Registry
@@ -38,10 +30,6 @@ THEIRS = Actor("agent", "agent-2", "model-x", owner=OTHER)
 NOBODY = Actor("agent", "agent-3", "model-x")
 
 
-def manifest(on: bool = True) -> dict:
-    return rp.manifest(scope_backfill=on)
-
-
 class Classify:
     """Preference when the title says "prefer", product when it says "product"."""
 
@@ -49,7 +37,7 @@ class Classify:
         self.confidence = confidence
         self.seen: list[str] = []
 
-    async def __call__(self, shown: dict) -> dict:
+    def __call__(self, shown: dict) -> dict:
         self.seen.append(shown["id"])
         title = shown["title"].lower()
         label = "unclear"
@@ -63,7 +51,7 @@ class Classify:
 @pytest.fixture(params=BACKENDS)
 def reg(request, tmp_path, monkeypatch):
     monkeypatch.setenv("REGISTRY_IMPORT_OPERATOR", rp.OPERATOR)
-    with rp.policy(manifest()), ExitStack() as stack:
+    with rp.policy(rp.manifest()), ExitStack() as stack:
         stack.callback(set_registry, None)
         connection = (
             {"path": str(tmp_path / "r.db")}
@@ -220,7 +208,7 @@ def test_an_unsure_or_unreadable_answer_is_unclear(reg):
     assert outcomes(reg)[oid] == ("unclear", "low_confidence")
     other = put(reg, "I prefer long replies")
 
-    async def nonsense(shown):
+    def nonsense(shown):
         return {"label": "personal_preference", "confidence": "high"}
 
     backfill(reg, nonsense).preview()
@@ -252,7 +240,7 @@ def test_the_classifier_reads_only_public_wording(reg):
     )
     shown: list[dict] = []
 
-    async def classify(record):
+    def classify(record):
         shown.append(record)
         return {"label": "personal_preference", "confidence": 1.0}
 
@@ -278,18 +266,21 @@ def test_a_rerun_sorts_only_what_is_new_or_reworded(reg):
 def test_an_unfinished_preview_resumes_and_cannot_be_applied(reg):
     good, bad = sorted((put(reg, "I prefer tea"), put(reg, "I prefer coffee")))
 
-    async def fails_once(shown):
+    def knows_one(shown):
         if shown["id"] == bad:
-            raise RuntimeError("no worker, and a secret text")
+            raise sb.Unanswered
         return {"label": "personal_preference", "confidence": 1.0}
 
-    out = backfill(reg, fails_once).preview()
-    assert out["status"] == "incomplete" and out["errors"] == [f"{bad}: RuntimeError"]
+    out = backfill(reg, knows_one).preview()
+    assert out["status"] == "incomplete" and "1 decisions have no answer" in out["errors"][0]
     run = out["preview_run"]
     report = backfill(reg).report(run, OWNER)
     assert report["confirm"] is None and "not finished" in sb.markdown(report)
-    with pytest.raises(RegistryError, match="finish the preview"):
-        backfill(reg).apply(run, ScopeBackfill.digest(backfill(reg)._rows(run, "candidate")), "")
+    kept = _receipts(reg)
+    for call in (backfill(reg).apply, lambda run, *_: backfill(reg).undo("apply_" + run, "")):
+        with pytest.raises(RegistryError, match="finish the preview"):
+            call(run, "", "")
+    assert _receipts(reg) == kept and len(kept) == 1
     classify = Classify()
     resumed = backfill(reg, classify).preview()
     assert (resumed["preview_run"], resumed["status"]) == (run, "complete")
@@ -298,23 +289,42 @@ def test_an_unfinished_preview_resumes_and_cannot_be_applied(reg):
     assert reg.get(good)["scope"] == "repo"
 
 
-def test_a_preview_stops_when_no_worker_answers(reg):
-    for n in range(sb.MAX_FAILURES + 2):
-        put(reg, f"I prefer number {n}")
-    calls = []
+def test_the_questions_are_public_wording_and_their_answers_sort(reg):
+    asked = put(reg, "I prefer the teal compass")
+    put(reg, "I prefer code", anchors=[{"path": "a.py", "qualified_name": "run"}])
+    put(reg, "I prefer the coral lantern", ps.PERSON)
+    put(reg, "I prefer the ivory anchor", scope="personal")
+    assert backfill(reg, sb._no_answer).preview()["status"] == "incomplete"
+    before = records(reg), _receipts(reg)
+    questions: list[dict] = []
 
-    async def dead(shown):
-        calls.append(shown["id"])
-        raise RuntimeError
+    def emit(question):
+        # Its lock is held, so it cannot become Personal before it is out.
+        assert reg.db.in_transaction
+        questions.append(question)
 
-    assert backfill(reg, dead).preview()["status"] == "incomplete"
-    assert len(calls) == sb.MAX_FAILURES
+    assert backfill(reg).questions(emit) == 1
+    assert (records(reg), _receipts(reg)) == before
+    (question,) = questions
+    assert question["decision_id"] == asked and "teal compass" in question["text"]
+    assert reg.db.execute("SELECT id FROM registry_import_work") == []
+
+    answer = {**question, "label": "personal_preference", "confidence": 0.95}
+    stale = json.dumps({**answer, "shown": "0" * 64})
+    assert backfill(reg, sb.answers([stale])).preview()["status"] == "incomplete"
+    out = backfill(reg, sb.answers([json.dumps(answer), "\n"])).preview()
+    assert out["status"] == "complete"
+    assert outcomes(reg)[asked] == ("candidate", "clear_preference")
+    assert backfill(reg).questions(emit) == 0
+    for wrong in ("no json", "[]", "{}"):
+        with pytest.raises(RegistryError, match="names no question"):
+            sb.answers([wrong])
 
 
 def test_a_decision_changed_while_it_is_read_is_not_recorded(reg):
     oid = put(reg, "I prefer tea")
 
-    async def meanwhile(shown):
+    def meanwhile(shown):
         reg.retire(oid, ps.PERSON, ps.mine())
         return {"label": "personal_preference", "confidence": 1.0}
 
@@ -325,7 +335,7 @@ def test_a_decision_changed_while_it_is_read_is_not_recorded(reg):
 def test_one_preview_writes_at_a_time(reg):
     oid = put(reg, "I prefer tea")
 
-    async def meanwhile(shown):
+    def meanwhile(shown):
         with pytest.raises(RegistryError, match="another preview"):
             backfill(reg).preview()
         return {"label": "personal_preference", "confidence": 1.0}
@@ -341,7 +351,7 @@ def test_a_preview_whose_lock_was_taken_over_writes_nothing_more(reg):
     put(reg, "I prefer tea")
     taken: list = []
 
-    async def slow(shown):
+    def slow(shown):
         # So long that the lock expired: another preview takes over and finishes the run.
         reg.clock.now += 1e5
         run = backfill(reg).preview()["preview_run"]
@@ -358,10 +368,7 @@ def test_a_preview_whose_lock_was_taken_over_writes_nothing_more(reg):
 def test_a_preview_that_lost_its_lock_opens_and_reopens_no_run(reg, monkeypatch):
     put(reg, "I prefer tea")
 
-    async def no_worker(shown):
-        raise RuntimeError
-
-    run = backfill(reg, no_worker).preview()["preview_run"]
+    run = backfill(reg, sb._no_answer).preview()["preview_run"]
     late = backfill(reg)
     make, start, kept, fenced = late._lock, late.runs.start, [], []
 
@@ -399,13 +406,13 @@ def test_a_preview_that_lost_its_lock_opens_and_reopens_no_run(reg, monkeypatch)
 
 
 @pytest.mark.parametrize("change", ["personal", "hidden", "retired"])
-def test_a_worker_never_gets_what_was_withdrawn_while_it_read_another(reg, change):
+def test_what_was_withdrawn_while_another_was_sorted_is_not_classified(reg, change):
     ids = [put(reg, "I prefer the teal compass"), put(reg, "I prefer the coral lantern")]
     first, second = sorted(ids)
     secret = reg.get(second)["title"]
     sent: list[dict] = []
 
-    async def classify(shown):
+    def classify(shown):
         sent.append(shown)
         if change == "personal":
             reg.set_scope(second, "personal", ps.PERSON, ps.mine())
@@ -455,7 +462,7 @@ def test_the_same_hidden_wording_by_another_is_not_told(reg):
 def test_a_failed_preview_frees_its_lock(reg):
     put(reg, "I prefer tea")
 
-    async def stopped(shown):
+    def stopped(shown):
         raise KeyboardInterrupt
 
     with pytest.raises(KeyboardInterrupt):
@@ -481,7 +488,7 @@ def test_another_kind_of_preview_sorts_again(reg, monkeypatch, other):
     backfill(reg).preview()
     model = "m-2" if other == "model" else "m-1"
     if other == "corpus":
-        rp.install({**manifest(), "corpus_id": "another-corpus"})
+        rp.install({**rp.manifest(), "corpus_id": "another-corpus"})
     elif other == "rules":
         monkeypatch.setattr(sb, "IMPORTER_VERSION", "2")
     classify = Classify()
@@ -498,7 +505,7 @@ def test_the_report_counts_and_shows_both_ends_of_the_candidates(reg):
     titles = [f"I prefer number {n}" for n in range(14)]
     ids = {put(reg, t, MINE if n % 2 else THEIRS): n for n, t in enumerate(titles)}
 
-    async def classify(shown):
+    def classify(shown):
         return {"label": "personal_preference", "confidence": 0.9 + ids[shown["id"]] / 1000}
 
     report = backfill(reg).report(backfill(reg, classify).preview()["preview_run"])
@@ -629,12 +636,141 @@ def test_apply_needs_a_finished_preview_and_its_digest(reg):
     assert reg.get(oid)["scope"] == "repo"
 
 
-def test_apply_sees_the_same_text_recorded_since_the_preview(reg):
-    oid = put(reg, "I prefer tea")
+def test_apply_sees_the_same_text_recorded_since_without_reading_everything(reg, monkeypatch):
+    for n in range(6):
+        put(reg, f"I prefer number {n}")
+    first, *_, last = sorted(row["id"] for row in reg._select())
+    text = reg.get(last)["title"]
     approved = approve(reg, backfill(reg).preview()["preview_run"])
-    put(reg, "I prefer tea", THEIRS)
-    assert backfill(reg).apply(*approved)["counts"] == {"skipped_changed": 1}
+    passes = backfill(reg)
+    apply_one, update, seen = passes._apply_one, passes._texts.update, []
+
+    def meanwhile(*args):
+        reg.clock.now += 1e4
+        if not seen:
+            put(reg, text, THEIRS)
+        return apply_one(*args)
+
+    def counted():
+        since = passes._texts._mark - passes._texts._OVERLAP
+        ((n,),) = reg.db.execute(
+            "SELECT COUNT(*) FROM registry_decisions WHERE updated_at >= ?", (since,)
+        )
+        seen.append(n)
+        update()
+
+    monkeypatch.setattr(passes, "_apply_one", meanwhile)
+    monkeypatch.setattr(passes._texts, "update", counted)
+    assert passes.apply(*approved)["counts"] == {"applied": 5, "skipped_changed": 1}
+    assert reg.get(last)["scope"] == "repo" and reg.get(first)["scope"] == "personal"
+    # After the first, only what was written since is read, not the corpus.
+    assert len(seen) == 6 and max(seen[1:]) <= 2
+
+
+def test_a_preview_sees_the_same_text_recorded_while_it_sorts(reg):
+    first, second = sorted((put(reg, "I prefer tea"), put(reg, "I prefer coffee")))
+    text = reg.get(second)["title"]
+
+    def meanwhile(shown):
+        put(reg, text, THEIRS)
+        return {"label": "personal_preference", "confidence": 1.0}
+
+    backfill(reg, meanwhile).preview()
+    found = outcomes(reg)
+    assert found[first] == ("candidate", "clear_preference")
+    assert found[second] == ("unclear", "same_text_by_another")
+
+
+def test_an_owners_digest_is_of_the_candidates_their_report_counts(reg):
+    gone = put(reg, "I prefer tea")
+    run = backfill(reg).preview()["preview_run"]
+    reg.set_scope(gone, "personal", ps.PERSON, ps.mine())
+    report = backfill(reg).report(run, OWNER)
+    assert report["confirm"] is report["approval_title"] is None
+    assert report["outcomes"] == {} and "Approve" not in sb.markdown(report)
+
+    changed, kept = put(reg, "I prefer coffee"), put(reg, "I prefer cocoa")
+    run = backfill(reg).preview()["preview_run"]
+    reg.db.execute("UPDATE registry_decisions SET body = 'Other.' WHERE id = ?", (changed,))
+    approved = approve(reg, run)
+    assert backfill(reg).report(run, OWNER)["outcomes"] == {"candidate": 1}
+    rows = backfill(reg)._rows(run, "candidate")
+    assert [row["decision_id"] for row in rows] == [kept]
+    assert approved[1] == ScopeBackfill.digest(rows)
+    assert backfill(reg).apply(*approved)["counts"] == {"applied": 1}
+    assert reg.get(changed)["scope"] == "repo"
+
+
+def test_somebody_without_candidates_cannot_approve_what_waits(reg):
+    oid = put(reg, "I prefer tea")
+    run, confirm, _ = approve(reg, backfill(reg).preview()["preview_run"])
+    with pytest.raises(RegistryError, match="this person's report"):
+        backfill(reg).apply(run, confirm, says(reg, sb.approval_title(confirm), OTHER))
     assert reg.get(oid)["scope"] == "repo"
+
+
+def test_the_registry_checks_the_owners_approval_itself(reg):
+    """No caller of the write can leave it out."""
+    oid = put(reg, "I prefer tea")
+    for approval in ("", "dec_missing", says(reg, "Yes", OTHER), put(reg, "Yes")):
+        with pytest.raises(Forbidden):
+            reg.backfill_scope(
+                oid,
+                "personal",
+                sb.ACTOR,
+                still=lambda obj: True,
+                approval=approval,
+                says="Yes",
+                labels={},
+                record=lambda obj: None,
+            )
+    assert reg.get(oid)["scope"] == "repo"
+
+
+@pytest.mark.parametrize("step", ["apply", "undo"])
+def test_an_approval_taken_back_at_the_last_moment_leaves_the_row_waiting(reg, monkeypatch, step):
+    put(reg, "I prefer tea")
+    approved = approve(reg, backfill(reg).preview()["preview_run"])
+    call = lambda: backfill(reg).apply(*approved)  # noqa: E731
+    approval = approved[2]
+    if step == "undo":
+        apply_run = call()["apply_run"]
+        approval = says(reg, sb.undo_title(apply_run))
+        call = lambda: backfill(reg).undo(apply_run, approval)  # noqa: E731
+    kept, change = _receipts(reg), reg.backfill_scope
+
+    def retired_first(*args, **kwargs):
+        reg.retire(approval, ps.PERSON, ps.mine())
+        return change(*args, **kwargs)
+
+    monkeypatch.setattr(reg, "backfill_scope", retired_first)
+    with pytest.raises(Forbidden, match="no person approved"):
+        call()
+    assert _receipts(reg) == kept
+
+
+def test_cleanup_leaves_a_preview_that_goes_on_alone(reg, monkeypatch):
+    put(reg, "I prefer tea")
+    run = backfill(reg).preview()["preview_run"]
+    kept = _receipts(reg)
+    reg.clock.now += (sb.RETENTION_DAYS + 1) * 86400
+    # A preview runs: it dropped what had expired when it started.
+    running = backfill(reg)._lock(rp.CORPUS)
+    running.claim()
+    backfill(reg).report(run)
+    assert _receipts(reg) == kept
+    # One that took the lock over from a discard is safe from it.
+    late = backfill(reg)
+    lock = late._lock(rp.CORPUS)
+    lock.held = "lost@0"
+    monkeypatch.setattr(lock, "claim", lambda: None)
+    monkeypatch.setattr(late, "_lock", lambda corpus: lock)
+    monkeypatch.setattr(late, "_tidy", lambda corpus: None)
+    with pytest.raises(RegistryError, match="another preview"):
+        late.discard(run)
+    assert _receipts(reg) == kept
+    running.release()
+    assert backfill(reg).report(run)["outcomes"] == {} and _receipts(reg) == []
 
 
 @pytest.mark.parametrize("change", ["words", "public", "anchor", "scope", "retired", "conflict"])
@@ -846,10 +982,10 @@ def test_nothing_else_is_a_go_ahead(reg, flaw):
         approval = says(reg, sb.approval_title("0" * 64))
     else:
         reg.retire(approval, ps.PERSON, ps.mine())
-    with pytest.raises(AccessDenied, match="no person approved"):
+    with pytest.raises(Forbidden, match="no person approved"):
         backfill(reg).apply(run, confirm, approval)
     assert reg.get(oid)["scope"] == "repo"
-    with pytest.raises(AccessDenied, match="no person approved"):
+    with pytest.raises(Forbidden, match="no person approved"):
         backfill(reg).undo("apply_" + run, approval)
 
 
@@ -865,7 +1001,7 @@ def test_a_go_ahead_taken_back_stops_the_rest(reg, monkeypatch):
         return out
 
     monkeypatch.setattr(passes, "_apply_one", then_retired)
-    with pytest.raises(AccessDenied, match="no person approved"):
+    with pytest.raises(Forbidden, match="no person approved"):
         passes.apply(*approved)
     assert [reg.get(oid)["scope"] for oid in (first, second)] == ["personal", "repo"]
 
@@ -910,7 +1046,7 @@ def test_a_preview_is_not_discarded_while_one_writes(reg):
     run = backfill(reg).preview()["preview_run"]
     put(reg, "I prefer coffee")
 
-    async def meanwhile(shown):
+    def meanwhile(shown):
         with pytest.raises(RegistryError, match="another preview"):
             backfill(reg).discard(run)
         return {"label": "personal_preference", "confidence": 1.0}
@@ -922,18 +1058,12 @@ def test_a_preview_is_not_discarded_while_one_writes(reg):
 def test_an_abandoned_preview_expires_but_its_receipts_stay(reg):
     mine, theirs = put(reg, "I prefer tea"), put(reg, "I prefer coffee", THEIRS)
     run, out = applied(reg)
-    reg.db.execute(
-        "INSERT INTO registry_import_work (id, corpus_id, run_id, policy_sha256, body_json, "
-        "created_at, deadline_at) VALUES ('w', ?, ?, 'p', '{}', 0, 0)",
-        (rp.CORPUS, run),
-    )
     reg.clock.now += (sb.RETENTION_DAYS - 1) * 86400
     backfill(reg).report(run)
     assert set(outcomes(reg)) == {mine, theirs}
     reg.clock.now += 2 * 86400
     assert backfill(reg).report(run)["outcomes"] == {}
     assert list(outcomes(reg)) == [mine]
-    assert reg.db.execute("SELECT id FROM registry_import_work") == []
     assert undo(reg, out["apply_run"])["counts"] == {"undone": 1}
 
 
@@ -1033,100 +1163,22 @@ def test_only_an_approved_operator_runs_it(reg):
     assert reg.get(oid)["scope"] == "repo"
 
 
-def test_only_its_own_policy_switch_admits_it(reg):
-    """The switch for owner corrections shows its workers no text for this pass."""
-    oid = put(reg, "I prefer tea")
-    approved = approve(reg, backfill(reg).preview()["preview_run"])
-    other = {"mode": "apply", "identities": {"session": ["owner@example.com"]}}
-    for off in (manifest(False), rp.manifest(), rp.manifest(owner_corrections=other)):
-        rp.install(off)
-        with pytest.raises(AccessDenied, match="scope_backfill"):
-            backfill(reg).preview()
-        with pytest.raises(AccessDenied, match="scope_backfill"):
-            backfill(reg).apply(*approved)
-    assert reg.get(oid)["scope"] == "repo"
-    # What was applied can be taken back all the same.
-    rp.install(manifest())
-    out = backfill(reg).apply(*approved)
-    rp.install(manifest(False))
-    assert undo(reg, out["apply_run"])["counts"] == {"undone": 1}
-
-
-def test_each_pass_queues_its_work_under_its_own_switch():
-    corrections = {"mode": "preview", "identities": {"session": ["owner@example.com"]}}
-    for fields, streams in (
-        ({}, set()),
-        ({"owner_corrections": corrections}, {"owner_corrections"}),
-        ({"scope_backfill": True}, {"scope_backfill"}),
-    ):
-        policy = parse_policy(json.dumps(rp.manifest(**fields)))
-        assert {s.partition(":")[0] for s in _pass_streams(policy)} == streams
-    for wrong in ("true", 1, None, {}):
-        with pytest.raises(PolicyError, match="scope_backfill"):
-            parse_policy(json.dumps(rp.manifest(scope_backfill=wrong)))
-
-
-def test_the_switch_is_read_again_before_each_change(reg, monkeypatch):
+def test_the_operator_is_checked_again_before_each_change(reg, monkeypatch):
     first, second = sorted((put(reg, "I prefer tea"), put(reg, "I prefer coffee")))
     run = backfill(reg).preview()["preview_run"]
     approved = approve(reg, run)
     passes = backfill(reg)
     apply_one = passes._apply_one
 
-    def then_off(*args):
+    def then_revoked(*args):
         out = apply_one(*args)
-        rp.install(manifest(False))
+        rp.install(rp.manifest(import_operators=[]))
         return out
 
-    monkeypatch.setattr(passes, "_apply_one", then_off)
+    monkeypatch.setattr(passes, "_apply_one", then_revoked)
     with pytest.raises(AccessDenied):
         passes.apply(*approved)
     assert [reg.get(oid)["scope"] for oid in (first, second)] == ["personal", "repo"]
-
-
-def test_a_worker_gets_the_text_of_a_shared_decision_only(reg, monkeypatch):
-    """The real transport: queue, claim and answer, then a decision that became Personal."""
-    monkeypatch.setattr("mira.registry.import_work.POLL_SECONDS", 0.01)
-
-    async def untraced(fn, **kwargs):
-        return await fn()
-
-    monkeypatch.setattr(KoryProvider, "_resolve_tracer", lambda self: untraced)
-    oid = put(reg, "I prefer the teal compass")
-    passes = ScopeBackfill(reg, access=rp.operator(), model="m-1")
-    store, bodies = ImportWorkStore(reg), []
-    enqueue = ImportWorkStore.enqueue
-
-    def answered(self, *args, **kwargs):
-        work_id = enqueue(self, *args, **kwargs)
-        work = store.claim()
-        bodies.append(work["body"])
-        answer = json.dumps({"label": "personal_preference", "confidence": 0.95})
-        assert store.answer(work["work_id"], {"text": answer, "actual_model": "m-1"})
-        return work_id
-
-    monkeypatch.setattr(ImportWorkStore, "enqueue", answered)
-    out = passes.preview()
-    assert out["status"] == "complete", out
-    assert outcomes(reg) == {oid: ("candidate", "clear_preference")}
-    assert len(bodies) == 1 and "teal compass" in json.dumps(bodies)
-    assert oid not in json.dumps(bodies)
-    # The prompts hold the wording of decisions, so a preview does not leave them behind.
-    assert reg.db.execute("SELECT id FROM registry_import_work") == []
-
-    run = reg.db.execute("SELECT run_id FROM registry_import_runs")[0][0]
-    shown = reg.get(oid)
-    reg.set_scope(oid, "personal", ps.PERSON, ps.mine())
-    with pytest.raises(Exception, match="became personal"):
-        asyncio.run(passes._worker({"run_id": run, "corpus_id": rp.CORPUS})(shown))
-    assert len(bodies) == 1
-    # Nor is wording sent that changed after it was read.
-    reg.set_scope(oid, "repo", ps.PERSON, ps.mine())
-    with pytest.raises(Exception, match="this work changed"):
-        asyncio.run(
-            passes._worker({"run_id": run, "corpus_id": rp.CORPUS})({**shown, "title": "Old"})
-        )
-    assert len(bodies) == 1
 
 
 def test_the_module_is_dormant():
@@ -1143,11 +1195,17 @@ def test_the_module_is_dormant():
     assert importers == []
 
 
-def test_the_command_prints_what_each_step_needs(reg, capsys, monkeypatch):
-    monkeypatch.setattr(sb, "_model", lambda: "m-1")
-    monkeypatch.setattr(ScopeBackfill, "_worker", lambda self, run: Classify())
+def test_the_command_prints_what_each_step_needs(reg, capsys, tmp_path):
     oid = put(reg, "I prefer tea")
-    assert sb.main(["preview"]) == 0
+    assert sb.main(["preview", "--model", "m-1"]) == 1
+    capsys.readouterr()
+    assert sb.main(["questions", "--model", "m-1"]) == 0
+    instructions, question = map(json.loads, capsys.readouterr().out.splitlines())
+    assert "personal_preference" in instructions["instructions"]
+    answer = {**question, "label": "personal_preference", "confidence": 1}
+    (tmp_path / "answers").write_text(json.dumps(answer))
+    preview = ["preview", "--model", "m-1", "--answers", str(tmp_path / "answers")]
+    assert sb.main(preview) == 0
     run = json.loads(capsys.readouterr().out)["preview_run"]
     assert sb.main(["report", "--run", run]) == 0
     assert "I prefer tea" in capsys.readouterr().out

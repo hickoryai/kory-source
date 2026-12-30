@@ -10,14 +10,13 @@ import asyncio
 import json
 import time
 import uuid
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
 
 from mira.registry.access import (
     SHARED_SQL,
     AccessDenied,
-    CorpusPolicy,
     current_policy,
     operator_context,
     require_import,
@@ -29,36 +28,17 @@ POLL_SECONDS = 0.5
 _DETAIL_CHARS = 500
 # The field of a stored body that names its decisions. A worker never gets it.
 _DECISIONS = "decision_ids"
-# Runs whose seat calls the worker answers: decision extraction, the
-# owner-correction pass's contradiction judge over imported records, and the
-# preview of the scope backfill (``mira.registry.scope_backfill``).
+# Runs whose seat calls the worker answers: decision extraction, and the
+# owner-correction pass's contradiction judge over imported records.
 EXTRACTOR = "kory-source.decision-llm"
 CORRECTION_EXTRACTOR = "kory-source.owner-corrections"
 CORRECTION_SYSTEM = "owner_corrections"
-SCOPE_EXTRACTOR = "kory-source.scope-backfill"
-SCOPE_SYSTEM = "scope_backfill"
-# The passes over stored decisions, by source system. Their work names its decisions.
-_PASSES = {CORRECTION_SYSTEM: CORRECTION_EXTRACTOR, SCOPE_SYSTEM: SCOPE_EXTRACTOR}
 # PostgreSQL advisory lock serializing claims. No other lock may use this key.
 _CLAIM_LOCK = 1282_5004
 
 
 def correction_stream(corpus_id: str) -> str:
     return f"{CORRECTION_SYSTEM}:{corpus_id}"
-
-
-def scope_stream(corpus_id: str) -> str:
-    return f"{SCOPE_SYSTEM}:{corpus_id}"
-
-
-def _pass_streams(policy: CorpusPolicy) -> tuple[str, ...]:
-    """The streams of the passes that the policy has switched on, each by its own switch."""
-    streams: tuple[str, ...] = ()
-    if policy.owner_corrections != "off":
-        streams += (correction_stream(policy.corpus_id),)
-    if policy.scope_backfill:
-        streams += (scope_stream(policy.corpus_id),)
-    return streams
 
 
 def _worker_detail(raw: str | None) -> str:
@@ -131,8 +111,8 @@ class ImportWorkStore:
                 and channel_scope[0] == corpus
                 and channel_scope[2] in policy.slack_channels
             )
-        elif source in _PASSES:
-            in_scope = stream == f"{source}:{corpus}" and stream in _pass_streams(policy)
+        elif source == CORRECTION_SYSTEM:
+            in_scope = stream == correction_stream(corpus) and policy.owner_corrections != "off"
         elif source == "session_history":
             in_scope = (
                 stream.startswith("session:")
@@ -154,7 +134,7 @@ class ImportWorkStore:
             and version == policy.policy_version
             and status == "running"
             and in_scope
-            and extractor == _PASSES.get(source, EXTRACTOR)
+            and extractor == (CORRECTION_EXTRACTOR if source == CORRECTION_SYSTEM else EXTRACTOR)
             and (not allow_model_fallback or source == "session_history")
             and model_matches
         ):
@@ -302,7 +282,8 @@ class ImportWorkStore:
             )
             streams = tuple("repository:" + repo for pair in policy.repositories for repo in pair)
             streams += tuple("session:" + subject for subject in policy.session_subjects)
-            streams += _pass_streams(policy)
+            if policy.owner_corrections != "off":
+                streams += (correction_stream(policy.corpus_id),)
             if not operators or not streams:
                 return None
 
@@ -315,7 +296,7 @@ class ImportWorkStore:
                 + ", r.source_system FROM registry_import_work w JOIN registry_import_runs r ON r.run_id = w.run_id "
                 "WHERE w.state = 'pending' AND w.corpus_id = ? AND w.policy_sha256 = ? "
                 "AND r.corpus_id = w.corpus_id AND r.policy_version = ? AND r.status = 'running' "
-                "AND r.extractor IN (?, ?, ?) "
+                "AND r.extractor IN (?, ?) "
                 f"AND r.operator_principal IN ({marks(operators)}) AND r.stream IN ({marks(streams)}) "
                 "ORDER BY w.created_at, w.id LIMIT 1",
                 (
@@ -324,7 +305,6 @@ class ImportWorkStore:
                     policy.policy_version,
                     EXTRACTOR,
                     CORRECTION_EXTRACTOR,
-                    SCOPE_EXTRACTOR,
                     *operators,
                     *streams,
                 ),
@@ -340,7 +320,7 @@ class ImportWorkStore:
             # lock waits for the claim lock. All that is read before this wait can be old.
             with self.registry._object_locks(decisions):
                 # An older release queued corrections without the ids: refused too.
-                named = bool(decisions) or source not in _PASSES
+                named = bool(decisions) or source != CORRECTION_SYSTEM
                 if not named or not self._all_shared(decisions):
                     self._erase(row, body, "became_personal" if named else "decisions_unknown")
                     return None
@@ -449,18 +429,8 @@ class ImportWorkStore:
             )
             return bool(rows)
 
-    def transport(
-        self,
-        run_id: str,
-        corpus_id: str,
-        deadline,
-        decisions: Sequence[str] = (),
-        still: Callable[[], bool] | None = None,
-    ):
-        """Completes through an import worker, for text of ``decisions`` that are all shared.
-
-        ``still`` says, under their locks, whether that text is as it was read.
-        """
+    def transport(self, run_id: str, corpus_id: str, deadline, decisions: Sequence[str] = ()):
+        """Completes through an import worker, for text of ``decisions`` that are all shared."""
 
         async def complete(request: dict) -> dict:
             from mira.llm.kory import RouterTransportError
@@ -468,8 +438,6 @@ class ImportWorkStore:
             with self.registry._object_locks(decisions):
                 if not self._all_shared(decisions):
                     raise AccessDenied("a decision of this work became personal")
-                if still is not None and not still():
-                    raise AccessDenied("a decision of this work changed")
                 # After the wait for the locks, which the deadline includes.
                 remaining = (
                     deadline() - time.monotonic()

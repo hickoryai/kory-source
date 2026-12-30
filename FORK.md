@@ -922,13 +922,13 @@ file is edited.
 Older decisions (HAI-16649) are marked by an operator command that nothing else imports.
 The contract is in `docs/personal-scope-backfill.md`. No upstream file is edited.
 
-- `src/mira/registry/scope_backfill.py` (new): preview, report, apply, undo and
-  discard.
+- `src/mira/registry/scope_backfill.py` (new): questions, preview, report,
+  apply, undo and discard.
 - `src/mira/registry/run_lock.py` (new): the run lock of `plain_backfill.py`, for both.
-- `src/mira/registry/migrations/056_scope_backfill.sql` (new): one new table.
-- `src/mira/registry/service.py`: `set_scope` and `backfill_scope` share one write.
-- `src/mira/registry/import_work.py`, `owner_corrections.py`: import workers may answer
-  its classifier, under the policy's own `scope_backfill` switch (`access.py`).
+- `src/mira/registry/migrations/056_scope_backfill.sql` (new): one new table and
+  one index.
+- `src/mira/registry/service.py`: `set_scope` and `backfill_scope` share one write. The
+  second needs the owner's recorded approval.
 - `tests/test_scope_backfill.py` (new).
 
 ## Decision wording privacy (HAI-15390)

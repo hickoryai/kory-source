@@ -5140,6 +5140,28 @@ class Registry:
         people = (access or _access.DENIED).people
         return self._change_scope(object_id, scope, actor, current, people=people)
 
+    def approver(self, approval: str, says: str) -> str:
+        """The person whose live decision ``approval`` says exactly ``says``.
+
+        They must have typed it. An agent can word a record for a person who only said
+        yes to something, so its text approves nothing. Neither does a retired one.
+        """
+        try:
+            obj = self.get(approval)
+        except NotFound:
+            obj = {}
+        said = " ".join(str(obj.get("body") or obj.get("title") or "").split())
+        if (
+            obj.get("kind") == "decision"
+            and obj["status"] in LIVE_STATUSES
+            and is_person_record(obj)
+            and obj["wording_source"] == _wording.HAND_TYPED
+            and said.rstrip(".").casefold() == says.casefold()
+            and obj["typed_by"] in self.decision_owners(obj)
+        ):
+            return obj["typed_by"]
+        raise Forbidden(f'no person approved this: they must record "{says}" themselves')
+
     @retried()
     def backfill_scope(
         self,
@@ -5148,13 +5170,16 @@ class Registry:
         actor: Actor,
         *,
         still: Callable[[dict], bool],
+        approval: str,
+        says: str,
         labels: dict[str, Any],
         record: Callable[[dict], None],
     ) -> bool:
         """Change a scope for the operator's backfill, or its undo (``scope_backfill``).
 
-        Everything that ``set_scope`` checks and writes is the same. Instead of a
-        person's rights, ``still`` tests the locked row. When it no longer holds,
+        Everything that ``set_scope`` checks and writes is the same. The decision's own
+        person must have approved it: ``approval`` is their decision that says
+        ``says`` (``approver``). ``still`` tests the locked row. When it no longer holds,
         nothing changes and the answer is False. ``record`` runs in the same
         transaction as the change.
         """
@@ -5163,6 +5188,8 @@ class Registry:
             obj = self.get(object_id)
             if not still(obj):
                 raise _ScopeMoved
+            if self.decision_owners(obj) != {self.approver(approval, says)}:
+                raise Forbidden("only the decision's owner can approve this change")
             return obj
 
         try:

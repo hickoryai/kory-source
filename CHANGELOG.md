@@ -14,7 +14,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with only their own decisions, applies exactly what an owner recorded their approval of,
   and can undo it with the history kept (migration 056). Unclear decisions stay shared and
   are listed. What a preview kept is dropped after it is applied, discarded or 30 days old.
-  It is off until the corpus policy sets `scope_backfill`, and nothing runs it on its own.
+  It calls no model: the operator has its questions answered. Nothing runs it on its own.
   See `docs/personal-scope-backfill.md`.
 - **Plans and tickets are compared with other authors' decisions too.**
   `check_text_decisions` adds up to 8 shared decisions in areas that the person did not
