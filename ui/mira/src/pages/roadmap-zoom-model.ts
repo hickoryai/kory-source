@@ -138,6 +138,24 @@ export function roadmapGraph(data: PlanGraph, { roadmap, milestones, older, unfo
     .filter((i) => !(i.parent && initiatives.has(i.parent) && finishedEarlier(initiatives.get(i.parent)!)))
   const hidden = new Set(unfolded ? [] : folded.map((i) => i.key))
 
+  // An old finished epic that the view shows, as a box or as a named group, is not hidden.
+  const oldKeys = new Set(oldEpics.map(rowId))
+  const namedEpics = (ids: string[], out = new Set<string>()) => {
+    for (const id of ids) {
+      const node = nodes.get(id)!
+      if (node.level === "epic") out.add(id.slice(id.lastIndexOf("|") + 1))
+      namedEpics(node.children, out)
+    }
+    return out
+  }
+  /** Those of `epics` that the groups under `ids`, holding `boxes`, do not show. */
+  const hiddenEpics = (epics: string[], ids: string[], boxes: ReadonlySet<string>) => {
+    const named = namedEpics(ids)
+    return epics.filter((e) => !boxes.has(e) && !named.has(e))
+  }
+  /** Rows of `keys` that the read's own counts include: all but the old epics. */
+  const counted = (keys: string[]) => keys.filter((k) => !oldKeys.has(k)).length
+
   const jobChips = (keys: string[], named: string[] = []) => {
     const n = new Map<string, number>(named.filter((j) => jobNames.has(j)).map((j) => [jobNodeId(j), 0]))
     for (const k of keys)
@@ -158,7 +176,6 @@ export function roadmapGraph(data: PlanGraph, { roadmap, milestones, older, unfo
     const held = inItem.get(item.key) ?? []
     const boxes = openBoxes([id, ...above], earlier.byItem.get(item.key))
     const keys = [...held, ...boxes]
-    const left = Math.max(0, item.left_out + epicsIn([item]).length - boxes.length)
     const milestone = item.milestone ? (milestoneOf.get(item.milestone)?.name ?? item.milestone) : ""
     const where = jobChips(keys, item.jobs)
     add({
@@ -170,11 +187,12 @@ export function roadmapGraph(data: PlanGraph, { roadmap, milestones, older, unfo
       why: { text: [`${item.kind === "deliverable" ? "▢" : "○"} ${fmt(item.date, asOf)}`, milestone && `◇ ${milestone}`].filter(Boolean).join(" · ") },
       where,
       status: status(item.word),
-      leftOut: left,
       quiet: !held.length,
-      emptyNote: left ? "Only older finished tickets" : "No ticket linked yet",
     })
-    nodes.get(id)!.children = epicGroups(id, keys, () => where, false)
+    const node = nodes.get(id)!
+    node.children = epicGroups(id, keys, () => where, false)
+    node.leftOut = Math.max(0, item.left_out - counted(boxes)) + hiddenEpics(epicsIn([item]), node.children, new Set(keys)).length
+    node.emptyNote = node.leftOut ? "Only older finished tickets" : "No ticket linked yet"
     return id
   }
 
@@ -189,8 +207,8 @@ export function roadmapGraph(data: PlanGraph, { roadmap, milestones, older, unfo
     const keys = [...new Set(children.flatMap((c) => nodes.get(c)!.items))]
     const held = under(ini.key)
     const inWindow = windowed(held)
-    const opened = keys.filter((k) => !inWindow.has(k)).length
-    const left = Math.max(0, (ini.left_out ?? 0) + epicsIn(held).length - opened)
+    const opened = counted(keys.filter((k) => !inWindow.has(k)))
+    const left = Math.max(0, (ini.left_out ?? 0) - opened) + hiddenEpics(epicsIn(held), children, new Set(keys)).length
     const parent = initiatives.get(ini.parent ?? "")
     const track = ini.track as { word?: string } | undefined
     add({
@@ -216,7 +234,7 @@ export function roadmapGraph(data: PlanGraph, { roadmap, milestones, older, unfo
   const noPlace = { empty: "Serves no roadmap item" }
   const offBoxes = openBoxes([OFF_ROADMAP], earlier.rows.filter((t) => !t.items?.length))
   const offKeys = [...offRoadmap, ...offBoxes]
-  const olderOff = Math.max(0, data.left_out.no_item + oldEpics.filter((e) => !e.items?.length).length - offBoxes.length)
+  const offEpics = oldEpics.filter((e) => !e.items?.length).map(rowId)
   add({
     id: OFF_ROADMAP,
     level: "group",
@@ -226,32 +244,39 @@ export function roadmapGraph(data: PlanGraph, { roadmap, milestones, older, unfo
     why: noPlace,
     where: jobChips(offKeys),
     loose: true,
-    leftOut: olderOff,
     quiet: !offRoadmap.length,
-    emptyNote: olderOff ? "Only older finished tickets" : "Every ticket has a roadmap item",
   })
-  nodes.get(OFF_ROADMAP)!.children = epicGroups(OFF_ROADMAP, offKeys, () => jobChips(offKeys), true)
+  const off = nodes.get(OFF_ROADMAP)!
+  off.children = epicGroups(OFF_ROADMAP, offKeys, () => jobChips(offKeys), true)
+  off.leftOut = Math.max(0, data.left_out.no_item - counted(offBoxes)) + hiddenEpics(offEpics, off.children, new Set(offKeys)).length
+  off.emptyNote = off.leftOut ? "Only older finished tickets" : "Every ticket has a roadmap item"
 
   // With one roadmap the read's total is exact; with more, only the largest group's remaining
   // count is sure, and it is already less the rows opened in it.
   const several = data.roadmaps.length > 1
-  const rootKeys = [...new Set([...companies, OFF_ROADMAP].flatMap((c) => nodes.get(c)!.items))]
-  const opened = rootKeys.filter((k) => !sentRows.has(k)).length
+  const rootIds = [...companies, OFF_ROADMAP]
+  const rootKeys = [...new Set(rootIds.flatMap((c) => nodes.get(c)!.items))]
   const atRoot = new Set(rootKeys)
-  /** A company's count, less its rows that are already shown under another one. */
-  const stillHidden = (id: string) => {
-    const node = nodes.get(id)!
-    const own = new Set(node.items)
-    const elsewhere = new Set(
-      under(id.slice(initiativeNodeId("").length))
-        .flatMap((i) => (earlier.byItem.get(i.key) ?? []).map(rowId))
-        .filter((k) => atRoot.has(k) && !own.has(k)),
-    )
-    return Math.max(0, (node.leftOut ?? 0) - elsewhere.size)
+  const opened = counted(rootKeys.filter((k) => !sentRows.has(k)))
+  /**
+   * A group's count for the total. Once the whole graph is read, its hidden tickets are counted
+   * from that one read: a ticket can have gained a roadmap item since the windowed counts.
+   */
+  const stillHidden = (sent: number, rows: () => string[], epics: string[]) => {
+    const tickets = older?.full ? new Set(rows().filter((k) => !atRoot.has(k) && !oldKeys.has(k))).size : sent
+    return tickets + hiddenEpics(epics, rootIds, atRoot).length
   }
   const total = several
-    ? Math.max(olderOff, ...companies.map(stillHidden))
-    : data.left_out.total + oldEpics.length
+    ? Math.max(
+        stillHidden(data.left_out.no_item, () => earlier.rows.filter((t) => !t.items?.length).map(rowId), offEpics),
+        ...companies.map((c) => {
+          const key = c.slice(initiativeNodeId("").length)
+          const held = under(key)
+          const rows = () => held.flatMap((i) => (earlier.byItem.get(i.key) ?? []).map(rowId))
+          return stillHidden(initiatives.get(key)!.left_out ?? 0, rows, epicsIn(held))
+        }),
+      )
+    : Math.max(0, data.left_out.total - opened) + hiddenEpics(oldEpics.map(rowId), rootIds, atRoot).length
   add({
     id: ROOT,
     level: "view",
@@ -260,7 +285,7 @@ export function roadmapGraph(data: PlanGraph, { roadmap, milestones, older, unfo
     children: [...companies, OFF_ROADMAP],
     items: rootKeys,
     where: {},
-    leftOut: several ? total : Math.max(0, total - opened),
+    leftOut: total,
     leftOutAtLeast: several,
   })
 

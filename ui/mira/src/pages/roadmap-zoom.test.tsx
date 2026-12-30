@@ -147,7 +147,8 @@ describe("older work in the zoom graphs", () => {
     const { graph } = build({ older: { full: FULL, opened: new Set(["m:lib/queue"]) } }, { ...DATA, roadmaps })
     expect(graph.nodes.get("i:lending")!.leftOut).toBe(0)
     expect(graph.nodes.get("r")!.leftOut).toBe(0)
-    const company = build({ older: { full: FULL, opened: new Set(["m:lib/queue"]) } }, {
+    const more = { ...FULL, tickets: [...FULL.tickets, done("LB-10", { items: ["lib/later"] }), done("LB-11", { items: ["lib/later"] })] }
+    const company = build({ older: { full: more, opened: new Set(["m:lib/queue"]) } }, {
       ...DATA,
       roadmaps: [{ ...roadmaps[0]!, initiatives: roadmaps[0]!.initiatives.map((i) => (i.key === "lending" ? { ...i, left_out: 4 } : i)) }, roadmaps[1]!],
     })
@@ -174,6 +175,36 @@ describe("older work in the zoom graphs", () => {
     expect(graph.nodes.get("r")!.items).toEqual(["LB-8"])
     expect(graph.nodes.get("r")!.leftOut).toBe(0)
     expect(graph.nodes.get("i:b")!.leftOut).toBe(1)
+
+    // LB-8 gains its second company after the windowed read, where B counted only LB-9.
+    const later = { ...FULL, tickets: [done("LB-8", { items: ["lib/one", "lib/two"] }), done("LB-9", { items: ["lib/two"] })] }
+    const moved = build({ older: { full: later, opened: new Set(["m:lib/one"]) } }, { ...shared, left_out: { ...shared.left_out, total: 2 } })
+    expect(moved.graph.nodes.get("r")!.leftOut).toBe(1)
+  })
+
+  it("counts an old finished epic as hidden only where no group shows it", () => {
+    const epic = (key: string, items?: string[]) => ({ ...done(key, { items }), left_out: 0 })
+    const data: PlanGraph = {
+      ...DATA,
+      tickets: [ticket("LB-1", { items: ["lib/cards"], parent: "LB-20" }), ticket("LB-2", { state: "todo", parent: "LB-22" })],
+      // LB-20 and LB-22 have a child in view; LB-21 and LB-23 have none.
+      epics: [epic("LB-20", ["lib/cards"]), epic("LB-21", ["lib/queue"]), epic("LB-22"), epic("LB-23")],
+      left_out: { total: 0, no_epic: 0, no_job: 0, no_item: 0 },
+      roadmaps: [{ ...DATA.roadmaps[0]!, initiatives: DATA.roadmaps[0]!.initiatives.map((i) => ({ ...i, left_out: 0 })), items: [item("cards", "desk"), item("queue", "desk")] }],
+    }
+    const counts = (graph: ReturnType<typeof build>["graph"]) =>
+      ["m:lib/cards", "m:lib/queue", "i:desk", "i:lending", "u", "r"].map((id) => graph.nodes.get(id)!.leftOut)
+    expect(counts(build({}, data).graph)).toEqual([0, 1, 1, 1, 1, 2])
+    const several = { ...data, roadmaps: [...data.roadmaps, { ...data.roadmaps[0]!, key: "other", initiatives: [], items: [] }] }
+    expect(build({}, several).graph.nodes.get("r")!.leftOut).toBe(1)
+
+    // Opening the whole company boxes LB-21; LB-20's box takes nothing off another ticket's count.
+    const [chosen] = data.roadmaps
+    const earlier = { ...data, roadmaps: [{ ...chosen!, items: [item("cards", "desk", { left_out: 1 }), chosen!.items[1]!] }] }
+    const full = { ...FULL, tickets: [...data.tickets, done("LB-20", { items: ["lib/cards"] }), done("LB-21", { items: ["lib/queue"] })] }
+    const opened = build({ older: { full, opened: new Set(["i:lending"]) } }, earlier).graph
+    expect(opened.nodes.get("m:lib/cards")!.leftOut).toBe(1)
+    expect(opened.nodes.get("m:lib/queue")!.leftOut).toBe(0)
   })
 
   it("keeps the count of an unopened job under Other Jobs", () => {
