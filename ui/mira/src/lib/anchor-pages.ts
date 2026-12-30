@@ -341,11 +341,12 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
       let displayed = found.index - 1
       // Follow the displayed order so a copy beyond the page cannot extend the match. A copy can also
       // follow that order, so the match ends at a stored path that was on screen. A row before that end
-      // can have a new path, because it was renamed.
+      // can have a new path, because it was renamed. A record on screen at two paths can lose one, so
+      // every place that still keeps the order counts, not only the nearest.
       for (let at = found.at - 1; at >= 0 && displayed >= 0; at--) {
         while (displayed >= 0 && seen[displayed].key !== rows[at].key) displayed--
         if (displayed < 0) break
-        if (seen[displayed].path === rows[at].path) beforeStart = at
+        if (seen.slice(0, displayed + 1).some((name) => name.key === rows[at].key && name.path === rows[at].path)) beforeStart = at
         displayed--
       }
       beforeStart = Math.min(beforeStart, Math.max(0, found.at - MIN_BOUNDARY_CONTEXT))

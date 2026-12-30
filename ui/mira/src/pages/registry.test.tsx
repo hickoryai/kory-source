@@ -869,6 +869,32 @@ it.each([
   expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
 })
 
+it("Previous keeps a surviving path as context when another path of the same record is gone", async () => {
+  const list = [...range(0, 204).map(indexed), { ...indexed(203), path: "src/203-other.py" }]
+  const anchors = serve(list)
+  await openAt(200, 205)
+  const [edge, near, far, , survivor] = list.slice(200)
+  list.splice(203, 1)
+  const copies = [edge, near, far, indexed(203), survivor].map((row) => ({ ...row, path: `copy/${row.path}` }))
+  list.splice(200, 0, ...copies, indexed(1000))
+  list.splice(0, 20)
+  const boundary = 186
+  expect(list[boundary]).toBe(edge)
+  anchors.mockClear()
+  anchors.mockImplementation(async (limit, offset) => {
+    if (anchors.mock.calls.length === 2) {
+      // Lookalikes and a new record take the saved places, and the renamed edge moves behind them.
+      const renamed = { ...edge, path: "src/renamed.py" }
+      list.splice(boundary, 1, renamed, near, far, indexed(1001), renamed)
+    }
+    return { items: list.slice(offset, offset + limit), total: list.length }
+  })
+  await turn("Previous")
+  expect(anchors.mock.calls.length).toBeGreaterThan(1)
+  expect(shown().at(-1)).toBe(1001)
+  expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
+})
+
 it("Next keeps a new row after most of the displayed rows and before a complete duplicate", async () => {
   const list = [...range(0, 100), ...range(0, 100), ...range(200, 400)].map(indexed)
   const anchors = serve(list)
