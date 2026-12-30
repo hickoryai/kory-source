@@ -445,6 +445,10 @@ ONE = f"They said {HIDDEN} today"
             f"Use {HIDDEN} today",
         ),
         (
+            "Use \\\u201ddawn \u201cnow\u201d and said\\\u201d secret \\\u201clater\\\u201d today",
+            f"Use {HIDDEN} today",
+        ),
+        (
             "Use \\\u201ddawn \u201dx\u201d y\\\u201d and private\\\u201d secret \\\u201cnow\\\u201d today",
             f"Use {HIDDEN} today",
         ),

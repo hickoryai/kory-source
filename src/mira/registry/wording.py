@@ -389,7 +389,13 @@ def _sure_loose_close(mark: _Mark) -> bool:
     return _may_close(mark) and not mark.apart and not (mark.role == "open" and mark.leads)
 
 
-def _right_curly_reach(left: list[_Mark], plain_loose: list[_Mark], marks: list[_Mark]) -> Spans:
+def _right_curly_reach(
+    left: list[_Mark],
+    marks: list[_Mark],
+    *,
+    plain: Sequence[_Mark] = (),
+    plain_loose: Sequence[_Mark] = (),
+) -> Spans:
     """What the right curly marks in ``left`` may open. People also open a passage with them.
 
     A loose closer normally ends the passage. If it could be a possessive or there
@@ -399,11 +405,14 @@ def _right_curly_reach(left: list[_Mark], plain_loose: list[_Mark], marks: list[
     if not opening:
         return []
     openers = set(opening)
-    loose = list(merge(left, plain_loose, key=lambda mark: mark.start)) if plain_loose else left
+    loose = [*left, *plain_loose]
+    # A paired plain mark can also end an escaped passage. It changes which marks
+    # may open another passage without becoming a loose endpoint itself.
+    in_order = merge(left, plain, key=lambda mark: mark.start) if plain else iter(left)
     may_borrow = []
     # Keep both possible states when a mark can have two readings.
     outside, inside = True, False
-    for mark in loose:
+    for mark in in_order:
         opens = mark in openers
         closes = _sure_loose_close(mark)
         if opens:
@@ -451,7 +460,7 @@ def hide_quoted(text: str) -> str:
             loose = plain
         else:
             spans += plain_pairs.spans
-            spans += _right_curly_reach(plain_pairs.left, [], plain)
+            spans += _right_curly_reach(plain_pairs.left, plain)
             # An "either" mark may close an escaped passage, not open the plain one it is in.
             unpaired = set(plain_pairs.left)
             loose = [m for m in plain if m.role == "either" or m in unpaired]
@@ -468,7 +477,7 @@ def hide_quoted(text: str) -> str:
         # or one that no escaped mark closes.
         left = escaped_pairs.left
         spans += _whole_reach([m for m in left if not m.apart], plain)
-        spans += _right_curly_reach(left, loose, escaped + plain)
+        spans += _right_curly_reach(left, escaped + plain, plain=plain, plain_loose=loose)
         # What looks like a possessive may open one, if the plain mark is not one too.
         spans += _whole_reach([m for m in left if m.apart], [m for m in loose if not m.apart])
     return _mask(text, _merged(spans))
