@@ -98,7 +98,7 @@ def says(reg: Registry, title: str, who: str = OWNER) -> str:
 
 def approve(reg: Registry, run: str, who: str = OWNER) -> tuple[str, str, str]:
     """What ``apply`` needs, once ``who`` read the report of ``run`` and said yes."""
-    report = backfill(reg).report(run)
+    report = backfill(reg).report(run, who)
     return run, report["confirm"], says(reg, report["approval_title"], who)
 
 
@@ -286,7 +286,7 @@ def test_an_unfinished_preview_resumes_and_cannot_be_applied(reg):
     out = backfill(reg, fails_once).preview()
     assert out["status"] == "incomplete" and out["errors"] == [f"{bad}: RuntimeError"]
     run = out["preview_run"]
-    report = backfill(reg).report(run)
+    report = backfill(reg).report(run, OWNER)
     assert report["confirm"] is None and "not finished" in sb.markdown(report)
     with pytest.raises(RegistryError, match="finish the preview"):
         backfill(reg).apply(run, ScopeBackfill.digest(backfill(reg)._rows(run, "candidate")), "")
@@ -506,7 +506,47 @@ def test_the_report_counts_and_shows_both_ends_of_the_candidates(reg):
     assert [ids[e["decision_id"]] for e in report["examples"]] == [13, 12, 11, 10, 9, 4, 3, 2, 1, 0]
     assert report["examples"][0]["title"] == titles[13]
     text = sb.markdown(report)
-    assert report["confirm"] in text and "candidate: 14" in text
+    assert report["confirm"] is None and "candidate: 14" in text
+    assert "For the operator only" in text
+
+
+def test_an_owner_reads_only_their_own_decisions(reg):
+    """What is sent to one candidate owner names nobody else, and nothing of theirs."""
+    ids: dict[str, dict[str, str]] = {}
+    for actor, words in ((MINE, "teal compass"), (THEIRS, "coral lantern")):
+        ids[actor.owner] = {
+            "candidate": put(reg, f"I prefer the {words}", actor),
+            "unclear": put(reg, f"Later the {words}", actor),
+            "product": put(reg, f"The product has a {words}", actor),
+        }
+    ids[""] = {"no_known_owner": put(reg, "I prefer the ivory anchor", NOBODY)}
+    run = backfill(reg).preview()["preview_run"]
+    whole = backfill(reg).report(run)
+    assert whole["outcomes"]["candidate"] == 2 and whole["confirm"] is None
+    digests = set()
+    for who, foreign in ((OWNER, (OTHER, "coral lantern")), (OTHER, (OWNER, "teal compass"))):
+        report = backfill(reg).report(run, who)
+        text = json.dumps(report) + sb.markdown(report)
+        others = {oid for owner, found in ids.items() if owner != who for oid in found.values()}
+        for word in (*foreign, sb._literal(foreign[0]), "ivory anchor", *others):
+            assert word not in text
+        assert report["outcomes"] == {"candidate": 1, "unclear": 1, "product": 1}
+        assert sum(report["reasons"].values()) == 3
+        assert report["candidates_by_owner"] == {who: 1}
+        assert [e["decision_id"] for e in report["examples"]] == [ids[who]["candidate"]]
+        assert [u["decision_id"] for u in report["unclear"]] == [ids[who]["unclear"]]
+        # Its digest is of exactly what this person can authorize.
+        candidates = backfill(reg)._rows(run, "candidate")
+        own = [row for row in candidates if row["owner"] == who]
+        assert report["confirm"] == ScopeBackfill.digest(own)
+        digests.add(report["confirm"])
+        assert backfill(reg).apply(*approve(reg, run, who))["counts"] == {"applied": 1}
+    assert len(digests) == 2
+    nobody = backfill(reg).report(run, "someone@example.com")
+    assert nobody["outcomes"] == {} and nobody["confirm"] is None
+    for empty in ("", " "):
+        with pytest.raises(RegistryError, match="names nobody"):
+            backfill(reg).report(run, empty)
 
 
 def test_a_report_after_apply_says_nothing_of_a_personal_decision(reg):
@@ -514,7 +554,7 @@ def test_a_report_after_apply_says_nothing_of_a_personal_decision(reg):
     put(reg, "Later maybe")
     waits = put(reg, "I prefer tea", THEIRS)
     run, out = applied(reg)
-    assert out["counts"] == {"applied": 1, "not_approved": 1}
+    assert out["counts"] == {"applied": 1}
     report = backfill(reg).report(run)
     text = json.dumps(report) + sb.markdown(report)
     assert oid not in text and "teal compass" not in text
@@ -583,7 +623,7 @@ def test_apply_needs_a_finished_preview_and_its_digest(reg):
     run = backfill(reg).preview()["preview_run"]
     for digest in ("", "0" * 64):
         with pytest.raises(RegistryError, match="digest"):
-            backfill(reg).apply(run, digest, "")
+            backfill(reg).apply(run, digest, says(reg, sb.approval_title(digest)))
     with pytest.raises(RegistryError, match="no import run"):
         backfill(reg).apply("run_missing", "x", "")
     assert reg.get(oid)["scope"] == "repo"
@@ -626,10 +666,12 @@ def test_apply_leaves_a_decision_that_changed_since_the_preview(reg, change):
 
 def test_a_second_apply_and_a_new_preview_change_nothing(reg):
     put(reg, "I prefer tea")
-    run, first = applied(reg)
+    run = backfill(reg).preview()["preview_run"]
+    approved = approve(reg, run)
+    first = backfill(reg).apply(*approved)
     assert first["counts"] == {"applied": 1}
     before = records(reg)
-    again = backfill(reg).apply(run, "", "")
+    again = backfill(reg).apply(*approved)
     assert again == {**first, "counts": {"already_done": 1}}
     assert backfill(reg).preview()["counts"] == {}
     assert records(reg) == before
@@ -757,20 +799,26 @@ def test_after_apply_only_its_owner_and_a_page_admin_read_it(reg):
 def test_a_go_ahead_covers_only_the_decisions_of_the_person_who_gave_it(reg):
     mine, theirs = put(reg, "I prefer tea"), put(reg, "I prefer coffee", THEIRS)
     run = backfill(reg).preview()["preview_run"]
+    # Each owner's report has its own digest, which only their own yes covers.
+    _, confirm, _ = approve(reg, run, OTHER)
+    with pytest.raises(RegistryError, match="this person's report"):
+        backfill(reg).apply(run, confirm, says(reg, sb.approval_title(confirm)))
+    assert (reg.get(mine)["scope"], reg.get(theirs)["scope"]) == ("repo", "repo")
     out = backfill(reg).apply(*approve(reg, run))
-    assert out["counts"] == {"applied": 1, "not_approved": 1}
+    assert out["counts"] == {"applied": 1}
     assert (reg.get(mine)["scope"], reg.get(theirs)["scope"]) == ("personal", "repo")
-    # The other owner reads the same digest, and says yes later.
+    # The other owner says yes later, to their own report.
     out = backfill(reg).apply(*approve(reg, run, OTHER))
-    assert out["counts"] == {"already_done": 1, "applied": 1}
+    assert out["counts"] == {"applied": 1}
     assert reg.get(theirs)["scope_owner"] == OTHER
-    assert undo(reg, out["apply_run"])["counts"] == {"undone": 1, "not_approved": 1}
+    assert undo(reg, out["apply_run"])["counts"] == {"undone": 1}
     assert (reg.get(mine)["scope"], reg.get(theirs)["scope"]) == ("repo", "personal")
 
 
 def test_a_shared_go_ahead_from_an_account_id_counts_for_its_person(reg):
     oid = put(reg, "I prefer tea")
-    run, confirm, _ = approve(reg, backfill(reg).preview()["preview_run"], OTHER)
+    run = backfill(reg).preview()["preview_run"]
+    confirm = backfill(reg).report(run, OWNER)["confirm"]
     by_id = Actor("human", "user-0001", owner=OWNER)
     approval = put(reg, sb.approval_title(confirm), by_id)
     assert len(reg.decision_owners(reg.get(approval))) == 2
@@ -849,7 +897,7 @@ def test_a_preview_can_be_discarded(reg):
     before = records(reg)
     assert backfill(reg).discard(run) == {"preview_run": run, "dropped": 1}
     assert list(outcomes(reg)) == [mine] and records(reg) == before
-    report = backfill(reg).report(run)
+    report = backfill(reg).report(run, OTHER)
     assert report["confirm"] is None and theirs not in json.dumps(report)
     assert undo(reg, out["apply_run"])["counts"] == {"undone": 1}
     # A later preview sorts it again.
@@ -894,7 +942,9 @@ def test_an_abandoned_preview_expires_but_its_receipts_stay(reg):
 
 def test_undo_restores_the_scope_and_keeps_the_history(reg):
     repo, org = put(reg, "I prefer tea"), put(reg, "I prefer coffee", scope="org")
-    run, out = applied(reg)
+    run = backfill(reg).preview()["preview_run"]
+    approved = approve(reg, run)
+    out = backfill(reg).apply(*approved)
     undone = undo(reg, out["apply_run"])
     assert undone["counts"] == {"undone": 2}
     for oid, scope in ((repo, "repo"), (org, "org")):
@@ -908,7 +958,7 @@ def test_undo_restores_the_scope_and_keeps_the_history(reg):
     assert _receipts(reg) == []
     assert undo(reg, out["apply_run"])["counts"] == {}
     before = records(reg)
-    assert backfill(reg).apply(run, "", "")["counts"] == {}
+    assert backfill(reg).apply(*approved)["counts"] == {}
     # Nor does a new preview offer what somebody took back.
     assert backfill(reg).preview()["counts"] == {"unclear": 2}
     assert records(reg) == before
@@ -969,7 +1019,7 @@ def test_undo_refuses_what_is_no_apply_run(reg):
 def test_only_an_approved_operator_runs_it(reg):
     oid = put(reg, "I prefer tea")
     run = backfill(reg).preview()["preview_run"]
-    confirm = backfill(reg).report(run)["confirm"]
+    confirm = backfill(reg).report(run, OWNER)["confirm"]
     passes = ScopeBackfill(reg, access=ps.mine(), classify=Classify(), model="m-1")
     for call in (
         passes.preview,
@@ -1101,7 +1151,7 @@ def test_the_command_prints_what_each_step_needs(reg, capsys, monkeypatch):
     run = json.loads(capsys.readouterr().out)["preview_run"]
     assert sb.main(["report", "--run", run]) == 0
     assert "I prefer tea" in capsys.readouterr().out
-    assert sb.main(["report", "--run", run, "--format", "json"]) == 0
+    assert sb.main(["report", "--run", run, "--owner", OWNER.upper(), "--format", "json"]) == 0
     report = json.loads(capsys.readouterr().out)
     apply = ["apply", "--preview-run", run, "--confirm", report["confirm"]]
     with pytest.raises(SystemExit):

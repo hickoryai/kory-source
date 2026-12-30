@@ -640,21 +640,29 @@ class ScopeBackfill:
 
     # ── report ────────────────────────────────────────────────────────
 
-    def report(self, run_id: str) -> dict:
-        with self.reporting(run_id) as report:
+    def report(self, run_id: str, owner: str | None = None) -> dict:
+        with self.reporting(run_id, owner) as report:
             return report
 
     @contextmanager
-    def reporting(self, run_id: str) -> Iterator[dict]:
-        """What the owner reads. A decision that is no longer shared is not in it at all.
+    def reporting(self, run_id: str, owner: str | None = None) -> Iterator[dict]:
+        """What one run holds. A decision that is no longer shared is not in it at all.
+
+        With ``owner``, it holds that person's decisions alone, and the digest of what they
+        can approve: this is the one to send them. Without, it is the whole corpus, for the
+        operator only, and it has nothing to approve.
 
         Print it inside: the locks of every decision it names are held until then, so none
         of them can become Personal before it is out.
         """
         run = self._preview_run(run_id)
+        who = wording.identity(owner)
+        if owner is not None and not who:
+            # Never the whole corpus for a name that was left out by mistake.
+            raise RegistryError("--owner names nobody")
         while True:
-            rows = self._rows(run_id)
-            report = self._report(run, rows)
+            rows = [row for row in self._rows(run_id) if not who or row["owner"] == who]
+            report = self._report(run, rows, who)
             named = {item["decision_id"] for key in _LISTS for item in report[key]}
             with self.registry._object_locks(named):
                 again = self._still_shared([row for row in rows if row["decision_id"] in named])
@@ -663,7 +671,7 @@ class ScopeBackfill:
                     return
             # One of them changed while the others were read.
 
-    def _report(self, run: dict, rows: list[dict]) -> dict:
+    def _report(self, run: dict, rows: list[dict], owner: str) -> dict:
         run_id = run["run_id"]
         shared = list(self._still_shared(rows))
         kept = [(row, text) for row, text in shared if text]
@@ -676,18 +684,19 @@ class ScopeBackfill:
             candidates if len(candidates) <= EXAMPLES else [*candidates[:half], *candidates[-half:]]
         )
         waiting = [row for row in rows if row["outcome"] == CANDIDATE]
-        ready = run["status"] == "complete" and any(not row["state"] for row in waiting)
+        ready = owner and run["status"] == "complete" and any(not row["state"] for row in waiting)
         confirm = self.digest(waiting) if ready else None
         return {
             "preview_run": run_id,
             "status": run["status"],
+            "for_owner": owner,
             "outcomes": dict(Counter(row["outcome"] for row, _ in kept)),
             "reasons": dict(Counter(f"{row['outcome']}/{row['reason']}" for row, _ in kept)),
             "candidates_by_owner": dict(Counter(row["owner"] for row, _ in candidates)),
             "changed_since_preview": len(shared) - len(kept),
             "examples": self._shown(examples, summary=True),
             "unclear": self._shown([p for p in kept if p[0]["outcome"] == UNCLEAR]),
-            # An unfinished preview, or one with nothing left to change, has none.
+            # Only in an owner's report: not when the preview is unfinished, or nothing waits.
             "confirm": confirm,
             "approval_title": approval_title(confirm) if confirm else None,
         }
@@ -745,30 +754,28 @@ class ScopeBackfill:
     # ── apply and undo ────────────────────────────────────────────────
 
     def apply(self, run_id: str, confirm: str, approval: str) -> dict:
-        """Make the candidates of one finished preview Personal, each only if unchanged."""
+        """Make the candidates of the person who approved them Personal, each if unchanged."""
         self._admitted()
         run = self._preview_run(run_id)
         if run["status"] != "complete":
             raise RegistryError(f"{run_id} is {run['status']}: finish the preview first")
-        candidates = self._rows(run_id, CANDIDATE)
+        title = approval_title(confirm)
+        owner = self._approver(approval, title)
+        candidates = [row for row in self._rows(run_id, CANDIDATE) if row["owner"] == owner]
         apply_run = _apply_run(run_id)
         if all(row["state"] for row in candidates):
             # Nothing waits, and a dropped preview has only its receipts: no digest to match.
             done = {"already_done": len(candidates)} if candidates else {}
             return {"apply_run": apply_run, "preview_run": run_id, "counts": done}
-        if not confirm or confirm != self.digest(candidates):
-            raise RegistryError("--confirm is not the digest of this preview's report")
+        if confirm != self.digest(candidates):
+            raise RegistryError("--confirm is not the digest of this person's report")
         counts: Counter[str] = Counter()
-        title = approval_title(confirm)
-        self._approver(approval, title)
         for row in candidates:
             if row["state"]:
                 counts["already_done"] += 1
                 continue
             self._admitted()
-            if row["owner"] != self._approver(approval, title):
-                counts["not_approved"] += 1  # It waits for its own owner.
-                continue
+            self._approver(approval, title)  # They may have taken it back.
             counts[self._apply_one(row, apply_run)] += 1
         self._drop_finished(run_id)
         return {"apply_run": apply_run, "preview_run": run_id, "counts": dict(counts)}
@@ -808,7 +815,7 @@ class ScopeBackfill:
         return state if self._move(row, "", state) else "already_done"
 
     def undo(self, apply_run: str, approval: str) -> dict:
-        """Give back the scope of each decision that this apply run changed.
+        """Give back the scope of the approver's decisions that this apply run changed.
 
         One that was changed or got evidence since stays Personal: its owner may have
         written that for themselves. It is counted, and a later undo looks again.
@@ -819,15 +826,15 @@ class ScopeBackfill:
         self._preview_run(run_id)
         counts: Counter[str] = Counter()
         title = undo_title(apply_run)
-        self._approver(approval, title)
+        owner = self._approver(approval, title)
         for row in self._rows(run_id, CANDIDATE):
+            if row["owner"] != owner:
+                continue
             if row["state"] != APPLIED:
                 counts["already_undone"] += row["state"] == UNDONE
                 continue
             authorize(self.access)
-            if row["owner"] != self._approver(approval, title):
-                counts["not_approved"] += 1
-                continue
+            self._approver(approval, title)
             counts[self._undo_one(row, apply_run)] += 1
         self._drop_finished(run_id)
         return {"apply_run": apply_run, "counts": dict(+counts)}
@@ -908,13 +915,17 @@ def _line(item: dict) -> str:
 
 
 def markdown(report: dict) -> str:
-    """The report as the owner reads it."""
+    """The report as its reader gets it: one owner, or the operator."""
 
     def counts(values: dict) -> list[str]:
         return [f"- {key}: {n}" for key, n in sorted(values.items())] or ["- none"]
 
     owners = {_literal(who): n for who, n in report["candidates_by_owner"].items()}
     out = [f"# Scope backfill preview `{report['preview_run']}` ({report['status']})", ""]
+    if report["for_owner"]:
+        out += [f"Only the decisions of {_literal(report['for_owner'])}.", ""]
+    else:
+        out += ["**For the operator only.** It names the decisions of several people.", ""]
     out += ["Nothing has changed because of this preview.", ""]
     out += ["## Counts", "", *counts(report["outcomes"]), ""]
     out += ["## Reasons", "", *counts(report["reasons"]), ""]
@@ -931,6 +942,8 @@ def markdown(report: dict) -> str:
         out += ["", f"Digest to confirm: `{report['confirm']}`", ""]
         out += ["To approve this for your own decisions, record a decision that says only:", ""]
         out += [f"`{report['approval_title']}`"]
+    elif not report["for_owner"]:
+        out += ["", "To ask an owner, send them their own report: `report --owner`."]
     else:
         out += ["", "Nothing to confirm: this preview is not finished, or nothing waits in it."]
     return "\n".join(out)
@@ -941,12 +954,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m mira.registry.scope_backfill")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("preview", help="sort older shared decisions; changes none")
-    report = commands.add_parser("report", help="what the owner reads before an apply")
+    report = commands.add_parser("report", help="what a preview found")
     report.add_argument("--run", required=True)
+    report.add_argument("--owner", help="only this person's decisions, to send them")
     report.add_argument("--format", choices=("markdown", "json"), default="markdown")
     apply = commands.add_parser("apply", help="make one preview's candidates Personal")
     apply.add_argument("--preview-run", required=True)
-    apply.add_argument("--confirm", required=True, help="the digest its report ends with")
+    apply.add_argument("--confirm", required=True, help="the digest the owner's report ends with")
     apply.add_argument("--approval", required=True, help="the person's recorded go-ahead")
     undo = commands.add_parser("undo", help="give one apply run's decisions their scope back")
     undo.add_argument("--run", required=True)
@@ -965,7 +979,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "preview":
         out = backfill.preview()
     elif args.command == "report":
-        with backfill.reporting(args.run) as out:
+        with backfill.reporting(args.run, args.owner) as out:
             text = markdown(out) if args.format == "markdown" else json.dumps(out, indent=2)
             sys.stdout.write(text + "\n")
             sys.stdout.flush()

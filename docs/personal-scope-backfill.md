@@ -12,7 +12,8 @@ checked again before each decision.
 | Command | Changes decisions | Prints |
 | --- | --- | --- |
 | `preview` | No | The preview run id, its status and counts |
-| `report --run R [--format json]` | No | What the owner reads, and the digest |
+| `report --run R [--format json]` | No | The whole preview, for the operator only |
+| `report --run R --owner EMAIL [--format json]` | No | One owner's part, and the digest they approve |
 | `apply --preview-run R --confirm DIGEST --approval D` | Yes | The apply run id and counts |
 | `undo --run A --approval D` | Yes | Counts |
 | `discard --run R` | No | How many rows it dropped |
@@ -24,12 +25,14 @@ and the switch for owner corrections (`owner_corrections`) does not count. While
 ## Order of work
 
 1. Run `preview`. If its status is `incomplete`, run it again: it goes on where it stopped.
-2. Run `report` and give it to each owner of a candidate.
-3. An owner who agrees records the decision that the report ends with (see Approval).
-4. Run `apply` with the preview run id, the digest and the id of that decision. Run it once
-   for each owner who agreed.
-5. If nobody else will agree, run `discard`.
-6. If it was wrong, the owner approves the undo, and you run `undo` with the apply run id.
+2. Run `report` and read it yourself. It names the decisions of several people, so do not
+   send it to an owner. It counts the candidates by owner.
+3. For each of those owners, run `report --owner` and send that person only their own.
+4. An owner who agrees records the decision that their report ends with (see Approval).
+5. Run `apply` with the preview run id, the digest from their report and the id of that
+   decision. Run it once for each owner who agreed.
+6. If nobody else will agree, run `discard`.
+7. If it was wrong, the owner approves the undo, and you run `undo` with the apply run id.
 
 ## Approval
 
@@ -40,9 +43,9 @@ person, even with a matching quote, because the person may have said yes to some
 The registry knows which account signed in, not who sat at it: a tool that holds a person's
 own sign-in could record one too.
 
-It covers that exact preview or apply run, and only the decisions of the person who gave it.
-Those of other people are counted `not_approved` and wait. It is read again before each
-change, so retiring it stops the rest.
+DIGEST is of that person's own candidates, so it covers what their report counted and
+nothing else. An undo covers their decisions in that apply run. Those of other people wait.
+The approval is read again before each change, so retiring it stops the rest.
 
 ## Preview
 
@@ -73,8 +76,12 @@ were dropped (see What is stored).
 ## Report
 
 It holds counts by outcome, reason and owner, up to ten example candidates (the surest and
-the least sure), every unclear decision, and the digest. The digest names the exact set of
-changes. An unfinished preview has none and cannot be applied.
+the least sure) and every unclear decision.
+
+With `--owner`, all of that is of that person's decisions alone. It has no decision,
+wording, name or count of anyone else, and no decision without a known owner. Only this
+report ends with a digest, which names the exact set of changes that this person can
+approve. An unfinished preview has none and cannot be applied.
 
 The text is read when the report is printed, and only from decisions that are still shared.
 A Personal decision is not in a report at all. A scope change of a decision that the report
