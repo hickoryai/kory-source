@@ -1312,7 +1312,11 @@ def _steps(
             if around and inner.words[:1] in (["break"], ["continue"]):
                 count = (inner.words[1:2] or ["1"])[0]
                 leaves = inner.words[0] == "break"
-                if count.isascii() and count.isdecimal() and len(count) < 10 and int(count):
+                if re.fullmatch(r"[+-]?0+", count):
+                    # Bash exits the outermost loop with failure. Keep fallthrough for
+                    # shells that reject the count without leaving the loop.
+                    loop_transfers[index] = False, [(*around[0], True)]
+                elif count.isascii() and count.isdecimal() and len(count) < 10:
                     ends = [(*around[-min(int(count), len(around))], leaves)]
                     loop_transfers[index] = True, ends
                 else:

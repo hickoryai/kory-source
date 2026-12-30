@@ -117,9 +117,11 @@ avoid the handoff, and do not change router authorization state.
 
 ## Authority
 
-Before any question to the human, human-gated item or answer to a child, run
-the [investigate skill](../investigate/SKILL.md) on it in the same turn and add
-its `Investigated:` line. A host can block the action without that line.
+Before a question to the human, a human-gated item or an answer to a child,
+include the `Investigated:` line from the
+[investigate skill](../investigate/SKILL.md). Reuse a completed investigation
+from an earlier turn on the same work. Run a fresh investigation for a new
+ticket or plan approval. A host can block the action without the line.
 
 After an EPIC handoff, the plan the human accepted is the only authority. Kory
 Code posts it verbatim on the epic as `Human-approved plan (verbatim)`. Do not

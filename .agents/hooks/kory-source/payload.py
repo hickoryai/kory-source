@@ -184,7 +184,7 @@ class Payload:
         given = self.call_id
         # A client can add the answers to the input of a question that has run.
         said = self.command if self.command is not None or given else json.dumps(self.input)
-        return json.dumps([given, self.command_cwd, said])
+        return json.dumps([given, None if given else self.command_cwd, said])
 
     @property
     def command_cwd(self) -> str | None:

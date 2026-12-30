@@ -18,9 +18,11 @@ work only when repository policy requires it. The finish role is the
 [ship-pr skill](../ship-pr/SKILL.md). Its human merge gate and the repository's
 deployment gates stay in force.
 
-Before any question to the human, human-gated item or answer to a child, run
-the [investigate skill](../investigate/SKILL.md) on it in the same turn and add
-its `Investigated:` line. A host can block the action without that line.
+Before a question to the human, a human-gated item or an answer to a child,
+include the `Investigated:` line from the
+[investigate skill](../investigate/SKILL.md). Reuse a completed investigation
+from an earlier turn on the same work. Run a fresh investigation for a new
+ticket or plan approval. A host can block the action without the line.
 
 Read `get_context` for each integrated ticket. When that lookup succeeds, a
 requirement without recorded verification evidence stays pending. A merged PR
