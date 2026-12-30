@@ -81,11 +81,10 @@ def find(
     the area. ``old`` is a decision it is to replace, which always is.
     """
     paths = _paths(obj, fields.get("anchors") or [])
-    apart = {obj["id"], old["id"] if old else ""}
-    rows = [row for row in _tied(reg, obj, fields, access) if row["id"] not in apart]
+    rows = [row for row in _tied(reg, obj, fields, access) if row["id"] != obj["id"]]
     has_ties = bool(rows)
     if old is not None:
-        rows.insert(0, old)
+        rows = [old, *(row for row in rows if row["id"] != old["id"])]
     if _made_one(reg, rows, people):
         return None
     if old is not None and paths:
@@ -106,9 +105,19 @@ def find(
     near: list[dict] = []
     if (free := MAX_CANDIDATES - len(rows)) > 0:
         # The slow part on a large registry, so only once the tied decisions leave room.
-        words = _words(f"{obj['title']} {obj['summary']} {obj['body']}")
+        words = _decision_words(obj)
         seen = {obj["id"], *(row["id"] for row in rows)}
         near, _ = reg._human_word_candidates(words, seen, free, access, obj)
+    if not has_ties:
+        author_matches = near
+        if old is not None:
+            # A match to the replacement alone says nothing about the area it replaces.
+            old_words = set(_index_words(_decision_words(old)))
+            author_matches = [
+                row for row in near if old_words.intersection(_index_words(_decision_words(row)))
+            ]
+        if _made_one(reg, author_matches, people):
+            return None
     return _others(
         reg,
         rows,
@@ -515,6 +524,10 @@ def standing(reg: Registry, ids: Iterable[str]) -> set[str]:
         marks = ", ".join("?" for _ in batch)
         found.update(row["id"] for row in reg._select(f"id IN ({marks}) AND {_AREA_LIVE}", batch))
     return found
+
+
+def _decision_words(row: dict) -> set[str]:
+    return _words(f"{row['title']} {row['summary']} {row['body']}")
 
 
 def _anyone(reg: Registry, rows: list[dict]) -> bool:

@@ -59,8 +59,10 @@ Two other changes are held by the same rules, limits and answers. For both, the 
 itself is no part of its area, so it makes nobody an author.
 
 **`supersede_decision`.** The decision to be replaced is always part of the area and, once
-the agent has answered, always one of the `changes` with `reverses`, whatever it found. So
-the person is asked also when the agent reports that the comparison failed. A
+the agent has answered, always one of the `changes` with `reverses`, whatever it found.
+It counts as a direct tie when the decisions share a file, symbol or concept. Without a
+direct tie, a word match counts toward authorship when it matches both decisions.
+The person is still asked when the agent reports that the comparison failed. A
 repository-scoped token may not answer a comparison, so its call goes straight to the
 question, which then names only the decision to be replaced. A comparison of the same
 replacement that waits for an unrestricted token gives way to that question.

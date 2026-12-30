@@ -180,15 +180,31 @@ def test_an_area_with_no_named_author_asks_nobody(reg, client):
     assert supersede(client, put(reg, CHANGE, SAM, anchors=[]), old)["applied"] is True
 
 
-def test_an_anchorless_replacement_recognizes_an_author_by_words(reg, client):
-    old = put(reg, "Only the morning shift bakes bread.", ALEX, anchors=[])
+@pytest.mark.parametrize(
+    ("tied", "same_area", "waits"),
+    [(False, True, False), (False, False, True), (True, True, True)],
+    ids=["anchorless-area-author", "unrelated-word-match", "direct-tie"],
+)
+def test_word_match_authors_on_a_replacement(reg, client, tied, same_area, waits):
+    old_title = (
+        "Log the oven-temperature reading at closing."
+        if same_area
+        else "Only the morning shift bakes bread."
+    )
+    anchors = [{"path": "ovens/schedule.py"}] if tied else []
+    old = put(reg, old_title, ALEX, anchors=anchors)
     title = "The overnight oven-temperature reading belongs in the kitchen log."
     person = Actor("human", SAM)
     access = access_rules.context_for_actor(person)
     fields = {"title": title, "body": title, "repo": REPO, "session": "older", "branch": "b"}
     asyncio.run(reg.put_object(fields, person, access=access))
-    new = put(reg, title, SAM, anchors=[])
-    assert supersede(client, new, old)["applied"] is True
+    new = put(reg, title, SAM, anchors=anchors)
+    reply = supersede(client, new, old)
+    if waits:
+        assert reply["challenge"] == "compare"
+        assert status(reg, old) == "recorded"
+    else:
+        assert reply["applied"] is True
 
 
 @pytest.mark.parametrize("why", ["slow", "broken"])
@@ -668,6 +684,18 @@ def test_no_session_fallback_rejects_a_removed_account(reg, client, mine, accoun
     monkeypatch.setattr(challenges, "screen_share", remove_account)
     page(client, mine, code=403, scope="org")
     assert reg.get(mine)["scope"] == "personal" and held(reg) == 0
+
+
+def test_a_recreated_account_can_start_its_own_switch(reg, client, rules, mine, accounts):
+    earlier = compared(client, mine, narrowed(rules))
+    accounts.delete_user(1)
+    successor = accounts.create_user(SAM, "synthetic-password")
+    assert successor.id != 1
+    assert question(client, mine) is None
+    start(client)
+    current = page(client, mine, scope="org")["held"]
+    assert current["id"] != earlier["id"] and held(reg) == 1
+    assert question(client, mine)["id"] == current["id"]
 
 
 def test_a_workstation_of_a_canonical_owner_in_another_case_gets_no_message(

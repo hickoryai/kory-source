@@ -142,6 +142,13 @@ class _Changed(RegistryError):
         )
 
 
+class _AccountWaiting(RegistryError):
+    """A separate active account already has a question for this decision."""
+
+    def __init__(self) -> None:
+        super().__init__("another account's request to share this decision is still waiting")
+
+
 def is_challenge(object_id: Any) -> bool:
     return isinstance(object_id, str) and object_id.startswith(PREFIX)
 
@@ -413,7 +420,7 @@ async def _held_in_time(
     except asyncio.CancelledError:
         limit.abandon()  # nobody would learn of the question
         raise
-    except _Changed:
+    except (_Changed, _AccountWaiting):
         raise  # not a failed lookup: the change must not go on unasked
     except Exception as error:
         if limit.abandon():
@@ -441,12 +448,7 @@ def _hold(
             return None
         digest, key, scope = canonical_sha256(asked.same), asked.key, asked.obj["scope"]
         waiting = _row(reader, "digest = ?", digest)
-        if (
-            waiting is not None
-            and caller.account
-            and not _account_holds(waiting, caller.account["id"])
-        ):
-            raise _Changed()
+        _check_waiting_account(waiting, caller.account)
         if waiting is not None and _usable(reader, waiting, caller, scope):
             return _state(reader, waiting, access, bytes_left)
         area = area_authors.find(reader, asked.obj, asked.fields, caller.people, access, asked.old)
@@ -487,8 +489,7 @@ def _hold(
             # Judged as it is now, under its lock: the one of the lookup may have been
             # answered since, and another call may have stored one.
             now = _row(reg, "digest = ?", digest, lock=True)
-            if now is not None and caller.account and not _account_holds(now, caller.account["id"]):
-                raise _Changed()
+            _check_waiting_account(now, caller.account)
             if now is not None and _usable(reg, now, caller, scope):
                 break
             # So is the new one: what it was built from may have changed since the lookup.
@@ -593,6 +594,16 @@ def _current_account(row: dict) -> Any:
 def _account_holds(row: dict, user_id: int) -> bool:
     stored = row["payload"].get("user")
     return stored is not None and stored["id"] == user_id
+
+
+def _check_waiting_account(row: dict | None, account: dict | None) -> None:
+    if (
+        row is not None
+        and account is not None
+        and not _account_holds(row, account["id"])
+        and _current_account(row) is not None
+    ):
+        raise _AccountWaiting()
 
 
 def _acts_for_account(row: dict, actor: Actor, user_id: int | None = None) -> bool:
