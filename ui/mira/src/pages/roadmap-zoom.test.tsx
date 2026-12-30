@@ -102,9 +102,32 @@ describe("the Idle signal", () => {
     expect(graph.nodes.get("i:desk")!.flag!.word).toBe("3 Idle")
     expect(graph.nodes.get("i:lending")!.flag!.word).toBe("3 Idle")
     expect(graph.flags!.map((f) => f.word)).toEqual(["Idle: linked work, none open", "Idle, due within 30 days", "Idle, past its date", "Not linked yet"])
-    const words = detail.roadmaps[0]!.items.map((i) => i.word)
-    expect(words).toEqual(["! Idle · To come", "! Idle · To come", "! Idle · Late", "To come", "To come"])
+    expect(detail.roadmaps[0]!.items.map((i) => i.word)).toEqual(["To come", "To come", "Late", "To come", "To come"])
     expect(build().graph.flags).toEqual([])
+  })
+
+  it("counts the 30 days from the roadmap's own day", () => {
+    const row = item("edge", "desk", { idle: true, date: "2031-05-20" })
+    const strength = (today: string) =>
+      build({}, { ...DATA, roadmaps: [{ ...chosen!, today, items: [row] }] }).graph.nodes.get("m:lib/edge")!.flag!.strength
+    expect([strength("2031-04-19"), strength("2031-04-20")]).toEqual([1, 2])
+  })
+
+  it.each([105, 160, 200, 450])("keeps the mark inside a box %i wide", (width) => {
+    const drawn: [string, number][] = []
+    const g = new Proxy({ fillText: (s: string, x: number) => drawn.push([s, x]), measureText: (s: string) => ({ width: s.length * 6 }) } as Record<string, unknown>, {
+      get: (target, key: string) => target[key] ?? (() => {}),
+      set: () => true,
+    }) as unknown as CanvasRenderingContext2D
+    const painter = new Painter(g)
+    painter.palette = readPalette(document.body)
+    const pose = makePose(made().graph, "m:lib/far", width, 640, false, painter.measure)
+    const [panel] = pose.panels
+    painter.panels(pose, 1, (x, y) => [x, y], width, 640)
+    const mark = drawn.find(([s]) => s.startsWith("!"))!
+    expect(mark[1]).toBeGreaterThanOrEqual(panel!.x)
+    expect(mark[1] + mark[0].length * 6).toBeLessThanOrEqual(panel!.x + panel!.w)
+    if (width === 450) expect(mark[0]).toBe("! Idle")
   })
 
   it("draws the word on the box, beside the status", () => {

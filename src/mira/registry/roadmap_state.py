@@ -187,6 +187,7 @@ class Item:
     in_flight: bool = False  # linked work is under way (``in_flight``)
     linked: bool = False  # a ticket or a pull request is linked to it
     ticket_open: bool = False  # a linked ticket is neither done nor canceled
+    held: bool = False  # unreleased work in a switched-off repository
     brief: Brief = field(default_factory=Brief)
     conversations: list[Conversation] = field(default_factory=list)
     requirements: dict = field(default_factory=dict)  # part 2 content
@@ -407,6 +408,7 @@ class Roadmap:
             item.linked
             and not item.ticket_open
             and not item.in_flight
+            and not item.held
             and LEVEL[state] < LEVEL[SHIPPED]
         )
         return ItemState(state, late, unused, stale, brief_word, test, last_seen, item.linked, idle)

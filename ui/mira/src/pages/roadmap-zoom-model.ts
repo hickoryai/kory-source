@@ -53,10 +53,10 @@ const IDLE_LEGEND: ZoomFlag[] = [
 ]
 
 /** The server says whether an item is idle; the date says how loud that is. */
-function itemFlag(item: Item, asOf: string): ZoomFlag | undefined {
+function itemFlag(item: Item, today: string): ZoomFlag | undefined {
   if (item.unlinked) return UNLINKED
   if (!item.idle) return undefined
-  const days = (Date.parse(item.date) - Date.parse(asOf)) / 86_400_000
+  const days = (Date.parse(item.date) - Date.parse(today)) / 86_400_000
   return { ...IDLE, word: "Idle", strength: item.late_days ? 3 : days <= SOON_DAYS ? 2 : 1 }
 }
 
@@ -280,7 +280,8 @@ export function roadmapGraph(read: PlanGraph, { roadmap, milestones, older, unfo
       why: { text: [`${item.kind === "deliverable" ? "▢" : "○"} ${fmt(item.date, asOf)}`, milestone && `◇ ${milestone}`].filter(Boolean).join(" · ") },
       where,
       status: status(item.word),
-      flag: itemFlag(item, asOf),
+      // The roadmap's own day, as `late_days` counts it.
+      flag: itemFlag(item, chosen!.today ?? asOf),
       quiet: !held.length,
     })
     const node = nodes.get(id)!
@@ -372,14 +373,7 @@ export function roadmapGraph(read: PlanGraph, { roadmap, milestones, older, unfo
     leftOutAtLeast: several,
   })
 
-  // A ticket's own page names each item's word; an idle item says so there too.
-  const marked = data.roadmaps.some((r) => r.items.some((i) => i.idle))
-    ? data.roadmaps.map((r) => ({
-        ...r,
-        items: r.items.map((i) => (i.idle ? { ...i, word: `${IDLE.mark} Idle · ${i.word}` } : i)),
-      }))
-    : data.roadmaps
-  const detail = { ...data, roadmaps: marked, tickets: [...data.tickets, ...earlier.rows] }
+  const detail = { ...data, tickets: [...data.tickets, ...earlier.rows] }
   const shown = [...nodes.values()].flatMap((n) => n.flag ?? [])
   const flags = [
     ...(shown.some((f) => f.tone === "idle") ? IDLE_LEGEND : []),

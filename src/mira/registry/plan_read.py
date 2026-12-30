@@ -368,7 +368,14 @@ def _roadmaps(
             | {"left_out": counts.of(w for k in rm.items_of(ini_key) for w in view.work[k])}
             for ini_key, ini in rm.initiatives.items()
         ]
-        block = {"key": key, "name": view.name, "initiatives": initiatives, "items": items}
+        today = view.today.isoformat()
+        block = {
+            "key": key,
+            "name": view.name,
+            "today": today,
+            "initiatives": initiatives,
+            "items": items,
+        }
         out.append(view.readable_text(block, access))
     return out
 

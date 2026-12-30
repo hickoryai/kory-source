@@ -15,6 +15,8 @@ const STATE_COLOR: Record<ZoomState, keyof Palette> = { progress: "doing", revie
 /** How strong a flagged box is drawn, by its strength. */
 const IDLE_EDGE = { 1: 1.5, 2: 2.5, 3: 3.5 }
 const IDLE_WASH = { 1: 0.1, 2: 0.22, 3: 1 }
+/** Title width a flagged header keeps before it shortens its marks. */
+const TITLE_ROOM = 40
 
 const font = (size: number, weight = 400) => `${weight} ${size}px "Inter Variable", system-ui, sans-serif`
 
@@ -195,13 +197,21 @@ export class Painter {
       const size = clamp(hd * 0.62, 8, 14)
       if (hd >= 9 && w >= 34) {
         const health = p.node.status ?? HEALTH[p.health]
-        const tag = p.node.loose
+        let tag = p.node.loose
           ? w > 200 ? many(p.items.length, "ticket") : p.items.length.toLocaleString("en-US")
           : w > 200 ? `${health.mark} ${health.word}` : health.mark
-        // The flag keeps its word longer than the status does.
-        const extra = flag ? (w > 120 ? `${flag.mark} ${flag.word}` : loud ? flag.mark : `${flag.mark}${flag.word.split(" ")[0]}`) : ""
-        const tw = this.measure(tag, size - 1, 600)
-        const fw = extra ? this.measure(extra, size - 1, 600) + 6 : 0
+        const width = (s: string) => (s ? this.measure(s, size - 1, 600) : 0)
+        let extra = flag ? `${flag.mark} ${flag.word}` : ""
+        if (flag) {
+          // What is left once some of the title can still be read. The flag outlasts the status.
+          const room = w - 16 - Math.min(TITLE_ROOM, this.measure(p.node.title, size, 600))
+          const short = loud ? flag.mark : `${flag.mark}${flag.word.split(" ")[0]}`
+          const fits = (t: string, f: string) => width(t) + width(f) + (t ? 6 : 0) <= room
+          const forms: [string, string][] = [[tag, extra], [health.mark, extra], [health.mark, short], ["", short]]
+          ;[tag, extra] = forms.find(([t, f]) => fits(t, f)) ?? ["", short]
+        }
+        const tw = width(tag)
+        const fw = extra ? width(extra) + (tag ? 6 : 0) : 0
         // The loudest header is solid, so its words take the panel's color.
         const solid = loud === 3
         if (solid) g.globalAlpha = alpha

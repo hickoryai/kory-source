@@ -7,7 +7,13 @@ import asyncio
 
 import pytest
 
-from mira.registry import plan_read, roadmap_inherit, roadmap_read, set_registry
+from mira.registry import (
+    plan_read,
+    roadmap_inherit,
+    roadmap_read,
+    roadmap_signals,
+    set_registry,
+)
 from mira.registry.access import DENIED, AccessContext
 from mira.registry.db import RegistryDB
 from mira.registry.service import Registry
@@ -345,6 +351,30 @@ def test_an_item_is_idle_when_its_linked_tickets_are_all_finished(reg, status, i
         z = view.rm.state(key.split("/")[1])
         assert (row.get("idle", False), row.get("unlinked", False)) == (z.idle, not z.linked)
     assert any(row.get("unlinked") and "idle" not in row for row in items.values())
+
+
+@pytest.mark.parametrize("with_ticket", [False, True])
+def test_a_switched_off_repositorys_open_pull_request_links_an_item_and_keeps_it_from_idle(
+    reg, monkeypatch, with_ticket
+):
+    world(reg)
+    reg.db.execute("UPDATE registry_work SET status_name = 'Done' WHERE id = 'lib-3'")
+    if not with_ticket:
+        reg.db.execute("DELETE FROM roadmap_work_links WHERE work_id = 'lib-3'")
+    pull(reg, 7, "open", "lib-3")
+    if not with_ticket:
+        reg.db.execute(
+            "INSERT INTO roadmap_pr_refs (repo, pr_number, kind, ref, origin) "
+            "VALUES ('example/widget', 7, 'item', 'library/dl-holds', 'body')"
+        )
+    monkeypatch.setattr(
+        roadmap_signals, "disabled_repositories", lambda: {("github", "example/widget")}
+    )
+    monkeypatch.setattr(roadmap_signals, "record_visible", lambda record, disabled: False)
+    [library] = [r for r in read(reg)["roadmaps"] if r["key"] == "library"]
+    held = by_key(library["items"])["library/dl-holds"]
+    assert "idle" not in held and "unlinked" not in held
+    assert library["today"] == "2031-04-20"
 
 
 def pull(reg, number, state, *works, deployed=0):

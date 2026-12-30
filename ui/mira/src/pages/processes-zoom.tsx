@@ -94,7 +94,18 @@ function JobPlace({ id, graph, data }: { id: string; graph: ZoomGraph; data: Pla
 }
 
 /** One ticket, in the same four bands as every group above it. */
-export function TicketPage({ item, graph, data }: { item: ZoomItem; graph: ZoomGraph; data: PlanGraph }) {
+export function TicketPage({
+  item,
+  graph,
+  data,
+  markIdle,
+}: {
+  item: ZoomItem
+  graph: ZoomGraph
+  data: PlanGraph
+  /** Mark an idle roadmap item. Only the roadmap's own view does. */
+  markIdle?: boolean
+}) {
   const travel = useZoomTravel()
   // The graph sends no descriptions or decision wording; the Work read does.
   const detail = useAsync(() => registryApi.work(item.key), [item.key])
@@ -116,7 +127,9 @@ export function TicketPage({ item, graph, data }: { item: ZoomItem; graph: ZoomG
         {ticket?.items?.length ? (
           ticket.items.map((ref) => (
             <p key={ref}>
-              {roadmap.get(ref)?.title ?? ref} <small className="text-muted-foreground">{roadmap.get(ref)?.word}</small>
+              {roadmap.get(ref)?.title ?? ref}{" "}
+              {markIdle && roadmap.get(ref)?.idle && <small className="font-semibold" style={{ color: "var(--pz-idle)" }}>! Idle </small>}
+              <small className="text-muted-foreground">{roadmap.get(ref)?.word}</small>
             </p>
           ))
         ) : (
