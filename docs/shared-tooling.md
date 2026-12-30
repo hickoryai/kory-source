@@ -62,7 +62,7 @@ script installed into. It holds the hash of everything installed.
 | `implement-work`, `review-work` | build a plan, and check the result |
 | `ship-pr`, `finalize-pr`, `review-pr` | open, review and merge a pull request |
 | `investigate` | answer a question from recorded decisions and the code |
-| `linear` | read and write issues |
+| `work-ticket` | file tickets in Linear and Kory Source, and manage them |
 
 They run on a stock macOS: bash 3.2, BSD tools and Python 3.9. `ship-pr` needs
 `git` and a signed-in `gh`. `review-pr` also needs `node`.

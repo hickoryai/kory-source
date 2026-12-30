@@ -35,7 +35,7 @@ CORE = {
     "finalize-pr",
     "review-pr",
     "investigate",
-    "linear",
+    "work-ticket",
 }
 # SHIP_TEST_BASH names one more bash, such as a bash 3.2 on Linux.
 SHELLS = sorted(

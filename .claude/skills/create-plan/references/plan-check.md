@@ -85,11 +85,11 @@ Correct the plan if the check finds something later.
 
 Call `check_text_decisions` with `kind: "ticket"`, `ticket` set to the ticket it belongs
 to, and the title, a blank line and the body as `text`. The hook refuses
-`linear issue create`, and a create mutation through `linear api`, only while that check
-has a finding on that exact text. Then correct the text and check it again. A check that is
-missing, unfinished or failed does not hold the ticket: file it, finish the check afterwards,
-and correct the ticket if it finds something. Put a long body in a file first and pass
-`--description-file` in a separate command.
+the filing script of the `work-ticket` skill, `linear issue create`, and a create mutation
+through `linear api`, only while that check has a finding on that exact text. Then correct
+the text and check it again. A check that is missing, unfinished or failed does not hold the
+ticket: file it, finish the check afterwards, and correct the ticket if it finds something.
+Write the title and body files first, in a separate command.
 
 Immediately before you file, also after a clean check, call `read_text_filing_findings` with
 `{"texts": [{"text_hash": "<sha256>", "kind": "ticket", "ticket": "<ticket>"}]}`. The hash is

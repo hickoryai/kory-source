@@ -55,7 +55,7 @@ _ENV_SPLIT = re.compile(
 )
 _ENV_ESCAPES = {"f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
-_INTERPRETER = re.compile(r"(?:python|pypy|node|deno|bun|ruby|perl|php|uv)[\d.]*")
+INTERPRETER = re.compile(r"(?:python|pypy|node|deno|bun|ruby|perl|php|uv)[\d.]*")
 _REMOVERS = {"rm", "rmdir", "unlink", "shred", "trash"}
 # A mode such as -r or -022, also after options in one word. ``_plain`` drops it as an option.
 _DASH_MODE = re.compile(r"-[RcfvhHLP]*[rwxXstugoa,+=0-7]")
@@ -781,7 +781,7 @@ def scripts(text: str, depth: int = 0) -> list[str]:
     for command in parse(text, {"HOME": os.path.expanduser("~")}):
         words, _, _, _ = _unwrap(command.words)
         name = os.path.basename(words[0]) if words else ""
-        if _INTERPRETER.fullmatch(name):
+        if INTERPRETER.fullmatch(name):
             found.append("\n".join([*words, command.stdin]))
         elif name in SHELLS and depth < 4:
             flag = next((i for i, w in enumerate(words) if re.fullmatch(r"-[a-z]*c", w)), None)
