@@ -206,6 +206,39 @@ describe("the Work page", () => {
     expect(graph.mock.calls.map(([w]) => w)).toEqual(["90", "all", "all", "all"])
   })
 
+  it.each([
+    ["/work?show=zoom", WorkPage, false], ["/map?show=zoom", MapPage, false],
+    ["/work?show=zoom", WorkPage, true], ["/map?show=zoom", MapPage, true],
+  ])("keeps focus on Retry while %s reads again, then hands it to the chosen window", async (url, Page, stale) => {
+    let settle!: { resolve: (g: PlanGraph) => void; reject: (e: Error) => void }
+    const held = () => new Promise<PlanGraph>((resolve, reject) => { settle = { resolve, reject } })
+    const graph = vi.spyOn(planGraphApi, "graph")
+    if (stale) graph.mockResolvedValueOnce(DATA)
+    graph.mockRejectedValueOnce(new Error("graph down")).mockImplementation(held)
+    render(<MemoryRouter initialEntries={[url]}><Page /></MemoryRouter>)
+    if (stale) {
+      await screen.findByRole("application")
+      fireEvent.click(screen.getByRole("button", { name: "All Time" }))
+    }
+    const retry = await screen.findByRole("button", { name: "Retry" })
+    retry.focus()
+    fireEvent.click(retry)
+    expect(document.activeElement).toBe(retry)
+    expect(retry.textContent).toBe("Retrying…")
+    expect(retry.getAttribute("aria-disabled")).toBe("true")
+    const reads = graph.mock.calls.length
+    fireEvent.click(retry)
+    expect(graph).toHaveBeenCalledTimes(reads)
+    await act(async () => settle.reject(new Error("still down")))
+    expect(screen.getByRole("alert").textContent).toContain("still down")
+    expect(document.activeElement).toBe(retry)
+    expect(retry.textContent).toBe("Retry")
+    fireEvent.click(retry)
+    await act(async () => settle.resolve({ ...DATA, window: stale ? "all" : "90" }))
+    expect(screen.queryByRole("alert")).toBeNull()
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: stale ? "All Time" : "90 Days" }))
+  })
+
   it("adds no history entry when the view on screen is picked again", async () => {
     vi.spyOn(processMapApi, "list").mockResolvedValue([])
     vi.spyOn(registryApi, "workCounts").mockResolvedValue({ by_status: {}, teams: [], owners: [], repos: [], to_place: 0 } as never)

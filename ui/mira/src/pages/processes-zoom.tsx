@@ -1,4 +1,4 @@
-import { useMemo } from "react"
+import { useLayoutEffect, useMemo, useRef } from "react"
 import { Link } from "react-router"
 
 import { PlanZoom } from "@/components/plan-zoom/plan-zoom"
@@ -17,17 +17,17 @@ import { useOlder } from "./zoom-older"
 
 export function ProcessesZoom() {
   const [chosen, choose] = usePlanWindow()
-  const { data, loading, error, retry } = usePlanGraph(chosen)
+  const { data, loading, error, retrying, retry } = usePlanGraph(chosen)
   const { older, all, open, error: olderError } = useOlder(data)
   const graph = useMemo(() => (data ? processesGraph(data, older) : null), [data, older])
   if (!data || !graph) {
     return (
       <div className="space-y-2" aria-busy={loading}>
         <TimeWindow value={chosen} onChange={choose} />
-        {loading ? (
+        {loading && !retrying ? (
           <Skeleton className="h-[520px] w-full" />
         ) : (
-          <ReadError onRetry={retry}>Could not load the processes. {error}</ReadError>
+          <ReadError retrying={retrying} onRetry={retry}>Could not load the processes. {error}</ReadError>
         )}
       </div>
     )
@@ -44,7 +44,7 @@ export function ProcessesZoom() {
   return (
     <div className="space-y-2" aria-busy={loading}>
       <TimeWindow value={chosen} onChange={choose} shown={data.window} />
-      {error && <ReadError onRetry={retry}>Could not load that time window. {error}</ReadError>}
+      {error && <ReadError retrying={retrying} onRetry={retry}>Could not load that time window. {error}</ReadError>}
       {olderError && <p className="text-sm text-destructive" role="alert">Could not load the older work. {olderError}</p>}
       {share.open > 0 && (
         <p className="text-[13px] text-muted-foreground">
@@ -63,12 +63,27 @@ export function ProcessesZoom() {
 }
 
 /** A failed graph read, with a way to ask for it again. */
-export function ReadError({ onRetry, children }: { onRetry: () => void; children: React.ReactNode }) {
+export function ReadError({ retrying, onRetry, children }: { retrying: boolean; onRetry: () => void; children: React.ReactNode }) {
+  const button = useRef<HTMLButtonElement>(null)
+  // The read worked and this goes away: hand a focused Retry on to the chosen time window.
+  useLayoutEffect(() => {
+    const retryButton = button.current!
+    return () => {
+      if (document.activeElement !== retryButton) return
+      retryButton.closest("[aria-busy]")?.querySelector<HTMLElement>('[aria-pressed="true"]')?.focus()
+    }
+  }, [])
   return (
     <p className="text-sm text-destructive" role="alert">
       {children}{" "}
-      <button type="button" className="underline underline-offset-2" onClick={onRetry}>
-        Retry
+      <button
+        ref={button}
+        type="button"
+        className="underline underline-offset-2 aria-disabled:opacity-60"
+        aria-disabled={retrying}
+        onClick={retrying ? undefined : onRetry}
+      >
+        {retrying ? "Retrying…" : "Retry"}
       </button>
     </p>
   )
