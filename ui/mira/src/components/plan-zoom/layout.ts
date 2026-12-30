@@ -185,6 +185,7 @@ function boxes(P: Pose, p: Panel, x: number, y: number, w: number, h: number, le
 }
 
 const TALLEST_LOOSE = 380
+const NARROWEST_COLUMN = 140
 
 /** Which panels one level shows and how they are arranged. */
 function grid(graph: ZoomGraph, focus: string, W: number, H: number, phone: boolean) {
@@ -201,7 +202,9 @@ function grid(graph: ZoomGraph, focus: string, W: number, H: number, phone: bool
   const gw = W - gutter
   const n = main.length
   const auto = clamp(Math.round(Math.sqrt(((n * gw) / gh) * (phone ? 1 : 0.8))), 1, n)
-  const cols = node.columns ? Math.min(node.columns, phone ? 2 : node.columns) : n === 1 ? 1 : phone ? Math.min(3, n) : auto
+  // A fixed number of columns halves where each would be too narrow to read its title.
+  const narrow = phone || (node.columns ?? 0) * NARROWEST_COLUMN > gw
+  const cols = node.columns ? Math.min(node.columns, narrow ? 2 : node.columns) : n === 1 ? 1 : phone ? Math.min(3, n) : auto
   const rows = Math.ceil(n / cols)
   const rh = (gh - gap * (rows - 1)) / rows
   return { node, gutter, gap, loose, main, looseH, gh, gw, n, cols, rows, rh }

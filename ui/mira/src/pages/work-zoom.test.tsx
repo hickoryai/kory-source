@@ -1,0 +1,195 @@
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
+import { MemoryRouter, useLocation } from "react-router"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+import { makePose } from "@/components/plan-zoom/layout"
+import { itemPath } from "@/components/plan-zoom/model"
+import { planGraphApi, type PlanGraph, type PlanTicket } from "@/lib/api/plan-graph"
+import { processMapApi } from "@/lib/api/process-map"
+import { registryApi, type WorkView } from "@/lib/api/registry"
+
+import { MapPage } from "./map"
+import { WorkPage } from "./work"
+import { workGraph } from "./work-model"
+
+const NOW = 1_900_000_000
+
+// A made-up bakery.
+const ticket = (key: string, title: string, over: Partial<PlanTicket> = {}): PlanTicket => ({
+  key, title, state: "progress", moved: NOW - 86_400, age: 3, ...over,
+})
+
+const DATA: PlanGraph = {
+  window: "90",
+  as_of: NOW,
+  tickets: [
+    ticket("BK-1", "Autumn menu", { jobs: ["bakery/j1"] }),
+    ticket("BK-2", "Buy rye flour", { jobs: ["bakery/j1"], parent: "BK-1", state: "review" }),
+    ticket("BK-3", "Label the jars", { jobs: ["bakery/j1"], state: "backlog" }),
+    ticket("BK-4", "Fix the oven door", { jobs: ["bakery/j1"], state: "done" }),
+    ticket("BK-6", "Old sign", { jobs: ["bakery/j1"], state: "canceled" }),
+    ticket("BK-5", "Paint the sign", { state: "done", age: 40 }),
+  ],
+  epics: [
+    { key: "BK-1", title: "Autumn menu", state: "progress", left_out: 0 },
+    { key: "BK-90", title: "Old refit", state: "done", jobs: ["bakery/j1"], left_out: 0 },
+    { key: "BK-91", title: "Old cellar", state: "done", left_out: 0 },
+  ],
+  maps: [{
+    key: "bakery", name: "Example Bakery",
+    processes: [{ id: "p1", title: "Baking", left_out: 0 }],
+    jobs: [{ id: "bakery/j1", process: "p1", activity: "Prepare dough", title: "Mix the dough", decisions: 0, left_out: 0 }],
+  }],
+  roadmaps: [],
+  decisions: {},
+  left_out: { total: 7, no_epic: 7, no_job: 2, no_item: 7 },
+}
+
+const stateOf = (graph: ReturnType<typeof workGraph>, id: string) => [graph.nodes.get(id)!.items, graph.nodes.get(id)!.leftOut]
+
+describe("grouping by state", () => {
+  const graph = workGraph(DATA)
+
+  it("holds the four states and No Place Yet, with canceled tickets in Done", () => {
+    expect(graph.nodes.get("r")!.children.map((id) => graph.nodes.get(id)!.title)).toEqual(["In Progress", "In Review", "Not Started", "Done", "No Place Yet"])
+    expect(stateOf(graph, "s:progress")).toEqual([["BK-1"], 0])
+    expect(stateOf(graph, "s:review")).toEqual([["BK-2"], 0])
+    expect(stateOf(graph, "s:todo")).toEqual([["BK-3"], 0])
+    expect(stateOf(graph, "s:done")[0]).toEqual(["BK-4", "BK-6"])
+    expect(graph.nodes.get("u")!.items).toEqual(["BK-5"])
+    expect(graph.nodes.get("u")!.loose).toBe(true)
+    expect(itemPath(graph, "BK-2", ["r"])).toEqual(["r", "s:review", "g:s:review|BK-1", "t:BK-2"])
+  })
+
+  it("counts older finished tickets as the read does, each on one group", () => {
+    // Seven rows left out, two of them on no job, and one old epic on each side.
+    expect(graph.nodes.get("s:done")!.leftOut).toBe(7 - 2 + 1)
+    expect(graph.nodes.get("u")!.leftOut).toBe(2 + 1)
+    expect(graph.nodes.get("r")!.leftOut).toBe(7 + 2)
+  })
+
+  it("names each group's jobs under Where", () => {
+    expect(graph.nodes.get("s:done")!.where.chips).toEqual([{ id: "j:bakery/j1", label: "Mix the dough · 2" }])
+    expect(graph.nodes.get("u")!.where).toEqual({ empty: "No job matches these" })
+  })
+
+  it("keeps every ticket in its state when no map is imported", () => {
+    const bare = workGraph({ ...DATA, maps: [] })
+    expect(bare.nodes.has("u")).toBe(false)
+    expect(stateOf(bare, "s:done")).toEqual([["BK-4", "BK-6", "BK-5"], 9])
+  })
+
+  it("lays the states side by side, two to a row where four would not fit", () => {
+    const measure = (s: string, size: number) => s.length * size * 0.55
+    for (const [width, phone, perRow] of [[1200, false, 4], [512, false, 2], [358, true, 2]] as const) {
+      const pose = makePose(graph, "r", width, 640, phone, measure)
+      expect(pose.panels.filter((p) => p.y === 0)).toHaveLength(perRow)
+      expect(pose.boxes).toHaveLength(DATA.tickets.length)
+    }
+  })
+})
+
+const WORK = { work: { id: "w4", title: "Fix the oven door", body: "", source_system: "" }, decisions: [] } as unknown as WorkView
+
+const Address = () => {
+  const at = useLocation()
+  return <output data-testid="address">{at.pathname + at.search}</output>
+}
+
+async function mount(url = "/work?show=zoom") {
+  const graph = vi.spyOn(planGraphApi, "graph").mockImplementation(async (window) => ({ ...DATA, window: window ?? "90" }))
+  vi.spyOn(registryApi, "work").mockResolvedValue(WORK)
+  render(<MemoryRouter initialEntries={[url]}><WorkPage /><Address /></MemoryRouter>)
+  await screen.findByRole("application")
+  return graph
+}
+
+const address = () => screen.getByTestId("address").textContent
+const trail = () => within(screen.getByRole("navigation", { name: "Zoom path" })).getAllByRole("button").map((b) => b.textContent)
+const press = (key: string) => act(() => { fireEvent.keyDown(screen.getByRole("application"), { key }) })
+const pinch = (deltaY: number, ctrlKey = true) => act(() => { fireEvent.wheel(screen.getByRole("application").parentElement!, { deltaY, ctrlKey }) })
+const pressed = (name: string) => screen.getByRole("button", { name }).getAttribute("aria-pressed")
+
+beforeEach(() => {
+  // Reduced motion, so every move lands at once; jsdom draws no canvas.
+  vi.stubGlobal("matchMedia", (q: string) => ({ matches: q.includes("reduce"), addEventListener() {}, removeEventListener() {} }))
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null)
+  localStorage.clear()
+})
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
+
+describe("the Work page", () => {
+  it("opens on the list, and the switch keeps the zoom view in the address", async () => {
+    vi.spyOn(processMapApi, "list").mockResolvedValue([])
+    vi.spyOn(registryApi, "workCounts").mockResolvedValue({ by_status: {}, teams: [], owners: [], repos: [], to_place: 0 } as never)
+    vi.spyOn(registryApi, "workPage").mockResolvedValue({ items: [], total: 0 } as never)
+    const graph = vi.spyOn(planGraphApi, "graph").mockResolvedValue(DATA)
+    render(<MemoryRouter initialEntries={["/work"]}><WorkPage /><Address /></MemoryRouter>)
+    expect(await screen.findByRole("textbox", { name: "Search work" })).toBeTruthy()
+    expect(pressed("List")).toBe("true")
+    expect(graph).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole("button", { name: "Zoom" }))
+    expect(await screen.findByRole("application")).toBeTruthy()
+    expect(address()).toBe("/work?show=zoom")
+    fireEvent.click(screen.getByRole("button", { name: "List" }))
+    expect(await screen.findByRole("textbox", { name: "Search work" })).toBeTruthy()
+    expect(address()).toBe("/work")
+  })
+
+  it("asks for 90 days first, says which window is on screen, and keeps the choice", async () => {
+    const graph = await mount()
+    expect(graph).toHaveBeenLastCalledWith("90")
+    expect(pressed("90 Days")).toBe("true")
+    expect(screen.getByText("from the last 90 days")).toBeTruthy()
+    fireEvent.click(screen.getByRole("button", { name: "1 Year" }))
+    expect(await screen.findByText("from the last year")).toBeTruthy()
+    expect(graph).toHaveBeenLastCalledWith("365")
+    cleanup()
+    // The Processes view reads the same choice.
+    render(<MemoryRouter initialEntries={["/map?show=zoom"]}><MapPage /></MemoryRouter>)
+    expect(await screen.findByText("from the last year")).toBeTruthy()
+    expect(pressed("1 Year")).toBe("true")
+  })
+
+  it("keeps the old data, named as such, when a new window fails to load", async () => {
+    const graph = await mount()
+    graph.mockRejectedValue(new Error("graph down"))
+    fireEvent.click(screen.getByRole("button", { name: "All Time" }))
+    expect((await screen.findByRole("alert")).textContent).toContain("graph down")
+    expect(screen.getByText("from the last 90 days")).toBeTruthy()
+  })
+
+  it.each([
+    ["the Zoom Out button", () => act(() => { fireEvent.click(screen.getByRole("button", { name: "Zoom Out" })) })],
+    ["the minus key", () => press("-")],
+    ["a pinch", () => pinch(120)],
+  ])("goes to Processes on %s from the top", async (_, out) => {
+    await mount()
+    await out()
+    expect(address()).toBe("/map?show=zoom")
+  })
+
+  it("stays on the page for a plain wheel, a small pinch, and from below the top", async () => {
+    await mount()
+    await pinch(120, false)
+    await pinch(5)
+    await press("+")
+    expect(trail()).toHaveLength(2)
+    await press("-")
+    expect(trail()).toEqual(["ViewWork"])
+    expect(address()).toBe("/work?show=zoom")
+  })
+
+  it("opens a ticket with a way to its job on the Map and to its Work page", async () => {
+    await mount()
+    // Done is the fourth group; its one epic-less group holds the tickets.
+    for (const key of ["ArrowRight", "ArrowRight", "ArrowRight", "ArrowRight", "Enter", "ArrowRight", "Enter", "ArrowRight", "Enter"]) await press(key)
+    expect(trail().at(-1)).toBe("TicketBK-4 · Fix the oven door")
+    expect(screen.getByRole("link", { name: "Mix the dough" }).getAttribute("href")).toBe("/map?show=map&map=bakery&job=j1")
+    expect(screen.getByRole("link", { name: "Open In Work" }).getAttribute("href")).toBe("/work/bk-4")
+  })
+})
