@@ -8,6 +8,9 @@ const WIDEST_READ = 200
 /** For one click, all of them counted. A list that moves on every read must not keep the page reading. */
 const MOST_READS = 6
 
+/** Rows behind a recovered edge to check if the edge's path changes on the next read. */
+const BOUNDARY_CONTEXT = 2
+
 export interface AnchorPage {
   items: AnchorGroup[]
   total: number
@@ -255,7 +258,7 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
     : around(start, shown.total)
   const tried = new Set<string>()
   let sideProbe = false
-  let gap: { edge: number; key: string; nextKey: string; path: string } | undefined
+  let gap: { edge: number; boundary: Name; before: Name[]; after: Name } | undefined
   let verifying: { edge: number; survivors: Name[] } | undefined
   // The nearest record that an answer held, and its place then. If that answer ended before the edge can come, also where that is.
   let nearest: { rank: number; edge: number; ahead?: number } | null = null
@@ -290,14 +293,24 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
     let found = locate(seen, rows, expectedEdge)
     if (gap) {
       const at = rowOf(gap.edge)
-      if (rows[at]?.key !== gap.key || rows[at].path !== gap.path || rows[at + 1]?.key !== gap.nextKey) gap = undefined
+      const { boundary, before, after } = gap
+      const sameStoredRow = (saved: Name, row: Name | undefined) => saved.key === row?.key && saved.path === row.path
+      if (rows[at]?.key !== boundary.key || rows[at + 1]?.key !== after.key) {
+        gap = undefined
+      } else if (rows[at].path !== boundary.path) {
+        // A rename preserves the surrounding rows. A same-key replacement can
+        // occupy the old offset, but must not validate the boundary on its own.
+        const hasContext = before.length > 0 && sameStoredRow(after, rows[at + 1]) &&
+          before.every((saved, index) => sameStoredRow(saved, rows[at - before.length + index]))
+        if (!hasContext) gap = undefined
+      }
     }
     if (found?.beforeGap && !gap) {
       gap = {
         edge: placeOf(found.at),
-        key: rows[found.at].key,
-        nextKey: rows[found.at + 1].key,
-        path: rows[found.at].path,
+        boundary: rows[found.at],
+        before: rows.slice(Math.max(0, found.at - BOUNDARY_CONTEXT), found.at),
+        after: rows[found.at + 1],
       }
     }
     if (gap) {
