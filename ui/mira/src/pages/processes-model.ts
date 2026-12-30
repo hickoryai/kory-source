@@ -1,0 +1,213 @@
+/** The planning graph as the Processes view zooms it: map, process, job, epic, ticket. */
+import type { ZoomGraph, ZoomItem, ZoomNode, ZoomState } from "@/components/plan-zoom/types"
+import { rowId, type PlanGraph, type PlanMap, type PlanTicket } from "@/lib/api/plan-graph"
+
+export const ROOT = "r"
+export const UNPLACED = "u"
+/** Past this many epics in one job, the small ones share a group. */
+export const MOST_EPICS = 22
+
+const LEVELS = [
+  { key: "view", label: "View" },
+  { key: "process", label: "Process" },
+  { key: "job", label: "Job" },
+  { key: "group", label: "Group" },
+  { key: "epic", label: "Epic" },
+  { key: "ticket", label: "Ticket" },
+]
+
+const STATE: Record<PlanTicket["state"], ZoomState> = {
+  progress: "progress",
+  review: "review",
+  todo: "todo",
+  backlog: "todo",
+  done: "done",
+  canceled: "canceled",
+}
+
+export const jobNodeId = (job: string) => `j:${job}`
+const itemChip = (ref: string) => `m:${ref}`
+const emptyNote = (leftOut: number) => (leftOut ? "Only older finished tickets" : "No ticket placed here")
+
+export function processesGraph(data: PlanGraph): ZoomGraph {
+  const items = new Map<string, ZoomItem>()
+  const nodes = new Map<string, ZoomNode>()
+  const epics = new Map(data.epics.map((e) => [rowId(e), e]))
+  const roadmapItems = new Map(data.roadmaps.flatMap((r) => r.items.map((i) => [i.key, i] as const)))
+  const jobNames = new Map<string, string>()
+  for (const m of data.maps) for (const j of m.jobs) jobNames.set(j.id, j.title)
+
+  const inJob = new Map<string, string[]>()
+  const unplaced: string[] = []
+  for (const t of data.tickets) {
+    const jobs = (t.jobs ?? []).filter((j) => jobNames.has(j))
+    const key = rowId(t)
+    items.set(key, {
+      key,
+      name: t.key,
+      title: t.title,
+      state: STATE[t.state] ?? "todo",
+      age: t.age ?? null,
+      moved: t.moved ?? null,
+      parent: t.parent,
+      prUrl: t.pr?.url,
+      decisionIds: data.decisions[key] ?? [],
+      links: [...jobs.map(jobNodeId), ...(t.items ?? []).map(itemChip)],
+    })
+    if (!jobs.length) unplaced.push(key)
+    for (const j of jobs) {
+      const held = inJob.get(j)
+      if (held) held.push(key)
+      else inJob.set(j, [key])
+    }
+  }
+
+  // An old finished ticket with children is sent only as an epic. It has no box,
+  // so it counts as older finished work wherever it sits.
+  const old = data.epics.filter((e) => !items.has(rowId(e))).map((e) => (e.jobs ?? []).filter((j) => jobNames.has(j)))
+  const oldByJob = new Map<string, number[]>()
+  old.forEach((held, i) => {
+    for (const j of new Set(held)) {
+      const list = oldByJob.get(j)
+      if (list) list.push(i)
+      else oldByJob.set(j, [i])
+    }
+  })
+  // An epic in two of these jobs still counts once.
+  const oldIn = (jobs: string[]) => new Set(jobs.flatMap((j) => oldByJob.get(j) ?? [])).size
+  const oldUnplaced = old.filter((held) => !held.length).length
+
+  /** Why: the roadmap items these tickets serve. */
+  const why = (keys: string[]) => {
+    const n = new Map<string, number>()
+    for (const k of keys)
+      for (const link of items.get(k)!.links) if (link.startsWith("m:")) n.set(link, (n.get(link) ?? 0) + 1)
+    if (!n.size) return { empty: "No roadmap item linked" }
+    return {
+      chips: [...n]
+        .sort((a, b) => b[1] - a[1])
+        .map(([id, count]) => ({ id, label: `▢ ${roadmapItems.get(id.slice(2))?.title ?? id.slice(2)} · ${count}` })),
+    }
+  }
+
+  const add = (node: Omit<ZoomNode, "why" | "children"> & Partial<Pick<ZoomNode, "why" | "children">>) => {
+    nodes.set(node.id, { children: [], why: why(node.items), ...node })
+    return node.id
+  }
+
+  /** A job's tickets by epic. A ticket with children sits in its own group. */
+  const epicGroups = (up: string, keys: string[], where: ZoomNode["where"], loose: boolean) => {
+    const by = new Map<string, string[]>()
+    for (const k of keys) {
+      const t = items.get(k)!
+      const epic = epics.has(k) ? k : t.parent && epics.has(t.parent) ? t.parent : ""
+      const held = by.get(epic)
+      if (held) held.push(k)
+      else by.set(epic, [k])
+    }
+    const open = (list: string[]) => list.filter((k) => !["done", "canceled"].includes(items.get(k)!.state)).length
+    const named = [...by].filter(([e]) => e).sort((a, b) => open(b[1]) - open(a[1]) || b[1].length - a[1].length)
+    const kept = named.slice(0, named.length > MOST_EPICS ? MOST_EPICS - 1 : MOST_EPICS)
+    const groups: { key: string; level: string; title: string; keys: string[] }[] = kept.map(([e, list]) => ({
+      key: e,
+      level: "epic",
+      title: epics.get(e)!.title,
+      keys: list,
+    }))
+    const rest = named.slice(kept.length).flatMap(([, list]) => list)
+    if (rest.length) groups.push({ key: "+", level: "group", title: "Smaller Epics, Together", keys: rest })
+    if (by.has("")) groups.push({ key: "", level: "group", title: "No Epic", keys: by.get("")! })
+    return groups.map((g) =>
+      add({ id: `g:${up}|${g.key}`, level: g.level, title: g.title, parent: up, items: g.keys, where, loose }),
+    )
+  }
+
+  const processes: string[] = []
+  for (const map of data.maps) {
+    const known = new Set(map.processes.map((p) => p.id))
+    const list: (PlanMap["processes"][number] & { jobs: PlanMap["jobs"]; atLeast?: boolean })[] = map.processes.map(
+      (p) => ({ ...p, jobs: map.jobs.filter((j) => j.process === p.id) }),
+    )
+    const stray = map.jobs.filter((j) => !j.process || !known.has(j.process))
+    if (stray.length) {
+      // Two jobs can count one ticket, so with several only the largest count is sure.
+      const leftOut = Math.max(...stray.map((j) => j.left_out))
+      const atLeast = stray.filter((j) => j.left_out).length > 1
+      list.push({ id: "", title: "Other Jobs", left_out: leftOut, atLeast, jobs: stray })
+    }
+    const ids = list.map((p) => {
+      const id = `p:${map.key}/${p.id}`
+      const keys = [...new Set(p.jobs.flatMap((j) => inJob.get(j.id) ?? []))]
+      const jobs = p.jobs.map((j) => {
+        const jobId = jobNodeId(j.id)
+        const held = inJob.get(j.id) ?? []
+        const where = { text: [map.name, j.activity].filter(Boolean).join(" · ") }
+        const older = j.left_out + oldIn([j.id])
+        add({
+          id: jobId,
+          level: "job",
+          title: j.title,
+          parent: id,
+          items: held,
+          where,
+          leftOut: older,
+          emptyNote: emptyNote(older),
+        })
+        nodes.get(jobId)!.children = epicGroups(jobId, held, where, false)
+        return jobId
+      })
+      jobs.sort((a, b) => nodes.get(b)!.items.length - nodes.get(a)!.items.length)
+      const older = p.left_out + oldIn(p.jobs.map((j) => j.id))
+      add({
+        id,
+        level: "process",
+        title: p.title,
+        parent: ROOT,
+        children: jobs,
+        items: keys,
+        where: { text: [map.name, p.group].filter(Boolean).join(" · ") },
+        cluster: map.key,
+        leftOut: older,
+        leftOutAtLeast: p.atLeast,
+        emptyNote: emptyNote(older),
+      })
+      return id
+    })
+    // Maps keep the order they are sent in; the busiest process of each leads.
+    ids.sort((a, b) => nodes.get(b)!.items.length - nodes.get(a)!.items.length)
+    processes.push(...ids)
+  }
+
+  const noPlace = { empty: "No job matches these" }
+  const olderUnplaced = data.left_out.no_job + oldUnplaced
+  add({
+    id: UNPLACED,
+    level: "group",
+    title: "No Place Yet",
+    parent: ROOT,
+    items: unplaced,
+    where: noPlace,
+    loose: true,
+    leftOut: olderUnplaced,
+    emptyNote: olderUnplaced ? emptyNote(olderUnplaced) : "Every ticket has a job",
+  })
+  nodes.get(UNPLACED)!.children = epicGroups(UNPLACED, unplaced, noPlace, true)
+  add({
+    id: ROOT,
+    level: "view",
+    title: "Processes",
+    parent: null,
+    children: [...processes, UNPLACED],
+    items: [...items.keys()],
+    where: {},
+    leftOut: data.left_out.total + old.length,
+  })
+
+  return { root: ROOT, nodes, items, levels: LEVELS, asOf: data.as_of }
+}
+
+/** How many open tickets have a job. */
+export function placedShare(graph: ZoomGraph): { placed: number; open: number } {
+  const open = [...graph.items.values()].filter((t) => t.state !== "done" && t.state !== "canceled")
+  return { placed: open.filter((t) => t.links.some((l) => l.startsWith("j:"))).length, open: open.length }
+}

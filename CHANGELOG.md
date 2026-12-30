@@ -12,6 +12,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   hooks refuse a coordinator's message in which a check of its exact text found a conflict. A
   missing or unfinished check never delays a message: it goes out, with a note to the agent and a
   log line. The exact ship and plan approval commands need none. See `docs/decision-checks-on.md`.
+- **A zoomable Processes view.** The Map menu entry now reads Processes. The page
+  still opens on the Map. A Zoom switch, kept in the address as `show=zoom`, opens
+  one canvas that zooms from the processes to jobs, epics and single tickets, with
+  Why, What, Where and How on every group. Tickets with no job are drawn apart under
+  No Place Yet. The view reads `GET /api/registry/plan/graph` and writes nothing.
 - **One switch for all decision checks, on by default.** The server, the shared hooks and the
   review printer hold work for each real, large conflict that nobody settled: a plan or ticket whose
   check found one, a plan report without its true `Plan check:` line, Blockers for

@@ -1,0 +1,59 @@
+.plan-zoom {
+  --pz-ink: var(--foreground);
+  --pz-prose: var(--foreground);
+  --pz-mute: var(--muted-foreground);
+  --pz-line: var(--border);
+  --pz-panel: var(--card);
+  --pz-raise: var(--muted);
+  --pz-done: var(--state-done);
+  --pz-review: var(--state-review);
+  --pz-doing: var(--state-progress);
+  --pz-todo: var(--state-idle);
+  --pz-stall: var(--attention);
+  --pz-late: var(--destructive);
+  --pz-age0: #006d77;
+  --pz-age1: #2a8f98;
+  --pz-age2: #6fb3ba;
+  --pz-age3: #a9cfd3;
+}
+
+.dark .plan-zoom {
+  --pz-age0: #b5fbf5;
+  --pz-age1: #4fd0cb;
+  --pz-age2: #2b8f8d;
+  --pz-age3: #1f5d5c;
+}
+
+.plan-zoom canvas {
+  display: block;
+  touch-action: pan-y;
+  outline-offset: 2px;
+}
+
+/* A pinch over an item's page zooms the canvas, not the browser. */
+.plan-zoom [data-zoom-item] {
+  touch-action: pan-y;
+}
+
+.plan-zoom canvas.pz-leap {
+  animation: pz-leap 0.4s ease-out;
+}
+
+@keyframes pz-leap {
+  from {
+    opacity: 0.15;
+    transform: scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .plan-zoom *,
+  .plan-zoom canvas.pz-leap {
+    animation: none;
+    transition: none;
+  }
+}
