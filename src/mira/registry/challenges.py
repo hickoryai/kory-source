@@ -265,7 +265,7 @@ async def screen(
         )
 
     caller = _Caller(actor.sub, person, _people(actor, evidence), access)
-    return await _held_in_time(reg, ask, caller, save, bytes_left, canonical_sha256(same))
+    return await _held_in_time(reg, ask, caller, save, bytes_left, same)
 
 
 async def screen_replacement(
@@ -415,20 +415,26 @@ async def _held_in_time(
     caller: _Caller,
     save: SaveBudget,
     bytes_left: _BytesLeft,
-    digest: str = "",
+    same: dict | None = None,
 ) -> dict | None:
-    """``_hold`` within the time a lookup has. None when it finds nothing, fails or is late."""
+    """``_hold`` within the time a lookup has. None when it finds nothing, fails or is late.
+
+    With ``same``, an equal save that is confirmed meanwhile is looked for too.
+    """
     limit = SaveBudget()
     limit.deadline = min(limit.started + LOOKUP_SECONDS, save.deadline)
     loop = asyncio.get_running_loop()
-    before: str | None = None
-    if digest:
-        # Read committed state on its own executor before queueing the area lookup.
-        first_read = loop.run_in_executor(
-            _first_look, copy_context().run, _stored_before, reg, digest, limit
-        )
+    digest, before = "", None
+    if same is not None:
+        seconds = min(LOOKUP_SECONDS / 4, limit.remaining())
+        until = time.monotonic() + seconds
         try:
-            async with asyncio.timeout(min(LOOKUP_SECONDS / 4, limit.remaining())):
+            digest = canonical_sha256(same)  # fails on text that UTF-8 cannot hold
+            # Read committed state on its own executor before queueing the area lookup.
+            first_read = loop.run_in_executor(
+                _first_look, copy_context().run, _stored_before, reg, digest, until
+            )
+            async with asyncio.timeout(seconds):
                 before = await first_read
         except Exception as error:
             logger.warning("An equal save is not looked for: %s", type(error).__name__)
@@ -577,10 +583,12 @@ def _hold(
         return reply
 
 
-def _stored_before(reg: Registry, digest: str, limit: SaveBudget) -> str:
-    """The last equal confirmation visible to the first read."""
-    limit.check()
-    with reg.work_reader() as reader:
+def _stored_before(reg: Registry, digest: str, until: float) -> str:
+    """The last equal confirmation visible to the first read.
+
+    ``until`` also limits the read in the database, so a stalled one frees its thread.
+    """
+    with reg.work_reader(deadline=until) as reader:
         return _saved_as(reader, digest)
 
 

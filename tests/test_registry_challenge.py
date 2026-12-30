@@ -894,6 +894,45 @@ def test_the_area_is_checked_when_the_look_for_an_equal_save_is_slow(
         release.set()
 
 
+def test_a_stalled_look_for_an_equal_save_frees_its_thread(reg, client, rules, monkeypatch):
+    """The database ends the read. Else two stalled ones leave later saves no thread."""
+    stall = "SELECT pg_sleep(12)" if reg.db.postgres else "SELECT SLEEP(12)"
+    if not reg.db.server:
+        stall = (
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 25000000) "
+            "SELECT COUNT(*) FROM n"
+        )
+    monkeypatch.setattr(challenges, "_saved_as", lambda reader, *_: str(reader.db.execute(stall)))
+    for title in (CHANGE, CHANGE + " Twice."):
+        assert save(client, title=title)["challenge"] == "compare"
+    assert held(reg) == 2
+    # A server ends a statement after SEARCH_STATEMENT_MS, SQLite at the deadline itself.
+    free = threading.Barrier(3, timeout=6)
+    for _ in range(2):
+        challenges._first_look.submit(free.wait)
+    free.wait()
+
+
+def test_a_save_whose_digest_fails_is_not_held(reg, client, rules):
+    """JSON can carry half a surrogate pair, which UTF-8 cannot. No column stores ``status``."""
+    args = {"title": CHANGE, "body": CHANGE, "repo": REPO, "session": "now", "branch": "b2"}
+    args |= {"scope": "repo", "anchors": [{"path": AREA}], "status": "\ud800"}
+    params = {"name": "put_decision", "arguments": args}
+    # The test client's own ``json`` refuses it too, so the escape is sent as an agent may.
+    sent = client.post(
+        "/mcp",
+        content=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}),
+        headers={
+            "Authorization": f"Bearer {dw._token(SAM, sub=f'session-of-{SAM}')}",
+            "Content-Type": "application/json",
+        },
+    )
+    result = sent.json()["result"]
+    assert not result.get("isError"), result
+    assert saved_at_once(json.loads(result["content"][0]["text"]))
+    assert CHANGE in titles(reg) and held(reg) == 0
+
+
 @pytest.mark.parametrize("asked", ["before", "during the lookup"])
 def test_a_question_confirmed_while_it_is_read_is_not_returned(
     reg, client, rules, monkeypatch, asked
