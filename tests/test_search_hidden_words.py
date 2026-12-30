@@ -11,9 +11,10 @@ import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from types import SimpleNamespace
 
+import psycopg
 import pytest
 
 from mira.registry import Actor, readable_words, search_rank, search_words, side_reads, wording
@@ -1179,6 +1180,61 @@ def test_a_first_search_reads_the_texts_beside_the_stamps(wide, monkeypatch):
     assert ranked(wide, "filler gauge", OTHER, limit=50) == expected["filler gauge", "someone else"]
     assert not [ids for _, ids in loaded if ids]
     assert answers(wide) == expected
+
+
+def test_texts_read_ahead_answer_only_for_the_decisions_asked_about(wide):
+    readable_words._KEPT.clear()
+    ids = [f"dec_{i:012x}" for i in range(1, 40)]
+    with wide.db.reader(deadline=time.monotonic() + 30) as db:
+        reader = readable_words.Reader(db, OTHER)
+        with db.transaction(snapshot=True), side_reads.SideReads(db) as side:
+            reader.ahead(ids, side)
+            assert set(reader.words(ids[:1])) == {ids[0]}
+    assert set(kept(wide).shared) == {ids[0]}
+
+
+def test_a_schema_change_that_waits_does_not_hold_up_a_first_search(wide, monkeypatch):
+    """The search has the lock the change waits for, and must not wait behind it."""
+    ids = [f"dec_{i:012x}" for i in range(1, 40)]
+    expected = readable_words.Reader(wide.db, OTHER).words(ids)
+    readable_words._KEPT.clear()
+    refused, all_refused, execute = [], threading.Event(), RegistryDB.execute
+
+    def noted(db, sql, params=()):
+        try:
+            return execute(db, sql, params)
+        except psycopg.errors.LockNotAvailable:
+            refused.append(db)
+            if len(refused) == 3:
+                all_refused.set()
+            raise
+
+    with (
+        closing(psycopg.connect(wide.db._url)) as other,
+        wide.db.reader(deadline=time.monotonic() + 30) as db,
+    ):
+        change = threading.Thread(
+            target=other.execute,
+            args=("LOCK TABLE registry_decisions IN ACCESS EXCLUSIVE MODE",),
+            daemon=True,
+        )
+        reader = readable_words.Reader(db, OTHER)
+        with db.transaction(snapshot=True), side_reads.SideReads(db) as side:
+            db.execute("SELECT COUNT(*) FROM registry_decisions")
+            change.start()
+            queued = f"SELECT 1 FROM pg_locks WHERE pid = {other.info.backend_pid} AND NOT granted"
+            until = time.monotonic() + 20
+            while not wide.db.execute(queued):
+                assert time.monotonic() < until
+                time.sleep(0.01)
+            monkeypatch.setattr(RegistryDB, "execute", noted)
+            reader.ahead(ids, side)
+            # Both halves of the stamps, and the texts.
+            assert all_refused.wait(20)
+            assert reader.words(ids) == expected
+            assert change.is_alive()
+        change.join(20)
+        assert not change.is_alive()
 
 
 @pytest.mark.parametrize("prepared", [False, True], ids=["cold", "warm"])

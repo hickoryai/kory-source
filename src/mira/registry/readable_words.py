@@ -58,6 +58,10 @@ _WARM_BATCH = 500
 # in two halves, and also the texts of those with no kept answer if they are as many. For
 # fewer that takes longer than it saves.
 _AHEAD_MIN = 200
+# The search has this lock already, from finding its matches. A schema change that waits for
+# it would make a side read wait as well, and the search would wait for that read. With this
+# a side read fails at once, and the search repeats it on its own connection.
+_LOCK_BESIDE = "LOCK TABLE registry_decisions IN ACCESS SHARE MODE NOWAIT"
 
 # A decision's readable words: those in a title, and all of them.
 Words = tuple[str, str]
@@ -141,11 +145,17 @@ class Reader:
 
     def _read_stamps(self, db: Any, ids: list[str]) -> dict[str, tuple]:
         with self.timer.part("stamps"):
+            self._lock_beside(db)
             return _wording.text_stamps(db, ids)
 
     def _read_texts(self, db: Any, ids: list[str]) -> dict[str, Any]:
         with self.timer.part("texts"):
+            self._lock_beside(db)
             return _wording.Redactor(db, _wording.NOBODY, index=self.runs.for_nobody()).load(ids)
+
+    def _lock_beside(self, db: Any) -> None:
+        if db is not self.db:
+            db.execute(_LOCK_BESIDE)
 
     def _begun(self, ids: list[str]) -> _Ahead | None:
         """What ``ahead`` began, if that was for ``ids``. Each is used once."""
@@ -204,8 +214,8 @@ class Reader:
             shared = self._unchanged(known, stamps)
         self.timer.add(kept=len(shared))
         read = begun.texts() if begun and begun.texts else {}
-        # Another search may have kept an answer since the read began.
-        infos = {i: info for i, info in read.items() if i not in shared}
+        # It may have read more than ``ids``, and another search may have kept an answer since.
+        infos = {i: read[i] for i in ids if i in read and i not in shared}
         if rest := [i for i in ids if i not in shared and i not in infos]:
             infos |= self._read_texts(self.db, rest)
         self.timer.add(read=len(infos))
