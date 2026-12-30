@@ -214,11 +214,11 @@ Fields:
 - `approval` — `human` or `none`
 - `approver` — the field after `approval`. Use `decided_by` when `approval` is `human` and that value is a name or email. Otherwise empty.
 - `source_url`
-- `behavior` — one or two plain sentences on what a person sees change. Describe behavior. Never paste rule, skill, or code text. Rows about the same behavior change use the same sentence, so the printer merges them into one note.
+- `behavior` — one or two plain sentences on what a person sees change. Describe behavior. Never paste rule, skill, or code text. Rows about one behavior change use the same sentence, so they merge.
 - `requested` — `true` when a ticket, a session, a pull request, or a question pick shows that a person asked for this behavior. Otherwise `false`.
 - `major_change` — required on an `extrapolates` row: its kind, such as `service`. `none` prints nothing.
 - `earlier` — the earlier decision on a `contradicted-without-approval` row: `person` (a name, or `the coding agent, not a person` for an agent record), `date` (`YYYY-MM-DD`), `source` (`Kory Code`, `Linear`, or `GitHub`), `quote` (a short verbatim quote), and `url` (a link to that source, not to a registry object).
-- `screening` — on a `contradicted-without-approval` row, supply every answer to the [screening steps](references/review-verdicts.md#screening-steps). With checks on, absent or incomplete screening blocks. With checks off, absent screening never blocks. Partial screening can still block when the answers establish a conflict on the same subject with a protected standing rule or an explicit prohibition of the exact action.
+- `screening` — on a `contradicted-without-approval` row, supply every answer to the [screening steps](references/review-verdicts.md#screening-steps). With checks on, absent or partial screening blocks. With checks off, absent screening never blocks. Partial screening can still block when it shows a conflict with a protected standing rule or an exact prohibition.
 - `chosen_by` — who chose this pull request's version: `kind` (`person` or `agent`), `person` and `date` and `url` for a person, `model` for the coding agent.
 - `closest_request` — on an extrapolation row, the closest thing a person asked for, with the same fields as `earlier`. Omit it when there is none.
 
@@ -237,4 +237,4 @@ When the registry cannot be read, return `registry` `unreachable`, `rows` empty,
 }
 ```
 
-This JSON is the contract for the review-pr Decisions summary. `## Notes` in its `references/decisions.md` says which rows print a note or a Blocker, with the checks on and off. By default a `contradicted-without-approval` row has a Blocker unless its complete `screening` shows a small conflict or another subject, and so has an `extrapolates` row that no person asked for or approved. The Blocker stays until the change is removed or a person's live decision covers it. `changed-with-approval` is a recorded change, `implicitly-superseded` is history, and `compatible` is no change.
+This JSON is the contract for the review-pr Decisions summary. `## Notes` in its `references/decisions.md` says which rows print a note or a Blocker, with the checks on and off. By default a `contradicted-without-approval` row has a Blocker unless its complete `screening` shows a small conflict or another subject, and so has an `extrapolates` row that no person asked for or approved. `changed-with-approval` is a recorded change, `implicitly-superseded` is history, and `compatible` is no change.

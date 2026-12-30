@@ -125,6 +125,7 @@ def test_only_the_last_inline_body_value_is_checked(fire, last):
         "gh api gists -F 'files[a][content]=@/tmp/body.md'",
         "gh api repos/acme/app/pulls/7 --input=/tmp/body.json",
         "gh api repos/acme/app/pulls/7 --input - < /tmp/body.json",
+        'gh pr create --title "$(cat /tmp/title.md)" --body "text"',
     ],
 )
 def test_refuses_a_file_that_other_sessions_can_write(fire, command):
@@ -148,7 +149,7 @@ def test_refuses_a_file_that_other_sessions_can_write(fire, command):
         "gh pr create --body 'Use --body-file /tmp/body.md'",
         f'gh pr comment 7 --body "$(cat {OWN}/body.md)"',
         'gh pr create --body "$(cat notes/body.md)"',
-        'gh pr create --title "$(cat /tmp/title.md)" --body "text"',
+        f'gh pr create --title "$(cat {OWN}/title.md)" --body "text"',
         "gh pr comment 7 --body '$(cat /tmp/body.md)'",
         "gh pr create --title -F/tmp/body.md --body x",
         "gh pr create -t --body-file=/tmp/body.md -b x",
