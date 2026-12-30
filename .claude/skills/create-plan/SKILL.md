@@ -47,7 +47,7 @@ Decisions fail open. They warn about a problem and never slow the work:
 Bind an existing ticket only when the human asked to work on it. A ticket the
 human cites as background, asks you to read, or asks you to replace is not the
 plan's ticket. Create a ticket only when none captures the plan. Follow the
-repository's tracker rules. For Linear, use the [Linear skill](../linear/SKILL.md).
+repository's tracker rules. For Linear, use the [work-ticket skill](../work-ticket/SKILL.md).
 
 ## Settle the UX first
 

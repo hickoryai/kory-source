@@ -945,3 +945,26 @@ async def test_a_cancelled_caller_leaves_nothing_behind(tmp_path, monkeypatch):
     _settle()
     assert reg.db.execute("SELECT COUNT(*) FROM registry_decisions") == [(0,)]
     reg.db.close()
+
+
+@every_backend
+async def test_two_writes_of_one_filed_ticket_store_one_record(setup):
+    issue = {
+        "id": "uuid-HAI-1",
+        "identifier": "HAI-1",
+        "title": "Add the report",
+        "description": "Send it.",
+        "url": "https://linear.app/example/issue/HAI-1",
+        "createdAt": "2026-12-01T00:00:00.123Z",
+        "updatedAt": "2026-12-01T00:00:00.123Z",
+        "team": {"id": "team-HAI", "key": "HAI"},
+        "state": {"name": "Todo", "type": "unstarted"},
+        "parent": {"id": "uuid-not-stored"},
+    }
+    answers = await asyncio.gather(*(_call("put_work", {"linear_issue": issue}) for _ in range(4)))
+    assert not any(answer["isError"] for answer in answers), answers
+    works = [answer["structuredContent"] for answer in answers]
+    assert {work["id"] for work in works} == {"hai-1"}
+    assert sorted(work.get("existing", False) for work in works) == [False, True, True, True]
+    assert works[0]["sync_status"] == "pending_links"
+    assert setup.rows()["registry_work"] == 1

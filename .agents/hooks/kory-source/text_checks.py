@@ -1,8 +1,9 @@
 """Refuse to offer or file a plan or ticket while its Kory Source check has a finding.
 
-Four actions are looked at: a question that offers ``Create EPIC``, a ``createEpic``
-request, a request to the agent tickets route, and an issue the Linear CLI creates. The
-check is the agent's own ``check_text_decisions`` call, read from its result.
+Five actions are looked at: a question that offers ``Create EPIC``, a ``createEpic``
+request, a request to the agent tickets route, an issue the Linear CLI creates, and a run
+of the ``work-ticket`` skill's filing script. The check is the agent's own
+``check_text_decisions`` call, read from its result.
 
 Decision checks fail open. A finding on a filing goes to the relay, which records it on a
 ticket the owner requested. A refusal still holds an unrequested filing or a plan offer.
@@ -43,7 +44,7 @@ from urllib.parse import unquote
 
 from payload import WRAPPERS, Payload
 from saved_rules import KORY, _open, _state_folder, log
-from shell_commands import SHELLS, UNKNOWN, Run, Unreadable, parse, runs, scripts
+from shell_commands import INTERPRETER, SHELLS, UNKNOWN, Run, Unreadable, parse, runs, scripts
 
 _CHECK = "check_text_decisions|complete_text_decision_check"
 # Only these client tools ask the owner.
@@ -127,6 +128,26 @@ _IN_SCRIPT = re.compile(
     r"/api/agent/tickets\b|createEpic|linear['\",\s]+(?:issue|i)['\",\s]+create\b"
     r"|linear['\",\s]+api\b.*\bissue(?:Batch)?Create\b",
     re.S,
+)
+# The filing script of the ``work-ticket`` skill, and its options. Each takes a value.
+_FILER = re.compile(r"file_ticket(?:\.py)?")
+_FILER_PLACE = "/work-ticket/scripts"
+_FILER_OPTIONS = {
+    *("--team", "--project", "--title-file", "--description-file", "--parent"),
+    *("--priority", "--due-date"),
+}
+# Modules that run the script they are given. Any other, such as py_compile, only reads it.
+_RUNNERS = {"pdb", "cProfile", "profile", "trace", "runpy", "coverage"}
+# Options of an interpreter or ``uv run`` that take no word after them. Any other may take one.
+_SWITCH = re.compile(
+    r"--|-[bBdEhiIOPqsSuvx]+|-[WX].+|--no-[\w-]+|--[\w-]+=.*"
+    r"|--(?:active|exact|frozen|isolated|locked|offline|quiet|verbose)",
+    re.S,
+)
+_NAMES_FILER = re.compile(r"\bfile_ticket\b")
+_RUNS_FILE = re.compile(
+    r"subprocess|os\.system|\bexec|spawn|popen|runpy|import_module|(?:import|from)\s+file_ticket",
+    re.I,
 )
 _SEND_CLIENTS = {"wget", "http", "https", "xh", "xhs", "curlie"}
 _FINDINGS = 10
@@ -1938,8 +1959,92 @@ def _linear_create(run: Run, words: list[str]) -> list[Filed]:
     return [(str(title).strip(), ticket_text(title, body), _parent(parent))]
 
 
+def _is_filer(word: str, folder: str) -> bool:
+    """Whether ``word``, run in ``folder``, is the filing script. An uncertain place may be its."""
+    if not _FILER.fullmatch(os.path.basename(word)):
+        return False
+    place = os.path.dirname(os.path.join(folder, os.path.expanduser(word)))
+    return UNKNOWN in place or any(
+        full.endswith(_FILER_PLACE) for full in (normpath(place), os.path.realpath(place))
+    )
+
+
+def _filer_words(words: list[str], folder: str = UNKNOWN) -> list[str] | None:
+    """What ``words`` give the filing script, or None when they do not run it."""
+    if _is_filer(words[0], folder):
+        return words[1:]
+    if not INTERPRETER.fullmatch(os.path.basename(words[0])):
+        return None
+    option = module = changed = False
+    runner = ""
+    for at, word in enumerate(words[1:], 2):
+        name = os.path.basename(word)
+        if words[at - 2] in ("-W", "-X"):
+            option = False
+            continue  # Its value, whatever it looks like.
+        if _is_filer(word, folder):
+            # A debugger command can change what the script gets, so nothing here is its text.
+            return [] if changed else words[at:]
+        if module and word not in _RUNNERS:
+            return None
+        if word.startswith("-"):
+            if not runner and re.fullmatch(r"-[A-Za-z]*c", word):
+                return None  # Inline code, which is read as a script.
+            if runner == "pdb" and re.match(r"-c|--command", word):
+                value = word.partition("=")[2] or "".join(words[at : at + 1])
+                changed = changed or value not in ("continue", "cont")
+            option = not _SWITCH.fullmatch(word)
+            module = bool(re.fullmatch(r"-[A-Za-z]*m", word))
+        elif option or word == "run" or INTERPRETER.fullmatch(name):
+            runner = runner or (word if module else "")  # Later options are its own.
+            option = module = False  # The value of an option, or part of ``uv run python``.
+        else:
+            return None  # Another program runs.
+    return None
+
+
+def _uv_folder(words: list[str], folder: str) -> str:
+    """The folder that ``uv --directory`` runs its command in, or ``folder``."""
+    if os.path.basename(words[0]) != "uv":
+        return folder
+    for at, word in enumerate(words[1:], 2):
+        name, has_value, value = word.partition("=")
+        if _FILER.fullmatch(os.path.basename(word)):
+            break  # What follows is the script's own.
+        if name == "--directory":
+            return os.path.join(folder, value if has_value else "".join(words[at : at + 1]))
+    return folder
+
+
+def _file_ticket(run: Run, words: list[str]) -> list[Filed]:
+    """The ticket the filing script files. It takes only whole option names, so this does too."""
+    if words in (["-h"], ["--help"]):
+        return []
+    given: dict[str, str] = {}
+    args = iter(words)
+    for arg in args:
+        name, has_value, value = arg.partition("=")
+        if name not in _FILER_OPTIONS:
+            raise Unreadable(f"`file_ticket.py` has no option {arg!r}")
+        given[name] = value if has_value else next(args, "")
+    for name in ("--team", "--project", "--title-file", "--description-file"):
+        if not given.get(name):
+            raise Unreadable(f"it has no `{name}`")
+    title = run.file(given["--title-file"])
+    parent = ticket_id(given.get("--parent"))
+    if "--parent" in given and not parent:
+        raise Unreadable("its `--parent` is not a ticket key such as ENG-123")
+    text = ticket_text(title, run.file(given["--description-file"]))
+    return [(title.strip(), text, parent)]
+
+
 def _filed(run: Run, command: str, requests: FilingRequests | None) -> list[Filed]:
     """The tickets one simple command of ``command`` files."""
+    folder = _uv_folder(run.words, run.folder)
+    filer = _filer_words(run.words, folder)
+    if filer is not None:
+        command_run = Run(run.words, run.stdin, folder, run.settled, run.quoted)
+        return _track_request(requests, None, partial(_file_ticket, command_run, filer))
     name, words = os.path.basename(run.words[0]), run.words[1:]
     if name == "curl":
         return _curl(run, requests)
@@ -1969,9 +2074,13 @@ def filings(
         found = _all(runs(command, cwd), lambda run: _filed(run, command, requests))
     except Unreadable as exc:
         found, why = getattr(exc, "found", []), str(exc)
-    texts = (_JOINED.sub("", unquote(script)) for script in scripts(command))
-    if not why and any(_SENDS.search(text) and _IN_SCRIPT.search(text) for text in texts):
-        why = "a script sends it: use `curl` or `linear issue create` directly"
+    for script in scripts(command):
+        text = _JOINED.sub("", unquote(script))
+        if _SENDS.search(text) and _IN_SCRIPT.search(text):
+            why = why or "a script sends it: use `curl` or `linear issue create` directly"
+        inline = _filer_words(script.split("\n")) is None
+        if inline and _NAMES_FILER.search(text) and _RUNS_FILE.search(text):
+            why = why or "a script runs `file_ticket.py`: run it directly"
     return found, why
 
 

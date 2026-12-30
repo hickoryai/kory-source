@@ -1597,3 +1597,13 @@ name during the lookup does not answer (HAI-16796).
 `GET /api/registry/anchors` uses it when a caller sends `limit`, and
 `ui/mira/src/pages/registry.tsx` does so once the Anchors tab is open. No upstream file
 changes.
+
+## New tickets in both trackers (HAI-16764)
+
+- `src/mira/registry/linear.py`: `filed_issue` checks an issue its filer passes on and maps
+  it with `issue_item`, at a version below any that Linear gives.
+- `src/mira/registry/service.py`, `mcp.py`: `put_work` stores it from `linear_issue`.
+- `.claude/skills/work-ticket/` (was `linear`), with `scripts/file_ticket.py`, and
+  `text_checks.py` of the shared hooks, which reads a run of that script as a filing.
+
+No migration, and no upstream file changes.

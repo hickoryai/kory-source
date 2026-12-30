@@ -183,7 +183,7 @@ jobs:
       - name: Test the shared skills
         run: >-
           uv run --no-project --python 3.9 --with pytest
-          pytest tests/test_shared_skills.py -v --noconftest
+          pytest tests/test_shared_skills.py tests/test_work_ticket_skill.py -v --noconftest
 
   # The same suite against MySQL. Store tests parametrized over servers run
   # their MySQL case here; the Postgres cases run in the job above.

@@ -71,7 +71,13 @@ from uuid import uuid4
 import httpx
 
 from mira.registry import attribution as attr
-from mira.registry.access import AccessContext, AccessDenied, CorpusPolicy, require_import
+from mira.registry.access import (
+    AccessContext,
+    AccessDenied,
+    CorpusPolicy,
+    current_policy,
+    require_import,
+)
 from mira.registry.imports import (
     ImportRuns,
     ReadOnlyViolation,
@@ -80,9 +86,10 @@ from mira.registry.imports import (
     materialize,
     upsert_sync_state_if,
 )
-from mira.registry.model import Actor
+from mira.registry.model import Actor, RegistryError
 from mira.registry.provenance import ProvenanceStore, SourceRevision
-from mira.registry.service import Registry
+from mira.registry.service import FILED_VERSION, Registry
+from mira.registry.tables import work_key
 from mira.tracing import datadog
 
 logger = logging.getLogger(__name__)
@@ -795,6 +802,7 @@ def issue_item(node: dict) -> dict:
         "source_created_at": to_epoch(node.get("createdAt")),
         "source_updated_at": to_epoch(node.get("updatedAt")),
         "source_archived_at": to_epoch(node.get("archivedAt")),
+        "source_refs": {},  # Clears what `put_work` noted there.
         "links": links,
     }
 
@@ -816,6 +824,54 @@ def work_fields(node: dict) -> dict:
         "due_date": node.get("dueDate") or "",
         "status_name": (node.get("state") or {}).get("name") or "",
     }
+
+
+# What a filer can change of a stored ticket: Linear's name of it, and the work fields it sets.
+VALUE_FIELDS = {"priority": ("priority", "priority_label"), "dueDate": ("due_date",)}
+
+
+def walked_from(db: Any) -> float:
+    """The time from which the next walk reads changed issues; 0 before the first full one."""
+    row = db.execute(
+        "SELECT watermark FROM registry_sync_state WHERE source_system = ? AND stream = ?",
+        (SOURCE_SYSTEM, "issues"),
+    )
+    return max(float(row[0][0] or 0) - WATERMARK_OVERLAP, 0.0) if row else 0.0
+
+
+def filed_issue(node: object, access: AccessContext | None) -> tuple[dict, tuple[str, str]]:
+    """The import item and corpus of an issue its filer passes on from Linear's create.
+
+    ``node`` has the fields of ``ISSUES_QUERY``. Only a reader of the corpus may add to
+    it, and only a ticket of a team in its policy.
+    """
+    policy = current_policy()
+    if policy is None or access is None or not access.can_read(policy.corpus_id):
+        raise AccessDenied()
+    if not isinstance(node, dict):
+        raise RegistryError("linear_issue must be the issue object that Linear returned")
+    team = node.get("team")
+    team = team if isinstance(team, dict) else {}
+    for where, holder, names in (
+        ("", node, ("id", "identifier", "title", "url", "createdAt", "updatedAt")),
+        ("team.", team, ("id", "key")),
+    ):
+        for name in names:
+            if not isinstance(holder.get(name), str) or not holder[name].strip():
+                raise RegistryError(f"linear_issue needs {where}{name}")
+    if not isinstance(node.get("description", 0), (str, type(None))):
+        raise RegistryError("linear_issue needs description: the ticket's text, or null")
+    if not work_key(node["identifier"]):
+        raise RegistryError("linear_issue.identifier must be a ticket key such as ABC-123")
+    if node["identifier"].rpartition("-")[0] != team["key"] or not _admitted(policy, team):
+        raise RegistryError("the ticket's team is not one that Kory Source imports")
+    try:
+        item, cut = issue_item(node), _relations_truncated(node)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise RegistryError("linear_issue is not in the form that Linear returns") from None
+    if cut:
+        raise RegistryError("linear_issue has more relations than it lists; the sync stores it")
+    return item | {"source_version": FILED_VERSION}, (policy.corpus_id, policy.policy_version)
 
 
 def document_links(node: dict) -> list[dict]:

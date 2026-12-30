@@ -104,7 +104,7 @@ def test_an_asked_for_ticket_files_when_the_check_could_not_mark_it(
         "AGENTS.md",
         *(
             f".claude/skills/{name}/SKILL.md"
-            for name in ("create-plan", "linear", "implement-work", "ship-pr", "finalize-pr")
+            for name in ("create-plan", "work-ticket", "implement-work", "ship-pr", "finalize-pr")
         ),
     ],
 )
