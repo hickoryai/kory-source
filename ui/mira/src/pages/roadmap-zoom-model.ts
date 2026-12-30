@@ -5,7 +5,7 @@ import { localDay } from "@/lib/date-window"
 
 import { fmt } from "./roadmap-model"
 import { jobNodeId, MOST_EPICS, planParts } from "./processes-model"
-import { lateRows, olderIndex, openedIn, type Older } from "./zoom-older-rows"
+import { olderIndex, openedIn, type Older } from "./zoom-older-rows"
 
 export const ROOT = "r"
 export const OFF_ROADMAP = "u"
@@ -69,20 +69,16 @@ export interface RoadmapZoomOptions {
 }
 
 /**
- * The windowed read brought up to the whole graph, once that is read: every ticket's row, the
- * epics and the decisions as they are there, and the work it finds open that was not sent.
+ * The one snapshot the graph is built from. Until the whole graph is read, that is the windowed
+ * read. After, everything comes from the whole graph, and the windowed read says only which
+ * tickets are inside the window: those it sent, and any now open. The rest stay older work.
  */
 function latest(read: PlanGraph, older?: Older): PlanGraph {
   const full = older?.full
   if (!full) return read
-  const now = new Map(full.tickets.map((t) => [rowId(t), t]))
-  const unchanged = Object.entries(read.decisions).filter(([id]) => !now.has(id))
-  return {
-    ...read,
-    epics: full.epics,
-    tickets: [...read.tickets.map((t) => now.get(rowId(t)) ?? t), ...lateRows(read, older)],
-    decisions: { ...Object.fromEntries(unchanged), ...full.decisions },
-  }
+  const sent = new Set(read.tickets.map(rowId))
+  const inWindow = (t: PlanGraph["tickets"][number]) => sent.has(rowId(t)) || (t.state !== "done" && t.state !== "canceled")
+  return { ...full, window: read.window, tickets: full.tickets.filter(inWindow) }
 }
 
 export function roadmapGraph(read: PlanGraph, { roadmap, milestones, older, unfolded }: RoadmapZoomOptions): RoadmapZoom {

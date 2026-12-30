@@ -17,10 +17,10 @@ import { useOlder } from "./zoom-older"
 export function RoadmapZoomView({ roadmap }: { roadmap: string }) {
   const [chosen, choose] = usePlanWindow()
   const { data, loading, error } = usePlanGraph(chosen)
-  const found = useAsync(() => roadmapApi.milestones(roadmap), [roadmap])
+  const { older, open, error: olderError } = useOlder(data)
+  const found = useAsync(() => roadmapApi.milestones(roadmap), [roadmap, older.full?.as_of])
   // The read of another roadmap is still on screen until this one's arrives.
   const milestones = found.data?.roadmap.key === roadmap ? found.data.milestones : null
-  const { older, open, error: olderError } = useOlder(data)
   const [unfolded, setUnfolded] = useState(false)
   const built = useMemo(
     () => (data ? roadmapGraph(data, { roadmap, milestones, older, unfolded }) : null),
@@ -39,7 +39,7 @@ export function RoadmapZoomView({ roadmap }: { roadmap: string }) {
     )
   }
   const { graph, detail, folded } = built
-  const asOf = localDay(new Date(data.as_of * 1000))
+  const asOf = localDay(new Date(detail.as_of * 1000))
   return (
     <div className="space-y-2" aria-busy={loading}>
       <TimeWindow value={chosen} onChange={choose} shown={data.window} />

@@ -145,15 +145,13 @@ describe("older work in the zoom graphs", () => {
 
   it("takes revealed rows off the total once when there are several roadmaps", () => {
     const roadmaps = [...DATA.roadmaps, { ...DATA.roadmaps[0]!, key: "other", initiatives: [], items: [] }]
-    const { graph } = build({ older: { full: FULL, opened: new Set(["m:lib/queue"]) } }, { ...DATA, roadmaps })
+    const { graph } = build({ older: { full: { ...FULL, roadmaps }, opened: new Set(["m:lib/queue"]) } }, { ...DATA, roadmaps })
     expect(graph.nodes.get("i:lending")!.leftOut).toBe(0)
     // The folded company still hides its three.
     expect(graph.nodes.get("r")!.leftOut).toBe(3)
-    const more = { ...FULL, tickets: [...FULL.tickets, done("LB-10", { items: ["lib/later"] }), done("LB-11", { items: ["lib/later"] })] }
-    const company = build({ older: { full: more, opened: new Set(["m:lib/queue"]) } }, {
-      ...DATA,
-      roadmaps: [{ ...roadmaps[0]!, initiatives: roadmaps[0]!.initiatives.map((i) => (i.key === "lending" ? { ...i, left_out: 4 } : i)) }, roadmaps[1]!],
-    })
+    const bigger = [{ ...roadmaps[0]!, initiatives: roadmaps[0]!.initiatives.map((i) => (i.key === "lending" ? { ...i, left_out: 4 } : i)) }, roadmaps[1]!]
+    const more = { ...FULL, roadmaps: bigger, tickets: [...FULL.tickets, done("LB-10", { items: ["lib/later"] }), done("LB-11", { items: ["lib/later"] })] }
+    const company = build({ older: { full: more, opened: new Set(["m:lib/queue"]) } }, { ...DATA, roadmaps: bigger })
     expect(company.graph.nodes.get("i:lending")!.leftOut).toBe(2)
     expect(company.graph.nodes.get("r")!.leftOut).toBe(3)
   })
@@ -173,14 +171,14 @@ describe("older work in the zoom graphs", () => {
       tickets: [],
       left_out: { total: 1, no_epic: 1, no_job: 1, no_item: 0 },
     }
-    const full = { ...FULL, tickets: [done("LB-8", { items: ["lib/one", "lib/two"] })] }
+    const full = { ...shared, tickets: [done("LB-8", { items: ["lib/one", "lib/two"] })] }
     const { graph } = build({ older: { full, opened: new Set(["m:lib/one"]) } }, shared)
     expect(graph.nodes.get("r")!.items).toEqual(["LB-8"])
     expect(graph.nodes.get("r")!.leftOut).toBe(0)
     expect(graph.nodes.get("i:b")!.leftOut).toBe(1)
 
     // LB-8 gains its second company after the windowed read, where B counted only LB-9.
-    const later = { ...FULL, tickets: [done("LB-8", { items: ["lib/one", "lib/two"] }), done("LB-9", { items: ["lib/two"] })] }
+    const later = { ...shared, tickets: [done("LB-8", { items: ["lib/one", "lib/two"] }), done("LB-9", { items: ["lib/two"] })] }
     const moved = build({ older: { full: later, opened: new Set(["m:lib/one"]) } }, { ...shared, left_out: { ...shared.left_out, total: 2 } })
     expect(moved.graph.nodes.get("r")!.leftOut).toBe(1)
   })
@@ -227,13 +225,35 @@ describe("older work in the zoom graphs", () => {
       roadmaps: [{ ...chosen!, initiatives: [{ key: "a", name: "Lending", left_out: 0 }], items: [item("one", "a"), item("two", "a")] }],
       decisions: { "LB-30": ["dec_old"] },
     }
-    const full = { ...FULL, epics: [], tickets: [ticket("LB-30", { items: ["lib/two"] }), ticket("LB-31", { items: ["lib/two"] })], decisions: { "LB-31": ["dec_new"] } }
+    const full = { ...data, epics: [], tickets: [ticket("LB-30", { items: ["lib/two"] }), ticket("LB-31", { items: ["lib/two"] })], decisions: { "LB-31": ["dec_new"] } }
     const { graph, detail } = build({ older: { full, opened: new Set(["m:lib/one"]) } }, data)
     expect(graph.nodes.get("m:lib/one")!.items).toEqual([])
     expect(graph.nodes.get("m:lib/two")!.items).toEqual(["LB-30", "LB-31"])
     expect(detail.tickets.map((t) => [t.key, t.items])).toEqual([["LB-30", ["lib/two"]], ["LB-31", ["lib/two"]]])
     expect([graph.items.get("LB-30")!.decisionIds, graph.items.get("LB-31")!.decisionIds]).toEqual([[], ["dec_new"]])
     expect(detail.decisions).toEqual({ "LB-31": ["dec_new"] })
+  })
+
+  it("keeps a ticket moved to an item and a job that only the whole graph has", () => {
+    const [chosen] = DATA.roadmaps
+    const [map] = DATA.maps
+    const full: PlanGraph = {
+      ...FULL,
+      tickets: [ticket("LB-1", { items: ["lib/fresh"], jobs: ["desk/j9"] })],
+      roadmaps: [{ ...chosen!, items: [...chosen!.items, item("fresh", "desk")] }],
+      maps: [{ ...map!, jobs: [...map!.jobs, { id: "desk/j9", title: "Order books", decisions: 0, left_out: 0 }] }],
+    }
+    const { graph, detail } = build({ older: { full, opened: new Set(["m:lib/queue"]) } })
+    expect(graph.nodes.get("m:lib/fresh")!.items).toEqual(["LB-1"])
+    expect(graph.nodes.get("m:lib/fresh")!.where.chips!.map((c) => c.label)).toEqual(["Order books · 1"])
+    expect(detail.roadmaps).toBe(full.roadmaps)
+    expect(detail.maps).toBe(full.maps)
+    // LB-2 is not in the whole graph, so it is gone from every part of the view.
+    expect(graph.items.has("LB-2")).toBe(false)
+  })
+
+  it("is built from the windowed read alone until the whole graph arrives", () => {
+    expect(build({ older: { full: null, opened: new Set(["m:lib/queue"]) } })).toEqual(build())
   })
 
   it("names each epic among the smaller ones and counts none", () => {
@@ -262,7 +282,7 @@ describe("older work in the zoom graphs", () => {
       roadmaps: [{ ...chosen!, initiatives: [{ key: "a", name: "Lending", left_out: 1 }], items: [item("one", "a", { left_out: 1 }), item("two", "a")] }],
       left_out: { total: 1, no_epic: 1, no_job: 1, no_item: 0 },
     }
-    const full = { ...FULL, tickets: [done("LB-8", { items: ["lib/two"] })] }
+    const full = { ...data, tickets: [done("LB-8", { items: ["lib/two"] })] }
     const counts = (opened: string) => {
       const { graph } = build({ older: { full, opened: new Set([opened]) } }, data)
       return ["m:lib/one", "m:lib/two", "i:a", "r"].map((id) => graph.nodes.get(id)!.leftOut)
@@ -281,7 +301,7 @@ describe("older work in the zoom graphs", () => {
       left_out: { total: 0, no_epic: 0, no_job: 0, no_item: 0 },
     }
     const placed = (now: PlanTicket) => {
-      const full = { ...FULL, tickets: [now], epics: [{ ...now, left_out: 0 }] }
+      const full = { ...data, tickets: [now], epics: [{ ...now, left_out: 0 }] }
       return build({ older: { full, opened: new Set(["m:lib/one"]) } }, data).graph
     }
     expect(build({}, data).graph.nodes.has("g:m:lib/one|LB-30")).toBe(true)

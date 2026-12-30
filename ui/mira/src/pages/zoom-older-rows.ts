@@ -7,20 +7,12 @@ export interface Older {
   opened: ReadonlySet<string>
 }
 
-const finished = (t: PlanTicket) => t.state === "done" || t.state === "canceled"
-
-/** Tickets of the whole graph that the windowed one does not send. */
-function unsent(data: PlanGraph, older?: Older): PlanTicket[] {
+/** Finished tickets of the whole graph that the windowed one does not send. */
+export function olderRows(data: PlanGraph, older?: Older): PlanTicket[] {
   if (!older?.full) return []
   const sent = new Set(data.tickets.map(rowId))
-  return older.full.tickets.filter((t) => !sent.has(rowId(t)))
+  return older.full.tickets.filter((t) => !sent.has(rowId(t)) && (t.state === "done" || t.state === "canceled"))
 }
-
-/** The finished ones: the older work a reader can open. */
-export const olderRows = (data: PlanGraph, older?: Older) => unsent(data, older).filter(finished)
-
-/** The open ones: reopened or filed between the two reads. */
-export const lateRows = (data: PlanGraph, older?: Older) => unsent(data, older).filter((t) => !finished(t))
 
 /** The older rows, indexed once for a whole graph build. */
 export function olderIndex(data: PlanGraph, older?: Older) {
