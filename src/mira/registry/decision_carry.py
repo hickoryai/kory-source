@@ -111,14 +111,22 @@ class DiffLines:
             }
         return {}
 
-    def clause(self, place: Place | None, clause: str) -> str:
-        """Validate the reviewer's verbatim quote against its exact diff range."""
-        basis = self.basis(place)
-        if not basis or not _WORD.search(clause):
-            return ""
-        lead = basis["lead"]
-        own = "\n".join(basis["text"][lead : lead + basis["last"] - basis["first"] + 1])
-        return clause if own.find(clause) >= 0 and own.find(clause) == own.rfind(clause) else ""
+    def anchor(self, place: Place | None, clause: str) -> tuple[Place | None, str]:
+        """Give a quote its full range when it identifies code at the submitted anchor."""
+        if place is None:
+            return None, ""
+        for start, lines in self.files.get(place.path, []):
+            if not start <= place.first <= place.last < start + len(lines):
+                continue
+            text = "\n".join(lines)
+            index = text.find(clause) if _WORD.search(clause) else -1
+            if index >= 0 and index == text.rfind(clause):
+                first = start + text.count("\n", 0, index)
+                last = first + clause.count("\n")
+                if first <= place.last and last >= place.first:
+                    return Place(place.path, min(first, place.first), max(last, place.last)), clause
+            return place, "\n".join(lines[place.first - start : place.last - start + 1]).strip()
+        return place, ""
 
     def _continuous(self, place: Place, before: Sequence[str], after: Sequence[str]) -> bool:
         """Find independent neighboring lines that still locate this occurrence."""
@@ -287,12 +295,12 @@ def basis_place(basis: dict[str, Any]) -> Place | None:
     return Place(basis["path"], int(basis["first"]), int(basis["last"]))
 
 
-def load(rows: Iterable[Any], last_head: str, diff_text: str) -> Carry:
+def load(rows: Iterable[Any], last_head: str, diff_text: str, *, current_head: str) -> Carry:
     """What carries to the version ``diff_text`` shows.
 
-    ``rows``: every recorded finding of this pull request. An open one counts only from
-    ``last_head``, the version reviewed before this one: a later review that no longer had it
-    ended it. The caller validates the liveness of each settled decision.
+    ``rows``: every recorded finding of this pull request. Open findings carry from the
+    last reviewed version and from an earlier review of the current head. The caller
+    validates the liveness of every settled decision.
     """
     from mira.registry.required_decisions import STATUS_RESOLVED
 
@@ -301,7 +309,7 @@ def load(rows: Iterable[Any], last_head: str, diff_text: str) -> Carry:
     still_open: dict[str, Earlier] = {}
     for row in rows:
         done = row.status == STATUS_RESOLVED
-        if not done and row.head_sha != last_head:
+        if not done and row.head_sha not in (last_head, current_head):
             continue
         comment = _comment(row)
         place = diff.find(comment.decision_basis) if comment is not None else None

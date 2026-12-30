@@ -153,7 +153,7 @@
               },
               "file_anchor": {
                 "type": "string",
-                "description": "path:line of the change in this diff, if one."
+                "description": "path:line or path:first-last covering the change and its code quote in this diff."
               },
               "repeats": {
                 "type": "string",

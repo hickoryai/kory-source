@@ -397,6 +397,20 @@ async def test_a_settled_finding_is_not_raised_again_while_its_lines_hold(
         assert told["file_anchor"] == _place(MOVED, INSERT)
 
 
+@pytest.mark.parametrize("settled", [False, True])
+async def test_a_multiline_quote_and_single_line_anchor_keep_the_same_finding(
+    pull: Pull, registry: Registry, settled: bool
+) -> None:
+    row = _addition(_place(QUEUE, INSERT), pr_clause=f"{INSERT.strip()}\n{QUEUE[5]}")
+    [original] = (await pull.review(HEADS[0], _diff(QUEUE), [row])).comments
+    key = original.decision_key
+    assert original.decision_basis["last"] - original.decision_basis["first"] == 1
+    if settled:
+        pull.settle(HEADS[0], key, _record(registry, branch="feature"))
+    result = await pull.review(HEADS[1], _diff(QUEUE), [{**row, "repeats": key}])
+    assert [comment.decision_key for comment in result.comments] == ([] if settled else [key])
+
+
 async def test_a_settled_finding_is_judged_again_when_its_lines_change(
     pull: Pull, registry: Registry
 ) -> None:
@@ -602,6 +616,37 @@ async def test_renderer_failure_cannot_apply_a_proposed_approval(
     assert result.decision_settlements == []
     assert [comment.decision_key for comment in result.comments] == [key]
     judge.assert_not_awaited()
+
+
+@pytest.mark.parametrize("rows", [[], None], ids=["omitted", "unfinished"])
+async def test_open_findings_carry_on_a_rerun_of_the_same_head(pull: Pull, rows) -> None:
+    key = await _open(pull)
+    result = await pull.review(HEADS[0], _diff(QUEUE), rows)
+    assert [comment.decision_key for comment in result.comments] == [key]
+
+
+async def test_approval_timeout_keeps_completed_findings(
+    pull: Pull, registry: Registry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    key = await _open(pull)
+    yes = _record(registry, branch="feature")
+
+    async def slow(*_args, **_kwargs):
+        await asyncio.sleep(60)
+
+    judge = AsyncMock(side_effect=slow)
+    monkeypatch.setattr(rd, "judge_citation", judge)
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECK_SECONDS", "2")
+    new = _addition(_place(QUEUE, INSERT), behavior="An independent pipeline runs.")
+    answer = {"id": key, "state": "approved", "decision_id": yes, "why": "It accepts the store."}
+    result = await pull.review(HEADS[1], _diff(QUEUE), [new], answers=[answer])
+    assert result.decision_review.reason == "timed_out"
+    assert len(result.comments) == 2
+    assert any(comment.decision_key == key for comment in result.comments)
+    assert any("An independent pipeline runs." in comment.body for comment in result.comments)
+    judge.assert_awaited_once()
 
 
 async def test_an_open_finding_does_not_carry_when_its_lines_change(pull: Pull) -> None:

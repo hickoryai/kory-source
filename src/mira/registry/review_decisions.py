@@ -379,7 +379,7 @@ _PROVED_NOTE = (
 )
 _PROVED_NOTE_ON = (
     "The check stopped early. A change it had already found to depart from an earlier "
-    "decision is posted as a Blocker that a person must settle."
+    "decision or add a major change nobody asked for is posted as a Blocker."
 )
 
 
@@ -416,7 +416,7 @@ async def _attach(
         raise _Unchecked("no_snapshot")
     try:
         rows, last_head = await asyncio.to_thread(run.recorded) if run.recorded else ([], "")
-        carry = decision_carry.load(rows, last_head, diff_text or "")
+        carry = decision_carry.load(rows, last_head, diff_text or "", current_head=meta.head_sha)
     except Exception as exc:
         raise _Unchecked("registry_read_failed") from exc
     run.carry = carry
@@ -514,6 +514,7 @@ async def _attach(
     if not section.startswith(_SECTION_START) or not section[len(_SECTION_START) :].strip():
         raise _Unchecked("invalid_renderer_output")
     findings = required_comments(payload, diff=carry.diff)
+    run.proved = findings
     checks_on = decision_checks.on()
     settlements = (
         await _approved(payload, carry, findings, llm, registry, reader, meta) if checks_on else []
@@ -565,12 +566,11 @@ def _keep_settled(payload: dict[str, Any], carry: decision_carry.Carry) -> None:
             continue
         note = notes[0]
         conflict = note in conflicts
-        place = decision_carry.place_of(note["row"].get("file_anchor"))
         basis = _basis(note, carry.diff, conflict=conflict)
+        place = decision_carry.basis_place(basis)
         if not basis or any(
-            decision_carry.place_of(row.get("file_anchor")) != place
+            _evidence_anchor(row, carry.diff) != (place, basis["clause"])
             or _behavior_key(_behavior(row)) != basis.get("behavior")
-            or str(row.get("pr_clause") or "").strip() != basis.get("clause")
             or (row["verdict"] in _CONFLICT_VERDICTS) != conflict
             or (not conflict and _one_line(row.get("major_change")) != basis.get("kind"))
             for row in rows
@@ -1825,19 +1825,27 @@ def _confidence(row: dict[str, Any]) -> float:
     return 0.0
 
 
+def _evidence_anchor(
+    row: dict[str, Any], diff: decision_carry.DiffLines
+) -> tuple[decision_carry.Place | None, str]:
+    place = decision_carry.place_of(row.get("file_anchor"))
+    return diff.anchor(place, str(row.get("pr_clause") or "").strip())
+
+
 def _basis(
     note: dict[str, Any], diff: decision_carry.DiffLines | None, *, conflict: bool
 ) -> dict[str, Any]:
     """What the finding is about, for the next version. {} when its lines cannot be told apart."""
-    lines = diff.basis(decision_carry.place_of(note["row"].get("file_anchor"))) if diff else {}
-    if not lines:
+    if diff is None:
         return {}
     row = note["row"]
+    place, clause = _evidence_anchor(row, diff)
+    lines = diff.basis(place)
+    if not lines:
+        return {}
     if claim := _one_line(row.get("repeats")):
         lines["repeats"] = claim
-    lines["clause"] = diff.clause(
-        decision_carry.place_of(row.get("file_anchor")), str(row.get("pr_clause") or "").strip()
-    )
+    lines["clause"] = clause
     lines["behavior"] = _behavior_key(_behavior(row))
     lines["behavior_text"] = _behavior(row)
     if conflict:
