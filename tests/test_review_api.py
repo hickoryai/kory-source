@@ -1440,7 +1440,7 @@ async def test_search_slot_wait_keeps_health_and_writes_available(env, monkeypat
     monkeypatch.setattr("mira.registry._registry", registry)
     # A pause of the whole process, such as garbage collection, can take a second
     # in a full run. No limit here may expire during one. Only the refusal case
-    # shortens the slot wait: it needs the wait to end while both searches run.
+    # shortens the slot wait: it needs the wait to end while the other searches run.
     monkeypatch.setattr(mcp, "SEARCH_SECONDS", 10 if release_early else 4)
     if not release_early:
         monkeypatch.setattr(mcp, "_SEARCH_SLOT_WAIT_SECONDS", 0.2)
@@ -1455,7 +1455,7 @@ async def test_search_slot_wait_keeps_health_and_writes_available(env, monkeypat
     await registry.put_object({**fields, "title": "Upper shelf"}, Actor("agent", "setup"))
 
     loop = asyncio.get_running_loop()
-    both_searching = asyncio.Event()
+    all_searching = asyncio.Event()
     release = threading.Event()
     readers = []
     lock = threading.Lock()
@@ -1468,8 +1468,8 @@ async def test_search_slot_wait_keeps_health_and_writes_available(env, monkeypat
         assert reader.db.in_transaction
         with lock:
             readers.append(reader.db)
-            if len(readers) == 2:
-                loop.call_soon_threadsafe(both_searching.set)
+            if len(readers) == mcp._SEARCH_CONCURRENCY:
+                loop.call_soon_threadsafe(all_searching.set)
         release.wait(timeout=30)
         return rank(reader, *args)
 
@@ -1496,21 +1496,21 @@ async def test_search_slot_wait_keeps_health_and_writes_available(env, monkeypat
         async def search():
             return await call("search_decisions", {"query": "shelf"})
 
-        searches = [asyncio.create_task(search()) for _ in range(2)]
-        third = None
+        searches = [asyncio.create_task(search()) for _ in range(mcp._SEARCH_CONCURRENCY)]
+        extra = None
         try:
-            await asyncio.wait_for(both_searching.wait(), timeout=5)
+            await asyncio.wait_for(all_searching.wait(), timeout=5)
             started = time.monotonic()
-            third = asyncio.create_task(search())
+            extra = asyncio.create_task(search())
             await asyncio.sleep(0.05)
-            assert not third.done()
+            assert not extra.done()
             if release_early:
                 release.set()
-                assert not (await asyncio.wait_for(third, timeout=10))["isError"]
+                assert not (await asyncio.wait_for(extra, timeout=10))["isError"]
                 assert all(not result["isError"] for result in await asyncio.gather(*searches))
                 return
 
-            refused = await asyncio.wait_for(third, timeout=3)
+            refused = await asyncio.wait_for(extra, timeout=3)
             assert time.monotonic() - started >= 0.19
             assert all(not task.done() for task in searches)
             assert refused["isError"] is True and "busy" in refused["content"][0]["text"]
@@ -1532,7 +1532,7 @@ async def test_search_slot_wait_keeps_health_and_writes_available(env, monkeypat
             assert refused["isError"] is True and "busy" in refused["content"][0]["text"]
         finally:
             release.set()
-            await asyncio.gather(*searches, *([third] if third else []), return_exceptions=True)
+            await asyncio.gather(*searches, *([extra] if extra else []), return_exceptions=True)
         async with asyncio.timeout(10):
             while True:
                 response = await search()

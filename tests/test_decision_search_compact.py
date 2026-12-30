@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from contextlib import ExitStack, closing
+from threading import BoundedSemaphore
 
 import jwt
 import pytest
@@ -170,6 +171,16 @@ def test_other_reads_leave_searches_and_their_side_reads_connected(reg, monkeypa
     # The idle connections stay bounded, each kind by its own limit.
     kinds = [r._search_limited for r, _ in db._readers]
     assert (kinds.count(True), kinds.count(False)) == (SEARCH_READER_POOL_SIZE, READER_POOL_SIZE)
+
+
+def test_two_running_searches_do_not_hold_up_a_lookup_beside_a_save(reg, client, monkeypatch):
+    # HAI-16943: with two slots, a lookup waited behind two others and missed its limit.
+    slots = BoundedSemaphore(mcp._SEARCH_CONCURRENCY)
+    monkeypatch.setattr(mcp, "_search_slots", slots)
+    monkeypatch.setattr(mcp, "_SEARCH_SLOT_WAIT_SECONDS", 0.0)
+    corpus.seed(reg, fillers=0)
+    assert slots.acquire(blocking=False) and slots.acquire(blocking=False)
+    assert ok(client, "search_decisions", {"query": "merge upstream commit"})["items"]
 
 
 def ok(client, name: str, arguments: dict) -> dict:
