@@ -745,6 +745,44 @@ it("Next uses the intact page when an earlier suffix has different paths", async
   expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
 })
 
+it("Next includes the different-path copy immediately beside a surviving edge", async () => {
+  const list = range(0, 150).map(indexed)
+  const anchors = serve(list)
+  await openAt(0, 150)
+  const copies = list.slice(0, 100).map((row) => ({ ...row, path: `copy/${row.path}` }))
+  const adjacent = { ...list[99], path: "copy/adjacent.py" }
+  list.splice(0, 99)
+  list.splice(1, 0, adjacent, indexed(1000), ...copies)
+  anchors.mockClear()
+  await turn("Next")
+  expect(screen.queryAllByText(/^example\/widget /)[0].textContent).toContain(adjacent.path)
+  expect(shown()).toEqual([99, 1000, ...range(0, 98)])
+  expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
+})
+
+it("Next rechecks the stored path if the surviving edge moves between reads", async () => {
+  const list = range(0, 150).map(indexed)
+  const anchors = serve(list)
+  await openAt(0, 150)
+  const edge = list[99]
+  const adjacent = { ...edge, path: "copy/adjacent.py" }
+  const replacement = { ...edge, path: "copy/replacement.py" }
+  const copies = list.slice(80, 100).map((row) => ({ ...row, path: `copy/${row.path}` }))
+  list.splice(0, 100, ...range(2000, 2120).map(indexed), edge, adjacent, indexed(1000),
+    ...range(3000, 3008).map(indexed), ...copies)
+  anchors.mockClear()
+  anchors.mockImplementation(async (limit, offset) => {
+    if (anchors.mock.calls.length === 2) list.splice(119, 2, edge, replacement)
+    return { items: list.slice(offset, offset + limit), total: list.length }
+  })
+  await turn("Next")
+  const paths = screen.queryAllByText(/^example\/widget /).slice(0, 2).map((row) => row.textContent)
+  expect(paths[0]).toContain(replacement.path)
+  expect(paths[1]).toContain(adjacent.path)
+  expect(shown().slice(0, 3)).toEqual([99, 99, 1000])
+  expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
+})
+
 it("Next keeps a new row after most of the displayed rows and before a complete duplicate", async () => {
   const list = [...range(0, 100), ...range(0, 100), ...range(200, 400)].map(indexed)
   const anchors = serve(list)

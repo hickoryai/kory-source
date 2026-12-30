@@ -56,8 +56,10 @@ interface Match {
   sure: boolean
   /** The answer holds a record with a name of its own, so no new row before the match is overlooked. */
   tied: boolean
-  /** A complete copy follows, but the earlier match marks the boundary before a new row. */
+  /** Keep this boundary before later lookalikes or new rows. */
   beforeGap?: boolean
+  /** The edge's stored path distinguished it from a different-path match. */
+  exactPath?: boolean
 }
 
 function containsPage(seen: Name[], rows: Name[], start: number): boolean {
@@ -94,7 +96,7 @@ function locate(seen: Name[], rows: Name[], expected: number): Match | null {
   // A later key-only match can obscure the original edge, even within one run.
   // An exact stored path can identify a lone survivor in that comparison.
   const earlier = match(seen, rows, -1, 0, found.at, -1, true)
-  return earlier ? { ...earlier, sure: true, beforeGap: true } : found
+  return earlier ? { ...earlier, sure: true, beforeGap: true, exactPath: true } : found
 }
 
 function locateByKey(seen: Name[], rows: Name[], expected: number): Match | null {
@@ -255,7 +257,7 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
     : around(start, shown.total)
   const tried = new Set<string>()
   let sideProbe = false
-  let gap: { edge: number; key: string; nextKey: string } | undefined
+  let gap: { edge: number; key: string; nextKey: string; path?: string } | undefined
   let verifying: { edge: number; survivors: Name[] } | undefined
   // The nearest record that an answer held, and its place then. If that answer ended before the edge can come, also where that is.
   let nearest: { rank: number; edge: number; ahead?: number } | null = null
@@ -290,10 +292,16 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
     let found = locate(seen, rows, expectedEdge)
     if (gap) {
       const at = rowOf(gap.edge)
-      if (rows[at]?.key !== gap.key || rows[at + 1]?.key !== gap.nextKey) gap = undefined
+      if (rows[at]?.key !== gap.key || rows[at + 1]?.key !== gap.nextKey ||
+          (gap.path !== undefined && rows[at].path !== gap.path)) gap = undefined
     }
     if (found?.beforeGap && !gap) {
-      gap = { edge: placeOf(found.at), key: rows[found.at].key, nextKey: rows[found.at + 1].key }
+      gap = {
+        edge: placeOf(found.at),
+        key: rows[found.at].key,
+        nextKey: rows[found.at + 1].key,
+        path: found.exactPath ? rows[found.at].path : undefined,
+      }
     }
     if (gap) {
       // A narrower read can omit the earlier sequence. Recheck the boundary before using that answer.
