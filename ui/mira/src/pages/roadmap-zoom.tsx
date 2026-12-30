@@ -20,7 +20,7 @@ export function RoadmapZoomView({ roadmap }: { roadmap: string }) {
   const found = useAsync(() => roadmapApi.milestones(roadmap), [roadmap])
   // The read of another roadmap is still on screen until this one's arrives.
   const milestones = found.data?.roadmap.key === roadmap ? found.data.milestones : null
-  const { older, all, open, error: olderError } = useOlder(data)
+  const { older, open, error: olderError } = useOlder(data)
   const [unfolded, setUnfolded] = useState(false)
   const built = useMemo(
     () => (data ? roadmapGraph(data, { roadmap, milestones, older, unfolded }) : null),
@@ -38,7 +38,7 @@ export function RoadmapZoomView({ roadmap }: { roadmap: string }) {
       </div>
     )
   }
-  const { graph, folded } = built
+  const { graph, detail, folded } = built
   const asOf = localDay(new Date(data.as_of * 1000))
   return (
     <div className="space-y-2" aria-busy={loading}>
@@ -59,7 +59,7 @@ export function RoadmapZoomView({ roadmap }: { roadmap: string }) {
         graph={graph}
         label="Zoomable map of the roadmap and its work"
         onOlder={open}
-        renderItem={(item) => <TicketPage item={item} graph={graph} data={all!} />}
+        renderItem={(item) => <TicketPage item={item} graph={graph} data={detail} />}
       />
       {folded.length > 0 && (
         <div className="rounded-[6px] border bg-card px-2.5 py-2 text-[13px] text-muted-foreground">

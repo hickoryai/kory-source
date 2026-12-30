@@ -206,6 +206,36 @@ describe("older work in the zoom graphs", () => {
     }
   })
 
+  it("does not say nothing is linked where an old epic is", () => {
+    const data: PlanGraph = {
+      ...DATA,
+      tickets: [],
+      epics: [epic("LB-21", ["lib/queue"]), epic("LB-23")],
+      roadmaps: [{ ...DATA.roadmaps[0]!, initiatives: [{ key: "a", name: "Lending", left_out: 0 }], items: [item("queue", "a")] }],
+      left_out: { total: 0, no_epic: 0, no_job: 0, no_item: 0 },
+    }
+    const { graph } = build({}, data)
+    expect(["m:lib/queue", "i:a", "u"].map((id) => graph.nodes.get(id)!.emptyNote)).toEqual(Array(3).fill("Only older finished work"))
+  })
+
+  it("moves a ticket that stopped being an epic, and gives its page the same rows", () => {
+    const [chosen] = DATA.roadmaps
+    const data: PlanGraph = {
+      ...DATA,
+      tickets: [ticket("LB-30", { items: ["lib/one"] })],
+      epics: [{ ...ticket("LB-30", { items: ["lib/one"] }), left_out: 0 }],
+      roadmaps: [{ ...chosen!, initiatives: [{ key: "a", name: "Lending", left_out: 0 }], items: [item("one", "a"), item("two", "a")] }],
+      decisions: { "LB-30": ["dec_old"] },
+    }
+    const full = { ...FULL, epics: [], tickets: [ticket("LB-30", { items: ["lib/two"] }), ticket("LB-31", { items: ["lib/two"] })], decisions: { "LB-31": ["dec_new"] } }
+    const { graph, detail } = build({ older: { full, opened: new Set(["m:lib/one"]) } }, data)
+    expect(graph.nodes.get("m:lib/one")!.items).toEqual([])
+    expect(graph.nodes.get("m:lib/two")!.items).toEqual(["LB-30", "LB-31"])
+    expect(detail.tickets.map((t) => [t.key, t.items])).toEqual([["LB-30", ["lib/two"]], ["LB-31", ["lib/two"]]])
+    expect([graph.items.get("LB-30")!.decisionIds, graph.items.get("LB-31")!.decisionIds]).toEqual([[], ["dec_new"]])
+    expect(detail.decisions).toEqual({ "LB-31": ["dec_new"] })
+  })
+
   it("names each epic among the smaller ones and counts none", () => {
     const [chosen] = DATA.roadmaps
     const keys = Array.from({ length: 30 }, (_, n) => `LB-${40 + n}`)
