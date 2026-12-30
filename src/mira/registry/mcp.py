@@ -134,7 +134,7 @@ DEFAULT_DECISION_LIMIT = 5
 # A free-text question with no repository still gets this many decision matches.
 QUESTION_MATCHES = 5
 _DETAIL_TOOLS = {"search_decisions", "get_live_decisions", "get_context", "ask_source_question"}
-_SEARCH_CONCURRENCY = 2
+_SEARCH_CONCURRENCY = 3
 _SEARCH_SLOT_WAIT_SECONDS = 1.5
 _search_slots = BoundedSemaphore(_SEARCH_CONCURRENCY)
 _search_executor = ThreadPoolExecutor(max_workers=_SEARCH_CONCURRENCY, thread_name_prefix="search")
