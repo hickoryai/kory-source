@@ -71,10 +71,10 @@ export interface PlanGraph {
 export const rowId = (row: { key: string; id?: string }) => row.id ?? row.key
 
 export const planGraphApi = {
-  graph: () => fetchJson<PlanGraph>("/api/registry/plan/graph"),
+  graph: (window = "90") => fetchJson<PlanGraph>(`/api/registry/plan/graph?window=${encodeURIComponent(window)}`),
 }
 
 /** The one place the planning views read their data. */
-export function usePlanGraph() {
-  return useAsync(() => planGraphApi.graph(), [])
+export function usePlanGraph(window?: string) {
+  return useAsync(() => planGraphApi.graph(window), [window])
 }

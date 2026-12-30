@@ -1,5 +1,5 @@
 import { Suspense, lazy, useEffect, useState } from "react"
-import { Link, useNavigate, useParams } from "react-router"
+import { Link, useNavigate, useParams, useSearchParams } from "react-router"
 
 import { DecisionDetail, DecisionTitle } from "@/components/dashboard/decision-detail"
 import { Avatar, Pill, PriorityIcon, StatusIcon, WhoMark, WorkRow } from "@/components/dashboard/work-row"
@@ -12,7 +12,9 @@ import {
   SelectItem,
   SelectTrigger,
 } from "@/components/ui/select"
+import { Segmented } from "@/components/ui/segmented"
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet"
+import { Skeleton } from "@/components/ui/skeleton"
 import { Textarea } from "@/components/ui/textarea"
 import {
   WorkEditConflict,
@@ -39,6 +41,9 @@ import { agentName, whoOf, type Who } from "@/lib/who"
 // tracker or filed by agents, grouped by status, Linear style. Each item has
 // its own page at /work/<ticket>, listing the decisions it records; a decision
 // slides in the Decisions page's own panel over it.
+
+// The zoom canvas loads with the Zoom view, not with the list.
+const WorkZoom = lazy(() => import("./work-zoom").then((m) => ({ default: m.WorkZoom })))
 
 // The markdown renderer loads with the first ticket page, not with the app.
 const LazyMarkdown = lazy(() => import("@/components/dashboard/markdown").then((m) => ({ default: m.Markdown })))
@@ -146,6 +151,19 @@ export function WorkPage() {
   // A ticket's page is titled by its ticket; an old id link keeps "Work" until it redirects.
   useDocumentTitle(routeKey && isTicketKey(routeKey) ? workKeyLabel(routeKey) : "Work")
 
+  // The list is the default; `show=zoom` opens the zoomable view.
+  const [params, setParams] = useSearchParams()
+  const zoom = !routeKey && params.get("show") === "zoom"
+  const viewSwitch = (
+    <Segmented
+      label="Page View"
+      value={zoom ? "zoom" : "list"}
+      options={[["list", "List"], ["zoom", "Zoom"]]}
+      onChange={(v) => setParams(v === "zoom" ? { show: v } : {})}
+    />
+  )
+  const onList = !routeKey && !zoom
+
   const [view, setView] = useState<ViewKey>("mine")
   const [text, setText] = useState("")
   const [q, setQ] = useState("")
@@ -163,13 +181,13 @@ export function WorkPage() {
   const [placedTick, setPlacedTick] = useState(0)
 
   // With no map imported the job controls stay hidden and the page is as before.
-  const maps = useAsync(() => (routeKey ? Promise.resolve(null) : processMapApi.list()), [!!routeKey])
+  const maps = useAsync(() => (onList ? processMapApi.list() : Promise.resolve(null)), [onList])
   const mapList = maps.data ?? []
   const activeMap = mapList.find((m) => m.key === mapKey)?.key ?? mapList[0]?.key ?? ""
   const [detailAttempt, setDetailAttempt] = useState(0)
   const mapDetail = useAsync(
-    () => (activeMap && !routeKey ? processMapApi.get(activeMap) : Promise.resolve(null)),
-    [activeMap, !!routeKey, detailAttempt],
+    () => (activeMap && onList ? processMapApi.get(activeMap) : Promise.resolve(null)),
+    [activeMap, onList, detailAttempt],
   )
   const options = jobOptions(mapDetail.data)
   const mapped = mapList.length > 0
@@ -201,12 +219,27 @@ export function WorkPage() {
     offset,
   }
   // A ticket's own page reads only that ticket; the list loads when it is shown.
-  const onList = !routeKey
   const deps = [onList, q, view, team, status, priority, owner, hasDecisions, repo, job, groupBy, activeMap, mapped, placedTick]
   const counts = useAsync(() => (onList ? registryApi.workCounts(query) : Promise.resolve(null)), deps)
   const page = useAsync(() => (onList ? registryApi.workPage(query) : Promise.resolve(null)), [...deps, offset])
 
   if (routeKey) return <WorkTicketPage key={routeKey} routeKey={routeKey} />
+  if (zoom) {
+    return (
+      <div className="mx-auto w-full max-w-[1500px] space-y-3 p-4 md:p-6">
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight">Work</h1>
+            <p className="mt-1 text-sm text-muted-foreground">By what is being built.</p>
+          </div>
+          {viewSwitch}
+        </div>
+        <Suspense fallback={<Skeleton className="h-[520px] w-full" aria-busy="true" />}>
+          <WorkZoom />
+        </Suspense>
+      </div>
+    )
+  }
 
   const items = page.data?.items ?? []
   const total = page.data?.total ?? 0
@@ -237,6 +270,7 @@ export function WorkPage() {
       <section className="min-w-0 overflow-hidden border-y bg-background">
         <div className="flex flex-wrap items-center gap-2 border-b px-4 py-2.5">
           <h1 className="mr-2 text-[15px] font-semibold">Work</h1>
+          {viewSwitch}
           {[...VIEWS, ...(mapped ? [{ value: TO_PLACE as ViewKey, label: "To place" }] : [])].map((v) => (
             <button
               key={v.value}
