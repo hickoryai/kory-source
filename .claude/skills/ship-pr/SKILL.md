@@ -62,8 +62,9 @@ repository's default branch.
      a fix cycle for them.
    - **Batch every fix into one push**, when the round has something to fix. Collect the
      Blockers, the Warnings and every failed required check. Fix, test, record the pass,
-     then push once. When the PR's one Warning cycle is used, Warning fixes can join a push
-     that a Blocker or a failed required check needs, but they never start one.
+     then push once. Include valid later opinion Warnings that have arrived in an
+     already-required push. When the PR's one Warning cycle is used, Warning fixes can
+     join a push that a Blocker or a failed required check needs, but they never start one.
    - Post one PR-level summary per batch that starts with `🤖`. Do not reply inline.
      When the batch fixed Warnings, it has the `Warning fix cycle: used at <sha>` line.
      The summary cites the first kept deviation. When the round has no fix batch,
@@ -181,8 +182,8 @@ something to read.
 
 | Verdict | Do |
 | --- | --- |
-| `kory` | Collect all Warnings before the push. Fix every Blocker first and batch the fixes with any failed required checks. Warnings get one fix cycle for the whole PR. While it is unused, batch valid gate Warnings and valid opinion Warnings from the first reviewed version in one push that fixes Warnings. After a push, request the re-review and restart without an ack. Handle a Warning-only verdict without a push only if the cycle is used or every Warning was declined after reading the code or is covered by the later opinion-only rule. If a Warning-only verdict is handled without a push, report the remaining Warnings and restart with the verdict's `ack=` if supplied, even if the cycle is unused. |
-| `ci-failure` | Fix the failed required checks. When `also=kory` is present, handle the review findings in the same batch. Collect Warnings before pushing once. |
+| `kory` | Collect all Warnings before the push. Fix every Blocker first and batch the fixes with any failed required checks. Warnings get one fix cycle for the whole PR. While the cycle is unused, a valid gate Warning or a valid opinion Warning from the first reviewed version can start one Warning fix push. Include valid later opinion Warnings that have arrived in any already-required push. Later opinion Warnings alone never start a push, a re-review request or a wait. After a push, request the re-review and restart without an ack. Handle a Warning-only verdict without a push only if the cycle is used or every Warning was declined after reading the code or is covered by the later opinion-only rule. If a Warning-only verdict is handled without a push, report the remaining Warnings and restart with the verdict's `ack=` if supplied, even if the cycle is unused. |
+| `ci-failure` | Fix the failed required checks. When `also=kory` is present, handle those review findings in the same batch. Include valid later opinion Warnings that have arrived in the required check fix push. Push once. |
 | `waiting-for-kory` | Request the review. Post one comment for that head. Start the waiter again. |
 | `outage-draft` | Mark the PR ready. Start the waiter again. |
 | `sha-changed` | Read the new head, then start again. |

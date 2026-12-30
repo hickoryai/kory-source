@@ -92,9 +92,10 @@ Each round:
    After the first reviewed version, a round where only the opinion review has findings
    causes no wait and no push. Fix a real opinion Blocker and answer the others in one
    line each ("Opinion-only rounds" in the
-   [gate reference](../ship-pr/references/kory-source-gate.md)). Without a real Blocker,
-   post the lines and skip steps 4 and 5. Go to section 5 once the gate holds. Until
-   then, step 6 waits for the gate only.
+   [gate reference](../ship-pr/references/kory-source-gate.md)). When a push is already
+   required, include valid later opinion Warnings that have arrived. In an opinion-only
+   round without a real Blocker, post the lines and skip steps 4 and 5. Go to section 5 once
+   the gate holds. Until then, step 6 waits for the gate only.
 3. **When a finding and the code disagree, read the code** on the pushed branch, and the
    path the caller really reaches:
 
@@ -123,8 +124,10 @@ Each round:
    Check that the run registered before you trust a green read.
 2. Wait again. On a required CI failure, a gate Blocker, a gate Warning while the PR's one
    cycle is unused, or a real opinion Blocker, fix and push. On the first reviewed version,
-   an opinion Warning that has arrived still gets its one fix cycle here. A cycle used on the draft does not start again on the ready PR, so a
-   later Warning is then only reported. The PR stays ready.
+   an opinion Warning that has arrived still gets its one fix cycle here. A cycle used on
+   the draft does not start again on the ready PR. Include valid later opinion Warnings
+   that have arrived in an already-required push. Report any remaining Warnings. The PR
+   stays ready.
 3. After every push the new head needs its own gate review. Follow section 4, step 5 after
    each push. After the first reviewed version, when the round has only opinion findings
    and no real opinion Blocker, post one line per finding on the current head. If the

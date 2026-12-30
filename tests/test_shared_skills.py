@@ -859,6 +859,10 @@ def test_warnings_get_one_fix_cycle_for_the_whole_pull_request():
     finalize = " ".join((SKILLS / "finalize-pr/SKILL.md").read_text().split())
     assert "a gate Warning while the PR's one cycle is unused" in finalize
     assert "A cycle used on the draft does not start again on the ready PR" in finalize
+    assert (
+        "Include valid later opinion Warnings that have arrived in an already-required push"
+        in finalize
+    )
     # A round with only reportable Warnings goes past the push and the re-review request.
     assert "only reportable Warnings remain, skip steps 4 and 5" in finalize
     ship_page = " ".join((SHIP / "SKILL.md").read_text().split())
@@ -876,6 +880,10 @@ def test_finalize_advances_a_draft_with_only_reportable_warnings():
         page.split("2. **Sort the findings.**")[1].split("3. **When a finding")[0].split()
     )
     assert "only reportable Warnings remain, skip steps 4 and 5" in step
+    assert (
+        "When a push is already required, include valid later opinion Warnings that have arrived"
+        in step
+    )
     assert "Go to section 5 when the Kory gate holds on this exact head" in step
     assert "If the gate is still pending, do step 6" in step
     assert "Pass the verdict's `ack=` only if the waiter supplied it" in step
@@ -893,9 +901,13 @@ def test_warning_verdict_guidance_batches_fixes_and_acks_handled_warnings(page, 
     assert "Collect all Warnings before the push" in row
     assert "Fix every Blocker first and batch the fixes with any failed required checks" in row
     assert (
-        "While it is unused, batch valid gate Warnings and valid opinion Warnings from "
-        "the first reviewed version in one push that fixes Warnings" in row
+        "While the cycle is unused, a valid gate Warning or a valid opinion Warning from "
+        "the first reviewed version can start one Warning fix push" in row
     )
+    assert (
+        "Include valid later opinion Warnings that have arrived in any already-required push" in row
+    )
+    assert "Later opinion Warnings alone never start a push, a re-review request or a wait" in row
     assert (
         "Handle a Warning-only verdict without a push only if the cycle is used or every "
         "Warning was declined after reading the code or is covered by the " in row
@@ -903,6 +915,21 @@ def test_warning_verdict_guidance_batches_fixes_and_acks_handled_warnings(page, 
     assert "later opinion-only rule" in row
     assert "If a Warning-only verdict is handled without a push" in row
     assert "restart with the verdict's `ack=` if supplied, even if the cycle is unused" in row
+
+
+@pytest.mark.parametrize(
+    ("page", "verdict"),
+    [
+        (SHIP / "SKILL.md", "`ci-failure`"),
+        (SHIP / "references/ci-wait.md", "`FEEDBACK ci-failure …`"),
+    ],
+)
+def test_required_ci_failure_verdict_can_batch_later_opinion_warnings(page, verdict):
+    row = next(line for line in page.read_text().splitlines() if line.startswith(f"| {verdict} |"))
+    assert (
+        "Include valid later opinion Warnings that have arrived in the required check fix push"
+        in row
+    )
 
 
 def test_only_people_of_the_repository_can_answer_a_finding(ship):
