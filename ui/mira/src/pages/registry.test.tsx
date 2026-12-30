@@ -694,6 +694,21 @@ it("Next keeps the surviving edge before a complete duplicate of the displayed r
   expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
 })
 
+it.each([
+  { name: "before a single surviving edge", prefix: [...range(1, 61), 1000, 99], next: [1000, 99, ...range(0, 98)] },
+  { name: "after a surviving suffix", prefix: [...range(60, 100), 1000], next: [1000, ...range(0, 99)] },
+])("Next keeps the new row $name when a complete duplicate follows", async ({ prefix, next }) => {
+  const list = range(0, 400).map(indexed)
+  const anchors = serve(list)
+  await openAt(0, 400)
+  list.splice(0, 100, ...[...prefix, ...range(0, 100)].map(indexed))
+  list.splice(400)
+  anchors.mockClear()
+  await turn("Next")
+  expect(shown()).toEqual(next)
+  expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
+})
+
 it("Next keeps a new row after most of the displayed rows and before a complete duplicate", async () => {
   const list = [...range(0, 100), ...range(0, 100), ...range(200, 400)].map(indexed)
   const anchors = serve(list)

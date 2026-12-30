@@ -111,14 +111,21 @@ function locate(seen: Name[], rows: Name[], expected: number): Match | null {
     continuation.set(key, { first: previous?.first ?? index, last: index })
   }
   let continuesAcrossGap = false
+  let edgeAcrossGap = false
+  const edgeKey = seen[seen.length - 1].key
   let earliest = Infinity
   for (let at = to + 1; at + seen.length <= rows.length; at++) {
     if (containsPage(seen, rows, at)) {
       const coversMost = first.score > seen.length / 2
-      if (coversMost && first.index === seen.length - 1) return first
-      if ((coversMost && first.startsAtLead) || continuesAcrossGap) return { ...first, beforeGap: true }
+      // One or two matching rows can be lookalikes. A longer ordered match at the
+      // edge is enough to keep the earlier boundary when a complete copy follows.
+      const reachesEdge = first.index === seen.length - 1 && first.score > 2
+      if (reachesEdge || (coversMost && (first.startsAtLead || edgeAcrossGap)) || continuesAcrossGap) {
+        return { ...first, beforeGap: true }
+      }
       return { index: seen.length - 1, at: at + seen.length - 1, sure: true, tied: false }
     }
+    if (rows[at].key === edgeKey) edgeAcrossGap = true
     const indexes = continuation.get(rows[at].key)
     if (indexes) {
       if (indexes.last > earliest) continuesAcrossGap = true
