@@ -4,6 +4,7 @@ import { Link } from "react-router"
 import { PlanZoom } from "@/components/plan-zoom/plan-zoom"
 import { STATE_MARK } from "@/components/plan-zoom/model"
 import { useZoomTravel } from "@/components/plan-zoom/travel"
+import { TimeWindow, usePlanWindow } from "@/components/plan-zoom/time-window"
 import type { ZoomGraph, ZoomItem } from "@/components/plan-zoom/types"
 import { Skeleton } from "@/components/ui/skeleton"
 import { rowId, usePlanGraph, type PlanGraph } from "@/lib/api/plan-graph"
@@ -11,14 +12,23 @@ import { registryApi } from "@/lib/api/registry"
 import { decisionPath, workPath } from "@/lib/decision-links"
 import { useAsync } from "@/lib/hooks"
 
-import { placedShare, processesGraph } from "./processes-model"
+import { jobNodeId, placedShare, processesGraph } from "./processes-model"
 
 export function ProcessesZoom() {
-  const { data, loading, error } = usePlanGraph()
+  const [chosen, choose] = usePlanWindow()
+  const { data, loading, error } = usePlanGraph(chosen)
   const graph = useMemo(() => (data ? processesGraph(data) : null), [data])
-  if (loading) return <Skeleton className="h-[520px] w-full" aria-busy="true" />
-  if (error || !data || !graph) {
-    return <p className="text-sm text-destructive" role="alert">Could not load the processes. {error}</p>
+  if (!data || !graph) {
+    return (
+      <div className="space-y-2" aria-busy={loading}>
+        <TimeWindow value={chosen} onChange={choose} />
+        {loading ? (
+          <Skeleton className="h-[520px] w-full" />
+        ) : (
+          <p className="text-sm text-destructive" role="alert">Could not load the processes. {error}</p>
+        )}
+      </div>
+    )
   }
   if (!data.maps.length) {
     return (
@@ -30,7 +40,9 @@ export function ProcessesZoom() {
   }
   const share = placedShare(graph)
   return (
-    <div className="space-y-2">
+    <div className="space-y-2" aria-busy={loading}>
+      <TimeWindow value={chosen} onChange={choose} shown={data.window} />
+      {error && <p className="text-sm text-destructive" role="alert">Could not load that time window. {error}</p>}
       {share.open > 0 && (
         <p className="text-[13px] text-muted-foreground">
           <b className="font-mono text-foreground">{share.placed.toLocaleString("en-US")}</b> of{" "}
@@ -55,8 +67,30 @@ function Band({ name, children }: { name: string; children: React.ReactNode }) {
   )
 }
 
+/** A job a ticket sits on: a box of this canvas, else the job's panel on the Map. */
+function JobPlace({ id, graph, data }: { id: string; graph: ZoomGraph; data: PlanGraph }) {
+  const travel = useZoomTravel()
+  const node = graph.nodes.get(id)
+  const ref = id.slice(jobNodeId("").length)
+  const mapKey = ref.slice(0, ref.indexOf("/"))
+  const map = data.maps.find((m) => m.key === mapKey)
+  const job = map?.jobs.find((j) => j.id === ref)
+  return (
+    <p>
+      {node ? (
+        <button type="button" className="text-left underline underline-offset-2" onClick={() => travel(id)}>{node.title}</button>
+      ) : (
+        <Link className="underline underline-offset-2" to={`/map?${new URLSearchParams({ show: "map", map: mapKey, job: ref.slice(mapKey.length + 1) })}`}>
+          {job?.title ?? ref}
+        </Link>
+      )}{" "}
+      <small className="text-muted-foreground">{node ? node.where.text : [map?.name, job?.activity].filter(Boolean).join(" · ")}</small>
+    </p>
+  )
+}
+
 /** One ticket, in the same four bands as every group above it. */
-function TicketPage({ item, graph, data }: { item: ZoomItem; graph: ZoomGraph; data: PlanGraph }) {
+export function TicketPage({ item, graph, data }: { item: ZoomItem; graph: ZoomGraph; data: PlanGraph }) {
   const travel = useZoomTravel()
   // The graph sends no descriptions or decision wording; the Work read does.
   const detail = useAsync(() => registryApi.work(item.key), [item.key])
@@ -103,11 +137,7 @@ function TicketPage({ item, graph, data }: { item: ZoomItem; graph: ZoomGraph; d
       </Band>
       <Band name="Where">
         {jobs.length ? (
-          jobs.map((id) => (
-            <p key={id}>
-              {go(id, graph.nodes.get(id)!.title)} <small className="text-muted-foreground">{graph.nodes.get(id)!.where.text}</small>
-            </p>
-          ))
+          jobs.map((id) => <JobPlace key={id} id={id} graph={graph} data={data} />)
         ) : (
           <p>
             <b>No place yet.</b> No job in any map holds this ticket.{item.age !== null && ` Opened ${item.age} days ago.`}

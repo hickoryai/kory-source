@@ -1620,3 +1620,15 @@ No upstream behavior changes. The Map page holds two views.
   `processes-zoom.tsx` (new): the planning graph read, its grouping and the ticket page.
 - `ui/mira/src/pages/map.tsx`: the view switch. The Map view is unchanged and stays the default.
 - `ui/mira/src/components/dashboard/nav.ts` and `layout.tsx`: the label Processes.
+
+## The zoomable Work view (HAI-16819)
+
+No upstream behavior changes. The Work page holds two views.
+
+- `ui/mira/src/pages/work-zoom.tsx` and `work-model.ts` (new): the Work grouping over the
+  same planning graph read and engine as Processes.
+- `ui/mira/src/components/plan-zoom/time-window.tsx` (new): the finished-ticket window the
+  planning views share, kept in `localStorage` as `kory-plan-window`.
+- `ui/mira/src/components/plan-zoom/`: an optional `beyond` for zooming out past the root.
+- `ui/mira/src/components/ui/segmented.tsx` (new): the switch, moved out of `map.tsx`.
+- `ui/mira/src/pages/work.tsx`: the view switch. The list is unchanged and stays the default.

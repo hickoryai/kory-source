@@ -19,11 +19,13 @@ export interface PlanZoomProps {
   label: string
   /** The page of one item, drawn over the canvas at the last level. */
   renderItem: (item: ZoomItem) => ReactNode
+  /** Where zooming out past the root goes. */
+  beyond?: () => void
 }
 
 const SWATCH: Record<string, string> = { progress: "doing", review: "review", todo: "todo", done: "done", canceled: "todo" }
 
-export function PlanZoom({ graph, label, renderItem }: PlanZoomProps) {
+export function PlanZoom({ graph, label, renderItem, beyond }: PlanZoomProps) {
   const root = useRef<HTMLDivElement>(null)
   const stage = useRef<HTMLDivElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
@@ -67,6 +69,9 @@ export function PlanZoom({ graph, label, renderItem }: PlanZoomProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
   useEffect(() => controller.current?.setGraph(graph), [graph])
+  useEffect(() => {
+    if (controller.current) controller.current.beyond = beyond
+  }, [beyond])
 
   const level = view.path.length - 1
   const here = view.path[level]!
@@ -148,7 +153,7 @@ export function PlanZoom({ graph, label, renderItem }: PlanZoomProps) {
             </span>
           ))}
         </nav>
-        <Button variant="outline" size="sm" aria-label="Zoom Out" disabled={level === 0} onClick={() => controller.current?.out()}>−</Button>
+        <Button variant="outline" size="sm" aria-label="Zoom Out" disabled={level === 0 && !beyond} onClick={() => controller.current?.out()}>−</Button>
         <Button variant="outline" size="sm" aria-label="Zoom In" disabled={itemKey !== null} onClick={() => controller.current?.into()}>+</Button>
       </div>
 
