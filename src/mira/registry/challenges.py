@@ -647,7 +647,10 @@ def _payload(reg: Registry, asked: _Asked, area: area_authors.Area, can_compare:
         "parts": parts,
         "batches": batches,
         "same": same,
-        "decisions": {row["id"]: [area_authors.shown_author(row, area.owners[row["id"]]), ""] for row in decisions},
+        "decisions": {
+            row["id"]: [area_authors.shown_author(row, area.owners[row["id"]]), ""]
+            for row in decisions
+        },
         "owners": {row["id"]: sorted(area.owners[row["id"]]) for row in decisions},
         "revisions": {row["id"]: comparison_revision(row) for row in decisions},
         "answers": {},

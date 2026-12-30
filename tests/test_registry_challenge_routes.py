@@ -215,7 +215,11 @@ def test_replacement_authorship_is_independent_of_comparison_budget(
     old = put(reg, "Log the oven-temperature reading at closing.", ALEX, anchors=[])
     title = "Write the kitchen reading in the overnight logbook."
     _typed_decision(reg, ALEX, "Write the kitchen overnight logbook.")
-    statement = "Save the reading." if index == "ready" else "Save the logbook."
+    statement = {
+        "ready": "Save the reading.",
+        "stale": "Save the kitchen note.",
+        "plain": "Save the logbook.",
+    }[index]
     own = _typed_decision(reg, SAM, statement)
     if index == "stale":
         current = "Save the reading."

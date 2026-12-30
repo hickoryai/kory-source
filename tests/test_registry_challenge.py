@@ -459,7 +459,7 @@ def test_a_save_whose_area_changed_during_its_lookup_is_sent_again(
 
     monkeypatch.setattr(area_authors, "find", changed_meanwhile)
     args = {"title": CHANGE, "body": CHANGE, "repo": REPO, "session": "now", "branch": "b2"}
-    args["anchors"] = [{"path": AREA}]
+    args |= {"scope": "repo", "anchors": [{"path": AREA}]}
     refused = call(client, SAM, "put_decision", args, ok=False)
     assert "changed meanwhile" in refused and RULES["record"] not in refused
     assert CHANGE not in titles(reg) and held(reg) == 0
