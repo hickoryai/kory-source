@@ -155,6 +155,27 @@ describe("grouping", () => {
     expect(makePose(g, "r", 1200, 640, false, (s, size) => s.length * size * 0.55).boxes[0]!.age).toBe(-1)
   })
 
+  it("links only absolute HTTP and HTTPS pull request addresses", () => {
+    const linked = (url: string) =>
+      processesGraph({ ...DATA, tickets: [ticket("BK-9", "Sweep", { pr: { url, state: "open" } })] }).items.get("BK-9")!.prUrl
+    expect(linked("https://example.com/pr/1")).toBe("https://example.com/pr/1")
+    expect(linked("http://example.com/pr/1")).toBe("http://example.com/pr/1")
+    for (const url of ["mailto:baker@example.com", "javascript:alert(1)", "/pr/1", "//example.com/pr/1", "example.com/pr/1", ""])
+      expect(linked(url)).toBeUndefined()
+  })
+
+  it("keeps the +N chip clear of the other chips", () => {
+    const g = processesGraph({ ...DATA, decisions: { "BK-2": ["dec_example"] } })
+    // Labels as wide as the panel, so the first row runs under where "+N" goes.
+    const { chips } = makePose(g, "g:j:bakery/j1|BK-1", 600, 640, false, () => 10_000)
+    const how = chips.filter((c) => c.band === "how")
+    const more = how.find((c) => c.all)!
+    const others = how.filter((c) => c !== more)
+    expect(new Set(others.map((c) => c.y)).size).toBe(2)
+    for (const c of others)
+      expect(c.x + c.w <= more.x || more.x + more.w <= c.x || c.y + c.h <= more.y || more.y + more.h <= c.y).toBe(true)
+  })
+
   it("counts a decision tied to two tickets once", () => {
     const tied = processesGraph({ ...DATA, decisions: { "BK-1": ["dec_example"], "BK-2": ["dec_example"] } })
     const pose = makePose(tied, "j:bakery/j1", 1200, 640, false, (s, size) => s.length * size * 0.55)
@@ -671,6 +692,148 @@ describe("the Processes view", () => {
       fireEvent.pointerUp(canvas, tap)
     }
     expect(trail().at(-1)).toBe(`Ticket${box.item.name} · ${box.item.title}`)
+  })
+
+  const measure = (s: string, size: number) => s.length * size * 0.55
+  const canvasHeight = () => Number.parseInt(screen.getByRole("application").style.height)
+  const poseOf = (focus: string, data = DATA) => makePose(processesGraph(data), focus, 960, canvasHeight(), false, measure)
+  const click = (x: number, y: number, over: { pointerType?: string; button?: number } = {}) => {
+    const tap = { pointerId: 1, pointerType: "mouse", clientX: x, clientY: y, ...over }
+    act(() => {
+      fireEvent.pointerDown(screen.getByRole("application"), tap)
+      fireEvent.pointerUp(screen.getByRole("application"), tap)
+    })
+  }
+  const EPIC = "g:j:bakery/j1|BK-1"
+  const toEpic = async () => {
+    await press("ArrowRight")
+    for (let i = 0; i < 3; i++) await press("Enter")
+  }
+
+  it("keeps the Map's selections and filters through a switch to Zoom and back", async () => {
+    vi.spyOn(processMapApi, "list").mockReturnValue(new Promise(() => {}))
+    vi.spyOn(planGraphApi, "graph").mockResolvedValue(DATA)
+    const Address = () => <output data-testid="address">{useLocation().search}</output>
+    render(<MemoryRouter initialEntries={["/map?map=bakery&view=grid&q=dough"]}><MapPage /><Address /></MemoryRouter>)
+    fireEvent.click(screen.getByRole("button", { name: "Zoom" }))
+    await screen.findByRole("application")
+    expect(screen.getByTestId("address").textContent).toBe("?map=bakery&view=grid&q=dough&show=zoom")
+    fireEvent.click(screen.getByRole("button", { name: "Map" }))
+    expect(screen.getByTestId("address").textContent).toBe("?map=bakery&view=grid&q=dough")
+  })
+
+  it("keeps the picked group through a new layout", async () => {
+    const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(900)
+    await mount()
+    await press("ArrowRight")
+    await press("ArrowRight")
+    width.mockReturnValue(700)
+    act(() => { window.dispatchEvent(new Event("resize")) })
+    expect(screen.getByRole("status").textContent).toContain("Other Jobs")
+    await press("Enter")
+    expect(trail().at(-1)).toBe("ProcessOther Jobs")
+  })
+
+  it("zooms into the panel whose copy of a chip was picked", async () => {
+    const [map] = DATA.maps
+    const data = {
+      ...DATA,
+      tickets: DATA.tickets.map((t) => (t.key === "BK-2" ? { ...t, jobs: ["bakery/j1", "bakery/j9"] } : t)),
+      maps: [{
+        ...map!,
+        processes: [...map!.processes, { id: "p2", title: "Selling", group: "Make", left_out: 0 }],
+        jobs: [...map!.jobs, { id: "bakery/j9", process: "p2", title: "Sell the loaves", decisions: 0, left_out: 0 }],
+      }],
+    }
+    await mount("/map?show=zoom", data)
+    const copies = poseOf("r", data).chips.filter((c) => c.id === "m:plan/rye")
+    expect(copies).toHaveLength(2)
+    const second = copies[1]!
+    click(second.x + 2, second.y + 2, { pointerType: "touch" })
+    await press("+")
+    expect(trail().at(-1)).toBe(`Process${processesGraph(data).nodes.get(second.panel)!.title}`)
+  })
+
+  it("leaves the level alone on a click of the state tally", async () => {
+    await mount()
+    for (const open of [async () => {}, toEpic]) {
+      await open()
+      const before = trail()
+      const tally = poseOf(before.length === 1 ? "r" : EPIC).chips.find((c) => c.id.startsWith("#states:"))!
+      click(tally.x + 2, tally.y + 2)
+      expect(trail()).toEqual(before)
+    }
+  })
+
+  it("opens no ticket from a click on the open group's title", async () => {
+    await mount()
+    await toEpic()
+    const pose = poseOf(EPIC)
+    const panel = pose.panels[0]!
+    click(panel.x + 4, panel.y + 2)
+    expect(trail().at(-1)).toBe("EpicAutumn menu")
+    expect(screen.queryByRole("button", { name: "Open" })).toBeNull()
+    expect(screen.getByRole("status").textContent).not.toContain("Press Enter")
+    const box = pose.boxes[0]!
+    click(box.x + box.w / 2, box.y + box.h / 2)
+    expect(trail().at(-1)).toBe(`Ticket${box.item.name} · ${box.item.title}`)
+  })
+
+  it("picks and opens with the primary mouse button only", async () => {
+    await mount()
+    const panel = poseOf("r").panels[0]!
+    for (const button of [1, 2]) click(panel.x + 4, panel.y + 2, { button })
+    expect(trail()).toHaveLength(1)
+    expect(screen.queryByRole("button", { name: "Clear" })).toBeNull()
+    click(panel.x + 4, panel.y + 2, { button: 0 })
+    expect(trail()).toHaveLength(2)
+  })
+
+  it("hands focus to the canvas when Open removes itself", async () => {
+    await mount()
+    await press("ArrowRight")
+    const open = screen.getByRole("button", { name: "Open" })
+    open.focus()
+    fireEvent.click(open)
+    expect(trail()).toHaveLength(2)
+    expect(document.activeElement).toBe(screen.getByRole("application"))
+  })
+
+  it("moves a level on one wheel notch under reduced motion", async () => {
+    await mount()
+    const wheel = async (deltaY: number) => {
+      act(() => { fireEvent.wheel(screen.getByRole("application"), { deltaY, clientX: 100, clientY: 40 }) })
+      await act(() => new Promise((done) => setTimeout(done, 200)))
+    }
+    await wheel(-100)
+    expect(trail()).toEqual(["ViewProcesses", "ProcessBaking"])
+    await wheel(100)
+    expect(trail()).toHaveLength(1)
+    // One step for one gesture, however much of it is left over.
+    act(() => { fireEvent.wheel(screen.getByRole("application"), { deltaY: -160, clientX: 100, clientY: 40 }) })
+    await wheel(-60)
+    expect(trail()).toHaveLength(2)
+  })
+
+  it("settles a wheel that counts in lines where one that counts in pixels does", async () => {
+    await mount()
+    motionOn()
+    act(() => { fireEvent.wheel(screen.getByRole("application"), { deltaY: -3, deltaMode: 1, clientX: 100, clientY: 40 }) })
+    await rest()
+    expect(trail()).toEqual(["ViewProcesses", "ProcessBaking"])
+  })
+
+  it("comes to rest on the level after a very small pinch", async () => {
+    vi.stubGlobal("innerHeight", 300)
+    await mount()
+    await press("+")
+    motionOn()
+    const canvas = screen.getByRole("application")
+    act(() => { fireEvent.wheel(canvas, { deltaY: -0.05, ctrlKey: true, clientX: 100, clientY: 40 }) })
+    await rest()
+    // At rest a stage taller than the window scrolls with a plain wheel.
+    expect(fireEvent.wheel(canvas, { deltaY: 160 })).toBe(true)
+    expect(trail()).toHaveLength(2)
   })
 
   it("says so when there is no map", async () => {

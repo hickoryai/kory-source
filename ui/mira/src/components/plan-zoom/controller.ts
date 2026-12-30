@@ -37,6 +37,9 @@ const reducedMotion = () => typeof matchMedia === "function" && matchMedia("(pre
 const FALLBACK_WIDTH = 960
 const STEP_KEYS = ["ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp", "PageDown", "PageUp", "Home", "End"]
 const PAGE_ROWS = 10
+/** Pixels in one line and one page of a wheel that does not count in pixels. */
+const WHEEL_LINE = 40
+const WHEEL_PAGE = 800
 /** The longest canvas side every browser still draws. It also keeps the area within iOS Safari's limit. */
 const MAX_BITMAP = 4096
 
@@ -76,6 +79,9 @@ export class ZoomController {
   /** A wheel gesture under way, and whether it began at the root. */
   private burst: { rooted: boolean; timer: ReturnType<typeof setTimeout> } | null = null
   private pinchRooted = false
+  /** Under reduced motion: the gesture under way has stepped, and where it last was. */
+  private took = false
+  private wheelAt: Point = [0, 0]
   /** The stage is taller than the window asks, to fit a level with many groups. */
   private grown = false
   private dead = false
@@ -156,11 +162,18 @@ export class ZoomController {
     this.emit()
   }
 
-  /** A picked ticket of the open group outlives a new layout, with its place read again. */
+  /** A picked group, or ticket of the open group, outlives a new layout, with its place read again. */
   private repick(): Selection | null {
-    const key = this.selected && itemKeyOf(this.selected.id)
-    if (key === null || this.graph.nodes.get(this.path[this.canvasLevel]!)!.children.length) return null
+    if (!this.selected) return null
     const P = this.pose(this.canvasLevel)
+    const key = itemKeyOf(this.selected.id)
+    if (key === null) {
+      const panel = P.by.get(this.selected.id)
+      if (!panel) return null
+      const at = panelTop(panel)
+      return { id: panel.id, at, hit: { id: panel.id, at, panel } }
+    }
+    if (this.graph.nodes.get(P.focus)!.children.length) return null
     const box = P.boxes.find((b) => b.item.key === key)
     if (!box) return null
     const hit = boxHit(P, box)
@@ -234,6 +247,7 @@ export class ZoomController {
   private halt() {
     clearTimeout(this.wheelTimer)
     this.stepped = 0
+    this.took = false
   }
 
   /** Ends a move under way, so the next one starts from where it was going. */
@@ -318,7 +332,10 @@ export class ZoomController {
     if (!node) return null
     const P = this.pose(this.level)
     if (x === undefined && this.selected) {
-      const at = P.anchors.get(this.selected.id)?.[0]
+      // A chip or ticket can be drawn in several panels: take the one that was picked.
+      const spots = P.anchors.get(this.selected.id) ?? []
+      const own = this.selected.at
+      const at = (own && spots.find((p) => Math.hypot(p[0] - own[0], p[1] - own[1]) < 3)) ?? spots[0]
       if (at) [x, y] = at
     }
     if (!node.children.length) {
@@ -340,6 +357,8 @@ export class ZoomController {
     if (!this.graph.nodes.has(this.path[this.level]!)) return null
     const P = this.pose(this.level)
     const chip = P.chips.find((q) => x >= q.x && x <= q.x + q.w && y >= q.y && y <= q.y + q.h)
+    // The state tally only informs: it opens nothing, and nor does the panel under it.
+    if (chip?.id.startsWith("#states:")) return null
     if (chip) return { id: chip.id, at: [chip.x + chip.w / 2, chip.y + chip.h / 2], chip }
     const box = this.hitBox(P, x, y)
     const panel = this.panelAt(P, x, y)
@@ -366,7 +385,8 @@ export class ZoomController {
       return this.jump(itemPath(this.graph, key, under), true)
     }
     if (focus.children.includes(id)) return this.push(id)
-    if (id === focus.id) return this.into(...h.at)
+    // The open group itself: its title or blank space points at no one ticket.
+    if (id === focus.id) return
     if (this.graph.nodes.has(id)) return this.jump(pathTo(this.graph, id), true)
     this.onSheet({ kind: "linked", id, chips: h.chip ? [h.chip] : undefined })
   }
@@ -448,10 +468,12 @@ export class ZoomController {
       // No motion between levels: gather the gesture and step one whole level.
       if (delta > 0 ? this.wayIn(x, y) === null : this.level === 0) return false
       this.stepped += delta
+      this.wheelAt = [x, y]
       if (Math.abs(this.stepped) >= 0.5) {
         if (this.stepped > 0) this.into(x, y)
         else this.out()
         this.stepped = 0
+        this.took = true
       }
       return true
     }
@@ -477,11 +499,22 @@ export class ZoomController {
   }
 
   private settle(dir: number) {
+    const { stepped, took } = this
     this.stepped = 0
-    if (reducedMotion()) return
+    this.took = false
+    if (reducedMotion()) {
+      // A short gesture, such as one notch, still moves one level, as it does with motion.
+      if (took || Math.abs(stepped) <= 0.12) return
+      if (stepped > 0) this.into(...this.wheelAt)
+      else this.out()
+      return
+    }
     const L = Math.floor(this.depth + 1e-6)
     const f = this.depth - L
-    if (f < 0.001) return this.arrived()
+    if (f < 0.001) {
+      this.depth = L
+      return this.arrived()
+    }
     this.go(dir > 0 ? (f > 0.12 ? L + 1 : L) : f < 0.88 ? L : L + 1, 260)
   }
 
@@ -517,7 +550,8 @@ export class ZoomController {
   }
 
   wheel = (e: WheelEvent) => {
-    const d = -clamp(e.deltaY, -160, 160) * (e.ctrlKey ? 0.012 : 0.0032)
+    const unit = e.deltaMode === 1 ? WHEEL_LINE : e.deltaMode === 2 ? WHEEL_PAGE : 1
+    const d = -clamp(e.deltaY * unit, -160, 160) * (e.ctrlKey ? 0.012 : 0.0032)
     // On an item's page a plain wheel scrolls; only a pinch (ctrl) zooms.
     // Part way through a zoom is not yet on the page.
     const onPage = this.atItem && this.depth === this.level
@@ -540,6 +574,8 @@ export class ZoomController {
   }
 
   pointerDown(e: PointerEvent) {
+    // Only the primary mouse button picks or opens.
+    if (e.pointerType === "mouse" && e.button > 0) return
     this.points.set(e.pointerId, this.spot(e))
     if (this.points.size === 1) this.down = { p: this.spot(e), id: e.pointerId, moved: false }
     else if (this.points.size === 2) {

@@ -106,7 +106,14 @@ export function MapPage() {
       value={view}
       options={[["map", "Map"], ["zoom", "Zoom"]]}
       onChange={(v) => {
-        if (v !== view) setParams(v === DEFAULT_VIEW ? {} : { show: v })
+        if (v === view) return
+        // Only the view changes: the Map's selections and filters stay in the address.
+        setParams((prev) => {
+          const next = new URLSearchParams(prev)
+          if (v === "map" && DEFAULT_VIEW === "map") next.delete("show")
+          else next.set("show", v)
+          return next
+        })
       }}
     />
   )
