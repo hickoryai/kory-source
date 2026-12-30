@@ -10,8 +10,8 @@ import asyncio
 import json
 import time
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Any
 
 from mira.registry.access import (
@@ -521,16 +521,18 @@ class ImportWorkStore:
         deadline,
         decisions: Sequence[str] = (),
         shown: Mapping[str, str] | None = None,
+        fence: Callable[[], AbstractContextManager] = nullcontext,
     ):
         """Completes through an import worker, for text of ``decisions`` that are all shared.
 
-        With ``shown`` (see ``enqueue``), the queue keeps no text once this ends.
+        With ``shown`` (see ``enqueue``), the queue keeps no text once this ends. The prompt
+        is queued inside ``fence``, which raises when the caller may no longer queue any.
         """
 
         async def complete(request: dict) -> dict:
             from mira.llm.kory import RouterTransportError
 
-            with self.registry._object_locks(decisions):
+            with self.registry._object_locks(decisions), fence():
                 if not self._all_shared(decisions):
                     raise AccessDenied("a decision of this work became personal")
                 if not self._same_words(shown or {}):

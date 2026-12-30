@@ -12,7 +12,8 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from functools import partial
 from typing import Any
 from uuid import uuid4
@@ -114,6 +115,13 @@ class ScopeReviews:
         if not self._holds(run):
             raise RegistryError("this run has ended, or another job goes on with it")
 
+    @contextmanager
+    def holding(self, run: dict) -> Iterator[None]:
+        """No other job can take the run over in here. Refuses one that was displaced."""
+        with self.registry._object_lock(_LOCK):
+            self.require(run)
+            yield
+
     @retried()
     def stop(self, run: dict, error: str) -> None:
         """End an unfinished run, which can go on later. Not one that another job holds."""
@@ -124,8 +132,7 @@ class ScopeReviews:
     @retried()
     def keep_answers(self, run: dict, answers: dict[tuple[str, str], dict]) -> None:
         run_id = run["run_id"]
-        with self.registry._object_lock(_LOCK):
-            self.require(run)
+        with self.holding(run):
             for (decision_id, shown), answer in answers.items():
                 self.db.execute(
                     "DELETE FROM registry_scope_backfill "
@@ -148,8 +155,7 @@ class ScopeReviews:
 
         A decision whose owner already approved its change waits for that, and is left out.
         """
-        with self.registry._object_lock(_LOCK):
-            self.require(run)
+        with self.holding(run):
             approved = {
                 row[0]
                 for row in self.db.execute(
@@ -202,12 +208,13 @@ class ScopeReviews:
 
     # ── the page ──────────────────────────────────────────────────────
 
-    def _own(self, people: Iterable[str]) -> list[dict]:
-        """Every row of these people, in one read: an approval moves rows between kinds."""
+    def _own(self, people: Iterable[str], where: str = "1 = 1", params: tuple = ()) -> list[dict]:
+        """The rows of these people, in one read: an approval moves rows between kinds."""
         names = sorted(people)
         if not names:
             return []
-        return self._rows(f"owner IN ({', '.join('?' for _ in names)})", names)
+        marks = ", ".join("?" for _ in names)
+        return self._rows(f"owner IN ({marks}) AND {where}", (*names, *params))
 
     @staticmethod
     def _previews(own: list[dict]) -> dict[tuple[str, str], list[dict]]:
@@ -270,8 +277,9 @@ class ScopeReviews:
 
     def _answerable(self, people: Iterable[str], run_id: str, wanted: str) -> tuple[str, list]:
         """``(owner, rows)`` of the reader's own preview that the page showed."""
-        for (found, owner), rows in self._previews(self._own(people)).items():
-            if found == run_id and _answer_id(owner, rows) == wanted:
+        own = self._own(people, "run_id = ? AND kind = ? AND state = ?", (run_id, PREVIEW, WAITING))
+        for (_, owner), rows in self._previews(own).items():
+            if _answer_id(owner, rows) == wanted:
                 return owner, rows
         raise OutOfDate()
 

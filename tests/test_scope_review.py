@@ -848,3 +848,41 @@ def test_an_approval_saved_while_the_page_reads_is_shown_once(reg, monkeypatch):
     monkeypatch.setattr(ScopeReviews, "_rows", then_approved)
     assert [shown["run"] for shown in Page(reg).read()] == [run]
     assert [shown["state"] for shown in Page(reg).read()] == ["approved"]
+
+
+def test_a_job_displaced_before_it_queues_a_prompt_queues_none(reg, monkeypatch):
+    put(reg, "I prefer tea")
+    monkeypatch.setattr(sb, "WAIT_SECONDS", 1)
+    monkeypatch.setattr(sb, "MAX_FAILURES", 1)
+    first = job(reg)
+    current, successor = first._current, []
+
+    def then_displaced(batch):
+        texts = current(batch)
+        successor.append(job(reg)._start(None)["run_id"])
+        return texts
+
+    monkeypatch.setattr(first, "_current", then_displaced)
+    assert first.run()["run"] == successor[0]
+    assert reg.db.execute("SELECT id FROM registry_import_work") == []
+    assert ImportRuns(reg).get(successor[0])["status"] == "running"
+
+
+def test_an_answer_reads_only_the_preview_that_it_is_for(reg, monkeypatch):
+    put(reg, "I prefer tea")
+    sort(reg)
+    page = Page(reg)
+    approved(reg, page)
+    second = put(reg, "I prefer coffee")
+    sort(reg)
+    item = next(shown for shown in page.read() if shown["state"] == "waiting")
+    rows, read = ScopeReviews._rows, []
+
+    def counting(self, *args):
+        found = rows(self, *args)
+        read.extend(row["decision_id"] for row in found)
+        return found
+
+    monkeypatch.setattr(ScopeReviews, "_rows", counting)
+    assert page.approve(item).status_code == 200
+    assert set(read) == {second}

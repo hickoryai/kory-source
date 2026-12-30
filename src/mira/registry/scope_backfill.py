@@ -809,7 +809,12 @@ class QueuedPreview(ScopeBackfill):
                 }
             ),
             transport=self.work.transport(
-                run["run_id"], run["corpus_id"], lambda: end, tuple(shown), shown
+                run["run_id"],
+                run["corpus_id"],
+                lambda: end,
+                tuple(shown),
+                shown,
+                partial(self.reviews.holding, run),
             ),
             relay=False,
         )
