@@ -808,6 +808,35 @@ it.each([false, true])("Previous rechecks a cached boundary after its path chang
   expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
 })
 
+it("Previous keeps a cached edge when its anchor group is renamed between reads", async () => {
+  const list = range(0, 250).map(indexed)
+  list[201] = { ...list[200], objects: list[201].objects }
+  let renameOnFollowUp = false
+  const anchors = vi.spyOn(registryApi, "anchors").mockImplementation(async (limit, offset) => {
+    if (renameOnFollowUp && anchors.mock.calls.length === 2) {
+      list[191] = { ...list[191], path: "src/renamed.py" }
+      list[192] = { ...list[192], path: "src/renamed.py" }
+    }
+    const items: AnchorGroup[] = []
+    for (const row of list.slice(offset, offset + limit)) {
+      const prior = items.at(-1)
+      if (prior?.anchor_id === row.anchor_id && prior.path === row.path) prior.objects.push(...row.objects)
+      else items.push({ ...row, objects: [...row.objects] })
+    }
+    return { items, total: list.length }
+  })
+  await openAt(200, 250)
+  const copies = list.slice(200)
+  list.splice(0, 60)
+  list.splice(150, 1)
+  list.splice(140, 0, ...copies, indexed(1000))
+  anchors.mockClear()
+  renameOnFollowUp = true
+  await turn("Previous")
+  expect(shown().at(-1)).toBe(1000)
+  expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
+})
+
 it("Next keeps a new row after most of the displayed rows and before a complete duplicate", async () => {
   const list = [...range(0, 100), ...range(0, 100), ...range(200, 400)].map(indexed)
   const anchors = serve(list)

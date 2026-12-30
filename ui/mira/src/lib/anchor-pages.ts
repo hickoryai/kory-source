@@ -25,6 +25,7 @@ export interface WantedPage {
 
 interface Name {
   key: string
+  anchorKey: string
   path: string
   /** No other record has this name. Two stored paths of one record can share an index id. */
   own: boolean
@@ -34,8 +35,11 @@ interface Name {
 function recordNames(items: AnchorGroup[]): Name[] {
   return items.flatMap((a) => {
     const anchor = a.anchor_id ? [a.anchor_id] : [a.path, a.qualified_name]
+    const qualifiedAnchor = [a.repo_platform, a.repo, ...anchor]
+    const anchorKey = JSON.stringify(qualifiedAnchor)
     return a.objects.map((o) => ({
-      key: JSON.stringify([a.repo_platform, a.repo, ...anchor, o.id]),
+      key: JSON.stringify([...qualifiedAnchor, o.id]),
+      anchorKey,
       path: a.path,
       own: !a.anchor_id,
     }))
@@ -294,14 +298,18 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
     if (gap) {
       const at = rowOf(gap.edge)
       const { boundary, before, after } = gap
-      const sameStoredRow = (saved: Name, row: Name | undefined) => saved.key === row?.key && saved.path === row.path
-      if (rows[at]?.key !== boundary.key || rows[at + 1]?.key !== after.key) {
+      const current = rows[at]
+      if (current?.key !== boundary.key || rows[at + 1]?.key !== after.key) {
         gap = undefined
-      } else if (rows[at].path !== boundary.path) {
-        // A rename preserves the surrounding rows. A same-key replacement can
-        // occupy the old offset, but must not validate the boundary on its own.
-        const hasContext = before.length > 0 && sameStoredRow(after, rows[at + 1]) &&
-          before.every((saved, index) => sameStoredRow(saved, rows[at - before.length + index]))
+      } else if (current.path !== boundary.path) {
+        const sameAnchor = (saved: Name) => saved.anchorKey === boundary.anchorKey && saved.path === boundary.path
+        const matches = (saved: Name, row: Name | undefined) =>
+          saved.key === row?.key && row.path === (sameAnchor(saved) ? current.path : saved.path)
+        // The siblings of a renamed record move together. Require an unchanged
+        // neighbor from another stored anchor to confirm the boundary.
+        const hasIndependentNeighbor = !sameAnchor(after) || before.some((saved) => !sameAnchor(saved))
+        const hasContext = before.length > 0 && hasIndependentNeighbor && matches(after, rows[at + 1]) &&
+          before.every((saved, index) => matches(saved, rows[at - before.length + index]))
         if (!hasContext) gap = undefined
       }
     }
