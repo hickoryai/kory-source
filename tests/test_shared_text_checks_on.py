@@ -310,9 +310,12 @@ def test_unchecked_text_goes_on_with_a_note_in_every_client(agent):
     reason = agent.flagged(agent.offer())
     assert "not checked" in reason and "check_text_decisions" in reason
     epic = {"createEpic": {"title": "Reports", "description": "Both.", "children": []}}
-    assert "'Reports'" in agent.flagged(agent.post(epic, EPIC))
+    told = agent.flagged(agent.post(epic, EPIC))
+    want = "ticket 1 of this command" if agent.client == "agy" else "'Reports'"
+    assert want in told
     for name, call in filing_calls(agent).items():
-        assert f"'{TITLE}'" in (agent.flagged(call) or ""), name
+        want = "ticket 1 of this command" if agent.client == "agy" else f"'{TITLE}'"
+        assert want in (agent.flagged(call) or ""), name
 
 
 @pytest.mark.parametrize("state", ["none", "running", "failed", "partial", "no request"])
@@ -390,7 +393,7 @@ def filing_relay(claude):
 def test_a_ticket_finding_asks_the_relay(claude, filing_relay, citation, status, allowed):
     calls, relay = filing_relay
     relay.status = status
-    claude.flag(TICKET)
+    claude.flag(TICKET, ticket="ENG-1")
     request = {"title": TITLE, "body": BODY, "citation": citation}
     call = claude.post(request)
     refusal = claude.denied(call)
@@ -538,6 +541,7 @@ def test_two_calls_of_one_command_keep_their_own_requests(claude):
     assert calls[0]["tool_input"] == calls[1]["tool_input"]
     claude.check(f"two\n\n{BODY}", about={"kind": "ticket"})
     assert not note(claude.fire("PostToolUse", **calls[1]))
+    calls[0]["cwd"] = str(claude.root / "new-folder")
     assert "ticket 1 of this command" in note(claude.fire("PostToolUse", **calls[0]))
 
 
@@ -552,6 +556,45 @@ def test_two_calls_without_an_id_are_not_mixed_up(claude):
         assert "sends no id" in told and "'two'" not in told and "'one'" not in told
     # Both have ended, so the next one is on its own.
     assert claude.flagged(call) is None
+
+
+def test_pending_filings_are_kept_until_completion(claude):
+    first = claude.post({"title": "first", "body": BODY}) | {"tool_use_id": "first"}
+    assert claude.denied(first) is None
+    age_filings(claude, 60)
+    for index in range(21):
+        call = claude.post({"title": "replacement", "body": BODY}) | {"tool_use_id": str(index)}
+        assert claude.denied(call) is None
+    claude.check(f"replacement\n\n{BODY}", about={"kind": "ticket"})
+    assert "ticket 1 of this command" in note(claude.fire("PostToolUse", **first))
+
+
+def test_overlapping_filings_with_different_unreadable_parts_are_ambiguous(claude):
+    child = {"title": TITLE, "body": BODY}
+    call = claude.post({"children": [child, {"title": 1}]})
+    assert claude.denied(call) is None
+    assert claude.denied(claude.post({"children": [child]})) is None
+    for _ in range(2):
+        assert "sends no id" in note(claude.fire("PostToolUse", **call))
+
+
+def test_an_opaque_parent_notice_keeps_the_title_out_of_agy_context(installed, tmp_path):  # noqa: F811
+    agy = Agent("agy", installed, tmp_path / "home")
+    agy.check(TICKET, about={"ticket": "ENG-1"})
+    call = agy.post({"title": TITLE, "body": BODY, "parentId": "opaque-parent"})
+    told = agy.flagged(call)
+    assert "cannot match" in told
+    assert TITLE not in told
+
+
+def test_a_mixed_answer_batch_submits_answers(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / HOOK.rsplit("/", 1)[0]))
+    from text_checks import _only_reads
+
+    read, answer = {"work_id": "one"}, {"work_id": "two", "text": "{}"}
+    assert _only_reads({"answers": [read, {"after": "one"}]})
+    assert not _only_reads({"answers": [read, answer]})
+    assert not _only_reads({"answers": []})
 
 
 def age_filings(agent: Agent, minutes: int) -> None:
@@ -591,6 +634,32 @@ def test_a_refused_call_leaves_no_mark_of_a_fault(claude):
     removes = call["tool_input"]["command"] + f"; rm {HOOK}"
     assert claude.denied(claude.shell(removes))
     assert not list(state.glob("*.broken"))
+
+
+def test_overlapping_failures_each_keep_a_notice(claude):
+    call = claude.post({"title": TITLE, "body": BODY})
+    checks = (claude.root / HOOK).with_name("text_checks.py")
+    good = checks.read_text()
+    checks.write_text(good + "\n\ndef refuse(*_):\n    raise RuntimeError('boom')\n")
+    assert claude.denied(call) is None
+    assert claude.denied(call) is None
+    checks.write_text(good)
+    for _ in range(2):
+        assert "check of plans and tickets broke" in note(claude.fire("PostToolUse", **call))
+    assert "broke" not in claude.flagged(call)
+
+
+def test_a_denied_filing_does_not_mix_with_the_retry(claude):
+    call = claude.shell(f"curl {TICKETS} -d @request.json; gh pr comment 7 -F /tmp/body.md")
+    file = claude.root / "request.json"
+    file.write_text(json.dumps({"title": "one", "body": BODY}))
+    assert "other agent sessions" in claude.denied(call)
+    file.write_text(json.dumps({"title": "two", "body": BODY}))
+    # Simulate the later check allowing the identical command on the next invocation.
+    guard = (claude.root / HOOK).with_name("body_files.py")
+    guard.write_text("def check(*_): return None\n")
+    told = claude.flagged(call)
+    assert "'two'" in told and "sends no id" not in told
 
 
 def test_a_scope_only_check_does_not_count_for_a_parent_that_is_not_known(claude):
@@ -640,10 +709,11 @@ def test_an_unreadable_ticket_does_not_hide_a_finding_on_another(claude, way):
 
 def test_the_filing_script_is_held_only_by_a_finding(agent):
     agent.reads = True
+    label = "ticket 1 of this command" if agent.client == "agy" else f"'{TITLE}'"
     for name in ("script", "script itself"):
         call = filing_calls(agent)[name]
         assert agent.denied(call) is None
-        assert f"'{TITLE}'" in note(agent.fire("PostToolUse", **call))
+        assert label in note(agent.fire("PostToolUse", **call))
     agent.check(TICKET, FOUND)
     for name in ("script", "script itself"):
         assert "found a problem" in agent.denied(filing_calls(agent)[name]), name
@@ -792,8 +862,8 @@ def test_a_check_counts_only_for_the_ticket_it_named(reader):
         assert reader.flagged(call) is None, call
     for call in calls("0b1c2d3e-0000-4000-8000-000000000000"):
         told = reader.flagged(call) or ""
-        assert "check of this text is clean" in told and "cannot match" in told, call
-        assert "without a finished" not in told, call
+        assert "without a finished" in told and "cannot match" in told, call
+        assert "check of this text is clean" not in told, call
 
 
 def test_a_clean_check_for_another_ticket_does_not_clear_a_finding(reader):
@@ -801,7 +871,7 @@ def test_a_clean_check_for_another_ticket_does_not_clear_a_finding(reader):
     reader.check(TICKET, scope, about={"ticket": "ENG-1"})
     reader.check(TICKET, job="txt_" + "b" * 32, about={"ticket": "ENG-2"})
     child = {"title": TITLE, "body": BODY}
-    assert "without a finished" in reader.flagged(reader.post(child))
+    assert "does not ask for" in reader.flagged(reader.post(child))
     assert "does not ask for" in reader.flagged(reader.post(child | {"parentId": "ENG-1"}))
     assert reader.flagged(reader.post(child | {"parentId": "ENG-2"})) is None
 
@@ -816,11 +886,15 @@ def test_every_ticket_of_a_batch_needs_its_own_check(reader):
     children = [{"title": TITLE, "body": BODY}, {"title": "Second", "description": "More."}]
     reader.check(TICKET, about={"ticket": "ENG-1"})
     reason = reader.flagged(reader.post({"parentId": "ENG-1", "children": children}))
-    assert "'Second'" in reason and f"'{TITLE}'" not in reason
+    if reader.client == "agy":
+        assert "ticket 2 of this command" in reason and "ticket 1 of this command" not in reason
+    else:
+        assert "'Second'" in reason and f"'{TITLE}'" not in reason
     reader.check("Second\n\nMore.", about={"ticket": "ENG-1"})
     assert reader.flagged(reader.post({"parentId": "ENG-1", "children": children})) is None
     epic = {"createEpic": {"title": "Reports", "description": "Both.", "children": children}}
-    assert "'Reports'" in reader.flagged(reader.post(epic, EPIC))
+    want = "ticket 1 of this command" if reader.client == "agy" else "'Reports'"
+    assert want in reader.flagged(reader.post(epic, EPIC))
     reader.check(TICKET)
     reader.check("Second\n\nMore.", job="txt_" + "b" * 32)
     reader.check("Reports\n\nBoth.")
@@ -1046,8 +1120,16 @@ def test_the_owner_s_pick_lets_only_the_shown_texts_through(reader):
 
 def test_a_picked_text_goes_on_and_is_still_reported_as_unchecked(reader):
     for option, call, name in (
-        ("File as shown", reader.post({"title": TITLE, "body": BODY}), f"'{TITLE}'"),
-        ("Create EPIC", reader.offer(), "plan.md"),
+        (
+            "File as shown",
+            reader.post({"title": TITLE, "body": BODY}),
+            "ticket 1 of this command" if reader.client == "agy" else f"'{TITLE}'",
+        ),
+        (
+            "Create EPIC",
+            reader.offer(),
+            "plan 1 of this call" if reader.client == "agy" else "plan.md",
+        ),
     ):
         reader.answer(shown_question(reader, "Do not file", option), option)
         assert reader.denied(call) is None
@@ -2422,15 +2504,16 @@ def test_a_kept_finding_counts_only_for_its_scope(claude):
 
 
 @pytest.mark.parametrize("source", ["check", "read"])
-def test_a_parent_finding_does_not_block_a_standalone_filing(claude, source):
+def test_a_parent_finding_is_matched_when_the_filing_names_no_parent(claude, source):
     filing = {"title": TITLE, "body": BODY}
     if source == "check":
         claude.flag(TICKET, ticket="ENG-1")
     else:
         claude.read(TICKET, True)
     claude.read(TICKET, False, ticket="")
-    assert claude.denied(claude.post(filing)) is None
+    assert claude.denied(claude.post(filing))
     assert claude.denied(claude.post(filing | {"parentId": "ENG-1"}))
+    assert claude.denied(claude.post(filing | {"parentId": "ENG-2"})) is None
 
 
 def test_a_kept_finding_outlives_an_unfinished_or_oversized_check(claude):

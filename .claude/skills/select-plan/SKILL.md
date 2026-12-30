@@ -17,9 +17,11 @@ never an admitted assignment. It holds no other work. A point that an admitted
 assignment leaves open is not such a proposal: the child chooses, records it with
 `put_decision` and names it.
 
-Before any question to the human, human-gated item or answer to a child, run
-the [investigate skill](../investigate/SKILL.md) on it in the same turn and add
-its `Investigated:` line. A host can block the action without that line.
+Before a question to the human, a human-gated item or an answer to a child,
+include the `Investigated:` line from the
+[investigate skill](../investigate/SKILL.md). Reuse a completed investigation
+from an earlier turn on the same work. Run a fresh investigation for a new
+ticket or plan approval. A host can block the action without the line.
 
 Read each candidate's Kory Source context with `get_context` (`ticket`) before
 admission: plan, requirements, decisions, dependencies and evidence. The ticket

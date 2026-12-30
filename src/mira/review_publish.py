@@ -13,6 +13,7 @@ second route appears.
 from __future__ import annotations
 
 import logging
+import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -25,9 +26,11 @@ from mira.models import (
     PR_SUMMARY_HEADING,
     PR_SUMMARY_START,
     WALKTHROUGH_MARKER,
+    OverlapFinding,
     PRInfo,
     ReviewComment,
     ReviewResult,
+    build_review_stats,
 )
 from mira.platforms.repository_work import check_webhook_work
 from mira.providers.formatting import REVIEW_SUMMARY_HEADING, format_comment_body, format_key_issues
@@ -61,6 +64,39 @@ def walkthrough_confidence(body: str) -> int:
         if len(m.group(2)) == int(m.group(1)) and len(m.group(2)) + len(m.group(3)) == 5
     ]
     return found[0] if len(found) == 1 else 0
+
+
+def build_walkthrough_extras(
+    pr_info: PRInfo,
+    result: ReviewResult,
+    existing_issues: int,
+    overlaps: list[OverlapFinding],
+    *,
+    include_blast_radius: bool,
+    index_was_empty: bool,
+) -> dict:
+    """Build the sections the publisher adds to an engine walkthrough."""
+    cross_repo_blast: list[dict] | None = None
+    if include_blast_radius:
+        try:
+            from mira.index.review_relationships import review_blast_radius
+
+            cross_repo_blast = review_blast_radius(pr_info) or None
+        except Exception:
+            pass
+
+    return {
+        "review_stats": build_review_stats(result.comments),
+        "existing_issues": existing_issues,
+        "blast_radius": cross_repo_blast,
+        "reviewed_files": result.reviewed_files,
+        "total_comments": len(result.comments),
+        "skipped_paths": result.skipped_paths or None,
+        "total_paths": result.total_paths or None,
+        "index_was_empty": index_was_empty,
+        "dashboard_url": os.environ.get("MIRA_DASHBOARD_URL", ""),
+        "overlaps": overlaps or None,
+    }
 
 
 @dataclass(frozen=True)

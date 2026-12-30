@@ -68,7 +68,6 @@ from mira.models import (
     ThreadDecision,
     UnresolvedThread,
     WalkthroughResult,
-    build_review_stats,
 )
 from mira.providers.base import BaseProvider
 from mira.registry.prompt import SEARCH_DECISIONS_TOOL, apply_registry, finish_registry
@@ -78,6 +77,7 @@ from mira.registry.review_context import build_review_context
 # Moved to the publish route; the name stays importable from here.
 from mira.review_publish import (  # noqa: F401
     PublishOptions,
+    build_walkthrough_extras,
     compose_pr_description,
     publish_review,
     render_review,
@@ -357,29 +357,14 @@ class ReviewEngine:
         overlaps: list[OverlapFinding],
     ) -> dict:
         """Walkthrough sections ``review_pr`` adds: stats, blast radius, overlaps."""
-        import os as _os
-
-        cross_repo_blast: list[dict] | None = None
-        if self.config.review.blast_radius:
-            try:
-                from mira.index.review_relationships import review_blast_radius
-
-                cross_repo_blast = review_blast_radius(pr_info) or None
-            except Exception:
-                pass
-
-        return {
-            "review_stats": build_review_stats(result.comments),
-            "existing_issues": existing_issues,
-            "blast_radius": cross_repo_blast,
-            "reviewed_files": result.reviewed_files,
-            "total_comments": len(result.comments),
-            "skipped_paths": result.skipped_paths or None,
-            "total_paths": result.total_paths or None,
-            "index_was_empty": getattr(self, "_index_was_empty", False),
-            "dashboard_url": _os.environ.get("MIRA_DASHBOARD_URL", ""),
-            "overlaps": overlaps or None,
-        }
+        return build_walkthrough_extras(
+            pr_info,
+            result,
+            existing_issues,
+            overlaps,
+            include_blast_radius=self.config.review.blast_radius,
+            index_was_empty=getattr(self, "_index_was_empty", False),
+        )
 
     async def _detect_overlaps_safe(
         self,

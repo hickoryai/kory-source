@@ -23,6 +23,8 @@ import os
 import re
 import signal
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -141,26 +143,49 @@ def _broke(exc: BaseException) -> None:
     print(_why_broken(exc), file=sys.stderr)
 
 
-def _broken_mark(payload) -> Path:  # noqa: ANN001 - payload loads later
-    """A file that says that the check before this call broke. It needs no lock, which may hang."""
+def _broken_marks(payload) -> tuple[Path, str]:  # noqa: ANN001 - payload loads later
+    """Locate faults without depending on the text check's state lock."""
     import saved_rules
 
     key = hashlib.sha256(f"{payload.session}\n{payload.call}".encode("utf-8", "replace"))
-    return saved_rules._state_folder() / f"{key.hexdigest()[:32]}.broken"
+    folder = saved_rules._state_folder()
+    cutoff = time.time() - 600
+    for mark in folder.glob("*.broken"):
+        with contextlib.suppress(OSError):
+            if mark.stat().st_mtime < cutoff:
+                mark.unlink()
+    return folder, key.hexdigest()[:32]
 
 
-def _refuse_finding(payload) -> str | None:  # noqa: ANN001 - payload loads later
+def _remember_fault(payload) -> None:  # noqa: ANN001 - payload loads later
+    folder, key = _broken_marks(payload)
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Calls without client IDs can overlap. Each failure is consumed once.
+    fd, _ = tempfile.mkstemp(dir=folder, prefix=f"{key}-", suffix=".broken")
+    os.close(fd)
+
+
+def _consume_fault(payload) -> bool:  # noqa: ANN001 - payload loads later
+    folder, key = _broken_marks(payload)
+    for mark in folder.glob(f"{key}*.broken"):
+        with contextlib.suppress(FileNotFoundError):
+            mark.unlink()
+            return True
+    return False
+
+
+def _refuse_finding(payload) -> tuple[str | None, bool]:  # noqa: ANN001 - payload loads later
     """Why a plan or ticket whose check has a finding must not go on. An error lets it go on."""
     asked = payload.command
     if asked is None:
         if not _asks_or_files(payload):
-            return None
+            return None, False
     elif "patch" in payload.tool.lower() and asked.startswith("*** Begin Patch"):
-        return None  # A patch tool runs no command. A shell runs what follows such a line.
+        return None, False  # A patch tool runs no command. A shell runs what follows such a line.
     try:
         import text_checks
 
-        return text_checks.refuse(payload, str(ROOT))
+        return text_checks.refuse(payload, str(ROOT)), False
     except (Exception, SystemExit) as exc:
         # A decision check only warns. When it breaks, the work goes on.
         _broke(exc)
@@ -169,12 +194,7 @@ def _refuse_finding(payload) -> str | None:  # noqa: ANN001 - payload loads late
                 import saved_rules
 
                 saved_rules.log(payload, "text_checks", _why_broken(exc))
-        with contextlib.suppress(Exception):
-            if _asks_or_files(payload):
-                mark = _broken_mark(payload)
-                mark.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                mark.touch()
-        return None
+        return None, _asks_or_files(payload)
 
 
 def _note_after(payload) -> str | None:  # noqa: ANN001 - payload loads later
@@ -183,8 +203,7 @@ def _note_after(payload) -> str | None:  # noqa: ANN001 - payload loads later
     looks, broke, note = checks_on() and _asks_or_files(payload), False, None
     if looks:
         with contextlib.suppress(Exception):
-            _broken_mark(payload).unlink()
-            broke = True
+            broke = _consume_fault(payload)
     try:
         import text_checks
 
@@ -209,7 +228,8 @@ def _names_check(payload) -> bool:  # noqa: ANN001 - payload loads later
 def _refuse_call(payload) -> str | None:  # noqa: ANN001 - payload loads later
     """Why this tool call must not run, or None."""
     # First and on its own, so that a fault in another check cannot hide a finding.
-    if checks_on() and (reason := _refuse_finding(payload)):
+    reason, broke = _refuse_finding(payload) if checks_on() else (None, False)
+    if reason:
         return reason
     if _names_check(payload):
         with contextlib.suppress(Exception):
@@ -224,7 +244,12 @@ def _refuse_call(payload) -> str | None:  # noqa: ANN001 - payload loads later
     import body_files
 
     # Not behind the switch either: it is no decision check.
-    return body_files.check(payload, str(ROOT))
+    if reason := body_files.check(payload, str(ROOT)):
+        return reason
+    if broke:
+        with contextlib.suppress(Exception):
+            _remember_fault(payload)
+    return None
 
 
 def run(event: str, data: dict, client: str = "") -> int:
@@ -240,8 +265,6 @@ def run(event: str, data: dict, client: str = "") -> int:
                 with contextlib.suppress(Exception):
                     used.settle(payload, refused=bool(reason))
         if reason:
-            with contextlib.suppress(Exception):
-                _broken_mark(payload).unlink()  # No note follows a call that does not run.
             return _deny(payload.client, reason)
         import scratch_copies
 

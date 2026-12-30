@@ -591,7 +591,9 @@ def _sent_answers(given: dict) -> list:
 def _only_reads(given: dict) -> bool:
     """Whether a call only reads or lists open work. Such a call submits no answer."""
     sent = _sent_answers(given)
-    return any(isinstance(s, dict) and s.keys() in ({"work_id"}, {"after"}) for s in sent)
+    return bool(sent) and all(
+        isinstance(s, dict) and s.keys() in ({"work_id"}, {"after"}) for s in sent
+    )
 
 
 def _text_key(given: dict) -> str | None:
@@ -2199,12 +2201,17 @@ def _message_finding(session: dict, text: str, ticket: str) -> dict | None:
 
 
 # What this call holds until every check has let it go on: the checks it uses, and its gaps.
+_pending_filing: tuple[list[Filed], str] | None = None
 _claimed: list[str] = []
 _gaps: list[tuple[str, str]] = []
 
 
 def settle(payload: Payload, refused: bool) -> None:
-    """End a call. If anything refused it, it sent nothing, so its messages used no check."""
+    """Commit pre-call state only for a command that is allowed to run."""
+    global _pending_filing
+    filing, _pending_filing = _pending_filing, None
+    if not refused and filing is not None:
+        _keep_filing(payload, *filing)
     if refused and _claimed:
         with _open(payload.session) as session:
             session["sent"] = [job for job in session.get("sent", []) if job not in _claimed]
@@ -2482,16 +2489,23 @@ def _went_on(payload: Payload, texts: list, plan: bool) -> str | None:
             checks = session.get("checks", {})
             findings = session.get("findings", {})
     found, by_id, compared, approved, unchecked = [], [], [], [], []
-    for name, keys, *parent in texts:
+    for index, (name, keys, *parent) in enumerate(texts, 1):
         kind = "plan" if plan else "ticket"
+        if payload.client == "agy":
+            if plan and keys == _keys(""):
+                name = f"plan {index}, which the hook cannot find or read"
+            else:
+                place = "call" if plan else "command"
+                name = f"{kind} {index} of this {place}"
         opaque = parent == [_NO_KEY]
-        known = _about(checks, keys, kind, *([] if opaque else parent))
+        known = _about(checks, keys, kind, *parent)
         if (bad := _finding_of(checks, findings, keys, kind, *parent)) is not None:
             found.append((name, bad))
+        elif opaque:
+            by_id.append(name)
         elif any(check.get("verdict") == "clean" for check in known):
-            if opaque:
-                by_id.append(name)
-        elif not opaque and known and all(check.get("scope_only") is True for check in known):
+            continue
+        elif known and all(check.get("scope_only") is True for check in known):
             compared.append(name)
             _log_unchecked(payload, kind, keys[0], "only the scope is missing")
         else:
@@ -2511,9 +2525,9 @@ def _went_on(payload: Payload, texts: list, plan: bool) -> str | None:
         notes.append(f"Went on, but the Kory Source check found a problem: {names}. {CORRECT}")
     if by_id:
         notes.append(
-            f"Went on: {', '.join(by_id)}. A check of this text is clean, but the request names its "
-            "parent by an ID that the hook cannot match to a ticket. If that check was for another "
-            "ticket, check the text again for this one."
+            f"Went on without a finished Kory Source check: {', '.join(by_id)}. "
+            "The request names its parent by an ID that the hook cannot match to a ticket. "
+            f"{FINISH_LATER} {HOW_TO_CHECK}"
         )
     if compared:
         notes.append(
@@ -2541,16 +2555,20 @@ def _keep_filing(payload: Payload, texts: list[Filed], hidden: str) -> None:
     with _open(payload.session) as session:
         kept = session.setdefault("filings", {})
         key, new = digest(payload.call), {"texts": rows, "hidden": bool(hidden)}
-        old, now = kept.pop(key, None), time.time()
+        now = time.time()
+        for pending_key, pending in list(kept.items()):
+            if pending.get("has_call_id"):
+                continue  # Identified calls can finish after the fallback overlap window.
+            pending["starts"] = [at for at in pending["starts"] if now - at < _OVERLAP_SECONDS]
+            if not pending["starts"]:
+                del kept[pending_key]
+        old = kept.get(key)
         # Only a call without an id can share its key with another one that still runs.
-        shares = old and not payload.call_id
-        starts = [at for at in old["starts"] if now - at < _OVERLAP_SECONDS] if shares else []
-        if starts and (old.get("mixed") or old["texts"] != new["texts"]):
+        starts = old["starts"] if old and not payload.call_id else []
+        if starts and (old.get("mixed") or any(old[field] != new[field] for field in new)):
             # Nothing says which of two such calls has ended.
             new |= {"texts": [], "hidden": True, "mixed": True}
-        kept[key] = new | {"starts": [*starts, now]}
-        for key in list(kept)[:-_KEPT_FILINGS]:
-            del kept[key]  # Commands that never ran.
+        kept[key] = new | {"starts": [*starts, now], "has_call_id": bool(payload.call_id)}
 
 
 def _filing_note(payload: Payload, cwd: str) -> str | None:
@@ -2567,7 +2585,7 @@ def _filing_note(payload: Payload, cwd: str) -> str | None:
                     del pending[key]
     try:
         texts, hidden = filings(payload.command or "", payload.command_cwd or cwd)
-    except Exception:
+    except (Exception, SystemExit):
         if not kept:
             raise
         texts, hidden = [], ""  # Only the names are lost.
@@ -2584,6 +2602,8 @@ def _filing_note(payload: Payload, cwd: str) -> str | None:
             hidden = "the same command ran before with another request, and this client sends no id"
     notes = []
     if hidden:
+        if payload.client == "agy":
+            hidden = "the hook could not determine its text"
         notes.append(
             f"If this command filed a ticket, its text cannot be read here: {hidden}. Next time, "
             "write the request to a file first, and its URL in full. Then send that file in a "
@@ -2617,7 +2637,7 @@ def _finding_of(
 ) -> dict | None:
     """The finding on a text with one of these digests, also one of another session, or None."""
     more = {"other_id": True} if parent == _NO_KEY else {}
-    ticket = None if parent == _NO_KEY else parent
+    ticket = None if parent in ("", _NO_KEY) else parent
     for check in _about(checks, keys, kind, ticket):
         if check.get("verdict") == "failed":
             return check | more
@@ -2759,5 +2779,6 @@ def refuse(payload: Payload, cwd: str) -> str | None:
             findings = [_filing_finding(name, check) for name, _, check in bad]
             if address is None or not _relay_allows_filing(address, request, findings, deadline):
                 return _refusal("This ticket filing", bad)
-    _keep_filing(payload, texts, hidden)
+    global _pending_filing
+    _pending_filing = texts, hidden
     return None

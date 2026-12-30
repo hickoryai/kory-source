@@ -19,7 +19,7 @@ import subprocess
 from copy import copy
 
 from payload import Payload
-from shell_commands import SHELLS, UNKNOWN, Command, _split_string, parse
+from shell_commands import _ENV_SPLIT, SHELLS, UNKNOWN, Command, _unwrap, parse
 
 # The options that take a value, by command, so that a value is never read as an option.
 _LETTERS = {"review": "bFR", "comment": "bFR", "merge": "AbFtR", "api": "FHXfpqt"}
@@ -40,6 +40,7 @@ _MADE = secrets.token_hex(16)
 # The whole path of a file that ``mktemp`` made. If ``mktemp`` does not run or fails, the variable
 # is empty, and ``gh`` gets no file. A path in a new folder would then start at the root folder.
 _OWN = re.compile(rf"/?{_MADE} ?")
+_READ = re.compile(rf"{_MADE}r[0-9]+z")
 _BARE = UNKNOWN + "\0"  # A value can become several unquoted words.
 _UNCERTAIN_PATH = re.compile(rf"[{UNKNOWN}$`*?\[{{~]")
 _STDIN = {"-", "/dev/stdin", "/dev/fd/0"}
@@ -51,14 +52,13 @@ _HEREDOC = re.compile(r"<<-?[ \t]*[\\'\"]?(\w+)['\"]?([^\n]*)\n(?:.*?\n)??[ \t]*
 # These can change the folder that a relative path starts in.
 _MOVES = {"cd", "pushd", "popd", "chdir", "eval", "source", "trap"}
 _GROUPS = {"pr", "issue", "api"}
-_PUBLISH = {"create", "new", "edit", "comment", "review", "merge"}
+_PUBLISH = {"create", "new", "edit", "comment", "review", "merge", "revert"}
 # These run the command in their arguments, some of them in another folder.
 _WRAPPERS = {"env", "command", "nohup", "nice", "timeout", "exec", "builtin", "time", "stdbuf"}
 _WRAPPERS |= {"coproc", "setsid"}
 # These also change the user, the root folder or the arguments, so no file after them is certain.
 _CHANGERS = {"sudo", "doas", "find", "xargs", "parallel"}
 _TEXTS = {*SHELLS, "eval"}  # These run a text.
-_ENV_TEXT = re.compile(r"-[a-zA-Z0]*S|--s[a-z-]*=?")
 # With arguments that are not certain, only these are known to publish no text.
 _OTHER_GROUPS = {
     "auth",
@@ -130,8 +130,9 @@ def _unknown(word: str) -> bool:
 class _Names(dict):
     """The variables with a value that is certain. Every other one is unknown."""
 
-    def __init__(self, text: str):
+    def __init__(self, text: str, reads: dict[str, list[str]] | None = None):
         super().__init__()
+        self.reads = {} if reads is None else reads
         self.text = text
         for name in _KNOWN:
             value = os.environ.get(name, "")
@@ -161,7 +162,37 @@ class _Names(dict):
         # If the command skips this step, a value from the environment stays.
         value = value.removesuffix(_BARE)
         made = _OWN.fullmatch(value) and name not in os.environ and self._settled(name, 1)
-        super().__setitem__(name, value if made else UNKNOWN)
+        if _READ.search(value):
+            super().__setitem__(name, value)
+        else:
+            super().__setitem__(name, value if made else UNKNOWN)
+
+    def substitution_output(self, text: str, commands: list[Command]) -> str:
+        """Keep the source paths when a shell substitution reads a file into a body."""
+        if not commands and re.match(r"\s*<(?![<&>(])", text):
+            # The shell parser drops input-only commands. Inside a substitution,
+            # shells such as Bash use this form to read the file directly.
+            commands = parse(f"cat {text}", self, temp_output=self.substitution_output)
+        paths = []
+        for command in commands:
+            words, folder, _, _ = _unwrap(command.words)
+            if command.input:
+                paths.append(os.path.join(folder, command.input))
+            if words and os.path.basename(words[0]) == "cat":
+                options = True
+                for word in words[1:]:
+                    if options and word == "--":
+                        options = False
+                    elif word != "-" and (not options or not word.startswith("-")):
+                        paths.append(os.path.join(folder, word))
+        if paths:
+            key = f"{_MADE}r{len(self.reads)}z"
+            self.reads[key] = [
+                UNCLEAR if any(map(_moves, commands)) and not os.path.isabs(path) else path
+                for path in paths
+            ]
+            return key
+        return self.temp_output(text, commands)
 
     def temp_output(self, text: str, commands: list[Command]) -> str:
         """Mark only stdout from a single literal, file-creating mktemp."""
@@ -211,7 +242,7 @@ class _Names(dict):
         return f"{'/' if os.path.isabs(path) else ''}{_MADE}{space}"
 
 
-def _gh_files(args: list[str], appended: bool = False) -> list[str]:
+def _gh_files(args: list[str], reads: dict[str, list[str]], appended: bool = False) -> list[str]:
     """Each file whose text ``gh`` with these arguments publishes.
 
     ``appended``: another program adds or changes arguments.
@@ -226,13 +257,16 @@ def _gh_files(args: list[str], appended: bool = False) -> list[str]:
         return [UNCLEAR]
     if group in ("pr", "issue") and (_unknown(action) or UNKNOWN in action):
         return [UNCLEAR]
+    inline = []
     if group in ("pr", "issue") and action in _PUBLISH:
         options, rest = _options(args[2:], _LETTERS.get(action, _OTHER_LETTERS))
         # The last one counts.
         named = [value for name, value in options if name in ("F", "body-file")][-1:]
+        inline = [value for name, value in options if name in ("b", "body", "subject")]
     elif group == "api":
         options, rest = _options(args[1:], _LETTERS["api"])
         named = [value for name, value in options if name == "input"][-1:]
+        inline = [value for name, value in options if name in ("f", "F", "raw-field", "field")]
         for field in [value for name, value in options if name in ("F", "field")]:
             key, _, value = field.partition("=")
             if value.startswith("@"):
@@ -244,6 +278,7 @@ def _gh_files(args: list[str], appended: bool = False) -> list[str]:
     # An unknown word can be an option that names a file, or become several words.
     if any(map(_unknown, rest)) or any(_BARE in word for word in args):
         named.append(UNCLEAR)
+    named.extend(path for value in inline for key in _READ.findall(value) for path in reads[key])
     return [name or UNCLEAR for name in named]
 
 
@@ -255,22 +290,22 @@ def _is_gh(words: list[str], at: int) -> bool:
     )
 
 
-def _files(command: Command) -> list[tuple[str, bool]]:
+def _files(command: Command, names: _Names) -> list[tuple[str, bool]]:
     """Each file that a command publishes, and whether ``gh`` runs as the plain command here."""
     words = command.words
     if not words:
         return []
     if _is_gh(words, 0):
         plain = os.path.basename(words[0]) == "gh"
-        return [(path, plain) for path in _sent(command, _gh_files(words[1:]))]
+        return [(path, plain) for path in _sent(command, _gh_files(words[1:], names.reads))]
     # An option comes first after a keyword of the shell, as in ``time -p gh``.
     runs = os.path.basename(words[0]) in _WRAPPERS | _CHANGERS | _TEXTS or words[0][0:1] == "-"
     if not runs:
         return []
-    return [(path, False) for path in _wrapped_files(command)]
+    return [(path, False) for path in _wrapped_files(command, names.reads)]
 
 
-def _wrapped_files(command: Command, depth: int = 0) -> list[str]:
+def _wrapped_files(command: Command, reads: dict[str, list[str]], depth: int = 0) -> list[str]:
     """The same for a command that another program runs.
 
     This does not read the options of that program. Any word that is ``gh`` counts, so a command
@@ -279,33 +314,38 @@ def _wrapped_files(command: Command, depth: int = 0) -> list[str]:
     words, found = command.words, []
     names = [os.path.basename(word) for word in words]
     starts = [at for at in range(len(words)) if _is_gh(words, at)]
+    before = names[: starts[0]] if starts else names
+    env = next((at for at, name in enumerate(before) if name == "env"), None)
+    if (
+        depth < 4
+        and env is not None
+        and set(before[:env]).isdisjoint(_TEXTS | _CHANGERS)
+        and any(_ENV_SPLIT.fullmatch(word) for word in words[env + 1 : len(before)])
+    ):
+        # Reuse the shell guard's env parser. The split string can change which command
+        # runs and what it reads, so keep the same conservative result as shell scripts.
+        inner = copy(command)
+        inner.words, _, _, _ = _unwrap(words[env:])
+        if _wrapped_files(inner, reads, depth + 1):
+            return [UNCLEAR]
     for at in starts:
         changed = not _CHANGERS.isdisjoint(names[:at])
         files = _gh_files(
-            words[at + 1 :], appended=bool({"xargs", "find", "parallel"} & {*names[:at]})
+            words[at + 1 :], reads, appended=bool({"xargs", "find", "parallel"} & {*names[:at]})
         )
         found += [UNCLEAR for _ in files] if changed else _sent(command, files)
     if depth == 4:
         return found
     before = names[: starts[0]] if starts else names
     text = next((at for at, name in enumerate(before) if name in _TEXTS), None)
-    env = before.index("env") if "env" in before[:text] else None
-    options = words[env + 1 : len(before) if text is None else text] if env is not None else []
-    if any(map(_ENV_TEXT.match, options)):
-        # A command inside a text is no plain form, whatever file it names.
-        inner = copy(command)
-        inner.words = [
-            part
-            for word in words[env + 1 :]
-            for part in _split_string(_ENV_TEXT.sub("", word, count=1))
-        ]
-        parts = [inner]
-    elif text is not None:
+    if text is not None:
         script = " ".join(words[text + 1 :])
-        parts = [*parse(script, _Names(script)), *parse(command.stdin, _Names(command.stdin))]
-    else:
-        return found
-    return found + [UNCLEAR for part in parts if _wrapped_files(part, depth + 1)][:1]
+        for source in (script, command.stdin):
+            scope = _Names(source, reads)
+            parts = parse(source, scope, temp_output=scope.substitution_output)
+            if any(_wrapped_files(part, reads, depth + 1) for part in parts):
+                return [*found, UNCLEAR]
+    return found
 
 
 def _moves(command: Command) -> bool:
@@ -382,9 +422,9 @@ def check(payload: Payload, root: str) -> str | None:
     if not text or text.startswith("*** Begin Patch"):
         return None
     names = _Names(text)
-    ids, commands = _ids(payload), parse(text, names, temp_output=names.temp_output)
+    ids, commands = _ids(payload), parse(text, names, temp_output=names.substitution_output)
     moves = any(map(_moves, commands))
-    files = [file for command in commands for file in _files(command)]
+    files = [file for command in commands for file in _files(command, names)]
     for path, plain in files:
         # A relative path needs a folder that nothing in this command changes.
         settled = os.path.isabs(path) or plain and not moves
