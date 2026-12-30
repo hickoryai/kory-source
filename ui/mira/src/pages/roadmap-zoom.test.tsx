@@ -143,29 +143,36 @@ describe("the Idle signal", () => {
   })
 
   type Rect = [x: number, y: number, w: number, h: number]
+  type Rounded = [...Rect, radius: number]
   /** The canvas calls that paint the flagged boxes of the desk, in the order they are made. */
   function paintDesk(sx: number, sy: number) {
-    const washes: Rect[] = []
-    const marks: { x: number; y: number; w: number; h: number; color: string; clip?: Rect; after: Rect[] }[] = []
-    let path: Rect | undefined
-    let clip: Rect | undefined
+    const washes: Rounded[] = []
+    const marks: { x: number; y: number; w: number; h: number; color: string; clip?: Rounded; left?: Rounded; after: Rect[] }[] = []
+    let path: Rounded | undefined
+    let clip: Rounded | undefined
+    // As on a canvas: a clip lasts until the state saved before it is restored.
+    const saved: (Rounded | undefined)[] = []
     let open: (typeof marks)[number] | undefined
     const px = () => Number(/([\d.]+)px/.exec(state.font as string)![1])
     const state: Record<string, unknown> = {
       measureText: (s: string) => ({ width: s.length * px() * 0.6 }),
       beginPath: () => (path = undefined),
-      roundRect: (...r: Rect) => (path = [r[0], r[1], r[2], r[3]]),
+      roundRect: (...r: Rounded) => (path = r),
       // A box starts with its own ground: what follows a mark is its box's only until the next one.
       fill: () => {
         if (state.fillStyle === "white") open = undefined
         if (state.fillStyle === "red" && path) washes.push(path)
       },
       clip: () => (clip = path),
-      restore: () => (clip = undefined),
+      save: () => saved.push(clip),
+      restore: () => {
+        if (saved.length) clip = saved.pop()
+        if (open) open.left = clip
+      },
       // The canvas paints a negative size leftward or upward.
       fillRect: (x: number, y: number, w: number, h: number) => open?.after.push([Math.min(x, x + w), Math.min(y, y + h), Math.abs(w), Math.abs(h)]),
       fillText: (s: string, x: number, y: number) => {
-        if (s === "!") marks.push((open = { x, y, w: px() * 0.6, h: px(), color: state.fillStyle as string, clip, after: [] }))
+        if (s === "!") marks.push((open = { x, y, w: px() * 0.6, h: px(), color: state.fillStyle as string, clip, left: clip, after: [] }))
       },
     }
     const g = new Proxy(state, { get: (target, key: string) => target[key] ?? (() => {}) }) as unknown as CanvasRenderingContext2D
@@ -203,6 +210,8 @@ describe("the Idle signal", () => {
   it.each(BARE)("clips the bare mark to the wash of its own box, %s", (_, sx, sy) => {
     const { washes, marks } = paintDesk(sx, sy)
     expect(marks.map((m) => m.clip)).toEqual(washes)
+    // And lets go of it, so the next box is not cut to this one's wash.
+    expect(marks.map((m) => m.left)).toEqual([undefined, undefined, undefined])
   })
 
   it.each(BARE)("paints nothing over the bare mark of a box that is %s", (_, sx, sy) => {
