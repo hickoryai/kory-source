@@ -250,7 +250,9 @@ A decision write never waits on a seat model turn. When the worker or a
 reachable server seat is the judge, the write does not call it: it saves
 `conflict_check: pending` with reason `queued` and wakes the background
 recheck, which judges the record within seconds and records any conflict on
-it. A judge that runs in-process (a configured review provider other than
+it. With Jev on, every such record waits for the recheck, so the write does
+not look up candidates first. Without Jev, a record with no candidates is `done`
+at once, so it does. A judge that runs in-process (a configured review provider other than
 Kory, or a running review job's seat) gets 1.5 seconds in total; what it does
 not finish is queued the same way. A write is queued only when the recheck can
 reach a model. Otherwise a timed-out write saves `partial` or `failed` with
@@ -264,7 +266,9 @@ immediately. Standalone seat calls have no retries. Service logs record call cou
 and duration.
 Decision writes and their conflict-check database work run on two dedicated
 threads, leaving the HTTP event loop and the shared thread pool available
-to unrelated requests while a write waits for the database.
+to unrelated requests while a write waits for the database. The candidate lookup of a
+write and of the recheck reads on a pooled connection, so other writes and
+session renewals do not wait for it.
 
 `put_decision` stores the decision and returns at once with any completed
 judgments. A caller that needs the verdict reads the decision again (its

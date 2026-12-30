@@ -370,6 +370,7 @@ def test_a_stalled_read_of_past_changes_gives_its_thread_back(reg, rules, monkey
     )
     # With a review of the file to join, the read looks for its pull request without end.
     db.upsert_pr_review_progress(PRReviewProgress("example", "bakery", 1, [AREA], [], []))
+    challenge.login(reg, ALEX, "a")
     ended, frequent = [], area_authors._frequent
 
     def noted(*given):

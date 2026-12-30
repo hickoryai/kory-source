@@ -123,8 +123,12 @@ Each round:
    an opinion Warning that has arrived still gets its one fix cycle here. A cycle used on the draft does not start again on the ready PR, so a
    later Warning is then only reported. The PR stays ready.
 3. After every push the new head needs its own gate review. Follow section 4, step 5 after
-   each push. When the user's live decision keeps a deviation and the round needs no push,
-   follow it on the current head. Post the comments before you request the re-review.
+   each push. After the first reviewed version, when the round has only opinion findings
+   and no real opinion Blocker, post one line per finding on the current head. If the
+   user's live decision keeps a deviation, cite it as section 4, step 5 says. Do not request
+   a re-review, push, or wait for those opinions. The gate and required CI still decide.
+   In other rounds where a live decision keeps a deviation and no push is needed, follow
+   section 4, step 5 on the current head.
 
 Order and edge cases: [Draft-first loop](references/draft-first-loop.md).
 
@@ -134,7 +138,8 @@ When the PR is ready, required CI is green and the gate holds on the head:
 
 - Read the gate once more. Answer the opinion findings as "Opinion findings at merge" in
   the gate reference says. After the first reviewed version, only a real opinion Blocker
-  needs a push.
+  needs a push. In an opinion-only round, a finding settled by a cited live decision needs
+  no re-review, push, or wait.
 - Never push again just to catch up with `main`.
 - Report the full PR URL, the CI state, the Kory state, each open Warning with its
   `path:line`, and "ready for your review. I did not merge. `/ship-pr` merges it."

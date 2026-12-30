@@ -224,8 +224,9 @@ again, empty `registry_search_changes` and set `pruned` to `'0'` in
 ### What a save reads beside a search
 
 A save ranks the live decisions that people made by the words they share with it: once
-for its [area check](decision-challenges.md) and once for its conflict check. The
-background recheck does it again. On PostgreSQL the ranking counts the shared words inside
+for its [area check](decision-challenges.md) and once for its conflict check. With a seat
+judge and Jev on, the save skips the second one, because the background recheck does it
+anyway. On PostgreSQL the ranking counts the shared words inside
 each of those decisions, in one process. Up to 25 different words are looked up one by one
 (`_LOOKED_UP_WORDS`). For a longer text all words of each decision are read once. JIT
 compilation is off for this ranking alone. Its cost grows with the number of decisions that

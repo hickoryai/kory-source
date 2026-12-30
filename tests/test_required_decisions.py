@@ -279,7 +279,11 @@ def test_t3_exempt_wording_or_a_lower_badge_is_still_a_blocker(body: str, draft:
     assert _gate_counts_it(format_comment_body(comment, bot_name="kory-source"))
 
 
-def test_t3_the_parser_keeps_a_required_finding_outside_the_diff() -> None:
+@pytest.mark.parametrize("switch, decisions_block", [("off", False), ("off", True), ("on", False)])
+def test_t3_the_parser_keeps_a_required_finding_outside_the_diff(
+    switch: str, decisions_block: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", switch)
     response = LLMReviewResponse(
         comments=[
             LLMComment(
@@ -294,11 +298,13 @@ def test_t3_the_parser_keeps_a_required_finding_outside_the_diff() -> None:
             LLMComment(path="docs/policy.md", line=3, title="ordinary", body="x"),
         ]
     )
-    # Without the operator's own rule pack, a model cannot stop a merge for a decision.
-    assert convert_to_review_comments(response, valid_paths={"app/export.py"}) == []
-    [comment] = convert_to_review_comments(
-        response, valid_paths={"app/export.py"}, decisions_block=True
+    comments = convert_to_review_comments(
+        response, valid_paths={"app/export.py"}, decisions_block=decisions_block
     )
+    if switch == "off" and not decisions_block:
+        assert comments == []
+        return
+    [comment] = comments
     assert comment.decision_required
     assert comment.severity == Severity.BLOCKER
     assert (comment.path, comment.line) == ("docs/policy.md", 1)
@@ -2415,12 +2421,52 @@ def test_every_kind_the_reviewer_can_name_is_explained_to_it() -> None:
             assert f"- `{kind}`: " in text
         assert "a new power for an existing one" in text
         assert "conversion of stored data that cannot be undone" in text
-        plain = " ".join(text.split())
-        assert "A new file that becomes the main record of something is one." in plain
         # Size settles only this verdict. A small change can still go against a decision.
         assert "never gets an `extrapolates` row" in text
         assert "Check every change against the live decisions, however small it is" in text
         assert "no row" not in text
+
+
+def test_both_reviews_tell_a_store_of_records_from_a_saved_setting() -> None:
+    shared = Path(".claude/skills/investigate/references/review-verdicts.md")
+    for text in (_load_package()[0], shared.read_text(encoding="utf-8")):
+        [rule] = re.findall(r"^- `data_store`: .*?(?=^- `)", text, re.M | re.S)
+        rule = " ".join(rule.split())
+        assert (
+            "A new file that the application uses as the authoritative store for records is one. "
+            "For example, a live drafts file remains the store of record when it has a read-only "
+            "backup." in rule
+        )
+        assert (
+            "An ordinary setting, such as a display preference, is not one, even when it is saved "
+            "in a new file." in rule
+        )
+        assert "main record" not in text
+        assert "only copy" not in rule
+
+
+@pytest.mark.parametrize("switch", ["on", "off"])
+def test_a_store_of_drafts_is_a_finding_and_a_saved_setting_is_not(
+    switch: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", switch)
+    drafts = _unrequested(
+        "Saved drafts use a new authoritative file with a read-only backup.",
+        major_change="data_store",
+    )
+    setting = _unrequested("The chosen theme is kept in a new file.", major_change="none")
+    section, _blockers = format_decisions(_review(setting, drafts))
+    assert "Saved drafts" in section and "theme" not in section
+    assert len(required_comments(_review(setting, drafts))) == (switch == "on")
+    assert required_comments(_review(setting)) == []
+
+
+def test_the_docs_give_a_small_addition_one_outcome() -> None:
+    page = Path("docs/decision-checks-on.md").read_text(encoding="utf-8")
+    rows = [line for line in page.splitlines() if line.startswith("| Review: ")]
+    [small] = [row for row in rows if "a smaller addition nobody asked for" in row]
+    assert small.endswith("| no finding | no finding |")
+    assert not [row for row in rows if "a design detail that no decision covers" in row]
 
 
 @pytest.mark.parametrize("steps", [LARGE, SMALL, {**ACCESS_RULE, "standing_rule": False}, None])

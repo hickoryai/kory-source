@@ -328,8 +328,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Only a major change nobody asked for is a finding in a review.** "New behavior nobody
   asked for" is now raised only for a major change far beyond the request, such as a new
   service, pipeline, scheduled job, data store or credential. A smaller addition is no
-  finding and no note. The review names what makes a change major, and a change whose size
-  it does not name still counts. A change of any size that goes against a recorded
+  finding and no note. An ordinary setting stays small even when it is saved in a new file, and
+  a new file that serves as the authoritative store for application records, such as saved
+  drafts, is a data store even if it has a backup. The review names what makes a change major,
+  and a change whose size it does not name still counts. A change of any size that goes against a recorded
   decision is checked as before. The finding's title, text and id are unchanged.
 - **With the decision checks switched off, they hold up no asked-for work.** Filing a ticket, offering
   `Create EPIC` and reporting a plan need no check. Of the shared hooks only the guard on the
@@ -424,6 +426,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A check whose citations were already judged can finish.** `complete_text_decision_check`
   refused every answer with `invalid or missing argument 'sentences'` when an earlier check
   of the same text had its citations on record.
+- **A save's conflict check no longer holds up or silences other saves.** After a save, the
+  look for conflicting decisions read on the one connection that all writes share, and so did
+  the background check. Other saves and agent session renewals waited for it, and a save that
+  started meanwhile skipped its area check without a log line. Both now read on pooled
+  connections, and only a thread's own snapshot read stops it from writing. With a seat judge
+  and Jev on, the save no longer looks at all: its answer was always `pending`, and the
+  background check looks again anyway. Limits, rules, candidates and answers stay the same.
+  More area checks run, so people may be asked about a change to another author's area more
+  often. See `docs/decision-provenance.md`.
 - **The shared command guard keeps both outcomes of a redirect that can fail.** The shell
   does not run a `break`, a `continue` or a whole `{ }`, `if` or loop block when its
   redirect fails, and the commands after it do run. The guard now reads them too. It also

@@ -81,6 +81,35 @@ SCOPE_ONLY = checked(
 
 
 PICKED = "Went on as the owner picked, without a finished Kory Source check"
+ROUTER_SESSION = "rtr-test-session"
+
+
+@pytest.fixture(autouse=True)
+def router_cli(monkeypatch, tmp_path):
+    """The fake CLI reads transcript fixtures outside the hook's own state folder."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    command = bin_dir / "kory"
+    command.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "assert args[:3] == ['router', 'state-query', 'v1']\n"
+        "if args[3:5] == ['session', '--downstream']:\n"
+        f"    print(json.dumps({{'data': {{'session': {{'router_session_id': {ROUTER_SESSION!r}}}}}}}))\n"
+        f"elif args[3:] == ['transcript', '--session', {ROUTER_SESSION!r}, '--limit', '20000']:\n"
+        "    path = pathlib.Path.home() / 'router-transcript.json'\n"
+        "    if path.is_file():\n"
+        "        data = json.loads(path.read_text())\n"
+        "        data['data']['entries'] = data['data']['entries'][-int(args[-1]):]\n"
+        "        print(json.dumps(data))\n"
+        "    else:\n"
+        "        sys.exit(1)\n"
+        "else:\n"
+        "    sys.exit(2)\n"
+    )
+    command.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join((str(bin_dir), os.environ["PATH"])))
 
 
 class Agent(Checked):
@@ -191,6 +220,27 @@ class Agent(Checked):
         result = value if self.client == "claude" else json.dumps(value)
         if self.client != "kory":
             self.fire("PostToolUse", **tool, **{key.get(self.client, "tool_response"): result})
+            self.record_answer(tool, result)
+
+    def record_answer(self, tool: dict, result: object) -> None:
+        path = self.home / "router-transcript.json"
+        data = (
+            json.loads(path.read_text())
+            if path.exists()
+            else {"data": {"session_id": ROUTER_SESSION, "entries": []}}
+        )
+        rows = data["data"]["entries"]
+        call = {"toolCallId": f"ask-{len(rows)}"}
+        nested = tool.get("toolCall", {})
+        name = tool.get("tool_name") or tool.get("toolName") or nested.get("name")
+        given = tool.get("tool_input") or tool.get("toolInput") or nested.get("args")
+        updates = (
+            {"sessionUpdate": "tool_call", "name": name, "status": "pending"},
+            {"sessionUpdate": "tool_call_update", "rawInput": given},
+            {"sessionUpdate": "tool_call_update", "status": "completed", "rawOutput": result},
+        )
+        rows.extend({"kind": "tool_call", "detail": call | update} for update in updates)
+        path.write_text(json.dumps(data))
 
     def offer(self, plan: str = PLAN) -> dict:
         file = self.home / "plan.md"
@@ -922,6 +972,104 @@ def test_a_picked_text_goes_on_and_is_still_reported_as_unchecked(reader):
         assert PICKED in told and name in told and "check_text_decisions" in told
 
 
+def test_the_completed_router_answer_is_matched_to_its_card(claude):
+    asked = shown_question(claude, "Do not file", "File as shown")
+    question = asked["tool_input"]["questions"][0]["question"]
+    claude.record_answer(
+        asked,
+        f'Your questions have been answered: "{question}"="File as shown".'
+        " You can now continue with these answers in mind.",
+    )
+    filing = claude.post({"title": TITLE, "body": BODY})
+    assert claude.flagged(filing) is None
+    assert claude.flagged(claude.post({"title": TITLE, "body": BODY + " Changed."}))
+    path = claude.home / "router-transcript.json"
+    data = json.loads(path.read_text())
+    entries = data["data"]["entries"]
+    entries[1]["detail"]["name"] = "AskUserQuestion"
+    entries.extend({"kind": "agent_response"} for _ in range(19_998))
+    path.write_text(json.dumps(data))
+    assert "Went on without" in claude.flagged(filing)
+
+    path.write_text("{invalid")
+    assert claude.denied(filing) is None
+    assert "Went on without" in note(claude.fire("PostToolUse", **filing))
+
+
+@pytest.mark.parametrize(
+    "first_answer",
+    [
+        '"Yes" notes: Here is an example to leave unanswered',
+        '"use "foo""',
+        '"Yes" notes: answered unattended',
+    ],
+)
+def test_rendered_free_text_cannot_supply_an_answer_to_a_skipped_question(claude, first_answer):
+    question = "What should we do if the owner is unattended?"
+    asked = claude.ask(question, "No", "Yes")
+    ticket = shown_question(claude, "Do not file", "File as shown")["tool_input"]["questions"][0]
+    asked["tool_input"]["questions"].append(ticket | {"id": "q2"})
+    result = (
+        f'The user answered: "{question}"={first_answer}, "{ticket["question"]}"="File as shown".'
+    )
+    claude.record_answer(asked, result)
+    filing = claude.post({"title": TITLE, "body": BODY})
+    told = note(claude.fire("PostToolUse", **filing))
+    assert PICKED not in told
+    assert "Went on without" in told
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_structured_card_answers_distinguish_picks_from_notes(claude, explicit):
+    question = "Any other changes?"
+    asked = claude.ask(question, "No", "Yes")
+    ticket = shown_question(claude, "Do not file", "File as shown")["tool_input"]["questions"][0]
+    asked["tool_input"]["questions"].append(ticket | {"id": "q2"})
+    text = ticket["question"]
+    answers = {text: "File as shown"} if explicit else {question: "Yes"}
+    claude.record_answer(asked, {"answers": answers, "note": f'"{text}"="File as shown"'})
+    filing = claude.post({"title": TITLE, "body": BODY})
+    told = note(claude.fire("PostToolUse", **filing))
+    assert (PICKED in told) is explicit
+
+
+def test_a_rendered_option_with_a_note_has_no_verified_answer_boundary(claude):
+    asked = shown_question(claude, "Do not file", "File as shown")
+    text = asked["tool_input"]["questions"][0]["question"]
+    claude.record_answer(asked, f'The user answered: "{text}"="File as shown" notes: see above.')
+    filing = claude.post({"title": TITLE, "body": BODY})
+    told = note(claude.fire("PostToolUse", **filing))
+    assert PICKED not in told
+    assert "Went on without" in told
+
+
+@pytest.mark.parametrize(
+    ("questions", "answered", "recognized"),
+    [
+        ((0, 1), (0,), True),
+        ((0, 1, 2), (0, 2), False),
+        ((1, 0), (0,), True),
+        ((0, 1), (1, 0), False),
+    ],
+    ids=["skipped last", "ambiguous multiple answers", "skipped first", "out of order"],
+)
+def test_a_card_pick_on_a_partly_answered_card(claude, questions, answered, recognized):
+    asked = shown_question(claude, "Do not file", "File as shown")
+    ticket = asked["tool_input"]["questions"][0]
+    others = [
+        ticket | {"id": f"q{index + 1}", "question": f"Any other changes for item {index}?"}
+        for index in (1, 2)
+    ]
+    items = [ticket, *others]
+    asked["tool_input"]["questions"] = [items[index] for index in questions]
+    choices = ["File as shown", "No", "No"]
+    answers = ", ".join(f'"{items[i]["question"]}"="{choices[i]}"' for i in answered)
+    claude.record_answer(asked, f"The user answered: {answers}.")
+    filing = claude.post({"title": TITLE, "body": BODY})
+    told = note(claude.fire("PostToolUse", **filing))
+    assert (PICKED in told) is recognized
+
+
 def test_one_ticket_can_be_filed_as_shown(reader):
     asked = reader.ask(
         f"File it?\n\n### Not checked ticket: {TITLE}\n{BODY}", "Do not file", "File as shown"
@@ -1058,11 +1206,9 @@ def test_quotes_that_are_part_of_the_ticket_can_be_filed(claude):
     claude.check(TICKET)
     assert claude.denied(asked) is None
     claude.answer(asked, "File as shown")
-    assert claude.flagged(claude.post(whole)) is None
     # The line says ``ticket``, so all the text below it is the body.
-    [picked] = picks(claude)
-    text = f"{TITLE}\n\n{BODY}\n\n{QUOTES}"
-    assert picked == "ticket:" + hashlib.sha256(text.encode()).hexdigest()
+    assert PICKED in note(claude.fire("PostToolUse", **claude.post(whole)))
+    assert claude.flagged(claude.post(whole | {"body": whole["body"] + " Edited."}))
 
 
 def test_an_end_line_that_is_part_of_the_ticket_does_not_end_it(claude):
@@ -1192,6 +1338,8 @@ def test_an_answer_that_is_not_the_owner_s_does_not_count(claude):
     asked = shown_question(claude)
     note = "Answered by the relay, unattended. It is not the owner's choice."
     claude.answer(asked, "Create EPIC", kory_code_relay=note)
+    question = asked["tool_input"]["questions"][0]["question"]
+    claude.record_answer(asked, f'The user answered: "{question}"="Create EPIC" notes: {note}')
     assert claude.flagged(claude.offer())
     prefilled = shown_question(claude, answers={"q1": "Create EPIC"})
     assert "Only the owner answers" in claude.flagged(prefilled)
@@ -1669,6 +1817,7 @@ def test_the_state_holds_no_text(claude):
     claude.answer(shown_question(claude), "Create EPIC")
     state = "".join(p.read_text() for p in Path(claude.home, ".local").rglob("*.json"))
     assert "dec_0123456789ab" in state
+    assert '"picked"' not in state
     assert "report" not in state and "Monday" not in state
 
 
@@ -2668,12 +2817,6 @@ def notes(agent: Agent) -> list[str]:
     return [json.loads(x)["note"] for f in _state(agent, "*.jsonl") for x in f.splitlines()]
 
 
-def picks(agent: Agent) -> list[str]:
-    """What the owner picked to file, as the hook remembers it."""
-    states = [json.loads(text) for text in _state(agent, "*.json")]
-    return [key for state in states for key in state.get("picked", [])]
-
-
 def _state(agent: Agent, names: str) -> list[str]:
     return [file.read_text() for file in Path(agent.home, ".local").rglob(names)]
 
@@ -3053,20 +3196,20 @@ def test_the_refusal_pairs_each_form_of_a_card_with_its_own_parent(claude):
 
 
 def test_a_pick_saved_by_released_hooks_does_not_count(claude):
-    """They saved a digest without its kind, also of the tickets under ``Create EPIC``."""
+    """Neither format of the old list can stand in for a transcript answer."""
     card = f"### Not checked ticket: {TITLE}\n{BODY}"
     asked = claude.ask(card, "Do not file", "File as shown")
-    claude.answer(asked, "File as shown")
+    claude.submit(PLAN)
     [state] = [
-        file
-        for file in Path(claude.home, ".local").rglob("*.json")
-        if json.loads(file.read_text()).get("picked")
+        file for file in Path(claude.home, ".local").rglob("*.json") if JOB in file.read_text()
     ]
     saved = json.loads(state.read_text())
-    saved["picked"] = [key.removeprefix("ticket:") for key in saved["picked"]]
+    key = hashlib.sha256(TICKET.encode()).hexdigest()
+    saved["picked"] = [key, f"ticket:{key}"]
     state.write_text(json.dumps(saved))
     filing = claude.post({"title": TITLE, "body": BODY})
     assert claude.flagged(filing)
+    assert "picked" not in json.loads(state.read_text())
     claude.answer(asked, "File as shown")
     assert claude.flagged(filing) is None
 

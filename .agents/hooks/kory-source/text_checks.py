@@ -31,6 +31,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import time
 from collections.abc import Callable, Iterable, Iterator
 from functools import partial
@@ -55,6 +56,7 @@ _NO_KEY = "?"  # A parent named using something other than its ticket key.
 _KEPT_FILINGS = 20  # Commands whose note is still to come.
 _OVERLAP_SECONDS = 10 * 60  # After this, a command with no note yet is taken as never run.
 _READ_TEXTS = 200  # As many as Kory Source takes in one call.
+_TRANSCRIPT_LIMIT = 20_000  # Recent rows that can be read within the hook's budget.
 _PROMPT_SECONDS = 2 * 60 * 60  # As long as Kory Source keeps a check nobody continues.
 _REPORT = re.compile(r"/api/agent/report/?(?:[?#].*)?$")
 _RESULT = re.compile(r"^\W*Plan check:[ \t]*(clean|findings|not checked)\b([^\n]*)", re.I | re.M)
@@ -443,7 +445,7 @@ def _nothing_left(result: dict) -> bool:
 
 
 def after_tool(payload: Payload, cwd: str, holds: bool = True) -> str | None:
-    """Note what a check or findings read said, or that the owner picked to file shown texts.
+    """Note what a check or findings read said.
 
     Returns what the agent should know: where a check's prompt is, what a plan report lacks, or
     which text went on without a clean check. Without ``holds``, the switch is off and only the
@@ -476,12 +478,6 @@ def after_tool(payload: Payload, cwd: str, holds: bool = True) -> str | None:
             _filing_note(payload, cwd),
         )
         return " ".join(filter(None, notes)) or None
-    # Any other tool can return anything, so only the client's question tool counts.
-    if payload.session and payload.tool.lower() in _ASKERS and (texts := _picked(payload)):
-        with _open(payload.session) as session:
-            picked = session.setdefault("picked", [])
-            keys = [f"{kind}:{digest(text)}" for kind, text in texts]
-            picked += [key for key in keys if key not in picked]
     return _offer_note(payload)
 
 
@@ -1351,25 +1347,113 @@ def _said_with(value: object, depth: int = 0) -> Iterator[str]:
             yield from _said_with(item, depth + 1)
 
 
-def _picked(payload: Payload) -> list[tuple[str, str]]:
-    """The kind and text of each text the owner picked to file."""
-    asked = [question for question in questions(payload) if question.shown]
-    if not asked or payload.data.get("error"):
-        return []
-    result = _loaded(payload.result)
+def _claude_answers(result: str, asked: list[Question]) -> dict:
+    """Recover a standalone option from Claude's unescaped display text."""
+    prefix, _, tail = result.partition(": ")
+    if prefix not in ("The user answered", "Your questions have been answered"):
+        return {}
+    tail = tail.removesuffix(" You can now continue with these answers in mind.")
+    tail = tail.removesuffix(
+        " Read the answers carefully — they may request clarification, changes, "
+        "or that you not proceed — and follow what they actually say."
+    ).removesuffix(".")
+
+    matches = []
+    for question in asked:
+        text = _get(question.data, "question")
+        if not isinstance(text, str):
+            return {}
+        marker = f'"{text}"="'
+        if tail.startswith(marker):
+            matches.append((question, text, tail[len(marker) :]))
+    if len(matches) != 1:
+        return {}
+
+    # Notes and custom answers can contain the same delimiters as additional
+    # selections. Only a whole result matching one option has a known boundary.
+    question, text, value = matches[0]
+    answer, quote, rest = value.partition('"')
+    if not quote or rest or answer not in question.labels:
+        return {}
+    return {"answers": {text: answer}}
+
+
+def _picked(given: dict, result: object) -> Iterator[str]:
+    asked = questions(Payload({"tool_input": given}))
+    if not any(question.shown for question in asked):
+        return
+    result = _loaded(result)
+    if isinstance(result, str):
+        result = _claude_answers(result, asked)
     # The names of the answers repeat the question, which may quote anything.
     if any(_NOT_OWNER.search(text) for text in _said_with(result)):
-        return []
-    texts = []
-    only = len(questions(payload)) == 1
+        return
     for question in asked:
-        answer = [a for a in _answers(result, question, only) if not a.startswith("user_note:")]
+        answer = [
+            a for a in _answers(result, question, len(asked) == 1) if not a.startswith("user_note:")
+        ]
         approves = len(answer) == 1 and _label(answer[0]) in (_OFFER, _FILE)
         if approves and question.pick_is_deliberate and question.offers(_label(answer[0])):
-            # One option files tickets, the other approves the plan. Neither does both.
-            picked = "ticket" if _label(answer[0]) == _FILE else "plan"
-            texts += [(kind, text) for _, text, kind in question.shown if kind == picked]
-    return texts
+            kind = "ticket" if _label(answer[0]) == _FILE else "plan"
+            yield from (
+                f"{kind}:{digest(text)}"
+                for _, text, shown_kind in question.shown
+                if shown_kind == kind
+            )
+
+
+def _state_query(*args: str, timeout: float) -> object:
+    try:
+        reply = subprocess.run(
+            ["kory", "router", "state-query", "v1", *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            timeout=timeout,
+        )
+        return _get(json.loads(reply.stdout), "data")
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+        return None
+
+
+def _prior_picks(payload: Payload) -> set[str]:
+    """Read only completed question calls in this session, pairing their updates by call ID."""
+    session = payload.session
+    if not session.startswith("rtr-"):
+        data = _state_query("session", "--downstream", session, timeout=1)
+        session = _get(_get(data, "session"), "router_session_id")
+    if not isinstance(session, str) or not session.startswith("rtr-"):
+        return set()
+    data = _state_query(
+        "transcript", "--session", session, "--limit", str(_TRANSCRIPT_LIMIT), timeout=4
+    )
+    entries = _get(data, "entries")
+    if _get(data, "session_id") != session or not isinstance(entries, list):
+        return set()
+
+    calls: dict[str, dict] = {}
+    picked: set[str] = set()
+    for entry in entries:
+        if _get(entry, "kind") != "tool_call":
+            continue
+        detail = _get(entry, "detail")
+        name, call = _get(detail, "name"), _get(detail, "toolcallid")
+        if not isinstance(call, str) or not call:
+            continue
+        update = _get(detail, "sessionupdate")
+        if update == "tool_call" and isinstance(name, str) and name.lower() in _ASKERS:
+            calls.setdefault(call, {})
+        if call not in calls:
+            continue
+        given = _get(detail, "rawinput")
+        if isinstance(given, dict) and given:
+            calls[call] = given
+        status = _get(detail, "status")
+        if status == "completed":
+            picked.update(_picked(calls.pop(call), _get(detail, "rawoutput")))
+        elif status == "failed":
+            calls.pop(call)
+    return picked
 
 
 # --- Where is the plan of a Create EPIC offer? ------------------------------------
@@ -2321,10 +2405,12 @@ def _log_unchecked(payload: Payload, kind: str, key: str, why: str) -> None:
 
 def _went_on(payload: Payload, texts: list, plan: bool) -> str | None:
     """What to know about the texts that went on without a clean check, or None."""
-    checks, findings, picked = {}, {}, []
+    checks, findings = {}, {}
+    picked = None
     if texts and payload.session:
         with _open(payload.session) as session:
-            checks, picked = session.get("checks", {}), session.get("picked", [])
+            session.pop("picked", None)  # Remove state written by earlier hooks.
+            checks = session.get("checks", {})
             findings = session.get("findings", {})
     found, by_id, compared, approved, unchecked = [], [], [], [], []
     for name, keys, *parent in texts:
@@ -2339,11 +2425,14 @@ def _went_on(payload: Payload, texts: list, plan: bool) -> str | None:
         elif not opaque and known and all(check.get("scope_only") is True for check in known):
             compared.append(name)
             _log_unchecked(payload, kind, keys[0], "only the scope is missing")
-        elif any(f"{kind}:{key}" in picked for key in keys):
-            approved.append(name)
         else:
-            unchecked.append(name)
-            _log_unchecked(payload, kind, keys[0], "no finished check")
+            if picked is None:
+                picked = _prior_picks(payload) if payload.session else set()
+            if any(f"{kind}:{key}" in picked for key in keys):
+                approved.append(name)
+            else:
+                unchecked.append(name)
+                _log_unchecked(payload, kind, keys[0], "no finished check")
     notes = []
     if found and not plan and _relay_address():
         notes.extend(_filing_finding(name, check) for name, check in found)

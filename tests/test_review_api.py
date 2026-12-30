@@ -1239,13 +1239,13 @@ async def test_put_decision_bounds_the_whole_conflict_check(env, monkeypatch, sl
 
     registry.judge = judge
     if slow_step == "candidate_lookup":
-        candidates = registry._lexical_conflict_candidates
+        candidates = Registry._lexical_conflict_candidates
 
         def slow_candidates(*args):
             time.sleep(0.8)
             return candidates(*args)
 
-        monkeypatch.setattr(registry, "_lexical_conflict_candidates", slow_candidates)
+        monkeypatch.setattr(Registry, "_lexical_conflict_candidates", slow_candidates)
 
     started = time.monotonic()
     reply = await asyncio.wait_for(

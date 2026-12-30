@@ -2484,7 +2484,7 @@ class Registry:
     ) -> _RecheckSelection | None:
         """Choose background candidates and record a successful screen before judging."""
         ranked, remainder, screen = await asyncio.to_thread(
-            self._lexical_conflict_candidates, obj, access, True, kept
+            self._candidates_aside, obj, access, True, kept
         )
         if screen is None:
             return _RecheckSelection(ranked, remainder)
@@ -2840,7 +2840,7 @@ class Registry:
         deadline = time.monotonic() + _WRITE_CHECK_SECONDS
         object_id = obj["id"]
         judgments: list[dict] = []
-        reason = ""
+        reason = self._handed_over(obj)
         remainder = 0
         # Hand over only to a recheck that can reach a model; otherwise say
         # the check timed out, as the write always did.
@@ -2857,18 +2857,17 @@ class Registry:
                     ),
                 )
             ):
-                # Reserve the entire write window for the normal candidates.
-                candidates, remainder, _ = await _decision_db_call(
-                    self._lexical_conflict_candidates, obj, access, False
-                )
+                candidates: list[dict] = []
+                if not reason:
+                    # Reserve the entire write window for the normal candidates.
+                    candidates, remainder, _ = await _decision_db_call(
+                        self._candidates_aside, obj, access, False
+                    )
                 if candidates and self.judge is None:
                     reason = "no_model_available"
                     logger.info(
                         "Registry conflict judge count=0 outcome=no_model_available duration_s=0"
                     )
-                elif self._judge_is_elsewhere(obj):
-                    # Also with no candidate: no Jev screen or recheck follows.
-                    reason = PRIVATE
                 elif candidates and self.judge is not None and defers_from_write(self.judge):
                     reason = QUEUED
                 elif candidates:
@@ -2914,6 +2913,31 @@ class Registry:
         if reason == QUEUED:
             _wake_recheck()
         return saved, judgments, reason
+
+    def _handed_over(self, obj: dict) -> str:
+        """The write check's reason when no candidate could change it, else "".
+
+        The recheck looks the candidates up itself. To rank people's decisions here
+        too only slowed the searches beside the save.
+        """
+        if self._judge_is_elsewhere(obj):
+            return PRIVATE
+        # Without Jev, a record with no candidates is done at once.
+        if self.judge is not None and defers_from_write(self.judge) and jev.key():
+            return QUEUED
+        return ""
+
+    def _candidates_aside(self, *args: Any) -> tuple[list[dict], int, _JevScreen | None]:
+        """``_lexical_conflict_candidates`` on a pooled read connection.
+
+        Ranking people's decisions can take a second. On the shared connection every
+        other save, renewal and review write waited for it.
+        """
+        with self.db.reader() as db:
+            reader = Registry(
+                db, judge=self.judge, anchor_lookup=self.anchor_lookup, clock=self.clock
+            )
+            return reader._lexical_conflict_candidates(*args)
 
     def _judge_is_elsewhere(self, obj: dict) -> bool:
         """Whether judging ``obj`` would show a Personal decision to another person's computer."""
@@ -4141,9 +4165,6 @@ class Registry:
         read most of the index in three processes and compiled the statement, on each
         save, and that slowed the searches beside it. Needs the caller's transaction.
         """
-        # Compiling takes longer than it saves.
-        previous = self.db.execute("SELECT current_setting('jit')")[0][0]
-        self.db.execute("SET LOCAL jit = off")
         table = _tables.table("decision")
         listed = _word_literals(words)
         # A few words are looked up one by one. For more, reading all of a decision's
@@ -4157,14 +4178,25 @@ class Registry:
             f"FROM {_search_words.WORDS} w WHERE w.object_id = d.id AND w.original > 0"
         )
         skip_sql = f" AND d.id NOT IN ({', '.join('?' for _ in skipped)})" if skipped else ""
-        rows = self.db.execute(
+        # If no original word matches anywhere, no eligible decision can match.
+        # Keep the one-time probe and per-decision counts in the same snapshot.
+        # An ordered lookup per word lets a miss seek in the word/object index.
+        sql = (
             f"SELECT d.id, COUNT(*) OVER () "
             f"FROM (SELECT id, confidence, updated_at FROM {table} WHERE {where}) d {docs}"
             f"CROSS JOIN LATERAL ({count}) c WHERE c.n > 0{skip_sql} "
+            f"AND EXISTS (SELECT 1 FROM unnest(ARRAY[{listed}]) AS term(word) "
+            f"CROSS JOIN LATERAL (SELECT 1 FROM {_search_words.WORDS} probe "
+            "WHERE probe.word = term.word AND probe.original > 0 "
+            "ORDER BY probe.object_id LIMIT 1) hit) "
             "ORDER BY c.n DESC, COALESCE(d.confidence, 0) DESC, d.id "
-            f"LIMIT {max(int(slots), 1)}",
-            (*params, *skipped),
+            f"LIMIT {max(int(slots), 1)}"
         )
+        args = (*params, *skipped)
+        # Compiling takes longer than it saves.
+        previous = self.db.execute("SELECT current_setting('jit')")[0][0]
+        self.db.execute("SET LOCAL jit = off")
+        rows = self.db.execute(sql, args)
         # An error aborts the transaction, so only success gets here.
         self.db.execute("SELECT set_config('jit', ?, true)", (previous,))
         return [r[0] for r in rows], int(rows[0][1]) if rows else 0
