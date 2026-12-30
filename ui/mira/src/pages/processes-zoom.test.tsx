@@ -160,6 +160,8 @@ describe("grouping", () => {
       processesGraph({ ...DATA, tickets: [ticket("BK-9", "Sweep", { pr: { url, state: "open" } })] }).items.get("BK-9")!.prUrl
     expect(linked("https://example.com/pr/1")).toBe("https://example.com/pr/1")
     expect(linked("http://example.com/pr/1")).toBe("http://example.com/pr/1")
+    expect(linked("HTTPS://example.com/pr/1")).toBe("https://example.com/pr/1")
+    for (const url of ["https:example.com/pr/1", "https:///example.com/pr/1", "http:\\\\example.com"]) expect(linked(url)).toBeUndefined()
     for (const url of ["mailto:baker@example.com", "javascript:alert(1)", "/pr/1", "//example.com/pr/1", "example.com/pr/1", ""])
       expect(linked(url)).toBeUndefined()
   })
@@ -734,9 +736,10 @@ describe("the Processes view", () => {
     expect(trail().at(-1)).toBe("ProcessOther Jobs")
   })
 
-  it("zooms into the panel whose copy of a chip was picked", async () => {
+  /** BK-2 sits in two processes, so its roadmap chip is drawn in both. */
+  const twice = () => {
     const [map] = DATA.maps
-    const data = {
+    return {
       ...DATA,
       tickets: DATA.tickets.map((t) => (t.key === "BK-2" ? { ...t, jobs: ["bakery/j1", "bakery/j9"] } : t)),
       maps: [{
@@ -745,12 +748,35 @@ describe("the Processes view", () => {
         jobs: [...map!.jobs, { id: "bakery/j9", process: "p2", title: "Sell the loaves", decisions: 0, left_out: 0 }],
       }],
     }
+  }
+
+  it("zooms into the panel whose copy of a chip was picked", async () => {
+    const data = twice()
     await mount("/map?show=zoom", data)
     const copies = poseOf("r", data).chips.filter((c) => c.id === "m:plan/rye")
     expect(copies).toHaveLength(2)
     const second = copies[1]!
     click(second.x + 2, second.y + 2, { pointerType: "touch" })
     await press("+")
+    expect(trail().at(-1)).toBe(`Process${processesGraph(data).nodes.get(second.panel)!.title}`)
+  })
+
+  it("stays on the picked panel when new text widths move its chip", async () => {
+    let wide = 6
+    // A canvas that only measures, so a font that loads late can be acted out.
+    const context = new Proxy({}, {
+      get: (_, k) => (k === "measureText" ? (s: string) => ({ width: s.length * wide }) : () => {}),
+      set: () => true,
+    })
+    vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(context as CanvasRenderingContext2D)
+    const data = twice()
+    await mount("/map?show=zoom", data)
+    const second = makePose(processesGraph(data), "r", 960, canvasHeight(), false, (s) => s.length * wide).chips.filter((c) => c.id === "m:plan/rye")[1]!
+    click(second.x + 2, second.y + 2, { pointerType: "touch" })
+    wide = 3
+    await act(async () => { document.documentElement.classList.toggle("dark") })
+    await press("+")
+    document.documentElement.classList.remove("dark")
     expect(trail().at(-1)).toBe(`Process${processesGraph(data).nodes.get(second.panel)!.title}`)
   })
 
@@ -813,6 +839,20 @@ describe("the Processes view", () => {
     act(() => { fireEvent.wheel(screen.getByRole("application"), { deltaY: -160, clientX: 100, clientY: 40 }) })
     await wheel(-60)
     expect(trail()).toHaveLength(2)
+  })
+
+  it("takes one level from one long gesture under reduced motion", async () => {
+    await mount()
+    const wheel = () => act(() => { fireEvent.wheel(screen.getByRole("application"), { deltaY: -160, clientX: 100, clientY: 40 }) })
+    const pause = () => act(() => new Promise((done) => setTimeout(done, 200)))
+    wheel()
+    wheel()
+    wheel()
+    await pause()
+    expect(trail()).toHaveLength(2)
+    wheel()
+    await pause()
+    expect(trail()).toHaveLength(3)
   })
 
   it("settles a wheel that counts in lines where one that counts in pixels does", async () => {

@@ -332,10 +332,10 @@ export class ZoomController {
     if (!node) return null
     const P = this.pose(this.level)
     if (x === undefined && this.selected) {
-      // A chip or ticket can be drawn in several panels: take the one that was picked.
-      const spots = P.anchors.get(this.selected.id) ?? []
-      const own = this.selected.at
-      const at = (own && spots.find((p) => Math.hypot(p[0] - own[0], p[1] - own[1]) < 3)) ?? spots[0]
+      // A chip or ticket can be drawn in several panels: the pick names which, wherever a new layout put it.
+      const own = this.selected.hit?.chip?.panel ?? this.selected.hit?.box?.panel
+      if (node.children.length && own && P.by.has(own)) return own
+      const at = P.anchors.get(this.selected.id)?.[0]
       if (at) [x, y] = at
     }
     if (!node.children.length) {
@@ -466,6 +466,8 @@ export class ZoomController {
   private scrub(delta: number, x: number, y: number): boolean {
     if (reducedMotion()) {
       // No motion between levels: gather the gesture and step one whole level.
+      // One step a gesture: the rest of it is used up, and keeps it from settling.
+      if (this.took) return true
       if (delta > 0 ? this.wayIn(x, y) === null : this.level === 0) return false
       this.stepped += delta
       this.wheelAt = [x, y]

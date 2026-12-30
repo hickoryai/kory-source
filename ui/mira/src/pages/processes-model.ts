@@ -31,7 +31,8 @@ const emptyNote = (leftOut: number) => (leftOut ? "Only older finished tickets" 
 
 /** The address as a link may carry it: absolute HTTP or HTTPS, else none. */
 function webUrl(raw: string | undefined): string | undefined {
-  if (!raw) return
+  // The parser repairs "https:host" and "https:///host" into links, so the written form is read first.
+  if (!raw || !/^https?:\/\/[^/\\?#\s]/i.test(raw)) return
   try {
     const url = new URL(raw)
     return url.protocol === "http:" || url.protocol === "https:" ? url.href : undefined
