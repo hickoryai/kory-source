@@ -31,6 +31,14 @@ export interface ZoomView {
   height: number
 }
 
+/** What one input, the wheel or a touch pinch, has gathered toward a step under reduced motion. */
+interface Gesture {
+  stepped: number
+  took: boolean
+  at: Point
+}
+const gesture = (): Gesture => ({ stepped: 0, took: false, at: [0, 0] })
+
 const lerp = (a: number, b: number, u: number) => a + (b - a) * u
 const reducedMotion = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches
 /** Without a measured width (a hidden tab, a test) the canvas lays out at this. */
@@ -71,7 +79,6 @@ export class ZoomController {
   private down: { p: Point; id: number; moved: boolean } | null = null
   private pinch: { d: number; dir: number } | null = null
   private wheelTimer: ReturnType<typeof setTimeout> | undefined
-  private stepped = 0
   /** Where zooming out past the root goes, such as another page. */
   beyond: (() => void) | undefined
   /** How far the gesture under way has pulled out past the root. */
@@ -79,10 +86,8 @@ export class ZoomController {
   /** A wheel gesture under way, and whether it began at the root. */
   private burst: { rooted: boolean; timer: ReturnType<typeof setTimeout> } | null = null
   private pinchRooted = false
-  /** Under reduced motion: the wheel or the pinch under way has stepped, and where the gesture last was. */
-  private took = false
-  private pinchTook = false
-  private wheelAt: Point = [0, 0]
+  private wheeled = gesture()
+  private pinched = gesture()
   /** A tap on a quiet group's count of older work. */
   onOlder: (id: string) => void = () => {}
   /** The stage is taller than the window asks, to fit a level with many groups. */
@@ -124,12 +129,12 @@ export class ZoomController {
     this.selected = this.hover = null
     // What a gesture gathered on the old node set does not carry into the new one. A wheel
     // gesture keeps its marks, and the timers that end it.
-    this.stepped = 0
+    this.wheeled.stepped = this.pinched.stepped = 0
     this.past = 0
     // A touch pinch ends here, with its step and its fingers: one still down joins no later pinch.
     if (this.pinch) {
       this.pinch = null
-      this.pinchTook = false
+      this.pinched.took = false
       this.points.clear()
     }
     this.poses.clear()
@@ -270,8 +275,8 @@ export class ZoomController {
   /** A button, key or link takes over: a wheel that has not settled yet is dropped. */
   private halt() {
     clearTimeout(this.wheelTimer)
-    this.stepped = 0
-    this.took = this.pinchTook = false
+    this.wheeled = gesture()
+    this.pinched = gesture()
   }
 
   /** Ends a move under way, so the next one starts from where it was going. */
@@ -318,6 +323,11 @@ export class ZoomController {
 
   out() {
     this.halt()
+    this.stepOut()
+  }
+
+  /** One level out. A gesture comes here direct, so it leaves the other gesture as it is. */
+  private stepOut() {
     this.land()
     if (this.level === 0) return this.beyond?.()
     // Leaving an item's page keeps its pick, so the keys go on from there.
@@ -372,6 +382,10 @@ export class ZoomController {
 
   into(x?: number, y?: number) {
     this.halt()
+    this.stepIn(x, y)
+  }
+
+  private stepIn(x?: number, y?: number) {
     this.land()
     const id = this.wayIn(x, y)
     if (id) this.push(id)
@@ -488,19 +502,19 @@ export class ZoomController {
   }
 
   /** Zoom by part of a level. False when there is nowhere to go. */
-  private scrub(delta: number, x: number, y: number, mark: "took" | "pinchTook" = "took"): boolean {
+  private scrub(delta: number, x: number, y: number, by: Gesture): boolean {
     if (reducedMotion()) {
       // No motion between levels: gather the gesture and step one whole level.
       // One step a gesture: the rest of it is used up, and keeps it from settling.
-      if (this[mark]) return true
+      if (by.took) return true
       if (delta > 0 ? this.wayIn(x, y) === null : this.level === 0) return false
-      this.stepped += delta
-      this.wheelAt = [x, y]
-      if (Math.abs(this.stepped) >= 0.5) {
-        if (this.stepped > 0) this.into(x, y)
-        else this.out()
-        this.stepped = 0
-        this[mark] = true
+      by.stepped += delta
+      by.at = [x, y]
+      if (Math.abs(by.stepped) >= 0.5) {
+        if (by.stepped > 0) this.stepIn(x, y)
+        else this.stepOut()
+        by.stepped = 0
+        by.took = true
       }
       return true
     }
@@ -525,16 +539,15 @@ export class ZoomController {
     return true
   }
 
-  private settle(dir: number, mark: "took" | "pinchTook" = "took") {
-    const { stepped } = this
-    const took = this[mark]
-    this.stepped = 0
-    this[mark] = false
+  private settle(dir: number, by: Gesture) {
+    const { stepped, took, at } = by
+    by.stepped = 0
+    by.took = false
     if (reducedMotion()) {
       // A short gesture, such as one notch, still moves one level, as it does with motion.
       if (took || Math.abs(stepped) <= 0.12) return
-      if (stepped > 0) this.into(...this.wheelAt)
-      else this.out()
+      if (stepped > 0) this.stepIn(...at)
+      else this.stepOut()
       return
     }
     const L = Math.floor(this.depth + 1e-6)
@@ -595,10 +608,10 @@ export class ZoomController {
     }
     const [x, y] = this.spot(e)
     // Keep the page still while the canvas can zoom; otherwise it scrolls.
-    if (!this.scrub(d, x, y)) return
+    if (!this.scrub(d, x, y, this.wheeled)) return
     e.preventDefault()
     clearTimeout(this.wheelTimer)
-    this.wheelTimer = setTimeout(() => this.settle(Math.sign(d)), 130)
+    this.wheelTimer = setTimeout(() => this.settle(Math.sign(d), this.wheeled), 130)
   }
 
   pointerDown(e: PointerEvent) {
@@ -634,7 +647,7 @@ export class ZoomController {
       if (Math.abs(k) > 0.004) {
         this.pinch.dir = Math.sign(k)
         if (this.beyond && k < 0 && this.pinchRooted && this.atRoot) this.pull(k * 1.2)
-        else this.scrub(k * 1.2, (a![0] + b![0]) / 2, (a![1] + b![1]) / 2, "pinchTook")
+        else this.scrub(k * 1.2, (a![0] + b![0]) / 2, (a![1] + b![1]) / 2, this.pinched)
         this.pinch.d = d
       }
       return
@@ -648,7 +661,7 @@ export class ZoomController {
       if (this.points.size < 2) {
         const dir = this.pinch.dir
         this.pinch = null
-        this.settle(dir, "pinchTook")
+        this.settle(dir, this.pinched)
       }
       return
     }

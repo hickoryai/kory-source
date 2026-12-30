@@ -920,6 +920,32 @@ describe("the Processes view", () => {
     zoom.destroy()
   })
 
+  it("keeps a wheel's step past a pinch's own step and a new graph", () => {
+    const { zoom, seen, wheel, replace } = bare()
+    wheel(-160)
+    zoom.pointerDown(finger(1, 100))
+    zoom.pointerDown(finger(2, 200))
+    zoom.pointerMove(finger(2, 600))
+    expect(seen.path).toEqual(["r", "p:bakery/p1", "j:bakery/j1"])
+    replace()
+    wheel(-160)
+    expect(seen.path).toEqual(["r", "p:bakery/p1", "j:bakery/j1"])
+    zoom.destroy()
+  })
+
+  it("leaves what the wheel gathered to the wheel when a still pinch lifts", async () => {
+    const { zoom, seen, wheel } = bare()
+    zoom.pointerDown(finger(1, 100))
+    zoom.pointerDown(finger(2, 200))
+    // Short of a step until the wheel settles.
+    wheel(-100)
+    zoom.pointerUp(finger(2, 200))
+    expect(seen.path).toEqual(["r"])
+    await new Promise((done) => setTimeout(done, 200))
+    expect(seen.path).toEqual(["r", "p:bakery/p1"])
+    zoom.destroy()
+  })
+
   it("starts no pinch with a finger held from before the new graph", () => {
     const { zoom, seen, replace } = bare()
     zoom.pointerDown(finger(1, 100))
