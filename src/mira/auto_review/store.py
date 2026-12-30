@@ -35,6 +35,7 @@ from mira.auto_review import queue_metrics
 from mira.auto_review.diagnostics import validated_failure_reason
 from mira.auto_review.queue_metrics import QueueSnapshot
 from mira.auto_review.reviewer_routing import prompt_models, router_line_cut
+from mira.core.repository_control import RepositoryKey
 from mira.dashboard.db import AppDatabase
 from mira.db.write_log import write_transaction
 from mira.tracing import datadog
@@ -994,28 +995,34 @@ class AutoReviewStore:
             )
             return [StatusFinding(*row) for row in cur.fetchall()]
 
-    def _wait_slot(self) -> str:
-        if self._db._backend == "sqlite":
-            return "CAST(started_at / 900 AS INTEGER)"
-        return "FLOOR(started_at / 900)"
-
-    def wait_samples(self, since: float, until: float) -> list[tuple[str, str, str, int, float]]:
-        """Return repo, quarter-hour start time and wait seconds of each started round."""
+    def wait_samples(
+        self, since: float, until: float, excluded: Collection[RepositoryKey] = ()
+    ) -> list[tuple[float, float]]:
+        """Return start time and wait seconds of each started round outside ``excluded``."""
+        skip = ""
+        if excluded:
+            # SQLite reads a list of rows only as VALUES. Keys are lower case already.
+            values = "VALUES " if self._db._backend == "sqlite" else ""
+            rows = ", ".join(["(?, ?, ?)"] * len(excluded))
+            skip = f" AND (LOWER(platform), LOWER(owner), LOWER(repo)) NOT IN ({values}{rows})"
+        names = [part for key in excluded for part in (key.platform, key.owner, key.repo)]
         with self._cursor() as cur:
             cur.execute(
-                f"SELECT platform, owner, repo, {self._wait_slot()}, {_WAIT_SECONDS} "
-                f"FROM {_REQUEST_HISTORY} AS history WHERE started_at >= ? AND started_at < ?",
-                (since, until),
+                f"SELECT started_at, {_WAIT_SECONDS} FROM {_REQUEST_HISTORY} AS history "
+                f"WHERE started_at >= ? AND started_at < ?{skip}",
+                (since, until, *names),
             )
             return [
-                (p, o, r, int(start) * 900, float(wait))
-                for p, o, r, start, wait in cur.fetchall()
-                if wait is not None
+                (float(start), float(wait)) for start, wait in cur.fetchall() if wait is not None
             ]
 
     def wait_slots(self, since: float, until: float) -> list[tuple[str, str, str, int, int, float]]:
         """Return quarter-hour start time, sample count and wait seconds per repo."""
-        slot = self._wait_slot()
+        slot = (
+            "CAST(started_at / 900 AS INTEGER)"
+            if self._db._backend == "sqlite"
+            else "FLOOR(started_at / 900)"
+        )
         with self._cursor() as cur:
             cur.execute(
                 f"SELECT platform, owner, repo, {slot}, COUNT({_WAIT_SECONDS}), "

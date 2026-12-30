@@ -4,7 +4,7 @@ supports repo + search filtering."""
 from __future__ import annotations
 
 import sqlite3
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 import pytest
@@ -15,6 +15,7 @@ from mira.dashboard import api
 from mira.dashboard.db import AppDatabase
 from mira.dashboard.routers import core
 from mira.index.store import IndexStore
+from tests.server_db import BACKENDS, fresh_database
 
 
 @pytest.fixture
@@ -539,3 +540,46 @@ def test_timing_p95_ranks_individual_times_across_repositories(patched_db):
     ]
     [week] = core.get_timeseries(period="week", **bounds)
     assert (week.p95_review_ms, week.p95_wait_ms) == (20_000, 20_000)
+
+
+def test_timing_p95_uses_the_exact_local_day(patched_db):
+    # Monrovia's day began at 00:44:30 UTC in 1970, inside a quarter hour.
+    midnight = 86400 + 44 * 60 + 30
+    queue = AutoReviewStore(patched_db)
+    patched_db.register_repo("acme", "web")
+    for number, at in ((1, midnight - 1), (2, midnight + 1)):
+        _round(queue, number, "posted", at - number * 10, at)
+        with closing(IndexStore.open("acme", "web")) as store:
+            store.record_review(
+                number, "Example", "", 0, 0, 0, duration_ms=number * 1000, created_at=at
+            )
+    points = core.get_timeseries(
+        start=midnight - 86400, end=midnight + 86400, timezone="Africa/Monrovia"
+    )
+    assert [(p.date, p.p95_review_ms, p.p95_wait_ms) for p in points] == [
+        ("1970-01-01", 1000, 10_000),
+        ("1970-01-02", 2000, 20_000),
+    ]
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_wait_samples_skip_excluded_repositories_in_the_query(kind, tmp_path):
+    with nullcontext(str(tmp_path / "app.db")) if kind == "sqlite" else fresh_database(kind) as url:
+        db = AppDatabase(url=url, admin_password="admin")
+        assert db._backend == kind
+        try:
+            _check_wait_samples(AutoReviewStore(db))
+        finally:
+            if db._pg_conn is not None:
+                db._pg_conn.close()
+
+
+def _check_wait_samples(queue: AutoReviewStore) -> None:
+    for number in range(1, 6):
+        _round(queue, number, "posted", 100, 105, repo="Hidden")
+    # Same name on another platform, and a repository that was never registered.
+    _round(queue, 6, "posted", 100, 107, repo="Hidden", platform="gitlab")
+    _round(queue, 7, "posted", 100, 109, repo="unknown")
+    hidden = {RepositoryKey("github", "acme", "hidden"), RepositoryKey("github", "acme", "other")}
+    assert sorted(queue.wait_samples(0, 500, hidden)) == [(107, 7), (109, 9)]
+    assert len(queue.wait_samples(0, 500)) == 7

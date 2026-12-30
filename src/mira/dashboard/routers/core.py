@@ -203,10 +203,8 @@ def _metrics(window: Dates, period: str, fill: bool = True):
             )
         waits: dict[str, list[float]] = {}
         disabled = _api._app_db.disabled_repository_keys()
-        samples = AutoReviewStore(_api._app_db).wait_samples(window.start, window.end)
-        for platform, owner, repo, timestamp, seconds in samples:
-            if RepositoryKey(platform, owner, repo) in disabled:
-                continue
+        queue = AutoReviewStore(_api._app_db)
+        for timestamp, seconds in queue.wait_samples(window.start, window.end, disabled):
             last_sample = max(last_sample, timestamp)
             waits.setdefault(bucket(window.day(timestamp), period), []).append(seconds * 1000)
         for key, times in waits.items():

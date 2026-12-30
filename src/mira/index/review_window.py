@@ -57,13 +57,13 @@ class ReviewWindow:
         )
         return [ReviewSlot(int(slot) * 900, *map(int, values)) for slot, *values in rows]
 
-    def durations(self) -> list[tuple[int, int]]:
-        """Quarter-hour start time and duration in ms of each review."""
+    def durations(self) -> list[tuple[float, int]]:
+        """Exact time and duration in ms of each review."""
         rows = self.fetch(
-            f"SELECT {self.slot}, duration_ms FROM review_events e WHERE {self.where}",  # noqa: S608
+            f"SELECT e.created_at, duration_ms FROM review_events e WHERE {self.where}",  # noqa: S608
             self.params,
         )
-        return [(int(slot) * 900, int(duration)) for slot, duration in rows]
+        return [(float(created), int(duration)) for created, duration in rows]
 
     def categories(self) -> list[tuple[int, str, int]]:
         # Event categories are deduplicated. Count the actual comment rows separately
