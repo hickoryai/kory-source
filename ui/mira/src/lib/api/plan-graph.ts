@@ -86,11 +86,11 @@ export function usePlanGraph(window?: string) {
   const [failed, setFailed] = useState<{ window?: string; error: string } | null>(null)
   // Forget it for another window, so that coming back does not show it again.
   if (failed && failed.window !== window) setFailed(null)
-  const retrying = read.loading && failed?.window === window
+  const retrying = read.loading && failed !== null && failed.window === window
   const retry = () => {
     if (read.error === null) return
     setFailed({ window, error: read.error })
     setAttempt((n) => n + 1)
   }
-  return { ...read, error: retrying ? failed!.error : read.error, retrying, retry }
+  return { ...read, error: retrying ? failed.error : read.error, retrying, retry }
 }

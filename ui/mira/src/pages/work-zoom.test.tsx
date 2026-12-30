@@ -1,10 +1,10 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, renderHook, screen, within } from "@testing-library/react"
 import { MemoryRouter, useLocation, useNavigate } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { makePose } from "@/components/plan-zoom/layout"
 import { itemPath } from "@/components/plan-zoom/model"
-import { planGraphApi, type PlanGraph, type PlanTicket } from "@/lib/api/plan-graph"
+import { planGraphApi, usePlanGraph, type PlanGraph, type PlanTicket } from "@/lib/api/plan-graph"
 import { processMapApi } from "@/lib/api/process-map"
 import { registryApi, type WorkView } from "@/lib/api/registry"
 
@@ -123,6 +123,14 @@ afterEach(() => {
 })
 
 describe("the Work page", () => {
+  it("reads the default window when none is named, with no retry under way", async () => {
+    vi.spyOn(planGraphApi, "graph").mockResolvedValue(DATA)
+    const { result } = renderHook(() => usePlanGraph())
+    expect([result.current.retrying, result.current.error]).toEqual([false, null])
+    await act(async () => {})
+    expect(result.current.data).toBe(DATA)
+  })
+
   it("opens on the list, and the switch keeps the zoom view in the address", async () => {
     vi.spyOn(processMapApi, "list").mockResolvedValue([])
     vi.spyOn(registryApi, "workCounts").mockResolvedValue({ by_status: {}, teams: [], owners: [], repos: [], to_place: 0 } as never)
