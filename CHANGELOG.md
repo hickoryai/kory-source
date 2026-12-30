@@ -25,6 +25,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   notes, except for rules on production data approval, access control or
   secrets, explicit prohibitions of the exact action, and checks the operator listed in
   `human_decision_checks`. See `docs/decision-checks-on.md`.
+- **One yes from a person settles a decision finding.** Before the review raises one, it
+  reads what people already said yes to for the pull request: words from its sessions'
+  chats, picks on question cards and recorded decisions. Typed words stay hidden; the
+  review reads their plain summary. A settled finding is not raised again, and an open one
+  keeps its id and stays open, while the text of its lines does not change. Another
+  change next to it or on the same line, a finding of another pull request and a retired decision do
+  not carry. See `docs/decision-checks-on.md`.
 - **One read for the planning graph.** `GET /api/registry/plan/graph` returns tickets,
   epics, map jobs, roadmap items and each ticket's decisions in one answer. A window
   (30, 90, 365 days or all; 90 by default) leaves old finished tickets out, and each

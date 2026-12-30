@@ -187,7 +187,9 @@ Input:
 
 The head is frozen.
 
-Read:
+Read [Review verdicts](references/review-verdicts.md) and gather confirmation evidence first.
+
+Then read:
 
 1. When `pr_number` is present, call `explain_pr_decisions` with `repo`, `pr_number`, and `expected_head_sha` set to the frozen head. When `pr_number` is absent, skip that call.
 2. Call `get_context` with `repo`, the paths, the symbols, and the concepts. Do not pass `work_id` or `ticket`. Do not cap the items.
@@ -219,8 +221,6 @@ Fields:
 - `screening` — on a `contradicted-without-approval` row, the answers to the [screening steps](references/review-verdicts.md#screening-steps). Without them the row blocks only while the decision checks are on, which is the default.
 - `chosen_by` — who chose this pull request's version: `kind` (`person` or `agent`), `person` and `date` and `url` for a person, `model` for the coding agent.
 - `closest_request` — on an extrapolation row, the closest thing a person asked for, with the same fields as `earlier`. Omit it when there is none.
-
-Read [Review verdicts](references/review-verdicts.md) before assigning verdicts or setting `decision_changes`.
 
 When the registry cannot be read, return `registry` `unreachable`, `rows` empty, and `summary` `Decisions were not checked.` Do not fill rows from memory.
 

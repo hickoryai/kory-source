@@ -1087,6 +1087,11 @@ person asked for. The exceptions are below.
   that is not real or not large does not print. One line says when a conflict was not screened. `core/attention.py` makes a finding whose
   point is a missing decision a note too. Prompts, rules and skills tell the agent to record
   its assumption and go on.
+- `src/mira/registry/review_confirmations.py` (new): what people already said yes to for a
+  pull request, which the review reads first.
+- `src/mira/registry/decision_carry.py` (new): a settled or open decision finding keeps its
+  state on a later version while the text of its lines does not change.
+  Test: `tests/test_one_yes_settles.py` (new).
 
 Tests: `tests/test_decision_checks_on.py`, `test_shared_text_checks_on.py` (the default),
 `test_conflict_screening.py`,
@@ -1177,8 +1182,8 @@ findings; `file_anchor` and `confidence` in the row schema),
 
 Upstream files touched, and why:
 
-- `src/mira/models.py`: `ReviewComment.decision_required`, `decision_id` and
-  `decision_key`.
+- `src/mira/models.py`: `ReviewComment.decision_required`, `decision_id`,
+  `decision_key` and `decision_basis`.
 - `src/mira/llm/tool_schemas.py`, `src/mira/llm/prompts/templates/review.jinja2`,
   `security_review.jinja2`, `repository_checks.jinja2`: the reviewer marks a
   finding `decision_required`; HUMAN ATTENTION is information only.

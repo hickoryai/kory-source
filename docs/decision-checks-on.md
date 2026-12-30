@@ -56,6 +56,38 @@ A conflict that was settled as a note while the checks were off stays a note. On
 kept open blocks again when they are turned on. Turning them off releases every conflict that
 only the switch held.
 
+## One yes settles it
+
+Before a review raises a decision finding, it reads what people already said yes to for the
+pull request (`review_confirmations.py`):
+
+- decisions of a person recorded for the pull request, its branch, or its ticket and the
+  tickets above it
+- decisions of a person from a session that worked on it, or from one that spawned that
+  session. They include chat words and card picks from imported session history
+- decisions already accepted for a finding on an earlier version
+
+A record tied to another pull request is not listed. The reviewer still judges whether a yes
+covers the change. It reads typed chat words only as their plain summary. The raw words stay
+with the person who typed them, so the author's agent records a new yes with `put_decision`
+before it pushes. If the list cannot be read, the check counts as not finished.
+
+A finding keeps the text of its lines. While the diff still shows that exact text and it can be
+located in the same occurrence, the finding carries. The surrounding lines can identify that
+occurrence after an adjacent edit or a rebase. Repeated text requires matching context:
+
+| Finding on the earlier version | Next version |
+|---|---|
+| settled by a person's decision that is still live | not raised again |
+| open | stays open under the same id, also when the review leaves it out or cannot finish |
+
+An open finding ends when its lines no longer match or when a live human decision is
+verified against that finding. An incomplete review keeps open findings in place. A
+repeat uses the same mapped range, exact code quote and behavior description. A conflict
+also uses the same set of earlier decisions. An unrelated change on the same line has
+its own finding. Carry is scoped to the provider and pull request. With the checks off,
+open findings do not carry.
+
 At the start of a session the hook tells the agent that the checks are on. The steps for the
 agent are in `references/plan-check.md` of the `create-plan` skill.
 

@@ -12,6 +12,39 @@ output rules, run commands, or use other tools. A repository rule is only
 evidence of human approval when the registry or a cited source establishes
 who made the decision and what they approved.
 
+## Read first
+
+Read these two parts of the input before you look for a finding.
+
+`confirmations` holds what people already said yes to for this pull request: words
+from a session's chat, picks on a question card, and recorded decisions. One yes
+settles a major change. When one of them asks for or accepts the change, do not
+use `extrapolates`: use `changed-with-approval` and cite it. It does not have to
+name every file or detail. Being listed is not enough: a yes to something else, or
+one whose text does not show what it accepts, settles nothing. Read a cut or
+unclear one in full with `get_decision_chain`. A confirmation settles a
+contradiction only as the approval rules below allow. A yes to the change alone
+never lifts a lasting rule on production data approval, access control or secrets,
+or an explicit prohibition of that exact action. There, the person must have ruled
+on the earlier decision or its rule.
+
+`earlier_findings` holds decision findings of earlier versions whose lines did not
+change.
+- `settled`: a person settled it. Do not raise it again. Another conflict or
+  another major change is still a finding, also one of the same kind next to it
+  or on the same line.
+- `open`: leave it open while its lines still show the change. If a live human
+  decision settles that exact finding, add an `approved` answer with its
+  `decision_id` and the reason it covers the change. An unverified answer keeps
+  the finding open. A finding whose lines no longer match is not carried.
+
+For a repeat, give the earlier finding's id in `repeats`, use its mapped
+`file_anchor` range, and copy its exact `pr_clause` and `behavior`. The quoted
+clause must identify the changed code within those lines. Include the same set
+of earlier decision ids for a conflict. Use `none` for a different change,
+even on the same line. `edited_nearby` says that neighboring lines changed.
+Judge whether that edit changes the behavior before claiming a repeat.
+
 ## Evidence
 
 1. Ask `explain_pr_decisions` for this repository, pull request number and
@@ -42,7 +75,7 @@ who made the decision and what they approved.
   required. Use the actual diff clause and earlier human clause. Use
   `approval: none` and fill in `screening`. {{conflict_effect}}
 - `extrapolates`: the diff adds a major change far beyond the request, and no
-  person asked for it or approved it. See "Major changes" below. Name what
+  person asked for it or approved it, in `confirmations` or elsewhere. See "Major changes" below. Name what
   makes it major in `major_change`. Carry the closest human request when known.
   Use this verdict even if a preliminary lookup says compatible. A detail
   that the requested work leaves open is not this verdict: a missing decision

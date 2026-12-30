@@ -653,7 +653,11 @@ def test_a_full_pass_reads_each_pull_request_once_however_many_pushes_it_has(
     for name in ("status_rows", "status_findings"):
         read = getattr(store, name)
         monkeypatch.setattr(
-            store, name, lambda *args, _name=name, _read=read: reads.append(_name) or _read(*args)
+            store,
+            name,
+            lambda *args, _name=name, _read=read, **kwargs: (
+                reads.append(_name) or _read(*args, **kwargs)
+            ),
         )
 
     due = publisher._due(0.0, True)
