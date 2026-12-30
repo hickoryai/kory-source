@@ -9,13 +9,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - **An operator command marks older decisions Personal where they are one person's
-  preference.** `python -m mira.registry.scope_backfill` sorts shared decisions in a
-  preview that changes none, prints a report for the operator and one for each owner
-  with only their own decisions, applies exactly what an owner recorded their approval of,
-  and can undo it with the history kept (migration 056). Unclear decisions stay shared and
-  are listed. What a preview kept is dropped after it is applied, discarded or 30 days old.
-  It calls no model: the operator has its questions answered. Nothing runs it on its own.
-  See `docs/personal-scope-backfill.md`.
+  preference.** `python -m mira.registry.scope_backfill` sorts shared decisions in a preview
+  that changes none, prints a report for the operator and one for each owner with only their
+  own decisions, applies exactly what an owner recorded their approval of, and can undo it
+  from the history. Unclear decisions stay shared and are listed. Imported history stays
+  shared. It calls no model, stores nothing but that history, and nothing runs it on its
+  own. See `docs/personal-scope-backfill.md`.
 - **Plans and tickets are compared with other authors' decisions too.**
   `check_text_decisions` adds up to 8 shared decisions in areas that the person did not
   build. The finding names the author, and only the person's own answer confirms the

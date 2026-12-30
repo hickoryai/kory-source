@@ -3,76 +3,62 @@
 Dormant: no server, schedule or request handler imports this module. An approved
 import operator runs ``python -m mira.registry.scope_backfill``:
 
-* ``preview`` sorts every live shared decision and changes none. Fixed rules come
-  first: no single known owner, a tie to code, or an entangled decision ends the
-  question. The rest need an answer from ``--answers``. Only a clear preference is a
-  ``candidate``.
-* ``questions`` prints the public wording of the decisions that need one. The operator
+* ``preview`` sorts the live shared decisions that were recorded in the registry itself,
+  and changes none. Imported history stays as it is: everyone who may read it keeps it.
+  Fixed rules come first: no single known owner, a tie to code, or an entangled decision
+  ends the question. The rest need an answer from ``--answers``. Only a clear preference
+  is a ``candidate``. The preview is printed, for the operator to keep as a file.
+* ``questions`` prints the public wording of the decisions that need an answer. The operator
   has them answered. This module calls no model and sends nothing anywhere.
-* ``report --run R --owner P`` prints what one owner reads before anything changes: counts,
-  examples, the unclear decisions, and the digest that ``apply`` needs, all of their own
-  decisions alone. Without ``--owner`` it is the whole preview, for the operator only.
-* ``apply --preview-run R --confirm DIGEST --approval D`` makes one owner's candidates
-  Personal. ``D`` is that person's recorded go-ahead for exactly that digest. A decision
-  that changed since its preview is left alone.
-* ``undo --run A --approval D`` gives the decisions of one apply run their scope back,
-  with the same kind of go-ahead, except one that anybody changed since.
-* ``discard --run R`` drops what a preview kept.
+* ``report --preview F --owner P`` prints what one owner reads before anything changes:
+  counts, examples, the unclear decisions, and what to record to approve it, all of their
+  own decisions alone. Without ``--owner`` it is the whole preview, for the operator only.
+* ``apply --preview F --approval D`` makes one owner's candidates Personal. ``D`` is that
+  person's own decision, which approves exactly those. A decision that changed since its
+  preview is left alone.
+* ``undo --run R --approval D`` gives the decisions of one apply run their scope back, with
+  the same kind of go-ahead, except one that anybody changed since.
 
-A scope changes only through ``Registry.backfill_scope``, which checks the owner's
-approval itself, and shares the checks, the locks and the ``scope_changed`` history of the page's scope control. Nothing is
-deleted from a decision or its history. ``registry_scope_backfill`` keeps ids and codes,
-never wording: a preview's rows until it is applied, discarded or ``RETENTION_DAYS`` old,
-and after that only the receipts of decisions that changed, which ``undo`` needs.
-See ``docs/personal-scope-backfill.md``.
+A scope changes only through ``Registry.backfill_scope`` and ``undo_backfill_scope``. They
+check the owner's approval themselves, and share the checks, the locks and the
+``scope_changed`` history of the page's scope control. That history is all that ``undo``
+needs, and nothing else is stored. See ``docs/personal-scope-backfill.md``.
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import html
 import json
 import logging
 import re
 import sys
-import uuid
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Generator, Iterable, Iterator
+from contextlib import closing, contextmanager
+from functools import partial
 from typing import Any
 
 from mira.registry import wording
-from mira.registry.access import (
-    PERSONAL,
-    SHARED_SQL,
-    AccessContext,
-    CorpusPolicy,
-    is_personal,
-    require_import,
-)
+from mira.registry.access import SHARED_SQL, AccessContext, is_personal, require_import
 from mira.registry.conflicts import judge_statement
 from mira.registry.decision_backfill import authorize
-from mira.registry.imports import ImportRuns
 from mira.registry.model import LIVE_STATUSES, Actor, Forbidden, RegistryError
 from mira.registry.repository_scope import record_visible
-from mira.registry.run_lock import LOCK_MIN_TTL, RunLock
+from mira.registry.scope_approval import apply_text, digest, sha, undo_text
 from mira.tracing import datadog
 
 __all__ = ["ScopeBackfill"]
 
 logger = logging.getLogger(__name__)
 
-IMPORTER = SCOPE_SYSTEM = "scope_backfill"
-# Part of a run's scope: another prompt or rule set starts a new run.
-IMPORTER_VERSION = "1"
-ACTOR = Actor("agent", "scope-backfill", f"{IMPORTER}/{IMPORTER_VERSION}")
+# Part of a preview: one that other rules made is not read.
+VERSION = 1
+ACTOR = Actor("agent", "scope-backfill", f"scope_backfill/{VERSION}")
 PAGE_SIZE = 200
 MIN_CONFIDENCE = 0.9
 EXAMPLES = 10
-# How long a preview that nobody applied or discarded is kept after its last write.
-RETENTION_DAYS = 30
-# Decisions whose locks a report holds at once.
+# Decisions whose locks a report holds at once while it reads.
 _REPORT_CHUNK = 50
 # The parts of a report that name decisions.
 _LISTS = ("examples", "unclear")
@@ -80,9 +66,21 @@ _LISTS = ("examples", "unclear")
 CANDIDATE, PRODUCT, NO_OWNER, UNCLEAR = "candidate", "product", "no_known_owner", "unclear"
 APPLIED, SKIPPED, REFUSED, UNDONE = "applied", "skipped_changed", "refused", "undone"
 LABELS = ("personal_preference", "product_behavior", "unclear")
-_APPLY = "apply_"
-# The operator's corpus and what was recorded in the registry itself.
+# What is compared: the operator's corpus and what was recorded in the registry itself.
 _SCOPE = f"(corpus_id = ? OR (corpus_id = '' AND source_system = '')) AND {SHARED_SQL}"
+# What is sorted: only the latter.
+_SORTED = f"corpus_id = '' AND source_system = '' AND {SHARED_SQL}"
+_ROW = {
+    "decision_id": str,
+    "revision": int,
+    "words": str,
+    "shown": str,
+    "outcome": str,
+    "reason": str,
+    "owner": str,
+    "scope_before": str,
+    "confidence": float,
+}
 
 INSTRUCTIONS = """\
 You sort recorded decisions by who they are for. Each line after this one is a question.
@@ -153,19 +151,15 @@ def parse_answer(raw: str | dict) -> dict:
     return {"label": data["label"], "confidence": float(confidence)}  # type: ignore[arg-type]
 
 
-def _sha(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
-
-
 def _words(obj: dict) -> str:
     """A digest of the text a reader is shown. A new plain summary has no new revision."""
     fields = (*wording.WORDING_FIELDS, "plain_title", "plain_summary")
-    return _sha([obj[key] or "" for key in fields])
+    return sha([obj[key] or "" for key in fields])
 
 
 def _shown_words(shown: dict) -> str:
     """A digest of a public copy, as the classifier reads it. Who typed a text decides it too."""
-    return _sha(judge_statement(shown))
+    return sha(judge_statement(shown))
 
 
 def _plain(text: Any) -> str:
@@ -191,7 +185,8 @@ class _PublicTexts:
     """Which shared decisions say the same in public.
 
     Their stored words do not matter here: a match of hidden ones would tell the operator
-    about them. ``load`` reads the corpus once, and ``update`` only what was written since.
+    about them. ``load`` reads the corpus once. ``update`` reads what was written since,
+    and the corpus again only when plain wording was, which leaves ``updated_at`` alone.
     ``like`` can still name a decision that changed, so its caller looks at each again.
     """
 
@@ -199,19 +194,35 @@ class _PublicTexts:
     # A write is stamped before it commits, maybe by a server with another clock.
     _OVERLAP = 300.0
 
-    def __init__(self, registry: Any) -> None:
+    def __init__(self, registry: Any, corpus: str) -> None:
         self.registry = registry
-        self.corpus = ""
-        self._mark = 0.0
+        self.corpus = corpus
         self._seen: dict[str, tuple[tuple, str]] = {}
         self._ids: dict[str, set[str]] = {}
+        self.load()
 
-    def load(self, corpus: str) -> None:
-        self.corpus = corpus
+    def load(self) -> None:
+        self._plain = self._plain_mark()
         self._read(0.0)
 
     def update(self) -> None:
-        self._read(self._mark - self._OVERLAP)
+        if self._plain_mark() != self._plain:
+            self.load()
+        else:
+            self._read(self._mark - self._OVERLAP)
+
+    def _plain_mark(self) -> tuple:
+        """One row that is another one after any plain wording or classification is written.
+
+        Not only of shared decisions: a scope change alone must not look like a write.
+        """
+        ((*mark,),) = self.registry.db.execute(
+            "SELECT COUNT(*), SUM(LENGTH(plain_title)), SUM(LENGTH(plain_summary)), "
+            "SUM(CASE WHEN wording_source = '' THEN 1 ELSE 0 END), "
+            "SUM(CASE WHEN wording_source = 'hand_typed' THEN 1 ELSE 0 END) "
+            "FROM registry_decisions"
+        )
+        return tuple(mark)
 
     def _read(self, since: float) -> None:
         self._mark = self.registry.clock()
@@ -230,53 +241,29 @@ class _PublicTexts:
             for oid, copy in zip(found, shown, strict=True):
                 if oid in self._seen:
                     self._ids[self._seen[oid][1]].discard(oid)
-                text = _sha(_public_text(copy))
+                text = sha(_public_text(copy))
                 self._seen[oid] = now[oid], text
                 self._ids.setdefault(text, set()).add(oid)
 
     def like(self, text: str) -> set[str]:
-        return self._ids.get(_sha(text), set())
+        return self._ids.get(sha(text), set())
 
 
-def _sorting(obj: dict, shown: dict) -> tuple[str, int, str, str]:
-    """What one row is about: a decision in one wording and one public copy."""
-    return obj["id"], int(obj["decision_revision"]), _words(obj), _shown_words(shown)
-
-
-def _apply_run(preview_run: str) -> str:
-    """One apply run per preview run, so that a stopped one goes on under its own id."""
-    return _APPLY + preview_run
-
-
-def approval_title(confirm: str) -> str:
-    """What a person records, as a decision of their own, to approve one exact preview."""
-    return f"Approve scope backfill {confirm}"
-
-
-def undo_title(apply_run: str) -> str:
-    return f"Approve scope backfill undo {apply_run}"
-
-
-_COLS = (
-    "id",
-    "corpus_id",
-    "run_id",
-    "decision_id",
-    "revision",
-    "words",
-    "shown",
-    "outcome",
-    "reason",
-    "owner",
-    "scope_before",
-    "confidence",
-    "model",
-    "created_at",
-    "state",
-    "applied_revision",
-    "applied_at",
-    "undone_at",
-)
+def load_preview(raw: str) -> dict:
+    """What ``preview`` printed. The operator kept it, so only its form is trusted here:
+    ``apply`` tests every decision again, and the owner approved these exact rows."""
+    try:
+        preview = json.loads(raw)
+        rows = [{key: kind(row[key]) for key, kind in _ROW.items()} for row in preview["rows"]]
+        unanswered, corpus = int(preview["unanswered"]), str(preview["corpus_id"])
+        version = preview["version"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise RegistryError("this file is no scope backfill preview") from exc
+    if version != VERSION:
+        raise RegistryError("other rules made this preview: run a new one")
+    if len({row["decision_id"] for row in rows}) != len(rows):
+        raise RegistryError("this preview names a decision twice")
+    return {"version": version, "corpus_id": corpus, "unanswered": unanswered, "rows": rows}
 
 
 class ScopeBackfill:
@@ -286,86 +273,25 @@ class ScopeBackfill:
         *,
         access: AccessContext,
         classify: Classifier = _no_answer,
-        model: str = "",
         page_size: int = PAGE_SIZE,
     ):
         self.registry = registry
         self.db = registry.db
         self.access = access
-        self.runs = ImportRuns(registry)
         self._classify = classify
-        self.model = model
         self.page_size = page_size
-        self._texts = _PublicTexts(registry)
 
-    # ── what is kept, and for how long ────────────────────────────────
-
-    def _drop(self, run_id: str) -> int:
-        """Delete what a preview kept, except the receipts of changes that stand."""
-        return self.db.execute_rowcount(
-            "DELETE FROM registry_scope_backfill WHERE run_id = ? AND state <> ?",
-            (run_id, APPLIED),
-        )
-
-    def _drop_finished(self, run_id: str) -> None:
-        """Drop a preview once none of its candidates waits for its owner's go-ahead."""
-        with self.db.transaction():
-            if not self.db.execute(
-                "SELECT 1 FROM registry_scope_backfill "
-                "WHERE run_id = ? AND outcome = ? AND state = '' LIMIT 1",
-                (run_id, CANDIDATE),
-            ):
-                self._drop(run_id)
-
-    def _expired(self, corpus: str) -> list[str]:
-        return [
-            run_id
-            for (run_id,) in self.db.execute(
-                "SELECT r.run_id FROM registry_import_runs r "
-                "WHERE r.source_system = ? AND r.corpus_id = ? AND r.updated_at < ? AND EXISTS "
-                "(SELECT 1 FROM registry_scope_backfill b "
-                "WHERE b.run_id = r.run_id AND b.state <> ?)",
-                (SCOPE_SYSTEM, corpus, self.registry.clock() - RETENTION_DAYS * 86400, APPLIED),
-            )
-        ]
-
-    def _drop_expired(self, lock: RunLock) -> None:
-        """Drop the previews that nobody finished with. No preview can go on with one then."""
-        with lock.fenced():
-            for run_id in self._expired(lock.corpus):
-                self._drop(run_id)
-
-    def _tidy(self, corpus: str) -> None:
-        """``_drop_expired`` for a command that needs no lock itself."""
-        if not self._expired(corpus):
-            return
-        lock = self._lock(corpus)
-        try:
-            lock.claim()
-        except RegistryError:
-            return  # A preview is running, and did this when it started.
-        try:
-            self._drop_expired(lock)
-        finally:
-            lock.release()
-
-    def discard(self, run_id: str) -> dict:
-        """Drop a preview that will not be applied, or not by anybody else."""
-        run = self._preview_run(run_id)
-        lock = self._lock(run["corpus_id"])
-        lock.claim()  # Not while a preview writes: it could be this one.
-        try:
-            with lock.fenced():
-                return {"preview_run": run_id, "dropped": self._drop(run_id)}
-        finally:
-            lock.release()
+    def _operator(self) -> str:
+        """The operator's corpus, while the live policy still lists them."""
+        require_import(self.access)
+        return authorize(self.access)
 
     def _public(self, objs: list[dict]) -> list[dict]:
         return wording.public_records(self.db, objs)
 
     # ── fixed rules ───────────────────────────────────────────────────
 
-    def _settled(self, obj: dict) -> tuple[str, str, str]:
+    def _settled(self, obj: dict, texts: _PublicTexts) -> tuple[str, str, str]:
         """``(outcome, reason, owner)`` by the fixed rules; no outcome when they leave it open."""
         owners = self.registry.decision_owners(obj)
         if len(owners) != 1:
@@ -377,7 +303,7 @@ class ScopeBackfill:
             return PRODUCT, "pull_request", owner
         if obj["merge_commit"]:
             return PRODUCT, "merge_commit", owner
-        return *self._entangled(obj, owner), owner
+        return *self._entangled(obj, owner, texts), owner
 
     def _anchored(self, object_id: str) -> bool:
         return bool(
@@ -386,7 +312,7 @@ class ScopeBackfill:
             )
         )
 
-    def _entangled(self, obj: dict, owner: str) -> tuple[str, str]:
+    def _entangled(self, obj: dict, owner: str, texts: _PublicTexts) -> tuple[str, str]:
         """Why a decision cannot change alone: ``(unclear, reason)``, or two empty strings."""
         oid = obj["id"]
         links = self.registry.relationships(oid)
@@ -410,7 +336,7 @@ class ScopeBackfill:
         if self._scope_changes(oid):
             # Somebody chose this scope, or an apply run was undone.
             return UNCLEAR, "scope_already_corrected"
-        if self._said_by_another(obj, owner):
+        if self._said_by_another(obj, owner, texts):
             return UNCLEAR, "same_text_by_another"
         return "", ""
 
@@ -423,15 +349,14 @@ class ScopeBackfill:
             )
         )
 
-    def _said_by_another(self, obj: dict, owner: str) -> bool:
+    def _said_by_another(self, obj: dict, owner: str, texts: _PublicTexts) -> bool:
         """Whether another person's shared decision says the same in public."""
-        self._texts.update()
         text = _public_text(self._public([obj])[0])
         if not text:
             return False
         others = [
             other
-            for other in self.registry._get_many(self._texts.like(text) - {obj["id"]}).values()
+            for other in self.registry._get_many(texts.like(text) - {obj["id"]}).values()
             if not is_personal(other)
             and record_visible(other)
             and self.registry.decision_owners(other) != {owner}
@@ -440,44 +365,49 @@ class ScopeBackfill:
 
     # ── preview ───────────────────────────────────────────────────────
 
-    def _pages(self, corpus: str) -> Iterator[list[dict]]:
+    def _open(self) -> Generator[tuple[dict, dict, tuple[str, str, str]], None, None]:
+        """Each decision to sort, its public copy, and what the fixed rules say of it.
+
+        Its lock is held until the next one is asked for.
+        """
+        corpus = self._operator()
+        texts = _PublicTexts(self.registry, corpus)
         live = ", ".join("?" for _ in LIVE_STATUSES)
         last = ""
-        while rows := self.registry._select(
-            f"{_SCOPE} AND status IN ({live}) AND id > ? ORDER BY id LIMIT ?",
-            (corpus, *LIVE_STATUSES, last, self.page_size),
-        ):
-            last = rows[-1]["id"]
-            yield [row for row in rows if record_visible(row)]
-
-    def _sorted(self, run: dict, rows: list[dict]) -> set[tuple[str, int, str, str]]:
-        """What this run, or a finished one like it, sorted with these words.
-
-        A run of another corpus is not readable here, and another model or rule set may
-        answer differently.
-        """
-        if not rows:
-            return set()
-        marks = ", ".join("?" for _ in rows)
-        same = ("corpus_id", "extractor_model", "importer_version")
-        return {
-            (decision_id, int(revision), words, shown)
-            for decision_id, revision, words, shown in self.db.execute(
-                "SELECT b.decision_id, b.revision, b.words, b.shown "
-                "FROM registry_scope_backfill b "
-                "JOIN registry_import_runs r ON r.run_id = b.run_id "
-                "WHERE (b.run_id = ? OR (r.status = 'complete' AND "
-                f"{' AND '.join(f'r.{key} = ?' for key in same)})) AND b.decision_id IN ({marks})",
-                (run["run_id"], *(run[key] for key in same), *(row["id"] for row in rows)),
+        while ids := [
+            row[0]
+            for row in self.db.execute(
+                f"SELECT id FROM registry_decisions WHERE {_SORTED} AND status IN ({live}) "
+                "AND id > ? ORDER BY id LIMIT ?",
+                (*LIVE_STATUSES, last, self.page_size),
             )
-        }
+        ]:
+            last = ids[-1]
+            self._operator()
+            texts.update()
+            for object_id in ids:
+                with self.registry._object_lock(object_id):
+                    obj = self.registry.get(object_id)
+                    if self._sortable(obj):
+                        yield obj, self._public([obj])[0], self._settled(obj, texts)
 
-    def _ask(self, shown: dict, classify: Classifier) -> tuple[str, str, float]:
+    @staticmethod
+    def _sortable(obj: dict) -> bool:
+        """Live, shared, and recorded here: imported history stays readable for everyone."""
+        return (
+            obj["status"] in LIVE_STATUSES
+            and not is_personal(obj)
+            and not obj["corpus_id"]
+            and not obj["source_system"]
+            and record_visible(obj)
+        )
+
+    def _ask(self, shown: dict) -> tuple[str, str, float]:
         """``(outcome, reason, confidence)`` from the public wording alone."""
         if not _says(shown, "title", "summary", "body"):
             return UNCLEAR, "no_public_wording", 0.0
         try:
-            answer = parse_answer(classify(shown))
+            answer = parse_answer(self._classify(shown))
         except UnreadableAnswer:
             return UNCLEAR, "unreadable_answer", 0.0
         label, confidence = answer["label"], answer["confidence"]
@@ -489,247 +419,96 @@ class ScopeBackfill:
             return UNCLEAR, "low_confidence", confidence
         return CANDIDATE, "clear_preference", confidence
 
-    def _scope(self, policy: CorpusPolicy) -> dict:
-        return {
-            "importer_version": IMPORTER_VERSION,
-            "manifest_sha256": policy.manifest_sha256,
-            "operator": self.access.principal,
-            "model": self.model,
-        }
-
     def questions(self, emit: Callable[[dict], None]) -> int:
-        """Hand each decision that the fixed rules leave open to ``emit``. Returns how many.
+        """Hand each decision that still needs an answer to ``emit``. Returns how many.
 
         Only public wording, and each while its lock is held, so none of them can become
-        Personal before it is out. Nothing is stored, and no model is called.
+        Personal before it is out.
         """
-        corpus = authorize(self.access)
-        policy = require_import(self.access)
-        open_runs = self.db.execute(
-            "SELECT run_id FROM registry_import_runs WHERE source_system = ? AND corpus_id = ? "
-            "AND scope_sha256 = ? AND status IN ('running', 'incomplete') "
-            "ORDER BY started_at DESC LIMIT 1",
-            (SCOPE_SYSTEM, corpus, _sha(self._scope(policy))),
-        )
-        run = {
-            "run_id": open_runs[0][0] if open_runs else "",
-            "corpus_id": corpus,
-            "extractor_model": self.model,
-            "importer_version": IMPORTER_VERSION,
-        }
         count = 0
-        for page in self._pages(corpus):
-            self._texts.load(corpus)
-            done = self._sorted(run, page)
-            for read in page:
-                authorize(self.access)
-                with self.registry._object_lock(read["id"]):
-                    obj, shown = self._now(read["id"])
-                    if obj is None or _sorting(obj, shown) in done or self._settled(obj)[0]:
-                        continue
-                    if _says(shown, "title", "summary", "body"):
-                        emit(
-                            {
-                                "decision_id": obj["id"],
-                                "shown": _shown_words(shown),
-                                "text": judge_statement(shown),
-                            }
-                        )
-                        count += 1
+        with closing(self._open()) as found:
+            for obj, shown, (outcome, _, _) in found:
+                if outcome:
+                    continue
+                try:
+                    self._ask(shown)
+                except Unanswered:
+                    text, words = judge_statement(shown), _shown_words(shown)
+                    emit({"decision_id": obj["id"], "shown": words, "text": text})
+                    count += 1
         return count
 
-    def _now(self, object_id: str) -> tuple[dict | None, dict]:
-        """A decision and its public copy as they are now, or None when it is not to sort."""
-        obj = self.registry.get(object_id)
-        if obj["status"] not in LIVE_STATUSES or is_personal(obj) or not record_visible(obj):
-            return None, {}
-        return obj, self._public([obj])[0]
-
     def preview(self) -> dict:
-        """Sort what no finished preview sorted yet. Changes no decision."""
-        corpus = authorize(self.access)
-        policy = require_import(self.access)
-        lock = self._lock(corpus)
-        lock.claim()
-        try:
-            self._drop_expired(lock)
-            return self._preview(policy, lock)
-        finally:
-            lock.release()
-
-    def _lock(self, corpus: str) -> RunLock:
-        """One preview of a corpus writes, so a finished one never changes.
-
-        Each decision renews it, so another preview can only take over from one that is gone.
-        """
-        return RunLock(
-            self.registry,
-            SCOPE_SYSTEM,
-            corpus,
-            LOCK_MIN_TTL,
-            held=lambda: RegistryError("another preview of this corpus is running"),
-        )
-
-    def _preview(self, policy: CorpusPolicy, lock: RunLock) -> dict:
-        # Fenced, so that a preview that lost its lock cannot reopen a run that the next one
-        # finished.
-        with lock.fenced():
-            run = self.runs.start(
-                self.access,
-                source_system=SCOPE_SYSTEM,
-                stream=f"{SCOPE_SYSTEM}:{policy.corpus_id}",
-                importer=IMPORTER,
-                importer_version=IMPORTER_VERSION,
-                scope=self._scope(policy),
-                extractor=IMPORTER,
-                extractor_version=IMPORTER_VERSION,
-                extractor_model=self.model,
-            )
-        errors: list[str] = []
-        try:
-            unanswered = self._sort_all(run, policy.corpus_id, errors, lock)
-        except Exception as exc:
-            self._finish(run, lock, [*errors, type(exc).__name__])
-            raise
-        if unanswered:
-            errors.append(f"{unanswered} decisions have no answer yet: see questions")
-        final = self._finish(run, lock, errors)
-        return {
-            "preview_run": final["run_id"],
-            "status": final["status"],
-            "counts": final["coverage"],
-            "errors": errors,
-        }
-
-    def _finish(self, run: dict, lock: RunLock, errors: list[str]) -> dict:
-        """Close the run, unless another preview took it over: then it is that one's."""
-        with lock.fenced():
-            return self.runs.finish(run, complete=not errors, errors=errors)
-
-    def _sort_all(self, run: dict, corpus: str, errors: list[str], lock: RunLock) -> int:
-        """Sort every decision that is not sorted yet. Returns how many have no answer."""
+        """Sort every decision of ``_open``. Changes and stores nothing."""
+        rows: list[dict] = []
         unanswered = 0
-        for page in self._pages(corpus):
-            done = self._sorted(run, page)
-            self._texts.load(corpus)
-            for read in page:
-                authorize(self.access)
-                lock.renew()
-                # As it is now, not as the page read it.
-                obj, shown = self._now(read["id"])
-                if obj is None or _sorting(obj, shown) in done:
-                    continue
-                outcome, reason, owner = self._settled(obj)
+        with closing(self._open()) as found:
+            for obj, shown, (outcome, reason, owner) in found:
                 confidence = 0.0
                 if not outcome:
                     try:
-                        outcome, reason, confidence = self._ask(shown, self._classify)
+                        outcome, reason, confidence = self._ask(shown)
                     except Unanswered:
                         unanswered += 1
                         continue
-                row = {
-                    "corpus_id": corpus,
-                    "run_id": run["run_id"],
-                    "decision_id": obj["id"],
-                    "revision": int(obj["decision_revision"]),
-                    "words": _words(obj),
-                    "shown": _shown_words(shown),
-                    "outcome": outcome,
-                    "reason": reason,
-                    "owner": owner,
-                    "scope_before": obj["scope"],
-                    "confidence": confidence,
-                    "model": self.model if confidence else "",
-                }
-                with lock.fenced(), self.runs.page(run, self.access) as counts:
-                    if not self._unchanged(row, self.registry.get(obj["id"])):
-                        # It changed meanwhile. The next run sorts it.
-                        errors.append(f"{obj['id']}: changed meanwhile")
-                        continue
-                    self._record(row)
-                    counts[outcome] += 1
-        return unanswered
+                rows.append(
+                    {
+                        "decision_id": obj["id"],
+                        "revision": int(obj["decision_revision"]),
+                        "words": _words(obj),
+                        "shown": _shown_words(shown),
+                        "outcome": outcome,
+                        "reason": reason,
+                        "owner": owner,
+                        "scope_before": obj["scope"],
+                        "confidence": confidence,
+                    }
+                )
+        return {
+            "version": VERSION,
+            "corpus_id": self._operator(),
+            "unanswered": unanswered,
+            "rows": rows,
+        }
 
-    def _record(self, row: dict) -> None:
-        values = {"id": "sb_" + uuid.uuid4().hex, **row, "created_at": self.registry.clock()}
-        self.db.execute(
-            f"INSERT INTO registry_scope_backfill ({', '.join(values)}) "
-            f"VALUES ({', '.join('?' for _ in values)}) "
-            "ON CONFLICT (run_id, decision_id, revision, words, shown) DO NOTHING",
-            tuple(values.values()),
-        )
-
-    # ── what a run holds ──────────────────────────────────────────────
-
-    def _preview_run(self, run_id: str) -> dict:
-        """The preview run ``run_id`` of the operator's own corpus."""
-        corpus = authorize(self.access)
-        run = self.runs.get(run_id)
-        if run["source_system"] != SCOPE_SYSTEM or run["corpus_id"] != corpus:
-            raise RegistryError(f"{run_id} is no scope backfill preview")
-        self._tidy(corpus)
-        return run
-
-    def _rows(self, run_id: str, outcome: str = "") -> list[dict]:
-        where = " AND outcome = ?" if outcome else ""
-        found = self.db.execute(
-            f"SELECT {', '.join(_COLS)} FROM registry_scope_backfill "
-            f"WHERE run_id = ?{where} ORDER BY decision_id, created_at, id",
-            (run_id, *([outcome] if outcome else [])),
-        )
-        return [dict(zip(_COLS, row, strict=True)) for row in found]
-
-    @staticmethod
-    def digest(candidates: list[dict]) -> str:
-        """Names one exact set of changes. It stays the same after they are applied."""
-        keys = ("decision_id", "revision", "words", "shown", "owner", "scope_before")
-        return _sha(sorted([str(row[key]) for key in keys] for row in candidates))
+    def _own(self, preview: dict) -> list[dict]:
+        if preview["corpus_id"] != self._operator():
+            raise RegistryError("this preview is of another corpus")
+        return preview["rows"]
 
     # ── report ────────────────────────────────────────────────────────
 
-    def report(self, run_id: str, owner: str | None = None) -> dict:
-        with self.reporting(run_id, owner) as report:
+    def report(self, preview: dict, owner: str | None = None) -> dict:
+        with self.reporting(preview, owner) as report:
             return report
 
     @contextmanager
-    def reporting(self, run_id: str, owner: str | None = None) -> Iterator[dict]:
-        """What one run holds. A decision that is no longer shared is not in it at all.
+    def reporting(self, preview: dict, owner: str | None = None) -> Iterator[dict]:
+        """What one preview holds. A decision that is no longer shared is not in it at all.
 
-        With ``owner``, it holds that person's decisions alone, and the digest of what they
-        can approve: this is the one to send them. Without, it is the whole corpus, for the
-        operator only, and it has nothing to approve.
+        With ``owner``, it holds that person's decisions alone, and what they record to
+        approve them: this is the one to send them. Without, it is the whole preview, for
+        the operator only, and it has nothing to approve.
 
         Print it inside: the locks of every decision it names are held until then, so none
         of them can become Personal before it is out.
         """
-        run = self._preview_run(run_id)
         who = wording.identity(owner)
         if owner is not None and not who:
-            # Never the whole corpus for a name that was left out by mistake.
+            # Never the whole preview for a name that was left out by mistake.
             raise RegistryError("--owner names nobody")
+        rows = [row for row in self._own(preview) if not who or row["owner"] == who]
         while True:
-            rows = [row for row in self._rows(run_id) if not who or row["owner"] == who]
-            report, gone = self._report(run, rows, who)
+            report = self._report(preview, rows, who)
             named = {item["decision_id"] for key in _LISTS for item in report[key]}
             with self.registry._object_locks(named):
                 again = self._still_shared([row for row in rows if row["decision_id"] in named])
                 if named == {row["decision_id"] for row, text in again if text}:
-                    if who:
-                        # What the digest leaves out can no longer be applied by it.
-                        self._withdraw(gone)
                     yield report
                     return
             # One of them changed while the others were read.
 
-    def _withdraw(self, rows: list[dict]) -> None:
-        for row in rows:
-            self.db.execute(
-                "DELETE FROM registry_scope_backfill WHERE id = ? AND state = ''", (row["id"],)
-            )
-
-    def _report(self, run: dict, rows: list[dict], owner: str) -> tuple[dict, list[dict]]:
-        """The report, and the candidates that wait but changed since they were sorted."""
-        run_id = run["run_id"]
+    def _report(self, preview: dict, rows: list[dict], owner: str) -> dict:
         shared = list(self._still_shared(rows))
         kept = [(row, text) for row, text in shared if text]
         candidates = sorted(
@@ -740,29 +519,20 @@ class ScopeBackfill:
         examples = (
             candidates if len(candidates) <= EXAMPLES else [*candidates[:half], *candidates[-half:]]
         )
-        still = {row["id"] for row, _ in kept}
-        mine = [row for row in rows if row["outcome"] == CANDIDATE]
-        waiting = [row for row in mine if not row["state"] and row["id"] in still]
-        gone = [row for row in mine if not row["state"] and row["id"] not in still]
-        # With what this digest changed already, so that a stopped apply can go on with it.
-        bound = [row for row in mine if row["state"] or row["id"] in still]
-        ready = owner and run["status"] == "complete" and waiting
-        confirm = self.digest(bound) if ready else None
-        report = {
-            "preview_run": run_id,
-            "status": run["status"],
+        bound = [row for row in rows if row["outcome"] == CANDIDATE]
+        # Only for exactly what this report counts, so not once one of them changed.
+        ready = owner and bound and len(bound) == len(candidates) and not preview["unanswered"]
+        return {
             "for_owner": owner,
+            "unanswered": 0 if owner else preview["unanswered"],
             "outcomes": dict(Counter(row["outcome"] for row, _ in kept)),
             "reasons": dict(Counter(f"{row['outcome']}/{row['reason']}" for row, _ in kept)),
             "candidates_by_owner": dict(Counter(row["owner"] for row, _ in candidates)),
             "changed_since_preview": len(shared) - len(kept),
             "examples": self._shown(examples, summary=True),
             "unclear": self._shown([p for p in kept if p[0]["outcome"] == UNCLEAR]),
-            # Only in an owner's report: not when the preview is unfinished, or nothing waits.
-            "confirm": confirm,
-            "approval_title": approval_title(confirm) if confirm else None,
+            "approve_with": apply_text(digest(bound)) if ready else None,
         }
-        return report, gone
 
     def _still_shared(self, rows: list[dict]) -> Iterator[tuple[dict, dict | None]]:
         """Each row whose decision is shared, with its public copy, or None if it changed.
@@ -816,164 +586,123 @@ class ScopeBackfill:
 
     # ── apply and undo ────────────────────────────────────────────────
 
-    def _complete(self, run_id: str) -> dict:
-        run = self._preview_run(run_id)
-        if run["status"] != "complete":
-            raise RegistryError(f"{run_id} is {run['status']}: finish the preview first")
-        return run
+    def _approved(self, rows: list[dict], approval: str) -> list[dict]:
+        """The candidates of the one person whose decision ``approval`` approves them."""
+        for owner in sorted({row["owner"] for row in rows if row["outcome"] == CANDIDATE}):
+            own = [r for r in rows if r["outcome"] == CANDIDATE and r["owner"] == owner]
+            if self.registry.approves(approval, apply_text(digest(own)), owner):
+                return own
+        raise Forbidden("nobody recorded this preview's approval of their own decisions")
 
-    def apply(self, run_id: str, confirm: str, approval: str) -> dict:
+    def apply(self, preview: dict, approval: str) -> dict:
         """Make the candidates of the person who approved them Personal, each if unchanged."""
-        run = self._complete(run_id)
-        says = approval_title(confirm)
-        owner = self.registry.approver(approval, says)
-        every = self._rows(run_id, CANDIDATE)
-        candidates = [row for row in every if row["owner"] == owner]
-        out = {"apply_run": _apply_run(run_id), "preview_run": run_id}
-        if all(row["state"] for row in every):
-            # Nobody's waits, and a dropped preview has only its receipts: no digest to match.
-            return {**out, "counts": {"already_done": len(candidates)} if candidates else {}}
-        if not candidates or confirm != self.digest(candidates):
-            raise RegistryError("--confirm is not the digest of this person's report")
+        rows = self._own(preview)
+        if preview["unanswered"]:
+            raise RegistryError("finish the preview first: some decisions have no answer")
+        candidates = self._approved(rows, approval)
+        run = digest(candidates)
+        done = {labels["object_id"] for labels in self.registry.scope_backfill_events(run)}
+        texts = _PublicTexts(self.registry, preview["corpus_id"])
         counts: Counter[str] = Counter()
-        self._texts.load(run["corpus_id"])
         for row in candidates:
-            if row["state"]:
+            if row["decision_id"] in done:
                 counts["already_done"] += 1
                 continue
-            authorize(self.access)
-            self.registry.approver(approval, says)  # They may have taken it back.
-            counts[self._apply_one(row, out["apply_run"], approval, says)] += 1
-        self._drop_finished(run_id)
-        return {**out, "counts": dict(counts)}
+            self._operator()
+            counts[self._apply_one(row, candidates, approval, texts)] += 1
+        return {"run": run, "undo_with": undo_text(run), "counts": dict(counts)}
 
-    def _apply_one(self, row: dict, apply_run: str, approval: str, says: str) -> str:
+    def _apply_one(
+        self, row: dict, candidates: list[dict], approval: str, texts: _PublicTexts
+    ) -> str:
         def still(obj: dict) -> bool:
+            texts.update()
             # The rules too: code or a conflict can be linked with no new revision.
-            fresh = self._unchanged(row, obj) and record_visible(obj)
-            return fresh and self._settled(obj) == ("", "", row["owner"])
+            fresh = self._sortable(obj) and self._unchanged(row, obj)
+            return fresh and self._settled(obj, texts) == ("", "", row["owner"])
 
-        def record(saved: dict) -> None:
-            self._claim(
-                row,
-                "",
-                APPLIED,
-                applied_revision=int(saved["decision_revision"]),
-                applied_at=self.registry.clock(),
-            )
+        return self._change(
+            lambda: self.registry.backfill_scope(
+                row["decision_id"], candidates, approval, ACTOR, still=still
+            ),
+            row["decision_id"],
+            APPLIED,
+        )
 
+    @staticmethod
+    def _change(change: Callable[[], bool], object_id: str, done: str) -> str:
         try:
-            changed = self.registry.backfill_scope(
-                row["decision_id"],
-                PERSONAL,
-                ACTOR,
-                still=still,
-                approval=approval,
-                says=says,
-                labels={"backfill_run": apply_run},
-                record=record,
-            )
+            return done if change() else SKIPPED
         except Forbidden:
             raise  # The approval was taken back: nothing is wrong with this decision.
         except RegistryError as exc:
-            logger.warning("scope of %s not changed: %s", row["decision_id"], type(exc).__name__)
-            return self._give_up(row, REFUSED)
-        return APPLIED if changed else self._give_up(row, SKIPPED)
+            logger.warning("scope of %s not changed: %s", object_id, type(exc).__name__)
+            return REFUSED
 
-    def _give_up(self, row: dict, state: str) -> str:
-        """Note why a candidate stays as it is, unless another run already dealt with it."""
-        return state if self._move(row, "", state) else "already_done"
-
-    def undo(self, apply_run: str, approval: str) -> dict:
-        """Give back the scope of the approver's decisions that this apply run changed.
+    def undo(self, run: str, approval: str) -> dict:
+        """Give back the scope of the decisions that this apply run changed.
 
         One that was changed or got evidence since stays Personal: its owner may have
         written that for themselves. It is counted, and a later undo looks again.
         """
-        if not apply_run.startswith(_APPLY):
-            raise RegistryError(f"{apply_run} is no apply run")
-        run_id = apply_run.removeprefix(_APPLY)
-        self._complete(run_id)
+        self._operator()
+        events = self.registry.scope_backfill_events(run)
+        if not events:
+            raise RegistryError(f"{run} is no apply run")
+        undone = {e["object_id"] for e in self.registry.scope_backfill_events(run, undone=True)}
         counts: Counter[str] = Counter()
-        says = undo_title(apply_run)
-        owner = self.registry.approver(approval, says)
-        for row in self._rows(run_id, CANDIDATE):
-            if row["owner"] != owner:
+        for event in events:
+            object_id = event["object_id"]
+            if object_id in undone:
+                counts["already_undone"] += 1
                 continue
-            if row["state"] != APPLIED:
-                counts["already_undone"] += row["state"] == UNDONE
-                continue
-            authorize(self.access)
-            self.registry.approver(approval, says)
-            counts[self._undo_one(row, apply_run, approval, says)] += 1
-        self._drop_finished(run_id)
-        return {"apply_run": apply_run, "counts": dict(+counts)}
+            self._operator()
 
-    def _undo_one(self, row: dict, apply_run: str, approval: str, says: str) -> str:
-        def still(obj: dict) -> bool:
-            return (
-                is_personal(obj)
-                and record_visible(obj)
-                and obj["scope_owner"] == row["owner"]
-                and _words(obj) == row["words"]
-                and not self._touched_since(row)
-            )
+            def still(obj: dict, event: dict = event) -> bool:
+                return (
+                    is_personal(obj)
+                    and record_visible(obj)
+                    and _words(obj) == event["words"]
+                    and not self._touched_since(event)
+                )
 
-        def record(saved: dict) -> None:
-            self._claim(row, APPLIED, UNDONE, undone_at=self.registry.clock())
+            counts[
+                self._change(
+                    partial(
+                        self.registry.undo_backfill_scope,
+                        object_id,
+                        run,
+                        approval,
+                        ACTOR,
+                        still=still,
+                    ),
+                    object_id,
+                    UNDONE,
+                )
+            ] += 1
+        return {"run": run, "counts": dict(counts)}
 
-        try:
-            changed = self.registry.backfill_scope(
-                row["decision_id"],
-                row["scope_before"],
-                ACTOR,
-                still=still,
-                approval=approval,
-                says=says,
-                labels={"undone_run": apply_run},
-                record=record,
-            )
-        except Forbidden:
-            raise  # The approval was taken back: nothing is wrong with this decision.
-        except RegistryError as exc:
-            logger.warning("scope of %s not restored: %s", row["decision_id"], type(exc).__name__)
-            return REFUSED
-        return UNDONE if changed else SKIPPED
-
-    def _touched_since(self, row: dict) -> bool:
+    def _touched_since(self, event: dict) -> bool:
         """Whether anyone but the registry's own automation wrote about it after apply."""
-        later = self.db.execute(
-            "SELECT authority_reasons FROM registry_decision_versions "
-            "WHERE object_id = ? AND revision > ?",
-            (row["decision_id"], row["applied_revision"]),
-        )
-        if any(" by automation:" not in str(reasons) for (reasons,) in later):
-            return True
-        # It had no code anchor when it was applied (``_settled``), and one adds no version.
-        if self._anchored(row["decision_id"]):
-            return True
-        evidence = self.registry.relationships(row["decision_id"], direction="in", type="verifies")
-        return any(link["created_at"] > row["applied_at"] for link in evidence)
-
-    def _claim(self, row: dict, before: str, state: str, **fields: float) -> None:
-        """``_move`` inside a scope change, which is rolled back when another run was first."""
-        if not self._move(row, before, state, **fields):
-            raise RegistryError("another run already dealt with this decision")
-
-    def _move(self, row: dict, before: str, state: str, **fields: float) -> bool:
-        """Move a row from ``before`` to ``state``. False, and no write, when it is not there.
-
-        ``row`` can be old: a second run may have read it before the first one wrote. The
-        first receipt must stand, because ``undo`` finds its decisions by it.
-        """
-        values = {"state": state, **fields}
-        return bool(
-            self.db.execute_rowcount(
-                f"UPDATE registry_scope_backfill SET {', '.join(f'{k} = ?' for k in values)} "
-                "WHERE id = ? AND state = ?",
-                (*values.values(), row["id"], before),
+        object_id = event["object_id"]
+        versions = [
+            str(reasons)
+            for (reasons,) in self.db.execute(
+                "SELECT authority_reasons FROM registry_decision_versions "
+                "WHERE object_id = ? ORDER BY revision DESC",
+                (object_id,),
             )
-        )
+        ]
+        for reasons in versions:
+            if f"scope_changed by {ACTOR.kind}:{ACTOR.sub}" in reasons:
+                break
+            if " by automation:" not in reasons:
+                return True
+        # It had no code anchor when it was applied (``_settled``), and one adds no version.
+        if self._anchored(object_id):
+            return True
+        evidence = self.registry.relationships(object_id, direction="in", type="verifies")
+        return any(link["created_at"] > event["at"] for link in evidence)
 
 
 def _literal(value: Any) -> str:
@@ -995,12 +724,14 @@ def markdown(report: dict) -> str:
         return [f"- {key}: {n}" for key, n in sorted(values.items())] or ["- none"]
 
     owners = {_literal(who): n for who, n in report["candidates_by_owner"].items()}
-    out = [f"# Scope backfill preview `{report['preview_run']}` ({report['status']})", ""]
+    out = ["# Scope backfill preview", ""]
     if report["for_owner"]:
         out += [f"Only the decisions of {_literal(report['for_owner'])}.", ""]
     else:
         out += ["**For the operator only.** It names the decisions of several people.", ""]
     out += ["Nothing has changed because of this preview.", ""]
+    if report["unanswered"]:
+        out += [f"Not finished: {report['unanswered']} decisions have no answer.", ""]
     out += ["## Counts", "", *counts(report["outcomes"]), ""]
     out += ["## Reasons", "", *counts(report["reasons"]), ""]
     out += ["## Would become Personal, by owner", "", *counts(owners), ""]
@@ -1012,14 +743,13 @@ def markdown(report: dict) -> str:
         out += [f"  {_literal(item['summary'])}"]
     out += ["", "## Unclear, stays shared", ""]
     out += [f"{_line(item)}: {item['reason']}" for item in report["unclear"]] or ["- none"]
-    if report["confirm"]:
-        out += ["", f"Digest to confirm: `{report['confirm']}`", ""]
-        out += ["To approve this for your own decisions, record a decision that says only:", ""]
-        out += [f"`{report['approval_title']}`"]
+    if report["approve_with"]:
+        out += ["", "To approve this for your own decisions, record a decision that says only:"]
+        out += ["", f"`{report['approve_with']}`"]
     elif not report["for_owner"]:
         out += ["", "To ask an owner, send them their own report: `report --owner`."]
     else:
-        out += ["", "Nothing to confirm: this preview is not finished, or nothing waits in it."]
+        out += ["", "Nothing to approve: nothing waits, or the preview is out of date."]
     return "\n".join(out)
 
 
@@ -1027,25 +757,23 @@ def markdown(report: dict) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m mira.registry.scope_backfill")
     commands = parser.add_subparsers(dest="command", required=True)
-    model = "who answers the questions, such as a model's name"
-    ask = commands.add_parser("questions", help="print what the fixed rules leave open")
-    ask.add_argument("--model", required=True, help=model)
-    preview = commands.add_parser("preview", help="sort older shared decisions; changes none")
-    preview.add_argument("--model", required=True, help=model)
-    preview.add_argument("--answers", type=argparse.FileType("r"), help="a file of answers")
+    file = argparse.FileType("r")
+    for name, text in (
+        ("questions", "print what the fixed rules leave open"),
+        ("preview", "sort older shared decisions; changes none"),
+    ):
+        sorting = commands.add_parser(name, help=text)
+        sorting.add_argument("--answers", type=file, help="a file of answers to the questions")
     report = commands.add_parser("report", help="what a preview found")
-    report.add_argument("--run", required=True)
+    report.add_argument("--preview", type=file, required=True, help="what preview printed")
     report.add_argument("--owner", help="only this person's decisions, to send them")
     report.add_argument("--format", choices=("markdown", "json"), default="markdown")
-    apply = commands.add_parser("apply", help="make one preview's candidates Personal")
-    apply.add_argument("--preview-run", required=True)
-    apply.add_argument("--confirm", required=True, help="the digest the owner's report ends with")
-    apply.add_argument("--approval", required=True, help="the person's recorded go-ahead")
+    apply = commands.add_parser("apply", help="make one owner's candidates Personal")
+    apply.add_argument("--preview", type=file, required=True, help="what preview printed")
     undo = commands.add_parser("undo", help="give one apply run's decisions their scope back")
     undo.add_argument("--run", required=True)
-    undo.add_argument("--approval", required=True, help="the person's recorded go-ahead")
-    discard = commands.add_parser("discard", help="drop what a preview kept")
-    discard.add_argument("--run", required=True)
+    for change in (apply, undo):
+        change.add_argument("--approval", required=True, help="the owner's recorded go-ahead")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
     from mira.registry import get_registry
@@ -1056,37 +784,29 @@ def main(argv: list[str] | None = None) -> int:
     assert registry is not None
     given = getattr(args, "answers", None)
     backfill = ScopeBackfill(
-        registry,
-        access=access,
-        classify=answers(given) if given else _no_answer,
-        model=getattr(args, "model", ""),
+        registry, access=access, classify=answers(given) if given else _no_answer
     )
+
+    def emit(value: Any, indent: int | None = None) -> None:
+        text = value if isinstance(value, str) else json.dumps(value, indent=indent)
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
+
     if args.command == "questions":
-
-        def emit(question: dict) -> None:
-            sys.stdout.write(json.dumps(question) + "\n")
-            sys.stdout.flush()
-
         emit({"instructions": INSTRUCTIONS})
         backfill.questions(emit)
-        return 0
-    if args.command == "preview":
+    elif args.command == "preview":
         out = backfill.preview()
+        emit(out)
+        return 1 if out["unanswered"] else 0
     elif args.command == "report":
-        with backfill.reporting(args.run, args.owner) as out:
-            text = markdown(out) if args.format == "markdown" else json.dumps(out, indent=2)
-            sys.stdout.write(text + "\n")
-            sys.stdout.flush()
-        return 0
+        with backfill.reporting(load_preview(args.preview.read()), args.owner) as out:
+            emit(markdown(out) if args.format == "markdown" else out, 2)
     elif args.command == "apply":
-        out = backfill.apply(args.preview_run, args.confirm, args.approval)
-    elif args.command == "undo":
-        out = backfill.undo(args.run, args.approval)
+        emit(backfill.apply(load_preview(args.preview.read()), args.approval), 2)
     else:
-        out = backfill.discard(args.run)
-    json.dump(out, sys.stdout, indent=2, default=str)
-    sys.stdout.write("\n")
-    return 1 if out.get("status") == "incomplete" else 0
+        emit(backfill.undo(args.run, args.approval), 2)
+    return 0
 
 
 if __name__ == "__main__":

@@ -42,6 +42,7 @@ import logging
 import re
 import sys
 import time
+import uuid
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -49,10 +50,9 @@ from typing import Any
 
 import httpx
 
-from mira.registry import decision_backfill, imports, plain_text, run_lock, wording
+from mira.registry import decision_backfill, imports, plain_text, wording
 from mira.registry.access import AccessDenied
 from mira.registry.model import Forbidden, NotFound, RegistryError
-from mira.registry.run_lock import lock_ttl
 from mira.tracing import datadog
 
 ANTHROPIC_VERSION = "vertex-2023-10-16"
@@ -486,13 +486,76 @@ def _corpus_rows(registry: Any, access: Any, limit: int, after: str = ""):
         after = page["next_cursor"]
 
 
-class RunLock(run_lock.RunLock):
-    """One backfill run per corpus, claimed after preflight, before any model call."""
+# The run lock is a second private cursor beside the checkpoint, written with the
+# same compare-and-set. Its value is ``<owner>@<expiry epoch>``; empty is free.
+LOCK_MIN_TTL = 15 * 60.0
+
+
+def _lock_stream(corpus: str) -> str:
+    return f"{corpus}:run_lock"
+
+
+def lock_ttl(timeout: float) -> float:
+    """How long a lock outlives its last renewal: 15 minutes or 3x the timeout."""
+    return max(LOCK_MIN_TTL, 3 * timeout)
+
+
+def _lock_expiry(value: str) -> float:
+    """A value this module did not write counts as expired, so it cannot wedge runs."""
+    try:
+        return float(value.rpartition("@")[2])
+    except ValueError:
+        return 0.0
+
+
+class RunLock:
+    """One backfill run per corpus, claimed after preflight, before any model call.
+
+    Every write is a compare-and-set against the value this run last saw, so of
+    two runs that find the same free or expired lock, only one takes it.
+    """
 
     def __init__(self, registry: Any, corpus: str, ttl: float) -> None:
-        super().__init__(
-            registry, CURSOR_SOURCE, corpus, ttl, held=lambda: BackfillRefused("concurrent_run")
+        self.registry = registry
+        self.corpus = corpus
+        self.ttl = ttl
+        self.owner = uuid.uuid4().hex
+        self.held = ""
+
+    def _set(self, expected: str, value: str) -> bool:
+        return imports.record_cursor(
+            self.registry,
+            CURSOR_SOURCE,
+            _lock_stream(self.corpus),
+            watermark=self.registry.clock(),
+            cursor=value,
+            expected_cursor=expected,
         )
+
+    def _value(self) -> str:
+        return f"{self.owner}@{self.registry.clock() + self.ttl:.3f}"
+
+    def claim(self) -> None:
+        streams = imports.read_cursors(self.registry, CURSOR_SOURCE)
+        current = streams.get(_lock_stream(self.corpus), {}).get("cursor", "")
+        if current and _lock_expiry(current) > self.registry.clock():
+            raise BackfillRefused("concurrent_run")
+        value = self._value()
+        if not self._set(current, value):
+            raise BackfillRefused("concurrent_run")
+        self.held = value
+
+    def renew(self) -> None:
+        """Before each model call; a run whose lock was taken over stops."""
+        value = self._value()
+        if not self._set(self.held, value):
+            self.held = ""
+            raise BackfillRefused("concurrent_run")
+        self.held = value
+
+    def release(self) -> None:
+        if self.held and self._set(self.held, ""):
+            self.held = ""
 
 
 def read_checkpoint(registry: Any, corpus: str) -> str:
