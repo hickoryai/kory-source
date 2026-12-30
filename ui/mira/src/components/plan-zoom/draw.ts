@@ -222,15 +222,6 @@ export class Painter {
         this.text(tag, x + w - tw - 5, y + (hd - size) / 2 + 0.5, size - 1, solid ? this.palette.panel : tone, 600)
         if (extra) this.text(extra, x + w - tw - fw - 5, y + (hd - size) / 2 + 0.5, size - 1, solid ? this.palette.panel : this.palette.idle, 600)
         g.globalAlpha = alpha * (p.node.quiet ? 0.6 : 1)
-      } else if (flag && loud) {
-        // No room for a header: the mark alone, so the flag never rests on color. Never muted.
-        g.globalAlpha = alpha
-        // Shrunk with a box smaller than the text, so it never reaches a neighbor.
-        const wash = Math.min(h, Math.max(8, hd))
-        const mw = this.measure(flag.mark, size, 600)
-        const k = Math.min(1, wash / size, w / mw)
-        this.text(flag.mark, x + (w - mw * k) / 2, y + (wash - size * k) / 2, size * k, loud === 3 ? this.palette.panel : this.palette.idle, 600)
-        g.globalAlpha = alpha * (p.node.quiet ? 0.6 : 1)
       }
       for (const band of ["why", "where", "how"] as const) {
         const v = p.bands[band]
@@ -252,6 +243,20 @@ export class Painter {
       }
       if (!p.items.length && p.node.emptyNote && p.B.what * sy > 16 && w > 70)
         this.text(this.cut(p.node.emptyNote, w - 10, 11), x + 6, y + (p.B.hd + p.B.why) * sy + 4, 11, this.palette.mute)
+      if (flag && loud && !(hd >= 9 && w >= 34)) {
+        // No room for a header: the mark alone, so the flag never rests on color. Never muted.
+        // Painted after the bands: the wash can reach into the first one.
+        g.globalAlpha = alpha
+        // Shrunk with a box smaller than the text, and clipped to the wash, so it never leaves it.
+        const wash = Math.min(h, Math.max(8, hd))
+        const mw = this.measure(flag.mark, size, 600)
+        const k = Math.min(1, wash / size, w / mw)
+        g.save()
+        this.rect(x, y, w, wash, Math.min(8, w * 0.08))
+        g.clip()
+        this.text(flag.mark, x + (w - mw * k) / 2, y + (wash - size * k) / 2, size * k, loud === 3 ? this.palette.panel : this.palette.idle, 600)
+        g.restore()
+      }
     }
     g.globalAlpha = 1
   }

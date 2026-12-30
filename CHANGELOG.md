@@ -8,6 +8,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Bare `!` on a small flagged box.** The first band's placeholder marks no longer paint
+  over it, and it stays inside the red strip of its own box.
 - **Processes zoom view with no map.** The time window control stays on screen, so keyboard
   focus moves to it when Retry succeeds, and a failed window change offers Retry there too.
 
