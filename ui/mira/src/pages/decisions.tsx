@@ -534,6 +534,7 @@ export function DecisionsPage() {
               preview={activeRow ? previewOf(activeRow, userId) : undefined}
               isAdmin={isAdmin}
               onChanged={refresh}
+              zoomLink={hasMap}
               afterWho={
                 hasMap ? (
                   <MapSection

@@ -2036,6 +2036,16 @@ def public_records(db: Any, rows: list[dict]) -> list[dict]:
     return copies
 
 
+def shown_titles(db: Any, ids: Iterable[str], viewer: Viewer) -> dict[str, tuple[str, bool]]:
+    """Each decision's title as ``viewer`` may read it, and whether it is a written
+    plain title: what ``present`` gives a record, without its other texts."""
+    ids = list(ids)
+    redactor = Redactor(db, viewer)
+    redactor.infos = redactor.store.infos(ids)
+    redactor.store.hidden_texts(redactor.infos)
+    return {i: redactor._title(redactor._info(i)) for i in ids}
+
+
 def public_titles(db: Any, ids: Iterable[str]) -> dict[str, str]:
     """Each decision's title as anyone may read it."""
     redactor = Redactor(db, NOBODY)

@@ -13,6 +13,7 @@ from mira.registry import (
     roadmap_read,
     roadmap_signals,
     set_registry,
+    wording,
 )
 from mira.registry.access import DENIED, AccessContext
 from mira.registry.db import RegistryDB
@@ -455,3 +456,120 @@ def test_a_work_id_used_as_a_row_id_never_matches_another_rows_key(reg):
     rows = by_key(out["tickets"])
     assert rows["lib-7"]["id"] == "w-7"
     assert rows["LIB-20"]["parent"] == "lib-7"
+
+
+def test_each_sent_decision_has_a_list_row_the_reader_may_read(reg):
+    world(reg)
+    mine, theirs = (
+        decide(reg, {"title": title, "scope": "org", "ticket": "LIB-4", "body": title})["id"]
+        for title in ("Lend for two weeks", "Closed matter")
+    )
+    reg.db.execute("UPDATE registry_decisions SET corpus_id = 'private' WHERE id = ?", [theirs])
+    out = read(reg)
+    assert set(out["decision_rows"]) == {mine}
+    row = out["decision_rows"][mine]
+    assert row["created_at"] and row["author_kind"] and "Closed matter" not in str(out)
+    with reg.db.transaction(snapshot=True):
+        listed = wording.present(reg.db, [{**reg.get(mine)}], NOBODY)[0]
+    assert (row["plain_title"], row["plain_title_written"]) == (
+        listed["plain_title"],
+        listed["plain_title_written"],
+    )
+    assert set(read(reg, access=PRIVATE)["decision_rows"]) == {mine, theirs}
+
+
+def linked(reg, decision, access=DENIED, window="90"):
+    assert "linked" not in read(reg, window, access)
+    with reg.db.transaction(snapshot=True):
+        out = plan_read.graph(reg.db, NOW[0], access, NOBODY, window, decision)
+    assert out["linked"]["decision"] == decision
+    return out["linked"]["row"]
+
+
+def made(reg, ticket_key="", *works):
+    fields = {"title": f"Made {ticket_key} {works}", "scope": "org", "body": "x"}
+    decision = decide(reg, fields | ({"ticket": ticket_key} if ticket_key else {}))["id"]
+    for source in works:
+        # A source may be a ticket key that no item has as its id, so link and move.
+        if not reg.db.execute("SELECT 1 FROM registry_work WHERE id = 'spare-1'"):
+            ticket(reg, "SPARE-1")
+        reg.link_work("spare-1", decision, "records", PERSON)
+        reg.db.execute(
+            "UPDATE registry_relationships SET source_id = ? WHERE source_id = 'spare-1'", [source]
+        )
+    return decision
+
+
+def rename(reg, work, new="", **columns):
+    columns |= {"id": new} if new else {}
+    sets = ", ".join(f"{name} = ?" for name in columns)
+    reg.db.execute(f"UPDATE registry_work SET {sets} WHERE id = ?", [*columns.values(), work])
+
+
+def test_a_link_opens_the_named_ticket_or_the_one_that_records_the_decision(reg):
+    for key in ("LIB-1", "LIB-2", "LIB-3"):
+        ticket(reg, key)
+    ticket(reg, "LIB-4", "Done", OLD)  # left out of the window, and still named
+    assert linked(reg, made(reg, "lib-1")) == "LIB-1"
+    assert linked(reg, made(reg, "", "lib-2")) == "LIB-2"
+    assert linked(reg, made(reg, "LIB-4")) == "LIB-4"
+    assert linked(reg, made(reg, "LIB-1", "lib-2")) == "LIB-1"
+    assert linked(reg, made(reg, "LIB-99", "lib-2")) == ""
+    assert linked(reg, "dec_missing") == ""
+
+    gone = made(reg, "LIB-1", "lib-3")  # recorded by a retired item of another ticket
+    only = made(reg, "", "lib-3")
+    rename(reg, "lib-3", status="retired")
+    assert linked(reg, gone) == "LIB-1"
+    assert linked(reg, only) == ""
+
+    hidden = made(reg, "LIB-1")
+    reg.db.execute("UPDATE registry_decisions SET corpus_id = 'private' WHERE id = ?", [hidden])
+    assert linked(reg, hidden) == "" and linked(reg, hidden, PRIVATE) == "LIB-1"
+
+
+def test_a_link_tells_apart_two_tickets_with_one_key(reg):
+    ticket(reg, "LIB-7", "Done", OLD)
+    rename(reg, "lib-7", "work_b")
+    ticket(reg, "LIB-7")
+    rename(reg, "lib-7", "work_a")
+    # Its own id comes before the key that both rows use.
+    assert linked(reg, made(reg, "LIB-7", "lib-7", "work_b")) == "work_b"
+    assert linked(reg, made(reg, "", "work_a")) == "work_a"
+    # The key alone does not say which of the two rows is meant.
+    assert linked(reg, made(reg, "LIB-7")) == ""
+    assert linked(reg, made(reg, "LIB-7", "lib-7")) == ""
+    assert linked(reg, made(reg, "", "lib-7")) == ""
+
+    ticket(reg, "LIB-7")
+    rename(reg, "lib-7", "work_c")
+    missing = made(reg, "LIB-7", "work_c")
+    rename(reg, "work_c", status="retired")
+    assert linked(reg, missing) == ""  # no other row of the key stands in for it
+    ticket(reg, "LIB-8")
+    other = made(reg, "LIB-8", "work_c")
+    rename(reg, "work_c", corpus_id="private")
+    assert linked(reg, other) == "LIB-8"  # a link the reader cannot open is not there
+
+    # A retired item of the named key: no live ticket of that key replaces it.
+    rename(reg, "work_c", corpus_id="")
+    assert linked(reg, made(reg, "LIB-7", "lib-7", "work_c")) == ""
+    assert linked(reg, made(reg, "LIB-7", "work_a", "work_c")) == ""
+
+
+def test_a_private_records_link_does_not_change_what_a_link_opens(reg):
+    ticket(reg, "LIB-1")
+    ticket(reg, "LIB-2", corpus="private")
+    decision = made(reg, "LIB-1")
+    without = linked(reg, decision)
+    reg.link_work("lib-2", decision, "records", PERSON, access=PRIVATE)
+    assert linked(reg, decision) == without == "LIB-1"
+
+
+def test_a_link_reads_a_lower_case_key_as_the_graph_does(reg):
+    ticket(reg, "LIB-1")
+    rename(reg, "lib-1", "work_one")
+    ticket(reg, "LIB-1", corpus="private")  # it owns ``lib-1``, unread by this reader
+    decision = made(reg, "", "lib-1")
+    assert read(reg)["decisions"] == {}
+    assert linked(reg, decision) == ""

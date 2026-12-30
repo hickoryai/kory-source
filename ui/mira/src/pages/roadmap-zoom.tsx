@@ -17,7 +17,7 @@ import { useOlder } from "./zoom-older"
 export function RoadmapZoomView({ roadmap }: { roadmap: string }) {
   const [chosen, choose] = usePlanWindow()
   const { data, loading, error, retrying, retry } = usePlanGraph(chosen)
-  const { older, open, error: olderError } = useOlder(data)
+  const { older, decisionRows, open, error: olderError } = useOlder(data)
   // The graph on screen; its milestones are read again with it.
   const snapshot = older.full ?? data
   const found = useAsync(
@@ -68,6 +68,7 @@ export function RoadmapZoomView({ roadmap }: { roadmap: string }) {
         graph={graph}
         label="Zoomable map of the roadmap and its work"
         onOlder={open}
+        decisions={decisionRows}
         renderItem={(item) => <TicketPage item={item} graph={graph} data={detail} markIdle />}
       />
       {folded.length > 0 && (

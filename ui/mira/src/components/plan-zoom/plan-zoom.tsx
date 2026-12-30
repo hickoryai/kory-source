@@ -1,12 +1,12 @@
 /** The zoom canvas and everything around it, for any prepared node set. */
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
-import { Link } from "react-router"
 
 import { Button } from "@/components/ui/button"
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet"
-import { decisionPath } from "@/lib/decision-links"
+import type { PlanGraph } from "@/lib/api/plan-graph"
 
 import { ZoomController, type SheetRequest, type ZoomView } from "./controller"
+import { DecisionRows, MoreRows, SHEET_ROWS } from "./decision-rows"
 import { chipTarget, itemsFor } from "./layout"
 import { TravelContext } from "./travel"
 import { AGE_BANDS, countStates, decisionsOf, HEALTH, healthOf, itemKeyOf, itemsOf, many, olderCount, olderWords, STATE_MARK, STATE_ORDER } from "./model"
@@ -23,13 +23,18 @@ export interface PlanZoomProps {
   beyond?: () => void
   /** Open the older finished work of a quiet group. */
   onOlder?: (id: string) => void
+  /** A node or item to travel to, once for each `startVisit` that asks for it. */
+  start?: string
+  startVisit?: string
+  /** What the decision list shows of each decision, by id. */
+  decisions?: PlanGraph["decision_rows"]
 }
 
 const SWATCH: Record<string, string> = { progress: "doing", review: "review", todo: "todo", done: "done", canceled: "todo" }
 
 const SWATCH_WASH = { 1: 10, 2: 22, 3: 100 }
 
-export function PlanZoom({ graph, label, renderItem, beyond, onOlder }: PlanZoomProps) {
+export function PlanZoom({ graph, label, renderItem, beyond, onOlder, start, startVisit, decisions }: PlanZoomProps) {
   const root = useRef<HTMLDivElement>(null)
   const stage = useRef<HTMLDivElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
@@ -73,6 +78,9 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder }: PlanZoom
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
   useEffect(() => controller.current?.setGraph(graph), [graph])
+  useEffect(() => {
+    if (start) controller.current?.travel(start)
+  }, [start, startVisit])
   useEffect(() => {
     if (controller.current) controller.current.beyond = beyond
   }, [beyond])
@@ -286,7 +294,7 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder }: PlanZoom
                 </SheetTitle>
               </SheetHeader>
               <ul className="min-h-0 flex-1 space-y-1.5 overflow-y-auto p-4 text-[13px]">
-                <SheetRows graph={graph} sheet={sheet} travel={travel} show={setSheet} />
+                <SheetRows graph={graph} sheet={sheet} travel={travel} show={setSheet} decisions={decisions} />
               </ul>
             </>
           )}
@@ -335,19 +343,18 @@ function GroupLists({
   )
 }
 
-/** Long lists are cut here; the groups themselves draw every box. */
-const SHEET_ROWS = 200
-
 function SheetRows({
   graph,
   sheet,
   travel,
   show,
+  decisions,
 }: {
   graph: ZoomGraph
   sheet: SheetRequest
   travel: (id: string) => void
   show: (s: SheetRequest) => void
+  decisions?: PlanGraph["decision_rows"]
 }) {
   const act = (text: string, onClick: () => void) => (
     <button type="button" className="text-left underline underline-offset-2" onClick={onClick}>{text}</button>
@@ -373,19 +380,9 @@ function SheetRows({
               key: t.key,
               body: <a className="underline underline-offset-2" href={t.prUrl} target="_blank" rel="noreferrer noopener">{t.name} · {t.title}</a>,
             }))
-          : [...decisionsOf(items)].map(([id, tied]) => {
-              const t = tied[0]!
-              const others = tied.length > 1 ? ` and ${tied.length - 1} more` : ""
-              return {
-                key: id,
-                body: (
-                  <Link className="underline underline-offset-2" to={decisionPath(id)}>
-                    Decision {t.decisionIds.indexOf(id) + 1} on {t.name}{others} · {t.title}
-                  </Link>
-                ),
-              }
-            })
+          : []
   }
+  if (sheet.kind === "decisions") return <DecisionRows items={itemsFor(graph, sheet.id)} decisions={decisions} zoomable={Boolean(graph.nodes.get(sheet.id)?.children.length)} />
   // Zooming narrows a list only while there are groups below this one.
   const zoomReaches = Boolean(graph.nodes.get(sheet.id)?.children.length)
   return (
@@ -393,7 +390,7 @@ function SheetRows({
       {rows.slice(0, SHEET_ROWS).map((r) => (
         <li key={r.key}>{r.body}</li>
       ))}
-      {rows.length > SHEET_ROWS && <li className="text-muted-foreground">{(rows.length - SHEET_ROWS).toLocaleString("en-US")} more not listed.{zoomReaches && " Zoom in to reach them."}</li>}
+      <MoreRows total={rows.length} zoomable={zoomReaches} />
     </>
   )
 }

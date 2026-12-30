@@ -44,12 +44,12 @@ def _sent(request: Request, payload: dict) -> Response:
 
 
 @router.get("/graph")
-def graph(request: Request, window: str = plan_read.DEFAULT_WINDOW) -> Response:
+def graph(request: Request, window: str = plan_read.DEFAULT_WINDOW, decision: str = "") -> Response:
     _actor(request)
     if window not in plan_read.WINDOWS:
         raise HTTPException(400, f"window must be one of {', '.join(plan_read.WINDOWS)}")
     reg, access = _reg(), _access(request)
     viewer = viewer_for_user(request.state.user)
     with reg.work_reader() as reader, reader.db.transaction(snapshot=True):
-        payload = _call(plan_read.graph, reader.db, reg.clock(), access, viewer, window)
+        payload = _call(plan_read.graph, reader.db, reg.clock(), access, viewer, window, decision)
     return _sent(request, payload)

@@ -25,6 +25,7 @@ export function WorkZoom() {
             graph={graph}
             label="Zoomable view of the work by state"
             beyond={toProcesses}
+            decisions={data.decision_rows}
             renderItem={(item) => <TicketPage item={item} graph={graph} data={data} />}
           />
         </>

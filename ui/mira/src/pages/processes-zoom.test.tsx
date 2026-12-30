@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
-import { MemoryRouter, useLocation } from "react-router"
+import { MemoryRouter, useLocation, useNavigate } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { ZoomController } from "@/components/plan-zoom/controller"
@@ -8,6 +8,7 @@ import { healthOf, itemPath, itemsOf } from "@/components/plan-zoom/model"
 import { planGraphApi, type PlanGraph, type PlanTicket } from "@/lib/api/plan-graph"
 import { processMapApi } from "@/lib/api/process-map"
 import { registryApi, type WorkView } from "@/lib/api/registry"
+import { localDate } from "@/lib/local-time"
 
 import { MapPage } from "./map"
 import { MOST_EPICS, placedShare, processesGraph } from "./processes-model"
@@ -45,6 +46,12 @@ const DATA: PlanGraph = {
     items: [{ key: "plan/rye", initiative: "bread", title: "Rye loaf on sale", kind: "deliverable", state: "open", word: "On track", date: "2031-01-01", left_out: 0 }],
   }],
   decisions: { "BK-2": ["dec_example"] },
+  decision_rows: {
+    dec_example: {
+      plain_title: "Rye comes from one mill", plain_title_written: true, author_kind: "human",
+      author: "pat@example.com", authority_tier: "explicit_human", created_at: NOW - 2 * DAY,
+    },
+  },
   left_out: { total: 2, no_epic: 2, no_job: 0, no_item: 2 },
 }
 
@@ -396,7 +403,11 @@ describe("the Processes view", () => {
     fireEvent.pointerDown(canvas, tap)
     fireEvent.pointerUp(canvas, tap)
     fireEvent.click(await screen.findByRole("button", { name: "1 decision" }))
-    expect(screen.getByRole("link", { name: /Decision 1 on BK-2/ }).getAttribute("href")).toBe("/decisions/dec_example")
+    const link = screen.getByRole("link", { name: "Rye comes from one mill" })
+    expect(link.getAttribute("href")).toBe("/decisions/dec_example")
+    const row = link.closest("li")!.textContent
+    expect(row).toContain(`pat@example.com · ${localDate(NOW - 2 * DAY)}`)
+    expect(row).toContain("On BK-2 · Buy rye flour")
   })
 
   it("drops the pick when a wheel zooms to another level", async () => {
@@ -463,7 +474,108 @@ describe("the Processes view", () => {
     fireEvent.click(screen.getByRole("button", { name: "Decisions (1)" }))
     const list = within(await screen.findByRole("dialog"))
     expect(list.getAllByRole("listitem")).toHaveLength(1)
-    expect(list.getByRole("link").textContent).toContain("and 1 more")
+    expect(list.getByRole("listitem").textContent).toContain("and 1 more")
+  })
+
+  // The server picks the row; ``rows`` is its answer for each decision.
+  const answers = (rows: Record<string, string>, recent: PlanGraph = DATA, all: PlanGraph = { ...recent, window: "all" }) => {
+    vi.spyOn(registryApi, "work").mockResolvedValue(WORK)
+    return vi.spyOn(planGraphApi, "graph").mockImplementation(async (w, decision) => {
+      const data = w === "all" ? all : { ...recent, window: w ?? "90" }
+      return decision ? { ...data, linked: { decision, row: rows[decision] ?? "" } } : data
+    })
+  }
+  let go: (to: string) => void = () => {}
+  let at = ""
+  const Probe = () => {
+    at = useLocation().search
+    const navigate = useNavigate()
+    go = (to) => void navigate(to)
+    return null
+  }
+  const follow = (decision: string) =>
+    render(<MemoryRouter initialEntries={[`/map?show=zoom&decision=${decision}`]}><MapPage /><Probe /></MemoryRouter>)
+  const at2 = "TicketBK-2 · Buy rye flour"
+
+  it("opens at the ticket a decision's link leads to", async () => {
+    const read = answers({ dec_example: "BK-2" })
+    follow("dec_example")
+    await waitFor(() => expect(trail().at(-1)).toBe(at2))
+    expect(read).not.toHaveBeenCalledWith("all", "dec_example")
+  })
+
+  it("reads all time for a linked ticket the chosen window leaves out", async () => {
+    const all: PlanGraph = { ...DATA, window: "all", tickets: [...DATA.tickets, ticket("BK-60", "Old kiln", { state: "done" })] }
+    answers({ dec_old: "BK-60" }, DATA, all)
+    follow("dec_old")
+    await waitFor(() => expect(trail().at(-1)).toBe("TicketBK-60 · Old kiln"))
+    expect(window.localStorage.getItem("kory-plan-window")).toBeNull()
+  })
+
+  it("follows a link that changes in place, and drops it when a window is picked", async () => {
+    answers({ dec_example: "BK-2", dec_other: "BK-5" })
+    follow("dec_example")
+    await waitFor(() => expect(trail().at(-1)).toBe(at2))
+    act(() => go("/map?show=zoom&decision=dec_other"))
+    await waitFor(() => expect(trail().at(-1)).toBe("TicketBK-5 · Paint the sign"))
+    fireEvent.click(screen.getByRole("button", { name: "1 Year" }))
+    expect(at).toBe("?show=zoom")
+    window.localStorage.clear()
+  })
+
+  it("opens the ticket again for a new link to it", async () => {
+    answers({ dec_example: "BK-2", dec_two: "BK-2" })
+    follow("dec_example")
+    await waitFor(() => expect(trail().at(-1)).toBe(at2))
+    await press("Escape")
+    expect(trail().at(-1)).not.toBe(at2)
+    act(() => go("/map?show=zoom&decision=dec_two"))
+    await waitFor(() => expect(trail().at(-1)).toBe(at2))
+  })
+
+  it("says so for a ticket that is not there, and closes the one open before", async () => {
+    window.localStorage.setItem("kory-plan-window", "all")
+    answers({ dec_example: "BK-2" })
+    follow("dec_example")
+    await waitFor(() => expect(trail().at(-1)).toBe(at2))
+    act(() => go("/map?show=zoom&decision=dec_gone"))
+    expect(await screen.findByText("That decision's ticket is not in this view.")).toBeTruthy()
+    await waitFor(() => expect(trail()).toEqual(["ViewProcesses"]))
+    window.localStorage.clear()
+  })
+
+  it("starts a later visit to a widened link in the chosen window again", async () => {
+    const all: PlanGraph = { ...DATA, window: "all", tickets: [...DATA.tickets, ticket("BK-60", "Old kiln", { state: "done" })] }
+    const read = answers({ dec_old: "BK-60", dec_example: "BK-2" }, DATA, all)
+    follow("dec_old")
+    await waitFor(() => expect(trail().at(-1)).toBe("TicketBK-60 · Old kiln"))
+    act(() => go("/map?show=zoom&decision=dec_example"))
+    await waitFor(() => expect(trail().at(-1)).toBe(at2))
+    read.mockClear()
+    act(() => go("/map?show=zoom&decision=dec_old"))
+    await waitFor(() => expect(trail().at(-1)).toBe("TicketBK-60 · Old kiln"))
+    expect(read.mock.calls[0]).toEqual(["90", "dec_old"])
+  })
+
+  it("leaves the open ticket at once, in the chosen window, for a link that has no ticket", async () => {
+    const read = answers({ dec_example: "BK-2" })
+    follow("dec_example")
+    await waitFor(() => expect(trail().at(-1)).toBe(at2))
+    act(() => go("/map?show=zoom&decision=dec_gone"))
+    expect(await screen.findByText("That decision's ticket is not in this view.")).toBeTruthy()
+    await waitFor(() => expect(trail()).toEqual(["ViewProcesses"]))
+    expect(read).not.toHaveBeenCalledWith("all", "dec_gone")
+  })
+
+  it("does not carry one link's load failure over to another link", async () => {
+    vi.spyOn(planGraphApi, "graph").mockImplementation((_, decision) =>
+      decision === "dec_example" ? Promise.reject(new Error("offline")) : new Promise(() => {}),
+    )
+    follow("dec_example")
+    fireEvent.click(await screen.findByRole("button", { name: /retry/i }))
+    expect(screen.getByText(/offline/)).toBeTruthy()
+    act(() => go("/map?show=zoom&decision=dec_other"))
+    await waitFor(() => expect(screen.queryByText(/offline/)).toBeNull())
   })
 
   it("scrolls a pick into view", async () => {

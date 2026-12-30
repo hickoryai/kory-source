@@ -38,5 +38,7 @@ export function useOlder(data: PlanGraph | null) {
     if (!data || !older.full) return data
     return { ...data, tickets: [...data.tickets, ...olderRows(data, older)] }
   }, [data, older])
-  return { older, all, open, error: wanted ? full.error : null }
+  // The older tickets' decisions are only in the whole graph's rows.
+  const decisionRows = useMemo(() => ({ ...older.full?.decision_rows, ...data?.decision_rows }), [older.full, data])
+  return { older, all, decisionRows, open, error: wanted ? full.error : null }
 }

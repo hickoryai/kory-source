@@ -1,4 +1,5 @@
 import { useState } from "react"
+import { Link } from "react-router"
 
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -22,7 +23,7 @@ import {
   shortRepo,
   titlePending,
 } from "@/lib/decision-format"
-import { decisionPath } from "@/lib/decision-links"
+import { decisionPath, zoomPath } from "@/lib/decision-links"
 import { useAsync } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
 import { ROBOT, whoOf } from "@/lib/who"
@@ -198,6 +199,7 @@ export function DecisionDetail({
   onChanged,
   className,
   afterWho,
+  zoomLink,
 }: {
   objectId: string
   /** The clicked row's plain words (``previewOf``), shown until the record loads. */
@@ -208,6 +210,8 @@ export function DecisionDetail({
   className?: string
   /** Extra sections shown after "Who and when" (the Decisions page adds the map). */
   afterWho?: React.ReactNode
+  /** The Decisions page links a decision with a ticket to the zoom view. */
+  zoomLink?: boolean
 }) {
   const { user } = useAuth()
   const userId = user?.id ?? null
@@ -295,6 +299,10 @@ export function DecisionDetail({
   const extra = !plain && obj.summary && obj.body && obj.body !== obj.summary ? obj.body : ""
   const prs = prLinks(obj)
   const nodes = chain.data ?? []
+  // The work items whose link to this decision is in force.
+  const recordedBy = (obj.relationships ?? [])
+    .filter((r) => r.type === "records" && r.target_id === obj.id && !["rejected", "withdrawn", "kept_existing"].includes(r.status))
+    .map((r) => r.source_id)
 
   return (
     <Card className={cn("gap-0 p-4", className)}>
@@ -390,6 +398,13 @@ export function DecisionDetail({
       )}
 
       {afterWho}
+      {zoomLink && loaded && (obj.ticket || recordedBy.length > 0) && (
+        <p className="mt-3 text-sm">
+          <Link className="text-primary underline" to={zoomPath(obj.id)}>
+            Show in the zoom view
+          </Link>
+        </p>
+      )}
 
       <SectionTitle>Where it lives in code</SectionTitle>
       {!loaded ? (
