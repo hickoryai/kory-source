@@ -447,7 +447,6 @@ export class ZoomController {
       }
       return true
     }
-    this.anim = null
     let L = Math.floor(this.depth + 1e-6)
     if (this.depth - L < 0.001) {
       if (delta < 0 && L > 0) this.depth = L - 1 + 0.999
@@ -459,6 +458,8 @@ export class ZoomController {
       } else return false
       L = Math.floor(this.depth + 1e-6)
     }
+    // Only a gesture that moves takes over from a move under way.
+    this.anim = null
     this.depth = clamp(this.depth + delta, L, L + 1)
     this.hover = null
     // A pick belongs to the level it was made on. An item's page and its group share it.

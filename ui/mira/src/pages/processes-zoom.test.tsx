@@ -592,6 +592,15 @@ describe("the Processes view", () => {
     expect(trail()[1]).toBe(`Process${picked}`)
   })
 
+  it("keeps a zoom under way through a wheel with nowhere to go", async () => {
+    await mount()
+    motionOn()
+    await press("+")
+    expect(fireEvent.wheel(screen.getByRole("application"), { deltaY: 160 })).toBe(true)
+    await rest()
+    expect(trail()).toEqual(["ViewProcesses", "ProcessBaking"])
+  })
+
   it("uncovers the canvas as soon as it starts to zoom out of a ticket", async () => {
     const view = await mount()
     await pickSecond()
