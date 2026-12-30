@@ -322,6 +322,9 @@ NO_DECISION_TEXT = {
     ("GET", "/api/registry/workstations/{workstation_id}/pool"),
     ("PUT", "/api/registry/workstations/{workstation_id}/reserve"),
     ("POST", "/api/registry/notices/seen"),
+    # An answer to a preview returns the id of the approval, or nothing.
+    ("POST", "/api/registry/scope-review/approve"),
+    ("POST", "/api/registry/scope-review/decline"),
     ("GET", "/api/registry/github-logins"),
     ("PUT", "/api/registry/github-logins/{person}"),
     ("POST", "/api/registry/workstations/{workstation_id}/starts"),
@@ -487,6 +490,7 @@ def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
             ("/api/registry/session-conflicts?session=sess-1", None)
         ],
         ("GET", "/api/registry/notices"): [("/api/registry/notices", None)],
+        ("GET", "/api/registry/scope-review"): [("/api/registry/scope-review", None)],
         ("GET", "/api/registry/conflict-prompts"): [("/api/registry/conflict-prompts", None)],
         ("GET", "/api/registry/expiry-recovery"): [("/api/registry/expiry-recovery", None)],
         ("GET", "/api/registry/concepts"): [("/api/registry/concepts", None)],
@@ -549,6 +553,27 @@ def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
     }
 
 
+def _preview_a_hand_typed_decision(w) -> None:
+    """A preview that asks the typist about the decision they typed (``scope_review``)."""
+    from mira.registry.scope_report import shown_digest, words_digest
+    from mira.registry.scope_review import PREVIEW, WAITING, ScopeReviews
+
+    reg = w["reg"]
+    obj = reg.get(w["hand"])
+    row = {
+        "decision_id": obj["id"],
+        "revision": obj["decision_revision"],
+        "words": words_digest(obj),
+        "shown": shown_digest(public_records(reg.db, [obj])[0]),
+        "outcome": "candidate",
+        "reason": "clear_preference",
+        "owner": TYPIST,
+        "scope_before": obj["scope"],
+        "confidence": 1.0,
+    }
+    ScopeReviews(reg)._insert("run_1", PREVIEW, row, WAITING)
+
+
 def _call(client, method: str, url: str, body: dict | None, user: str):
     headers = {"x-test-user": user}
     if method == "GET":
@@ -572,6 +597,10 @@ def _leaf_routes(routes):
 def test_no_rest_route_shows_a_persons_words_to_anyone_else(world):
     app, client = _client(world["reg"])
     _place_a_decision_on_a_job(world)
+    _preview_a_hand_typed_decision(world)
+    url = "/api/registry/scope-review"
+    assert _call(client, "GET", url, None, OTHER).json() == {"items": []}
+    assert world["hand"] in _call(client, "GET", url, None, TYPIST).text
     cases = _rest_cases(world)
     routes = {
         (method, route.path)

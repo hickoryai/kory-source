@@ -10,11 +10,14 @@ read a preview and approved it.
 
 It is dormant: no server, schedule or request handler imports it. It runs only as the
 import operator (`REGISTRY_IMPORT_OPERATOR`) that the corpus policy lists. The policy is
-checked again before each change. The command calls no model. Only an undo queues
-something: the conflict check of each decision that it shares again.
+checked again before each change. Only `queue-preview` has a model read anything, through
+the import worker queue. An undo queues the conflict check of each decision that it shares
+again.
 
 | Command | Changes decisions | Prints |
 | --- | --- | --- |
+| `queue-preview [--run RUN]` | No | The run, its status and counts |
+| `apply --run RUN --approval D` | Yes | The digest, how to undo it, and counts |
 | `questions [--answers FILE]` | No | The public wording of each decision that needs an answer |
 | `preview [--answers FILE]` | No | The preview, to keep as a file |
 | `report --preview FILE [--format json]` | No | The whole preview, for the operator only |
@@ -22,7 +25,47 @@ something: the conflict check of each decision that it shares again.
 | `apply --preview FILE --approval D` | Yes | The run, how to undo it, and counts |
 | `undo --run R --approval D` | Yes | Counts |
 
-## Order of work
+## With the queue and the page
+
+This way needs no file and nobody who reads other people's decisions.
+
+1. Run `queue-preview`. It prints an opaque run id and counts. It exits with 1 while
+   decisions are unanswered: run it again to go on. `--run` refuses any other run.
+2. Each owner with something to answer finds a card above the filters of the Decisions page.
+   They type the approval that it shows, or keep everything shared.
+3. Run `apply` with the run and the id of the owner's approval, once for each approval.
+4. `undo` takes the digest that `apply` printed as its `--run`, and the owner's separate
+   approval of the undo (see Approval).
+
+**In production** all of these run in the production import workflow, which has to pass the
+source `scope-backfill`, the same operator identity, corpus policy, extraction model
+(`REGISTRY_EXTRACTION_MODEL`) and worker connection as its other sources, and the run and
+approval ids. `apply` and `undo` need its approval of a production change too. Run one at a
+time.
+
+**What the worker reads.** Instructions, and the public wording of up to 20 decisions,
+numbered. No id, owner or outcome. A text with an email address or its owner's name is not
+sent: that decision is `unclear` (`names_a_person`). The queue tests that each decision is
+shared and reads the same when it takes the prompt, hands it out and sends it. No lock is
+held while the worker answers. The prompt and the reply are deleted from the queue once the
+job has read the reply, or at the next start after a job was killed.
+
+**What is stored.** `registry_scope_backfill` holds ids, owners, digests, outcomes, reasons
+and answers, and no wording. A preview shows only once its run is complete, and a later run
+replaces it. It is deleted when the last owner with candidates has answered, or at once when
+there is none. An approval copies that owner's candidates to rows that wait for `apply`,
+which deletes them when it is done. No answer grants nothing.
+
+**Who reads it.** The job, and the owner of a row on the page. The server takes the owner
+from the sign-in. There is no parameter for it and no view for admins. Titles and summaries
+are read from the decisions that are still shared when the page asks.
+
+**An approval** is the owner's own Personal decision, saved together with the rows that wait.
+One whose preview was replaced, was answered already, or names a decision that changed is
+refused, and nothing is saved. `apply` tests each decision again. Retiring the approval stops
+it.
+
+## With files
 
 1. Run `questions` and have them answered (see Questions).
 2. Run `preview` with the answers and keep what it prints. It exits with 1 while a decision
@@ -63,7 +106,7 @@ outcome, and the first rule that fits decides:
 The same text by another person counts only as far as its public wording shows: a match of
 hidden words is not reported.
 
-What it prints holds ids, owners, outcomes and digests, and no wording. The registry stores
+What it prints holds ids, owners, outcomes and digests, and no wording. `preview` stores
 none of it.
 
 ## Report

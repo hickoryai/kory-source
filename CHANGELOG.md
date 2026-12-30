@@ -22,6 +22,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Owners answer the preview of their older decisions on the Decisions page.**
+  `python -m mira.registry.scope_backfill queue-preview` has the import worker queue sort
+  older shared decisions from their public wording alone. Each owner then sees only their
+  own: counts, examples, every decision that would become Personal, and the unclear ones
+  that stay shared. They type an approval or keep everything shared. `apply --run` makes
+  only what an owner approved, and undo works as before. Migration 056 adds the table of
+  ids and digests behind it, which holds no wording and is emptied once answered and
+  applied. Nothing runs on its own. See `docs/personal-scope-backfill.md`.
 - **An operator command marks older decisions Personal where they are one person's
   preference.** `python -m mira.registry.scope_backfill` sorts shared decisions in a preview
   that changes none, prints a report for the operator and one for each owner with only their

@@ -13,7 +13,7 @@ from contextlib import ExitStack, closing
 
 import pytest
 
-from mira.registry import Actor, set_registry
+from mira.registry import Actor, scope_report, set_registry
 from mira.registry import scope_backfill as sb
 from mira.registry.access import AccessDenied, context_for_dashboard_user
 from mira.registry.db import RegistryDB
@@ -454,7 +454,7 @@ def test_a_report_after_apply_says_nothing_of_a_personal_decision(reg):
 
 
 def test_a_report_leaves_out_what_becomes_personal_while_it_reads_the_rest(reg, monkeypatch):
-    monkeypatch.setattr(sb, "_REPORT_CHUNK", 1)
+    monkeypatch.setattr(scope_report, "_REPORT_CHUNK", 1)
     first, second = sorted((put(reg, "I prefer tea"), put(reg, "I prefer coffee")))
     preview = backfill(reg).preview()
     passes = backfill(reg)

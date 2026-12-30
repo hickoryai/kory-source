@@ -1,0 +1,521 @@
+"""HAI-16990: a job sorts older decisions, and each owner answers their preview on the page.
+
+Synthetic decisions, and a worker that answers from the wording alone.
+"""
+
+# ruff: noqa: F401, F811 - an imported fixture is used as an argument of the same name
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from contextlib import contextmanager
+
+import pytest
+
+from mira.registry import Actor
+from mira.registry import scope_backfill as sb
+from mira.registry.access import AccessDenied
+from mira.registry.import_work import SCOPE_SYSTEM, ImportWorkStore
+from mira.registry.imports import ImportRuns
+from mira.registry.model import Forbidden, RegistryError
+from mira.registry.scope_approval import undo_text
+from mira.registry.scope_backfill import QueuedPreview
+from mira.registry.scope_review import ScopeReviews
+from tests import registry_policy as rp
+from tests import test_registry_personal_scope as ps
+from tests.test_scope_backfill import (
+    NOBODY,
+    OTHER,
+    OWNER,
+    THEIRS,
+    backfill,
+    put,
+    reg,
+    says,
+)
+
+MODEL = "model-y"
+
+
+@pytest.fixture(autouse=True)
+def quick(monkeypatch):
+    async def trace(call, **kwargs):
+        return await call()
+
+    monkeypatch.setattr("mira.registry.import_work.POLL_SECONDS", 0.01)
+    monkeypatch.setattr("mira.llm.kory._shared_tracer", lambda: trace)
+    monkeypatch.setenv("REGISTRY_EXTRACTION_MODEL", MODEL)
+
+
+def label(text: str) -> dict:
+    kind = "personal_preference" if "prefer" in text else "product_behavior"
+    return {"label": "unclear" if "maybe" in text else kind, "confidence": 0.95}
+
+
+class Worker:
+    """The other side of the queue. ``prompts`` is everything it was handed."""
+
+    def __init__(self, reg, respond=label):
+        self.store, self.respond = ImportWorkStore(reg), respond
+        self.prompts: list[str] = []
+        self.items: list[dict] = []
+
+    def answer_one(self) -> bool:
+        item = self.store.claim()
+        if item is None:
+            return False
+        with self.store.sending(item["work_id"]) as until:
+            if until is None:
+                return False
+            self.items.append(item)
+            self.prompts.append(item["body"]["prompt"])
+        asked = read_prompt(item["body"]["prompt"])
+        results = [{"id": q["id"], **self.respond(q["text"])} for q in asked]
+        payload = {"text": json.dumps({"results": results}), "actual_model": MODEL}
+        return self.store.answer(item["work_id"], payload)
+
+
+def read_prompt(prompt: str) -> list[dict]:
+    at = prompt.index('{"decisions"')
+    return json.JSONDecoder().raw_decode(prompt[at:])[0]["decisions"]
+
+
+@contextmanager
+def working(worker: Worker):
+    stop = threading.Event()
+
+    def loop():
+        while not stop.is_set():
+            worker.answer_one()
+            time.sleep(0.01)
+
+    thread = threading.Thread(target=loop)
+    thread.start()
+    try:
+        yield worker
+    finally:
+        stop.set()
+        thread.join(20)
+
+
+def job(reg) -> QueuedPreview:
+    return QueuedPreview(reg, access=rp.operator(), model=MODEL)
+
+
+def sort(reg, worker: Worker | None = None) -> dict:
+    with working(worker or Worker(reg)):
+        return job(reg).run()
+
+
+class Page:
+    def __init__(self, reg, who: str = OWNER):
+        self.client = ps.client_of(reg)
+        self.headers = {"x-test-user": who}
+
+    def read(self) -> list[dict]:
+        answer = self.client.get("/api/registry/scope-review", headers=self.headers)
+        assert answer.status_code == 200, answer.text
+        assert "no-store" in answer.headers["cache-control"]
+        return answer.json()["items"]
+
+    def post(self, what: str, item: dict, **more):
+        body = {"run": item["run"], "digest": item["digest"], **more}
+        return self.client.post(
+            f"/api/registry/scope-review/{what}", json=body, headers=self.headers
+        )
+
+    def approve(self, item: dict, text: str | None = None):
+        return self.post("approve", item, text=text or item["approve_with"])
+
+
+def stored(reg, kind: str = "") -> list[tuple]:
+    rows = reg.db.execute("SELECT kind, decision_id, owner FROM registry_scope_backfill")
+    return sorted(tuple(row) for row in rows if not kind or row[0] == kind)
+
+
+def apply(reg, run: str, approval: str) -> dict:
+    return sb.apply_approved(backfill(reg), run, approval)
+
+
+def test_a_run_ends_in_an_approved_change_that_undo_takes_back(reg):
+    mine = [put(reg, f"I prefer {drink}") for drink in ("tea", "coffee")]
+    theirs = put(reg, "I prefer cocoa", THEIRS)
+    unclear, product = put(reg, "Later maybe"), put(reg, "The product sends a receipt")
+    done = sort(reg)
+    assert done["status"] == "complete" and done["candidates"] == 3 and done["owners_to_ask"] == 2
+    assert not {*mine, theirs, OWNER, OTHER} & set(json.dumps(done).split('"'))
+
+    page, other = Page(reg), Page(reg, OTHER)
+    (item,) = page.read()
+    assert (item["run"], item["state"]) == (done["run"], "waiting")
+    assert item["outcomes"] == {"candidate": 2, "unclear": 1, "product": 1}
+    assert {c["decision_id"] for c in item["candidates"]} == set(mine)
+    assert [u["decision_id"] for u in item["unclear"]] == [unclear]
+    assert {c["decision_id"] for c in other.read()[0]["candidates"]} == {theirs}
+    assert {reg.get(oid)["scope"] for oid in (*mine, theirs)} == {"repo"}
+
+    answer = page.approve(item)
+    assert answer.status_code == 200, answer.text
+    approval = answer.json()["approval"]
+    assert page.read() == [{"run": done["run"], "state": "approved", "count": 2}]
+    # Nobody changed anything yet, and the other owner is still asked.
+    assert {reg.get(oid)["scope"] for oid in mine} == {"repo"}
+    (left,) = other.read()
+    assert other.post("decline", left).status_code == 200
+    # The last answer deletes the preview, and only what was approved is left.
+    assert stored(reg) == sorted(("pending", oid, OWNER) for oid in mine)
+
+    applied = apply(reg, done["run"], approval)
+    assert applied["counts"] == {"applied": 2}
+    assert [reg.get(oid)["scope"] for oid in (*mine, theirs, unclear, product)] == [
+        "personal",
+        "personal",
+        "repo",
+        "repo",
+        "repo",
+    ]
+    assert stored(reg) == [] and page.read() == []
+    assert apply(reg, done["run"], approval) == {**applied, "counts": {"already_done": 2}}
+
+    undone = backfill(reg).undo(applied["run"], says(reg, undo_text(applied["run"])))
+    assert undone["counts"] == {"undone": 2}
+    assert {reg.get(oid)["scope"] for oid in mine} == {"repo"}
+
+
+def test_the_table_and_the_queue_keep_no_wording(reg):
+    put(reg, "I prefer the teal compass")
+    worker = Worker(reg)
+    sort(reg, worker)
+    assert "teal compass" in worker.prompts[0]
+    for table in ("registry_scope_backfill", "registry_import_work", "registry_import_runs"):
+        assert "teal compass" not in repr(reg.db.execute(f"SELECT * FROM {table}"))
+
+
+def test_the_worker_reads_public_wording_and_nothing_that_names_the_owner(reg):
+    asked = put(reg, "I prefer the teal compass")
+    name = OWNER.partition("@")[0]
+    named = [put(reg, f"I prefer what {name} does"), put(reg, "I prefer mail to a@example.com")]
+    put(reg, "I prefer unsigned notes", NOBODY)
+    put(reg, "I prefer the ivory anchor", scope="personal")
+    typed = put(reg, "I prefer the coral lantern", ps.PERSON)
+    worker = Worker(reg)
+    sort(reg, worker)
+    sent = json.dumps(worker.items)
+    assert len(worker.prompts) == 1 and len(read_prompt(worker.prompts[0])) == 1
+    for hidden in (asked, OWNER, "ivory", "coral", "unsigned", "a@example.com", "shown"):
+        assert hidden not in sent
+    reasons = {u["decision_id"]: u["reason"] for u in Page(reg).read()[0]["unclear"]}
+    assert reasons == {**dict.fromkeys(named, "names_a_person"), typed: "no_public_wording"}
+
+
+@pytest.mark.parametrize("change", ["personal", "wording"])
+@pytest.mark.parametrize("when", ["queued", "claimed"])
+def test_a_decision_that_changed_is_not_handed_out(reg, change, when):
+    oid = put(reg, "I prefer tea")
+    store = ImportWorkStore(reg)
+    backfiller = job(reg)
+    run = backfiller._start(None)
+    (question,) = _questions(backfiller)
+    store.enqueue(
+        run["run_id"],
+        rp.CORPUS,
+        {"prompt": question["text"], "model": MODEL, "timeout_seconds": 10},
+        time.time() + 100,
+        (oid,),
+        {oid: question["shown"]},
+    )
+
+    def alter():
+        if change == "personal":
+            reg.set_scope(oid, "personal", ps.PERSON, ps.context_for_dashboard_user(ps.user(OWNER)))
+        else:
+            sql = "UPDATE registry_decisions SET title = 'The product sells tea' WHERE id = ?"
+            reg.db.execute(sql, (oid,))
+
+    if when == "queued":
+        alter()
+        assert store.claim() is None
+        assert "I prefer tea" not in repr(reg.db.execute("SELECT * FROM registry_import_work"))
+    else:
+        item = store.claim()
+        assert "I prefer tea" in item["body"]["prompt"]
+        alter()
+        with store.sending(item["work_id"]) as until:
+            assert until is None
+
+
+def _questions(backfiller) -> list[dict]:
+    found: list[dict] = []
+    backfiller.questions(found.append)
+    return found
+
+
+def test_scope_work_that_names_no_wording_is_refused(reg):
+    oid = put(reg, "I prefer tea")
+    store, run = ImportWorkStore(reg), job(reg)._start(None)
+    body = {"prompt": "I prefer tea", "model": MODEL, "timeout_seconds": 10}
+    work = store.enqueue(run["run_id"], rp.CORPUS, body, time.time() + 100, (oid,))
+    assert store.claim() is None
+    assert store.get(work)["error_code"] == "wording_changed"
+
+
+def test_an_unfinished_run_is_hidden_and_goes_on_where_it_stopped(reg, monkeypatch):
+    for drink in ("tea", "coffee", "cocoa"):
+        put(reg, f"I prefer {drink}")
+    monkeypatch.setattr(sb, "BATCH", 1)
+    monkeypatch.setattr(sb, "MAX_FAILURES", 1)
+    ask, asked = QueuedPreview._ask_worker, []
+
+    async def fails_later(self, run, texts):
+        if len(asked) == 1:
+            raise RuntimeError("I prefer tea")
+        asked.append(texts)
+        return await ask(self, run, texts)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(QueuedPreview, "_ask_worker", fails_later)
+        first = sort(reg)
+    assert first["status"] == "incomplete" and first["unanswered"] == 2
+    assert Page(reg).read() == []
+    assert ImportRuns(reg).get(first["run"])["status"] == "incomplete"
+
+    worker = Worker(reg)
+    with working(worker):
+        second = job(reg).run(first["run"])
+    assert second["run"] == first["run"] and second["candidates"] == 3
+    assert len(worker.prompts) == 2
+    assert [kind for kind, *_ in stored(reg)] == ["preview"] * 3
+    with pytest.raises(RegistryError, match="no unfinished"):
+        job(reg).run(first["run"])
+
+
+def test_what_a_killed_job_left_in_the_queue_is_dropped(reg):
+    oid = put(reg, "I prefer tea")
+    backfiller = job(reg)
+    run = backfiller._start(None)
+    (question,) = _questions(backfiller)
+    store = ImportWorkStore(reg)
+    body = {"prompt": "I prefer tea", "model": MODEL, "timeout_seconds": 10}
+    shown = {oid: question["shown"]}
+    store.enqueue(run["run_id"], rp.CORPUS, body, time.time() + 100, (oid,), shown)
+    late = store.claim()
+    store.forget_scope_work(run["run_id"])
+    assert "I prefer tea" not in repr(reg.db.execute("SELECT * FROM registry_import_work"))
+    assert not store.answer(late["work_id"], {"text": "{}", "actual_model": MODEL})
+
+
+def test_a_reply_that_cannot_be_read_leaves_the_decision_shared(reg):
+    oid = put(reg, "I prefer tea")
+    put(reg, "I prefer coffee")
+    odd = {"label": "personal_preference", "confidence": "high"}
+    sort(reg, Worker(reg, lambda text: odd if "tea" in text else label(text)))
+    (item,) = Page(reg).read()
+    assert [(u["decision_id"], u["reason"]) for u in item["unclear"]] == [
+        (oid, "unreadable_answer")
+    ]
+
+
+def test_a_preview_with_no_candidate_is_not_kept(reg):
+    put(reg, "Later maybe")
+    assert sort(reg)["candidates"] == 0
+    assert stored(reg) == [] and Page(reg).read() == []
+
+
+def test_only_the_owner_reads_or_answers(reg):
+    put(reg, "I prefer the teal compass")
+    sort(reg)
+    (item,) = Page(reg).read()
+    admin = Page(reg, OTHER)
+    admin.headers["x-test-admin"] = "1"
+    for reader in (Page(reg, OTHER), admin):
+        assert reader.read() == []
+        for answer in (reader.approve(item), reader.post("decline", item)):
+            assert answer.status_code == 400 and "teal" not in answer.text
+    assert len(stored(reg, "preview")) == 1 and stored(reg, "pending") == []
+
+
+def test_an_answer_must_be_json(reg):
+    page = Page(reg)
+    for what in ("approve", "decline"):
+        answer = page.client.post(
+            f"/api/registry/scope-review/{what}", content="{}", headers=page.headers
+        )
+        assert answer.status_code == 415
+
+
+def test_an_approval_must_be_typed_as_shown_and_counts_once(reg):
+    put(reg, "I prefer tea")
+    put(reg, "I prefer cocoa", THEIRS)
+    sort(reg)
+    page = Page(reg)
+    (item,) = page.read()
+    before = len(reg.db.execute("SELECT id FROM registry_decisions"))
+    for text in ("yes", item["approve_with"] + " please", "Approve scope backfill " + "0" * 64):
+        answer = page.approve(item, text)
+        assert answer.status_code == 400 and "type exactly" in answer.json()["detail"]
+    assert page.post("approve", {**item, "digest": "0" * 64}, text="x").status_code == 400
+    assert page.approve(item, f" {item['approve_with'].lower()}. ").status_code == 200
+    assert page.approve(item).status_code == page.post("decline", item).status_code == 400
+    # One record for the one approval: a refused answer leaves none.
+    assert len(reg.db.execute("SELECT id FROM registry_decisions")) == before + 1
+
+
+def test_an_answer_that_lost_the_race_leaves_no_approval(reg, monkeypatch):
+    put(reg, "I prefer tea")
+    sort(reg)
+    page = Page(reg)
+    (item,) = page.read()
+    ready = ScopeReviews._to_approve
+
+    def then_declined(self, *args):
+        out = ready(self, *args)
+        self.decline([OWNER], item["run"], item["digest"])
+        return out
+
+    before = len(reg.db.execute("SELECT id FROM registry_decisions"))
+    monkeypatch.setattr(ScopeReviews, "_to_approve", then_declined)
+    assert page.approve(item).status_code == 400
+    assert len(reg.db.execute("SELECT id FROM registry_decisions")) == before
+    assert stored(reg) == []
+
+
+def test_two_last_answers_at_once_delete_the_preview(reg):
+    put(reg, "I prefer tea")
+    put(reg, "I prefer cocoa", THEIRS)
+    sort(reg)
+    pages = [Page(reg), Page(reg, OTHER)]
+    items = [page.read()[0] for page in pages]
+    codes: list[int] = []
+    threads = [
+        threading.Thread(target=lambda p=p, i=i: codes.append(p.approve(i).status_code))
+        for p, i in zip(pages, items, strict=True)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert codes == [200, 200]
+    assert stored(reg, "preview") == [] and len(stored(reg, "pending")) == 2
+
+
+def test_a_candidate_that_changed_since_cannot_be_approved(reg):
+    first = put(reg, "I prefer tea")
+    put(reg, "I prefer coffee")
+    sort(reg)
+    page = Page(reg)
+    (item,) = page.read()
+    reg.set_scope(first, "personal", ps.PERSON, ps.context_for_dashboard_user(ps.user(OWNER)))
+    (now,) = page.read()
+    assert now["state"] == "out_of_date" and now["approve_with"] is None
+    assert first not in json.dumps(now)
+    assert page.approve(item).status_code == 400
+    assert page.post("decline", now).status_code == 200 and stored(reg) == []
+
+
+def test_apply_skips_what_changed_after_the_approval(reg):
+    first, second = put(reg, "I prefer tea"), put(reg, "I prefer coffee")
+    run = sort(reg)["run"]
+    page = Page(reg)
+    approval = page.approve(page.read()[0]).json()["approval"]
+    reg.db.execute(
+        "UPDATE registry_decisions SET decision_revision = decision_revision + 1 WHERE id = ?",
+        (first,),
+    )
+    assert apply(reg, run, approval)["counts"] == {"skipped_changed": 1, "applied": 1}
+    assert [reg.get(oid)["scope"] for oid in (first, second)] == ["repo", "personal"]
+
+
+def test_an_approval_taken_back_changes_nothing(reg):
+    oid = put(reg, "I prefer tea")
+    run = sort(reg)["run"]
+    page = Page(reg)
+    approval = page.approve(page.read()[0]).json()["approval"]
+    reg.retire(approval, ps.PERSON, ps.mine())
+    with pytest.raises(Forbidden, match="took this approval back"):
+        apply(reg, run, approval)
+    assert reg.get(oid)["scope"] == "repo" and stored(reg) == []
+
+
+def test_an_apply_that_stopped_goes_on(reg, monkeypatch):
+    ids = [put(reg, f"I prefer {drink}") for drink in ("tea", "coffee")]
+    run = sort(reg)["run"]
+    page = Page(reg)
+    approval = page.approve(page.read()[0]).json()["approval"]
+    apply_one = sb.ScopeBackfill._apply_one
+
+    def then_stops(self, *args):
+        apply_one(self, *args)
+        raise RuntimeError("stopped")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sb.ScopeBackfill, "_apply_one", then_stops)
+        with pytest.raises(RuntimeError):
+            apply(reg, run, approval)
+    assert apply(reg, run, approval)["counts"] == {"already_done": 1, "applied": 1}
+    assert {reg.get(oid)["scope"] for oid in ids} == {"personal"}
+
+
+def test_another_run_replaces_the_preview_and_leaves_out_what_is_approved(reg):
+    put(reg, "I prefer tea")
+    theirs = put(reg, "I prefer cocoa", THEIRS)
+    sort(reg)
+    page, other = Page(reg), Page(reg, OTHER)
+    page.approve(page.read()[0])
+    (old,) = other.read()
+    again = sort(reg)
+    assert again["candidates"] == 1
+    assert [oid for _, oid, _ in stored(reg, "preview")] == [theirs]
+    assert other.approve(old).status_code == 400
+    assert [item["run"] for item in other.read()] == [again["run"]]
+    assert [item["state"] for item in page.read()] == ["approved"]
+
+
+def test_only_the_approved_operator_runs_it(reg):
+    put(reg, "I prefer tea")
+    with pytest.raises(AccessDenied):
+        QueuedPreview(reg, access=ps.mine(), model=MODEL).run()
+    assert reg.db.execute("SELECT 1 FROM registry_import_runs") == []
+
+
+def test_a_revoked_operator_stops_the_run(reg, monkeypatch):
+    put(reg, "I prefer tea")
+
+    async def revoked(self, run, texts):
+        rp.install(rp.manifest(import_operators=[]))
+        raise RuntimeError
+
+    monkeypatch.setattr(QueuedPreview, "_ask_worker", revoked)
+    with pytest.raises(AccessDenied):
+        job(reg).run()
+    assert stored(reg) == []
+
+
+def test_the_command_takes_the_run_and_the_approval(reg, capsys):
+    oid = put(reg, "I prefer tea")
+    with working(Worker(reg)):
+        assert sb.main(["queue-preview"]) == 0
+    printed = capsys.readouterr().out
+    run = json.loads(printed)["run"]
+    assert oid not in printed and OWNER not in printed and "tea" not in printed
+    page = Page(reg)
+    approval = page.approve(page.read()[0]).json()["approval"]
+    assert sb.main(["apply", "--run", run, "--approval", approval]) == 0
+    assert json.loads(capsys.readouterr().out)["counts"] == {"applied": 1}
+    assert reg.get(oid)["scope"] == "personal"
+    with pytest.raises(RegistryError, match="no approved change"):
+        sb.main(["apply", "--run", run, "--approval", oid])
+
+
+def test_an_owner_with_nothing_to_approve_can_read_and_dismiss(reg):
+    unclear = put(reg, "Later maybe")
+    put(reg, "I prefer cocoa", THEIRS)
+    sort(reg)
+    page = Page(reg)
+    (item,) = page.read()
+    assert (item["state"], item["approve_with"], item["candidates"]) == ("nothing", None, [])
+    assert [u["decision_id"] for u in item["unclear"]] == [unclear]
+    assert page.approve(item, "yes").status_code == 400
+    assert page.post("decline", item).status_code == 200 and page.read() == []
+    assert Page(reg, OTHER).read()[0]["state"] == "waiting"

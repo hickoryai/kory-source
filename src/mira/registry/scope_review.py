@@ -1,0 +1,281 @@
+"""The stored preview of a scope backfill, which each owner answers on the Decisions page.
+
+A run of ``scope_backfill queue-preview`` publishes it. A row holds ids, digests and an
+outcome, and no wording: the page reads the words of the decisions that are still shared.
+The owner comes from the sign-in alone, so nobody reads another person's rows, admins
+included. Approving moves an owner's candidates to rows that wait for ``scope_backfill
+apply``. Nothing here changes a decision.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import Counter
+from collections.abc import Iterable
+from typing import Any
+
+from mira.registry import access as _access
+from mira.registry.access import AccessContext
+from mira.registry.busy import retried
+from mira.registry.imports import ImportRuns
+from mira.registry.model import Actor, Forbidden, RegistryError
+from mira.registry.scope_approval import apply_text, digest, sha
+from mira.registry.scope_report import CANDIDATE, ROW, build
+from mira.registry.service import ConfirmedSave
+
+ANSWER, PREVIEW, PENDING = "answer", "preview", "pending"
+WAITING, APPROVED, DECLINED = "waiting", "approved", "declined"
+_COLUMNS = ("run_id", "kind", *ROW, "state", "approval", "created_at")
+# Publishing and answering take this one lock, so that an answer is never to a preview that
+# is being replaced, and two last answers do not both leave the rows to the other.
+_LOCK = "scope_backfill"
+
+
+class OutOfDate(RegistryError):
+    def __init__(self) -> None:
+        super().__init__("This preview is out of date. Reload the page.")
+
+
+class ScopeReviews:
+    def __init__(self, registry: Any):
+        self.registry = registry
+        self.db = registry.db
+
+    def _rows(self, where: str, params: Iterable[Any]) -> list[dict]:
+        rows = self.db.execute(
+            f"SELECT {', '.join(_COLUMNS)} FROM registry_scope_backfill "  # noqa: S608
+            f"WHERE {where} ORDER BY run_id, decision_id",
+            tuple(params),
+        )
+        return [dict(zip(_COLUMNS, row, strict=True)) for row in rows]
+
+    def _insert(self, run_id: str, kind: str, row: dict, state: str = "", approval: str = ""):
+        values = {
+            **{key: row[key] for key in ROW},
+            "run_id": run_id,
+            "kind": kind,
+            "state": state,
+            "approval": approval,
+            "created_at": self.registry.clock(),
+        }
+        self.db.execute(
+            f"INSERT INTO registry_scope_backfill ({', '.join(_COLUMNS)}) "  # noqa: S608
+            f"VALUES ({', '.join('?' for _ in _COLUMNS)})",
+            tuple(values[column] for column in _COLUMNS),
+        )
+
+    # ── the job ───────────────────────────────────────────────────────
+
+    def answers(self, run_id: str) -> dict[tuple[str, str], dict]:
+        """What the worker said so far, by decision and the digest of the wording it read."""
+        return {
+            (row["decision_id"], row["shown"]): {
+                "label": row["reason"],
+                "confidence": row["confidence"],
+            }
+            for row in self._rows("run_id = ? AND kind = ?", (run_id, ANSWER))
+        }
+
+    def keep_answers(self, run_id: str, answers: dict[tuple[str, str], dict]) -> None:
+        with self.db.transaction():
+            for (decision_id, shown), answer in answers.items():
+                self.db.execute(
+                    "DELETE FROM registry_scope_backfill "
+                    "WHERE run_id = ? AND kind = ? AND decision_id = ?",
+                    (run_id, ANSWER, decision_id),
+                )
+                blank = {key: kind() for key, kind in ROW.items()}  # type: ignore[call-arg]
+                row = {
+                    **blank,
+                    "decision_id": decision_id,
+                    "shown": shown,
+                    "reason": answer["label"],
+                    "confidence": answer["confidence"],
+                }
+                self._insert(run_id, ANSWER, row)
+
+    @retried()
+    def publish(self, run: dict, rows: list[dict]) -> dict:
+        """Show each owner their rows, in place of any earlier preview, and end the run.
+
+        A decision whose owner already approved its change waits for that, and is left out.
+        """
+        runs = ImportRuns(self.registry)
+        with self.registry._object_lock(_LOCK):
+            if runs.get(run["run_id"])["status"] != "running":
+                raise RegistryError("this run has already ended")
+            approved = {
+                row[0]
+                for row in self.db.execute(
+                    "SELECT decision_id FROM registry_scope_backfill WHERE kind = ?", (PENDING,)
+                )
+            }
+            left = [row for row in rows if row["owner"] and row["decision_id"] not in approved]
+            candidates = [row for row in left if row["outcome"] == CANDIDATE]
+            self.db.execute(
+                "DELETE FROM registry_scope_backfill WHERE kind IN (?, ?)", (ANSWER, PREVIEW)
+            )
+            for row in left if candidates else ():
+                self._insert(run["run_id"], PREVIEW, row, WAITING)
+            runs.finish(run, complete=True)
+        return {
+            "outcomes": dict(Counter(row["outcome"] for row in rows)),
+            "candidates": len(candidates),
+            "owners_to_ask": len({row["owner"] for row in candidates}),
+        }
+
+    def approved(self, run_id: str, approval: str) -> list[dict]:
+        """The candidates that wait to be applied because of this approval."""
+        rows = self._rows(
+            "run_id = ? AND kind = ? AND approval = ?", (run_id, PENDING, str(approval))
+        )
+        return [{key: row[key] for key in ROW} for row in rows]
+
+    def applied(self, run_id: str, approval: str) -> None:
+        self.db.execute(
+            "DELETE FROM registry_scope_backfill WHERE run_id = ? AND kind = ? AND approval = ?",
+            (run_id, PENDING, approval),
+        )
+
+    # ── the page ──────────────────────────────────────────────────────
+
+    def _groups(
+        self, people: Iterable[str], kind: str, state: str
+    ) -> dict[tuple[str, str], list[dict]]:
+        names = sorted(people)
+        if not names:
+            return {}
+        marks = ", ".join("?" for _ in names)
+        groups: dict[tuple[str, str], list[dict]] = {}
+        for row in self._rows(
+            f"owner IN ({marks}) AND kind = ? AND state = ?", (*names, kind, state)
+        ):
+            groups.setdefault((row["run_id"], row["owner"]), []).append(row)
+        return groups
+
+    @retried()
+    def for_page(self, people: Iterable[str], access: AccessContext) -> list[dict]:
+        """What waits for this reader's answer, and what they approved that is not applied yet."""
+        people = frozenset(people)
+        return [
+            *(
+                self._report(run_id, owner, rows, access)
+                for (run_id, owner), rows in self._groups(people, PREVIEW, WAITING).items()
+            ),
+            *(
+                {"run": run_id, "state": APPROVED, "count": len(rows)}
+                for (run_id, _), rows in self._groups(people, PENDING, APPROVED).items()
+            ),
+        ]
+
+    def _report(self, run_id: str, owner: str, rows: list[dict], access: AccessContext) -> dict:
+        report = build(
+            self.registry,
+            rows,
+            owner,
+            every=True,
+            readable=lambda obj: _access.visible(obj, access),
+        )
+        bound = _candidates(rows)
+        state = "nothing" if not bound else WAITING if report["approve_with"] else "out_of_date"
+        return {"run": run_id, "digest": digest(bound), "state": state, **report}
+
+    def _answerable(self, people: Iterable[str], run_id: str, wanted: str) -> tuple[str, list]:
+        """``(owner, rows)`` of the reader's own preview that the page showed."""
+        for (found, owner), rows in self._groups(people, PREVIEW, WAITING).items():
+            if found == run_id and digest(_candidates(rows)) == wanted:
+                return owner, rows
+        raise OutOfDate()
+
+    @retried()
+    def decline(self, people: Iterable[str], run_id: str, wanted: str) -> None:
+        """The owner keeps everything as it is."""
+        with self.registry._object_lock(_LOCK):
+            owner, _ = self._answerable(people, run_id, wanted)
+            self._answer(run_id, owner, DECLINED)
+
+    @retried()
+    def _to_approve(
+        self, people: Iterable[str], run_id: str, wanted: str, typed: str, access: AccessContext
+    ) -> tuple[str, str]:
+        """The owner, and a repository of the changes: a saved decision has to name one."""
+        owner, rows = self._answerable(people, run_id, wanted)
+        text = self._report(run_id, owner, rows, access)["approve_with"]
+        if not text:
+            raise OutOfDate()
+        if " ".join(typed.split()).rstrip(".").casefold() != text.casefold():
+            raise RegistryError(f"To approve, type exactly: {text}")
+        changed = self.registry._get_many(row["decision_id"] for row in _candidates(rows))
+        repo = next((obj["repo"] for _, obj in sorted(changed.items()) if obj["repo"]), "")
+        if not repo:
+            raise RegistryError("none of these decisions names a repository, so ask an admin")
+        return owner, repo
+
+    async def approve(
+        self,
+        username: str,
+        people: Iterable[str],
+        run_id: str,
+        wanted: str,
+        typed: str,
+        access: AccessContext,
+    ) -> str:
+        """Record the approval that the owner typed, with the changes it lets a job make.
+
+        Both are saved together or neither is. Returns the id of the approval.
+        """
+        people = frozenset(people)
+        owner, repo = await asyncio.to_thread(
+            self._to_approve, people, run_id, wanted, typed, access
+        )
+
+        def finish(new: dict) -> dict:
+            with self.registry._object_lock(_LOCK):
+                now, rows = self._answerable(people, run_id, wanted)
+                if now != owner:
+                    raise OutOfDate()
+                if not self.registry.approves(new["id"], apply_text(wanted), owner):
+                    raise Forbidden("this account cannot approve these changes")
+                for row in _candidates(rows):
+                    self._insert(run_id, PENDING, row, APPROVED, new["id"])
+                self._answer(run_id, owner, APPROVED)
+            return self.registry.get(new["id"])
+
+        saved = await self.registry.put_object(
+            {
+                "kind": "decision",
+                "title": typed.strip(),
+                "scope": _access.PERSONAL,
+                "repo": repo,
+                "session": "decisions-page",
+                # No branch of the repository: a save has to name one.
+                "branch": "decisions-page/scope-backfill",
+            },
+            Actor("human", username, owner=owner),
+            access=access,
+            confirmed=ConfirmedSave(sha(["scope_review", run_id, owner, wanted]), finish),
+        )
+        if saved.get("existing"):
+            raise OutOfDate()
+        return saved["object"]["id"]
+
+    def _answer(self, run_id: str, owner: str, state: str) -> None:
+        """Note one owner's answer. The last owner with candidates ends the whole preview."""
+        self.db.execute(
+            "UPDATE registry_scope_backfill SET state = ? "
+            "WHERE run_id = ? AND kind = ? AND owner = ?",
+            (state, run_id, PREVIEW, owner),
+        )
+        if not self.db.execute(
+            "SELECT 1 FROM registry_scope_backfill "
+            "WHERE run_id = ? AND kind = ? AND outcome = ? AND state = ? LIMIT 1",
+            (run_id, PREVIEW, CANDIDATE, WAITING),
+        ):
+            self.db.execute(
+                "DELETE FROM registry_scope_backfill WHERE run_id = ? AND kind = ?",
+                (run_id, PREVIEW),
+            )
+
+
+def _candidates(rows: list[dict]) -> list[dict]:
+    return [row for row in rows if row["outcome"] == CANDIDATE]
