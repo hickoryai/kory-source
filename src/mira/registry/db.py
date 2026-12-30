@@ -44,8 +44,12 @@ SEARCH_STATEMENT_MS = 3000
 # more groups about 11 MB of matches at 76,000 decisions; the server default of
 # 4 MB writes them to disk and reads them back.
 SEARCH_WORK_MEM_MB = 16
-# Idle read connections kept for decision reads, per registry.
+# Idle read connections kept without a search deadline, per registry.
 READER_POOL_SIZE = 4
+# The same with one, counted apart so that other reads never take their place. Three
+# searches (``mcp._SEARCH_CONCURRENCY``) and their side reads (``side_reads._THREADS``)
+# use seven at once. Opening one takes longer than most statements of a search.
+SEARCH_READER_POOL_SIZE = 7
 # An idle server connection older than this is checked with ``SELECT 1``
 # before reuse; one that fails is replaced.
 READER_PING_AFTER_SECONDS = 30.0
@@ -791,19 +795,16 @@ class RegistryDB:
         if healthy and not reader.in_transaction:
             with self._readers_lock:
                 self._readers.append((reader, time.monotonic()))
-                if len(self._readers) <= READER_POOL_SIZE:
+                same = [
+                    i
+                    for i, (idle, _) in enumerate(self._readers)
+                    if idle._search_limited == reader._search_limited
+                ]
+                limited = reader._search_limited
+                if len(same) <= (SEARCH_READER_POOL_SIZE if limited else READER_POOL_SIZE):
                     return
-                # Keep one idle reader of each mode once both are in use.
-                # The returning reader can replace an older one of its own mode.
-                evict = next(
-                    (
-                        i
-                        for i, (idle, _) in enumerate(self._readers[:-1])
-                        if idle._search_limited == reader._search_limited
-                    ),
-                    0,
-                )
-                reader, _ = self._readers.pop(evict)
+                # The returning reader replaces the oldest of its own mode.
+                reader, _ = self._readers.pop(same[0])
         reader.close_quietly()
 
     def sibling(self) -> RegistryDB:

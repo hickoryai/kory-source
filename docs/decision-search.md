@@ -117,9 +117,16 @@ the registry's shared connection, so a write, an import, a split pass or the
 agent network never makes them wait. They are not counted against the heavy-call
 slots that questions and context reads share.
 
-Ranked decision searches: the service admits two per process. A request waits
+A server keeps up to seven of these connections open between searches
+(`SEARCH_READER_POOL_SIZE`): three searches at once and their four [side reads](#side-reads).
+Other pooled reads keep up to four of their own (`READER_POOL_SIZE`) and never take the
+place of a search's. A search that finds none open has to connect first. On a remote database
+each one took about 80 ms at the median, and one in ten took half a second. So a server
+can hold eleven idle read connections in all.
+
+Ranked decision searches: the service admits three per process. A request waits
 up to 1.5 seconds for a slot within its five-second budget, then returns a busy
-error if both slots are still occupied. Reads by id (`get_live_decisions` with
+error if all slots are still occupied. Reads by id (`get_live_decisions` with
 `ids`): four per process, a one-second wait for a slot, a three-second budget.
 Postgres and MySQL statements have a three-second deadline. SQLite reads also
 interrupt statements when the request budget expires. A timed-out read keeps

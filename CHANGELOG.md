@@ -475,6 +475,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The zoom views after a window switch.** A whole-graph read older than the newest
   windowed read is no longer used, the Roadmap folds nothing on milestone dates read for an
   earlier graph, and a due date is late by the viewer's local day.
+- **A decision search keeps its connections.** Decision searches and other reads shared four
+  idle read connections, so a search beside a save often had to connect again for its side
+  reads. Searches now keep up to seven of their own, and other reads up to four. A server
+  can hold eleven idle read connections instead of four, and runs three searches at once
+  instead of two, so a lookup waits less behind others. Time limits, results and Jev screening
+  are unchanged. See `docs/decision-search.md`.
 - **Follow-ups in the zoomable Processes view.** Pull request links open only absolute HTTP and
   HTTPS addresses. Switching between Map and Zoom keeps the Map's selections and filters. A new
   layout keeps the picked group, and Zoom In opens the panel whose chip was picked. The "+N" chip
