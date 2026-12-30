@@ -101,9 +101,9 @@ function locate(seen: Name[], rows: Name[], expected: number): Match | null {
   while (from < rows.length && !names.has(rows[from].key)) from++
   const to = runEnd(from)
   const first = match(seen, rows, pivot, from, to)
-  if (!first || first.sure) return first
+  if (!first || containsPage(seen, rows, first.at + 1 - seen.length)) return first
 
-  // The whole displayed page can disambiguate an isolated lookalike. A partial run can still hide a new row.
+  // The whole displayed page can disambiguate an initial run of lookalikes. A partial run can still hide a new row.
   const continuation = new Map<string, { first: number; last: number }>()
   for (let index = first.index + 1; index < seen.length; index++) {
     const key = seen[index].key
@@ -239,16 +239,17 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
     // If all changes were among the records on screen or behind them, only Next's edge moved.
     const expectedEdge = rowOf(forward ? start + total - shown.total : start)
     let found = locate(seen, rows, expectedEdge)
+    if (gap) {
+      const at = rowOf(gap.edge)
+      if (rows[at]?.key !== gap.key || rows[at + 1]?.key !== gap.nextKey) gap = undefined
+    }
     if (found?.beforeGap && !gap) {
       gap = { edge: placeOf(found.at), key: rows[found.at].key, nextKey: rows[found.at + 1].key }
     }
     if (gap) {
       // A narrower read can omit the earlier sequence. Recheck the boundary before using that answer.
-      const at = rowOf(gap.edge)
-      if (rows[at]?.key === gap.key && rows[at + 1]?.key === gap.nextKey) {
-        const result = beside(gap.edge)
-        if (result) return result
-      }
+      const result = beside(gap.edge)
+      if (result) return result
       next = around(gap.edge, total)
       continue
     }
@@ -306,12 +307,14 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
     }
 
     // The edge is not here. Look where the new count and its old place put it, then settle for the nearest one found.
-    // If no answer surely held a record on screen, they moved farther: look a page to each side.
+    // The edge can be a page away even if a nearer answer still held some displayed rows.
     const places = [start + total - shown.total, start]
     if (nearest?.ahead !== undefined) places.push(nearest.ahead)
     const untried = (edges: number[]) => edges.map((edge) => around(edge, total)).find((r) => !tried.has(`${r.limit}:${r.from}`))
     const probe = untried(places)
-    const adjacent = !probe && !nearest?.rank ? untried([start + ANCHOR_PAGE, start - ANCHOR_PAGE]) : undefined
+    // After a shrink, a named record at the count-adjusted edge already identifies the boundary.
+    const atShrunkEdge = total < shown.total && found?.tied && found.at === expectedEdge
+    const adjacent = !probe && !atShrunkEdge ? untried([start + ANCHOR_PAGE, start - ANCHOR_PAGE]) : undefined
     const candidate = probe ?? adjacent
     if (candidate && left > 2) {
       next = candidate

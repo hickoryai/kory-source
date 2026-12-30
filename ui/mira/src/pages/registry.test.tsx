@@ -651,6 +651,48 @@ it("Next skips isolated lookalikes before the intact page", async () => {
   expect(shown()[0]).toBe(1002)
 })
 
+it("Next finds the intact page after a short matching run", async () => {
+  const list = range(0, 400).map(indexed)
+  const anchors = serve(list)
+  await openAt(0, 400)
+  list.unshift(indexed(0), indexed(1), indexed(1000))
+  list.splice(400)
+  anchors.mockClear()
+  await turn("Next")
+  expect(shown()).toEqual(range(100, 200))
+  expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
+})
+
+it("Next searches an adjacent window when the only match ends before the edge", async () => {
+  const list = groups(0, 400)
+  const anchors = serve(list)
+  await openAt(0, 400)
+  list.splice(99, 0, ...groups(1000, 1101))
+  list.splice(400)
+  anchors.mockClear()
+  await turn("Next")
+  expect(shown()).toEqual(range(100, 200))
+  expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
+})
+
+it("Previous finds a moved gap again after the list changes once during the click", async () => {
+  const list = range(0, 203).map(indexed)
+  const anchors = serve(list)
+  await openAt(200, 203)
+  list.splice(149, 7, ...[200, 201, 202, 200, 201, 1000, 202].map(indexed))
+  list.splice(200, 3, ...range(2000, 2003).map(indexed))
+  const before = ids(list.slice(55, 155))
+  anchors.mockClear()
+  anchors.mockImplementation(async (limit, offset) => {
+    if (anchors.mock.calls.length === 2) list.shift()
+    return { items: list.slice(offset, offset + limit), total: list.length }
+  })
+  await turn("Previous")
+  expect(shown()).toEqual(before)
+  expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
+  expect(screen.queryByText(/Try again/)).toBeNull()
+})
+
 it.each([2, 1])("Next keeps the first inserted row when two survivors precede a complete duplicate (second key: %i)", async (second) => {
   const page = [0, 1, second, ...range(3, 100)]
   const list = [...page, ...page, ...range(200, 400)].map(indexed)
