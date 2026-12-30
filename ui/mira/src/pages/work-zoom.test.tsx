@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, renderHook, screen, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, renderHook, screen, within, waitFor } from "@testing-library/react"
 import { MemoryRouter, useLocation, useNavigate } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -245,6 +245,39 @@ describe("the Work page", () => {
     await act(async () => settle.resolve({ ...DATA, window: stale ? "all" : "90" }))
     expect(screen.queryByRole("alert")).toBeNull()
     expect(document.activeElement).toBe(screen.getByRole("button", { name: stale ? "All Time" : "90 Days" }))
+  })
+
+  it.each([false, true])("hands focus from Retry to the chosen window when no map comes back (older data: %s)", async (stale) => {
+    const graph = vi.spyOn(planGraphApi, "graph")
+    if (stale) graph.mockResolvedValueOnce(DATA)
+    graph.mockRejectedValueOnce(new Error("graph down")).mockResolvedValue({ ...DATA, window: stale ? "all" : "90", maps: [] })
+    render(<MemoryRouter initialEntries={["/map?show=zoom"]}><MapPage /></MemoryRouter>)
+    if (stale) {
+      await screen.findByRole("application")
+      fireEvent.click(screen.getByRole("button", { name: "All Time" }))
+    }
+    const retry = await screen.findByRole("button", { name: "Retry" })
+    retry.focus()
+    fireEvent.click(retry)
+    expect(await screen.findByText("No map imported yet")).toBeTruthy()
+    expect(screen.queryByRole("alert")).toBeNull()
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: stale ? "All Time" : "90 Days" }))
+  })
+
+  it("offers Retry when a new window fails to load with no map", async () => {
+    const empty = { ...DATA, maps: [] }
+    const graph = vi.spyOn(planGraphApi, "graph").mockResolvedValueOnce(empty).mockRejectedValueOnce(new Error("graph down"))
+      .mockResolvedValue({ ...empty, window: "all" })
+    render(<MemoryRouter initialEntries={["/map?show=zoom"]}><MapPage /></MemoryRouter>)
+    await screen.findByText("No map imported yet")
+    fireEvent.click(screen.getByRole("button", { name: "All Time" }))
+    expect((await screen.findByRole("alert")).textContent).toContain("graph down")
+    const retry = screen.getByRole("button", { name: "Retry" })
+    retry.focus()
+    fireEvent.click(retry)
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull())
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "All Time" }))
+    expect(graph.mock.calls.map(([w]) => w)).toEqual(["90", "all", "all"])
   })
 
   it("adds no history entry when the view on screen is picked again", async () => {
