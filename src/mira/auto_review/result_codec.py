@@ -13,6 +13,7 @@ from typing import Any
 
 from mira.models import (
     DecisionReviewReceipt,
+    DecisionSettlement,
     FileChangeType,
     KeyIssue,
     ReviewComment,
@@ -90,6 +91,9 @@ def load_result(text: str) -> ReviewResult | None:
             decisions_section=data.get("decisions_section", ""),
             required_check_incomplete=data.get("required_check_incomplete", False),
             decision_review=DecisionReviewReceipt(**decision_review) if decision_review else None,
+            decision_settlements=[
+                DecisionSettlement(**item) for item in data.get("decision_settlements", [])
+            ],
         )
     except (ValueError, TypeError, KeyError):
         return None

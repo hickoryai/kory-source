@@ -73,20 +73,20 @@ with the person who typed them, so the author's agent records a new yes with `pu
 before it pushes. If the list cannot be read, the check counts as not finished.
 
 A finding keeps the text of its lines. While the diff still shows that exact text and it can be
-told apart, also after a rebase or an edit next to it, the finding carries. Lines whose own text
-is not unique in the file's diff are told apart by up to three lines on each side:
+located in the same occurrence, the finding carries. The surrounding lines can identify that
+occurrence after an adjacent edit or a rebase. Repeated text requires matching context:
 
 | Finding on the earlier version | Next version |
 |---|---|
 | settled by a person's decision that is still live | not raised again |
 | open | stays open under the same id, also when the review leaves it out or cannot finish |
 
-An open finding ends when the review says, with a reason, that the change is gone, or names a
-person's live decision that covers it. When the lines changed, the change is judged afresh.
-A new finding counts as an earlier one only when the review names that one's id, and both have
-the same lines and the same earlier decision or kind of major change. Any other change is
-raised, also one of the same kind next to a settled one or on the same line. Nothing carries to
-another pull request. With the checks off, open findings do not carry.
+An open finding ends when its lines no longer match or when a live human decision is
+verified against that finding. An incomplete review keeps open findings in place. A
+repeat uses the same mapped range, exact code quote and behavior description. A conflict
+also uses the same set of earlier decisions. An unrelated change on the same line has
+its own finding. Carry is scoped to the provider and pull request. With the checks off,
+open findings do not carry.
 
 At the start of a session the hook tells the agent that the checks are on. The steps for the
 agent are in `references/plan-check.md` of the `create-plan` skill.

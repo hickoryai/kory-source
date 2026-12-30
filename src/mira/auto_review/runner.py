@@ -1055,7 +1055,7 @@ def _recorded_findings(
     """The decision findings of this pull request, and the version reviewed before this one."""
     pull = (req.owner, req.repo, req.pr_number)
     last = store.latest_posted_head(req.platform, *pull, exclude_sha=head_sha)
-    return store.dispositions_for_pull(*pull), last or ""
+    return store.dispositions_for_pull(*pull, platform=req.platform), last or ""
 
 
 def _write_blocked(

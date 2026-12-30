@@ -429,6 +429,17 @@ class DecisionReviewReceipt:
 
 
 @dataclass
+class DecisionSettlement:
+    """A verified approval of a previously posted decision finding."""
+
+    key: str
+    original_head: str
+    decision_id: str
+    reason: str
+    finding_json: str
+
+
+@dataclass
 class ReviewResult:
     """The complete result of a review."""
 
@@ -456,6 +467,7 @@ class ReviewResult:
     decisions_section: str = ""
     required_check_incomplete: bool = False
     decision_review: DecisionReviewReceipt | None = None
+    decision_settlements: list[DecisionSettlement] = field(default_factory=list)
 
 
 @dataclass

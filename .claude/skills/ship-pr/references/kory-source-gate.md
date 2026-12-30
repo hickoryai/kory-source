@@ -90,8 +90,8 @@ finding's `rdf_…@<head>` reference and the reviewer's tag from the finding, an
 decision id and why it covers the change. If the person already said yes in this session's
 chat or on a question card, do not ask again: record that yes with `put_decision` and cite
 it. On a later version, a settled finding stays settled and an open one stays open while its
-lines do not change. When you undo such a change somewhere else, say so in the PR-level
-summary and the description, so the next review can end the finding. Kory Source reads one finding per comment. When
+lines do not change. Update the lines the finding names when you remove the change.
+Kory Source reads one finding per comment. When
 more than one is kept, the summary cites only the first. Post a separate PR-level comment
 for each other one, which also starts with `🤖` and has the same four parts. An agent's
 record, a coordinator's answer and a merge never settle it.

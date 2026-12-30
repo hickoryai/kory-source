@@ -157,7 +157,7 @@
               },
               "repeats": {
                 "type": "string",
-                "description": "The id from the input's earlier_findings, when this row is that same finding. Use none for any other change, also one of the same kind next to it or on the same line."
+                "description": "The id of the same earlier finding. Copy its mapped range, exact code quote and behavior. Use none for a different change, even on the same line."
               },
               "confidence": {
                 "type": "number",
@@ -277,10 +277,9 @@
                 "type": "string",
                 "enum": [
                   "open",
-                  "removed",
                   "approved"
                 ],
-                "description": "removed: this version no longer makes that change. approved: a person's live decision covers it."
+                "description": "approved: a person's live decision covers this finding. Otherwise use open."
               },
               "decision_id": {
                 "type": "string",
@@ -288,7 +287,7 @@
               },
               "why": {
                 "type": "string",
-                "description": "Required with removed and approved: the evidence, in one sentence."
+                "description": "Required with approved: why this decision authorizes the exact finding."
               }
             },
             "required": [

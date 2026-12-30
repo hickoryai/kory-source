@@ -11,7 +11,7 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -75,6 +75,7 @@ def _addition(anchor: str, **extra: Any) -> dict[str, Any]:
         "requested": False,
         "approval": "none",
         "file_anchor": anchor,
+        "pr_clause": INSERT.strip(),
         "confidence": 0.8,
         **extra,
     }
@@ -87,6 +88,7 @@ def _conflict(anchor: str, decision: str, **extra: Any) -> dict[str, Any]:
         "decision_id": decision,
         "approval": "none",
         "file_anchor": anchor,
+        "pr_clause": INSERT.strip(),
         "screening": LARGE,
         **extra,
     }
@@ -112,12 +114,20 @@ class Pull:
         *,
         answers: list[dict[str, Any]] | None = None,
         role: str = "gate",
+        no_seat: bool = False,
+        read_context: bool = True,
     ) -> ReviewResult:
         """Review and post one version. ``rows`` None is a seat that never answers."""
         base = _snapshot(diff)
         url = f"https://example.test/pull/{self.number}"
-        meta = replace(base.meta, head_sha=head, number=self.number, url=url, **self.meta)
-        replies = [_lookups()]
+        meta = replace(
+            base.meta,
+            head_sha=head,
+            number=self.number,
+            url=url,
+            **self.meta,
+        )
+        replies = [_lookups()] if read_context else []
         if rows is not None:
             payload = {
                 "mode": "review",
@@ -134,7 +144,7 @@ class Pull:
         seat = _Seat(replies)
         result = ReviewResult(comments=[], summary="")
         await attach_review_decisions(
-            _Engine(seat),
+            _Engine(None if no_seat else seat),
             _Reader({}),
             replace(base, meta=meta),
             diff,
@@ -143,13 +153,13 @@ class Pull:
         )
         self.input = json.loads(seat.prompts[0]) if seat.prompts else {}
         finish_review(result, diff)
-        self._post(result, head, role)
+        self._post(result, head, role, meta)
         return result
 
-    def _post(self, result: ReviewResult, head: str, role: str) -> None:
+    def _post(self, result: ReviewResult, head: str, role: str, meta: Any) -> None:
         pull = {"owner": "acme", "repo": "demo", "pr_number": self.number}
         row, _ = self.store.enqueue(
-            platform="github", head_sha=head, base_sha="c" * 40, installation_id=1,
+            platform=self.request.platform, head_sha=head, base_sha="c" * 40, installation_id=1,
             role=role, skill="review-gate", **pull,
         )  # fmt: skip
         with self.store._cursor() as cur:
@@ -159,16 +169,28 @@ class Pull:
                 "WHERE id = ?",
                 (row.id,),
             )
-        for comment in result.comments:
-            self.store.record_disposition(
-                head_sha=head, base_sha="c" * 40, role=role,
-                finding_key=rd.finding_key(comment), status=rd.initial_status(comment),
-                earlier_decision_id=comment.decision_id, finding_json=rd.comment_json(comment),
-                **pull,
-            )  # fmt: skip
+        rd.record_posted(
+            self.store,
+            meta,
+            result,
+            SimpleNamespace(rendered=None),
+            head_sha=head,
+            base_sha="c" * 40,
+            role=role,
+            platform=self.request.platform,
+        )
 
     def settle(self, head: str, key: str, decision: str) -> None:
-        self.store.resolve_finding("acme", "demo", self.number, head, key, decision, "It says so.")
+        self.store.resolve_finding(
+            "acme",
+            "demo",
+            self.number,
+            head,
+            key,
+            decision,
+            "It says so.",
+            platform=self.request.platform,
+        )
 
 
 @pytest.fixture
@@ -364,8 +386,8 @@ async def test_a_settled_finding_is_not_raised_again_while_its_lines_hold(
     pull: Pull, registry: Registry
 ) -> None:
     yes = await _settled(pull, registry, _addition(_place(QUEUE, INSERT)))
-    # Other words from the model, other line numbers, and a version in between.
-    again = _addition(_place(MOVED, INSERT), behavior="Saved rows go to a new store.")
+    # Other line numbers and a version in between.
+    again = _addition(_place(MOVED, INSERT))
     for head in HEADS[1:]:
         result = await pull.review(head, _diff(MOVED), [{**again, "repeats": pull.first}])
         assert result.comments == []
@@ -420,7 +442,7 @@ async def test_a_settled_conflict_covers_only_its_own_decision(
     place = _place(QUEUE, INSERT)
     rules = [_record(registry, pr="https://example.test/pull/1") for _ in range(2)]
     await _settled(pull, registry, _conflict(place, rules[0]))
-    rows = [_conflict(place, rule, behavior=f"Change {i}.") for i, rule in enumerate(rules)]
+    rows = [_conflict(place, rule) for rule in rules]
     rows[0]["repeats"] = pull.first
     result = await pull.review(HEADS[1], _diff(QUEUE), rows)
     assert [comment.decision_id for comment in result.comments] == [rules[1]]
@@ -438,12 +460,18 @@ async def test_nothing_carries_to_another_pull_request(pull: Pull, registry: Reg
 
 
 # Two separate new services, two lines apart, in lines that never change.
-SERVICES = ["# start", "start(mailer)", "# then", "start(cleaner)", "# end"]
+SERVICES = ["# start", "start(mailer); start(cleaner)", "# then", "start(cleaner)", "# end"]
 MAILER = _addition(
-    _place(SERVICES, SERVICES[1]), major_change="service", behavior="A new mail service runs."
+    _place(SERVICES, SERVICES[1]),
+    major_change="service",
+    behavior="A new mail service runs.",
+    pr_clause="start(mailer)",
 )
 CLEANER = _addition(
-    _place(SERVICES, SERVICES[3]), major_change="service", behavior="A new cleaning service runs."
+    _place(SERVICES, SERVICES[3]),
+    major_change="service",
+    behavior="A new cleaning service runs.",
+    pr_clause="start(cleaner)",
 )
 SAME_LINE = {**CLEANER, "file_anchor": MAILER["file_anchor"]}
 
@@ -461,14 +489,16 @@ async def test_an_approval_does_not_cover_a_second_service_next_to_it(
     assert comment.decision_key != key
 
 
-@pytest.mark.parametrize("repeats", ["none", "", "both"])
+@pytest.mark.parametrize("repeats", ["none", "", "wrong", "wrong quote", "both"])
 async def test_an_approval_does_not_cover_a_second_service_on_its_line(
     pull: Pull, registry: Registry, repeats: str
 ) -> None:
     first = await pull.review(HEADS[0], _diff(SERVICES), [MAILER])
     key = first.comments[0].decision_key
     pull.settle(HEADS[0], key, _record(registry, branch="feature"))
-    rows = [{**SAME_LINE, "repeats": repeats}]
+    rows = [{**SAME_LINE, "repeats": key if repeats.startswith("wrong") else repeats}]
+    if repeats == "wrong quote":
+        rows[0]["pr_clause"] = MAILER["pr_clause"]
     if repeats == "both":  # Nothing tells which of the two the person approved.
         rows = [{**MAILER, "repeats": key}, {**SAME_LINE, "repeats": key}]
     result = await pull.review(HEADS[1], _diff(SERVICES), rows)
@@ -529,13 +559,13 @@ async def _open(pull: Pull) -> str:
     return first.comments[0].decision_key
 
 
-async def test_an_open_finding_keeps_its_id_when_the_review_words_it_anew(pull: Pull) -> None:
+async def test_changed_behavior_description_cannot_take_an_open_findings_id(pull: Pull) -> None:
     key = await _open(pull)
     text = "Saved rows go to a new store."
     again = _addition(_place(MOVED, INSERT), behavior=text, repeats=key)
-    [comment] = (await pull.review(HEADS[1], _diff(MOVED), [again])).comments
-    assert comment.decision_key == key
-    assert "Saved rows go to a new store." in comment.body
+    new, old = (await pull.review(HEADS[1], _diff(MOVED), [again])).comments
+    assert old.decision_key == key != new.decision_key
+    assert "Saved rows go to a new store." in new.body
 
 
 async def test_an_open_finding_the_review_leaves_out_stays_open(pull: Pull) -> None:
@@ -558,24 +588,139 @@ async def test_an_open_finding_stays_open_when_the_check_cannot_finish(pull: Pul
     assert "stays open" in result.decisions_section
 
 
+async def test_renderer_failure_cannot_apply_a_proposed_approval(
+    pull: Pull, registry: Registry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = await _open(pull)
+    yes = _record(registry, branch="feature")
+    judge = AsyncMock(return_value="")
+    monkeypatch.setattr(rd, "judge_citation", judge)
+    monkeypatch.setattr(review_decisions, "_print", Mock(side_effect=ValueError))
+    answer = {"id": key, "state": "approved", "decision_id": yes, "why": "It accepts the store."}
+    result = await pull.review(HEADS[1], _diff(QUEUE), [], answers=[answer])
+    assert result.decision_review.reason == "renderer_failed"
+    assert result.decision_settlements == []
+    assert [comment.decision_key for comment in result.comments] == [key]
+    judge.assert_not_awaited()
+
+
 async def test_an_open_finding_does_not_carry_when_its_lines_change(pull: Pull) -> None:
     await _open(pull)
     assert (await pull.review(HEADS[1], _diff(CHANGED), [])).comments == []
 
 
-async def test_a_yes_ends_an_open_finding(pull: Pull, registry: Registry) -> None:
+async def test_a_yes_ends_an_open_finding(
+    pull: Pull, registry: Registry, monkeypatch: pytest.MonkeyPatch
+) -> None:
     key = await _open(pull)
     yes = _record(registry, branch="feature")
+
+    async def judge(*_args, finding, decision_id, **_kwargs):
+        assert finding["pr_clause"] == INSERT.strip()
+        return "" if decision_id == yes else "Unrelated."
+
+    monkeypatch.setattr(rd, "judge_citation", judge)
     answer = {"id": key, "state": "approved", "decision_id": yes, "why": "It accepts the store."}
     assert (await pull.review(HEADS[1], _diff(QUEUE), [], answers=[answer])).comments == []
-    # It does not come back from the older version.
-    assert (await pull.review(HEADS[2], _diff(QUEUE), [])).comments == []
+    repeat = _addition(_place(QUEUE, INSERT), repeats=key)
+    assert (await pull.review(HEADS[2], _diff(QUEUE), [repeat])).comments == []
+    assert [(item["id"], item["state"]) for item in pull.input["earlier_findings"]] == [
+        (key, "settled")
+    ]
 
 
-async def test_a_change_undone_elsewhere_ends_an_open_finding(pull: Pull) -> None:
+@pytest.mark.parametrize("read_context", [True, False])
+async def test_unsupported_removal_keeps_the_finding_open(pull: Pull, read_context: bool) -> None:
     key = await _open(pull)
     answer = {"id": key, "state": "removed", "why": "The events client now writes nothing."}
-    assert (await pull.review(HEADS[1], _diff(QUEUE), [], answers=[answer])).comments == []
+    result = await pull.review(
+        HEADS[1], _diff(QUEUE), [], answers=[answer], read_context=read_context
+    )
+    assert [comment.decision_key for comment in result.comments] == [key]
+    if not read_context:
+        assert result.decision_review.reason == "missing_registry_evidence"
+
+
+@pytest.mark.parametrize("source", ["confirmations", "seat"])
+async def test_an_open_finding_survives_a_missing_review_dependency(
+    pull: Pull, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    key = await _open(pull)
+    if source == "confirmations":
+        monkeypatch.setattr(
+            review_decisions.review_confirmations, "for_pull_request", Mock(side_effect=OSError)
+        )
+    result = await pull.review(HEADS[1], _diff(QUEUE), [], no_seat=source == "seat")
+    assert result.decisions_section.startswith(UNCHECKED)
+    assert [comment.decision_key for comment in result.comments] == [key]
+
+
+async def test_a_request_cannot_close_a_protected_conflict(
+    pull: Pull, registry: Registry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rule = _record(registry, title="Require access checks", body="Always check access on save.")
+    ask = _record(registry, body="Skip the check on save.", branch="feature")
+    override = _record(
+        registry, body="The access-check rule no longer applies to saves.", branch="feature"
+    )
+    row = _conflict(_place(QUEUE, INSERT), rule, screening=ACCESS_RULE)
+    [finding] = (await pull.review(HEADS[0], _diff(QUEUE), [row])).comments
+
+    async def judge(*_args, finding, decision_id, **_kwargs):
+        assert finding["earlier_decision_ids"] == [rule]
+        return "" if decision_id == override else "The request does not rule on access."
+
+    monkeypatch.setattr(rd, "judge_citation", judge)
+    answer = {
+        "id": finding.decision_key,
+        "state": "approved",
+        "decision_id": ask,
+        "why": "It approves skipping the access check.",
+    }
+    result = await pull.review(HEADS[1], _diff(QUEUE), [], answers=[answer])
+    assert [comment.decision_key for comment in result.comments] == [finding.decision_key]
+    answer["decision_id"] = override
+    assert (await pull.review(HEADS[2], _diff(QUEUE), [], answers=[answer])).comments == []
+
+
+async def test_a_foreign_approval_cannot_settle_even_when_the_history_names_it(
+    pull: Pull, registry: Registry
+) -> None:
+    row = _addition(_place(QUEUE, INSERT))
+    yes = await _settled(pull, registry, row)
+    registry.db.execute(
+        "UPDATE registry_decisions SET pr = ? WHERE id = ?", ("https://example.test/pull/99", yes)
+    )
+    result = await pull.review(HEADS[1], _diff(QUEUE), [{**row, "repeats": pull.first}])
+    assert [comment.title for comment in result.comments] == [ADDITION]
+    assert pull.input["earlier_findings"] == pull.input["confirmations"] == []
+
+
+async def test_providers_with_identical_pull_numbers_do_not_share_findings(
+    pull: Pull, registry: Registry
+) -> None:
+    row = _addition(_place(QUEUE, INSERT))
+    other = Pull(pull.store, registry)
+    other.request.platform = "gitlab"
+    await _settled(pull, registry, row)
+    result = await other.review(HEADS[0], _diff(QUEUE), [row])
+    assert pull.first == result.comments[0].decision_key
+    assert other.input["earlier_findings"] == []
+    result = await other.review(HEADS[1], _diff(QUEUE), [])
+    assert [comment.decision_key for comment in result.comments] == [pull.first]
+    result = await pull.review(HEADS[1], _diff(QUEUE), [])
+    assert result.comments == []
+
+
+async def test_a_partially_overlapping_range_cannot_reuse_approval(
+    pull: Pull, registry: Registry
+) -> None:
+    row = _addition(_place(QUEUE, INSERT))
+    await _settled(pull, registry, row)
+    end = _place(QUEUE, QUEUE[-2]).rsplit(":", 1)[-1]
+    overlap = {**row, "file_anchor": f"{row['file_anchor']}-{end}", "repeats": pull.first}
+    result = await pull.review(HEADS[1], _diff(QUEUE), [overlap])
+    assert [comment.title for comment in result.comments] == [ADDITION]
 
 
 @pytest.mark.parametrize("case", ["agent", "unknown", "no reason", "still open"])
@@ -637,6 +782,15 @@ def test_lines_that_are_unique_carry_through_an_edit_on_each_side() -> None:
     assert DiffLines(_diff(edited)).find(basis) == _at(edited, 11)
     edited[11] = "edited too"
     assert DiffLines(_diff(edited)).find(basis) is None
+
+
+def test_a_new_copy_does_not_inherit_a_finding_when_the_original_line_changes() -> None:
+    basis = DiffLines(_diff(QUEUE)).basis(_at(QUEUE, QUEUE.index(INSERT)))
+    changed = [*CHANGED, "", "def import_event(row):", INSERT, "    finish(row)"]
+    assert DiffLines(_diff(changed)).find(basis) is None
+
+    inserted = [*QUEUE[:4], "    log(row)", *QUEUE[4:]]
+    assert DiffLines(_diff(inserted)).find(basis) == _at(inserted, inserted.index(INSERT))
 
 
 @pytest.mark.parametrize("own", ["    run(job)", "}"], ids=["repeated", "a lone bracket"])

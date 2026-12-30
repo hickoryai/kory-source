@@ -217,6 +217,39 @@ _REQUEST_SCHEMA = """
     run_id TEXT NOT NULL DEFAULT ''
 """
 
+_DISPOSITION_KEY = "platform, owner, repo, pr_number, head_sha, role, finding_key"
+_DISPOSITION_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS auto_review_dispositions (
+    id TEXT PRIMARY KEY,
+    platform TEXT NOT NULL DEFAULT 'github',
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    head_sha TEXT NOT NULL,
+    base_sha TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL,
+    finding_key TEXT NOT NULL,
+    comment_id BIGINT NOT NULL DEFAULT 0,
+    review_id BIGINT NOT NULL DEFAULT 0,
+    installation_id BIGINT NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    earlier_decision_id TEXT NOT NULL DEFAULT '',
+    decision_id TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    finding_json TEXT NOT NULL DEFAULT '',
+    gate_blockers INTEGER NOT NULL DEFAULT 0,
+    gate_warnings INTEGER NOT NULL DEFAULT 0,
+    comment_synced INTEGER NOT NULL DEFAULT 0,
+    status_synced INTEGER NOT NULL DEFAULT 0,
+    publish_attempts INTEGER NOT NULL DEFAULT 0,
+    publish_retry_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    created_at DOUBLE PRECISION NOT NULL,
+    updated_at DOUBLE PRECISION NOT NULL,
+    UNIQUE ({_DISPOSITION_KEY})
+)
+"""
+
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS review_deliveries (
     delivery_key TEXT PRIMARY KEY,
@@ -283,34 +316,7 @@ CREATE TABLE IF NOT EXISTS auto_review_handbacks (
     handed_back_at DOUBLE PRECISION NOT NULL,
     UNIQUE (request_id, workstation)
 );
-CREATE TABLE IF NOT EXISTS auto_review_dispositions (
-    id TEXT PRIMARY KEY,
-    owner TEXT NOT NULL,
-    repo TEXT NOT NULL,
-    pr_number INTEGER NOT NULL,
-    head_sha TEXT NOT NULL,
-    base_sha TEXT NOT NULL DEFAULT '',
-    role TEXT NOT NULL,
-    finding_key TEXT NOT NULL,
-    comment_id BIGINT NOT NULL DEFAULT 0,
-    review_id BIGINT NOT NULL DEFAULT 0,
-    installation_id BIGINT NOT NULL DEFAULT 0,
-    status TEXT NOT NULL,
-    earlier_decision_id TEXT NOT NULL DEFAULT '',
-    decision_id TEXT NOT NULL DEFAULT '',
-    reason TEXT NOT NULL DEFAULT '',
-    body TEXT NOT NULL DEFAULT '',
-    finding_json TEXT NOT NULL DEFAULT '',
-    gate_blockers INTEGER NOT NULL DEFAULT 0,
-    gate_warnings INTEGER NOT NULL DEFAULT 0,
-    comment_synced INTEGER NOT NULL DEFAULT 0,
-    status_synced INTEGER NOT NULL DEFAULT 0,
-    publish_attempts INTEGER NOT NULL DEFAULT 0,
-    publish_retry_at DOUBLE PRECISION NOT NULL DEFAULT 0,
-    created_at DOUBLE PRECISION NOT NULL,
-    updated_at DOUBLE PRECISION NOT NULL,
-    UNIQUE (owner, repo, pr_number, head_sha, role, finding_key)
-);
+{_DISPOSITION_SCHEMA};
 CREATE INDEX IF NOT EXISTS auto_review_dispositions_comment_idx
     ON auto_review_dispositions (owner, repo, pr_number, comment_id);
 CREATE TABLE IF NOT EXISTS auto_review_publication_locks (
@@ -456,7 +462,7 @@ class AutoReviewRequest:
 
 
 _DISPOSITION_COLUMNS = (
-    "id, owner, repo, pr_number, head_sha, base_sha, role, finding_key, comment_id, "
+    "id, platform, owner, repo, pr_number, head_sha, base_sha, role, finding_key, comment_id, "
     "review_id, installation_id, status, earlier_decision_id, decision_id, reason, body, "
     "finding_json, gate_blockers, gate_warnings, comment_synced, status_synced, "
     "publish_attempts, publish_retry_at, created_at, updated_at"
@@ -479,6 +485,7 @@ class Disposition:
     """
 
     id: str
+    platform: str
     owner: str
     repo: str
     pr_number: int
@@ -614,6 +621,7 @@ class AutoReviewStore:
             self._ensure_reviewer_routing(cur)
             self._ensure_retry_columns(cur)
             self._ensure_head_role_unique(cur)
+            self._ensure_disposition_scope(cur)
             # A legacy SQLite table rebuild drops its old indexes.
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS auto_review_requests_started_at_idx "
@@ -621,6 +629,89 @@ class AutoReviewStore:
             )
             self._ensure_work_columns(cur)
             self._ensure_worker_columns(cur)
+
+    def _ensure_disposition_scope(self, cur: Any) -> None:
+        """Migrate the prior GitHub-only disposition key without dropping findings."""
+        if self._db._backend == "sqlite":
+            cur.execute("PRAGMA table_info(auto_review_dispositions)")
+            if any(row[1] == "platform" for row in cur.fetchall()):
+                return
+            cur.execute(
+                "ALTER TABLE auto_review_dispositions RENAME TO auto_review_dispositions_old"
+            )
+            cur.execute(_DISPOSITION_SCHEMA)
+            legacy = _DISPOSITION_COLUMNS.replace("platform, ", "", 1)
+            cur.execute(
+                f"INSERT INTO auto_review_dispositions ({legacy}) "  # noqa: S608
+                f"SELECT {legacy} FROM auto_review_dispositions_old"
+            )
+            cur.execute("DROP TABLE auto_review_dispositions_old")
+            cur.execute(
+                "CREATE INDEX auto_review_dispositions_comment_idx "
+                "ON auto_review_dispositions (owner, repo, pr_number, comment_id)"
+            )
+        elif self._db._backend == "mysql":
+            if (
+                "platform"
+                not in (self._mysql_disposition_columns(cur).get("mira_uk_1") or "").lower()
+            ):
+                self._ensure_mysql_disposition_scope()
+        else:
+            query = (
+                "SELECT conname FROM pg_constraint WHERE conrelid = "
+                "'auto_review_dispositions'::regclass AND contype = 'u' "
+                "AND pg_get_constraintdef(oid) = ?"
+            )
+            legacy = (f"UNIQUE ({_DISPOSITION_KEY.removeprefix('platform, ')})",)
+            cur.execute(query, legacy)
+            if cur.fetchone() is None:
+                return
+            cur.execute("LOCK TABLE auto_review_dispositions IN ACCESS EXCLUSIVE MODE")
+            cur.execute(query, legacy)
+            old = cur.fetchone()
+            if old is not None:
+                from psycopg import sql
+
+                cur._cur.execute(
+                    sql.SQL(
+                        "ALTER TABLE auto_review_dispositions ADD COLUMN IF NOT EXISTS "
+                        "platform TEXT NOT NULL DEFAULT 'github', DROP CONSTRAINT {}, ADD UNIQUE ("
+                        + _DISPOSITION_KEY
+                        + ")"
+                    ).format(sql.Identifier(old[0]))
+                )
+
+    @staticmethod
+    def _mysql_disposition_columns(cur: Any) -> dict[str, str | None]:
+        cur.execute(
+            "SELECT column_name, generation_expression FROM information_schema.columns "
+            "WHERE table_schema = DATABASE() AND table_name = 'auto_review_dispositions' "
+            "AND column_name IN ('platform', 'mira_uk_1')"
+        )
+        return dict(cur.fetchall())
+
+    def _ensure_mysql_disposition_scope(self) -> None:
+        from mira.db import mysql
+
+        with (
+            closing(mysql.connect(self._db._url)) as conn,
+            write_transaction(conn),
+            conn.cursor() as cur,
+        ):
+            cur.lock_for_transaction("auto_review_dispositions:platform")
+            columns = self._mysql_disposition_columns(cur)
+            if "platform" not in columns:
+                cur.execute(
+                    "ALTER TABLE auto_review_dispositions ADD COLUMN "
+                    "platform VARCHAR(255) NOT NULL DEFAULT 'github'"
+                )
+            if "platform" not in (columns.get("mira_uk_1") or "").lower():
+                with conn.raw.cursor() as native:
+                    native.execute(
+                        "ALTER TABLE auto_review_dispositions MODIFY mira_uk_1 BINARY(32) AS "
+                        "(UNHEX(SHA2(JSON_ARRAY(platform, owner, repo, pr_number, head_sha, "
+                        "role, finding_key), 256))) STORED NOT NULL INVISIBLE"
+                    )
 
     def repository_allows(self, request: AutoReviewRequest) -> bool:
         from mira.core.repository_control import RepositoryKey, repository_work_allowed
@@ -879,16 +970,18 @@ class AutoReviewStore:
             )
             return [StatusRow(*row) for row in cur.fetchall()]
 
-    def status_findings(self, owner: str, repo: str, pr_numbers: list[int]) -> list[StatusFinding]:
+    def status_findings(
+        self, owner: str, repo: str, pr_numbers: list[int], *, platform: str = "github"
+    ) -> list[StatusFinding]:
         """The required-decision findings of these pull requests."""
         if not pr_numbers:
             return []
         with self._cursor() as cur:
             cur.execute(
                 f"SELECT {', '.join(StatusFinding._fields)} FROM auto_review_dispositions "  # noqa: S608
-                "WHERE owner = ? AND repo = ? "
+                "WHERE platform = ? AND owner = ? AND repo = ? "
                 f"AND pr_number IN ({', '.join('?' for _ in pr_numbers)})",
-                (owner, repo, *pr_numbers),
+                (platform, owner, repo, *pr_numbers),
             )
             return [StatusFinding(*row) for row in cur.fetchall()]
 
@@ -3176,6 +3269,7 @@ class AutoReviewStore:
         role: str,
         finding_key: str,
         status: str,
+        platform: str = "github",
         comment_id: int = 0,
         review_id: int = 0,
         installation_id: int = 0,
@@ -3191,10 +3285,11 @@ class AutoReviewStore:
             cur.execute(
                 "INSERT INTO auto_review_dispositions "  # noqa: S608
                 f"({_DISPOSITION_COLUMNS}) VALUES "
-                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, 0, 0, 0, 0, ?, ?) "
-                "ON CONFLICT (owner, repo, pr_number, head_sha, role, finding_key) DO NOTHING",
+                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, 0, 0, 0, 0, ?, ?) "
+                f"ON CONFLICT ({_DISPOSITION_KEY}) DO NOTHING",
                 (
                     "ard_" + uuid.uuid4().hex[:16],
+                    platform,
                     owner,
                     repo,
                     int(pr_number),
@@ -3232,37 +3327,40 @@ class AutoReviewStore:
         return rows[0] if rows else None
 
     def dispositions_for_head(
-        self, owner: str, repo: str, pr_number: int, head_sha: str
+        self, owner: str, repo: str, pr_number: int, head_sha: str, *, platform: str = "github"
     ) -> list[Disposition]:
         return self._dispositions(
-            "owner = ? AND repo = ? AND pr_number = ? AND head_sha = ?",
-            (owner, repo, int(pr_number), head_sha),
+            "platform = ? AND owner = ? AND repo = ? AND pr_number = ? AND head_sha = ?",
+            (platform, owner, repo, int(pr_number), head_sha),
         )
 
-    def dispositions_for_pull(self, owner: str, repo: str, pr_number: int) -> list[Disposition]:
+    def dispositions_for_pull(
+        self, owner: str, repo: str, pr_number: int, *, platform: str = "github"
+    ) -> list[Disposition]:
         """Every required finding recorded on one pull request, oldest first."""
         return self._dispositions(
-            "owner = ? AND repo = ? AND pr_number = ?", (owner, repo, int(pr_number))
+            "platform = ? AND owner = ? AND repo = ? AND pr_number = ?",
+            (platform, owner, repo, int(pr_number)),
         )
 
     def disposition_by_comment(
-        self, owner: str, repo: str, pr_number: int, comment_id: int
+        self, owner: str, repo: str, pr_number: int, comment_id: int, *, platform: str = "github"
     ) -> Disposition | None:
         if not comment_id:
             return None
         rows = self._dispositions(
-            "owner = ? AND repo = ? AND pr_number = ? AND comment_id = ?",
-            (owner, repo, int(pr_number), int(comment_id)),
+            "platform = ? AND owner = ? AND repo = ? AND pr_number = ? AND comment_id = ?",
+            (platform, owner, repo, int(pr_number), int(comment_id)),
         )
         return rows[0] if rows else None
 
     def dispositions_by_key(
-        self, owner: str, repo: str, pr_number: int, finding_key: str
+        self, owner: str, repo: str, pr_number: int, finding_key: str, *, platform: str = "github"
     ) -> list[Disposition]:
         """Every record of one finding id on a pull request, newest head first."""
         return self._dispositions(
-            "owner = ? AND repo = ? AND pr_number = ? AND finding_key = ?",
-            (owner, repo, int(pr_number), finding_key),
+            "platform = ? AND owner = ? AND repo = ? AND pr_number = ? AND finding_key = ?",
+            (platform, owner, repo, int(pr_number), finding_key),
             "ORDER BY created_at DESC, role, id",
         )
 
@@ -3275,18 +3373,23 @@ class AutoReviewStore:
         finding_key: str,
         decision_id: str,
         reason: str,
+        *,
+        platform: str = "github",
+        finding_json: str | None = None,
     ) -> int:
         """Settle one finding on one head, every role's record of it. Returns rows moved."""
         with self._cursor() as cur:
             cur.execute(
                 "UPDATE auto_review_dispositions SET status = 'resolved_by_decision', "
-                "decision_id = ?, reason = ?, updated_at = ? "
-                "WHERE owner = ? AND repo = ? AND pr_number = ? AND head_sha = ? "
+                "decision_id = ?, reason = ?, updated_at = ?, finding_json = COALESCE(?, finding_json) "
+                "WHERE platform = ? AND owner = ? AND repo = ? AND pr_number = ? AND head_sha = ? "
                 "AND finding_key = ? AND status <> 'resolved_by_decision'",
                 (
                     decision_id,
                     reason[:2000],
                     time.time(),
+                    finding_json,
+                    platform,
                     owner,
                     repo,
                     int(pr_number),
@@ -3338,7 +3441,7 @@ class AutoReviewStore:
     ) -> list[Disposition]:
         """Resolved findings whose badge or gate status is not on GitHub yet, now due."""
         return self._dispositions(
-            "status = 'resolved_by_decision' AND publish_retry_at <= ? "
+            "platform = 'github' AND status = 'resolved_by_decision' AND publish_retry_at <= ? "
             "AND (comment_synced = 0 OR (role = 'gate' AND status_synced = 0))",
             (time.time() if now is None else now,),
             f"ORDER BY publish_retry_at, id LIMIT {int(limit)}",
@@ -3461,7 +3564,7 @@ class AutoReviewStore:
             wanted.update((o, r, int(n)) for o, r, n in cur.fetchall())
             cur.execute(
                 "SELECT DISTINCT owner, repo, pr_number FROM auto_review_dispositions "
-                "WHERE updated_at >= ?",
+                "WHERE platform = 'github' AND updated_at >= ?",
                 (since,),
             )
             wanted.update((o, r, int(n)) for o, r, n in cur.fetchall())
@@ -3489,7 +3592,7 @@ class AutoReviewStore:
                         f"WHERE platform = 'github' AND {here} "
                         "AND (updated_at >= ? OR state IN ('queued', 'running')) "
                         "UNION SELECT head_sha FROM auto_review_dispositions "
-                        f"WHERE {here} AND updated_at >= ? "
+                        f"WHERE platform = 'github' AND {here} AND updated_at >= ? "
                         "UNION SELECT c.head_sha FROM auto_review_checks AS c "
                         "JOIN auto_review_requests AS r ON r.owner = c.owner "
                         "AND r.repo = c.repo AND r.head_sha = c.head_sha "
@@ -3528,7 +3631,7 @@ class AutoReviewStore:
                 )
             cur.execute(
                 "SELECT head_sha, MAX(updated_at) FROM auto_review_dispositions "  # noqa: S608
-                f"WHERE owner = ? AND repo = ? AND head_sha IN ({marks}) GROUP BY head_sha",
+                f"WHERE platform = 'github' AND owner = ? AND repo = ? AND head_sha IN ({marks}) GROUP BY head_sha",
                 (owner, repo, *chunk),
             )
             settled.update((str(sha), float(updated)) for sha, updated in cur.fetchall())

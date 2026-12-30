@@ -6,16 +6,15 @@ exact text and it can be told apart, the finding keeps its state on a new versio
 
 * one that a person's decision settled stays settled, and is not raised again;
 * one that is still open stays open under the same finding id, also when this review words it
-  differently, does not report it, or cannot finish. It ends when the review says that the
-  change is gone, or that a person's live decision now covers it.
+  differently, does not report it, or cannot finish. It ends when its unchanged lines can no
+  longer be located or when a live human decision is verified against this finding.
 
 When the lines changed, nothing carries and the change is judged afresh. Only findings of the
 same pull request are read.
 
-A finding of this review is an earlier one only when the review names that one's id, both are
-about the same lines, and both are the same kind of finding: the same earlier decision, or the
-same kind of major change. Being near an earlier finding is never enough, so one approval
-cannot cover a second change next to it, or on the same line.
+A finding of this review is an earlier one only when the review names that one's id, both name
+the same range, verbatim code and behavior, with the same kind and earlier decisions. A
+different change on the same line keeps its own finding.
 """
 
 from __future__ import annotations
@@ -112,22 +111,54 @@ class DiffLines:
             }
         return {}
 
-    def find(self, basis: dict[str, Any]) -> Place | None:
-        """Where the unchanged lines of an earlier finding are now, or None.
+    def clause(self, place: Place | None, clause: str) -> str:
+        """Validate the reviewer's verbatim quote against its exact diff range."""
+        basis = self.basis(place)
+        if not basis or not _WORD.search(clause):
+            return ""
+        lead = basis["lead"]
+        own = "\n".join(basis["text"][lead : lead + basis["last"] - basis["first"] + 1])
+        return clause if own.find(clause) >= 0 and own.find(clause) == own.rfind(clause) else ""
 
-        Lines that were unique are found by their own text, so an edit next to them does not
-        matter. Other lines are found only together with the lines around them.
-        """
+    def _continuous(self, place: Place, before: Sequence[str], after: Sequence[str]) -> bool:
+        """Find independent neighboring lines that still locate this occurrence."""
+        anchors = []
+        for side, old_lines in ((-1, list(reversed(before))), (1, after)):
+            for distance, line in enumerate(old_lines, 1):
+                if not line.strip():
+                    continue
+                hits = self._starts(place.path, [line])
+                if len(hits) == 1:
+                    edge = place.first if side == -1 else place.last
+                    gap = (hits[0] - edge) * side
+                    if gap <= 0:
+                        return False
+                    anchors.append((gap, distance))
+                    break
+        # With a landmark on only one side, require that its distance held too.
+        # A copied line elsewhere in the file must not borrow a finding.
+        return len(anchors) == 2 or any(gap == distance for gap, distance in anchors)
+
+    def find(self, basis: dict[str, Any]) -> Place | None:
+        """Return the same unchanged occurrence in this diff, when identifiable."""
         try:
             path, text, lead = basis["path"], basis["text"], int(basis["lead"])
             more = int(basis["last"]) - int(basis["first"])
-            own = text[lead : lead + more + 1]
+            end = lead + more + 1
+            own = text[lead:end]
             if not own:
                 return None
-            starts = self._starts(path, own) if basis["unique"] else []
-            if len(starts) != 1:
-                starts = [start + lead for start in self._starts(path, text)]
-            return Place(path, starts[0], starts[0] + more) if len(starts) == 1 else None
+            starts = [start + lead for start in self._starts(path, text)]
+            if len(starts) == 1:
+                return Place(path, starts[0], starts[0] + more)
+            if not basis["unique"]:
+                return None
+            starts = self._starts(path, own)
+            if len(starts) == 1:
+                place = Place(path, starts[0], starts[0] + more)
+                if self._continuous(place, text[:lead], text[end:]):
+                    return place
+            return None
         except (KeyError, TypeError, ValueError):
             return None
 
@@ -142,18 +173,12 @@ class Subject:
     # The earlier decisions a conflict departs from.
     decisions: frozenset[str]
     place: Place | None
+    clause: str
+    behavior: str
 
     def agrees(self, other: Subject) -> bool:
-        """Whether both can be one finding. Two different ones can agree: it proves nothing."""
-        if self.place is None or other.place is None or self.conflict != other.conflict:
-            return False
-        if self.place.path != other.place.path:
-            return False
-        if self.place.first > other.place.last or other.place.first > self.place.last:
-            return False
-        if self.conflict:
-            return bool(self.decisions & other.decisions)
-        return self.kind == other.kind
+        """Match the exact range, quoted code, behavior and rules of a repeat."""
+        return self.place is not None and bool(self.clause and self.behavior) and self == other
 
 
 @dataclass(frozen=True)
@@ -161,6 +186,7 @@ class Earlier:
     """One finding of an earlier version whose lines did not change."""
 
     key: str
+    head: str
     settled_by: str
     subject: Subject
     comment: ReviewComment
@@ -175,7 +201,14 @@ class Earlier:
 def subject_of(comment: ReviewComment, place: Place | None) -> Subject:
     basis = comment.decision_basis
     decisions = frozenset(basis.get("decisions") or ())
-    return Subject(bool(decisions), str(basis.get("kind") or ""), decisions, place)
+    return Subject(
+        bool(decisions),
+        str(basis.get("kind") or ""),
+        decisions,
+        place,
+        str(basis.get("clause") or ""),
+        str(basis.get("behavior") or ""),
+    )
 
 
 def _own_text(body: str) -> str:
@@ -201,8 +234,6 @@ class Carry:
         self.diff = diff
         self.settled = settled
         self.open = still_open
-        # Finding ids the last answer ended.
-        self.ended: set[str] = set()
 
     def prompt(self) -> list[dict[str, Any]]:
         """What the reviewer is told."""
@@ -221,6 +252,8 @@ class Carry:
                         "title": item.comment.title,
                         "finding": item.comment.body,
                         "major_change": item.subject.kind,
+                        "pr_clause": item.subject.clause,
+                        "behavior": item.comment.decision_basis.get("behavior_text", ""),
                         "decision_ids": sorted(item.subject.decisions),
                         "settled_by": item.settled_by,
                     }
@@ -231,35 +264,35 @@ class Carry:
         return next((item for item in self.settled if item.repeated_by(claim, subject)), None)
 
     def apply(
-        self, comments: list[ReviewComment]
+        self, comments: list[ReviewComment], *, approved: Iterable[str] = ()
     ) -> tuple[list[ReviewComment], list[ReviewComment]]:
         """``comments`` under their earlier finding ids, and the open ones they do not repeat."""
-        left = list(self.open)
+        closed = set(approved)
+        left = [item for item in self.open if item.key not in closed]
         out = []
         for comment in comments:
-            subject = subject_of(comment, _stored_place(comment))
+            subject = subject_of(comment, basis_place(comment.decision_basis))
             claim = str(comment.decision_basis.get("repeats") or "")
             match = next((item for item in left if item.repeated_by(claim, subject)), None)
             if match is not None:
                 left.remove(match)
                 comment = replace(comment, decision_key=match.key)
             out.append(comment)
-        return out, [item.comment for item in left if item.key not in self.ended]
+        return out, [item.comment for item in left]
 
 
-def _stored_place(comment: ReviewComment) -> Place | None:
-    basis = comment.decision_basis
+def basis_place(basis: dict[str, Any]) -> Place | None:
     if not basis.get("path"):
         return None
     return Place(basis["path"], int(basis["first"]), int(basis["last"]))
 
 
-def load(rows: Iterable[Any], last_head: str, diff_text: str, holds: Any) -> Carry:
+def load(rows: Iterable[Any], last_head: str, diff_text: str) -> Carry:
     """What carries to the version ``diff_text`` shows.
 
     ``rows``: every recorded finding of this pull request. An open one counts only from
     ``last_head``, the version reviewed before this one: a later review that no longer had it
-    ended it. ``holds``: whether a decision id is still a person's live decision.
+    ended it. The caller validates the liveness of each settled decision.
     """
     from mira.registry.required_decisions import STATUS_RESOLVED
 
@@ -272,12 +305,15 @@ def load(rows: Iterable[Any], last_head: str, diff_text: str, holds: Any) -> Car
             continue
         comment = _comment(row)
         place = diff.find(comment.decision_basis) if comment is not None else None
-        if comment is None or place is None or (done and not holds(row.decision_id)):
+        if comment is None or place is None:
             continue
         # The lines around it can be new. ``find`` told these lines apart, so ``basis`` can too.
         seen = diff.basis(place)
         old = comment.decision_basis
-        basis = {**seen, **{name: old[name] for name in ("kind", "decisions") if name in old}}
+        basis = {
+            **old,
+            **seen,
+        }
         moved = replace(
             comment,
             path=place.path,
@@ -289,6 +325,7 @@ def load(rows: Iterable[Any], last_head: str, diff_text: str, holds: Any) -> Car
         )
         item = Earlier(
             row.finding_key,
+            row.head_sha,
             row.decision_id if done else "",
             subject_of(moved, place),
             moved,
@@ -296,5 +333,4 @@ def load(rows: Iterable[Any], last_head: str, diff_text: str, holds: Any) -> Car
         )
         (settled if done else still_open)[row.finding_key] = item
     # A decision accepted on any version settles that finding on the later ones, and no other.
-    left = [item for key, item in still_open.items() if key not in settled]
-    return Carry(diff, list(settled.values()), left)
+    return Carry(diff, list(settled.values()), list(still_open.values()))

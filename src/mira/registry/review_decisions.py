@@ -50,7 +50,13 @@ from typing import Any, Literal
 from mira import decision_checks
 from mira.exceptions import SendBudgetExceeded
 from mira.llm.kory import SendBudget, send_budget
-from mira.models import DecisionReviewReceipt, ReviewComment, ReviewResult, Severity
+from mira.models import (
+    DecisionReviewReceipt,
+    DecisionSettlement,
+    ReviewComment,
+    ReviewResult,
+    Severity,
+)
 from mira.registry import (
     compact_results,
     decision_carry,
@@ -277,6 +283,7 @@ def without_decision_pass(result: ReviewResult) -> ReviewResult:
         comments=[comment for comment in result.comments if comment.source_pass != "decisions"],
         decisions_section="",
         decision_review=None,
+        decision_settlements=[],
     )
 
 
@@ -408,24 +415,42 @@ async def _attach(
     if not meta.head_sha or not meta.base_sha:
         raise _Unchecked("no_snapshot")
     try:
+        rows, last_head = await asyncio.to_thread(run.recorded) if run.recorded else ([], "")
+        carry = decision_carry.load(rows, last_head, diff_text or "")
+    except Exception as exc:
+        raise _Unchecked("registry_read_failed") from exc
+    run.carry = carry
+    try:
         instructions, submit, script = _load_package()
     except Exception as exc:
         raise _Unchecked("invalid_package") from exc
     registry = get_registry(create=False)
     if registry is None:
         raise _Unchecked("no_registry")
+    try:
+        carry.settled = await asyncio.to_thread(
+            lambda: [
+                item for item in carry.settled if _is_live_word(registry, meta, item.settled_by)
+            ]
+        )
+        settled_keys = {item.key for item in carry.settled}
+        carry.open = [item for item in carry.open if item.key not in settled_keys]
+    except Exception as exc:
+        raise _Unchecked("registry_read_failed") from exc
     llm = getattr(engine, "llm", None)
     if llm is None or not hasattr(llm, "complete_agentic"):
         raise _Unchecked("no_seat")
     context = await _repository_context(reader, meta.base_sha)
     try:
-        carry, known = await asyncio.to_thread(
-            _known_first, registry, meta, run.recorded, diff_text or ""
+        accepted = {row.decision_id for row in rows if row.decision_id}
+        confirmations, more = await asyncio.to_thread(
+            review_confirmations.for_pull_request, registry, meta, accepted
         )
     except Exception as exc:
-        # Without them the review could ask again for a yes that was given.
         raise _Unchecked("registry_read_failed") from exc
-    run.carry = carry
+    known: dict[str, Any] = {"confirmations": confirmations, "earlier_findings": carry.prompt()}
+    if more:
+        known["more_confirmations"] = more
     messages = [
         {"role": "system", "content": instructions},
         {"role": "user", "content": _prompt(context, snapshot, diff_text or "", known)},
@@ -459,7 +484,6 @@ async def _attach(
                 run.proved = required_comments(payload, finished=False, diff=carry.diff)
         # Last: a conflict that an answer names stays, also when the answer disagrees with itself.
         _check_verdicts(payload)
-        carry.ended = await asyncio.to_thread(_ended, payload, carry, registry)
 
     try:
         payload = await _ask(
@@ -489,7 +513,17 @@ async def _attach(
         raise _Unchecked("renderer_failed") from exc
     if not section.startswith(_SECTION_START) or not section[len(_SECTION_START) :].strip():
         raise _Unchecked("invalid_renderer_output")
-    comments, carried = _carried(carry, required_comments(payload, diff=carry.diff))
+    findings = required_comments(payload, diff=carry.diff)
+    checks_on = decision_checks.on()
+    settlements = (
+        await _approved(payload, carry, findings, llm, registry, reader, meta) if checks_on else []
+    )
+    comments, carried = (
+        carry.apply(findings, approved=(item.key for item in settlements))
+        if checks_on
+        else (findings, [])
+    )
+    result.decision_settlements = settlements
     if carried:
         section = _with_carried(section, carried)
         comments = [*comments, *carried]
@@ -504,85 +538,127 @@ async def _attach(
     result.decisions_section = section
 
 
-def _known_first(
-    registry: Any,
-    meta: Any,
-    recorded: Callable[[], tuple[list[Any], str]] | None,
-    diff_text: str,
-) -> tuple[decision_carry.Carry, dict[str, Any]]:
-    """What the seat reads before it judges: earlier findings and people's confirmations."""
-    rows, last_head = recorded() if recorded is not None else ([], "")
-    carry = decision_carry.load(
-        rows, last_head, diff_text, lambda decision_id: _is_live_word(registry, decision_id)
-    )
-    # Every accepted answer is listed, also one for lines that changed since.
-    accepted = {row.decision_id for row in rows if row.decision_id}
-    confirmations, more = review_confirmations.for_pull_request(registry, meta, accepted)
-    known: dict[str, Any] = {"confirmations": confirmations}
-    if more:
-        known["more_confirmations"] = more
-    known["earlier_findings"] = carry.prompt()
-    return carry, known
-
-
-def _is_live_word(registry: Any, decision_id: str) -> bool:
+def _is_live_word(registry: Any, meta: Any, decision_id: str) -> bool:
     """Whether the id is a live decision of a person that this review may read."""
     if not decision_id:
         return False
     row = registry._get_many([decision_id]).get(decision_id)
-    return row is not None and row["kind"] == "decision" and review_confirmations.readable(row)
-
-
-def _subject(row: dict[str, Any]) -> decision_carry.Subject:
-    conflict = _one_line(row.get("verdict")) in _CONFLICT_VERDICTS
-    decision = _one_line(row.get("decision_id"))
-    return decision_carry.Subject(
-        conflict,
-        "" if conflict else _one_line(row.get("major_change")),
-        frozenset({decision} - {""}) if conflict else frozenset(),
-        decision_carry.place_of(row.get("file_anchor")),
+    return (
+        row is not None
+        and row["kind"] == "decision"
+        and review_confirmations.readable(row)
+        and review_confirmations.bound_to_pull(row, meta.url)
     )
 
 
 def _keep_settled(payload: dict[str, Any], carry: decision_carry.Carry) -> None:
-    """Turn a row that repeats a settled finding into the approved change that it is.
-
-    The row must name the finding. Two changes that name one finding are not both it, and
-    nothing tells which one is, so neither is approved.
-    """
-    named: dict[str, set[str]] = {}
+    """Reuse approval only for a verified repeat of the same finding."""
+    groups: dict[str, list[dict[str, Any]]] = {}
     for row in payload["rows"]:
-        if row["verdict"] in _UNAPPROVED_VERDICTS:
-            named.setdefault(_one_line(row.get("repeats")), set()).add(
-                _behavior_key(_behavior(row))
-            )
-    for row in payload["rows"]:
-        if row["verdict"] not in _UNAPPROVED_VERDICTS or row.get("approval") == "human":
-            continue
         claim = _one_line(row.get("repeats"))
-        if len(named[claim]) > 1:
+        if claim and row["verdict"] in _UNAPPROVED_VERDICTS and row.get("approval") != "human":
+            groups.setdefault(claim, []).append(row)
+    for claim, rows in groups.items():
+        conflicts, additions = _notes(rows)
+        notes = conflicts + additions
+        if len(notes) != 1:
             continue
-        if (settled := carry.settled_as(claim, _subject(row))) is not None:
-            row.update(
-                verdict="changed-with-approval",
-                approval="human",
-                decision_id=settled.settled_by,
-            )
-
-
-def _ended(payload: dict[str, Any], carry: decision_carry.Carry, registry: Any) -> set[str]:
-    """The open findings that this answer ends. A claim without its evidence ends nothing."""
-    ended = set()
-    answers = payload.get("earlier_findings")
-    for answer in answers if isinstance(answers, list) else []:
-        if not isinstance(answer, dict) or not _one_line(answer.get("why")):
-            continue
-        state = answer.get("state")
-        if state == "removed" or (
-            state == "approved" and _is_live_word(registry, _one_line(answer.get("decision_id")))
+        note = notes[0]
+        conflict = note in conflicts
+        place = decision_carry.place_of(note["row"].get("file_anchor"))
+        basis = _basis(note, carry.diff, conflict=conflict)
+        if not basis or any(
+            decision_carry.place_of(row.get("file_anchor")) != place
+            or _behavior_key(_behavior(row)) != basis.get("behavior")
+            or str(row.get("pr_clause") or "").strip() != basis.get("clause")
+            or (row["verdict"] in _CONFLICT_VERDICTS) != conflict
+            or (not conflict and _one_line(row.get("major_change")) != basis.get("kind"))
+            for row in rows
         ):
-            ended.add(_one_line(answer.get("id")))
-    return ended
+            continue
+        decisions = frozenset(basis.get("decisions", []))
+        if conflict and decisions != {_one_line(row.get("decision_id")) for row in rows}:
+            continue
+        subject = decision_carry.Subject(
+            conflict, basis.get("kind", ""), decisions, place, basis["clause"], basis["behavior"]
+        )
+        if (settled := carry.settled_as(claim, subject)) is not None:
+            for row in rows:
+                row.update(
+                    verdict="changed-with-approval",
+                    approval="human",
+                    decision_id=settled.settled_by,
+                )
+
+
+async def _approved(
+    payload: dict[str, Any],
+    carry: decision_carry.Carry,
+    findings: list[ReviewComment],
+    llm: Any,
+    registry: Any,
+    reader: Any,
+    meta: Any,
+) -> list[DecisionSettlement]:
+    """Verify a proposed settlement with the same rules as a posted finding citation."""
+    from mira.registry.required_decisions import comment_json, judge_citation
+
+    open_by_key = {item.key: item for item in carry.open}
+    answers = payload.get("earlier_findings")
+    if not isinstance(answers, list):
+        return []
+    settlements = {}
+    seen = set()
+    for answer in answers:
+        if not isinstance(answer, dict):
+            continue
+        key = _one_line(answer.get("id"))
+        if key in seen:
+            settlements.pop(key, None)
+            continue
+        seen.add(key)
+        item = open_by_key.get(key)
+        why = _one_line(answer.get("why"))
+        decision = _one_line(answer.get("decision_id"))
+        if item is None or not item.subject.clause or answer.get("state") != "approved" or not why:
+            continue
+        if any(
+            item.subject.agrees(
+                decision_carry.subject_of(
+                    comment, decision_carry.basis_place(comment.decision_basis)
+                ),
+            )
+            for comment in findings
+        ):
+            continue
+        try:
+            if not await asyncio.to_thread(_is_live_word, registry, meta, decision):
+                continue
+        except Exception:
+            logger.warning("could not read a proposed approval", exc_info=True)
+            continue
+        refusal = await judge_citation(
+            llm,
+            registry,
+            reader,
+            repo=f"{meta.owner}/{meta.repo}",
+            pr_number=meta.number,
+            base=meta.base_sha,
+            head=meta.head_sha,
+            finding={
+                "title": item.comment.title,
+                "body": item.comment.body,
+                "earlier_decision_ids": sorted(item.subject.decisions),
+                "pr_clause": item.subject.clause,
+            },
+            decision_id=decision,
+            reason=why,
+        )
+        if not refusal:
+            settlements[key] = DecisionSettlement(
+                key, item.head, decision, why, comment_json(item.comment)
+            )
+    return list(settlements.values())
 
 
 def _carried(
@@ -1756,8 +1832,14 @@ def _basis(
     lines = diff.basis(decision_carry.place_of(note["row"].get("file_anchor"))) if diff else {}
     if not lines:
         return {}
-    if claim := _one_line(note["row"].get("repeats")):
+    row = note["row"]
+    if claim := _one_line(row.get("repeats")):
         lines["repeats"] = claim
+    lines["clause"] = diff.clause(
+        decision_carry.place_of(row.get("file_anchor")), str(row.get("pr_clause") or "").strip()
+    )
+    lines["behavior"] = _behavior_key(_behavior(row))
+    lines["behavior_text"] = _behavior(row)
     if conflict:
         decisions = sorted({decision for decision in note["decisions"] if decision})
         return {**lines, "decisions": decisions} if decisions else {}

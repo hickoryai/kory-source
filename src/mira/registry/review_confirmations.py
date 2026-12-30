@@ -101,6 +101,11 @@ def readable(row: dict[str, Any]) -> bool:
     )
 
 
+def bound_to_pull(row: dict[str, Any], url: str) -> bool:
+    """An explicit pull request link takes precedence over other links."""
+    return not row.get("pr") or row["pr"] == url
+
+
 def for_pull_request(
     registry: Any, meta: Any, settled: Iterable[str] = ()
 ) -> tuple[list[dict[str, Any]], int]:
@@ -150,7 +155,7 @@ def for_pull_request(
         )
         return "" if elsewhere else "a session that worked on this pull request"
 
-    linked = [(why(row), row) for row in rows if readable(row)]
+    linked = [(why(row), row) for row in rows if readable(row) and bound_to_pull(row, meta.url)]
     linked = [(reason, row) for reason, row in linked if reason]
     linked.sort(
         key=lambda item: (

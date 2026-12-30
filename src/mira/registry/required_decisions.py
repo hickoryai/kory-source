@@ -298,6 +298,7 @@ def record_posted(
     head_sha: str,
     base_sha: str,
     role: str,
+    platform: str = "github",
     installation_id: int = 0,
     bot_name: str = "kory-source",
 ) -> int:
@@ -329,6 +330,7 @@ def record_posted(
             owner=pr_info.owner,
             repo=pr_info.repo,
             pr_number=pr_info.number,
+            platform=platform,
             head_sha=head_sha,
             base_sha=base_sha,
             role=role,
@@ -344,10 +346,22 @@ def record_posted(
             gate_warnings=warnings,
         ):
             recorded += 1
+    for settlement in result.decision_settlements:
+        store.resolve_finding(
+            pr_info.owner,
+            pr_info.repo,
+            pr_info.number,
+            settlement.original_head,
+            settlement.key,
+            settlement.decision_id,
+            settlement.reason,
+            platform=platform,
+            finding_json=settlement.finding_json,
+        )
     return recorded
 
 
-def record_job(store: Any, meta: Any, result: ReviewResult) -> int:
+def record_job(store: Any, meta: Any, result: ReviewResult, *, platform: str = "github") -> int:
     """Record a review-API job's required findings, so a citation can settle them."""
     recorded = 0
     for comment in result.comments:
@@ -357,6 +371,7 @@ def record_job(store: Any, meta: Any, result: ReviewResult) -> int:
             owner=meta.owner,
             repo=meta.repo,
             pr_number=meta.number,
+            platform=platform,
             head_sha=meta.head_sha,
             base_sha=meta.base_sha,
             role="api",
@@ -614,6 +629,9 @@ _CITATION_INSTRUCTIONS = (
     "decision on a different choice settles nothing here. When the finding says that the "
     "change goes against an earlier decision, only a decision that settles that conflict in "
     "favour of the change counts. "
+    "A request alone does not override a protected production-data, access-control, or secrets "
+    "rule, or an explicit prohibition. For every such earlier decision the finding names, "
+    "require the person to rule on that rule or its conflict. "
     "Quote in human_clause the decision's own words that hold the choice or the reason, and "
     "leave open_part empty. Otherwise use insufficient-evidence and name in open_part, in one "
     "plain sentence, what a person must still decide. Do the same when the decision settles "
