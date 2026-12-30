@@ -142,33 +142,72 @@ describe("the Idle signal", () => {
     expect(drawn).not.toContain("!1000")
   })
 
-  it.each([
-    ["narrow", 20 / 1200, 1],
-    ["narrow and short", 20 / 1200, 0.05],
-    ["wide and short", 1, 0.05],
-    ["smaller than the mark", 0.006, 0.006],
-  ])("draws the bare mark on a flagged box that is %s", (_, sx, sy) => {
-    const drawn: [string, number, number, string, number][] = []
+  type Rect = [x: number, y: number, w: number, h: number]
+  /** The canvas calls that paint the flagged boxes of the desk, in the order they are made. */
+  function paintDesk(sx: number, sy: number) {
+    const washes: Rect[] = []
+    const marks: { x: number; y: number; w: number; h: number; color: string; clip?: Rect; after: Rect[] }[] = []
+    let path: Rect | undefined
+    let clip: Rect | undefined
+    let open: (typeof marks)[number] | undefined
     const px = () => Number(/([\d.]+)px/.exec(state.font as string)![1])
-    const state: Record<string, unknown> = { fillText: (s: string, x: number, y: number) => drawn.push([s, x, y, state.fillStyle as string, px()]), measureText: (s: string) => ({ width: s.length * px() * 0.6 }) }
+    const state: Record<string, unknown> = {
+      measureText: (s: string) => ({ width: s.length * px() * 0.6 }),
+      beginPath: () => (path = undefined),
+      roundRect: (...r: Rect) => (path = [r[0], r[1], r[2], r[3]]),
+      // A box starts with its own ground: what follows a mark is its box's only until the next one.
+      fill: () => {
+        if (state.fillStyle === "white") open = undefined
+        if (state.fillStyle === "red" && path) washes.push(path)
+      },
+      clip: () => (clip = path),
+      restore: () => (clip = undefined),
+      // The canvas paints a negative size leftward or upward.
+      fillRect: (x: number, y: number, w: number, h: number) => open?.after.push([Math.min(x, x + w), Math.min(y, y + h), Math.abs(w), Math.abs(h)]),
+      fillText: (s: string, x: number, y: number) => {
+        if (s === "!") marks.push((open = { x, y, w: px() * 0.6, h: px(), color: state.fillStyle as string, clip, after: [] }))
+      },
+    }
     const g = new Proxy(state, { get: (target, key: string) => target[key] ?? (() => {}) }) as unknown as CanvasRenderingContext2D
     const painter = new Painter(g)
     painter.palette = { ...readPalette(document.body), idle: "red", panel: "white" }
     const pose = makePose(made().graph, "i:desk", 1200, 640, false, painter.measure)
     painter.panels(pose, 1, (x, y) => [x * sx, y * sy], 1200, 640)
-    const flagged = pose.panels.filter((p) => p.node.flag?.strength)
-    const marks = drawn.filter(([s]) => s === "!")
+    return { washes, marks, flagged: pose.panels.filter((p) => p.node.flag?.strength) }
+  }
+
+  const BARE = [
+    ["narrow", 20 / 1200, 1],
+    ["narrow and short", 20 / 1200, 0.05],
+    ["short enough for the wash to reach the first band", 0.042, 0.1],
+    ["wide and short", 1, 0.05],
+    ["smaller than the mark", 0.006, 0.006],
+  ] as const
+
+  it.each(BARE)("draws the bare mark on a flagged box that is %s", (_, sx, sy) => {
+    const { washes, marks, flagged } = paintDesk(sx, sy)
+    expect(washes).toHaveLength(3)
     expect(marks).toHaveLength(3)
-    flagged.forEach((p, i) => {
-      const [, x, y, color, size] = marks[i]!
-      // Inside the header wash on all four sides.
-      expect(x).toBeGreaterThanOrEqual(p.x * sx - 1e-6)
-      expect(x + size * 0.6).toBeLessThanOrEqual((p.x + p.w) * sx + 1e-6)
-      expect(y).toBeGreaterThanOrEqual(p.y * sy - 1e-6)
-      expect(y + size).toBeLessThanOrEqual(p.y * sy + Math.min(p.h * sy, Math.max(8, p.B.hd * sy)) + 1e-6)
+    marks.forEach((m, i) => {
+      const [x, y, w, h] = washes[i]!
+      // Inside the painted wash on all four sides.
+      expect(m.x).toBeGreaterThanOrEqual(x - 1e-6)
+      expect(m.x + m.w).toBeLessThanOrEqual(x + w + 1e-6)
+      expect(m.y).toBeGreaterThanOrEqual(y - 1e-6)
+      expect(m.y + m.h).toBeLessThanOrEqual(y + h + 1e-6)
       // On the solid header the mark takes the panel's color.
-      expect(color).toBe(p.node.flag!.strength === 3 ? "white" : "red")
+      expect(m.color).toBe(flagged[i]!.node.flag!.strength === 3 ? "white" : "red")
     })
+  })
+
+  it.each(BARE)("clips the bare mark to the wash of its own box, %s", (_, sx, sy) => {
+    const { washes, marks } = paintDesk(sx, sy)
+    expect(marks.map((m) => m.clip)).toEqual(washes)
+  })
+
+  it.each(BARE)("paints nothing over the bare mark of a box that is %s", (_, sx, sy) => {
+    const { marks } = paintDesk(sx, sy)
+    for (const m of marks) expect(m.after.filter(([x, y, w, h]) => x < m.x + m.w && x + w > m.x && y < m.y + m.h && y + h > m.y)).toEqual([])
   })
 
   it.each([
