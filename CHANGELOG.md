@@ -18,6 +18,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   person's own answer confirms a change to another author's decision. A held decision
   counts as saved only once it is stored. See
   `docs/shared-tooling.md`.
+- **A zoomable Work view.** A Zoom switch on the Work page, kept in the address as
+  `show=zoom`, shows every ticket as a box under In Progress, In Review, Not Started,
+  Done and No Place Yet. The list stays the default. Zooming out past the top opens
+  Processes. Work and Processes now have a time window for finished tickets (30 days,
+  90 days, 1 year or all time; 90 days at first), which the browser remembers. The
+  view reads `GET /api/registry/plan/graph` and writes nothing.
 - **A decision check of each message to a worker.** With the decision checks on, the shared
   hooks refuse a coordinator's message in which a check of its exact text found a conflict. A
   missing or unfinished check never delays a message: it goes out, with a note to the agent and a

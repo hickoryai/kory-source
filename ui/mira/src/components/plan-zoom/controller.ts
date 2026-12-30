@@ -69,6 +69,13 @@ export class ZoomController {
   private pinch: { d: number; dir: number } | null = null
   private wheelTimer: ReturnType<typeof setTimeout> | undefined
   private stepped = 0
+  /** Where zooming out past the root goes, such as another page. */
+  beyond: (() => void) | undefined
+  /** How far the gesture under way has pulled out past the root. */
+  private past = 0
+  /** A wheel gesture under way, and whether it began at the root. */
+  private burst: { rooted: boolean; timer: ReturnType<typeof setTimeout> } | null = null
+  private pinchRooted = false
   /** The stage is taller than the window asks, to fit a level with many groups. */
   private grown = false
   private dead = false
@@ -93,6 +100,7 @@ export class ZoomController {
     this.dead = true
     cancelAnimationFrame(this.frame)
     clearTimeout(this.wheelTimer)
+    clearTimeout(this.burst?.timer)
   }
 
   /** A fresh node set keeps the place as far as it still exists. */
@@ -273,7 +281,7 @@ export class ZoomController {
   out() {
     this.halt()
     this.land()
-    if (this.level === 0) return
+    if (this.level === 0) return this.beyond?.()
     // Leaving an item's page keeps its pick, so the keys go on from there.
     if (!this.atItem) this.selected = null
     this.go(this.level - 1)
@@ -477,9 +485,35 @@ export class ZoomController {
     this.go(dir > 0 ? (f > 0.12 ? L + 1 : L) : f < 0.88 ? L : L + 1, 260)
   }
 
+  private get atRoot() {
+    return this.depth === 0 && !this.anim
+  }
+
+  /** A pinch that began at the root and keeps going leaves it. */
+  private pull(delta: number) {
+    this.past -= delta
+    if (this.past < 0.5) return
+    this.past = 0
+    this.beyond!()
+  }
+
   private spot(e: { clientX: number; clientY: number }): Point {
     const r = this.canvas.getBoundingClientRect()
     return [e.clientX - r.left, e.clientY - r.top]
+  }
+
+  private endBurst() {
+    clearTimeout(this.burst?.timer)
+    this.burst = null
+  }
+
+  /** Counts a wheel pinch into its gesture. True when it pulls out past the root. */
+  private pinchedOut(d: number): boolean {
+    clearTimeout(this.burst?.timer)
+    const rooted = this.burst ? this.burst.rooted : this.atRoot
+    if (!this.burst) this.past = 0
+    this.burst = { rooted, timer: setTimeout(() => (this.burst = null), 200) }
+    return d < 0 && rooted && this.atRoot
   }
 
   wheel = (e: WheelEvent) => {
@@ -489,7 +523,14 @@ export class ZoomController {
     const onPage = this.atItem && this.depth === this.level
     // A stage taller than the window scrolls the same way, to reach what is below.
     const tall = this.depth === this.level && this.H > window.innerHeight
+    // A plain wheel ends a pinch, so two short pinches never add up to leaving.
+    if (!e.ctrlKey) this.endBurst()
     if (!d || ((onPage || tall) && !e.ctrlKey)) return
+    // Only a pinch leaves the page; a plain wheel at the root still scrolls.
+    if (e.ctrlKey && this.pinchedOut(d) && this.beyond) {
+      e.preventDefault()
+      return this.pull(d)
+    }
     const [x, y] = this.spot(e)
     // Keep the page still while the canvas can zoom; otherwise it scrolls.
     if (!this.scrub(d, x, y)) return
@@ -505,6 +546,8 @@ export class ZoomController {
       const [a, b] = [...this.points.values()]
       this.pinch = { d: Math.hypot(a![0] - b![0], a![1] - b![1]), dir: 0 }
       this.down = null
+      this.past = 0
+      this.pinchRooted = this.atRoot
     }
   }
 
@@ -526,7 +569,8 @@ export class ZoomController {
       const k = Math.log(d / this.pinch.d)
       if (Math.abs(k) > 0.004) {
         this.pinch.dir = Math.sign(k)
-        this.scrub(k * 1.2, (a![0] + b![0]) / 2, (a![1] + b![1]) / 2)
+        if (this.beyond && k < 0 && this.pinchRooted && this.atRoot) this.pull(k * 1.2)
+        else this.scrub(k * 1.2, (a![0] + b![0]) / 2, (a![1] + b![1]) / 2)
         this.pinch.d = d
       }
       return

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react
 import { useSearchParams } from "react-router"
 
 import { Button } from "@/components/ui/button"
+import { Segmented } from "@/components/ui/segmented"
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { Skeleton } from "@/components/ui/skeleton"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
@@ -66,33 +67,8 @@ export function Letters({ letters, className }: { letters: RaciLetter[]; classNa
   )
 }
 
-const seg = "inline-flex max-w-full flex-wrap overflow-hidden rounded-[5px] border bg-card"
-const segBtn =
-  "h-8 px-3 text-xs font-medium text-muted-foreground whitespace-nowrap border-l border-t -mt-px first:border-l-0 aria-pressed:bg-accent aria-pressed:text-foreground"
 const field = "h-8 min-w-0 rounded-[5px] border bg-card px-2.5 text-[13px]"
 const card = "rounded-[6px] border bg-card"
-
-function Segmented({
-  value,
-  options,
-  onChange,
-  label,
-}: {
-  value: string
-  options: [string, string][]
-  onChange: (v: string) => void
-  label: string
-}) {
-  return (
-    <div className={seg} role="group" aria-label={label}>
-      {options.map(([v, l]) => (
-        <button key={v} type="button" className={segBtn} aria-pressed={value === v} onClick={() => onChange(v)}>
-          {l}
-        </button>
-      ))}
-    </div>
-  )
-}
 
 function Square({ swatch, said, dim, size = 17 }: { swatch: Swatch; said: boolean; dim?: boolean; size?: number }) {
   return (
