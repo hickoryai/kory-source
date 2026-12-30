@@ -1400,6 +1400,21 @@ describe("the Processes view", () => {
     expect(canvasHeight()).toBe(638)
   })
 
+  it("keeps a desktop height through a time out of sight", async () => {
+    vi.stubGlobal("innerHeight", 900)
+    const width = stageWidth(900)
+    // A hidden element's box is all zeros.
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return { left: 0, right: 0, bottom: 0, top: this.clientWidth ? 100 : 0 } as DOMRect
+    })
+    await mount()
+    for (const px of [900, 0, 900]) {
+      width.mockReturnValue(px)
+      resized()
+      expect(canvasHeight()).toBe(670)
+    }
+  })
+
   it("hands the status row's focus to the canvas when the row goes empty", async () => {
     stageWidth(320)
     await mount()
