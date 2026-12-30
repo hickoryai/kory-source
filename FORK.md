@@ -1648,3 +1648,17 @@ No upstream behavior changes. The Work page holds two views.
 - `ui/mira/src/components/plan-zoom/`: an optional `beyond` for zooming out past the root.
 - `ui/mira/src/components/ui/segmented.tsx` (new): the switch, moved out of `map.tsx`.
 - `ui/mira/src/pages/work.tsx`: the view switch. The list is unchanged and stays the default.
+
+## The Roadmap zoom view and the quiet look (HAI-16820)
+
+No upstream behavior changes. The Roadmap page gains a Zoom view beside its other views.
+
+- `ui/mira/src/components/plan-zoom/`: a group can be quiet (muted, with its count of older
+  finished work) and can show a state word the server gave.
+- `ui/mira/src/pages/roadmap-zoom.tsx`, `roadmap-zoom-model.ts` (new): the Roadmap levels.
+  `zoom-older.ts` and `zoom-older-rows.ts` (new): opening older work.
+- `roadmap.tsx`, `roadmap-model.ts`: the view. Overview stays the default.
+- `processes-model.ts`, `processes-zoom.tsx`: the quiet look on jobs.
+
+It uses the time window of the Work zoom view. No migration, route or write, and no
+upstream file changes.

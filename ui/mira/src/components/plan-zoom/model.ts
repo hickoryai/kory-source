@@ -52,6 +52,10 @@ export const HEALTH: Record<Health, { mark: string; word: string; tone: string }
   late: { mark: "◆", word: "Past Date", tone: "late" },
 }
 
+/** A quiet group with older work to open. */
+export const olderCount = (node: ZoomNode) => (node.quiet ? (node.leftOut ?? 0) : 0)
+export const olderWords = (n: number) => `${n.toLocaleString("en-US")} finished earlier`
+
 const STALL_SECONDS = 7 * 86400
 
 export function healthOf(node: ZoomNode, items: ZoomItem[], asOf: number): Health {

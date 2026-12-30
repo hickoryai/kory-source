@@ -5,7 +5,7 @@ import { createContext, useContext } from "react"
 
 import type { ChangeRow, ItemStateName, Measure, Person, Proof } from "@/lib/api/roadmap"
 
-export type ViewName = "over" | "init" | "ms" | "cal" | "graph" | "team"
+export type ViewName = "over" | "init" | "ms" | "cal" | "graph" | "team" | "zoom"
 
 export const VIEWS: [ViewName, string][] = [
   ["over", "Overview"],
@@ -14,6 +14,7 @@ export const VIEWS: [ViewName, string][] = [
   ["cal", "Calendar"],
   ["graph", "Graph"],
   ["team", "Team and fleets"],
+  ["zoom", "Zoom"],
 ]
 
 export interface RoadmapActions {

@@ -156,7 +156,7 @@ export class Painter {
       const h = y2 - y
       const sy = h / p.h
       if (x > W || y > H || x2 < 0 || y2 < 0) continue
-      g.globalAlpha = alpha
+      g.globalAlpha = alpha * (p.node.quiet ? 0.6 : 1)
       g.fillStyle = this.palette.panel
       this.rect(x, y, w, h, Math.min(8, w * 0.08))
       g.fill()
@@ -174,12 +174,12 @@ export class Painter {
       const hd = p.B.hd * sy
       const size = clamp(hd * 0.62, 8, 14)
       if (hd >= 9 && w >= 34) {
-        const health = HEALTH[p.health]
+        const health = p.node.status ?? HEALTH[p.health]
         const tag = p.node.loose
           ? w > 200 ? many(p.items.length, "ticket") : p.items.length.toLocaleString("en-US")
           : w > 200 ? `${health.mark} ${health.word}` : health.mark
         const tw = this.measure(tag, size - 1, 600)
-        this.text(this.cut(p.node.title, w - tw - 16, size, 600), x + 5, y + (hd - size) / 2, size, this.palette.ink, 600)
+        this.text(this.cut(p.node.title, w - tw - 16, size, 600), x + 5, y + (hd - size) / 2, size, p.node.quiet ? this.palette.mute : this.palette.ink, 600)
         this.text(tag, x + w - tw - 5, y + (hd - size) / 2 + 0.5, size - 1, this.palette[(p.node.loose ? "prose" : health.tone) as keyof Palette], 600)
       }
       for (const band of ["why", "where", "how"] as const) {

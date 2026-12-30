@@ -9,7 +9,7 @@ import { decisionPath } from "@/lib/decision-links"
 import { ZoomController, type SheetRequest, type ZoomView } from "./controller"
 import { chipTarget, itemsFor } from "./layout"
 import { TravelContext } from "./travel"
-import { AGE_BANDS, countStates, decisionsOf, HEALTH, healthOf, itemKeyOf, itemsOf, many, STATE_MARK, STATE_ORDER } from "./model"
+import { AGE_BANDS, countStates, decisionsOf, HEALTH, healthOf, itemKeyOf, itemsOf, many, olderCount, olderWords, STATE_MARK, STATE_ORDER } from "./model"
 import { BANDS, type ZoomGraph, type ZoomItem, type ZoomNode } from "./types"
 import "./plan-zoom.css"
 
@@ -21,11 +21,13 @@ export interface PlanZoomProps {
   renderItem: (item: ZoomItem) => ReactNode
   /** Where zooming out past the root goes. */
   beyond?: () => void
+  /** Open the older finished work of a quiet group. */
+  onOlder?: (id: string) => void
 }
 
 const SWATCH: Record<string, string> = { progress: "doing", review: "review", todo: "todo", done: "done", canceled: "todo" }
 
-export function PlanZoom({ graph, label, renderItem, beyond }: PlanZoomProps) {
+export function PlanZoom({ graph, label, renderItem, beyond, onOlder }: PlanZoomProps) {
   const root = useRef<HTMLDivElement>(null)
   const stage = useRef<HTMLDivElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
@@ -72,6 +74,9 @@ export function PlanZoom({ graph, label, renderItem, beyond }: PlanZoomProps) {
   useEffect(() => {
     if (controller.current) controller.current.beyond = beyond
   }, [beyond])
+  useEffect(() => {
+    if (controller.current) controller.current.onOlder = onOlder ?? (() => {})
+  }, [onOlder])
 
   const level = view.path.length - 1
   const here = view.path[level]!
@@ -80,6 +85,7 @@ export function PlanZoom({ graph, label, renderItem, beyond }: PlanZoomProps) {
   const node = graph.nodes.get(here)
   const items = node ? itemsOf(graph, node) : []
   const loose = view.path.some((id) => graph.nodes.get(id)?.loose) || here === graph.root
+  const unplaced = [...graph.nodes.values()].find((n) => n.loose && n.parent === graph.root)?.title ?? "No Place Yet"
   const levelLabel = (id: string) => {
     const key = itemKeyOf(id) === null ? graph.nodes.get(id)?.level : graph.levels[graph.levels.length - 1]!.key
     return graph.levels.find((l) => l.key === key)?.label ?? ""
@@ -123,7 +129,7 @@ export function PlanZoom({ graph, label, renderItem, beyond }: PlanZoomProps) {
   }
 
   const counts = countStates(items)
-  const health = node ? HEALTH[healthOf(node, items, graph.asOf)] : null
+  const health = node ? (node.status ?? HEALTH[healthOf(node, items, graph.asOf)]) : null
   const selected = view.selected && itemKey === null ? view.selected : null
   // The group whose lists have buttons: the picked one, else the open one.
   const picked = selected ? graph.nodes.get(selected.id) : undefined
@@ -210,7 +216,7 @@ export function PlanZoom({ graph, label, renderItem, beyond }: PlanZoomProps) {
         )}
       </div>
 
-      {listed && <GroupLists node={listed} items={itemsOf(graph, listed)} open={openSheet} />}
+      {listed && <GroupLists node={listed} items={itemsOf(graph, listed)} open={openSheet} older={onOlder} />}
 
       <div className="flex flex-wrap gap-x-3.5 gap-y-1 rounded-[6px] border bg-card px-2.5 py-2 text-[11.5px]" aria-label="Legend">
         {STATE_ORDER.map((s) => (
@@ -226,9 +232,10 @@ export function PlanZoom({ graph, label, renderItem, beyond }: PlanZoomProps) {
             {STATE_MARK[s].mark} {STATE_MARK[s].word}
           </span>
         ))}
+        {[...graph.nodes.values()].some((n) => n.quiet) && <span className="text-muted-foreground">Muted panel: no work in the time window.</span>}
         {loose && (
           <span className="flex basis-full flex-wrap gap-x-3.5 gap-y-1">
-            <span className="text-muted-foreground">No Place Yet, by age:</span>
+            <span className="text-muted-foreground">{unplaced}, by age:</span>
             {AGE_BANDS.map(([, words], i) => (
               <span key={words} className="inline-flex items-center gap-1.5">
                 <i className="inline-block size-[11px] rounded-[2px]" style={{ background: `var(--pz-age${i})` }} />
@@ -271,7 +278,17 @@ export function PlanZoom({ graph, label, renderItem, beyond }: PlanZoomProps) {
 }
 
 /** A group's lists as real buttons: on the canvas they are only drawings. */
-function GroupLists({ node, items, open }: { node: ZoomNode; items: ZoomItem[]; open: (s: SheetRequest, button: HTMLElement) => void }) {
+function GroupLists({
+  node,
+  items,
+  open,
+  older,
+}: {
+  node: ZoomNode
+  items: ZoomItem[]
+  open: (s: SheetRequest, button: HTMLElement) => void
+  older?: (id: string) => void
+}) {
   const id = node.id
   const lists: [string, number, SheetRequest][] = [
     ["Why", node.why.chips?.length ?? 0, { kind: "chips", id, chips: node.why.chips, band: "why" }],
@@ -280,10 +297,16 @@ function GroupLists({ node, items, open }: { node: ZoomNode; items: ZoomItem[]; 
     ["Decisions", decisionsOf(items).size, { kind: "decisions", id }],
   ]
   const shown = lists.filter(([, n]) => n > 0)
-  if (!shown.length) return null
+  const earlier = older ? olderCount(node) : 0
+  if (!shown.length && !earlier) return null
   return (
     <div className="flex flex-wrap items-center gap-1.5 text-[12.5px]" role="group" aria-label={`Lists for ${node.title}`}>
       <span className="text-muted-foreground">{node.title}:</span>
+      {earlier > 0 && (
+        <Button size="sm" variant="outline" onClick={() => older!(node.id)}>
+          Show {olderWords(earlier)}
+        </Button>
+      )}
       {shown.map(([name, n, request]) => (
         <Button key={name} size="sm" variant="outline" onClick={(e) => open(request, e.currentTarget)}>
           {name} ({n.toLocaleString("en-US")})

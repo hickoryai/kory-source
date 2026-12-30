@@ -35,6 +35,13 @@ export interface ZoomBand {
   chips?: ZoomChip[]
 }
 
+/** A state word the server decided, shown in place of the one read from the items. */
+export interface ZoomStatus {
+  mark: string
+  word: string
+  tone: string
+}
+
 export interface ZoomNode {
   id: string
   /** Key into the level list. */
@@ -61,6 +68,9 @@ export interface ZoomNode {
   columns?: number
   /** Shown in the What band when the node holds nothing. */
   emptyNote?: string
+  status?: ZoomStatus
+  /** No work inside the time window: drawn muted. `leftOut` of it can then be opened. */
+  quiet?: boolean
 }
 
 export interface ZoomLevel {
