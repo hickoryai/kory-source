@@ -154,6 +154,28 @@ describe("older work in the zoom graphs", () => {
     expect(company.graph.nodes.get("r")!.leftOut).toBe(2)
   })
 
+  it("does not count a shared ticket that another company already shows", () => {
+    const [chosen] = DATA.roadmaps
+    const shared: PlanGraph = {
+      ...DATA,
+      roadmaps: [
+        {
+          ...chosen!,
+          initiatives: [{ key: "a", name: "Lending", left_out: 1 }, { key: "b", name: "Signs", left_out: 1 }],
+          items: [item("one", "a", { left_out: 1 }), item("two", "b", { left_out: 1 })],
+        },
+        { ...chosen!, key: "other", initiatives: [], items: [] },
+      ],
+      tickets: [],
+      left_out: { total: 1, no_epic: 1, no_job: 1, no_item: 0 },
+    }
+    const full = { ...FULL, tickets: [done("LB-8", { items: ["lib/one", "lib/two"] })] }
+    const { graph } = build({ older: { full, opened: new Set(["m:lib/one"]) } }, shared)
+    expect(graph.nodes.get("r")!.items).toEqual(["LB-8"])
+    expect(graph.nodes.get("r")!.leftOut).toBe(0)
+    expect(graph.nodes.get("i:b")!.leftOut).toBe(1)
+  })
+
   it("keeps the count of an unopened job under Other Jobs", () => {
     const [map] = DATA.maps
     const data = { ...DATA, maps: [{ ...map!, jobs: map!.jobs.map((j) => ({ ...j, left_out: 1 })) }] }

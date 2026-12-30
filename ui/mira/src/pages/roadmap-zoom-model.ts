@@ -237,8 +237,20 @@ export function roadmapGraph(data: PlanGraph, { roadmap, milestones, older, unfo
   const several = data.roadmaps.length > 1
   const rootKeys = [...new Set([...companies, OFF_ROADMAP].flatMap((c) => nodes.get(c)!.items))]
   const opened = rootKeys.filter((k) => !sentRows.has(k)).length
+  const atRoot = new Set(rootKeys)
+  /** A company's count, less its rows that are already shown under another one. */
+  const stillHidden = (id: string) => {
+    const node = nodes.get(id)!
+    const own = new Set(node.items)
+    const elsewhere = new Set(
+      under(id.slice(initiativeNodeId("").length))
+        .flatMap((i) => (earlier.byItem.get(i.key) ?? []).map(rowId))
+        .filter((k) => atRoot.has(k) && !own.has(k)),
+    )
+    return Math.max(0, (node.leftOut ?? 0) - elsewhere.size)
+  }
   const total = several
-    ? Math.max(olderOff, ...companies.map((c) => nodes.get(c)!.leftOut ?? 0))
+    ? Math.max(olderOff, ...companies.map(stillHidden))
     : data.left_out.total + oldEpics.length
   add({
     id: ROOT,
