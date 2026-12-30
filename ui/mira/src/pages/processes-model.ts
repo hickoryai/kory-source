@@ -2,7 +2,7 @@
 import type { ZoomGraph, ZoomItem, ZoomNode, ZoomState } from "@/components/plan-zoom/types"
 import { rowId, type PlanGraph, type PlanMap, type PlanTicket } from "@/lib/api/plan-graph"
 
-import { openedIn, type Older } from "./zoom-older-rows"
+import { olderIndex, openedIn, type Older } from "./zoom-older-rows"
 
 export const ROOT = "r"
 export const UNPLACED = "u"
@@ -149,23 +149,21 @@ export function processesGraph(data: PlanGraph, older?: Older): ZoomGraph {
     }
 
   // Each job's older boxes, where the reader opened it.
+  const earlier = olderIndex(data, older)
   const openedOf = new Map(
-    [...jobNames.keys()].map((j) => [j, openedIn(data, older, [jobNodeId(j)], (t) => Boolean(t.jobs?.includes(j))).map((t) => addTicket(t, older!.full!.decisions))]),
+    [...jobNames.keys()].map((j) => [j, openedIn(older, [jobNodeId(j)], earlier.byJob.get(j)).map((t) => addTicket(t, older!.full!.decisions))]),
   )
   const opened = (jobs: string[]) => new Set(jobs.flatMap((j) => openedOf.get(j) ?? []))
 
   const processes: string[] = []
   for (const map of data.maps) {
     const known = new Set(map.processes.map((p) => p.id))
-    const list: (PlanMap["processes"][number] & { jobs: PlanMap["jobs"]; atLeast?: boolean })[] = map.processes.map(
+    const list: (PlanMap["processes"][number] & { jobs: PlanMap["jobs"]; stray?: boolean })[] = map.processes.map(
       (p) => ({ ...p, jobs: map.jobs.filter((j) => j.process === p.id) }),
     )
     const stray = map.jobs.filter((j) => !j.process || !known.has(j.process))
     if (stray.length) {
-      // Two jobs can count one ticket, so with several only the largest count is sure.
-      const leftOut = Math.max(...stray.map((j) => j.left_out))
-      const atLeast = stray.filter((j) => j.left_out).length > 1
-      list.push({ id: "", title: "Other Jobs", left_out: leftOut, atLeast, jobs: stray })
+      list.push({ id: "", title: "Other Jobs", left_out: 0, stray: true, jobs: stray })
     }
     const ids = list.map((p) => {
       const id = `p:${map.key}/${p.id}`
@@ -192,7 +190,14 @@ export function processesGraph(data: PlanGraph, older?: Older): ZoomGraph {
         return jobId
       })
       jobs.sort((a, b) => nodes.get(b)!.items.length - nodes.get(a)!.items.length)
-      const older = Math.max(0, p.left_out + oldIn(p.jobs.map((j) => j.id)) - shown.size)
+      // Two stray jobs can count one ticket, so with several only the largest remaining count is sure.
+      const remaining = p.stray
+        ? p.jobs.map((j) => {
+            const seen = (earlier.byJob.get(j.id) ?? []).filter((t) => shown.has(rowId(t))).length
+            return Math.max(0, j.left_out + oldIn([j.id]) - seen)
+          })
+        : [Math.max(0, p.left_out + oldIn(p.jobs.map((j) => j.id)) - shown.size)]
+      const older = Math.max(...remaining)
       add({
         id,
         level: "process",
@@ -203,7 +208,7 @@ export function processesGraph(data: PlanGraph, older?: Older): ZoomGraph {
         where: { text: [map.name, p.group].filter(Boolean).join(" · ") },
         cluster: map.key,
         leftOut: older,
-        leftOutAtLeast: p.atLeast,
+        leftOutAtLeast: remaining.filter(Boolean).length > 1,
         emptyNote: emptyNote(older),
       })
       return id

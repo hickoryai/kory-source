@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react"
 import { MemoryRouter } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -9,6 +9,7 @@ import { roadmapApi } from "@/lib/api/roadmap"
 import { processesGraph } from "./processes-model"
 import { RoadmapZoomView } from "./roadmap-zoom"
 import { roadmapGraph, type RoadmapMilestone } from "./roadmap-zoom-model"
+import { useOlder } from "./zoom-older"
 
 // A made-up library. The read is on 2031-04-20.
 const NOW = Date.parse("2031-04-20T12:00:00Z") / 1000
@@ -127,6 +128,57 @@ describe("the roadmap zoom graph", () => {
     expect(build({ milestones: null }, onMilestone).folded).toEqual([])
     expect(build({ milestones: [{ ...ahead[0]!, date: "2031-01-01" }] }, onMilestone).folded).toHaveLength(1)
     expect(build().graph.nodes.has("m:lib/later")).toBe(true)
+  })
+})
+
+describe("older work in the zoom graphs", () => {
+  const done = (key: string, over: Partial<PlanTicket> = {}) => ticket(key, { state: "done", moved: NOW - 300 * DAY, ...over })
+
+  it("opens the unlinked older tickets under Not on the Roadmap", () => {
+    const data = { ...DATA, tickets: [DATA.tickets[0]!], left_out: { total: 2, no_epic: 2, no_job: 2, no_item: 1 } }
+    const full = { ...FULL, tickets: [...data.tickets, done("LB-8"), done("LB-9", { items: ["lib/queue"] })] }
+    expect(build({}, data).graph.nodes.get("u")!.quiet).toBe(true)
+    const off = build({ older: { full, opened: new Set(["u"]) } }, data).graph.nodes.get("u")!
+    expect([off.items, off.leftOut]).toEqual([["LB-8"], 0])
+  })
+
+  it("takes revealed rows off the total once when there are several roadmaps", () => {
+    const roadmaps = [...DATA.roadmaps, { ...DATA.roadmaps[0]!, key: "other", initiatives: [], items: [] }]
+    const { graph } = build({ older: { full: FULL, opened: new Set(["m:lib/queue"]) } }, { ...DATA, roadmaps })
+    expect(graph.nodes.get("i:lending")!.leftOut).toBe(0)
+    expect(graph.nodes.get("r")!.leftOut).toBe(0)
+    const company = build({ older: { full: FULL, opened: new Set(["m:lib/queue"]) } }, {
+      ...DATA,
+      roadmaps: [{ ...roadmaps[0]!, initiatives: roadmaps[0]!.initiatives.map((i) => (i.key === "lending" ? { ...i, left_out: 4 } : i)) }, roadmaps[1]!],
+    })
+    expect(company.graph.nodes.get("r")!.leftOut).toBe(2)
+  })
+
+  it("keeps the count of an unopened job under Other Jobs", () => {
+    const [map] = DATA.maps
+    const data = { ...DATA, maps: [{ ...map!, jobs: map!.jobs.map((j) => ({ ...j, left_out: 1 })) }] }
+    const full = { ...FULL, tickets: [...DATA.tickets, done("LB-8", { jobs: ["desk/j1"] }), done("LB-9", { jobs: ["desk/j2"] })] }
+    expect(processesGraph(data).nodes.get("p:desk/")!.leftOutAtLeast).toBe(true)
+    const other = processesGraph(data, { full, opened: new Set(["j:desk/j2"]) }).nodes.get("p:desk/")!
+    expect([other.leftOut, other.leftOutAtLeast]).toEqual([1, false])
+  })
+})
+
+describe("asking for older work", () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  it("asks again after a failed read, and a new window closes what was opened", async () => {
+    const read = vi.spyOn(planGraphApi, "graph").mockRejectedValueOnce(new Error("offline")).mockResolvedValue(FULL)
+    const { result, rerender } = renderHook((data: PlanGraph) => useOlder(data), { initialProps: DATA })
+    act(() => result.current.open("j:desk/j2"))
+    await waitFor(() => expect(result.current.error).toBe("offline"))
+    act(() => result.current.open("j:desk/j2"))
+    await waitFor(() => expect(result.current.older.full).toBe(FULL))
+    expect(read).toHaveBeenCalledTimes(2)
+    rerender({ ...DATA, window: "30" })
+    rerender(DATA)
+    expect(result.current.older.opened.size).toBe(0)
+    expect(read).toHaveBeenCalledTimes(2)
   })
 })
 

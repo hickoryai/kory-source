@@ -14,6 +14,23 @@ export function olderRows(data: PlanGraph, older?: Older): PlanTicket[] {
   return older.full.tickets.filter((t) => !sent.has(rowId(t)) && (t.state === "done" || t.state === "canceled"))
 }
 
-/** The older rows of one group, when the reader opened it or a group above it. */
-export const openedIn = (data: PlanGraph, older: Older | undefined, ids: string[], belongs: (t: PlanTicket) => boolean) =>
-  ids.some((id) => older?.opened.has(id)) ? olderRows(data, older).filter(belongs) : []
+/** The older rows, indexed once for a whole graph build. */
+export function olderIndex(data: PlanGraph, older?: Older) {
+  const rows = olderRows(data, older)
+  const byItem = new Map<string, PlanTicket[]>()
+  const byJob = new Map<string, PlanTicket[]>()
+  const put = (by: Map<string, PlanTicket[]>, id: string, t: PlanTicket) => {
+    const list = by.get(id)
+    if (list) list.push(t)
+    else by.set(id, [t])
+  }
+  for (const t of rows) {
+    for (const ref of new Set(t.items)) put(byItem, ref, t)
+    for (const job of new Set(t.jobs)) put(byJob, job, t)
+  }
+  return { rows, byItem, byJob }
+}
+
+/** One group's older rows, when the reader opened it or a group above it. */
+export const openedIn = (older: Older | undefined, ids: string[], rows: PlanTicket[] = []) =>
+  ids.some((id) => older?.opened.has(id)) ? rows : []

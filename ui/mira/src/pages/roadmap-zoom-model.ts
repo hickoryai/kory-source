@@ -4,7 +4,7 @@ import { rowId, type PlanGraph, type PlanRoadmap } from "@/lib/api/plan-graph"
 
 import { fmt } from "./roadmap-model"
 import { jobNodeId, planParts } from "./processes-model"
-import { openedIn, type Older } from "./zoom-older-rows"
+import { olderIndex, openedIn, type Older } from "./zoom-older-rows"
 
 export const ROOT = "r"
 export const OFF_ROADMAP = "u"
@@ -101,8 +101,16 @@ export function roadmapGraph(data: PlanGraph, { roadmap, milestones, older, unfo
       continue
     }
     if (!refs.length) offRoadmap.push(key)
-    for (const ref of refs) if (here.has(ref)) inItem.set(ref, [...(inItem.get(ref) ?? []), key])
+    for (const ref of refs) {
+      if (!here.has(ref)) continue
+      const held = inItem.get(ref)
+      if (held) held.push(key)
+      else inItem.set(ref, [key])
+    }
   }
+  const earlier = olderIndex(data, older)
+  const openBoxes = (ids: string[], rows: PlanGraph["tickets"] | undefined) =>
+    openedIn(older, ids, rows).map((t) => addTicket(t, older!.full!.decisions))
   const windowed = (held: Item[]) => new Set(held.flatMap((i) => inItem.get(i.key) ?? []))
   const epicsIn = (held: Item[]) => {
     const refs = new Set(held.map((i) => i.key))
@@ -148,7 +156,7 @@ export function roadmapGraph(data: PlanGraph, { roadmap, milestones, older, unfo
   const addItem = (item: Item, up: string, above: string[]) => {
     const id = itemNodeId(item.key)
     const held = inItem.get(item.key) ?? []
-    const boxes = openedIn(data, older, [id, ...above], (t) => Boolean(t.items?.includes(item.key))).map((t) => addTicket(t, older!.full!.decisions))
+    const boxes = openBoxes([id, ...above], earlier.byItem.get(item.key))
     const keys = [...held, ...boxes]
     const left = Math.max(0, item.left_out + epicsIn([item]).length - boxes.length)
     const milestone = item.milestone ? (milestoneOf.get(item.milestone)?.name ?? item.milestone) : ""
@@ -206,22 +214,26 @@ export function roadmapGraph(data: PlanGraph, { roadmap, milestones, older, unfo
   companies.sort(bySize)
 
   const noPlace = { empty: "Serves no roadmap item" }
-  const olderOff = data.left_out.no_item + oldEpics.filter((e) => !e.items?.length).length
+  const offBoxes = openBoxes([OFF_ROADMAP], earlier.rows.filter((t) => !t.items?.length))
+  const offKeys = [...offRoadmap, ...offBoxes]
+  const olderOff = Math.max(0, data.left_out.no_item + oldEpics.filter((e) => !e.items?.length).length - offBoxes.length)
   add({
     id: OFF_ROADMAP,
     level: "group",
     title: "Not on the Roadmap",
     parent: ROOT,
-    items: offRoadmap,
+    items: offKeys,
     why: noPlace,
-    where: jobChips(offRoadmap),
+    where: jobChips(offKeys),
     loose: true,
     leftOut: olderOff,
+    quiet: !offRoadmap.length,
     emptyNote: olderOff ? "Only older finished tickets" : "Every ticket has a roadmap item",
   })
-  nodes.get(OFF_ROADMAP)!.children = epicGroups(OFF_ROADMAP, offRoadmap, () => jobChips(offRoadmap), true)
+  nodes.get(OFF_ROADMAP)!.children = epicGroups(OFF_ROADMAP, offKeys, () => jobChips(offKeys), true)
 
-  // With one roadmap the read's total is exact; with more, only the largest group's count is sure.
+  // With one roadmap the read's total is exact; with more, only the largest group's remaining
+  // count is sure, and it is already less the rows opened in it.
   const several = data.roadmaps.length > 1
   const rootKeys = [...new Set([...companies, OFF_ROADMAP].flatMap((c) => nodes.get(c)!.items))]
   const opened = rootKeys.filter((k) => !sentRows.has(k)).length
@@ -236,7 +248,7 @@ export function roadmapGraph(data: PlanGraph, { roadmap, milestones, older, unfo
     children: [...companies, OFF_ROADMAP],
     items: rootKeys,
     where: {},
-    leftOut: Math.max(0, total - opened),
+    leftOut: several ? total : Math.max(0, total - opened),
     leftOutAtLeast: several,
   })
 
