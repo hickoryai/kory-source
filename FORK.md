@@ -1077,8 +1077,9 @@ person asked for. The exceptions are below.
   check the operator listed in `human_decision_checks` stops work. Migration 055 keeps outcomes and answers.
 - `src/mira/registry/text_checks.py`: an optional report on at most the 24 closest
   decisions. A conflict that screening makes a note is no retained finding.
-- `.agents/hooks/kory-source/`: the guard on the installed files and the one on `gh` body files
-  refuse in both positions of the switch. With `off`, the other hooks only write to `notes.jsonl`.
+- `.agents/hooks/kory-source/`: the guards on installed files, `gh` body files, and questions
+  asking for a decision's scope refuse in both switch positions. With `off`, the other hooks
+  only write to `notes.jsonl`.
   With the switch on, `text_checks.py` also refuses a plan, a ticket or a coordinator's message to
   a worker while its check has a finding. A message with a gap goes on, with a note and a log
   line. Tests: `tests/test_shared_worker_messages.py` (new).

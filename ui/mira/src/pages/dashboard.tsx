@@ -449,7 +449,7 @@ function LinesChart({ data, useBars }: { data: TimeSeriesPointModel[]; useBars: 
 
 const timingConfig = {
   avg_review_ms: { label: "Review Time", theme: { light: "#08786a", dark: "#5eead4" } },
-  avg_wait_ms: { label: "Wait Time", theme: { light: "#a14e0c", dark: "#fbbf24" } },
+  avg_wait_ms: { label: "Wait Time", theme: { light: "#c27400", dark: "#fbbf24" } },
 } satisfies ChartConfig
 
 function ReviewTimeChart({ data }: { data: TimeSeriesPointModel[] }) {

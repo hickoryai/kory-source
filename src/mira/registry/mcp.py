@@ -307,7 +307,7 @@ TOOLS = [
         "repository. A path that ends in / covers the files under it. An empty list is refused.",
         {
             "source": {"type": "string", "enum": list(area_authors.SOURCES)},
-            "repo": {"type": "string", "description": "owner/name"},
+            "repo": {"type": "string", "description": "GitHub owner/name or platform:owner/name"},
             "owners": {
                 "type": "array",
                 "minItems": 1,

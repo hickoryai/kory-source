@@ -123,3 +123,7 @@ failed does not hold the save either.
 repository. Only an import operator of the corpus policy may call it. A path that ends in
 `/` covers the files under it. An empty or malformed list is refused whole, so a failed
 send leaves the last list in use.
+
+Use `owner/name` for GitHub or a platform-qualified name such as `gitlab:example/bakery`.
+An existing unqualified owner list applies to GitHub. Pull request history also supplies
+ownership evidence only for GitHub files.

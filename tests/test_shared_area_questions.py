@@ -88,6 +88,8 @@ def test_a_question_for_a_decisions_scope_is_refused(reader, labels):  # noqa: F
         "What is the rule's scope?",
         "Should this decision be scoped to the repository or the organization?",
         "How are these rules scoped?",
+        "Is this decision scoped to the repository or the organization?",
+        "Should we keep this decision scoped to one of these?",
     ],
 )
 def test_a_question_for_the_scope_by_name_needs_no_personal_choice(claude, question, on):  # noqa: F811

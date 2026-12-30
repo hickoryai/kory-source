@@ -25,7 +25,8 @@ _FOR_A_SCOPE = re.compile(
     r"|\b(?:decision|rule|preference)(?:['’]s)? scope\b"
     r"|\b(?:this|that|these|those|the|your|my|a|new) (?:decision|rule|preference)s? "
     r"(?:be|is|are|get|stay) scoped\b"
-    r"|\bhow (?:is|are) (?:this|that|these|those|the|your|my) (?:decision|rule|preference)s? scoped\b",
+    r"|\b(?:is|are|keep|leave) (?:this|that|these|those|the|your|my) "
+    r"(?:decision|rule|preference)s? scoped\b",
     re.I,
 )
 _SCOPES = {

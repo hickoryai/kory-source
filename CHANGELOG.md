@@ -325,6 +325,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A decision saved without a scope is Personal.** `put_decision` stored it for the whole
   repository before. Agents work out the scope and pass `repo` or `org` for how a product
   works. A token that names no person saves as before. See `docs/decision-scope.md`.
+- **The light theme's attention color reads as amber.** One dark brown drew dots, outlines, icons
+  and text. Fills are now a bright amber, thin lines and icons a middle step, and small text the
+  darkest step. Dark mode is unchanged.
 - **Warnings get one fix cycle for each pull request, not each round.** The shared `ship-pr`
   and `finalize-pr` skills now count one push that fixes Warnings for the whole pull request,
   draft and ready together, and record it in the summary of that push. Later Warnings are
@@ -346,7 +349,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   settles the case, even when it does not name that case. The exact quote stays required,
   and a ruling on another choice is still refused. A refusal now names the part that stays
   open. A finding whose only reason is that no decision exists is a Warning, not a
-  Blocker. A change that goes against a ruling still blocks.
+  Blocker. With decision checks on, a contradiction blocks if screening finds it real and
+  large or if nobody screened it. A screened small contradiction remains a note.
 - **With the decision checks switched off, they hold up no asked-for work.** Filing a ticket, offering
   `Create EPIC` and reporting a plan need no check. Of the shared hooks only the guard on the
   installed files refuses, as before, and the one that stops a question for a decision's scope; the

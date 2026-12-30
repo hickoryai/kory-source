@@ -760,8 +760,20 @@ def login(reg, person: str, name: str) -> None:
 
 
 @pytest.mark.parametrize("fallback", [False, True], ids=["explicit", "fallback"])
-@pytest.mark.parametrize("history_state", ["no-dashboard", "ineligible", "eligible"])
-def test_identity_reads_require_eligible_history(reg, history, mocker, fallback, history_state):
+@pytest.mark.parametrize(
+    "history_state, repo",
+    [
+        ("no-dashboard", REPO),
+        ("ineligible", "bakery"),
+        ("ineligible", "example/"),
+        ("ineligible", "/bakery"),
+        ("ineligible", "example/subgroup/bakery"),
+        ("eligible", REPO),
+    ],
+)
+def test_identity_reads_require_eligible_history(
+    reg, history, mocker, fallback, history_state, repo
+):
     person = Actor("human", ALEX)
     fields = {
         "title": RULES["outage"],
@@ -777,10 +789,7 @@ def test_identity_reads_require_eligible_history(reg, history, mocker, fallback,
             access=context_for_actor(person),
         )
     )["object"]["id"]
-    repo = REPO
     if history_state == "ineligible":
-        # A legacy path can name a repository without an owner.
-        repo = "bakery"
         reg.db.execute("UPDATE registry_anchors SET repo = ? WHERE object_id = ?", (repo, old))
     login(reg, SAM, "sam-dev")
     history("Sam-Dev", 1)
@@ -905,10 +914,10 @@ def test_owner_lists_replace_and_never_empty(reg, client):
     assert not dw._tool(client, token, "set_area_owners", args).get("isError")
     for bad in ([], [{"path": "", "person": SAM}], [{"path": AREA}], "no"):
         assert dw._tool(client, token, "set_area_owners", {**args, "owners": bad})["isError"]
-    assert area_authors.listed(reg.db, [(REPO, AREA)]) == {SAM}
+    assert area_authors.listed(reg.db, [(REPO, AREA, "github")]) == {SAM}
     changed = {**args, "owners": [{"path": AREA, "person": KIM}]}
     assert not dw._tool(client, token, "set_area_owners", changed).get("isError")
-    assert area_authors.listed(reg.db, [(REPO, AREA)]) == {KIM}
+    assert area_authors.listed(reg.db, [(REPO, AREA, "github")]) == {KIM}
     assert dw._tool(client, dw._token(SAM), "set_area_owners", args)["isError"]
 
 

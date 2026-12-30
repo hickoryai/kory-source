@@ -32,13 +32,14 @@ import {
   type Swatch,
 } from "./map-model"
 
-// Colors the map uses. Set here so the page needs no new global token.
+// Colors the map uses. Set here so the page needs no new global token. Accountable
+// is the app's own --raci-a.
 const PALETTE =
-  "[--raci-a:#a86508] [--raci-r:#2c6ac0] [--raci-c:#3f7a4a] [--raci-i:#8b948a] [--ok:#2f8a3d] [--violet:#6f52c4] [--empty:#dcdfd4] " +
-  "dark:[--raci-a:#ffc670] dark:[--raci-r:#6ea8f0] dark:[--raci-c:#9cc29f] dark:[--raci-i:#69766b] dark:[--ok:#5fae6a] dark:[--violet:#b79cf0] dark:[--empty:#262f29]"
+  "[--raci-r:#2c6ac0] [--raci-c:#3f7a4a] [--raci-i:#8b948a] [--ok:#2f8a3d] [--violet:#6f52c4] [--empty:#dcdfd4] " +
+  "dark:[--raci-r:#6ea8f0] dark:[--raci-c:#9cc29f] dark:[--raci-i:#69766b] dark:[--ok:#5fae6a] dark:[--violet:#b79cf0] dark:[--empty:#262f29]"
 
 const LETTER_CLASS: Record<RaciLetter, string> = {
-  A: "bg-[var(--raci-a)] text-white dark:text-black",
+  A: "bg-[var(--raci-a)] text-attention-ink dark:text-black",
   R: "bg-[var(--raci-r)]/20 text-[var(--raci-r)] ring-1 ring-inset ring-[var(--raci-r)]",
   C: "bg-[var(--raci-c)]/15 text-[var(--raci-c)]",
   I: "text-[var(--raci-i)] ring-1 ring-inset ring-border",

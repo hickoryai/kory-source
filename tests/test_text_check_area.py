@@ -32,6 +32,7 @@ from tests.test_registry_challenge import (  # noqa: F401
     ask,
     call,
     client,
+    history,
     judge,
     put,
     reg,
@@ -778,6 +779,43 @@ def test_an_explicit_repository_link_matches_its_platform(reg, kind, subject, mo
     ):
         page = check(reg, f"{subject} in {reference}.", kind=kind)
         assert set(shown(page)["decisions"]) == {checkout, *(rules[p] for p in expected)}
+
+
+@pytest.mark.parametrize("subject", ["Tidy `labels/print.py`", "Change the tags"])
+def test_authorship_on_one_platform_does_not_hide_a_decision_on_another(reg, subject):  # noqa: F811
+    works_in(reg, "example/console")
+    path = "labels/print.py"
+    state(reg, "Tags use a serif font.", SAM, repo_platform="github", anchors=[{"path": path}])
+    other = state(reg, "Tags use blue ink.", ALEX, repo_platform="gitlab", anchors=[{"path": path}])
+    text = f"{subject} in both https://github.com/{REPO} and https://gitlab.com/{REPO}."
+    assert other in shown(check(reg, text))["decisions"]
+
+
+@pytest.mark.parametrize("scope", ["repo", "org"])
+@pytest.mark.parametrize("ownership", ["history", "page"])
+def test_github_ownership_does_not_apply_to_the_gitlab_file(reg, history, scope, ownership):  # noqa: F811
+    works_in(reg, REPO)
+    reg.db.execute("UPDATE registry_agent_sessions SET repo_platform = 'gitlab'")
+    fields = {"repo_platform": "gitlab"} if scope == "repo" else {}
+    other = state(reg, "Loaves rest overnight.", scope=scope, anchors=[{"path": AREA}], **fields)
+    if scope == "org":
+        reg.db.execute("UPDATE registry_anchors SET repo = '' WHERE object_id = ?", (other,))
+        reg.db.execute("UPDATE registry_decisions SET repo = '' WHERE id = ?", (other,))
+    if ownership == "history":
+        challenge.login(reg, SAM, "sam-dev")
+        history("sam-dev", 1)
+    else:
+        owners = [{"path": AREA, "person": SAM}]
+        area_authors.set_owners(reg, challenge.rp.operator(), "page", REPO, owners, "importer")
+
+    reference = f" in https://gitlab.com/{REPO}" if scope == "repo" else ""
+    text = f"Tidy `{AREA}`{reference}."
+    assert set(shown(check(reg, text))["decisions"]) == {other}
+    if ownership == "page":
+        area_authors.set_owners(
+            reg, challenge.rp.operator(), "page", f"gitlab:{REPO}", owners, "importer"
+        )
+        assert not check(reg, text + " ").get("pending_work")
 
 
 def test_an_owner_of_the_file_is_an_author_where_the_decision_names_no_repository(reg):  # noqa: F811

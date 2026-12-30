@@ -113,8 +113,9 @@ check finds something.
    tickets. Pipe it to nothing but `jq -c '[.sessions[] | {id, ticket}]'`.
 2. Call `check_text_decisions` with the exact message, `kind: "plan"` and `ticket` set to the
    worker's ticket. Finish it as above. If the tool is missing, or the check fails, compares
-   nothing or does not finish, send the message and ask nobody. The hook logs the gap. Never
-   call such a check clean.
+   nothing or does not finish, the hook logs the gap. Continue to step 3 for any finding in
+   the reply, even if the check did not finish. If there are no findings, go to step 4.
+   Never call a check with a gap clean.
 3. On a finding, also one from a check that did not finish, do not send that text. Change the
    message so that the conflict is gone, and check the new text. Ask the owner, in one question
    that names both sides, only when no change can settle it. Go on with work that does not
