@@ -30,10 +30,13 @@ again.
 This way needs no file and nobody who reads other people's decisions.
 
 1. Run `queue-preview`. It prints an opaque run id and counts. It exits with 1 while
-   decisions are unanswered: run it again to go on. `--run` refuses any other run.
+   decisions are unanswered: run it again to go on. `--run` refuses any other run. Only one
+   sort runs at a time, and a second one is refused. A job that was killed holds nothing.
 2. Each owner with something to answer finds a card above the filters of the Decisions page.
-   They type the approval that it shows, or keep everything shared.
-3. Run `apply` with the run and the id of the owner's approval, once for each approval.
+   They type the approval that it shows, or keep everything shared. After that the card shows
+   the run, the id of the approval, and how many changes are still to be made.
+3. Run `apply` with that run and approval, once for each approval. Again with the same two
+   changes nothing. An approval that was not given in that run is refused.
 4. `undo` takes the digest that `apply` printed as its `--run`, and the owner's separate
    approval of the undo (see Approval).
 
@@ -44,11 +47,14 @@ approval ids. `apply` and `undo` need its approval of a production change too. R
 time.
 
 **What the worker reads.** Instructions, and the public wording of up to 20 decisions,
-numbered. No id, owner or outcome. A text with an email address or its owner's name is not
-sent: that decision is `unclear` (`names_a_person`). The queue tests that each decision is
-shared and reads the same when it takes the prompt, hands it out and sends it. No lock is
-held while the worker answers. The prompt and the reply are deleted from the queue once the
-job has read the reply, or at the next start after a job was killed.
+numbered. No id, owner or outcome. A text with an email address or the name of its owner,
+author or decider is not sent, however short the name: that decision is `unclear`
+(`names_a_person`). The queue tests that each decision is shared, reads the same and is of a
+repository that is switched on when it takes the prompt, hands it out and sends it. No lock
+is held while the worker answers. A decision that the reply leaves out or answers twice is
+asked again. The prompt and the reply are deleted from the queue once the job has read the
+reply. What a killed job left goes when the run goes on, or when a worker asks for work
+after the deadline of that prompt.
 
 **What is stored.** `registry_scope_backfill` holds ids, owners, digests, outcomes, reasons
 and answers, and no wording. A preview shows only once its run is complete, and a later run

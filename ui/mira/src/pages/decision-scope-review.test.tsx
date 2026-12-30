@@ -70,7 +70,7 @@ it("offers the whole list beside the examples", async () => {
 })
 
 it("approves only with the exact text, and then says that the change waits", async () => {
-  answers([REVIEW], [{ run: "run_1", state: "approved", count: 2 }])
+  answers([REVIEW], [{ run: "run_1", approval: "dec_a", state: "approved", count: 2 }])
   const approve = vi.spyOn(registryApi, "approveScopeReview").mockResolvedValue({ approval: "d" })
   render(page())
   const button = await screen.findByRole<HTMLButtonElement>("button", { name: "Approve 2 changes" })
@@ -81,6 +81,7 @@ it("approves only with the exact text, and then says that the change waits", asy
   fireEvent.change(input, { target: { value: TEXT } })
   fireEvent.click(button)
   await screen.findByText(/You approved making 2 decisions Personal. The change is not made yet/)
+  expect(screen.getByText("dec_a")).toBeTruthy()
   expect(approve).toHaveBeenCalledWith(REVIEW, TEXT)
   expect(screen.queryByRole("textbox")).toBeNull()
 })

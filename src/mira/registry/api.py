@@ -201,7 +201,7 @@ class NoticeBody(BaseModel):
 
 
 class ScopeReviewBody(BaseModel):
-    # The preview that the page showed, and which of its decisions would change.
+    # The run, and the id that the page got for the reader's own part of its preview.
     run: str
     digest: str
 

@@ -10,17 +10,20 @@ apply``. Nothing here changes a decision.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections import Counter
 from collections.abc import Iterable
+from functools import partial
 from typing import Any
+from uuid import uuid4
 
 from mira.registry import access as _access
 from mira.registry.access import AccessContext
 from mira.registry.busy import retried
 from mira.registry.imports import ImportRuns
-from mira.registry.model import Actor, Forbidden, RegistryError
+from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
 from mira.registry.scope_approval import apply_text, digest, sha
-from mira.registry.scope_report import CANDIDATE, ROW, build
+from mira.registry.scope_report import CANDIDATE, ROW, build, reading, still_shared
 from mira.registry.service import ConfirmedSave
 
 ANSWER, PREVIEW, PENDING = "answer", "preview", "pending"
@@ -76,8 +79,39 @@ class ScopeReviews:
             for row in self._rows("run_id = ? AND kind = ?", (run_id, ANSWER))
         }
 
-    def keep_answers(self, run_id: str, answers: dict[tuple[str, str], dict]) -> None:
-        with self.db.transaction():
+    def take(self, run: dict) -> None:
+        """Let only the job that holds this ``run`` write for it from now on.
+
+        One sort runs at a time, but a job can lose the lock that says so with its
+        connection, and must not write after the next one started.
+        """
+        run["checkpoint"] = uuid4().hex
+        with self.registry._object_lock(_LOCK):
+            self.db.execute(
+                "UPDATE registry_import_runs SET checkpoint = ? WHERE run_id = ?",
+                (json.dumps(run["checkpoint"]), run["run_id"]),
+            )
+
+    def _holds(self, run: dict) -> bool:
+        now = ImportRuns(self.registry).get(run["run_id"])
+        return now["status"] == "running" and now["checkpoint"] == run["checkpoint"]
+
+    def _require(self, run: dict) -> None:
+        if not self._holds(run):
+            raise RegistryError("this run has ended, or another job goes on with it")
+
+    @retried()
+    def stop(self, run: dict, error: str) -> None:
+        """End an unfinished run, which can go on later. Not one that another job holds."""
+        with self.registry._object_lock(_LOCK):
+            if self._holds(run):
+                ImportRuns(self.registry).finish(run, complete=False, errors=[error])
+
+    @retried()
+    def keep_answers(self, run: dict, answers: dict[tuple[str, str], dict]) -> None:
+        run_id = run["run_id"]
+        with self.registry._object_lock(_LOCK):
+            self._require(run)
             for (decision_id, shown), answer in answers.items():
                 self.db.execute(
                     "DELETE FROM registry_scope_backfill "
@@ -100,10 +134,8 @@ class ScopeReviews:
 
         A decision whose owner already approved its change waits for that, and is left out.
         """
-        runs = ImportRuns(self.registry)
         with self.registry._object_lock(_LOCK):
-            if runs.get(run["run_id"])["status"] != "running":
-                raise RegistryError("this run has already ended")
+            self._require(run)
             approved = {
                 row[0]
                 for row in self.db.execute(
@@ -113,11 +145,12 @@ class ScopeReviews:
             left = [row for row in rows if row["owner"] and row["decision_id"] not in approved]
             candidates = [row for row in left if row["outcome"] == CANDIDATE]
             self.db.execute(
-                "DELETE FROM registry_scope_backfill WHERE kind IN (?, ?)", (ANSWER, PREVIEW)
+                "DELETE FROM registry_scope_backfill WHERE kind = ? OR (kind = ? AND run_id = ?)",
+                (PREVIEW, ANSWER, run["run_id"]),
             )
             for row in left if candidates else ():
                 self._insert(run["run_id"], PREVIEW, row, WAITING)
-            runs.finish(run, complete=True)
+            ImportRuns(self.registry).finish(run, complete=True)
         return {
             "outcomes": dict(Counter(row["outcome"] for row in rows)),
             "candidates": len(candidates),
@@ -130,6 +163,22 @@ class ScopeReviews:
             "run_id = ? AND kind = ? AND approval = ?", (run_id, PENDING, str(approval))
         )
         return [{key: row[key] for key in ROW} for row in rows]
+
+    def approved_digest(self, run_id: str, approval: str) -> str:
+        """The digest that ``approval`` approved on the page in this run, or nothing.
+
+        Also after its rows are gone: the save of an approval keeps its key.
+        """
+        try:
+            obj = self.registry.get(approval)
+        except NotFound:
+            return ""
+        bound = obj["title"].rstrip(". ").rpartition(" ")[2].lower()
+        saved = self.db.execute(
+            "SELECT object_id FROM registry_write_keys WHERE key_sha256 = ?",
+            (_save_key(run_id, obj["typed_by"], bound),),
+        )
+        return bound if saved and saved[0][0] == obj["id"] else ""
 
     def applied(self, run_id: str, approval: str) -> None:
         self.db.execute(
@@ -157,16 +206,31 @@ class ScopeReviews:
     def for_page(self, people: Iterable[str], access: AccessContext) -> list[dict]:
         """What waits for this reader's answer, and what they approved that is not applied yet."""
         people = frozenset(people)
-        return [
-            *(
+        groups = self._groups(people, PREVIEW, WAITING)
+
+        def make() -> list[dict]:
+            return [
                 self._report(run_id, owner, rows, access)
-                for (run_id, owner), rows in self._groups(people, PREVIEW, WAITING).items()
-            ),
-            *(
-                {"run": run_id, "state": APPROVED, "count": len(rows)}
-                for (run_id, _), rows in self._groups(people, PENDING, APPROVED).items()
-            ),
-        ]
+                for (run_id, owner), rows in groups.items()
+            ]
+
+        rows = [row for group in groups.values() for row in group]
+        with reading(self.registry, rows, make, partial(_access.visible, ctx=access)) as reports:
+            return [*reports, *self._waiting(people)]
+
+    def _waiting(self, people: Iterable[str]) -> list[dict]:
+        """What each approval still waits for: an apply can have stopped halfway."""
+        groups: dict[tuple[str, str], list[dict]] = {}
+        for (run_id, _), rows in self._groups(people, PENDING, APPROVED).items():
+            for row in rows:
+                groups.setdefault((run_id, row["approval"]), []).append(row)
+        out = []
+        for (run_id, approval), rows in groups.items():
+            done = {e["object_id"] for e in self.registry.scope_backfill_events(digest(rows))}
+            left = sum(row["decision_id"] not in done for row in rows)
+            if left:
+                out.append({"run": run_id, "approval": approval, "state": APPROVED, "count": left})
+        return out
 
     def _report(self, run_id: str, owner: str, rows: list[dict], access: AccessContext) -> dict:
         report = build(
@@ -174,16 +238,16 @@ class ScopeReviews:
             rows,
             owner,
             every=True,
-            readable=lambda obj: _access.visible(obj, access),
+            readable=partial(_access.visible, ctx=access),
         )
         bound = _candidates(rows)
         state = "nothing" if not bound else WAITING if report["approve_with"] else "out_of_date"
-        return {"run": run_id, "digest": digest(bound), "state": state, **report}
+        return {"run": run_id, "digest": _answer_id(owner, rows), "state": state, **report}
 
     def _answerable(self, people: Iterable[str], run_id: str, wanted: str) -> tuple[str, list]:
         """``(owner, rows)`` of the reader's own preview that the page showed."""
         for (found, owner), rows in self._groups(people, PREVIEW, WAITING).items():
-            if found == run_id and digest(_candidates(rows)) == wanted:
+            if found == run_id and _answer_id(owner, rows) == wanted:
                 return owner, rows
         raise OutOfDate()
 
@@ -197,8 +261,11 @@ class ScopeReviews:
     @retried()
     def _to_approve(
         self, people: Iterable[str], run_id: str, wanted: str, typed: str, access: AccessContext
-    ) -> tuple[str, str]:
-        """The owner, and a repository of the changes: a saved decision has to name one."""
+    ) -> tuple[str, str, str]:
+        """The owner, the digest of the changes, and a repository of them.
+
+        A saved decision has to name one.
+        """
         owner, rows = self._answerable(people, run_id, wanted)
         text = self._report(run_id, owner, rows, access)["approve_with"]
         if not text:
@@ -209,7 +276,12 @@ class ScopeReviews:
         repo = next((obj["repo"] for _, obj in sorted(changed.items()) if obj["repo"]), "")
         if not repo:
             raise RegistryError("none of these decisions names a repository, so ask an admin")
-        return owner, repo
+        return owner, digest(_candidates(rows)), repo
+
+    def _unchanged(self, rows: list[dict], access: AccessContext) -> bool:
+        """Whether each may still change as its owner saw it. The caller holds their locks."""
+        found = still_shared(self.registry, rows, partial(_access.visible, ctx=access))
+        return len([1 for _, text in found if text]) == len(rows)
 
     async def approve(
         self,
@@ -225,18 +297,23 @@ class ScopeReviews:
         Both are saved together or neither is. Returns the id of the approval.
         """
         people = frozenset(people)
-        owner, repo = await asyncio.to_thread(
+        owner, bound, repo = await asyncio.to_thread(
             self._to_approve, people, run_id, wanted, typed, access
         )
 
         def finish(new: dict) -> dict:
-            with self.registry._object_lock(_LOCK):
-                now, rows = self._answerable(people, run_id, wanted)
-                if now != owner:
+            changes = _candidates(self._answerable(people, run_id, wanted)[1])
+            # Theirs first, like everybody who changes a decision.
+            with (
+                self.registry._object_locks(row["decision_id"] for row in changes),
+                self.registry._object_lock(_LOCK),
+            ):
+                self._answerable(people, run_id, wanted)  # Still not answered or replaced.
+                if not self._unchanged(changes, access):
                     raise OutOfDate()
-                if not self.registry.approves(new["id"], apply_text(wanted), owner):
+                if not self.registry.approves(new["id"], apply_text(bound), owner):
                     raise Forbidden("this account cannot approve these changes")
-                for row in _candidates(rows):
+                for row in changes:
                     self._insert(run_id, PENDING, row, APPROVED, new["id"])
                 self._answer(run_id, owner, APPROVED)
             return self.registry.get(new["id"])
@@ -253,7 +330,7 @@ class ScopeReviews:
             },
             Actor("human", username, owner=owner),
             access=access,
-            confirmed=ConfirmedSave(sha(["scope_review", run_id, owner, wanted]), finish),
+            confirmed=ConfirmedSave(_save_key(run_id, owner, bound), finish),
         )
         if saved.get("existing"):
             raise OutOfDate()
@@ -275,6 +352,16 @@ class ScopeReviews:
                 "DELETE FROM registry_scope_backfill WHERE run_id = ? AND kind = ?",
                 (run_id, PREVIEW),
             )
+
+
+def _save_key(run_id: str, owner: str, bound: str) -> str:
+    """Names the one approval that ``owner`` can give in a run."""
+    return sha(["scope_review", run_id, owner, bound])
+
+
+def _answer_id(owner: str, rows: list[dict]) -> str:
+    """Names one owner's part of a preview, also when nothing in it would change."""
+    return sha([owner, digest(_candidates(rows))])
 
 
 def _candidates(rows: list[dict]) -> list[dict]:

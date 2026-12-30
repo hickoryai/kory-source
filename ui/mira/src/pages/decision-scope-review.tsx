@@ -53,7 +53,7 @@ function ReaderReview() {
       {(reviews.data?.items ?? []).map((item) =>
         item.state === "approved" ? (
           <Card
-            key={`${item.run} approved`}
+            key={`${item.run} ${item.approval}`}
             role="region"
             aria-label="Approved changes to your older decisions"
             className="p-4 text-sm"
@@ -61,6 +61,9 @@ function ReaderReview() {
             <p>
               You approved making {decisions(item.count)} Personal. The change is not made yet.
               Until then everyone can still read {item.count === 1 ? "it" : "them"}.
+            </p>
+            <p className="text-muted-foreground [overflow-wrap:anywhere]">
+              Run <code>{item.run}</code>, approval <code>{item.approval}</code>
             </p>
           </Card>
         ) : (

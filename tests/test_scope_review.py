@@ -14,7 +14,8 @@ from contextlib import contextmanager
 
 import pytest
 
-from mira.registry import Actor
+from mira.core.repository_control import RepositoryKey
+from mira.registry import Actor, scope_report
 from mira.registry import scope_backfill as sb
 from mira.registry.access import AccessDenied
 from mira.registry.import_work import SCOPE_SYSTEM, ImportWorkStore
@@ -57,8 +58,8 @@ def label(text: str) -> dict:
 class Worker:
     """The other side of the queue. ``prompts`` is everything it was handed."""
 
-    def __init__(self, reg, respond=label):
-        self.store, self.respond = ImportWorkStore(reg), respond
+    def __init__(self, reg, respond=label, reply=lambda results: results):
+        self.store, self.respond, self.reply = ImportWorkStore(reg), respond, reply
         self.prompts: list[str] = []
         self.items: list[dict] = []
 
@@ -72,7 +73,7 @@ class Worker:
             self.items.append(item)
             self.prompts.append(item["body"]["prompt"])
         asked = read_prompt(item["body"]["prompt"])
-        results = [{"id": q["id"], **self.respond(q["text"])} for q in asked]
+        results = self.reply([{"id": q["id"], **self.respond(q["text"])} for q in asked])
         payload = {"text": json.dumps({"results": results}), "actual_model": MODEL}
         return self.store.answer(item["work_id"], payload)
 
@@ -159,7 +160,9 @@ def test_a_run_ends_in_an_approved_change_that_undo_takes_back(reg):
     answer = page.approve(item)
     assert answer.status_code == 200, answer.text
     approval = answer.json()["approval"]
-    assert page.read() == [{"run": done["run"], "state": "approved", "count": 2}]
+    assert page.read() == [
+        {"run": done["run"], "approval": approval, "state": "approved", "count": 2}
+    ]
     # Nobody changed anything yet, and the other owner is still asked.
     assert {reg.get(oid)["scope"] for oid in mine} == {"repo"}
     (left,) = other.read()
@@ -519,3 +522,227 @@ def test_an_owner_with_nothing_to_approve_can_read_and_dismiss(reg):
     assert page.approve(item, "yes").status_code == 400
     assert page.post("decline", item).status_code == 200 and page.read() == []
     assert Page(reg, OTHER).read()[0]["state"] == "waiting"
+
+
+def make_personal(reg, oid: str) -> None:
+    reg.set_scope(oid, "personal", ps.PERSON, ps.context_for_dashboard_user(ps.user(OWNER)))
+
+
+def reword(reg, oid: str, title: str) -> None:
+    reg.db.execute("UPDATE registry_decisions SET title = ? WHERE id = ?", (title, oid))
+
+
+def approved(reg, page: Page) -> str:
+    answer = page.approve(page.read()[0])
+    assert answer.status_code == 200, answer.text
+    return answer.json()["approval"]
+
+
+def test_a_second_job_leaves_the_prompt_of_the_first_alone(reg):
+    put(reg, "I prefer tea")
+    seen: list[str] = []
+
+    def meanwhile(text: str) -> dict:
+        second = job(reg)
+        second._ask_all = lambda run: None
+        try:
+            second.run()
+            seen.append("ran")
+        except RegistryError as exc:
+            seen.append(str(exc))
+        return label(text)
+
+    worker = Worker(reg, meanwhile)
+    done = sort(reg, worker)
+    assert len(seen) == 1 and "another sort is running" in seen[0]
+    assert done["status"] == "complete" and len(worker.prompts) == 1
+
+
+def test_a_job_that_lost_its_run_to_another_writes_nothing(reg):
+    put(reg, "I prefer tea")
+    first, second = job(reg), job(reg)
+    old = first._start(None)
+    now = second._start(None)
+    assert old["run_id"] == now["run_id"]
+    key = ("dec_1", "digest")
+    for write in (
+        lambda: first.reviews.keep_answers(old, {key: label("I prefer tea")}),
+        lambda: first.reviews.publish(old, []),
+    ):
+        with pytest.raises(RegistryError, match="another job"):
+            write()
+    first.reviews.stop(old, "RuntimeError")
+    assert ImportRuns(reg).get(now["run_id"])["status"] == "running" and stored(reg) == []
+    second.reviews.keep_answers(now, {key: label("I prefer tea")})
+    # A job that was killed holds nothing: the next one goes on.
+    assert sort(reg)["run"] == now["run_id"]
+
+
+@pytest.mark.parametrize("change", ["personal", "wording"])
+def test_a_candidate_that_changes_while_its_approval_is_saved_refuses_it(reg, monkeypatch, change):
+    oid = put(reg, "I prefer tea")
+    put(reg, "I prefer coffee")
+    sort(reg)
+    page = Page(reg)
+    (item,) = page.read()
+    ready = ScopeReviews._to_approve
+
+    def then_changed(self, *args):
+        out = ready(self, *args)
+        make_personal(reg, oid) if change == "personal" else reword(reg, oid, "We sell tea")
+        return out
+
+    before = len(reg.db.execute("SELECT id FROM registry_decisions"))
+    monkeypatch.setattr(ScopeReviews, "_to_approve", then_changed)
+    assert page.approve(item).status_code == 400
+    assert len(reg.db.execute("SELECT id FROM registry_decisions")) == before
+    assert stored(reg, "pending") == [] and len(stored(reg, "preview")) == 2
+
+
+def test_a_repeated_apply_answers_only_for_its_own_run_and_approval(reg):
+    put(reg, "I prefer tea")
+    first = sort(reg)["run"]
+    approval = approved(reg, Page(reg))
+    applied = apply(reg, first, approval)
+    put(reg, "I prefer cocoa", THEIRS)
+    other = sort(reg)["run"]
+    unrelated = says(reg, f"Remember {applied['run']}")
+    for run, decision in ((other, approval), (first, unrelated)):
+        with pytest.raises(RegistryError, match="no approved change"):
+            apply(reg, run, decision)
+    assert apply(reg, first, approval) == {**applied, "counts": {"already_done": 1}}
+
+
+def test_publishing_keeps_the_answers_of_another_unfinished_run(reg):
+    put(reg, "I prefer tea")
+    other = QueuedPreview(reg, access=rp.operator(), model="model-z")._start(None)
+    reg.db.execute(
+        "INSERT INTO registry_scope_backfill (run_id, kind, decision_id) VALUES (?, ?, ?)",
+        (other["run_id"], "answer", "dec_1"),
+    )
+    sort(reg)
+    assert [oid for _, oid, _ in stored(reg, "answer")] == ["dec_1"]
+
+
+def test_a_short_name_counts_as_a_name():
+    names = {"li@example.com"}
+    assert sb._names_person("I prefer what Li does", names)
+    assert not sb._names_person("I prefer a list", names)
+
+
+def test_a_missing_or_doubled_result_is_asked_again(reg):
+    for drink in ("tea", "coffee", "cocoa"):
+        put(reg, f"I prefer {drink}")
+
+    def first_goes_wrong(results: list[dict]) -> list[dict]:
+        if len(results) < 3:
+            return results
+        # The second is left out, and the third has two answers.
+        return [results[0], {**results[2], "label": "unclear"}, results[2]]
+
+    worker = Worker(reg, reply=first_goes_wrong)
+    assert sort(reg, worker)["candidates"] == 3
+    assert [len(read_prompt(prompt)) for prompt in worker.prompts] == [3, 2]
+
+
+def test_the_page_names_what_apply_needs_and_counts_what_is_left(reg, monkeypatch):
+    for drink in ("tea", "coffee"):
+        put(reg, f"I prefer {drink}")
+    run = sort(reg)["run"]
+    page = Page(reg)
+    approval = approved(reg, page)
+    waiting = {"run": run, "approval": approval, "state": "approved", "count": 2}
+    assert page.read() == [waiting]
+    apply_one = sb.ScopeBackfill._apply_one
+    for left in (1, 0):
+        done = []
+
+        def one_then_stops(self, *args, done=done):
+            if done:
+                raise RuntimeError("stopped")
+            done.append(apply_one(self, *args))
+            return done[0]
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sb.ScopeBackfill, "_apply_one", one_then_stops)
+            patch.setattr(ScopeReviews, "applied", lambda *args: None)
+            if left:
+                with pytest.raises(RuntimeError):
+                    apply(reg, run, approval)
+            else:
+                apply(reg, run, approval)
+        assert page.read() == ([{**waiting, "count": left}] if left else [])
+
+
+def test_each_card_of_one_sign_in_is_dismissed_alone(reg):
+    mine, theirs = put(reg, "Later maybe"), put(reg, "Perhaps maybe", THEIRS)
+    # Somebody else's candidate keeps the preview.
+    put(reg, "I prefer milk", Actor("agent", "agent-4", "model-x", owner="third@example.com"))
+    sort(reg)
+    reviews, both = ScopeReviews(reg), [OWNER, OTHER]
+    access = ps.context_for_dashboard_user(ps.user(OWNER))
+    items = reviews.for_page(both, access)
+    (second,) = [i for i in items if i["unclear"][0]["decision_id"] == theirs]
+    reviews.decline(both, second["run"], second["digest"])
+    (left,) = reviews.for_page(both, access)
+    assert left["unclear"][0]["decision_id"] == mine
+
+
+def test_a_decision_that_becomes_personal_while_the_page_reads_is_left_out(reg, monkeypatch):
+    for drink in ("tea", "coffee"):
+        put(reg, f"I prefer {drink}")
+    sort(reg)
+    monkeypatch.setattr(scope_report, "_REPORT_CHUNK", 1)
+    read, changed = scope_report.still_shared, []
+
+    def then_changes(*args):
+        for row, text in read(*args):
+            yield row, text
+            if not changed:
+                changed.append(row["decision_id"])
+                make_personal(reg, row["decision_id"])
+
+    monkeypatch.setattr(scope_report, "still_shared", then_changes)
+    (item,) = Page(reg).read()
+    assert changed[0] not in json.dumps(item) and item["approve_with"] is None
+
+
+def queued(reg, oid: str, seconds: float = 100) -> tuple[ImportWorkStore, str]:
+    backfiller, store = job(reg), ImportWorkStore(reg)
+    run = backfiller._start(None)
+    (question,) = _questions(backfiller)
+    body = {"prompt": question["text"], "model": MODEL, "timeout_seconds": 10}
+    shown = {oid: question["shown"]}
+    until = time.time() + seconds
+    return store, store.enqueue(run["run_id"], rp.CORPUS, body, until, (oid,), shown)
+
+
+@pytest.mark.parametrize("answered", [False, True])
+def test_the_queue_drops_the_texts_of_a_killed_job_after_its_deadline(reg, answered):
+    store, work = queued(reg, put(reg, "I prefer tea"))
+    if answered:
+        reply = {"text": "I prefer tea", "actual_model": MODEL}
+        assert store.answer(store.claim()["work_id"], reply)
+    reg.db.execute(
+        "UPDATE registry_import_work SET deadline_at = ? WHERE id = ?", (time.time() - 3600, work)
+    )
+    assert store.claim() is None
+    assert "I prefer tea" not in repr(reg.db.execute("SELECT * FROM registry_import_work"))
+    row = store.get(work)
+    assert (row["state"], row["error_code"]) == (
+        ("answered", "") if answered else ("failed", "no_worker_before_deadline")
+    )
+
+
+@pytest.mark.parametrize("when", ["queued", "claimed"])
+def test_wording_of_a_switched_off_repository_is_not_handed_out(reg, monkeypatch, when):
+    oid = put(reg, "I prefer tea")
+    store, _ = queued(reg, oid)
+    item = store.claim() if when == "claimed" else None
+    off = frozenset({RepositoryKey("github", *reg.get(oid)["repo"].split("/"))})
+    monkeypatch.setattr("mira.registry.repository_scope.disabled_repositories", lambda: off)
+    if item is None:
+        assert store.claim() is None
+        return
+    with store.sending(item["work_id"]) as until:
+        assert until is None

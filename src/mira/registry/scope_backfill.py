@@ -61,7 +61,7 @@ from mira.registry.import_work import (
     scope_stream,
 )
 from mira.registry.imports import ImportRuns
-from mira.registry.model import LIVE_STATUSES, Actor, Forbidden, NotFound, RegistryError
+from mira.registry.model import LIVE_STATUSES, Actor, Forbidden, RegistryError
 from mira.registry.repository_scope import record_visible
 from mira.registry.scope_approval import apply_text, digest, sha, undo_text
 from mira.registry.scope_report import (
@@ -71,8 +71,8 @@ from mira.registry.scope_report import (
     ROW,
     UNCLEAR,
     build,
+    reading,
     shown_digest,
-    still_shared,
     unchanged,
     words_digest,
 )
@@ -88,8 +88,8 @@ VERSION = 1
 ACTOR = Actor("agent", "scope-backfill", f"scope_backfill/{VERSION}")
 PAGE_SIZE = 200
 MIN_CONFIDENCE = 0.9
-# The parts of a report that name decisions.
-_LISTS = ("examples", "unclear")
+# Held by the one sort that runs. It is free again when that job ends, however it ends.
+SORT_LOCK = 1282_5040
 
 APPLIED, SKIPPED, REFUSED, UNDONE = "applied", "skipped_changed", "refused", "undone"
 LABELS = ("personal_preference", "product_behavior", "unclear")
@@ -516,17 +516,12 @@ class ScopeBackfill:
             # Never the whole preview for a name that was left out by mistake.
             raise RegistryError("--owner names nobody")
         rows = [row for row in self._own(preview) if not who or row["owner"] == who]
-        while True:
-            report = build(self.registry, rows, who, unanswered=preview["unanswered"])
-            named = {item["decision_id"] for key in _LISTS for item in report[key]}
-            with self.registry._object_locks(named):
-                again = still_shared(
-                    self.registry, [row for row in rows if row["decision_id"] in named]
-                )
-                if named == {row["decision_id"] for row, text in again if text}:
-                    yield report
-                    return
-            # One of them changed while the others were read.
+
+        def make() -> list[dict]:
+            return [build(self.registry, rows, who, unanswered=preview["unanswered"])]
+
+        with reading(self.registry, rows, make) as (report,):
+            yield report
 
     # ── apply and undo ────────────────────────────────────────────────
 
@@ -660,7 +655,7 @@ def _names_person(text: str, names: Iterable[str]) -> bool:
         return True
     for name in names:
         parts = re.findall(r"\w+", name.partition("@")[0].replace("_", " "))
-        if len("".join(parts)) > 2 and re.search(
+        if parts and re.search(
             r"(?<![^\W_])" + r"[\W_]*".join(map(re.escape, parts)) + r"(?![^\W_])", text, re.I
         ):
             return True
@@ -699,6 +694,7 @@ class QueuedPreview(ScopeBackfill):
         return outcome, reason, owner
 
     def _start(self, run_id: str | None) -> dict:
+        """Open or resume the run, and take it over from any earlier job."""
         policy = require_import(self.access)
         scope = {
             "version": VERSION,
@@ -725,11 +721,18 @@ class QueuedPreview(ScopeBackfill):
         )
         if run_id and run["run_id"] != run_id:
             raise RegistryError(f"{run['run_id']} is newer than this run: go on with that one")
+        self.reviews.take(run)
         return run
 
     def run(self, run_id: str | None = None) -> dict:
         """Sort, ask, and publish the preview once nothing is open. Prints no decision."""
         self._operator()
+        with self.registry.db.import_lock(SORT_LOCK) as alone:
+            if not alone:
+                raise RegistryError("another sort is running: start this one when it has ended")
+            return self._sort(run_id)
+
+    def _sort(self, run_id: str | None) -> dict:
         run = self._start(run_id)
         try:
             self.work.forget_scope_work(run["run_id"])
@@ -740,11 +743,10 @@ class QueuedPreview(ScopeBackfill):
                 counts = self.reviews.publish(run, preview["rows"])
                 return {"run": run["run_id"], "status": "complete", "unanswered": 0, **counts}
         except BaseException as exc:
-            if self.runs.get(run["run_id"])["status"] == "running":
-                # The type only: an error can quote a decision.
-                self.runs.finish(run, complete=False, errors=[type(exc).__name__])
+            # The type only: an error can quote a decision.
+            self.reviews.stop(run, type(exc).__name__)
             raise
-        self.runs.finish(run, complete=False, errors=["unanswered"])
+        self.reviews.stop(run, "unanswered")
         return {
             "run": run["run_id"],
             "status": "incomplete",
@@ -776,7 +778,7 @@ class QueuedPreview(ScopeBackfill):
                         return
                     continue
                 failures = 0
-                self.reviews.keep_answers(run["run_id"], found)
+                self.reviews.keep_answers(run, found)
                 self._answers.update(found)
 
     def _current(self, batch: dict[str, str]) -> dict[tuple[str, str], str]:
@@ -827,11 +829,16 @@ class QueuedPreview(ScopeBackfill):
         results = json.loads(raw).get("results")
         if not isinstance(results, list):
             raise UnreadableAnswer("no list of results")
-        given = {str(r.get("id")): r for r in results if isinstance(r, dict)}
+        given: dict[str, list[dict]] = {}
+        for result in results:
+            if isinstance(result, dict):
+                given.setdefault(str(result.get("id")), []).append(result)
         out = {}
         for i, (key, _) in asked.items():
+            if len(given.get(i, ())) != 1:
+                continue  # No answer, or several: the next pass asks again.
             try:
-                out[key] = parse_answer(given.get(i, {}))
+                out[key] = parse_answer(given[i][0])
             except UnreadableAnswer:
                 # No known label, so ``_ask`` finds it unreadable too: it stays shared.
                 out[key] = {"label": "", "confidence": 0.0}
@@ -861,7 +868,7 @@ def apply_approved(backfill: ScopeBackfill, run_id: str, approval: str) -> dict:
         raise RegistryError(f"{run_id} is no scope backfill")
     rows = reviews.approved(run_id, approval)
     if not rows:
-        return _applied_before(registry, approval)
+        return _applied_before(registry, reviews.approved_digest(run_id, approval))
     owner = rows[0]["owner"]
     if not registry.approves(approval, apply_text(digest(rows)), owner):
         # Taken back, and a decision that ended does not count again.
@@ -878,14 +885,9 @@ def apply_approved(backfill: ScopeBackfill, run_id: str, approval: str) -> dict:
     return done
 
 
-def _applied_before(registry: Any, approval: str) -> dict:
+def _applied_before(registry: Any, run: str) -> dict:
     """The answer for an approval whose changes were all made: again changes nothing."""
-    try:
-        said = registry.get(approval)["title"].rstrip(". ").split()
-    except NotFound:
-        said = []
-    run = said[-1].lower() if said else ""
-    events = registry.scope_backfill_events(run)
+    events = registry.scope_backfill_events(run) if run else []
     done = [event for event in events if event.get("backfill_run") == run]
     if not done:
         raise RegistryError("no approved change waits for this run and approval")

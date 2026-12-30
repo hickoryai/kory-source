@@ -23,9 +23,12 @@ from mira.registry.access import (
 )
 from mira.registry.busy import RegistryBusy
 from mira.registry.db import is_unique_violation
+from mira.registry.repository_scope import record_visible
 
 POLL_SECONDS = 0.5
 _DETAIL_CHARS = 500
+# After its deadline, how long a waiter may still take to read a reply.
+_OVERDUE_SECONDS = 60
 # The field of a stored body that names its decisions. A worker never gets it.
 _DECISIONS = "decision_ids"
 # Digests of the public wording that a prompt holds, by decision. A worker never gets it.
@@ -182,13 +185,15 @@ class ImportWorkStore:
         return len(shared) == len(set(decisions))
 
     def _same_words(self, shown: Mapping[str, str]) -> bool:
-        """Whether the public wording of each is still what the prompt was made from."""
+        """Whether each may still be read, in the public wording the prompt was made from."""
         if not shown:
             return True
         from mira.registry import wording
         from mira.registry.scope_report import shown_digest
 
         found = self.registry._get_many(shown)
+        if not all(record_visible(obj) for obj in found.values()):
+            return False  # Its repository was switched off.
         copies = wording.public_records(self.db, list(found.values()))
         return {copy["id"]: shown_digest(copy) for copy in copies} == dict(shown)
 
@@ -304,6 +309,7 @@ class ImportWorkStore:
                 "WHERE state = 'leased' AND lease_until <= ? AND attempt < 2",
                 (now,),
             )
+            self._forget_overdue_scope_work(now)
             # One import seat globally. Review work has its own reserved capacity.
             if self.db.execute(
                 "SELECT id FROM registry_import_work WHERE state = 'leased' LIMIT 1"
@@ -477,17 +483,21 @@ class ImportWorkStore:
             return bool(rows)
 
     def forget_scope_work(self, run_id: str) -> None:
-        """End what a stopped sort of ``run_id`` left in the queue, and drop its texts.
+        """End what a stopped sort of ``run_id`` left in the queue, and drop its texts."""
+        for (work_id,) in self.db.execute(
+            "SELECT id FROM registry_import_work WHERE run_id = ?", (run_id,)
+        ):
+            self._forget(work_id)
 
-        Also of another sort that ended, or that nobody waits for any more.
-        """
-        rows = self.db.execute(
-            "SELECT w.id FROM registry_import_work w "
-            "JOIN registry_import_runs r ON r.run_id = w.run_id WHERE r.source_system = ? "
-            "AND (r.run_id = ? OR r.status <> 'running' OR w.deadline_at <= ?)",
-            (SCOPE_SYSTEM, run_id, time.time()),
-        )
-        for (work_id,) in rows:
+    def _forget_overdue_scope_work(self, now: float) -> None:
+        """Drop the texts that a killed sort left. A live one has read its reply by then."""
+        for (work_id,) in self.db.execute(
+            "SELECT w.id FROM registry_import_runs r "
+            "JOIN registry_import_work w ON w.run_id = r.run_id "
+            "WHERE r.source_system = ? AND w.deadline_at <= ? "
+            "AND (w.body_json LIKE ? OR w.result_json <> '{}')",
+            (SCOPE_SYSTEM, now - _OVERDUE_SECONDS, '%"prompt"%'),
+        ):
             self._forget(work_id)
 
     def _forget(self, work_id: str) -> None:

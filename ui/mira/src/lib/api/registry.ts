@@ -490,6 +490,7 @@ export interface ScopeReviewDecision {
 /** The reader's own part of a preview of older decisions that would become Personal. */
 export interface ScopeReview {
   run: string
+  /** Names this preview in an answer to it. */
   digest: string
   state: "waiting" | "out_of_date" | "nothing"
   outcomes: Record<string, number>
@@ -502,7 +503,9 @@ export interface ScopeReview {
 }
 
 /** A preview to answer, or changes that the reader approved and no job has made yet. */
-export type ScopeReviewItem = ScopeReview | { run: string; state: "approved"; count: number }
+export type ScopeReviewItem =
+  | ScopeReview
+  | { run: string; approval: string; state: "approved"; count: number }
 
 /** The owner's switch of a Personal decision to shared, while it waits for a comparison
  *  by one of their agents (``compare``) or for their answer (``ask_person``). */

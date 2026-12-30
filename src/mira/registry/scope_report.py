@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from mira.registry import wording
@@ -19,6 +20,8 @@ from mira.registry.repository_scope import record_visible
 from mira.registry.scope_approval import apply_text, digest, sha
 
 EXAMPLES = 10
+# The parts of a report that name decisions.
+_LISTS = ("examples", "candidates", "unclear")
 # Decisions whose locks a report holds at once while it reads.
 _REPORT_CHUNK = 50
 
@@ -121,6 +124,36 @@ def build(
         "unclear": _shown([p for p in kept if p[0]["outcome"] == UNCLEAR]),
         "approve_with": apply_text(digest(bound)) if ready else None,
     }
+
+
+@contextmanager
+def reading(
+    registry: Any,
+    rows: list[dict],
+    make: Callable[[], list[dict]],
+    readable: Callable[[dict], bool] = record_visible,
+) -> Iterator[list[dict]]:
+    """The reports that ``make`` builds from ``rows``, while every decision they name is as told.
+
+    Give them out inside: the locks of those decisions are held until then, so none of them
+    can become Personal before it is out.
+    """
+    while True:
+        reports = make()
+        named = {
+            item["decision_id"]
+            for report in reports
+            for key in _LISTS
+            for item in report.get(key, ())
+        }
+        with registry._object_locks(named):
+            again = still_shared(
+                registry, [row for row in rows if row["decision_id"] in named], readable
+            )
+            if named == {row["decision_id"] for row, text in again if text}:
+                yield reports
+                return
+        # One of them changed while the others were read.
 
 
 def _shown(pairs: list[tuple[dict, dict]], *, summary: bool = False) -> list[dict]:
