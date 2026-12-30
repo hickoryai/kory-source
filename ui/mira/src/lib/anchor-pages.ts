@@ -87,14 +87,24 @@ function survivingPage(seen: Name[], rows: Name[], edge: number): Name[] {
  * added among the records on screen.
  */
 function locate(seen: Name[], rows: Name[], expected: number): Match | null {
+  const found = locateByKey(seen, rows, expected)
+  const last = seen.length - 1
+  if (!found || found.tied || found.index !== last || rows[found.at].path === seen[last].path) return found
+
+  // A later key-only match can obscure the original edge, even within one run.
+  // Require an ordered match at the earlier stored paths before choosing it.
+  const earlier = match(seen, rows, -1, 0, found.at, -1, true)
+  return earlier?.sure ? { ...earlier, beforeGap: true } : found
+}
+
+function locateByKey(seen: Name[], rows: Name[], expected: number): Match | null {
   const places = new Map(rows.map((row, at) => [row.key, at]))
   const pivot = seen.reduce((found, name, index) => (name.own && places.has(name.key) ? index : found), -1)
   const start = pivot < 0 ? 0 : places.get(seen[pivot].key)! + 1
 
   const edge = seen[seen.length - 1]
   const across = match(seen, rows, pivot, start, rows.length, expected)
-  const atExpectedEdge = across?.sure && across.index === seen.length - 1 && across.at === expected ? across : null
-  if (atExpectedEdge && (pivot >= 0 || rows[expected].path === edge.path)) return atExpectedEdge
+  if (across?.sure && across.index === seen.length - 1 && across.at === expected) return across
 
   const names = new Set(seen.map((name) => name.key))
   const runEnd = (from: number) => {
@@ -108,7 +118,7 @@ function locate(seen: Name[], rows: Name[], expected: number): Match | null {
   while (from < rows.length && !names.has(rows[from].key)) from++
   const to = runEnd(from)
   const first = match(seen, rows, pivot, from, to)
-  if (!first || containsPage(seen, rows, first.at + 1 - seen.length)) return atExpectedEdge ?? first
+  if (!first || containsPage(seen, rows, first.at + 1 - seen.length)) return first
 
   // The whole displayed page can disambiguate an initial run of lookalikes. A partial run can still hide a new row.
   const continuation = new Map<string, { first: number; last: number }>()
@@ -123,20 +133,19 @@ function locate(seen: Name[], rows: Name[], expected: number): Match | null {
   for (let at = to + 1; at + seen.length <= rows.length; at++) {
     if (containsPage(seen, rows, at)) {
       const completeEdge = at + seen.length - 1
+      const complete = { index: seen.length - 1, at: completeEdge, sure: true, tied: false }
+      if (first.index === seen.length - 1 && rows[first.at].path !== edge.path &&
+          seen.every((name, index) => name.path === rows[at + index].path)) return complete
       const coversMost = first.score > seen.length / 2
       // A suffix can be a run of lookalikes. Weigh its ordered matches against
       // how much closer the complete page ends to the count-adjusted edge.
       const completeAdvantage = Math.abs(first.at - expected) - Math.abs(completeEdge - expected)
-      // Use the stored path only to distinguish matching keys, which survive renames.
-      const earlierPathMatches = rows[first.at].path === edge.path && rows[completeEdge].path !== edge.path
-      if (first.index === seen.length - 1 && earlierPathMatches) return { ...first, beforeGap: true }
-      if (atExpectedEdge) return atExpectedEdge
       const reachesEdge = first.index === seen.length - 1 &&
         (coversMost || first.score > Math.max(2, completeAdvantage))
       if (reachesEdge || (coversMost && (first.startsAtLead || edgeAcrossGap)) || continuesAcrossGap) {
         return { ...first, beforeGap: true }
       }
-      return { index: seen.length - 1, at: completeEdge, sure: true, tied: false }
+      return complete
     }
     if (rows[at].key === edge.key) edgeAcrossGap = true
     const indexes = continuation.get(rows[at].key)
@@ -145,7 +154,7 @@ function locate(seen: Name[], rows: Name[], expected: number): Match | null {
       earliest = Math.min(earliest, indexes.first)
     }
   }
-  return atExpectedEdge ?? first
+  return first
 }
 
 interface SequenceMatch extends Match {
@@ -160,7 +169,9 @@ interface SequenceMatch extends Match {
  * and each row it jumps over counts against it. A tie goes to the edge at `expected`,
  * then to the earlier place: that can repeat a record, but a later one could miss some.
  */
-function match(seen: Name[], rows: Name[], pivot: number, from: number, to: number, expected = -1): SequenceMatch | null {
+function match(
+  seen: Name[], rows: Name[], pivot: number, from: number, to: number, expected = -1, requireStoredSuffix = false,
+): SequenceMatch | null {
   const names = new Set(seen.map((name) => name.key))
   // What it costs to begin at each row. Rows before the page on screen cost nothing, but only if it does not hold them.
   const begin: number[] = []
@@ -181,7 +192,7 @@ function match(seen: Name[], rows: Name[], pivot: number, from: number, to: numb
     for (let at = from; at < to; at++) {
       const ended = ends[at]
       const endedAtLead = leads[at]
-      if (rows[at].key === seen[index].key) {
+      if (rows[at].key === seen[index].key && (!requireStoredSuffix || rows[at].path === seen[index].path)) {
         const score = 1 + Math.max(begin[at], before)
         const startsAtLead = index === 0 || (before >= begin[at] && beforeLeads)
         if (score > ended || (score === ended && startsAtLead)) {
@@ -189,7 +200,7 @@ function match(seen: Name[], rows: Name[], pivot: number, from: number, to: numb
           leads[at] = startsAtLead
         }
         const wins = (index === seen.length - 1 && at === expected) || (best !== null && at < best.at)
-        if (score > most || (score === most && wins)) {
+        if ((!requireStoredSuffix || index === seen.length - 1) && (score > most || (score === most && wins))) {
           most = score
           best = { index, at, score, startsAtLead, sure: pivot >= 0 || score > 1 || seen.length === 1, tied: pivot >= 0 }
         }

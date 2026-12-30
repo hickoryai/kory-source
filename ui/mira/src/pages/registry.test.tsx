@@ -710,18 +710,37 @@ it.each([
   expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
 })
 
-it.each([0, 1])("Next keeps the surviving edge when a different-path duplicate follows (%i extra rows)", async (extra) => {
+it.each([
+  { name: "a new row comes before a complete copy", skip: 0, insert: true, removeTail: true, append: false, next: [1000, ...range(0, 99)] },
+  { name: "the count points to a complete copy after a new row", skip: 0, insert: true, removeTail: true, append: true, next: [1000, ...range(0, 99)] },
+  { name: "a complete copy follows directly", skip: 0, insert: false, removeTail: true, append: true, next: range(0, 100) },
+  { name: "the count points to an incomplete copy", skip: 1, insert: true, removeTail: false, append: false, next: [1000, ...range(1, 100)] },
+])("Next keeps the surviving edge when $name", async ({ skip, insert, removeTail, append, next }) => {
   const list = range(0, 150).map(indexed)
   const anchors = serve(list)
   await openAt(0, 150)
-  const copies = list.slice(0, 100).map((row) => ({ ...row, path: `copy/${row.path}` }))
+  const copies = list.slice(skip, 100).map((row) => ({ ...row, path: `copy/${row.path}` }))
   list.splice(0, 97)
-  list.pop()
-  list.splice(3, 0, indexed(1000), ...copies)
-  if (extra) list.push(indexed(1001))
+  if (removeTail) list.pop()
+  const added = insert ? [indexed(1000), ...copies] : copies
+  list.splice(3, 0, ...added)
+  if (append) list.push(indexed(1001))
   anchors.mockClear()
   await turn("Next")
-  expect(shown()).toEqual([1000, ...range(0, 99)])
+  expect(shown()).toEqual(next)
+  expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
+})
+
+it("Next uses the intact page when an earlier suffix has different paths", async () => {
+  const list = range(0, 150).map(indexed)
+  const anchors = serve(list)
+  await openAt(0, 150)
+  const copies = list.slice(1, 100).map((row) => ({ ...row, path: `copy/${row.path}` }))
+  list.unshift(...copies, indexed(1000))
+  list.push(indexed(1001))
+  anchors.mockClear()
+  await turn("Next")
+  expect(shown()).toEqual([...range(100, 150), 1001])
   expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
 })
 
