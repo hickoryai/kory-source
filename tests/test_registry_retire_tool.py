@@ -431,6 +431,15 @@ ONE = f"They said {HIDDEN} today"
         ("A 6\u201d pipe and an 8\u201d pipe", "A 6\u201d pipe and an 8\u201d pipe"),
         # Its own closing mark keeps it apart from the next passage.
         ("Use \u201ddawn\u201d and \u201cnow\u201d today", f"Use {HIDDEN} and {HIDDEN} today"),
+        ("Use \u201ddawn\u201d and said\u201d secret \u201cnow\u201d today", f"Use {HIDDEN} today"),
+        (
+            "Use \u201ddawn\u201d and said\u201d secret\u201d then \u201cnow\u201d today",
+            f"Use {HIDDEN} then {HIDDEN} today",
+        ),
+        (
+            "Use \\\u201ddawn\\\u201d and said\\\u201d secret \\\u201cnow\\\u201d today",
+            f"Use {HIDDEN} today",
+        ),
         (
             "Use \\\u201ddawn\\\u201d and \\\u201cnow\\\u201d today",
             f"Use {HIDDEN} and {HIDDEN} today",
@@ -441,6 +450,9 @@ ONE = f"They said {HIDDEN} today"
         ("Use \u2018dawn\u2018 today", f"Use {HIDDEN} today"),
         ("Use \\\u201cdawn\\\u201c today", f"Use {HIDDEN} today"),
         ("他说\u201c私事\u201c今天", f"他说{HIDDEN}今天"),
+        ("他说\u201c私事。\u201c今天", f"他说{HIDDEN}今天"),
+        ("他说\\\u201c私事！\\\u201c今天", f"他说{HIDDEN}今天"),
+        ("他说\u2018私事？\u2018今天", f"他说{HIDDEN}今天"),
         ("他说\\\u201c私事\\\u201c今天", f"他说{HIDDEN}今天"),
         ("他说\u2018私事\u2018今天", f"他说{HIDDEN}今天"),
         ("他说\\\u201d私事\u201c今天\\\u201c就走\\\u201d了", f"他说{HIDDEN}了"),

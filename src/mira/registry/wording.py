@@ -203,6 +203,7 @@ _UNSPACED_CHAR = re.compile(
     r"[\u0e00-\u0eff\u1000-\u11ff\u1780-\u17ff\u3001-\ua4cf\uac00-\ud7ff\uf900-\ufaff"
     r"\uff66-\uffdc\U0001aff0-\U0001b2ff\U00020000-\U0003ffff]"
 )
+_SENTENCE_END = frozenset(".!?。！？．｡…")
 # An apostrophe that may stand for left-out letters: '90s, rock 'n' roll.
 _SHORTENED = re.compile(r"(?:\d\ds?|n|em|til|tis|twas)\b", re.I)
 # A block quote runs to the next blank line: Markdown also quotes the lines after a
@@ -220,7 +221,7 @@ class _Mark(NamedTuple):
     vague: bool  # as either end, may be something else
     leads: bool  # stands where a passage starts. A right curly mark there may open one
     stuck: bool  # a right double mark after a word, which may open one if nothing else does
-    between_unspaced_words: bool
+    unspaced_close: bool
     block: int  # the block quote it is in, or -1
 
 
@@ -242,6 +243,10 @@ def _quote_marks(text: str, blocks: Spans) -> list[_Mark]:
         while run < len(text) and not _is_word(text[run]) and not text[run].isspace():
             run += 1
         unspaced = bool(_UNSPACED_CHAR.match(before) or _UNSPACED_CHAR.match(after))
+        unspaced_close = _is_word(after) and (
+            (unspaced and _is_word(before))
+            or (before in _SENTENCE_END and bool(_UNSPACED_CHAR.match(after)))
+        )
         role = _role(char, before, after, unspaced, _is_word(text[run : run + 1]))
         short = char in "'‘’" and bool(_SHORTENED.match(text, at + 1))
         # It may be an apostrophe ("'bout"), unless the word after it cannot start with one.
@@ -281,7 +286,7 @@ def _quote_marks(text: str, blocks: Spans) -> list[_Mark]:
                 vague,
                 leads,
                 stuck,
-                unspaced and _is_word(before) and _is_word(after),
+                unspaced_close,
                 block if inside else -1,
             )
         )
@@ -367,7 +372,7 @@ def _may_close(mark: _Mark) -> bool:
     """
     if mark.role == "open":
         if mark.char in "“‘":
-            return not mark.leads or mark.between_unspaced_words
+            return not mark.leads or mark.unspaced_close
         return not mark.vague
     return mark.role != "short"
 
@@ -376,27 +381,34 @@ def _may_open(mark: _Mark) -> bool:
     return mark.role != "close" or not mark.apart or mark.leads
 
 
+def _sure_loose_close(mark: _Mark) -> bool:
+    return _may_close(mark) and not mark.apart and not (mark.role == "open" and mark.leads)
+
+
 def _right_curly_reach(left: list[_Mark], loose: list[_Mark], marks: list[_Mark]) -> Spans:
     """What the right curly marks in ``left`` may open. People also open a passage with them.
 
     A loose closer normally ends the passage. If it could be a possessive or there
     is no loose closer, a mark borrowed from another pair may end the passage.
     """
-    opening = [m for m in left if m.role in ("close", "short") and (m.leads or m.stuck)]
+    opening = []
+    may_borrow = []
+    # Pair loose marks in order before deciding if an attached double mark can open.
+    pending = False
+    for mark in left:
+        opens = mark.role in ("close", "short") and (mark.leads or mark.stuck)
+        if opens:
+            opening.append(mark)
+            if mark.leads or not pending:
+                may_borrow.append(mark)
+        if pending and _sure_loose_close(mark):
+            pending = False
+        elif opens:
+            pending = True
     if not opening:
         return []
-    last = max(
-        (
-            m.start
-            for m in loose
-            if _may_close(m) and not m.apart and not (m.role == "open" and m.leads)
-        ),
-        default=-1,
-    )
-    # A double mark after a word can already be the closer of an earlier loose opener.
-    borrowed_end = [
-        m for m in opening if m.start >= last and not m.apart and (m.leads or m is opening[0])
-    ]
+    last = max((m.start for m in loose if _sure_loose_close(m)), default=-1)
+    borrowed_end = [m for m in may_borrow if m.start >= last and not m.apart]
     return _whole_reach(opening, loose) + _whole_reach(borrowed_end, marks)
 
 
