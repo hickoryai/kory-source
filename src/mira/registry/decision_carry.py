@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, NamedTuple
 
@@ -36,7 +36,6 @@ logger = logging.getLogger(__name__)
 MARGIN = 3
 # Text such as a lone bracket is never enough by itself to find a line again.
 _WORD = re.compile(r"\w{3}")
-_WORD_CHAR = re.compile(r"\w")
 CARRIED_NOTE = (
     "This finding is from an earlier version of this pull request. Its lines did not change, "
     "so it stays open."
@@ -44,6 +43,34 @@ CARRIED_NOTE = (
 # What ``required_decisions.anchor`` puts before the text of a finding it moved.
 _MOVED = re.compile(r"\AThis finding is about `[^`\n]*`\. It is posted on this line [^\n]*\n\n")
 _PLACE = re.compile(r"^(?P<path>[^\s:]+):(?P<first>\d+)(?:-(?P<last>\d+))?$")
+
+
+def _word_char(char: str) -> bool:
+    return char.isalnum() or char == "_" or ("a" + char).isidentifier()
+
+
+def _literal_matches(text: str, clause: str) -> Iterator[int]:
+    """Yield overlapping starts of a nonempty clause using Knuth–Morris–Pratt."""
+    # Each entry is the longest proper prefix that is also a suffix at that position.
+    prefixes = [0] * len(clause)
+    matched = 0
+    for index in range(1, len(clause)):
+        char = clause[index]
+        while matched and char != clause[matched]:
+            matched = prefixes[matched - 1]
+        if char == clause[matched]:
+            matched += 1
+        prefixes[index] = matched
+
+    matched = 0
+    for index, char in enumerate(text):
+        while matched and char != clause[matched]:
+            matched = prefixes[matched - 1]
+        if char == clause[matched]:
+            matched += 1
+        if matched == len(clause):
+            yield index + 1 - matched
+            matched = prefixes[matched - 1]
 
 
 class Place(NamedTuple):
@@ -117,22 +144,21 @@ class DiffLines:
         if place is None or not _WORD.search(clause):
             return place, ""
         extra = clause.count("\n")
-        starts_with_word = bool(_WORD_CHAR.match(clause))
-        ends_with_word = bool(_WORD_CHAR.match(clause, len(clause) - 1))
+        starts_with_word = _word_char(clause[0])
+        ends_with_word = _word_char(clause[-1])
         for start, lines in self.files.get(place.path, []):
             if not start <= place.first <= place.last < start + len(lines):
                 continue
             lead = max(0, place.first - start - extra)
             text = "\n".join(lines[lead : place.last - start + extra + 1])
             anchored = None
-            offset = previous = 0
+            previous = 0
             first = start + lead
-            while (match := text.find(clause, offset)) != -1:
-                # An overlapping match can expand the anchor in a different direction.
-                offset = match + 1
-                if starts_with_word and match > 0 and _WORD_CHAR.match(text, match - 1):
+            for match in _literal_matches(text, clause):
+                end = match + len(clause)
+                if starts_with_word and match > 0 and _word_char(text[match - 1]):
                     continue
-                if ends_with_word and _WORD_CHAR.match(text, match + len(clause)):
+                if ends_with_word and end < len(text) and _word_char(text[end]):
                     continue
                 first += text.count("\n", previous, match)
                 previous = match

@@ -852,17 +852,20 @@ def _at(lines: list[str], index: int) -> Place:
 
 
 @pytest.mark.parametrize(
-    ("line", "verified"),
+    ("clause", "line", "verified"),
     [
-        ("events.insert(row); archived_events.insert(row); events.insert_many(rows)", True),
-        ("archived_events.insert(row)", False),
-        ("events.insert_many(rows)", False),
+        ("events.insert", "events.insert(row); archived_events.insert(row)", True),
+        ("events.insert", "archived_events.insert(row)", False),
+        ("events.insert", "events.insert_many(rows)", False),
+        ("events.insert", "events.insert\u0301(row)", False),
+        ("events.insert", "a\u0301events.insert(row)", False),
+        ("events.insert\u0301", "events.insert\u0301(row)", True),
+        ("events.insert\u0301", "events.insert\u0301_many(rows)", False),
     ],
 )
-def test_a_quote_must_respect_identifier_boundaries(line: str, verified: bool) -> None:
+def test_a_quote_must_respect_identifier_boundaries(clause: str, line: str, verified: bool) -> None:
     lines = [line]
     place = _at(lines, 0)
-    clause = "events.insert"
     assert DiffLines(_diff(lines)).anchor(place, clause) == (place, clause if verified else "")
 
 
@@ -875,6 +878,13 @@ def test_overlapping_quotes_that_expand_the_anchor_in_different_directions_are_a
 def test_a_long_quote_with_a_repeated_prefix_is_found() -> None:
     clause = "." * 30_000 + "abc"
     lines = ["." * 60_000 + "abc"]
+    place = _at(lines, 0)
+    assert DiffLines(_diff(lines)).anchor(place, clause) == (place, clause)
+
+
+def test_dense_overlapping_quotes_on_the_same_line_are_verified() -> None:
+    clause = "abc;" * 15_000
+    lines = ["abc;" * 30_000]
     place = _at(lines, 0)
     assert DiffLines(_diff(lines)).anchor(place, clause) == (place, clause)
 
