@@ -4187,6 +4187,37 @@ class Registry:
         )
         return {row[0] for row in rows}
 
+    def _human_word_overlap_batches(
+        self,
+        first: set[str],
+        second: set[str],
+        obj: dict,
+        old_id: str,
+        access: AccessContext,
+    ) -> Iterator[list[dict]]:
+        """Batch eligible shared decisions with indexed words in both statements."""
+        if not first or not second:
+            return
+        where, params = self._live_human_where(access, obj)
+        table = _tables.table("decision")
+        matches = [
+            f"EXISTS (SELECT 1 FROM {_search_words.WORDS} w WHERE w.object_id = {table}.id "
+            f"AND w.original > 0 AND w.word IN ({_word_literals(sorted(words))}))"
+            for words in (first, second)
+        ]
+        indexed = (
+            f"EXISTS (SELECT 1 FROM {_search_words.DOCS} s WHERE s.object_id = {table}.id "
+            f"AND s.updated_at = {table}.updated_at)"
+        )
+        where = " AND ".join((where, _access.SHARED_SQL, indexed, *matches))
+        after = ""
+        while batch := self._select(
+            f"{where} AND id NOT IN (?, ?) AND id > ? ORDER BY id LIMIT 64",
+            (*params, obj["id"], old_id, after),
+        ):
+            after = batch[-1]["id"]
+            yield batch
+
     def _human_word_candidates(
         self,
         mine: set[str],

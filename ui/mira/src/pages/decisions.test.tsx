@@ -256,7 +256,12 @@ describe("Decision scope", () => {
     const mine = { ...DECISIONS[0], can_set_scope: true }
     const other = DECISIONS[1]
     const held: HeldScope = { id: "chl_example", scope: "org", challenge: "ask_person", changes: [] }
-    vi.spyOn(registryApi, "detail").mockImplementation(async (id) => id === mine.id ? mine : other)
+    vi.spyOn(registryApi, "detail").mockImplementation(async (id) => ({
+      ...(id === mine.id ? mine : other),
+      anchors: [],
+      concepts: [],
+      relationships: [],
+    }))
     vi.spyOn(registryApi, "chain").mockResolvedValue([])
     const lookup = vi.spyOn(registryApi, "scopeQuestion").mockResolvedValue({ held: null })
     vi.spyOn(registryApi, "setScope").mockResolvedValue({ held })

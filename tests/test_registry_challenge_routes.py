@@ -207,6 +207,43 @@ def test_word_match_authors_on_a_replacement(reg, client, tied, same_area, waits
         assert reply["applied"] is True
 
 
+def test_replacement_authorship_is_independent_of_comparison_budget(reg, client, monkeypatch):
+    monkeypatch.setattr(area_authors, "MAX_CANDIDATES", 2)
+    old = put(reg, "Log the oven-temperature reading at closing.", ALEX, anchors=[])
+    title = "Write the kitchen reading in the overnight logbook."
+    for person, statement in (
+        (ALEX, "Write the kitchen overnight logbook."),
+        (SAM, "Save the reading."),
+    ):
+        actor = Actor("human", person)
+        fields = {
+            "title": statement,
+            "body": statement,
+            "repo": REPO,
+            "session": "older",
+            "branch": "b",
+        }
+        asyncio.run(reg.put_object(fields, actor, access=access_rules.context_for_actor(actor)))
+    new = put(reg, title, SAM, anchors=[])
+    assert supersede(client, new, old)["applied"] is True
+
+
+@pytest.mark.parametrize("typed", ["Record the sorrel reading.", "Record the cobalt reading."])
+def test_hidden_words_do_not_count_for_replacement_authorship(reg, client, typed):
+    def human_decision(person, title):
+        actor = Actor("human", person)
+        fields = {"title": title, "body": title, "repo": REPO, "session": "older", "branch": "b"}
+        return asyncio.run(
+            reg.put_object(fields, actor, access=access_rules.context_for_actor(actor))
+        )["object"]["id"]
+
+    old = human_decision(ALEX, typed)
+    human_decision(SAM, "Use sorrel for the logbook.")
+    new = put(reg, "Update the evening logbook.", SAM, anchors=[])
+    assert supersede(client, new, old)["challenge"] == "compare"
+    assert status(reg, old) == "recorded"
+
+
 @pytest.mark.parametrize("why", ["slow", "broken"])
 def test_a_check_that_cannot_run_does_not_hold_a_replacement(
     reg, client, rules, new, monkeypatch, why

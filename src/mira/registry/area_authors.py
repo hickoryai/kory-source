@@ -102,22 +102,14 @@ def find(
         frequent = _frequent(history_db, by_repo, github_people)
         if frequent & people:
             return None
+    if not has_ties and old is not None and _made_word_match(reg, obj, old, people, access):
+        return None
     near: list[dict] = []
     if (free := MAX_CANDIDATES - len(rows)) > 0:
         # The slow part on a large registry, so only once the tied decisions leave room.
         words = _decision_words(obj)
         seen = {obj["id"], *(row["id"] for row in rows)}
         near, _ = reg._human_word_candidates(words, seen, free, access, obj)
-    if not has_ties:
-        author_matches = near
-        if old is not None:
-            # A match to the replacement alone says nothing about the area it replaces.
-            old_words = set(_index_words(_decision_words(old)))
-            author_matches = [
-                row for row in near if old_words.intersection(_index_words(_decision_words(row)))
-            ]
-        if _made_one(reg, author_matches, people):
-            return None
     return _others(
         reg,
         rows,
@@ -528,6 +520,29 @@ def standing(reg: Registry, ids: Iterable[str]) -> set[str]:
 
 def _decision_words(row: dict) -> set[str]:
     return _words(f"{row['title']} {row['summary']} {row['body']}")
+
+
+def _made_word_match(
+    reg: Registry, obj: dict, old: dict, people: frozenset[str], access: AccessContext
+) -> bool:
+    """Whether the person made a decision whose readable words tie both records together."""
+    redactor = wording.Redactor(reg.db, wording.Viewer(people))
+    new_words, old_words = map(_readable_words, redactor.present([dict(obj), dict(old)]))
+    for batch in reg._human_word_overlap_batches(new_words, old_words, obj, old["id"], access):
+        readable = redactor.present([dict(row) for row in batch])
+        matching = []
+        for row, shown in zip(batch, readable, strict=True):
+            words = _readable_words(shown)
+            if words & new_words and words & old_words:
+                matching.append(row)
+        if _made_one(reg, matching, people):
+            return True
+    return False
+
+
+def _readable_words(row: dict) -> set[str]:
+    text = f"{row['title']} {row['summary']} {row['body']}"
+    return set(_index_words(_words(text.replace(wording.HIDDEN, " "))))
 
 
 def _anyone(reg: Registry, rows: list[dict]) -> bool:
