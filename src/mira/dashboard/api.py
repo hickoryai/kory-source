@@ -1511,6 +1511,9 @@ class TimeSeriesPoint(BaseModel):
     date: str
     avg_review_ms: float | None = None
     avg_wait_ms: float | None = None
+    # Over the individual times in the period. Set only when the request names dates.
+    p95_review_ms: float | None = None
+    p95_wait_ms: float | None = None
     reviews: int = 0
     comments: int = 0
     blockers: int = 0

@@ -179,6 +179,49 @@ describe("DashboardPage dates", () => {
   })
 })
 
+describe("DashboardPage Review Time chart", () => {
+  const point = {
+    reviews: 2, comments: 0, blockers: 0, warnings: 0, suggestions: 0,
+    lines_changed: 0, tokens_used: 0, categories: {},
+  }
+
+  beforeEach(() => {
+    mockQueue(Promise.resolve({ awaiting: 0, in_flight: 0, avg_wait_ms_24h: null }))
+    // Give only the chart box its size. Recharts also measures the legend and each label.
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains("recharts-responsive-container")
+        ? new DOMRect(0, 0, 600, 250)
+        : new DOMRect(0, 0, 20, 10)
+    })
+  })
+
+  it("draws and names the p95 of both times", async () => {
+    vi.mocked(api.getTimeseries).mockResolvedValue([
+      { ...point, date: "2026-03-01", avg_review_ms: 60_000, avg_wait_ms: 60_000, p95_review_ms: 600_000, p95_wait_ms: 300_000 },
+      { ...point, date: "2026-03-02", avg_review_ms: 60_000, avg_wait_ms: 60_000, p95_review_ms: 540_000, p95_wait_ms: 240_000 },
+    ])
+    renderDashboard()
+
+    expect(await screen.findByText("p95 review and wait times in minutes")).toBeTruthy()
+    expect(await screen.findByText("Review Time p95")).toBeTruthy()
+    expect(screen.getByText("Wait Time p95")).toBeTruthy()
+    // The axis reaches the p95 values, not the one minute averages.
+    await waitFor(() => {
+      const ticks = [...document.querySelectorAll(".recharts-yAxis-tick-labels text")].map((t) => t.textContent)
+      expect(ticks).toContain("10m")
+    })
+  })
+
+  it("says there is no timing data when neither p95 exists", async () => {
+    vi.mocked(api.getTimeseries).mockResolvedValue([
+      { ...point, date: "2026-03-01", avg_review_ms: null, avg_wait_ms: null, p95_review_ms: null, p95_wait_ms: null },
+    ])
+    renderDashboard()
+
+    expect(await screen.findByText("No timing data in these dates.")).toBeTruthy()
+  })
+})
+
 describe("DashboardLayout navigation", () => {
   beforeEach(() => {
     vi.stubGlobal(

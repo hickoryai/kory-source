@@ -170,7 +170,9 @@ def _workload(store: Any) -> dict[str, Any]:
     out["comments"] = store.list_review_comments(7)
     window = store.review_window(1_700_000_000, 1_700_000_100)
     out["slots"] = window.slots()
+    out["reviews"] = window.reviews()
     out["categories"] = window.categories()
+    out["categories_by_second"] = window.categories(1)
     out["window_rounds"] = window.rounds()
     out["latest"] = [tuple(row[1:]) for row in window.latest()]
     store.record_reply(

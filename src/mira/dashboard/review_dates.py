@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from math import ceil
+from math import ceil, floor
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
@@ -21,7 +21,8 @@ class Dates:
     zone: ZoneInfo
 
     def day(self, timestamp: float) -> date:
-        return datetime.fromtimestamp(timestamp, self.zone).date()
+        # A local day starts on a whole second. Rounding could move a time to the next day.
+        return datetime.fromtimestamp(floor(timestamp), self.zone).date()
 
     def days(self) -> Iterator[date]:
         current = self.day(self.start)

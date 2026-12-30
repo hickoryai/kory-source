@@ -33,6 +33,7 @@ from mira.dashboard.api import (
 )
 from mira.dashboard.review_dates import MAX_EPOCH, Dates, bucket, dates
 from mira.index.store import IndexStore, ReviewEvent
+from mira.registry.jev_report import percentile
 
 
 def _product_menu_url() -> str:
@@ -170,11 +171,13 @@ def _metrics(window: Dates, period: str, fill: bool = True):
     points: dict[str, TimeSeriesPoint] = {}
     last_sample = time.time()
     durations: dict[str, int] = {}
+    review_times: dict[str, list[float]] = {}
     files = 0
     for platform, owner, repo in sorted(_review_repos()):
         with closing(IndexStore.open(owner, repo, platform=platform, strict=True)) as store:
             reviews = store.review_window(window.start, window.end)
-            for slot in reviews.slots():
+            # A local day starts on a whole second, but not always on a quarter hour.
+            for slot in reviews.reviews() if fill else reviews.slots():
                 last_sample = max(last_sample, slot.timestamp)
                 key = bucket(window.day(slot.timestamp), period)
                 point = points.setdefault(key, TimeSeriesPoint(date=key))
@@ -187,18 +190,23 @@ def _metrics(window: Dates, period: str, fill: bool = True):
                 point.tokens_used += slot.tokens
                 durations[key] = durations.get(key, 0) + slot.duration
                 files += slot.files
-            for timestamp, category, count in reviews.categories():
+                if fill:
+                    review_times.setdefault(key, []).append(slot.duration)
+            for timestamp, category, count in reviews.categories(1 if fill else 900):
                 point = points[bucket(window.day(timestamp), period)]
                 point.categories[category] = point.categories.get(category, 0) + count
     if fill:
-        waits: dict[str, tuple[int, float]] = {}
-        for timestamp, count, seconds in _visible_waits(window.start, window.end):
+        for key, times in review_times.items():
+            points[key].p95_review_ms = percentile(times, 0.95)
+        waits: dict[str, list[float]] = {}
+        queue = AutoReviewStore(_api._app_db)
+        for timestamp, seconds in queue.wait_samples(window.start, window.end):
             last_sample = max(last_sample, timestamp)
-            key = bucket(window.day(timestamp), period)
-            samples, total = waits.get(key, (0, 0.0))
-            waits[key] = (samples + count, total + seconds)
-        for key, (samples, total) in waits.items():
-            points.setdefault(key, TimeSeriesPoint(date=key)).avg_wait_ms = total * 1000 / samples
+            waits.setdefault(bucket(window.day(timestamp), period), []).append(seconds * 1000)
+        for key, times in waits.items():
+            point = points.setdefault(key, TimeSeriesPoint(date=key))
+            point.avg_wait_ms = sum(times) / len(times)
+            point.p95_wait_ms = percentile(times, 0.95)
 
         # Keep gaps visible even with clock skew. A far-future end alone must
         # never allocate empty buckets beyond today.

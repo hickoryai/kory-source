@@ -3,8 +3,9 @@ supports repo + search filtering."""
 
 from __future__ import annotations
 
+import math
 import sqlite3
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 import pytest
@@ -14,7 +15,9 @@ from mira.core.repository_control import RepositoryKey
 from mira.dashboard import api
 from mira.dashboard.db import AppDatabase
 from mira.dashboard.routers import core
+from mira.index.review_window import ReviewWindow
 from mira.index.store import IndexStore
+from tests.server_db import BACKENDS, fresh_database
 
 
 @pytest.fixture
@@ -509,3 +512,125 @@ def test_timing_lines_weight_samples_by_local_day(patched_db):
     [week] = core.get_timeseries(period="week", **bounds)
     assert week.avg_wait_ms == core.get_review_queue_stats(**bounds).avg_wait_ms_24h == 97500
     assert week.avg_review_ms == core.get_org_stats(**bounds).review_stats.avg_duration_ms == 240000
+
+
+def test_timing_p95_ranks_individual_times_across_repositories(patched_db):
+    day = 86400
+    queue = AutoReviewStore(patched_db)
+    # Twenty reviews in one quarter hour. The nearest rank is the 19th.
+    for number in range(1, 21):
+        repo = "web" if number % 2 else "api"
+        _round(queue, number, "posted", day + 100 - number, day + 100, repo=repo)
+        with closing(IndexStore.open("acme", repo)) as store:
+            store.record_review(
+                number, "Example", "", 0, 0, 0, duration_ms=number * 1000, created_at=day + 100
+            )
+    # One slow review on the next day sets that day, not the week.
+    _round(queue, 21, "posted", 2 * day, 2 * day + 500)
+    with closing(IndexStore.open("acme", "web")) as store:
+        store.record_review(
+            21, "Example", "", 0, 0, 0, duration_ms=900_000, created_at=2 * day + 500
+        )
+    _round(queue, 22, "posted", day, day + 800, repo="disabled")
+    _disable(patched_db, "disabled")
+    bounds = {"start": day, "end": 4 * day, "timezone": "UTC"}
+    points = core.get_timeseries(**bounds)
+    assert [(p.p95_review_ms, p.p95_wait_ms) for p in points] == [
+        (19_000, 19_000),
+        (900_000, 500_000),
+        (None, None),
+    ]
+    [week] = core.get_timeseries(period="week", **bounds)
+    assert (week.p95_review_ms, week.p95_wait_ms) == (20_000, 20_000)
+
+
+def test_timing_uses_the_exact_local_day(patched_db):
+    # Monrovia's day began at 00:44:30 UTC in 1970, inside a quarter hour.
+    midnight = 86400 + 44 * 60 + 30
+    queue = AutoReviewStore(patched_db)
+    patched_db.register_repo("acme", "web")
+    for number, at in ((1, midnight - 1), (2, midnight + 1)):
+        _round(queue, number, "posted", at - number * 10, at)
+        with closing(IndexStore.open("acme", "web")) as store:
+            event = store.record_review(
+                number, "Example", "", 1, 0, 1, duration_ms=number * 1000, created_at=at
+            )
+            store.add_review_comments(event.id, number, "", [{"category": f"kind-{number}"}])
+    points = core.get_timeseries(
+        start=midnight - 86400, end=midnight + 86400, timezone="Africa/Monrovia"
+    )
+    assert [
+        (p.date, p.reviews, p.avg_review_ms, p.p95_review_ms, p.p95_wait_ms, p.categories)
+        for p in points
+    ] == [
+        ("1970-01-01", 1, 1000, 1000, 10_000, {"kind-1": 1}),
+        ("1970-01-02", 1, 2000, 2000, 20_000, {"kind-2": 1}),
+    ]
+
+
+def test_timing_just_before_midnight_stays_on_the_day(patched_db):
+    at = math.nextafter(86400.0, 0.0)
+    patched_db.register_repo("acme", "web")
+    _round(AutoReviewStore(patched_db), 1, "posted", at - 10, at)
+    with closing(IndexStore.open("acme", "web")) as store:
+        event = store.record_review(1, "Example", "", 1, 0, 1, duration_ms=1000, created_at=at)
+        store.add_review_comments(event.id, 1, "", [{"category": "bug"}])
+    first, second = core.get_timeseries(start=0, end=2 * 86400, timezone="UTC")
+    assert (first.date, first.reviews, first.categories) == ("1970-01-01", 1, {"bug": 1})
+    assert (first.p95_review_ms, first.p95_wait_ms) == (1000, 10_000)
+    assert (second.reviews, second.p95_review_ms, second.p95_wait_ms) == (0, None, None)
+
+
+def test_dated_totals_and_p95_read_the_reviews_once(patched_db, monkeypatch):
+    patched_db.register_repo("acme", "web")
+    with closing(IndexStore.open("acme", "web")) as store:
+        for second in range(20):
+            store.record_review(
+                second, "Example", "", 0, 0, 0, duration_ms=second * 1000, created_at=second + 1
+            )
+    queries = []
+    original = ReviewWindow.__init__
+
+    def traced(self, fetch, *args, **kwargs):
+        def run(sql, params):
+            queries.append(sql)
+            return fetch(sql, params)
+
+        original(self, run, *args, **kwargs)
+
+    monkeypatch.setattr(ReviewWindow, "__init__", traced)
+    [point] = core.get_timeseries(start=0, end=86400, timezone="UTC")
+    assert (point.reviews, point.avg_review_ms, point.p95_review_ms) == (20, 9500, 18_000)
+    assert len([sql for sql in queries if "review_comments" not in sql]) == 1
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_wait_samples_skip_disabled_repositories(kind, tmp_path):
+    with nullcontext(str(tmp_path / "app.db")) if kind == "sqlite" else fresh_database(kind) as url:
+        db = AppDatabase(url=url, admin_password="admin")
+        assert db._backend == kind
+        try:
+            _check_wait_samples(AutoReviewStore(db))
+        finally:
+            if db._pg_conn is not None:
+                db._pg_conn.close()
+
+
+def _check_wait_samples(queue: AutoReviewStore) -> None:
+    for number in range(1, 6):
+        _round(queue, number, "posted", 100, 105, repo="Hidden")
+    # Same name on another platform, and a repository that was never registered.
+    _round(queue, 6, "posted", 100, 107, repo="Hidden", platform="gitlab")
+    _round(queue, 7, "posted", 100, 109, repo="unknown")
+    assert len(queue.wait_samples(0, 500)) == 7
+    # More disabled repositories than one Postgres query can take as parameters.
+    names = ["hidden", *(f"other-{n}" for n in range(21_845))]
+    with queue._cursor() as cur:
+        for at in range(0, len(names), 1000):
+            batch = names[at : at + 1000]
+            cur.execute(
+                "INSERT INTO repository_controls (platform, owner, repo, enabled) VALUES "
+                + ", ".join(["('github', 'acme', ?, 0)"] * len(batch)),
+                tuple(batch),
+            )
+    assert sorted(queue.wait_samples(0, 500)) == [(107, 7), (109, 9)]

@@ -994,6 +994,21 @@ class AutoReviewStore:
             )
             return [StatusFinding(*row) for row in cur.fetchall()]
 
+    def wait_samples(self, since: float, until: float) -> list[tuple[float, float]]:
+        """Return start time and wait seconds of each round, without disabled repositories."""
+        with self._cursor() as cur:
+            cur.execute(
+                f"SELECT started_at, {_WAIT_SECONDS} FROM {_REQUEST_HISTORY} AS history "
+                "WHERE started_at >= ? AND started_at < ? AND NOT EXISTS ("
+                "SELECT 1 FROM repository_controls rc WHERE rc.enabled = 0 "
+                "AND rc.platform = LOWER(history.platform) AND rc.owner = LOWER(history.owner) "
+                "AND rc.repo = LOWER(history.repo))",
+                (since, until),
+            )
+            return [
+                (float(start), float(wait)) for start, wait in cur.fetchall() if wait is not None
+            ]
+
     def wait_slots(self, since: float, until: float) -> list[tuple[str, str, str, int, int, float]]:
         """Return quarter-hour start time, sample count and wait seconds per repo."""
         slot = (

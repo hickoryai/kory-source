@@ -265,7 +265,7 @@ export function DashboardPage() {
         <Card>
           <CardHeader>
             <CardTitle>Review Time</CardTitle>
-            <CardDescription>Average review and wait times in minutes</CardDescription>
+            <CardDescription>p95 review and wait times in minutes</CardDescription>
           </CardHeader>
           <CardContent>
             {renderChart((data) => (
@@ -448,12 +448,12 @@ function LinesChart({ data, useBars }: { data: TimeSeriesPointModel[]; useBars: 
 }
 
 const timingConfig = {
-  avg_review_ms: { label: "Review Time", theme: { light: "#08786a", dark: "#5eead4" } },
-  avg_wait_ms: { label: "Wait Time", theme: { light: "#c27400", dark: "#fbbf24" } },
+  p95_review_ms: { label: "Review Time p95", theme: { light: "#08786a", dark: "#5eead4" } },
+  p95_wait_ms: { label: "Wait Time p95", theme: { light: "#c27400", dark: "#fbbf24" } },
 } satisfies ChartConfig
 
 function ReviewTimeChart({ data }: { data: TimeSeriesPointModel[] }) {
-  if (!data.some((point) => point.avg_review_ms != null || point.avg_wait_ms != null)) {
+  if (!data.some((point) => point.p95_review_ms != null || point.p95_wait_ms != null)) {
     return <div className="flex h-[250px] items-center justify-center text-sm text-muted-foreground">
       No timing data in these dates.
     </div>
@@ -471,8 +471,8 @@ function ReviewTimeChart({ data }: { data: TimeSeriesPointModel[] }) {
           </div>
         )} />} />
         <ChartLegend content={<ChartLegendContent />} />
-        <Line dataKey="avg_review_ms" stroke="var(--color-avg_review_ms)" strokeWidth={2} dot={{ r: 2 }} />
-        <Line dataKey="avg_wait_ms" stroke="var(--color-avg_wait_ms)" strokeWidth={2} strokeDasharray="5 3" dot={{ r: 2 }} />
+        <Line dataKey="p95_review_ms" stroke="var(--color-p95_review_ms)" strokeWidth={2} dot={{ r: 2 }} />
+        <Line dataKey="p95_wait_ms" stroke="var(--color-p95_wait_ms)" strokeWidth={2} strokeDasharray="5 3" dot={{ r: 2 }} />
       </LineChart>
     </ChartContainer>
   )

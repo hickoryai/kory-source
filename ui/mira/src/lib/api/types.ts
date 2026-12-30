@@ -260,6 +260,9 @@ export interface ReviewQueueStatsModel {
 export interface TimeSeriesPointModel {
   avg_review_ms: number | null
   avg_wait_ms: number | null
+  /** 95 of 100 reviews in the period took this long or less. */
+  p95_review_ms: number | null
+  p95_wait_ms: number | null
   date: string
   reviews: number
   comments: number
