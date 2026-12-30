@@ -21,6 +21,7 @@ from uuid import uuid4
 
 from mira.registry import access as _access
 from mira.registry import roadmap_read as rr
+from mira.registry import roadmap_state as rs
 from mira.registry.access import AccessContext
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
 from mira.registry.roadmap_import import _UNSTORABLE, LOCK_KEY, LOCK_WAIT_SECONDS
@@ -309,7 +310,7 @@ def set_measure(c: _Change, args: dict) -> dict:
     ini = c.rm.initiatives[key]
     c.need(c.is_me(ini.owner, c.sponsor(key), c.rm.leader), "the owner, the sponsor or the leader")
     if c.rm.children.get(key):
-        raise RegistryError("an initiative that holds initiatives has no measure")
+        raise RegistryError(f"an {rs.TOP} that holds {rs.SUB}s has no measure")
     if not (ini.starts_on and ini.ends_on and ini.starts_on < ini.ends_on):
         raise RegistryError("a measure needs the initiative's start before its end")
     numbers = {}

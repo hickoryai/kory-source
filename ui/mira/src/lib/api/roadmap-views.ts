@@ -51,7 +51,7 @@ export type TeamSession = Session & { workstation_id?: string }
 
 export interface TeamPerson {
   person: Person
-  initiatives: { key: string; name: string; track: Verdict; target: Verdict }[]
+  initiatives: { key: string; name: string; parent?: string; track: Verdict; target: Verdict }[]
   late: number
   unused: number
   briefs_to_write: number

@@ -174,7 +174,7 @@ describe("Roadmap", () => {
   it("shows Today, the table and plain words for what is missing", async () => {
     mount()
     expect(await screen.findByText("Needs you today")).toBeTruthy()
-    expect(screen.getByText("One company initiative")).toBeTruthy()
+    expect(screen.getByText("One initiative")).toBeTruthy()
     expect(screen.getAllByText("No owner").length).toBeGreaterThan(0)
     expect(screen.getByText("No goal measured yet")).toBeTruthy()
     expect(screen.getByText("There is no earlier snapshot to compare with yet.")).toBeTruthy()

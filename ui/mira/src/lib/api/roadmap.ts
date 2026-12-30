@@ -36,7 +36,7 @@ export interface Item {
   kind: ItemKind
   title: string
   exit: string
-  initiative: { key: string; name: string }
+  initiative: { key: string; name: string; parent?: string }
   milestone: string | null
   owner: Person | null
   date: string
