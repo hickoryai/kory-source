@@ -25,6 +25,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from contextvars import copy_context
 from dataclasses import asdict, dataclass, replace
 from types import SimpleNamespace
@@ -451,9 +452,7 @@ def _hold(
         _check_waiting_account(waiting, caller.account)
         if waiting is not None and _usable(reader, waiting, caller, scope):
             return _state(reader, waiting, access, bytes_left)
-        area = area_authors.find(
-            reader, asked.obj, asked.fields, caller.people, access, asked.old, limit.deadline
-        )
+        area = area_authors.find(reader, asked.obj, asked.fields, caller.people, access, asked.old)
         payload = area and _payload(reader, asked, area, caller.can_compare)
     if payload is None:
         if waiting is not None:
@@ -538,7 +537,10 @@ def _usable(reg: Registry, row: dict, caller: _Caller, scope: str) -> bool:
         or _settled(reg, row)
         or _outdated(reg, row, caller.access)
         or _change(row).get("scope", scope) != scope
-        or (row["state"] != _ASK and not caller.can_compare)
+        or (
+            not caller.can_compare
+            and (row["state"] != _ASK or not row["payload"].get("replacement_only"))
+        )
     )
 
 
@@ -655,6 +657,7 @@ def _payload(reg: Registry, asked: _Asked, area: area_authors.Area, can_compare:
         "revisions": {row["id"]: comparison_revision(row) for row in decisions},
         "answers": {},
         "key": asked.key,
+        "replacement_only": not can_compare,
         **asked.held(),
     }
 
@@ -988,7 +991,8 @@ def _compared(reg: Registry, row: dict, messages: list) -> None:
         payload["answers"][work_id] = answer
     if payload["answers"] == before:
         return  # nothing new, so the text is not kept longer either
-    row["deadline_at"] = _compare_until(row)
+    if _change(row)["type"] != _SHARE:
+        row["deadline_at"] = _compare_until(row)
     if not text_checks._open_count(payload, payload["answers"], {}):
         payload["changes"] = _changes(payload)
         row["state"] = _CLEAR
@@ -1287,11 +1291,16 @@ def _carry_out(
     new_id, share = change["id"], change["type"] == _SHARE
 
     def commit() -> dict:
-        with reg.db.transaction():
+        stored = row["payload"].get("user")
+        accounts = app_db() if share else None
+        account = accounts.user_for_scope(stored["id"]) if accounts and stored else nullcontext()
+        with account as user, reg.db.transaction():
             now = _row(reg, "id = ?", row["id"], lock=True, late=unchecked)
             if now is None or (unchecked and now["deadline_at"] > _now()):
                 raise _missing()  # answered on another connection meanwhile
-            access = _reads(now, person)
+            if share and (user is None or not _account_holds(now, user.id)):
+                raise _Changed()
+            access = _as_owner(_account(user)) if share else _reads(now, person)
             ends = reg._replacement_ends(new_id)
             with reg._object_locks(
                 {

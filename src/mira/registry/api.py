@@ -525,12 +525,14 @@ async def set_scope(object_id: str, body: ScopeBody, request: Request) -> dict:
 
     def apply_scope() -> dict:
         accounts = app_db()
-        current = accounts.get_user(user.id) if accounts is not None else None
-        if current is None or current.username != user.username:
+        if accounts is None:
             raise HTTPException(status_code=403, detail="The dashboard account changed")
-        return _call(
-            reg.set_scope, object_id, body.scope, actor, context_for_dashboard_user(current)
-        )
+        with accounts.user_for_scope(user.id) as current:
+            if current is None or current.username != user.username:
+                raise HTTPException(status_code=403, detail="The dashboard account changed")
+            return _call(
+                reg.set_scope, object_id, body.scope, actor, context_for_dashboard_user(current)
+            )
 
     return await run_in_threadpool(apply_scope)
 

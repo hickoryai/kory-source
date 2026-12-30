@@ -1392,10 +1392,9 @@ class AppDatabase:
         )
         user = "DELETE FROM users WHERE id = ?"
         if self._backend == "sqlite":
-            assert self._sqlite_conn is not None
-            with self._sqlite_conn:
-                self._sqlite_conn.execute(emails, (user_id,))
-                self._sqlite_conn.execute(user, (user_id,))
+            with self.repository_transaction() as execute:
+                execute(emails, (user_id,))
+                execute(user, (user_id,))
             return
         from mira.db.postgres import connect
 
@@ -1404,6 +1403,22 @@ class AppDatabase:
         with closing(connect(self._url)) as conn, write_transaction(conn):
             conn.execute(emails.replace("?", "%s"), (user_id,))
             conn.execute(user.replace("?", "%s"), (user_id,))
+
+    @contextmanager
+    def user_for_scope(self, user_id: int) -> Iterator[User | None]:
+        """Keep the dashboard account live until a registry scope write commits."""
+        sql = "SELECT id, username, is_admin FROM users WHERE id = ?"
+        if self._backend == "sqlite":
+            # The dashboard and registry have separate SQLite databases.
+            with self.repository_transaction() as execute:
+                row = execute(sql, (user_id,)).fetchone()
+                yield User(id=row[0], username=row[1], is_admin=bool(row[2])) if row else None
+            return
+        from mira.db.postgres import connect
+
+        with closing(connect(self._url)) as conn, write_transaction(conn):
+            row = conn.execute(sql.replace("?", "%s") + " FOR UPDATE", (user_id,)).fetchone()
+            yield User(id=row[0], username=row[1], is_admin=bool(row[2])) if row else None
 
     def delete_session(self, token: str) -> None:
         if self._backend == "sqlite":
@@ -1462,7 +1477,7 @@ class AppDatabase:
 
     @contextmanager
     def repository_transaction(self) -> Iterator[Callable]:
-        """Serialize catalog and control changes across workers."""
+        """Serialize dashboard writes that require a transaction across workers."""
         from contextlib import closing, nullcontext
 
         with self._repository_lock:
@@ -1474,6 +1489,7 @@ class AppDatabase:
                     else closing(sqlite3.connect(self._sqlite_path))
                 )
                 with connection as conn, conn:
+                    conn.execute("PRAGMA foreign_keys=ON")
                     conn.execute("BEGIN IMMEDIATE")
                     yield conn.execute
                 return

@@ -181,14 +181,14 @@ def test_an_area_with_no_named_author_asks_nobody(reg, client):
 
 
 @pytest.mark.parametrize(
-    ("tied", "same_area", "waits"),
-    [(False, True, False), (False, False, True), (True, True, True)],
-    ids=["anchorless-area-author", "unrelated-word-match", "direct-tie"],
+    ("tied", "same_words"),
+    [(False, True), (False, False), (True, True)],
+    ids=["word-overlap", "unrelated-word-match", "direct-tie"],
 )
-def test_word_match_authors_on_a_replacement(reg, client, tied, same_area, waits):
+def test_a_word_match_does_not_waive_replacement_approval(reg, client, tied, same_words):
     old_title = (
         "Log the oven-temperature reading at closing."
-        if same_area
+        if same_words
         else "Only the morning shift bakes bread."
     )
     anchors = [{"path": "ovens/schedule.py"}] if tied else []
@@ -199,18 +199,13 @@ def test_word_match_authors_on_a_replacement(reg, client, tied, same_area, waits
     fields = {"title": title, "body": title, "repo": REPO, "session": "older", "branch": "b"}
     asyncio.run(reg.put_object(fields, person, access=access))
     new = put(reg, title, SAM, anchors=anchors)
-    reply = supersede(client, new, old)
-    if waits:
-        assert reply["challenge"] == "compare"
-        assert status(reg, old) == "recorded"
-    else:
-        assert reply["applied"] is True
+    assert supersede(client, new, old)["challenge"] == "compare"
+    assert status(reg, old) == "recorded"
+    assert not reg.relationships(new, direction="out", type="supersedes")
 
 
 @pytest.mark.parametrize("index", ["ready", "stale", "plain"])
-def test_replacement_authorship_is_independent_of_comparison_budget(
-    reg, client, monkeypatch, index
-):
+def test_indexed_word_matches_do_not_waive_replacement_approval(reg, client, monkeypatch, index):
     monkeypatch.setattr(area_authors, "MAX_CANDIDATES", 2)
     old = put(reg, "Log the oven-temperature reading at closing.", ALEX, anchors=[])
     title = "Write the kitchen reading in the overnight logbook."
@@ -235,7 +230,8 @@ def test_replacement_authorship_is_independent_of_comparison_budget(
         )
         search_words.reindex(reg.db, [own])
     new = put(reg, title, SAM, anchors=[])
-    assert supersede(client, new, old)["applied"] is True
+    assert supersede(client, new, old)["challenge"] == "compare"
+    assert status(reg, old) == "recorded"
 
 
 def _typed_decision(reg, person, title):
@@ -253,25 +249,6 @@ def test_hidden_words_do_not_count_for_replacement_authorship(reg, client, typed
     new = put(reg, "Update the evening logbook.", SAM, anchors=[])
     assert supersede(client, new, old)["challenge"] == "compare"
     assert status(reg, old) == "recorded"
-
-
-def test_replacement_still_asks_if_the_word_authorship_lookup_stalls(reg, client, monkeypatch):
-    started, release = threading.Event(), threading.Event()
-
-    def stalled(*_):
-        started.set()
-        release.wait(10)
-        return True
-
-    monkeypatch.setattr(area_authors, "_made_word_match", stalled)
-    old = put(reg, "Read the oven temperatures.", ALEX, anchors=[])
-    new = put(reg, "Record the oven temperatures.", SAM, anchors=[])
-    try:
-        assert supersede(client, new, old)["challenge"] == "compare"
-        assert started.is_set()
-        assert status(reg, old) == "recorded"
-    finally:
-        release.set()
 
 
 @pytest.mark.parametrize("why", ["slow", "broken"])
@@ -362,7 +339,7 @@ def test_overlapping_calls_leave_a_scoped_token_a_question_it_can_answer(
 
 
 @pytest.mark.parametrize("edited", [False, True])
-def test_a_comparison_that_ends_during_a_scoped_call_keeps_its_question(
+def test_a_comparison_that_ends_during_a_scoped_call_does_not_widen_its_question(
     reg, client, rules, new, monkeypatch, edited
 ):
     """``edited``: it was outdated at the lookup, until the edited decision was retired."""
@@ -384,9 +361,13 @@ def test_a_comparison_that_ends_during_a_scoped_call_keeps_its_question(
     monkeypatch.setattr(area_authors, "find", answered_meanwhile)
     reply = scoped(client, new, rules["outage"])
     assert asked[0]["challenge"] == reply["challenge"] == "ask_person"
-    assert (reply["id"], reply["changes"]) == (waiting["id"], asked[0]["changes"])
-    assert {c["decision_id"] for c in reply["changes"]} == {rules["outage"], rules["record"]}
+    assert waiting["id"] != reply["id"]
+    assert {c["decision_id"] for c in asked[0]["changes"]} == {rules["outage"], rules["record"]}
+    assert [c["decision_id"] for c in reply["changes"]] == [rules["outage"]]
     assert held(reg) == 1
+    assert resolve(client, reply, "supersede")["applied"] is True
+    assert status(reg, rules["record"]) == "recorded"
+    assert not reg.relationships(new, direction="out", type="conflicts_with")
 
 
 @pytest.mark.parametrize("changed", ["personal", "edited"])
@@ -677,6 +658,28 @@ def test_a_switch_whose_agent_never_answers_is_made(reg, client, rules, mine, mo
     assert question(client, mine) is None
 
 
+def test_partial_answers_do_not_extend_the_page_comparison(reg, client, rules, mine, monkeypatch):
+    now = time.time()
+    monkeypatch.setattr(challenges, "_now", lambda: now)
+    monkeypatch.setattr(
+        challenges.text_checks,
+        "_batches",
+        lambda statements, _: [{i: t} for i, t in statements.items()],
+    )
+    start(client)
+    shown = page(client, mine, scope="org")["held"]
+    args = {"job_id": shown["id"]}
+    reply = call(client, SAM, "complete_text_decision_check", args)
+    work = reply["pending_work"]
+    assert reply["pending_work_remaining"] > 0
+    now += challenges.PAGE_COMPARE_SECONDS - 10
+    partial = {**args, "answers": [{"work_id": work[0]["work_id"], "text": "{}"}]}
+    assert call(client, SAM, "complete_text_decision_check", partial)["challenge"] == "compare"
+    now += 11
+    challenges.end_expired(reg)
+    assert reg.get(mine)["scope"] == "org" and held(reg) == 0
+
+
 def test_a_switch_is_not_made_for_an_account_that_was_removed(
     reg, client, rules, mine, accounts, monkeypatch
 ):
@@ -703,7 +706,7 @@ def test_a_failed_look_at_the_accounts_leaves_the_switch_for_the_next_pass(
     start(client)
     page(client, mine, scope="org")
     with monkeypatch.context() as patch:
-        patch.setattr(accounts, "get_user", lambda _: 1 / 0)
+        patch.setattr(accounts, "user_for_scope", lambda _: 1 / 0)
         expire(reg, patch, challenges.PAGE_COMPARE_SECONDS)
         assert reg.get(mine)["scope"] == "personal" and held(reg) == 1
     expire(reg, monkeypatch, challenges.PAGE_COMPARE_SECONDS)
@@ -751,6 +754,31 @@ def test_no_session_fallback_rejects_a_removed_account(reg, client, mine, accoun
     monkeypatch.setattr(challenges, "screen_share", remove_account)
     page(client, mine, code=403, scope="org")
     assert reg.get(mine)["scope"] == "personal" and held(reg) == 0
+
+
+def test_no_session_fallback_serializes_account_removal(reg, client, mine, accounts, monkeypatch):
+    set_scope = reg.set_scope
+    removing, removed = threading.Event(), threading.Event()
+    scope_at_removal = []
+
+    def remove():
+        removing.set()
+        accounts.delete_user(1)
+        scope_at_removal.append(reg.get(mine)["scope"])
+        removed.set()
+
+    worker = threading.Thread(target=remove, daemon=True)
+
+    def apply(*args):
+        worker.start()
+        assert removing.wait(5)
+        assert not removed.wait(0.2)
+        return set_scope(*args)
+
+    monkeypatch.setattr(reg, "set_scope", apply)
+    assert page(client, mine, scope="org")["scope"] == "org"
+    worker.join(5)
+    assert removed.is_set() and scope_at_removal == ["org"]
 
 
 def test_a_recreated_account_can_start_its_own_switch(reg, client, rules, mine, accounts):

@@ -84,8 +84,8 @@ decision's own person. An admin who corrects someone else's scope is not asked.
    agent with `resolve_conflict`. `keep` leaves it Personal, also before the comparison ends.
 
 The check does not hold the switch when it cannot run: with no live session that can
-receive messages, the decision is shared at once. When no agent answers within 5 minutes of
-the switch or of its last answer, the agent clean-up job shares it. A question that the
+receive messages, the decision is shared at once. When no agent finishes the comparison
+within 5 minutes of the switch, the agent clean-up job shares it. A question that the
 person does not answer in 7 days is deleted, and the decision stays Personal. So does the
 decision of an account that is removed while its switch waits.
 

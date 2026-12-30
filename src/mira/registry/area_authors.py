@@ -11,13 +11,10 @@ from __future__ import annotations
 
 import json
 import re
-import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import contextmanager
-from contextvars import copy_context
 from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import Any
@@ -30,7 +27,6 @@ from mira.registry import search_words as _search_words
 from mira.registry import tables as _tables
 from mira.registry.access import AccessContext
 from mira.registry.conflicts import MAX_CANDIDATES
-from mira.registry.db import DecisionSearchTimeout
 from mira.registry.model import RegistryError
 from mira.registry.service import (
     _IN_BATCH,
@@ -50,12 +46,6 @@ MAX_OWNERS = 5000
 # More paths than this add little to whose files they are, and make one query long.
 _MAX_PATHS = 20
 _AREA_LIVE = f"{_TOUCH_LIVE} AND {_access.SHARED_SQL}"
-_WORD_AUTHOR_SECONDS = 0.4
-_WORD_AUTHOR_WORKERS = 4
-_word_author_slots = threading.BoundedSemaphore(_WORD_AUTHOR_WORKERS)
-_word_author_workers = ThreadPoolExecutor(
-    max_workers=_WORD_AUTHOR_WORKERS, thread_name_prefix="area-authors"
-)
 
 # A platform of None is ambiguous. An empty platform is a legacy repository reference.
 Path = tuple[str, str, str | None]  # (repository, path, platform); a trailing "/" marks a directory
@@ -83,7 +73,6 @@ def find(
     people: frozenset[str],
     access: AccessContext,
     old: dict | None = None,
-    deadline: float | None = None,
 ) -> Area | None:
     """The area ``obj`` would change, or None when ``people`` are not to be asked about it.
 
@@ -93,7 +82,6 @@ def find(
     """
     paths = _paths(obj, fields.get("anchors") or [])
     rows = [row for row in _tied(reg, obj, fields, access) if row["id"] != obj["id"]]
-    has_ties = bool(rows)
     if old is not None:
         rows = [old, *(row for row in rows if row["id"] != old["id"])]
     if _made_one(reg, rows, people):
@@ -113,16 +101,10 @@ def find(
         frequent = _frequent(history_db, by_repo, github_people)
         if frequent & people:
             return None
-    if (
-        not has_ties
-        and old is not None
-        and _word_author_in_time(reg, obj, old, people, access, deadline)
-    ):
-        return None
     near: list[dict] = []
     if (free := MAX_CANDIDATES - len(rows)) > 0:
         # The slow part on a large registry, so only once the tied decisions leave room.
-        words = _decision_words(obj)
+        words = _words(f"{obj['title']} {obj['summary']} {obj['body']}")
         seen = {obj["id"], *(row["id"] for row in rows)}
         near, _ = reg._human_word_candidates(words, seen, free, access, obj)
     return _others(
@@ -531,74 +513,6 @@ def standing(reg: Registry, ids: Iterable[str]) -> set[str]:
         marks = ", ".join("?" for _ in batch)
         found.update(row["id"] for row in reg._select(f"id IN ({marks}) AND {_AREA_LIVE}", batch))
     return found
-
-
-def _decision_words(row: dict) -> set[str]:
-    return _words(f"{row['title']} {row['summary']} {row['body']}")
-
-
-def _word_author_in_time(
-    reg: Registry,
-    obj: dict,
-    old: dict,
-    people: frozenset[str],
-    access: AccessContext,
-    deadline: float | None,
-) -> bool:
-    """Leave time to build the question even if a database read does not return in time."""
-    now = time.monotonic()
-    until = now + _WORD_AUTHOR_SECONDS
-    if deadline is not None:
-        until = min(until, now + (deadline - now) / 3)
-    if until <= now or not _word_author_slots.acquire(blocking=False):
-        return False
-    work = _word_author_workers.submit(
-        copy_context().run, _made_word_match, reg, obj, old, people, access, until
-    )
-    work.add_done_callback(lambda _: _word_author_slots.release())
-    try:
-        return work.result(timeout=max(0.0, until - time.monotonic()))
-    except (TimeoutError, DecisionSearchTimeout):
-        return False
-
-
-def _made_word_match(
-    reg: Registry,
-    obj: dict,
-    old: dict,
-    people: frozenset[str],
-    access: AccessContext,
-    deadline: float,
-) -> bool:
-    """Whether the person made a decision whose readable words tie both records together."""
-    with (
-        reg.decision_search_reader(deadline, pooled=False) as reader,
-        reader.db.transaction(snapshot=True),
-    ):
-        redactor = wording.Redactor(reader.db, wording.Viewer(people))
-        new_words, old_words = _replacement_words(redactor, [obj["id"], old["id"]])
-        for batch in reader._human_word_overlap_batches(
-            new_words, old_words, obj, old["id"], access
-        ):
-            owned = [row["id"] for row in _made_by(reader, batch, people)]
-            if owned and any(
-                words & new_words and words & old_words
-                for words in _replacement_words(redactor, owned)
-            ):
-                reader.db.check_search_deadline()
-                return True
-    return False
-
-
-def _replacement_words(redactor: wording.Redactor, ids: list[str]) -> Iterator[set[str]]:
-    infos = redactor.load(ids)
-    for decision_id in ids:
-        if (info := infos.get(decision_id)) is None:
-            yield set()
-        else:
-            titles, texts = redactor.searchable(info)
-            text = " ".join([*titles, *texts]).replace(wording.HIDDEN, " ")
-            yield set(_index_words(_words(text)))
 
 
 def _anyone(reg: Registry, rows: list[dict]) -> bool:

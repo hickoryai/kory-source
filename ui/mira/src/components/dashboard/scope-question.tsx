@@ -22,7 +22,7 @@ export function ScopeQuestion({
 }) {
   const [held, setHeld] = useState(asked)
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<{ id: string; message: string } | null>(null)
   const [ended, setEnded] = useState(false)
   const done = useRef(onDone)
   // Set while an answer is sent and after it was taken, so that no poll speaks over it.
@@ -91,7 +91,7 @@ export function ScopeQuestion({
       onDone()
     } catch (err) {
       answering.current = "no"
-      setError(err instanceof Error ? err.message : "Request failed")
+      setError({ id: held.id, message: err instanceof Error ? err.message : "Request failed" })
     } finally {
       setBusy(false)
     }
@@ -146,7 +146,7 @@ export function ScopeQuestion({
           Keep it Personal
         </Button>
       </div>
-      {error && <p className="mt-2 text-xs text-destructive">{error}</p>}
+      {error?.id === held.id && <p className="mt-2 text-xs text-destructive">{error.message}</p>}
     </div>
   )
 }

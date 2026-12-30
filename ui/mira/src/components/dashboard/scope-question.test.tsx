@@ -183,3 +183,21 @@ it("keeps the question when the answer fails", async () => {
   await screen.findByText("offline")
   expect(onDone).not.toHaveBeenCalled()
 })
+
+it("clears an answer error when polling finds a different question", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  const initial = { ...ASK, scope: "repo" } satisfies HeldScope
+  const read = vi.spyOn(registryApi, "scopeQuestion").mockResolvedValue({ held: initial })
+  const answer = vi.spyOn(registryApi, "answerScopeQuestion")
+    .mockRejectedValueOnce(new Error("The first question ended"))
+    .mockResolvedValue({ saved: true })
+  show(initial)
+  fireEvent.click(screen.getByRole("button", { name: "Share it anyway" }))
+  await screen.findByText("The first question ended")
+  read.mockResolvedValue({ held: { ...ASK, id: "chl_2" } })
+  await vi.advanceTimersByTimeAsync(3100)
+  await screen.findByText(/from Personal to Organization/)
+  expect(screen.queryByText("The first question ended")).toBeNull()
+  fireEvent.click(screen.getByRole("button", { name: "Share it anyway" }))
+  await waitFor(() => expect(answer).toHaveBeenLastCalledWith("dec_1", "chl_2", "supersede"))
+})
