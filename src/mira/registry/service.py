@@ -670,6 +670,10 @@ _TICKET_KEY = re.compile(r"[A-Za-z][A-Za-z0-9]*-\d+")
 _IN_BATCH = 500
 
 
+class _ScopeMoved(Exception):
+    """The decision is no longer as ``Registry.backfill_scope``'s caller last read it."""
+
+
 class _ConcurrentInsert(Exception):
     """Another writer inserted the same source row first; retry the item."""
 
@@ -5126,6 +5130,62 @@ class Registry:
         """
         self._require_human(actor, "change a scope")
         object_id = self.get_visible(object_id, access)["id"]
+
+        def current() -> dict:
+            obj = self.get_visible(object_id, access)
+            if not self.may_set_scope(obj, access):
+                raise Forbidden("only the decision's owner or an admin can change its scope")
+            return obj
+
+        people = (access or _access.DENIED).people
+        return self._change_scope(object_id, scope, actor, current, people=people)
+
+    @retried()
+    def backfill_scope(
+        self,
+        object_id: str,
+        scope: str,
+        actor: Actor,
+        *,
+        still: Callable[[dict], bool],
+        labels: dict[str, Any],
+        record: Callable[[dict], None],
+    ) -> bool:
+        """Change a scope for the operator's backfill, or its undo (``scope_backfill``).
+
+        Everything that ``set_scope`` checks and writes is the same. Instead of a
+        person's rights, ``still`` tests the locked row. When it no longer holds,
+        nothing changes and the answer is False. ``record`` runs in the same
+        transaction as the change.
+        """
+
+        def current() -> dict:
+            obj = self.get(object_id)
+            if not still(obj):
+                raise _ScopeMoved
+            return obj
+
+        try:
+            self._change_scope(object_id, scope, actor, current, labels=labels, record=record)
+        except _ScopeMoved:
+            return False
+        return True
+
+    def _change_scope(
+        self,
+        object_id: str,
+        scope: str,
+        actor: Actor,
+        current: Callable[[], dict],
+        *,
+        people: frozenset[str] = frozenset(),
+        labels: dict[str, Any] | None = None,
+        record: Callable[[dict], None] | None = None,
+    ) -> dict:
+        """Write a scope. ``current`` reads the locked row, and raises to refuse.
+
+        ``people`` are the caller's own identities, to pick an owner known by two.
+        """
         requeued = False
         # Both ends of each replacement, so that no other one's scope changes
         # between the audience check and the write.
@@ -5133,16 +5193,14 @@ class Registry:
         with self._object_locks(locked):
             if not locked.issuperset(self._replacement_ends(object_id)):
                 raise RegistryBusy  # one was linked meanwhile: start again with its lock
-            obj = self.get_visible(object_id, access)
-            if not self.may_set_scope(obj, access):
-                raise Forbidden("only the decision's owner or an admin can change its scope")
+            obj = current()
             before = obj["scope"]
             if scope == before:
                 return obj
             owners = self.decision_owners(obj)
             # A person can have an issuer's user id and an email address. Both the
             # page and their agents' tokens know them by the address.
-            named = (access or _access.DENIED).people & owners or owners
+            named = people & owners or owners
             owner = min(named, key=lambda who: ("@" not in who, who), default="")
             obj.update(scope=scope, scope_owner=owner)
             if scope == _access.PERSONAL:
@@ -5173,10 +5231,15 @@ class Registry:
                     (QUEUED, object_id),
                 )
             self._lifecycle(
-                obj, "scope_changed", actor, labels={"scope_before": before, "scope": scope}
+                obj,
+                "scope_changed",
+                actor,
+                labels={**(labels or {}), "scope_before": before, "scope": scope},
             )
             self._share_evidence_like(obj)
             saved = self.get(object_id)
+            if record is not None:
+                record(saved)
         if requeued:
             _wake_recheck()
         return saved

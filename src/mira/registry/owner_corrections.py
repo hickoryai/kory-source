@@ -379,30 +379,9 @@ class OwnerCorrections:
 
     def _transport_judge(self, run: dict) -> Judge:
         """The existing judge on a worker-answered seat of this admitted run."""
-        from mira.config import load_config
-        from mira.llm.kory import KoryProvider
-
-        config = load_config().llm.model_copy(
-            update={
-                "model": self.model,
-                "provider": "kory",
-                "kory_timeout_seconds": JUDGE_TIMEOUT_SECONDS,
-                "kory_max_retries": 0,
-            }
-        )
 
         async def _judge(new: dict, existing: dict) -> dict:
-            end = time.monotonic() + JUDGE_TIMEOUT_SECONDS
-            provider = KoryProvider(
-                config,
-                transport=ImportWorkStore(self.registry).transport(
-                    run["run_id"],
-                    run["corpus_id"],
-                    lambda: end,
-                    (new["id"], existing["id"]),
-                ),
-                relay=False,
-            )
+            provider = worker_provider(self.registry, run, self.model, (new["id"], existing["id"]))
             return await seat_judge(provider)(new, existing)
 
         # An import worker answers this seat: its prompt leaves the service.
@@ -536,6 +515,29 @@ class OwnerCorrections:
             with self.runs.page(run, self.access) as counts:
                 counts.update(skipped)
         return True
+
+
+def worker_provider(registry: Any, run: dict, model: str, decisions: tuple[str, ...]) -> Any:
+    """One completion about ``decisions``, answered by an import worker of this admitted run."""
+    from mira.config import load_config
+    from mira.llm.kory import KoryProvider
+
+    config = load_config().llm.model_copy(
+        update={
+            "model": model,
+            "provider": "kory",
+            "kory_timeout_seconds": JUDGE_TIMEOUT_SECONDS,
+            "kory_max_retries": 0,
+        }
+    )
+    end = time.monotonic() + JUDGE_TIMEOUT_SECONDS
+    return KoryProvider(
+        config,
+        transport=ImportWorkStore(registry).transport(
+            run["run_id"], run["corpus_id"], lambda: end, decisions
+        ),
+        relay=False,
+    )
 
 
 async def _judge_all(judge: Judge, new: dict, pairs: list[dict]) -> list[Any]:

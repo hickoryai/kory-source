@@ -919,6 +919,16 @@ file is edited.
   and the correction control.
 - `tests/test_registry_personal_scope.py` (new): one privacy test per read path.
 
+Older decisions (HAI-16649) are marked by an operator command that nothing else imports.
+The contract is in `docs/personal-scope-backfill.md`. No upstream file is edited.
+
+- `src/mira/registry/scope_backfill.py` (new): preview, report, apply and undo.
+- `src/mira/registry/migrations/056_scope_backfill.sql` (new): one new table.
+- `src/mira/registry/service.py`: `set_scope` and `backfill_scope` share one write.
+- `src/mira/registry/import_work.py`, `owner_corrections.py`: import workers may answer
+  its classifier, under the policy's existing `owner_corrections` switch.
+- `tests/test_scope_backfill.py` (new).
+
 ## Decision wording privacy (HAI-15390)
 
 A decision's hand-typed wording reaches only the person who typed it. Each
