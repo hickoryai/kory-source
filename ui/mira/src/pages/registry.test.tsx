@@ -811,10 +811,11 @@ it.each([false, true])("Previous rechecks a cached boundary after its path chang
 it.each([
   { name: "an anchor group is renamed", grouped: true, siblings: 1, adjacentRenames: false, change: "rename", last: 1000 },
   { name: "different symbols in a file are renamed", grouped: false, siblings: 1, adjacentRenames: false, change: "rename", last: 1000 },
-  { name: "another symbol keeps its stored path", grouped: false, siblings: 1, adjacentRenames: false, change: "rename-edge", last: 1000 },
+  { name: "other symbols keep their stored paths", grouped: false, siblings: 2, adjacentRenames: false, change: "rename-edge", last: 1000 },
   { name: "all immediate neighbors are renamed", grouped: true, siblings: 2, adjacentRenames: true, change: "rename", last: 1000 },
   { name: "a renamed copy precedes the surviving group", grouped: true, siblings: 2, adjacentRenames: false, change: "insert", last: 1001 },
   { name: "a copy replaces the edge and its siblings stay put", grouped: true, siblings: 2, adjacentRenames: false, change: "replace", last: 1001 },
+  { name: "new rows interrupt other symbols", grouped: false, siblings: 2, adjacentRenames: false, change: "replace", last: 1001 },
 ])("Previous keeps the right boundary when $name between reads", async ({ grouped, siblings, adjacentRenames, change, last }) => {
   const list = range(0, 250).map(indexed)
   const edge = list[200]
