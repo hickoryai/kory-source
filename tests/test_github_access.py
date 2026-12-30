@@ -24,6 +24,7 @@ from mira.registry.github_access import (
     FRESH_SECONDS,
     NO_ACCOUNT,
     NO_POLICY,
+    RENEW_SECONDS,
     RETRY_SECONDS,
     STALE_SECONDS,
     UNCHECKED,
@@ -541,8 +542,8 @@ async def test_a_finished_lookup_does_not_count_after_a_replacement(github, monk
     """The replacement is seen after the lookup ended and before its caller goes on."""
     refresh = github.access._refresh
 
-    async def then_replaced(key):
-        answer = await refresh(key)
+    async def then_replaced(key, **kwargs):
+        answer = await refresh(key, **kwargs)
         github.access._forget(key.repository)
         return answer
 
@@ -670,6 +671,66 @@ async def test_revoked_write_access_ends_after_ten_minutes(github):
     github.now += 1
     with pytest.raises(GitHubAccessRefused):
         await admit(actor(required=True), history=True)
+
+
+async def _renewed(github) -> None:
+    """Let the lookups that run in the background end."""
+    await asyncio.gather(*github.access._running.values())
+
+
+async def test_a_session_at_work_keeps_its_answer_so_no_later_call_waits(github):
+    # HAI-16947: the lookup beside a save waited up to a second for GitHub, whenever the
+    # caller's last answer was over ten minutes old.
+    assert await ask(actor())
+    for _ in range(4):
+        github.now += RENEW_SECONDS
+        # A call that reads no history, such as a session renewal, does not wait either.
+        github.gate = asyncio.Event()
+        await asyncio.wait_for(admit(actor(), history=False), 1)
+        assert await asyncio.wait_for(ask(actor()), 1)
+        github.gate.set()
+        await _renewed(github)
+    assert len(github.calls) == 5
+    github.gate = asyncio.Event()  # GitHub hangs from here
+    github.now += RENEW_SECONDS - 1
+    assert await asyncio.wait_for(ask(actor()), 1)
+    assert len(github.calls) == 5
+
+
+async def test_a_renewal_takes_back_access_and_never_lengthens_an_answer(github):
+    assert await ask(actor())
+    github.write = False
+    github.now += RENEW_SECONDS
+    await admit(actor(), history=False)
+    await _renewed(github)
+    assert not await ask(actor())
+    # A renewal that fails leaves the answer its own ten minutes, and the next one waits.
+    github.write = True
+    github.now += FRESH_SECONDS
+    assert await ask(actor())
+    github.now += RENEW_SECONDS
+    github.down = True
+    await admit(actor(), history=False)
+    await _renewed(github)
+    asked = len(github.calls)
+    await admit(actor(), history=False)
+    assert await ask(actor()) and len(github.calls) == asked
+    github.down, github.write = False, False
+    github.now += FRESH_SECONDS - RENEW_SECONDS
+    assert not await ask(actor())
+
+
+async def test_a_renewal_asks_only_about_an_answer_that_decides(github):
+    with rp.policy(policy(REPO, OTHER)):
+        github.only = {REPO: False}
+        await admit(actor(), history=False)
+        assert github.calls == []
+        assert await ask(actor())
+        github.calls.clear()
+        github.now += RENEW_SECONDS
+        await admit(actor(), history=False)
+        await _renewed(github)
+        assert [key.repository[1] for key in github.calls] == [OTHER]
 
 
 async def test_simultaneous_calls_share_one_lookup_and_survive_a_cancelled_one(github):

@@ -479,6 +479,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The search beside a save no longer waits behind other work.** `get_live_decisions`
+  searches, which agents and reviews send ten or more at once, took every search slot. They
+  now have three slots of their own, and `search_decisions` keeps its three. A server can
+  hold fourteen idle read connections instead of eleven. A caller's GitHub write access is
+  also asked for again in the background after 5 minutes, so an agent at work no longer
+  waits for GitHub every 10 minutes. No answer is used for longer than before.
 - **The Idle mark on small boxes and for screen readers.** A flagged box on the Roadmap zoom
   view with no room for header words draws the bare `!`, so the flag does not rest on color
   alone. Picking a box with the keys also says its flag.

@@ -22,8 +22,9 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 # A server opens at most this many more connections for side reads. All its searches share
-# them. One search has up to three at once, and the service admits three at a time
-# (``mcp._SEARCH_CONCURRENCY``), so a read that finds no free thread runs on its own search.
+# them. One search has up to three at once, and the service admits three of each kind at a
+# time (``mcp._SEARCH_CONCURRENCY``), so a read that finds no free thread runs on its own
+# search.
 _THREADS = 4
 _pool = ThreadPoolExecutor(max_workers=_THREADS, thread_name_prefix="search-side")
 # Held from handing over a read until it ends or is cancelled, so reads do not queue.

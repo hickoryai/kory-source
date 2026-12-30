@@ -219,7 +219,9 @@ no. When none said yes and one could not be checked, GitHub could not be checked
   and the merge, deploy and roadmap reports, before any other work. `initialize`,
   `ping` and `tools/list` still answer. With the policy missing or expired, or
   without a repository in it, a marked caller is refused.
-- Each server process keeps an answer, yes or no, for 10 minutes. When GitHub
+- Each server process keeps an answer, yes or no, for 10 minutes. After 5 minutes the
+  next call of that account, such as a session renewal, asks GitHub again in the
+  background, so an agent at work does not wait for it. When GitHub
   fails, the last answer holds until it is one hour old, and GitHub is asked
   again at most every 15 seconds for that account. Answers are kept for each
   repository. Up to eight are asked at the same time.

@@ -11,7 +11,9 @@ any other work:
 - any other caller keeps the access it has, and also reads the corpus when the
   account can write.
 
-An answer, yes or no, is served from memory for ``FRESH_SECONDS``. When GitHub
+An answer, yes or no, is served from memory for ``FRESH_SECONDS``. Any call of
+its account after ``RENEW_SECONDS``, such as a session renewal, asks again in the
+background, so the calls of an agent at work do not wait for GitHub. When GitHub
 cannot answer, the last answer holds until it is ``STALE_SECONDS`` old. When
 another repository has the configured name now, the answers about it are
 forgotten. An error is never read as write access.
@@ -40,6 +42,8 @@ logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 FRESH_SECONDS = 10 * 60
+# An answer this old is asked for again while it still serves.
+RENEW_SECONDS = 5 * 60
 STALE_SECONDS = 60 * 60
 # After a failed lookup, calls for that account do not ask GitHub again this soon.
 RETRY_SECONDS = 15
@@ -167,6 +171,21 @@ class WriteAccess:
         # Another call may have seen a repository replaced while this one waited.
         return _Found(unchecked=unchecked or any(self._overtaken(*no) for no in refused))
 
+    def renew(self, keys: Iterable[_Key]) -> None:
+        """Ask again, without a wait, for the answers that will soon be too old to use.
+
+        An answer nobody has asked for yet is not looked up. Beside a yes, a no from
+        another repository decides nothing, so only the yes is renewed.
+        """
+        kept = [(key, answer) for key in keys if (answer := self._answers.get(key))]
+        decisive = [(key, answer) for key, answer in kept if answer.write] or kept
+        now = self.clock()
+        for key, answer in decisive[:MAX_LOOKUPS]:
+            failed = self._failed.get(key)
+            paused = failed is not None and now - failed < RETRY_SECONDS
+            if now - answer.checked_at >= RENEW_SECONDS and not paused:
+                self._start(key, renew=True)
+
     def _remembered(self, key: _Key) -> tuple[bool, _Answer | None]:
         """Whether GitHub need not be asked now, and the answer to use then.
 
@@ -202,15 +221,15 @@ class WriteAccess:
     def _overtaken(self, key: _Key, answer: _Answer) -> bool:
         return answer.replaced != self._times_replaced(key)
 
-    def _start(self, key: _Key) -> asyncio.Task[_Answer | None]:
+    def _start(self, key: _Key, *, renew: bool = False) -> asyncio.Task[_Answer | None]:
         """The lookup for ``key`` that is running, or a new one."""
         task = self._running.get(key)
         if task is None or task.get_loop() is not asyncio.get_running_loop():
-            task = asyncio.create_task(self._refresh(key))
+            task = asyncio.create_task(self._refresh(key, renew=renew))
             self._running[key] = task
         return task
 
-    async def _refresh(self, key: _Key) -> _Answer | None:
+    async def _refresh(self, key: _Key, *, renew: bool = False) -> _Answer | None:
         # Age counts from the question, so a slow reply is never kept too long.
         started, replaced = self.clock(), self._times_replaced(key)
         asked_again, confirming = False, None
@@ -218,7 +237,7 @@ class WriteAccess:
         try:
             # Another call may have asked while this one was waiting its turn.
             known, remembered = self._remembered(key)
-            if known:
+            if known and not renew:
                 return remembered
             async with limit:
                 while True:
@@ -330,8 +349,9 @@ async def admit(actor: Actor, *, history: bool) -> Actor:
     """The caller, with any GitHub write access found. Refuses a marked caller without it.
 
     ``history`` says whether this call can read the corpus. Without it, only a
-    marked caller is looked up. An unmarked caller is never refused: whatever
-    GitHub says, it keeps the access it has without this check.
+    marked caller is looked up; for others it renews an answer they already have.
+    An unmarked caller is never refused: whatever GitHub says, it keeps the access
+    it has without this check.
     """
     caller = actor.github
     if caller is None:
@@ -342,14 +362,15 @@ async def admit(actor: Actor, *, history: bool) -> Actor:
             raise GitHubAccessRefused(NO_POLICY)
         if not caller.account_id:
             raise GitHubAccessRefused(NO_ACCOUNT)
-    elif not (history and caller.account_id) or context_for_actor(actor).has_corpus:
+    elif not caller.account_id or context_for_actor(actor).has_corpus:
         return actor
     write_access = _write_access
     login = caller.login.lower()
-    found = await write_access.check(
-        [_Key(repository, caller.account_id, login) for repository in repositories],
-        needed=caller.required,
-    )
+    keys = [_Key(repository, caller.account_id, login) for repository in repositories]
+    write_access.renew(keys)
+    if not (history or caller.required):
+        return actor
+    found = await write_access.check(keys, needed=caller.required)
     # Read again: the policy may have changed or expired during the lookup.
     current = _repositories()
     if found.key is not None and found.key.repository in current:
