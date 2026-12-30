@@ -121,6 +121,8 @@ export class ZoomController {
     this.depth = this.path.length - 1
     this.anim = null
     this.selected = this.hover = null
+    // A wheel step gathered on the old node set must not move the new one.
+    this.stepped = 0
     this.poses.clear()
     this.resize()
   }
@@ -131,7 +133,10 @@ export class ZoomController {
     this.painter.palette = readPalette(this.stage)
     this.painter.forgetWidths()
     this.poses.clear()
-    this.ask()
+    // New text widths can move a picked chip, so read it from the new layout.
+    this.selected = this.repick()
+    this.hover = null
+    this.emit()
   }
 
   resize() {

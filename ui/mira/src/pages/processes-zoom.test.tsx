@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { MemoryRouter, useLocation } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+import { ZoomController } from "@/components/plan-zoom/controller"
 import { makePose, SHORTEST_PANEL, stageHeight } from "@/components/plan-zoom/layout"
 import { healthOf, itemPath, itemsOf } from "@/components/plan-zoom/model"
 import { planGraphApi, type PlanGraph, type PlanTicket } from "@/lib/api/plan-graph"
@@ -778,6 +779,55 @@ describe("the Processes view", () => {
     await press("+")
     document.documentElement.classList.remove("dark")
     expect(trail().at(-1)).toBe(`Process${processesGraph(data).nodes.get(second.panel)!.title}`)
+  })
+
+  it("draws the picked chip's links from the same copy after new text widths", async () => {
+    let wide = 6
+    let from: number[] = []
+    let starts: number[][] = []
+    // A canvas that measures and notes where each curve begins.
+    const context = new Proxy({}, {
+      get: (_, k) => {
+        if (k === "measureText") return (s: string) => ({ width: s.length * wide })
+        if (k === "clearRect") return () => { starts = [] }
+        if (k === "moveTo") return (x: number, y: number) => { from = [x, y] }
+        if (k === "quadraticCurveTo") return () => { starts.push(from) }
+        return () => {}
+      },
+      set: () => true,
+    })
+    vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(context as CanvasRenderingContext2D)
+    const data = twice()
+    await mount("/map?show=zoom", data)
+    const copies = () => makePose(processesGraph(data), "r", 960, canvasHeight(), false, (s) => s.length * wide)
+      .chips.filter((c) => c.id === "m:plan/rye").map((c) => [c.x + c.w / 2, c.y + c.h / 2])
+    const frame = () => act(() => new Promise((done) => setTimeout(done, 50)))
+    const [, before] = copies()
+    click(before![0]!, before![1]!, { pointerType: "touch" })
+    await frame()
+    expect(starts).toContainEqual(before)
+    wide = 3
+    await act(async () => { document.documentElement.classList.toggle("dark") })
+    await frame()
+    document.documentElement.classList.remove("dark")
+    const [first, second] = copies()
+    expect(second).not.toEqual(before)
+    expect(starts).toContainEqual(second)
+    expect(starts).not.toContainEqual(first)
+  })
+
+  it("drops a wheel step gathered on the graph that was replaced", async () => {
+    const stage = document.createElement("div")
+    const canvas = document.createElement("canvas")
+    stage.append(canvas)
+    let path: string[] = []
+    const zoom = new ZoomController(canvas, stage, processesGraph(DATA), (v) => { path = v.path }, () => {})
+    zoom.resize()
+    zoom.wheel(new WheelEvent("wheel", { deltaY: -100, clientX: 100, clientY: 40 }))
+    zoom.setGraph(processesGraph(DATA))
+    await new Promise((done) => setTimeout(done, 200))
+    expect(path).toEqual(["r"])
+    zoom.destroy()
   })
 
   it("opens the panel of the picked chip after the canvas changes width", async () => {
