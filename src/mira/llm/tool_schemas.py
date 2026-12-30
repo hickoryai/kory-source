@@ -150,9 +150,9 @@ _DECIDES = {
     "body": (
         "Imperative fix instructions for the LLM that will apply them. Name the file and line, "
         "the expected behavior, and one way to verify. No courtesy prose. No triple-backtick "
-        "fences. If a person must decide before merge (product behavior, a risky migration, "
-        "security policy, or ambiguous intent), set decision_required and say what must be "
-        "decided; never label it 'HUMAN ATTENTION:'. Start with a line 'HUMAN ATTENTION:' only "
+        "fences. If a person must decide before merge (the change goes against a recorded "
+        "decision, a risky migration, or security policy), set decision_required and say what "
+        "must be decided; never label it 'HUMAN ATTENTION:'. Start with a line 'HUMAN ATTENTION:' only "
         "for information that does not block. Never use either about how the reviewer sorts or "
         "prints decisions (decision rows, verdict names, the Decisions section); file an "
         "ordinary finding instead. Never ask a person to choose a cap or a limit."
@@ -166,19 +166,29 @@ _DECIDES = {
 
 
 def submit_review_tool() -> dict[str, Any]:
-    """The review tool. ``decision_required`` is offered only while the decision checks are on."""
+    """The review tool. Decision flags are offered only while the decision checks are on."""
     if not decision_checks.on():
         return SUBMIT_REVIEW_TOOL
     tool = deepcopy(SUBMIT_REVIEW_TOOL)
     fields = tool["function"]["parameters"]["properties"]["comments"]["items"]["properties"]
     for name, text in _DECIDES.items():
         fields[name]["description"] = text
+    fields["category"]["enum"].append("uncovered-choice")
     fields["decision_required"] = {
         "type": "boolean",
         "description": (
-            "True when this change cannot proceed until a person decides (an owner's ruling is "
-            "missing or the change departs from one). The finding is always a Blocker. Leave "
-            "false for information a person may want to know."
+            "True when this change cannot proceed until a person decides: it goes against a "
+            "recorded decision, or it carries a risk that a person must accept. The finding is "
+            "always a Blocker. Leave false for information a person may want to know."
+        ),
+    }
+    fields["decision_missing"] = {
+        "type": "boolean",
+        "description": (
+            "True only with category uncovered-choice, when the only reason for this finding is "
+            "that no recorded decision covers the point. Leave decision_required false then. "
+            "The finding is a Warning. Leave this false for a defect, when the change goes "
+            "against a recorded decision, and for a major change nobody asked for."
         ),
     }
     return tool

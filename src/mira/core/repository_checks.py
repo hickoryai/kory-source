@@ -270,6 +270,8 @@ async def repository_review_pass(
         tool = deepcopy(submit_review_tool())
         fields = tool["function"]["parameters"]["properties"]["comments"]["items"]["properties"]
         fields["category"]["enum"] = sorted(check_ids | lens_ids)
+        # A rule that calls for a person's decision is itself the reason to block.
+        fields.pop("decision_missing", None)
         fields["severity"]["enum"] = (
             ["warning", "blocker", "major", "minor"] if lenses else ["warning"]
         )
