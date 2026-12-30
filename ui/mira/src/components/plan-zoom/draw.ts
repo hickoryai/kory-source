@@ -177,7 +177,8 @@ export class Painter {
         // At full strength on a muted panel too: the signal is not muted with it.
         g.globalAlpha = alpha * IDLE_WASH[loud]
         g.fillStyle = this.palette.idle
-        this.rect(x, y, w, Math.min(h, Math.max(3, p.B.hd * sy)), Math.min(8, w * 0.08))
+        // Never shorter than the smallest text, so a mark on it stays on the wash.
+        this.rect(x, y, w, Math.min(h, Math.max(8, p.B.hd * sy)), Math.min(8, w * 0.08))
         g.fill()
         g.globalAlpha = alpha
         g.lineWidth = IDLE_EDGE[loud]
@@ -220,6 +221,12 @@ export class Painter {
         const tone = this.palette[(p.node.loose ? "prose" : health.tone) as keyof Palette]
         this.text(tag, x + w - tw - 5, y + (hd - size) / 2 + 0.5, size - 1, solid ? this.palette.panel : tone, 600)
         if (extra) this.text(extra, x + w - tw - fw - 5, y + (hd - size) / 2 + 0.5, size - 1, solid ? this.palette.panel : this.palette.idle, 600)
+        g.globalAlpha = alpha * (p.node.quiet ? 0.6 : 1)
+      } else if (flag && loud) {
+        // No room for a header: the mark alone, so the flag never rests on color.
+        if (loud === 3) g.globalAlpha = alpha
+        const mx = x + (w - this.measure(flag.mark, size, 600)) / 2
+        this.text(flag.mark, mx, y + Math.max(0, (hd - size) / 2), size, loud === 3 ? this.palette.panel : this.palette.idle, 600)
         g.globalAlpha = alpha * (p.node.quiet ? 0.6 : 1)
       }
       for (const band of ["why", "where", "how"] as const) {

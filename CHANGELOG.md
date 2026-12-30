@@ -477,6 +477,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The Idle mark on small boxes and for screen readers.** A flagged box on the Roadmap zoom
+  view with no room for header words draws the bare `!`, so the flag does not rest on color
+  alone. Picking a box with the keys also says its flag.
 - **The zoom views after a window switch.** A whole-graph read older than the newest
   windowed read is no longer used, the Roadmap folds nothing on milestone dates read for an
   earlier graph, and a due date is late by the viewer's local day.

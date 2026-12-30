@@ -138,8 +138,11 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder }: PlanZoom
   const listed = itemKey === null ? (picked ?? node) : undefined
   // The open group itself can be picked; there is nothing further to open.
   const openable = selected !== null && selected.id !== here
+  // The legend's words for the picked box's flag; a count of flags has its own.
+  const flag = selected ? picked?.flag : undefined
+  const flagWords = (flag?.strength && graph.flags?.find((f) => f.tone === flag.tone && f.strength === flag.strength)?.word) || flag?.word
   const spoken = selected
-    ? `${titleOf(selected.id)}.${openable ? " Press Enter to open." : ""}`
+    ? `${titleOf(selected.id)}.${flagWords ? ` ${flagWords}.` : ""}${openable ? " Press Enter to open." : ""}`
     : item
       ? titleOf(here)
       : `${node?.title ?? ""}, ${many(items.length, "ticket")}`

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { Painter, readPalette } from "@/components/plan-zoom/draw"
 import { makePose } from "@/components/plan-zoom/layout"
+import { PlanZoom } from "@/components/plan-zoom/plan-zoom"
 import { planGraphApi, type PlanGraph, type PlanTicket } from "@/lib/api/plan-graph"
 import { roadmapApi } from "@/lib/api/roadmap"
 
@@ -81,6 +82,7 @@ describe("the Idle signal", () => {
     item("busy", "desk"),
   ]
   const made = () => build({}, { ...DATA, tickets: [ticket("LB-8", { items: ["lib/past"] })], roadmaps: [{ ...chosen!, items: rows }] })
+  afterEach(cleanup)
 
   it("marks an idle item louder as its date nears, and loudest after it", () => {
     const { graph } = made()
@@ -138,6 +140,48 @@ describe("the Idle signal", () => {
     painter.panels(pose, 1, (x, y) => [x * (36 / pose.panels[0]!.w), y], 1200, 640)
     expect(drawn).toContain("!")
     expect(drawn).not.toContain("!1000")
+  })
+
+  it.each([
+    ["narrow", 20 / 1200, 1],
+    ["narrow and short", 20 / 1200, 0.05],
+    ["wide and short", 1, 0.05],
+  ])("draws the bare mark on a flagged box that is %s", (_, sx, sy) => {
+    const drawn: [string, number, number, string][] = []
+    const state: Record<string, unknown> = { fillText: (s: string, x: number, y: number) => drawn.push([s, x, y, state.fillStyle as string]), measureText: (s: string) => ({ width: s.length * 6 }) }
+    const g = new Proxy(state, { get: (target, key: string) => target[key] ?? (() => {}) }) as unknown as CanvasRenderingContext2D
+    const painter = new Painter(g)
+    painter.palette = { ...readPalette(document.body), idle: "red", panel: "white" }
+    const pose = makePose(made().graph, "i:desk", 1200, 640, false, painter.measure)
+    painter.panels(pose, 1, (x, y) => [x * sx, y * sy], 1200, 640)
+    const flagged = pose.panels.filter((p) => p.node.flag?.strength)
+    const marks = drawn.filter(([s]) => s === "!")
+    expect(marks).toHaveLength(3)
+    flagged.forEach((p, i) => {
+      const [, x, y, color] = marks[i]!
+      expect(x).toBeGreaterThanOrEqual(p.x * sx)
+      expect(x + 6).toBeLessThanOrEqual((p.x + p.w) * sx)
+      expect(y).toBeGreaterThanOrEqual(p.y * sy)
+      // On the solid header the mark takes the panel's color.
+      expect(color).toBe(p.node.flag!.strength === 3 ? "white" : "red")
+    })
+  })
+
+  it.each([
+    ["m:lib/far", "Idle: linked work, none open."],
+    ["m:lib/soon", "Idle, due within 30 days."],
+    ["m:lib/past", "Idle, past its date."],
+    ["m:lib/none", "Not linked yet."],
+    ["m:lib/busy", ""],
+  ])("says the flag of the box picked with the keys, %s, in the legend's words", (id, words) => {
+    const { graph } = made()
+    render(<PlanZoom graph={{ ...graph, root: "i:desk" }} label="Library" renderItem={() => null} />, { wrapper: MemoryRouter })
+    const canvas = screen.getByRole("application")
+    const title = `${graph.nodes.get(id)!.title}.`
+    const said = () => screen.getByRole("status").textContent!
+    fireEvent.keyDown(canvas, { key: "Home" })
+    for (let i = 0; i < rows.length && !said().startsWith(title); i++) fireEvent.keyDown(canvas, { key: "ArrowRight" })
+    expect(said()).toBe([title, words, "Press Enter to open."].filter(Boolean).join(" "))
   })
 
   it("draws the word on the box, beside the status", () => {
