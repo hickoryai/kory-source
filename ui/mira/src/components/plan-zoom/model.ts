@@ -1,4 +1,6 @@
 /** Counts, health and paths. Pure, with no knowledge of which page mounts the engine. */
+import { localDay } from "@/lib/date-window"
+
 import type { ZoomGraph, ZoomItem, ZoomNode, ZoomState } from "./types"
 
 export const STATE_ORDER: ZoomState[] = ["progress", "review", "todo", "done", "canceled"]
@@ -61,7 +63,7 @@ const STALL_SECONDS = 7 * 86400
 export function healthOf(node: ZoomNode, items: ZoomItem[], asOf: number): Health {
   if (!items.length) return node.leftOut ? "done" : "empty"
   if (items.every((t) => isFinished(t.state))) return "done"
-  if (node.due && node.due < new Date(asOf * 1000).toISOString().slice(0, 10)) return "late"
+  if (node.due && node.due < localDay(new Date(asOf * 1000))) return "late"
   if (!items.some((t) => t.state === "progress" || t.state === "review")) return "wait"
   let last = 0
   for (const t of items) if (!isFinished(t.state) && t.moved && t.moved > last) last = t.moved

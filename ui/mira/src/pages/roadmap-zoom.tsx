@@ -9,31 +9,40 @@ import { roadmapApi } from "@/lib/api/roadmap"
 import { localDay } from "@/lib/date-window"
 import { useAsync } from "@/lib/hooks"
 
-import { TicketPage } from "./processes-zoom"
+import { ReadError, TicketPage } from "./processes-zoom"
 import { fmt } from "./roadmap-model"
 import { roadmapGraph } from "./roadmap-zoom-model"
 import { useOlder } from "./zoom-older"
 
 export function RoadmapZoomView({ roadmap }: { roadmap: string }) {
   const [chosen, choose] = usePlanWindow()
-  const { data, loading, error } = usePlanGraph(chosen)
+  const { data, loading, error, retrying, retry } = usePlanGraph(chosen)
   const { older, open, error: olderError } = useOlder(data)
-  const found = useAsync(() => roadmapApi.milestones(roadmap), [roadmap, older.full?.as_of])
-  // The read of another roadmap is still on screen until this one's arrives.
-  const milestones = found.data?.roadmap.key === roadmap ? found.data.milestones : null
-  const [unfolded, setUnfolded] = useState(false)
-  const built = useMemo(
-    () => (data ? roadmapGraph(data, { roadmap, milestones, older, unfolded }) : null),
-    [data, roadmap, milestones, older, unfolded],
+  // The graph on screen; its milestones are read again with it.
+  const snapshot = older.full ?? data
+  const found = useAsync(
+    async () => (snapshot ? { ...(await roadmapApi.milestones(roadmap)), snapshot } : null),
+    [roadmap, snapshot],
   )
+  // The read of another roadmap is still on screen until this one's arrives.
+  const held = found.data?.roadmap.key === roadmap ? found.data : null
+  const milestones = held?.milestones ?? null
+  const current = held?.snapshot === snapshot
+  const [unfolded, setUnfolded] = useState(false)
+  const built = useMemo(() => {
+    if (!data) return null
+    // Dates read for an earlier graph fold nothing: the names stay, the dates wait.
+    const dated = current ? milestones : (milestones?.map((m) => ({ ...m, date: null })) ?? null)
+    return roadmapGraph(data, { roadmap, milestones: dated, older, unfolded })
+  }, [data, roadmap, milestones, current, older, unfolded])
   if (!data || !built) {
     return (
       <div className="space-y-2" aria-busy={loading}>
         <TimeWindow value={chosen} onChange={choose} />
-        {loading ? (
+        {loading && !retrying ? (
           <Skeleton className="h-[520px] w-full" />
         ) : (
-          <p className="text-sm text-destructive" role="alert">Could not load the roadmap zoom. {error}</p>
+          <ReadError retrying={retrying} onRetry={retry}>Could not load the roadmap zoom. {error}</ReadError>
         )}
       </div>
     )
@@ -43,7 +52,7 @@ export function RoadmapZoomView({ roadmap }: { roadmap: string }) {
   return (
     <div className="space-y-2" aria-busy={loading}>
       <TimeWindow value={chosen} onChange={choose} shown={data.window} />
-      {error && <p className="text-sm text-destructive" role="alert">Could not load that time window. {error}</p>}
+      {error && <ReadError retrying={retrying} onRetry={retry}>Could not load that time window. {error}</ReadError>}
       {olderError && <p className="text-sm text-destructive" role="alert">Could not load the older work. {olderError}</p>}
       {found.error && <p className="text-sm text-destructive" role="alert">Could not load the milestones. {found.error}</p>}
       {milestones && milestones.length > 0 && (
