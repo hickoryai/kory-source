@@ -13,6 +13,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextvars import ContextVar
 from typing import Any, TypeVar
 
 from mira.registry.db import DecisionSearchTimeout
@@ -21,14 +22,18 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
-# A server opens at most this many more connections for side reads. All its searches share
-# them. One search has up to three at once, and the service admits three of each kind at a
-# time (``mcp._SEARCH_CONCURRENCY``), so a read that finds no free thread runs on its own
-# search.
+# A server opens at most twice this many more connections for side reads: these are for
+# searches such as the one beside a save, and as many are for ``get_live_decisions``. One
+# search has up to three at once, and the service admits three of each kind at a time
+# (``mcp._SEARCH_CONCURRENCY``), so a read that finds no free thread runs on its own search.
 _THREADS = 4
 _pool = ThreadPoolExecutor(max_workers=_THREADS, thread_name_prefix="search-side")
 # Held from handing over a read until it ends or is cancelled, so reads do not queue.
 _free = threading.Semaphore(_THREADS)
+_grouped_pool = ThreadPoolExecutor(max_workers=_THREADS, thread_name_prefix="grouped-side")
+_grouped_free = threading.Semaphore(_THREADS)
+# Set for a ``get_live_decisions`` search, in the context its thread runs in.
+GROUPED: ContextVar[bool] = ContextVar("grouped_search", default=False)
 
 
 class SideReads:
@@ -68,7 +73,7 @@ class SideReads:
         db = self.db
         if self._refused or not db.postgres or not db._snapshot:
             return lambda: read(db)
-        free = _free
+        free = _grouped_free if GROUPED.get() else _free
         if not free.acquire(blocking=False):
             return lambda: read(db)
         try:
@@ -111,4 +116,4 @@ class SideReads:
             with beside() as other:
                 return read(other)
 
-        return _pool.submit(aside)
+        return (_grouped_pool if GROUPED.get() else _pool).submit(aside)

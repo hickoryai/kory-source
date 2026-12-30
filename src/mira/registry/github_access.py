@@ -115,7 +115,12 @@ class WriteAccess:
         self.clock = clock
         self._answers: dict[_Key, _Answer] = {}
         self._failed: dict[_Key, float] = {}
+        # Renewals that failed while the answer was still fresh. They only pause the next
+        # renewal: they never let the answer serve once it is too old.
+        self._renew_failed: dict[_Key, float] = {}
         self._running: dict[_Key, asyncio.Task[_Answer | None]] = {}
+        # The lookups in ``_running`` that began as such a renewal.
+        self._early: set[asyncio.Task[_Answer | None]] = set()
         self._replaced: dict[tuple[str, str], int] = {}
         # Per repository: ends with the lookup that checks a late mismatch for everyone.
         self._confirming: dict[tuple[str, str], asyncio.Event] = {}
@@ -144,12 +149,16 @@ class WriteAccess:
                 refused.append((key, answer))
         ask.reverse()  # asked from the end
         pending: dict[asyncio.Task[_Answer | None], _Key] = {}
+        early: set[asyncio.Task[_Answer | None]] = set()  # renewals this caller waits for
         loop = asyncio.get_running_loop()
         deadline = loop.time() + (NEEDED_SECONDS if needed else PATIENCE_SECONDS)
         while ask or pending:
             while ask and len(pending) < MAX_LOOKUPS and loop.time() < deadline:
                 key = ask.pop()
-                pending[self._start(key)] = key
+                task = self._start(key)
+                pending[task] = key
+                if task in self._early:
+                    early.add(task)
             if not pending:
                 return _Found(unchecked=True)
             # ``wait`` leaves lookups running for others when this caller goes away.
@@ -162,12 +171,19 @@ class WriteAccess:
                 return _Found(unchecked=True)
             for task in done:
                 key, answer = pending.pop(task), task.result()
-                if answer is None or self._overtaken(key, answer):
+                if answer is None and task in early:
+                    ask.append(key)  # that renewal failed, so this caller asks itself
+                elif answer is None or self._overtaken(key, answer):
                     unchecked = True
                 elif answer.write:
                     return _Found(key, answer)
                 else:
                     refused.append((key, answer))
+        # Another call may have renewed a no into a yes while this one waited.
+        for key, _ in refused:
+            known, answer = self._remembered(key)
+            if known and answer is not None and answer.write:
+                return _Found(key, answer)
         # Another call may have seen a repository replaced while this one waited.
         return _Found(unchecked=unchecked or any(self._overtaken(*no) for no in refused))
 
@@ -175,16 +191,30 @@ class WriteAccess:
         """Ask again, without a wait, for the answers that will soon be too old to use.
 
         An answer nobody has asked for yet is not looked up. Beside a yes, a no from
-        another repository decides nothing, so only the yes is renewed.
+        another repository decides nothing, so only the yes is renewed. Call it after
+        ``check``, whose lookups come first: with those still running, one call has at
+        most ``MAX_LOOKUPS``. The oldest answers go first.
         """
+        keys = list(keys)
         kept = [(key, answer) for key in keys if (answer := self._answers.get(key))]
         decisive = [(key, answer) for key, answer in kept if answer.write] or kept
         now = self.clock()
-        for key, answer in decisive[:MAX_LOOKUPS]:
-            failed = self._failed.get(key)
-            paused = failed is not None and now - failed < RETRY_SECONDS
-            if now - answer.checked_at >= RENEW_SECONDS and not paused:
-                self._start(key, renew=True)
+        due = [
+            (answer.checked_at, key)
+            for key, answer in decisive
+            if now - answer.checked_at >= RENEW_SECONDS
+            and key not in self._running
+            and not self._paused(key, now)
+        ]
+        due.sort(key=lambda item: item[0])
+        room = MAX_LOOKUPS - sum(key in self._running for key in keys)
+        for checked_at, key in due[: max(0, room)]:
+            self._start(key, early=now - checked_at < FRESH_SECONDS)
+
+    def _paused(self, key: _Key, now: float) -> bool:
+        """Whether a lookup of ``key`` failed too recently to renew it."""
+        failures = (self._failed.get(key), self._renew_failed.get(key))
+        return any(at is not None and now - at < RETRY_SECONDS for at in failures)
 
     def _remembered(self, key: _Key) -> tuple[bool, _Answer | None]:
         """Whether GitHub need not be asked now, and the answer to use then.
@@ -221,15 +251,20 @@ class WriteAccess:
     def _overtaken(self, key: _Key, answer: _Answer) -> bool:
         return answer.replaced != self._times_replaced(key)
 
-    def _start(self, key: _Key, *, renew: bool = False) -> asyncio.Task[_Answer | None]:
+    def _start(self, key: _Key, *, early: bool = False) -> asyncio.Task[_Answer | None]:
         """The lookup for ``key`` that is running, or a new one."""
         task = self._running.get(key)
         if task is None or task.get_loop() is not asyncio.get_running_loop():
-            task = asyncio.create_task(self._refresh(key, renew=renew))
+            task = asyncio.create_task(self._refresh(key, early=early))
             self._running[key] = task
+            if early:
+                self._early.add(task)
+                task.add_done_callback(self._early.discard)
         return task
 
-    async def _refresh(self, key: _Key, *, renew: bool = False) -> _Answer | None:
+    async def _refresh(self, key: _Key, *, early: bool = False) -> _Answer | None:
+        """Ask GitHub. With ``early`` the remembered answer is still fresh: a failure then
+        gives None and leaves that answer its own ten minutes."""
         # Age counts from the question, so a slow reply is never kept too long.
         started, replaced = self.clock(), self._times_replaced(key)
         asked_again, confirming = False, None
@@ -237,7 +272,7 @@ class WriteAccess:
         try:
             # Another call may have asked while this one was waiting its turn.
             known, remembered = self._remembered(key)
-            if known and not renew:
+            if known and not early:
                 return remembered
             async with limit:
                 while True:
@@ -269,12 +304,16 @@ class WriteAccess:
                 return None  # too old to begin a pause, or a late reply used up the time
             if isinstance(exc, RepositoryMismatch):
                 self._forget(key.repository)
+            if early:
+                _keep(self._renew_failed, key, self.clock())
+                return None
             _keep(self._failed, key, self.clock())
             return self._old(key)
         else:
             answer = _Answer(write, started, replaced)
             _keep(self._answers, key, answer)
             self._failed.pop(key, None)
+            self._renew_failed.pop(key, None)
             return answer
         finally:
             if confirming is not None:
@@ -367,10 +406,11 @@ async def admit(actor: Actor, *, history: bool) -> Actor:
     write_access = _write_access
     login = caller.login.lower()
     keys = [_Key(repository, caller.account_id, login) for repository in repositories]
-    write_access.renew(keys)
     if not (history or caller.required):
+        write_access.renew(keys)
         return actor
     found = await write_access.check(keys, needed=caller.required)
+    write_access.renew(keys)
     # Read again: the policy may have changed or expired during the lookup.
     current = _repositories()
     if found.key is not None and found.key.repository in current:

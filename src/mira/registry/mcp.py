@@ -49,6 +49,7 @@ from mira.registry import (
     roadmap_feed,
     roadmap_tools,
     search_rank,
+    side_reads,
     ticket_tools,
     tool_memory,
     workstations,
@@ -1107,6 +1108,7 @@ async def _bounded_decision_search(
 
     def read() -> _DecisionPage | jev.SearchPool:
         nonlocal token
+        side_reads.GROUPED.set(grouped)  # in this read's own copy of the context
         if picks is None and args.get("query") and args.get("cursor") is None:
             token = jev.key()
         with reg.decision_search_reader(deadline) as reader:

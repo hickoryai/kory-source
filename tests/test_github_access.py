@@ -22,6 +22,7 @@ from mira.registry import access, auth, github_access, workstation_stream
 from mira.registry.access import PolicyError, context_for_actor, parse_policy
 from mira.registry.github_access import (
     FRESH_SECONDS,
+    MAX_LOOKUPS,
     NO_ACCOUNT,
     NO_POLICY,
     RENEW_SECONDS,
@@ -731,6 +732,96 @@ async def test_a_renewal_asks_only_about_an_answer_that_decides(github):
         await admit(actor(), history=False)
         await _renewed(github)
         assert [key.repository[1] for key in github.calls] == [OTHER]
+
+
+@pytest.mark.parametrize("still_runs", [False, True])
+async def test_a_failed_early_renewal_keeps_no_expired_access(github, still_runs):
+    """Access lost while the renewal failed ends at ten minutes, not after its pause."""
+    assert await ask(actor(required=True))
+    github.now += FRESH_SECONDS - 1
+    github.down, github.gate = True, asyncio.Event()
+    assert await ask(actor(required=True))
+    await asyncio.sleep(0)
+    gate, github.gate = github.gate, None
+    if not still_runs:
+        gate.set()
+        await _renewed(github)
+    github.now += 1
+    refused = asyncio.create_task(admit(actor(required=True), history=True))
+    await asyncio.sleep(0)
+    if still_runs:  # the call waits for the renewal, then asks by itself
+        github.only = {REPO: ProviderError("GitHub is down")}
+        gate.set()
+        while len(github.calls) < 2 or github.access._early:
+            await asyncio.sleep(0)
+    github.down, github.write, github.only = False, False, {}
+    with pytest.raises(GitHubAccessRefused, match="does not have the write access"):
+        await refused
+    assert len(github.calls) == 3
+
+
+async def test_an_outage_that_began_with_a_renewal_still_reuses_the_answer(github):
+    assert await ask(actor(required=True))
+    github.down = True
+    github.now += FRESH_SECONDS - 1
+    assert await ask(actor(required=True))
+    await _renewed(github)
+    github.now += 1
+    assert await ask(actor(required=True))
+    assert len(github.calls) == 3
+
+
+async def test_checks_and_renewals_of_one_call_share_the_lookup_limit(github):
+    old = [f"example/old{n}" for n in range(MAX_LOOKUPS)]
+    new = [f"example/new{n}" for n in range(MAX_LOOKUPS)]
+    github.write = False
+    with rp.policy(policy(*old)):
+        assert not await ask(actor())
+    github.now += RENEW_SECONDS
+    github.calls.clear()
+    github.gate = asyncio.Event()
+    with rp.policy(policy(*old, *new)):
+        call = asyncio.create_task(ask(actor()))
+        await asyncio.sleep(0.01)
+        assert {key.repository[1] for key in github.calls} == set(new)
+        github.gate.set()
+        assert not await call
+        github.gate = asyncio.Event()
+        await asyncio.sleep(0)
+        assert len(github.access._running) <= MAX_LOOKUPS
+        github.gate.set()
+        await _renewed(github)
+
+
+async def test_the_oldest_due_answers_are_renewed_first(github):
+    names = [f"example/repo{n}" for n in range(MAX_LOOKUPS + 1)]
+    github.write = False
+    with rp.policy(policy(*names)):
+        assert not await ask(actor())
+        github.now += RENEW_SECONDS
+        github.calls.clear()
+        for expected in (MAX_LOOKUPS, MAX_LOOKUPS + 1, MAX_LOOKUPS + 1):
+            await admit(actor(), history=False)
+            await _renewed(github)
+            assert len(github.calls) == expected
+        assert {key.repository[1] for key in github.calls} == set(names)
+
+
+async def test_a_yes_renewed_while_a_call_waits_admits_it(github):
+    github.write = False
+    with rp.policy(policy(REPO)):
+        assert not await ask(actor())
+    github.now += RENEW_SECONDS
+    slow = asyncio.Event()
+    github.only = {REPO: True, OTHER: slow}
+    with rp.policy(policy(REPO, OTHER)):
+        call = asyncio.create_task(ask(actor(required=True)))
+        await asyncio.sleep(0)
+        await admit(actor("caller-2"), history=False)
+        while github.access._early:
+            await asyncio.sleep(0)
+        slow.set()
+        assert await call
 
 
 async def test_simultaneous_calls_share_one_lookup_and_survive_a_cancelled_one(github):
