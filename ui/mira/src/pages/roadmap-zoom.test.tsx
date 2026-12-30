@@ -146,13 +146,15 @@ describe("older work in the zoom graphs", () => {
     const roadmaps = [...DATA.roadmaps, { ...DATA.roadmaps[0]!, key: "other", initiatives: [], items: [] }]
     const { graph } = build({ older: { full: FULL, opened: new Set(["m:lib/queue"]) } }, { ...DATA, roadmaps })
     expect(graph.nodes.get("i:lending")!.leftOut).toBe(0)
-    expect(graph.nodes.get("r")!.leftOut).toBe(0)
+    // The folded company still hides its three.
+    expect(graph.nodes.get("r")!.leftOut).toBe(3)
     const more = { ...FULL, tickets: [...FULL.tickets, done("LB-10", { items: ["lib/later"] }), done("LB-11", { items: ["lib/later"] })] }
     const company = build({ older: { full: more, opened: new Set(["m:lib/queue"]) } }, {
       ...DATA,
       roadmaps: [{ ...roadmaps[0]!, initiatives: roadmaps[0]!.initiatives.map((i) => (i.key === "lending" ? { ...i, left_out: 4 } : i)) }, roadmaps[1]!],
     })
-    expect(company.graph.nodes.get("r")!.leftOut).toBe(2)
+    expect(company.graph.nodes.get("i:lending")!.leftOut).toBe(2)
+    expect(company.graph.nodes.get("r")!.leftOut).toBe(3)
   })
 
   it("does not count a shared ticket that another company already shows", () => {
@@ -201,10 +203,38 @@ describe("older work in the zoom graphs", () => {
     // Opening the whole company boxes LB-21; LB-20's box takes nothing off another ticket's count.
     const [chosen] = data.roadmaps
     const earlier = { ...data, roadmaps: [{ ...chosen!, items: [item("cards", "desk", { left_out: 1 }), chosen!.items[1]!] }] }
-    const full = { ...FULL, tickets: [...data.tickets, done("LB-20", { items: ["lib/cards"] }), done("LB-21", { items: ["lib/queue"] })] }
-    const opened = build({ older: { full, opened: new Set(["i:lending"]) } }, earlier).graph
+    const full = {
+      ...FULL,
+      tickets: [...data.tickets, done("LB-20", { items: ["lib/cards"] }), done("LB-21", { items: ["lib/queue"] }), done("LB-24", { items: ["lib/cards"] })],
+    }
+    const opened = build({ older: { full, opened: new Set(["m:lib/queue"]) } }, earlier).graph
     expect(opened.nodes.get("m:lib/cards")!.leftOut).toBe(1)
     expect(opened.nodes.get("m:lib/queue")!.leftOut).toBe(0)
+  })
+
+  it("moves the older-work control with a ticket that changed item between the reads", () => {
+    const [chosen] = DATA.roadmaps
+    const data: PlanGraph = {
+      ...DATA,
+      tickets: [],
+      roadmaps: [{ ...chosen!, initiatives: [{ key: "a", name: "Lending", left_out: 1 }], items: [item("one", "a", { left_out: 1 }), item("two", "a")] }],
+      left_out: { total: 1, no_epic: 1, no_job: 1, no_item: 0 },
+    }
+    const full = { ...FULL, tickets: [done("LB-8", { items: ["lib/two"] })] }
+    const counts = (opened: string) => {
+      const { graph } = build({ older: { full, opened: new Set([opened]) } }, data)
+      return ["m:lib/one", "m:lib/two", "i:a", "r"].map((id) => graph.nodes.get(id)!.leftOut)
+    }
+    expect(counts("m:lib/one")).toEqual([0, 1, 1, 1])
+    expect(counts("m:lib/two")).toEqual([0, 0, 0, 0])
+  })
+
+  it("counts a folded company in the total of several roadmaps", () => {
+    const roadmaps = [...DATA.roadmaps, { ...DATA.roadmaps[0]!, key: "other", initiatives: [], items: [] }]
+    const data = { ...DATA, roadmaps: [{ ...roadmaps[0]!, initiatives: [{ key: "signs", name: "New signs", left_out: 1 }], items: [item("paint", "signs", { ...shipped, left_out: 1 })] }, roadmaps[1]!] }
+    const { graph, folded } = build({}, data)
+    expect(folded).toHaveLength(1)
+    expect(graph.nodes.get("r")!.leftOut).toBe(1)
   })
 
   it("keeps the count of an unopened job under Other Jobs", () => {
