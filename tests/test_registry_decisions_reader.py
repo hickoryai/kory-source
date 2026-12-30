@@ -305,6 +305,42 @@ def test_anchor_pages_keep_their_order_when_two_paths_became_one(reg):
     assert _records(read(1)) == _records(read(200))
 
 
+@pytest.mark.parametrize("change", ["added", "removed"])
+def test_a_read_that_overlaps_by_one_record_finds_the_page_edge_again(anchored, change):
+    """The dashboard relies on this: a change moves records, and never reorders the rest."""
+
+    def read(limit, offset):
+        url = f"/api/registry/anchors?limit={limit}&offset={offset}"
+        return _records(_client().get(url).json())
+
+    before = read(200, 0)
+    first = read(10, 0)
+    if change == "added":
+        fields = {
+            "kind": "decision",
+            "title": "An early choice",
+            "plain_title": "An early choice",
+            "plain_summary": "A summary",
+            "repo": REPO,
+            "branch": "main",
+            "session": "session-early",
+            "anchors": [{"path": "a/first.py"}],
+        }
+        asyncio.run(anchored.put_object(fields, AGENT))
+        edge = 10
+    else:
+        repo, path, name, record = *first[0][1:4], dict(first[0][4])["id"]
+        anchored.db.execute(
+            "DELETE FROM registry_anchors "
+            "WHERE repo = ? AND path = ? AND qualified_name = ? AND object_id = ?",
+            (repo, path, name, record),
+        )
+        edge = 8
+    # By position alone the second page repeats or skips a record.
+    assert read(10, 10) != before[10:20]
+    assert read(11, edge) == before[9:20]
+
+
 def test_an_anchor_page_reads_only_the_records_it_shows(anchored, monkeypatch):
     """The whole list once held the server for 43 s. A page's work must not grow with it."""
     from mira.registry import wording
