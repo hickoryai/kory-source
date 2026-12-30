@@ -62,11 +62,10 @@ function containsPage(seen: Name[], rows: Name[], start: number): boolean {
 /** A contiguous stretch of surviving rows that spans the displayed page in order. */
 function survivingPage(seen: Name[], rows: Name[], edge: number): Name[] {
   let index = seen.length - 1
-  for (let at = edge; at >= 0; at--) {
-    while (index >= 0 && seen[index].key !== rows[at].key) index--
-    if (index < 0) break
+  for (let at = edge; at >= 0 && index >= 0; at--) {
     // A pair of lookalikes can have the same offsets in both reads. Require most of the displayed page.
-    if (index === 0 && edge - at + 1 > seen.length / 2) return rows.slice(at, edge + 1)
+    if (seen[0].key === rows[at].key && edge - at + 1 > seen.length / 2) return rows.slice(at, edge + 1)
+    while (index >= 0 && seen[index].key !== rows[at].key) index--
     index--
   }
   return []
@@ -105,17 +104,24 @@ function locate(seen: Name[], rows: Name[], expected: number): Match | null {
   if (!first || first.sure) return first
 
   // The whole displayed page can disambiguate an isolated lookalike. A partial run can still hide a new row.
-  const continuation = new Map(seen.slice(first.index + 1).map((name, index) => [name.key, index]))
+  const continuation = new Map<string, { first: number; last: number }>()
+  for (let index = first.index + 1; index < seen.length; index++) {
+    const key = seen[index].key
+    const previous = continuation.get(key)
+    continuation.set(key, { first: previous?.first ?? index, last: index })
+  }
   let continuesAcrossGap = false
-  let previous: number | undefined
+  let earliest = Infinity
   for (let at = to + 1; at + seen.length <= rows.length; at++) {
     if (containsPage(seen, rows, at)) {
       if (continuesAcrossGap) return { ...first, beforeGap: true }
       return { index: seen.length - 1, at: at + seen.length - 1, sure: true, tied: false }
     }
-    const index = continuation.get(rows[at].key)
-    if (index !== undefined && previous !== undefined && index > previous) continuesAcrossGap = true
-    previous = index
+    const indexes = continuation.get(rows[at].key)
+    if (indexes) {
+      if (indexes.last > earliest) continuesAcrossGap = true
+      earliest = Math.min(earliest, indexes.first)
+    }
   }
   return first
 }

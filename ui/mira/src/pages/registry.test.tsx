@@ -623,11 +623,16 @@ it("Next keeps the earlier boundary when an adjacent probe only finds two lookal
   expect(shown()[0]).toBe(1000)
 })
 
-it("Next uses the edge two reads confirm after a displayed row is deleted", async () => {
+it.each([
+  { end: 50, removed: 1, repeated: false },
+  { end: 50, removed: 1, repeated: true },
+  { end: 49, removed: 49, repeated: true },
+])("Next uses the edge two reads confirm after $removed displayed rows are deleted (repeated key: $repeated)", async ({ end, removed, repeated }) => {
   const list = range(0, 500).map(indexed)
+  if (repeated) list[end] = indexed(0)
   const anchors = serve(list)
   await openAt(0, 500)
-  list.splice(50, 1)
+  list.splice(end - removed + 1, removed)
   list.unshift(indexed(0), ...range(1000, 1199).map(indexed))
   list.splice(500)
   anchors.mockClear()
@@ -644,6 +649,17 @@ it("Next skips isolated lookalikes before the intact page", async () => {
   list.splice(104, 0, indexed(1002))
   await turn("Next")
   expect(shown()[0]).toBe(1002)
+})
+
+it.each([2, 1])("Next keeps the first inserted row when two survivors precede a complete duplicate (second key: %i)", async (second) => {
+  const page = [0, 1, second, ...range(3, 100)]
+  const list = [...page, ...page, ...range(200, 400)].map(indexed)
+  serve(list)
+  await openAt(0, 400)
+  list.splice(1, 99, ...[1000, 1, 1001, second].map(indexed))
+  list.push(...range(2000, 2095).map(indexed))
+  await turn("Next")
+  expect(shown()[0]).toBe(1000)
 })
 
 it.each([
