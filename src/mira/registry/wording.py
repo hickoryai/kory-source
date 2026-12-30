@@ -36,12 +36,14 @@ import logging
 import re
 import threading
 import time
+import unicodedata
 import weakref
 from array import array
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from heapq import merge
 from typing import Any, NamedTuple
 
 from mira.registry import tables as _tables
@@ -203,7 +205,6 @@ _UNSPACED_CHAR = re.compile(
     r"[\u0e00-\u0eff\u1000-\u11ff\u1780-\u17ff\u3001-\ua4cf\uac00-\ud7ff\uf900-\ufaff"
     r"\uff66-\uffdc\U0001aff0-\U0001b2ff\U00020000-\U0003ffff]"
 )
-_SENTENCE_END = frozenset(".!?。！？．｡…")
 # An apostrophe that may stand for left-out letters: '90s, rock 'n' roll.
 _SHORTENED = re.compile(r"(?:\d\ds?|n|em|til|tis|twas)\b", re.I)
 # A block quote runs to the next blank line: Markdown also quotes the lines after a
@@ -243,9 +244,12 @@ def _quote_marks(text: str, blocks: Spans) -> list[_Mark]:
         while run < len(text) and not _is_word(text[run]) and not text[run].isspace():
             run += 1
         unspaced = bool(_UNSPACED_CHAR.match(before) or _UNSPACED_CHAR.match(after))
+        before_category = unicodedata.category(before) if before else ""
+        # Combining marks can end a word. Closing and other punctuation can also
+        # precede a closer, including sentence marks such as Myanmar ။ and Khmer ។.
         unspaced_close = _is_word(after) and (
-            (unspaced and _is_word(before))
-            or (before in _SENTENCE_END and bool(_UNSPACED_CHAR.match(after)))
+            (unspaced and (_is_word(before) or before_category.startswith("M")))
+            or (before_category in ("Pe", "Pf", "Po") and bool(_UNSPACED_CHAR.match(after)))
         )
         role = _role(char, before, after, unspaced, _is_word(text[run : run + 1]))
         short = char in "'‘’" and bool(_SHORTENED.match(text, at + 1))
@@ -385,28 +389,28 @@ def _sure_loose_close(mark: _Mark) -> bool:
     return _may_close(mark) and not mark.apart and not (mark.role == "open" and mark.leads)
 
 
-def _right_curly_reach(left: list[_Mark], loose: list[_Mark], marks: list[_Mark]) -> Spans:
+def _right_curly_reach(left: list[_Mark], plain_loose: list[_Mark], marks: list[_Mark]) -> Spans:
     """What the right curly marks in ``left`` may open. People also open a passage with them.
 
     A loose closer normally ends the passage. If it could be a possessive or there
     is no loose closer, a mark borrowed from another pair may end the passage.
     """
-    opening = []
+    opening = [m for m in left if m.role in ("close", "short") and (m.leads or m.stuck)]
+    if not opening:
+        return []
+    openers = set(opening)
+    loose = list(merge(left, plain_loose, key=lambda mark: mark.start)) if plain_loose else left
     may_borrow = []
     # Pair loose marks in order before deciding if an attached double mark can open.
     pending = False
-    for mark in left:
-        opens = mark.role in ("close", "short") and (mark.leads or mark.stuck)
-        if opens:
-            opening.append(mark)
-            if mark.leads or not pending:
-                may_borrow.append(mark)
+    for mark in loose:
+        opens = mark in openers
+        if opens and (mark.leads or not pending):
+            may_borrow.append(mark)
         if pending and _sure_loose_close(mark):
             pending = False
         elif opens:
             pending = True
-    if not opening:
-        return []
     last = max((m.start for m in loose if _sure_loose_close(m)), default=-1)
     borrowed_end = [m for m in may_borrow if m.start >= last and not m.apart]
     return _whole_reach(opening, loose) + _whole_reach(borrowed_end, marks)
@@ -441,9 +445,10 @@ def hide_quoted(text: str) -> str:
             loose = plain
         else:
             spans += plain_pairs.spans
-            spans += _right_curly_reach(plain_pairs.left, plain_pairs.left, plain)
+            spans += _right_curly_reach(plain_pairs.left, [], plain)
             # An "either" mark may close an escaped passage, not open the plain one it is in.
-            loose = plain_pairs.left + [m for m in plain if m.role == "either"]
+            unpaired = set(plain_pairs.left)
+            loose = [m for m in plain if m.role == "either" or m in unpaired]
         if escaped_pairs is None:
             spans += _whole_reach(filter(_may_open, escaped), escaped + plain)
             continue
@@ -457,7 +462,7 @@ def hide_quoted(text: str) -> str:
         # or one that no escaped mark closes.
         left = escaped_pairs.left
         spans += _whole_reach([m for m in left if not m.apart], plain)
-        spans += _right_curly_reach(left, left + loose, escaped + plain)
+        spans += _right_curly_reach(left, loose, escaped + plain)
         # What looks like a possessive may open one, if the plain mark is not one too.
         spans += _whole_reach([m for m in left if m.apart], [m for m in loose if not m.apart])
     return _mask(text, _merged(spans))

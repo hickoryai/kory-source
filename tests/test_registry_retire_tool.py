@@ -441,6 +441,14 @@ ONE = f"They said {HIDDEN} today"
             f"Use {HIDDEN} today",
         ),
         (
+            "Use \\\u201ddawn\u201d and said\\\u201d private \\\u201cnow\\\u201d today",
+            f"Use {HIDDEN} today",
+        ),
+        (
+            "Use \\\u201ddawn\u201d and \\\u201cnow\\\u201d today",
+            f"Use {HIDDEN} and {HIDDEN} today",
+        ),
+        (
             "Use \\\u201ddawn\\\u201d and \\\u201cnow\\\u201d today",
             f"Use {HIDDEN} and {HIDDEN} today",
         ),
@@ -451,6 +459,10 @@ ONE = f"They said {HIDDEN} today"
         ("Use \\\u201cdawn\\\u201c today", f"Use {HIDDEN} today"),
         ("他说\u201c私事\u201c今天", f"他说{HIDDEN}今天"),
         ("他说\u201c私事。\u201c今天", f"他说{HIDDEN}今天"),
+        ("သူက\u201cအကြောင်း။\u201cဒီနေ့", f"သူက{HIDDEN}ဒီနေ့"),
+        ("သူက\u201cအကြောင်း\u201cဒီနေ့", f"သူက{HIDDEN}ဒီနေ့"),
+        ("គាត់ថា\\\u201cរឿងសម្ងាត់។\\\u201cថ្ងៃនេះ", f"គាត់ថា{HIDDEN}ថ្ងៃនេះ"),
+        ("他说\u201c（私事）\u201c今天", f"他说{HIDDEN}今天"),
         ("他说\\\u201c私事！\\\u201c今天", f"他说{HIDDEN}今天"),
         ("他说\u2018私事？\u2018今天", f"他说{HIDDEN}今天"),
         ("他说\\\u201c私事\\\u201c今天", f"他说{HIDDEN}今天"),
@@ -534,6 +546,7 @@ def lines_run(reason: str) -> int:
         "'a s' ",
         "\" ' ",
         "\\\u2019a\\\u2019 \u2019as\u2019 \u201990s ",
+        "\\\u201ddawn\u201d and said\\\u201d private \\\u201cnow\\\u201d ",
         "> 'as' '90s 6\" \\\\\\\"b\\\" \n\n",
     ],
 )
