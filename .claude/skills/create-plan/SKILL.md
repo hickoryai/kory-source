@@ -17,6 +17,10 @@ decision that changes behavior with `put_decision`, naming the current session
 and branch. Give it a clear `plain_title` and `plain_summary`, its `repo`, and
 the `anchors` and `concepts` it governs.
 
+Pass its `scope` too. Work it out yourself and never ask for it. How a product
+works is `repo` or `org`, never `personal`. A person's own preference is
+`personal`. When you are unsure, use `personal`.
+
 Recording is best effort. On a failed write, say so in one line, keep the
 decision text in the chat reply, never in a PR body, and go on without retry
 loops or an approval question. A failed lookup also never blocks planning or
@@ -28,6 +32,12 @@ Decisions fail open. They warn about a problem and never slow the work:
   own ticket, plan or code, record the change and go on.
 - When no decision covers a point, choose, record the choice with `put_decision`,
   name it in the plan and go on.
+- A shared decision by another author, in an area this person did not build, holds
+  for this person too. Change your text first. Only when no correction keeps what the
+  person asked for, ask them: name the decision, its author and what changes. Only the person's own answer confirms it.
+  Then record the change with `put_decision`, follow its reply and check the text
+  again. With no answer, leave the change out and say that nothing was saved. This
+  never holds a push or a pull request.
 - Ask the owner only as a last resort: you find no way to resolve a real conflict,
   or an addition that could make the result miss what the owner wants. Quote both
   sides, say which corrections you tried, and keep working on everything else.

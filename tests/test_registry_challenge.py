@@ -117,6 +117,7 @@ def save(client, person: str = SAM, title: str = CHANGE, **fields):
         "repo": REPO,
         "session": "now",
         "branch": "b2",
+        "scope": "repo",
         "anchors": [{"path": AREA}],
         **fields,
     }
@@ -759,8 +760,20 @@ def login(reg, person: str, name: str) -> None:
 
 
 @pytest.mark.parametrize("fallback", [False, True], ids=["explicit", "fallback"])
-@pytest.mark.parametrize("history_state", ["no-dashboard", "ineligible", "eligible"])
-def test_identity_reads_require_eligible_history(reg, history, mocker, fallback, history_state):
+@pytest.mark.parametrize(
+    "history_state, repo",
+    [
+        ("no-dashboard", REPO),
+        ("ineligible", "bakery"),
+        ("ineligible", "example/"),
+        ("ineligible", "/bakery"),
+        ("ineligible", "example/subgroup/bakery"),
+        ("eligible", REPO),
+    ],
+)
+def test_identity_reads_require_eligible_history(
+    reg, history, mocker, fallback, history_state, repo
+):
     person = Actor("human", ALEX)
     fields = {
         "title": RULES["outage"],
@@ -776,10 +789,7 @@ def test_identity_reads_require_eligible_history(reg, history, mocker, fallback,
             access=context_for_actor(person),
         )
     )["object"]["id"]
-    repo = REPO
     if history_state == "ineligible":
-        # A legacy path can name a repository without an owner.
-        repo = "bakery"
         reg.db.execute("UPDATE registry_anchors SET repo = ? WHERE object_id = ?", (repo, old))
     login(reg, SAM, "sam-dev")
     history("Sam-Dev", 1)
@@ -811,6 +821,18 @@ def test_identity_reads_require_eligible_history(reg, history, mocker, fallback,
         sum("FROM pull_requests" in call.args[1] for call in dashboard_queries.call_args_list)
         == expected
     )
+
+
+def test_gitlab_paths_do_not_use_the_github_history_budget(mocker):
+    history = mocker.Mock()
+    paths = [(REPO, f"files/{index}.py", "gitlab") for index in range(25)]
+    assert area_authors._history_paths(paths, history) == (None, {})
+    history.assert_not_called()
+    assert area_authors._history_paths([*paths, (REPO, AREA, "github")], history) == (
+        history.return_value,
+        {REPO: [AREA]},
+    )
+    history.assert_called_once_with()
 
 
 @pytest.mark.parametrize(("mine", "challenged"), [(1, True), (2, False)])
@@ -904,10 +926,10 @@ def test_owner_lists_replace_and_never_empty(reg, client):
     assert not dw._tool(client, token, "set_area_owners", args).get("isError")
     for bad in ([], [{"path": "", "person": SAM}], [{"path": AREA}], "no"):
         assert dw._tool(client, token, "set_area_owners", {**args, "owners": bad})["isError"]
-    assert area_authors.listed(reg.db, [(REPO, AREA)]) == {SAM}
+    assert area_authors.listed(reg.db, [(REPO, AREA, "github")]) == {SAM}
     changed = {**args, "owners": [{"path": AREA, "person": KIM}]}
     assert not dw._tool(client, token, "set_area_owners", changed).get("isError")
-    assert area_authors.listed(reg.db, [(REPO, AREA)]) == {KIM}
+    assert area_authors.listed(reg.db, [(REPO, AREA, "github")]) == {KIM}
     assert dw._tool(client, dw._token(SAM), "set_area_owners", args)["isError"]
 
 
@@ -946,7 +968,7 @@ def test_an_unconfirmed_question_never_lets_the_save_through(reg, client, rules,
     monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 1.0)
     monkeypatch.setattr(save_budget, "COMMIT_SECONDS", 0.1)
     args = {"title": CHANGE, "body": CHANGE, "repo": REPO, "session": "now", "branch": "b2"}
-    args["anchors"] = [{"path": AREA}]
+    args |= {"scope": "repo", "anchors": [{"path": AREA}]}
     refused = call(client, SAM, "put_decision", args, ok=False)
     assert "Nothing was saved" in refused and CHANGE not in titles(reg)
     monkeypatch.undo()
@@ -985,7 +1007,7 @@ def test_the_lookup_is_part_of_the_saves_own_limit(client, rules, monkeypatch):
     monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 0.6)
     monkeypatch.setattr(area_authors, "find", lambda *_: time.sleep(1))
     token = dw._token(SAM, sub=f"session-of-{SAM}")
-    args = {"title": CHANGE, "repo": REPO, "session": "now", "branch": "b"}
+    args = {"title": CHANGE, "repo": REPO, "session": "now", "branch": "b", "scope": "repo"}
     started = time.monotonic()
     result = dw._tool(client, token, "put_decision", args)
     assert result["isError"] and "Nothing was saved" in result["content"][0]["text"]

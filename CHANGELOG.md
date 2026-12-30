@@ -8,6 +8,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Plans and tickets are compared with other authors' decisions too.**
+  `check_text_decisions` adds up to 8 shared decisions in areas that the person did not
+  build. The finding names the author, and only the person's own answer confirms the
+  change. A search that takes over 2 seconds holds nothing. See
+  `docs/decision-challenges.md`.
+- **The shared rules, skills and hook cover a decision's scope and another author's area.**
+  The hook refuses a question that asks for a scope, and tells the agent that only the
+  person's own answer confirms a change to another author's decision. A held decision
+  counts as saved only once it is stored. See
+  `docs/shared-tooling.md`.
 - **A zoomable Work view.** A Zoom switch on the Work page, kept in the address as
   `show=zoom`, shows every ticket as a box under In Progress, In Review, Not Started,
   Done and No Place Yet. The list stays the default. Zooming out past the top opens
@@ -330,6 +340,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **A decision saved without a scope is Personal.** `put_decision` stored it for the whole
+  repository before. Agents work out the scope and pass `repo` or `org` for how a product
+  works. A token that names no person saves as before. See `docs/decision-scope.md`.
 - **The light theme's attention color reads as amber.** One dark brown drew dots, outlines, icons
   and text. Fills are now a bright amber, thin lines and icons a middle step, and small text the
   darkest step. Dark mode is unchanged.
@@ -354,10 +367,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   settles the case, even when it does not name that case. The exact quote stays required,
   and a ruling on another choice is still refused. A refusal now names the part that stays
   open. A finding whose only reason is that no decision exists is a Warning, not a
-  Blocker. A change that goes against a ruling still blocks.
+  Blocker. With decision checks on, a contradiction blocks if screening finds it real and
+  large or if nobody screened it. A screened small contradiction remains a note.
 - **With the decision checks switched off, they hold up no asked-for work.** Filing a ticket, offering
   `Create EPIC` and reporting a plan need no check. Of the shared hooks only the guard on the
-  installed files refuses, as before; the others leave a note in `notes.jsonl`. The `Not checked` question, the `Plan check:` line and
+  installed files refuses, as before, and the one that stops a question for a decision's scope; the
+  others leave a note in `notes.jsonl`. The `Not checked` question, the `Plan check:` line and
   the refusals that could follow the owner's pick are off. With the checks on, which is the default, only
   a conflict that a check found holds a text. `check_text_decisions` is an
   optional report on at most the 24 closest decisions, and says how many it left out.

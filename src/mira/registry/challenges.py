@@ -269,7 +269,8 @@ def _payload(
         "batches": text_checks._batches(statements, text_checks._batch_bytes(parts)),
         "same": same,
         "decisions": {
-            row["id"]: [_author(row, area.owners[row["id"]]), ""] for row in area.decisions
+            row["id"]: [area_authors.shown_author(row, area.owners[row["id"]]), ""]
+            for row in area.decisions
         },
         "owners": {i: sorted(owners) for i, owners in area.owners.items()},
         "revisions": {row["id"]: comparison_revision(row) for row in area.decisions},
@@ -279,11 +280,6 @@ def _payload(
         "evidence": _proof(reg, fields, evidence, access),
         "key": key,
     }
-
-
-def _author(row: dict, owners: frozenset[str]) -> str:
-    """The name to show: an email address before an account id."""
-    return min(owners, key=lambda who: ("@" not in who, who), default=row["author"])
 
 
 def _proof(

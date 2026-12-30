@@ -116,6 +116,27 @@ def reconnect(url: str, conn: Any | None, *, connect_timeout: int | None = None)
         )
 
 
+def shut_down_after(conn: Any, seconds: float) -> Callable[[], None]:
+    """End any call on ``conn`` that still waits for the server after ``seconds``.
+
+    A server's own statement limit does not end the wait for an answer that never comes.
+    Returns how to call it off. The connection is of no more use once it was shut down.
+    """
+    sock = pin_socket(conn)
+    if sock is None:
+        return lambda: None
+    timer = threading.Timer(max(0.0, seconds), _shut_down, (sock,))
+    timer.daemon = True
+    timer.start()
+
+    def call_off() -> None:
+        timer.cancel()
+        timer.join()
+        sock.close()
+
+    return call_off
+
+
 def is_lost_connection(exc: BaseException) -> bool:
     """True when ``exc`` means the server connection is gone and a reconnect may help.
 

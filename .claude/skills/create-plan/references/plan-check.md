@@ -20,9 +20,11 @@ ticket text the same way.
    decision compared (`checked` equals a `total` above zero), `chain_trusted=true`, a
    `scope` that ran, no finding and no further page. `not_run` is unchecked,
    never a pass.
-4. On a finding, correct the text and check it again. The last resort in the skill,
-   a real conflict that no correction resolves, is the only reason to ask. That
-   question does not offer `Create EPIC`.
+4. On a finding, correct the text and check it again, also when it has `other_author`
+   set. The last resort in the skill, a real conflict that no correction resolves, is
+   the only reason to ask. That question does not offer `Create EPIC`. If
+   `area.status` in the result is `not_run`, other authors' decisions were not all
+   compared. Say so in one line and go on.
 5. If the check is missing, cannot run or is not finished, go on. Do not wait and
    do not ask. Say in one line what was not checked, finish the check when it can
    run, and correct the plan or ticket if it finds something.
@@ -87,9 +89,12 @@ Call `check_text_decisions` with `kind: "ticket"`, `ticket` set to the ticket it
 to, and the title, a blank line and the body as `text`. The hook refuses
 the filing script of the `work-ticket` skill, `linear issue create`, and a create mutation
 through `linear api`, only while that check has a finding on that exact text. Then correct
-the text and check it again. A check that is missing, unfinished or failed does not hold the
-ticket: file it, finish the check afterwards, and correct the ticket if it finds something.
-Write the title and body files first, in a separate command.
+the text and check it again. When the finding has `other_author` set and no correction
+keeps what the person asked for, ask them. Only their own answer confirms the change.
+A missing, unfinished or failed check allows filing. Finish the check afterwards and
+correct the ticket if it finds something. Write the title and body files first, in a
+separate command. For direct `linear issue create` calls with a long body, pass
+`--description-file`.
 
 Immediately before you file, also after a clean check, call `read_text_filing_findings` with
 `{"texts": [{"text_hash": "<sha256>", "kind": "ticket", "ticket": "<ticket>"}]}`. The hash is
@@ -108,8 +113,9 @@ check finds something.
    tickets. Pipe it to nothing but `jq -c '[.sessions[] | {id, ticket}]'`.
 2. Call `check_text_decisions` with the exact message, `kind: "plan"` and `ticket` set to the
    worker's ticket. Finish it as above. If the tool is missing, or the check fails, compares
-   nothing or does not finish, send the message and ask nobody. The hook logs the gap. Never
-   call such a check clean.
+   nothing or does not finish, the hook logs the gap. Continue to step 3 for any finding in
+   the reply, even if the check did not finish. If there are no findings, go to step 4.
+   Never call a check with a gap clean.
 3. On a finding, also one from a check that did not finish, do not send that text. Change the
    message so that the conflict is gone, and check the new text. Ask the owner, in one question
    that names both sides, only when no change can settle it. Go on with work that does not

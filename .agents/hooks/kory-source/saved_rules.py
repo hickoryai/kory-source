@@ -448,13 +448,18 @@ def _early(session: dict) -> list[list[str]]:
     return [session.get("early", []), session.get("tied", {}).get("early", [])]
 
 
-def after_tool(payload: Payload, root: Path) -> None:
-    """Note a memory file this call wrote, or a decision it saved."""
+def after_tool(payload: Payload, root: Path, stored: str | None = None) -> None:
+    """Note a memory file this call wrote, or a decision it saved.
+
+    ``stored`` is the text of a held decision that this call stored.
+    """
     if not payload.session:
         return
     cwd = payload.cwd or str(root)
     text = save_arguments(payload)
     saved = text is not None and succeeded(payload)
+    if stored is not None:
+        text, saved = stored, True
     written = _written(payload, cwd)  # One shell call can write a memory and save a decision.
     if not (saved or written or payload.client == "kory"):
         return
@@ -505,7 +510,8 @@ def _message(paths: list[str], claimed: bool) -> str:
             "1. Call the Kory Source `put_decision` tool once for each rule. State the rule in one "
             "plain sentence. For a memory file, put `Memory file: <file name>` on its own line of "
             "the body. Pass the person's exact words as `quote` only if they said them in this "
-            "chat. Otherwise leave `quote` out.",
+            "chat. Otherwise leave `quote` out. Work out the `scope` yourself: `repo` or `org` for "
+            "how a product works, `personal` for one person's preference or when unclear.",
             "2. If the call works, tell the person the rule is in Kory Source.",
             "3. If the call fails or the tool is missing, keep the memory file, say in one plain "
             "line that the Kory Source save failed, and finish. Do not retry, and do not ask the "

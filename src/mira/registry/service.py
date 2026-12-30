@@ -6440,8 +6440,8 @@ class Registry:
             yield Registry(db, anchor_lookup=self.anchor_lookup, clock=self.clock)
 
     @contextmanager
-    def work_reader(self) -> Iterator[Registry]:
-        with self.db.reader() as db:
+    def work_reader(self, *, deadline: float | None = None) -> Iterator[Registry]:
+        with self.db.reader(deadline=deadline) as db:
             yield Registry(db, anchor_lookup=self.anchor_lookup, clock=self.clock)
 
     def decision_search_page(

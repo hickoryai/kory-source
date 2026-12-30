@@ -225,17 +225,23 @@ def changed(db: Any) -> list[str]:
     )
 
 
-def conflict_id(existing_id: str, clause: str, person: str, relation: str = "") -> str:
+def conflict_id(
+    existing_id: str, clause: str, person: str, relation: str = "", repo: str = ""
+) -> str:
     """One name for the same words of one person's work against the same decision.
 
     It is the same in each of their texts. Another person's work gets its own question, and
     so does work nobody asked for: accepting it says nothing about a contradiction. Case
-    counts, since names can differ only by it. No release before migration 055 stored an id.
+    counts, since names can differ only by it. ``repo``: the clash is one of that repository,
+    or of a session whose repository is not known, because the decision has an exception that
+    holds in one repository. No release before migration 055 stored an id.
     """
     words = " ".join(clause.split())
     named = f"{existing_id}\0{wording.identity(person)}\0{words}"
     if relation == UNREQUESTED:
         named += f"\0{UNREQUESTED}"
+    if repo:
+        named += f"\0in {repo}"
     return CONFLICT_PREFIX + hashlib.sha256(named.encode()).hexdigest()[:24]
 
 
@@ -247,9 +253,10 @@ def open_question(
     person: str,
     now: float,
     relation: str = "",
+    repo: str = "",
 ) -> str:
     """Name a conflict of ``person``'s work that they may answer. An earlier answer stays."""
-    key = conflict_id(existing_id, clause, person, relation)
+    key = conflict_id(existing_id, clause, person, relation, repo)
     db.execute(
         "INSERT INTO registry_conflict_settlements "
         "(id, existing_id, ticket, person, relation, choice, answered_by, answered_at, created_at) "
@@ -291,7 +298,9 @@ def question(db: Any, key: str) -> dict | None:
     return dict(zip(names, rows[0], strict=True)) if rows else None
 
 
-def answered(db: Any, existing_id: str, clause: str, person: str, relation: str = "") -> str:
+def answered(
+    db: Any, existing_id: str, clause: str, person: str, relation: str = "", repo: str = ""
+) -> str:
     """What was answered to these exact words of ``person``'s work, or "".
 
     An answer never covers another person's work, or other words against the same decision.
@@ -302,5 +311,5 @@ def answered(db: Any, existing_id: str, clause: str, person: str, relation: str 
     # Without an exact quote nothing says that the words are the same.
     if not wording.identity(person) or not clause.strip():
         return ""
-    found = question(db, conflict_id(existing_id, clause, person, relation))
+    found = question(db, conflict_id(existing_id, clause, person, relation, repo))
     return found["choice"] if found else ""

@@ -53,6 +53,46 @@ the agent sends `put_decision` again. The save checks this once more in its own 
 under a lock on each of those decisions. If the person's access no longer covers a decision
 that the question names, the confirmation is refused and the question stays.
 
+## Plans and tickets
+
+`check_text_decisions` looks for the same areas before a text is filed. It uses the
+decisions the text names, and for each paragraph or list item the decisions on the files it
+names and people's decisions that share words with it. A file is looked up in the repository
+that the agent's session registered and in those that the text names. With neither,
+only words are matched. Among decisions that share words, one for
+a single other repository is left out when the session's repository is known. A decision that
+names no repository holds in each. A repository with the same name on another platform is
+another one. The author rules above hold for each
+area and for each file, so an author of one topic is still told about another. At most 8
+decisions are compared in one text. The comparison reads their exact words, and a result
+quotes hand-typed words only to the person who typed them. Those words are not searched, and
+a Personal decision never takes part.
+
+Each clash is screened like any other: a small one is a note and holds nothing. With the
+decision checks off (see [decision-checks-on.md](decision-checks-on.md)), the 24 decisions
+that a text is compared with include these.
+
+A finding on one has `other_author: true` and the author's name. The person whose text it is
+can answer its `conflict_id` with `supersede` in `resolve_conflict`. That lets these exact
+words pass and changes no decision. As with any clash, a newer
+decision of the ticket's owner on the same ticket settles it when it covers the same point.
+It also ends when the text changes, when the earlier decision ends, or when a new check of
+the text no longer finds it. A decision that a person already narrowed or widened is still
+compared, together with the change they confirmed. That change holds for everyone, whoever
+confirmed it. So text within it passes, and text that goes further is found. A change with
+repository scope covers only text about that repository.
+
+The comparison is told which repository the session registered, and what is kept of it counts
+only there. An answer to a `conflict_id` counts in each of the person's texts with these
+words. Only when the decision has a confirmed change with a narrower repository scope does an
+answer stay in the repository where it was given. When the session registered none, it stays
+in that session.
+
+The search may take 2 seconds. If it takes longer or fails, the check goes on with what was
+found by then, and `area` in the result has the status `not_run`. A finding from an earlier
+check of the same text stays until its decision was compared again, also when better matches fill the
+list: that decision comes first.
+
 ## What a confirmed change does
 
 | Relation | Earlier decision |
@@ -83,3 +123,7 @@ failed does not hold the save either.
 repository. Only an import operator of the corpus policy may call it. A path that ends in
 `/` covers the files under it. An empty or malformed list is refused whole, so a failed
 send leaves the last list in use.
+
+Use `owner/name` for GitHub or a platform-qualified name such as `gitlab:example/bakery`.
+An existing unqualified owner list applies to GitHub. Pull request history also supplies
+ownership evidence only for GitHub files.

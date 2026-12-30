@@ -200,6 +200,31 @@ the command runs directly, such as `./save.sh`, is not seen.
 Session state is kept in `~/.local/state/kory-source-hooks/`. It holds file
 paths, hashes and times, never memory or reply text.
 
+A save that Kory Source holds (see [decision-challenges.md](decision-challenges.md)) is not
+a save yet. It counts once the comparison or the person's answer stored it.
+
+## Scope and another author's area
+
+Agents work out who a decision is for, and only a person confirms a change to another
+author's area. The hook reminds the agent of both:
+
+| Rule | What the hook does |
+|---|---|
+| Never ask for a scope | It refuses a question about a decision, rule or preference whose options are scopes, with Personal as one of them. |
+| A missing scope means Personal | After such a save, a note says so, and says to save product behavior again as `repo` or `org`. |
+| Product behavior is never Personal | After a Personal save that is tied to code, a note says the same. |
+| Only the person's own answer confirms an override | When Kory Source names the changes, a note says so, and says to ask the person. |
+| No answer saves nothing, and the agent says so | The same note says so. |
+
+The scope question is the only thing it refuses. It compares nothing with a recorded
+decision, so `KORY_SOURCE_DECISION_CHECKS` does not change it. It never refuses the answer
+that an agent sends for a held decision: Kory Source checks the person's words itself. It
+holds no turn, push or pull request, and a check that breaks lets the agent go on. It keeps
+no state.
+
+It reads scope names in English. On a kory CLI that sends its hooks no tool result, it only
+refuses the scope question where the client's question tool is known.
+
 ## Judge prompts of a text check
 
 `check_text_decisions` is an optional report that a person can ask for. While the

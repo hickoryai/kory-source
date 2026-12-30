@@ -29,6 +29,9 @@ class RepositoryIdentities:
             if host:
                 self._hosts[host] = platform
 
+    def platform_for_host(self, host: str | None) -> str:
+        return self._hosts.get(host.lower(), "") if host else ""
+
     def candidates(self, reference: str, *, external: bool = False) -> set[RepositoryKey]:
         ref = reference.strip().lower()
         qualifier, colon, slug = ref.partition(":")
@@ -48,8 +51,7 @@ class RepositoryIdentities:
             except ValueError:
                 return set()
             host, path = url.hostname, url.path
-        if host in self._hosts:
-            platform = self._hosts[host]
+        if platform := self.platform_for_host(host):
             path = path.strip("/").split("/-/", 1)[0].split("//", 1)[0].removesuffix(".git")
             while "/" in path:
                 matches = {key for key in self.by_slug.get(path, ()) if key.platform == platform}

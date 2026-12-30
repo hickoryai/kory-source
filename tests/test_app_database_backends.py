@@ -8,7 +8,10 @@ Wall-clock values (creation times, tokens) are compared by shape only.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import socket
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any
@@ -16,6 +19,7 @@ from typing import Any
 import pytest
 
 from mira.dashboard.db import AppDatabase, PRReviewProgress
+from mira.db.postgres import pin_socket, shut_down_after
 from tests.server_db import SERVERS, app_database
 
 VOLATILE = {"created_at", "updated_at", "last_login_at", "last_indexed_at", "token"}
@@ -241,3 +245,119 @@ def test_mysql_keeps_epoch_precision(tmp_path: Path, monkeypatch) -> None:
         (row,) = db.get_open_pr_reviewers()
         assert row["requested_at"] == T0 + 0.25
         assert row["responded_at"] == T0 + 50.5
+
+
+ENDLESS = {
+    "sqlite": "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT COUNT(*) FROM n",
+    "postgres": "SELECT pg_sleep(20)",
+    # As the only expression of a query, SLEEP ends early without an error.
+    "mysql": "SELECT 1 FROM users WHERE SLEEP(20)",
+}
+
+
+@contextlib.contextmanager
+def ends_for_lack_of_time():
+    """Its last read is stopped by a time limit, and by nothing else."""
+    with pytest.raises(Exception) as caught:  # noqa: B017, PT011 - each driver has its own
+        yield
+    error = caught.value
+    stopped = (
+        isinstance(error, TimeoutError)
+        or str(error) == "interrupted"
+        or getattr(error, "sqlstate", None) == "57014"
+        or error.args[:1] in ((3024,), (1317,))
+    )
+    assert stopped, repr(error)
+
+
+@pytest.mark.parametrize("backend", ENDLESS)
+def test_a_read_with_a_deadline_ends_there(backend, tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    url = str(tmp_path / "app.db") if backend == "sqlite" else ""
+    with app_database(backend, url, admin_password="admin") as db:
+        started = time.monotonic()
+        with ends_for_lack_of_time(), db.worker_connection(deadline=started + 1) as limited:
+            limited._rows(ENDLESS[backend])
+        assert 0.5 < time.monotonic() - started < 5
+        # Its time is over, and the connection that others use has no limit.
+        with ends_for_lack_of_time(), db.worker_connection(deadline=started) as late:
+            late._rows(ENDLESS[backend])
+        assert db._rows("SELECT 1") == [(1,)]
+
+
+@pytest.mark.parametrize("backend", ["postgres", "mysql"])
+def test_a_later_read_gets_only_the_time_that_is_left(backend, tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    with app_database(backend, "", admin_password="admin") as db:
+        started = time.monotonic()
+        with db.worker_connection(deadline=started + 2) as limited:
+            limited._rows(ENDLESS[backend].replace("20", "1.4"))
+            with ends_for_lack_of_time():
+                limited._rows(ENDLESS[backend])
+        assert time.monotonic() - started < 2.9
+
+
+@pytest.mark.parametrize("backend", ["postgres", "mysql"])
+def test_a_server_that_does_not_answer_ends_no_later(backend, tmp_path: Path, monkeypatch) -> None:
+    """The server does not know the limit here, as when its answer never comes."""
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    with app_database(backend, "", admin_password="admin") as db:
+        started = time.monotonic()
+        with db.worker_connection(deadline=started + 60) as limited:
+            limited._rows("SELECT 1")
+            limited._end_read_guard()
+            limited._read_deadline = started + 1.5
+            limited._end_read_guard = shut_down_after(limited._pg_conn, 1.6)
+            with ends_for_lack_of_time():
+                monkeypatch.setattr(limited, "_limit_read", lambda conn: None)
+                limited._rows(ENDLESS[backend])
+        assert 1 < time.monotonic() - started < 4
+
+
+@pytest.mark.parametrize("backend", ["postgres", "mysql"])
+def test_a_dropped_connection_is_replaced_within_the_deadline(
+    backend, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    with (
+        app_database(backend, "", admin_password="admin") as db,
+        db.worker_connection(deadline=time.monotonic() + 10) as limited,
+    ):
+        assert limited._rows("SELECT 1") == [(1,)]
+        first = limited._pg_conn
+        sock = pin_socket(first)
+        sock.shutdown(socket.SHUT_RDWR)
+        sock.close()
+        assert limited._rows("SELECT 1") == [(1,)]
+        assert limited._pg_conn is not first
+
+
+def test_a_wait_for_an_answer_can_be_ended_and_called_off() -> None:
+    here, there = socket.socketpair()
+    with here, there:
+        call_off = shut_down_after(here, 0.05)
+        assert here.recv(1) == b""  # It waited until the socket was shut down.
+        call_off()
+    here, there = socket.socketpair()
+    with here, there:
+        shut_down_after(here, 0.05)()
+        time.sleep(0.1)
+        there.send(b"x")
+        assert here.recv(1) == b"x"
+
+
+def test_a_wait_for_a_sqlite_lock_ends_at_the_deadline(tmp_path: Path) -> None:
+    path = tmp_path / "app.db"
+    db = AppDatabase(url=str(path), admin_password="admin")
+    db._rows("PRAGMA journal_mode=DELETE")
+    holder = sqlite3.connect(path, isolation_level=None)
+    holder.execute("BEGIN EXCLUSIVE")
+    started = time.monotonic()
+    with (
+        pytest.raises(sqlite3.OperationalError, match="locked"),
+        db.worker_connection(deadline=started + 0.5) as limited,
+    ):
+        limited._rows("SELECT COUNT(*) FROM users")
+    assert 0.3 < time.monotonic() - started < 2
+    holder.close()
+    db.close()

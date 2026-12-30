@@ -20,28 +20,49 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import UTC, datetime
 from functools import partial
 from hashlib import sha256
-from itertools import islice, product
+from itertools import islice, product, zip_longest
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from mira import decision_checks
-from mira.registry import agent_requirements, screening, search_rank, wording
-from mira.registry.access import AccessContext
-from mira.registry.conflicts import judge_statement, parse_judgment
+from mira.registry import agent_requirements, area_authors, screening, search_rank, wording
+from mira.registry.access import AccessContext, context_for_actor
+from mira.registry.conflicts import MAX_CANDIDATES, judge_statement, parse_judgment
 from mira.registry.decision_evidence import Evidence
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
 from mira.registry.service import Registry
 
 logger = logging.getLogger(__name__)
 
+# The whole search for other authors' decisions. A check goes on without what it missed.
+AREA_SECONDS = 2.0
+# The part of that time for finding them. The rest prepares what was found.
+_AREA_SEARCH_SHARE = 0.75
+_AREA_WORKERS = 2
+_area_executor = ThreadPoolExecutor(_AREA_WORKERS, thread_name_prefix="text-area")
+# A search that would only wait behind this many others is skipped at once.
+_area_slots = threading.BoundedSemaphore(4 * _AREA_WORKERS)
+_CONFIRMED = (
+    "A person already confirmed the change below to this decision. It holds for every person. "
+    "Text within it is compatible with this decision. Any change that goes "
+    "beyond it still counts:"
+)
+_ONLY_IN = (
+    "This change holds only for work in the repository {repo}. It covers no text about another "
+    "repository:"
+)
+_WRITTEN_IN = "The compared text was written in the repository {repo}."
 # The most decisions a text is compared with while the checks are off. The owner set the number.
 MAX_DECISIONS = 24
 # An unfinished check is deleted this long after its last call. It never ends one.
@@ -605,6 +626,7 @@ def _keep(reg: Registry, job_id: str, payload: dict, answers: dict, settlements:
 
 _FOUND = "found:"  # Starts the item of a row that says what a check of the text clashed with.
 _FOUND_EVENT = "finding-at:"
+_FOUND_ON = "found-on:"  # Names the other author's decision that a finding's hash is about.
 _SCOPE_ALIASES = "approval-scope-v1:"
 _SINGLE_WORK = "wrk_0_0"
 # Parts for the text and the compared decisions. A longer owner request adds parts.
@@ -809,6 +831,31 @@ def _keep_findings(
     )
 
 
+def _found_on(reg: Registry, scope: str, findings: set[str]) -> dict[str, str]:
+    """The other author's decision that each of ``findings`` is about, where one was noted."""
+    return {
+        key: json.loads(held)[0]
+        for item, held in reg.db.execute(
+            "SELECT item, answer FROM registry_text_check_verdicts WHERE scope = ? "
+            "AND item LIKE ? AND kept_at > ?",
+            (scope, _FOUND_ON + "%", time.time() - KEEP_SECONDS),
+        )
+        if (key := item.removeprefix(_FOUND_ON)) in findings
+    }
+
+
+def _note_found_on(reg: Registry, scope: str, found_on: dict[str, str]) -> None:
+    """Keep each decision's id as long as the finding on it, which any read can renew once."""
+    kept_at = time.time() + 2 * KEEP_SECONDS
+    _upsert_retention(
+        reg,
+        (
+            (scope, _FOUND_ON + key, json.dumps([decision_id]), kept_at)
+            for key, decision_id in sorted(found_on.items())
+        ),
+    )
+
+
 def _upsert_retention(reg: Registry, rows: Iterable[tuple[str, str, str, float]]) -> None:
     ordered = iter(rows)
     while batch := tuple(islice(ordered, 200)):
@@ -912,9 +959,142 @@ def _basis(reg: Registry, coverage: dict | None) -> dict | None:
     covers = [
         item
         for item, held in rows
-        if not item.startswith((_SCOPE_ALIASES, _FOUND, _FOUND_EVENT)) and uncleared <= held
+        if not item.startswith((_SCOPE_ALIASES, _FOUND, _FOUND_EVENT, _FOUND_ON))
+        and uncleared <= held
     ]
     return {**basis, "covers": covers}
+
+
+def _area_decisions(
+    reg: Registry,
+    text: str,
+    people: frozenset[str],
+    access: AccessContext,
+    earlier: Iterable[str] = (),
+    session: str = "",
+) -> tuple[list[dict], bool, set[str]]:
+    """Other authors' shared decisions in the areas ``text`` would change, whether the
+    search finished, and which of ``earlier`` may still be live.
+
+    It may take ``AREA_SECONDS``. What it prepared by then still counts. ``earlier`` names the
+    decisions that a check of this text found. They come first."""
+    earlier = set(earlier)
+    if not _area_slots.acquire(blocking=False):
+        logger.warning("A text check skipped its area: too many searches wait")
+        return [], False, earlier
+    started = time.monotonic()
+    ready: list[dict] = []
+    written_in = ""
+    standing: list[set[str]] = []
+    complete = threading.Event()
+
+    def look() -> None:
+        nonlocal written_in
+        areas: list[area_authors.Area] = []
+        try:
+            with reg.work_reader(deadline=started + AREA_SECONDS * _AREA_SEARCH_SHARE) as reader:
+                known = reader.db.execute(
+                    "SELECT repo, repo_platform FROM registry_agent_sessions WHERE id = ?",
+                    (session,),
+                )
+                home, platform = (
+                    str(part or "").strip().lower() for part in (known or [("", "")])[0]
+                )
+                written_in = _repository(home, platform) if home else ""
+                for area in area_authors.of_text(
+                    reader, text, people, access, earlier, home, platform
+                ):
+                    areas.append(area)
+                    reader.db.check_search_deadline()
+            missed = None
+        except Exception as error:
+            missed = error
+        with reg.work_reader(deadline=started + AREA_SECONDS) as reader:
+            for row, owners in _best_of(areas):
+                reader.db.check_search_deadline()
+                ready.append(_area_row(reader, row, owners, access, written_in, session))
+            if earlier:
+                reader.db.check_search_deadline()
+                standing.append(area_authors.standing(reader, earlier))
+        if missed is not None:
+            raise missed
+        complete.set()
+
+    work = _area_executor.submit(copy_context().run, look)
+    # Also runs when the work is cancelled before it starts.
+    work.add_done_callback(lambda _: _area_slots.release())
+    try:
+        work.result(max(0.0, started + AREA_SECONDS - time.monotonic()))
+    except Exception as error:
+        # The type only: an error can quote a decision's text.
+        logger.warning("A text check missed part of its area: %s", type(error).__name__)
+    work.cancel()
+    finished = complete.is_set()
+    return list(ready), finished, standing[0] if standing else earlier
+
+
+def _best_of(areas: list[area_authors.Area]) -> list[tuple[dict, frozenset[str]]]:
+    """The best of each area first, so that one long passage cannot fill the list."""
+    # A short passage can be ready before one that stands above it in the text.
+    ordered = sorted(areas, key=lambda area: area.passage)
+    ranked = zip_longest(*(area.decisions for area in ordered))
+    rows = {row["id"]: row for tier in ranked for row in tier if row is not None}
+    owners = {key: who for area in areas for key, who in area.owners.items()}
+    return [(row, owners[key]) for key, row in islice(rows.items(), MAX_CANDIDATES)]
+
+
+def _area_row(
+    reg: Registry,
+    row: dict,
+    owners: frozenset[str],
+    access: AccessContext,
+    home: str,
+    session: str,
+) -> dict:
+    """``row`` in its exact words, with the changes to it that a person confirmed.
+
+    The words also name ``home``, the repository that the text was written in. What is kept of
+    a comparison goes by its words, so a verdict of one repository never counts in another.
+
+    The judge reads every word, and ``_show_findings`` quotes them only to their author. The
+    decision stays in force beside such a change, so it is still compared."""
+    exact = dict(row)
+    answers_in = ""
+    if exceptions := area_authors.confirmed(reg, row["id"], access):
+        if any(_only_there(newer, row) for newer in exceptions):
+            # With no known repository, nothing says that another session works in the same one.
+            answers_in = home or f"session {session}"
+        said = "\n\n".join(_exception(newer, row) for newer in exceptions)
+        exact["body"] = f"{exact['body'] or ''}\n\n{_CONFIRMED}\n{said}".strip()
+    if home:
+        exact["body"] = f"{exact['body'] or ''}\n\n{_WRITTEN_IN.format(repo=home)}".strip()
+    return {
+        **exact,
+        "answers_in": answers_in,
+        "author": area_authors.shown_author(row, owners),
+        "source_url": "",
+    }
+
+
+def _repository(repo: str, platform: str | None) -> str:
+    """The name of a repository. Two platforms can each have one with the same ``repo``."""
+    return f"{repo} on {platform}" if platform else repo
+
+
+def _only_there(newer: dict, row: dict) -> bool:
+    """Whether a confirmed change to ``row`` holds in fewer repositories than ``row`` does."""
+    if newer["scope"] != "repo":
+        return False
+    platforms = {newer["repo_platform"], row["repo_platform"]} - {"", None}
+    return (row["scope"], row["repo"]) != ("repo", newer["repo"]) or len(platforms) > 1
+
+
+def _exception(newer: dict, row: dict) -> str:
+    """A confirmed change to ``row``, and where it holds when that is less than ``row`` covers."""
+    said = _statement(newer)
+    if not _only_there(newer, row):
+        return said
+    return f"{_ONLY_IN.format(repo=_repository(newer['repo'], newer['repo_platform']))}\n{said}"
 
 
 def submit(
@@ -945,27 +1125,9 @@ def submit(
     _prune_expired_jobs(reg)
     job_id = "txt_" + uuid.uuid4().hex
     owned = reg.text_check_candidates(person, access)
-    request: list[dict] = []
-    tickets: list[str] = []
+    people = wording.viewer_for_actor(actor).identities | {person}
     strict = decision_checks.on()
     sentences = agent_requirements.sentences(reg, text, access)
-    if owned:
-        request, tickets, scope = _owner_request(reg, ticket.strip(), owned, access)
-    else:
-        scope = "no_owner_decisions"
-        if not sentences:
-            return _result_page(
-                job_id,
-                {**_decision_check(reasons=[scope]), "selected": 0, "corpus_total": 0},
-                0,
-                bytes_left,
-            )
-    linked = reg.decisions_of_tickets(tickets) if scope else {entry["id"] for entry in request}
-    live = owned
-    told = _current_instructions()
-    live_revisions = {
-        row["id"]: _digest(told["compare"], row["id"], _statement(row))[:16] for row in live
-    }
     covered = _approval_scope(
         person, ticket, kind, sha256(text.replace("\r\n", "\n").strip().encode()).hexdigest()
     )
@@ -979,9 +1141,44 @@ def submit(
         )
         for key in json.loads(answer)
     }
+    found_on = _found_on(reg, covered, earlier_findings)
+    area, area_finished, standing = _area_decisions(
+        reg, text, people, access, found_on.values(), evidence.session
+    )
+    own = {row["id"] for row in owned}
+    area = [row for row in area if row["id"] not in own]
+    searched = {
+        "status": "ran" if area_finished else "not_run",
+        "reason": "" if area_finished else "area_lookup_failed",
+    }
+    request: list[dict] = []
+    tickets: list[str] = []
+    if owned:
+        request, tickets, scope = _owner_request(reg, ticket.strip(), owned, access)
+    else:
+        scope = "no_owner_decisions"
+        # A check that found something needs a new job to say what became of it.
+        if not (sentences or area or earlier_findings):
+            return _result_page(
+                job_id,
+                {
+                    **_decision_check(reasons=[scope]),
+                    "selected": 0,
+                    "corpus_total": 0,
+                    "area": {**searched, "compared": 0},
+                },
+                0,
+                bytes_left,
+            )
+    linked = reg.decisions_of_tickets(tickets) if scope else {entry["id"] for entry in request}
+    live = owned
+    told = _current_instructions()
+    live_revisions = {
+        row["id"]: _digest(told["compare"], row["id"], _statement(row))[:16]
+        for row in [*live, *area]
+    }
     findings = {key for key, revision in live_revisions.items() if revision in earlier_findings}
     most = None if strict else MAX_DECISIONS
-    candidates = partial(_selected_decisions, live, text, linked, findings, most)
     parts = [text]
     # With the caller's own credential and access: what one submits never clears a check of another.
     caller = [person, actor.kind, actor.sub, access.cache_key]
@@ -993,8 +1190,20 @@ def submit(
     deadline = time.time() + JOB_SECONDS
     revision = _revision(deadline)
     priority = (
-        linked.union(findings, re.findall(r"\bdec_[a-f0-9]+\b", text)) & live_revisions.keys()
+        linked.union(findings, found_on.values(), re.findall(r"\bdec_[a-f0-9]+\b", text))
+        & live_revisions.keys()
     )
+
+    def candidates_in_order() -> list[dict]:
+        """What comes first in the own decisions, then the area's, then the other matches.
+
+        ``most`` holds for all of them together."""
+        ranked = _selected_decisions(live, text, linked, findings)
+        first = [row for row in ranked if row["id"] in priority]
+        others = sorted(area, key=lambda row: row["id"] not in priority)
+        rest = (row for row in ranked if row["id"] not in priority)
+        return [*first, *others, *rest][:most]
+
     payload = {
         "single": True,
         "multipart": True,
@@ -1005,6 +1214,11 @@ def submit(
         "owner": _digest("text check owner", person),
         "covered": covered,
         "corpus_total": len(live),
+        "area": {
+            **searched,
+            "ids": [row["id"] for row in area],
+            "answers_in": {row["id"]: row["answers_in"] for row in area if row["answers_in"]},
+        },
         "ticket": ticket.strip(),
         "session": evidence.session,
         "person": person,
@@ -1015,7 +1229,7 @@ def submit(
     page = _pack_single(
         job_id,
         payload,
-        candidates,
+        candidates_in_order,
         priority,
         request_by_id,
         own_ticket,
@@ -1026,6 +1240,14 @@ def submit(
     revisions = {key: live_revisions[key] for key in payload["decisions"]}
     payload["revisions"] = revisions
     payload["unselected"] = [value for key, value in live_revisions.items() if key not in revisions]
+    # What an earlier check found stays until its decision is compared again or has ended.
+    kept_open = {key: on for key, on in found_on.items() if on in standing - revisions.keys()}
+    # A finding with no decision noted comes from an earlier release.
+    unknown = set() if area_finished else earlier_findings - found_on.keys()
+    payload["unselected"] = sorted(
+        {*payload["unselected"], *kept_open, *(unknown - set(live_revisions.values()))}
+    )
+    _note_found_on(reg, covered, kept_open)
     payload["wholes"] = {
         key: _digest(told["compare"], words)[:16]
         for batch in payload["batches"]
@@ -1325,6 +1547,21 @@ def _for_reader(reg: Registry, result: dict, actor: Actor) -> dict:
     }
 
 
+def _exception_clause(reg: Registry, hit: dict, actor: Actor) -> str:
+    """The quote of ``hit`` as this caller may read it in the confirmed change that says it."""
+    clause = hit["decision_clause"]
+    changes = area_authors.confirmed(reg, hit["decision_id"], context_for_actor(actor))
+    sources = [
+        {"existing_id": newer["id"], "existing_title": "", "existing_clause": clause}
+        for newer in changes
+        if clause and clause in _statement(newer)
+    ]
+    shown = wording.present(reg.db, sources, wording.viewer_for_actor(actor))
+    # Two changes can say the same. Then every one of them must allow it.
+    clauses = {row["existing_clause"] for row in shown}
+    return clauses.pop() if len(clauses) == 1 else wording.HIDDEN
+
+
 def _show_findings(reg: Registry, findings: list[dict], actor: Actor) -> list[dict]:
     hits = [
         {
@@ -1336,6 +1573,17 @@ def _show_findings(reg: Registry, findings: list[dict], actor: Actor) -> list[di
         for hit in findings
     ]
     shown = wording.present(reg.db, hits, wording.viewer_for_actor(actor))
+    # The judge read another author's decision with its confirmed changes. A quote from one of
+    # those is shown as that change may be read, and hidden when nothing says where it is from.
+    others = sorted({hit["decision_id"] for hit in findings if hit.get("other_author")})
+    marks = ", ".join("?" for _ in others)
+    rows = reg._select(f"id IN ({marks})", others) if others else []
+    own = {row["id"]: _statement(row) for row in rows}
+    for hit, row in zip(findings, shown, strict=True):
+        if hit.get("other_author") and hit["decision_clause"] not in own.get(
+            hit["decision_id"], ""
+        ):
+            row["existing_clause"] = _exception_clause(reg, hit, actor)
     return [
         {
             **hit,
@@ -1382,7 +1630,9 @@ def _selection_counts(payload: dict) -> dict:
 
 
 def _left_out(payload: dict) -> int:
-    return payload["corpus_total"] - len(payload["decisions"])
+    """How many of the owner's decisions were not compared. Other authors' are no part of them."""
+    others = payload.get("area", {}).get("ids", ())
+    return payload["corpus_total"] - len(payload["decisions"].keys() - set(others))
 
 
 def _pack_single(
@@ -1885,6 +2135,9 @@ def _finish_single(reg, payload, args, actor, messages, renewed, bytes_left) -> 
     coverage["found"] = sorted(set(coverage["found"]) - cleared)
     coverage["uncleared"] = sorted(set(coverage["uncleared"]) - cleared)
     coverage["answered_at"] = time.time()
+    others = payload.get("area", {}).get("ids", ())
+    on = {payload["revisions"][i]: i for i in others if i in payload["revisions"]}
+    _note_found_on(reg, coverage["scope"], {key: on[key] for key in coverage["found"] if key in on})
     basis = _basis(reg, coverage)
     reg.db.execute(
         "UPDATE registry_text_checks SET payload = ?, deadline_at = ? WHERE id = ?",
@@ -2643,6 +2896,19 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
     )
     if "corpus_total" in payload:
         result.update(_selection_counts(payload), left_out=_left_out(payload))
+    area = payload.get("area", {})  # A job of an earlier release has none.
+    others = set(area.get("ids", ()))
+    if area:
+        result["area"] = {
+            "status": area["status"],
+            "reason": area["reason"],
+            "compared": len(others & payload["decisions"].keys() - incomplete),
+        }
+
+    def finding_row(hit: dict) -> dict:
+        marked = {"other_author": True} if hit["existing_id"] in others else {}
+        return _finding_row(hit) | marked
+
     result["agent_requirements"] = agent_requirements.rows(reg.db, cited)
     result["scope"] = _scope_status(min(unscoped, default=""), payload.get("tickets", ()))
     now = time.time()
@@ -2662,7 +2928,7 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
         elif settlements and all(evidence):
             supporting_ids = dict.fromkeys(key for ids in evidence for key in ids)
             result.setdefault("settled", []).append(
-                {**_finding_row(hit), "settled_by": list(supporting_ids)}
+                {**finding_row(hit), "settled_by": list(supporting_ids)}
             )
         else:
             findings.append(row)
@@ -2677,18 +2943,30 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
         notes += additions
     result["contradictions"] = [
         {
-            **_finding_row(hit),
+            **finding_row(hit),
             "action": hit.get("action", "stop"),
             "step": hit.get("step", "not_requested"),
             # Without the exact words an answer would cover any other clash too.
             "conflict_id": screening.open_question(
-                reg.db, hit["existing_id"], hit["text_clause"], ticket, person, now, hit["relation"]
+                reg.db,
+                hit["existing_id"],
+                hit["text_clause"],
+                ticket,
+                person,
+                now,
+                hit["relation"],
+                repo=_answers_in(payload, hit),
             )
             if hit["text_clause"].strip()
             else "",
             # What the person said to these words before. It still holds the work.
             "answer": screening.answered(
-                reg.db, hit["existing_id"], hit["text_clause"], person, relation=hit["relation"]
+                reg.db,
+                hit["existing_id"],
+                hit["text_clause"],
+                person,
+                relation=hit["relation"],
+                repo=_answers_in(payload, hit),
             ),
         }
         for hit in findings
@@ -2724,9 +3002,19 @@ def _worst(hit: dict, **context) -> screening.Outcome:
     return max(ends, key=lambda end: (order.index(end.action), end.step != "checks_on"))
 
 
+def _answers_in(payload: dict, hit: dict) -> str:
+    """The only repository or session where an answer to this clash holds, or "" for all.
+
+    An exception that holds in one repository makes the same words another clash elsewhere.
+    """
+    return payload.get("area", {}).get("answers_in", {}).get(hit["existing_id"], "")
+
+
 def _screened(reg: Registry, payload: dict, hit: dict) -> screening.Outcome:
     person = payload.get("person", "")
-    said = screening.answered(reg.db, hit["existing_id"], hit["text_clause"], person)
+    said = screening.answered(
+        reg.db, hit["existing_id"], hit["text_clause"], person, repo=_answers_in(payload, hit)
+    )
     return _worst(hit, answer=said)
 
 

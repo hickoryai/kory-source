@@ -5,8 +5,10 @@ Every agent CLI runs this file from its own settings, with the event's JSON on
 stdin. ``guard`` always refuses a change to the installed files, and
 ``body_files`` a pull request text of another session. By default ``text_checks``
 refuses a plan, a ticket or a message to a worker only while its check has a finding, and a plan
-report without its true check result. An error in any of them lets the agent go on. Codex sends
-the same JSON as Claude Code, so its settings name it where the difference matters.
+report without its true check result. ``area_questions`` refuses a question for a decision's
+scope, whatever the switch says, because it compares nothing. An error in any of them lets
+the agent go on. Codex sends the same JSON as Claude Code, so its settings name it where
+the difference matters.
 
 ``scratch_copies`` and ``saved_rules`` only leave notes: a line in the log ``notes.jsonl`` in
 the state folder, and the same text for the agent. With ``KORY_SOURCE_DECISION_CHECKS=off`` in the
@@ -37,6 +39,7 @@ _FILES = re.compile(
     r"|file as shown|\blinear\b.*\b(?:create|api)\b",
     re.I | re.S,
 )
+_SAVES = re.compile(r"put_decision|complete_text_decision_check|resolve_conflict", re.I)
 # A command that may send a message to a worker. No note follows one, so its gap goes in the log.
 _MESSAGE = re.compile(r"[^\s/]/message(?![\w.-])")
 _ASKS = re.compile(r'"(?:questions|options|choices)"', re.I)
@@ -129,6 +132,9 @@ _BROKE = (
 )
 
 
+_time_is_up = False
+
+
 def _why_broken(exc: BaseException) -> str:
     """What broke. Only the kind of error is named: its words can hold a part of the text."""
     why = "it took too long" if isinstance(exc, SystemExit) else type(exc).__name__
@@ -140,6 +146,8 @@ def _why_broken(exc: BaseException) -> str:
 
 def _broke(exc: BaseException) -> None:
     """Say on stderr why the check of plans, tickets and messages broke."""
+    global _time_is_up
+    _time_is_up = _time_is_up or isinstance(exc, SystemExit)
     print(_why_broken(exc), file=sys.stderr)
 
 
@@ -233,6 +241,32 @@ def _note_after(payload) -> str | None:  # noqa: ANN001 - payload loads later
     return " ".join(filter(None, (_BROKE if broke else None, note))) or None
 
 
+def _refuse_scope(payload) -> str | None:  # noqa: ANN001 - payload loads later
+    """Why a question must not ask for a decision's scope. A fault lets it go on."""
+    if _time_is_up:  # The alarm rings once, so nothing would stop another slow check.
+        return None
+    if payload.command is None and _ASKS.search(json.dumps(payload.input)):
+        try:
+            import area_questions
+
+            return area_questions.refuse(payload)
+        except Exception as exc:
+            print(f"Kory Source hook: the look at a question broke: {exc!r}", file=sys.stderr)
+    return None
+
+
+def _about_save(payload) -> tuple[str | None, str | None]:  # noqa: ANN001 - payload loads later
+    """What ``area_questions`` says about a call that saves a decision. A fault says nothing."""
+    if payload.command is None and _SAVES.search(f"{payload.tool} {json.dumps(payload.input)}"):
+        try:
+            import area_questions
+
+            return area_questions.after_tool(payload)
+        except Exception as exc:
+            print(f"Kory Source hook: the look at a saved decision broke: {exc!r}", file=sys.stderr)
+    return None, None
+
+
 def _names_check(payload) -> bool:  # noqa: ANN001 - payload loads later
     """Whether a call is to the check of a text. Only the names are read, not the whole input."""
     from payload import WRAPPERS
@@ -264,6 +298,8 @@ def _refuse_call(payload) -> str | None:  # noqa: ANN001 - payload loads later
 
     # Not behind the switch either: it is no decision check.
     if reason := body_files.check(payload, str(ROOT)):
+        return reason
+    if reason := _refuse_scope(payload):
         return reason
     if broke:
         with contextlib.suppress(Exception):
@@ -299,11 +335,12 @@ def run(event: str, data: dict, client: str = "") -> int:
     import saved_rules
 
     if event == "PostToolUse":
+        told, stored = _about_save(payload)
         try:
-            saved_rules.after_tool(payload, ROOT)
+            saved_rules.after_tool(payload, ROOT, stored)
         finally:
-            if note := _note_after(payload):
-                _context(payload.client, note, event)
+            if notes := " ".join(filter(None, (told, _note_after(payload)))):
+                _context(payload.client, notes, event)
     elif event == "UserPromptSubmit":
         if note := saved_rules.start_turn(payload):
             _context(payload.client, note, event)

@@ -29,7 +29,7 @@ closest decisions, so the hooks count it as not finished.
 | Check that is missing, down, refused or unfinished | nothing | the text goes on with a note to the agent and one line in `notes.jsonl`, no question |
 | Worker's plan report | no check | needs its true `Plan check:` line |
 | Message to a worker, other than an exact ship or plan approval command | no check | refused when a check of that exact text found a conflict. With a gap it goes on, with a note to the agent and one line in `notes.jsonl` |
-| `check_text_decisions` | at most the 24 closest decisions | every relevant decision that fits one prompt. `left_out` counts the others |
+| `check_text_decisions` | at most the 24 closest decisions, other authors' included | every relevant decision that fits one prompt, and up to 8 of other authors. `left_out` counts the owner's others |
 | Work the owner's request does not ask for | note | finding |
 | Text check: a clash that the follow-up judge finds settled by the owner's newer decisions on the same ticket | listed as `settled` | the same |
 | A ticket Kory Source does not know | the check is `not_run` | the same |
@@ -142,6 +142,14 @@ check of that exact text still counts, so a short outage cannot cancel it.
 | Clean | `status=ran`, `complete=true`, `total` is above zero, `checked` equals `total`, the scope comparison ran, and no finding | the action goes on |
 | Failed | any contradiction except one with `action` `ask`, which only a server with its checks off gives, any work the owner's request does not ask for, or any agent record cited as a requirement | the action is refused. The agent corrects the text and checks it again. It asks the owner only when no correction resolves the conflict |
 | Not checked | everything else, such as a check that a server made with its checks off, `not_run`, a timeout, an error or a missing tool | the action goes on, with a note to the agent |
+
+**Another author's decision.** Kory Source also compares the text with up to 8 shared
+decisions of other authors, in areas that this person did not build. A finding on one
+refuses the action like any other, and the agent corrects its text. The refusal adds that
+the person can confirm the change when no correction keeps what they asked for. Once they
+did, through `put_decision` and its question, a new check of the text no longer finds it.
+`area` in the result says how many were compared, and whether the search finished. A search
+that did not finish does not make a check "not checked".
 
 **Owner's pick.** No text needs the owner's pick. An agent that shows the owner text that
 is not checked can put it in the question itself, each text under its own line

@@ -42,6 +42,12 @@ on every other record. The migration changes no stored scope.
 the token: the person, or the person the agent acts for. The caller cannot name
 an owner, and a token that names nobody is refused.
 
+Agents work the scope out and never ask for it. How a product works is `repo` or `org`.
+A person's own preference is `personal`, and so is anything unclear. When `put_decision`
+gets no scope, it stores the decision as Personal. A token that names nobody has no owner
+to keep it for, so its save without a scope is stored as `repo`, as before. The default is
+in the MCP tool only. An import or another part of the service names its own scope.
+
 ## What a Personal decision may touch
 
 - It cannot supersede, correct or win a conflict against a decision that other

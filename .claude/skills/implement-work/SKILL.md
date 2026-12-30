@@ -13,7 +13,9 @@ change.
 Before the first source edit, read `get_context` for the ticket and the paths
 you will touch. Record a decision that changes behavior with `put_decision`,
 naming the current session and branch. Give it a clear `plain_title` and
-`plain_summary`, its `repo`, and the `anchors` and `concepts` it governs. Record
+`plain_summary`, its `repo`, and the `anchors` and `concepts` it governs. Work out its
+`scope` yourself and never ask for it: `repo` or `org` for how a product works,
+`personal` for one person's preference or when you are unsure. Record
 verification evidence for named requirements with `put_evidence` at the tested
 revision. A merged PR is not evidence. Recording is best effort: on a failed
 write, say so in one line, keep the decision text in the chat reply, leave the PR
@@ -43,6 +45,10 @@ Decisions fail open: they warn about a problem and never slow the work.
 - **Nothing settles a point.** Take the safest reading that serves the owner's stated
   goal, record it with `put_decision`, write it under `Assumptions` in the pull request
   description and go on without asking.
+- **`put_decision` says the change is in another author's area.** Nothing is saved yet.
+  Follow its reply. If it names changes, ask the person, with each decision, its
+  author and what changes. Only their own answer confirms it. Until then say that
+  nothing is saved, leave the change out and go on with the rest.
 - **A decision lookup or check is missing, unfinished or failed.** Say so in one
   line and go on. Correct the work if it finds something later.
 - **A question to the owner is the last resort.** Ask only when you find no way to
