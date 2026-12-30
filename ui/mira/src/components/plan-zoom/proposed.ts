@@ -14,21 +14,24 @@ export function withProposed(graph: ZoomGraph, proposed: ProposedTicket[]): Zoom
     for (let n: ZoomNode | undefined = from; n; n = n.parent ? nodes.get(n.parent) : undefined)
       nodes.set(n.id, { ...n, items: [...n.items, key] })
   }
-  const seen = new Set<string>()
+  // A proposal listed twice is one, and the entry that has its key is the newer word on it.
+  const latest = new Map<string, ProposedTicket>()
+  for (const p of proposed) if (!latest.get(p.id)?.ticket) latest.set(p.id, p)
   const keys = new Set<string>()
-  proposed.forEach((p) => {
+  latest.forEach((p) => {
+    // One box for a filed ticket, however often the host lists it.
+    if (p.ticket && keys.has(p.ticket)) return
+    if (p.ticket) keys.add(p.ticket)
     // Only a place of the given set, or its New Work group, which stands for it.
     const source = graph.nodes.get(p.place) ?? [...graph.nodes.values()].find((n) => newWorkId(n.id) === p.place)
-    // One box for a proposal, and one for a filed ticket, however often the host lists it.
-    if (!source || seen.has(p.id) || (p.ticket && keys.has(p.ticket))) return
-    seen.add(p.id)
-    if (p.ticket) keys.add(p.ticket)
-    // Once a read holds the filed ticket, that box carries the chip: nothing is drawn twice.
-    const read = p.ticket ? [...itemsOf(graph, source), ...graph.items.values()].find((t) => t.name === p.ticket) : undefined
+    // Once a read holds the filed ticket, that box carries the chip, wherever it now sits.
+    const under = source ? itemsOf(graph, source) : []
+    const read = p.ticket ? [...under, ...graph.items.values()].find((t) => t.name === p.ticket) : undefined
     if (read) {
-      items.set(read.key, { ...read, proposed: "filed" })
+      items.set(read.key, { ...read, proposed: "filed", proposalId: p.id })
       return
     }
+    if (!source) return
     let place = nodes.get(source.id)!
     const key = `new:${p.id}`
     items.set(key, {
@@ -41,6 +44,7 @@ export function withProposed(graph: ZoomGraph, proposed: ProposedTicket[]): Zoom
       decisionIds: [],
       links: [],
       proposed: p.ticket ? "filed" : "new",
+      proposalId: p.id,
       noPage: true,
     })
     if (place.children.length) {

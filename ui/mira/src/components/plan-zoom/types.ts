@@ -22,6 +22,8 @@ export interface ZoomItem {
   links: string[]
   /** `new` is not filed yet: a dashed box, counted in no total. `filed` has just been filed. */
   proposed?: "new" | "filed"
+  /** The `id` of the host's proposal this box or ticket answers. */
+  proposalId?: string
   /** Added by the host, not read with the node set: there is no page to open. */
   noPage?: boolean
 }

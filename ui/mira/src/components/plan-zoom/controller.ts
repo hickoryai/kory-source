@@ -1,6 +1,7 @@
 /** Zoom state, motion and input. Holds no React; the component listens for changes. */
 import { Painter, readPalette } from "./draw"
 import { bundles, chipTarget, clamp, holder, makePose, panelTop, stageHeight, related, SLOT_GAP, type Box, type Chip, type Panel, type Point, type Pose, type SlotRoom } from "./layout"
+import { placeTags, type Tag } from "./tags"
 import { heldId, itemId, itemKeyOf, itemPath, pathTo } from "./model"
 import type { ZoomGraph } from "./types"
 
@@ -34,9 +35,9 @@ export interface ZoomView {
   /** Outlines of the marked place, on the stage. */
   marked: Rect[]
   /** Chips of the proposed and just filed tickets drawn. */
-  tags: (Rect & { key: string; text: string })[]
+  tags: Tag[]
   /** Where the host's slot goes, when its place is drawn. */
-  slot: Rect | null
+  slot: (Rect & { place: string }) | null
 }
 export interface Rect {
   x: number
@@ -49,7 +50,6 @@ export interface Rect {
 const SLOT_WIDTH = 280
 /** A marked box smaller than this is outlined at this size. */
 const SMALLEST_MARK = 10
-const TAG_HEIGHT = 16
 
 /** What one input, the wheel or a touch pinch, has gathered toward a step under reduced motion. */
 interface Gesture {
@@ -255,7 +255,8 @@ export class ZoomController {
   private repick(): Selection | null {
     if (!this.selected) return null
     const P = this.pose(this.canvasLevel)
-    const { id, hit } = this.selected
+    const { hit } = this.selected
+    const id = heldId(this.graph, this.selected.id)
     const again = (next: Hit): Selection => ({ id: next.id, at: next.at, hit: next })
     if (hit?.chip) {
       const old = hit.chip
@@ -273,7 +274,8 @@ export class ZoomController {
     const copies = P.boxes.filter((b) => b.item.key === key)
     // The open group holds one copy, whichever level the pick was made on.
     const leaf = !this.graph.nodes.get(P.focus)!.children.length
-    const box = copies.find((b) => b.panel === hit?.box?.panel) ?? (leaf ? copies[0] : undefined)
+    // A proposal's real ticket can sit in another group than its box did.
+    const box = copies.find((b) => b.panel === hit?.box?.panel) ?? (leaf || id !== this.selected.id ? copies[0] : undefined)
     return box ? again(boxHit(P, box)) : null
   }
 
@@ -309,7 +311,7 @@ export class ZoomController {
     if (!settled || !this.W || this.atItem) return none
     const P = this.pose(this.level)
     const rect = ({ x, y, w, h }: Rect): Rect => ({ x, y, w, h })
-    const tags = this.tags(P)
+    const tags = placeTags(P, this.painter.measure)
     const whole: Rect = { x: 0, y: 0, w: this.W, h: this.full }
     const panelOf = (place: string) => {
       const id = holder(this.graph, place, (n) => n !== P.focus && P.by.has(n))
@@ -326,7 +328,7 @@ export class ZoomController {
       const p = panelOf(this.marking)
       if (p) marked = [rect(p)]
     }
-    let slot: Rect | null = null
+    let slot: ZoomView["slot"] = null
     if (this.slot) {
       const p = panelOf(this.slot.place)
       if (p || this.slot.place === P.focus) {
@@ -334,31 +336,10 @@ export class ZoomController {
         const x = clamp(p?.x ?? P.gutter, 0, this.W - w)
         // Under the whole row of its panel; under the drawing for the open place.
         const y = (p ? p.y + p.h : this.full - this.slot.height - SLOT_GAP * 2) + SLOT_GAP
-        slot = { x, y, w, h: this.slot.height }
+        slot = { x, y, w, h: this.slot.height, place: this.slot.place }
       }
     }
     return { marked, tags, slot }
-  }
-
-  /** A chip for each proposed box, none over another. */
-  private tags(P: Pose): ZoomView["tags"] {
-    const placed: ZoomView["tags"] = []
-    for (const b of P.boxes) {
-      if (!b.item.proposed) continue
-      const text = b.item.proposed === "new" ? "New" : `Filed ${b.item.name}`
-      const w = Math.ceil(this.painter.measure(text, 10.5, 600)) + 10
-      const x = clamp(b.x + 2, 0, Math.max(0, this.W - w))
-      const over = (y: number) => placed.some((t) => x < t.x + t.w && t.x < x + w && y < t.y + t.h && t.y < y + TAG_HEIGHT)
-      // Above a small box so it stays seen, astride the edge of a card.
-      let y = Math.max(0, b.y - (b.w > 40 ? 8 : TAG_HEIGHT + 1))
-      // A taken spot sends it below its box, where no name is written: it starts where its box does.
-      if (over(y)) {
-        y = b.y + b.h + 1
-        while (over(y)) y += TAG_HEIGHT + 1
-      }
-      placed.push({ x, y, w, h: TAG_HEIGHT, key: `${b.panel}|${b.item.key}`, text })
-    }
-    return placed
   }
 
   private ask() {
@@ -560,7 +541,8 @@ export class ZoomController {
   }
 
   /** Travel to a node or an item from outside the canvas. */
-  travel(id: string) {
+  travel(to: string) {
+    const id = heldId(this.graph, to)
     const key = itemKeyOf(id)
     if (key === null) return this.jump(pathTo(this.graph, id))
     const item = this.graph.items.get(key)

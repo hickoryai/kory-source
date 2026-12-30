@@ -66,7 +66,9 @@ export function PlanZoom({ graph: read, label, renderItem, beyond, onOlder, star
   const slotPlace = slot && graph.nodes.has(slot.place) ? slot.place : undefined
   // The slot keeps its last width while it is hidden, so that its height holds through a zoom.
   const [kept, setKept] = useState({ place: "", w: SLOT_MEASURE })
-  if (view.slot && slotPlace && (kept.place !== slotPlace || kept.w !== view.slot.w)) setKept({ place: slotPlace, w: view.slot.w })
+  // The view can still be of the place the host asked for before.
+  const drawnSlot = view.slot && view.slot.place === slotPlace ? view.slot : null
+  if (drawnSlot && (kept.place !== drawnSlot.place || kept.w !== drawnSlot.w)) setKept({ place: drawnSlot.place, w: drawnSlot.w })
   const exposed = useRef(onController)
   const [sheet, setSheet] = useState<SheetRequest | null>(null)
   // Where focus goes back to when the side list closes.
@@ -300,7 +302,7 @@ export function PlanZoom({ graph: read, label, renderItem, beyond, onOlder, star
             ref={setSlotBox}
             data-zoom-slot={slotPlace}
             className="absolute overflow-hidden"
-            style={{ left: view.slot?.x ?? 0, top: view.slot?.y ?? 0, width: view.slot?.w ?? (kept.place === slotPlace ? Math.min(kept.w, view.width) : SLOT_MEASURE), visibility: view.slot ? undefined : "hidden" }}
+            style={{ left: drawnSlot?.x ?? 0, top: drawnSlot?.y ?? 0, width: drawnSlot?.w ?? (kept.place === slotPlace ? Math.min(kept.w, view.width) : SLOT_MEASURE), visibility: drawnSlot ? undefined : "hidden" }}
           >
             {slot.content}
           </div>

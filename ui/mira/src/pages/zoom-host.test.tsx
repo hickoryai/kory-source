@@ -8,6 +8,7 @@ import { makePose, SLOT_GAP } from "@/components/plan-zoom/layout"
 import { countStates, itemsOf } from "@/components/plan-zoom/model"
 import { PlanZoom, type PlanZoomProps } from "@/components/plan-zoom/plan-zoom"
 import { newWorkId, withProposed } from "@/components/plan-zoom/proposed"
+import { placeTags, written, type Area } from "@/components/plan-zoom/tags"
 import type { ZoomGraph, ZoomItem, ZoomNode } from "@/components/plan-zoom/types"
 
 // A made-up library.
@@ -241,6 +242,60 @@ describe("a proposed ticket", () => {
     })
     expect(chips(container).sort()).toEqual(["Filed LB-3", "Filed LB-4", "Filed LB-5", "Filed LB-6"])
     for (const a of rects) for (const b of rects) if (a !== b) expect(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y).toBe(true)
+  })
+
+  it("keeps its chip on the filed ticket when its place is gone from a new read", () => {
+    const graph = withProposed(library(), [{ ...ask, place: "gone", ticket: "LB-2" }])
+    expect(graph.items.get("LB-2")!.proposed).toBe("filed")
+    expect(graph.items.size).toBe(2)
+  })
+
+  it.each([false, true])("takes the entry with the key when an id is listed twice (reversed: %s)", (reversed) => {
+    const list = [ask, { ...ask, ticket: "LB-3" }]
+    const graph = withProposed(library(), reversed ? list.reverse() : list)
+    expect(graph.items.get("new:atlas")!.proposed).toBe("filed")
+    expect(countStates(itemsOf(graph, graph.nodes.get("r")!)).todo).toBe(1)
+  })
+
+  it("passes the pick and the mark to the real ticket once a read holds it", () => {
+    const filedAs = [{ ...ask, ticket: "LB-3" }]
+    const { container, again, held } = mount({ proposed: filedAs, start: "shelve", mark: "t:new:atlas" })
+    fireEvent.keyDown(screen.getByRole("application"), { key: "Home" })
+    for (let i = 0; i < 3 && !screen.getByRole("status").textContent!.includes(ask.title); i++)
+      fireEvent.keyDown(screen.getByRole("application"), { key: "ArrowRight" })
+    const graph = library()
+    graph.items.set("LB-3", item("LB-3", ask.title, { state: "todo" }))
+    for (const id of ["r", "shelve"]) graph.nodes.set(id, { ...graph.nodes.get(id)!, items: [...graph.nodes.get(id)!.items, "LB-3"] })
+    again({ graph })
+    expect(marks(container)).toHaveLength(1)
+    expect(screen.getByRole("status").textContent).toContain(`LB-3 · ${ask.title}`)
+    fireEvent.click(screen.getByRole("button", { name: "Open" }))
+    expect(held().place).toEqual(["r", "shelve", "t:LB-3"])
+  })
+
+  it("is travelled to by the key it was just filed with", () => {
+    const { steer, held } = mount({ proposed: [{ ...ask, ticket: "LB-3" }], start: "lend" })
+    steer((c) => c.travel("t:LB-3"))
+    // The added box has no page to travel to.
+    expect(held().place).toEqual(["r", "lend"])
+  })
+
+  it.each([
+    [390, 600],
+    [960, 600],
+    [960, 180],
+  ])("writes chips that cover no title, band or each other, on a %d by %d stage", (width, height) => {
+    const many = [3, 4, 5, 6, 7, 8].map((n) => ({ id: `p${n}`, place: "shelve", title: `Shelf ${n}`, ticket: `LB-${n}` }))
+    const measure = (s: string, size: number) => s.length * size * 0.55
+    const pose = makePose(withProposed(library(), many), "r", width, height, width < 660, measure)
+    const tags = placeTags(pose, measure)
+    const meets = (a: Area, b: Area) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+    for (const t of tags) {
+      expect(t.y >= 0 && t.y + t.h <= height && t.x >= 0 && t.x + t.w <= width).toBe(true)
+      expect(written(pose).filter((r) => meets(t, r))).toEqual([])
+      expect(tags.filter((o) => o !== t && meets(t, o))).toEqual([])
+    }
+    for (const n of [3, 4, 5, 6, 7, 8]) expect(tags.some((t) => new RegExp(`LB-${n}\\b`).test(t.text))).toBe(true)
   })
 
   it("has no page to open", () => {
