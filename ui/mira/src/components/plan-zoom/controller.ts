@@ -98,6 +98,7 @@ export class ZoomController {
   onOlder: (id: string) => void = () => {}
   /** The stage is taller than the window asks, to fit a level with many groups. */
   private grown = false
+  private stageTop = 0
   private dead = false
 
   private canvas: HTMLCanvasElement
@@ -160,17 +161,20 @@ export class ZoomController {
   }
 
   resize() {
-    // A hidden stage has no width: it keeps the one it had.
-    const W = Math.floor(this.stage.clientWidth) || this.W || FALLBACK_WIDTH
+    // A hidden stage has no width and no place: it keeps the ones it had.
+    const wide = Math.floor(this.stage.clientWidth)
+    const W = wide || this.W || FALLBACK_WIDTH
     this.phone = W < PHONE_STAGE + (this.phone ? SCROLLBAR : 0)
     const focus = this.graph.nodes.get(this.path[this.canvasLevel]!)!
     const cards = focus.children.length || 1
     // Where the stage sits in the unscrolled page, so scrolling does not change its size.
-    let top = this.stage.getBoundingClientRect().top
-    for (let el = this.stage.parentElement; el; el = el.parentElement) top += el.scrollTop
+    if (wide) {
+      this.stageTop = this.stage.getBoundingClientRect().top
+      for (let el = this.stage.parentElement; el; el = el.parentElement) this.stageTop += el.scrollTop
+    }
     const base = this.phone
       ? Math.round(clamp(Math.ceil(cards / 3) * 92 + 170, 460, 1100))
-      : Math.round(clamp(window.innerHeight - top - 130, 520, 900))
+      : Math.round(clamp(window.innerHeight - this.stageTop - 130, 520, 900))
     const H = stageHeight(this.graph, focus.id, W, base, this.phone)
     this.grown = H > base
     if (W !== this.W || H !== this.H) {

@@ -14,6 +14,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The zoom view keeps its height after being hidden.** Hiding and showing a desktop zoom
+  view no longer changes its canvas height and redraws it.
 - **Bare `!` on a small flagged box.** The first band's placeholder marks no longer paint
   over it, and it stays inside the red strip of its own box.
 - **Equal shared saves reuse the held question and its confirmed decision.** When an
