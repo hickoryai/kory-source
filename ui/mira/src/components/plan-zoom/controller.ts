@@ -121,10 +121,13 @@ export class ZoomController {
     this.depth = this.path.length - 1
     this.anim = null
     this.selected = this.hover = null
-    // A wheel gesture begun on the old node set must not carry into the new one.
-    this.halt()
-    this.endBurst()
+    // What a gesture gathered on the old node set does not carry into the new one. A wheel
+    // gesture keeps its marks, and the timers that end it.
+    this.stepped = 0
     this.past = 0
+    // A touch pinch ends here, so no release is left to clear its step.
+    if (this.pinch) this.took = false
+    this.pinch = null
     this.poses.clear()
     this.resize()
   }
