@@ -19,9 +19,9 @@ export function RoadmapZoomView({ roadmap }: { roadmap: string }) {
   const { data, loading, error, retrying, retry } = usePlanGraph(chosen)
   const { older, open, error: olderError } = useOlder(data)
   // The graph on screen; its milestones are read again with it.
-  const snapshot = older.full?.as_of ?? data?.as_of
+  const snapshot = older.full ?? data
   const found = useAsync(
-    async () => (snapshot === undefined ? null : { ...(await roadmapApi.milestones(roadmap)), snapshot }),
+    async () => (snapshot ? { ...(await roadmapApi.milestones(roadmap)), snapshot } : null),
     [roadmap, snapshot],
   )
   // The read of another roadmap is still on screen until this one's arrives.

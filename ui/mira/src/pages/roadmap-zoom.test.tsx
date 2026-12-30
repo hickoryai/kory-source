@@ -453,7 +453,7 @@ describe("asking for older work", () => {
     expect(read).toHaveBeenCalledTimes(2)
   })
 
-  it("drops a whole graph older than a newer windowed read, and reads it again", async () => {
+  it.each([60, 0])("drops the whole graph when the windowed read is replaced %i seconds later, and reads it again", async (later) => {
     let arrive: (full: PlanGraph) => void = () => {}
     const read = vi
       .spyOn(planGraphApi, "graph")
@@ -463,12 +463,12 @@ describe("asking for older work", () => {
     act(() => result.current.open("j:desk/j2"))
     await waitFor(() => expect(result.current.older.full).toBe(FULL))
 
-    const newer = { ...DATA, as_of: NOW + 60, tickets: [...DATA.tickets, ticket("LB-9")] }
+    const newer = { ...DATA, as_of: NOW + later, tickets: [...DATA.tickets, ticket("LB-9")] }
     rerender(newer)
     expect(result.current.older.full).toBeNull()
     expect(result.current.all!.tickets.map((t) => t.key)).toContain("LB-9")
 
-    const again = { ...FULL, as_of: NOW + 61 }
+    const again = { ...FULL, as_of: NOW + later }
     await act(async () => arrive(again))
     expect(result.current.older.full).toBe(again)
     expect(read).toHaveBeenCalledTimes(2)
@@ -520,7 +520,8 @@ describe("the Roadmap zoom view", () => {
     const [chosen] = DATA.roadmaps
     const roadmaps = [{ ...chosen!, initiatives: [{ key: "signs", name: "New signs", left_out: 0 }], items: [item("paint", "signs", { ...shipped, milestone: "m1" })] }]
     vi.mocked(planGraphApi.graph).mockImplementation((w) =>
-      Promise.resolve({ ...DATA, roadmaps, window: w ?? "90", as_of: w === "365" ? NOW + 60 : NOW }),
+      // Both windows are read within the same second.
+      Promise.resolve({ ...DATA, roadmaps, window: w ?? "90" }),
     )
     const past = {
       roadmap: { key: "lib", name: "River Libraries", starts_on: "2031-01-01" },
@@ -531,6 +532,7 @@ describe("the Roadmap zoom view", () => {
     expect(await screen.findByRole("button", { name: /Finished earlier/ })).toBeTruthy()
     fireEvent.click(screen.getByRole("button", { name: "1 Year" }))
     await waitFor(() => expect(screen.getByText(/last year/)).toBeTruthy())
+    expect(roadmapApi.milestones).toHaveBeenCalledTimes(2)
     expect(screen.queryByRole("button", { name: /Finished earlier/ })).toBeNull()
     expect(screen.getByText(/Spring opening/)).toBeTruthy()
   })
