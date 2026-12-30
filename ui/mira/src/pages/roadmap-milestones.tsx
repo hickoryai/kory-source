@@ -3,6 +3,7 @@
 
 import { roadmapApi, type Item, type Milestone, type MilestonePage, type Proof } from "@/lib/api/roadmap"
 import { useAsync } from "@/lib/hooks"
+import { capital, listName } from "@/lib/roadmap-names"
 
 import {
   BRIEF_WORDS,
@@ -119,7 +120,7 @@ function Deliverables({ page }: { page: MilestonePage }) {
         <span>State</span>
         <span>Brief</span>
         <span>Date</span>
-        <span>Initiative</span>
+        <span>{capital(listName(page.deliverables.map((d) => d.initiative)))}</span>
         <span>Owner</span>
         <span className="n">Agents</span>
       </div>

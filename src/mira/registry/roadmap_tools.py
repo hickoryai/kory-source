@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from mira.registry import roadmap_read as rr
+from mira.registry import roadmap_state as rs
 from mira.registry import roadmap_write as rw
 from mira.registry.access import AccessContext
 from mira.registry.model import Actor, RegistryError
@@ -40,7 +41,8 @@ def _enum(*values: str) -> dict:
 TOOLS = [
     _tool(
         "get_roadmap",
-        "Without roadmap: list the roadmaps. With it: what needs someone, the initiatives and "
+        "Without roadmap: list the roadmaps. With it: what needs someone, the "
+        f"{rs.TOP}s with their {rs.SUB}s and "
         "the milestones, each with the version a change must name.",
         {"roadmap": _STR},
         [],
@@ -48,7 +50,7 @@ TOOLS = [
     _tool(
         "get_roadmap_decision_contexts",
         "What each ticket's decision is part of on a roadmap, by ticket id: steps, from the "
-        "company initiative down to the item that counts the ticket; sets_free, the unshipped "
+        f"{rs.TOP} down to the item that counts the ticket; sets_free, the unshipped "
         "items that wait on that item, soonest first; and more, how many wait behind those. "
         "A ticket that no item counts, or that you may not read, has no steps. "
         f"At most {rr.MAX_CONTEXT_TICKETS} ticket ids in one call; a longer list is refused.",
@@ -70,8 +72,8 @@ TOOLS = [
     ),
     _write(
         "set_roadmap_owner",
-        "Assign or clear (empty owner) the owner of an item or initiative, or a company "
-        "initiative's sponsor.",
+        f"Assign or clear (empty owner) the owner of an item or {rs.SUB}, or an "
+        f"{rs.TOP}'s sponsor. Kind initiative covers both levels.",
         {
             "kind": _enum("item", "initiative"),
             "key": _STR,
@@ -150,7 +152,8 @@ TOOLS = [
     ),
     _write(
         "set_roadmap_measure",
-        "Set an initiative's measure and target. It records no measured values.",
+        f"Set the measure and target of a {rs.SUB}, or of an {rs.TOP} that has none. "
+        "It records no measured values.",
         {
             "initiative": _STR,
             "name": _STR,

@@ -1366,8 +1366,8 @@ def test_a_decisions_ticket_names_every_layer_above_it_and_what_waits(reg):
     found = context(reg, "LIB-3")
 
     assert [(s["layer"], s["title"]) for s in found["steps"]] == [
-        ("Company Initiative", "Easy borrowing"),
-        ("Initiative", "Quick front desk"),
+        ("Initiative", "Easy borrowing"),
+        ("Sub initiative", "Quick front desk"),
         ("Milestone", "Borrow at any branch"),
         ("Deliverable", "Shared shelf list"),
     ]
@@ -1390,8 +1390,8 @@ def test_an_item_without_a_milestone_has_no_milestone_layer(reg):
     work(reg, "LIB-1", "Done")
     load(reg)
     assert [s["layer"] for s in context(reg, "LIB-1")["steps"]] == [
-        "Company Initiative",
         "Initiative",
+        "Sub initiative",
         "Checkpoint",
     ]
 

@@ -13,6 +13,7 @@ import {
   type Today,
 } from "@/lib/api/roadmap"
 import { useAsync } from "@/lib/hooks"
+import { countLevels, listName, SUB, TOP } from "@/lib/roadmap-names"
 
 import {
   dayNumber,
@@ -408,8 +409,8 @@ function Answers({ over, person }: { over: Overview; person: string }) {
         <Answer label="Plan starts" big={`In ${plural(launch.days, "day")}`} small={`${weekday(launch.starts_on)}, ${fmt(launch.starts_on, asOf)}`} onClick={() => view("cal")} />
         <Answer
           label="Owners to assign"
-          big={plural(launch.initiatives_unowned, "initiative")}
-          small={`${launch.companies_unsponsored} of ${launch.companies} company initiatives need a sponsor`}
+          big={plural(launch.initiatives_unowned, SUB)}
+          small={`${launch.companies_unsponsored} of ${launch.companies} ${TOP}s need a sponsor`}
           onClick={() => view("init")}
         />
         <Answer
@@ -660,7 +661,8 @@ export function OverviewView({
   // Rows of the previous person or roadmap are never shown under this one.
   const current = today.data?.stamp.startsWith(`${stamp}|`) ? today.data.found : null
   const who = over.person?.name
-  const count = over.groups.reduce((n, g) => n + g.initiatives.length, 0)
+  const rows = over.groups.flatMap((g) => g.initiatives)
+  const count = rows.length
   const steps = over.groups.reduce((n, g) => n + g.initiatives.reduce((m, i) => m + i.counts.total, 0), 0)
   return (
     <>
@@ -688,16 +690,16 @@ export function OverviewView({
       <Timeline over={over} />
       <div className="card tb">
         <div className="h">
-          <b>{who ? `${who}'s initiatives` : `${spelled(over.groups.length)} company initiative${over.groups.length === 1 ? "" : "s"}`}</b>
+          <b>{who ? `${who}'s ${listName(rows)}s` : `${spelled(over.groups.length)} ${TOP}${over.groups.length === 1 ? "" : "s"}`}</b>
           <span>
-            {plural(count, "initiative")}, {plural(steps, "checkpoint")}
+            {countLevels(rows)}, {plural(steps, "checkpoint")}
           </span>
         </div>
         {count ? (
           <Table groups={over.groups} history={over.changes.available} />
         ) : (
           <p className="quiet" style={{ padding: "14px 16px" }}>
-            {who ? `${who} owns no initiative.` : "No initiative is loaded."}
+            {who ? `${who} owns no ${SUB}.` : "No initiative is loaded."}
           </p>
         )}
         {over.started && count > 0 && <Legend expected />}
