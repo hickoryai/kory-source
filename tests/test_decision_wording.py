@@ -299,7 +299,8 @@ def _client(reg):
     @app.middleware("http")
     async def user(request: Request, call_next):
         name = request.headers.get("x-test-user", OTHER)
-        request.state.user = type("U", (), {"id": 1, "username": name, "is_admin": True})()
+        uid = int(request.headers.get("x-test-user-id", "1"))
+        request.state.user = type("U", (), {"id": uid, "username": name, "is_admin": True})()
         return await call_next(request)
 
     install(app)
@@ -473,6 +474,10 @@ def _rest_cases(w) -> dict[tuple[str, str], list[tuple[str, dict | None]]]:
         ("POST", obj + "/{object_id}/reject"): [(f"{obj}/{h}/reject", {})],
         ("POST", obj + "/{object_id}/confirm"): [(f"{obj}/{b}/confirm", {})],
         ("POST", obj + "/{object_id}/scope"): [(f"{obj}/{b}/scope", {"scope": "org"})],
+        ("GET", obj + "/{object_id}/scope-question"): [(f"{obj}/{b}/scope-question", None)],
+        ("POST", obj + "/{object_id}/scope-question"): [
+            (f"{obj}/{b}/scope-question", {"id": "chl_none", "choice": "keep"})
+        ],
         ("POST", obj + "/{object_id}/resolve"): [(f"{obj}/{b}/resolve", {"choice": "defer"})],
         ("POST", obj + "/batch-decision"): [
             (f"{obj}/batch-decision", {"ids": [s], "action": "confirm"})

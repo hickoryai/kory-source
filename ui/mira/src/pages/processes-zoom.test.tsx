@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { MemoryRouter, useLocation } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+import { ZoomController } from "@/components/plan-zoom/controller"
 import { makePose, SHORTEST_PANEL, stageHeight } from "@/components/plan-zoom/layout"
 import { healthOf, itemPath, itemsOf } from "@/components/plan-zoom/model"
 import { planGraphApi, type PlanGraph, type PlanTicket } from "@/lib/api/plan-graph"
@@ -90,6 +91,18 @@ describe("grouping", () => {
     expect(of("j:bakery/j2")).toBe("done")
     expect(of("j:bakery/j3")).toBe("empty")
     expect(of("u")).toBe("wait")
+  })
+
+  it("marks a date late by the viewer's day, not the UTC day", () => {
+    vi.stubEnv("TZ", "America/Denver")
+    // 03:00 UTC on April 20 is still April 19 in Denver.
+    const asOf = Date.parse("2031-04-20T03:00:00Z") / 1000
+    const graph = processesGraph(DATA)
+    const node = graph.nodes.get("j:bakery/j1")!
+    const of = (due: string) => healthOf({ ...node, due }, itemsOf(graph, node), asOf)
+    expect(of("2031-04-19")).not.toBe("late")
+    expect(of("2031-04-18")).toBe("late")
+    vi.unstubAllEnvs()
   })
 
   it("counts an old finished epic, sent only as an epic, as older finished work", () => {
@@ -778,6 +791,224 @@ describe("the Processes view", () => {
     await press("+")
     document.documentElement.classList.remove("dark")
     expect(trail().at(-1)).toBe(`Process${processesGraph(data).nodes.get(second.panel)!.title}`)
+  })
+
+  it("draws the picked chip's links from the same copy after new text widths", async () => {
+    let wide = 6
+    let from: number[] = []
+    let starts: number[][] = []
+    // A canvas that measures and notes where each curve begins.
+    const context = new Proxy({}, {
+      get: (_, k) => {
+        if (k === "measureText") return (s: string) => ({ width: s.length * wide })
+        if (k === "clearRect") return () => { starts = [] }
+        if (k === "moveTo") return (x: number, y: number) => { from = [x, y] }
+        if (k === "quadraticCurveTo") return () => { starts.push(from) }
+        return () => {}
+      },
+      set: () => true,
+    })
+    vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(context as CanvasRenderingContext2D)
+    const data = twice()
+    await mount("/map?show=zoom", data)
+    const copies = () => makePose(processesGraph(data), "r", 960, canvasHeight(), false, (s) => s.length * wide)
+      .chips.filter((c) => c.id === "m:plan/rye").map((c) => [c.x + c.w / 2, c.y + c.h / 2])
+    const frame = () => act(() => new Promise((done) => setTimeout(done, 50)))
+    const [, before] = copies()
+    click(before![0]!, before![1]!, { pointerType: "touch" })
+    await frame()
+    expect(starts).toContainEqual(before)
+    wide = 3
+    await act(async () => { document.documentElement.classList.toggle("dark") })
+    await frame()
+    document.documentElement.classList.remove("dark")
+    const [first, second] = copies()
+    expect(second).not.toEqual(before)
+    expect(starts).toContainEqual(second)
+    expect(starts).not.toContainEqual(first)
+  })
+
+  /** A controller alone, so the graph can be replaced in the middle of a wheel gesture. */
+  const bare = () => {
+    const stage = document.createElement("div")
+    const canvas = document.createElement("canvas")
+    stage.append(canvas)
+    const seen = { path: [] as string[] }
+    const zoom = new ZoomController(canvas, stage, processesGraph(DATA), (v) => { seen.path = v.path }, () => {})
+    zoom.resize()
+    const wheel = (deltaY: number, ctrlKey = false) => zoom.wheel(new WheelEvent("wheel", { deltaY, ctrlKey, clientX: 100, clientY: 40 }))
+    return { zoom, seen, wheel, replace: () => zoom.setGraph(processesGraph(DATA)) }
+  }
+
+  it("drops a wheel step gathered on the graph that was replaced", async () => {
+    for (const replaced of [false, true]) {
+      const { zoom, seen, wheel, replace } = bare()
+      wheel(-100)
+      if (replaced) replace()
+      await new Promise((done) => setTimeout(done, 200))
+      expect(seen.path).toEqual(replaced ? ["r"] : ["r", "p:bakery/p1"])
+      zoom.destroy()
+    }
+  })
+
+  it("starts a new pinch after the graph is replaced", () => {
+    for (const replaced of [false, true]) {
+      const { zoom, wheel, replace } = bare()
+      zoom.beyond = vi.fn()
+      // Each half is short of leaving the page; together they pass it.
+      wheel(30, true)
+      if (replaced) replace()
+      wheel(30, true)
+      expect(zoom.beyond).toHaveBeenCalledTimes(replaced ? 0 : 1)
+      zoom.destroy()
+    }
+  })
+
+  it("takes no second step from a wheel gesture that goes on past a new graph", async () => {
+    const { zoom, seen, wheel, replace } = bare()
+    wheel(-160)
+    expect(seen.path).toEqual(["r", "p:bakery/p1"])
+    replace()
+    // The same gesture, not yet settled.
+    wheel(-160)
+    expect(seen.path).toEqual(["r", "p:bakery/p1"])
+    // Once it has settled, the next one steps.
+    await new Promise((done) => setTimeout(done, 200))
+    wheel(-160)
+    expect(seen.path).toEqual(["r", "p:bakery/p1", "j:bakery/j1"])
+    zoom.destroy()
+  })
+
+  it("does not leave the page on a pinch that goes on past a new graph", () => {
+    const { zoom, seen, wheel, replace } = bare()
+    zoom.beyond = vi.fn()
+    // Begun inside a level: the gesture may reach the root but not leave from it.
+    zoom.into()
+    wheel(160, true)
+    expect(seen.path).toEqual(["r"])
+    replace()
+    wheel(160, true)
+    expect(zoom.beyond).not.toHaveBeenCalled()
+    zoom.destroy()
+  })
+
+  it("drops a touch pinch that had stepped, and lets the next one step", () => {
+    const { zoom, seen, replace } = bare()
+    const touch = (pointerId: number, clientX: number) => ({ pointerId, pointerType: "touch", clientX, clientY: 40, type: "pointerup" }) as PointerEvent
+    zoom.pointerDown(touch(1, 100))
+    zoom.pointerDown(touch(2, 200))
+    zoom.pointerMove(touch(2, 600))
+    replace()
+    for (const id of [1, 2]) zoom.pointerUp(touch(id, 100))
+    zoom.pointerDown(touch(3, 100))
+    zoom.pointerDown(touch(4, 200))
+    zoom.pointerMove(touch(4, 600))
+    expect(seen.path).toEqual(["r", "p:bakery/p1", "j:bakery/j1"])
+    zoom.destroy()
+  })
+
+  const finger = (pointerId: number, clientX: number) => ({ pointerId, pointerType: "touch", clientX, clientY: 40, type: "pointerup" }) as PointerEvent
+
+  it("keeps a wheel's step while a touch pinch under way is dropped", () => {
+    const { zoom, seen, wheel, replace } = bare()
+    zoom.pointerDown(finger(1, 100))
+    zoom.pointerDown(finger(2, 200))
+    wheel(-160)
+    replace()
+    wheel(-160)
+    expect(seen.path).toEqual(["r", "p:bakery/p1"])
+    zoom.destroy()
+  })
+
+  it("keeps a wheel's step past a pinch's own step and a new graph", () => {
+    const { zoom, seen, wheel, replace } = bare()
+    wheel(-160)
+    zoom.pointerDown(finger(1, 100))
+    zoom.pointerDown(finger(2, 200))
+    zoom.pointerMove(finger(2, 600))
+    expect(seen.path).toEqual(["r", "p:bakery/p1", "j:bakery/j1"])
+    replace()
+    wheel(-160)
+    expect(seen.path).toEqual(["r", "p:bakery/p1", "j:bakery/j1"])
+    zoom.destroy()
+  })
+
+  it("leaves what the wheel gathered to the wheel when a still pinch lifts", async () => {
+    const { zoom, seen, wheel } = bare()
+    zoom.pointerDown(finger(1, 100))
+    zoom.pointerDown(finger(2, 200))
+    // Short of a step until the wheel settles.
+    wheel(-100)
+    zoom.pointerUp(finger(2, 200))
+    expect(seen.path).toEqual(["r"])
+    await new Promise((done) => setTimeout(done, 200))
+    expect(seen.path).toEqual(["r", "p:bakery/p1"])
+    zoom.destroy()
+  })
+
+  it("does not leave the page on a step still pending when the other input reached the root", async () => {
+    const { zoom, seen, wheel } = bare()
+    zoom.beyond = vi.fn()
+    zoom.into()
+    // Short of a step until the wheel settles.
+    wheel(100)
+    zoom.pointerDown(finger(1, 100))
+    zoom.pointerDown(finger(2, 600))
+    zoom.pointerMove(finger(2, 200))
+    expect(seen.path).toEqual(["r"])
+    await new Promise((done) => setTimeout(done, 200))
+    expect(zoom.beyond).not.toHaveBeenCalled()
+    zoom.destroy()
+  })
+
+  it("starts no pinch with a finger held from before the new graph", () => {
+    const { zoom, seen, replace } = bare()
+    zoom.pointerDown(finger(1, 100))
+    zoom.pointerDown(finger(2, 200))
+    replace()
+    zoom.pointerUp(finger(2, 200))
+    zoom.pointerDown(finger(3, 200))
+    zoom.pointerMove(finger(3, 600))
+    expect(seen.path).toEqual(["r"])
+    for (const id of [1, 3]) zoom.pointerUp(finger(id, 100))
+    zoom.pointerDown(finger(4, 100))
+    zoom.pointerDown(finger(5, 200))
+    zoom.pointerMove(finger(5, 600))
+    expect(seen.path).toEqual(["r", "p:bakery/p1"])
+    zoom.destroy()
+  })
+
+  it("keeps a pinch out from the root rooted past a new graph", () => {
+    const { zoom, wheel, replace } = bare()
+    zoom.beyond = vi.fn()
+    wheel(30, true)
+    replace()
+    // Only what is gathered after the new graph counts.
+    wheel(30, true)
+    expect(zoom.beyond).not.toHaveBeenCalled()
+    wheel(30, true)
+    expect(zoom.beyond).toHaveBeenCalledTimes(1)
+    zoom.destroy()
+  })
+
+  it("drops a touch pinch under way when the graph is replaced", () => {
+    for (const replaced of [false, true]) {
+      const { zoom, seen, replace } = bare()
+      const touch = (pointerId: number, clientX: number) => ({ pointerId, pointerType: "touch", clientX, clientY: 40 }) as PointerEvent
+      zoom.pointerDown(touch(1, 100))
+      zoom.pointerDown(touch(2, 200))
+      if (replaced) replace()
+      zoom.pointerMove(touch(2, 600))
+      expect(seen.path).toEqual(replaced ? ["r"] : ["r", "p:bakery/p1"])
+      // A new pair of fingers starts from the new graph.
+      for (const id of [1, 2]) zoom.pointerUp({ ...touch(id, 100), type: "pointerup" })
+      zoom.pointerDown(touch(3, 100))
+      zoom.pointerDown(touch(4, 200))
+      zoom.pointerMove(touch(4, 600))
+      // Without a new graph the first pinch stepped, so this one goes a level further.
+      expect(seen.path).toEqual(replaced ? ["r", "p:bakery/p1"] : ["r", "p:bakery/p1", "j:bakery/j1"])
+      zoom.destroy()
+    }
   })
 
   it("opens the panel of the picked chip after the canvas changes width", async () => {

@@ -6,6 +6,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Bare `!` on a small flagged box.** The first band's placeholder marks no longer paint
+  over it, and it stays inside the red strip of its own box.
+- **Processes zoom view with no map.** The time window control stays on screen, so keyboard
+  focus moves to it when Retry succeeds, and a failed window change offers Retry there too.
+
 ### Added
 
 - **An operator command marks older decisions Personal where they are one person's
@@ -15,6 +22,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   from the history. Unclear decisions stay shared and are listed. Imported history stays
   shared. It calls no model, stores nothing but that history, and nothing runs it on its
   own. See `docs/personal-scope-backfill.md`.
+- **Retry on the Roadmap zoom view.** It offers the same Retry as the Work and Processes
+  zoom views when the planning graph cannot be read.
+- **Retry on the Work and Processes zoom views.** When the planning graph cannot be read,
+  on first load or for a newly picked time window, Retry reads the chosen window again.
 - **Plans and tickets are compared with other authors' decisions too.**
   `check_text_decisions` adds up to 8 shared decisions in areas that the person did not
   build. The finding names the author, and only the person's own answer confirms the
@@ -25,6 +36,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   person's own answer confirms a change to another author's decision. A held decision
   counts as saved only once it is stored. See
   `docs/shared-tooling.md`.
+- **A zoomable Roadmap view and the quiet look.** The Roadmap gains a Zoom view beside its
+  other views: company initiatives, initiatives, items, epics and tickets, with the rest under
+  Not on the Roadmap. It shares the time window of the other zoom views. A Roadmap or
+  Processes group with no work in that time is muted, and a tap on its count opens its older
+  tickets. Initiatives that finished earlier fold into one row. No job is hidden. It reads
+  existing routes and writes nothing.
 - **A zoomable Work view.** A Zoom switch on the Work page, kept in the address as
   `show=zoom`, shows every ticket as a box under In Progress, In Review, Not Started,
   Done and No Place Yet. The list stays the default. Zooming out past the top opens
@@ -75,6 +92,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   page and at their next session start (migration 053). A change to nobody's area, a
   Personal decision and a save whose lookup is slow go through as before. Nothing here
   blocks a push. See `docs/decision-challenges.md`.
+- **Sharing a Personal decision and replacing a decision directly are asked about too.**
+  Both follow the rules of a shared save in another author's area. `supersede_decision`
+  replaces nothing until the person confirms. On the Decisions page, a person's own
+  Personal decision stays Personal while one of their agents compares it and until they
+  answer, there or through that agent. When they have no agent session, or none answers in
+  5 minutes, it is shared as before. See `docs/decision-challenges.md`.
 - **Registry access can follow GitHub write permission.** A gateway token may
   name the caller's GitHub account (`github_id`, `github_login`). An account that can
   write to any repository in the corpus policy reads imported history.
@@ -463,6 +486,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The Idle mark on small boxes and for screen readers.** A flagged box on the Roadmap zoom
+  view with no room for header words draws the bare `!`, so the flag does not rest on color
+  alone. Picking a box with the keys also says its flag.
+- **The zoom views after a window switch.** A whole-graph read older than the newest
+  windowed read is no longer used, the Roadmap folds nothing on milestone dates read for an
+  earlier graph, and a due date is late by the viewer's local day.
+- **A decision search keeps its connections.** Decision searches and other reads shared four
+  idle read connections, so a search beside a save often had to connect again for its side
+  reads. Searches and reads by id now keep up to seven of their own, and other reads up to
+  four. A server can hold eleven idle read connections instead of four, and runs three
+  searches at once instead of two, so a lookup waits less behind others. Time limits, results
+  and Jev screening are unchanged. See `docs/decision-search.md`.
 - **Follow-ups in the zoomable Processes view.** Pull request links open only absolute HTTP and
   HTTPS addresses. Switching between Map and Zoom keeps the Map's selections and filters. A new
   layout keeps the picked group, and Zoom In opens the panel whose chip was picked. The "+N" chip
@@ -516,6 +551,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   only when their tab is open, 100 records at a time. `GET /api/registry/anchors` takes
   `limit` and `offset` for that and returns the record count in `X-Total-Count`. Without
   `limit` it still returns the whole list. The page's other reads do not change.
+- **Next and Previous on the Registry page's anchor list keep their place.** A record saved
+  or removed between two clicks moved the page edge, so a record could come twice or be
+  missed. The page now finds the last record it showed and goes on from there. If it cannot
+  be sure which record that is, it goes on from an earlier one, so some can come twice. If
+  none of its records can be found, it still pages by position.
 - **Decision reads on PostgreSQL check private wording faster.** Each search, read by id
   and large answer checks whether the index of private wording is current. The check
   unpacked every private text to count its characters, up to three times for one search.

@@ -1588,7 +1588,12 @@ confirms it. See `docs/decision-challenges.md`.
   is up.
 - `src/mira/registry/api.py`, `ui/mira/src/pages/decision-notices.tsx` (new): the notices.
 
-No upstream file changes.
+HAI-16797 holds two more changes the same way: `supersede_decision`, and a person's switch
+of their own Personal decision to shared. The page's part is
+`ui/mira/src/components/dashboard/scope-question.tsx` (new) and the `scope-question` routes
+in `api.py`.
+
+Upstream file: `src/mira/dashboard/db.py`. `get_user` reads one account by its id.
 
 Plans, tickets and the shared hook follow the same rule (HAI-16647):
 
@@ -1618,6 +1623,10 @@ name during the lookup does not answer (HAI-16796).
 `GET /api/registry/anchors` uses it when a caller sends `limit`, and
 `ui/mira/src/pages/registry.tsx` does so once the Anchors tab is open. No upstream file
 changes.
+
+`ui/mira/src/lib/anchor-pages.ts` also reads the record on screen next to the page edge.
+If a save or removal moved it, the page finds it again. One click takes at most six reads
+of at most 200 records (HAI-16822).
 
 ## New tickets in both trackers (HAI-16764)
 
@@ -1652,3 +1661,19 @@ No upstream behavior changes. The Work page holds two views.
 - `ui/mira/src/components/plan-zoom/`: an optional `beyond` for zooming out past the root.
 - `ui/mira/src/components/ui/segmented.tsx` (new): the switch, moved out of `map.tsx`.
 - `ui/mira/src/pages/work.tsx`: the view switch. The list is unchanged and stays the default.
+- `ui/mira/src/lib/api/plan-graph.ts`, `processes-zoom.tsx`, `work-zoom.tsx`,
+  `roadmap-zoom.tsx`: Retry after a failed graph read (HAI-16929, HAI-16934).
+
+## The Roadmap zoom view and the quiet look (HAI-16820)
+
+No upstream behavior changes. The Roadmap page gains a Zoom view beside its other views.
+
+- `ui/mira/src/components/plan-zoom/`: a group can be quiet (muted, with its count of older
+  finished work) and can show a state word the server gave.
+- `ui/mira/src/pages/roadmap-zoom.tsx`, `roadmap-zoom-model.ts` (new): the Roadmap levels.
+  `zoom-older.ts` and `zoom-older-rows.ts` (new): opening older work.
+- `roadmap.tsx`, `roadmap-model.ts`: the view. Overview stays the default.
+- `processes-model.ts`, `processes-zoom.tsx`: the quiet look on jobs.
+
+It uses the time window of the Work zoom view. No migration, route or write, and no
+upstream file changes.

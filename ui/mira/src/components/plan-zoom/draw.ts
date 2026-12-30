@@ -3,7 +3,7 @@ import { HEALTH, many, STATE_MARK, STATE_ORDER } from "./model"
 import { clamp, type Box, type Chip, type Link, type Pose } from "./layout"
 import { BANDS, type ZoomState } from "./types"
 
-export const COLORS = ["ink", "prose", "mute", "line", "panel", "raise", "done", "review", "doing", "todo", "stall", "late", "age0", "age1", "age2", "age3"] as const
+export const COLORS = ["ink", "prose", "mute", "line", "panel", "raise", "done", "review", "doing", "todo", "stall", "late", "idle", "age0", "age1", "age2", "age3"] as const
 export type Palette = Record<(typeof COLORS)[number], string>
 
 export const readPalette = (el: Element): Palette => {
@@ -12,6 +12,12 @@ export const readPalette = (el: Element): Palette => {
 }
 
 const STATE_COLOR: Record<ZoomState, keyof Palette> = { progress: "doing", review: "review", todo: "todo", done: "done", canceled: "todo" }
+/** How strong a flagged box is drawn, by its strength. */
+const IDLE_EDGE = { 1: 1.5, 2: 2.5, 3: 3.5 }
+const IDLE_WASH = { 1: 0.1, 2: 0.22, 3: 1 }
+/** Title width a flagged header keeps before it shortens its marks. */
+const TITLE_ROOM = 40
+
 const font = (size: number, weight = 400) => `${weight} ${size}px "Inter Variable", system-ui, sans-serif`
 
 export class Painter {
@@ -156,7 +162,7 @@ export class Painter {
       const h = y2 - y
       const sy = h / p.h
       if (x > W || y > H || x2 < 0 || y2 < 0) continue
-      g.globalAlpha = alpha
+      g.globalAlpha = alpha * (p.node.quiet ? 0.6 : 1)
       g.fillStyle = this.palette.panel
       this.rect(x, y, w, h, Math.min(8, w * 0.08))
       g.fill()
@@ -165,6 +171,23 @@ export class Painter {
       if (p.node.loose || p.health === "empty") g.setLineDash([3, 3])
       g.stroke()
       g.setLineDash([])
+      const flag = p.node.flag?.tone === "idle" ? p.node.flag : undefined
+      const loud = flag?.strength
+      if (loud) {
+        // At full strength on a muted panel too: the signal is not muted with it.
+        g.globalAlpha = alpha * IDLE_WASH[loud]
+        g.fillStyle = this.palette.idle
+        // Never shorter than the smallest text, so a mark on it stays on the wash.
+        this.rect(x, y, w, Math.min(h, Math.max(8, p.B.hd * sy)), Math.min(8, w * 0.08))
+        g.fill()
+        g.globalAlpha = alpha
+        g.lineWidth = IDLE_EDGE[loud]
+        g.strokeStyle = this.palette.idle
+        this.rect(x, y, w, h, Math.min(8, w * 0.08))
+        g.stroke()
+        g.lineWidth = 1
+        g.globalAlpha = alpha * (p.node.quiet ? 0.6 : 1)
+      }
       g.fillStyle = this.palette.line
       let cy = y + p.B.hd * sy
       for (const [k] of BANDS) {
@@ -174,13 +197,31 @@ export class Painter {
       const hd = p.B.hd * sy
       const size = clamp(hd * 0.62, 8, 14)
       if (hd >= 9 && w >= 34) {
-        const health = HEALTH[p.health]
-        const tag = p.node.loose
+        const health = p.node.status ?? HEALTH[p.health]
+        let tag = p.node.loose
           ? w > 200 ? many(p.items.length, "ticket") : p.items.length.toLocaleString("en-US")
           : w > 200 ? `${health.mark} ${health.word}` : health.mark
-        const tw = this.measure(tag, size - 1, 600)
-        this.text(this.cut(p.node.title, w - tw - 16, size, 600), x + 5, y + (hd - size) / 2, size, this.palette.ink, 600)
-        this.text(tag, x + w - tw - 5, y + (hd - size) / 2 + 0.5, size - 1, this.palette[(p.node.loose ? "prose" : health.tone) as keyof Palette], 600)
+        const width = (s: string) => (s ? this.measure(s, size - 1, 600) : 0)
+        let extra = flag ? `${flag.mark} ${flag.word}` : ""
+        if (flag) {
+          // What is left once some of the title can still be read. The flag outlasts the status.
+          const room = w - 16 - Math.min(TITLE_ROOM, this.measure(p.node.title, size, 600))
+          const short = loud ? flag.mark : `${flag.mark}${flag.word.split(" ")[0]}`
+          const fits = (t: string, f: string) => width(t) + width(f) + (t ? 6 : 0) <= room
+          const forms: [string, string][] = [[tag, extra], [health.mark, extra], [health.mark, short], ["", short]]
+          ;[tag, extra] = forms.find(([t, f]) => fits(t, f)) ?? ["", width(short) <= w - 10 ? short : flag.mark]
+        }
+        const tw = width(tag)
+        const fw = extra ? width(extra) + (tag ? 6 : 0) : 0
+        // The loudest header is solid, so its words take the panel's color.
+        const solid = loud === 3
+        if (solid) g.globalAlpha = alpha
+        const title = solid ? this.palette.panel : p.node.quiet ? this.palette.mute : this.palette.ink
+        this.text(this.cut(p.node.title, w - tw - fw - 16, size, 600), x + 5, y + (hd - size) / 2, size, title, 600)
+        const tone = this.palette[(p.node.loose ? "prose" : health.tone) as keyof Palette]
+        this.text(tag, x + w - tw - 5, y + (hd - size) / 2 + 0.5, size - 1, solid ? this.palette.panel : tone, 600)
+        if (extra) this.text(extra, x + w - tw - fw - 5, y + (hd - size) / 2 + 0.5, size - 1, solid ? this.palette.panel : this.palette.idle, 600)
+        g.globalAlpha = alpha * (p.node.quiet ? 0.6 : 1)
       }
       for (const band of ["why", "where", "how"] as const) {
         const v = p.bands[band]
@@ -202,6 +243,20 @@ export class Painter {
       }
       if (!p.items.length && p.node.emptyNote && p.B.what * sy > 16 && w > 70)
         this.text(this.cut(p.node.emptyNote, w - 10, 11), x + 6, y + (p.B.hd + p.B.why) * sy + 4, 11, this.palette.mute)
+      if (flag && loud && !(hd >= 9 && w >= 34)) {
+        // No room for a header: the mark alone, so the flag never rests on color. Never muted.
+        // Painted after the bands: the wash can reach into the first one.
+        g.globalAlpha = alpha
+        // Shrunk with a box smaller than the text, and clipped to the wash, so it never leaves it.
+        const wash = Math.min(h, Math.max(8, hd))
+        const mw = this.measure(flag.mark, size, 600)
+        const k = Math.min(1, wash / size, w / mw)
+        g.save()
+        this.rect(x, y, w, wash, Math.min(8, w * 0.08))
+        g.clip()
+        this.text(flag.mark, x + (w - mw * k) / 2, y + (wash - size * k) / 2, size * k, loud === 3 ? this.palette.panel : this.palette.idle, 600)
+        g.restore()
+      }
     }
     g.globalAlpha = 1
   }

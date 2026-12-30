@@ -536,6 +536,8 @@ class View:
                     milestone=r["milestone"],
                     shipped_on=self._day(r["shipped"]),
                     in_flight=rs.in_flight(found.ticket_flying, found.session, found.facts()),
+                    linked=found.ticket_linked or bool(found.pulls),
+                    ticket_open=found.ticket_open,
                     brief=brief,
                     conversations=talks,
                     requirements=content.get(2, {}),

@@ -297,12 +297,12 @@ def _clean_up_agents() -> Any:
 
 
 def _delete_expired_challenges() -> None:
-    """Delete the text of saves that nobody confirmed in time (``challenges``)."""
+    """End the held changes that nobody answered in time (``challenges``)."""
     registry = get_registry(create=False)
     if registry is not None and registry.db.can_write:
         from mira.registry import challenges
 
-        challenges.delete_expired(registry)
+        challenges.end_expired(registry)
 
 
 @naming.as_job("agent-cleanup")

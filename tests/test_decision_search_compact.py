@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import time
 from contextlib import ExitStack, closing
+from threading import BoundedSemaphore
 
 import jwt
 import pytest
 
-from mira.registry import Actor, compact_results, search_rank, set_registry
-from mira.registry.db import READER_POOL_SIZE, RegistryDB
+from mira.registry import Actor, compact_results, mcp, search_rank, set_registry, side_reads
+from mira.registry.db import READER_POOL_SIZE, SEARCH_READER_POOL_SIZE, RegistryDB
 from mira.registry.model import LIVE_STATUSES
 from mira.registry.service import Registry
 from tests import decision_search_corpus as corpus
@@ -136,6 +137,50 @@ def test_a_burst_of_readers_preserves_idle_connections_in_both_modes(reg, warm_s
         assert reused is warm
         with burst_mode() as another:
             assert another in burst
+
+
+def test_other_reads_leave_searches_and_their_side_reads_connected(reg, monkeypatch):
+    # HAI-16943: one pool of four held both kinds, so a search beside a save opened its
+    # side connections again, about 80 ms each on a server, and missed its two seconds.
+    db = reg.db
+    needed = mcp._SEARCH_CONCURRENCY + side_reads._THREADS
+
+    def searches(stack):
+        return [stack.enter_context(db.search_reader(time.monotonic() + 5)) for _ in range(needed)]
+
+    with ExitStack() as stack:
+        warm = searches(stack)
+    for _ in range(3):
+        with ExitStack() as stack:
+            for _ in range(READER_POOL_SIZE + 2):
+                stack.enter_context(db.reader())
+    opened = []
+    connect = RegistryDB.__init__
+
+    def init(self, **kwargs):
+        opened.append(kwargs)
+        connect(self, **kwargs)
+
+    monkeypatch.setattr(RegistryDB, "__init__", init)
+    with ExitStack() as stack:
+        again = searches(stack)
+        ordinary = [stack.enter_context(db.reader()) for _ in range(READER_POOL_SIZE)]
+    assert opened == []
+    assert {id(r) for r in again} == {id(r) for r in warm}
+    assert not {id(r) for r in ordinary} & {id(r) for r in warm}
+    # The idle connections stay bounded, each kind by its own limit.
+    kinds = [r._search_limited for r, _ in db._readers]
+    assert (kinds.count(True), kinds.count(False)) == (SEARCH_READER_POOL_SIZE, READER_POOL_SIZE)
+
+
+def test_two_running_searches_do_not_hold_up_a_lookup_beside_a_save(reg, client, monkeypatch):
+    # HAI-16943: with two slots, a lookup waited behind two others and missed its limit.
+    slots = BoundedSemaphore(mcp._SEARCH_CONCURRENCY)
+    monkeypatch.setattr(mcp, "_search_slots", slots)
+    monkeypatch.setattr(mcp, "_SEARCH_SLOT_WAIT_SECONDS", 0.0)
+    corpus.seed(reg, fillers=0)
+    assert slots.acquire(blocking=False) and slots.acquire(blocking=False)
+    assert ok(client, "search_decisions", {"query": "merge upstream commit"})["items"]
 
 
 def ok(client, name: str, arguments: dict) -> dict:

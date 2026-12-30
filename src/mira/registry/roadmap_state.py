@@ -11,6 +11,9 @@ States of a checkpoint or deliverable::
                                         +----------+  proof older than 30 days
 
 ``late`` is a flag: past the current date and not yet shipped.
+
+``idle`` is a flag: not shipped, work is linked, none of its tickets is open and
+nothing is under way. An item with no linked work is not linked yet, never idle.
 """
 
 from __future__ import annotations
@@ -182,6 +185,8 @@ class Item:
     milestone: str = ""
     shipped_on: date | None = None
     in_flight: bool = False  # linked work is under way (``in_flight``)
+    linked: bool = False  # a ticket or a pull request is linked to it
+    ticket_open: bool = False  # a linked ticket is neither done nor canceled
     brief: Brief = field(default_factory=Brief)
     conversations: list[Conversation] = field(default_factory=list)
     requirements: dict = field(default_factory=dict)  # part 2 content
@@ -256,6 +261,8 @@ class ItemState:
     brief: str  # "none", "waiting", "new_system" or "approved"
     test: str  # "no", "run", "pass" or "fail"
     last_seen: date | None
+    linked: bool
+    idle: bool
 
     @property
     def shipped(self) -> bool:
@@ -396,7 +403,13 @@ class Roadmap:
         late = 0
         if today > item.due_on and LEVEL[state] < LEVEL[SHIPPED]:
             late = (today - item.due_on).days
-        return ItemState(state, late, unused, stale, brief_word, test, last_seen)
+        idle = (
+            item.linked
+            and not item.ticket_open
+            and not item.in_flight
+            and LEVEL[state] < LEVEL[SHIPPED]
+        )
+        return ItemState(state, late, unused, stale, brief_word, test, last_seen, item.linked, idle)
 
     def planning_parts(self, item: Item) -> list[str]:
         """Parts 1 to 5 of the work packet. They never depend on the item's state."""

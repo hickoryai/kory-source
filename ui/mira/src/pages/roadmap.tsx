@@ -18,6 +18,7 @@ import { Panel } from "./roadmap-panel"
 import type { SortName } from "./roadmap-parts"
 import { PersonSection, TeamView } from "./roadmap-team"
 import { SCALES } from "./roadmap-views-model"
+import { RoadmapZoomView } from "./roadmap-zoom"
 
 import "./roadmap.css"
 import "./roadmap-views.css"
@@ -220,10 +221,11 @@ export function RoadmapPage() {
     )
 
   const panel = picked && over
+  // The zoom view reads its own data, and sits outside `.rd`, whose button rules would restyle it.
+  const zoom = view === "zoom" && Boolean(key) && !packet
 
-  return (
-    <RoadmapContext.Provider value={actions}>
-      <div className="rd h-[calc(100svh-2.75rem)]! md:h-svh!">
+  const page = (
+      <div className={zoom ? "rd h-auto! flex-none!" : "rd h-[calc(100svh-2.75rem)]! md:h-svh!"}>
         <div className="bar">
           <h1>Roadmap</h1>
           <div className="tabs" role="group" aria-label="Roadmap">
@@ -250,7 +252,7 @@ export function RoadmapPage() {
             ))}
           </nav>
         )}
-        <div className={`body ${panel ? "open" : ""}`}>
+        {!zoom && <div className={`body ${panel ? "open" : ""}`}>
           <div className="scroll">
             <div className="pad">{body}</div>
           </div>
@@ -260,8 +262,22 @@ export function RoadmapPage() {
               <Panel roadmap={key} value={picked} onClose={close} />
             </>
           )}
-        </div>
+        </div>}
       </div>
+  )
+
+  return (
+    <RoadmapContext.Provider value={actions}>
+      {zoom ? (
+        <div className="flex h-[calc(100svh-2.75rem)] min-h-0 flex-col md:h-svh">
+          {page}
+          <div className="min-h-0 flex-1 overflow-auto p-3 md:p-5">
+            <RoadmapZoomView key={key} roadmap={key} />
+          </div>
+        </div>
+      ) : (
+        page
+      )}
     </RoadmapContext.Provider>
   )
 }

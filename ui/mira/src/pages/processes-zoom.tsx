@@ -1,4 +1,4 @@
-import { useMemo } from "react"
+import { useLayoutEffect, useMemo, useRef } from "react"
 import { Link } from "react-router"
 
 import { PlanZoom } from "@/components/plan-zoom/plan-zoom"
@@ -13,28 +13,34 @@ import { decisionPath, workPath } from "@/lib/decision-links"
 import { useAsync } from "@/lib/hooks"
 
 import { jobNodeId, placedShare, processesGraph } from "./processes-model"
+import { useOlder } from "./zoom-older"
 
 export function ProcessesZoom() {
   const [chosen, choose] = usePlanWindow()
-  const { data, loading, error } = usePlanGraph(chosen)
-  const graph = useMemo(() => (data ? processesGraph(data) : null), [data])
+  const { data, loading, error, retrying, retry } = usePlanGraph(chosen)
+  const { older, all, open, error: olderError } = useOlder(data)
+  const graph = useMemo(() => (data ? processesGraph(data, older) : null), [data, older])
   if (!data || !graph) {
     return (
       <div className="space-y-2" aria-busy={loading}>
         <TimeWindow value={chosen} onChange={choose} />
-        {loading ? (
+        {loading && !retrying ? (
           <Skeleton className="h-[520px] w-full" />
         ) : (
-          <p className="text-sm text-destructive" role="alert">Could not load the processes. {error}</p>
+          <ReadError retrying={retrying} onRetry={retry}>Could not load the processes. {error}</ReadError>
         )}
       </div>
     )
   }
   if (!data.maps.length) {
     return (
-      <div className="rounded-[6px] border bg-card p-7 text-center text-muted-foreground">
-        <p className="font-medium text-foreground">No map imported yet</p>
-        <p className="mt-1 text-sm">An admin loads a map file, and the processes show here.</p>
+      <div className="space-y-2" aria-busy={loading}>
+        <TimeWindow value={chosen} onChange={choose} />
+        {error && <ReadError retrying={retrying} onRetry={retry}>Could not load that time window. {error}</ReadError>}
+        <div className="rounded-[6px] border bg-card p-7 text-center text-muted-foreground">
+          <p className="font-medium text-foreground">No map imported yet</p>
+          <p className="mt-1 text-sm">An admin loads a map file, and the processes show here.</p>
+        </div>
       </div>
     )
   }
@@ -42,7 +48,8 @@ export function ProcessesZoom() {
   return (
     <div className="space-y-2" aria-busy={loading}>
       <TimeWindow value={chosen} onChange={choose} shown={data.window} />
-      {error && <p className="text-sm text-destructive" role="alert">Could not load that time window. {error}</p>}
+      {error && <ReadError retrying={retrying} onRetry={retry}>Could not load that time window. {error}</ReadError>}
+      {olderError && <p className="text-sm text-destructive" role="alert">Could not load the older work. {olderError}</p>}
       {share.open > 0 && (
         <p className="text-[13px] text-muted-foreground">
           <b className="font-mono text-foreground">{share.placed.toLocaleString("en-US")}</b> of{" "}
@@ -52,9 +59,37 @@ export function ProcessesZoom() {
       <PlanZoom
         graph={graph}
         label="Zoomable map of processes and their work"
-        renderItem={(item) => <TicketPage item={item} graph={graph} data={data} />}
+        onOlder={open}
+        renderItem={(item) => <TicketPage item={item} graph={graph} data={all!} />}
       />
     </div>
+  )
+}
+
+/** A failed graph read, with a way to ask for it again. */
+export function ReadError({ retrying, onRetry, children }: { retrying: boolean; onRetry: () => void; children: React.ReactNode }) {
+  const button = useRef<HTMLButtonElement>(null)
+  // The read worked and this goes away: hand a focused Retry on to the chosen time window.
+  useLayoutEffect(() => {
+    const retryButton = button.current!
+    return () => {
+      if (document.activeElement !== retryButton) return
+      retryButton.closest("[aria-busy]")?.querySelector<HTMLElement>('[aria-pressed="true"]')?.focus()
+    }
+  }, [])
+  return (
+    <p className="text-sm text-destructive" role="alert">
+      {children}{" "}
+      <button
+        ref={button}
+        type="button"
+        className="underline underline-offset-2 aria-disabled:opacity-60"
+        aria-disabled={retrying}
+        onClick={retrying ? undefined : onRetry}
+      >
+        {retrying ? "Retrying…" : "Retry"}
+      </button>
+    </p>
   )
 }
 
@@ -90,7 +125,18 @@ function JobPlace({ id, graph, data }: { id: string; graph: ZoomGraph; data: Pla
 }
 
 /** One ticket, in the same four bands as every group above it. */
-export function TicketPage({ item, graph, data }: { item: ZoomItem; graph: ZoomGraph; data: PlanGraph }) {
+export function TicketPage({
+  item,
+  graph,
+  data,
+  markIdle,
+}: {
+  item: ZoomItem
+  graph: ZoomGraph
+  data: PlanGraph
+  /** Mark an idle roadmap item. Only the roadmap's own view does. */
+  markIdle?: boolean
+}) {
   const travel = useZoomTravel()
   // The graph sends no descriptions or decision wording; the Work read does.
   const detail = useAsync(() => registryApi.work(item.key), [item.key])
@@ -112,7 +158,9 @@ export function TicketPage({ item, graph, data }: { item: ZoomItem; graph: ZoomG
         {ticket?.items?.length ? (
           ticket.items.map((ref) => (
             <p key={ref}>
-              {roadmap.get(ref)?.title ?? ref} <small className="text-muted-foreground">{roadmap.get(ref)?.word}</small>
+              {roadmap.get(ref)?.title ?? ref}{" "}
+              {markIdle && roadmap.get(ref)?.idle && <small className="font-semibold" style={{ color: "var(--pz-idle)" }}>! Idle </small>}
+              <small className="text-muted-foreground">{roadmap.get(ref)?.word}</small>
             </p>
           ))
         ) : (
