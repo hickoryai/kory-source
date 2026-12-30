@@ -23,6 +23,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the database, so it finishes sooner. A search that arrives first reads the texts it needs
   beside its other reads, and hidden words rarely send it back for more matches. Results,
   their order and what stays hidden are the same. See `docs/decision-search.md`.
+- **Roadmap text names the right level.** Text over lists that can hold both levels now
+  says "initiative", as do an empty list and a count of zero. The permission table in
+  `docs/roadmap.md` now names a sub initiative where it means the lower level.
 - **The zoom view keeps its height after being hidden.** Hiding and showing a desktop zoom
   view no longer changes its canvas height and redraws it.
 - **Bare `!` on a small flagged box.** The first band's placeholder marks no longer paint

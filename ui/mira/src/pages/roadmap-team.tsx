@@ -2,7 +2,7 @@
 
 import type { Group } from "@/lib/api/roadmap"
 import { roadmapViewsApi, type Box, type PersonData, type TeamData, type TeamPerson, type ViewItem } from "@/lib/api/roadmap-views"
-import { capital, countLevels, listName, SUB } from "@/lib/roadmap-names"
+import { capital, countLevels, listName, TOP } from "@/lib/roadmap-names"
 
 import { dated, dayNumber, fmt, glyphOf, needCount, plural, shortDay, useRoadmap, verdictTone, wordTone, type Tone } from "./roadmap-model"
 import { Glyph, Icon, Legend, Pick, Table, VerdictWord } from "./roadmap-parts"
@@ -316,7 +316,7 @@ function Section({ data, all, onPerson, onBack }: SectionProps) {
               {owns.length
                 ? `Owns ${owned}: ${owns.join(", ")}.`
                 : started
-                  ? `Owns no ${SUB} now.`
+                  ? `Owns no ${TOP} now.`
                   : "Owns nothing yet. Owners are assigned before the plan starts."}
             </p>
           </div>
@@ -384,7 +384,7 @@ function Section({ data, all, onPerson, onBack }: SectionProps) {
           )
         })}
         {!data.next_items.length && (
-          <p className="quiet pad-x">{data.items.length ? "Every item is in use." : `Assign a ${SUB} to ${name} to fill this list.`}</p>
+          <p className="quiet pad-x">{data.items.length ? "Every item is in use." : `Assign an ${TOP} to ${name} to fill this list.`}</p>
         )}
       </div>
       <div className="card tb">
@@ -395,7 +395,7 @@ function Section({ data, all, onPerson, onBack }: SectionProps) {
         {data.rows.length ? (
           <Table groups={groups} history={data.history} />
         ) : (
-          <p className="quiet pad-x">No {SUB} has {name} as its owner.</p>
+          <p className="quiet pad-x">No {TOP} has {name} as its owner.</p>
         )}
         {started && data.rows.length > 0 && <Legend expected />}
       </div>
