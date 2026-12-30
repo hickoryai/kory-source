@@ -391,13 +391,13 @@ describe("the Processes view", () => {
 
   it("lists a band's chips and opens a list from there", async () => {
     // A canvas too narrow for the chips folds them into one "+N" chip.
-    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(150)
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(130)
     await mount()
     await press("+")
     await press("+")
     await press("+")
     const canvas = screen.getByRole("application")
-    const pose = makePose(processesGraph(DATA), "g:j:bakery/j1|BK-1", 150, Number.parseInt(canvas.style.height), false, (s, size) => s.length * size * 0.55)
+    const pose = makePose(processesGraph(DATA), "g:j:bakery/j1|BK-1", 130, Number.parseInt(canvas.style.height), true, (s, size) => s.length * size * 0.55)
     const more = pose.chips.find((c) => c.all && c.band === "how")!
     const tap = { pointerId: 1, pointerType: "mouse", clientX: more.x + 2, clientY: more.y + 2 }
     fireEvent.pointerDown(canvas, tap)
@@ -657,11 +657,11 @@ describe("the Processes view", () => {
 
   it("keeps the picked ticket when landing on its page resizes the stage", async () => {
     const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(900)
-    vi.stubGlobal("innerWidth", 600)
+    width.mockReturnValue(600)
     await mount()
     await pickSecond()
     // The new width is read on arrival, as a grown or phone stage is laid out again.
-    width.mockReturnValue(700)
+    width.mockReturnValue(500)
     await press("Enter")
     expect(trail().at(-1)).toBe("TicketBK-1 · Autumn menu")
     await press("Escape")
@@ -1260,6 +1260,157 @@ describe("the Processes view", () => {
     // At rest a stage taller than the window scrolls with a plain wheel.
     expect(fireEvent.wheel(canvas, { deltaY: 160 })).toBe(true)
     expect(trail()).toHaveLength(2)
+  })
+
+  const stageWidth = (px: number) => vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(px)
+  const resized = () => act(() => { fireEvent(window, new Event("resize")) })
+
+  it("picks its layout from its own width, not the window's", async () => {
+    vi.stubGlobal("innerHeight", 768)
+    vi.stubGlobal("innerWidth", 1440)
+    const width = stageWidth(390)
+    await mount()
+    // A narrow panel in a wide window takes the phone height.
+    expect(canvasHeight()).toBe(460)
+    // Just past the line it stays put, so a scrollbar cannot flip it back and forth.
+    width.mockReturnValue(670)
+    resized()
+    expect(canvasHeight()).toBe(460)
+    vi.stubGlobal("innerWidth", 600)
+    width.mockReturnValue(900)
+    resized()
+    // A wide stage in a narrow window takes the desktop height.
+    expect(canvasHeight()).toBe(638)
+  })
+
+  it("keeps the header to one row of path at 320 px, with every level still in it", async () => {
+    stageWidth(320)
+    const view = await mount()
+    await press("+")
+    await press("+")
+    const path = screen.getByRole("navigation", { name: "Zoom path" })
+    expect(view.container.querySelector("[data-zoom-narrow]")).toBeTruthy()
+    expect(path.className).toContain("overflow-x-auto")
+    expect(path.className).not.toContain("flex-wrap")
+    expect(view.container.querySelector("[data-zoom-status]")!.className).toContain("whitespace-nowrap")
+    expect(within(path).getAllByRole("button")).toHaveLength(3)
+    fireEvent.click(within(path).getAllByRole("button")[0]!)
+    expect(trail()).toHaveLength(1)
+  })
+
+  it("lets the header wrap where the engine is wide", async () => {
+    stageWidth(900)
+    const view = await mount()
+    expect(view.container.querySelector("[data-zoom-narrow]")).toBeNull()
+    expect(screen.getByRole("navigation", { name: "Zoom path" }).className).toContain("flex-wrap")
+  })
+
+  it("opens the side list inside the engine, on the part of it in view", async () => {
+    vi.stubGlobal("innerHeight", 600)
+    const view = await mount()
+    const engine = view.container.querySelector<HTMLElement>(".plan-zoom")!
+    // A tall engine, scrolled so that its first 200 px are above the window.
+    engine.getBoundingClientRect = () => ({ left: 0, right: 900, top: -200, bottom: 1300 }) as DOMRect
+    await press("ArrowRight")
+    fireEvent.click(screen.getByRole("button", { name: "Decisions (1)" }))
+    const list = await screen.findByRole("dialog")
+    expect(engine.contains(list)).toBe(true)
+    expect(list.className).toContain("absolute")
+    expect(list.className).not.toContain("fixed")
+    const box = list.parentElement!
+    expect([box.style.top, box.style.height]).toEqual(["200px", "600px"])
+    engine.getBoundingClientRect = () => ({ left: 0, right: 900, top: -500, bottom: 1000 }) as DOMRect
+    fireEvent.scroll(window)
+    expect(box.style.top).toBe("500px")
+  })
+
+  it("keeps the side list on the visible part as a box around it is cut off or resized", async () => {
+    const resizes: (() => void)[] = []
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(run: () => void) { resizes.push(run) }
+      observe() {}
+      disconnect() {}
+    })
+    vi.stubGlobal("innerHeight", 600)
+    const view = await mount()
+    const engine = view.container.querySelector<HTMLElement>(".plan-zoom")!
+    // A 900 px engine in a 450 px pane that scrolls sideways.
+    const pane = engine.parentElement!
+    pane.style.overflowX = pane.style.overflowY = "auto"
+    let bottom = 600
+    let left = 0
+    // A 2 px border all round and a 15 px scrollbar on the right.
+    Object.defineProperties(pane, {
+      clientLeft: { get: () => 2 },
+      clientTop: { get: () => 2 },
+      clientWidth: { get: () => 431 },
+      clientHeight: { get: () => bottom - 4 },
+    })
+    pane.getBoundingClientRect = () => ({ left: 0, right: 450, top: 0, bottom }) as DOMRect
+    engine.getBoundingClientRect = () => ({ left, right: left + 900, top: 0, bottom: 1500 }) as DOMRect
+    await press("ArrowRight")
+    fireEvent.click(screen.getByRole("button", { name: "Decisions (1)" }))
+    const box = (await screen.findByRole("dialog")).parentElement!
+    expect([box.style.right, box.style.width, box.style.height]).toEqual(["467px", "400px", "596px"])
+    left = -450
+    fireEvent.scroll(pane)
+    expect(box.style.right).toBe("17px")
+    // The pane shrinks while the window stays as it was.
+    bottom = 300
+    act(() => resizes.forEach((run) => run()))
+    expect(box.style.height).toBe("296px")
+  })
+
+  it("keeps where the path was scrolled to until the path changes", async () => {
+    const width = stageWidth(320)
+    await mount()
+    await press("+")
+    const path = screen.getByRole("navigation", { name: "Zoom path" })
+    Object.defineProperty(path, "scrollWidth", { configurable: true, value: 700 })
+    Object.defineProperty(path, "scrollLeft", { configurable: true, writable: true, value: 0 })
+    width.mockReturnValue(340)
+    resized()
+    expect(path.scrollLeft).toBe(0)
+    await press("+")
+    expect(path.scrollLeft).toBe(700)
+  })
+
+  it("lets the keyboard reach a narrow status row without zooming", async () => {
+    stageWidth(320)
+    await mount()
+    await press("+")
+    const status = screen.getByRole("group", { name: "Status and ticket counts" })
+    expect(status.tabIndex).toBe(0)
+    // The arrow is left to the browser, which scrolls the row.
+    expect(fireEvent.keyDown(status, { key: "ArrowRight" })).toBe(true)
+    expect(trail()).toHaveLength(2)
+  })
+
+  it("keeps its layout through a time out of sight", async () => {
+    vi.stubGlobal("innerHeight", 768)
+    const width = stageWidth(650)
+    await mount()
+    for (const px of [670, 0, 670]) {
+      width.mockReturnValue(px)
+      resized()
+      expect(canvasHeight()).toBe(460)
+    }
+    width.mockReturnValue(680)
+    resized()
+    expect(canvasHeight()).toBe(638)
+  })
+
+  it("hands the status row's focus to the canvas when the row goes empty", async () => {
+    stageWidth(320)
+    await mount()
+    await pickSecond()
+    const status = screen.getByRole("group", { name: "Status and ticket counts" })
+    status.focus()
+    // A key the row leaves to the engine takes it to the ticket.
+    fireEvent.keyDown(status, { key: "+" })
+    await waitFor(() => expect(screen.queryByRole("group", { name: "Status and ticket counts" })).toBeNull())
+    expect(trail().at(-1)).toContain("Ticket")
+    expect(document.activeElement).toBe(screen.getByRole("application"))
   })
 
   it("says so when there is no map", async () => {

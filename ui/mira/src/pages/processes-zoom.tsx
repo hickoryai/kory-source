@@ -133,7 +133,7 @@ export function ReadError({ retrying, onRetry, children }: { retrying: boolean; 
 
 function Band({ name, children }: { name: string; children: React.ReactNode }) {
   return (
-    <section className="grid grid-cols-[44px_minmax(0,1fr)] gap-2.5 border-b px-3 py-3 text-[13px] sm:grid-cols-[64px_minmax(0,1fr)] sm:px-3.5">
+    <section className="grid grid-cols-[44px_minmax(0,1fr)] gap-2.5 border-b px-3 py-3 text-[13px] @min-[600px]:grid-cols-[64px_minmax(0,1fr)] @min-[600px]:px-3.5">
       <h3 className="text-xs font-semibold text-muted-foreground">{name}</h3>
       <div className="min-w-0 space-y-1.5 break-words">{children}</div>
     </section>

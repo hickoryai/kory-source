@@ -29,6 +29,8 @@ export interface ZoomView {
   settled: boolean
   selected: Selection | null
   height: number
+  /** The stage's own width, which picks the layout. */
+  width: number
 }
 
 /** What one input, the wheel or a touch pinch, has gathered toward a step under reduced motion. */
@@ -43,6 +45,10 @@ const lerp = (a: number, b: number, u: number) => a + (b - a) * u
 const reducedMotion = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches
 /** Without a measured width (a hidden tab, a test) the canvas lays out at this. */
 const FALLBACK_WIDTH = 960
+/** A stage narrower than this takes the phone layout, wherever it is drawn. */
+export const PHONE_STAGE = 660
+/** A phone stage turns wide only this far past it, so a scrollbar that comes and goes cannot flip it. */
+const SCROLLBAR = 20
 const STEP_KEYS = ["ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp", "PageDown", "PageUp", "Home", "End"]
 const PAGE_ROWS = 10
 /** Pixels in one line and one page of a wheel that does not count in pixels. */
@@ -154,7 +160,9 @@ export class ZoomController {
   }
 
   resize() {
-    this.phone = window.innerWidth < 700
+    // A hidden stage has no width: it keeps the one it had.
+    const W = Math.floor(this.stage.clientWidth) || this.W || FALLBACK_WIDTH
+    this.phone = W < PHONE_STAGE + (this.phone ? SCROLLBAR : 0)
     const focus = this.graph.nodes.get(this.path[this.canvasLevel]!)!
     const cards = focus.children.length || 1
     // Where the stage sits in the unscrolled page, so scrolling does not change its size.
@@ -163,7 +171,6 @@ export class ZoomController {
     const base = this.phone
       ? Math.round(clamp(Math.ceil(cards / 3) * 92 + 170, 460, 1100))
       : Math.round(clamp(window.innerHeight - top - 130, 520, 900))
-    const W = Math.floor(this.stage.clientWidth) || FALLBACK_WIDTH
     const H = stageHeight(this.graph, focus.id, W, base, this.phone)
     this.grown = H > base
     if (W !== this.W || H !== this.H) {
@@ -230,7 +237,7 @@ export class ZoomController {
   }
 
   private emit() {
-    this.onView({ path: this.path.slice(0, this.level + 1), settled: !this.anim && this.depth === this.level, selected: this.selected, height: this.H })
+    this.onView({ path: this.path.slice(0, this.level + 1), settled: !this.anim && this.depth === this.level, selected: this.selected, height: this.H, width: this.W })
     this.ask()
   }
 

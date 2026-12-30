@@ -1,14 +1,20 @@
-/** The zoom canvas and everything around it, for any prepared node set. */
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
+/**
+ * The zoom canvas and everything around it, for any prepared node set.
+ * A host gives it a width and nothing else: the layout follows that width, and
+ * the side list is drawn inside the engine.
+ */
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
 
 import { Button } from "@/components/ui/button"
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import type { PlanGraph } from "@/lib/api/plan-graph"
+import { cn } from "@/lib/utils"
 
 import { ZoomController, type SheetRequest, type ZoomView } from "./controller"
 import { DecisionRows, MoreRows, SHEET_ROWS } from "./decision-rows"
 import { chipTarget, itemsFor } from "./layout"
 import { TravelContext } from "./travel"
+import { useVisibleSlice } from "./visible-slice"
 import { AGE_BANDS, countStates, decisionsOf, HEALTH, healthOf, itemKeyOf, itemsOf, many, olderCount, olderWords, STATE_MARK, STATE_ORDER } from "./model"
 import { BANDS, type ZoomGraph, type ZoomItem, type ZoomNode } from "./types"
 import "./plan-zoom.css"
@@ -34,15 +40,22 @@ const SWATCH: Record<string, string> = { progress: "doing", review: "review", to
 
 const SWATCH_WASH = { 1: 10, 2: 22, 3: 100 }
 
+/** An engine narrower than this keeps its header to one row of path and one of status. */
+const NARROW_HEADER = 480
+
 export function PlanZoom({ graph, label, renderItem, beyond, onOlder, start, startVisit, decisions }: PlanZoomProps) {
   const root = useRef<HTMLDivElement>(null)
   const stage = useRef<HTMLDivElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
   const controller = useRef<ZoomController | null>(null)
-  const [view, setView] = useState<ZoomView>({ path: [graph.root], settled: true, selected: null, height: 560 })
+  const [view, setView] = useState<ZoomView>({ path: [graph.root], settled: true, selected: null, height: 560, width: 0 })
   const [sheet, setSheet] = useState<SheetRequest | null>(null)
   // Where focus goes back to when the side list closes.
   const opener = useRef<HTMLElement | null>(null)
+  // The side list is drawn in here, over this engine and nothing around it.
+  const [drawer, setDrawer] = useState<HTMLDivElement | null>(null)
+  useVisibleSlice(root, drawer, sheet !== null)
+  const path = useRef<HTMLElement>(null)
   const wentElsewhere = useRef(false)
   // A button names itself: Safari does not focus one that is clicked.
   const openSheet = useCallback((request: SheetRequest, button?: HTMLElement) => {
@@ -87,6 +100,14 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder, start, sta
   useEffect(() => {
     if (controller.current) controller.current.onOlder = onOlder ?? (() => {})
   }, [onOlder])
+
+  const narrow = view.width > 0 && view.width < NARROW_HEADER
+  // A one row path shows its far end, where the place on screen is. Only a new
+  // path moves it: a resize keeps where the reader scrolled to.
+  const trail = JSON.stringify(view.path)
+  useLayoutEffect(() => {
+    if (narrow && path.current) path.current.scrollLeft = path.current.scrollWidth
+  }, [narrow, trail])
 
   const level = view.path.length - 1
   const here = view.path[level]!
@@ -156,20 +177,20 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder, start, sta
       : `${node?.title ?? ""}, ${many(items.length, "ticket")}`
 
   return (
-    <div className="plan-zoom space-y-1.5" ref={root} onKeyDown={onKeyDown}>
-      <div className="flex flex-wrap items-center gap-1.5">
-        <nav aria-label="Zoom path" className="flex min-w-[200px] flex-1 flex-wrap items-center gap-1">
+    <div className="plan-zoom relative min-w-0 space-y-1.5" ref={root} onKeyDown={onKeyDown} data-zoom-narrow={narrow || undefined}>
+      <div className={cn("flex items-center gap-1.5", !narrow && "flex-wrap")}>
+        <nav ref={path} aria-label="Zoom path" className={cn("flex flex-1 items-center gap-1", narrow ? "min-w-0 overflow-x-auto p-0.5" : "min-w-[200px] flex-wrap")}>
           {view.path.map((id, i) => (
             <span key={id} className="contents">
               {i > 0 && <i className="text-muted-foreground not-italic">›</i>}
               <Button
                 variant="outline"
                 size="sm"
-                className="max-w-[170px] sm:max-w-[260px]"
+                className={narrow ? "max-w-[170px] shrink-0" : "max-w-[260px]"}
                 aria-current={i === level ? "location" : undefined}
                 onClick={() => controller.current?.zoomTo(i)}
               >
-                <em className="text-[10.5px] text-muted-foreground not-italic">{levelLabel(id)}</em>
+                <em className={cn("text-[10.5px] text-muted-foreground not-italic", narrow && i < level && "sr-only")}>{levelLabel(id)}</em>
                 <span className="truncate">{titleOf(id)}</span>
               </Button>
             </span>
@@ -179,7 +200,13 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder, start, sta
         <Button variant="outline" size="sm" aria-label="Zoom In" disabled={itemKey !== null} onClick={() => controller.current?.into()}>+</Button>
       </div>
 
-      <div className="flex min-h-[19px] flex-wrap gap-x-2.5 text-xs" data-zoom-status>
+      <div className={cn("flex min-h-[19px] gap-x-2.5 text-xs", narrow ? "overflow-x-auto whitespace-nowrap" : "flex-wrap")}
+        data-zoom-status
+        // It hands its focus to the canvas when it stops being a tab stop.
+        ref={narrow && health ? handBack : undefined}
+        // A row that scrolls needs a tab stop, so the keyboard reaches what is cut off.
+        {...(narrow && health ? { tabIndex: 0, role: "group", "aria-label": "Status and ticket counts" } : {})}
+      >
         {health && (
           <>
             <span className="font-semibold" style={{ color: `var(--pz-${health.tone})` }}>{health.mark} {health.word}</span>
@@ -213,7 +240,7 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder, start, sta
           aria-label={`${label}. Arrow keys pick, Enter opens, Escape goes out, plus and minus zoom.`}
         />
         {item && view.settled && (
-          <div key={item.key} ref={handBack} className="absolute inset-0 overflow-auto rounded-[6px] border bg-card" data-zoom-item={item.key}>
+          <div key={item.key} ref={handBack} className="@container absolute inset-0 overflow-auto rounded-[6px] border bg-card" data-zoom-item={item.key}>
             <TravelContext value={travel}>{renderItem(item)}</TravelContext>
           </div>
         )}
@@ -273,8 +300,10 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder, start, sta
         )}
       </div>
 
+      <div ref={setDrawer} className="pointer-events-none absolute inset-y-0 right-0 z-20 !mt-0 w-full max-w-[400px] [clip-path:inset(0_0_0_-3rem)]" />
       <Sheet modal={false} open={sheet !== null} onOpenChange={(o) => !o && setSheet(null)}>
         <SheetContent
+          container={drawer}
           onInteractOutside={() => {
             wentElsewhere.current = true
           }}
@@ -283,7 +312,7 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder, start, sta
             // Someone who clicked or tabbed elsewhere stays there.
             if (!wentElsewhere.current) opener.current?.focus({ preventScroll: true })
           }}
-          side="right" aria-describedby={undefined} className="gap-0 bg-popover p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-[400px]" onKeyDown={(e) => e.stopPropagation()}>
+          side="right" aria-describedby={undefined} className="pointer-events-auto absolute gap-0 bg-popover p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-none" onKeyDown={(e) => e.stopPropagation()}>
           {sheet && (
             <>
               <SheetHeader className="shrink-0 border-b px-4 py-3.5">

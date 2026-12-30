@@ -28,6 +28,8 @@
 
 .plan-zoom canvas {
   display: block;
+  /* A host can shrink below the last drawn width; the next layout follows. */
+  max-width: 100%;
   touch-action: pan-y;
   outline-offset: 2px;
 }
