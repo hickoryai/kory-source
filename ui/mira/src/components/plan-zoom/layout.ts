@@ -203,7 +203,8 @@ function grid(graph: ZoomGraph, focus: string, W: number, H: number, phone: bool
   const n = main.length
   const auto = clamp(Math.round(Math.sqrt(((n * gw) / gh) * (phone ? 1 : 0.8))), 1, n)
   // A fixed number of columns halves where each would be too narrow to read its title.
-  const narrow = phone || (node.columns ?? 0) * NARROWEST_COLUMN > gw
+  const fixed = node.columns ?? 0
+  const narrow = phone || fixed * NARROWEST_COLUMN + Math.max(0, fixed - 1) * gap > gw
   const cols = node.columns ? Math.min(node.columns, narrow ? 2 : node.columns) : n === 1 ? 1 : phone ? Math.min(3, n) : auto
   const rows = Math.ceil(n / cols)
   const rh = (gh - gap * (rows - 1)) / rows

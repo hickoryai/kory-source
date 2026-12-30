@@ -39,15 +39,20 @@ export function usePlanWindow(): [PlanWindow, (v: string) => void] {
   return [chosen, choose]
 }
 
-/** `shown` is the window of the data on screen, which lags `value` while a new one loads. */
-export function TimeWindow({ value, onChange, shown }: { value: PlanWindow; onChange: (v: string) => void; shown: string }) {
+/**
+ * `shown` is the window of the data on screen, which lags `value` while a new one loads.
+ * With no data there is none, and the buttons stay so another window can be picked.
+ */
+export function TimeWindow({ value, onChange, shown }: { value: PlanWindow; onChange: (v: string) => void; shown?: string }) {
   const words = WINDOWS.find(([w]) => w === shown)?.[2]
   return (
     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
       <Segmented label="Finished Ticket Time Window" value={value} options={WINDOWS.map(([w, l]) => [w, l])} onChange={onChange} />
-      <p className="text-[13px] text-muted-foreground" aria-live="polite">
-        Showing finished tickets <b className="font-semibold text-foreground">{words ?? shown}</b>. Open tickets always show.
-      </p>
+      {shown && (
+        <p className="text-[13px] text-muted-foreground" aria-live="polite">
+          Showing finished tickets <b className="font-semibold text-foreground">{words ?? shown}</b>. Open tickets always show.
+        </p>
+      )}
     </div>
   )
 }

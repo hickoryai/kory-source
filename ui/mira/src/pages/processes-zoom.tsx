@@ -18,9 +18,17 @@ export function ProcessesZoom() {
   const [chosen, choose] = usePlanWindow()
   const { data, loading, error } = usePlanGraph(chosen)
   const graph = useMemo(() => (data ? processesGraph(data) : null), [data])
-  if (loading && !data) return <Skeleton className="h-[520px] w-full" aria-busy="true" />
   if (!data || !graph) {
-    return <p className="text-sm text-destructive" role="alert">Could not load the processes. {error}</p>
+    return (
+      <div className="space-y-2" aria-busy={loading}>
+        <TimeWindow value={chosen} onChange={choose} />
+        {loading ? (
+          <Skeleton className="h-[520px] w-full" />
+        ) : (
+          <p className="text-sm text-destructive" role="alert">Could not load the processes. {error}</p>
+        )}
+      </div>
+    )
   }
   if (!data.maps.length) {
     return (

@@ -159,7 +159,9 @@ export function WorkPage() {
       label="Page View"
       value={zoom ? "zoom" : "list"}
       options={[["list", "List"], ["zoom", "Zoom"]]}
-      onChange={(v) => setParams(v === "zoom" ? { show: v } : {})}
+      onChange={(v) => {
+        if ((v === "zoom") !== zoom) setParams(v === "zoom" ? { show: v } : {})
+      }}
     />
   )
   const onList = !routeKey && !zoom

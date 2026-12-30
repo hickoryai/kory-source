@@ -15,20 +15,24 @@ export function WorkZoom() {
   const graph = useMemo(() => (data ? workGraph(data) : null), [data])
   const navigate = useNavigate()
   const toProcesses = useCallback(() => navigate("/map?show=zoom"), [navigate])
-  if (!data || !graph) {
-    if (loading) return <Skeleton className="h-[520px] w-full" aria-busy="true" />
-    return <p className="text-sm text-destructive" role="alert">Could not load the work. {error}</p>
-  }
   return (
     <div className="space-y-2" aria-busy={loading}>
-      <TimeWindow value={chosen} onChange={choose} shown={data.window} />
-      {error && <p className="text-sm text-destructive" role="alert">Could not load that time window. {error}</p>}
-      <PlanZoom
-        graph={graph}
-        label="Zoomable view of the work by state"
-        beyond={toProcesses}
-        renderItem={(item) => <TicketPage item={item} graph={graph} data={data} />}
-      />
+      <TimeWindow value={chosen} onChange={choose} shown={data?.window} />
+      {data && graph ? (
+        <>
+          {error && <p className="text-sm text-destructive" role="alert">Could not load that time window. {error}</p>}
+          <PlanZoom
+            graph={graph}
+            label="Zoomable view of the work by state"
+            beyond={toProcesses}
+            renderItem={(item) => <TicketPage item={item} graph={graph} data={data} />}
+          />
+        </>
+      ) : loading ? (
+        <Skeleton className="h-[520px] w-full" />
+      ) : (
+        <p className="text-sm text-destructive" role="alert">Could not load the work. {error}</p>
+      )}
     </div>
   )
 }

@@ -502,6 +502,20 @@ export class ZoomController {
     return [e.clientX - r.left, e.clientY - r.top]
   }
 
+  private endBurst() {
+    clearTimeout(this.burst?.timer)
+    this.burst = null
+  }
+
+  /** Counts a wheel pinch into its gesture. True when it pulls out past the root. */
+  private pinchedOut(d: number): boolean {
+    clearTimeout(this.burst?.timer)
+    const rooted = this.burst ? this.burst.rooted : this.atRoot
+    if (!this.burst) this.past = 0
+    this.burst = { rooted, timer: setTimeout(() => (this.burst = null), 200) }
+    return d < 0 && rooted && this.atRoot
+  }
+
   wheel = (e: WheelEvent) => {
     const d = -clamp(e.deltaY, -160, 160) * (e.ctrlKey ? 0.012 : 0.0032)
     // On an item's page a plain wheel scrolls; only a pinch (ctrl) zooms.
@@ -509,13 +523,11 @@ export class ZoomController {
     const onPage = this.atItem && this.depth === this.level
     // A stage taller than the window scrolls the same way, to reach what is below.
     const tall = this.depth === this.level && this.H > window.innerHeight
+    // A plain wheel ends a pinch, so two short pinches never add up to leaving.
+    if (!e.ctrlKey) this.endBurst()
     if (!d || ((onPage || tall) && !e.ctrlKey)) return
-    clearTimeout(this.burst?.timer)
-    const rooted = this.burst ? this.burst.rooted : this.atRoot
-    if (!this.burst) this.past = 0
-    this.burst = { rooted, timer: setTimeout(() => (this.burst = null), 200) }
     // Only a pinch leaves the page; a plain wheel at the root still scrolls.
-    if (this.beyond && e.ctrlKey && d < 0 && rooted && this.atRoot) {
+    if (e.ctrlKey && this.pinchedOut(d) && this.beyond) {
       e.preventDefault()
       return this.pull(d)
     }

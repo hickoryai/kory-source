@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
-import { MemoryRouter, useLocation } from "react-router"
+import { MemoryRouter, useLocation, useNavigate } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { makePose } from "@/components/plan-zoom/layout"
@@ -81,7 +81,7 @@ describe("grouping by state", () => {
 
   it("lays the states side by side, two to a row where four would not fit", () => {
     const measure = (s: string, size: number) => s.length * size * 0.55
-    for (const [width, phone, perRow] of [[1200, false, 4], [512, false, 2], [358, true, 2]] as const) {
+    for (const [width, phone, perRow] of [[1200, false, 4], [632, false, 4], [620, false, 2], [358, true, 2]] as const) {
       const pose = makePose(graph, "r", width, 640, phone, measure)
       expect(pose.panels.filter((p) => p.y === 0)).toHaveLength(perRow)
       expect(pose.boxes).toHaveLength(DATA.tickets.length)
@@ -161,6 +161,47 @@ describe("the Work page", () => {
     fireEvent.click(screen.getByRole("button", { name: "All Time" }))
     expect((await screen.findByRole("alert")).textContent).toContain("graph down")
     expect(screen.getByText("from the last 90 days")).toBeTruthy()
+  })
+
+  it.each([["/work?show=zoom", WorkPage], ["/map?show=zoom", MapPage]])("keeps the window buttons when the first read of %s fails", async (url, Page) => {
+    localStorage.setItem("kory-plan-window", "all")
+    const graph = vi.spyOn(planGraphApi, "graph").mockImplementation(async (window) => {
+      if (window === "all") throw new Error("graph down")
+      return DATA
+    })
+    render(<MemoryRouter initialEntries={[url]}><Page /></MemoryRouter>)
+    expect((await screen.findByRole("alert")).textContent).toContain("graph down")
+    expect(screen.queryByText(/Showing finished tickets/)).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "90 Days" }))
+    expect(await screen.findByRole("application")).toBeTruthy()
+    expect(graph).toHaveBeenLastCalledWith("90")
+  })
+
+  it("adds no history entry when the view on screen is picked again", async () => {
+    vi.spyOn(processMapApi, "list").mockResolvedValue([])
+    vi.spyOn(registryApi, "workCounts").mockResolvedValue({ by_status: {}, teams: [], owners: [], repos: [], to_place: 0 } as never)
+    vi.spyOn(registryApi, "workPage").mockResolvedValue({ items: [], total: 0 } as never)
+    vi.spyOn(planGraphApi, "graph").mockResolvedValue(DATA)
+    const Back = () => {
+      const navigate = useNavigate()
+      return <button type="button" onClick={() => navigate(-1)}>Back</button>
+    }
+    render(<MemoryRouter initialEntries={["/work"]}><WorkPage /><Back /><Address /></MemoryRouter>)
+    fireEvent.click(screen.getByRole("button", { name: "Zoom" }))
+    await screen.findByRole("application")
+    fireEvent.click(screen.getByRole("button", { name: "Zoom" }))
+    fireEvent.click(screen.getByRole("button", { name: "Back" }))
+    expect(address()).toBe("/work")
+  })
+
+  it("does not add up two short pinches with a plain wheel between them", async () => {
+    await mount()
+    await pinch(30)
+    await pinch(30, false)
+    await pinch(30)
+    expect(address()).toBe("/work?show=zoom")
+    await pinch(30)
+    expect(address()).toBe("/map?show=zoom")
   })
 
   it.each([
