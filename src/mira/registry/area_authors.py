@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import contextmanager
+from contextvars import copy_context
 from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import Any
@@ -27,6 +30,7 @@ from mira.registry import search_words as _search_words
 from mira.registry import tables as _tables
 from mira.registry.access import AccessContext
 from mira.registry.conflicts import MAX_CANDIDATES
+from mira.registry.db import DecisionSearchTimeout
 from mira.registry.model import RegistryError
 from mira.registry.service import (
     _IN_BATCH,
@@ -46,6 +50,12 @@ MAX_OWNERS = 5000
 # More paths than this add little to whose files they are, and make one query long.
 _MAX_PATHS = 20
 _AREA_LIVE = f"{_TOUCH_LIVE} AND {_access.SHARED_SQL}"
+_WORD_AUTHOR_SECONDS = 0.4
+_WORD_AUTHOR_WORKERS = 4
+_word_author_slots = threading.BoundedSemaphore(_WORD_AUTHOR_WORKERS)
+_word_author_workers = ThreadPoolExecutor(
+    max_workers=_WORD_AUTHOR_WORKERS, thread_name_prefix="area-authors"
+)
 
 # A platform of None is ambiguous. An empty platform is a legacy repository reference.
 Path = tuple[str, str, str | None]  # (repository, path, platform); a trailing "/" marks a directory
@@ -73,6 +83,7 @@ def find(
     people: frozenset[str],
     access: AccessContext,
     old: dict | None = None,
+    deadline: float | None = None,
 ) -> Area | None:
     """The area ``obj`` would change, or None when ``people`` are not to be asked about it.
 
@@ -102,7 +113,11 @@ def find(
         frequent = _frequent(history_db, by_repo, github_people)
         if frequent & people:
             return None
-    if not has_ties and old is not None and _made_word_match(reg, obj, old, people, access):
+    if (
+        not has_ties
+        and old is not None
+        and _word_author_in_time(reg, obj, old, people, access, deadline)
+    ):
         return None
     near: list[dict] = []
     if (free := MAX_CANDIDATES - len(rows)) > 0:
@@ -522,27 +537,68 @@ def _decision_words(row: dict) -> set[str]:
     return _words(f"{row['title']} {row['summary']} {row['body']}")
 
 
+def _word_author_in_time(
+    reg: Registry,
+    obj: dict,
+    old: dict,
+    people: frozenset[str],
+    access: AccessContext,
+    deadline: float | None,
+) -> bool:
+    """Leave time to build the question even if a database read does not return in time."""
+    now = time.monotonic()
+    until = now + _WORD_AUTHOR_SECONDS
+    if deadline is not None:
+        until = min(until, now + (deadline - now) / 3)
+    if until <= now or not _word_author_slots.acquire(blocking=False):
+        return False
+    work = _word_author_workers.submit(
+        copy_context().run, _made_word_match, reg, obj, old, people, access, until
+    )
+    work.add_done_callback(lambda _: _word_author_slots.release())
+    try:
+        return work.result(timeout=max(0.0, until - time.monotonic()))
+    except (TimeoutError, DecisionSearchTimeout):
+        return False
+
+
 def _made_word_match(
-    reg: Registry, obj: dict, old: dict, people: frozenset[str], access: AccessContext
+    reg: Registry,
+    obj: dict,
+    old: dict,
+    people: frozenset[str],
+    access: AccessContext,
+    deadline: float,
 ) -> bool:
     """Whether the person made a decision whose readable words tie both records together."""
-    redactor = wording.Redactor(reg.db, wording.Viewer(people))
-    new_words, old_words = map(_readable_words, redactor.present([dict(obj), dict(old)]))
-    for batch in reg._human_word_overlap_batches(new_words, old_words, obj, old["id"], access):
-        readable = redactor.present([dict(row) for row in batch])
-        matching = []
-        for row, shown in zip(batch, readable, strict=True):
-            words = _readable_words(shown)
-            if words & new_words and words & old_words:
-                matching.append(row)
-        if _made_one(reg, matching, people):
-            return True
+    with (
+        reg.decision_search_reader(deadline, pooled=False) as reader,
+        reader.db.transaction(snapshot=True),
+    ):
+        redactor = wording.Redactor(reader.db, wording.Viewer(people))
+        new_words, old_words = _replacement_words(redactor, [obj["id"], old["id"]])
+        for batch in reader._human_word_overlap_batches(
+            new_words, old_words, obj, old["id"], access
+        ):
+            owned = [row["id"] for row in _made_by(reader, batch, people)]
+            if owned and any(
+                words & new_words and words & old_words
+                for words in _replacement_words(redactor, owned)
+            ):
+                reader.db.check_search_deadline()
+                return True
     return False
 
 
-def _readable_words(row: dict) -> set[str]:
-    text = f"{row['title']} {row['summary']} {row['body']}"
-    return set(_index_words(_words(text.replace(wording.HIDDEN, " "))))
+def _replacement_words(redactor: wording.Redactor, ids: list[str]) -> Iterator[set[str]]:
+    infos = redactor.load(ids)
+    for decision_id in ids:
+        if (info := infos.get(decision_id)) is None:
+            yield set()
+        else:
+            titles, texts = redactor.searchable(info)
+            text = " ".join([*titles, *texts]).replace(wording.HIDDEN, " ")
+            yield set(_index_words(_words(text)))
 
 
 def _anyone(reg: Registry, rows: list[dict]) -> bool:
@@ -592,17 +648,21 @@ def _tied(reg: Registry, obj: dict, fields: dict, access: AccessContext) -> list
 
 
 def _made_one(reg: Registry, rows: list[dict], people: frozenset[str]) -> bool:
-    """Whether one of ``rows`` is a decision of ``people``.
+    return next(_made_by(reg, rows, people), None) is not None
+
+
+def _made_by(reg: Registry, rows: list[dict], people: frozenset[str]) -> Iterator[dict]:
+    """The decisions of ``people`` among ``rows``.
 
     A popular area holds many decisions, so one query per few hundred of them picks
     those that name these people, and only they are read in full.
     """
     sessions = wording._session_systems()
-    likely = [
-        row
+    likely = {
+        row["id"]: row
         for row in rows
         if row["source_system"] in sessions or wording.identity(row["author"]) in people
-    ]
+    }
     left = {row["id"]: row for row in rows}
     ids = list(left)
     for start in range(0, len(ids), _IN_BATCH):
@@ -616,8 +676,8 @@ def _made_one(reg: Registry, rows: list[dict], people: frozenset[str]) -> bool:
         ):
             labels = json.loads(raw) if isinstance(raw, str) else raw
             if isinstance(labels, dict) and wording.identity(labels.get("owner")) in people:
-                likely.append(left[object_id])
-    return any(reg.decision_owners(row) & people for row in likely)
+                likely[object_id] = left[object_id]
+    yield from (row for row in likely.values() if reg.decision_owners(row) & people)
 
 
 # ── the past year's changes ──────────────────────────────────────────────

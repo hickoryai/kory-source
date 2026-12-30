@@ -4202,14 +4202,16 @@ class Registry:
         table = _tables.table("decision")
         matches = [
             f"EXISTS (SELECT 1 FROM {_search_words.WORDS} w WHERE w.object_id = {table}.id "
-            f"AND w.original > 0 AND w.word IN ({_word_literals(sorted(words))}))"
+            f"AND (w.original > 0 OR w.plain > 0) AND w.word IN ({_word_literals(sorted(words))}))"
             for words in (first, second)
         ]
         indexed = (
             f"EXISTS (SELECT 1 FROM {_search_words.DOCS} s WHERE s.object_id = {table}.id "
             f"AND s.updated_at = {table}.updated_at)"
         )
-        where = " AND ".join((where, _access.SHARED_SQL, indexed, *matches))
+        # An old posting cannot rule out a match. Read rows that are awaiting indexing too.
+        overlap = " AND ".join(matches)
+        where = f"{where} AND {_access.SHARED_SQL} AND (NOT {indexed} OR ({overlap}))"
         after = ""
         while batch := self._select(
             f"{where} AND id NOT IN (?, ?) AND id > ? ORDER BY id LIMIT 64",

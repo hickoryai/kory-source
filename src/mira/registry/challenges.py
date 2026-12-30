@@ -451,7 +451,9 @@ def _hold(
         _check_waiting_account(waiting, caller.account)
         if waiting is not None and _usable(reader, waiting, caller, scope):
             return _state(reader, waiting, access, bytes_left)
-        area = area_authors.find(reader, asked.obj, asked.fields, caller.people, access, asked.old)
+        area = area_authors.find(
+            reader, asked.obj, asked.fields, caller.people, access, asked.old, limit.deadline
+        )
         payload = area and _payload(reader, asked, area, caller.can_compare)
     if payload is None:
         if waiting is not None:

@@ -17,7 +17,7 @@ import pytest
 
 from mira.dashboard import api as dashboard
 from mira.dashboard.db import AppDatabase
-from mira.registry import Actor, agent_network, area_authors, challenges
+from mira.registry import Actor, agent_network, area_authors, challenges, search_words
 from mira.registry import access as access_rules
 from tests import registry_policy as rp
 from tests import test_decision_wording as dw
@@ -207,41 +207,62 @@ def test_word_match_authors_on_a_replacement(reg, client, tied, same_area, waits
         assert reply["applied"] is True
 
 
-def test_replacement_authorship_is_independent_of_comparison_budget(reg, client, monkeypatch):
+@pytest.mark.parametrize("index", ["ready", "stale", "plain"])
+def test_replacement_authorship_is_independent_of_comparison_budget(
+    reg, client, monkeypatch, index
+):
     monkeypatch.setattr(area_authors, "MAX_CANDIDATES", 2)
     old = put(reg, "Log the oven-temperature reading at closing.", ALEX, anchors=[])
     title = "Write the kitchen reading in the overnight logbook."
-    for person, statement in (
-        (ALEX, "Write the kitchen overnight logbook."),
-        (SAM, "Save the reading."),
-    ):
-        actor = Actor("human", person)
-        fields = {
-            "title": statement,
-            "body": statement,
-            "repo": REPO,
-            "session": "older",
-            "branch": "b",
-        }
-        asyncio.run(reg.put_object(fields, actor, access=access_rules.context_for_actor(actor)))
+    _typed_decision(reg, ALEX, "Write the kitchen overnight logbook.")
+    statement = "Save the logbook." if index == "plain" else "Save the reading."
+    own = _typed_decision(reg, SAM, statement)
+    if index == "stale":
+        reg.db.execute("UPDATE registry_search_docs SET updated_at = 0 WHERE object_id = ?", (own,))
+    if index == "plain":
+        reg.db.execute(
+            "UPDATE registry_decisions SET plain_title = ? WHERE id = ?",
+            ("Record the reading", own),
+        )
+        search_words.reindex(reg.db, [own])
     new = put(reg, title, SAM, anchors=[])
     assert supersede(client, new, old)["applied"] is True
 
 
+def _typed_decision(reg, person, title):
+    actor = Actor("human", person)
+    fields = {"title": title, "body": title, "repo": REPO, "session": "older", "branch": "b"}
+    return asyncio.run(reg.put_object(fields, actor, access=access_rules.context_for_actor(actor)))[
+        "object"
+    ]["id"]
+
+
 @pytest.mark.parametrize("typed", ["Record the sorrel reading.", "Record the cobalt reading."])
 def test_hidden_words_do_not_count_for_replacement_authorship(reg, client, typed):
-    def human_decision(person, title):
-        actor = Actor("human", person)
-        fields = {"title": title, "body": title, "repo": REPO, "session": "older", "branch": "b"}
-        return asyncio.run(
-            reg.put_object(fields, actor, access=access_rules.context_for_actor(actor))
-        )["object"]["id"]
-
-    old = human_decision(ALEX, typed)
-    human_decision(SAM, "Use sorrel for the logbook.")
+    old = _typed_decision(reg, ALEX, typed)
+    _typed_decision(reg, SAM, "Sorrel has been recorded in the logbook.")
     new = put(reg, "Update the evening logbook.", SAM, anchors=[])
     assert supersede(client, new, old)["challenge"] == "compare"
     assert status(reg, old) == "recorded"
+
+
+def test_replacement_still_asks_if_the_word_authorship_lookup_stalls(reg, client, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+
+    def stalled(*_):
+        started.set()
+        release.wait(10)
+        return True
+
+    monkeypatch.setattr(area_authors, "_made_word_match", stalled)
+    old = put(reg, "Read the oven temperatures.", ALEX, anchors=[])
+    new = put(reg, "Record the oven temperatures.", SAM, anchors=[])
+    try:
+        assert supersede(client, new, old)["challenge"] == "compare"
+        assert started.is_set()
+        assert status(reg, old) == "recorded"
+    finally:
+        release.set()
 
 
 @pytest.mark.parametrize("why", ["slow", "broken"])
