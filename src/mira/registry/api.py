@@ -597,14 +597,16 @@ def dismiss_notice(body: NoticeBody, request: Request) -> dict:
 
 
 @router.get("/scope-review")
-def scope_review(request: Request, response: Response) -> dict:
+def scope_review(request: Request) -> Response:
     """The reader's own older decisions that would become Personal, until they answer.
 
     Whose they are comes from the sign-in alone: an admin reads nobody else's either.
     """
-    response.headers["Cache-Control"] = "private, no-store"
-    people, ctx = _own_names(request), _access(request)
-    return {"items": _call(ScopeReviews(_reg()).for_page, people, ctx)}
+
+    def render(items: list[dict]) -> Response:
+        return JSONResponse({"items": items}, headers={"Cache-Control": "private, no-store"})
+
+    return _call(ScopeReviews(_reg()).for_page, _own_names(request), _access(request), render)
 
 
 @router.post("/scope-review/approve", dependencies=[Depends(_json_only)])

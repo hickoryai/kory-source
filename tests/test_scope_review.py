@@ -13,9 +13,10 @@ import time
 from contextlib import contextmanager
 
 import pytest
+from starlette.responses import JSONResponse
 
 from mira.core.repository_control import RepositoryKey
-from mira.registry import Actor, scope_report
+from mira.registry import Actor, Registry, scope_report
 from mira.registry import scope_backfill as sb
 from mira.registry.access import AccessDenied
 from mira.registry.import_work import SCOPE_SYSTEM, ImportWorkStore
@@ -746,3 +747,61 @@ def test_wording_of_a_switched_off_repository_is_not_handed_out(reg, monkeypatch
         return
     with store.sending(item["work_id"]) as until:
         assert until is None
+
+
+def test_a_displaced_job_cannot_replace_the_preview_of_another_run(reg):
+    oid = put(reg, "I prefer tea")
+    first = QueuedPreview(reg, access=rp.operator(), model="model-z")
+    old = first._start(None)
+    now = sort(reg)["run"]
+    assert now != old["run_id"]
+    with pytest.raises(RegistryError, match="another job"):
+        first.reviews.publish(old, [])
+    assert stored(reg) == [("preview", oid, OWNER)]
+    assert [item["run"] for item in Page(reg).read()] == [now]
+
+
+def test_a_displaced_job_leaves_the_queue_of_its_successor_alone(reg, monkeypatch):
+    oid = put(reg, "I prefer tea")
+    first = job(reg)
+    start, work = first._start, []
+
+    def then_displaced(run_id):
+        old = start(run_id)
+        work.append(queued(reg, oid)[1])
+        return old
+
+    monkeypatch.setattr(first, "_start", then_displaced)
+    monkeypatch.setattr(first, "_ask_all", lambda run: None)
+    assert first.run()["status"] == "incomplete"
+    row = ImportWorkStore(reg).get(work[0])
+    assert row["state"] == "pending" and "I prefer tea" in row["body_json"]
+
+
+def test_the_page_is_rendered_while_its_decisions_are_locked(reg, monkeypatch):
+    ids = {put(reg, "I prefer tea"), put(reg, "Later maybe")}
+    sort(reg)
+    held: list[str] = []
+    seen: list[set[str]] = []
+    lock, render = Registry._object_lock, JSONResponse.render
+
+    @contextmanager
+    def locking(self, object_id):
+        with lock(self, object_id):
+            held.append(object_id)
+            try:
+                yield
+            finally:
+                held.remove(object_id)
+
+    def rendering(self, content):
+        if isinstance(content, dict) and "items" in content:
+            seen.append(set(held))
+        return render(self, content)
+
+    monkeypatch.setattr(Registry, "_object_lock", locking)
+    monkeypatch.setattr(JSONResponse, "render", rendering)
+    assert len(Page(reg).read()) == 1
+    # Every registry route then presents the finished body to its reader once more, which
+    # can only hide wording.
+    assert ids <= seen[0]

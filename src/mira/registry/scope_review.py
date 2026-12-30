@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from functools import partial
 from typing import Any
 from uuid import uuid4
@@ -20,6 +20,7 @@ from uuid import uuid4
 from mira.registry import access as _access
 from mira.registry.access import AccessContext
 from mira.registry.busy import retried
+from mira.registry.import_work import SCOPE_SYSTEM, ImportWorkStore
 from mira.registry.imports import ImportRuns
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
 from mira.registry.scope_approval import apply_text, digest, sha
@@ -79,18 +80,21 @@ class ScopeReviews:
             for row in self._rows("run_id = ? AND kind = ?", (run_id, ANSWER))
         }
 
+    @retried()
     def take(self, run: dict) -> None:
-        """Let only the job that holds this ``run`` write for it from now on.
+        """Let only the job that holds this ``run`` write from now on, and clear its queue.
 
         One sort runs at a time, but a job can lose the lock that says so with its
-        connection, and must not write after the next one started.
+        connection, and must not write after the next one started. That one may be on
+        another run, so the mark goes on every run of a sort.
         """
         run["checkpoint"] = uuid4().hex
         with self.registry._object_lock(_LOCK):
             self.db.execute(
-                "UPDATE registry_import_runs SET checkpoint = ? WHERE run_id = ?",
-                (json.dumps(run["checkpoint"]), run["run_id"]),
+                "UPDATE registry_import_runs SET checkpoint = ? WHERE source_system = ?",
+                (json.dumps(run["checkpoint"]), SCOPE_SYSTEM),
             )
+            ImportWorkStore(self.registry).forget_scope_work(run["run_id"])
 
     def _holds(self, run: dict) -> bool:
         now = ImportRuns(self.registry).get(run["run_id"])
@@ -203,9 +207,18 @@ class ScopeReviews:
         return groups
 
     @retried()
-    def for_page(self, people: Iterable[str], access: AccessContext) -> list[dict]:
-        """What waits for this reader's answer, and what they approved that is not applied yet."""
+    def for_page(
+        self,
+        people: Iterable[str],
+        access: AccessContext,
+        render: Callable[[list[dict]], Any] = list,
+    ) -> Any:
+        """What waits for this reader's answer, and what they approved that is not applied yet.
+
+        ``render`` makes the answer of it while the decisions that it names are locked.
+        """
         people = frozenset(people)
+        waiting = self._waiting(people)
         groups = self._groups(people, PREVIEW, WAITING)
 
         def make() -> list[dict]:
@@ -216,7 +229,7 @@ class ScopeReviews:
 
         rows = [row for group in groups.values() for row in group]
         with reading(self.registry, rows, make, partial(_access.visible, ctx=access)) as reports:
-            return [*reports, *self._waiting(people)]
+            return render([*reports, *waiting])
 
     def _waiting(self, people: Iterable[str]) -> list[dict]:
         """What each approval still waits for: an apply can have stopped halfway."""

@@ -735,7 +735,6 @@ class QueuedPreview(ScopeBackfill):
     def _sort(self, run_id: str | None) -> dict:
         run = self._start(run_id)
         try:
-            self.work.forget_scope_work(run["run_id"])
             self._answers = self.reviews.answers(run["run_id"])
             self._ask_all(run)
             preview = self.preview()
