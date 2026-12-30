@@ -104,11 +104,12 @@ export function PlanZoom({ graph, label, renderItem, beyond }: PlanZoomProps) {
     canvas.current?.focus({ preventScroll: true })
   }, [])
 
-  // A wheel or pinch can close an item's page under the focus; the canvas takes it over.
-  const itemPage = useCallback((page: HTMLDivElement | null) => {
-    if (!page) return
+  // A wheel or pinch can close an item's page under the focus, and Open removes
+  // itself as it moves; the canvas takes the focus over.
+  const handBack = useCallback((el: HTMLElement | null) => {
+    if (!el) return
     return () => {
-      if (page.contains(document.activeElement)) canvas.current?.focus({ preventScroll: true })
+      if (el.contains(document.activeElement)) canvas.current?.focus({ preventScroll: true })
     }
   }, [])
 
@@ -127,8 +128,10 @@ export function PlanZoom({ graph, label, renderItem, beyond }: PlanZoomProps) {
   // The group whose lists have buttons: the picked one, else the open one.
   const picked = selected ? graph.nodes.get(selected.id) : undefined
   const listed = itemKey === null ? (picked ?? node) : undefined
+  // The open group itself can be picked; there is nothing further to open.
+  const openable = selected !== null && selected.id !== here
   const spoken = selected
-    ? `${titleOf(selected.id)}. Press Enter to open.`
+    ? `${titleOf(selected.id)}.${openable ? " Press Enter to open." : ""}`
     : item
       ? titleOf(here)
       : `${node?.title ?? ""}, ${many(items.length, "ticket")}`
@@ -188,7 +191,7 @@ export function PlanZoom({ graph, label, renderItem, beyond }: PlanZoomProps) {
           aria-label={`${label}. Arrow keys pick, Enter opens, Escape goes out, plus and minus zoom.`}
         />
         {item && view.settled && (
-          <div key={item.key} ref={itemPage} className="absolute inset-0 overflow-auto rounded-[6px] border bg-card" data-zoom-item={item.key}>
+          <div key={item.key} ref={handBack} className="absolute inset-0 overflow-auto rounded-[6px] border bg-card" data-zoom-item={item.key}>
             <TravelContext value={travel}>{renderItem(item)}</TravelContext>
           </div>
         )}
@@ -199,7 +202,7 @@ export function PlanZoom({ graph, label, renderItem, beyond }: PlanZoomProps) {
           <>
             <b>{titleOf(selected.id)}</b>
             <span className="text-muted-foreground">Solid line: part of. Dashed line: cross link.</span>
-            <Button size="sm" variant="outline" onClick={() => controller.current?.openSelected()}>Open</Button>
+            {openable && <Button ref={handBack} size="sm" variant="outline" onClick={() => controller.current?.openSelected()}>Open</Button>}
             <Button size="sm" variant="outline" onClick={() => controller.current?.clear()}>Clear</Button>
           </>
         ) : (

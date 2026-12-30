@@ -29,6 +29,19 @@ export const jobNodeId = (job: string) => `j:${job}`
 const itemChip = (ref: string) => `m:${ref}`
 const emptyNote = (leftOut: number) => (leftOut ? "Only older finished tickets" : "No ticket placed here")
 
+/** The address as a link may carry it: absolute HTTP or HTTPS, else none. */
+function webUrl(raw: string | undefined): string | undefined {
+  // The parser repairs "https:host", "https:///host", backslashes and control characters into
+  // links, so the written form is read first.
+  if (!raw || !/^https?:\/\/[^/?#\s]/i.test(raw) || /[\\\p{Cc}]/u.test(raw)) return
+  try {
+    const url = new URL(raw)
+    return url.protocol === "http:" || url.protocol === "https:" ? url.href : undefined
+  } catch {
+    return
+  }
+}
+
 /** What every page's grouping starts from: the tickets as items, and how to group them. */
 export function planParts(data: PlanGraph) {
   const items = new Map<string, ZoomItem>()
@@ -50,7 +63,7 @@ export function planParts(data: PlanGraph) {
       age: t.age ?? null,
       moved: t.moved ?? null,
       parent: t.parent,
-      prUrl: t.pr?.url,
+      prUrl: webUrl(t.pr?.url),
       decisionIds: data.decisions[key] ?? [],
       links: [...jobs.map(jobNodeId), ...(t.items ?? []).map(itemChip)],
     })

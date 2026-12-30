@@ -121,6 +121,7 @@ function cells(P: Pose, p: Panel, band: "why" | "where" | "how", y: number, h: n
   if (h < CHIP_BAND || w < 56) return
   const lines = Math.max(1, Math.floor((h - 2) / (ch + 2)))
   const chips = v.chips
+  const rowTop = (line: number) => y + (lines === 1 ? (h - ch) / 2 : 1 + line * (ch + 2))
   // Lays the chips out in order, holding back `spare` px of the last line for the "+N" chip.
   const place = (spare: number) => {
     const out: Chip[] = []
@@ -136,8 +137,7 @@ function cells(P: Pose, p: Panel, band: "why" | "where" | "how", y: number, h: n
       }
       const room = Math.min(cw, x + w - 5 - held() - cx)
       if (room < Math.min(36, cw)) break
-      const top = y + (lines === 1 ? (h - ch) / 2 : 1 + line * (ch + 2))
-      out.push({ ...chip, x: cx, y: top, w: room, h: ch, size, panel: p.id, band, bar: chip.id.startsWith("#states:") ? bar : undefined })
+      out.push({ ...chip, x: cx, y: rowTop(line), w: room, h: ch, size, panel: p.id, band, bar: chip.id.startsWith("#states:") ? bar : undefined })
       cx += room + 4
     }
     return out
@@ -151,7 +151,7 @@ function cells(P: Pose, p: Panel, band: "why" | "where" | "how", y: number, h: n
   }
   const shown = placed.length
   if (shown < v.chips.length) {
-    const one: Chip = { id: `more:${p.id}:${band}`, label: `+${v.chips.length - shown}`, x: x + w - 34, y: y + (h - ch) / 2, w: 30, h: ch, size, panel: p.id, band, all: v.chips }
+    const one: Chip = { id: `more:${p.id}:${band}`, label: `+${v.chips.length - shown}`, x: x + w - 34, y: rowTop(lines - 1), w: 30, h: ch, size, panel: p.id, band, all: v.chips }
     P.chips.push(one)
     anchor(P, one.id, one.x + 15, one.y + ch / 2)
     for (const c of v.chips.slice(shown)) anchor(P, c.id, one.x + 15, one.y + ch / 2)

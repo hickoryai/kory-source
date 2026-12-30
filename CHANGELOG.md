@@ -441,6 +441,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Follow-ups in the zoomable Processes view.** Pull request links open only absolute HTTP and
+  HTTPS addresses. Switching between Map and Zoom keeps the Map's selections and filters. A new
+  layout keeps the picked group, and Zoom In opens the panel whose chip was picked. The "+N" chip
+  no longer overlaps another chip. The state tally and the blank space of an open group open
+  nothing, and only the primary mouse button picks or opens. A wheel that counts in lines, a single
+  notch under reduced motion and a very small pinch now move or rest as expected. Focus moves to
+  the canvas when the Open button leaves.
 - **The scope part of a ticket or plan check reads a long request history to the end.** It
   used to end as `not_run` with `request_truncated` when the owner's records on the ticket
   and those above it did not fit in three replies. The rest now comes in more parts of the
