@@ -169,7 +169,11 @@ export class ZoomController {
     const { id, hit } = this.selected
     const again = (next: Hit): Selection => ({ id: next.id, at: next.at, hit: next })
     if (hit?.chip) {
-      const chip = P.chips.find((q) => q.id === id && q.panel === hit.chip!.panel)
+      const old = hit.chip
+      const drawn = P.chips.find((q) => q.id === id && q.panel === old.panel)
+      // A chip that no longer fits is folded into its band's "+N" chip, where its anchor now is.
+      const more = drawn ? undefined : P.chips.find((q) => q.panel === old.panel && q.band === old.band && q.all?.some((o) => o.id === id))
+      const chip = drawn ?? (more && { ...old, x: more.x, y: more.y, w: more.w, h: more.h, size: more.size })
       return chip ? again({ id, at: [chip.x + chip.w / 2, chip.y + chip.h / 2], chip }) : null
     }
     const key = itemKeyOf(id)

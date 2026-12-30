@@ -795,6 +795,34 @@ describe("the Processes view", () => {
     expect(trail().at(-1)).toBe(`Process${processesGraph(data).nodes.get(second.panel)!.title}`)
   })
 
+  it("keeps a picked chip that a narrower layout folds into +N", async () => {
+    const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(900)
+    // Two roadmap items on BK-2, so each panel's Why band has a chip to fold.
+    const base = twice()
+    const [plan] = DATA.roadmaps
+    const data = {
+      ...base,
+      tickets: base.tickets.map((t) => (t.key === "BK-2" ? { ...t, items: ["plan/rye", "plan/oats"] } : t)),
+      roadmaps: [{ ...plan!, items: [...plan!.items, { ...plan!.items[0]!, key: "plan/oats", title: "Oat loaf on sale" }] }],
+    }
+    await mount("/map?show=zoom", data)
+    const at = (w: number) => makePose(processesGraph(data), "r", w, canvasHeight(), false, measure)
+    const drawn = at(900).chips.filter((c) => c.band === "why" && !c.all)
+    // The last chip of the second panel.
+    const second = drawn.filter((c) => c.panel === drawn.at(-1)!.panel).at(-1)!
+    expect(second.panel).not.toBe(drawn[0]!.panel)
+    click(second.x + second.w / 2, second.y + second.h / 2, { pointerType: "touch" })
+    // The widest canvas on which that panel's copy is no longer drawn.
+    let narrow = 900
+    while (at(narrow).chips.some((c) => c.id === second.id && c.panel === second.panel)) narrow -= 5
+    expect(at(narrow).chips.some((c) => c.panel === second.panel && c.all?.some((o) => o.id === second.id))).toBe(true)
+    width.mockReturnValue(narrow)
+    act(() => { window.dispatchEvent(new Event("resize")) })
+    expect(screen.getByRole("button", { name: "Clear" })).toBeTruthy()
+    await press("+")
+    expect(trail().at(-1)).toBe(`Process${processesGraph(data).nodes.get(second.panel)!.title}`)
+  })
+
   it("leaves the level alone on a click of the state tally", async () => {
     await mount()
     for (const open of [async () => {}, toEpic]) {
