@@ -708,11 +708,12 @@ def test_a_decision_that_becomes_personal_while_the_page_reads_is_left_out(reg, 
     assert changed[0] not in json.dumps(item) and item["approve_with"] is None
 
 
-def queued(reg, oid: str, seconds: float = 100) -> tuple[ImportWorkStore, str]:
-    backfiller, store = job(reg), ImportWorkStore(reg)
+def queued(reg, oid: str, seconds: float = 100, model: str = MODEL) -> tuple[ImportWorkStore, str]:
+    backfiller = QueuedPreview(reg, access=rp.operator(), model=model)
+    store = ImportWorkStore(reg)
     run = backfiller._start(None)
     (question,) = _questions(backfiller)
-    body = {"prompt": question["text"], "model": MODEL, "timeout_seconds": 10}
+    body = {"prompt": question["text"], "model": model, "timeout_seconds": 10}
     shown = {oid: question["shown"]}
     until = time.time() + seconds
     return store, store.enqueue(run["run_id"], rp.CORPUS, body, until, (oid,), shown)
@@ -805,3 +806,45 @@ def test_the_page_is_rendered_while_its_decisions_are_locked(reg, monkeypatch):
     # Every registry route then presents the finished body to its reader once more, which
     # can only hide wording.
     assert ids <= seen[0]
+
+
+def test_a_takeover_ends_the_queued_work_of_every_other_run(reg):
+    oid = put(reg, "I prefer tea")
+    store, old = queued(reg, oid, model="model-z")
+    displaced = store.get(old)["run_id"]
+    _, new = queued(reg, oid)
+    assert "I prefer tea" not in repr(store.get(old))
+    assert store.claim()["work_id"] == f"{new}:1"
+    assert ImportRuns(reg).get(displaced)["status"] == "incomplete"
+    # It can still go on later.
+    again = QueuedPreview(reg, access=rp.operator(), model="model-z")._start(displaced)
+    assert again["run_id"] == displaced
+
+
+def test_a_job_that_lost_its_run_asks_nothing_more(reg, monkeypatch):
+    put(reg, "I prefer tea")
+    first = job(reg)
+    old = first._start(None)
+    job(reg)._start(None)
+    monkeypatch.setattr(first, "_ask_worker", lambda *args: pytest.fail("asked"))
+    with pytest.raises(RegistryError, match="another job"):
+        first._ask_all(old)
+
+
+def test_an_approval_saved_while_the_page_reads_is_shown_once(reg, monkeypatch):
+    put(reg, "I prefer tea")
+    run = sort(reg)["run"]
+    page = Page(reg)
+    (item,) = page.read()
+    rows, saved = ScopeReviews._rows, []
+
+    def then_approved(self, *args):
+        found = rows(self, *args)
+        if not saved:
+            saved.append(run)
+            assert page.approve(item).status_code == 200
+        return found
+
+    monkeypatch.setattr(ScopeReviews, "_rows", then_approved)
+    assert [shown["run"] for shown in Page(reg).read()] == [run]
+    assert [shown["state"] for shown in Page(reg).read()] == ["approved"]

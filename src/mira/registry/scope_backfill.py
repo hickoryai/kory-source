@@ -764,6 +764,7 @@ class QueuedPreview(ScopeBackfill):
                 return
             for batch in _batches(still_open):
                 self._operator()
+                self.reviews.require(run)
                 texts = self._current(batch)
                 if not texts:
                     continue

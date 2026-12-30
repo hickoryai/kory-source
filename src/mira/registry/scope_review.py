@@ -86,21 +86,31 @@ class ScopeReviews:
 
         One sort runs at a time, but a job can lose the lock that says so with its
         connection, and must not write after the next one started. That one may be on
-        another run, so the mark goes on every run of a sort.
+        another run, so the mark goes on every run of a sort, and any other that still
+        counts as running ends: the queue hands out no prompt of it. It can go on later.
         """
+        runs, work = ImportRuns(self.registry), ImportWorkStore(self.registry)
         run["checkpoint"] = uuid4().hex
         with self.registry._object_lock(_LOCK):
             self.db.execute(
                 "UPDATE registry_import_runs SET checkpoint = ? WHERE source_system = ?",
                 (json.dumps(run["checkpoint"]), SCOPE_SYSTEM),
             )
-            ImportWorkStore(self.registry).forget_scope_work(run["run_id"])
+            work.forget_scope_work(run["run_id"])
+            for (other,) in self.db.execute(
+                "SELECT run_id FROM registry_import_runs "
+                "WHERE source_system = ? AND status = 'running' AND run_id <> ?",
+                (SCOPE_SYSTEM, run["run_id"]),
+            ):
+                runs.finish(runs.get(other), complete=False, errors=["another job started"])
+                work.forget_scope_work(other)
 
     def _holds(self, run: dict) -> bool:
         now = ImportRuns(self.registry).get(run["run_id"])
         return now["status"] == "running" and now["checkpoint"] == run["checkpoint"]
 
-    def _require(self, run: dict) -> None:
+    def require(self, run: dict) -> None:
+        """Refuse a job that another one displaced."""
         if not self._holds(run):
             raise RegistryError("this run has ended, or another job goes on with it")
 
@@ -115,7 +125,7 @@ class ScopeReviews:
     def keep_answers(self, run: dict, answers: dict[tuple[str, str], dict]) -> None:
         run_id = run["run_id"]
         with self.registry._object_lock(_LOCK):
-            self._require(run)
+            self.require(run)
             for (decision_id, shown), answer in answers.items():
                 self.db.execute(
                     "DELETE FROM registry_scope_backfill "
@@ -139,7 +149,7 @@ class ScopeReviews:
         A decision whose owner already approved its change waits for that, and is left out.
         """
         with self.registry._object_lock(_LOCK):
-            self._require(run)
+            self.require(run)
             approved = {
                 row[0]
                 for row in self.db.execute(
@@ -192,18 +202,20 @@ class ScopeReviews:
 
     # ── the page ──────────────────────────────────────────────────────
 
-    def _groups(
-        self, people: Iterable[str], kind: str, state: str
-    ) -> dict[tuple[str, str], list[dict]]:
+    def _own(self, people: Iterable[str]) -> list[dict]:
+        """Every row of these people, in one read: an approval moves rows between kinds."""
         names = sorted(people)
         if not names:
-            return {}
-        marks = ", ".join("?" for _ in names)
+            return []
+        return self._rows(f"owner IN ({', '.join('?' for _ in names)})", names)
+
+    @staticmethod
+    def _previews(own: list[dict]) -> dict[tuple[str, str], list[dict]]:
+        """The rows that wait for an answer, by run and owner."""
         groups: dict[tuple[str, str], list[dict]] = {}
-        for row in self._rows(
-            f"owner IN ({marks}) AND kind = ? AND state = ?", (*names, kind, state)
-        ):
-            groups.setdefault((row["run_id"], row["owner"]), []).append(row)
+        for row in own:
+            if row["kind"] == PREVIEW and row["state"] == WAITING:
+                groups.setdefault((row["run_id"], row["owner"]), []).append(row)
         return groups
 
     @retried()
@@ -217,9 +229,8 @@ class ScopeReviews:
 
         ``render`` makes the answer of it while the decisions that it names are locked.
         """
-        people = frozenset(people)
-        waiting = self._waiting(people)
-        groups = self._groups(people, PREVIEW, WAITING)
+        own = self._own(people)
+        waiting, groups = self._waiting(own), self._previews(own)
 
         def make() -> list[dict]:
             return [
@@ -231,12 +242,12 @@ class ScopeReviews:
         with reading(self.registry, rows, make, partial(_access.visible, ctx=access)) as reports:
             return render([*reports, *waiting])
 
-    def _waiting(self, people: Iterable[str]) -> list[dict]:
+    def _waiting(self, own: list[dict]) -> list[dict]:
         """What each approval still waits for: an apply can have stopped halfway."""
         groups: dict[tuple[str, str], list[dict]] = {}
-        for (run_id, _), rows in self._groups(people, PENDING, APPROVED).items():
-            for row in rows:
-                groups.setdefault((run_id, row["approval"]), []).append(row)
+        for row in own:
+            if row["kind"] == PENDING:
+                groups.setdefault((row["run_id"], row["approval"]), []).append(row)
         out = []
         for (run_id, approval), rows in groups.items():
             done = {e["object_id"] for e in self.registry.scope_backfill_events(digest(rows))}
@@ -259,7 +270,7 @@ class ScopeReviews:
 
     def _answerable(self, people: Iterable[str], run_id: str, wanted: str) -> tuple[str, list]:
         """``(owner, rows)`` of the reader's own preview that the page showed."""
-        for (found, owner), rows in self._groups(people, PREVIEW, WAITING).items():
+        for (found, owner), rows in self._previews(self._own(people)).items():
             if found == run_id and _answer_id(owner, rows) == wanted:
                 return owner, rows
         raise OutOfDate()
