@@ -6,6 +6,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **The zoom view fits inside a narrow panel.** It picks its phone or desktop layout from
+  its own width, not the window's. Under 480 px its path and status each keep to one row.
+  Its side list opens over the zoom view only, on the part of it that is on screen.
+
 ### Fixed
 
 - **Bare `!` on a small flagged box.** The first band's placeholder marks no longer paint
