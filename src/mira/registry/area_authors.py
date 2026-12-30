@@ -47,7 +47,8 @@ MAX_OWNERS = 5000
 _MAX_PATHS = 20
 _AREA_LIVE = f"{_TOUCH_LIVE} AND {_access.SHARED_SQL}"
 
-Path = tuple[str, str, str]  # (repository, path, platform); a trailing "/" marks a directory
+# A platform of None is ambiguous. An empty platform is a legacy repository reference.
+Path = tuple[str, str, str | None]  # (repository, path, platform); a trailing "/" marks a directory
 
 
 @dataclass(frozen=True)
@@ -98,7 +99,7 @@ def find(
         reg,
         rows,
         near,
-        paths,
+        paths or None,
         people,
         reg.decision_owners,
         _history,
@@ -113,7 +114,7 @@ def _others(
     reg: Registry,
     rows: list[dict],
     near: list[dict],
-    paths: list[Path],
+    paths: list[Path] | None,
     people: frozenset[str],
     owners_of: Callable[[dict], frozenset[str]],
     history: Callable[[], Any],
@@ -122,17 +123,13 @@ def _others(
     history_paths: tuple[Any, dict[str, list[str]]] | None = None,
     github_people: dict[str, str] | None = None,
     frequent: frozenset[str] | None = None,
-    about: _About | None = None,
 ) -> Area | None:
     """The area of the tied decisions ``rows``, else of the matches ``near``; see ``find``."""
     area = rows or near
     if not area or (not rows and any(owners_of(row) & people for row in near)):
         return None
-    paths = paths or _anchor_paths(reg, area[:MAX_CANDIDATES])
-    if about is not None:
-        paths = [
-            (repo, path, about.file_platform(repo, platform)) for repo, path, platform in paths
-        ]
+    if paths is None:
+        paths = _anchor_paths(reg, area[:MAX_CANDIDATES])
     if named is None:
         named = listed(reg.db, paths)
     if named & people:
@@ -194,13 +191,15 @@ class _About:
             for host, qualifier in re.findall(named, self._lower_text)
         }
 
-    def file_platform(self, repo: str, platform: str) -> str:
-        if platform:
+    def file_platform(self, repo: str, platform: str | None) -> str | None:
+        if platform != "":
             return platform
+        named = self._named_platforms(repo) if repo else set()
+        if len(named) > 1:
+            return None
         if repo == self.home and self.platform:
             return self.platform
-        named = self._named_platforms(repo) if repo else set()
-        return next(iter(named)) if len(named) == 1 else ""
+        return next(iter(named), "")
 
 
 # How many words of a text are read at once.
@@ -245,11 +244,20 @@ def _areas(
     """What ``of_text`` finds, with the past changes read from ``history``."""
     text = about.text
     made: dict[str, frozenset[str]] = {}
+    anchored: dict[str, list[Path]] = {}
 
     def owners_of(row: dict) -> frozenset[str]:
         if row["id"] not in made:
             made[row["id"]] = reg.decision_owners(row)
         return made[row["id"]]
+
+    def paths_of(row: dict) -> list[Path]:
+        if row["id"] not in anchored:
+            anchored[row["id"]] = [
+                (repo, path, about.file_platform(repo, platform))
+                for repo, path, platform in _paths(row, reg.anchors(row["id"]))
+            ]
+        return anchored[row["id"]]
 
     before = set(earlier)
     named = _by_id(reg, [*sorted(before), *_CITED.findall(text)], access)
@@ -258,7 +266,7 @@ def _areas(
             continue
         if row["id"] in before:
             yield Area([row], {row["id"]: owners_of(row)})
-        elif area := _others(reg, [row], [], [], people, owners_of, history, about=about):
+        elif area := _others(reg, [row], [], paths_of(row), people, owners_of, history):
             yield area
     passages = list(dict.fromkeys(_PASSAGE.split(_CITED.sub("", text))))
     tied: list[set[str]] = []
@@ -272,17 +280,32 @@ def _areas(
             ):
                 yield area
     for place, near in _matches(reg, passages, tied, people, access, about):
-        by_repo: dict[tuple[str, str], list[dict]] = {}
-        for row in near:
+        for rows, paths in _word_groups(near, paths_of, about):
+            reg.db.check_search_deadline()
+            if area := _others(reg, [], rows, paths, people, owners_of, history):
+                yield replace(area, passage=place)
+
+
+def _word_groups(
+    rows: Iterable[dict], paths_of: Callable[[dict], list[Path]], about: _About
+) -> Iterable[tuple[list[dict], list[Path]]]:
+    """Group comparisons by the repository evidence the ownership checks will use."""
+    groups: dict[tuple[str, str | None], tuple[list[dict], list[Path]]] = {}
+    for row in rows:
+        row_paths: dict[tuple[str, str | None], list[Path]] = {}
+        for repo, path, platform in paths_of(row):
+            row_paths.setdefault((repo, platform), []).append((repo, path, platform))
+        if not row_paths:
             repo = str(row["repo"] or "").strip().lower() if row["scope"] == "repo" else ""
             platform = (
                 about.file_platform(repo, str(row["repo_platform"] or "").lower()) if repo else ""
             )
-            by_repo.setdefault((repo, platform), []).append(row)
-        for rows in by_repo.values():
-            reg.db.check_search_deadline()
-            if area := _others(reg, [], rows, [], people, owners_of, history, about=about):
-                yield replace(area, passage=place)
+            row_paths[repo, platform] = []
+        for key, paths in row_paths.items():
+            decisions, files = groups.setdefault(key, ([], []))
+            decisions.append(row)
+            files.extend(paths)
+    return ((decisions, list(dict.fromkeys(paths))) for decisions, paths in groups.values())
 
 
 def _by_id(reg: Registry, ids: Iterable[str], access: AccessContext) -> list[dict]:
@@ -437,13 +460,16 @@ def _on_files(
         if not (row := rows.get(object_id)):
             continue
         repo, path, platform = _file(row, repo, path, platform)
-        if about.covers(repo, platform):
+        if about.covers(repo, platform or ""):
             repo = repo or about.home
             platform = about.file_platform(repo, platform)
             found.setdefault((repo, path, platform), {})[object_id] = row
     return {
         place: sorted(found[place].values(), key=_candidate_rank)
-        for place in sorted(found, key=lambda place: (paths.index(place[1]), place[0], place[2]))
+        for place in sorted(
+            found,
+            key=lambda place: (paths.index(place[1]), place[0], place[2] or "", place[2] is None),
+        )
     }
 
 
@@ -479,7 +505,9 @@ def _anyone(reg: Registry, rows: list[dict]) -> bool:
     return any(reg.decision_owners(row) for row in rows[MAX_CANDIDATES:])
 
 
-def _file(obj: dict, repo: str | None, path: str | None, platform: str | None) -> Path:
+def _file(
+    obj: dict, repo: str | None, path: str | None, platform: str | None
+) -> tuple[str, str, str]:
     own = str(obj["repo"] or "").strip().lower()
     repo = str(repo or "").strip().lower() or own
     platform = platform or (obj.get("repo_platform") if repo == own else "")
@@ -572,10 +600,14 @@ def _history_paths(
 ) -> tuple[Any, dict[str, list[str]]]:
     """The dashboard and the repository paths it can match against PR history."""
     by_repo: dict[str, list[str]] = {}
-    for repo, path, platform in paths[:_MAX_PATHS]:
+    eligible = 0
+    for repo, path, platform in paths:
         owner, _, name = repo.partition("/")
         if platform in {"", "github"} and owner and name and "/" not in name:
             by_repo.setdefault(repo.lower(), []).append(path)
+            eligible += 1
+            if eligible == _MAX_PATHS:
+                break
     return (history() if by_repo else None), by_repo
 
 
@@ -638,7 +670,7 @@ def listed(db: Any, paths: Iterable[Path]) -> frozenset[str]:
     found: set[str] = set()
     wanted: dict[str, list[str]] = {}
     for repo, path, platform in paths:
-        if repo:
+        if repo and platform is not None:
             wanted.setdefault(_owner_key(repo, platform), []).append(path)
     for repo, files in wanted.items():
         for (raw,) in db.execute("SELECT owners FROM registry_area_owners WHERE repo = ?", (repo,)):

@@ -791,6 +791,34 @@ def test_authorship_on_one_platform_does_not_hide_a_decision_on_another(reg, sub
     assert other in shown(check(reg, text))["decisions"]
 
 
+def test_word_matches_use_the_platform_of_organization_decision_anchors(reg):  # noqa: F811
+    works_in(reg, "example/console")
+    state(
+        reg,
+        "Tags use a serif font.",
+        scope="org",
+        anchors=[{"path": AREA, "repo_platform": "github"}],
+    )
+    gitlab = state(
+        reg, "Tags use blue ink.", scope="org", anchors=[{"path": AREA, "repo_platform": "gitlab"}]
+    )
+    owners = [{"path": AREA, "person": SAM}]
+    area_authors.set_owners(reg, challenge.rp.operator(), "page", REPO, owners, "importer")
+    text = f"Change the tags in both https://github.com/{REPO} and https://gitlab.com/{REPO}."
+    assert set(shown(check(reg, text))["decisions"]) == {gitlab}
+
+
+@pytest.mark.parametrize("subject", [f"Tidy `{AREA}`", "Change the tags"])
+def test_an_ambiguous_anchor_does_not_inherit_github_ownership(reg, subject):  # noqa: F811
+    works_in(reg, "example/console")
+    rule = state(reg, "Tags use blue ink.", anchors=[{"path": AREA}])
+    owners = [{"path": AREA, "person": SAM}]
+    area_authors.set_owners(reg, challenge.rp.operator(), "page", REPO, owners, "importer")
+    assert not check(reg, f"{subject} in {REPO}.").get("pending_work")
+    text = f"{subject} in both https://github.com/{REPO} and https://gitlab.com/{REPO}."
+    assert set(shown(check(reg, text))["decisions"]) == {rule}
+
+
 @pytest.mark.parametrize("scope", ["repo", "org"])
 @pytest.mark.parametrize("ownership", ["history", "page"])
 def test_github_ownership_does_not_apply_to_the_gitlab_file(reg, history, scope, ownership):  # noqa: F811

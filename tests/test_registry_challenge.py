@@ -823,6 +823,18 @@ def test_identity_reads_require_eligible_history(
     )
 
 
+def test_gitlab_paths_do_not_use_the_github_history_budget(mocker):
+    history = mocker.Mock()
+    paths = [(REPO, f"files/{index}.py", "gitlab") for index in range(25)]
+    assert area_authors._history_paths(paths, history) == (None, {})
+    history.assert_not_called()
+    assert area_authors._history_paths([*paths, (REPO, AREA, "github")], history) == (
+        history.return_value,
+        {REPO: [AREA]},
+    )
+    history.assert_called_once_with()
+
+
 @pytest.mark.parametrize(("mine", "challenged"), [(1, True), (2, False)])
 def test_a_fifth_of_the_years_changes_makes_an_author(
     reg, client, rules, history, mine, challenged
