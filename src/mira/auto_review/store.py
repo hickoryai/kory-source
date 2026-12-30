@@ -657,22 +657,31 @@ class AutoReviewStore:
             ):
                 self._ensure_mysql_disposition_scope()
         else:
-            query = (
-                "SELECT conname FROM pg_constraint WHERE conrelid = "
-                "'auto_review_dispositions'::regclass AND contype = 'u' "
-                "AND pg_get_constraintdef(oid) = ?"
-            )
-            legacy = (f"UNIQUE ({_DISPOSITION_KEY.removeprefix('platform, ')})",)
-            cur.execute(query, legacy)
-            if cur.fetchone() is None:
-                return
+            cur.execute(self._POSTGRES_DISPOSITION_KEY_QUERY, self._POSTGRES_LEGACY_DISPOSITION_KEY)
+            if cur.fetchone() is not None:
+                self._ensure_postgres_disposition_scope()
+
+    _POSTGRES_DISPOSITION_KEY_QUERY = (
+        "SELECT conname FROM pg_constraint WHERE conrelid = "
+        "'auto_review_dispositions'::regclass AND contype = 'u' "
+        "AND pg_get_constraintdef(oid) = ?"
+    )
+    _POSTGRES_LEGACY_DISPOSITION_KEY = (f"UNIQUE ({_DISPOSITION_KEY.removeprefix('platform, ')})",)
+
+    def _ensure_postgres_disposition_scope(self) -> None:
+        from psycopg import sql
+
+        from mira.db.postgres import connect
+
+        with closing(connect(self._db._url)) as conn, write_transaction(conn), conn.cursor() as cur:
             cur.execute("LOCK TABLE auto_review_dispositions IN ACCESS EXCLUSIVE MODE")
-            cur.execute(query, legacy)
+            cur.execute(
+                self._POSTGRES_DISPOSITION_KEY_QUERY.replace("?", "%s"),
+                self._POSTGRES_LEGACY_DISPOSITION_KEY,
+            )
             old = cur.fetchone()
             if old is not None:
-                from psycopg import sql
-
-                cur._cur.execute(
+                cur.execute(
                     sql.SQL(
                         "ALTER TABLE auto_review_dispositions ADD COLUMN IF NOT EXISTS "
                         "platform TEXT NOT NULL DEFAULT 'github', DROP CONSTRAINT {}, ADD UNIQUE ("
@@ -703,14 +712,14 @@ class AutoReviewStore:
             if "platform" not in columns:
                 cur.execute(
                     "ALTER TABLE auto_review_dispositions ADD COLUMN "
-                    "platform VARCHAR(255) NOT NULL DEFAULT 'github'"
+                    "platform TEXT NOT NULL DEFAULT 'github'"
                 )
             if "platform" not in (columns.get("mira_uk_1") or "").lower():
                 with conn.raw.cursor() as native:
                     native.execute(
                         "ALTER TABLE auto_review_dispositions MODIFY mira_uk_1 BINARY(32) AS "
                         "(UNHEX(SHA2(JSON_ARRAY(platform, owner, repo, pr_number, head_sha, "
-                        "role, finding_key), 256))) STORED NOT NULL INVISIBLE"
+                        "role, finding_key), 256))) STORED NOT NULL INVISIBLE AFTER platform"
                     )
 
     def repository_allows(self, request: AutoReviewRequest) -> bool:
