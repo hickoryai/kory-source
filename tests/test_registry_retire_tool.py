@@ -359,6 +359,167 @@ ONE = f"They said {HIDDEN} today"
             f'Use a 6" pipe, then {HIDDEN} and {HIDDEN} today',
         ),
         (r'Not \"a\" but \"size 6\" pipe" today', f"Not {HIDDEN} but {HIDDEN} today"),
+        # A plain mark before a word may close an escaped passage too.
+        (
+            r'Not \"size 6\" pipe "diameter then "next today',
+            f"Not {HIDDEN}next today",
+        ),
+        (r'Not \"size 6\" pipe "diameter today', f"Not {HIDDEN}diameter today"),
+        (r"Not \'size 6\' pipe 'diameter then 'next today", f"Not {HIDDEN}next today"),
+        (r"Not \'size 6\' in the '90s", f"Not {HIDDEN} in the '90s"),
+        (r'Not \"size 6\" pipe "diameter" today', f"Not {HIDDEN} pipe {HIDDEN} today"),
+        (r'Not \"size 6\" pipe " stop 2" now', f"Not {HIDDEN} now"),
+        # After an apostrophe, the mark that seems to close may open a passage.
+        (r"Use \'bout dawn\' secret ' today", f"Use {HIDDEN} today"),
+        (r"Use \'bout dawn\' secret' today", f"Use {HIDDEN} today"),
+        ("Use \\\u2018bout dawn\\\u2019 secret \u2019 today", f"Use {HIDDEN} today"),
+        (r"Use \'bout dawn\' as the jobs' limit is", f"Use {HIDDEN} limit is"),
+        (r"Use \'x\' and 'y' today", f"Use {HIDDEN} and {HIDDEN} today"),
+        (r'Use \"about dawn\" then \"c" today', f"Use {HIDDEN} then {HIDDEN} today"),
+        # That plain mark comes after the one that may open, and a later pair stays apart.
+        (
+            r"Use \'alpha ' beta' gamma\' and \'delta\' today",
+            f"Use {HIDDEN} and {HIDDEN} today",
+        ),
+        (
+            r"Use \'x\' by the jobs' and later 'y' today",
+            f"Use {HIDDEN} and later {HIDDEN} today",
+        ),
+        (r"Use \'x \' by the job' and later 'y' today", f"Use {HIDDEN} today"),
+        # A right curly mark before a word may open a passage.
+        ("Use \\\u2019dawn\\\u2019 today", f"Use {HIDDEN} today"),
+        ("Use \\\u2019about dawn\\\u2019 today", f"Use {HIDDEN} today"),
+        ("Use \u2019dawn\u2019 today", f"Use {HIDDEN} today"),
+        ("Use \u2019days\u2019 today", f"Use {HIDDEN} today"),
+        ("Use (\u2019dawn\u2019) today", f"Use ({HIDDEN}) today"),
+        ("Use \u2019about dawn\u2019 secret \u2019 today", f"Use {HIDDEN} today"),
+        ("Use \u2019about \u2018x\u2019 dawn\u2019 today", f"Use {HIDDEN} today"),
+        ("Use \u2019til dawn\u2019 today", f"Use {HIDDEN} today"),
+        ("Use \\\u2019dawn\u2019 today", f"Use {HIDDEN} today"),
+        ("Use \u201ddawn\u201d today", f"Use {HIDDEN} today"),
+        ("Use \\\u201ddawn\\\u201d today", f"Use {HIDDEN} today"),
+        (
+            "\u4ed6\u8bf4 \u2019\u79c1\u4e8b\u2019 \u4eca\u5929",
+            f"\u4ed6\u8bf4 {HIDDEN} \u4eca\u5929",
+        ),
+        # Also between words with no space, and up to a mark that seems to close another.
+        ("\u4ed6\u8bf4\u201d\u79c1\u4e8b\u201d", f"\u4ed6\u8bf4{HIDDEN}"),
+        ("\u4ed6\u8bf4\u2019\u79c1\u4e8b\u2019\u4eca", f"\u4ed6\u8bf4{HIDDEN}\u4eca"),
+        ("They said\u201ddawn\u201d today", f"They said{HIDDEN} today"),
+        ("Use \u201ddawn \u201cnow\u201d today", f"Use {HIDDEN} today"),
+        ("Use \\\u201ddawn \\\u201cnow\\\u201d today", f"Use {HIDDEN} today"),
+        ("Use \\\u201ddawn \u201cnow\u201d today", f"Use {HIDDEN} today"),
+        ("\u4ed6\u8bf4 \u2019\u79c1 \u2018\u4e8b\u2019 \u4eca", f"\u4ed6\u8bf4 {HIDDEN} \u4eca"),
+        # Also before punctuation, between spaces, or after a word with no space.
+        ("Use \u201d(private words)\u201d today", f"Use {HIDDEN} today"),
+        ("Use \\\u201d(private words)\\\u201d today", f"Use {HIDDEN} today"),
+        ("Use \u2019(private words)\u2019 today", f"Use {HIDDEN} today"),
+        ("Use \u2019.env\u2019 today", f"Use {HIDDEN} today"),
+        ("Use \u201d dawn \u201d today", f"Use {HIDDEN} today"),
+        ("Use \u2019 dawn \u2019 today", f"Use {HIDDEN} today"),
+        ("They said\u201d dawn \u201d today", f"They said{HIDDEN} today"),
+        ("They said\u201d dawn \u201cnow\u201d today", f"They said{HIDDEN} today"),
+        ("They said\\\u201d dawn \\\u201cnow\\\u201d today", f"They said{HIDDEN} today"),
+        (
+            "Use \u201dthe clients\u2019 confidential plans \u201cplease\u201d today",
+            f"Use {HIDDEN} today",
+        ),
+        (
+            "Use \u2019 the clients\u2019 confidential plans \u2018please\u2019 today",
+            f"Use {HIDDEN} today",
+        ),
+        ("A 6\u201d pipe and an 8\u201d pipe", "A 6\u201d pipe and an 8\u201d pipe"),
+        # Its own closing mark keeps it apart from the next passage.
+        ("Use \u201ddawn\u201d and \u201cnow\u201d today", f"Use {HIDDEN} and {HIDDEN} today"),
+        ("Use \u201ddawn\u201d and said\u201d secret \u201cnow\u201d today", f"Use {HIDDEN} today"),
+        (
+            "Use \u201ddawn\u201d and said\u201d secret\u201d then \u201cnow\u201d today",
+            f"Use {HIDDEN} then {HIDDEN} today",
+        ),
+        (
+            "Use \\\u201ddawn\\\u201d and said\\\u201d secret \\\u201cnow\\\u201d today",
+            f"Use {HIDDEN} today",
+        ),
+        (
+            "Use \\\u201ddawn\u201d and said\\\u201d private \\\u201cnow\\\u201d today",
+            f"Use {HIDDEN} today",
+        ),
+        (
+            "Use \\\u201ddawn \u201cnow\u201d and said\\\u201d secret \\\u201clater\\\u201d today",
+            f"Use {HIDDEN} today",
+        ),
+        (
+            "Use \\\u201ddawn \u201dx\u201d y\\\u201d and private\\\u201d secret \\\u201cnow\\\u201d today",
+            f"Use {HIDDEN} today",
+        ),
+        (
+            "Use \u201dunfinished and \u201ddawn\u201d and said\u201d secret \u201cnow\u201d today",
+            f"Use {HIDDEN} today",
+        ),
+        (
+            "Use \\\u201ddawn\u201d and \\\u201cnow\\\u201d today",
+            f"Use {HIDDEN} and {HIDDEN} today",
+        ),
+        (
+            "Use \\\u201ddawn\\\u201d and \\\u201cnow\\\u201d today",
+            f"Use {HIDDEN} and {HIDDEN} today",
+        ),
+        ("Use \u201ddawn\u201d and \u201dx \u201cnow\u201d today", f"Use {HIDDEN} today"),
+        # A left curly mark after the passage closes it.
+        ("Use \u201cdawn\u201c today", f"Use {HIDDEN} today"),
+        ("Use \u2018dawn\u2018 today", f"Use {HIDDEN} today"),
+        ("Use \\\u201cdawn\\\u201c today", f"Use {HIDDEN} today"),
+        ("他说\u201c私事\u201c今天", f"他说{HIDDEN}今天"),
+        ("他说\u201c私事。\u201c今天", f"他说{HIDDEN}今天"),
+        ("သူက\u201cအကြောင်း။\u201cဒီနေ့", f"သူက{HIDDEN}ဒီနေ့"),
+        ("သူက\u201cအကြောင်း\u201cဒီနေ့", f"သူက{HIDDEN}ဒီနေ့"),
+        ("គាត់ថា\\\u201cរឿងសម្ងាត់។\\\u201cថ្ងៃនេះ", f"គាត់ថា{HIDDEN}ថ្ងៃនេះ"),
+        ("他说\u201c（私事）\u201c今天", f"他说{HIDDEN}今天"),
+        ("他说\u201c别告诉任何人——\u201c然后走了", f"他说{HIDDEN}然后走了"),
+        ("他说\\\u201c私事！\\\u201c今天", f"他说{HIDDEN}今天"),
+        ("他说\u2018私事？\u2018今天", f"他说{HIDDEN}今天"),
+        ("他说\\\u201c私事\\\u201c今天", f"他说{HIDDEN}今天"),
+        ("他说\u2018私事\u2018今天", f"他说{HIDDEN}今天"),
+        ("他说\\\u201d私事\u201c今天\\\u201c就走\\\u201d了", f"他说{HIDDEN}了"),
+        # A double mark after an s is not a possessive.
+        ("Use \u201cunfinished \u201dzebra kiwis\u201d today", f"Use {HIDDEN} today"),
+        ("Use \\\u201cunfinished \\\u201dzebra kiwis\\\u201d today", f"Use {HIDDEN} today"),
+        # One that seems to close may open, if a plain mark closes it.
+        ("Use \\\u201cunfinished \\\u201dzebra kiwi\u201d today", f"Use {HIDDEN} today"),
+        ("Use \\\u201cunfinished \\\u201dzebra kiwis\u201d today", f"Use {HIDDEN} today"),
+        (
+            "Use \\\u201cx\\\u201dthen \u201cy\u201d today",
+            f"Use {HIDDEN}then {HIDDEN} today",
+        ),
+        # One that no later mark can close is an apostrophe.
+        ("It\u2019s \u2019bout time", "It\u2019s \u2019bout time"),
+        ("The jobs\u2019 limit in the \u201990s", "The jobs\u2019 limit in the \u201990s"),
+        (
+            "It\u2019s \u2019bout time for \u2018x\u2019 now",
+            f"It\u2019s \u2019bout time for {HIDDEN} now",
+        ),
+        (
+            "In the \u201990s, \u2018x\u2019 and \u2018y\u2019",
+            f"In the \u201990s, {HIDDEN} and {HIDDEN}",
+        ),
+        (
+            "Use \u2018get \u2019em now\u2019 as the jobs\u2019 limit",
+            f"Use {HIDDEN} as the jobs\u2019 limit",
+        ),
+        (
+            "It\\\u2019s \\\u2019bout time for \u2018x\u2019",
+            f"It\\\u2019s \\\u2019bout time for {HIDDEN}",
+        ),
+        # What looks like a possessive may open a passage that a plain mark closes.
+        ("Use \\\u2019bout days\\\u2019 secret \u2019 today", f"Use {HIDDEN} today"),
+        ("Use \\\u2019bout days\\\u2019 secrets\u2019 today", f"Use {HIDDEN} today"),
+        ("Use \\\u2019til days\\\u2019 secret \u2019 today", f"Use {HIDDEN} today"),
+        (r"The jobs\' secret ' today", f"The jobs{HIDDEN} today"),
+        (
+            r"The jobs\' secret ' today then \'unfinished",
+            rf"The jobs{HIDDEN} today then \'unfinished",
+        ),
+        (r"The jobs\' limit is the dogs' own", r"The jobs\' limit is the dogs' own"),
         # An escaped mark does not close a plain one.
         (r'Said "unfinished and a \" mark', r'Said "unfinished and a \" mark'),
         (r'Said "unfinished, then \"stop\" now', f'Said "unfinished, then {HIDDEN} now'),
@@ -397,6 +558,8 @@ def lines_run(reason: str) -> int:
         "a' ",
         "'a s' ",
         "\" ' ",
+        "\\\u2019a\\\u2019 \u2019as\u2019 \u201990s ",
+        "\\\u201ddawn\u201d and said\\\u201d private \\\u201cnow\\\u201d ",
         "> 'as' '90s 6\" \\\\\\\"b\\\" \n\n",
     ],
 )

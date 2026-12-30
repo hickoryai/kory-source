@@ -22,6 +22,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   hooks refuse a coordinator's message in which a check of its exact text found a conflict. A
   missing or unfinished check never delays a message: it goes out, with a note to the agent and a
   log line. The exact ship and plan approval commands need none. See `docs/decision-checks-on.md`.
+- **A zoomable Processes view.** The Map menu entry now reads Processes. The page
+  still opens on the Map. A Zoom switch, kept in the address as `show=zoom`, opens
+  one canvas that zooms from the processes to jobs, epics and single tickets, with
+  Why, What, Where and How on every group. Tickets with no job are drawn apart under
+  No Place Yet. The view reads `GET /api/registry/plan/graph` and writes nothing.
 - **One switch for all decision checks, on by default.** The server, the shared hooks and the
   review printer hold work for each real, large conflict that nobody settled: a plan or ticket whose
   check found one, a plan report without its true `Plan check:` line, Blockers for
@@ -30,6 +35,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   notes, except for rules on production data approval, access control or
   secrets, explicit prohibitions of the exact action, and checks the operator listed in
   `human_decision_checks`. See `docs/decision-checks-on.md`.
+- **One yes from a person settles a decision finding.** Before the review raises one, it
+  reads what people already said yes to for the pull request: words from its sessions'
+  chats, picks on question cards and recorded decisions. Typed words stay hidden; the
+  review reads their plain summary. A settled finding is not raised again, and an open one
+  keeps its id and stays open, while the text of its lines does not change. Another
+  change next to it or on the same line, a finding of another pull request and a retired decision do
+  not carry. See `docs/decision-checks-on.md`.
 - **One read for the planning graph.** `GET /api/registry/plan/graph` returns tickets,
   epics, map jobs, roadmap items and each ticket's decisions in one answer. A window
   (30, 90, 365 days or all; 90 by default) leaves old finished tickets out, and each

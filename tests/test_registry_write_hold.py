@@ -195,7 +195,7 @@ def test_startup_gives_up_on_a_held_schema_lock(kind, monkeypatch) -> None:
                 thread.start()
                 thread.join(15)
                 assert not thread.is_alive()
-                assert [type(exc) for exc in outcome] == [RegistryBusy]
+                assert [type(exc) for exc in outcome] == [RegistryBusy], repr(outcome)
                 assert time.monotonic() - started < 10
             RegistryDB(url=url).close()
         finally:

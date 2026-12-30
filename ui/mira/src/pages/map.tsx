@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react"
 import { useSearchParams } from "react-router"
 
 import { Button } from "@/components/ui/button"
@@ -31,6 +31,7 @@ import {
   type Lens,
   type Swatch,
 } from "./map-model"
+import { ProcessesZoom } from "./processes-zoom"
 
 // Colors the map uses. Set here so the page needs no new global token. Accountable
 // is the app's own --raci-a.
@@ -104,7 +105,63 @@ function Square({ swatch, said, dim, size = 17 }: { swatch: Swatch; said: boolea
   )
 }
 
+type PageView = "map" | "zoom"
+/** The view a bare page address opens. */
+const DEFAULT_VIEW = "map" as PageView
+// A link that carries one of these was made for the Map view.
+const MAP_PARAMS = ["map", "view", "by", "lens", "brand", "q", "role", "job", "panel", "open"]
+
+/** The page holds two views: the Map, and the zoomable Processes view. */
 export function MapPage() {
+  const [params, setParams] = useSearchParams()
+  const show = params.get("show")
+  const view: PageView =
+    show === "map" || show === "zoom" ? show : MAP_PARAMS.some((k) => params.has(k)) ? "map" : DEFAULT_VIEW
+  const map = view === "map"
+  // When a bare address would not open the Map, pin it, so clearing the Map's
+  // last filter does not leave it.
+  useEffect(() => {
+    if (!map || show === "map" || DEFAULT_VIEW === "map") return
+    setParams((prev) => new URLSearchParams([...prev, ["show", "map"]]), { replace: true })
+  }, [map, show, setParams])
+  const viewSwitch = (
+    <Segmented
+      label="Page View"
+      value={view}
+      options={[["map", "Map"], ["zoom", "Zoom"]]}
+      onChange={(v) => {
+        if (v !== view) setParams(v === DEFAULT_VIEW ? {} : { show: v })
+      }}
+    />
+  )
+  if (map) {
+    return (
+      <>
+        <div className="mx-auto flex w-full max-w-[1500px] justify-end px-4 pt-4 md:px-6">{viewSwitch}</div>
+        <MapScreen />
+      </>
+    )
+  }
+  return <ProcessesScreen viewSwitch={viewSwitch} />
+}
+
+function ProcessesScreen({ viewSwitch }: { viewSwitch: ReactNode }) {
+  useDocumentTitle("Processes")
+  return (
+    <div className="mx-auto w-full max-w-[1500px] space-y-3 p-4 md:p-6">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">Processes</h1>
+          <p className="mt-1 text-sm text-muted-foreground">By what the company runs.</p>
+        </div>
+        {viewSwitch}
+      </div>
+      <ProcessesZoom />
+    </div>
+  )
+}
+
+function MapScreen() {
   useDocumentTitle("Map")
   const [params, setParams] = useSearchParams()
   const set = useCallback(

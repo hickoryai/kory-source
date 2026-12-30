@@ -426,7 +426,9 @@ def _results(
     findings: dict[tuple[int, str, str, str], list[StatusFinding]] = {}
     # Required-decision rows carry no platform. Only GitHub reviews write them.
     if platform == "github":
-        for f in store.status_findings(owner, repo, sorted({row.pr_number for row in posted})):
+        for f in store.status_findings(
+            owner, repo, sorted({row.pr_number for row in posted}), platform=platform
+        ):
             findings.setdefault((f.pr_number, f.head_sha, f.role, str(f.review_id)), []).append(f)
 
     results: dict[str, _Result] = {}

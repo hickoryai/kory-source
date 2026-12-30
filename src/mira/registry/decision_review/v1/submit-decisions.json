@@ -153,7 +153,11 @@
               },
               "file_anchor": {
                 "type": "string",
-                "description": "path:line of the change in this diff, if one."
+                "description": "path:line or path:first-last covering the change and its code quote in this diff."
+              },
+              "repeats": {
+                "type": "string",
+                "description": "The id of the same earlier finding. Copy its mapped range, exact code quote and behavior. Use none for a different change, even on the same line."
               },
               "confidence": {
                 "type": "number",
@@ -256,6 +260,39 @@
             },
             "required": [
               "verdict"
+            ]
+          }
+        },
+        "earlier_findings": {
+          "type": "array",
+          "description": "One answer for each open finding of the input's earlier_findings. One with no answer stays open.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "The finding's id, copied from the input."
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "open",
+                  "approved"
+                ],
+                "description": "approved: a person's live decision covers this finding. Otherwise use open."
+              },
+              "decision_id": {
+                "type": "string",
+                "description": "Required with approved: that person's decision."
+              },
+              "why": {
+                "type": "string",
+                "description": "Required with approved: why this decision authorizes the exact finding."
+              }
+            },
+            "required": [
+              "id",
+              "state"
             ]
           }
         }

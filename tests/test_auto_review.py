@@ -3588,6 +3588,38 @@ async def test_request_rejects_moved_head_and_installation(requested_reviews):
         await capture(reader, job)
 
 
+def test_disposition_platform_key_preserves_legacy_github_rows(db):
+    from mira.auto_review.store import _DISPOSITION_KEY, _DISPOSITION_SCHEMA
+
+    legacy = _DISPOSITION_SCHEMA.replace("    platform TEXT NOT NULL DEFAULT 'github',\n", "")
+    legacy = legacy.replace(_DISPOSITION_KEY, _DISPOSITION_KEY.removeprefix("platform, "))
+    connection = db._sqlite_conn if db._backend == "sqlite" else db._pg_cursor()
+    with connection as cur:
+        cur.execute(legacy)
+        cur.execute(
+            "INSERT INTO auto_review_dispositions "
+            "(id, owner, repo, pr_number, head_sha, role, finding_key, status, created_at, updated_at) "
+            "VALUES ('old', 'example', 'project', 7, 'abc', 'gate', 'find', 'open', 1, 1)"
+        )
+    if db._backend != "sqlite":
+        db._pg_commit()
+    store = _store(db)
+    fields = {"owner": "example", "repo": "project", "pr_number": 7}
+    assert [row.id for row in store.dispositions_for_pull(**fields)] == ["old"]
+    assert store.record_disposition(
+        **fields,
+        platform="gitlab",
+        head_sha="abc",
+        base_sha="base",
+        role="gate",
+        finding_key="find",
+        status="open",
+    )
+    [other] = store.dispositions_for_pull(**fields, platform="gitlab")
+    assert other.id != "old"
+    assert [row.id for row in _store(db).dispositions_for_pull(**fields)] == ["old"]
+
+
 def test_previous_head_role_schema_retains_posted_review(db, monkeypatch):
     from mira.auto_review.store import SCHEMA
 

@@ -109,9 +109,9 @@ def mirror(reg, ticket, corpus=rp.CORPUS_TAG, **fields):
 
 def test_the_reviewer_prompt_is_unchanged_by_sharing_the_approval_rule():
     prompt = _load_package()[0]
-    # Keep the packaged guidance for authoritative stores and neighbouring rulings.
+    # Keep authoritative stores, neighbouring rulings and exact finding identity.
     assert hashlib.sha256(prompt.encode()).hexdigest() == (
-        "85cdf6e27e129939f4586361d3c35a9a48b846cb0a956b650f3d80b00db2b6b3"
+        "ff50385cd4c6657d6021576db9edd7d8b3df922d65fbdc2ff2aa28a769a88087"
     )
 
 

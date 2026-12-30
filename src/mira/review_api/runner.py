@@ -358,14 +358,14 @@ def _team_conventions(owner: str, repo: str) -> str:
         return ""
 
 
-def _record_required(snapshot: FrozenSnapshot, result: Any) -> None:
+def _record_required(snapshot: FrozenSnapshot, result: Any, *, platform: str) -> None:
     """Record the job's required findings so a citation can settle them. Never raises."""
     if not any(c.decision_required for c in result.comments):
         return
     try:
         store = disposition_store()
         if store is not None:
-            record_job(store, snapshot.meta, result)
+            record_job(store, snapshot.meta, result, platform=platform)
     except Exception:
         logger.warning("review job: required findings not recorded", exc_info=True)
 
@@ -533,7 +533,7 @@ async def run_job(
         # The same finishing step every posted review takes, after the last
         # change to the findings.
         finish_review(result, snapshot.diff_text)
-        _record_required(snapshot, result)
+        _record_required(snapshot, result, platform=job.platform)
         findings = [
             item
             for item in (_finding(i, c) for i, c in enumerate(result.comments))
