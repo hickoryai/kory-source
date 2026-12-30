@@ -617,10 +617,534 @@ def test_a_late_twin_of_a_confirmed_save_asks_nothing(reg, client, rules, monkey
 
     monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
     monkeypatch.setattr(area_authors, "find", confirmed_meanwhile)
-    assert asyncio.run(screened()) is None and held(reg) == 0
-    access = context_for_actor(actor)
-    stored = asyncio.run(reg.put_object(args, actor, evidence=said, access=access))
+    stored = asyncio.run(screened())
     assert stored["existing"] is True and stored["object"]["id"] == first[0]
+    assert copies(reg) == 1 and held(reg) == 0
+
+
+def copies(reg) -> int:
+    count = "SELECT COUNT(*) FROM registry_decisions WHERE title = ?"
+    return reg.db.execute(count, (CHANGE,))[0][0]
+
+
+@pytest.mark.parametrize("when", ["draft", "before the area", "after the area"])
+def test_a_late_twin_without_a_quote_gets_the_stored_decision(
+    reg, client, rules, monkeypatch, when
+):
+    """It has no write key. Once the first is stored, the area may also be its own."""
+    find, draft, first = area_authors.find, Registry.draft, []
+
+    def confirm(now: str) -> None:
+        if when == now and not first:
+            first.append(None)
+            first[0] = judge(client, save(client), {})["object"]["id"]
+
+    def drafted(*given):
+        confirm("draft")
+        return draft(*given)
+
+    def found(*given):
+        confirm("before the area")
+        area = find(*given)
+        confirm("after the area")
+        return area
+
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
+    monkeypatch.setattr(Registry, "draft", drafted)
+    monkeypatch.setattr(area_authors, "find", found)
+    second = save(client)
+    assert second.get("existing") is True and second["object"]["id"] == first[0]
+    assert copies(reg) == 1 and held(reg) == 0
+
+
+def test_a_twin_confirmed_while_the_lookup_waits_for_a_thread_is_found(
+    reg, client, rules, monkeypatch
+):
+    """The second save was sent before the first was stored. Its lookup started after."""
+    hold, asked, first = challenges._hold, save(client), []
+
+    def started_late(*given):
+        if not first:
+            first.append(judge(client, asked, {})["object"]["id"])
+        return hold(*given)
+
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
+    monkeypatch.setattr(challenges, "_hold", started_late)
+    second = save(client)
+    assert second.get("existing") is True and second["object"]["id"] == first[0]
+    assert copies(reg) == 1 and held(reg) == 0
+
+
+def test_a_twin_that_commits_after_a_queued_save_was_sent_is_found(reg, client, rules, monkeypatch):
+    """The second save is sent while the first one's transaction is still open."""
+    actor, hold, get = agent_of(SAM), challenges._hold, Registry.get
+    args = {"title": CHANGE, "body": CHANGE, "repo": REPO, "session": "now", "branch": "b"}
+    args |= {"anchors": [{"path": AREA}]}
+    marked, sent, first = threading.Event(), threading.Event(), []
+
+    def screened():
+        budget = save_budget.SaveBudget()
+        return challenges.screen(reg, args, actor, None, context_for_actor(actor), budget)
+
+    asked = asyncio.run(screened())
+    digest = reg.db.execute("SELECT digest FROM registry_challenges")[0][0]
+
+    def before_the_commit(self, *given):
+        if not marked.is_set() and challenges._saved_as(self, digest):
+            marked.set()
+            assert sent.wait(10)
+        return get(self, *given)
+
+    confirming = threading.Thread(target=lambda: first.append(judge(client, asked, {})))
+
+    def started_late(*given):
+        sent.set()
+        confirming.join(10)
+        return hold(*given)
+
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
+    monkeypatch.setattr(Registry, "get", before_the_commit)
+    monkeypatch.setattr(challenges, "_hold", started_late)
+    confirming.start()
+    assert marked.wait(10)
+    second = asyncio.run(screened())
+    assert second and second.get("existing") is True
+    assert second["object"]["id"] == first[0]["object"]["id"]
+    assert copies(reg) == 1 and held(reg) == 0
+
+
+def test_a_save_queued_during_commit_is_not_lost(reg, client, rules, monkeypatch):
+    """The second save's first read runs after a COMMIT that was already in flight."""
+    look, claim, asked = challenges._stored_before, RegistryDB._claim_commit, save(client)
+    claimed, publish = threading.Event(), threading.Event()
+    first = []
+
+    def commit_after_admission(db):
+        claim(db)
+        if db._save and db._save.object_id and not claimed.is_set():
+            claimed.set()
+            assert publish.wait(10)
+
+    confirming = threading.Thread(target=lambda: first.append(judge(client, asked, {})))
+
+    def look_after_commit(*given):
+        publish.set()
+        confirming.join(10)
+        assert first
+        return look(*given)
+
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
+    monkeypatch.setattr(RegistryDB, "_claim_commit", commit_after_admission)
+    monkeypatch.setattr(challenges, "_stored_before", look_after_commit)
+    confirming.start()
+    try:
+        assert claimed.wait(10)
+        second = save(client)
+    finally:
+        publish.set()
+        confirming.join(10)
+    assert first[0]["saved"] is True and reg.get(first[0]["object"]["id"])
+    result = judge(client, second, {}) if second.get("challenge") == "compare" else second
+    assert reg.get(result["object"]["id"])
+    assert held(reg) == 0
+
+
+def test_a_queued_twin_finds_a_commit_with_a_lost_acknowledgment(reg, client, rules, monkeypatch):
+    hold, asked = challenges._hold, save(client)
+    assert save(client)["id"] == asked["id"] and held(reg) == 1
+    digest = reg.db.execute("SELECT digest FROM registry_challenges")[0][0]
+
+    confirm = save_budget.SaveBudget.confirm
+    lost = []
+
+    def lose_acknowledgment(budget):
+        if budget.object_id and not lost:
+            lost.append(budget.object_id)
+            raise save_budget.SaveUnconfirmed(budget.object_id)
+        confirm(budget)
+
+    def started_late(*given):
+        with pytest.raises(AssertionError, match="Could not confirm this save"):
+            judge(client, asked, {})
+        with reg.work_reader() as reader:
+            assert challenges._saved_as(reader, digest)
+        return hold(*given)
+
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
+    monkeypatch.setattr(save_budget.SaveBudget, "confirm", lose_acknowledgment)
+    monkeypatch.setattr(challenges, "_hold", started_late)
+    second = save(client)
+    assert second.get("existing") is True
+    assert second["object"]["id"] == challenges._saved_as(reg, digest) == lost[0]
+    assert copies(reg) == 1 and held(reg) == 0
+
+
+def test_a_save_after_commit_visibility_is_new_while_acknowledgment_waits(
+    reg, client, rules, monkeypatch
+):
+    asked, committed, release = save(client), threading.Event(), threading.Event()
+    assert save(client)["id"] == asked["id"] and held(reg) == 1
+    digest = reg.db.execute("SELECT digest FROM registry_challenges")[0][0]
+    confirm, find, look = (
+        save_budget.SaveBudget.confirm,
+        area_authors.find,
+        challenges._stored_before,
+    )
+    result = []
+
+    def delay_acknowledgment(budget):
+        if budget.object_id:
+            committed.set()
+            assert release.wait(10)
+        confirm(budget)
+
+    def look_while_acknowledgment_waits(*given):
+        try:
+            return look(*given)
+        finally:
+            release.set()
+
+    monkeypatch.setattr(save_budget.SaveBudget, "confirm", delay_acknowledgment)
+    monkeypatch.setattr(
+        area_authors,
+        "find",
+        lambda r, obj, fields, _, *rest: find(r, obj, fields, frozenset(), *rest),
+    )
+    confirming = threading.Thread(target=lambda: result.append(judge(client, asked, {})))
+    confirming.start()
+    try:
+        assert committed.wait(10)
+        with reg.work_reader() as reader:
+            first = challenges._saved_as(reader, digest)
+        assert first
+        monkeypatch.setattr(challenges, "_stored_before", look_while_acknowledgment_waits)
+        later = save(client)
+    finally:
+        release.set()
+        confirming.join(10)
+    assert result[0]["object"]["id"] == first
+    assert later["challenge"] == "compare" and later["id"] != asked["id"]
+    assert copies(reg) == 1 and held(reg) == 1
+    assert judge(client, later, {})["object"]["id"] != first
+    assert copies(reg) == 2 and held(reg) == 0
+
+
+def test_a_save_sent_once_the_first_is_committed_is_a_new_save(reg, client, rules, monkeypatch):
+    """The call that confirmed the first has not answered yet. The decision is stored."""
+    record, asked, later = Registry._record_object, save(client), []
+
+    def committed(self, *given):
+        result = record(self, *given)
+        if not later:
+            later.append(None)
+            # Else this person is an author of the area now, and nothing is held.
+            reg.db.execute("DELETE FROM registry_decisions WHERE title = ?", (CHANGE,))
+            later[0] = save(client)
+        return result
+
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
+    monkeypatch.setattr(Registry, "_record_object", committed)
+    judge(client, asked, {})
+    assert later[0]["challenge"] == "compare" and held(reg) == 1
+
+
+def test_a_refused_confirmation_makes_no_later_save_a_twin(reg, client, rules, monkeypatch):
+    """It was undone. The one that then succeeds is stored before the later save is sent."""
+    get, asked, failed = Registry.get, save(client), []
+    digest = reg.db.execute("SELECT digest FROM registry_challenges")[0][0]
+
+    def fails_once(self, *given):
+        if not failed and self.db.in_transaction and challenges._saved_as(self, digest):
+            failed.append(True)
+            raise challenges.RegistryError("refused")
+        return get(self, *given)
+
+    monkeypatch.setattr(Registry, "get", fails_once)
+    with contextlib.suppress(AssertionError):
+        judge(client, asked, {})
+    assert failed and copies(reg) == 0
+    judge(client, save(client), {})
+    reg.db.execute("DELETE FROM registry_decisions WHERE title = ?", (CHANGE,))
+    assert save(client)["challenge"] == "compare" and held(reg) == 1
+
+
+def test_the_area_is_checked_when_the_look_for_an_equal_save_fails(reg, client, rules, monkeypatch):
+    """Only the match with an equal save is given up."""
+
+    def broken(*_):
+        raise RuntimeError("no connection")
+
+    monkeypatch.setattr(challenges, "_stored_before", broken)
+    assert save(client)["challenge"] == "compare" and held(reg) == 1
+
+
+def test_the_area_is_checked_when_the_look_for_an_equal_save_is_slow(
+    reg, client, rules, monkeypatch
+):
+    look, release = challenges._stored_before, threading.Event()
+
+    def delayed(*given):
+        assert release.wait(10)
+        return look(*given)
+
+    monkeypatch.setattr(challenges, "_stored_before", delayed)
+    try:
+        assert save(client)["challenge"] == "compare" and held(reg) == 1
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("asked", ["before", "during the lookup"])
+def test_a_question_confirmed_while_it_is_read_is_not_returned(
+    reg, client, rules, monkeypatch, asked
+):
+    """It is gone by then, so its id would lead nowhere."""
+    find, outdated, waiting, first = area_authors.find, challenges._outdated, [], []
+
+    def held_meanwhile(*given):
+        area = find(*given)
+        if not waiting:
+            waiting.append(None)
+            waiting[0] = save(client)
+        return area
+
+    def confirmed_meanwhile(reader, *given):
+        result = outdated(reader, *given)
+        # Main revalidates on the writer as well. Confirm during a read without its lock.
+        if reader is not reg and not first:
+            first.append(None)
+            first[0] = judge(client, waiting[0], {})["object"]["id"]
+        return result
+
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
+    if asked == "before":
+        waiting.append(save(client))
+    monkeypatch.setattr(area_authors, "find", held_meanwhile)
+    monkeypatch.setattr(challenges, "_outdated", confirmed_meanwhile)
+    second = save(client)
+    assert second.get("existing") is True and second["object"]["id"] == first[0]
+    assert copies(reg) == 1 and held(reg) == 0
+
+
+def test_a_twin_confirmed_as_its_settled_question_is_removed_is_found(
+    reg, client, rules, monkeypatch
+):
+    """The second save read the settled question and is about to delete it."""
+    found = {rules["outage"]: verdict("reverses", CLAUSES["outage"])}
+    asked = judge(client, save(client), found)
+    ended = "UPDATE registry_decisions SET status = 'retired' WHERE id = ?"
+    reg.db.execute(ended, (rules["outage"],))
+    limits, first, armed = reg.db.save_limits, [], []
+
+    def confirmed_first(*given):
+        if armed:
+            armed.clear()
+            args = {"job_id": asked["id"]}
+            first.append(call(client, SAM, "complete_text_decision_check", args))
+        return limits(*given)
+
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
+    monkeypatch.setattr(area_authors, "find", lambda *_: armed.append(True))
+    monkeypatch.setattr(reg.db, "save_limits", confirmed_first)
+    second = save(client)
+    assert first[0]["saved"] is True and second.get("existing") is True
+    assert second["object"]["id"] == first[0]["object"]["id"] and copies(reg) == 1
+
+
+@pytest.mark.parametrize("quoted", ["in its field", "in the text"])
+def test_equal_saves_that_quote_different_messages_share_one_question(
+    reg, client, rules, monkeypatch, quoted
+):
+    """Their write keys differ. The decision is still asked about once and stored once."""
+    from mira.registry.decision_evidence import Event, Evidence
+
+    find, actor, first = area_authors.find, agent_of(SAM), []
+    args = {"title": CHANGE, "body": CHANGE, "repo": REPO, "session": "now", "branch": "b"}
+    args |= {"anchors": [{"path": AREA}]}
+    args |= {"body": f'Sam: "{CHANGE}"'} if quoted == "in the text" else {"quote": CHANGE}
+
+    def ask_with(event: str) -> dict:
+        said = Evidence("now", SAM, (Event("now", event, CHANGE),))
+        budget = save_budget.SaveBudget()
+        access = context_for_actor(actor)
+        return asyncio.run(challenges.screen(reg, args, actor, said, access, budget))
+
+    def confirmed_meanwhile(*given):
+        area = find(*given)
+        if not first:
+            first.append(None)
+            asked = ask_with("e1")
+            assert ask_with("e2")["id"] == asked["id"] and held(reg) == 1
+            first[0] = judge(client, asked, {})["object"]["id"]
+        return area
+
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
+    monkeypatch.setattr(area_authors, "find", confirmed_meanwhile)
+    second = ask_with("e2")
+    assert second.get("existing") is True and second["object"]["id"] == first[0]
+    assert copies(reg) == 1 and held(reg) == 0
+
+
+def test_a_late_twin_does_not_take_the_question_of_a_later_save(reg, client, rules, monkeypatch):
+    """A third equal save, sent after the first was stored, asked its own question."""
+    find, draft, first, later = area_authors.find, Registry.draft, [], []
+
+    def drafted(*given):
+        if not first:
+            first.append(None)
+            first[0] = judge(client, save(client), {})["object"]["id"]
+            later.append(save(client)["id"])
+        return draft(*given)
+
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
+    monkeypatch.setattr(Registry, "draft", drafted)
+    # The stored save must not make this person an author, or the third is never held.
+    monkeypatch.setattr(
+        area_authors,
+        "find",
+        lambda r, obj, fields, _, *rest: find(r, obj, fields, frozenset(), *rest),
+    )
+    second = save(client)
+    assert second.get("existing") is True and second["object"]["id"] == first[0]
+    assert reg.db.execute("SELECT id FROM registry_challenges")[0][0] == later[0]
+
+
+@pytest.mark.parametrize("when", ["the lookup", "after the first read"])
+def test_a_late_twin_gets_the_first_save_and_not_a_later_one(reg, client, rules, monkeypatch, when):
+    """A third equal save was sent after the first was stored, and is stored as well."""
+    find, first, later = area_authors.find, [], []
+    owner, name = (Registry, "draft") if when == "the lookup" else (challenges, "_stored_before")
+    go_on = getattr(owner, name)
+
+    def late(*given):
+        if when == "after the first read":
+            before = go_on(*given)
+        if not first:
+            first.append(None)
+            first[0] = judge(client, save(client), {})["object"]["id"]
+            later.append(judge(client, save(client), {})["object"]["id"])
+        return before if when == "after the first read" else go_on(*given)
+
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
+    monkeypatch.setattr(owner, name, late)
+    # The stored save must not make this person an author, or the third is never held.
+    monkeypatch.setattr(
+        area_authors,
+        "find",
+        lambda r, obj, fields, _, *rest: find(r, obj, fields, frozenset(), *rest),
+    )
+    second = save(client)
+    assert second.get("existing") is True and second["object"]["id"] == first[0]
+    assert later[0] != first[0] and copies(reg) == 2 and held(reg) == 0
+
+
+@pytest.mark.parametrize("when", ["before draft", "after draft"])
+def test_the_first_overlapping_save_takes_precedence_over_the_quote_key(
+    reg, client, rules, monkeypatch, when
+):
+    from mira.registry.decision_evidence import Event, Evidence
+
+    draft, find, decisions = Registry.draft, area_authors.find, []
+    actor = agent_of(SAM)
+    access = context_for_actor(actor)
+    fields = {
+        "title": CHANGE,
+        "body": CHANGE,
+        "quote": CHANGE,
+        "repo": REPO,
+        "session": "now",
+        "branch": "b",
+        "anchors": [{"path": AREA}],
+    }
+
+    def ask_for(event):
+        evidence = Evidence("now", SAM, (Event("now", event, CHANGE),))
+        return asyncio.run(
+            challenges.screen(reg, fields, actor, evidence, access, save_budget.SaveBudget())
+        )
+
+    def finish_two():
+        if not decisions:
+            decisions.append(None)
+            decisions[0] = judge(client, ask_for("e1"), {})["object"]["id"]
+            decisions.append(judge(client, ask_for("e2"), {})["object"]["id"])
+
+    def drafted(*given):
+        if when == "before draft":
+            finish_two()
+        result = draft(*given)
+        if when == "after draft":
+            finish_two()
+        return result
+
+    monkeypatch.setattr(Registry, "draft", drafted)
+    monkeypatch.setattr(
+        area_authors,
+        "find",
+        lambda r, obj, fields, _, *rest: find(r, obj, fields, frozenset(), *rest),
+    )
+    result = ask_for("e2")
+    assert decisions[0] != decisions[1]
+    assert result["existing"] is True and result["object"]["id"] == decisions[0]
+    assert copies(reg) == 2 and held(reg) == 0
+
+
+def test_a_write_key_taken_between_two_looks_is_left_to_the_ordinary_save(reg, monkeypatch):
+    """An equal quoted save that was never held leaves its write key and no other mark."""
+    looks = iter([False])
+    monkeypatch.setattr(reg, "write_key_taken", lambda _: next(looks, True))
+    access = context_for_actor(agent_of(SAM))
+    assert challenges._twin_saved(reg, "digest", "", "key") is False
+    assert challenges._twin_saved(reg, "digest", "", "key") is True
+    assert challenges._twin_reply(reg, "digest", "", access) is None
+
+
+def test_a_save_sent_after_an_equal_one_was_stored_is_a_new_save(reg, client, rules):
+    """Only saves that overlap are one. A later one is checked as before."""
+    judge(client, save(client), {})
+    reg.db.execute("DELETE FROM registry_decisions WHERE title = ?", (CHANGE,))
+    assert save(client)["challenge"] == "compare" and held(reg) == 1
+
+
+@pytest.mark.parametrize("quoted", [True, False])
+def test_a_twin_confirmed_before_the_second_look_is_found(reg, client, rules, monkeypatch, quoted):
+    """The second insert lost to the first save, which was then confirmed at once."""
+    from mira.registry.decision_evidence import Event, Evidence
+
+    actor = agent_of(SAM)
+    said = Evidence("now", SAM, (Event("now", "e1", CHANGE),)) if quoted else None
+    args = {"title": CHANGE, "body": CHANGE, "repo": REPO, "session": "now", "branch": "b"}
+    args |= {"anchors": [{"path": AREA}], **({"quote": CHANGE} if quoted else {})}
+    access = context_for_actor(actor)
+
+    def screened():
+        budget = save_budget.SaveBudget()
+        return challenges.screen(reg, args, actor, said, access, budget)
+
+    find, reader, first, looks = area_authors.find, reg.work_reader, [], []
+
+    def held_meanwhile(*given):
+        area = find(*given)
+        if not first:
+            first.append(None)
+            first[0] = asyncio.run(screened())
+            looks.append("next")
+        return area
+
+    @contextlib.contextmanager
+    def confirmed_before_it():
+        if looks:
+            looks.clear()
+            first[0] = judge(client, first[0], {})["object"]["id"]
+        with reader() as opened:
+            yield opened
+
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
+    monkeypatch.setattr(area_authors, "find", held_meanwhile)
+    monkeypatch.setattr(reg, "work_reader", confirmed_before_it)
+    second = asyncio.run(screened())
+    assert second["existing"] is True and second["object"]["id"] == first[0]
+    assert copies(reg) == 1 and held(reg) == 0
 
 
 def test_a_fragment_never_goes_on_in_another_decision(reg, client, rules):

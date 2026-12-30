@@ -1366,6 +1366,9 @@ async def _call_tool(
             can_compare=can_compare,
         )
         if held is not None:
+            if held.get("existing"):
+                save.outcome = "existing"
+                return held
             save.outcome = "challenged"
             return _Presented(held)
         return await reg.put_object(args, actor, evidence=chain, access=access, save=save)
