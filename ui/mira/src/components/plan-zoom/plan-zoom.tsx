@@ -102,10 +102,12 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder, start, sta
   }, [onOlder])
 
   const narrow = view.width > 0 && view.width < NARROW_HEADER
-  // A one row path shows its far end, where the place on screen is.
+  // A one row path shows its far end, where the place on screen is. Only a new
+  // path moves it: a resize keeps where the reader scrolled to.
+  const trail = JSON.stringify(view.path)
   useLayoutEffect(() => {
     if (narrow && path.current) path.current.scrollLeft = path.current.scrollWidth
-  }, [narrow, view.path])
+  }, [narrow, trail])
 
   const level = view.path.length - 1
   const here = view.path[level]!
@@ -198,7 +200,11 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder, start, sta
         <Button variant="outline" size="sm" aria-label="Zoom In" disabled={itemKey !== null} onClick={() => controller.current?.into()}>+</Button>
       </div>
 
-      <div className={cn("flex min-h-[19px] gap-x-2.5 text-xs", narrow ? "overflow-x-auto whitespace-nowrap" : "flex-wrap")} data-zoom-status>
+      <div className={cn("flex min-h-[19px] gap-x-2.5 text-xs", narrow ? "overflow-x-auto whitespace-nowrap" : "flex-wrap")}
+        data-zoom-status
+        // A row that scrolls needs a tab stop, so the keyboard reaches what is cut off.
+        {...(narrow && health ? { tabIndex: 0, role: "group", "aria-label": "Status and ticket counts" } : {})}
+      >
         {health && (
           <>
             <span className="font-semibold" style={{ color: `var(--pz-${health.tone})` }}>{health.mark} {health.word}</span>
@@ -292,7 +298,7 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder, start, sta
         )}
       </div>
 
-      <div ref={setDrawer} className="pointer-events-none absolute inset-y-0 right-0 z-20 !mt-0 w-full max-w-[400px]" />
+      <div ref={setDrawer} className="pointer-events-none absolute inset-y-0 right-0 z-20 !mt-0 w-full max-w-[400px] [clip-path:inset(0_0_0_-3rem)]" />
       <Sheet modal={false} open={sheet !== null} onOpenChange={(o) => !o && setSheet(null)}>
         <SheetContent
           container={drawer}

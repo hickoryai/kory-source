@@ -1310,7 +1310,7 @@ describe("the Processes view", () => {
     const view = await mount()
     const engine = view.container.querySelector<HTMLElement>(".plan-zoom")!
     // A tall engine, scrolled so that its first 200 px are above the window.
-    engine.getBoundingClientRect = () => ({ top: -200, bottom: 1300 }) as DOMRect
+    engine.getBoundingClientRect = () => ({ left: 0, right: 900, top: -200, bottom: 1300 }) as DOMRect
     await press("ArrowRight")
     fireEvent.click(screen.getByRole("button", { name: "Decisions (1)" }))
     const list = await screen.findByRole("dialog")
@@ -1319,9 +1319,64 @@ describe("the Processes view", () => {
     expect(list.className).not.toContain("fixed")
     const box = list.parentElement!
     expect([box.style.top, box.style.height]).toEqual(["200px", "600px"])
-    engine.getBoundingClientRect = () => ({ top: -500, bottom: 1000 }) as DOMRect
+    engine.getBoundingClientRect = () => ({ left: 0, right: 900, top: -500, bottom: 1000 }) as DOMRect
     fireEvent.scroll(window)
     expect(box.style.top).toBe("500px")
+  })
+
+  it("keeps the side list on the visible part as a box around it is cut off or resized", async () => {
+    const resizes: (() => void)[] = []
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(run: () => void) { resizes.push(run) }
+      observe() {}
+      disconnect() {}
+    })
+    vi.stubGlobal("innerHeight", 600)
+    const view = await mount()
+    const engine = view.container.querySelector<HTMLElement>(".plan-zoom")!
+    // A 900 px engine in a 450 px pane that scrolls sideways.
+    const pane = engine.parentElement!
+    pane.style.overflowX = pane.style.overflowY = "auto"
+    let bottom = 600
+    let left = 0
+    pane.getBoundingClientRect = () => ({ left: 0, right: 450, top: 0, bottom }) as DOMRect
+    engine.getBoundingClientRect = () => ({ left, right: left + 900, top: 0, bottom: 1500 }) as DOMRect
+    await press("ArrowRight")
+    fireEvent.click(screen.getByRole("button", { name: "Decisions (1)" }))
+    const box = (await screen.findByRole("dialog")).parentElement!
+    expect([box.style.right, box.style.width, box.style.height]).toEqual(["450px", "400px", "600px"])
+    left = -450
+    fireEvent.scroll(pane)
+    expect(box.style.right).toBe("0px")
+    // The pane shrinks while the window stays as it was.
+    bottom = 300
+    act(() => resizes.forEach((run) => run()))
+    expect(box.style.height).toBe("300px")
+  })
+
+  it("keeps where the path was scrolled to until the path changes", async () => {
+    const width = stageWidth(320)
+    await mount()
+    await press("+")
+    const path = screen.getByRole("navigation", { name: "Zoom path" })
+    Object.defineProperty(path, "scrollWidth", { configurable: true, value: 700 })
+    Object.defineProperty(path, "scrollLeft", { configurable: true, writable: true, value: 0 })
+    width.mockReturnValue(340)
+    resized()
+    expect(path.scrollLeft).toBe(0)
+    await press("+")
+    expect(path.scrollLeft).toBe(700)
+  })
+
+  it("lets the keyboard reach a narrow status row without zooming", async () => {
+    stageWidth(320)
+    await mount()
+    await press("+")
+    const status = screen.getByRole("group", { name: "Status and ticket counts" })
+    expect(status.tabIndex).toBe(0)
+    // The arrow is left to the browser, which scrolls the row.
+    expect(fireEvent.keyDown(status, { key: "ArrowRight" })).toBe(true)
+    expect(trail()).toHaveLength(2)
   })
 
   it("says so when there is no map", async () => {
