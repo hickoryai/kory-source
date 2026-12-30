@@ -12,7 +12,7 @@ export function withProposed(graph: ZoomGraph, proposed: ProposedTicket[]): Zoom
   /** Adds one item to a node and every node above it. */
   const hold = (from: ZoomNode, key: string) => {
     for (let n: ZoomNode | undefined = from; n; n = n.parent ? nodes.get(n.parent) : undefined)
-      nodes.set(n.id, { ...n, items: [...n.items, key], quiet: false })
+      nodes.set(n.id, { ...n, items: [...n.items, key] })
   }
   proposed.forEach((p, i) => {
     let place = nodes.get(p.place)

@@ -42,7 +42,7 @@ export function Legend({ graph, loose, unplaced, pointing }: { graph: ZoomGraph;
       words.set(`${state.mark} ${state.word}`, state)
       quiet ||= Boolean(n.quiet)
       older ||= olderCount(n) > 0
-      dashed ||= Boolean(n.loose) || (!n.items.length && !n.leftOut)
+      dashed ||= Boolean(n.loose) || state === HEALTH.empty
       if (n.cluster) clusters.add(n.cluster)
     }
     const proposed = new Set([...graph.items.values()].map((t) => t.proposed))

@@ -147,6 +147,12 @@ describe("a proposed ticket", () => {
     expect(countStates(itemsOf(graph, graph.nodes.get("r")!)).todo).toBe(0)
   })
 
+  it("leaves a muted group its older work", () => {
+    const graph = library()
+    graph.nodes.set("shelve", { ...graph.nodes.get("shelve")!, items: [], quiet: true, leftOut: 4 })
+    expect(withProposed(graph, [ask]).nodes.get("shelve")).toMatchObject({ quiet: true, leftOut: 4 })
+  })
+
   it("then reads Filed with its key", () => {
     const { container, again } = mount({ proposed: [ask] })
     again({ proposed: [{ ...ask, ticket: "LB-3" }] })
