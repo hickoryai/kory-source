@@ -808,14 +808,25 @@ it.each([false, true])("Previous rechecks a cached boundary after its path chang
   expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
 })
 
-it("Previous keeps a cached edge when its anchor group is renamed between reads", async () => {
+it.each([
+  { name: "an anchor group is renamed", grouped: true, siblings: 1, adjacentRenames: false, replacement: false },
+  { name: "different symbols in a file are renamed", grouped: false, siblings: 1, adjacentRenames: false, replacement: false },
+  { name: "all immediate neighbors are renamed", grouped: true, siblings: 2, adjacentRenames: true, replacement: false },
+  { name: "a renamed copy precedes the surviving group", grouped: true, siblings: 2, adjacentRenames: false, replacement: true },
+])("Previous keeps the right boundary when $name between reads", async ({ grouped, siblings, adjacentRenames, replacement }) => {
   const list = range(0, 250).map(indexed)
-  list[201] = { ...list[200], objects: list[201].objects }
+  const edge = list[200]
+  for (let index = 201; index <= 200 + siblings; index++) {
+    list[index] = { ...list[index], path: edge.path, anchor_id: grouped ? edge.anchor_id : list[index].anchor_id }
+  }
   let renameOnFollowUp = false
   const anchors = vi.spyOn(registryApi, "anchors").mockImplementation(async (limit, offset) => {
     if (renameOnFollowUp && anchors.mock.calls.length === 2) {
-      list[191] = { ...list[191], path: "src/renamed.py" }
-      list[192] = { ...list[192], path: "src/renamed.py" }
+      const first = adjacentRenames ? 190 : 191
+      const end = 192 + siblings
+      const renamed = list.slice(first, end).map((row) => ({ ...row, path: "src/renamed.py" }))
+      if (replacement) list.splice(first, 0, ...renamed, indexed(1001))
+      else list.splice(first, renamed.length, ...renamed)
     }
     const items: AnchorGroup[] = []
     for (const row of list.slice(offset, offset + limit)) {
@@ -829,11 +840,12 @@ it("Previous keeps a cached edge when its anchor group is renamed between reads"
   const copies = list.slice(200)
   list.splice(0, 60)
   list.splice(150, 1)
-  list.splice(140, 0, ...copies, indexed(1000))
+  const adjacent = indexed(1000)
+  list.splice(140, 0, ...copies, adjacentRenames ? { ...edge, objects: adjacent.objects } : adjacent)
   anchors.mockClear()
   renameOnFollowUp = true
   await turn("Previous")
-  expect(shown().at(-1)).toBe(1000)
+  expect(shown().at(-1)).toBe(replacement ? 1001 : 1000)
   expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
 })
 

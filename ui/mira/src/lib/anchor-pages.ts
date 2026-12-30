@@ -25,7 +25,7 @@ export interface WantedPage {
 
 interface Name {
   key: string
-  anchorKey: string
+  repoKey: string
   path: string
   /** No other record has this name. Two stored paths of one record can share an index id. */
   own: boolean
@@ -35,15 +35,19 @@ interface Name {
 function recordNames(items: AnchorGroup[]): Name[] {
   return items.flatMap((a) => {
     const anchor = a.anchor_id ? [a.anchor_id] : [a.path, a.qualified_name]
-    const qualifiedAnchor = [a.repo_platform, a.repo, ...anchor]
-    const anchorKey = JSON.stringify(qualifiedAnchor)
+    const repo = [a.repo_platform, a.repo]
+    const repoKey = JSON.stringify(repo)
     return a.objects.map((o) => ({
-      key: JSON.stringify([...qualifiedAnchor, o.id]),
-      anchorKey,
+      key: JSON.stringify([...repo, ...anchor, o.id]),
+      repoKey,
       path: a.path,
       own: !a.anchor_id,
     }))
   })
+}
+
+function sameStoredFile(a: Name, b: Name): boolean {
+  return a.repoKey === b.repoKey && a.path === b.path
 }
 
 /** Records `from` up to `to`, still grouped by anchor. */
@@ -302,23 +306,31 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
       if (current?.key !== boundary.key || rows[at + 1]?.key !== after.key) {
         gap = undefined
       } else if (current.path !== boundary.path) {
-        const sameAnchor = (saved: Name) => saved.anchorKey === boundary.anchorKey && saved.path === boundary.path
+        const earlierBoundary = found?.sure && found.index === last && found.at < at &&
+          sameStoredFile(rows[found.at], boundary)
+        const sameFile = (saved: Name) => sameStoredFile(saved, boundary)
         const matches = (saved: Name, row: Name | undefined) =>
-          saved.key === row?.key && row.path === (sameAnchor(saved) ? current.path : saved.path)
-        // The siblings of a renamed record move together. Require an unchanged
-        // neighbor from another stored anchor to confirm the boundary.
-        const hasIndependentNeighbor = !sameAnchor(after) || before.some((saved) => !sameAnchor(saved))
+          saved.key === row?.key && (row.path === saved.path || (sameFile(saved) && row.path === current.path))
+        // An unchanged neighbor from another stored file corroborates a rename.
+        const hasIndependentNeighbor = !sameFile(after) || before.some((saved) => !sameFile(saved))
         const hasContext = before.length > 0 && hasIndependentNeighbor && matches(after, rows[at + 1]) &&
           before.every((saved, index) => matches(saved, rows[at - before.length + index]))
-        if (!hasContext) gap = undefined
+        if (earlierBoundary || !hasContext) gap = undefined
       }
     }
     if (found?.beforeGap && !gap) {
+      const boundary = rows[found.at]
+      const after = rows[found.at + 1]
+      let beforeStart = Math.max(0, found.at - BOUNDARY_CONTEXT)
+      if (sameStoredFile(after, boundary) && rows.slice(beforeStart, found.at).every((row) => sameStoredFile(row, boundary))) {
+        // Keep the nearest independent row and every sibling between it and the edge.
+        while (beforeStart > 0 && sameStoredFile(rows[beforeStart], boundary)) beforeStart--
+      }
       gap = {
         edge: placeOf(found.at),
-        boundary: rows[found.at],
-        before: rows.slice(Math.max(0, found.at - BOUNDARY_CONTEXT), found.at),
-        after: rows[found.at + 1],
+        boundary,
+        before: rows.slice(beforeStart, found.at),
+        after,
       }
     }
     if (gap) {
