@@ -12,7 +12,7 @@ import json
 import re
 import threading
 import time
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import replace
 from hashlib import sha256
 from types import SimpleNamespace
@@ -1238,7 +1238,11 @@ def test_the_owner_and_an_admin_correct_a_scope_and_nobody_else(world, monkeypat
         user_id: SimpleNamespace(id=user_id, username=name, is_admin=name == boss[0])
         for name, user_id in account_ids.items()
     }
-    monkeypatch.setattr(api, "app_db", lambda: SimpleNamespace(get_user=accounts.get))
+    monkeypatch.setattr(
+        api,
+        "app_db",
+        lambda: SimpleNamespace(user_for_scope=lambda uid: nullcontext(accounts.get(uid))),
+    )
     reg, client = world["reg"], client_of(world["reg"], account_ids)
     oid = put(reg, "Reports open with a table", OWNERS_AGENT, session="sess-8")["id"]
     url = f"/api/registry/objects/{oid}"
