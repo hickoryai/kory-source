@@ -522,6 +522,32 @@ def test_a_fault_before_the_call_is_told_after_it(agent):
     assert "broke" not in agent.flagged(call)
 
 
+def test_an_identified_failure_survives_the_overlap_window(claude):
+    call = claude.post({"title": TITLE, "body": BODY}) | {"tool_use_id": "late"}
+    checks = (claude.root / HOOK).with_name("text_checks.py")
+    good = checks.read_text()
+    checks.write_text(good + "\n\ndef refuse(*_):\n    raise RuntimeError('boom')\n")
+    assert claude.denied(call) is None
+    state = claude.home / ".local/state/kory-source-hooks"
+    [mark] = state.glob("*.broken")
+    earlier = time.time() - 20 * 60
+    os.utime(mark, (earlier, earlier))
+    assert claude.denied(call | {"tool_use_id": "another"}) is None
+    checks.write_text(good)
+    assert "check of plans and tickets broke" in note(claude.fire("PostToolUse", **call))
+    claude.fire("Stop")
+    assert not list(state.glob("*.broken"))
+
+
+def test_turn_end_releases_a_filing_that_never_completed(claude):
+    call = claude.post({"title": TITLE, "body": BODY}) | {"tool_use_id": "abandoned"}
+    assert claude.denied(call) is None
+    state = claude.home / ".local/state/kory-source-hooks"
+    [file] = [file for file in state.glob("*.json") if json.loads(file.read_text()).get("filings")]
+    claude.fire("Stop")
+    assert not json.loads(file.read_text()).get("filings")
+
+
 def test_the_note_needs_no_second_reading_of_the_request(claude):
     call = claude.post({"title": TITLE, "body": BODY})
     assert claude.denied(call) is None
@@ -667,6 +693,14 @@ def test_a_scope_only_check_does_not_count_for_a_parent_that_is_not_known(claude
     parent = {"parentId": "0b1c2d3e-0000-4000-8000-000000000000"}
     told = claude.flagged(claude.post({"title": TITLE, "body": BODY} | parent))
     assert "Went on without a finished" in told and "Every selected" not in told
+
+
+def test_an_unmatched_parent_is_logged_without_ticket_text(claude):
+    call = claude.post({"title": TITLE, "body": BODY, "parentId": "opaque-parent"})
+    assert "cannot match" in claude.flagged(call)
+    [entry] = notes(claude)
+    assert "went on not checked" in entry and "parent ID cannot be matched" in entry
+    assert TITLE not in entry and BODY not in entry
 
 
 def test_a_finding_read_while_the_call_ran_is_reported(claude):

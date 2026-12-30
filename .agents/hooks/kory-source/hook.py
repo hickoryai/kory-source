@@ -143,35 +143,54 @@ def _broke(exc: BaseException) -> None:
     print(_why_broken(exc), file=sys.stderr)
 
 
-def _broken_marks(payload) -> tuple[Path, str]:  # noqa: ANN001 - payload loads later
-    """Locate faults without depending on the text check's state lock."""
+def _fault_scope(session: str) -> tuple[Path, str]:
+    """Locate a session's faults without depending on the text check's state lock."""
     import saved_rules
 
-    key = hashlib.sha256(f"{payload.session}\n{payload.call}".encode("utf-8", "replace"))
-    folder = saved_rules._state_folder()
+    key = hashlib.sha256(session.encode("utf-8", "replace")).hexdigest()[:32]
+    return saved_rules._state_folder(), f"{key}-"
+
+
+def _fault_prefix(payload) -> tuple[Path, str]:  # noqa: ANN001 - payload loads later
+    folder, session_key = _fault_scope(payload.session)
+    key = hashlib.sha256(payload.call.encode("utf-8", "replace")).hexdigest()[:32]
+    return folder, f"{session_key}{key}-"
+
+
+def _reap_fallback_faults(folder: Path) -> None:
     cutoff = time.time() - 600
-    for mark in folder.glob("*.broken"):
+    for mark in folder.glob("*.fallback.broken"):
         with contextlib.suppress(OSError):
             if mark.stat().st_mtime < cutoff:
                 mark.unlink()
-    return folder, key.hexdigest()[:32]
 
 
 def _remember_fault(payload) -> None:  # noqa: ANN001 - payload loads later
-    folder, key = _broken_marks(payload)
+    folder, prefix = _fault_prefix(payload)
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _reap_fallback_faults(folder)
     # Calls without client IDs can overlap. Each failure is consumed once.
-    fd, _ = tempfile.mkstemp(dir=folder, prefix=f"{key}-", suffix=".broken")
+    suffix = ".identified.broken" if payload.call_id else ".fallback.broken"
+    fd, _ = tempfile.mkstemp(dir=folder, prefix=prefix, suffix=suffix)
     os.close(fd)
 
 
 def _consume_fault(payload) -> bool:  # noqa: ANN001 - payload loads later
-    folder, key = _broken_marks(payload)
-    for mark in folder.glob(f"{key}*.broken"):
+    folder, prefix = _fault_prefix(payload)
+    for mark in folder.glob(f"{prefix}*.broken"):
         with contextlib.suppress(FileNotFoundError):
             mark.unlink()
             return True
+    _reap_fallback_faults(folder)
     return False
+
+
+def _drop_faults(session: str) -> None:
+    if session:
+        folder, prefix = _fault_scope(session)
+        for mark in folder.glob(f"{prefix}*.broken"):
+            with contextlib.suppress(OSError):
+                mark.unlink()
 
 
 def _refuse_finding(payload) -> tuple[str | None, bool]:  # noqa: ANN001 - payload loads later
@@ -291,11 +310,13 @@ def run(event: str, data: dict, client: str = "") -> int:
     elif event == "Stop":
         try:
             saved_rules.end_turn(payload, ROOT)
-        finally:  # A log that cannot be written must not leave the prompts behind.
+        finally:  # A log that cannot be written must not leave calls or prompts behind.
+            _drop_faults(payload.session)
             import text_checks
 
             # A check whose turn ended is abandoned. Reading it again saves its prompt again.
             text_checks.drop_prompts(payload.session)
+            text_checks.drop_filings(payload.session)
     elif event == "SessionStart" and (report := _start_report(ROOT, client or payload.client)):
         _context(payload.client, report)
     if event == "SessionStart":

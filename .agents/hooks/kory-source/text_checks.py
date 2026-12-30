@@ -2503,6 +2503,7 @@ def _went_on(payload: Payload, texts: list, plan: bool) -> str | None:
             found.append((name, bad))
         elif opaque:
             by_id.append(name)
+            _log_unchecked(payload, kind, keys[0], "the parent ID cannot be matched to a ticket")
         elif any(check.get("verdict") == "clean" for check in known):
             continue
         elif known and all(check.get("scope_only") is True for check in known):
@@ -2569,6 +2570,13 @@ def _keep_filing(payload: Payload, texts: list[Filed], hidden: str) -> None:
             # Nothing says which of two such calls has ended.
             new |= {"texts": [], "hidden": True, "mixed": True}
         kept[key] = new | {"starts": [*starts, now], "has_call_id": bool(payload.call_id)}
+
+
+def drop_filings(session_id: str) -> None:
+    """Release snapshots whose tool never completed before the turn ended."""
+    if session_id:
+        with _open(session_id) as session:
+            session.pop("filings", None)
 
 
 def _filing_note(payload: Payload, cwd: str) -> str | None:

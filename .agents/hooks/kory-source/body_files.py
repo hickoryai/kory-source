@@ -104,14 +104,15 @@ def _options(args: list[str], letters: str) -> tuple[list[tuple[str, str]], list
             name, equals, value = word[2:].partition("=")
             if name in _NAMES:
                 found.append((name, value if equals else next(left, "")))
-            elif UNKNOWN in name:
+            elif UNKNOWN in name or _READ.search(name):
                 rest.append(UNKNOWN)
         elif word.startswith("-"):
             # Options without a value can stand before it in one word, as in ``-dF file``.
             # After a ``=`` comes the value of such an option, as in ``-d=FALSE``.
             ends, names = letters + UNKNOWN, word.partition("=")[0]
+            names = _READ.sub(UNKNOWN, names)
             at = next((i for i, letter in enumerate(names) if i and letter in ends), None)
-            if at is not None and word[at] == UNKNOWN:
+            if at is not None and names[at] == UNKNOWN:
                 rest.append(UNKNOWN)
             elif at is not None:
                 value = word[at + 1 :]
@@ -124,7 +125,7 @@ def _options(args: list[str], letters: str) -> tuple[list[tuple[str, str]], list
 
 
 def _unknown(word: str) -> bool:
-    return word.startswith((UNKNOWN, "$"))
+    return word.startswith((UNKNOWN, "$")) or _READ.search(word) is not None
 
 
 class _Names(dict):
@@ -248,6 +249,8 @@ def _gh_files(args: list[str], reads: dict[str, list[str]], appended: bool = Fal
     ``appended``: another program adds or changes arguments.
     """
     while args and args[0].startswith("-"):  # ``gh -R owner/name pr create``
+        if _READ.search(args[0].partition("=")[0]):
+            return [UNCLEAR]
         args = args[2 if args[0] in ("-R", "--repo") else 1 :]
     group, action = "".join(args[:1]), "".join(args[1:2])
     if appended:
@@ -262,7 +265,10 @@ def _gh_files(args: list[str], reads: dict[str, list[str]], appended: bool = Fal
         options, rest = _options(args[2:], _LETTERS.get(action, _OTHER_LETTERS))
         # The last one counts.
         named = [value for name, value in options if name in ("F", "body-file")][-1:]
-        inline = [value for name, value in options if name in ("b", "body", "subject")]
+        texts = {"b", "body", "subject"}
+        if action == "merge":
+            texts.add("t")
+        inline = [value for name, value in options if name in texts]
     elif group == "api":
         options, rest = _options(args[1:], _LETTERS["api"])
         named = [value for name, value in options if name == "input"][-1:]
@@ -271,7 +277,7 @@ def _gh_files(args: list[str], reads: dict[str, list[str]], appended: bool = Fal
             key, _, value = field.partition("=")
             if value.startswith("@"):
                 named.append(value[1:])
-            elif UNKNOWN in key or _unknown(value):
+            elif UNKNOWN in key or _READ.search(key) or value.startswith((UNKNOWN, "$")):
                 named.append(UNCLEAR)
     else:
         return []
@@ -279,12 +285,12 @@ def _gh_files(args: list[str], reads: dict[str, list[str]], appended: bool = Fal
     if any(map(_unknown, rest)) or any(_BARE in word for word in args):
         named.append(UNCLEAR)
     named.extend(path for value in inline for key in _READ.findall(value) for path in reads[key])
-    return [name or UNCLEAR for name in named]
+    return [name if name and not _READ.search(name) else UNCLEAR for name in named]
 
 
 def _is_gh(words: list[str], at: int) -> bool:
     """Whether this word is ``gh``, or an unknown program with arguments like those of ``gh``."""
-    unknown = UNKNOWN in words[at] or "$" in words[at]
+    unknown = UNKNOWN in words[at] or "$" in words[at] or _READ.search(words[at])
     return (
         os.path.basename(words[at]) == "gh" or unknown and bool({*words[at + 1 : at + 2]} & _GROUPS)
     )
@@ -355,7 +361,7 @@ def _moves(command: Command) -> bool:
     if name == "gh":
         return False
     sources = name == "." or "." in command.words and (name in _WRAPPERS or name[:1] == "-")
-    return sources or UNKNOWN in name or not _MOVES.isdisjoint(command.words)
+    return sources or UNKNOWN in name or _unknown(name) or not _MOVES.isdisjoint(command.words)
 
 
 def _sent(command: Command, files: list[str]) -> list[str]:
