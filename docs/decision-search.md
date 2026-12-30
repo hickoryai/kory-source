@@ -145,7 +145,9 @@ rows: the words that matched, and whether each kept answer about hidden words is
 current. On PostgreSQL it runs them at the same time (`mira.registry.side_reads`): it hands
 both halves of the check to other pooled read connections, and reads the words itself. When
 those come from the database and not from [memory](#matching-in-memory), it hands over the
-second half of them as well. All of them see the search's
+second half of them as well. A decision with no kept answer needs its texts too. When at
+least 200 have none, as on a server that has just started, one more side read gets those
+texts at the same time. All of them see the search's
 own snapshot, so the results are the same as from one connection. A server opens at
 most eight more connections for this: four that `search_decisions` searches share, and
 four for `get_live_decisions`. A read
@@ -157,6 +159,11 @@ time limit. The search
 waits for a side read no longer than its own time limit, and cancels those that have not
 started when it ends. In the log line `words` and `stamps` are the
 time their statements took, on any connection.
+
+Hidden words push some of the 1,000 best matches out, and the search then has to check later
+ones. So on PostgreSQL it checks 300 more than it needs at once (`_SPARE`). That covers
+most searches. Without it they went back for a few at a time, and each round read stamps
+again with nothing beside it. The results and their order are the same.
 
 The scope leaves out records of repositories that an administrator disabled. One test
 clears every record of other repositories, however many are disabled.
@@ -267,9 +274,10 @@ wording up to date from the database, whichever server instance wrote it.
 
 A server that starts prepares these answers in the background, for up to 300,000
 decisions (`KEPT_SHARED`), newest first, on its own thread and for at most about
-half of one core. Where a decision holds a person's words, it also prepares the answer
-for that person's agents, as long as there is room among the 20,000 such answers it
-keeps (`KEPT_OWN`). Until it finishes, a search prepares the ones it needs and is
+half of one core. It rests only when its own processor time asks for that. Time spent
+waiting for the database does not count. Where a decision holds a person's words, it also
+prepares the answer for that person's agents, as long as there is room among the 20,000
+such answers it keeps (`KEPT_OWN`). Until it finishes, a search prepares the ones it needs and is
 slower.
 
 Each read first runs a quick check of whether the index of private wording is current

@@ -239,6 +239,7 @@ def test_the_ranking_equals_one_made_from_what_the_reader_is_shown(make, monkeyp
     """Also when hidden words would have pushed records into the cut."""
     monkeypatch.setattr(search_rank, "CANDIDATE_CAP", cap)
     monkeypatch.setattr(search_words, "_CHUNK", 5)
+    monkeypatch.setattr(search_words, "_SPARE", 5)
     reg = make(corpus(cap), indexed=indexed)
     # Records the index does not hold yet are read from their text.
     reg.db.execute(f"DELETE FROM {search_words.DOCS} WHERE object_id LIKE ?", ("%5",))
@@ -968,8 +969,11 @@ LINKS = {
 }
 
 
+@pytest.mark.parametrize("beside", [False, True], ids=["own connection", "side reads"])
 @pytest.mark.parametrize("change", LINKS)
-def test_a_changed_link_is_noticed_by_the_next_search(make, change):
+def test_a_changed_link_is_noticed_by_the_next_search(make, monkeypatch, change, beside):
+    if beside:
+        monkeypatch.setattr(readable_words, "_AHEAD_MIN", 1)
     reg = make([("Gauge B", f"So {QUOTED}."), ("Gauge A", "Plain."), *FILLER], said=ELSE)
     before, write = LINKS[change]
     before(reg)
@@ -1152,6 +1156,118 @@ def test_a_wide_search_reads_stamps_and_words_at_the_same_time(wide, monkeypatch
     assert ranked(wide, "filler gauge", OTHER, limit=50) == expected["filler gauge", "someone else"]
     assert len({id(db) for db in (*stamped, *own)}) == 3
     assert answers(wide) == expected
+
+
+def test_a_first_search_reads_the_texts_beside_the_stamps(wide, monkeypatch):
+    """HAI-17000: after a start, reading them last took over a second of a search."""
+    expected = answers(wide)
+    readable_words._KEPT.clear()
+    load, own, loaded = wording.Redactor.load, threading.current_thread(), []
+
+    def watched(self, ids):
+        ids = list(ids)
+        loaded.append((threading.current_thread(), ids))
+        return load(self, ids)
+
+    monkeypatch.setattr(wording.Redactor, "load", watched)
+    assert ranked(wide, "filler gauge", OTHER, limit=50) == expected["filler gauge", "someone else"]
+    texts = [i for thread, ids in loaded if thread is not own for i in ids]
+    assert len(texts) == len(set(texts)) == 152
+    assert not [ids for thread, ids in loaded if thread is own and ids]
+    # Every answer is kept now, so the next search begins no such read.
+    loaded.clear()
+    assert ranked(wide, "filler gauge", OTHER, limit=50) == expected["filler gauge", "someone else"]
+    assert not [ids for _, ids in loaded if ids]
+    assert answers(wide) == expected
+
+
+@pytest.mark.parametrize("prepared", [False, True], ids=["cold", "warm"])
+def test_a_wide_search_after_a_start_shows_no_newly_private_word(wide, prepared):
+    """The answers of the startup pass and of a first search follow every later change."""
+    said = "nothing to see beside the old harbour wall"
+    copy = add(wide, 8000, "Filler copy", f"So {said}.")
+    if prepared:
+        readable_words.warm(wide.db)
+    assert ranked(wide, "harbour", OTHER)[0] == ["Filler copy"]
+    if not prepared:
+        readable_words._KEPT.clear()
+    add(wide, 9000, "Typed", said, wording_source=HAND_TYPED, typed_by=TYPIST)
+    # Among all matches, so the stamps and texts are read beside each other.
+    assert "Filler copy" in ranked(wide, "filler", OTHER, limit=200)[0]
+    shown = readable_words.Reader(wide.db, OTHER).words([copy])[copy]
+    assert shown is not None and "harbour" not in shown[1]
+    assert ranked(wide, "harbour", OTHER)[0] == []
+    assert "Filler copy" in ranked(wide, "harbour", READERS["typist"])[0]
+
+
+def test_matches_that_hidden_words_push_out_take_no_further_round(make, monkeypatch):
+    """HAI-17000: each round after the first read stamps again with nothing beside it."""
+    quoting = [(f"Gauge {i}", "So {said}.") for i in range(20)]
+    reg = make([*[(f"Gauge zeppelin {i}", "Plain.") for i in range(60)], *quoting])
+    if not reg.db.postgres:
+        pytest.skip("other databases read the texts of every match")
+    monkeypatch.setattr(search_rank, "CANDIDATE_CAP", 40)
+    monkeypatch.setattr(search_words, "_CHUNK", 5)
+    rounds, recount = [], readable_words.Reader.recount
+
+    def counted(self, rows):
+        rounds.append(len(rows))
+        return recount(self, rows)
+
+    monkeypatch.setattr(readable_words.Reader, "recount", counted)
+    found = {}
+    for spare in (0, 30):
+        rounds.clear()
+        monkeypatch.setattr(search_words, "_SPARE", spare)
+        found[spare] = ranked(reg, "gauge zeppelin", OTHER, limit=60), len(rounds)
+    assert found[0][0] == found[30][0]
+    assert found[0][1] > 1 and found[30][1] == 1
+
+
+def test_the_startup_pass_rests_only_for_the_processor_time_it_used(make, monkeypatch):
+    """HAI-17000: it rested as long as it had waited for the database as well."""
+    reg = make([("Gauge A", "Plain."), ("Gauge B", "Plain.")])
+    monkeypatch.setattr(readable_words, "_WARM_BATCH", 1)
+    clock = SimpleNamespace(wall=0.0, used=0.0)
+    steps, rests = iter([(1.0, 0.25), (1.0, 0.5), (1.0, 0.75)]), []
+    prepare = readable_words.Reader.prepare
+
+    def worked(self, *args):
+        prepare(self, *args)
+        wall, used = next(steps)
+        clock.wall += wall
+        clock.used += used
+
+    monkeypatch.setattr(readable_words.Reader, "prepare", worked)
+    monkeypatch.setattr(
+        readable_words,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock.wall, thread_time=lambda: clock.used, sleep=rests.append
+        ),
+    )
+    readable_words.warm(reg.db)
+    assert rests == [0.0, 0.0, 0.5]
+
+
+def test_the_startup_pass_compiles_nothing_and_gives_the_setting_back(make, monkeypatch):
+    reg = make([("Gauge A", "Plain.")])
+    if not reg.db.postgres:
+        pytest.skip("only PostgreSQL compiles statements")
+    setting = "SELECT current_setting('jit')"
+    with reg.db.reader() as reader:
+        reader.execute("SET jit = on")
+    stamps, seen = wording.text_stamps, []
+
+    def watched(db, ids):
+        seen.extend(db.execute(setting)[0])
+        return stamps(db, ids)
+
+    monkeypatch.setattr(wording, "text_stamps", watched)
+    readable_words.warm(reg.db)
+    assert set(seen) == {"off"}
+    with reg.db.reader() as again:
+        assert again is reader and again.execute(setting) == [("on",)]
 
 
 def test_side_reads_see_the_searchs_own_snapshot(wide):

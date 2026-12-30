@@ -14,6 +14,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Decision searches finish sooner, most of all just after a server starts.** The startup
+  pass that prepares which words a reader may see no longer rests for the time it waited for
+  the database, so it finishes sooner. A search that arrives first reads the texts it needs
+  beside its other reads, and hidden words rarely send it back for more matches. Results,
+  their order and what stays hidden are the same. See `docs/decision-search.md`.
 - **Bare `!` on a small flagged box.** The first band's placeholder marks no longer paint
   over it, and it stays inside the red strip of its own box.
 - **Equal shared saves reuse the held question and its confirmed decision.** When an

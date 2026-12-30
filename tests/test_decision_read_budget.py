@@ -452,6 +452,7 @@ def test_hidden_words_near_the_top_never_push_out_a_readable_match(
         monkeypatch.setattr(search_words, "_READ_AHEAD", ahead)
         monkeypatch.setattr(search_words, "_READ_AHEAD_FEW_HIDDEN", ahead)
         monkeypatch.setattr(search_words, "_CHUNK", chunk)
+        monkeypatch.setattr(search_words, "_SPARE", 0)
         terms, caps = ["quokka", "zeppelin", "lantern"], (3, 5, 9, 50)
         for name, viewer in VIEWERS.items():
             readable, params = registry_service._search_words_readable(viewer)
