@@ -48,7 +48,7 @@ from mira.registry.review_decisions import (
 )
 from mira.registry.service import Registry
 from mira.review_api.snapshot import FrozenSnapshot, PullMeta
-from tests.screening_steps import ACCESS_RULE
+from tests.screening_steps import ACCESS_RULE, LARGE, PROHIBITION, SMALL
 
 SCRIPT_PATH = ".claude/skills/review-pr/scripts/decisions-summary.mjs"
 HUMAN = "editors can update all shared folders"
@@ -526,6 +526,64 @@ def _node_stdout(payload: dict[str, Any]) -> str:
     if node is None:
         pytest.fail("node is required for the decisions summary parity test")
     return _run_node(node, _load_package()[2], payload)
+
+
+@pytest.mark.parametrize("render", [render_stdout, _node_stdout], ids=["python", "node"])
+def test_mixed_review_discloses_hidden_and_unscreened_conflicts(monkeypatch, render):
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "off")
+    visible = contradiction(screening=LARGE, behavior="Editors see a different order.")
+    small = contradiction(screening=SMALL, behavior="Small change.")
+    unchecked = contradiction(screening=None, behavior="Unchecked change.")
+    rendered = render(review([visible, small, unchecked]))
+    assert "Editors see a different order." in rendered
+    assert "Smaller decision changes were screened out." in rendered
+    assert "was not screened, so it is not shown." in rendered
+    assert "Small change." not in rendered and "Unchecked change." not in rendered
+    assert "No large decision changes. Smaller ones were screened out." in render(review([small]))
+
+
+@pytest.mark.parametrize("render", [render_stdout, _node_stdout], ids=["python", "node"])
+def test_informational_conflict_tells_the_agent_to_continue(monkeypatch, render):
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "off")
+    section, findings = split_cli(render(review([contradiction(screening=LARGE)])))
+    assert "Next: go on with the work." in section
+    assert not findings
+
+
+def test_js_screening_and_blocking_use_the_same_conflict_predicate(monkeypatch):
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "off")
+    script = (Path(__file__).resolve().parents[1] / SCRIPT_PATH).read_text()
+    for caller in ("stops", "screenedOut"):
+        body = script.split(f"function {caller}(", 1)[1].split("\n}", 1)[0]
+        assert "realConflict(steps)" in body
+
+    one_time = contradiction(screening={**LARGE, "standing_rule": False}, behavior="One-time pick.")
+    compatible = contradiction(screening={**LARGE, "both_hold": True}, behavior="Compatible.")
+    prohibition = contradiction(
+        screening={**PROHIBITION, "standing_rule": False}, behavior="Explicit prohibition."
+    )
+    section, findings = split_cli(_node_stdout(review([one_time, compatible, prohibition])))
+    assert "One-time pick." not in section and "Compatible." not in section
+    assert "Explicit prohibition." in findings
+
+
+def test_skill_documents_partial_screening_that_can_block_with_checks_off(monkeypatch):
+    monkeypatch.setenv("KORY_SOURCE_DECISION_CHECKS", "off")
+    partial = {key: value for key, value in ACCESS_RULE.items() if key != "stakes"}
+    absent = contradiction(screening=None, behavior="Absent screening.")
+    protected = contradiction(screening=partial, behavior="Partial screening.")
+    for render in (render_stdout, _node_stdout):
+        section, findings = split_cli(render(review([absent, protected])))
+        assert "Absent screening." not in findings and "Partial screening." in findings
+        assert "was not screened, so it is not shown." in section
+
+    root = Path(__file__).resolve().parents[1]
+    for path in (INVESTIGATE_PATH, DECISIONS_PATH):
+        text = (root / path).read_text()
+        assert "With checks off, absent screening never blocks." in text
+        assert "Partial screening can still block" in text
+    skill = (root / INVESTIGATE_PATH).read_text()
+    assert "shows a same-subject conflict with a protected standing rule" in skill
 
 
 @pytest.mark.parametrize(

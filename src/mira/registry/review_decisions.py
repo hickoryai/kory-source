@@ -1367,11 +1367,13 @@ def format_decisions(payload: Any) -> tuple[str, str]:
     lines = ["## Decisions", ""]
     rows = [row for row in payload["rows"] if isinstance(row, dict)]
     unscreened = any(_unscreened(row) for row in rows)
+    hidden = any(_screened_out(row) for row in rows)
     if notes:
         lines.append("\n\n".join(notes))
-    elif any(_screened_out(row) for row in rows):
-        lines.append(_SOME_SMALL if unscreened else _ONLY_SMALL)
-    elif not unscreened:
+    if hidden:
+        notice = _SOME_SMALL if notes or unscreened else _ONLY_SMALL
+        lines.append("\n" + notice if notes else notice)
+    if not notes and not hidden and not unscreened:
         lines.append("No decision changes.")
     if unscreened:
         lines.append(_NOT_SCREENED if lines[-1] == "" else "\n" + _NOT_SCREENED)
@@ -1609,7 +1611,8 @@ def _merge_addition(notes: list[dict[str, Any]], row: dict[str, Any]) -> None:
 def _conflict_note(note: dict[str, Any]) -> str:
     effect = _BLOCKS if note["stops"] else _NO_EFFECT
     title = f"\u2139\ufe0f Decision note ({effect})"
-    return _HARD_BREAK.join([title, *_conflict_facts(note)])
+    next_step = [] if note["stops"] else ["Next: go on with the work."]
+    return _HARD_BREAK.join([title, *_conflict_facts(note), *next_step])
 
 
 def _conflict_facts(note: dict[str, Any]) -> list[str]:

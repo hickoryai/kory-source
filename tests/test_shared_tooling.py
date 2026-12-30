@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import multiprocessing
 import os
 import random
 import re
@@ -2826,6 +2827,61 @@ def saved_rules():
     sys.path.insert(0, str(ROOT / ".agents/hooks/kory-source"))
     yield _module("saved_rules", ROOT / ".agents/hooks/kory-source/saved_rules.py")
     sys.path.pop(0)
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="needs flock")
+def test_two_hook_processes_keep_all_notes_when_the_log_rotates(saved_rules, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    folder = saved_rules._state_folder()
+    folder.mkdir()
+    log = folder / saved_rules.NOTES
+    old = json.dumps({"note": "old " * 128}) + "\n"
+    log.write_text(old)
+    monkeypatch.setattr(saved_rules, "_LARGEST_LOG", len(old) - 1)
+    ctx = multiprocessing.get_context("fork")
+    rotating, resume, competing = ctx.Event(), ctx.Event(), ctx.Event()
+    replace, flock = os.replace, saved_rules.fcntl.flock
+
+    def pause_rotation(src, dst):
+        if src == log:
+            rotating.set()
+            assert resume.wait(10)
+        replace(src, dst)
+
+    def write_first():
+        os.replace = pause_rotation
+        saved_rules.log(saved_rules.Payload({"session_id": "one"}), "test", "first")
+
+    def write_second():
+        def signal_lock(lock, operation):
+            competing.set()
+            flock(lock, operation)
+
+        saved_rules.fcntl.flock = signal_lock
+        saved_rules.log(saved_rules.Payload({"session_id": "two"}), "test", "second")
+        competing.set()
+
+    writers = [ctx.Process(target=write_first), ctx.Process(target=write_second)]
+    try:
+        writers[0].start()
+        assert rotating.wait(10)
+        writers[1].start()
+        assert competing.wait(10)
+        resume.set()
+        for writer in writers:
+            writer.join(10)
+            assert writer.exitcode == 0
+    finally:
+        for writer in writers:
+            if writer.is_alive():
+                writer.terminate()
+                writer.join(10)
+
+    assert log.with_suffix(".old").read_text() == old
+    assert [json.loads(line)["note"] for line in log.read_text().splitlines()] == [
+        "first",
+        "second",
+    ]
 
 
 @pytest.mark.parametrize(

@@ -64,6 +64,23 @@ def test_every_client_refuses_the_shared_file_and_accepts_the_session_folder(fir
 
 
 @pytest.mark.parametrize(
+    "action", ["pr create", "pr edit 7", "pr revert 7", "issue create", "issue edit 7"]
+)
+@pytest.mark.parametrize("flag", ["--title", "-t"])
+def test_inline_title_uses_the_same_file_provenance_as_the_body(fire, action, flag):
+    other = "/tmp/kory-session-other/title.md"
+    assert other in fire(f'gh {action} {flag} "$(cat {other})"')
+    assert fire(f'gh {action} {flag} "$(cat {OWN}/title.md)"') is None
+
+
+@pytest.mark.parametrize("last", ["--body", "-b"])
+def test_only_the_last_inline_body_value_is_checked(fire, last):
+    other = "/tmp/kory-session-other/body.md"
+    assert fire(f'gh pr edit 7 --body "$(cat {other})" {last} example') is None
+    assert other in fire(f'gh pr edit 7 --body example {last} "$(cat {other})"')
+
+
+@pytest.mark.parametrize(
     "command",
     [
         "gh pr edit 7 --body-file=/tmp/body.md",
@@ -110,6 +127,7 @@ def test_every_client_refuses_the_shared_file_and_accepts_the_session_folder(fir
         "gh api gists -F 'files[a][content]=@/tmp/body.md'",
         "gh api repos/acme/app/pulls/7 --input=/tmp/body.json",
         "gh api repos/acme/app/pulls/7 --input - < /tmp/body.json",
+        'gh pr create --title "$(cat /tmp/title.md)" --body "text"',
     ],
 )
 def test_refuses_a_file_that_other_sessions_can_write(fire, command):
@@ -133,7 +151,7 @@ def test_refuses_a_file_that_other_sessions_can_write(fire, command):
         "gh pr create --body 'Use --body-file /tmp/body.md'",
         f'gh pr comment 7 --body "$(cat {OWN}/body.md)"',
         'gh pr create --body "$(cat notes/body.md)"',
-        'gh pr create --title "$(cat /tmp/title.md)" --body "text"',
+        f'gh pr create --title "$(cat {OWN}/title.md)" --body "text"',
         "gh pr comment 7 --body '$(cat /tmp/body.md)'",
         "gh pr create --title -F/tmp/body.md --body x",
         "gh pr create -t --body-file=/tmp/body.md -b x",

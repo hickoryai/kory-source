@@ -22,6 +22,7 @@ from mira.registry.review_decisions import (
 from tests.screening_steps import ACCESS_RULE, LARGE, PROHIBITION, SMALL
 
 BREAK = "  \n"
+CARRY_ON = "Next: go on with the work."
 GO_ON = "Next: write it as an assumption in the pull request description and go on."
 LINK = "https://tracker.example.test/ENG-12#comment-3"
 PR_LINK = "https://git.example.test/acme/app/pull/7"
@@ -105,13 +106,16 @@ def test_conflict_note_shape() -> None:
         f"({LINK})"
         + BREAK
         + "Who chose this PR's version: the coding agent (Grok 4.7), not a person"
+        + BREAK
+        + CARRY_ON
     )
 
 
 def test_conflict_note_names_the_person_who_chose_this_version() -> None:
     chosen = {"kind": "person", "person": "Bo Example", "date": "2026-12-02", "url": PR_LINK}
     text = section([conflict(chosen_by=chosen)])
-    assert text.endswith(f"Who chose this PR's version: Bo Example, December 2, 2026 ({PR_LINK})")
+    chooser = f"Who chose this PR's version: Bo Example, December 2, 2026 ({PR_LINK})"
+    assert text.endswith(chooser + BREAK + CARRY_ON)
 
 
 def test_new_behavior_note_shape() -> None:
