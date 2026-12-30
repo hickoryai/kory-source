@@ -894,6 +894,62 @@ def test_the_area_is_checked_when_the_look_for_an_equal_save_is_slow(
         release.set()
 
 
+def test_a_stalled_look_for_an_equal_save_frees_its_thread(reg, client, rules, monkeypatch):
+    """The database ends the read. Else two stalled ones leave later saves no thread."""
+    stall = "SELECT pg_sleep(12)" if reg.db.postgres else "SELECT SLEEP(12)"
+    if not reg.db.server:
+        stall = (
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 25000000) "
+            "SELECT COUNT(*) FROM n"
+        )
+    monkeypatch.setattr(challenges, "_saved_as", lambda reader, *_: str(reader.db.execute(stall)))
+    for title in (CHANGE, CHANGE + " Twice."):
+        assert save(client, title=title)["challenge"] == "compare"
+    assert held(reg) == 2
+    # A server ends a statement after SEARCH_STATEMENT_MS, SQLite at the deadline itself.
+    free = threading.Barrier(3, timeout=6)
+    for _ in range(2):
+        challenges._first_look.submit(free.wait)
+    free.wait()
+
+
+def test_a_save_whose_digest_fails_is_not_held(reg, client, rules, monkeypatch):
+    def broken(_):
+        raise RuntimeError("no digest")
+
+    monkeypatch.setattr(challenges, "_digest", broken)
+    assert saved_at_once(save(client))
+    assert CHANGE in titles(reg) and held(reg) == 0
+
+
+def test_text_that_utf8_cannot_hold_does_not_skip_the_question(reg, client, rules):
+    """JSON can carry half a surrogate pair. No column stores ``status``."""
+
+    def sent(status: str) -> dict:
+        args = {"title": CHANGE, "body": CHANGE, "repo": REPO, "session": "now", "branch": "b2"}
+        args |= {"scope": "repo", "anchors": [{"path": AREA}], "status": status}
+        params = {"name": "put_decision", "arguments": args}
+        asked = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+        # The test client's own ``json`` refuses it, so the escape is sent as an agent may.
+        reply = client.post(
+            "/mcp",
+            content=json.dumps(asked),
+            headers={
+                "Authorization": f"Bearer {dw._token(SAM, sub=f'session-of-{SAM}')}",
+                "Content-Type": "application/json",
+            },
+        )
+        result = reply.json()["result"]
+        assert not result.get("isError"), result
+        return json.loads(result["content"][0]["text"])
+
+    asked = sent("\ud800")
+    assert asked["challenge"] == "compare" and CHANGE not in titles(reg)
+    assert sent("\ud800")["id"] == asked["id"] != sent("\udfff")["id"]
+    assert judge(client, asked, {})["saved"] is True
+    assert copies(reg) == 1
+
+
 @pytest.mark.parametrize("asked", ["before", "during the lookup"])
 def test_a_question_confirmed_while_it_is_read_is_not_returned(
     reg, client, rules, monkeypatch, asked
@@ -1132,11 +1188,11 @@ def test_a_twin_confirmed_before_the_second_look_is_found(reg, client, rules, mo
         return area
 
     @contextlib.contextmanager
-    def confirmed_before_it():
+    def confirmed_before_it(**limits):
         if looks:
             looks.clear()
             first[0] = judge(client, first[0], {})["object"]["id"]
-        with reader() as opened:
+        with reader(**limits) as opened:
             yield opened
 
     monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
