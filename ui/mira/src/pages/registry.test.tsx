@@ -814,10 +814,12 @@ it.each([
   { name: "other symbols keep their stored paths", grouped: false, siblings: 2, adjacentRenames: false, change: "rename-edge", last: 1000 },
   { name: "a distant displayed row also renames", grouped: false, siblings: 2, adjacentRenames: false, change: "rename-distant", last: 1000 },
   { name: "an off-page copy also renames", grouped: false, siblings: 2, adjacentRenames: false, change: "rename-off-page", last: 1000 },
+  { name: "an off-page copy in displayed order at another path also moves", grouped: false, siblings: 2, adjacentRenames: false, change: "rename-ordered-copy", last: 1000 },
   { name: "all immediate neighbors are renamed", grouped: true, siblings: 2, adjacentRenames: true, change: "rename", last: 1000 },
   { name: "a renamed copy precedes the surviving group", grouped: true, siblings: 2, adjacentRenames: false, change: "insert", last: 1001 },
   { name: "a copy replaces the edge and its siblings stay put", grouped: true, siblings: 2, adjacentRenames: false, change: "replace", last: 1001 },
   { name: "new rows interrupt other symbols", grouped: false, siblings: 2, adjacentRenames: false, change: "replace", last: 1001 },
+  { name: "new rows follow a neighbor that was renamed earlier", grouped: false, siblings: 2, adjacentRenames: false, change: "replace-after-rename", last: 1001 },
 ])("Previous keeps the right boundary when $name between reads", async ({ grouped, siblings, adjacentRenames, change, last }) => {
   const list = range(0, 250).map(indexed)
   const edge = list[200]
@@ -833,11 +835,11 @@ it.each([
       const renamed = list.slice(first, end).map((row) => ({ ...row, path: "src/renamed.py" }))
       if (change === "insert") list.splice(first, 0, ...renamed, indexed(1001))
       else if (change === "rename-edge") list[first] = renamed[0]
-      else if (change === "rename-distant" || change === "rename-off-page") {
+      else if (change === "rename-distant" || change === "rename-off-page" || change === "rename-ordered-copy") {
         list[first] = renamed[0]
         const other = change === "rename-distant" ? 210 : list.length - 1
         list[other] = { ...list[other], path: "src/other-rename.py" }
-      } else if (change === "replace") {
+      } else if (change === "replace" || change === "replace-after-rename") {
         list[first] = renamed[0]
         list[end] = indexed(1001)
       } else list.splice(first, renamed.length, ...renamed)
@@ -857,6 +859,9 @@ it.each([
   const adjacent = indexed(1000)
   list.splice(140, 0, ...copies, adjacentRenames ? { ...edge, objects: adjacent.objects } : adjacent)
   if (change === "rename-off-page") list.push(list[list.length - 1])
+  // The displayed record is gone, and a copy of it in the edge's file follows the page.
+  if (change === "rename-ordered-copy") list.push({ ...list.pop()!, path: edge.path })
+  if (change === "replace-after-rename") list[192] = { ...list[192], path: "src/renamed-earlier.py" }
   anchors.mockClear()
   renameOnFollowUp = true
   await turn("Previous")
