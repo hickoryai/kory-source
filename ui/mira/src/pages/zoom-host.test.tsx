@@ -219,6 +219,28 @@ describe("a slot under a place", () => {
   })
 })
 
+describe("a hidden view with a slot", () => {
+  it("keeps the slot's room", () => {
+    let height = 80
+    let measure = () => {}
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(() => height)
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(changed: () => void) {
+        measure = changed
+      }
+      observe() {}
+      disconnect() {}
+    })
+    const { container } = mount({ slot: { place: "shelve", content: "Card" } })
+    const stage = () => container.querySelector("canvas")!.style.height
+    const shown = stage()
+    height = 0
+    act(() => measure())
+    expect(stage()).toBe(shown)
+    vi.unstubAllGlobals()
+  })
+})
+
 describe("the legend", () => {
   it("explains every mark the engine draws for a node set", () => {
     const graph = library()

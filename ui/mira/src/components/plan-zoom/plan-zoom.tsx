@@ -113,7 +113,10 @@ export function PlanZoom({ graph: read, label, renderItem, beyond, onOlder, star
   useEffect(() => controller.current?.mark(mark ?? ""), [mark])
   useLayoutEffect(() => {
     if (!slotBox) return
-    const measure = () => setSlotHeight(slotBox.offsetHeight)
+    // A hidden slot has no size: its room stays, so the view keeps its height.
+    const measure = () => {
+      if (slotBox.offsetHeight || slotBox.offsetWidth) setSlotHeight(slotBox.offsetHeight)
+    }
     measure()
     const sized = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : null
     sized?.observe(slotBox)
