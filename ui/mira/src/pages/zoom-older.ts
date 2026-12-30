@@ -3,7 +3,7 @@ import { useCallback, useMemo, useState } from "react"
 import { planGraphApi, type PlanGraph } from "@/lib/api/plan-graph"
 import { useAsync } from "@/lib/hooks"
 
-import { olderRows, type Older } from "./zoom-older-rows"
+import { lateRows, olderRows, type Older } from "./zoom-older-rows"
 
 const NONE: ReadonlySet<string> = new Set()
 
@@ -33,7 +33,7 @@ export function useOlder(data: PlanGraph | null) {
   /** `data` with the opened rows, for an older ticket's own page. */
   const all = useMemo(() => {
     if (!data || !older.full) return data
-    return { ...data, tickets: [...data.tickets, ...olderRows(data, older)] }
+    return { ...data, tickets: [...data.tickets, ...olderRows(data, older), ...lateRows(data, older)] }
   }, [data, older])
   return { older, all, open, error: wanted ? full.error : null }
 }

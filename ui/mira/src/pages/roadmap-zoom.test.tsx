@@ -212,6 +212,21 @@ describe("older work in the zoom graphs", () => {
     expect(opened.nodes.get("m:lib/queue")!.leftOut).toBe(0)
   })
 
+  it("counts no epic whose tickets are pooled with the smaller ones", () => {
+    const [chosen] = DATA.roadmaps
+    const keys = Array.from({ length: 30 }, (_, n) => `LB-${40 + n}`)
+    const data: PlanGraph = {
+      ...DATA,
+      tickets: keys.map((k) => ticket(`${k}-child`, { items: ["lib/cards"], parent: k })),
+      epics: keys.map((k) => ({ ...done(k, { items: ["lib/cards"] }), left_out: 0 })),
+      roadmaps: [{ ...chosen!, initiatives: [{ key: "a", name: "Lending", left_out: 0 }], items: [item("cards", "a")] }],
+      left_out: { total: 0, no_epic: 0, no_job: 0, no_item: 0 },
+    }
+    const { graph } = build({}, data)
+    expect(graph.nodes.has("g:m:lib/cards|+")).toBe(true)
+    expect(["m:lib/cards", "i:a", "r"].map((id) => graph.nodes.get(id)!.leftOut)).toEqual([0, 0, 0])
+  })
+
   it("moves the older-work control with a ticket that changed item between the reads", () => {
     const [chosen] = DATA.roadmaps
     const data: PlanGraph = {
@@ -246,7 +261,10 @@ describe("older work in the zoom graphs", () => {
     expect(counts("m:lib/one")).toEqual([0, 1, 1, 1])
     expect(counts("m:lib/two")).toEqual([0, 0, 0, 0])
     const reopened = { ...full, tickets: [ticket("LB-30", { items: ["lib/two"] })] }
-    expect(build({ older: { full: reopened, opened: new Set(["m:lib/one"]) } }, data).graph.nodes.get("r")!.leftOut).toBe(0)
+    const { graph } = build({ older: { full: reopened, opened: new Set(["m:lib/one"]) } }, data)
+    const two = graph.nodes.get("m:lib/two")!
+    expect([two.items, two.leftOut, two.quiet]).toEqual([["LB-30"], 0, false])
+    expect(graph.nodes.get("r")!.leftOut).toBe(0)
   })
 
   it("takes today and the window start from the viewer's calendar near midnight", () => {
