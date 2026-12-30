@@ -523,7 +523,7 @@ def test_a_parent_says_how_many_initiatives_share_its_word():
             initiative("two", parent="top", order=2),
         ],
     )
-    assert made.track("top").as_dict() == {"word": "On track", "fact": "1 of 2 initiatives"}
+    assert made.track("top").as_dict() == {"word": "On track", "fact": "1 of 2 sub initiatives"}
 
 
 def test_facts_dated_after_today_are_ignored():

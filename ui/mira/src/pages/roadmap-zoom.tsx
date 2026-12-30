@@ -1,13 +1,13 @@
 import { useMemo, useState } from "react"
 
 import { PlanZoom } from "@/components/plan-zoom/plan-zoom"
-import { many } from "@/components/plan-zoom/model"
 import { TimeWindow, usePlanWindow } from "@/components/plan-zoom/time-window"
 import { Skeleton } from "@/components/ui/skeleton"
 import { usePlanGraph } from "@/lib/api/plan-graph"
 import { roadmapApi } from "@/lib/api/roadmap"
 import { localDay } from "@/lib/date-window"
 import { useAsync } from "@/lib/hooks"
+import { countLevels } from "@/lib/roadmap-names"
 
 import { ReadError, TicketPage } from "./processes-zoom"
 import { fmt } from "./roadmap-model"
@@ -74,7 +74,7 @@ export function RoadmapZoomView({ roadmap }: { roadmap: string }) {
       {folded.length > 0 && (
         <div className="rounded-[6px] border bg-card px-2.5 py-2 text-[13px] text-muted-foreground">
           <button type="button" className="w-full text-left font-medium" aria-expanded={unfolded} onClick={() => setUnfolded(!unfolded)}>
-            {unfolded ? "▾" : "▸"} Finished earlier · {many(folded.length, "initiative")}
+            {unfolded ? "▾" : "▸"} Finished earlier · {countLevels(folded)}
           </button>
           {unfolded && <p className="mt-1 break-words">Shown above, muted: {folded.map((i) => i.name).join(", ")}.</p>}
         </div>

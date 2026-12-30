@@ -297,6 +297,18 @@ def _target(word: str, fact: str) -> Verdict:
     return Verdict(word, fact, TARGET_RANK[word])
 
 
+# What people read for the two levels of a roadmap's tree. Working names, so they are
+# written here only. Keys, tables and the file format keep "initiative". The UI's copy
+# is in ``ui/mira/src/lib/roadmap-names.ts``.
+TOP = "initiative"
+SUB = "sub initiative"
+
+
+def level_title(parent: str | None) -> str:
+    """The heading for one entry: a sub initiative has an initiative above it."""
+    return (SUB if parent else TOP).capitalize()
+
+
 def plural(n: int, word: str) -> str:
     return f"{n} {word}{'' if n == 1 else 's'}"
 
@@ -755,7 +767,7 @@ class Roadmap:
 
         found = sorted([*below, *own], key=lambda p: (-p[1].rank, first_due(p[0])))
         key, worst = found[0]
-        total = plural(len(below), "initiative")
+        total = plural(len(below), SUB)
         if track and worst.rank < 2:
             count = sum(1 for _, v in below if v.rank)
             if not worst.rank or not count:
@@ -916,9 +928,9 @@ class Roadmap:
         n = sum(1 for i in leaves if not i.owner) + sum(
             1 for i in parents if i.parent and not i.owner
         )
-        add("Owners", n, f"Assign an owner to {plural(n, 'initiative')}")
+        add("Owners", n, f"Assign an owner to {plural(n, SUB)}")
         n = sum(1 for i in parents if not i.parent and not i.owner)
-        add("Owners", n, f"Name a sponsor for {plural(n, 'company initiative')}")
+        add("Owners", n, f"Name a sponsor for {plural(n, TOP)}")
         n = sum(1 for i in leaves if i.measure is None)
         add("Measures", n, f"Define a measure for {plural(n, 'goal')}")
         n = sum(1 for o in deliverables if o.brief.status in ("", "sent_back"))
@@ -1003,7 +1015,7 @@ class Roadmap:
         for ini in self.initiatives.values():
             if ini.owner:
                 continue
-            detail = "nobody is accountable" if ini.parent else "company initiative, no sponsor"
+            detail = "nobody is accountable" if ini.parent else f"{TOP}, no sponsor"
             rows.append(
                 self._row(
                     "No owner",

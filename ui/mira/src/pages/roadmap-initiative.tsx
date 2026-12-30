@@ -13,6 +13,7 @@ import {
 } from "@/lib/api/roadmap"
 import { registryApi } from "@/lib/api/registry"
 import { useAsync } from "@/lib/hooks"
+import { levelName, SUB, TOP } from "@/lib/roadmap-names"
 
 import {
   ago,
@@ -88,7 +89,7 @@ export function InitiativesView({
           <Table groups={list.groups} history={history} sort={sort} onSort={onSort} />
         ) : (
           <p className="quiet" style={{ padding: "14px 16px" }}>
-            No initiative matches this filter.
+            No {SUB} matches this filter.
           </p>
         )}
         {started && <Legend expected />}
@@ -424,7 +425,7 @@ function Page({ roadmap, page, onBack }: { roadmap: string; page: InitiativePage
           ) : (
             <p className="quiet">
               {parent
-                ? "A company initiative has no measure of its own. Its initiatives do."
+                ? `An ${TOP} has no measure of its own. Its ${SUB}s do.`
                 : "No measure. Nothing proves this goal yet, so the target verdict stays empty and nothing here can read Met."}
             </p>
           )}
@@ -503,19 +504,19 @@ function Page({ roadmap, page, onBack }: { roadmap: string; page: InitiativePage
           {deliverables.map((d) => (
             <ItemLine key={d.key} item={d} />
           ))}
-          {!deliverables.length && <p className="quiet">No deliverable is linked to this initiative.</p>}
+          {!deliverables.length && <p className="quiet">No deliverable is linked to this {levelName(ini.company)}.</p>}
         </Card>
-        <Card title="Needs and unblocks" note="other initiatives">
+        <Card title="Needs and unblocks" note={`other ${SUB}s`}>
           <h4 style={{ marginTop: 2 }}>Needs</h4>
           {needs.map((e) => (
             <ItemLine key={e.key} item={e} />
           ))}
-          {!needs.length && <p className="quiet">Nothing from another initiative.</p>}
+          {!needs.length && <p className="quiet">Nothing from another {SUB}.</p>}
           <h4>Unblocks</h4>
           {feeds.map((e) => (
             <ItemLine key={e.key} item={e} />
           ))}
-          {!feeds.length && <p className="quiet">Nothing in another initiative.</p>}
+          {!feeds.length && <p className="quiet">Nothing in another {SUB}.</p>}
         </Card>
         <Card title="History" note={weeks.length ? `last ${plural(weeks.length, "week")}` : "no snapshot yet"}>
           {weeks.map((w) => {

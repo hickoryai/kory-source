@@ -1875,7 +1875,7 @@ def check_context_tickets(tickets: list[str]) -> None:
 def decision_contexts(view: View, tickets: list[str], access: AccessContext) -> dict[str, dict]:
     """What a decision asked on each of ``tickets`` is part of, and what waits on that work.
 
-    ``steps`` runs from the company initiative down to the item that counts the
+    ``steps`` runs from the initiative down to the item that counts the
     ticket. ``sets_free`` names the unshipped items that need it, the soonest
     first, and ``more`` counts those behind them. Nothing is guessed: a ticket
     that no item counts, or that the reader may not see, has no steps.
@@ -1948,8 +1948,14 @@ def _decision_context(
     steps = []
     if initiative.parent:
         company = rm.initiatives[initiative.parent]
-        steps.append({"layer": "Company Initiative", "key": company.key, "title": company.name})
-    steps.append({"layer": "Initiative", "key": initiative.key, "title": initiative.name})
+        steps.append({"layer": rs.level_title(""), "key": company.key, "title": company.name})
+    steps.append(
+        {
+            "layer": rs.level_title(initiative.parent),
+            "key": initiative.key,
+            "title": initiative.name,
+        }
+    )
     milestone = next((m for m in rm.milestones if m.key == item.milestone), None)
     if milestone:
         steps.append({"layer": "Milestone", "key": milestone.key, "title": milestone.name})

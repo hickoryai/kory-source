@@ -3,6 +3,7 @@
 import type { ReactNode } from "react"
 
 import type { Group, Initiative, Item, Person, Verdict } from "@/lib/api/roadmap"
+import { SUB, SUB_TITLE } from "@/lib/roadmap-names"
 
 import {
   dated,
@@ -366,7 +367,7 @@ function GroupRow({ group }: { group: Group }) {
     <Pick value={`grp:${group.key}`} className="rw gr">
       <span className="nm">
         <b>{group.name}</b>
-        <small>{plural(group.initiatives.length, "initiative")}</small>
+        <small>{plural(group.initiatives.length, SUB)}</small>
       </span>
       <VerdictCell verdict={group.track} />
       <VerdictCell verdict={group.target} />
@@ -382,7 +383,7 @@ function GroupRow({ group }: { group: Group }) {
 
 export type SortName = "plan" | "track" | "target" | "next" | "owner"
 
-/** The initiative table, the same row everywhere: grouped by company initiative, or sorted flat. */
+/** The initiative table, the same row everywhere: grouped by initiative, or sorted flat. */
 export function Table({
   groups,
   history,
@@ -416,7 +417,7 @@ export function Table({
   return (
     <div className={started ? "" : "pre"}>
       <div className="rw hd">
-        {head("plan", "Initiative and goal")}
+        {head("plan", `${SUB_TITLE} and goal`)}
         {head("track", "Track")}
         {head("target", "Target")}
         {head("next", started ? "Checkpoints" : "First checkpoint")}
@@ -427,7 +428,7 @@ export function Table({
       {by
         ? [...flat].sort(by).map((row) => <Row key={row.key} row={row} history={history} />)
         : groups.map((group) => {
-            // A company initiative with nothing below it is its own row.
+            // An initiative with nothing below it is its own row.
             const own = group.initiatives.length === 1 && group.initiatives[0].key === group.key
             return (
               <div key={group.key}>

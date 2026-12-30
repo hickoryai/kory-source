@@ -6,16 +6,20 @@ view, count, verdict and list.
 
 ## Words
 
+Initiative and sub initiative are working names on screen and in the tool text. Keys,
+routes, tables and the file format call both levels `initiative`, and so does the rest of
+this page where it means either level.
+
 | Word | Meaning |
 |---|---|
-| Company initiative | The top level of the tree. Its owner is called the sponsor. |
-| Initiative | Work below a company initiative: an owner, a goal and perhaps a measure. |
-| Checkpoint | A step with a date, inside an initiative. |
+| Initiative | The top level of the tree. Its owner is called the sponsor. |
+| Sub initiative | Work below an initiative: an owner, a goal and perhaps a measure. |
+| Checkpoint | A step with a date, inside a sub initiative, or an initiative that has none. |
 | Deliverable | Something that must work before a milestone is met. |
 | Milestone | A dated point for a whole process, sometimes with a decision. |
 | Leader | The one person per roadmap who approves new systems. |
 | Item | A checkpoint or a deliverable, in the API and the tables. |
-| Owner side | An item's owner (or, when the item has none, its initiative's owner), then the sponsor of its company initiative, then the roadmap's leader. |
+| Owner side | An item's owner (or, when the item has none, the owner of the entry that holds it), then the sponsor of its initiative, then the roadmap's leader. |
 
 ## States
 
@@ -68,7 +72,7 @@ The load file can also carry a written conflict.
 The Roadmap page has one tab per loaded roadmap. It shows real time only.
 
 - **Overview:** Today (everyone or one person), four answers, the timeline, the
-  initiatives grouped by company initiative, and the fleets.
+  sub initiatives grouped by initiative, and the fleets.
 - **Initiatives:** filters, sorting, a side panel and one page per initiative.
 - **Milestones:** each milestone's journey, deliverables, decision and what it
   needs.
@@ -78,7 +82,7 @@ The Roadmap page has one tab per loaded roadmap. It shows real time only.
   opens a panel with everything dated on it.
 - **Graph:** deliverables in columns by milestone, the needs between them and the
   path that decides a date.
-- **Team and fleets:** each person's initiatives, boxes, live sessions and what
+- **Team and fleets:** each person's sub initiatives, boxes, live sessions and what
   shipped this week, the items with no owner, and a section per person. A session
   names an item only through its ticket; otherwise it reads `No agent work
   linked`.
@@ -127,7 +131,7 @@ no write routes for them. Proof and measured values are sent in: see
 | `review_new_system` | Approves a proposed new system or screen location, or names an existing one. |
 | `record_user_test` | Records pass or fail for a shipped item. |
 | `record_milestone_decision` | Records the answer to a milestone's question. |
-| `set_roadmap_measure` | Sets an initiative's measure and target, not its values. |
+| `set_roadmap_measure` | Sets the measure and target of a sub initiative, or of an initiative that has none. |
 
 ### Who may change what
 
@@ -143,8 +147,8 @@ and neither does being a dashboard admin.
 
 | Change | Who |
 |---|---|
-| Owner of an item or of an initiative | The leader, or the sponsor of its company initiative. |
-| Sponsor of a company initiative | The leader. |
+| Owner of an item or of an initiative | The leader, or the sponsor of its initiative. |
+| Sponsor of an initiative | The leader. |
 | Item date | Owner side. A reason is required. |
 | Milestone date | The leader. A reason is required. |
 | Packet parts 1 to 5, not yet approved | Any person of the roadmap. |
@@ -289,7 +293,7 @@ sessions are those the Agents page shows.
 | `/{key}/decisions/{ticket}/context` | The layers above a decision's ticket, and what waits on that work. Empty when no item counts the ticket. |
 | `/{key}/decision-contexts?ticket=&ticket=` | The same for up to 100 tickets in one read, keyed by ticket. More are refused with status 400. |
 | `/{key}/graph?milestone=` | Deliverables, needs, critical path. |
-| `/{key}/team` | People, their initiatives, workstations and sessions. |
+| `/{key}/team` | People, their sub initiatives, workstations and sessions. |
 | `/{key}/people/{person}` | One person's section. |
 
 ## Snapshots

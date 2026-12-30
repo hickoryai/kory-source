@@ -9,6 +9,8 @@ import { planGraphApi, type PlanGraph, type PlanTicket } from "@/lib/api/plan-gr
 import { roadmapApi } from "@/lib/api/roadmap"
 
 import { processesGraph } from "./processes-model"
+import { countLevels } from "@/lib/roadmap-names"
+
 import { RoadmapZoomView } from "./roadmap-zoom"
 import { roadmapGraph, type RoadmapMilestone } from "./roadmap-zoom-model"
 import { useOlder } from "./zoom-older"
@@ -253,7 +255,7 @@ describe("the Idle signal", () => {
 })
 
 describe("the roadmap zoom graph", () => {
-  it("goes company initiative, initiative, item, epic, with the server's words", () => {
+  it("goes initiative, sub initiative, item, epic, with the server's words", () => {
     const { graph } = build()
     expect(graph.nodes.get("r")!.children).toEqual(["i:lending", "u"])
     expect(graph.nodes.get("i:lending")!.children).toEqual(["i:desk"])
@@ -263,6 +265,12 @@ describe("the roadmap zoom graph", () => {
     expect(graph.nodes.get("i:lending")!.status!.word).toBe("Behind")
     expect(graph.nodes.get("u")!.items).toEqual(["LB-2"])
     expect(graph.nodes.get("u")!.title).toBe("Not on the Roadmap")
+    expect(graph.levels.map((l) => l.label).slice(1, 3)).toEqual(["Initiative", "Sub initiative"])
+  })
+
+  it("counts each level by its own name in a list that holds both", () => {
+    expect(countLevels([{}, { parent: "a" }, { parent: "a" }])).toBe("1 initiative, 2 sub initiatives")
+    expect(countLevels([{ parent: "a" }])).toBe("1 sub initiative")
   })
 
   it("mutes a group with no work in the window and counts what the read left out", () => {

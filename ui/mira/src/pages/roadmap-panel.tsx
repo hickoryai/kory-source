@@ -13,6 +13,7 @@ import {
 } from "@/lib/api/roadmap"
 import { useAsync } from "@/lib/hooks"
 import { roadmapViewsApi } from "@/lib/api/roadmap-views"
+import { levelName, SUB, SUB_TITLE, TOP } from "@/lib/roadmap-names"
 
 import { Actions } from "./roadmap-actions"
 import { DayContent } from "./roadmap-calendar"
@@ -139,7 +140,7 @@ function ItemBody({ roadmap, packet, onClose }: { roadmap: string; packet: Packe
       <Fact name="Owner" onClick={owner ? () => pick(`who:${owner.id}`) : undefined}>
         {owner ? owner.name : missing("No owner")}
       </Fact>
-      <Fact name="Initiative" onClick={() => open(item.initiative.key)}>
+      <Fact name={SUB_TITLE} onClick={() => open(item.initiative.key)}>
         {item.initiative.name}
       </Fact>
       {item.kind === "deliverable" && (
@@ -255,7 +256,7 @@ function InitiativePanel({ roadmap, id, stamp, onClose }: { roadmap: string; id:
         <VerdictCell verdict={ini.target} />
       </div>
       <button type="button" className="btn" style={{ width: "100%", marginTop: 12 }} onClick={() => open(ini.key)}>
-        Open initiative
+        Open {levelName(company)}
       </button>
       <h4>Facts</h4>
       <Fact name="Owner" onClick={owner ? () => pick(`who:${owner.id}`) : undefined}>
@@ -278,7 +279,7 @@ function InitiativePanel({ roadmap, id, stamp, onClose }: { roadmap: string; id:
       <Actions
         subject={{
           name: ini.name,
-          kind: company ? `initiative of ${company.name}` : "company initiative",
+          kind: company ? `${SUB} of ${company.name}` : TOP,
           reference: `roadmap "${roadmap}", initiative "${ini.key}"`,
           role: company ? "Owner" : "Sponsor",
           owner: owner?.name ?? "",
@@ -333,17 +334,17 @@ function GroupPanel({ roadmap, group, onClose }: { roadmap: string; group: Group
       <Actions
         subject={{
           name: group.name,
-          kind: "company initiative",
+          kind: TOP,
           reference: `roadmap "${roadmap}", initiative "${group.key}"`,
           role: "Sponsor",
           owner: group.owner?.name ?? "",
           asOf: fmt(asOf, asOf),
-          facts: [`${plural(group.initiatives.length, "initiative")}.`, `${group.track.word}: ${group.track.fact}.`],
+          facts: [`${plural(group.initiatives.length, SUB)}.`, `${group.track.word}: ${group.track.fact}.`],
           types: group.owner ? [] : ["No owner"],
         }}
       />
       <h4>
-        Initiatives <span>{group.initiatives.length}</span>
+        {SUB_TITLE}s <span>{group.initiatives.length}</span>
       </h4>
       {group.initiatives.map((i: Initiative) => (
         <Pick key={i.key} value={`ini:${i.key}`} className="dr hi">

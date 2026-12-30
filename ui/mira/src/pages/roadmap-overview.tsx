@@ -13,6 +13,7 @@ import {
   type Today,
 } from "@/lib/api/roadmap"
 import { useAsync } from "@/lib/hooks"
+import { SUB, TOP } from "@/lib/roadmap-names"
 
 import {
   dayNumber,
@@ -408,8 +409,8 @@ function Answers({ over, person }: { over: Overview; person: string }) {
         <Answer label="Plan starts" big={`In ${plural(launch.days, "day")}`} small={`${weekday(launch.starts_on)}, ${fmt(launch.starts_on, asOf)}`} onClick={() => view("cal")} />
         <Answer
           label="Owners to assign"
-          big={plural(launch.initiatives_unowned, "initiative")}
-          small={`${launch.companies_unsponsored} of ${launch.companies} company initiatives need a sponsor`}
+          big={plural(launch.initiatives_unowned, SUB)}
+          small={`${launch.companies_unsponsored} of ${launch.companies} ${TOP}s need a sponsor`}
           onClick={() => view("init")}
         />
         <Answer
@@ -688,16 +689,16 @@ export function OverviewView({
       <Timeline over={over} />
       <div className="card tb">
         <div className="h">
-          <b>{who ? `${who}'s initiatives` : `${spelled(over.groups.length)} company initiative${over.groups.length === 1 ? "" : "s"}`}</b>
+          <b>{who ? `${who}'s ${SUB}s` : `${spelled(over.groups.length)} ${TOP}${over.groups.length === 1 ? "" : "s"}`}</b>
           <span>
-            {plural(count, "initiative")}, {plural(steps, "checkpoint")}
+            {plural(count, SUB)}, {plural(steps, "checkpoint")}
           </span>
         </div>
         {count ? (
           <Table groups={over.groups} history={over.changes.available} />
         ) : (
           <p className="quiet" style={{ padding: "14px 16px" }}>
-            {who ? `${who} owns no initiative.` : "No initiative is loaded."}
+            {who ? `${who} owns no ${SUB}.` : "No initiative is loaded."}
           </p>
         )}
         {over.started && count > 0 && <Legend expected />}

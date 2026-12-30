@@ -1,7 +1,8 @@
-/** The planning graph as the Roadmap zooms it: company initiative, initiative, item, epic, ticket. */
+/** The planning graph as the Roadmap zooms it: initiative, sub initiative, item, epic, ticket. */
 import type { ZoomFlag, ZoomGraph, ZoomStatus } from "@/components/plan-zoom/types"
 import { rowId, type PlanEpic, type PlanGraph, type PlanRoadmap } from "@/lib/api/plan-graph"
 import { localDay } from "@/lib/date-window"
+import { SUB_TITLE, TOP_TITLE } from "@/lib/roadmap-names"
 
 import { fmt } from "./roadmap-model"
 import { jobNodeId, MOST_EPICS, planParts } from "./processes-model"
@@ -14,8 +15,8 @@ const itemNodeId = (ref: string) => `m:${ref}`
 
 const LEVELS = [
   { key: "view", label: "View" },
-  { key: "company", label: "Company Initiative" },
-  { key: "initiative", label: "Initiative" },
+  { key: "company", label: TOP_TITLE },
+  { key: "initiative", label: SUB_TITLE },
   { key: "item", label: "Item" },
   { key: "group", label: "Group" },
   { key: "epic", label: "Epic" },
@@ -74,7 +75,7 @@ export interface RoadmapZoom {
   /** The rows the graph was built from, the older ones too, for a ticket's own page. */
   detail: PlanGraph
   /** Initiatives whose items all finished before the window. */
-  folded: { key: string; name: string }[]
+  folded: { key: string; name: string; parent?: string }[]
 }
 
 export interface RoadmapZoomOptions {
@@ -378,5 +379,5 @@ export function roadmapGraph(read: PlanGraph, { roadmap, milestones, older, unfo
     ...(shown.some((f) => f.tone === "idle") ? IDLE_LEGEND : []),
     ...(shown.includes(UNLINKED) ? [UNLINKED] : []),
   ]
-  return { graph: { root: ROOT, nodes, items, levels: LEVELS, asOf: data.as_of, flags }, detail, folded: folded.map((i) => ({ key: i.key, name: i.name })) }
+  return { graph: { root: ROOT, nodes, items, levels: LEVELS, asOf: data.as_of, flags }, detail, folded: folded.map((i) => ({ key: i.key, name: i.name, parent: i.parent })) }
 }
