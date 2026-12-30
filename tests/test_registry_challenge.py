@@ -522,7 +522,7 @@ def test_challenge_creation_uses_current_rows_even_with_a_snapshot(reg, client, 
         monkeypatch.setattr(challenges, "_usable", make_personal_after_snapshot)
         monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
         args = {"title": CHANGE, "body": CHANGE, "repo": REPO, "session": "now", "branch": "b2"}
-        args["anchors"] = [{"path": AREA}]
+        args |= {"scope": "repo", "anchors": [{"path": AREA}]}
         refused = call(client, SAM, "put_decision", args, ok=False)
         assert changed and "changed meanwhile" in refused
         assert RULES["outage"] not in refused
