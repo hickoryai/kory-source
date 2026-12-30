@@ -68,6 +68,9 @@ Show the full PR URL as soon as it exists, and in every status update after that
 
 ## 4. Loop on the draft until the Kory gate holds
 
+For section 5, the draft is clean when the Kory gate holds on its exact head and
+no finding needs a fix. Reportable Warnings can stay open.
+
 Each round:
 
 1. **Read the gate of this head**, with the review body and all inline findings. "No
@@ -75,14 +78,14 @@ Each round:
 2. **Sort the findings.** A Blocker blocks. Warnings get one fix cycle for the whole PR,
    not one for each round ("One Warning cycle" in the
    [gate reference](../ship-pr/references/kory-source-gate.md)). After it, report a Warning
-   and do not push for it. When such Warnings are the only findings left, skip steps
-   4 and 5. Go to section 5 once the gate is clean. Until then, do step 6 with the
-   verdict's `ack=`. Fix nits and clear bugs. When a finding that does not block names a
-   design detail that no decision covers, take the safest reading, write it as an
-   assumption in the PR body and
-   go on. A Blocker for a change that departs from a decision, or for a major change nobody
-   asked for, stays until you change the code so that the conflict is gone, or cite a
-   person's live decision on it. Any other decision note is information: do not hold the
+   and do not push for it. When only reportable Warnings remain, skip steps 4 and 5.
+   Go to section 5 when the Kory gate holds on this exact head. If the gate is still
+   pending, do step 6. Pass the verdict's `ack=` only if the waiter supplied it.
+   Fix nits and clear bugs. When a finding that does not block names a design detail
+   that no decision covers, take the safest reading, write it as an assumption in the
+   PR body and go on. A Blocker for a change that departs from a decision, or for a major
+   change nobody asked for, stays until you change the code so that the conflict is gone,
+   or cite a person's live decision on it. Any other decision note is information: do not hold the
    PR or ask the user for it. A `HUMAN ATTENTION:` finding never
    blocks: apply the owner's recorded rules, fix what you can, and list the
    rest in the report. A failed required check is a finding of the same round.
@@ -90,7 +93,7 @@ Each round:
    causes no wait and no push. Fix a real opinion Blocker and answer the others in one
    line each ("Opinion-only rounds" in the
    [gate reference](../ship-pr/references/kory-source-gate.md)). Without a real Blocker,
-   post the lines and skip steps 4 and 5. Go to section 5 once the gate is clean. Until
+   post the lines and skip steps 4 and 5. Go to section 5 once the gate holds. Until
    then, step 6 waits for the gate only.
 3. **When a finding and the code disagree, read the code** on the pushed branch, and the
    path the caller really reaches:
@@ -157,6 +160,7 @@ When the PR is ready, required CI is green and the gate holds on the head:
 ## Do not
 
 - Push before the author pass is recorded for that sha.
-- Mark ready before the draft is clean, or finish on a review of an older head.
+- Mark ready or finish before the Kory gate holds on this exact head and all findings
+  that need a fix are resolved.
 - Call a finding stale unless an earlier round read it.
 - Finalize someone else's PR without being asked.
