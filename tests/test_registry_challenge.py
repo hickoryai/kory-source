@@ -913,24 +913,41 @@ def test_a_stalled_look_for_an_equal_save_frees_its_thread(reg, client, rules, m
     free.wait()
 
 
-def test_a_save_whose_digest_fails_is_not_held(reg, client, rules):
-    """JSON can carry half a surrogate pair, which UTF-8 cannot. No column stores ``status``."""
-    args = {"title": CHANGE, "body": CHANGE, "repo": REPO, "session": "now", "branch": "b2"}
-    args |= {"scope": "repo", "anchors": [{"path": AREA}], "status": "\ud800"}
-    params = {"name": "put_decision", "arguments": args}
-    # The test client's own ``json`` refuses it too, so the escape is sent as an agent may.
-    sent = client.post(
-        "/mcp",
-        content=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}),
-        headers={
-            "Authorization": f"Bearer {dw._token(SAM, sub=f'session-of-{SAM}')}",
-            "Content-Type": "application/json",
-        },
-    )
-    result = sent.json()["result"]
-    assert not result.get("isError"), result
-    assert saved_at_once(json.loads(result["content"][0]["text"]))
+def test_a_save_whose_digest_fails_is_not_held(reg, client, rules, monkeypatch):
+    def broken(_):
+        raise RuntimeError("no digest")
+
+    monkeypatch.setattr(challenges, "_digest", broken)
+    assert saved_at_once(save(client))
     assert CHANGE in titles(reg) and held(reg) == 0
+
+
+def test_text_that_utf8_cannot_hold_does_not_skip_the_question(reg, client, rules):
+    """JSON can carry half a surrogate pair. No column stores ``status``."""
+
+    def sent(status: str) -> dict:
+        args = {"title": CHANGE, "body": CHANGE, "repo": REPO, "session": "now", "branch": "b2"}
+        args |= {"scope": "repo", "anchors": [{"path": AREA}], "status": status}
+        params = {"name": "put_decision", "arguments": args}
+        asked = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+        # The test client's own ``json`` refuses it, so the escape is sent as an agent may.
+        reply = client.post(
+            "/mcp",
+            content=json.dumps(asked),
+            headers={
+                "Authorization": f"Bearer {dw._token(SAM, sub=f'session-of-{SAM}')}",
+                "Content-Type": "application/json",
+            },
+        )
+        result = reply.json()["result"]
+        assert not result.get("isError"), result
+        return json.loads(result["content"][0]["text"])
+
+    asked = sent("\ud800")
+    assert asked["challenge"] == "compare" and CHANGE not in titles(reg)
+    assert sent("\ud800")["id"] == asked["id"] != sent("\udfff")["id"]
+    assert judge(client, asked, {})["saved"] is True
+    assert copies(reg) == 1
 
 
 @pytest.mark.parametrize("asked", ["before", "during the lookup"])

@@ -14,8 +14,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   equal confirmation commits during the second save's lookup, the second call can return
   that decision. See `docs/decision-challenges.md` for the timing limit.
 - **A failed look for an equal save no longer affects other saves.** Text that UTF-8 cannot
-  hold in a field that is not stored no longer refuses the save, and the database now ends
-  a stalled look, so later saves can still be matched.
+  hold in a field that is not stored no longer refuses the save, which is still asked about
+  in another author's area. The database now ends a stalled look, so later saves can still
+  be matched.
 - **Processes zoom view with no map.** The time window control stays on screen, so keyboard
   focus moves to it when Retry succeeds, and a failed window change offers Retry there too.
 

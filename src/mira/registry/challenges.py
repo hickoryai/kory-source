@@ -429,7 +429,7 @@ async def _held_in_time(
         seconds = min(LOOKUP_SECONDS / 4, limit.remaining())
         until = time.monotonic() + seconds
         try:
-            digest = canonical_sha256(same)  # fails on text that UTF-8 cannot hold
+            digest = _digest(same)
             # Read committed state on its own executor before queueing the area lookup.
             first_read = loop.run_in_executor(
                 _first_look, copy_context().run, _stored_before, reg, digest, until
@@ -480,7 +480,7 @@ def _hold(
         asked = ask(reader)
         if asked is None:
             return _twin_reply(reader, digest, before, access)
-        digest = digest or canonical_sha256(asked.same)
+        digest = digest or _digest(asked.same)
         key, scope = asked.key, asked.obj["scope"]
         waiting = _row(reader, "digest = ?", digest)
         _check_waiting_account(waiting, caller.account)
@@ -590,6 +590,17 @@ def _stored_before(reg: Registry, digest: str, until: float) -> str:
     """
     with reg.work_reader(deadline=until) as reader:
         return _saved_as(reader, digest)
+
+
+def _digest(same: dict) -> str:
+    """Equal for equal changes, also with half a surrogate pair, which UTF-8 cannot hold.
+
+    Such text in a field that is not stored must not let a save skip its question.
+    """
+    try:
+        return canonical_sha256(same)
+    except UnicodeEncodeError:
+        return canonical_sha256(json.dumps(same, sort_keys=True))  # escapes it
 
 
 def _saved_key(digest: str, after: str | None = None) -> str:
