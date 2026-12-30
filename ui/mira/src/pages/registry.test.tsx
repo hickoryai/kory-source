@@ -812,6 +812,8 @@ it.each([
   { name: "an anchor group is renamed", grouped: true, siblings: 1, adjacentRenames: false, change: "rename", last: 1000 },
   { name: "different symbols in a file are renamed", grouped: false, siblings: 1, adjacentRenames: false, change: "rename", last: 1000 },
   { name: "other symbols keep their stored paths", grouped: false, siblings: 2, adjacentRenames: false, change: "rename-edge", last: 1000 },
+  { name: "a distant displayed row also renames", grouped: false, siblings: 2, adjacentRenames: false, change: "rename-distant", last: 1000 },
+  { name: "an off-page copy also renames", grouped: false, siblings: 2, adjacentRenames: false, change: "rename-off-page", last: 1000 },
   { name: "all immediate neighbors are renamed", grouped: true, siblings: 2, adjacentRenames: true, change: "rename", last: 1000 },
   { name: "a renamed copy precedes the surviving group", grouped: true, siblings: 2, adjacentRenames: false, change: "insert", last: 1001 },
   { name: "a copy replaces the edge and its siblings stay put", grouped: true, siblings: 2, adjacentRenames: false, change: "replace", last: 1001 },
@@ -822,6 +824,7 @@ it.each([
   for (let index = 201; index <= 200 + siblings; index++) {
     list[index] = { ...list[index], path: edge.path, anchor_id: grouped ? edge.anchor_id : list[index].anchor_id }
   }
+  if (change === "rename-off-page") list[249] = { ...list[249], path: edge.path }
   let renameOnFollowUp = false
   const anchors = vi.spyOn(registryApi, "anchors").mockImplementation(async (limit, offset) => {
     if (renameOnFollowUp && anchors.mock.calls.length === 2) {
@@ -830,7 +833,11 @@ it.each([
       const renamed = list.slice(first, end).map((row) => ({ ...row, path: "src/renamed.py" }))
       if (change === "insert") list.splice(first, 0, ...renamed, indexed(1001))
       else if (change === "rename-edge") list[first] = renamed[0]
-      else if (change === "replace") {
+      else if (change === "rename-distant" || change === "rename-off-page") {
+        list[first] = renamed[0]
+        const other = change === "rename-distant" ? 210 : list.length - 1
+        list[other] = { ...list[other], path: "src/other-rename.py" }
+      } else if (change === "replace") {
         list[first] = renamed[0]
         list[end] = indexed(1001)
       } else list.splice(first, renamed.length, ...renamed)
@@ -849,6 +856,7 @@ it.each([
   list.splice(150, 1)
   const adjacent = indexed(1000)
   list.splice(140, 0, ...copies, adjacentRenames ? { ...edge, objects: adjacent.objects } : adjacent)
+  if (change === "rename-off-page") list.push(list[list.length - 1])
   anchors.mockClear()
   renameOnFollowUp = true
   await turn("Previous")

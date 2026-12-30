@@ -245,7 +245,6 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
   // Toward the wanted page, so the edge is the last one.
   const toward = (names: Name[]) => (forward ? names : names.reverse())
   const seen = toward(recordNames(shown.items))
-  const seenKeys = new Set(seen.map((name) => name.key))
   const last = seen.length - 1
   const start = forward ? shown.offset + last : shown.offset
   const ownEdge = seen[last].own
@@ -312,6 +311,7 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
         // The follow-up window can omit the far end of the saved sequence.
         // Check all of the overlap and require enough nearby rows to corroborate it.
         const visibleBefore = before.slice(Math.max(0, before.length - at))
+        const liveBefore = rows.slice(at - visibleBefore.length, at)
         const earlierBoundary = found?.sure && found.index === last && found.at < at &&
           sameStoredFile(rows[found.at], boundary)
         const sameFile = (saved: Name) => sameStoredFile(saved, boundary)
@@ -322,18 +322,31 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
           return row.path === saved.path || (sameFile(saved) && row.path === current.path)
         }
         // An unchanged neighbor from another stored file corroborates a rename.
-        const hasIndependentNeighbor = !sameFile(after) || visibleBefore.some((saved) => !sameFile(saved))
+        const unchanged = (saved: Name, row: Name) => !sameFile(saved) && saved.key === row.key && saved.path === row.path
+        const hasIndependentNeighbor = unchanged(after, rows[at + 1]) ||
+          visibleBefore.some((saved, index) => unchanged(saved, liveBefore[index]))
         const hasContext = visibleBefore.length >= Math.min(MIN_BOUNDARY_CONTEXT, before.length) &&
           visibleBefore.length > 0 && hasIndependentNeighbor && matches(after, rows[at + 1]) &&
-          visibleBefore.every((saved, index) => matches(saved, rows[at - visibleBefore.length + index]))
+          visibleBefore.every((saved, index) => {
+            const near = index >= visibleBefore.length - MIN_BOUNDARY_CONTEXT
+            return near || sameFile(saved) ? matches(saved, liveBefore[index]) : saved.key === liveBefore[index].key
+          })
         if (earlierBoundary || !hasContext) gap = undefined
       }
     }
     if (found?.beforeGap && !gap) {
       const boundary = rows[found.at]
       const after = rows[found.at + 1]
-      let beforeStart = Math.max(0, found.at - MIN_BOUNDARY_CONTEXT)
-      while (beforeStart > 0 && seenKeys.has(rows[beforeStart - 1].key)) beforeStart--
+      let beforeStart = found.at
+      let displayed = found.index - 1
+      // Follow the displayed order so a copy beyond the page cannot extend the match.
+      while (beforeStart > 0 && displayed >= 0) {
+        const key = rows[beforeStart - 1].key
+        while (displayed >= 0 && seen[displayed].key !== key) displayed--
+        if (displayed >= 0) beforeStart--
+        displayed--
+      }
+      beforeStart = Math.min(beforeStart, Math.max(0, found.at - MIN_BOUNDARY_CONTEXT))
       if (sameStoredFile(after, boundary) && rows.slice(beforeStart, found.at).every((row) => sameStoredFile(row, boundary))) {
         // Keep the nearest independent row and every sibling between it and the edge.
         while (beforeStart > 0 && sameStoredFile(rows[beforeStart], boundary)) beforeStart--
