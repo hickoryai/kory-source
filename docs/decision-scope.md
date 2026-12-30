@@ -111,6 +111,9 @@ then the lock for replacement links or the evidence records by id. An import loc
 its rows in the order it reads them. If the two block each other, one is rolled
 back and starts again.
 
+Older decisions kept the shared scope they had. An operator can mark the clear personal
+preferences among them, after their owner reads a preview and approves it: `docs/personal-scope-backfill.md`.
+
 ## Limit
 
 If a Personal decision holds words its owner typed, and another record copies

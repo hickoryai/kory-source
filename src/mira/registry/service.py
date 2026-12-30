@@ -40,6 +40,7 @@ from mira.registry import access as _access
 from mira.registry import blockers, decision_evidence, jev, jev_records, plain_text
 from mira.registry import readable_words as _readable_words
 from mira.registry import recheck_state as _recheck_state
+from mira.registry import scope_approval as _approval
 from mira.registry import screening as _screening
 from mira.registry import search_rank as _search_rank
 from mira.registry import search_words as _search_words
@@ -668,6 +669,16 @@ _TICKET_KEY = re.compile(r"[A-Za-z][A-Za-z0-9]*-\d+")
 
 # Ids per ``IN (...)`` read when an importer compares a page with stored rows.
 _IN_BATCH = 500
+
+
+# The labels of a ``scope_changed`` event that name a scope backfill run, or its undo.
+_BACKFILL_RUN, _BACKFILL_UNDONE = "backfill_run", "undone_run"
+# With the run, the parent of both events: ``registry_source_rev_parent`` finds them by it.
+_BACKFILL_PARENT = "scope_backfill:"
+
+
+class _ScopeMoved(Exception):
+    """The decision is no longer as ``Registry.backfill_scope``'s caller last read it."""
 
 
 class _ConcurrentInsert(Exception):
@@ -4408,6 +4419,7 @@ class Registry:
         words_out: list[str] | None = None,
         *,
         labels: dict[str, Any] | None = None,
+        parent: str = "",
     ) -> str:
         """Append an immutable record of a status or realization change.
 
@@ -4424,12 +4436,14 @@ class Registry:
         record it asks to link or replace. ``words_out`` receives the stored
         message evidence ids. ``labels`` are stored on the event as well, such
         as a merge's source time (``merged_at``) or the ticket a followed
-        change came from (``via_ticket``).
+        change came from (``via_ticket``). ``parent`` names what the event is part of.
         """
         if obj["kind"] not in CLAIM_KINDS:
             return ""
         with self._object_lock(obj["id"]):
-            return self._lifecycle_locked(obj, event, actor, owner, words_out, labels=labels)
+            return self._lifecycle_locked(
+                obj, event, actor, owner, words_out, labels=labels, parent=parent
+            )
 
     def _lifecycle_locked(
         self,
@@ -4440,6 +4454,7 @@ class Registry:
         words_out: list[str] | None = None,
         *,
         labels: dict[str, Any] | None = None,
+        parent: str = "",
     ) -> str:
         from mira.registry.attribution import Attribution
         from mira.registry.provenance import ProvenanceStore, SourceRevision
@@ -4471,6 +4486,7 @@ class Registry:
                 "registry_lifecycle_event",
                 f"{obj['id']}:{event}",
                 text,
+                parent_source_id=parent,
                 source_labels=labels,
                 source_created_at=now,
                 source_version=str(now),
@@ -5127,23 +5143,195 @@ class Registry:
         """
         self._require_human(actor, "change a scope")
         object_id = self.get_visible(object_id, access)["id"]
-        requeued = False
-        # Both ends of each replacement, so that no other one's scope changes
-        # between the audience check and the write.
-        locked = {object_id, *self._replacement_ends(object_id)}
-        with self._object_locks(locked):
-            if not locked.issuperset(self._replacement_ends(object_id)):
-                raise RegistryBusy  # one was linked meanwhile: start again with its lock
+
+        def current() -> dict:
             obj = self.get_visible(object_id, access)
             if not self.may_set_scope(obj, access):
                 raise Forbidden("only the decision's owner or an admin can change its scope")
+            return obj
+
+        people = (access or _access.DENIED).people
+        return self._change_scope(object_id, scope, actor, current, people=people)
+
+    def approves(self, approval: str, text: str, owner: str) -> bool:
+        """Whether ``approval`` is a live decision in which ``owner`` typed exactly ``text``.
+
+        An agent can word a record for a person who only said yes to something, so its
+        text approves nothing. Neither does a retired one.
+        """
+        try:
+            obj = self.get(approval)
+        except NotFound:
+            return False
+        said = " ".join(str(obj.get("body") or obj["title"]).split())
+        return (
+            obj["kind"] == "decision"
+            and obj["status"] in LIVE_STATUSES
+            and is_person_record(obj)
+            and obj["wording_source"] == _wording.HAND_TYPED
+            and said.rstrip(".").casefold() == text.casefold()
+            and bool(owner)
+            and obj["typed_by"] == owner
+            and owner in self.decision_owners(obj)
+        )
+
+    def backfill_scope(
+        self,
+        object_id: str,
+        candidates: list[dict],
+        approval: str,
+        actor: Actor,
+        *,
+        still: Callable[[dict], bool],
+    ) -> bool:
+        """Make an older shared decision Personal, for the operator's ``scope_backfill``.
+
+        ``candidates`` is the whole set that its owner approved with ``approval``. Its
+        digest is in the text they typed, so an approval of anything else counts for
+        nothing. An imported decision never changes, nor one whose scope ever changed: an
+        old approval cannot answer a later choice. The event in the decision's history
+        is what an undo goes by.
+        """
+        row = next((r for r in candidates if r["decision_id"] == object_id), None)
+        if row is None:
+            raise Forbidden("this decision is not among those that were approved")
+        run = _approval.digest(candidates)
+        labels: dict[str, Any] = {_BACKFILL_RUN: run, "words": row["words"]}
+        text = _approval.apply_text(run)
+
+        def own(obj: dict) -> bool:
+            """Not imported: everyone who may read imported history keeps it."""
+            if obj["corpus_id"] or obj["source_system"] or self._scope_events(object_id):
+                return False
+            # An undo leaves the decision alone when it finds a link that is not here.
+            links = self.relationships(object_id, direction="in", type="verifies")
+            labels["evidence"] = sorted(link["id"] for link in links)
+            return still(obj)
+
+        return self._backfill(object_id, _access.PERSONAL, actor, own, approval, text, labels)
+
+    def undo_backfill_scope(
+        self,
+        object_id: str,
+        run: str,
+        approval: str,
+        actor: Actor,
+        *,
+        still: Callable[[dict], bool],
+    ) -> bool:
+        """Give a decision back the scope it had before ``backfill_scope`` changed it.
+
+        Its owner approves the undo of the whole ``run``, for their own decisions.
+        """
+        events = [e for e in self._scope_events(object_id) if e.get(_BACKFILL_RUN) == run]
+        if not events:
+            raise Forbidden("this run did not change this decision")
+
+        def only(obj: dict) -> bool:
+            """Whether that is still the only change of its scope. It was the first, so any
+            other is later, whatever the clock said, and this approval is not for it."""
+            return len(self._scope_events(object_id)) == 1 and still(obj)
+
+        labels = {_BACKFILL_UNDONE: run}
+        text = _approval.undo_text(run)
+        before = events[0]["scope_before"]
+        return self._backfill(object_id, before, actor, only, approval, text, labels)
+
+    def scope_backfill_events(self, run: str) -> list[dict]:
+        """The labels of each scope change that ``run`` made, and of each undo of one."""
+        rows = self.db.execute(
+            "SELECT source_labels FROM registry_source_revisions "
+            "WHERE source_system = 'registry' AND parent_source_id = ?",
+            (_BACKFILL_PARENT + run,),
+        )
+        return sorted((json.loads(raw) for (raw,) in rows), key=lambda e: e["object_id"])
+
+    def _scope_events(self, object_id: str) -> list[dict]:
+        """The labels of every scope change of one decision."""
+        rows = self.db.execute(
+            "SELECT source_labels FROM registry_source_revisions WHERE source_system = 'registry' "
+            "AND source_type = 'registry_lifecycle_event' AND source_id = ?",
+            (f"{object_id}:scope_changed",),
+        )
+        return [json.loads(raw) for (raw,) in rows]
+
+    @retried()
+    def _backfill(
+        self,
+        object_id: str,
+        scope: str,
+        actor: Actor,
+        still: Callable[[dict], bool],
+        approval: str,
+        text: str,
+        labels: dict[str, Any],
+    ) -> bool:
+        """``set_scope`` by its owner's approval instead of a person's own rights.
+
+        ``still`` tests the locked row. When it no longer holds, nothing changes and the
+        answer is False.
+        """
+
+        def current() -> dict:
+            obj = self.get(object_id)
+            if not still(obj):
+                raise _ScopeMoved
+            owners = self.decision_owners(obj)
+            if len(owners) != 1 or not self.approves(approval, text, *owners):
+                raise Forbidden(f'its owner did not approve this: they must record "{text}"')
+            return obj
+
+        try:
+            # With the approval's lock, so that it cannot be retired before this is written.
+            approval = self.get(approval)["id"]
+            self._change_scope(
+                object_id,
+                scope,
+                actor,
+                current,
+                labels=labels,
+                parent=_BACKFILL_PARENT
+                + str(labels.get(_BACKFILL_RUN, labels.get(_BACKFILL_UNDONE))),
+                hold={approval},
+            )
+        except NotFound:
+            raise Forbidden("the approval or the decision does not exist") from None
+        except _ScopeMoved:
+            return False
+        return True
+
+    def _change_scope(
+        self,
+        object_id: str,
+        scope: str,
+        actor: Actor,
+        current: Callable[[], dict],
+        *,
+        people: frozenset[str] = frozenset(),
+        labels: dict[str, Any] | None = None,
+        parent: str = "",
+        hold: Iterable[str] = (),
+    ) -> dict:
+        """Write a scope. ``current`` reads the locked row, and raises to refuse.
+
+        ``people`` are the caller's own identities, to pick an owner known by two.
+        ``hold`` are other records to lock with it, because ``current`` reads them.
+        """
+        requeued = False
+        # Both ends of each replacement, so that no other one's scope changes
+        # between the audience check and the write.
+        locked = {object_id, *hold, *self._replacement_ends(object_id)}
+        with self._object_locks(locked):
+            if not locked.issuperset(self._replacement_ends(object_id)):
+                raise RegistryBusy  # one was linked meanwhile: start again with its lock
+            obj = current()
             before = obj["scope"]
             if scope == before:
                 return obj
             owners = self.decision_owners(obj)
             # A person can have an issuer's user id and an email address. Both the
             # page and their agents' tokens know them by the address.
-            named = (access or _access.DENIED).people & owners or owners
+            named = people & owners or owners
             owner = min(named, key=lambda who: ("@" not in who, who), default="")
             obj.update(scope=scope, scope_owner=owner)
             if scope == _access.PERSONAL:
@@ -5168,7 +5356,11 @@ class Registry:
                     (QUEUED, object_id),
                 )
             self._lifecycle(
-                obj, "scope_changed", actor, labels={"scope_before": before, "scope": scope}
+                obj,
+                "scope_changed",
+                actor,
+                labels={**(labels or {}), "scope_before": before, "scope": scope},
+                parent=parent,
             )
             self._share_evidence_like(obj)
             saved = self.get(object_id)

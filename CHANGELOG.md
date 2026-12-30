@@ -15,6 +15,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **An operator command marks older decisions Personal where they are one person's
+  preference.** `python -m mira.registry.scope_backfill` sorts shared decisions in a preview
+  that changes none, prints a report for the operator and one for each owner with only their
+  own decisions, applies exactly what an owner recorded their approval of, and can undo it
+  from the history. Unclear decisions stay shared and are listed. Imported history stays
+  shared. It calls no model, stores nothing but that history, and nothing runs it on its
+  own. See `docs/personal-scope-backfill.md`.
 - **Retry on the Roadmap zoom view.** It offers the same Retry as the Work and Processes
   zoom views when the planning graph cannot be read.
 - **Retry on the Work and Processes zoom views.** When the planning graph cannot be read,
