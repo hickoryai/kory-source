@@ -411,6 +411,31 @@ async def test_a_multiline_quote_and_single_line_anchor_keep_the_same_finding(
     assert [comment.decision_key for comment in result.comments] == ([] if settled else [key])
 
 
+@pytest.mark.parametrize("settled", [False, True])
+async def test_a_quote_elsewhere_in_the_hunk_does_not_change_the_finding(
+    pull: Pull, registry: Registry, settled: bool
+) -> None:
+    row = _addition(_place(QUEUE, INSERT), pr_clause="events.insert")
+    [original] = (await pull.review(HEADS[0], _diff(QUEUE), [row])).comments
+    key = original.decision_key
+    if settled:
+        pull.settle(HEADS[0], key, _record(registry, branch="feature"))
+    elsewhere = [*QUEUE, "    prepare(other)", "    events.insert(other)"]
+    result = await pull.review(HEADS[1], _diff(elsewhere), [{**row, "repeats": key}])
+    assert [comment.decision_key for comment in result.comments] == ([] if settled else [key])
+
+
+@pytest.mark.parametrize("clause", ["", "events.insert(other)"], ids=["missing", "incorrect"])
+async def test_a_repeat_without_a_verified_quote_cannot_reuse_approval(
+    pull: Pull, registry: Registry, clause: str
+) -> None:
+    row = _addition(_place(QUEUE, INSERT))
+    await _settled(pull, registry, row)
+    repeat = {**row, "pr_clause": clause, "repeats": pull.first}
+    result = await pull.review(HEADS[1], _diff(QUEUE), [repeat])
+    assert [comment.title for comment in result.comments] == [ADDITION]
+
+
 async def test_a_settled_finding_is_judged_again_when_its_lines_change(
     pull: Pull, registry: Registry
 ) -> None:

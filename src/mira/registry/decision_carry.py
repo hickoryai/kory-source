@@ -113,19 +113,26 @@ class DiffLines:
 
     def anchor(self, place: Place | None, clause: str) -> tuple[Place | None, str]:
         """Give a quote its full range when it identifies code at the submitted anchor."""
-        if place is None:
-            return None, ""
+        if place is None or not _WORD.search(clause):
+            return place, ""
+        extra = clause.count("\n")
         for start, lines in self.files.get(place.path, []):
             if not start <= place.first <= place.last < start + len(lines):
                 continue
-            text = "\n".join(lines)
-            index = text.find(clause) if _WORD.search(clause) else -1
-            if index >= 0 and index == text.rfind(clause):
-                first = start + text.count("\n", 0, index)
-                last = first + clause.count("\n")
-                if first <= place.last and last >= place.first:
-                    return Place(place.path, min(first, place.first), max(last, place.last)), clause
-            return place, "\n".join(lines[place.first - start : place.last - start + 1]).strip()
+            lead = max(0, place.first - start - extra)
+            text = "\n".join(lines[lead : place.last - start + extra + 1])
+            anchored = None
+            for match in re.finditer(r"(?=" + re.escape(clause) + ")", text):
+                first = start + lead + text.count("\n", 0, match.start())
+                last = first + extra
+                if first > place.last or last < place.first:
+                    continue
+                if anchored is not None:
+                    return place, ""
+                anchored = Place(place.path, min(first, place.first), max(last, place.last))
+            if anchored is not None:
+                return anchored, clause
+            break
         return place, ""
 
     def _continuous(self, place: Place, before: Sequence[str], after: Sequence[str]) -> bool:
