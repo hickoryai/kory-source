@@ -183,7 +183,8 @@ def _linked(
     under its key in lower case, where ``free`` lets that key stand for one row.
     Where the decision names a ticket, only a row with that key is taken, and none
     when a retired item of that key records it. The name alone is taken only when
-    every recording item is known to the reader.
+    every recording source is accounted for. A link from a work item the reader
+    cannot open counts as absent.
     """
     pred, params = _access.visible_sql(access, "d")
     found = db.execute(
@@ -211,6 +212,7 @@ def _linked(
         return [w for w in works if not key or tickets[w]["key"].upper() == key]
 
     stored: dict[str, str] = {}  # source that is no row -> the key of its item
+    hidden: set[str] = set()  # work items the reader cannot open
     if key:
         # A retired item is not a row, and still says which ticket it is.
         readable, bound = _access.visible_sql(access, "w")
@@ -218,18 +220,21 @@ def _linked(
         for start in range(0, len(outside), _KEY_BATCH):
             batch = outside[start : start + _KEY_BATCH]
             marks = ", ".join("?" for _ in batch)
-            for work, ticket in db.execute(
-                f"SELECT w.id, w.ticket FROM registry_work w "  # noqa: S608
-                f"WHERE w.id IN ({marks}) AND {readable}",
-                [*batch, *bound],
+            for work, ticket, opens in db.execute(
+                f"SELECT w.id, w.ticket, CASE WHEN {readable} THEN 1 ELSE 0 END "  # noqa: S608
+                f"FROM registry_work w WHERE w.id IN ({marks})",
+                [*bound, *batch],
             ):
-                stored[work] = (ticket or work).upper()
+                if opens:
+                    stored[work] = (ticket or work).upper()
+                else:
+                    hidden.add(work)
         if key in stored.values():
             return ""
     recorded = named(s for s in sources if s in tickets) or named(
         by_alias[s][0] for s in sources if len(by_alias.get(s, ())) == 1
     )
-    if key and not recorded and {*tickets, *by_alias, *stored}.issuperset(sources):
+    if key and not recorded and {*tickets, *by_alias, *stored, *hidden}.issuperset(sources):
         rows = named(tickets)
         recorded = rows if len(rows) == 1 else []
     return tickets[recorded[0]]["ref"] if recorded else ""

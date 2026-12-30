@@ -549,12 +549,21 @@ def test_a_link_tells_apart_two_tickets_with_one_key(reg):
     ticket(reg, "LIB-8")
     other = made(reg, "LIB-8", "work_c")
     rename(reg, "work_c", corpus_id="private")
-    assert linked(reg, other) == ""  # nor where the reader cannot tell what it is
+    assert linked(reg, other) == "LIB-8"  # a link the reader cannot open is not there
 
     # A retired item of the named key: no live ticket of that key replaces it.
     rename(reg, "work_c", corpus_id="")
     assert linked(reg, made(reg, "LIB-7", "lib-7", "work_c")) == ""
     assert linked(reg, made(reg, "LIB-7", "work_a", "work_c")) == ""
+
+
+def test_a_private_records_link_does_not_change_what_a_link_opens(reg):
+    ticket(reg, "LIB-1")
+    ticket(reg, "LIB-2", corpus="private")
+    decision = made(reg, "LIB-1")
+    without = linked(reg, decision)
+    reg.link_work("lib-2", decision, "records", PERSON, access=PRIVATE)
+    assert linked(reg, decision) == without == "LIB-1"
 
 
 def test_a_link_reads_a_lower_case_key_as_the_graph_does(reg):
