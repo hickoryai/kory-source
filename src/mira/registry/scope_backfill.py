@@ -601,7 +601,7 @@ class ScopeBackfill:
             raise RegistryError("finish the preview first: some decisions have no answer")
         candidates = self._approved(rows, approval)
         run = digest(candidates)
-        done = {labels["object_id"] for labels in self.registry.scope_backfill_events(run)}
+        done = {event["object_id"] for event in self.registry.scope_backfill_events(run)}
         texts = _PublicTexts(self.registry, preview["corpus_id"])
         counts: Counter[str] = Counter()
         for row in candidates:
@@ -649,9 +649,11 @@ class ScopeBackfill:
         events = self.registry.scope_backfill_events(run)
         if not events:
             raise RegistryError(f"{run} is no apply run")
-        undone = {e["object_id"] for e in self.registry.scope_backfill_events(run, undone=True)}
+        undone = {e["object_id"] for e in events if e.get("undone_run") == run}
         counts: Counter[str] = Counter()
         for event in events:
+            if event.get("backfill_run") != run:
+                continue
             object_id = event["object_id"]
             if object_id in undone:
                 counts["already_undone"] += 1

@@ -182,9 +182,14 @@ def test_imported_history_stays_shared(reg):
     # Nor does a file that names it change it.
     preview = backfill(reg).preview()
     preview["rows"][0]["decision_id"] = foreign
-    out = backfill(reg).apply(preview, says(reg, apply_text(digest(preview["rows"]))))
-    assert out["counts"] == {"skipped_changed": 1}
-    assert reg.get(foreign)["scope"] == "repo"
+    approval = says(reg, apply_text(digest(preview["rows"])))
+    assert backfill(reg).apply(preview, approval)["counts"] == {"skipped_changed": 1}
+    # The registry refuses it whatever its caller tests.
+    for oid in (foreign, session):
+        rows = [{**preview["rows"][0], "decision_id": oid}]
+        approval = says(reg, apply_text(digest(rows)))
+        assert not reg.backfill_scope(oid, rows, approval, sb.ACTOR, still=lambda obj: True)
+        assert reg.get(oid)["scope"] == "repo"
 
 
 def test_an_entangled_decision_is_unclear(reg):
@@ -811,6 +816,41 @@ def test_undo_leaves_what_somebody_changed_since(reg, change):
     before = reg.get(oid)
     assert undo(reg, out["run"]) == {"skipped_changed": 1}
     assert reg.get(oid) == before
+
+
+def test_an_undo_approval_cannot_be_used_again_after_a_later_choice(reg):
+    oid = put(reg, "I prefer tea")
+    run = applied(reg)["run"]
+    approval = says(reg, undo_text(run))
+
+    def again() -> bool:
+        return reg.undo_backfill_scope(oid, run, approval, sb.ACTOR, still=lambda obj: True)
+
+    assert again() and reg.get(oid)["scope"] == "repo"
+    assert not again()
+    reg.set_scope(oid, "personal", ps.PERSON, ps.mine())
+    assert not again() and reg.get(oid)["scope"] == "personal"
+    assert backfill(reg).undo(run, approval)["counts"] == {"already_undone": 1}
+
+
+def test_a_run_is_found_by_an_index_not_by_reading_the_history(reg, monkeypatch):
+    if reg.db.mysql or reg.db.postgres:
+        pytest.skip("reads SQLite's own query plan")
+    oid = put(reg, "I prefer tea")
+    run = applied(reg)["run"]
+    execute, plans = reg.db.execute, []
+
+    def explained(sql, params=()):
+        plans.append(str(execute("EXPLAIN QUERY PLAN " + sql, params)))
+        return execute(sql, params)
+
+    monkeypatch.setattr(reg.db, "execute", explained)
+    (event,) = reg.scope_backfill_events(run)
+    assert event["object_id"] == oid and event["backfill_run"] == run
+    assert reg.scope_backfill_events("%") == []
+    assert reg._scope_events(oid) == [event]
+    assert len(plans) == 3 and all("SEARCH" in plan and "SCAN" not in plan for plan in plans)
+    assert "registry_source_rev_parent" in plans[0]
 
 
 def test_undo_leaves_a_decision_whose_repository_went_away(reg, monkeypatch):

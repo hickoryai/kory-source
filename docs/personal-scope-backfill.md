@@ -1,16 +1,17 @@
 # Marking older decisions Personal
 
-Decisions recorded before the Personal scope existed are all shared
-(`docs/decision-scope.md`). `python -m mira.registry.scope_backfill` makes the ones that
-are clearly one person's own preference Personal, after that person has read a preview and
-approved it.
+Imported history is never changed here: everyone who may read it keeps it, and the registry
+refuses to make an imported decision Personal this way.
 
-It covers only decisions that were recorded in the registry itself. Imported history stays
-shared, so everyone who may read it keeps it.
+Decisions recorded in the registry itself before the Personal scope existed
+(`docs/decision-scope.md`) are all shared too. `python -m mira.registry.scope_backfill`
+makes those that are clearly one person's own preference Personal, after that person has
+read a preview and approved it.
 
 It is dormant: no server, schedule or request handler imports it. It runs only as the
 import operator (`REGISTRY_IMPORT_OPERATOR`) that the corpus policy lists. The policy is
-checked again before each change. It calls no model and queues no work.
+checked again before each change. The command calls no model. Only an undo queues
+something: the conflict check of each decision that it shares again.
 
 | Command | Changes decisions | Prints |
 | --- | --- | --- |
@@ -107,6 +108,6 @@ once.
 It finds the changes of a run in the history of the decisions, and gives each one its
 earlier scope back, with one more `scope_changed` event and the conflict check that a switch
 to shared queues. It leaves a decision Personal, counted `skipped_changed`, when anyone
-changed it, recorded evidence for it or linked it to code since, or when its repository is
+changed it or chose its scope again, recorded evidence for it or linked it to code since, or when its repository is
 switched off. One that a Personal decision replaced is `refused`, as on the page. A new
 preview lists undone decisions as `unclear`, so they do not become Personal again.
