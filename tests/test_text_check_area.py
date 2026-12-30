@@ -815,8 +815,26 @@ def test_an_ambiguous_anchor_does_not_inherit_github_ownership(reg, subject):  #
     owners = [{"path": AREA, "person": SAM}]
     area_authors.set_owners(reg, challenge.rp.operator(), "page", REPO, owners, "importer")
     assert not check(reg, f"{subject} in {REPO}.").get("pending_work")
+    assert not check(reg, f"{subject} in {REPO}, see https://github.com/{REPO}.").get(
+        "pending_work"
+    )
     text = f"{subject} in both https://github.com/{REPO} and https://gitlab.com/{REPO}."
     assert set(shown(check(reg, text))["decisions"]) == {rule}
+    reg.db.execute("UPDATE registry_agent_sessions SET repo = ?, repo_platform = 'github'", (REPO,))
+    assert set(shown(check(reg, f"{subject} in https://gitlab.com/{REPO}."))["decisions"]) == {rule}
+
+
+def test_word_matches_use_ownership_in_the_repository_the_text_covers(reg):  # noqa: F811
+    works_in(reg, REPO)
+    state(
+        reg,
+        "Tags use blue ink.",
+        scope="org",
+        anchors=[{"repo": repo, "path": AREA} for repo in (REPO, "example/unrelated")],
+    )
+    owners = [{"path": AREA, "person": SAM}]
+    area_authors.set_owners(reg, challenge.rp.operator(), "page", REPO, owners, "importer")
+    assert not check(reg, "Change the tags.").get("pending_work")
 
 
 @pytest.mark.parametrize("scope", ["repo", "org"])

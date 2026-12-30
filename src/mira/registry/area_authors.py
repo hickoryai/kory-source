@@ -194,11 +194,11 @@ class _About:
     def file_platform(self, repo: str, platform: str | None) -> str | None:
         if platform != "":
             return platform
-        named = self._named_platforms(repo) if repo else set()
+        named = self._named_platforms(repo) - {""} if repo else set()
+        if repo == self.home and self.platform:
+            named.add(self.platform)
         if len(named) > 1:
             return None
-        if repo == self.home and self.platform:
-            return self.platform
         return next(iter(named), "")
 
 
@@ -293,7 +293,9 @@ def _word_groups(
     groups: dict[tuple[str, str | None], tuple[list[dict], list[Path]]] = {}
     for row in rows:
         row_paths: dict[tuple[str, str | None], list[Path]] = {}
-        for repo, path, platform in paths_of(row):
+        paths = paths_of(row)
+        covered = [place for place in paths if about.covers(place[0], place[2] or "")]
+        for repo, path, platform in covered or paths:
             row_paths.setdefault((repo, platform), []).append((repo, path, platform))
         if not row_paths:
             repo = str(row["repo"] or "").strip().lower() if row["scope"] == "repo" else ""
