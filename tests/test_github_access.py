@@ -771,9 +771,13 @@ async def test_an_outage_that_began_with_a_renewal_still_reuses_the_answer(githu
     assert len(github.calls) == 3
 
 
-async def test_checks_and_renewals_of_one_call_share_the_lookup_limit(github):
+@pytest.mark.parametrize("uncached", [3, MAX_LOOKUPS])
+async def test_checks_and_renewals_of_one_call_share_the_lookup_limit(
+    github, monkeypatch, uncached
+):
+    monkeypatch.setattr(github_access, "PATIENCE_SECONDS", 0.05)
     old = [f"example/old{n}" for n in range(MAX_LOOKUPS)]
-    new = [f"example/new{n}" for n in range(MAX_LOOKUPS)]
+    new = [f"example/new{n}" for n in range(uncached)]
     github.write = False
     with rp.policy(policy(*old)):
         assert not await ask(actor())
@@ -781,14 +785,12 @@ async def test_checks_and_renewals_of_one_call_share_the_lookup_limit(github):
     github.calls.clear()
     github.gate = asyncio.Event()
     with rp.policy(policy(*old, *new)):
-        call = asyncio.create_task(ask(actor()))
-        await asyncio.sleep(0.01)
-        assert {key.repository[1] for key in github.calls} == set(new)
-        github.gate.set()
-        assert not await call
-        github.gate = asyncio.Event()
+        # The checks still run when the caller stops waiting and the renewals begin.
+        assert not await ask(actor())
         await asyncio.sleep(0)
-        assert len(github.access._running) <= MAX_LOOKUPS
+        asked = [key.repository[1] for key in github.calls]
+        assert set(asked[:uncached]) == set(new)
+        assert len(asked) == len(github.access._running) == MAX_LOOKUPS
         github.gate.set()
         await _renewed(github)
 
@@ -807,7 +809,12 @@ async def test_the_oldest_due_answers_are_renewed_first(github):
         assert {key.repository[1] for key in github.calls} == set(names)
 
 
-async def test_a_yes_renewed_while_a_call_waits_admits_it(github):
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize("times_out", [False, True])
+async def test_a_yes_renewed_while_a_call_waits_admits_it(github, monkeypatch, required, times_out):
+    if times_out:
+        for name in ("PATIENCE_SECONDS", "NEEDED_SECONDS"):
+            monkeypatch.setattr(github_access, name, 0.1)
     github.write = False
     with rp.policy(policy(REPO)):
         assert not await ask(actor())
@@ -815,13 +822,17 @@ async def test_a_yes_renewed_while_a_call_waits_admits_it(github):
     slow = asyncio.Event()
     github.only = {REPO: True, OTHER: slow}
     with rp.policy(policy(REPO, OTHER)):
-        call = asyncio.create_task(ask(actor(required=True)))
+        call = asyncio.create_task(ask(actor(required=required)))
         await asyncio.sleep(0)
         await admit(actor("caller-2"), history=False)
         while github.access._early:
             await asyncio.sleep(0)
-        slow.set()
+        assert not call.done()
+        if not times_out:
+            slow.set()
         assert await call
+        slow.set()
+        await _renewed(github)
 
 
 async def test_simultaneous_calls_share_one_lookup_and_survive_a_cancelled_one(github):

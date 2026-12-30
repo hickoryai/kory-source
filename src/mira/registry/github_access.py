@@ -160,7 +160,8 @@ class WriteAccess:
                 if task in self._early:
                     early.add(task)
             if not pending:
-                return _Found(unchecked=True)
+                unchecked = True
+                break
             # ``wait`` leaves lookups running for others when this caller goes away.
             done, _ = await asyncio.wait(
                 pending,
@@ -168,7 +169,8 @@ class WriteAccess:
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if not done:
-                return _Found(unchecked=True)
+                unchecked = True
+                break
             for task in done:
                 key, answer = pending.pop(task), task.result()
                 if answer is None and task in early:
@@ -179,7 +181,8 @@ class WriteAccess:
                     return _Found(key, answer)
                 else:
                     refused.append((key, answer))
-        # Another call may have renewed a no into a yes while this one waited.
+        # Another call may have renewed a no into a yes while this one waited, also when
+        # the wait for another repository ran out.
         for key, _ in refused:
             known, answer = self._remembered(key)
             if known and answer is not None and answer.write:
