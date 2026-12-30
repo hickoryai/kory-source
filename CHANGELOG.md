@@ -312,6 +312,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **The light theme's attention color reads as amber.** One dark brown drew dots, outlines, icons
+  and text. Fills are now a bright amber, thin lines and icons a middle step, and small text the
+  darkest step. Dark mode is unchanged.
 - **Warnings get one fix cycle for each pull request, not each round.** The shared `ship-pr`
   and `finalize-pr` skills now count one push that fixes Warnings for the whole pull request,
   draft and ready together, and record it in the summary of that push. Later Warnings are

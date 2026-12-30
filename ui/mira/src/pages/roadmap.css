@@ -7,13 +7,13 @@
   --glass-2: var(--accent); --ui: var(--font-sans); --read: var(--font-sans); --r: 6px; --r-ctl: 6px;
   --sel: var(--foreground); --sel-wash: var(--accent);
   --pop: 0 18px 44px rgb(0 0 0 / .28);
-  --ok: #35803c; --amber: #96590a; --red: #c2443a; --blue: #2c6ac0;
-  --t-ok: #28692e; --t-amb: #844d05; --t-red: #b0362c; --t-blu: #2259a6; --seg: rgba(34, 60, 31, .42);
+  --ok: #35803c; --amber: var(--attention); --amber-line: var(--attention-line); --red: #c2443a; --blue: #2c6ac0;
+  --t-ok: #28692e; --t-amb: var(--attention-text); --t-red: #b0362c; --t-blu: #2259a6; --seg: rgba(34, 60, 31, .42);
   display: flex; flex-direction: column; height: 100%; min-height: 0; position: relative;
   color: var(--ink); font-size: 13.5px; line-height: 1.5;
 }
 .dark .rd {
-  --ok: #6fb07a; --amber: #f2bd6a; --red: #de6f66; --blue: #77a9ea;
+  --ok: #6fb07a; --amber: #f2bd6a; --amber-line: #f2bd6a; --red: #de6f66; --blue: #77a9ea;
   --t-ok: #7cbc87; --t-amb: #f2bd6a; --t-red: #ee8a81; --t-blu: #8ab5ee; --seg: rgba(236, 234, 226, .32);
   --pop: 0 24px 60px rgba(0, 0, 0, .6);
 }
@@ -35,6 +35,10 @@
 .rd button { min-width:0 }
 .rd .c-ok { color:var(--t-ok) }
 .rd .c-amb { color:var(--t-amb) }
+.rd .vi.c-amb { color:var(--amber-line) }
+/* The amber line falls under 3:1 on these darker washes, so it takes the text step. */
+.rd .mc:hover, .rd .mc[aria-current="true"], .rd .dy.we .ev:hover, .rd .dy.we .ev[aria-current="true"],
+.rd .tr .mk:hover, .rd .tr .mk[aria-current="true"], .rd button.bx[aria-current="true"] { --amber-line:var(--t-amb) }
 .rd .c-red { color:var(--t-red) }
 .rd .c-blu { color:var(--t-blu) }
 .rd .c-mut { color:var(--mute) }
@@ -92,7 +96,7 @@
 .rd .sg { position:relative;display:grid;grid-template-columns:repeat(12,1fr);gap:3px;margin:4px 0 5px }
 .rd .sg i { height:5px;border-radius:2px;box-shadow:inset 0 0 0 1px var(--seg) }
 .rd .sg i.use, .rd .sg i.met { background:var(--ok);box-shadow:none }
-.rd .sg i.shipped { box-shadow:inset 0 0 0 1px var(--amber);background:linear-gradient(90deg,transparent 35%,var(--amber) 35% 65%,transparent 65%) }
+.rd .sg i.shipped { box-shadow:inset 0 0 0 1px var(--amber-line);background:linear-gradient(90deg,transparent 35%,var(--amber-line) 35% 65%,transparent 65%) }
 .rd .sg i.briefed { box-shadow:inset 0 0 0 1px var(--mute);background:linear-gradient(90deg,var(--mute) 25%,transparent 25%) }
 .rd .sg i.building { box-shadow:inset 0 0 0 1px var(--blue);background:linear-gradient(90deg,var(--blue) 50%,transparent 50%) }
 .rd .sg i.late { background:var(--red);box-shadow:none }
@@ -101,7 +105,7 @@
 .rd .wkc span { display:block }
 .rd .ow { display:flex;align-items:center;gap:8px;font-size:12.5px;white-space:nowrap;min-width:0 }
 .rd .ow .av { width:22px;height:22px;font:600 10.5px var(--ui) }
-.rd .ow .av.none { background:transparent;box-shadow:inset 0 0 0 1px var(--amber);color:var(--t-amb) }
+.rd .ow .av.none { background:transparent;box-shadow:inset 0 0 0 1px var(--amber-line);color:var(--t-amb) }
 .rd .n { text-align:right;font-size:12.5px }
 .rd .rw.hd .n { font-size:12px }
 .rd .tb, .rd .jc { overflow:hidden;container-type:inline-size }

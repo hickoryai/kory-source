@@ -48,7 +48,7 @@ export function Glyph({ name, kind = "checkpoint" }: { name: GlyphName; kind?: K
     ),
     shipped: () => (
       <>
-        {outline("amber")}
+        {outline("amber-line")}
         <circle cx="6" cy="6" r="1.9" fill="var(--amber)" />
       </>
     ),
@@ -128,7 +128,7 @@ export function BriefGlyph({ status }: { status: "waiting" | "new_system" }) {
       className="g"
       viewBox="0 0 12 12"
       fill="none"
-      stroke="var(--amber)"
+      stroke="var(--amber-line)"
       strokeWidth="1.2"
       strokeLinejoin="round"
       strokeLinecap="round"
