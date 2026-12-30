@@ -108,6 +108,7 @@ once.
 It finds the changes of a run in the history of the decisions, and gives each one its
 earlier scope back, with one more `scope_changed` event and the conflict check that a switch
 to shared queues. It leaves a decision Personal, counted `skipped_changed`, when anyone
-changed it or chose its scope again, recorded evidence for it or linked it to code since, or when its repository is
-switched off. One that a Personal decision replaced is `refused`, as on the page. A new
+changed it or chose its scope again, recorded evidence for it or linked it to code since, or
+when its repository is switched off. No approval works twice: an apply must be the first
+change of a decision's scope, and an undo needs it to be still the only one. One that a Personal decision replaced is `refused`, as on the page. A new
 preview lists undone decisions as `unclear`, so they do not become Personal again.

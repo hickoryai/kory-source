@@ -5187,18 +5187,25 @@ class Registry:
 
         ``candidates`` is the whole set that its owner approved with ``approval``. Its
         digest is in the text they typed, so an approval of anything else counts for
-        nothing. An imported decision never changes. The event in the decision's history is what an undo goes by.
+        nothing. An imported decision never changes, nor one whose scope ever changed: an
+        old approval cannot answer a later choice. The event in the decision's history
+        is what an undo goes by.
         """
         row = next((r for r in candidates if r["decision_id"] == object_id), None)
         if row is None:
             raise Forbidden("this decision is not among those that were approved")
         run = _approval.digest(candidates)
-        labels = {_BACKFILL_RUN: run, "words": row["words"]}
+        labels: dict[str, Any] = {_BACKFILL_RUN: run, "words": row["words"]}
         text = _approval.apply_text(run)
 
         def own(obj: dict) -> bool:
             """Not imported: everyone who may read imported history keeps it."""
-            return not obj["corpus_id"] and not obj["source_system"] and still(obj)
+            if obj["corpus_id"] or obj["source_system"] or self._scope_events(object_id):
+                return False
+            # An undo leaves the decision alone when it finds a link that is not here.
+            links = self.relationships(object_id, direction="in", type="verifies")
+            labels["evidence"] = sorted(link["id"] for link in links)
+            return still(obj)
 
         return self._backfill(object_id, _access.PERSONAL, actor, own, approval, text, labels)
 
@@ -5219,18 +5226,15 @@ class Registry:
         if not events:
             raise Forbidden("this run did not change this decision")
 
-        def latest(obj: dict) -> bool:
-            """Whether that change still stands. A later one is its owner's, even if it was
-            to the same scope, and this approval is not for it."""
-            changes = self._scope_events(object_id)
-            last = max(e["at"] for e in changes)
-            stands = all(e.get(_BACKFILL_RUN) == run for e in changes if e["at"] == last)
-            return stands and _access.is_personal(obj) and still(obj)
+        def only(obj: dict) -> bool:
+            """Whether that is still the only change of its scope. It was the first, so any
+            other is later, whatever the clock said, and this approval is not for it."""
+            return len(self._scope_events(object_id)) == 1 and still(obj)
 
         labels = {_BACKFILL_UNDONE: run}
         text = _approval.undo_text(run)
         before = events[0]["scope_before"]
-        return self._backfill(object_id, before, actor, latest, approval, text, labels)
+        return self._backfill(object_id, before, actor, only, approval, text, labels)
 
     def scope_backfill_events(self, run: str) -> list[dict]:
         """The labels of each scope change that ``run`` made, and of each undo of one."""
@@ -5239,7 +5243,7 @@ class Registry:
             "WHERE source_system = 'registry' AND parent_source_id = ?",
             (_BACKFILL_PARENT + run,),
         )
-        return sorted((json.loads(raw) for (raw,) in rows), key=lambda e: (e["object_id"], e["at"]))
+        return sorted((json.loads(raw) for (raw,) in rows), key=lambda e: e["object_id"])
 
     def _scope_events(self, object_id: str) -> list[dict]:
         """The labels of every scope change of one decision."""

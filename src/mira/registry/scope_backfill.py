@@ -333,21 +333,12 @@ class ScopeBackfill:
             (f'%"{oid}"%', self.registry.clock()),
         ):
             return UNCLEAR, "area_challenge"
-        if self._scope_changes(oid):
+        if self.registry._scope_events(oid):
             # Somebody chose this scope, or an apply run was undone.
             return UNCLEAR, "scope_already_corrected"
         if self._said_by_another(obj, owner, texts):
             return UNCLEAR, "same_text_by_another"
         return "", ""
-
-    def _scope_changes(self, object_id: str) -> bool:
-        return bool(
-            self.db.execute(
-                "SELECT 1 FROM registry_decision_versions "
-                "WHERE object_id = ? AND authority_reasons LIKE ? LIMIT 1",
-                (object_id, "%lifecycle event scope_changed by %"),
-            )
-        )
 
     def _said_by_another(self, obj: dict, owner: str, texts: _PublicTexts) -> bool:
         """Whether another person's shared decision says the same in public."""
@@ -704,7 +695,7 @@ class ScopeBackfill:
         if self._anchored(object_id):
             return True
         evidence = self.registry.relationships(object_id, direction="in", type="verifies")
-        return any(link["created_at"] > event["at"] for link in evidence)
+        return any(link["id"] not in event["evidence"] for link in evidence)
 
 
 def _literal(value: Any) -> str:

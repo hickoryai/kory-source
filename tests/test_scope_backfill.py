@@ -818,10 +818,13 @@ def test_undo_leaves_what_somebody_changed_since(reg, change):
     assert reg.get(oid) == before
 
 
-def test_an_undo_approval_cannot_be_used_again_after_a_later_choice(reg):
+@pytest.mark.parametrize("clock", [1e5, -1e5])
+def test_an_undo_approval_cannot_be_used_again_after_a_later_choice(reg, clock):
     oid = put(reg, "I prefer tea")
     run = applied(reg)["run"]
     approval = says(reg, undo_text(run))
+    # The order of the changes counts, not the time that a clock gave them.
+    reg.clock.now += clock
 
     def again() -> bool:
         return reg.undo_backfill_scope(oid, run, approval, sb.ACTOR, still=lambda obj: True)
@@ -831,6 +834,32 @@ def test_an_undo_approval_cannot_be_used_again_after_a_later_choice(reg):
     reg.set_scope(oid, "personal", ps.PERSON, ps.mine())
     assert not again() and reg.get(oid)["scope"] == "personal"
     assert backfill(reg).undo(run, approval)["counts"] == {"already_undone": 1}
+
+
+def test_an_apply_approval_cannot_be_used_again_after_an_undo(reg):
+    oid = put(reg, "I prefer tea")
+    preview, approval = approve(reg, backfill(reg).preview())
+    rows = preview["rows"]
+    assert undo(reg, backfill(reg).apply(preview, approval)["run"]) == {"undone": 1}
+    assert not reg.backfill_scope(oid, rows, approval, sb.ACTOR, still=lambda obj: True)
+    assert reg.get(oid)["scope"] == "repo"
+
+
+@pytest.mark.parametrize("since", [False, True])
+def test_undo_knows_new_evidence_from_old_without_the_clock(reg, since):
+    """Evidence that was there when it was applied does not stop an undo."""
+    oid = put(reg, "I prefer tea")
+
+    def evidence() -> None:
+        proof = {"decision_ids": [oid], "tested_revision": "a", "method": "m", "result": "pass"}
+        reg.put_evidence(proof, ps.PERSON, ps.mine())
+
+    evidence()
+    run = applied(reg)["run"]
+    reg.clock.now += -1e5 if since else 1e5
+    if since:
+        evidence()
+    assert undo(reg, run) == {"skipped_changed" if since else "undone": 1}
 
 
 def test_a_run_is_found_by_an_index_not_by_reading_the_history(reg, monkeypatch):
