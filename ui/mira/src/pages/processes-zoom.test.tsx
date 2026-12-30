@@ -93,6 +93,18 @@ describe("grouping", () => {
     expect(of("u")).toBe("wait")
   })
 
+  it("marks a date late by the viewer's day, not the UTC day", () => {
+    vi.stubEnv("TZ", "America/Denver")
+    // 03:00 UTC on April 20 is still April 19 in Denver.
+    const asOf = Date.parse("2031-04-20T03:00:00Z") / 1000
+    const graph = processesGraph(DATA)
+    const node = graph.nodes.get("j:bakery/j1")!
+    const of = (due: string) => healthOf({ ...node, due }, itemsOf(graph, node), asOf)
+    expect(of("2031-04-19")).not.toBe("late")
+    expect(of("2031-04-18")).toBe("late")
+    vi.unstubAllEnvs()
+  })
+
   it("counts an old finished epic, sent only as an epic, as older finished work", () => {
     const old = processesGraph({
       ...DATA,

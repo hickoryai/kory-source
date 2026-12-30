@@ -8,6 +8,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Retry on the Roadmap zoom view.** It offers the same Retry as the Work and Processes
+  zoom views when the planning graph cannot be read.
 - **Retry on the Work and Processes zoom views.** When the planning graph cannot be read,
   on first load or for a newly picked time window, Retry reads the chosen window again.
 - **Plans and tickets are compared with other authors' decisions too.**
@@ -470,6 +472,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The zoom views after a window switch.** A whole-graph read older than the newest
+  windowed read is no longer used, the Roadmap folds nothing on milestone dates read for an
+  earlier graph, and a due date is late by the viewer's local day.
 - **Follow-ups in the zoomable Processes view.** Pull request links open only absolute HTTP and
   HTTPS addresses. Switching between Map and Zoom keeps the Map's selections and filters. A new
   layout keeps the picked group, and Zoom In opens the panel whose chip was picked. The "+N" chip

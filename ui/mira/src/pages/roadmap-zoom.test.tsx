@@ -452,6 +452,27 @@ describe("asking for older work", () => {
     expect(result.current.older.opened.size).toBe(0)
     expect(read).toHaveBeenCalledTimes(2)
   })
+
+  it("drops a whole graph older than a newer windowed read, and reads it again", async () => {
+    let arrive: (full: PlanGraph) => void = () => {}
+    const read = vi
+      .spyOn(planGraphApi, "graph")
+      .mockResolvedValueOnce(FULL)
+      .mockImplementation(() => new Promise((resolve) => (arrive = resolve)))
+    const { result, rerender } = renderHook((data: PlanGraph) => useOlder(data), { initialProps: DATA })
+    act(() => result.current.open("j:desk/j2"))
+    await waitFor(() => expect(result.current.older.full).toBe(FULL))
+
+    const newer = { ...DATA, as_of: NOW + 60, tickets: [...DATA.tickets, ticket("LB-9")] }
+    rerender(newer)
+    expect(result.current.older.full).toBeNull()
+    expect(result.current.all!.tickets.map((t) => t.key)).toContain("LB-9")
+
+    const again = { ...FULL, as_of: NOW + 61 }
+    await act(async () => arrive(again))
+    expect(result.current.older.full).toBe(again)
+    expect(read).toHaveBeenCalledTimes(2)
+  })
 })
 
 describe("jobs in the Processes zoom graph", () => {
@@ -493,6 +514,39 @@ describe("the Roadmap zoom view", () => {
     cleanup()
     open()
     expect(await screen.findByText(/last year/)).toBeTruthy()
+  })
+
+  it("folds nothing on a milestone date read for an earlier graph", async () => {
+    const [chosen] = DATA.roadmaps
+    const roadmaps = [{ ...chosen!, initiatives: [{ key: "signs", name: "New signs", left_out: 0 }], items: [item("paint", "signs", { ...shipped, milestone: "m1" })] }]
+    vi.mocked(planGraphApi.graph).mockImplementation((w) =>
+      Promise.resolve({ ...DATA, roadmaps, window: w ?? "90", as_of: w === "365" ? NOW + 60 : NOW }),
+    )
+    const past = {
+      roadmap: { key: "lib", name: "River Libraries", starts_on: "2031-01-01" },
+      milestones: [{ key: "m1", name: "Spring opening", date: "2031-03-01" }],
+    } as unknown as Awaited<ReturnType<typeof roadmapApi.milestones>>
+    vi.mocked(roadmapApi.milestones).mockResolvedValueOnce(past).mockReturnValue(new Promise(() => {}))
+    open()
+    expect(await screen.findByRole("button", { name: /Finished earlier/ })).toBeTruthy()
+    fireEvent.click(screen.getByRole("button", { name: "1 Year" }))
+    await waitFor(() => expect(screen.getByText(/last year/)).toBeTruthy())
+    expect(screen.queryByRole("button", { name: /Finished earlier/ })).toBeNull()
+    expect(screen.getByText(/Spring opening/)).toBeTruthy()
+  })
+
+  it("offers Retry for a failed read, and keeps it on screen while it runs", async () => {
+    let arrive: (data: PlanGraph) => void = () => {}
+    vi.mocked(planGraphApi.graph)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementationOnce(() => new Promise((resolve) => (arrive = resolve)))
+    open()
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }))
+    expect(screen.getByRole("button", { name: "Retrying…" })).toBeTruthy()
+    expect(screen.getByRole("alert").textContent).toContain("offline")
+    await act(async () => arrive(DATA))
+    expect(screen.queryByRole("alert")).toBeNull()
+    expect(screen.getByText(/last 90 days/)).toBeTruthy()
   })
 
   it("opens the Finished earlier row", async () => {
