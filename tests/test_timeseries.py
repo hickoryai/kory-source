@@ -56,6 +56,8 @@ def test_iso_week_spans_calendar_year(timeseries_events, dates, expected):
         "date": expected,
         "avg_review_ms": 0,
         "avg_wait_ms": None,
+        "p95_review_ms": None,
+        "p95_wait_ms": None,
         "reviews": 2,
         "comments": 2,
         "blockers": 0,

@@ -509,3 +509,33 @@ def test_timing_lines_weight_samples_by_local_day(patched_db):
     [week] = core.get_timeseries(period="week", **bounds)
     assert week.avg_wait_ms == core.get_review_queue_stats(**bounds).avg_wait_ms_24h == 97500
     assert week.avg_review_ms == core.get_org_stats(**bounds).review_stats.avg_duration_ms == 240000
+
+
+def test_timing_p95_ranks_individual_times_across_repositories(patched_db):
+    day = 86400
+    queue = AutoReviewStore(patched_db)
+    # Twenty reviews in one quarter hour. The nearest rank is the 19th.
+    for number in range(1, 21):
+        repo = "web" if number % 2 else "api"
+        _round(queue, number, "posted", day + 100 - number, day + 100, repo=repo)
+        with closing(IndexStore.open("acme", repo)) as store:
+            store.record_review(
+                number, "Example", "", 0, 0, 0, duration_ms=number * 1000, created_at=day + 100
+            )
+    # One slow review on the next day sets that day, not the week.
+    _round(queue, 21, "posted", 2 * day, 2 * day + 500)
+    with closing(IndexStore.open("acme", "web")) as store:
+        store.record_review(
+            21, "Example", "", 0, 0, 0, duration_ms=900_000, created_at=2 * day + 500
+        )
+    _round(queue, 22, "posted", day, day + 800, repo="disabled")
+    _disable(patched_db, "disabled")
+    bounds = {"start": day, "end": 4 * day, "timezone": "UTC"}
+    points = core.get_timeseries(**bounds)
+    assert [(p.p95_review_ms, p.p95_wait_ms) for p in points] == [
+        (19_000, 19_000),
+        (900_000, 500_000),
+        (None, None),
+    ]
+    [week] = core.get_timeseries(period="week", **bounds)
+    assert (week.p95_review_ms, week.p95_wait_ms) == (20_000, 20_000)

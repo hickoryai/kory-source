@@ -994,13 +994,28 @@ class AutoReviewStore:
             )
             return [StatusFinding(*row) for row in cur.fetchall()]
 
+    def _wait_slot(self) -> str:
+        if self._db._backend == "sqlite":
+            return "CAST(started_at / 900 AS INTEGER)"
+        return "FLOOR(started_at / 900)"
+
+    def wait_samples(self, since: float, until: float) -> list[tuple[str, str, str, int, float]]:
+        """Return repo, quarter-hour start time and wait seconds of each started round."""
+        with self._cursor() as cur:
+            cur.execute(
+                f"SELECT platform, owner, repo, {self._wait_slot()}, {_WAIT_SECONDS} "
+                f"FROM {_REQUEST_HISTORY} AS history WHERE started_at >= ? AND started_at < ?",
+                (since, until),
+            )
+            return [
+                (p, o, r, int(start) * 900, float(wait))
+                for p, o, r, start, wait in cur.fetchall()
+                if wait is not None
+            ]
+
     def wait_slots(self, since: float, until: float) -> list[tuple[str, str, str, int, int, float]]:
         """Return quarter-hour start time, sample count and wait seconds per repo."""
-        slot = (
-            "CAST(started_at / 900 AS INTEGER)"
-            if self._db._backend == "sqlite"
-            else "FLOOR(started_at / 900)"
-        )
+        slot = self._wait_slot()
         with self._cursor() as cur:
             cur.execute(
                 f"SELECT platform, owner, repo, {slot}, COUNT({_WAIT_SECONDS}), "

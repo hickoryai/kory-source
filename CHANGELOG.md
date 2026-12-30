@@ -176,7 +176,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `docs/decision-search.md`.
 - Dashboard and Activity share a date picker that starts with the last seven
   local calendar days. Charts count every review and issue in the selection.
-  The Review Time chart compares average review and wait times.
+  The Review Time chart compares p95 review and wait times.
   Activity searches, sorts and pages all matching PRs on the server. The queue
   and open security alerts stay live.
 - Vulnerabilities, Learnings, Contributors, Packages and Map show complete

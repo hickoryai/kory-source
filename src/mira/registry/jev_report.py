@@ -28,7 +28,8 @@ def _rate(part: float, whole: float) -> float | None:
     return round(part / whole, 4) if whole else None
 
 
-def _percentile(values: list[float], share: float) -> float | None:
+def percentile(values: list[float], share: float) -> float | None:
+    """The nearest-rank percentile, or None when there are no values."""
     if not values:
         return None
     return round(sorted(values)[math.ceil(share * len(values)) - 1], 1)
@@ -47,19 +48,19 @@ def _calls(db: Any, since: float) -> dict:
         out[mode] = {
             "calls": len(mine),
             "outcomes": dict(sorted(Counter(r[1] for r in mine).items())),
-            "latency_ms_p50": _percentile(latency, 0.5),
-            "latency_ms_p95": _percentile(latency, 0.95),
+            "latency_ms_p50": percentile(latency, 0.5),
+            "latency_ms_p95": percentile(latency, 0.95),
             "pool": sum(r[4] for r in mine),
             "flagged": sum(r[5] for r in mine),
             "promoted": sum(r[6] for r in mine),
             "jev_only": sum(len(json.loads(r[7])) for r in mine),
         }
     searches = [r for r in rows if r[0] == "search"]
-    out["search"]["search_ms_p95"] = _percentile([r[3] for r in searches], 0.95)
+    out["search"]["search_ms_p95"] = percentile([r[3] for r in searches], 0.95)
     # Rows written before this timing existed have none.
     after = [r[8] for r in searches if r[8] is not None]
-    out["search"]["after_first_ms_p50"] = _percentile(after, 0.5)
-    out["search"]["after_first_ms_p95"] = _percentile(after, 0.95)
+    out["search"]["after_first_ms_p50"] = percentile(after, 0.5)
+    out["search"]["after_first_ms_p95"] = percentile(after, 0.95)
     # The deadline does not count the time spent on Jev.
     out["search"]["at_deadline"] = sum(r[3] - r[2] >= SEARCH_SECONDS * 1000 for r in searches)
     return out
