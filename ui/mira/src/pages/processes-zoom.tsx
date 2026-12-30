@@ -34,9 +34,13 @@ export function ProcessesZoom() {
   }
   if (!data.maps.length) {
     return (
-      <div className="rounded-[6px] border bg-card p-7 text-center text-muted-foreground">
-        <p className="font-medium text-foreground">No map imported yet</p>
-        <p className="mt-1 text-sm">An admin loads a map file, and the processes show here.</p>
+      <div className="space-y-2" aria-busy={loading}>
+        <TimeWindow value={chosen} onChange={choose} />
+        {error && <ReadError retrying={retrying} onRetry={retry}>Could not load that time window. {error}</ReadError>}
+        <div className="rounded-[6px] border bg-card p-7 text-center text-muted-foreground">
+          <p className="font-medium text-foreground">No map imported yet</p>
+          <p className="mt-1 text-sm">An admin loads a map file, and the processes show here.</p>
+        </div>
       </div>
     )
   }

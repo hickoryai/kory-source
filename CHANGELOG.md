@@ -6,6 +6,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Processes zoom view with no map.** The time window control stays on screen, so keyboard
+  focus moves to it when Retry succeeds, and a failed window change offers Retry there too.
+
 ### Added
 
 - **Retry on the Roadmap zoom view.** It offers the same Retry as the Work and Processes
