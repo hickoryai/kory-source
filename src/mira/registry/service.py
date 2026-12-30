@@ -364,7 +364,8 @@ def _foreground_busy() -> bool:
     """A decision write is judging or a decision search is reading."""
     from mira.registry import mcp
 
-    return _in_use(_write_judge_slots) or _in_use(mcp._search_slots)
+    searches = (mcp._search_slots, mcp._grouped_search_slots)
+    return any(_in_use(slots) for slots in (_write_judge_slots, *searches))
 
 
 def _wake_recheck() -> None:

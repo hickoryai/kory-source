@@ -117,17 +117,21 @@ the registry's shared connection, so a write, an import, a split pass or the
 agent network never makes them wait. They are not counted against the heavy-call
 slots that questions and context reads share.
 
-A server keeps up to seven of these connections open between searches
-(`SEARCH_READER_POOL_SIZE`): enough for three searches at once and their four
-[side reads](#side-reads). Ranked searches and reads by id share these seven. Pooled reads
+A server keeps up to fourteen of these connections open between searches
+(`SEARCH_READER_POOL_SIZE`): enough for six searches at once and their eight
+[side reads](#side-reads). Ranked searches and reads by id share these fourteen. Pooled reads
 without a search deadline keep up to four of their own (`READER_POOL_SIZE`) and never take
-the place of one of the seven. A read that finds none open has to connect first. On a remote database
+the place of one of the fourteen. A read that finds none open has to connect first. On a remote database
 each one took about 80 ms at the median, and one in ten took half a second. So a server
-can hold eleven idle read connections in all.
+can hold eighteen idle read connections in all.
 
-Ranked decision searches: the service admits three per process. A request waits
+Ranked decision searches: the service admits three `search_decisions` and three
+`get_live_decisions` per process. Each kind has its own slots, so a burst of
+`get_live_decisions` from agents and reviews never holds up the search that runs
+beside a save. The matches of a source question use the `search_decisions` slots.
+A request waits
 up to 1.5 seconds for a slot within its five-second budget, then returns a busy
-error if all slots are still occupied. Reads by id (`get_live_decisions` with
+error if all slots of its kind are still occupied. Reads by id (`get_live_decisions` with
 `ids`): four per process, a one-second wait for a slot, a three-second budget.
 Postgres and MySQL statements have a three-second deadline. SQLite reads also
 interrupt statements when the request budget expires. A timed-out read keeps
@@ -143,7 +147,8 @@ both halves of the check to other pooled read connections, and reads the words i
 those come from the database and not from [memory](#matching-in-memory), it hands over the
 second half of them as well. All of them see the search's
 own snapshot, so the results are the same as from one connection. A server opens at
-most four more connections for this, and all its searches share them. A read
+most eight more connections for this: four that `search_decisions` searches share, and
+four for `get_live_decisions`. A read
 that finds no free thread runs on the search's own connection, and so does one whose
 connection failed, or every read if the database user may not share a snapshot. A side
 read of matched words also fails at once if a `TRUNCATE` or schema change is waiting for

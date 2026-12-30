@@ -49,6 +49,7 @@ from mira.registry import (
     roadmap_feed,
     roadmap_tools,
     search_rank,
+    side_reads,
     ticket_tools,
     tool_memory,
     workstations,
@@ -138,6 +139,12 @@ _SEARCH_CONCURRENCY = 3
 _SEARCH_SLOT_WAIT_SECONDS = 1.5
 _search_slots = BoundedSemaphore(_SEARCH_CONCURRENCY)
 _search_executor = ThreadPoolExecutor(max_workers=_SEARCH_CONCURRENCY, thread_name_prefix="search")
+# ``get_live_decisions`` searches have as many of their own. Agents and reviews send ten or
+# more at once, and the search that runs beside a save has two seconds in all.
+_grouped_search_slots = BoundedSemaphore(_SEARCH_CONCURRENCY)
+_grouped_search_executor = ThreadPoolExecutor(
+    max_workers=_SEARCH_CONCURRENCY, thread_name_prefix="grouped-search"
+)
 # Reads of decisions by id: primary-key lookups on their own pooled read
 # connections and threads, so they never wait on a write, a search, an import
 # or the agent network's use of the registry connection.
@@ -1101,6 +1108,7 @@ async def _bounded_decision_search(
 
     def read() -> _DecisionPage | jev.SearchPool:
         nonlocal token
+        side_reads.GROUPED.set(grouped)  # in this read's own copy of the context
         if picks is None and args.get("query") and args.get("cursor") is None:
             token = jev.key()
         with reg.decision_search_reader(deadline) as reader:
@@ -1139,8 +1147,8 @@ async def _bounded_decision_search(
             read,
             deadline=deadline,
             admission_seconds=_SEARCH_SLOT_WAIT_SECONDS,
-            slots=_search_slots,
-            executor=_search_executor,
+            slots=_grouped_search_slots if grouped else _search_slots,
+            executor=_grouped_search_executor if grouped else _search_executor,
             busy="Decision search is busy. Retry with a narrower query.",
             timeout=DecisionSearchTimeout,
         )

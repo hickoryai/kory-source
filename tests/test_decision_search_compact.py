@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from concurrent.futures import wait
 from contextlib import ExitStack, closing
 from threading import BoundedSemaphore
 
@@ -143,7 +144,7 @@ def test_other_reads_leave_searches_and_their_side_reads_connected(reg, monkeypa
     # HAI-16943: one pool of four held both kinds, so a search beside a save opened its
     # side connections again, about 80 ms each on a server, and missed its two seconds.
     db = reg.db
-    needed = mcp._SEARCH_CONCURRENCY + side_reads._THREADS
+    needed = 2 * (mcp._SEARCH_CONCURRENCY + side_reads._THREADS)
 
     def searches(stack):
         return [stack.enter_context(db.search_reader(time.monotonic() + 5)) for _ in range(needed)]
@@ -181,6 +182,69 @@ def test_two_running_searches_do_not_hold_up_a_lookup_beside_a_save(reg, client,
     corpus.seed(reg, fillers=0)
     assert slots.acquire(blocking=False) and slots.acquire(blocking=False)
     assert ok(client, "search_decisions", {"query": "merge upstream commit"})["items"]
+
+
+def test_a_burst_of_live_decision_searches_does_not_hold_up_a_lookup_beside_a_save(
+    reg, client, monkeypatch
+):
+    # HAI-16947: ten or more ``get_live_decisions`` searches at once took every slot, and
+    # the lookup beside a save waited up to 1.5 seconds for one, twice.
+    monkeypatch.setattr(mcp, "_SEARCH_SLOT_WAIT_SECONDS", 0.0)
+    corpus.seed(reg, fillers=0)
+    args = {"query": "merge upstream commit"}
+    kinds = {
+        "get_live_decisions": ("_grouped_search_slots", "groups"),
+        "search_decisions": ("_search_slots", "items"),
+    }
+    for full, other in (tuple(kinds), tuple(kinds)[::-1]):
+        slots = BoundedSemaphore(mcp._SEARCH_CONCURRENCY)
+        with monkeypatch.context() as patched:
+            patched.setattr(mcp, kinds[full][0], slots)
+            for _ in range(mcp._SEARCH_CONCURRENCY):
+                assert slots.acquire(blocking=False)
+            assert "busy" in tool(client, full, args)["content"][0]["text"]
+            assert ok(client, other, args)[kinds[other][1]]
+
+
+def test_each_kind_of_search_has_side_reads_of_its_own(reg, client, monkeypatch):
+    corpus.seed(reg, fillers=0)
+    seen, load = [], mcp._decision_search
+
+    def note(*args, **kwargs):
+        seen.append(side_reads.GROUPED.get())
+        return load(*args, **kwargs)
+
+    monkeypatch.setattr(mcp, "_decision_search", note)
+    for name in ("get_live_decisions", "search_decisions", "get_live_decisions"):
+        ok(client, name, {"query": "merge upstream commit"})
+    assert seen == [True, False, True]
+
+
+def test_grouped_searches_leave_the_side_reads_of_a_search_beside_a_save(monkeypatch):
+    from contextlib import nullcontext
+    from contextvars import copy_context
+    from types import SimpleNamespace
+
+    ran = []
+    db = SimpleNamespace(
+        postgres=True,
+        _snapshot="s",
+        search_deadline=None,
+        share_snapshot=lambda: lambda: nullcontext("beside"),
+    )
+    monkeypatch.setattr(side_reads, "_grouped_free", BoundedSemaphore(1))
+    side_reads._grouped_free.acquire()
+
+    def search(grouped: bool) -> None:
+        side_reads.GROUPED.set(grouped)
+        with side_reads.SideReads(db) as side:
+            result = side.begin(lambda conn: ran.append(conn))
+            wait(side._begun)
+            result()
+
+    copy_context().run(search, True)
+    copy_context().run(search, False)
+    assert ran == [db, "beside"]
 
 
 def ok(client, name: str, arguments: dict) -> dict:

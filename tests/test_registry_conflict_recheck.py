@@ -46,7 +46,14 @@ def db(request, tmp_path) -> Iterator[RegistryDB]:
 @pytest.fixture(autouse=True)
 def fresh_slots(monkeypatch):
     monkeypatch.setattr(registry_service, "_write_judge_slots", BoundedSemaphore(2))
-    monkeypatch.setattr(mcp, "_search_slots", BoundedSemaphore(mcp._SEARCH_CONCURRENCY))
+    for name in ("_search_slots", "_grouped_search_slots"):
+        monkeypatch.setattr(mcp, name, BoundedSemaphore(mcp._SEARCH_CONCURRENCY))
+
+
+def _slots(busy: str) -> BoundedSemaphore:
+    if busy == "write":
+        return registry_service._write_judge_slots
+    return mcp._search_slots if busy == "search" else mcp._grouped_search_slots
 
 
 def _counts(**changed) -> dict:
@@ -153,11 +160,11 @@ async def test_finished_checks_are_not_judged_again(db):
     assert counts == _counts()
 
 
-@pytest.mark.parametrize("busy", ["write", "search"])
+@pytest.mark.parametrize("busy", ["write", "search", "grouped search"])
 async def test_recheck_yields_to_foreground_work(db, busy):
     reg, judge, _ = await _registry(db)
     new_id = await _skipped_write(reg)
-    slots = registry_service._write_judge_slots if busy == "write" else mcp._search_slots
+    slots = _slots(busy)
     assert slots.acquire(blocking=False)
     try:
         counts = await reg.recheck_conflicts()
@@ -180,7 +187,7 @@ async def test_recheck_yields_between_candidates_and_keeps_the_verdict(db, busy)
     )
     new_id = await _skipped_write(reg)
     judge.calls.clear()
-    slots = registry_service._write_judge_slots if busy == "write" else mcp._search_slots
+    slots = _slots(busy)
 
     async def foreground_starts(new, existing):
         assert slots.acquire(blocking=False)
@@ -1408,7 +1415,7 @@ async def test_a_record_with_every_verdict_saved_finishes_at_the_hourly_limit(db
 async def test_foreground_work_that_starts_during_admission_stops_the_call(db, monkeypatch, busy):
     reg, _, _ = await _many(db, 1)
     reg.judge = judge = Scripted()
-    slots = registry_service._write_judge_slots if busy == "write" else mcp._search_slots
+    slots = _slots(busy)
     still_reads = reg._still_reads
 
     def start_foreground_work(*args):

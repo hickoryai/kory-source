@@ -47,10 +47,10 @@ SEARCH_WORK_MEM_MB = 16
 # Idle read connections kept without a search deadline, per registry.
 READER_POOL_SIZE = 4
 # The same with one, counted apart so that reads without one never take their place.
-# Three searches (``mcp._SEARCH_CONCURRENCY``) and their side reads
-# (``side_reads._THREADS``) use seven at once. Reads by id share them. Opening one takes
+# Three searches of each kind (``mcp._SEARCH_CONCURRENCY``) and their side reads
+# (``side_reads._THREADS``, for each kind too) use fourteen at once. Reads by id share them. Opening one takes
 # longer than most statements of a search.
-SEARCH_READER_POOL_SIZE = 7
+SEARCH_READER_POOL_SIZE = 14
 # An idle server connection older than this is checked with ``SELECT 1``
 # before reuse; one that fails is replaced.
 READER_PING_AFTER_SECONDS = 30.0

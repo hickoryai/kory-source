@@ -22,8 +22,10 @@ from mira.registry import access, auth, github_access, workstation_stream
 from mira.registry.access import PolicyError, context_for_actor, parse_policy
 from mira.registry.github_access import (
     FRESH_SECONDS,
+    MAX_LOOKUPS,
     NO_ACCOUNT,
     NO_POLICY,
+    RENEW_SECONDS,
     RETRY_SECONDS,
     STALE_SECONDS,
     UNCHECKED,
@@ -541,8 +543,8 @@ async def test_a_finished_lookup_does_not_count_after_a_replacement(github, monk
     """The replacement is seen after the lookup ended and before its caller goes on."""
     refresh = github.access._refresh
 
-    async def then_replaced(key):
-        answer = await refresh(key)
+    async def then_replaced(key, **kwargs):
+        answer = await refresh(key, **kwargs)
         github.access._forget(key.repository)
         return answer
 
@@ -670,6 +672,167 @@ async def test_revoked_write_access_ends_after_ten_minutes(github):
     github.now += 1
     with pytest.raises(GitHubAccessRefused):
         await admit(actor(required=True), history=True)
+
+
+async def _renewed(github) -> None:
+    """Let the lookups that run in the background end."""
+    await asyncio.gather(*github.access._running.values())
+
+
+async def test_a_session_at_work_keeps_its_answer_so_no_later_call_waits(github):
+    # HAI-16947: the lookup beside a save waited up to a second for GitHub, whenever the
+    # caller's last answer was over ten minutes old.
+    assert await ask(actor())
+    for _ in range(4):
+        github.now += RENEW_SECONDS
+        # A call that reads no history, such as a session renewal, does not wait either.
+        github.gate = asyncio.Event()
+        await asyncio.wait_for(admit(actor(), history=False), 1)
+        assert await asyncio.wait_for(ask(actor()), 1)
+        github.gate.set()
+        await _renewed(github)
+    assert len(github.calls) == 5
+    github.gate = asyncio.Event()  # GitHub hangs from here
+    github.now += RENEW_SECONDS - 1
+    assert await asyncio.wait_for(ask(actor()), 1)
+    assert len(github.calls) == 5
+
+
+async def test_a_renewal_takes_back_access_and_never_lengthens_an_answer(github):
+    assert await ask(actor())
+    github.write = False
+    github.now += RENEW_SECONDS
+    await admit(actor(), history=False)
+    await _renewed(github)
+    assert not await ask(actor())
+    # A renewal that fails leaves the answer its own ten minutes, and the next one waits.
+    github.write = True
+    github.now += FRESH_SECONDS
+    assert await ask(actor())
+    github.now += RENEW_SECONDS
+    github.down = True
+    await admit(actor(), history=False)
+    await _renewed(github)
+    asked = len(github.calls)
+    await admit(actor(), history=False)
+    assert await ask(actor()) and len(github.calls) == asked
+    github.down, github.write = False, False
+    github.now += FRESH_SECONDS - RENEW_SECONDS
+    assert not await ask(actor())
+
+
+async def test_a_renewal_asks_only_about_an_answer_that_decides(github):
+    with rp.policy(policy(REPO, OTHER)):
+        github.only = {REPO: False}
+        await admit(actor(), history=False)
+        assert github.calls == []
+        assert await ask(actor())
+        github.calls.clear()
+        github.now += RENEW_SECONDS
+        await admit(actor(), history=False)
+        await _renewed(github)
+        assert [key.repository[1] for key in github.calls] == [OTHER]
+
+
+@pytest.mark.parametrize("still_runs", [False, True])
+async def test_a_failed_early_renewal_keeps_no_expired_access(github, still_runs):
+    """Access lost while the renewal failed ends at ten minutes, not after its pause."""
+    assert await ask(actor(required=True))
+    github.now += FRESH_SECONDS - 1
+    github.down, github.gate = True, asyncio.Event()
+    assert await ask(actor(required=True))
+    await asyncio.sleep(0)
+    gate, github.gate = github.gate, None
+    if not still_runs:
+        gate.set()
+        await _renewed(github)
+    github.now += 1
+    refused = asyncio.create_task(admit(actor(required=True), history=True))
+    await asyncio.sleep(0)
+    if still_runs:  # the call waits for the renewal, then asks by itself
+        github.only = {REPO: ProviderError("GitHub is down")}
+        gate.set()
+        while len(github.calls) < 2 or github.access._early:
+            await asyncio.sleep(0)
+    github.down, github.write, github.only = False, False, {}
+    with pytest.raises(GitHubAccessRefused, match="does not have the write access"):
+        await refused
+    assert len(github.calls) == 3
+
+
+async def test_an_outage_that_began_with_a_renewal_still_reuses_the_answer(github):
+    assert await ask(actor(required=True))
+    github.down = True
+    github.now += FRESH_SECONDS - 1
+    assert await ask(actor(required=True))
+    await _renewed(github)
+    github.now += 1
+    assert await ask(actor(required=True))
+    assert len(github.calls) == 3
+
+
+@pytest.mark.parametrize("uncached", [3, MAX_LOOKUPS])
+async def test_checks_and_renewals_of_one_call_share_the_lookup_limit(
+    github, monkeypatch, uncached
+):
+    monkeypatch.setattr(github_access, "PATIENCE_SECONDS", 0.05)
+    old = [f"example/old{n}" for n in range(MAX_LOOKUPS)]
+    new = [f"example/new{n}" for n in range(uncached)]
+    github.write = False
+    with rp.policy(policy(*old)):
+        assert not await ask(actor())
+    github.now += RENEW_SECONDS
+    github.calls.clear()
+    github.gate = asyncio.Event()
+    with rp.policy(policy(*old, *new)):
+        # The checks still run when the caller stops waiting and the renewals begin.
+        assert not await ask(actor())
+        await asyncio.sleep(0)
+        asked = [key.repository[1] for key in github.calls]
+        assert set(asked[:uncached]) == set(new)
+        assert len(asked) == len(github.access._running) == MAX_LOOKUPS
+        github.gate.set()
+        await _renewed(github)
+
+
+async def test_the_oldest_due_answers_are_renewed_first(github):
+    names = [f"example/repo{n}" for n in range(MAX_LOOKUPS + 1)]
+    github.write = False
+    with rp.policy(policy(*names)):
+        assert not await ask(actor())
+        github.now += RENEW_SECONDS
+        github.calls.clear()
+        for expected in (MAX_LOOKUPS, MAX_LOOKUPS + 1, MAX_LOOKUPS + 1):
+            await admit(actor(), history=False)
+            await _renewed(github)
+            assert len(github.calls) == expected
+        assert {key.repository[1] for key in github.calls} == set(names)
+
+
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize("times_out", [False, True])
+async def test_a_yes_renewed_while_a_call_waits_admits_it(github, monkeypatch, required, times_out):
+    if times_out:
+        for name in ("PATIENCE_SECONDS", "NEEDED_SECONDS"):
+            monkeypatch.setattr(github_access, name, 0.1)
+    github.write = False
+    with rp.policy(policy(REPO)):
+        assert not await ask(actor())
+    github.now += RENEW_SECONDS
+    slow = asyncio.Event()
+    github.only = {REPO: True, OTHER: slow}
+    with rp.policy(policy(REPO, OTHER)):
+        call = asyncio.create_task(ask(actor(required=required)))
+        await asyncio.sleep(0)
+        await admit(actor("caller-2"), history=False)
+        while github.access._early:
+            await asyncio.sleep(0)
+        assert not call.done()
+        if not times_out:
+            slow.set()
+        assert await call
+        slow.set()
+        await _renewed(github)
 
 
 async def test_simultaneous_calls_share_one_lookup_and_survive_a_cancelled_one(github):
