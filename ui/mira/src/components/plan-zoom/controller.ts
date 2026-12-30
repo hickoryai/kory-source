@@ -1,7 +1,7 @@
 /** Zoom state, motion and input. Holds no React; the component listens for changes. */
 import { Painter, readPalette } from "./draw"
 import { bundles, chipTarget, clamp, holder, makePose, panelTop, stageHeight, related, SLOT_GAP, type Box, type Chip, type Panel, type Point, type Pose, type SlotRoom } from "./layout"
-import { itemId, itemKeyOf, itemPath, pathTo } from "./model"
+import { heldId, itemId, itemKeyOf, itemPath, pathTo } from "./model"
 import type { ZoomGraph } from "./types"
 
 export interface Selection {
@@ -49,6 +49,7 @@ export interface Rect {
 const SLOT_WIDTH = 280
 /** A marked box smaller than this is outlined at this size. */
 const SMALLEST_MARK = 10
+const TAG_HEIGHT = 16
 
 /** What one input, the wheel or a touch pinch, has gathered toward a step under reduced motion. */
 interface Gesture {
@@ -153,12 +154,10 @@ export class ZoomController {
     if (graph === this.graph) return
     this.graph = graph
     const keep = this.path.slice(0, this.level + 1)
-    const gone = keep.findIndex((id) => (itemKeyOf(id) === null ? !graph.nodes.has(id) : !graph.items.has(itemKeyOf(id)!)))
-    this.path = gone < 0 ? keep : gone === 0 ? [graph.root] : keep.slice(0, gone)
-    // A ticket that moved to another group keeps its page.
+    // The ancestry is read again: a ticket or group can have moved, or one above it gone.
     const open = itemKeyOf(keep[keep.length - 1]!)
-    const under = graph.nodes.get(keep[keep.length - 2]!)
-    if (open !== null && graph.items.has(open) && !under?.items.includes(open)) this.path = itemPath(graph, open, keep)
+    const held = [...keep].reverse().find((id) => graph.nodes.has(id))
+    this.path = open !== null && graph.items.has(open) ? itemPath(graph, open, keep) : held ? pathTo(graph, held) : [graph.root]
     this.depth = this.path.length - 1
     this.anim = null
     const picked = this.selected
@@ -310,16 +309,14 @@ export class ZoomController {
     if (!settled || !this.W || this.atItem) return none
     const P = this.pose(this.level)
     const rect = ({ x, y, w, h }: Rect): Rect => ({ x, y, w, h })
-    const tags = P.boxes
-      .filter((b) => b.item.proposed)
-      .map((b) => ({ ...rect(b), key: `${b.panel}|${b.item.key}`, text: b.item.proposed === "new" ? "New" : `Filed ${b.item.name}` }))
+    const tags = this.tags(P)
     const whole: Rect = { x: 0, y: 0, w: this.W, h: this.full }
     const panelOf = (place: string) => {
       const id = holder(this.graph, place, (n) => n !== P.focus && P.by.has(n))
       return id ? P.by.get(id)! : null
     }
     let marked: Rect[] = []
-    const key = itemKeyOf(this.marking)
+    const key = itemKeyOf(heldId(this.graph, this.marking))
     if (key !== null)
       marked = P.boxes
         .filter((b) => b.item.key === key)
@@ -341,6 +338,27 @@ export class ZoomController {
       }
     }
     return { marked, tags, slot }
+  }
+
+  /** A chip for each proposed box, none over another. */
+  private tags(P: Pose): ZoomView["tags"] {
+    const placed: ZoomView["tags"] = []
+    for (const b of P.boxes) {
+      if (!b.item.proposed) continue
+      const text = b.item.proposed === "new" ? "New" : `Filed ${b.item.name}`
+      const w = Math.ceil(this.painter.measure(text, 10.5, 600)) + 10
+      const x = clamp(b.x + 2, 0, Math.max(0, this.W - w))
+      const over = (y: number) => placed.some((t) => x < t.x + t.w && t.x < x + w && y < t.y + t.h && t.y < y + TAG_HEIGHT)
+      // Above a small box so it stays seen, astride the edge of a card.
+      let y = Math.max(0, b.y - (b.w > 40 ? 8 : TAG_HEIGHT + 1))
+      // A taken spot sends it below its box, where no name is written: it starts where its box does.
+      if (over(y)) {
+        y = b.y + b.h + 1
+        while (over(y)) y += TAG_HEIGHT + 1
+      }
+      placed.push({ x, y, w, h: TAG_HEIGHT, key: `${b.panel}|${b.item.key}`, text })
+    }
+    return placed
   }
 
   private ask() {
@@ -528,7 +546,8 @@ export class ZoomController {
     if (key !== null) {
       // A box too small to aim at opens its group instead.
       if (h.box && h.box.w < 8 && focus.children.length && h.panel) return this.push(h.panel.id)
-      if (this.graph.items.get(key)?.noPage) return
+      const item = this.graph.items.get(key)
+      if (!item || item.noPage) return
       const under = this.path.slice(0, this.level + 1)
       if (h.panel && h.panel.id !== focus.id) under.push(h.panel.id)
       return this.jump(itemPath(this.graph, key, under), true)

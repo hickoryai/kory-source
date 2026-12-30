@@ -17,7 +17,7 @@ import { Legend } from "./legend"
 import { withProposed } from "./proposed"
 import { TravelContext } from "./travel"
 import { useVisibleSlice } from "./visible-slice"
-import { countStates, decisionsOf, filed, HEALTH, healthOf, itemKeyOf, itemsOf, many, olderCount, olderWords, STATE_MARK, STATE_ORDER } from "./model"
+import { countStates, decisionsOf, filed, HEALTH, healthOf, heldId, itemKeyOf, itemsOf, many, olderCount, olderWords, STATE_MARK, STATE_ORDER } from "./model"
 import { BANDS, type ProposedTicket, type ZoomGraph, type ZoomItem, type ZoomNode } from "./types"
 import "./plan-zoom.css"
 
@@ -64,6 +64,9 @@ export function PlanZoom({ graph: read, label, renderItem, beyond, onOlder, star
   const [slotBox, setSlotBox] = useState<HTMLDivElement | null>(null)
   const [slotHeight, setSlotHeight] = useState(0)
   const slotPlace = slot && graph.nodes.has(slot.place) ? slot.place : undefined
+  // The slot keeps its last width while it is hidden, so that its height holds through a zoom.
+  const [kept, setKept] = useState({ place: "", w: SLOT_MEASURE })
+  if (view.slot && slotPlace && (kept.place !== slotPlace || kept.w !== view.slot.w)) setKept({ place: slotPlace, w: view.slot.w })
   const exposed = useRef(onController)
   const [sheet, setSheet] = useState<SheetRequest | null>(null)
   // Where focus goes back to when the side list closes.
@@ -278,16 +281,15 @@ export function PlanZoom({ graph: read, label, renderItem, beyond, onOlder, star
         />
         {mark && view.marked.map((r, i) => (
           <div key={i} className="pz-marked pointer-events-none absolute" data-zoom-mark style={{ left: r.x, top: r.y, width: r.w, height: r.h }}>
-            {i === 0 && <span className="sr-only">Pointed out: {titleOf(mark)}</span>}
+            {i === 0 && <span className="sr-only">Pointed out: {titleOf(heldId(graph, mark))}</span>}
           </div>
         ))}
         {view.tags.map((t) => (
           <span
             key={t.key}
             data-zoom-tag
-            className="pointer-events-none absolute z-10 max-w-[160px] truncate rounded-[4px] border bg-popover px-1 text-[10.5px] leading-[15px] font-semibold whitespace-nowrap"
-            // Above a small box so it stays seen, astride the edge of a card; kept on the stage.
-            style={{ left: `min(${t.x + 2}px, calc(100% - ${t.text.length * 7 + 10}px))`, top: Math.max(0, t.y - (t.w > 40 ? 8 : 17)) }}
+            className="pointer-events-none absolute z-10 truncate rounded-[4px] border bg-popover px-1 text-[10.5px] leading-[14px] font-semibold whitespace-nowrap"
+            style={{ left: t.x, top: t.y, width: t.w, height: t.h }}
           >
             {t.text}
           </span>
@@ -298,7 +300,7 @@ export function PlanZoom({ graph: read, label, renderItem, beyond, onOlder, star
             ref={setSlotBox}
             data-zoom-slot={slotPlace}
             className="absolute overflow-hidden"
-            style={{ left: view.slot?.x ?? 0, top: view.slot?.y ?? 0, width: view.slot?.w ?? SLOT_MEASURE, visibility: view.slot ? undefined : "hidden" }}
+            style={{ left: view.slot?.x ?? 0, top: view.slot?.y ?? 0, width: view.slot?.w ?? (kept.place === slotPlace ? Math.min(kept.w, view.width) : SLOT_MEASURE), visibility: view.slot ? undefined : "hidden" }}
           >
             {slot.content}
           </div>

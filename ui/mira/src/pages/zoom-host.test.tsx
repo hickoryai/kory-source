@@ -80,6 +80,12 @@ describe("steering", () => {
     expect(trail()).toEqual(["Library", "Lending", "Front desk"])
   })
 
+  it("stays put when told to open a ticket it does not hold", () => {
+    const { steer, held } = mount({ start: "lend" })
+    steer((c) => c.open({ id: "t:LB-99", at: [0, 0] }))
+    expect(held().place).toEqual(["r", "lend"])
+  })
+
   it("stays put when told to travel to a ticket it does not hold", () => {
     const { steer, held } = mount({ start: "lend" })
     steer((c) => c.travel("t:LB-99"))
@@ -100,6 +106,27 @@ describe("a new read", () => {
     again({ graph: library({ moved: true }) })
     expect(held().place).toEqual(["r", "lend", "desk", "t:LB-1"])
     expect(screen.getByText("Page of Sort the returns")).toBeTruthy()
+  })
+
+  it("follows an open ticket whose group moved under another", () => {
+    const { again, held } = mount({ start: "t:LB-2" })
+    expect(held().place).toEqual(["r", "lend", "desk", "t:LB-2"])
+    const graph = library()
+    graph.nodes.set("desk", { ...graph.nodes.get("desk")!, parent: "shelve" })
+    graph.nodes.set("shelve", { ...graph.nodes.get("shelve")!, children: ["desk"], items: ["LB-1", "LB-2"] })
+    graph.nodes.set("lend", { ...graph.nodes.get("lend")!, children: [], items: [] })
+    again({ graph })
+    expect(held().place).toEqual(["r", "shelve", "desk", "t:LB-2"])
+  })
+
+  it.each(["t:LB-2", "desk"])("stays at %s when a group above it is gone", (start) => {
+    const { again, held } = mount({ start })
+    const graph = library()
+    graph.nodes.delete("lend")
+    graph.nodes.set("desk", { ...graph.nodes.get("desk")!, parent: "r" })
+    graph.nodes.set("r", { ...graph.nodes.get("r")!, children: ["desk", "shelve"] })
+    again({ graph })
+    expect(held().place).toEqual(start === "desk" ? ["r", "desk"] : ["r", "desk", "t:LB-2"])
   })
 
   it("keeps the pick", () => {
@@ -135,7 +162,7 @@ describe("a marked place", () => {
 })
 
 describe("a proposed ticket", () => {
-  const ask = { place: "shelve", title: "Label the atlas shelf" }
+  const ask = { id: "atlas", place: "shelve", title: "Label the atlas shelf" }
 
   it("reads New, and is counted as no ticket", () => {
     const { container } = mount({ proposed: [ask] })
@@ -169,17 +196,57 @@ describe("a proposed ticket", () => {
   })
 
   it("sits in a group of its own where the place holds groups", () => {
-    const graph = withProposed(library(), [{ place: "lend", title: "A" }, { place: "lend", title: "B" }])
+    const graph = withProposed(library(), [{ id: "a", place: "lend", title: "A" }, { id: "b", place: "lend", title: "B" }])
     expect(graph.nodes.get("lend")!.children).toEqual(["desk", newWorkId("lend")])
-    expect(graph.nodes.get(newWorkId("lend"))!.items).toEqual(["new:0", "new:1"])
-    expect(graph.nodes.get("r")!.items).toEqual(["LB-1", "LB-2", "new:0", "new:1"])
+    expect(graph.nodes.get(newWorkId("lend"))!.items).toEqual(["new:a", "new:b"])
+    expect(graph.nodes.get("r")!.items).toEqual(["LB-1", "LB-2", "new:a", "new:b"])
     expect(library().nodes.get("lend")!.children).toEqual(["desk"])
+  })
+
+  it("takes a filed ticket aimed at the New Work group an earlier one made", () => {
+    const graph = withProposed(library(), [{ id: "a", place: "lend", title: "A" }, { id: "b", place: newWorkId("lend"), title: "B", ticket: "LB-3" }])
+    expect(graph.nodes.get(newWorkId("lend"))!.items).toEqual(["new:a", "new:b"])
+  })
+
+  it("draws a filed ticket listed twice once", () => {
+    const twice = [{ ...ask, ticket: "LB-3" }, { ...ask, id: "again", ticket: "LB-3" }]
+    expect(withProposed(library(), twice).nodes.get("r")!.items).toEqual(["LB-1", "LB-2", "new:atlas"])
+  })
+
+  it("keeps the pick on its proposal when another is dropped", () => {
+    const first = { id: "first", place: "shelve", title: "Dust the globe" }
+    const { again, steer } = mount({ proposed: [first, ask], start: "shelve" })
+    const canvas = screen.getByRole("application")
+    const said = () => screen.getByRole("status").textContent!
+    steer((c) => c.travel("shelve"))
+    fireEvent.keyDown(canvas, { key: "Home" })
+    for (let i = 0; i < 3 && !said().includes(ask.title); i++) fireEvent.keyDown(canvas, { key: "ArrowRight" })
+    expect(said()).toBe(`New · ${ask.title}.`)
+    again({ proposed: [ask] })
+    expect(said()).toBe(`New · ${ask.title}.`)
+  })
+
+  it("can be marked by its key once filed", () => {
+    const { container } = mount({ proposed: [{ ...ask, ticket: "LB-3" }], mark: "t:LB-3" })
+    expect(marks(container)).toHaveLength(1)
+    expect(marks(container)[0]!.textContent).toBe(`Pointed out: LB-3 · ${ask.title}`)
+  })
+
+  it("keeps the chips of neighbouring boxes apart", () => {
+    const many = [3, 4, 5, 6].map((n) => ({ id: `p${n}`, place: "shelve", title: `Shelf ${n}`, ticket: `LB-${n}` }))
+    const { container } = mount({ proposed: many })
+    const rects = [...container.querySelectorAll<HTMLElement>("[data-zoom-tag]")].map((e) => {
+      const [x, y, w, h] = [e.style.left, e.style.top, e.style.width, e.style.height].map(parseFloat) as [number, number, number, number]
+      return { x, y, w, h }
+    })
+    expect(chips(container).sort()).toEqual(["Filed LB-3", "Filed LB-4", "Filed LB-5", "Filed LB-6"])
+    for (const a of rects) for (const b of rects) if (a !== b) expect(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y).toBe(true)
   })
 
   it("has no page to open", () => {
     const { steer, held } = mount({ proposed: [ask], start: "shelve" })
-    steer((c) => c.travel("t:new:0"))
-    steer((c) => c.open({ id: "t:new:0", at: [0, 0] }))
+    steer((c) => c.travel("t:new:atlas"))
+    steer((c) => c.open({ id: "t:new:atlas", at: [0, 0] }))
     expect(held().place).toEqual(["r", "shelve"])
   })
 })
@@ -238,6 +305,19 @@ describe("a hidden view with a slot", () => {
     act(() => measure())
     expect(stage()).toBe(shown)
     vi.unstubAllGlobals()
+  })
+})
+
+describe("a slot during a zoom", () => {
+  it("keeps its width while hidden", () => {
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(80)
+    const { container, steer } = mount({ slot: { place: "r", content: "Card" } })
+    const box = () => container.querySelector<HTMLElement>("[data-zoom-slot]")!
+    const width = box().style.width
+    steer((c) => c.travel("t:LB-1"))
+    expect(box().style.visibility).toBe("hidden")
+    expect(box().style.width).toBe(width)
+    expect(width).not.toBe("280px")
   })
 })
 

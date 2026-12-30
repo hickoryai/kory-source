@@ -28,6 +28,8 @@ export interface ZoomItem {
 
 /** A ticket a host wants drawn at a place. The engine files nothing. */
 export interface ProposedTicket {
+  /** The host's own name for this proposal, kept from New to Filed. Its box is `t:new:ID`. */
+  id: string
   /** Node id of the place it would go. */
   place: string
   title: string

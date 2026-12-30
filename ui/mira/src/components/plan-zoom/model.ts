@@ -91,6 +91,14 @@ export function orderItems(items: ZoomItem[], loose: boolean): ZoomItem[] {
 export const itemId = (key: string) => `t:${key}`
 export const itemKeyOf = (id: string) => (id.startsWith("t:") ? id.slice(2) : null)
 
+/** `t:KEY` for a ticket just filed names its added box until a read holds the ticket. */
+export function heldId(graph: ZoomGraph, id: string): string {
+  const key = itemKeyOf(id)
+  if (key === null || graph.items.has(key)) return id
+  const added = [...graph.items.values()].find((t) => t.proposed === "filed" && t.name === key)
+  return added ? itemId(added.key) : id
+}
+
 /** Root first. */
 export function pathTo(graph: ZoomGraph, id: string): string[] {
   const out: string[] = []
