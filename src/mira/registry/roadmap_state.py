@@ -917,7 +917,6 @@ class Roadmap:
         """Before the first day: what must be settled before anything can run."""
         rows: list[dict] = []
         leaves = self.leaf_initiatives()
-        parents = [i for i in self.initiatives.values() if self.children.get(i.key)]
         unshipped = [o for o in self.items.values() if not self.state(o.key).shipped]
         deliverables = [o for o in unshipped if o.kind == DELIVERABLE]
 
@@ -925,11 +924,9 @@ class Roadmap:
             if n:
                 rows.append(self._row(kind, title, detail=detail, owner=""))
 
-        n = sum(1 for i in leaves if not i.owner) + sum(
-            1 for i in parents if i.parent and not i.owner
-        )
+        n = sum(1 for i in self.initiatives.values() if i.parent and not i.owner)
         add("Owners", n, f"Assign an owner to {plural(n, SUB)}")
-        n = sum(1 for i in parents if not i.parent and not i.owner)
+        n = sum(1 for i in self.initiatives.values() if not i.parent and not i.owner)
         add("Owners", n, f"Name a sponsor for {plural(n, TOP)}")
         n = sum(1 for i in leaves if i.measure is None)
         add("Measures", n, f"Define a measure for {plural(n, 'goal')}")

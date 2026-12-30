@@ -3,7 +3,7 @@
 import type { ReactNode } from "react"
 
 import type { Group, Initiative, Item, Person, Verdict } from "@/lib/api/roadmap"
-import { SUB, SUB_TITLE } from "@/lib/roadmap-names"
+import { capital, listName, SUB } from "@/lib/roadmap-names"
 
 import {
   dated,
@@ -417,7 +417,7 @@ export function Table({
   return (
     <div className={started ? "" : "pre"}>
       <div className="rw hd">
-        {head("plan", `${SUB_TITLE} and goal`)}
+        {head("plan", `${capital(listName(flat))} and goal`)}
         {head("track", "Track")}
         {head("target", "Target")}
         {head("next", started ? "Checkpoints" : "First checkpoint")}

@@ -629,3 +629,18 @@ def test_track_does_not_improve_once_a_missed_milestone_passes(today):
     made = roadmap(missed, today=today, milestones=stones)
     assert made.track("i").word == "Off track"
     assert made.track("i").fact.startswith(("moves M1", "1 late"))
+
+
+@pytest.mark.parametrize(
+    ("initiatives", "titles"),
+    [
+        ([initiative("solo", owner="")], ["Name a sponsor for 1 initiative"]),
+        (
+            [initiative("top"), initiative("low", parent="top", owner="")],
+            ["Assign an owner to 1 sub initiative"],
+        ),
+    ],
+)
+def test_an_unowned_entry_is_counted_at_its_own_level(initiatives, titles):
+    rows = roadmap(initiatives=initiatives, starts_on=date(2030, 7, 1)).needs_you()
+    assert [r["title"] for r in rows if r["type"] == "Owners"] == titles

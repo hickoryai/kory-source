@@ -13,7 +13,7 @@ import {
   type Today,
 } from "@/lib/api/roadmap"
 import { useAsync } from "@/lib/hooks"
-import { SUB, TOP } from "@/lib/roadmap-names"
+import { countLevels, listName, SUB, TOP } from "@/lib/roadmap-names"
 
 import {
   dayNumber,
@@ -661,7 +661,8 @@ export function OverviewView({
   // Rows of the previous person or roadmap are never shown under this one.
   const current = today.data?.stamp.startsWith(`${stamp}|`) ? today.data.found : null
   const who = over.person?.name
-  const count = over.groups.reduce((n, g) => n + g.initiatives.length, 0)
+  const rows = over.groups.flatMap((g) => g.initiatives)
+  const count = rows.length
   const steps = over.groups.reduce((n, g) => n + g.initiatives.reduce((m, i) => m + i.counts.total, 0), 0)
   return (
     <>
@@ -689,9 +690,9 @@ export function OverviewView({
       <Timeline over={over} />
       <div className="card tb">
         <div className="h">
-          <b>{who ? `${who}'s ${SUB}s` : `${spelled(over.groups.length)} ${TOP}${over.groups.length === 1 ? "" : "s"}`}</b>
+          <b>{who ? `${who}'s ${listName(rows)}s` : `${spelled(over.groups.length)} ${TOP}${over.groups.length === 1 ? "" : "s"}`}</b>
           <span>
-            {plural(count, SUB)}, {plural(steps, "checkpoint")}
+            {countLevels(rows)}, {plural(steps, "checkpoint")}
           </span>
         </div>
         {count ? (

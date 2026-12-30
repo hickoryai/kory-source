@@ -13,7 +13,7 @@ import {
 } from "@/lib/api/roadmap"
 import { useAsync } from "@/lib/hooks"
 import { roadmapViewsApi } from "@/lib/api/roadmap-views"
-import { levelName, SUB, SUB_TITLE, TOP } from "@/lib/roadmap-names"
+import { capital, levelName, SUB, SUB_TITLE, TOP } from "@/lib/roadmap-names"
 
 import { Actions } from "./roadmap-actions"
 import { DayContent } from "./roadmap-calendar"
@@ -140,7 +140,7 @@ function ItemBody({ roadmap, packet, onClose }: { roadmap: string; packet: Packe
       <Fact name="Owner" onClick={owner ? () => pick(`who:${owner.id}`) : undefined}>
         {owner ? owner.name : missing("No owner")}
       </Fact>
-      <Fact name={SUB_TITLE} onClick={() => open(item.initiative.key)}>
+      <Fact name={capital(levelName(item.initiative.parent))} onClick={() => open(item.initiative.key)}>
         {item.initiative.name}
       </Fact>
       {item.kind === "deliverable" && (

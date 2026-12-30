@@ -589,7 +589,11 @@ class View:
             "kind": item.kind,
             "title": item.title,
             "exit": item.exit_sentence,
-            "initiative": {"key": item.initiative, "name": ini.name if ini else ""},
+            "initiative": {
+                "key": item.initiative,
+                "name": ini.name if ini else "",
+                "parent": ini.parent if ini else "",
+            },
             "milestone": item.milestone or None,
             "owner": self.person(owner),
             "date": item.due_on,
@@ -1170,7 +1174,7 @@ def _launch(view: View, mine: list[str]) -> dict | None:
     return {
         "starts_on": view.starts_on,
         "days": (view.starts_on - view.today).days,
-        "initiatives_unowned": sum(1 for i in leaves if not i.owner),
+        "initiatives_unowned": sum(1 for i in leaves if i.parent and not i.owner),
         "companies": len(companies),
         "companies_unsponsored": sum(1 for i in companies if not i.owner),
         "goals_without_measure": sum(1 for k in mine if rm.initiatives[k].measure is None),
@@ -2080,6 +2084,7 @@ def team(view: View, fleet: dict) -> dict:
                     {
                         "key": i.key,
                         "name": i.name,
+                        "parent": i.parent,
                         "track": rm.track(i.key).as_dict(),
                         "target": rm.target(i.key).as_dict(),
                     }

@@ -2,7 +2,7 @@
 
 import type { Group } from "@/lib/api/roadmap"
 import { roadmapViewsApi, type Box, type PersonData, type TeamData, type TeamPerson, type ViewItem } from "@/lib/api/roadmap-views"
-import { SUB, SUB_TITLE } from "@/lib/roadmap-names"
+import { capital, countLevels, listName, SUB } from "@/lib/roadmap-names"
 
 import { dated, dayNumber, fmt, glyphOf, needCount, plural, shortDay, useRoadmap, verdictTone, wordTone, type Tone } from "./roadmap-model"
 import { Glyph, Icon, Legend, Pick, Table, VerdictWord } from "./roadmap-parts"
@@ -142,7 +142,7 @@ function PersonCard({ row, items, onOpen }: { row: TeamPerson; items: Map<string
       </button>
       <div className="pc3">
         <div>
-          <h4>Owns {plural(row.initiatives.length, SUB)}</h4>
+          <h4>Owns {countLevels(row.initiatives)}</h4>
           {row.initiatives.map((i) => (
             <Pick key={i.key} value={`ini:${i.key}`} className="oi" title={i.name}>
               <b>{i.name}</b>
@@ -297,6 +297,7 @@ function Section({ data, all, onPerson, onBack }: SectionProps) {
   const rows = boxRows(data.workstations, data.sessions)
   const groups: Group[] = data.rows.map((r) => ({ ...r, initiatives: [r] }))
   const owns = data.initiatives.map((i) => i.name)
+  const owned = countLevels(data.initiatives)
   return (
     <>
       <div className="crumb">
@@ -313,7 +314,7 @@ function Section({ data, all, onPerson, onBack }: SectionProps) {
             <h2>{name}'s section</h2>
             <p>
               {owns.length
-                ? `Owns ${plural(owns.length, SUB)}: ${owns.join(", ")}.`
+                ? `Owns ${owned}: ${owns.join(", ")}.`
                 : started
                   ? `Owns no ${SUB} now.`
                   : "Owns nothing yet. Owners are assigned before the plan starts."}
@@ -388,7 +389,7 @@ function Section({ data, all, onPerson, onBack }: SectionProps) {
       </div>
       <div className="card tb">
         <div className="h">
-          <b>{SUB_TITLE}s</b>
+          <b>{capital(listName(data.rows))}s</b>
           <span>{data.rows.length || "none"}</span>
         </div>
         {data.rows.length ? (

@@ -13,7 +13,7 @@ import {
 } from "@/lib/api/roadmap"
 import { registryApi } from "@/lib/api/registry"
 import { useAsync } from "@/lib/hooks"
-import { levelName, SUB, TOP } from "@/lib/roadmap-names"
+import { levelName, SUB } from "@/lib/roadmap-names"
 
 import {
   ago,
@@ -425,7 +425,7 @@ function Page({ roadmap, page, onBack }: { roadmap: string; page: InitiativePage
           ) : (
             <p className="quiet">
               {parent
-                ? `An ${TOP} has no measure of its own. Its ${SUB}s do.`
+                ? `This ${levelName(ini.company)} has no measure of its own. Its ${SUB}s do.`
                 : "No measure. Nothing proves this goal yet, so the target verdict stays empty and nothing here can read Met."}
             </p>
           )}
