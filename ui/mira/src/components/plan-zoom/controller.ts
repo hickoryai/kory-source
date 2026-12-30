@@ -547,7 +547,8 @@ export class ZoomController {
       // A short gesture, such as one notch, still moves one level, as it does with motion.
       if (took || Math.abs(stepped) <= 0.12) return
       if (stepped > 0) this.stepIn(...at)
-      else this.stepOut()
+      // The other input may have reached the root since: only a button or key leaves from there.
+      else if (this.level > 0) this.stepOut()
       return
     }
     const L = Math.floor(this.depth + 1e-6)

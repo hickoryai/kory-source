@@ -946,6 +946,21 @@ describe("the Processes view", () => {
     zoom.destroy()
   })
 
+  it("does not leave the page on a step still pending when the other input reached the root", async () => {
+    const { zoom, seen, wheel } = bare()
+    zoom.beyond = vi.fn()
+    zoom.into()
+    // Short of a step until the wheel settles.
+    wheel(100)
+    zoom.pointerDown(finger(1, 100))
+    zoom.pointerDown(finger(2, 600))
+    zoom.pointerMove(finger(2, 200))
+    expect(seen.path).toEqual(["r"])
+    await new Promise((done) => setTimeout(done, 200))
+    expect(zoom.beyond).not.toHaveBeenCalled()
+    zoom.destroy()
+  })
+
   it("starts no pinch with a finger held from before the new graph", () => {
     const { zoom, seen, replace } = bare()
     zoom.pointerDown(finger(1, 100))
