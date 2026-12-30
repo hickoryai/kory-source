@@ -17,7 +17,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from mira.registry import Actor, decision_backfill, imports
+from mira.registry import Actor, decision_backfill, imports, run_lock
 from mira.registry import plain_backfill as pb
 from mira.registry.db import RegistryDB
 from mira.registry.service import Registry
@@ -838,7 +838,7 @@ def test_lock_is_renewed_before_each_call_and_a_taken_over_run_stops(registry, s
     expiries: list = []
 
     def respond(body):
-        expiries.append(pb._lock_expiry(_lock(registry)["cursor"]))
+        expiries.append(run_lock._lock_expiry(_lock(registry)["cursor"]))
         clock[0] += 100
         if len(seen) == 2:
             # Another run takes over (as if this one had stalled past its expiry).
@@ -854,7 +854,7 @@ def test_lock_is_renewed_before_each_call_and_a_taken_over_run_stops(registry, s
     report = _apply(registry, _vertex(respond, seen=seen))
     assert report["refused"] == "concurrent_run"
     assert len(seen) == 2  # No third call after the lock was taken.
-    assert expiries == [NOW + pb.LOCK_MIN_TTL, NOW + 100 + pb.LOCK_MIN_TTL]
+    assert expiries == [NOW + run_lock.LOCK_MIN_TTL, NOW + 100 + run_lock.LOCK_MIN_TTL]
     # The other run's lock is left alone.
     assert _lock(registry)["cursor"].startswith("other@")
 
@@ -868,14 +868,14 @@ def test_expired_lock_is_taken_over_by_exactly_one_run(registry, spans):
     seen: list = []
     client = _vertex(lambda b: httpx.Response(200, json=_reply()), seen=seen)
 
-    clock[0] = NOW + pb.LOCK_MIN_TTL - 1
+    clock[0] = NOW + run_lock.LOCK_MIN_TTL - 1
     assert _apply(registry, client)["refused"] == "concurrent_run"
     assert seen == []
 
-    clock[0] = NOW + pb.LOCK_MIN_TTL + 1
+    clock[0] = NOW + run_lock.LOCK_MIN_TTL + 1
     stale = _lock(registry)["cursor"]
-    first = pb.RunLock(registry, rp.CORPUS, pb.LOCK_MIN_TTL)
-    second = pb.RunLock(registry, rp.CORPUS, pb.LOCK_MIN_TTL)
+    first = pb.RunLock(registry, rp.CORPUS, run_lock.LOCK_MIN_TTL)
+    second = pb.RunLock(registry, rp.CORPUS, run_lock.LOCK_MIN_TTL)
     # Both found the same expired value; the compare-and-set lets only one in.
     assert first._set(stale, first._value()) is True
     assert second._set(stale, second._value()) is False
@@ -892,7 +892,7 @@ def test_expired_lock_is_taken_over_by_exactly_one_run(registry, spans):
 def test_lock_lifetime_is_the_longer_of_fifteen_minutes_and_three_timeouts():
     assert pb.lock_ttl(60) == 15 * 60
     assert pb.lock_ttl(600) == 1800
-    assert pb._lock_expiry("garbage") == 0.0  # A foreign value cannot wedge runs.
+    assert run_lock._lock_expiry("garbage") == 0.0  # A foreign value cannot wedge runs.
 
 
 @pytest.mark.parametrize(

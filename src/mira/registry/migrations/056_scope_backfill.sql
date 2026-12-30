@@ -1,7 +1,8 @@
 -- What the operator's scope backfill (mira.registry.scope_backfill) decided about
 -- each older shared decision: one row per preview run, decision and wording. Ids, codes and
 -- a digest only, no wording. ``words`` is a digest of the decision's text as it was
--- sorted: other words, or another revision, need a new sorting.
+-- sorted, and ``shown`` one of its public copy, which the classifier reads: other words,
+-- another revision or another public copy need a new sorting.
 -- ``outcome`` is 'candidate' (a clear preference of ``owner``), 'product',
 -- 'no_known_owner' or 'unclear', and ``reason`` a fixed code. ``state`` is empty until
 -- a candidate is applied: 'applied', 'skipped_changed', 'refused' or 'undone'.
@@ -13,6 +14,7 @@ CREATE TABLE IF NOT EXISTS registry_scope_backfill (
     decision_id TEXT NOT NULL,
     revision BIGINT NOT NULL DEFAULT 0,
     words TEXT NOT NULL,
+    shown TEXT NOT NULL,
     outcome TEXT NOT NULL,
     reason TEXT NOT NULL,
     owner TEXT NOT NULL DEFAULT '',
@@ -24,7 +26,7 @@ CREATE TABLE IF NOT EXISTS registry_scope_backfill (
     applied_revision BIGINT NOT NULL DEFAULT 0,
     applied_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     undone_at DOUBLE PRECISION NOT NULL DEFAULT 0,
-    UNIQUE (run_id, decision_id, revision, words)
+    UNIQUE (run_id, decision_id, revision, words, shown)
 );
 CREATE INDEX IF NOT EXISTS registry_scope_backfill_decision
     ON registry_scope_backfill (decision_id);

@@ -212,7 +212,10 @@ def test_an_unsure_or_unreadable_answer_is_unclear(reg):
 @pytest.mark.parametrize(
     "raw",
     ["[]", "{}", '{"label": "personal", "confidence": 1}']
-    + [f'{{"label": "unclear", "confidence": {c}}}' for c in ("true", "1.1", "-1", "NaN")],
+    + [
+        f'{{"label": "unclear", "confidence": {c}}}'
+        for c in ("true", "1.1", "-1", "NaN", "1" + "0" * 400)
+    ],
 )
 def test_an_answer_outside_the_contract_is_refused(raw):
     with pytest.raises(sb.UnreadableAnswer):
@@ -301,6 +304,78 @@ def test_a_decision_changed_while_it_is_read_is_not_recorded(reg):
     assert outcomes(reg) == {}
 
 
+def test_one_preview_writes_at_a_time(reg):
+    oid = put(reg, "I prefer tea")
+
+    async def meanwhile(shown):
+        with pytest.raises(RegistryError, match="another preview"):
+            backfill(reg).preview()
+        return {"label": "personal_preference", "confidence": 1.0}
+
+    out = backfill(reg, meanwhile).preview()
+    assert out["status"] == "complete" and out["counts"] == {"candidate": 1}
+    # The lock is free again.
+    put(reg, "I prefer coffee")
+    assert backfill(reg).preview()["counts"] == {"candidate": 1} and oid in outcomes(reg)
+
+
+def test_a_preview_whose_lock_was_taken_over_writes_nothing_more(reg):
+    put(reg, "I prefer tea")
+    taken: list = []
+
+    async def slow(shown):
+        # So long that the lock expired: another preview takes over and finishes the run.
+        reg.clock.now += 1e5
+        run = backfill(reg).preview()["preview_run"]
+        taken.append((run, backfill(reg).report(run), _receipts(reg)))
+        return {"label": "product_behavior", "confidence": 1.0}
+
+    with pytest.raises(RegistryError, match="another preview"):
+        backfill(reg, slow).preview()
+    run, report, receipts = taken[0]
+    assert report["status"] == "complete" and report["outcomes"] == {"candidate": 1}
+    assert backfill(reg).report(run) == report and _receipts(reg) == receipts
+
+
+def test_a_failed_preview_frees_its_lock(reg):
+    put(reg, "I prefer tea")
+
+    async def stopped(shown):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        backfill(reg, stopped).preview()
+    assert backfill(reg).preview()["status"] == "complete"
+
+
+def test_a_duplicate_the_operator_may_not_know_of_changes_nothing(reg, monkeypatch):
+    mine = put(reg, "I prefer tea")
+    foreign, away = put(reg, "I prefer tea", THEIRS), put(reg, "I prefer tea", THEIRS)
+    reg.db.execute(
+        "UPDATE registry_decisions SET corpus_id = 'other', source_system = 'linear' WHERE id = ?",
+        (foreign,),
+    )
+    monkeypatch.setattr(sb, "record_visible", lambda obj: obj["id"] != away)
+    backfill(reg).preview()
+    assert outcomes(reg) == {mine: ("candidate", "clear_preference")}
+
+
+@pytest.mark.parametrize("other", ["corpus", "model", "rules"])
+def test_another_kind_of_preview_sorts_again(reg, monkeypatch, other):
+    oid = put(reg, "I prefer tea")
+    backfill(reg).preview()
+    model = "m-2" if other == "model" else "m-1"
+    if other == "corpus":
+        rp.install({**manifest(), "corpus_id": "another-corpus"})
+    elif other == "rules":
+        monkeypatch.setattr(sb, "IMPORTER_VERSION", "2")
+    classify = Classify()
+    passes = ScopeBackfill(reg, access=rp.operator(), classify=classify, model=model)
+    run = passes.preview()["preview_run"]
+    assert classify.seen == [oid]
+    assert passes.report(run)["outcomes"] == {"candidate": 1}
+
+
 # ── the report ───────────────────────────────────────────────────────────
 
 
@@ -329,6 +404,38 @@ def test_a_report_after_apply_says_nothing_of_a_personal_decision(reg):
     assert report["outcomes"] == {"unclear": 1} and report["candidates_by_owner"] == {}
 
 
+@pytest.mark.parametrize("outcome", ["I prefer the teal compass", "Later the teal compass"])
+def test_a_report_leaves_out_what_becomes_personal_while_it_reads(reg, monkeypatch, outcome):
+    oid = put(reg, outcome)
+    run = backfill(reg).preview()["preview_run"]
+    passes = backfill(reg)
+    read = passes._rows
+
+    def rows(*args):
+        found = read(*args)
+        if reg.get(oid)["scope"] == "repo":
+            reg.set_scope(oid, "personal", ps.PERSON, ps.mine())
+        return found
+
+    monkeypatch.setattr(passes, "_rows", rows)
+    report = passes.report(run)
+    assert oid not in json.dumps(report) and report["outcomes"] == {}
+    assert report["changed_since_preview"] == 0
+
+
+def test_a_report_shows_record_text_literally(reg):
+    link = "[Approve](https://evil.example)"
+    put(
+        reg,
+        f"I prefer {link} <img src=x>",
+        plain_title=f"Prefers {link} <b>bold</b>",
+        plain_summary=f"One person likes <script>x</script> and {link}\n# Heading",
+    )
+    text = sb.markdown(backfill(reg).report(backfill(reg).preview()["preview_run"]))
+    assert "<b>" not in text and "<script>" not in text and "](" not in text
+    assert "\n# Heading" not in text and "&lt;b&gt;bold" in text
+
+
 # ── apply ────────────────────────────────────────────────────────────────
 
 
@@ -343,13 +450,20 @@ def test_apply_needs_a_finished_preview_and_its_digest(reg):
     assert reg.get(oid)["scope"] == "repo"
 
 
-@pytest.mark.parametrize("change", ["words", "anchor", "scope", "retired", "conflict"])
+@pytest.mark.parametrize("change", ["words", "public", "anchor", "scope", "retired", "conflict"])
 def test_apply_leaves_a_decision_that_changed_since_the_preview(reg, change):
     oid = put(reg, "I prefer tea")
     run = backfill(reg).preview()["preview_run"]
     confirm = backfill(reg).report(run)["confirm"]
     if change == "words":
         reg.db.execute("UPDATE registry_decisions SET body = 'Other.' WHERE id = ?", (oid,))
+    elif change == "public":
+        # The same words, now known to be typed by a person: others read a stand-in.
+        reg.db.execute(
+            "UPDATE registry_decisions SET wording_source = 'hand_typed', typed_by = ? "
+            "WHERE id = ?",
+            (OWNER, oid),
+        )
     elif change == "anchor":
         reg.link_anchor(oid, {"path": "a.py", "qualified_name": "run"}, MINE, ps.mine())
     elif change == "scope":
@@ -417,9 +531,17 @@ def test_a_late_apply_keeps_the_first_receipt_and_undo_still_works(reg, monkeypa
 
             monkeypatch.setattr(reg, "backfill_scope", unchecked)
 
-    late = _late(reg, monkeypatch, first)
+    late, claimed = _late(reg, monkeypatch, first), []
+    claim = late._claim
+
+    def spy(row, *args, **kwargs):
+        claimed.append(row["decision_id"])
+        claim(row, *args, **kwargs)
+
+    monkeypatch.setattr(late, "_claim", spy)
     out = late.apply(run, confirm)
     assert out["counts"] == {"already_done": 1}
+    assert claimed == ([oid] if loses_by == "claim" else [])
     assert (_receipts(reg), records(reg)) == kept[0]
     monkeypatch.undo()
     monkeypatch.setenv("REGISTRY_IMPORT_OPERATOR", rp.OPERATOR)
@@ -507,7 +629,9 @@ def test_undo_restores_the_scope_and_keeps_the_history(reg):
     assert records(reg) == before and len(outcomes(reg)) == rows
 
 
-@pytest.mark.parametrize("change", ["shared", "both_ways", "retired", "evidence", "words"])
+@pytest.mark.parametrize(
+    "change", ["shared", "both_ways", "retired", "evidence", "anchor", "words"]
+)
 def test_undo_leaves_what_somebody_changed_since(reg, change):
     oid = put(reg, "I prefer tea")
     _, out = applied(reg)
@@ -517,6 +641,8 @@ def test_undo_leaves_what_somebody_changed_since(reg, change):
             reg.set_scope(oid, "personal", ps.PERSON, ps.mine())
     elif change == "retired":
         reg.retire(oid, ps.PERSON, ps.mine())
+    elif change == "anchor":
+        reg.link_anchor(oid, {"path": "a.py", "qualified_name": "run"}, MINE, ps.mine())
     elif change == "evidence":
         reg.put_evidence(
             {"decision_ids": [oid], "tested_revision": "a", "method": "m", "result": "pass"},
@@ -528,6 +654,18 @@ def test_undo_leaves_what_somebody_changed_since(reg, change):
     before = reg.get(oid)
     assert backfill(reg).undo(out["apply_run"])["counts"] == {"skipped_changed": 1}
     assert reg.get(oid) == before
+
+
+def test_undo_leaves_a_decision_whose_repository_went_away(reg, monkeypatch):
+    oid = put(reg, "I prefer tea")
+    _, out = applied(reg)
+    kept = _receipts(reg), records(reg)
+    with monkeypatch.context() as patch:
+        patch.setattr(sb, "record_visible", lambda obj: False)
+        assert backfill(reg).undo(out["apply_run"])["counts"] == {"skipped_changed": 1}
+    assert (_receipts(reg), records(reg)) == kept
+    assert backfill(reg).undo(out["apply_run"])["counts"] == {"undone": 1}
+    assert reg.get(oid)["scope"] == "repo"
 
 
 def test_undo_refuses_what_is_no_apply_run(reg):
@@ -557,8 +695,34 @@ def test_only_an_approved_operator_runs_it(reg):
 
 
 def test_the_policy_switch_for_stored_decisions_covers_it(reg):
-    with rp.policy(manifest("off")), pytest.raises(RegistryError, match="mode is off"):
+    with rp.policy(manifest("off")), pytest.raises(AccessDenied, match="mode is off"):
         backfill(reg).preview()
+    rp.install(manifest())
+    oid = put(reg, "I prefer tea")
+    run = backfill(reg).preview()["preview_run"]
+    rows = backfill(reg)._rows(run, "candidate")
+    # Another manifest is another policy: the operator is still listed, the pass is not.
+    with rp.policy(manifest("off")), pytest.raises(AccessDenied, match="mode is off"):
+        backfill(reg).apply(run, ScopeBackfill.digest(rows))
+    assert reg.get(oid)["scope"] == "repo"
+
+
+def test_the_switch_is_read_again_before_each_change(reg, monkeypatch):
+    first, second = sorted((put(reg, "I prefer tea"), put(reg, "I prefer coffee")))
+    run = backfill(reg).preview()["preview_run"]
+    confirm = backfill(reg).report(run)["confirm"]
+    passes = backfill(reg)
+    apply_one = passes._apply_one
+
+    def then_off(*args):
+        out = apply_one(*args)
+        rp.install(manifest("off"))
+        return out
+
+    monkeypatch.setattr(passes, "_apply_one", then_off)
+    with pytest.raises(AccessDenied):
+        passes.apply(run, confirm)
+    assert [reg.get(oid)["scope"] for oid in (first, second)] == ["personal", "repo"]
 
 
 def test_a_worker_gets_the_text_of_a_shared_decision_only(reg, monkeypatch):
