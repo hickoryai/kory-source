@@ -79,8 +79,9 @@ export class ZoomController {
   /** A wheel gesture under way, and whether it began at the root. */
   private burst: { rooted: boolean; timer: ReturnType<typeof setTimeout> } | null = null
   private pinchRooted = false
-  /** Under reduced motion: the gesture under way has stepped, and where it last was. */
+  /** Under reduced motion: the wheel or the pinch under way has stepped, and where the gesture last was. */
   private took = false
+  private pinchTook = false
   private wheelAt: Point = [0, 0]
   /** A tap on a quiet group's count of older work. */
   onOlder: (id: string) => void = () => {}
@@ -125,9 +126,12 @@ export class ZoomController {
     // gesture keeps its marks, and the timers that end it.
     this.stepped = 0
     this.past = 0
-    // A touch pinch ends here, so no release is left to clear its step.
-    if (this.pinch) this.took = false
-    this.pinch = null
+    // A touch pinch ends here, with its step and its fingers: one still down joins no later pinch.
+    if (this.pinch) {
+      this.pinch = null
+      this.pinchTook = false
+      this.points.clear()
+    }
     this.poses.clear()
     this.resize()
   }
@@ -267,7 +271,7 @@ export class ZoomController {
   private halt() {
     clearTimeout(this.wheelTimer)
     this.stepped = 0
-    this.took = false
+    this.took = this.pinchTook = false
   }
 
   /** Ends a move under way, so the next one starts from where it was going. */
@@ -484,11 +488,11 @@ export class ZoomController {
   }
 
   /** Zoom by part of a level. False when there is nowhere to go. */
-  private scrub(delta: number, x: number, y: number): boolean {
+  private scrub(delta: number, x: number, y: number, mark: "took" | "pinchTook" = "took"): boolean {
     if (reducedMotion()) {
       // No motion between levels: gather the gesture and step one whole level.
       // One step a gesture: the rest of it is used up, and keeps it from settling.
-      if (this.took) return true
+      if (this[mark]) return true
       if (delta > 0 ? this.wayIn(x, y) === null : this.level === 0) return false
       this.stepped += delta
       this.wheelAt = [x, y]
@@ -496,7 +500,7 @@ export class ZoomController {
         if (this.stepped > 0) this.into(x, y)
         else this.out()
         this.stepped = 0
-        this.took = true
+        this[mark] = true
       }
       return true
     }
@@ -521,10 +525,11 @@ export class ZoomController {
     return true
   }
 
-  private settle(dir: number) {
-    const { stepped, took } = this
+  private settle(dir: number, mark: "took" | "pinchTook" = "took") {
+    const { stepped } = this
+    const took = this[mark]
     this.stepped = 0
-    this.took = false
+    this[mark] = false
     if (reducedMotion()) {
       // A short gesture, such as one notch, still moves one level, as it does with motion.
       if (took || Math.abs(stepped) <= 0.12) return
@@ -629,7 +634,7 @@ export class ZoomController {
       if (Math.abs(k) > 0.004) {
         this.pinch.dir = Math.sign(k)
         if (this.beyond && k < 0 && this.pinchRooted && this.atRoot) this.pull(k * 1.2)
-        else this.scrub(k * 1.2, (a![0] + b![0]) / 2, (a![1] + b![1]) / 2)
+        else this.scrub(k * 1.2, (a![0] + b![0]) / 2, (a![1] + b![1]) / 2, "pinchTook")
         this.pinch.d = d
       }
       return
@@ -643,7 +648,7 @@ export class ZoomController {
       if (this.points.size < 2) {
         const dir = this.pinch.dir
         this.pinch = null
-        this.settle(dir)
+        this.settle(dir, "pinchTook")
       }
       return
     }

@@ -880,11 +880,12 @@ describe("the Processes view", () => {
   })
 
   it("does not leave the page on a pinch that goes on past a new graph", () => {
-    const { zoom, wheel, replace } = bare()
+    const { zoom, seen, wheel, replace } = bare()
     zoom.beyond = vi.fn()
     // Begun inside a level: the gesture may reach the root but not leave from it.
     zoom.into()
     wheel(160, true)
+    expect(seen.path).toEqual(["r"])
     replace()
     wheel(160, true)
     expect(zoom.beyond).not.toHaveBeenCalled()
@@ -903,6 +904,36 @@ describe("the Processes view", () => {
     zoom.pointerDown(touch(4, 200))
     zoom.pointerMove(touch(4, 600))
     expect(seen.path).toEqual(["r", "p:bakery/p1", "j:bakery/j1"])
+    zoom.destroy()
+  })
+
+  const finger = (pointerId: number, clientX: number) => ({ pointerId, pointerType: "touch", clientX, clientY: 40, type: "pointerup" }) as PointerEvent
+
+  it("keeps a wheel's step while a touch pinch under way is dropped", () => {
+    const { zoom, seen, wheel, replace } = bare()
+    zoom.pointerDown(finger(1, 100))
+    zoom.pointerDown(finger(2, 200))
+    wheel(-160)
+    replace()
+    wheel(-160)
+    expect(seen.path).toEqual(["r", "p:bakery/p1"])
+    zoom.destroy()
+  })
+
+  it("starts no pinch with a finger held from before the new graph", () => {
+    const { zoom, seen, replace } = bare()
+    zoom.pointerDown(finger(1, 100))
+    zoom.pointerDown(finger(2, 200))
+    replace()
+    zoom.pointerUp(finger(2, 200))
+    zoom.pointerDown(finger(3, 200))
+    zoom.pointerMove(finger(3, 600))
+    expect(seen.path).toEqual(["r"])
+    for (const id of [1, 3]) zoom.pointerUp(finger(id, 100))
+    zoom.pointerDown(finger(4, 100))
+    zoom.pointerDown(finger(5, 200))
+    zoom.pointerMove(finger(5, 600))
+    expect(seen.path).toEqual(["r", "p:bakery/p1"])
     zoom.destroy()
   })
 
