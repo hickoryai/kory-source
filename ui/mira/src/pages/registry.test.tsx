@@ -173,8 +173,9 @@ it.each<{ name: string; change: (list: AnchorGroup[]) => void; next: number[]; r
   { name: "nothing changed", change: () => {}, next: range(100, 200), reads: 1 },
   { name: "one was added before", change: (l) => l.unshift(group(-1)), next: range(100, 200), reads: 2 },
   { name: "one was removed before", change: (l) => l.splice(5, 1), next: range(100, 200), reads: 3 },
-  { name: "the last one shown was removed", change: (l) => l.splice(99, 1), next: range(100, 200), reads: 3 },
-  { name: "the last 30 shown were removed", change: (l) => l.splice(70, 30), next: range(100, 200), reads: 3 },
+  // Check the adjacent window for the old edge before settling on the nearest surviving row.
+  { name: "the last one shown was removed", change: (l) => l.splice(99, 1), next: range(100, 200), reads: 4 },
+  { name: "the last 30 shown were removed", change: (l) => l.splice(70, 30), next: range(100, 200), reads: 4 },
   {
     name: "one was added and another removed, so the count is the same",
     change: (l) => { l.splice(5, 1); l.push(group(400)) },
@@ -663,15 +664,39 @@ it("Next finds the intact page after a short matching run", async () => {
   expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
 })
 
-it("Next searches an adjacent window when the only match ends before the edge", async () => {
+it.each([400, 399])("Next searches an adjacent window when the only match ends before the edge (%i rows)", async (total) => {
   const list = groups(0, 400)
   const anchors = serve(list)
   await openAt(0, 400)
   list.splice(99, 0, ...groups(1000, 1101))
-  list.splice(400)
+  list.splice(total)
   anchors.mockClear()
   await turn("Next")
   expect(shown()).toEqual(range(100, 200))
+  expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
+})
+
+it("Next keeps the surviving edge before a complete duplicate of the displayed rows", async () => {
+  const list = range(0, 400).map(indexed)
+  const anchors = serve(list)
+  await openAt(0, 400)
+  list.shift()
+  list.splice(99, 0, indexed(1000), ...range(0, 100).map(indexed))
+  list.splice(400)
+  anchors.mockClear()
+  await turn("Next")
+  expect(shown()[0]).toBe(1000)
+  expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
+})
+
+it("Next keeps a new row after most of the displayed rows and before a complete duplicate", async () => {
+  const list = [...range(0, 100), ...range(0, 100), ...range(200, 400)].map(indexed)
+  const anchors = serve(list)
+  await openAt(0, 400)
+  list.splice(98, 2, indexed(1000))
+  anchors.mockClear()
+  await turn("Next")
+  expect(shown()[0]).toBe(1000)
   expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
 })
 

@@ -51,7 +51,7 @@ interface Match {
   sure: boolean
   /** The answer holds a record with a name of its own, so no new row before the match is overlooked. */
   tied: boolean
-  /** A complete copy follows, but an earlier sequence continues across this new row. */
+  /** A complete copy follows, but the earlier match marks the boundary before a new row. */
   beforeGap?: boolean
 }
 
@@ -101,7 +101,7 @@ function locate(seen: Name[], rows: Name[], expected: number): Match | null {
   while (from < rows.length && !names.has(rows[from].key)) from++
   const to = runEnd(from)
   const first = match(seen, rows, pivot, from, to)
-  if (!first || containsPage(seen, rows, first.at + 1 - seen.length)) return first
+  if (!first || (first.sure && first.index === seen.length - 1)) return first
 
   // The whole displayed page can disambiguate an initial run of lookalikes. A partial run can still hide a new row.
   const continuation = new Map<string, { first: number; last: number }>()
@@ -114,7 +114,7 @@ function locate(seen: Name[], rows: Name[], expected: number): Match | null {
   let earliest = Infinity
   for (let at = to + 1; at + seen.length <= rows.length; at++) {
     if (containsPage(seen, rows, at)) {
-      if (continuesAcrossGap) return { ...first, beforeGap: true }
+      if (first.score > seen.length / 2 || continuesAcrossGap) return { ...first, beforeGap: true }
       return { index: seen.length - 1, at: at + seen.length - 1, sure: true, tied: false }
     }
     const indexes = continuation.get(rows[at].key)
@@ -133,7 +133,7 @@ function locate(seen: Name[], rows: Name[], expected: number): Match | null {
  * and each row it jumps over counts against it. A tie goes to the edge at `expected`,
  * then to the earlier place: that can repeat a record, but a later one could miss some.
  */
-function match(seen: Name[], rows: Name[], pivot: number, from: number, to: number, expected = -1): Match | null {
+function match(seen: Name[], rows: Name[], pivot: number, from: number, to: number, expected = -1): (Match & { score: number }) | null {
   const names = new Set(seen.map((name) => name.key))
   // What it costs to begin at each row. Rows before the page on screen cost nothing, but only if it does not hold them.
   const begin: number[] = []
@@ -142,7 +142,7 @@ function match(seen: Name[], rows: Name[], pivot: number, from: number, to: numb
     begin[at] = -cost
     if (pivot >= 0 || names.has(rows[at].key)) cost++
   }
-  let best: Match | null = null
+  let best: (Match & { score: number }) | null = null
   // After a pivot, a sequence must be better than none.
   let most = pivot < 0 ? -Infinity : 0
   // The best score of a sequence that ends before this record of `seen`, by the row it ends at.
@@ -157,7 +157,7 @@ function match(seen: Name[], rows: Name[], pivot: number, from: number, to: numb
         const wins = (index === seen.length - 1 && at === expected) || (best !== null && at < best.at)
         if (score > most || (score === most && wins)) {
           most = score
-          best = { index, at, sure: pivot >= 0 || score > 1 || seen.length === 1, tied: pivot >= 0 }
+          best = { index, at, score, sure: pivot >= 0 || score > 1 || seen.length === 1, tied: pivot >= 0 }
         }
       }
       before = Math.max(before - 1, ended)
@@ -312,9 +312,7 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
     if (nearest?.ahead !== undefined) places.push(nearest.ahead)
     const untried = (edges: number[]) => edges.map((edge) => around(edge, total)).find((r) => !tried.has(`${r.limit}:${r.from}`))
     const probe = untried(places)
-    // After a shrink, a named record at the count-adjusted edge already identifies the boundary.
-    const atShrunkEdge = total < shown.total && found?.tied && found.at === expectedEdge
-    const adjacent = !probe && !atShrunkEdge ? untried([start + ANCHOR_PAGE, start - ANCHOR_PAGE]) : undefined
+    const adjacent = !probe ? untried([start + ANCHOR_PAGE, start - ANCHOR_PAGE]) : undefined
     const candidate = probe ?? adjacent
     if (candidate && left > 2) {
       next = candidate
