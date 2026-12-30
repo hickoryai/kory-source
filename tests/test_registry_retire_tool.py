@@ -445,6 +445,14 @@ ONE = f"They said {HIDDEN} today"
             f"Use {HIDDEN} today",
         ),
         (
+            "Use \\\u201ddawn \u201dx\u201d y\\\u201d and private\\\u201d secret \\\u201cnow\\\u201d today",
+            f"Use {HIDDEN} today",
+        ),
+        (
+            "Use \u201dunfinished and \u201ddawn\u201d and said\u201d secret \u201cnow\u201d today",
+            f"Use {HIDDEN} today",
+        ),
+        (
             "Use \\\u201ddawn\u201d and \\\u201cnow\\\u201d today",
             f"Use {HIDDEN} and {HIDDEN} today",
         ),
@@ -463,6 +471,7 @@ ONE = f"They said {HIDDEN} today"
         ("သူက\u201cအကြောင်း\u201cဒီနေ့", f"သူက{HIDDEN}ဒီနေ့"),
         ("គាត់ថា\\\u201cរឿងសម្ងាត់។\\\u201cថ្ងៃនេះ", f"គាត់ថា{HIDDEN}ថ្ងៃនេះ"),
         ("他说\u201c（私事）\u201c今天", f"他说{HIDDEN}今天"),
+        ("他说\u201c别告诉任何人——\u201c然后走了", f"他说{HIDDEN}然后走了"),
         ("他说\\\u201c私事！\\\u201c今天", f"他说{HIDDEN}今天"),
         ("他说\u2018私事？\u2018今天", f"他说{HIDDEN}今天"),
         ("他说\\\u201c私事\\\u201c今天", f"他说{HIDDEN}今天"),

@@ -249,7 +249,7 @@ def _quote_marks(text: str, blocks: Spans) -> list[_Mark]:
         # precede a closer, including sentence marks such as Myanmar ။ and Khmer ។.
         unspaced_close = _is_word(after) and (
             (unspaced and (_is_word(before) or before_category.startswith("M")))
-            or (before_category in ("Pe", "Pf", "Po") and bool(_UNSPACED_CHAR.match(after)))
+            or (before_category in ("Pd", "Pe", "Pf", "Po") and bool(_UNSPACED_CHAR.match(after)))
         )
         role = _role(char, before, after, unspaced, _is_word(text[run : run + 1]))
         short = char in "'‘’" and bool(_SHORTENED.match(text, at + 1))
@@ -401,16 +401,22 @@ def _right_curly_reach(left: list[_Mark], plain_loose: list[_Mark], marks: list[
     openers = set(opening)
     loose = list(merge(left, plain_loose, key=lambda mark: mark.start)) if plain_loose else left
     may_borrow = []
-    # Pair loose marks in order before deciding if an attached double mark can open.
-    pending = False
+    # Keep both possible states when a mark can have two readings.
+    outside, inside = True, False
     for mark in loose:
         opens = mark in openers
-        if opens and (mark.leads or not pending):
-            may_borrow.append(mark)
-        if pending and _sure_loose_close(mark):
-            pending = False
-        elif opens:
-            pending = True
+        closes = _sure_loose_close(mark)
+        if opens:
+            if mark.leads or outside:
+                may_borrow.append(mark)
+            if closes:
+                outside, inside = inside, outside or (mark.leads and inside)
+            else:
+                outside, inside = False, True
+        elif inside and closes:
+            outside = True
+            # A plain mark can close an escaped passage or be part of its text.
+            inside = mark.escaped != left[0].escaped
     last = max((m.start for m in loose if _sure_loose_close(m)), default=-1)
     borrowed_end = [m for m in may_borrow if m.start >= last and not m.apart]
     return _whole_reach(opening, loose) + _whole_reach(borrowed_end, marks)
